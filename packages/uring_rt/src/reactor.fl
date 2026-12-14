@@ -503,7 +503,14 @@ impl IoUringEngine {
         if min_complete == 0u32 {
             if to_submit > 0u32 {
                 let _ = unsafe {
-                    linux.io_uring_enter(self.ring_fd.*.as(u32), to_submit, 0u32, 0u32, 0, 0)
+                    linux.io_uring_enter(
+                        self.ring_fd.*.as(u32),
+                        to_submit,
+                        0u32,
+                        IORING_ENTER_GETEVENTS,
+                        0,
+                        0,
+                    )
                 };
             }
             return;
@@ -535,21 +542,26 @@ impl IoUringEngine {
         }
     }
 
-    fn pop_cqe(*self) -> ?IoUringCqe {
-        let head_ptr = unsafe { raw_ptr(u32, self.cq_head_addr.*) };
+    fn cq_head_raw(*self) -> u32 {
+        unsafe { raw_read(u32, self.cq_head_addr.*) }
+    }
+
+    fn cq_tail_acquire(*self) -> u32 {
         let tail_ptr = unsafe { raw_ptr(u32, self.cq_tail_addr.*) };
-        let head = unsafe { raw_read(u32, self.cq_head_addr.*) };
-        let tail = unsafe { atomic_load(tail_ptr, ORDER_ACQUIRE) };
-        if head == tail {
-            return null;
-        }
+        unsafe { atomic_load(tail_ptr, ORDER_ACQUIRE) }
+    }
+
+    fn cq_read_at(*self, head: u32) -> IoUringCqe {
         let idx = bit_and(head, self.cq_mask.*);
         let cqe_addr = wrapping_add(self.cqes_addr.*, wrapping_mul(idx.as(usize), 16usize));
-        let cqe = unsafe { raw_read(IoUringCqe, cqe_addr) };
+        unsafe { raw_read(IoUringCqe, cqe_addr) }
+    }
+
+    fn cq_head_commit(*self, new_head: u32) {
+        let head_ptr = unsafe { raw_ptr(u32, self.cq_head_addr.*) };
         unsafe {
-            atomic_store(head_ptr, head +% 1u32, ORDER_RELEASE);
+            atomic_store(head_ptr, new_head, ORDER_RELEASE);
         }
-        cqe
     }
 
     fn destroy(*self) {
@@ -957,6 +969,21 @@ impl IoReactor {
 
         self.backend.* match {
             IoBackendKind.io_uring => {
+                -- Fast path for non-blocking writes (`OP_SEND` / `OP_WRITEV`): when the
+                -- kernel socket send buffer has room (the common case), complete inline
+                -- without allocating a waiter slot, parking the task, or taking an SQE/CQE
+                -- round-trip. Fall back to `io_uring` SQE on `-EAGAIN`.
+                if op == OP_SEND or op == OP_WRITEV {
+                    try_nonblocking_op(node) match {
+                        res? => {
+                            node.result.* = res;
+                            node.completed.* = true;
+                            self.total_completed.* += 1u64;
+                            return true;
+                        },
+                        null => {},
+                    }
+                }
                 let token = self.alloc_waiter_slot(fd, is_write, unsafe { ptr_addr(node) });
                 node.token.* = token;
                 var sqe = IoUringSqe.zeroed();
@@ -1102,35 +1129,41 @@ impl IoReactor {
         true
     }
 
-    fn poll_uring(*self, max_wait_ns: u64) -> bool {
+    fn drain_cqes_batch(*self) -> Tuple<bool, bool> {
+        var head = self.uring.cq_head_raw();
+        let tail = self.uring.cq_tail_acquire();
+        if head == tail {
+            return (false, false);
+        }
         var woke = false;
+        while head != tail {
+            let cqe = self.uring.cq_read_at(head);
+            head = head +% 1u32;
+            let ud = cqe.user_data();
+            if ud == EVENTFD_USER_DATA {
+                self.uring.eventfd_armed.* = false;
+                self.drain_eventfd();
+                self.uring.arm_eventfd(self.event_fd.*);
+                woke = true;
+            } else if ud != CANCEL_OP_USER_DATA {
+                if self.complete_token(ud, cqe.res().as(i64), cqe.flags()) {
+                    woke = true;
+                }
+            }
+        }
+        self.uring.cq_head_commit(head);
+        (true, woke)
+    }
+
+    fn poll_uring(*self, max_wait_ns: u64) -> bool {
         self.uring.arm_eventfd(self.event_fd.*);
 
         -- First drain any CQEs already visible in userspace without a syscall.
-        var drained = false;
-        while true {
-            self.uring.pop_cqe() match {
-                cqe? => {
-                    drained = true;
-                    let ud = cqe.user_data();
-                    if ud == EVENTFD_USER_DATA {
-                        self.uring.eventfd_armed.* = false;
-                        self.drain_eventfd();
-                        self.uring.arm_eventfd(self.event_fd.*);
-                        woke = true;
-                    } else if ud != CANCEL_OP_USER_DATA {
-                        if self.complete_token(ud, cqe.res().as(i64), cqe.flags()) {
-                            woke = true;
-                        }
-                    }
-                },
-                null => break,
-            }
-        }
+        let (drained, woke0) = self.drain_cqes_batch();
         if drained {
             -- Flush any new SQEs non-blockingly and return immediately.
             self.uring.submit_and_wait(0u32, 0u64);
-            return woke;
+            return woke0;
         }
 
         if self.active_ops.* == 0 and self.event_fd.* < 0 and max_wait_ns == (0u64 -% 1u64) {
@@ -1141,25 +1174,8 @@ impl IoReactor {
         let min_c = if max_wait_ns == 0u64 { 0u32 } else { 1u32 };
         self.uring.submit_and_wait(min_c, max_wait_ns);
 
-        while true {
-            self.uring.pop_cqe() match {
-                cqe? => {
-                    let ud = cqe.user_data();
-                    if ud == EVENTFD_USER_DATA {
-                        self.uring.eventfd_armed.* = false;
-                        self.drain_eventfd();
-                        self.uring.arm_eventfd(self.event_fd.*);
-                        woke = true;
-                    } else if ud != CANCEL_OP_USER_DATA {
-                        if self.complete_token(ud, cqe.res().as(i64), cqe.flags()) {
-                            woke = true;
-                        }
-                    }
-                },
-                null => break,
-            }
-        }
-        woke
+        let (_, woke1) = self.drain_cqes_batch();
+        woke1
     }
 
     fn poll_epoll(*self, max_wait_ns: u64) -> bool {

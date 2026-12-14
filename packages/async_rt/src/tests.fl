@@ -89,9 +89,9 @@ async effect produce_oneshot(tx: OneshotSender<u32>);
 async effect produce_channel(tx: Sender<u32>);
 
 test async_effect_double_concurrent_submit_then_await {
-    var rt = LocalRuntime.new();
     var submitted = false;
     var ran_count: u32 = 0u32;
+    var rt = LocalRuntime.new();
     let submitted_ptr = submitted.ref;
     let ran_ptr = ran_count.ref;
     let total = (do {
@@ -136,8 +136,8 @@ test async_effect_error_row_preserved {
 }
 
 test async_effect_unawaited_handle_drains_at_scope_exit {
-    var rt = LocalRuntime.new();
     var observed: u32 = 0u32;
+    var rt = LocalRuntime.new();
     let obs_ptr = observed.ref;
     (do {
         let _pending = report(7u32)#;
@@ -151,8 +151,8 @@ test async_effect_unawaited_handle_drains_at_scope_exit {
 }
 
 test cooperative_yield_interleaving_across_three_tasks {
-    var rt = LocalRuntime.new();
     var log = Vec<u32>.new();
+    var rt = LocalRuntime.new();
     let log_ptr = log.ref;
     (do {
         let a = ping_pong(1u32, 3u32)#;
@@ -184,8 +184,8 @@ test cooperative_yield_interleaving_across_three_tasks {
 }
 
 test virtual_clock_sleep_deterministic_ordering {
-    var rt = LocalRuntime.new_virtual();
     var order = Vec<u32>.new();
+    var rt = LocalRuntime.new_virtual();
     let order_ptr = order.ref;
     (do {
         let slow = delayed_tag(30_000_000u64, 30u32)#;
@@ -206,8 +206,8 @@ test virtual_clock_sleep_deterministic_ordering {
 }
 
 test affine_drop_probes_across_await_and_unawaited_handles {
-    var rt = LocalRuntime.new();
     var drops: u32 = 0u32;
+    var rt = LocalRuntime.new();
     let drops_ptr = drops.ref;
     let sum = (do {
         let h1 = make_probe(10u32)#;
@@ -248,9 +248,9 @@ fn early_return_body(done_ptr: *u32, drops_ptr: *u32) -> #AsyncRuntimeOps u32 {
 }
 
 test early_return_cancels_structured_scope_and_runs_osdc_drop {
-    var rt = LocalRuntime.new_virtual();
     var done: u32 = 0u32;
     var drops: u32 = 0u32;
+    var rt = LocalRuntime.new_virtual();
     let done_ptr = done.ref;
     let drops_ptr = drops.ref;
     let ret = (do {
@@ -316,8 +316,8 @@ test oneshot_send_and_closed_semantics {
 }
 
 test bounded_channel_backpressure_and_fifo {
-    var rt = LocalRuntime.new();
     var sum: u32 = 0u32;
+    var rt = LocalRuntime.new();
     let sum_ptr = sum.ref;
     (do {
         let (tx, rx) = channel<u32>(2usize);
@@ -353,8 +353,8 @@ test bounded_channel_backpressure_and_fifo {
 }
 
 test async_mutex_contention_across_yields {
-    var rt = LocalRuntime.new();
     var mu = AsyncMutex<u32>.new(0u32);
+    var rt = LocalRuntime.new();
     let mu_ptr = mu.ref;
     (do {
         let a = run_job(1u32)#;
@@ -396,8 +396,8 @@ async effect parent_task();
 async effect child_task();
 
 test cascading_nested_subtree_cancel_bottom_up_drop_order {
-    var rt = LocalRuntime.new_virtual();
     var log = Vec<u32>.new();
+    var rt = LocalRuntime.new_virtual();
     let log_ptr = log.ref;
     (do {
         let p = parent_task()#;
@@ -433,8 +433,8 @@ test cascading_nested_subtree_cancel_bottom_up_drop_order {
 async effect timed_value(delay_ns: u64, val: u32) -> u32;
 
 test select_group_await_first_and_loser_drop_convergence {
-    var rt = LocalRuntime.new_virtual();
     var loser_drops: u32 = 0u32;
+    var rt = LocalRuntime.new_virtual();
     let drops_ptr = loser_drops.ref;
     let winner = (do {
         let fast = timed_value(10_000_000u64, 11u32)#;
@@ -460,8 +460,9 @@ test select_group_await_first_and_loser_drop_convergence {
 }
 
 test await_any_n_way_select_and_with_timeout {
-    var rt = LocalRuntime.new_virtual();
     var drops: u32 = 0u32;
+    var timeout_drops: u32 = 0u32;
+    var rt = LocalRuntime.new_virtual();
     let drops_ptr = drops.ref;
 
     let (win_idx, win_val) = (do {
@@ -498,7 +499,6 @@ test await_any_n_way_select_and_with_timeout {
     check_eq_u32(ok_val, 42u32);
 
     -- with_timeout: timeout elapses -> loser cancelled + DropProbe converged + TimeoutErr.Elapsed
-    var timeout_drops: u32 = 0u32;
     let td_ptr = timeout_drops.ref;
     let timed_out = (do {
         let h = timed_value(100_000_000u64, 88u32)#;
@@ -521,8 +521,9 @@ test await_any_n_way_select_and_with_timeout {
 async effect send_probe(tx: Sender<DropProbe>, id: u32);
 
 test rendezvous_channel_zero_capacity_handoff_and_cancel {
-    var rt = LocalRuntime.new_virtual();
     var sum: u32 = 0u32;
+    var probe_drops: u32 = 0u32;
+    var rt = LocalRuntime.new_virtual();
     let sum_ptr = sum.ref;
     (do {
         let (tx, rx) = channel<u32>(0usize);
@@ -549,7 +550,6 @@ test rendezvous_channel_zero_capacity_handoff_and_cancel {
     check_eq_u32(sum, 15u32);
 
     -- Cancelled rendezvous sender must drop its undelivered DropProbe cleanly.
-    var probe_drops: u32 = 0u32;
     let pd_ptr = probe_drops.ref;
     (do {
         let (tx, _rx) = channel<DropProbe>(0usize);
@@ -573,10 +573,17 @@ async effect barrier_worker(id: u32) -> u32;
 async effect once_worker(id: u32) -> u32;
 
 test async_rwlock_semaphore_barrier_broken_and_once_cell {
+    var rw = AsyncRwLock<u32>.new(10u32);
+    var sem = Semaphore.new(2usize);
+    var active: u32 = 0u32;
+    var max_active: u32 = 0u32;
+    var bar_ok = Barrier.new(3usize);
+    var bar_broken = Barrier.new(3usize);
+    var cell = OnceCell<u32>.new();
+    var init_runs: u32 = 0u32;
     var rt = LocalRuntime.new_virtual();
 
     -- 1. AsyncRwLock: concurrent readers + writer mutation
-    var rw = AsyncRwLock<u32>.new(10u32);
     let rw_ptr = rw.ref;
     let rw_sum = (do {
         let r1 = rw_reader(1u32)#;
@@ -607,10 +614,7 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
     check_eq_u32(rw_sum, 35u32);
 
     -- 2. Semaphore: max 2 concurrent permit holders across 4 tasks
-    var sem = Semaphore.new(2usize);
     let sem_ptr = sem.ref;
-    var active: u32 = 0u32;
-    var max_active: u32 = 0u32;
     let act_ptr = active.ref;
     let max_ptr = max_active.ref;
     (do {
@@ -636,7 +640,6 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
     check_eq_u64(sem.available_permits().as(u64), 2u64);
 
     -- 3. Barrier: normal 3-party sync + broken-barrier propagation on cancel!
-    var bar_ok = Barrier.new(3usize);
     let bar_ok_ptr = bar_ok.ref;
     let leaders = (do {
         let a = barrier_worker(1u32)#;
@@ -652,7 +655,6 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
     }).use(rt);
     check_eq_u32(leaders, 1u32);
 
-    var bar_broken = Barrier.new(3usize);
     let bb_ptr = bar_broken.ref;
     let broken_obs = (do {
         let w1 = barrier_worker(1u32)#;
@@ -672,9 +674,7 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
     check(bar_broken.is_broken());
 
     -- 4. OnceCell: 3 concurrent waiters run initializer exactly once
-    var cell = OnceCell<u32>.new();
     let cell_ptr = cell.ref;
-    var init_runs: u32 = 0u32;
     let init_ptr = init_runs.ref;
     let once_sum = (do {
         let a = once_worker(1u32)#;

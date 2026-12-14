@@ -2771,6 +2771,18 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.build_cond_br(cur_nn, check_owner_bb, no_cont_bb);
 
         self.sink.position_at_end(check_owner_bb);
+        let cur_n_p = self.cont_field(cur, F_OWN_COUNT, "cur_n_p");
+        let cur_n = self
+            .sink
+            .build_load_aligned(self.t.i64_ty, cur_n_p, 8, "cur_n");
+        let cur_is_raw = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, cur_n, zero64, "cur_is_raw");
+        let check_owns_bb = self.sink.append_block(f, "check_owns");
+        self.sink
+            .build_cond_br(cur_is_raw, save_bb, check_owns_bb);
+
+        self.sink.position_at_end(check_owns_bb);
         let owns = self.sink.build_call(
             self.fns.owns_handler,
             &[cur, handler_fn, handler_env],
@@ -2928,7 +2940,7 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         &mut self,
         f: LlvmFnId,
         root: LlvmValId,
-        cont: LlvmValId,
+        receipt_ptr: LlvmValId,
         pool: LlvmValId,
         base: LlvmValId,
         bytes: LlvmValId,
@@ -2946,9 +2958,8 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         self.sink.position_at_end(slot);
         let callback = self.pool_word(pool, 1);
         let ctx = self.pool_word(pool, 2);
-        let receipt = self.cont_field(cont, F_POOL_RECEIPT, "receipt");
         self.sink
-            .build_indirect_call(callback, &[ctx, base, bytes, receipt], self.t.void_ty, "");
+            .build_indirect_call(callback, &[ctx, base, bytes, receipt_ptr], self.t.void_ty, "");
         self.sink.build_br(released);
         self.sink.position_at_end(released);
     }
@@ -2958,12 +2969,19 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let f = self.fns.cont_free;
         let entry = self.sink.append_block(f, "entry");
         let free_b_bb = self.sink.append_block(f, "free_b");
+        let check_cont_bb = self.sink.append_block(f, "check_cont");
         let free_cont_bb = self.sink.append_block(f, "free_cont");
+        let done_bb = self.sink.append_block(f, "done");
 
         let cont = self.sink.fn_param(f, 0);
         let root_ctx = self.sink.fn_param(f, 1);
 
         self.sink.position_at_end(entry);
+        let receipt_arr_ty = self.sink.define_type(LlvmTypeDesc::Array {
+            elem: self.t.i64_ty,
+            len: 3,
+        });
+        let tmp_receipt = self.sink.build_alloca(receipt_arr_ty, "tmp_receipt");
         let base_p = self.cont_field(cont, F_STACK_BASE, "base_p");
         let base = self
             .sink
@@ -2976,25 +2994,84 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let pool = self
             .sink
             .build_load_aligned(self.t.ptr_ty, pool_p, 8, "pool");
-        self.release_acquired_stack(f, root_ctx, cont, pool, base, bytes);
         let b_p = self.cont_field(cont, F_B_STORAGE, "b_p");
         let b_buf = self.sink.build_load_aligned(self.t.ptr_ty, b_p, 8, "b_buf");
+        // Snapshot the 3-word pool receipt onto S0 before returning the stack slot,
+        // because embedded `%flurry.cont` lives inside `[base .. base + bytes)`.
+        let cont_receipt = self.cont_field(cont, F_POOL_RECEIPT, "cont_receipt");
+        let c24 = self.sink.const_int(self.t.i64_ty, 24, false);
+        self.sink.build_memcpy(tmp_receipt, cont_receipt, c24);
+
+        let base_i = self.sink.build_ptr_to_int(base, self.t.i64_ty, "base_i");
+        let end_i = self
+            .sink
+            .build_int_binop(IntegerOp::Add, base_i, bytes, "end_i");
+        let cont_i = self.sink.build_ptr_to_int(cont, self.t.i64_ty, "cont_i");
+        let cont_ge = self
+            .sink
+            .build_icmp(LlvmCmpPred::Uge, cont_i, base_i, "cont_ge");
+        let cont_lt = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ult, cont_i, end_i, "cont_lt");
+        let cont_embedded = self.sink.build_and(cont_ge, cont_lt, "cont_emb");
+
         let null_p = self.sink.const_null(self.t.ptr_ty);
         let has_b = self
             .sink
             .build_icmp(LlvmCmpPred::Ne, b_buf, null_p, "has_b");
-        self.sink.build_cond_br(has_b, free_b_bb, free_cont_bb);
+        let b_i = self.sink.build_ptr_to_int(b_buf, self.t.i64_ty, "b_i");
+        let b_ge = self.sink.build_icmp(LlvmCmpPred::Uge, b_i, base_i, "b_ge");
+        let b_lt = self.sink.build_icmp(LlvmCmpPred::Ult, b_i, end_i, "b_lt");
+        let b_embedded = self.sink.build_and(b_ge, b_lt, "b_emb");
+        let false1 = self.sink.const_int(self.t.i1_ty, 0, false);
+        let b_heap = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, b_embedded, false1, "b_heap");
+        let need_free_b = self.sink.build_and(has_b, b_heap, "need_free_b");
+        let need_free_cont =
+            self.sink
+                .build_icmp(LlvmCmpPred::Eq, cont_embedded, false1, "need_free_cont");
+
+        // Copy pool vtable onto S0 too if `pool` points inside embedded `cont`.
+        let tmp_pool = self.sink.build_alloca(self.t.pool_ty, "tmp_pool");
+        let has_pool = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, pool, null_p, "has_pool_cp");
+        let cp_pool_bb = self.sink.append_block(f, "cp_pool");
+        let rel_bb = self.sink.append_block(f, "do_release");
+        self.sink.build_cond_br(has_pool, cp_pool_bb, rel_bb);
+        self.sink.position_at_end(cp_pool_bb);
+        let pv = self
+            .sink
+            .build_load_aligned(self.t.pool_ty, pool, 8, "pv");
+        self.sink.build_store_aligned(pv, tmp_pool, 8);
+        self.sink.build_br(rel_bb);
+        self.sink.position_at_end(rel_bb);
+        let safe_pool = self
+            .sink
+            .build_select(has_pool, tmp_pool, null_p, "safe_pool");
+
+        self.release_acquired_stack(f, root_ctx, tmp_receipt, safe_pool, base, bytes);
+        self.sink
+            .build_cond_br(need_free_b, free_b_bb, check_cont_bb);
 
         self.sink.position_at_end(free_b_bb);
         let _ = self
             .sink
             .build_call(self.ext.free_fn, &[b_buf], self.t.void_ty, "");
-        self.sink.build_br(free_cont_bb);
+        self.sink.build_br(check_cont_bb);
+
+        self.sink.position_at_end(check_cont_bb);
+        self.sink
+            .build_cond_br(need_free_cont, free_cont_bb, done_bb);
 
         self.sink.position_at_end(free_cont_bb);
         let _ = self
             .sink
             .build_call(self.ext.free_fn, &[cont], self.t.void_ty, "");
+        self.sink.build_br(done_bb);
+
+        self.sink.position_at_end(done_bb);
         self.sink.build_ret_void();
     }
 
@@ -3295,13 +3372,18 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
     fn emit_cap_run_sized(&mut self) {
         let f = self.fns.cap_run_sized;
         let entry = self.sink.append_block(f, "entry");
-        let oom_cont_bb = self.sink.append_block(f, "oom_cont");
-        let init_bb = self.sink.append_block(f, "init");
-        let oom_free_cont_bb = self.sink.append_block(f, "oom_free_cont");
-        let check_b_bb = self.sink.append_block(f, "check_b");
-        let alloc_b_bb = self.sink.append_block(f, "alloc_b");
+        let oom_stack_bb = self.sink.append_block(f, "oom_stack");
+        let check_layout_bb = self.sink.append_block(f, "check_layout");
+        let embed_bb = self.sink.append_block(f, "embed_meta");
+        let heap_bb = self.sink.append_block(f, "heap_meta");
+        let heap_check_b_bb = self.sink.append_block(f, "heap_check_b");
+        let heap_alloc_b_bb = self.sink.append_block(f, "heap_alloc_b");
+        let heap_no_b_bb = self.sink.append_block(f, "heap_no_b");
+        let frame_bb = self.sink.append_block(f, "init_frame");
         let oom_free_stack_bb = self.sink.append_block(f, "oom_free_stack");
-        let no_b_bb = self.sink.append_block(f, "no_b");
+        let oom_free_b_bb = self.sink.append_block(f, "oom_free_b");
+        let oom_free_cont_bb = self.sink.append_block(f, "oom_free_cont");
+        let oom_ret_bb = self.sink.append_block(f, "oom_ret");
         let setup_bb = self.sink.append_block(f, "setup");
 
         let entry_fn = self.sink.fn_param(f, 0);
@@ -3315,22 +3397,26 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
 
         self.sink.position_at_end(entry);
         let actual_bytes_slot = self.sink.build_alloca(self.t.i64_ty, "actual_bytes_slot");
+        let receipt_arr_ty = self.sink.define_type(LlvmTypeDesc::Array {
+            elem: self.t.i64_ty,
+            len: 3,
+        });
+        let tmp_receipt = self.sink.build_alloca(receipt_arr_ty, "tmp_receipt");
+        let cont_slot = self.sink.build_alloca(self.t.ptr_ty, "cont_slot");
         let b_storage_slot = self.sink.build_alloca(self.t.ptr_ty, "b_storage_slot");
-        let cont_sz = self.sink.build_sizeof(self.t.cont_ty, "cont_sz");
-        let cont = self
-            .sink
-            .build_call(self.ext.malloc_fn, &[cont_sz], self.t.ptr_ty, "cont");
+        let frame_bytes_slot = self.sink.build_alloca(self.t.i64_ty, "frame_bytes_slot");
+        let heap_allocated_slot = self.sink.build_alloca(self.t.i1_ty, "heap_alloc_slot");
         let null_p = self.sink.const_null(self.t.ptr_ty);
-        let cont_ok = self
-            .sink
-            .build_icmp(LlvmCmpPred::Ne, cont, null_p, "cont_ok");
-        self.sink.build_cond_br(cont_ok, init_bb, oom_cont_bb);
+        let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
+        let false1 = self.sink.const_int(self.t.i1_ty, 0, false);
+        let true1 = self.sink.const_int(self.t.i1_ty, 1, false);
+        self.sink.build_store_aligned(null_p, cont_slot, 8);
+        self.sink.build_store_aligned(null_p, b_storage_slot, 8);
+        self.sink.build_store_aligned(false1, heap_allocated_slot, 1);
+        self.sink.build_store_aligned(zero64, actual_bytes_slot, 8);
 
-        self.sink.position_at_end(oom_cont_bb);
-        let fail0 = self.failure_ctrl_ptr();
-        self.sink.build_ret(fail0);
-
-        self.sink.position_at_end(init_bb);
+        // Acquire the continuation stack slot FIRST so `%flurry.cont` and `F_B_STORAGE`
+        // can be embedded directly at the top of the slot with zero `malloc`/`free`!
         let root = self
             .sink
             .build_call(self.fns.ctx_root, &[caller_ctx], self.t.ptr_ty, "root");
@@ -3338,17 +3424,14 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
         let pool = self
             .sink
             .build_load_aligned(self.t.ptr_ty, pool_field_p, 8, "pool");
-        let zero64 = self.sink.const_int(self.t.i64_ty, 0, false);
-        self.sink.build_store_aligned(zero64, actual_bytes_slot, 8);
         let (raw, slot) = self.branch_slot_pool(f, pool);
         let acquired = self.sink.append_block(f, "acquired");
         self.sink.position_at_end(slot);
         let callback = self.pool_word(pool, 3);
         let ctx = self.pool_word(pool, 2);
-        let receipt = self.cont_field(cont, F_POOL_RECEIPT, "receipt");
         let slot_base = self.sink.build_indirect_call(
             callback,
-            &[ctx, requested_stack_bytes, actual_bytes_slot, receipt],
+            &[ctx, requested_stack_bytes, actual_bytes_slot, tmp_receipt],
             self.t.ptr_ty,
             "slot_base",
         );
@@ -3371,72 +3454,200 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .sink
             .build_icmp(LlvmCmpPred::Ne, base, null_p, "base_ok");
         self.sink
-            .build_cond_br(base_ok, check_b_bb, oom_free_cont_bb);
+            .build_cond_br(base_ok, check_layout_bb, oom_stack_bb);
 
-        self.sink.position_at_end(oom_free_cont_bb);
-        let _ = self
-            .sink
-            .build_call(self.ext.free_fn, &[cont], self.t.void_ty, "");
-        let fail1 = self.failure_ctrl_ptr();
-        self.sink.build_ret(fail1);
+        self.sink.position_at_end(oom_stack_bb);
+        let fail0 = self.failure_ctrl_ptr();
+        self.sink.build_ret(fail0);
 
-        self.sink.position_at_end(check_b_bb);
-        // A successful custom acquisition transfers ownership even if the
-        // descriptor is invalid. Return that slot through the original pool.
+        self.sink.position_at_end(check_layout_bb);
         let actual_bytes =
             self.sink
                 .build_load_aligned(self.t.i64_ty, actual_bytes_slot, 8, "actual_bytes");
-        let (_, enough) = self.stack_window(base, actual_bytes, requested_stack_bytes);
-        let frame_bb = self.sink.append_block(f, "init_frame");
-        let result_bb = self.sink.append_block(f, "check_result");
-        self.sink.build_cond_br(enough, frame_bb, oom_free_stack_bb);
-        self.sink.position_at_end(frame_bb);
-        let cont_entry_ptr = self.sink.fn_ptr_val(self.fns.cont_entry);
-        let init_sp = self.sink.build_call(
-            self.fns.init_frame,
-            &[base, actual_bytes, cont_entry_ptr],
-            self.t.ptr_ty,
-            "init_sp",
-        );
-
-        let initialized = self
-            .sink
-            .build_icmp(LlvmCmpPred::Ne, init_sp, null_p, "initialized");
+        let (top_i, enough) = self.stack_window(base, actual_bytes, requested_stack_bytes);
+        let choose_meta_bb = self.sink.append_block(f, "choose_meta");
         self.sink
-            .build_cond_br(initialized, result_bb, oom_free_stack_bb);
-        self.sink.position_at_end(result_bb);
+            .build_cond_br(enough, choose_meta_bb, oom_free_stack_bb);
+
+        self.sink.position_at_end(choose_meta_bb);
+        let c15 = self.sink.const_int(self.t.i64_ty, 15, false);
+        let mask16 = self.sink.const_int(self.t.i64_ty, (-16i64) as u64, true);
+        let cont_sz = self.sink.build_sizeof(self.t.cont_ty, "cont_sz");
+        let cont_sz_p15 = self
+            .sink
+            .build_int_binop(IntegerOp::Add, cont_sz, c15, "cont_p15");
+        let cont_sz_al = self.sink.build_and(cont_sz_p15, mask16, "cont_al");
+        let b_p15 = self
+            .sink
+            .build_int_binop(IntegerOp::Add, b_bytes, c15, "b_p15");
+        let b_sz_al = self.sink.build_and(b_p15, mask16, "b_al");
+        let meta_bytes = self
+            .sink
+            .build_int_binop(IntegerOp::Add, cont_sz_al, b_sz_al, "meta_bytes");
+        let base_i = self.sink.build_ptr_to_int(base, self.t.i64_ty, "base_i");
+        let usable_total = self
+            .sink
+            .build_int_binop(IntegerOp::Subtract, top_i, base_i, "usable_total");
+        let min_stk = self.sink.const_int(self.t.i64_ty, 256, false);
+        let req_gt_min =
+            self.sink
+                .build_icmp(LlvmCmpPred::Ugt, requested_stack_bytes, min_stk, "req_gt_min");
+        let min_needed_stk =
+            self.sink
+                .build_select(req_gt_min, requested_stack_bytes, min_stk, "min_needed_stk");
+        let total_needed = self.sink.build_int_binop(
+            IntegerOp::Add,
+            meta_bytes,
+            min_needed_stk,
+            "total_needed",
+        );
+        let no_wrap =
+            self.sink
+                .build_icmp(LlvmCmpPred::Uge, total_needed, meta_bytes, "no_wrap");
+        let fits_embed =
+            self.sink
+                .build_icmp(LlvmCmpPred::Uge, usable_total, total_needed, "fits_embed");
+        let can_embed = self.sink.build_and(no_wrap, fits_embed, "can_embed");
+        self.sink.build_cond_br(can_embed, embed_bb, heap_bb);
+
+        // Fast path: embed `%flurry.cont` and `F_B_STORAGE` directly at the top of the stack slot!
+        self.sink.position_at_end(embed_bb);
+        let emb_cont_i = self
+            .sink
+            .build_int_binop(IntegerOp::Subtract, top_i, cont_sz_al, "emb_cont_i");
+        let emb_cont = self
+            .sink
+            .build_int_to_ptr(emb_cont_i, self.t.ptr_ty, "emb_cont");
+        let emb_b_i = self
+            .sink
+            .build_int_binop(IntegerOp::Subtract, top_i, meta_bytes, "emb_b_i");
+        let emb_b_raw = self
+            .sink
+            .build_int_to_ptr(emb_b_i, self.t.ptr_ty, "emb_b_raw");
+        let b_nz_e = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ugt, b_bytes, zero64, "b_nz_e");
+        let emb_b = self
+            .sink
+            .build_select(b_nz_e, emb_b_raw, null_p, "emb_b");
+        let emb_frame_bytes = self
+            .sink
+            .build_int_binop(IntegerOp::Subtract, usable_total, meta_bytes, "emb_frame_b");
+        self.sink.build_store_aligned(emb_cont, cont_slot, 8);
+        self.sink.build_store_aligned(emb_b, b_storage_slot, 8);
+        self.sink
+            .build_store_aligned(emb_frame_bytes, frame_bytes_slot, 8);
+        self.sink.build_store_aligned(false1, heap_allocated_slot, 1);
+        self.sink.build_br(frame_bb);
+
+        // Fallback path: stack slot is too tight for embedded metadata; use heap `malloc`.
+        self.sink.position_at_end(heap_bb);
+        let heap_cont = self
+            .sink
+            .build_call(self.ext.malloc_fn, &[cont_sz], self.t.ptr_ty, "heap_cont");
+        self.sink.build_store_aligned(heap_cont, cont_slot, 8);
+        self.sink
+            .build_store_aligned(actual_bytes, frame_bytes_slot, 8);
+        self.sink.build_store_aligned(true1, heap_allocated_slot, 1);
+        let hcont_ok = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, heap_cont, null_p, "hcont_ok");
+        self.sink
+            .build_cond_br(hcont_ok, heap_check_b_bb, oom_free_stack_bb);
+
+        self.sink.position_at_end(heap_check_b_bb);
         let b_nz = self
             .sink
             .build_icmp(LlvmCmpPred::Ugt, b_bytes, zero64, "b_nz");
-        self.sink.build_cond_br(b_nz, alloc_b_bb, no_b_bb);
+        self.sink
+            .build_cond_br(b_nz, heap_alloc_b_bb, heap_no_b_bb);
 
-        self.sink.position_at_end(alloc_b_bb);
+        self.sink.position_at_end(heap_alloc_b_bb);
         let b_mem = self
             .sink
             .build_call(self.ext.malloc_fn, &[b_bytes], self.t.ptr_ty, "b_mem");
         self.sink.build_store_aligned(b_mem, b_storage_slot, 8);
         let b_ok = self.sink.build_icmp(LlvmCmpPred::Ne, b_mem, null_p, "b_ok");
-        self.sink.build_cond_br(b_ok, setup_bb, oom_free_stack_bb);
+        self.sink.build_cond_br(b_ok, frame_bb, oom_free_stack_bb);
+
+        self.sink.position_at_end(heap_no_b_bb);
+        self.sink.build_store_aligned(null_p, b_storage_slot, 8);
+        self.sink.build_br(frame_bb);
+
+        self.sink.position_at_end(frame_bb);
+        let frame_bytes = self
+            .sink
+            .build_load_aligned(self.t.i64_ty, frame_bytes_slot, 8, "frame_bytes");
+        let cont_entry_ptr = self.sink.fn_ptr_val(self.fns.cont_entry);
+        let init_sp = self.sink.build_call(
+            self.fns.init_frame,
+            &[base, frame_bytes, cont_entry_ptr],
+            self.t.ptr_ty,
+            "init_sp",
+        );
+        let initialized = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, init_sp, null_p, "initialized");
+        self.sink
+            .build_cond_br(initialized, setup_bb, oom_free_stack_bb);
 
         self.sink.position_at_end(oom_free_stack_bb);
         let oom_bytes = self
             .sink
             .build_load_aligned(self.t.i64_ty, actual_bytes_slot, 8, "oom_b");
-        self.release_acquired_stack(f, root, cont, pool, base, oom_bytes);
+        self.release_acquired_stack(f, root, tmp_receipt, pool, base, oom_bytes);
+        let was_heap = self
+            .sink
+            .build_load_aligned(self.t.i1_ty, heap_allocated_slot, 1, "was_heap");
+        self.sink
+            .build_cond_br(was_heap, oom_free_b_bb, oom_ret_bb);
+
+        self.sink.position_at_end(oom_free_b_bb);
+        let oom_b = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, b_storage_slot, 8, "oom_b_ptr");
+        let oom_b_nn = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, oom_b, null_p, "oom_b_nn");
+        let do_free_b_bb = self.sink.append_block(f, "do_oom_free_b");
+        self.sink
+            .build_cond_br(oom_b_nn, do_free_b_bb, oom_free_cont_bb);
+        self.sink.position_at_end(do_free_b_bb);
         let _ = self
             .sink
-            .build_call(self.ext.free_fn, &[cont], self.t.void_ty, "");
+            .build_call(self.ext.free_fn, &[oom_b], self.t.void_ty, "");
+        self.sink.build_br(oom_free_cont_bb);
+
+        self.sink.position_at_end(oom_free_cont_bb);
+        let oom_c = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, cont_slot, 8, "oom_c_ptr");
+        let oom_c_nn = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, oom_c, null_p, "oom_c_nn");
+        let do_free_c_bb = self.sink.append_block(f, "do_oom_free_c");
+        self.sink
+            .build_cond_br(oom_c_nn, do_free_c_bb, oom_ret_bb);
+        self.sink.position_at_end(do_free_c_bb);
+        let _ = self
+            .sink
+            .build_call(self.ext.free_fn, &[oom_c], self.t.void_ty, "");
+        self.sink.build_br(oom_ret_bb);
+
+        self.sink.position_at_end(oom_ret_bb);
         let fail2 = self.failure_ctrl_ptr();
         self.sink.build_ret(fail2);
 
-        self.sink.position_at_end(no_b_bb);
-        self.sink.build_store_aligned(null_p, b_storage_slot, 8);
-        self.sink.build_br(setup_bb);
-
         self.sink.position_at_end(setup_bb);
+        let cont = self
+            .sink
+            .build_load_aligned(self.t.ptr_ty, cont_slot, 8, "cont");
         let b_storage = self
             .sink
             .build_load_aligned(self.t.ptr_ty, b_storage_slot, 8, "b_storage");
+        let cont_receipt_dst = self.cont_field(cont, F_POOL_RECEIPT, "cont_receipt_dst");
+        let c24 = self.sink.const_int(self.t.i64_ty, 24, false);
+        self.sink.build_memcpy(cont_receipt_dst, tmp_receipt, c24);
         let sp_p = self.cont_field(cont, F_SAVED_SP, "sp_p");
         self.sink.build_store_aligned(init_sp, sp_p, 8);
         let base_p = self.cont_field(cont, F_STACK_BASE, "base_p");
@@ -3738,6 +3949,14 @@ impl<'a, S: LlvmBuilderSink> RuntimeBuilder<'a, S> {
             .build_load_aligned(self.t.ptr_ty, root_slot, 8, "root");
         let st_run = self.sink.const_int(self.t.i32_ty, STATUS_RUNNING, false);
         self.sink.build_store_aligned(st_run, status_p, 4);
+        // An escaped continuation resumed via `resume_raw` has left its original
+        // handler stack frame, so its old `F_OWN_HANDLERS` slice is no longer live.
+        // Mark it as a raw-resumed boundary (`own_count = 0`) so any unhandled
+        // capturing effect suspends directly back to this `resume_raw` dispatch loop.
+        let oh_p = self.cont_field(cont, F_OWN_HANDLERS, "oh_p");
+        self.sink.build_store_aligned(null_p, oh_p, 8);
+        let oc_p = self.cont_field(cont, F_OWN_COUNT, "oc_p");
+        self.sink.build_store_aligned(zero64, oc_p, 8);
         let _ = self
             .sink
             .build_call(self.fns.rebind_cont, &[cont, root], self.t.void_ty, "");
