@@ -2,7 +2,7 @@
     Package manifest for `lang.flurry.packages.simd`.
     Typed generic SIMD vectors (`Simd<T, N>`), lane predicate bitmasks (`Mask<N>`),
     x86-64 ISA wrappers (`SSE2` / `SSSE3` / `PCLMUL` / `AVX2` / `AVX-512` / `BMI1` / `BMI2`),
-    and high-throughput byte/JSON SIMD kernels with portable scalar fallback.
+    and high-throughput portable byte kernels backed by first-class LLVM `<N x T>` vectors.
 -}
 pub const PACKAGE = {
     namespace: "lang.flurry.packages",
@@ -10,7 +10,7 @@ pub const PACKAGE = {
     version: "0.1.0",
     entry: "src/lib.fl",
     implicit_prelude: false,
-    description: "Typed generic SIMD vectors, bitmasks, x86-64 ISA wrappers, and high-throughput byte/JSON kernels with portable scalar fallback",
+    description: "First-class LLVM <N x T> SIMD vectors, bitmasks, x86-64 ISA wrappers, and portable byte primitives",
     dependencies: {
         std: {
             namespace: "lang.flurry",

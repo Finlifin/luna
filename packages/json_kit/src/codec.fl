@@ -17,6 +17,7 @@ use reader.{JsonCursorAlloc, JsonRawReader, skip_ws_ptr}
 use scanner.JsonScanner;
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use simd;
+use simd_json;
 use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
@@ -554,7 +555,7 @@ where
         return null;
     }
     let start = unsafe { p.padding_add(1usize) }
-    let m64 = unsafe { simd.bytes.find_json_escape_mask_64(start.addr()) }
+    let m64 = unsafe { simd_json.find_json_escape_mask_64(start.addr()) }
     return null while m64 == 0u64;
     let len: usize = inline if simd.x86.has_bmi1() {
         unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
@@ -615,7 +616,7 @@ where
         return null;
     }
     let start = unsafe { p.padding_add(1usize) }
-    let m64 = unsafe { simd.bytes.find_json_escape_mask_64(start.addr()) }
+    let m64 = unsafe { simd_json.find_json_escape_mask_64(start.addr()) }
     return null while m64 == 0u64;
     let tz: usize = inline if simd.x86.has_bmi1() {
         unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
@@ -1255,7 +1256,7 @@ where
     inline if simd.x86.has_avx512bw() {
         var m_delim: u64 = 0u64;
         var m_minus: u64 = 0u64;
-        let scan = unsafe { simd.bytes.scan_int_array_64(base.addr(), m_delim.ref, m_minus.ref) }
+        let scan = unsafe { simd_json.scan_int_array_64(base.addr(), m_delim.ref, m_minus.ref) }
         return null while scan == 0u64 or (not signed and m_minus != 0u64);
         if scan == 0x8000000000000000u64 {
             unsafe {

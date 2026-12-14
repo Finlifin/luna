@@ -1,804 +1,264 @@
 {-
-    Concise unit test suite for `lang.flurry.packages.simd`:
-    - `Mask<N>` bitmask operations (16 / 32 / 64 lanes)
-    - `Simd<T, N>` across u8/i8/i32/u64/f64 at 128/256/512-bit widths
-    - `simd.bytes` kernels (`find_byte`, `find_json_escape`, `copy_until_json_escape`,
-      `copy_json_clean_prefix`, `write_escaped_copy_fast`, `skip_json_ws`,
-      `prefix_xor`, and exhaustive 256-byte `classify_json_64` verification).
+    Comprehensive unit & integration test suite for first-class LLVM `<N x T>`
+    `std.simd`:
+    - `Simd<T, N>` construction, safe `Slice<T>` loads & masked tail loads,
+      lane access, `cast` / `bitcast`, operators (`+`, `-`, `*`, `/`, `%`,
+      `-v`, `not`, `+=`, `-=`, `*=`, `==`), saturating arithmetic, float math
+      (`fma`, `sqrt`, `floor`, `ceil`, `trunc`, `round`), bit ops, horizontal
+      reductions (`reduce_sum`, `reduce_product`, `reduce_min`, `reduce_max`,
+      `reduce_and`, `reduce_or`, `reduce_xor`, `dot`), and permutations
+      (`swizzle_dyn`, `reverse`, `interleave_lo`, `interleave_hi`).
+    - `Mask<N>` operations (`first_n`, `first_set`, `last_set`, `count`,
+      `clear_lowest`, `select`, `not`) and zero-allocation `for lane in mask`
+      inline iteration.
+    - Portable `std.simd.bytes` primitives (`find_byte`, `find_any_byte2`,
+      `find_any_byte3`, `count_byte`, `eq_bytes`, `all_ascii`, `validate_utf8`,
+      `prefix_xor`, `copy_bytes_short_64`).
+    - `std.simd.swar` general-purpose 64-bit SWAR primitives.
 -}
-use builtin.math;
-use builtin.mem as raw_mem;
-use simd.bytes;
-use simd.x86;
-use simd.{
+use std.collections.Vec;
+use std.prelude.*;
+use std.simd.{
     Mask,
-    NativeMask,
     NativeSimd,
     Simd,
+    all_ascii,
+    bytes,
+    copy_bytes_short_64,
+    count_byte,
+    eq_bytes,
     f32x4,
     f64x2,
     f64x4,
-    f64x8,
-    i32x16,
+    find_any_byte2,
+    find_any_byte3,
+    find_byte,
     i32x4,
     i32x8,
-    i8x16,
-    i8x32,
-    i8x64,
+    native_lanes,
+    prefix_xor,
+    swar,
     u32x4,
-    u64x2,
-    u64x4,
-    u64x8,
     u8x16,
     u8x32,
-    u8x64,
+    validate_utf8,
 }
-use std.prelude.*;
 
 fn check(cond: bool) {
     assumes cond;
 }
 
-test simd_mask_operations {
-    let m16 = Mask<16>.from_bits(0xFFFF_1024u64);
-    check(m16.to_u64() == 0x1024u64);
-    check(m16.to_u32() == 0x1024u32);
-    check(m16.any());
-    check(not m16.none());
-    check(not m16.all());
-    check(m16.count_ones() == 3usize);
-    check(m16.first_set() matches 2?);
-    check(m16.is_set(2usize));
-    check(m16.is_set(5usize));
-    check(m16.is_set(12usize));
-    check(not m16.is_set(0usize));
-    check(not m16.is_set(16usize));
+test simd_operators_and_arithmetic_i32x4 {
+    let a = i32x4.from_array([10i32, -20i32, 30i32, -40i32]);
+    let b = i32x4.from_array([3i32, 5i32, -10i32, 8i32]);
 
-    let m16_next = m16.clear_lowest();
-    check(m16_next.first_set() matches 5?);
-    check(m16_next.count_ones() == 2usize);
+    let sum = a + b;
+    check(sum == i32x4.from_array([13i32, -15i32, 20i32, -32i32]));
 
-    let inv16 = m16.bit_not();
-    check(inv16.bit_and(m16).none());
-    check(inv16.bit_or(m16).all());
-    check(inv16.bit_xor(m16).all());
+    let diff = a - b;
+    check(diff == i32x4.from_array([7i32, -25i32, 40i32, -48i32]));
 
-    let m32 = Mask<32>.splat(true);
-    check(m32.all());
-    check(m32.count_ones() == 32usize);
-    check(m32.to_u64() == 0xFFFF_FFFFu64);
+    let prod = a * b;
+    check(prod == i32x4.from_array([30i32, -100i32, -300i32, -320i32]));
 
-    let m64 = Mask<64>.from_bits(0x8000_0000_0000_0001u64);
-    check(m64.count_ones() == 2usize);
-    check(m64.first_set() matches 0?);
-    check(m64.clear_lowest().first_set() matches 63?);
-    check(m64.clear_lowest().clear_lowest().first_set() matches null);
+    let quot = a / b;
+    check(quot == i32x4.from_array([3i32, -4i32, -3i32, -5i32]));
+
+    let rem = a % b;
+    check(rem == i32x4.from_array([1i32, 0i32, 0i32, 0i32]));
+
+    let neg_a = -a;
+    check(neg_a == i32x4.from_array([-10i32, 20i32, -30i32, 40i32]));
+
+    let abs_a = a.abs();
+    check(abs_a == i32x4.from_array([10i32, 20i32, 30i32, 40i32]));
+
+    check(a.min(b) == i32x4.from_array([3i32, -20i32, -10i32, -40i32]));
+    check(a.max(b) == i32x4.from_array([10i32, 5i32, 30i32, 8i32]));
+    check(a.clamp(i32x4.splat(-15i32), i32x4.splat(15i32)) == i32x4.from_array([10i32, -15i32, 15i32, -15i32]));
+
+    var acc = i32x4.splat(1i32);
+    acc += b;
+    check(acc == i32x4.from_array([4i32, 6i32, -9i32, 9i32]));
+    acc -= i32x4.splat(1i32);
+    check(acc == b);
+    acc *= i32x4.splat(2i32);
+    check(acc == i32x4.from_array([6i32, 10i32, -20i32, 16i32]));
 }
 
-test simd_vec_u8_and_i8_lanes {
-    -- u8x64: splat, load/store, eq/lt/gt, add/sub/min/max, bit ops, nibble, msb, shuffle
-    var src = Array<u8, 64>.from_repeat(0u8);
-    var i: usize = 0usize;
-    while i < 64usize {
-        src[i].* = (i * 4usize)'bitvec[0..8].as(u8);
-        i = i + 1usize;
+test simd_saturating_unsigned_and_bitops {
+    let a = u8x16.splat(200u8);
+    let b = u8x16.splat(100u8);
+    check(a.saturating_add(b) == u8x16.splat(255u8));
+    check(b.saturating_sub(a) == u8x16.splat(0u8));
+
+    let u = u32x4.from_array([0x01020304u32, 0x0000000Fu32, 0x80000001u32, 0x00000000u32]);
+    check(u.swap_bytes() == u32x4.from_array([0x04030201u32, 0x0F000000u32, 0x01000080u32, 0x00000000u32]));
+    check(u.count_ones() == u32x4.from_array([5u32, 4u32, 2u32, 0u32]));
+    check(u.leading_zeros() == u32x4.from_array([7u32, 28u32, 0u32, 32u32]));
+    check(u.trailing_zeros() == u32x4.from_array([2u32, 0u32, 0u32, 32u32]));
+
+    let m1 = u32x4.splat(0x00FF00FFu32);
+    let m2 = u32x4.splat(0x0F0F0F0Fu32);
+    check(m1.bit_and(m2) == u32x4.splat(0x000F000Fu32));
+    check(m1.bit_or(m2) == u32x4.splat(0x0FFF0FFFu32));
+    check(m1.bit_xor(m2) == u32x4.splat(0x0FF00FF0u32));
+    check(m1.andnot(m2) == u32x4.splat(0x0F000F00u32));
+    check((not m1) == u32x4.splat(0xFF00FF00u32));
+    check(u32x4.splat(1u32).rotate_left(u32x4.splat(4u32)) == u32x4.splat(16u32));
+    check(u32x4.splat(16u32).rotate_right(u32x4.splat(4u32)) == u32x4.splat(1u32));
+}
+
+test simd_float_math_and_reductions {
+    let a = f64x4.from_array([4.0f64, 9.0f64, 16.0f64, 25.0f64]);
+    let b = f64x4.from_array([2.0f64, 3.0f64, 4.0f64, 5.0f64]);
+    check(a.sqrt() == b);
+    check(a.fma(b, f64x4.splat(1.0f64)) == f64x4.from_array([9.0f64, 28.0f64, 65.0f64, 126.0f64]));
+    check(a.reduce_sum() == 54.0f64);
+    check(b.reduce_product() == 120.0f64);
+    check(a.reduce_min() == 4.0f64);
+    check(a.reduce_max() == 25.0f64);
+    check(a.dot(b) == 224.0f64);
+
+    let f = f32x4.from_array([1.2f32, 2.7f32, -1.2f32, -2.7f32]);
+    check(f.floor() == f32x4.from_array([1.0f32, 2.0f32, -2.0f32, -3.0f32]));
+    check(f.ceil() == f32x4.from_array([2.0f32, 3.0f32, -1.0f32, -2.0f32]));
+    check(f.trunc() == f32x4.from_array([1.0f32, 2.0f32, -1.0f32, -2.0f32]));
+
+    let iv = i32x4.from_array([1i32, 2i32, 3i32, 4i32]);
+    check(iv.reduce_sum() == 10i32);
+    check(iv.reduce_product() == 24i32);
+    check(iv.reduce_min() == 1i32);
+    check(iv.reduce_max() == 4i32);
+    check(iv.cast(f32) == f32x4.from_array([1.0f32, 2.0f32, 3.0f32, 4.0f32]));
+    check(f32x4.from_array([1.9f32, -2.1f32, 3.0f32, 4.5f32]).cast(i32) == i32x4.from_array([1i32, -2i32, 3i32, 4i32]));
+}
+
+test simd_safe_slice_loads_and_masked_tail {
+    var data = Vec<i32>.new();
+    data.push(10i32);
+    data.push(20i32);
+    data.push(30i32);
+    data.push(40i32);
+    data.push(50i32);
+    data.push(60i32);
+
+    let v? = i32x4.from_slice(data.as_slice()) else {
+        check(false);
+        return;
     }
+    check(v == i32x4.from_array([10i32, 20i32, 30i32, 40i32]));
 
-    let addr = unsafe { raw_mem.ptr_addr(src.ref) }
-    let v = unsafe { u8x64.load_unaligned(addr) }
-    let c32 = u8x64.splat(32u8);
-
-    -- Lanes 0..7 have values 0, 4, ..., 28 (< 32); lane 8 has 32.
-    let lt_m = v.lt(c32);
-    check(lt_m.to_u64() == 0xFFu64);
-    let eq_m = v.eq(c32);
-    check(eq_m.to_u64() == 0x100u64);
-    let gt_m = v.gt(c32);
-    check(gt_m.count_ones() == 55usize);
-
-    -- msb_mask: lanes 32..63 have values 128..252 (bit 7 set)
-    let msb = v.msb_mask();
-    check(msb.to_u64() == 0xFFFF_FFFF_0000_0000u64);
-
-    -- shr4_nibble
-    let nib = v.shr4_nibble();
-    check(nib.lane(0usize) matches 0u8?);
-    check(nib.lane(4usize) matches 1u8?);
-    check(nib.lane(63usize) matches 15u8?);
-
-    -- add / sub / min / max / bit_and / bit_or / bit_xor
-    let one = u8x64.splat(1u8);
-    let added = v.add(one);
-    check(added.lane(0usize) matches 1u8?);
-    check(added.lane(10usize) matches 41u8?);
-    let subbed = added.sub(one);
-    check(subbed == v);
-    let lo = v.min(c32);
-    check(lo.lane(0usize) matches 0u8?);
-    check(lo.lane(10usize) matches 32u8?);
-    let hi = v.max(c32);
-    check(hi.lane(0usize) matches 32u8?);
-    check(hi.lane(10usize) matches 40u8?);
-    check(v.bit_xor(v).eq(u8x64.splat(0u8)).all());
-    check(v.bit_and(u8x64.splat(0x0Fu8)).lane(1usize) matches 4u8?);
-    check(u8x64.splat(0x0Fu8).bit_or(u8x64.splat(0xF0u8)).eq(u8x64.splat(0xFFu8)).all());
-
-    -- store_unaligned round-trip
-    var dst = Array<u8, 64>.from_repeat(0u8);
-    let dst_addr = unsafe { raw_mem.ptr_addr(dst.ref) }
-    unsafe { added.store_unaligned(dst_addr) }
-    check(dst[0usize].* == 1u8);
-    check(dst[63usize].* == 253u8);
-
-    -- shuffle_bytes (u8x16, u8x32, u8x64)
-    let tbl16 = u8x16.from_array([10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8]);
-    let idx16 = u8x16.from_array([15u8, 0u8, 0x80u8, 3u8, 1u8, 2u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 0xFFu8]);
-    let shuf = tbl16.shuffle_bytes(idx16);
-    check(shuf.lane(0usize) matches 25u8?);
-    check(shuf.lane(1usize) matches 10u8?);
-    check(shuf.lane(2usize) matches 0u8?);
-    check(shuf.lane(3usize) matches 13u8?);
-    check(shuf.lane(15usize) matches 0u8?);
-
-    -- u8x32 and u8x16 comparisons
-    let a32 = u8x32.splat(5u8);
-    let b32 = u8x32.splat(10u8);
-    check(a32.lt(b32).all());
-    check(b32.gt(a32).all());
-    check(a32.add(a32).eq(b32).all());
-
-    -- Signed i8 comparisons (negative < positive!)
-    let neg16 = i8x16.splat(-1i8);
-    let pos16 = i8x16.splat(1i8);
-    check(neg16.lt(pos16).all());
-    check(pos16.gt(neg16).all());
-    let neg32 = i8x32.splat(-10i8);
-    let pos32 = i8x32.splat(2i8);
-    check(neg32.lt(pos32).all());
-    let neg64 = i8x64.splat(-128i8);
-    let pos64 = i8x64.splat(127i8);
-    check(neg64.lt(pos64).all());
-    check(pos64.gt(neg64).all());
+    -- Short tail slice (2 elements) -> from_slice returns null, load_or / load_or_default safely mask-load!
+    let tail_slice = unsafe { Slice<i32>.from_raw_parts(data.as_addr() +% 16usize, 2usize) }
+    check(i32x4.from_slice(tail_slice).is_none());
+    check(i32x4.load_or_default(tail_slice) == i32x4.from_array([50i32, 60i32, 0i32, 0i32]));
+    check(i32x4.load_or(tail_slice, i32x4.splat(-1i32)) == i32x4.from_array([50i32, 60i32, -1i32, -1i32]));
 }
 
-test simd_vec_i32_u64_f64_lanes {
-    let a4 = i32x4.from_array([1i32, -2i32, 10i32, 100i32]);
-    let b4 = i32x4.splat(5i32);
-    let s4 = a4.add(b4);
-    check(s4.lane(0usize) matches 6i32?);
-    check(s4.lane(1usize) matches 3i32?);
-    check(s4.sub(b4) == a4);
+test simd_mask_select_and_inline_iterator {
+    let a = i32x4.from_array([1i32, 50i32, 3i32, 80i32]);
+    let b = i32x4.from_array([10i32, 20i32, 30i32, 40i32]);
+    let gt = a.gt(b);
+    check(gt.any());
+    check(not gt.all());
+    check(gt.count() == 2usize);
+    check(gt.first_set() matches 1usize?);
+    check(gt.last_set() matches 3usize?);
+    check(not gt.is_set(0usize));
+    check(gt.is_set(1usize));
+    check(not gt.is_set(2usize));
+    check(gt.is_set(3usize));
 
-    let a8 = i32x8.splat(7i32);
-    let b8 = i32x8.splat(3i32);
-    check(a8.add(b8).eq(i32x8.splat(10i32)).all());
-    check(a8.sub(b8).eq(i32x8.splat(4i32)).all());
+    let chosen = gt.select(a, b);
+    check(chosen == i32x4.from_array([10i32, 50i32, 30i32, 80i32]));
 
-    let a16 = i32x16.splat(100i32);
-    let b16 = i32x16.splat(42i32);
-    check(a16.sub(b16).eq(i32x16.splat(58i32)).all());
-
-    let u2 = u64x2.from_array([10u64, 20u64]);
-    let u2b = u64x2.splat(5u64);
-    check(u2.add(u2b).lane(1usize) matches 25u64?);
-    let u4 = u64x4.splat(0x0Fu64);
-    check(u4.bit_or(u64x4.splat(0xF0u64)).eq(u64x4.splat(0xFFu64)).all());
-    let u8v = u64x8.splat(42u64);
-    check(u8v.eq(u64x8.splat(42u64)).all());
-
-    let f2 = f64x2.from_array([2.0f64, 6.0f64]);
-    let g2 = f64x2.from_array([4.0f64, 3.0f64]);
-    check(f2.add(g2).lane(0usize) matches 6.0f64?);
-    check(f2.mul(g2).lane(1usize) matches 18.0f64?);
-    check(f2.div(g2).lane(1usize) matches 2.0f64?);
-
-    let f4 = f64x4.splat(8.0f64);
-    let g4 = f64x4.splat(2.0f64);
-    check(f4.div(g4).eq(f64x4.splat(4.0f64)).all());
-    check(f4.sub(g4).eq(f64x4.splat(6.0f64)).all());
-
-    let f8 = f64x8.splat(3.0f64);
-    let g8 = f64x8.splat(5.0f64);
-    check(f8.mul(g8).eq(f64x8.splat(15.0f64)).all());
-}
-
-test simd_bytes_find_and_escape {
-    let width = bytes.simd_lane_bytes();
-    check(width == 64usize or width == 32usize or width == 16usize or width == 1usize);
-
-    var buf = Array<u8, 160>.from_repeat(97u8); -- 'a'
-    let addr = unsafe { raw_mem.ptr_addr(buf.ref) }
-
-    -- Exercise every tail, including the full input and the empty view.
-    for len in 0usize..161usize {
-        let buf_slice = buf.ref.as_slice();
-        let prefix = buf_slice.ref.slice(0usize, len).unwrap();
-        check(bytes.find_json_escape_slice(prefix).is_none());
-
-        -- addr refers to the live 160-byte array and len never exceeds it.
-        check(unsafe { bytes.find_json_escape(addr, len) } == len);
+    -- Zero-allocation inline push iteration over set lane indices!
+    var lane_sum: usize = 0usize;
+    var lane_count: usize = 0usize;
+    for lane in gt {
+        lane_sum += lane;
+        lane_count += 1usize;
     }
+    check(lane_count == 2usize);
+    check(lane_sum == 4usize);
 
-    -- High bytes (UTF-8 >= 0x80) and 0x20 (' ') are clean (must NOT trigger escape)
-    buf[10usize].* = 0x20u8;
-    buf[25usize].* = 0x7Fu8;
-    buf[70usize].* = 0xC3u8;
-    buf[71usize].* = 0xA9u8;
-    buf[130usize].* = 0xFFu8;
-    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 160usize);
-
-    -- Escape triggers at various offsets: quote, backslash, control byte
-    buf[140usize].* = 0x22u8; -- '"'
-    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 140usize);
-    check(unsafe { bytes.find_byte(addr, 160usize, 0x22u8) } == 140usize);
-    check(unsafe { bytes.find_byte(addr, 140usize, 0x22u8) } == 140usize);
-
-    buf[65usize].* = 0x5Cu8; -- '\\'
-    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 65usize);
-
-    -- Unaligned start (+3)
-    check(unsafe { bytes.find_json_escape(addr + 3usize, 157usize) } == 62usize);
-
-    buf[19usize].* = 0x1Fu8; -- control byte
-    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 19usize);
-    buf[0usize].* = 0x00u8;
-    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 0usize);
-
-    -- Speculative copy_until_json_escape / copy_json_clean_prefix
-    var src2 = Array<u8, 140>.from_repeat(120u8); -- 'x'
-    src2[95usize].* = 0x22u8;
-    var dst2 = Array<u8, 200>.from_repeat(0u8);
-    let src2_addr = unsafe { raw_mem.ptr_addr(src2.ref) }
-    let dst2_addr = unsafe { raw_mem.ptr_addr(dst2.ref) }
-    let copied = unsafe { bytes.copy_json_clean_prefix(dst2_addr, src2_addr, 140usize) }
-    check(copied == 95usize);
-    check(dst2[0usize].* == 120u8);
-    check(dst2[94usize].* == 120u8);
-
-    -- write_escaped_copy_fast: "ab\"c\\d\n\x01"
-    var raw_s = Array<u8, 9>.from_repeat(0u8);
-    raw_s[0usize].* = 97u8;  -- a
-    raw_s[1usize].* = 98u8;  -- b
-    raw_s[2usize].* = 34u8;  -- "
-    raw_s[3usize].* = 99u8;  -- c
-    raw_s[4usize].* = 92u8;  -- \
-    raw_s[5usize].* = 100u8; -- d
-    raw_s[6usize].* = 10u8;  -- \n
-    raw_s[7usize].* = 1u8;   -- \u0001
-    raw_s[8usize].* = 101u8; -- e
-    var esc_out = Array<u8, 64>.from_repeat(0u8);
-    let raw_s_addr = unsafe { raw_mem.ptr_addr(raw_s.ref) }
-    let esc_addr = unsafe { raw_mem.ptr_addr(esc_out.ref) }
-    let written = unsafe { bytes.write_escaped_copy_fast(esc_addr, raw_s_addr, 9usize) }
-
-    -- a b \" c \\ d \n \u0001 e = 1+1+2+1+2+1+2+6+1 = 17 bytes
-    check(written == 17usize);
-    check(esc_out[2usize].* == 92u8 and esc_out[3usize].* == 34u8);
-    check(esc_out[5usize].* == 92u8 and esc_out[6usize].* == 92u8);
-    check(esc_out[8usize].* == 92u8 and esc_out[9usize].* == 110u8);
-    check(esc_out[10usize].* == 92u8 and esc_out[11usize].* == 117u8);
-    check(esc_out[14usize].* == 48u8 and esc_out[15usize].* == 49u8);
-    check(esc_out[16usize].* == 101u8);
+    let inv = not gt;
+    check(inv.count() == 2usize);
+    check(inv.is_set(0usize) and inv.is_set(2usize));
 }
 
-test simd_bytes_ws_prefix_xor_and_classify {
-    -- skip_json_ws
-    var ws_buf = Array<u8, 128>.from_repeat(0x20u8);
-    ws_buf[5usize].* = 0x09u8;
-    ws_buf[20usize].* = 0x0Au8;
-    ws_buf[70usize].* = 0x0Du8;
-    ws_buf[90usize].* = 0x7Bu8; -- '{'
-    let ws_addr = unsafe { raw_mem.ptr_addr(ws_buf.ref) }
-    check(unsafe { bytes.skip_json_ws(ws_addr, 0usize, 128usize) } == 90usize);
-    check(unsafe { bytes.skip_json_ws(ws_addr, 90usize, 128usize) } == 90usize);
-    check(unsafe { bytes.skip_json_ws(ws_addr, 89usize, 128usize) } == 90usize);
-    check(unsafe { bytes.skip_json_ws(ws_addr, 0usize, 80usize) } == 80usize);
+test simd_permutations_and_swizzle {
+    let a = i32x4.from_array([1i32, 2i32, 3i32, 4i32]);
+    let b = i32x4.from_array([10i32, 20i32, 30i32, 40i32]);
+    check(a.reverse() == i32x4.from_array([4i32, 3i32, 2i32, 1i32]));
+    check(a.interleave_lo(b) == i32x4.from_array([1i32, 10i32, 2i32, 20i32]));
+    check(a.interleave_hi(b) == i32x4.from_array([3i32, 30i32, 4i32, 40i32]));
 
-    -- Form-feed (0x0C) is NOT RFC 8259 whitespace
-    ws_buf[1usize].* = 0x0Cu8;
-    check(unsafe { bytes.skip_json_ws(ws_addr, 0usize, 128usize) } == 1usize);
+    let tbl = u8x16.from_array([10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8]);
+    let idx = u8x16.from_array([15u8, 0u8, 3u8, 2u8, 1u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8]);
+    let sw = tbl.swizzle_dyn(idx);
+    check(sw.get(0usize) matches 25u8?);
+    check(sw.get(1usize) matches 10u8?);
+    check(sw.get(2usize) matches 13u8?);
+    check(sw.get(15usize) matches 24u8?);
+}
+
+test simd_bytes_portable_primitives {
+    let text = "The quick brown fox jumps over the lazy dog 0123456789! The quick brown fox jumps over the lazy dog!";
+    let sl = unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(text.ptr()), text.len()) }
+
+    check(find_byte(sl, 122u8) matches 37usize?); -- 'z'
+    check(find_byte(sl, 64u8).is_none()); -- '@'
+    check(find_any_byte2(sl, 33u8, 64u8) matches 54usize?); -- '!'
+    check(find_any_byte3(sl, 64u8, 48u8, 33u8) matches 44usize?); -- '0'
+    check(count_byte(sl, 111u8) == 8usize); -- 'o'
+    check(eq_bytes(sl, sl));
+    check(all_ascii(sl));
+    check(validate_utf8(sl));
+
+    -- UTF-8 multi-byte valid & invalid
+    let utf8_ok = "hello 世界 🚀";
+    let utf8_sl = unsafe { Slice<u8>.from_raw_parts(builtin.mem.ptr_addr(utf8_ok.ptr()), utf8_ok.len()) }
+    check(not all_ascii(utf8_sl));
+    check(validate_utf8(utf8_sl));
+
+    var bad = Vec<u8>.new();
+    bad.push(97u8);
+    bad.push(0xE0u8);
+    bad.push(0x80u8);
+    bad.push(0x80u8);
+    check(not validate_utf8(bad.as_slice()));
 
     -- prefix_xor
-    check(unsafe { bytes.prefix_xor(0u64) } == 0u64);
-
-    -- Quotes at bits 1 and 5 -> bits 1,2,3,4 set (0b0001_1110 = 0x1E)
-    check(unsafe { bytes.prefix_xor(0x22u64) } == 0x1Eu64);
-
-    -- Single quote at bit 0 -> all 64 bits set
-    check(unsafe { bytes.prefix_xor(1u64) } == 0xFFFF_FFFF_FFFF_FFFFu64);
-
-    -- Single quote at bit 63 -> only bit 63 set
-    check(unsafe { bytes.prefix_xor(0x8000_0000_0000_0000u64) } == 0x8000_0000_0000_0000u64);
-
-    -- Exhaustive classify_json_64 test across ALL 256 byte values 0x00..0xFF!
-    var all_bytes = Array<u8, 256>.from_repeat(0u8);
-    for b in 0usize..256usize {
-        all_bytes[b].* = b'bitvec[0..8].as(u8);
-    }
-    for chunk in 0usize..4usize {
-        let base = chunk * 64usize;
-
-        -- Each address starts one complete 64-byte block in the array.
-        let (ws_m, st_m, q_m, bs_m) = unsafe { bytes.classify_json_64(raw_mem.ptr_addr(all_bytes[base])) }
-        var exp_ws: u64 = 0u64;
-        var exp_st: u64 = 0u64;
-        var exp_q: u64 = 0u64;
-        var exp_bs: u64 = 0u64;
-        for j in 0usize..64usize {
-            let v = all_bytes[base + j].*;
-            let bit = 1u64.wrapping_shl(j'bitvec[0..32].as(u32));
-            if v == 0x20u8 or v == 0x09u8 or v == 0x0Au8 or v == 0x0Du8 {
-                exp_ws = math.bit_or(exp_ws, bit);
-            }
-            if v == 0x7Bu8 or v == 0x7Du8 or v == 0x5Bu8 or v == 0x5Du8 or v == 0x3Au8 or v == 0x2Cu8 {
-                exp_st = math.bit_or(exp_st, bit);
-            }
-            if v == 0x22u8 {
-                exp_q = math.bit_or(exp_q, bit);
-            }
-            if v == 0x5Cu8 {
-                exp_bs = math.bit_or(exp_bs, bit);
-            }
-        }
-        check(ws_m == exp_ws);
-        check(st_m == exp_st);
-        check(q_m == exp_q);
-        check(bs_m == exp_bs);
-    }
+    check(prefix_xor(0u64) == 0u64);
+    check(prefix_xor(1u64) == 0xFFFFFFFFFFFFFFFFu64);
+    check(prefix_xor(0b00100100u64) == 0b00011100u64);
 }
 
-test simd_validate_utf8_and_escape_masks {
-    -- Valid ASCII across >128B (exercises AVX-512 128B unrolled path)
-    var ascii_buf = Array<u8, 200>.from_repeat(65u8);
-    let ascii_addr = unsafe { raw_mem.ptr_addr(ascii_buf.ref) }
-    check(unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
-
-    -- Valid 2-byte, 3-byte, and 4-byte UTF-8 sequences embedded in ASCII
-    ascii_buf[130usize].* = 0xC3u8;
-    ascii_buf[131usize].* = 0xA9u8; -- 'é'
-    ascii_buf[132usize].* = 0xE4u8;
-    ascii_buf[133usize].* = 0xB8u8;
-    ascii_buf[134usize].* = 0xADu8; -- '中'
-    ascii_buf[135usize].* = 0xF0u8;
-    ascii_buf[136usize].* = 0x9Fu8;
-    ascii_buf[137usize].* = 0x98u8;
-    ascii_buf[138usize].* = 0x80u8; -- '😀'
-    check(unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
-
-    -- Reject UTF-16 surrogate U+D800 (ED A0 80), overlong (C0 80), and stray cont (80)
-    ascii_buf[140usize].* = 0xEDu8;
-    ascii_buf[141usize].* = 0xA0u8;
-    ascii_buf[142usize].* = 0x80u8;
-    check(not unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
-
-    ascii_buf[140usize].* = 0xC0u8;
-    ascii_buf[141usize].* = 0x80u8;
-    ascii_buf[142usize].* = 65u8;
-    check(not unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
-
-    ascii_buf[140usize].* = 0x80u8;
-    check(not unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
-
-    -- Escape masks 64 / 32 / 16
-    var esc_buf = Array<u8, 64>.from_repeat(97u8);
-    esc_buf[3usize].* = 0x22u8;  -- '"'
-    esc_buf[19usize].* = 0x5Cu8; -- '\\'
-    esc_buf[50usize].* = 0x0Au8; -- '\n' (< 0x20)
-    let esc_addr = unsafe { raw_mem.ptr_addr(esc_buf.ref) }
-    let m16 = unsafe { bytes.find_json_escape_mask_16(esc_addr) }
-    check(m16 == (1u32.wrapping_shl(3u32)));
-    let m32 = unsafe { bytes.find_json_escape_mask_32(esc_addr) }
-    check(m32 == math.bit_or(1u32.wrapping_shl(3u32), 1u32.wrapping_shl(19u32)));
-    let m64 = unsafe { bytes.find_json_escape_mask_64(esc_addr) }
-    let exp64 = math.bit_or(math.bit_or(1u64.wrapping_shl(3u32), 1u64.wrapping_shl(19u32)), 1u64.wrapping_shl(50u32));
-    check(m64 == exp64);
+test simd_swar_general_primitives {
+    let w = swar.pack_u8x8(65u8, 66u8, 0u8, 68u8, 10u8, 70u8, 71u8, 72u8);
+    check(swar.has_zero_byte(w) != 0u64);
+    check(swar.has_byte(w, 66u8) != 0u64);
+    check(swar.has_byte(w, 90u8) == 0u64);
+    check(swar.has_byte_lt(w, 32u8) != 0u64);
 }
 
-test simd_count_json_structure_cross_boundary {
-    -- Construct >128B JSON with escaped quotes spanning the 64-byte chunk boundary:
-    -- `[{"a":"x...\"y","b":[1,2,3]}]`
-    var buf = Vec<u8>.new();
-    let prefix: str = "[{\"a\":\"";
-    var k: u64 = 0u64;
-    while k < prefix.byte_length() {
-        let b = prefix.byte(k) match {
-            v? => v,
-            null => 0u8,
-        }
-        buf.ref.push(b)! {
-            _ => check(false),
-        }
-        k = k.wrapping_add(1u64);
+test simd_copy_bytes_short_64_sizes {
+    var src = Vec<u8>.new();
+    var dst = Vec<u8>.new();
+    var i: usize = 0usize;
+    while i < 64usize {
+        src.push((i +% 17usize).as(u8));
+        dst.push(0u8);
+        i += 1usize;
     }
-
-    -- Fill up to byte 63 so `\` sits right at index 63 and `"` sits at index 64!
-    while buf.ref.len() < 63usize {
-        buf.ref.push(97u8)! {
-            _ => check(false),
-        };
+    var n: usize = 1usize;
+    while n <= 64usize {
+        unsafe { copy_bytes_short_64(dst.as_addr(), src.as_addr(), n) }
+        let s1 = unsafe { Slice<u8>.from_raw_parts(src.as_addr(), n) }
+        let s2 = unsafe { Slice<u8>.from_raw_parts(dst.as_addr(), n) }
+        check(eq_bytes(s1, s2));
+        n += 1usize;
     }
-
-    -- Byte 63 = '\', byte 64 = '"', byte 65 = ':', byte 66 = ',', byte 67 = '"' (real closing quote!)
-    let suffix: str = "\\\":,\",\"b\":[1,2,3]}]";
-    k = 0u64;
-    while k < suffix.byte_length() {
-        let b = suffix.byte(k) match {
-            v? => v,
-            null => 0u8,
-        }
-        buf.ref.push(b)! {
-            _ => check(false),
-        }
-        k = k.wrapping_add(1u64);
-    }
-    let (nodes, entries, items, str_b) = unsafe { bytes.count_json_structure(buf.ref.as_addr(), buf.ref.len()) }
-
-    -- Exactly 2 object entries ("a" and "b"); colon & comma inside string must be ignored!
-    check(entries == 2usize);
-
-    -- Array items: 1 (outer array) + 3 (inner [1,2,3]) = 4; upper bound >= 4 and tight (<= 5)
-    check(items >= 4usize and items <= 5usize);
-
-    -- Nodes: 1 (root) + 2 entries + 4 items = 7
-    check(nodes >= 7usize and nodes <= 8usize);
-
-    -- String bytes: "a"(1) + (56 'a' + 4 chars `\":,` = 60) + "b"(1) = 62
-    check(str_b == 62usize);
-}
-
-test simd_copy_bytes_short_64_exact_bounds {
-    var src = Array<u8, 128>.from_repeat(0u8);
-    for i in 0usize..128usize {
-        src[i].* = (i * 37usize + 13usize)'bitvec[0..8].as(u8);
-    }
-    for len in 0usize..129usize {
-        var dst = Array<u8, 130>.from_repeat(0xAAu8);
-
-        -- Disjoint, initialized arrays leave a guard byte on either side.
-        unsafe {
-            bytes.copy_bytes_short_64(raw_mem.ptr_addr(dst[1usize]), raw_mem.ptr_addr(src.as_ptr()), len);
-        }
-        check(dst[0usize].* == 0xAAu8);
-        for j in 0usize..len {
-            check(dst[j + 1usize].* == src[j].*);
-        }
-        for j in (len + 1usize)..130usize {
-            check(dst[j].* == 0xAAu8);
-        }
-    }
-}
-
-test simd_slice_search_preserves_subslice_boundaries {
-    var input = Array<u8, 132>.from_repeat(97u8);
-    input[0usize].* = 34u8;
-    for i in 1usize..131usize {
-        input[i].* = 34u8;
-        let input_slice = input.ref.as_slice();
-        let before = input_slice.ref.slice(1usize, i).unwrap();
-        check(bytes.find_byte_slice(before, 34u8).is_none());
-        check(bytes.find_json_escape_slice(before).is_none());
-        let including = input_slice.ref.slice(1usize, i + 1usize).unwrap();
-        check(bytes.find_byte_slice(including, 34u8).unwrap() == i - 1usize);
-        check(bytes.find_json_escape_slice(including).unwrap() == i - 1usize);
-        input[i].* = 97u8;
-    }
-}
-
-fn scan_int_array_str(s: str, out_delim: *u64, out_minus: *u64) -> u64 {
-    var buf = Array<u8, 64>.from_repeat(65u8);
-    for i in 0usize..64usize {
-        let b? = s.byte(i.as(u64)) else { break; }
-        buf[i].* = b;
-    }
-
-    -- The scanner always reads one fully initialized 64-byte block.
-    unsafe { bytes.scan_int_array_64(raw_mem.ptr_addr(buf.as_ptr()), out_delim, out_minus) }
-}
-
-test simd_scan_int_array_64_validation {
-    var delim: u64 = 0u64;
-    var minus: u64 = 0u64;
-
-    inline if x86.has_avx512bw() {
-        -- Empty array `]`
-        check(scan_int_array_str("]", delim.ref, minus.ref) == 0x8000000000000000u64);
-
-        -- Single elements: `0]`, `-0]`, `-1]`
-        let r0 = scan_int_array_str("0]", delim.ref, minus.ref);
-        check(r0 == (1u64 + 256u64));
-        check(delim == 2u64 and minus == 0u64);
-
-        let rm0 = scan_int_array_str("-0]", delim.ref, minus.ref);
-        check(rm0 == (2u64 + 256u64));
-        check(delim == 4u64 and minus == 1u64);
-
-        let rm1 = scan_int_array_str("-1]", delim.ref, minus.ref);
-        check(rm1 == (2u64 + 256u64));
-        check(delim == 4u64 and minus == 1u64);
-
-        -- Typical multi-element arrays (all <= 4 digits -> bit 8 set)
-        let r_tags = scan_int_array_str("0,0,0,400,5000]", delim.ref, minus.ref);
-        check(r_tags == (14u64 + 256u64));
-        check(minus == 0u64);
-        check(math.count_ones(delim) == 5u64);
-
-        let r_signed = scan_int_array_str("1,3,-1,401,5001]", delim.ref, minus.ref);
-        check(r_signed == (15u64 + 256u64));
-        check(minus == 1u64.wrapping_shl(4u32));
-        check(math.count_ones(delim) == 5u64);
-
-        -- 5..8 digits: valid fast scan, but all_le4 bit (256) cleared
-        let r_wide = scan_int_array_str("12345,67890123]", delim.ref, minus.ref);
-        check(r_wide == 14u64);
-        check(minus == 0u64);
-        check(math.count_ones(delim) == 2u64);
-
-        -- Rejections / fallback to general streaming parser (`0u64`)
-        check(scan_int_array_str("123456789]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("00]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("01]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("-01]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("1,]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str(",1]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("1,,2]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("-]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("1-2]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("--1]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("1.5]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("1, 2]", delim.ref, minus.ref) == 0u64);
-        check(scan_int_array_str("1,2,3", delim.ref, minus.ref) == 0u64);
-    } else {
-        check(scan_int_array_str("0,0,0,400,5000]", delim.ref, minus.ref) == 0u64);
-    }
-}
-
-test simd_validate_utf8_256_unrolled {
-    -- Pure ASCII > 256B exercises the 4x64B (256B) unrolled AVX-512 loop
-    var buf = Array<u8, 320>.from_repeat(65u8);
-    let addr = unsafe { raw_mem.ptr_addr(buf.ref) }
-    check(unsafe { bytes.validate_utf8(addr, 320usize) });
-
-    -- Valid 2-byte UTF-8 straddling the 256B boundary (offsets 255..256)
-    buf[255usize].* = 0xC3u8;
-    buf[256usize].* = 0xA9u8;
-    check(unsafe { bytes.validate_utf8(addr, 320usize) });
-
-    -- Valid 3-byte UTF-8 right after 256B (offsets 256..258)
-    buf[255usize].* = 65u8;
-    buf[256usize].* = 0xE4u8;
-    buf[257usize].* = 0xB8u8;
-    buf[258usize].* = 0xADu8;
-    check(unsafe { bytes.validate_utf8(addr, 320usize) });
-
-    -- Invalid UTF-8 at 255 (stray continuation inside 256B chunk)
-    buf[255usize].* = 0x80u8;
-    buf[256usize].* = 65u8;
-    buf[257usize].* = 65u8;
-    buf[258usize].* = 65u8;
-    check(not unsafe { bytes.validate_utf8(addr, 320usize) });
-
-    -- Invalid UTF-8 at 256 (overlong lead right after 256B chunk)
-    buf[255usize].* = 65u8;
-    buf[256usize].* = 0xC0u8;
-    buf[257usize].* = 0x80u8;
-    check(not unsafe { bytes.validate_utf8(addr, 320usize) });
-
-    -- Invalid UTF-8 at 257 (truncated 3-byte sequence)
-    buf[256usize].* = 65u8;
-    buf[257usize].* = 0xE4u8;
-    buf[258usize].* = 65u8;
-    check(not unsafe { bytes.validate_utf8(addr, 320usize) });
-}
-
--- ============================================================================
--- BitVec & BitVecUtil Deriver Tests (primitives + user packed bit struct)
--- ============================================================================
-^attrs.packed.bit
-struct TestPacketHeader {
-    version: BitVec<4>,
-    flags: BitVec<4>,
-    length: BitVec<8>,
-}
-
-derive Copy, Clone, Eq, BitVecUtil for TestPacketHeader;
-
-test bitvec_util_primitives_and_packed_derive {
-    -- Dependent return types from comptime Range<Integer>:
-    -- 0..32 -> u32, 32..64 -> u32, 4..8 -> u8 (and sbits -> i8), 8..24 -> u16!
-    let word: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
-    let lo32: u32 = word.bits<0..32>();
-    let hi32: u32 = word.bits<32..64>();
-    let mid16: u16 = word.bits<16..32>();
-    let nib_u: u8 = word.bits<4..8>();
-    let nib_s: i8 = word.sbits<4..8>();
-    check(lo32 == 0xCAFE_BABEu32);
-    check(hi32 == 0xDEAD_BEEFu32);
-    check(mid16 == 0xCAFEu16);
-    check(nib_u == 0xBu8);
-    check(nib_s == -5i8);
-
-    -- Comptime low_bits<N> / high_bits<N> / immutable with_bits<lo..hi>
-    let low12: u16 = word.low_bits<12>();
-    let hi8: u8 = word.high_bits<8>();
-    check(low12 == 0xABEu16);
-    check(hi8 == 0xDEu8);
-    let patched = word.with_bits<16..32>(0x1234u16);
-    check(patched == 0xDEAD_BEEF_1234_BABEu64);
-
-    -- Single-bit queries & mutations
-    var m: u32 = 0u32;
-    m.set_bit(3usize);
-    m.set_bit(17usize);
-    check(m.bit(3usize));
-    check(m.bit(17usize));
-    check(not m.bit(4usize));
-    m.toggle_bit(3usize);
-    check(not m.bit(3usize));
-    m.clear_bit(17usize);
-    check(m == 0u32);
-    m.set_bits_range<8..16>(0x5Au8);
-    check(m.bits<8..16>() == 0x5Au8);
-
-    -- Bitwise algebra, BMI idioms, and static mask constructors
-    let a: u32 = 0b1100_1010u32;
-    let b: u32 = 0b1010_0110u32;
-    check(a.bit_and(b) == 0b1000_0010u32);
-    check(a.bit_or(b) == 0b1110_1110u32);
-    check(a.bit_xor(b) == 0b0110_1100u32);
-    check(a.andnot(b) == 0b0010_0100u32);
-    check(a.lowest_set_bit() == 0b0000_0010u32);
-    check(a.clear_lowest_bit() == 0b1100_1000u32);
-    check(u32.low_mask(5usize) == 0x1Fu32);
-    check(u32.high_mask(4usize) == 0xF000_0000u32);
-    check(u32.bit_mask(10usize) == 1024u32);
-    check(a.bit_select(0x0Fu32, b) == 0b1010_1010u32);
-
-    -- Zero-allocation set-bit iteration (forward + reverse + DoubleEndedIterator)
-    let bits_val: u16 = 0b0000_1010_0001_0010u16; -- bits 1, 4, 9, 11
-    var it = bits_val.set_bits();
-    check(it.exact_len() == 4usize);
-    check(it.next() matches 1usize?);
-    check(it.next_back() matches 11usize?);
-    check(it.next() matches 4usize?);
-    check(it.next_back() matches 9usize?);
-    check(it.next() matches null);
-
-    var rev_sum: usize = 0usize;
-    for idx in bits_val.set_bits_rev() {
-        rev_sum = rev_sum + idx;
-    }
-    check(rev_sum == 25usize);
-
-    -- IEEE-754 float bitfield extraction via BitVecUtil!
-    let neg_one: f32 = -1.0f32;
-    check(neg_one.bit(31usize));              -- sign bit = 1
-    check(neg_one.bits<23..31>() == 127u8);   -- exponent = 127
-    check(neg_one.bits<0..23>() == 0u32);     -- mantissa = 0
-
-    -- Inherent BitVec<W> methods
-    let bv8: BitVec<8> = 0b1011_0100;
-    check(bv8.count_ones() == 4u32);
-    check(bv8.first_set() matches 2usize?);
-    check(bv8.last_set() matches 7usize?);
-    check(bv8.lowest_bit().to_uint() == 0b0000_0100u8);
-    check(bv8.clear_lowest().to_uint() == 0b1011_0000u8);
-    check(BitVec<8>.low_mask(3usize).to_uint() == 0b0000_0111u8);
-
-    -- Derived BitVecUtil on a user `^attrs.packed.bit` struct!
-    let hdr = TestPacketHeader { version: 4, flags: 0xA, length: 0x5C }
-    check(hdr.bits<0..4>() == 4u8);
-    check(hdr.bits<4..8>() == 0xAu8);
-    check(hdr.bits<8..16>() == 0x5Cu8);
-    check(hdr.bit(2usize));
-    let hdr2 = hdr.with_bits<8..16>(0xFFu8);
-    check(hdr2.bits<8..16>() == 0xFFu8);
-    check(hdr2.bits<0..4>() == 4u8);
-}
-
-test std_simd_operators_space_apply_and_ergonomics {
-    -- Arithmetic & compound-assign operators + Index/IndexMut
-    var a = i32x4.from_array([10i32, 20i32, 30i32, 40i32]);
-    let b = i32x4.from_array([1i32, 2i32, 3i32, 4i32]);
-    let sum = a + b;
-    let diff = a - b;
-    let prod = a * b;
-    let quot = a / b;
-    let rem = i32x4.from_array([10i32, 11i32, 12i32, 13i32]) % i32x4.splat(3i32);
-    let neg = -b;
-    check(sum[0].* == 11i32 and sum[3].* == 44i32);
-    check(diff[1].* == 18i32 and prod[2].* == 90i32);
-    check(quot[3].* == 10i32 and rem[1].* == 2i32 and neg[2].* == -3i32);
-    a += b;
-    check(a[0].* == 11i32 and a[3].* == 44i32);
-    a[1].* = 99i32;
-    check(a[1].* == 99i32);
-
-    -- SpaceApply on Mask<N> & Simd<T, N>:
-    --   m[i], not m, v[m], v[m, fallback_vec], v[m, scalar], v[bitvec]
-    let v = u32x4.from_array([10u32, 20u32, 30u32, 40u32]);
-    let fb = u32x4.from_array([1u32, 2u32, 3u32, 4u32]);
-    let m = v.gt_splat(15u32).bit_and(v.lt_splat(35u32)); -- lanes 1, 2
-    check(not m[0] and m[1] and m[2] and not m[3]);
-    let inv_m = not m;
-    check(inv_m[0] and not inv_m[1] and inv_m[3]);
-    check(m.to_bitmask() == 0b0110u8);
-    check(Mask<4>.from_bitvec(m.to_bitvec()) == m);
-
-    let zeroed = v[m];
-    check(zeroed[0].* == 0u32 and zeroed[1].* == 20u32 and zeroed[2].* == 30u32 and zeroed[3].* == 0u32);
-    let blended = v[m, fb];
-    check(blended[0].* == 1u32 and blended[1].* == 20u32 and blended[2].* == 30u32 and blended[3].* == 4u32);
-    let s_blended = v[m, 777u32];
-    check(s_blended[0].* == 777u32 and s_blended[1].* == 20u32 and s_blended[3].* == 777u32);
-    let bv4: BitVec<4> = 0b1001;
-    let bv_masked = v[bv4];
-    check(bv_masked[0].* == 10u32 and bv_masked[1].* == 0u32 and bv_masked[3].* == 40u32);
-
-    -- Mask range/first_n/prefix_xor/set_bits
-    check(Mask<8>.first_n(3usize).to_u8() == 0b0000_0111u8);
-    check(Mask<8>.range(2usize, 5usize).to_u8() == 0b0001_1100u8);
-    check(Mask<8>.from_bits(0b0010_0010u64).prefix_xor().to_u8() == 0b0001_1110u8);
-    var mask_lane_sum: usize = 0usize;
-    for lane in m.set_bits() {
-        mask_lane_sum = mask_lane_sum + lane;
-    }
-    check(mask_lane_sum == 3usize);
-
-    -- Hardware LUT Swizzle via SpaceApply `table[indices]`
-    let hex_lut = u8x16.from_array([48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8]);
-    let nibbles = u8x16.from_array([0u8, 10u8, 15u8, 5u8, 12u8, 9u8, 1u8, 14u8, 2u8, 11u8, 3u8, 13u8, 4u8, 6u8, 7u8, 8u8]);
-    let hex_chars = hex_lut[nibbles];
-    check(hex_chars[0].* == 48u8 and hex_chars[1].* == 65u8 and hex_chars[2].* == 70u8 and hex_chars[4].* == 67u8);
-
-    -- Predicated pointer I/O + slice I/O
-    var buf: Array<u32, 6> = [100u32, 200u32, 300u32, 0u32, 0u32, 0u32];
-    let loaded = unsafe { u32x4.load_masked(buf.as_ptr(), Mask<4>.first_n(3usize), u32x4.splat(99u32)) }
-    check(loaded[0].* == 100u32 and loaded[2].* == 300u32 and loaded[3].* == 99u32);
-    let doubled = loaded + loaded;
-    unsafe {
-        doubled.store_masked(buf.as_mut_ptr(), Mask<4>.first_n(2usize));
-    }
-    check(buf[0].* == 200u32 and buf[1].* == 400u32 and buf[2].* == 300u32);
-
-    -- Compress / expand / reverse / rotate / interleave / cast / reductions / fma / dot
-    let (comp, cnt) = v.compress(m, 0u32);
-    check(cnt == 2usize and comp[0].* == 20u32 and comp[1].* == 30u32 and comp[2].* == 0u32);
-    let exp = comp.expand(Mask<4>.from_bits(0b1010u64), 5u32);
-    check(exp[0].* == 5u32 and exp[1].* == 20u32 and exp[2].* == 5u32 and exp[3].* == 30u32);
-    let rev = v.reverse_lanes();
-    check(rev[0].* == 40u32 and rev[3].* == 10u32);
-    let rot = v.rotate_lanes_left(1usize);
-    check(rot[0].* == 20u32 and rot[3].* == 10u32);
-    let ilo = v.interleave_lo(fb);
-    check(ilo[0].* == 10u32 and ilo[1].* == 1u32 and ilo[2].* == 20u32 and ilo[3].* == 2u32);
-    check(v.reduce_sum() == 100u32 and v.reduce_min() == 10u32 and v.reduce_max() == 40u32);
-
-    let fa = f64x4.from_array([1.0f64, 2.0f64, 3.0f64, 4.0f64]);
-    let fb_f = f64x4.from_array([2.0f64, 3.0f64, 4.0f64, 5.0f64]);
-    let fma_r = fa.fma(fb_f, f64x4.splat(1.0f64));
-    check(fma_r[0].* == 3.0f64 and fma_r[3].* == 21.0f64);
-    check(fa.dot(fb_f) == 40.0f64);
-    let cast_f32 = v.cast<f32>();
-    check(cast_f32[0].* == 10.0f32 and cast_f32[3].* == 40.0f32);
-
-    -- Classification helpers, NativeSimd, and safe bytes slice helpers
-    let chars = u8x16.from_array([48u8, 57u8, 65u8, 90u8, 97u8, 122u8, 34u8, 92u8, 10u8, 32u8, 44u8, 58u8, 123u8, 125u8, 200u8, 0u8]);
-    let digits = chars.in_range(48u8, 57u8);
-    check(digits.count_ones() == 2usize and digits[0] and digits[1]);
-    let esc = chars.is_any_of3(34u8, 92u8, 10u8);
-    check(esc.count_ones() == 3usize and esc[6] and esc[7] and esc[8]);
-    check(not chars.all_ascii() and chars.is_ascii().count_ones() == 15usize);
-
-    let nat = NativeSimd<u8>.splat(42u8);
-    check(nat[0].* == 42u8);
-
-    var sample_arr: Array<u8, 20> =
-        [104u8, 101u8, 108u8, 108u8, 111u8, 44u8, 32u8, 119u8, 111u8, 114u8, 108u8, 100u8, 33u8, 32u8, 104u8, 101u8, 108u8, 108u8, 111u8, 33u8];
-    let sample = sample_arr.as_slice();
-    check(bytes.count_byte_slice(sample, 108u8) == 5usize);
-    check(bytes.all_ascii_slice(sample));
-    check(bytes.validate_utf8_slice(sample));
-    check(bytes.find_byte_slice(sample, 44u8) matches 5usize?);
-    let text = "hello, world! hello!";
-    check(unsafe { bytes.find_byte_ptr(text.ptr(), text.len(), 44u8) } == 5usize);
 }

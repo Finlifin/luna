@@ -1,100 +1,81 @@
-use attrs.compilation.inline_always;
-use builtin.math;
-
 {-
-    SWAR (SIMD Within A Register) 64-bit byte-lane helpers and comptime
-    little-endian word packers for zero-allocation literal prefix matching.
+    Portable 64-bit SWAR (SIMD Within A Register) bit-hacking primitives.
+
+    General-purpose byte-in-word queries and packed word loaders for short
+    buffers and scalar fallbacks where full SIMD register width is unnecessary.
 -}
-const ONES_64: u64 = 0x0101_0101_0101_0101u64;
-const HIGHS_64: u64 = 0x8080_8080_8080_8080u64;
+const ONES: u64 = 0x0101010101010101u64;
+const HIGHS: u64 = 0x8080808080808080u64;
 
-{- Broadcasts a single byte `b` across all 8 lanes of a `u64`. -}
-^inline_always
-pub pure fn splat_u8_u64(b: u8) -> u64 = b.as(u64) *% ONES_64;
-
-{- Returns high bit set in every byte lane of `w` that equals `0x00`. -}
-^inline_always
-pub pure fn has_zero_byte(w: u64) -> u64 {
-    let sub = (w -% ONES_64)'bitvec;
-    let inv = not w'bitvec;
-    (sub and inv and HIGHS_64'bitvec).as(u64)
+pub pure fn splat_u8_u64(b: u8) -> u64 {
+    b.as(u64) *% ONES
 }
 
-{- Returns high bit set in every byte lane of `w` that equals `needle`. -}
-^inline_always
-pub pure fn has_byte(w: u64, needle: u8) -> u64 {
-    has_zero_byte(math.bit_xor(w, splat_u8_u64(needle)))
+-- Returns a byte-lane mask with bit 7 set for every zero byte in `word`.
+pub pure fn has_zero_byte(word: u64) -> u64 {
+    ((word -% ONES)'bitvec and (not word'bitvec) and HIGHS'bitvec).as(u64)
 }
 
-{- Returns high bit set in every ASCII byte lane (`< 0x80`) of `w` that is `< limit` (where `limit <= 0x80`). -}
-^inline_always
-pub pure fn has_byte_lt(w: u64, limit: u8) -> u64 {
-    let sub = (w -% splat_u8_u64(limit))'bitvec;
-    let inv = not w'bitvec;
-    (sub and inv and HIGHS_64'bitvec).as(u64)
+-- Returns a byte-lane mask with bit 7 set for every byte equal to `needle`.
+pub pure fn has_byte(word: u64, needle: u8) -> u64 {
+    has_zero_byte(builtin.math.bit_xor(word, splat_u8_u64(needle)))
 }
 
-{-
-    Branchless 8-byte SWAR mask for JSON escape bytes (`< 0x20`, `'"'`, or `'\\'`).
-    UTF-8 bytes >= 0x80 are untouched. When nonzero, `trailing_zeros() >> 3` is
-    the exact index of the first lane needing escape.
--}
-^inline_always
-pub pure fn json_escape_mask(w: u64) -> u64 {
-    (has_byte_lt(w, 0x20u8)'bitvec or has_byte(w, 0x22u8)'bitvec or has_byte(w, 0x5Cu8)'bitvec).as(u64)
+-- Returns a byte-lane mask with bit 7 set for every unsigned byte `< limit` (`limit <= 128`).
+pub pure fn has_byte_lt(word: u64, limit: u8) -> u64 {
+    ((word -% splat_u8_u64(limit))'bitvec and (not word'bitvec) and HIGHS'bitvec).as(u64)
 }
 
-pure comptime fn word_start_u64(word_idx: Integer) -> u64 {
-    var start: u64 = 0u64;
-    var w: Integer = 0;
-    while w < word_idx {
-        start += 8u64;
-        w += 1;
+-- Packs 8 bytes into a little-endian `u64` word.
+pub pure fn pack_u8x8(b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8) -> u64 {
+    (b0.as(u64)'bitvec
+        or builtin.math.wrapping_shl(b1.as(u64), 8u32)'bitvec
+        or builtin.math.wrapping_shl(b2.as(u64), 16u32)'bitvec
+        or builtin.math.wrapping_shl(b3.as(u64), 24u32)'bitvec
+        or builtin.math.wrapping_shl(b4.as(u64), 32u32)'bitvec
+        or builtin.math.wrapping_shl(b5.as(u64), 40u32)'bitvec
+        or builtin.math.wrapping_shl(b6.as(u64), 48u32)'bitvec
+        or builtin.math.wrapping_shl(b7.as(u64), 56u32)'bitvec)
+        .as(u64)
+}
+
+-- Unaligned little-endian `u64` load from raw address.
+pub unsafe fn load_u64_unaligned(addr: usize) -> u64 {
+    builtin.mem.read_unaligned(builtin.mem.raw_ptr(u64, addr))
+}
+
+-- Bitmask with the lowest `k` bytes set to `0xFF` for chunk `word_idx` of a `total_len`-byte buffer.
+pub pure fn pack_prefix_mask(total_len: usize, word_idx: usize) -> u64 {
+    let base = word_idx * 8usize;
+    return 0u64 while base >= total_len;
+    let rem = total_len - base;
+    return 0xFFFFFFFFFFFFFFFFu64 while rem >= 8usize;
+    builtin.math.wrapping_shl(1u64, (rem * 8usize).as(u32)) -% 1u64
+}
+
+-- Number of valid bytes (`0..=8`) in chunk `word_idx` of a `total_len`-byte buffer.
+pub pure fn pack_chunk_len(total_len: usize, word_idx: usize) -> usize {
+    let base = word_idx * 8usize;
+    return 0usize while base >= total_len;
+    let rem = total_len - base;
+    if rem >= 8usize { 8usize } else { rem }
+}
+
+-- Packs up to 8 bytes of `s` starting at `word_idx * 8` into a little-endian `u64` (zero-padded).
+pub fn pack_str_word(s: str, word_idx: usize) -> u64 {
+    let total = s.len();
+    let base = word_idx * 8usize;
+    return 0u64 while base >= total;
+    let rem = total - base;
+    if rem >= 8usize {
+        return unsafe { load_u64_unaligned(builtin.mem.ptr_addr(s.ptr()) +% base) }
     }
-    start
-}
-
-{- Returns the little-endian byte mask for `word_idx` of a `total_len`-byte prefix. -}
-pub pure comptime fn pack_prefix_mask(total_len: u64, word_idx: Integer) -> u64 {
-    let start = word_start_u64(word_idx);
-    return 0u64 while start >= total_len;
-    (total_len - start) match {
-        1u64 => 0x0000_0000_0000_00FFu64,
-        2u64 => 0x0000_0000_0000_FFFFu64,
-        3u64 => 0x0000_0000_00FF_FFFFu64,
-        4u64 => 0x0000_0000_FFFF_FFFFu64,
-        5u64 => 0x0000_00FF_FFFF_FFFFu64,
-        6u64 => 0x0000_FFFF_FFFF_FFFFu64,
-        7u64 => 0x00FF_FFFF_FFFF_FFFFu64,
-        _ => 0xFFFF_FFFF_FFFF_FFFFu64,
-    }
-}
-
-{- Returns the number of valid bytes (`0..=8`) in `word_idx` of a `total_len`-byte buffer. -}
-pub pure comptime fn pack_chunk_len(total_len: u64, word_idx: Integer) -> usize {
-    let start = word_start_u64(word_idx);
-    return 0usize while start >= total_len;
-    let rem = total_len - start;
-    if rem >= 8u64 { 8usize } else { rem.as(usize) }
-}
-
-{- Packs 8 bytes of `s` starting at `word_idx * 8` into a little-endian `u64`. -}
-pub pure comptime fn pack_str_word(s: str, word_idx: Integer) -> u64 {
-    let total = s.byte_length();
-    let start = word_start_u64(word_idx);
     var acc: u64 = 0u64;
-    var mul: u64 = 1u64;
-    var i: u64 = 0u64;
-    while i < 8u64 {
-        let pos = start + i;
-        if pos < total {
-            let b: u8 = s.byte(pos).unwrap_or(0u8);
-            acc += b.as(u64) * mul;
-        }
-        if i < 7u64 {
-            mul *= 256u64;
-        }
-        i += 1u64;
+    var i: usize = 0usize;
+    while i < rem {
+        let b = unsafe { builtin.mem.raw_read(u8, builtin.mem.ptr_addr(s.ptr()) +% base +% i) }
+        acc = (acc'bitvec or builtin.math.wrapping_shl(b.as(u64), (i * 8usize).as(u32))'bitvec).as(u64);
+        i += 1usize;
     }
     acc
 }

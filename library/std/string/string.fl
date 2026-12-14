@@ -2,7 +2,7 @@ use builtin.fmt.options.{compute_pad_counts, parse_text_options, write_char_repe
 use builtin.fmt.{ByteWriter, Debug, Display, FormatOptions}
 use collections.vec.Vec;
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, is_default_allocator}
-use simd.bytes.{find_byte, find_byte_slice}
+use simd.bytes.{find_byte, find_byte_raw}
 use text.utf8.{decode_utf8_step, encode_utf8_raw, utf8_byte, validate_utf8_slice}
 
 pub use builtin.text.Utf8Err;
@@ -412,16 +412,16 @@ where
         let n_ptr = needle.ptr();
         let first = unsafe { n_ptr.* }
         let hay = self.bytes.as_slice();
-        return find_byte_slice(hay, first) while n_len == 1usize;
+        return find_byte(hay, first) while n_len == 1usize;
 
         let n_addr = unsafe { builtin.mem.ptr_addr(n_ptr) }
+        let base_ptr = hay.as_ptr();
         let base_addr = hay.as_addr();
         let limit = len - n_len;
         var offset: usize = 0usize;
         while offset <= limit {
             let window_len = limit - offset + 1usize;
-            let rel = unsafe { find_byte(base_addr +% offset, window_len, first) }
-            return null while rel >= window_len;
+            let rel? = unsafe { find_byte_raw(base_ptr.padding_add(offset), window_len, first) } else { return null; }
             let pos = offset + rel;
             let matched = unsafe { builtin.mem.compare_bytes(base_addr +% (pos + 1usize), n_addr +% 1usize, n_len - 1usize) == 0 }
             return pos while matched;

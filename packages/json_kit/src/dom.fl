@@ -17,6 +17,7 @@ use parser.{number_has_float_syntax, unescape_json_to_string}
 use scanner.decode_hex4_digit;
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use simd;
+use simd_json;
 use std.asm.X86;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
@@ -3347,7 +3348,7 @@ fn parse_borrowed_string_sink(p_ref: **u8, input_base: *u8, end: *u8, sink: *Jso
     let start = p_ref.*;
     var p = start;
     if unsafe { end.byte_diff(p) } >= 64usize {
-        let m64 = unsafe { simd.bytes.find_json_escape_mask_64(p.addr()) }
+        let m64 = unsafe { simd_json.find_json_escape_mask_64(p.addr()) }
         if m64 != 0u64 {
             let off: usize = inline if simd.x86.has_bmi1() {
                 unsafe { X86.bmi1.tzcnt64'intrinsic(m64).as(u64)'bitvec[0..32].as(u32).as(usize) }
@@ -3373,7 +3374,7 @@ fn parse_borrowed_string_sink(p_ref: **u8, input_base: *u8, end: *u8, sink: *Jso
         p = unsafe { p.padding_add(64usize) }
     }
     while unsafe { end.byte_diff(p) } > 0usize {
-        let adv = unsafe { simd.bytes.find_json_escape(p.addr(), end.byte_diff(p)) }
+        let adv = unsafe { simd_json.find_json_escape(p.addr(), end.byte_diff(p)) }
         p = unsafe { p.padding_add(adv) }
         return DOM_ERR_EOF while unsafe { end.byte_diff(p) } == 0usize;
         let b = unsafe { p.* }
@@ -7006,7 +7007,7 @@ where
     var max_items: usize = 0usize;
     var slab_cap_init: usize = 0usize;
     if len < 1024usize {
-        let (mn, me, mi, ms) = unsafe { simd.bytes.count_json_structure(base.addr(), len) }
+        let (mn, me, mi, ms) = unsafe { simd_json.count_json_structure(base.addr(), len) }
         max_nodes = mn;
         max_entries = me;
         max_items = mi;
@@ -7708,7 +7709,7 @@ where
     var max_entries: usize = 0usize;
     var max_items: usize = 0usize;
     if len < 1024usize {
-        let (mn, me, mi, _ms) = unsafe { simd.bytes.count_json_structure(base.addr(), len) }
+        let (mn, me, mi, _ms) = unsafe { simd_json.count_json_structure(base.addr(), len) }
         max_nodes = mn;
         max_entries = me;
         max_items = mi;

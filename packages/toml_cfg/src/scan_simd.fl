@@ -15,19 +15,43 @@ pub unsafe fn find_byte_from(base: usize, start: usize, len: usize, needle: u8) 
     if start >= len {
         return len;
     }
-    let rel = simd.bytes.find_byte(base.wrapping_add(start), len.wrapping_sub(start), needle);
+    let rel = simd.bytes.find_byte_raw(raw_mem.raw_ptr(u8, base.wrapping_add(start)), len.wrapping_sub(start), needle) match {
+        idx? => idx,
+        null => len.wrapping_sub(start),
+    };
     start.wrapping_add(rel)
 }
 
 -- Scans `base[start..len]` for TOML basic-string stops: `"` (0x22), `\` (0x5C), or `< 0x20`.
--- Reuses `simd.bytes.find_json_escape` (AVX-512BW / AVX2 / SSE2 + scalar fallback), which
--- matches the exact same `{< 0x20, '"', '\\'}` byte class!
 pub unsafe fn find_basic_str_stop(base: usize, start: usize, len: usize) -> usize {
     if start >= len {
         return len;
     }
-    let rel = simd.bytes.find_json_escape(base.wrapping_add(start), len.wrapping_sub(start));
-    start.wrapping_add(rel)
+    let addr = base.wrapping_add(start);
+    let rem = len.wrapping_sub(start);
+    let q = simd.u8x16.splat(34u8);
+    let bs = simd.u8x16.splat(92u8);
+    let ctrl = simd.u8x16.splat(32u8);
+    var off: usize = 0usize;
+    while off + 16usize <= rem {
+        let v = simd.u8x16.load_unaligned_addr(addr +% off);
+        let m = v.eq(q).bit_or(v.eq(bs)).bit_or(v.lt(ctrl));
+        m.first_set() match {
+            idx? => return start.wrapping_add(off + idx),
+            null => {},
+        }
+        off += 16usize;
+    }
+    if off < rem {
+        let tail = simd.Mask<16>.first_n(rem - off);
+        let v = simd.u8x16.load_masked_addr(addr +% off, tail, simd.u8x16.splat(65u8));
+        let m = v.eq(q).bit_or(v.eq(bs)).bit_or(v.lt(ctrl)).bit_and(tail);
+        m.first_set() match {
+            idx? => return start.wrapping_add(off + idx),
+            null => {},
+        }
+    }
+    len
 }
 
 pure fn swar_eq_mask(word: u64, byte: u8) -> u64 {

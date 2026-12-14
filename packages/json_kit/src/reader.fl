@@ -11,6 +11,7 @@ use std.mem.{AllocErr, Allocator, DefaultAllocator, Id, Layout, RawBlock}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
 use std.text.encode_utf8_raw;
+use simd_json;
 use writer.{find_json_escape_fast, swar_escape_mask}
 
 {-
@@ -190,7 +191,7 @@ unsafe fn skip_ws_ptr_slow(p_in: *u8, e: *u8) -> *u8 {
             continue;
         }
         if e.byte_diff(cur) >= 64 {
-            return cur.padding_add(simd.bytes.skip_json_ws(cur.addr(), 0, e.byte_diff(cur)));
+            return cur.padding_add(simd_json.skip_json_ws(cur.addr(), 0, e.byte_diff(cur)));
         }
         break;
     }
@@ -243,12 +244,12 @@ pub unsafe fn skip_ws_ptr(p_in: *u8, e: *u8) -> &p_in *u8 {
 unsafe fn scan_string_clean_end_short(start: *u8, e: *u8) -> *u8 {
     var cur = start;
     if e.byte_diff(cur) >= 32 {
-        let m32 = simd.bytes.find_json_escape_mask_32(cur.addr());
+        let m32 = simd_json.find_json_escape_mask_32(cur.addr());
         return cur.padding_add(m32.trailing_zeros().as(usize)) while m32 != 0;
         cur = cur.padding_add(32);
     }
     if e.byte_diff(cur) >= 16 {
-        let m16 = simd.bytes.find_json_escape_mask_16(cur.addr());
+        let m16 = simd_json.find_json_escape_mask_16(cur.addr());
         return cur.padding_add(m16.trailing_zeros().as(usize)) while m16 != 0;
         cur = cur.padding_add(16);
     }
@@ -517,7 +518,7 @@ where
 ^inline_always
 unsafe fn unescape_chunk_64(p: *u8, e: *u8, base: *u8, out_len_ref: *usize, unesc_lut: *u8, done_pos_ref: *?*u8) -> !DeserializeErr ?*u8 {
     var out_len = out_len_ref.*;
-    var m64 = simd.bytes.find_json_escape_mask_64(p.addr());
+    var m64 = simd_json.find_json_escape_mask_64(p.addr());
     if m64 == 0 {
         simd.bytes.copy_bytes_short_64(base.padding_add(out_len).addr(), p.addr(), 64);
         out_len_ref.* = out_len.wrapping_add(64);
@@ -698,7 +699,7 @@ impl JsonRawReader {
     pub fn from_validated_slice(input: Slice<u8>) -> &input !DeserializeErr Self {
         let base = input.as_ptr();
         let len = input.len();
-        if not unsafe { simd.bytes.validate_utf8(base.addr(), len) } {
+        if not simd.bytes.validate_utf8(unsafe { Slice<u8>.from_raw_parts(base.addr(), len) }) {
             return error DeserializeErr.InvalidUtf8;
         }
         JsonRawReader { base: base, pos: base, end: unsafe { base.padding_add(len) }, batch_dst: null, batch_limit: 0usize, batch_written: 0usize }
@@ -943,10 +944,10 @@ impl JsonRawReader {
     pub unsafe fn scan_string_clean_end(start: *u8, e: *u8) -> &start *u8 {
         let rem = e.byte_diff(start);
         if rem >= 64 {
-            let m64 = simd.bytes.find_json_escape_mask_64(start.addr());
+            let m64 = simd_json.find_json_escape_mask_64(start.addr());
             return start.padding_add(cttz_usize(m64)) while m64 != 0;
             let tail = start.padding_add(64);
-            return tail.padding_add(simd.bytes.find_json_escape(tail.addr(), rem.wrapping_sub(64)));
+            return tail.padding_add(simd_json.find_json_escape(tail.addr(), rem.wrapping_sub(64)));
         }
         scan_string_clean_end_short(start, e)
     }
@@ -958,7 +959,7 @@ impl JsonRawReader {
     pub unsafe fn try_scan_clean_string_inline(p: *u8, e: *u8, out_len: *usize) -> &p ?*u8 {
         return null while e.byte_diff(p) < 65 or p.* != 34;
         let start = p.padding_add(1);
-        let m64 = simd.bytes.find_json_escape_mask_64(start.addr());
+        let m64 = simd_json.find_json_escape_mask_64(start.addr());
         return null while m64 == 0;
         let tz = cttz_usize(m64);
         let hit = start.padding_add(tz);
@@ -1126,7 +1127,7 @@ impl JsonRawReader {
                 8usize.wrapping_add(cttz_usize(m1).wrapping_shr(3))
             } else {
                 return null while e.byte_diff(start) < 81;
-                let m64 = simd.bytes.find_json_escape_mask_64(start.padding_add(16).addr());
+                let m64 = simd_json.find_json_escape_mask_64(start.padding_add(16).addr());
                 return null while m64 == 0;
                 16usize.wrapping_add(cttz_usize(m64))
             }

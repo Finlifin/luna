@@ -4,6 +4,7 @@ use builtin.mem.NonNull;
 use fast_num.write_num_ptr;
 use luts.ESC_CHAR_LUT;
 use simd;
+use simd_json;
 use std.asm.X86;
 use std.mem.{
     AllocErr,
@@ -258,7 +259,7 @@ unsafe fn write_single_escape_raw(dst: *u8, b: u8) -> usize {
 -}
 ^inline_always
 pub pure fn swar_escape_mask(w: u64) -> u64 {
-    simd.swar.json_escape_mask(w)
+    simd_json.json_escape_mask(w)
 }
 
 {-
@@ -275,7 +276,7 @@ pub unsafe fn find_json_escape_fast(src: *u8, len: usize) -> usize {
         return pos.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3)) while m != 0;
         pos = pos.wrapping_add(8);
     }
-    return pos.wrapping_add(simd.bytes.find_json_escape(src.padding_add(pos).addr(), len.wrapping_sub(pos))) while len.wrapping_sub(pos) >= 64;
+    return pos.wrapping_add(simd_json.find_json_escape(src.padding_add(pos).addr(), len.wrapping_sub(pos))) while len.wrapping_sub(pos) >= 64;
     while pos < len {
         let b = src.padding_add(pos).*;
         return pos while b < 32 or b == 34 or b == 92;
@@ -296,7 +297,7 @@ pub unsafe fn find_byte_fast(src: *u8, len: usize, needle: u8) -> usize {
         return pos.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3)) while m != 0;
         pos = pos.wrapping_add(8);
     }
-    return pos.wrapping_add(simd.bytes.find_byte(src.padding_add(pos).addr(), len.wrapping_sub(pos), needle)) while len.wrapping_sub(pos) >= 64;
+    return pos.wrapping_add(simd.bytes.find_byte_raw(src.padding_add(pos), len.wrapping_sub(pos), needle) match { idx? => idx, null => len.wrapping_sub(pos) }) while len.wrapping_sub(pos) >= 64;
     while pos < len {
         return pos while src.padding_add(pos).* == needle;
         pos = pos.wrapping_add(1);
@@ -306,7 +307,7 @@ pub unsafe fn find_byte_fast(src: *u8, len: usize, needle: u8) -> usize {
 
 unsafe fn write_quoted_escaped_simd_long(dst: *u8, src: *u8, len: usize) -> usize {
     dst.* = 34;
-    let body_written = simd.bytes.write_escaped_copy_fast(dst.padding_add(1).addr(), src.addr(), len);
+    let body_written = simd_json.write_escaped_copy_fast(dst.padding_add(1).addr(), src.addr(), len);
     let end_pos = 1usize.wrapping_add(body_written);
     dst.padding_add(end_pos).* = 34;
     end_pos.wrapping_add(1)
@@ -673,7 +674,7 @@ impl JsonRawSink {
         while pos < chunk {
             let rem = chunk.wrapping_sub(pos);
             let dst? = self.try_ensure(rem.wrapping_add(66)) else { return false; }
-            let clean = simd.bytes.copy_json_clean_prefix(dst.addr(), src.padding_add(pos).addr(), rem);
+            let clean = simd_json.copy_json_clean_prefix(dst.addr(), src.padding_add(pos).addr(), rem);
             self.advance(clean);
             pos = pos.wrapping_add(clean);
             if pos < chunk {

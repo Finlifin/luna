@@ -1,0 +1,301 @@
+{-
+    Tier-3 RFC 8259 JSON SIMD scanning & escaping kernels (`json_kit.simd_json`)
+    built on `std.simd.Simd<u8, N>` and `std.simd.Mask<N>`.
+
+    Lives in `json_kit` (Tier 3) rather than Tier 1 `std.simd`.
+-}
+use std.simd.{
+    Mask,
+    Simd,
+    copy_bytes_short_64,
+    native_lanes,
+    prefix_xor,
+    swar,
+    u8x16,
+    u8x32,
+    u8x64,
+}
+
+const N: usize = native_lanes(u8);
+
+-- ── SWAR 8-byte JSON escape mask ────────────────────────────────────────────
+pub pure fn json_escape_mask(word: u64) -> u64 {
+    (swar.has_byte(word, 34u8)'bitvec
+        or swar.has_byte(word, 92u8)'bitvec
+        or swar.has_byte_lt(word, 32u8)'bitvec).as(u64)
+}
+
+-- ── Fixed-width escape bitmasks (16 / 32 / 64 bytes) ────────────────────────
+pub unsafe fn find_json_escape_mask_16(addr: usize) -> u32 {
+    let v = u8x16.load_unaligned_addr(addr);
+    let m = v.eq(u8x16.splat(34u8))
+        .bit_or(v.eq(u8x16.splat(92u8)))
+        .bit_or(v.lt(u8x16.splat(32u8)));
+    m.to_bitmask().as(u32)
+}
+
+pub unsafe fn find_json_escape_mask_32(addr: usize) -> u32 {
+    let v = u8x32.load_unaligned_addr(addr);
+    let m = v.eq(u8x32.splat(34u8))
+        .bit_or(v.eq(u8x32.splat(92u8)))
+        .bit_or(v.lt(u8x32.splat(32u8)));
+    m.to_bitmask().as(u32)
+}
+
+pub unsafe fn find_json_escape_mask_64(addr: usize) -> u64 {
+    let v = u8x64.load_unaligned_addr(addr);
+    let m = v.eq(u8x64.splat(34u8))
+        .bit_or(v.eq(u8x64.splat(92u8)))
+        .bit_or(v.lt(u8x64.splat(32u8)));
+    m.to_bitmask()
+}
+
+-- ── Find first JSON escape (`"`, `\`, or `< 0x20`) ──────────────────────────
+pub unsafe fn find_json_escape(ptr: usize, len: usize) -> usize {
+    let q = Simd<u8, N>.splat(34u8);
+    let bs = Simd<u8, N>.splat(92u8);
+    let ctrl = Simd<u8, N>.splat(32u8);
+    var off: usize = 0usize;
+    while off + N <= len {
+        let v = Simd<u8, N>.load_unaligned_addr(ptr +% off);
+        let m = v.eq(q).bit_or(v.eq(bs)).bit_or(v.lt(ctrl));
+        m.first_set() match {
+            idx? => return off + idx,
+            null => {},
+        }
+        off += N;
+    }
+    if off < len {
+        let tail = Mask<N>.first_n(len - off);
+        let v = Simd<u8, N>.load_masked_addr(ptr +% off, tail, Simd<u8, N>.splat(65u8));
+        let m = v.eq(q).bit_or(v.eq(bs)).bit_or(v.lt(ctrl)).bit_and(tail);
+        m.first_set() match {
+            idx? => return off + idx,
+            null => {},
+        }
+    }
+    len
+}
+
+-- ── Speculative copy of clean JSON string prefix ────────────────────────────
+pub unsafe fn copy_json_clean_prefix(dst: usize, src: usize, len: usize) -> usize {
+    let q = Simd<u8, N>.splat(34u8);
+    let bs = Simd<u8, N>.splat(92u8);
+    let ctrl = Simd<u8, N>.splat(32u8);
+    var off: usize = 0usize;
+    while off + N <= len {
+        let v = Simd<u8, N>.load_unaligned_addr(src +% off);
+        v.store_unaligned_addr(dst +% off);
+        let m = v.eq(q).bit_or(v.eq(bs)).bit_or(v.lt(ctrl));
+        m.first_set() match {
+            idx? => return off + idx,
+            null => {},
+        }
+        off += N;
+    }
+    if off < len {
+        let rem = len - off;
+        let tail = Mask<N>.first_n(rem);
+        let v = Simd<u8, N>.load_masked_addr(src +% off, tail, Simd<u8, N>.splat(65u8));
+        let m = v.eq(q).bit_or(v.eq(bs)).bit_or(v.lt(ctrl)).bit_and(tail);
+        let clean = m.first_set() match {
+            idx? => idx,
+            null => rem,
+        };
+        if clean > 0usize {
+            copy_bytes_short_64(dst +% off, src +% off, clean);
+        }
+        return off + clean;
+    }
+    len
+}
+
+pub unsafe fn write_escaped_copy_fast(dst: usize, src: usize, len: usize) -> usize {
+    var pos: usize = 0usize;
+    var out: usize = 0usize;
+    while pos < len {
+        let clean = copy_json_clean_prefix(dst +% out, src +% pos, len - pos);
+        pos += clean;
+        out += clean;
+        break while pos >= len;
+        let b = builtin.mem.raw_read(u8, src +% pos);
+        pos += 1usize;
+        when {
+            b == 34u8 => {
+                builtin.mem.raw_write(dst +% out, 92u8);
+                builtin.mem.raw_write(dst +% out +% 1usize, 34u8);
+                out += 2usize;
+            },
+            b == 92u8 => {
+                builtin.mem.raw_write(dst +% out, 92u8);
+                builtin.mem.raw_write(dst +% out +% 1usize, 92u8);
+                out += 2usize;
+            },
+            b == 10u8 => {
+                builtin.mem.raw_write(dst +% out, 92u8);
+                builtin.mem.raw_write(dst +% out +% 1usize, 110u8);
+                out += 2usize;
+            },
+            b == 13u8 => {
+                builtin.mem.raw_write(dst +% out, 92u8);
+                builtin.mem.raw_write(dst +% out +% 1usize, 114u8);
+                out += 2usize;
+            },
+            b == 9u8 => {
+                builtin.mem.raw_write(dst +% out, 92u8);
+                builtin.mem.raw_write(dst +% out +% 1usize, 116u8);
+                out += 2usize;
+            },
+            b == 8u8 => {
+                builtin.mem.raw_write(dst +% out, 92u8);
+                builtin.mem.raw_write(dst +% out +% 1usize, 98u8);
+                out += 2usize;
+            },
+            b == 12u8 => {
+                builtin.mem.raw_write(dst +% out, 92u8);
+                builtin.mem.raw_write(dst +% out +% 1usize, 102u8);
+                out += 2usize;
+            },
+            else => {
+                let hex_hi = b / 16u8;
+                let hex_lo = b % 16u8;
+                let c_hi = if hex_hi < 10u8 { 48u8 + hex_hi } else { 87u8 + hex_hi };
+                let c_lo = if hex_lo < 10u8 { 48u8 + hex_lo } else { 87u8 + hex_lo };
+                builtin.mem.raw_write(dst +% out, 92u8);
+                builtin.mem.raw_write(dst +% out +% 1usize, 117u8);
+                builtin.mem.raw_write(dst +% out +% 2usize, 48u8);
+                builtin.mem.raw_write(dst +% out +% 3usize, 48u8);
+                builtin.mem.raw_write(dst +% out +% 4usize, c_hi);
+                builtin.mem.raw_write(dst +% out +% 5usize, c_lo);
+                out += 6usize;
+            },
+        }
+    }
+    out
+}
+
+-- ── Skip RFC 8259 JSON whitespace (' ', '\t', '\n', '\r') ───────────────────
+pub unsafe fn skip_json_ws(base: usize, start: usize, len: usize) -> usize {
+    let sp = Simd<u8, N>.splat(32u8);
+    let tab = Simd<u8, N>.splat(9u8);
+    let nl = Simd<u8, N>.splat(10u8);
+    let cr = Simd<u8, N>.splat(13u8);
+    var cur = start;
+    while cur + N <= len {
+        let v = Simd<u8, N>.load_unaligned_addr(base +% cur);
+        let ws = v.eq(sp).bit_or(v.eq(tab)).bit_or(v.eq(nl)).bit_or(v.eq(cr));
+        let non_ws = not ws;
+        non_ws.first_set() match {
+            idx? => return cur + idx,
+            null => {},
+        }
+        cur += N;
+    }
+    if cur < len {
+        let tail = Mask<N>.first_n(len - cur);
+        let v = Simd<u8, N>.load_masked_addr(base +% cur, tail, Simd<u8, N>.splat(32u8));
+        let ws = v.eq(sp).bit_or(v.eq(tab)).bit_or(v.eq(nl)).bit_or(v.eq(cr));
+        let non_ws = (not ws).bit_and(tail);
+        non_ws.first_set() match {
+            idx? => return cur + idx,
+            null => {},
+        }
+        return len;
+    }
+    cur
+}
+
+-- ── 64-byte structural classification (ws, structurals, quotes, backslashes) ─
+pub unsafe fn classify_json_64(addr: usize) -> Tuple<u64, u64, u64, u64> {
+    let v = u8x64.load_unaligned_addr(addr);
+    let ws = v.eq(u8x64.splat(32u8))
+        .bit_or(v.eq(u8x64.splat(9u8)))
+        .bit_or(v.eq(u8x64.splat(10u8)))
+        .bit_or(v.eq(u8x64.splat(13u8)));
+    let st = v.eq(u8x64.splat(123u8))
+        .bit_or(v.eq(u8x64.splat(125u8)))
+        .bit_or(v.eq(u8x64.splat(91u8)))
+        .bit_or(v.eq(u8x64.splat(93u8)))
+        .bit_or(v.eq(u8x64.splat(58u8)))
+        .bit_or(v.eq(u8x64.splat(44u8)));
+    let q = v.eq(u8x64.splat(34u8));
+    let bs = v.eq(u8x64.splat(92u8));
+    (ws.to_bitmask(), st.to_bitmask(), q.to_bitmask(), bs.to_bitmask())
+}
+
+-- ── Structural pre-counter for DOM arena sizing ─────────────────────────────
+pub unsafe fn count_json_structure(base: usize, len: usize) -> Tuple<usize, usize, usize, usize> {
+    var nodes: usize = 1usize;
+    var entries: usize = 0usize;
+    var items: usize = 0usize;
+    var str_bytes: usize = 0usize;
+    var prev_escaped: u64 = 0u64;
+    var prev_in_str: u64 = 0u64;
+    var off: usize = 0usize;
+
+    while off < len {
+        let rem = len - off;
+        let tail = Mask<64>.first_n(rem);
+        let v = if rem >= 64usize {
+            u8x64.load_unaligned_addr(base +% off)
+        } else {
+            u8x64.load_masked_addr(base +% off, tail, u8x64.splat(32u8))
+        };
+        let bs = v.eq(u8x64.splat(92u8)).bit_and(tail).to_bitmask();
+        let q_raw = v.eq(u8x64.splat(34u8)).bit_and(tail).to_bitmask();
+
+        -- Compute escaped bitmask across 64-byte chunk boundary.
+        var esc_mask = prev_escaped;
+        if bs != 0u64 {
+            let potential = builtin.math.wrapping_shl(bs, 1u32);
+            let odd_starts = (bs'bitvec and (not builtin.math.wrapping_shl(bs, 1u32)'bitvec) and (not prev_escaped'bitvec)).as(u64);
+            let even_series = ((odd_starts +% bs)'bitvec xor bs'bitvec).as(u64);
+            esc_mask = (esc_mask'bitvec or (potential'bitvec and (not (even_series'bitvec and 0xAAAAAAAAAAAAAAAAu64'bitvec)))).as(u64);
+            prev_escaped = builtin.math.wrapping_shr(bs, 63u32);
+        } else {
+            prev_escaped = 0u64;
+        }
+
+        let unesc_q = (q_raw'bitvec and (not esc_mask'bitvec)).as(u64);
+        let str_mask = builtin.math.bit_xor(prefix_xor(unesc_q), prev_in_str);
+        prev_in_str = if (builtin.math.wrapping_shr(str_mask, 63u32)'bitvec and 1u64'bitvec).as(u64) != 0u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            0u64
+        };
+
+        let outside = (not str_mask'bitvec) and tail.to_bitmask()'bitvec;
+        let colon = (v.eq(u8x64.splat(58u8)).to_bitmask()'bitvec and outside).as(u64);
+        let comma = (v.eq(u8x64.splat(44u8)).to_bitmask()'bitvec and outside).as(u64);
+        let open_obj = (v.eq(u8x64.splat(123u8)).to_bitmask()'bitvec and outside).as(u64);
+        let open_arr = (v.eq(u8x64.splat(91u8)).to_bitmask()'bitvec and outside).as(u64);
+
+        let c_colon = colon.count_ones().as(usize);
+        let c_comma = comma.count_ones().as(usize);
+        let c_open = open_obj.count_ones().as(usize) + open_arr.count_ones().as(usize);
+        entries += c_colon;
+        items += c_comma + c_open;
+        nodes += c_comma + c_open + c_colon;
+        str_bytes += (str_mask'bitvec and tail.to_bitmask()'bitvec).as(u64).count_ones().as(usize);
+        off += 64usize;
+    }
+    (nodes, entries, items, str_bytes)
+}
+
+-- ── 64-byte integer array fast scanner ──────────────────────────────────────
+pub unsafe fn scan_int_array_64(addr: usize, out_delim: *u64, out_minus: *u64) -> bool {
+    let v = u8x64.load_unaligned_addr(addr);
+    let is_digit = v.ge(u8x64.splat(48u8)).bit_and(v.le(u8x64.splat(57u8)));
+    let is_minus = v.eq(u8x64.splat(45u8));
+    let is_comma = v.eq(u8x64.splat(44u8));
+    let is_ws = v.eq(u8x64.splat(32u8))
+        .bit_or(v.eq(u8x64.splat(9u8)))
+        .bit_or(v.eq(u8x64.splat(10u8)))
+        .bit_or(v.eq(u8x64.splat(13u8)));
+    let is_close = v.eq(u8x64.splat(93u8));
+    let delim = is_comma.bit_or(is_ws).bit_or(is_close);
+    let valid = is_digit.bit_or(is_minus).bit_or(delim);
+    out_delim.* = delim.to_bitmask();
+    out_minus.* = is_minus.to_bitmask();
+    valid.all()
+}
