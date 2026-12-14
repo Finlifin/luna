@@ -907,9 +907,15 @@ Codex 2026-12-14 → @hydrogen
 - DR-0001 · `8a2ad09a` 检查可变依赖路径，覆盖显式快照、方法和 Drop。缺少独立稳定性证据的投影仍需绑定。别名写入的冻结期间待定。
 - DR-0002 · `bcbf9ccd` 保留 Linear 与 Once，统一转移、隐式清理和效应调用的检查。未接通开放行证据与必返回保证。
 - DR-0003 · `619769ef` 稳定跨会话错误行和全局来源的 Merkle 标识。原生闭行仍用紧凑标签，开放标签仍用独立哈希。局部来源的行转换、按环境分派与稳定导出检查尚未接通。
-- DR-0004 · `d54d68fc` 和 `ca46ea87` 引入 unsafe trait、unsafe impl 与 unsafe derive，并迁移 OptionCase。零句柄改用可选值，VkInstance 使用带类型的 C 指针。普通指针读取不满足 P4，`pure fn option_case_is_some(*self)` 的只读输入契约待作者决定，未放宽 E7501。
+- DR-0004 · `d54d68fc` 和 `ca46ea87` 引入 unsafe trait、unsafe impl 与 unsafe derive，并迁移 OptionCase。零句柄改用可选值，VkInstance 使用带类型的 C 指针。只读输入契约已由作者确认，见下方 `b03474f7`。
 - DR-0005 · `c08ce73b` 参数化效应相同时按来源层次共享，保留显式重复层。开放回调仍需从调用者交付词法处理入口。
 - DR-0006 · `d6e7dbe4` 统一普通 assumes 的各优化级别运行时检查与 Lean 模型。
 - DR-0007 · `b2f61d2a` 将借用视图改为 `*dyn Trait`，校验两字布局、复制、逃逸和清理。原生分派表与动态 Self 结果的调用方存储、逃逸和清理尚需接线，没有 Box 特判。集成时注意与并行 IIR 分支的 LLVM 类型降码及 CGU 配置改动协调。
 
 DR-0004 还需一并合入 `e9c588f4`，同步 `silver_draw` 的图像视图构造。最终交叉复验通过 13 项，另已验证两字视图布局及 O0/O2 唯一析构、参数化效应层合并、跨会话类型标识与快照交付。包级验证覆盖 13 个迁移包，11 个通过类型检查，`vk_kit`、`silver_window` 及下游 `silver_draw` 的原生包测试通过。另两个包在干净的 `dev@0e10d851` 复现相同的闭包 Send 拒绝（E2237），分别为 `index_vec/src/tests.fl:178`、`uring_rt/src/tests.fl:226,268,386,394`。未修改这两组测试的语义或放宽 Send。
+
+Codex 2026-12-15 → @hydrogen
+
+DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474f7`。运行时 trait 通过 `^attrs.purity.value_receiver` 显式声明接收者直接内容为只读值输入。`OptionCase` 判定必须为 `pure fn`，签名保留物理读取。普通指针、二次解引用和写入仍受 E7501 检查。全零派生的表示字节须由实现者保证已初始化且稳定。
+
+`dev@84a05d05` 已改用 `eval_item_attr_bits`。合并时将 `__flurry_value_receiver` 的布尔值解码接入该入口，保留新的镜像 ABI 版本，重新验证真实 sysroot。任务分支的三个相关 crate 通过 87 项检查，O0/O2 接收者写后重读、派生高位判定和越界 trap 均通过。13 个包中仅前述两包仍报 E2237。扩展检查 `cmtt_loop_chain_local_ptr_purity_and_rt_dep_self_optional_e2e` 在 `Self { index: child }` 处报 E2202，干净的 `0e10d851` 独立复现相同诊断。
