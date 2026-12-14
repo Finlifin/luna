@@ -159,30 +159,34 @@ fn packet() -> Packet {
 
 两个通配都指向 source.Packet，packet 的结果类型唯一。
 
-### 有来源的循环
+### 有来源的局部通配循环
 
 ~~~flurry
 mod source {
     pub struct Packet {}
 }
 
-pub mod left {
-    pub use .source.Packet;
-    pub use .right.*;
+mod left {
+    use .source.Packet;
+    use .right.*;
+
+    pub fn make() -> Packet { Packet {} }
 }
 
-pub mod right {
-    pub use .left.*;
+mod right {
+    use .left.*;
+
+    pub fn make() -> Packet { Packet {} }
 }
 
 comptime {
-    assumes left.Packet == right.Packet;
+    assumes left.make'type == right.make'type;
 }
 ~~~
 
-两条路径指向 source.Packet。删除真实来源及指向它的显式导入后，左右通配环为空；再要求从其中取得 Packet 才形成缺失错误。
+两条局部通配路径最终都指向 `source.Packet`。删除真实来源及指向它的显式导入后，左右局部通配环为空；再要求从其中取得 `Packet` 才形成缺失错误。公开再导出禁止通配（`pub use .right.*;` 报 `E4015`），对外接口必须显式列出重导出项。
 
-### 提供包拒绝歧义出口
+### 提供包拒绝歧义公开出口与通配再导出
 
 以下是独立的拒绝案例：
 
@@ -195,11 +199,15 @@ mod second {
     pub struct Packet {}
 }
 
+-- 拒绝：不同来源的同名公开再导出冲突
+pub use first.Packet;
+pub use second.Packet;
+
+-- 拒绝（E4015）：禁止公开通配再导出
 pub use first.*;
-pub use second.*;
 ~~~
 
-包根的公开 Packet 有两个不同来源。没有任何下游使用者时，提供包也应报告这个出口歧义。
+包根的公开 `Packet` 有两个不同来源，即使没有任何下游使用者，提供包也应报告这个出口冲突；而 `pub use first.*;` 直接因禁止公开通配再导出被拒绝。
 
 ## 与 Rust / Zig / C / C++ 的关键差异
 

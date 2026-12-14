@@ -78,16 +78,15 @@ finite
 ## 二、 当变长 UTF-8 撞上单元素宽度墙
 
 在 `f32` 上，所有分支的宽度都是整齐划一的 32 比特。
-但现在，我们要定义 `enum Utf8CodePoint`。它的底层基本传输单元是单字节 `u8`（即 `.base_type u8`）。
+但现在，我们要定义 `enum Utf8CodePoint`。它的底层基本传输单元是单字节 `u8`（即 `^attrs.layout.base_type(u8)`）。
 
-如果我们按照前几篇的习惯，只写 `.base_type u8` 和 `.discrete_tag true`，然后把 UTF-8 的四种字节长度写进去，会发生什么？
+如果我们按照前几篇的习惯，只写 `^attrs.layout.base_type(u8)` 和 `^attrs.layout.discrete_tag`，然后把 UTF-8 的四种字节长度写进去，会发生什么？
 
 ```flurry
 -- ❌ 编译期直接报错：（未启用跨元素布局时，模式总宽度必须严格等于 base_type 宽度 8 bits。）
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
 enum BadUtf8CodePoint {
-    .base_type u8,
-    .discrete_tag true,
-
     one:   0b0(ascii_char: BitVec<7>),                                       -- 8 bits  (等于 u8)
     two:   0b110(ys: BitVec<5>) 10(zs: BitVec<6>),                           -- 16 bits (❌ 超出单元素 u8 宽度!)
     three: 0b1110(xs: BitVec<4>) 10(ys: BitVec<6>) 10(zs: BitVec<6>),        -- 24 bits (❌ 超出单元素 u8 宽度!)
@@ -98,8 +97,8 @@ enum BadUtf8CodePoint {
 下面来看看为什么编译器在默认情况下会拦住 `two`、`three` 和 `four`：
 
 ```text
-  默认单元素模式 (.dst 未启用)：
-  对齐基准 = .base_type u8 (严格固定为 8 bits 盒子)
+  默认单元素模式 (^attrs.layout.dst 未启用)：
+  对齐基准 = ^attrs.layout.base_type(u8) (严格固定为 8 bits 盒子)
 
          ┌────────────────────────┐
   one:   │ 0 │ ascii_char (7 bits)│ (8 bits ──► ✅ 刚好装进 1 个 u8 盒子。)
@@ -110,30 +109,29 @@ enum BadUtf8CodePoint {
          └────────────────────────┘ └────────────────────────┘
 ```
 
-在默认情况下（未启用跨元素时），编译器要求**整条 pattern 的总宽度必须严格等于 `.base_type` 的宽度**。这保护了像 `Packet`（固定 1 字节）和 `ArithmeticInstruction`（固定 4 字节）这样的定长类型，不会因为程序员算错比特数而越界。
+在默认情况下（未启用跨元素时），编译器要求**整条 pattern 的总宽度必须严格等于 `^attrs.layout.base_type(...)` 的宽度**。这保护了像 `Packet`（固定 1 字节）和 `ArithmeticInstruction`（固定 4 字节）这样的定长类型，不会因为程序员算错比特数而越界。
 
 那么，当我们**确实**需要一个逻辑值根据变体不同，动态跨越 1 个、2 个、3 个或 4 个 `u8` base 元素时，该怎么告诉编译器呢？
 
 ---
 
-## 三、 开启 `.dst true`——四行模式定义完整 UTF-8 变长编码
+## 三、 开启 `^attrs.layout.dst`——四行模式定义完整 UTF-8 变长编码
 
-在 Flurry 中，当一个枚举表示的是跨越多个 `.base_type` 元素的变长编码时，我们只需要在枚举配置中加上一行点睛之笔：**`.dst true`**（Dynamically Sized Type / 跨元素布局，详见 `docs/control-flow/pattern-matching/bitvec.md`）。
+在 Flurry 中，当一个枚举表示的是跨越多个 `^attrs.layout.base_type(...)` 元素的变长编码时，我们只需要在枚举配置中加上一行点睛之笔：**`^attrs.layout.dst`**（Dynamically Sized Type / 跨元素布局，详见 `docs/control-flow/pattern-matching/bitvec.md`）。
 
 开启跨元素模式后，编译器的宽度对齐规则立刻切换为**跨元素对齐契约**：
-1. 一个逻辑值可以跨越多个 `.base_type`（`u8`）元素；
-2. 每个变体的位向量模式总宽度不再强制等于 8 比特，而是要求**与 `.base_type u8` 的元素边界对齐**（即 8 比特、16 比特、24 比特、32 比特均为合法的整字节倍数）。
+1. 一个逻辑值可以跨越多个 `^attrs.layout.base_type(...)`（`u8`）元素；
+2. 每个变体的位向量模式总宽度不再强制等于 8 比特，而是要求**与 `^attrs.layout.base_type(u8)` 的元素边界对齐**（即 8 比特、16 比特、24 比特、32 比特均为合法的整字节倍数）。
 
-来看看官方规范中这段宛如艺术品的 `enum Utf8CodePoint` 定义（注：该语法已符合正式文档规范并可通过当前 `luna` 语法解析，跨元素 `.dst true` 布局的类型与代码生成检查尚在编译器开发中）：
+来看看官方规范中这段宛如艺术品的 `enum Utf8CodePoint` 定义（注：该语法已符合正式文档规范并可通过当前 `luna` 语法解析，跨元素 `^attrs.layout.dst` 布局的类型与代码生成检查尚在编译器开发中）：
 
 ```flurry
 use std.prelude.*;
 
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+^attrs.layout.dst
 enum Utf8CodePoint {
-    .base_type u8,
-    .discrete_tag true,
-    .dst true,
-
     one:   0b0(ascii_char: BitVec<7>),
     two:   0b110(ys: BitVec<5>) 10(zs: BitVec<6>),
     three: 0b1110(xs: BitVec<4>) 10(ys: BitVec<6>) 10(zs: BitVec<6>),
@@ -151,7 +149,7 @@ enum Utf8CodePoint {
 
 ### 跨元素位模式数据流全景
 
-让我们钻进编译器与运行时的视角，看看当 `.dst true` 配合 `.base_type u8` 时，这四行位模式是如何跨越字节边界并转化为高效的多字节决策树的：
+让我们钻进编译器与运行时的视角，看看当 `^attrs.layout.dst` 配合 `^attrs.layout.base_type(u8)` 时，这四行位模式是如何跨越字节边界并转化为高效的多字节决策树的：
 
 ```text
   输入序列：连续的 base 元素流 (u8 字节序列)
@@ -180,12 +178,11 @@ enum Utf8CodePoint {
 
 ```flurry
 -- ❌ 编译期直接报错！
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+^attrs.layout.dst
 enum MisalignedUtf8 {
-    .base_type u8,
-    .discrete_tag true,
-    .dst true,
-
-    -- 23 bits 无法与 .base_type u8 (8 bits) 的跨元素边界对齐！
+    -- 23 bits 无法与 ^attrs.layout.base_type(u8) (8 bits) 的跨元素边界对齐！
     three: 0b1110(xs: BitVec<4>) 10(ys: BitVec<6>) 10(zs: BitVec<5>),
 }
 ```
@@ -201,14 +198,14 @@ enum MisalignedUtf8 {
 | 阶段 / 特性 | 语法与配置 | 核心语义与保证 |
 | :--- | :--- | :--- |
 | **`if ... is ... do` / `matches` 与无冗余分段** | `if x'bitvec is 0b(s: BitVec<1>) ... do { ... }` / `x'bitvec matches ...` | `if ... is ... do` 绑定变量，`matches` 返回纯 `bool`；每一段独立消耗自身宽度，绑定段不为前一段重命名 |
-| **单元素宽度约束（默认）** | `.base_type T`（无 `.dst`） | 整条位模式总宽度必须严格等于单个 `T` 的比特宽度 |
-| **跨元素变长模式** | `.base_type u8` + `.discrete_tag true` + `.dst true` | 允许单个逻辑值跨越多个 base 元素（如 1~4 字节的 `Utf8CodePoint`），编译期强制核验总宽度相对对齐基准合法，并生成多元素决策树 |
+| **单元素宽度约束（默认）** | `^attrs.layout.base_type(T)`（无 `^attrs.layout.dst`） | 整条位模式总宽度必须严格等于单个 `T` 的比特宽度 |
+| **跨元素变长模式** | `^attrs.layout.base_type(u8)` + `^attrs.layout.discrete_tag` + `^attrs.layout.dst` | 允许单个逻辑值跨越多个 base 元素（如 1~4 字节的 `Utf8CodePoint`），编译期强制核验总宽度相对对齐基准合法，并生成多元素决策树 |
 
 ---
 
 ### 下一篇预告
 
-至此，我们已经从最底层的 1 个字节一路走来，打通了 `BitVec<n>`、定宽与跨元素 `.dst` 枚举、后缀 `match`、浮点 `NaN` 穷尽性证明、`struct` 声明序求值与分组枚举。
+至此，我们已经从最底层的 1 个字节一路走来，打通了 `BitVec<n>`、定宽与跨元素 `^attrs.layout.dst` 枚举、后缀 `match`、浮点 `NaN` 穷尽性证明、`struct` 声明序求值与分组枚举。
 
 但是，协议栈绝不是单行道。看着刚刚写好的 `Utf8CodePoint` 与 `ArithmeticInstruction`，一个紧迫的新问题立刻浮出水面：
 1. 当我们在匹配 `0b110(ys: BitVec<5>) 10(zs: BitVec<6>)` 拿到了拆散的比特片段 `ys` 和 `zs` 后，在表达式里该怎么把它们**零拷贝拼接（Concatenate）**成一个完整的 11 位码点，甚至**原地写回**某个寄存器的特定位段 `reg'bitvec[4..8] = ...`？

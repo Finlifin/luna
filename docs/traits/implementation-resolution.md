@@ -214,8 +214,9 @@ Tuple<Vec<Tuple<i32, i32>>, i32>
 
 ~~~flurry
 trait SingleBool {}
-impl SingleBool for Tuple<...Es>
-where Es: meta.List<Type>, requires Tuple<...Es> == Tuple<bool> {}
+impl SingleBool for Tuple<.Es = Es>
+where Es: meta.List<Type>, requires Tuple<.Es = Es> == Tuple<bool>
+{}
 
 fn only(value: T) -> T where T :- SingleBool { value }
 ~~~

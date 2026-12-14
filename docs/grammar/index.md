@@ -87,7 +87,7 @@ const SomeType: Type = some_val'type;
 
 以 multi 规则解析的语法元素列表允许在每个元素前递归添加属性前缀；属性修饰该元素，分隔符仍由元素本身决定。该规则不把原始 token 列表或任意内部操作数位置改成属性入口。具体边界与示例见[源码解析](../compilation/syntax-and-hir.md)。
 
-对象或扩展调用中的命名项使用 **property** 形式 `id: expr`。定义作用域中的 **configuration** 使用 `.id expr`，为所属定义编码属性，例如结构体中的 `.packed true`。二者的语义目标不同，见[属性系统](../comptime/attribute.md)。
+对象或扩展调用中的命名项使用 **property** 形式 `id: expr`。定义作用域中的 **configuration** 使用 `.id expr`，为所属定义编码用户自定义元数据属性（例如 `.my_tag true`）；所有官方编译器属性统一使用 `^attrs.*` 前缀形式（如 `^attrs.packed.byte`、`^attrs.layout.base_type(u8)`），不再使用 `.id expr`。二者的语义目标不同，见[属性系统](../comptime/attribute.md)与[官方属性键集中规范](../comptime/official-attribute-keys.md)。
 
 [`syntax`](./syntax) 里形如 `foo*` 的列表**省略了分隔符**。实际源码中：
 

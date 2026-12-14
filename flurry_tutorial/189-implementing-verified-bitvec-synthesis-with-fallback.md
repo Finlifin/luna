@@ -102,10 +102,9 @@ test {
    - 因此，将 `BitVec<8>` 通过 `.as(ReadyFlag)` 重解释为 `ReadyFlag` **必须置于 `unsafe` 块或 `unsafe fn` 内**，并由调用者（或前置契约 `requires`）保证位模式的有效性：
 
 ```flurry
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
 enum ReadyFlag {
-    .base_type u8,
-    .discrete_tag true,
-
     idle:  0b0000_0000,
     ready: 0b0000_0001,
 }
@@ -152,10 +151,9 @@ fn reject_implicit_narrowing(wide: u16) -> u8 {
 ### 负例 3：未加 `unsafe` 直接将任意 `BitVec<8>` 重解释为受限枚举
 
 ```flurry
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
 enum ReadyFlag {
-    .base_type u8,
-    .discrete_tag true,
-
     idle:  0b0000_0000,
     ready: 0b0000_0001,
 }

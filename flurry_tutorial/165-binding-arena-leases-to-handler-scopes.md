@@ -120,10 +120,10 @@ fn broken_escape_address() -> *i32 {
 }
 
 -- 负例 2：企图把局部地址藏进堆容器 Vec<*i32> 里蒙混过关
-fn broken_escape_in_vec() -> !AllocErr Vec<*i32> {
+fn broken_escape_in_vec() -> Vec<*i32> {
     var values = Vec<*i32>.new();
     let local_slot = 23i32;
-    values.push(local_slot.ref)!;
+    values.push(local_slot.ref);
 
     -- ❌ 按语言可达性契约直接拒绝：
     -- 虽然 Vec 自己的堆缓冲区可以转交所有权，但它的元素类型 *i32

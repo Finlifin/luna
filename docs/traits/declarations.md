@@ -300,7 +300,7 @@ typealias Callback = %{flag: bool} comptime fn(bool) -> bool;
 comptime fn make(flag: bool) -> Callback { |value| flag and value }
 comptime fn identity(value: bool) -> bool where requires value { value }
 
-// Holder.get 的主体：
+-- Holder.get 的主体：
 decide(do {
     let value = if enabled { identity(true) } else { false };
     Holder<enabled>.as(Flags<enabled>).callback(value)

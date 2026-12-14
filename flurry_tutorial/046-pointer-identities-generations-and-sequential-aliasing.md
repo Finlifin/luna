@@ -152,13 +152,13 @@ test {
 -- ❌ 编译期直接报错（设计契约：push_str 可能重分配字符缓冲区，终结 Gen #1）。
 use std.prelude.*;
 
-fn use_stale_generation() -> !std.mem.AllocErr void {
-    let text = String.from_str("hello")!;
+fn use_stale_generation() {
+    let text = String.from_str("hello");
     -- old_view 绑定的是 text 当前世代（Gen #1）的字符分配。
     let old_view = text.as_str();
 
     -- push_str 可能更换底层的字符分配（终结 Gen #1，开启 Gen #2）。
-    text.push_str(" world")!;
+    text.push_str(" world");
 
     -- 错误：即使在某次运行中底层地址碰巧没变，Gen #1 的保持保证也已失效。
     -- 编译器禁止用操作后的新容量去“补证”旧视图 `old_view` 的有效性。
@@ -172,9 +172,9 @@ fn use_stale_generation() -> !std.mem.AllocErr void {
 -- ✅ 正确做法：在完成修改后，从最新世代重新获取视图。
 use std.prelude.*;
 
-fn use_current_generation() -> !std.mem.AllocErr void {
-    let text = String.from_str("hello")!;
-    text.push_str(" world")!;
+fn use_current_generation() {
+    let text = String.from_str("hello");
+    text.push_str(" world");
     -- current 绑定的是更新后的当前有效世代（Gen #2）。
     let current = text.as_str();
     println("{}", current);

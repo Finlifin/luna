@@ -83,7 +83,8 @@ impl DisplayCode for Status {
 }
 
 fn protocol_code(status: *T) -> u32
-where T :- WireCode {
+where T :- WireCode
+{
     status.code()
 }
 

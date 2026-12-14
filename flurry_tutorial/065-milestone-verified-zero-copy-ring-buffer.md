@@ -376,7 +376,7 @@ test {
   [ 第四层：契约验证、结果分离逻辑与系统边界 (057 - 065) ]
     ├── 前置 requires、具名结果后置 ensures 与 'old 入口快照视图 (057)
     ├── 良基终止性证明 decreases（递归与循环）与死循环静态消除 (058)
-    ├── 三级安全光谱：默认 safe (NIR) vs unsafe 责任边界 vs verified (host IIR) (059)
+    ├── 三级安全光谱：默认 safe (FCU/BodyIr) vs unsafe 责任边界 vs verified (host IIR) (059)
     ├── 程序验证谓词 predicate（无 comptime）与循环归纳不变量 invariant (060)
     ├── 结果分离逻辑 (OSL)、where outcomes 与顺序别名/按需分离 (061)
     ├── 高阶回调 %c fn 验证、未暴露局部变量隔离与可调用体身份追踪 (062)

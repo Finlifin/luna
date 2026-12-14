@@ -22,7 +22,7 @@
              ▼
  ┌─────────────────────────────────────────────────────────────────────────────┐
  │ 第 1 层：物理比特与定宽协议层 (001, 013, 014, 015, 016)                       │
- │  • 定宽模式 `enum Packet` (.base_type Byte, .discrete_tag true)              │
+ │  • 定宽模式 `enum Packet` (^attrs.layout.base_type(Byte), ^attrs.layout.discrete_tag)              │
  │  • 位向量模式 `0xA (payload: Nibble)` 与 `BitVec` 拼接 `++` / 原位回写 `[..]` │
  └───────────────────────────────────┬─────────────────────────────────────────┘
                                      │  !DecodeErr Packet
@@ -61,7 +61,7 @@
 
 ### Stage 1：定宽协议定义与强类型身份（回顾 001, 005, 016, 018）
 
-首先，我们定义基础的 `Byte`、`Nibble` 透明别名，用 `newtype ChannelId = u8` 隔离通道号身份（并显式实现 `Clone` 与 `Copy`，因为 `newtype` 默认不继承底层 trait），再用 `.discrete_tag true` 定义零额外开销的 8 位协议包 `Packet` 以及 16 位上行汇总帧组装器：
+首先，我们定义基础的 `Byte`、`Nibble` 透明别名，用 `newtype ChannelId = u8` 隔离通道号身份（并显式实现 `Clone` 与 `Copy`，因为 `newtype` 默认不继承底层 trait），再用 `^attrs.layout.discrete_tag` 定义零额外开销的 8 位协议包 `Packet` 以及 16 位上行汇总帧组装器：
 
 ```flurry
 use std.prelude.*;
@@ -82,10 +82,9 @@ impl Copy for ChannelId {}
 
 -- [001 & 014] 零额外 Tag 开销的定宽模式枚举：
 -- 编译器在定义时自动证明 0x00、0xA_xxxx 与 0xF1 编码完全互斥。
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0x00,
     data: 0xA (payload: Nibble),
     reset_cmd = 0xF1,
@@ -160,9 +159,9 @@ use std.prelude.*;
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
     empty = 0x00,
     data: 0xA (payload: Nibble),
     reset_cmd = 0xF1,
@@ -265,9 +264,9 @@ impl Add<.Rhs = SampleTick> for BitVec<4> {
     }
 }
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
     empty = 0x00,
     data: 0xA (payload: Nibble),
     reset_cmd = 0xF1,
@@ -443,9 +442,9 @@ typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 newtype ChannelId = u8;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
     empty = 0x00,
     data: 0xA (payload: Nibble),
 }

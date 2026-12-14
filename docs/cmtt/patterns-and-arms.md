@@ -6,7 +6,7 @@
 
 quoted arm 保存这份关联，让一条规则的模式、guard 和成功主体作为整体被复用。
 
-当前实现已接通有显式接口的局部 pattern const、代码别名及默认／显式输出连接。模式在构造时接受类型检查，接入时新鲜化绑定并进入普通 NIR 模式流程；guard 在实际匹配时执行，构造 quote 不执行 guard。覆盖性、失败分支与资源检查沿用普通匹配规则。输出绑定不会提前进入 subject 的类型作用域，quote 内部名字也不会泄漏到外层。模式 splice 与表达式 splice 共用单洞检查。
+模式在构造时接受类型检查，接入时新鲜化绑定并进入普通 FCU/`BodyIr` 模式流程；guard 在实际匹配时执行，构造 quote 不执行 guard。覆盖性、失败分支与资源检查沿用普通匹配规则。输出绑定不会提前进入 subject 的类型作用域，quote 内部名字也不会泄漏到外层。模式 splice 与表达式 splice 共用单洞检查。
 
 目前 splice 的操作数支持局部模式代码值、直接 pattern quote 和下述基本模式生成调用。省略的输出替换按该值声明的接口名字建立新绑定；显式替换可只重命名其中一部分，别名保留接口名字。重复目标名字会被拒绝，不会合并两个输出。与表达式代码的配对定向检查、runtime 依赖类型重绑定和完整 quoted arm 仍待实现。下面的完整契约与示例不因这些实现边界缩减。
 
@@ -248,7 +248,7 @@ comptime fn cached_matching(expected: bool) -> < bool -| value: bool > {
 模式生成器使用与表达式生成器相同的语句控制：支持数据赋值、结构字段写入、while、已支持的 inline 范围循环、break／continue、带标签的循环转移，以及分支内提前 return。可以迭代普通数据，再据最终数据构造模式：
 
 ~~~flurry
-comptime fn parity_pattern(count: .u8'builtin) -> < bool -| value: bool > {
+comptime fn parity_pattern(count: u8) -> < bool -| value: bool > {
     var remaining = count;
     var expected = true;
     while remaining > 0 {
@@ -366,7 +366,7 @@ fn selected_mode() -> bool {
 comptime fn matching(expected: bool) -> < bool -| value: bool > {
     '<value if value == expected>
 }
-comptime fn literal(expected: .char'builtin) -> < .char'builtin -| > {
+comptime fn literal(expected: char) -> < char -| > {
     '< < expected > >
 }
 fn matches_a() -> bool {

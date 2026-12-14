@@ -35,10 +35,8 @@ Any 是任意类型的描述；any 是任意 comptime 值的描述。相容关�
 runtime 参数的类型计算尚未完成，不会吞掉它在签名中的位置，也不要求后续参数全部变为 runtime。当前实现支持在 `defer` runtime 域之后继续声明域已知的 comptime 参数，再用它们形成后续输入和结果类型：
 
 ```flurry
-typealias Type = .Type'builtin;
-
 comptime fn Pick(flag: bool) -> Type {
-    if flag { bool } else { .u8'builtin }
+    if flag { bool } else { u8 }
 }
 
 fn select(
@@ -68,7 +66,7 @@ fn staged(comptime flag: bool,
 }
 
 fn flag_value() -> bool { staged(true, true) }
-fn byte_value() -> .u8'builtin { staged(false, 9) }
+fn byte_value() -> u8 { staged(false, 9) }
 ```
 
 这里沿用前文的 `Pick`。参数默认值同样按实例的域检查；显式实参覆盖默认值。若域计算得到 `Type`，完成后的签名把该参数记为 Type 输入；得到其他类型则记为 comptime 值输入。域尚未形成时只能保留其阶段和位置，不能假定它是 Type，也不能把它捕获进已检查的 comptime 代码。
@@ -136,7 +134,7 @@ fn make() -> fn(bool) -> Byte {
 带 `defer` 注解的 runtime 函数也可以声明类型子句，并通过显式类型实参完成调用：
 
 ```flurry
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 comptime fn Select(flag: bool, T: Type) -> Type {
     if flag { T } else { bool }
@@ -201,7 +199,7 @@ fn apply(comptime U: Type, comptime flag: bool, f: fn(U) -> T, value: U)
 }
 
 fn number(value: bool) -> Byte { if value { 9 } else { 7 } }
-// 先取得 U = bool，再由 fn(bool) -> Byte 推断 T = Byte。
+-- 先取得 U = bool，再由 fn(bool) -> Byte 推断 T = Byte。
 let n = apply(bool, true, number, true);
 ```
 
@@ -284,7 +282,7 @@ fn forward(comptime flag: bool, value: defer Pick(flag)) -> defer Pick(flag) {
 }
 ```
 
-定义端的 saved 保持 Any 描述，不能由此取得字段、算术或 trait 操作的依据。若泛型函数返回与未知类型参数无关的已知类型，则仍保留该结果描述，例如返回 bool 的函数可以用于后续分支条件。只有未知实参涉及的泛型输入可以暂缓；既无实参依据、也无目标或默认值依据的额外类型参数仍是歧义。这里保存的是描述，不是带活动推断变量的类型或 NIR 调用。具体实例仍重新完成泛型推断、实参检查和资源检查。
+定义端的 saved 保持 Any 描述，不能由此取得字段、算术或 trait 操作的依据。若泛型函数返回与未知类型参数无关的已知类型，则仍保留该结果描述，例如返回 bool 的函数可以用于后续分支条件。只有未知实参涉及的泛型输入可以暂缓；既无实参依据、也无目标或默认值依据的额外类型参数仍是歧义。这里保存的是描述，不是带活动推断变量的类型或 `BodyIr` 调用。具体实例仍重新完成泛型推断、实参检查和资源检查。
 
 挂起的 comptime 类型计算同样允许这种无约束泛型转发。例如，以下片段中的 identity 是 comptime 函数：
 
@@ -325,7 +323,7 @@ match 的模式绑定也遵守同一阶段规则。例如在上述挂起类型�
 
 循环体和赋值右侧也参与挂起类型计算的依赖发现。例如 `defer do { var saved = bool; while flag { saved = seed; break; } saved }` 中，即使未知域输入 seed 只在循环内出现，也必须先等待其域形成。saved 的域已知为 Type，可以按这个目标描述写入，具体实例再检查 seed 是否真的交付 Type。局部更新、continue 和命名 break 保留正常控制流；循环未执行并不使其内部的类型错误合法。
 
-挂起块也可创建并调用捕获已知域 comptime 值的局部闭包。按值捕获保留创建时的值，后续更新外层局部变量不改变该快照；嵌套闭包工厂继续保持各层捕获环境。runtime 参数不能借闭包进入 comptime 计算。阶段内存活的局部存储可以通过指针捕获读写标量，写入会影响后续类型计算；指针不延长该存储寿命，也不能作为常量或闭包常量的捕获被物化。聚合值的指针读取与替换须取得已绑定 Copy/Drop 的具体资源证据；标量指针的位写回保留范围、右值和提交顺序，见 [comptime 的临时存储边界](../comptime/index.md)。
+挂起块也可创建并调用捕获已知域 comptime 值的局部闭包。按值捕获保留创建时的值，后续更新外层局部变量不改变该快照；嵌套闭包工厂继续保持各层捕获环境。runtime 参数不能借闭包进入 comptime 计算。comptime 阶段没有源语言指针类型；需要更新局部状态时通过 comptime 方法的 `self` 值引用语义完成，活动值引用不能冻结为常量或逃逸进闭包快照，见 [编译时计算](../comptime/index.md)。
 
 ### 分支与目标上下文
 
@@ -356,7 +354,8 @@ Any 可以出现在返回描述中。是否合法取决于具体实例能否交�
 
 ~~~flurry
 fn identity(value: T) -> T
-where T {
+where T
+{
     value
 }
 
@@ -407,7 +406,8 @@ test {
 
 ~~~flurry
 fn unspecified_length(value: T) -> usize
-where T {
+where T
+{
     value.len()
 }
 ~~~

@@ -46,9 +46,9 @@ assignment -> expr = expr
 当前实现可以在显式延后签名中计算宽度，再按调用点的 comptime 输入形成具体类型：
 
 ```flurry
-fn zeros() -> defer .BitVec'builtin<N> where N: .Integer'builtin { 0 }
-fn sized(comptime width: .Integer'builtin) -> defer .BitVec'builtin<width> { 0 }
-fn ones() -> defer .BitVec'builtin<N> where N: .Integer'builtin { not 0 }
+fn zeros() -> defer BitVec<N> where N: Integer { 0 }
+fn sized(comptime width: Integer) -> defer BitVec<width> { 0 }
+fn ones() -> defer BitVec<N> where N: Integer { not 0 }
 
 fn example() -> bool {
     let empty = zeros<0>();
@@ -57,16 +57,16 @@ fn example() -> bool {
 }
 ```
 
-这里显式写出内建构造器，便于独立运行。负宽度、非整数输入和完成后的类型不匹配仍被拒绝。impl 头或 struct 字段等即时类型形成位置尚不能保留抽象宽度，目前给出诊断而非崩溃；这项实现限制不改变上文允许受约束宽度的语言定义。
+负宽度、非整数输入和完成后的类型不匹配均被拒绝。impl 头或 struct 字段等即时类型形成位置尚不能保留抽象宽度，给出明确诊断；这项实现边界不改变上文允许受约束宽度的语言定义。
 
 在结果上下文尚待形成时，内建 `not` 对整数字面量的操作可以随上下文等待，包括连续取反。定义检查仍验证字面量，具体实例再检查目标域、字面量范围和运算；例如 8 位上下文中的 `not 256` 仍然非法。没有目标上下文的 `let x = not 0` 不会因此取得任意位宽。该路径不赋予 Any 变量位运算能力，也不跳过浮点操作数或自定义运算协议的检查，不能据此推断所有泛型位运算已完成。
 
 宽度计算也可以嵌套在显式延后的函数、指针或可选类型中。例如，转交一个返回指定位宽的回调：
 
 ```flurry
-fn relay(comptime width: .Integer'builtin,
-         callback: defer (fn() -> .BitVec'builtin<width>))
-    -> defer (fn() -> .BitVec'builtin<width>) {
+fn relay(comptime width: Integer,
+         callback: defer (fn() -> BitVec<width>))
+    -> defer (fn() -> BitVec<width>) {
     callback
 }
 
@@ -82,7 +82,7 @@ fn callback_example() -> bool {
 工厂可以转交尚待具体实例确定的声明值 N：
 
 ```flurry
-fn factory() -> defer (fn() -> .BitVec'builtin<N>) where N: .Integer'builtin {
+fn factory() -> defer (fn() -> BitVec<N>) where N: Integer {
     ones<N>
 }
 
@@ -98,11 +98,11 @@ fn factory_example() -> bool {
 工厂的宽度也可以来自普通 comptime 输入，包括可选默认参数：
 
 ```flurry
-fn ordinary_factory(comptime width: .Integer'builtin)
-    -> defer (fn() -> .BitVec'builtin<width>) { ones<width> }
+fn ordinary_factory(comptime width: Integer)
+    -> defer (fn() -> BitVec<width>) { ones<width> }
 
-fn defaulted_factory(comptime .width: .Integer'builtin = 8)
-    -> defer (fn() -> .BitVec'builtin<width>) { ones<width> }
+fn defaulted_factory(comptime .width: Integer = 8)
+    -> defer (fn() -> BitVec<width>) { ones<width> }
 
 fn ordinary_factory_example() -> bool {
     let wide = ordinary_factory(1024);
@@ -367,10 +367,9 @@ test {
 ```flurry
 use std.prelude.*;
 
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
 enum ReadyFlag {
-    .base_type u8,
-    .discrete_tag true,
-
     idle: 0b00000000,
     ready: 0b00000001,
 }

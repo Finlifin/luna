@@ -54,7 +54,8 @@ test {
 
 ~~~flurry
 pure comptime fn checked_positive(value: Integer) -> Integer
-where requires 0 < value {
+where requires 0 < value
+{
     value
 }
 

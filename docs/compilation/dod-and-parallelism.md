@@ -32,7 +32,7 @@
 
 - **2-bit 紧凑依赖状态位图**：将 Push-Pull 依赖节点的 `Clean / Maybe-Dirty / Computing / Verified` 四种状态压缩为 2 bit，单条 64B 缓存行容纳 256 个节点状态，Push 阶段脏标记传播几乎全部命中 L1 缓存。
 - **Tag 与 Data 分离（MultiArrayList 模式）**：
-  - AST 节点、HIR 节点、NIR `Expr` 指令与类型定义将 1 字节 `Tag` 存入独立数组，将定长 `Data`（如两个 `u32` 操作数，共 8 字节）存入平行数组；
+  - AST 节点、HIR 节点、`BodyIr` 节点与 `SemanticPool` 类型定义将 1 字节 `RawTag(u8)` 存入独立数组，将定长 `Data`（如两个 `u32` 操作数，共 8 字节）存入平行数组；
   - 变长负载（参数列表、字段列表、调用实参、分支臂）统一平铺到共享的 `ExtraData: [u32]`，主数组仅保存起始下标与长度；
   - 消除结构体对齐填充，单节点体积缩减 30%–50%。
 - **旁路表（Side Table）剥离冷数据**：源码位置（`SpanMap`，项内采用相对偏移以守住 Stage 4 AST Hash 稳定性）、文档注释、诊断 provenance 与调试符号全部移出核心热数组，仅在报错、IDE 查询或生成调试信息时按索引访问。
@@ -49,7 +49,7 @@ Push 阶段所需的反向依赖边不在每个槽位上各持一个 `Vec<NodeId
 
 1. **一次性线程局部 Bump Arena（不落盘）**：
    - 单个函数体内部的双向 elaboration、活动推断变量、waiter、候选事务、临时局部 `Term`、控制流分析与寄存器分配全部运行在当前工作线程的 Bump Arena 中；
-   - 该函数冻结产出不可变的函数级 NIR / 验证证书后，**直接重置 Arena 游标归零**，零碎片、零引用计数、零 `drop_glue` 树遍历。
+   - 该函数冻结产出不可变的函数级 `BodyIr` / `FnVerificationSummary` 验证证书后，**直接重置 Arena 游标归零**，零碎片、零引用计数、零 `drop_glue` 树遍历。
 2. **跨边界冻结池（64 路分片并发 Interner）**：
    - 仅跨越函数或模块边界的冻结规范类型 `FrozenTerm` 进入按 `hash & 63` 分片的并发 Interner，进程内保证结构唯一且极低锁竞争；
    - 持久化落盘时，单模块仅将本模块引用的冻结 `Term` 压缩为模块局部 `TermSection`（外部声明走 `ImportTable`），避免携带全工程无关类型。
@@ -77,7 +77,7 @@ Push 阶段所需的反向依赖边不在每个槽位上各持一个 `Vec<NodeId
 
 实测整个 sysroot（6 个内置包 163 个文件）当前的完整 `ElaboratedBase` 仅约 2.67 MB（单模块均值 ~16 KB），用户日常编辑的单个模块通常在数 KB 到数十 KB 之间，整块写入并原子 `rename` 耗时不足 0.1 ms。
 
-- **阶段一（默认采用，低复杂度高可靠性）**：**上游闭包只读聚合 `mmap` 基线（如 sysroot `.flpkg` 镜像，零写放大） + 当前编辑包按模块独立不可变镜像文件（原子替换）**；不引入 Overlay Map、Delta Journal 与后台 Compaction，保持查询路径单一简洁、并发无竞态。
+- **阶段一（默认采用，低复杂度高可靠性）**：**上游闭包只读聚合 `mmap` 基线（如 sysroot `.flimg` 镜像，零写放大） + 当前编辑包按模块独立不可变镜像文件（原子替换）**；不引入 Overlay Map、Delta Journal 与后台 Compaction，保持查询路径单一简洁、并发无竞态。
 - **阶段二（按需引入）**：仅当未来出现百 MB 级超大全局反向依赖图且实测写放大成为瓶颈时，再针对全局 CSR 依赖图局部叠加增量追加日志与后台合并。
 
 ---
@@ -87,7 +87,7 @@ Push 阶段所需的反向依赖边不在每个槽位上各持一个 `Vec<NodeId
 | 数据类别 | 运行时内存布局 | 磁盘持久化布局 | 核心收益 |
 |---|---|---|---|
 | **依赖状态位** | 2-bit 紧凑位图（按 `NodeId` 寻址） | 随快照整块落盘或按指纹快速重建 | 单 64B 缓存行装 256 节点，Push 顺序扫描无跳转 |
-| **AST / HIR / 签名 / 函数级 NIR** | SoA（1B `RawTag` + 8B `Data` + `ExtraData`）+ `1+31` 位置无关句柄 | 4KB 页对齐不可变内容寻址镜像，零拷贝 `mmap` | 消除对齐填充与递归堆树深拷贝，冷启动零解码、按页载入 |
+| **AST / HIR / 签名 / 函数级 `BodyIr`** | SoA（1B `RawTag` + 8B `Data` + `ExtraData`）+ `1+31` 位置无关句柄 | 4KB 页对齐不可变内容寻址镜像（`.flimg`），零拷贝 `mmap` | 消除对齐填充与递归堆树深拷贝，冷启动零解码、按页载入 |
 | **槽位索引（`ExportSlot` / `ImplSlot`）** | 固定种子、控制字节分离的紧凑哈希表 | 静态 SwissTable 原样落盘（UTF-8 / 128-bit 稳定键） | 启动零重建耗时，直接在映射页 SIMD 探测 |
 | **反向依赖边** | CSR 紧凑行存储 + 单边高位内联 | CSR 连续块直接落盘，跨模块边经由 `ImportTable` | 消除零散 `Vec` 堆头，高顺序吞吐 |
 | **冷元数据（`SpanMap` / 注释 / Provenance）** | 平行侧表（项内相对偏移） | 独立冷 Section，仅报错/IDE 查询时触页 | 守住 Stage 4 AST Hash 稳定性，热路径零污染 |
@@ -102,17 +102,12 @@ Push 阶段所需的反向依赖边不在每个槽位上各持一个 `Vec<NodeId
 1. **包波次并行（已有）**：Tarjan SCC 缩点后的同波次独立包并发编译。
 2. **模块级并行前端**：同一包内各变更 `.fl` 文件并行执行 Stage 3–4（词法/局部宏展开/局部重 parse/相对 Span 与双 AST Hash）及 `ExportSlot` / `ImplSlot` 头部构造；随后并行执行各模块 HIR lowering（Stage 5）。
 3. **函数级无锁并行 Elaboration 与验证**：
-   - 当模块公开接口头部（`HeaderHirHash`、公开签名、结构体布局与 `ImplSlot`）就绪并冻结为只读视图后，**全包所有函数体的 `check_source_function` 均可分发至工作线程池完全无锁并行执行**（各自在独立的线程局部 Bump Arena 内运行，输出自包含的只读函数 NIR 段后重置游标）；
-   - 依托公开接口详写内存效果与可达性契约，**`flow` / `purity` / `cleanup` 验证同步下沉至每个函数体的并行工作单元内就地完成**，避免整包拼装后的单线程扫描与整包 NIR 克隆；
+   - 当模块公开接口头部（`HeaderHirHash`、公开签名、结构体布局与 `ImplSlot`）就绪并冻结为只读视图后，**全包所有函数体的 `UnitElab` 均可分发至工作线程池完全无锁并行执行**（各自在独立的线程局部 Bump Arena 内运行，输出自包含的只读函数 `BodyIr` 段后重置游标）；
+   - 依托公开接口详写内存效果与可达性契约，**`fcu_verify`（`flow` / `purity` / `cleanup`）同步下沉至每个函数体的并行工作单元内就地完成**，避免整包拼装后的单线程扫描与整包深拷贝；
    - 所有诊断与输出收集严格按声明规范顺序重排，保证并行度变化不影响输出确定性。
 
 ---
 
-## 五、结合实测热点的渐进式迁移路线（避免全仓停摆）
+## 五、已落地纯 FCU 架构与演进总结
 
-为配合多代理持续开发，改造分四步纵向推进，每步均可独立编译验证并释放可量化提速：
-
-1. **Step 0 — 收割已知 P0 单点热点（~4.5B Ir）**：修复 `macro_expander/raw_source.rs` 遗漏的 `Token::keywords()`、消除 `luna/cleanup.rs` 13 次整包 `nir::Package::clone()`、归并 `resolve/trait_sources.rs` 缓存键并延迟 `levenshtein_distance` 到诊断渲染期。
-2. **Step 1 — 核心 IR DOD 化（`nir::types::Term` 与 `nir::program::Expr`）**：优先把最大内存与拷贝热点 `Term` / `Expr` 改造为 `TermId(u32)`（两层 Interning）与函数/包级 SoA 数组；让 `RequiredWorld` / `TraitWorld` 切换为只读切片共享视图并接入 `required_function` 缓存。
-3. **Step 2 — 上游全惰性按需加载 + 模块/函数级并行化**：基于单向包依赖隔离，彻底跳过对冻结上游未引用签名/默认值/接口/常量的急切检查；解除 `try_reuse_function` 的全局连续计数器耦合，开放多线程函数级 elaboration 与就地验证。
-4. **Step 3 — 同构 `mmap` 镜像替换手写 `nir::codec`**：以同一套 `#[repr(C)]` Pod 数组、静态 SwissTable 与分片校验覆盖完整 `Parsed + Resolved(HIR) + Elaborated` 持久化，替代手写二进制编解码器并对接常驻 Streaming Service。
+旧 `nir::Package` 与手写 `nir::codec` 管线已彻底退役，上述 DOD 数据布局、线程局部 Bump Arena、`SemanticPool` 两层 Interning、扁平 SoA `BodyIr`、按需 `FnVerify` 与 4KB 页对齐零拷贝 `.flimg` 镜像已在纯 FCU 工作区（`semantic_pool` / `body_ir` / `fcu` / `comptime_vm` / `fcu_ptc` / `fcu_tyres` / `fcu_elab` / `fcu_verify` / `fcu_iir`）中统一落地；完整实现级契约见 [FCU 架构总览与实施路线](fcu-architecture/00-overview-and-roadmap.md)。

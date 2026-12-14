@@ -8,10 +8,9 @@ use std.prelude.*;
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }
@@ -87,10 +86,9 @@ test {
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }
@@ -123,10 +121,9 @@ fn extract_reading(packet: Packet) -> ?u8 {
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }
@@ -213,10 +210,9 @@ enum SensorErr {
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }
@@ -241,10 +237,9 @@ fn decode_packet(raw: Byte) -> !DecodeErr Packet {
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }
@@ -284,10 +279,9 @@ fn read_valid_sensor(packet: Packet) -> !SensorErr ?u8 {
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }
@@ -365,10 +359,9 @@ use std.prelude.*;
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }
@@ -443,10 +436,9 @@ test {
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }
@@ -528,10 +520,9 @@ use std.prelude.*;
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }

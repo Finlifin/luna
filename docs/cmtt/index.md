@@ -59,7 +59,7 @@ fn generated() -> bool {
 }
 ```
 
-pure 仍按 [comptime 纯性规则](../comptime/purity-and-normal-form.md)作为可信承诺处理，不能把未标 pure 当成拒绝代码生成的理由。定义检查不会执行生成器；每次实际构造仍需完成输入与代码结果，并遵守阶段、契约和资源预算。去掉 pure 不允许读取 quoted runtime 上下文、不开放 runtime 调用，也不使 quote fn 变成 comptime fn。方法生成器尚未接通。
+pure 仍按 [comptime 纯性规则](../comptime/purity-and-normal-form.md)作为可信承诺处理，不能把未标 pure 当成拒绝代码生成的理由。定义检查不会执行生成器；每次实际构造仍需完成输入与代码结果，并遵守阶段、契约和资源预算。去掉 pure 不允许读取 quoted runtime 上下文、不开放 runtime 调用，也不使 quote fn 变成 comptime fn。方法生成器同样遵循 comptime `self` 值引用语义。
 
 生成器也能接收 comptime 函数作为数据回调，包括已命名函数、显式泛型实例和无捕获 lambda：
 
@@ -78,7 +78,7 @@ fn generated_callback() -> bool {
 }
 ```
 
-已命名回调保存声明身份和实例实参，无捕获 lambda 保留已检查的函数体；两者都不序列化活动捕获图。普通数据运算、默认值与 implicit 具名供应均可转发它；执行时保留回调契约与 comptime 阶段检查。回调可以在数据计算内接收指向生成器局部存储的指针，修改随状态帧一起保存。普通生成器的显式指针参数和引用接收者通过 invocation 局部值传递地址，保持原所有者与写回关系；地址不能冻结为代码常量或运行时结果。runtime 已命名函数及静态 trait 方法可以作为声明身份传递，包括泛型实例；生成器不能直接调用它们，但可以将调用放入返回的 quote，由生成后的 runtime 代码执行。显式闭包类型可以携带经快照验证的拥有型捕获环境；回调可修改自己的捕获状态，不能传输活动值引用、存储地址或循环捕获图。结构元组、匿名记录、结构体、枚举和 newtype 可以递归保存无捕获 comptime 回调，各字段独立经过生成器数据重建边界。结构体和枚举按已实例化的字段布局重建，newtype 按表示类型重建，并保留各自的类型身份。这不改变 quoted-code 接口的 rank-1 限制。
+已命名回调保存声明身份和实例实参，无捕获 lambda 保留已检查的函数体；两者都不序列化活动捕获图。普通数据运算、默认值与 implicit 具名供应均可转发它；执行时保留回调契约与 comptime 阶段检查。comptime 阶段不存在源语言指针类型；需要就地更新调用方数据时使用 comptime 方法 `self` 值引用语义，活动值引用不能冻结为代码常量或运行时结果。runtime 已命名函数及静态 trait 方法可以作为声明身份传递，包括泛型实例；生成器不能直接调用它们，但可以将调用放入返回的 quote，由生成后的 runtime 代码执行。显式闭包类型可以携带经快照验证的拥有型捕获环境；回调可修改自己的捕获状态，不能传输活动值引用或循环捕获图。结构元组、匿名记录、结构体、枚举和 newtype 可以递归保存无捕获 comptime 回调，各字段独立经过生成器数据重建边界。结构体和枚举按已实例化的字段布局重建，newtype 按表示类型重建，并保留各自的类型身份。这不改变 quoted-code 接口的 rank-1 限制。
 
 例如，生成阶段选择 runtime 函数，调用留在代码内部：
 
@@ -262,7 +262,7 @@ comptime fn transform(lambda action: comptime fn(T) -> U, value: T)
     let result = action(value);
     '(result)
 }
-fn selected() -> .char'builtin {
+fn selected() -> char {
     const code = transform(if _0 { 'a' } else { 'b' }, true);
     ~<code>
 }
@@ -273,7 +273,7 @@ fn selected() -> .char'builtin {
 直接收集变参时，每个元素检查完成后都会更新调用候选，后续元素立即获得新的类型上下文。例如下面的 lambda 确定 `U = u8`，随后 `200` 就按 `u8` 检查：
 
 ```flurry
-comptime fn narrow(value: bool) -> .u8'builtin {
+comptime fn narrow(value: bool) -> u8 {
     if value { 200 } else { 0 }
 }
 comptime fn collect(...items: Tuple<comptime fn(bool) -> U, U>)
@@ -282,7 +282,7 @@ comptime fn collect(...items: Tuple<comptime fn(bool) -> U, U>)
     let result = action(true);
     '(value)
 }
-fn collected() -> .u8'builtin {
+fn collected() -> u8 {
     const code = collect(|value| narrow(value), 200);
     ~<code>
 }
@@ -312,12 +312,12 @@ fn transformed() -> bool {
 命名函数值也能在实际准备之前提供完整函数类型，包括函数值的 comptime 阶段。显式泛型函数值和静态 Type 默认项可以代入签名，但预检不执行默认计算：
 
 ```flurry
-comptime fn narrow(value: .u8'builtin) -> .u8'builtin { value }
+comptime fn narrow(value: u8) -> u8 { value }
 comptime fn keep(code: < |- T >, action: comptime fn(T) -> T)
     -> < |- T > where T {
     code
 }
-fn narrow_code() -> .u8'builtin {
+fn narrow_code() -> u8 {
     const code = keep('(200), narrow);
     ~<code>
 }
@@ -328,9 +328,9 @@ fn narrow_code() -> .u8'builtin {
 已知布局的内建字段也提供同样的证据。沿用上面的 `narrow` 与 `keep`：
 
 ```flurry
-struct Config { action: comptime fn(.u8'builtin) -> .u8'builtin }
+struct Config { action: comptime fn(u8) -> u8 }
 comptime fn config() -> Config { Config { action: narrow } }
-fn configured_code() -> .u8'builtin {
+fn configured_code() -> u8 {
     const code = keep('(200), config().action);
     ~<code>
 }
@@ -414,7 +414,8 @@ struct Flag where enabled: bool {}
 comptime fn identity(value: Flag<flag>) -> Flag<flag>
 where .flag: bool = true { value }
 comptime fn build(lambda action: comptime fn(T) -> bool, value: T) -> <|-bool>
-where T {
+where T
+{
     let result = action(value);
     '(result)
 }
@@ -440,7 +441,8 @@ comptime fn inferred() -> <|-bool> {
 
 ```flurry
 comptime fn second(first: T, second: U) -> U
-where T, .U: .Type'builtin = T {
+where T, .U: Type = T
+{
     second
 }
 
@@ -505,9 +507,9 @@ comptime fn map_value(lambda action: comptime fn(T) -> T, value: T)
     let result = action(value);
     '(result)
 }
-fn annotated_block() -> .u8'builtin {
+fn annotated_block() -> u8 {
     const code = map_value(_0, do {
-        let value: .u8'builtin = 200;
+        let value: u8 = 200;
         value
     });
     ~<code>
@@ -521,10 +523,10 @@ fn annotated_block() -> .u8'builtin {
 match 分支同样可以使用已知 subject 类型，为内建元组和记录模式中的绑定取得类型。预检按分支隔离绑定，只有各分支结果类型相同才向外提供证据。例如下面的两个 `action` 属于各自的分支，但具有同一函数类型：
 
 ```flurry
-comptime fn narrow_pair() -> Tuple<comptime fn(.u8'builtin) -> .u8'builtin, bool> {
+comptime fn narrow_pair() -> Tuple<comptime fn(u8) -> u8, bool> {
     (narrow, true)
 }
-fn matched_callback() -> .u8'builtin {
+fn matched_callback() -> u8 {
     const code = keep('(200), narrow_pair() match {
         (action, true) => action,
         (action, false) => action,
@@ -542,10 +544,10 @@ enum Callback where T {
     direct(comptime fn(T) -> T),
     configured { action: comptime fn(T) -> T, enabled: bool },
 }
-comptime fn callback() -> Callback<.u8'builtin> {
-    Callback<.u8'builtin>.configured { action: narrow, enabled: true }
+comptime fn callback() -> Callback<u8> {
+    Callback<u8>.configured { action: narrow, enabled: true }
 }
-fn enum_callback() -> .u8'builtin {
+fn enum_callback() -> u8 {
     const code = keep('(200), callback() match {
         .direct(action) => action,
         .configured { action } => action,
@@ -559,7 +561,7 @@ fn enum_callback() -> .u8'builtin {
 模式组合也保留这些证据。`(action, _) as whole` 同时提供内层回调与整个元组的类型；`or` 模式只导出各候选一致的绑定类型。例如沿用上面的定义，可以写：
 
 ```flurry
-fn combined_callback() -> .u8'builtin {
+fn combined_callback() -> u8 {
     const code = keep('(200), callback() match {
         .direct(action) or .configured { action } => action,
     });
@@ -656,7 +658,7 @@ fn checked() -> bool {
 ```flurry
 comptime fn inspect_number(
     lambda action: comptime fn(T) -> bool,
-    ...items: Tuple<T, .u8'builtin>
+    ...items: Tuple<T, u8>
 ) -> < |- bool > where T {
     let (value, number) = items;
     let result = action(value) and number == 200;
@@ -668,7 +670,7 @@ fn checked_number() -> bool {
 }
 ```
 
-这类证据可以递归通过嵌套元组，并推进依赖已知 Type 的默认计算。未知部分只存在于调用候选中，不作为带推断变量的 NIR 类型发布。尚不能由字段、参数声明或目标接口确定的类型仍需要注解；这不意味着任意循环依赖都能自动解开。
+这类证据可以递归通过嵌套元组，并推进依赖已知 Type 的默认计算。未知部分只存在于调用候选中，不作为带推断变量的 `SemanticPool` 类型发布。尚不能由字段、参数声明或目标接口确定的类型仍需要注解；这不意味着任意循环依赖都能自动解开。
 
 
 扩展调用中的 `name: value` 属性已能收集到生成器的数据变参，组成匿名记录。它与 `.name = value` 的参数整包供应不同：属性名属于记录字段，而不是生成器的形参名。
@@ -695,7 +697,8 @@ fn configured() -> bool {
 
 ```flurry
 comptime fn configured() -> < input: bool |- bool >
-where .inverted: bool = false {
+where .inverted: bool = false
+{
     if inverted {
         '(not input)
     } else {
@@ -717,7 +720,8 @@ fn apply(value: bool) -> Tuple<bool, bool> {
 ```flurry
 struct Flag where enabled: bool {}
 comptime fn enabled(code: <|-Flag<flag>>) -> <|-bool>
-where flag: bool, .fallback: bool = flag {
+where flag: bool, .fallback: bool = flag
+{
     if fallback { '(true) } else { '(false) }
 }
 fn run() -> bool {
@@ -770,7 +774,8 @@ impl Initial for bool {
 }
 
 comptime fn build() -> < |- T >
-where T :- Initial, .value: T = T.as(Initial).initial() {
+where T :- Initial, .value: T = T.as(Initial).initial()
+{
     '(value)
 }
 
@@ -783,16 +788,16 @@ fn enabled() -> bool {
 默认项依赖探查只读取类型与绑定信息，不调用其生产函数。所需 Type 信息就绪后，实际默认计算可在检查后续实参之前完成，为数字字面量、quoted code 参数和展开包提供上下文；同一次调用复用已完成默认项。例如：
 
 ```flurry
-typealias Type = .Type'builtin;
 comptime fn is_bool(kind: Type) -> bool { kind == bool }
 comptime fn Width(flag: bool) -> Type {
-    if flag { .u8'builtin } else { .u16'builtin }
+    if flag { u8 } else { u16 }
 }
 comptime fn choose(code: < |- U >, first: T) -> < |- U >
-where T, .flag: bool = is_bool(T), .U: Type = Width(flag) {
+where T, .flag: bool = is_bool(T), .U: Type = Width(flag)
+{
     code
 }
-fn widths() -> Tuple<.u8'builtin, .u16'builtin> {
+fn widths() -> Tuple<u8, u16> {
     const narrow = choose('(200), true);
     const wide = choose('(500), 'a');
     (~<narrow>, ~<wide>)
@@ -910,8 +915,6 @@ pure comptime fn build() -> <|-bool> {
 控制流检查区分继续、返回、各个循环目标的 break/continue，以及没有有限出口的路径。所有能结束的路径都返回代码时，可以省略尾表达式，例如 `while true { return '(true); }`；可能跳出循环却不返回代码则拒绝。不会结束的定义不是漏返回，但实际调用仍会受构造预算限制。检查不运行生成器来证明终止，只对布尔字面量及 not/and/or 作有限的控制流判断；未取得依据的条件保留两条路径，不会跳过不可达代码的类型与阶段检查。协议驱动的普通 `for` 生成尚未接通。生成器已支持有界 Integer 范围上的 `inline for`：
 
 ```flurry
-typealias Integer = .Integer'builtin;
-
 pure comptime fn invert_times(count: Integer) -> <|- bool> {
     var code = '(true);
     inline for index in 0..count {
@@ -1068,7 +1071,7 @@ pure comptime fn count_conditions() -> <|-bool> {
 pure comptime fn identity(value: T) -> T where T { value }
 
 pure comptime fn typed_code() -> <|-bool> {
-    let (Word, Flag) = (.u8'builtin, bool);
+    let (Word, Flag) = (u8, bool);
     let value: Word = 17;
     let copied = identity<Word>(value);
     let enabled: Flag = true;
@@ -1103,7 +1106,7 @@ comptime fn described_code() -> <|-bool> {
 ```flurry
 comptime fn typed_pair() -> <|-bool> {
     let fields: meta.List<Type> = [bool, u8];
-    let Product = Tuple<...fields>;
+    let Product = Tuple<.Es = fields>;
     let pair: Product = (true, 17);
     let (enabled, number) = pair;
     '(enabled and number == 17)
@@ -1118,7 +1121,7 @@ comptime fn typed_pair() -> <|-bool> {
 
 Type 数据留在 comptime，可以参与类型比较；不能将 Type 或包含它的对象交付到 runtime 接口。数据冻结不接受指针、可调用身份或活动存储，即使它们包在 nominal 对象里；也不会为接纳数据而展开用户 normal-form 头。可反驳 let 模式必须提供发散的 else 分支。
 
-quote 函数的已检查正文独立保存在 NIR 的 `quote_templates` 中，dump 使用 `(quote-template ...)` 包装。模板保留泛型、契约、默认值和来源，不是 runtime 入口，也不能转换成普通函数指针。模板内部尚待展开的直接应用可以保留；可执行函数中的直接 quote 应用则必须完成展开。NIR 阶段检查同时检查模板正文，拒绝身份冲突及阶段错误。
+quote 函数的已检查正文独立保存在 FCU 的 `quote_templates` 中，dump 使用 `(quote-template ...)` 包装。模板保留泛型、契约、默认值和来源，不是 runtime 入口，也不能转换成普通函数指针。模板内部尚待展开的直接应用可以保留；可执行函数中的直接 quote 应用则必须完成展开。Elaboration 检查同时检查模板正文，拒绝身份冲突及阶段错误。
 
 具体的普通参数 `quote fn` 已接通源码展开。普通实参按调用顺序各求值一次，未使用的实参仍执行；主体与形参建立新鲜身份，应用没有对应的 runtime 函数调用。逻辑返回边界使用私有结果枚举及循环出口，保留闭包自身的 return；未返回资源在应用内清理，返回资源交给调用者。
 
@@ -1217,7 +1220,8 @@ fn configured() -> bool {
 
 ~~~flurry
 quote fn apply(value: T, implicit enabled: bool, lambda action: fn(T) -> T) -> T
-    where T {
+    where T
+{
     if enabled { return action(value); }
     value
 }
@@ -1249,7 +1253,7 @@ fn checked() -> bool {
 }
 ~~~
 
-调用可以通过另一函数的 comptime 参数转发尚未取得的输入。NIR 保留 checked template 与阶段明确的调用；待调用者实例化后，共享的 staged binder 完成输入、默认值与依赖类型，重新检查替换后的类型命题，再卫生展开主体。trait 方法先选择实现并重绑定接口默认形参，随后采用同一路径。IIR 中不保留 quote runtime 入口。
+调用可以通过另一函数的 comptime 参数转发尚未取得的输入。FCU/`BodyIr` 保留 checked template 与阶段明确的调用；待调用者实例化后，共享的 staged binder 完成输入、默认值与依赖类型，重新检查替换后的类型命题，再卫生展开主体。trait 方法先选择实现并重绑定接口默认形参，随后采用同一路径。IIR 中不保留 quote runtime 入口。
 
 输入不得读取未来的 runtime 参数或调用 runtime 函数。支持的数据域和冻结限制与普通 staged 输入一致；这里不额外开放活动指针或任意闭包图。递归展开受预算限制，耗尽时拒绝，不回退成运行时调用。效应结果沿用下面的 computation 边界，不因接通 comptime 参数而抹去效应行。
 
@@ -1257,7 +1261,8 @@ fn checked() -> bool {
 
 ~~~flurry
 quote fn flip(value: bool) -> result: bool
-    where requires value, ensures result == not value'old {
+    where requires value, ensures result == not value'old
+{
     value = not value;
     return value;
 }
@@ -1325,13 +1330,13 @@ fn entry() -> bool {
 
 契约拒绝同样保留清理义务。前置条件检查发生在普通实参求值之后、quote 主体执行之前；拒绝时清理已准备的 Ticket，不创建 Producer 或 Sink。后置条件拒绝已完成的结果时，按实际控制路径清理剩余所有者，不能再次清理由 handler 消耗的 Ticket。这些异常路径有参考解释器回归：在已检查 IR 中注入失败谓词，分别核验尚未转移和已经转移的载荷；源程序的静态契约证明要求不因此放宽。
 
-把 deliver 声明为 inline effect 时，物化阶段会在 comptime 参数绑定、quote 展开和类型替换完成后，再尝试一次封闭 direct handler 的展开。上述用例的物化 IR 不再包含 handler 安装或 effect request，resume 与提前 return 的资源清理顺序仍相同。早期 NIR 尚未取得 staged quote 主体时，不再因此永久错过展开机会。
+把 deliver 声明为 inline effect 时，物化阶段会在 comptime 参数绑定、quote 展开和类型替换完成后，再尝试一次封闭 direct handler 的展开。上述用例的物化 IR 不再包含 handler 安装或 effect request，resume 与提前 return 的资源清理顺序仍相同。早期 elaboration 尚未取得 staged quote 主体时，不再因此永久错过展开机会。
 
 这一步复用已有展开器的适用条件和失败回退：尚有未展开的效应调用、未支持的路由或控制结构时保留完整安装，不只删除 handler 的一部分。新生成的返回存储布局与源码追踪一并进入实例图，资源检查和清理计划在转换之后运行。
 
 这一路径也覆盖 trait quote 方法：先选择实现并替换关联类型，再绑定 comptime 参数、卫生展开方法主体，最后消除封闭的 inline handler。按值接收者与传给效应的载荷保留各自所有权；正常完成或程序谓词拒绝时，handler 的局部值、载荷、方法局部值、接收者及调用者依次完成所需清理。接口继承的前后置条件不随方法入口消失；回归中单独注入接口后置条件失败，确认它仍能拒绝结果并触发剩余清理。
 
-trait quote 方法在取得实现选择证据后展开。具体调用可在 NIR 阶段完成；普通泛型调用者先保留接口调用，待 IIR 实例化完成类型实参后选择正文并展开。接口默认实参仍引用接口的形参帧，展开时按参数位置对应到所选实现的新鲜绑定，不因实现改用不同形参名而改变默认值。
+trait quote 方法在取得实现选择证据后展开。具体调用可在 elaboration 阶段完成；普通泛型调用者先保留接口调用，待 IIR 实例化完成类型实参后选择正文并展开。接口默认实参仍引用接口的形参帧，展开时按参数位置对应到所选实现的新鲜绑定，不因实现改用不同形参名而改变默认值。
 
 ~~~flurry
 trait Read { quote fn read(self) -> bool; }
@@ -1350,7 +1355,8 @@ fn run() -> bool { read(Flag { value: true }) }
 
 ~~~flurry
 pure comptime fn build(allowed: bool, .flag: bool = allowed) -> <|- bool>
-    where requires allowed and flag {
+    where requires allowed and flag
+{
     '(flag)
 }
 
@@ -1363,7 +1369,8 @@ fn run() -> bool { ~<build(true)> }
 
 ~~~flurry
 pure comptime fn checked(allowed: bool) -> <|- bool>
-    where ensures allowed and allowed == allowed'old {
+    where ensures allowed and allowed == allowed'old
+{
     return '(allowed);
 }
 ~~~
@@ -1377,7 +1384,8 @@ struct Input { flag: bool }
 
 pure comptime fn checked_input(input: Input, .copy: Input = input) -> <|- bool>
     where requires input.flag,
-          ensures copy.flag and copy'old.flag {
+          ensures copy.flag and copy'old.flag
+{
     '(true)
 }
 ~~~
@@ -1403,7 +1411,8 @@ fn run() -> bool { ~<all_ready(...(true, true))> }
 enum State { ready(bool), closed }
 
 pure comptime fn checked_state(input: State) -> <|- bool>
-    where requires (input match {
+    where requires (input match
+{
         .ready(flag) if flag => true,
         .ready(_) => false,
         .closed => false,
@@ -1536,7 +1545,8 @@ fn builder_flag(value: bool) -> bool {
 struct CodeBuilder {}
 impl CodeBuilder {
     comptime fn forward(code: <input: T |- T>) -> <result: T |- T>
-        where T {
+        where T
+    {
         code
     }
 }
@@ -1554,7 +1564,8 @@ fn forward_flag(value: bool) -> bool {
 struct TypedBuilder where T {}
 impl TypedBuilder<T> where T {
     comptime fn build(code: <|- U>) -> <|- U>
-        where .U: .Type'builtin = T {
+        where .U: Type = T
+    {
         code
     }
 }
@@ -1627,13 +1638,14 @@ fn configured_flag() -> bool {
 
 ```flurry
 trait SizedBuilder {
-    comptime fn build(count: .u8'builtin) -> <|- bool>
+    comptime fn build(count: u8) -> <|- bool>
         where requires count > 10;
 }
 struct SmallBuilder {}
 impl SizedBuilder for SmallBuilder {
-    comptime fn build(n: .u8'builtin) -> <|- bool>
-        where requires n > 0 {
+    comptime fn build(n: u8) -> <|- bool>
+        where requires n > 0
+    {
         '(true)
     }
 }
@@ -1677,7 +1689,8 @@ struct Holder where enabled: bool {}
 trait Builder where enabled: bool {
     comptime fn build(code: <x: bool |- bool>) -> <x: bool |- bool>
         where requires Holder<enabled>.as(Flags<enabled>).flag,
-              ensures Holder<enabled>.as(Flags<enabled>).flag {
+              ensures Holder<enabled>.as(Flags<enabled>).flag
+    {
         code
     }
 }
@@ -1709,7 +1722,7 @@ runtime 只执行接入后的程序。普通调用、分支、对象访问和清
 
 编译器分别保存阶段环境、runtime 绑定上下文、代码类别、结果契约和控制接口。quote 构造这些信息；splice 恢复接口、建立合法替换、新鲜化内部绑定，并接回目标程序。
 
-当前表达式代码接口由共享的 `nir::code_interfaces::ExpressionCodeInterface` 保存；完整生成器签名使用 `CodeFunctionSignature`，其中 `CodeInput` 显式区分 comptime 数据参数和代码参数。生成器实例化通过统一入口替换所有参数和输出，不能把代码参数的 runtime 结果类型当成该参数自身的类型。结果类型和上下文中的类型一起替换，绑定身份、开放端口及默认连接保持不变；替换失败不发布半完成接口。复制预算同时覆盖类型结构、端口名称和连接表。方法契约的 `MethodSignature` 现在显式区分普通 callable 和生成器签名，并保留这一类别进行泛型替换。普通函数摘要、协议入口、解释执行和 IIR 调用必须取得普通 callable 签名；生成器类别不能通过这些入口抹去代码上下文。trait 兼容性流程已增加代码签名分支：先比较数据／代码类别、上下文对应、固定依赖和默认连接，再检查其中的类型等价。上下文身份与连接关系不交给 PTC；类型比较保留 normal-form 头。源码中的静态／值接收者生成器方法声明、实现签名检查和默认正文检查已接入；声明可以引用 `Self` 和父级类型参数。生成阶段成员保留在 elaboration 的接口世界中，普通执行产物移除这些成员，同一 trait 的普通方法和 comptime 方法仍可使用。固有静态生成器方法已接入实现选择、证据校验和普通生成器参数流程；父级 Type 参数使用 invocation 局部环境，不改写共享生成器声明。签名替换与正文／默认值环境一起传递，调用结束或失败时恢复旧环境。静态 trait 分派先建立公开接口的输入帧和前置契约，再映射到实现帧；实现结果重映射回公开接口后检查公开后置契约。值接收者通过相同的编译期数据准备流程成为首个输入；预检只取类型证据，接收者本身先于其他实参求值一次。方法值子句的域保存于共享代码签名，实例化保留 Type／comptime value 的类别；trait 父级值参数在定义期保留抽象数据绑定，在调用时按声明域物化；只有 Type 捕获加入类型相等假设。泛型 impl 中从 nominal subject 推导出的父级值参数可传入生成器环境；引用接收者已接入固有方法与 trait 分派，按普通接收者规则先形成地址并求值一次，正文通过 `self.*` 访问对象；调用结束后刷新调用者的数据快照。
+表达式代码接口由 `SemanticPool` / FCU 的 `ExpressionCodeInterface` 保存；完整生成器签名使用 `CodeFunctionSignature`，其中 `CodeInput` 显式区分 comptime 数据参数和代码参数。生成器实例化通过统一入口替换所有参数和输出，不能把代码参数的 runtime 结果类型当成该参数自身的类型。结果类型和上下文中的类型一起替换，绑定身份、开放端口及默认连接保持不变；替换失败不发布半完成接口。复制预算同时覆盖类型结构、端口名称和连接表。方法契约的 `MethodSignature` 显式区分普通 callable 和生成器签名，并保留这一类别进行泛型替换。普通函数摘要、协议入口、解释执行和 IIR 调用必须取得普通 callable 签名；生成器类别不能通过这些入口抹去代码上下文。trait 兼容性流程已增加代码签名分支：先比较数据／代码类别、上下文对应、固定依赖和默认连接，再检查其中的类型等价。上下文身份与连接关系不交给 PTC；类型比较保留 normal-form 头。源码中的静态／值接收者生成器方法声明、实现签名检查和默认正文检查均支持引用 `Self` 和父级类型参数。生成阶段成员保留在 elaboration 的接口世界中，普通执行产物移除这些成员，同一 trait 的普通方法和 comptime 方法仍可使用。固有静态生成器方法接入实现选择、证据校验和普通生成器参数流程；父级 Type 参数使用 invocation 局部环境，不改写共享生成器声明。签名替换与正文／默认值环境一起传递，调用结束或失败时恢复旧环境。静态 trait 分派先建立公开接口的输入帧和前置契约，再映射到实现帧；实现结果重映射回公开接口后检查公开后置契约。值接收者通过相同的编译期数据准备流程成为首个输入；预检只取类型证据，接收者本身先于其他实参求值一次。方法值子句的域保存于共享代码签名，实例化保留 Type／comptime value 的类别；trait 父级值参数在定义期保留抽象数据绑定，在调用时按声明域物化；只有 Type 捕获加入类型相等假设。泛型 impl 中从 nominal subject 推导出的父级值参数可传入生成器环境；comptime 生成器方法的 `self` 遵循 comptime 值引用语义（`ComptimeSlots`），不使用 `*self` 或 `self.*`，接收者表达式只求值一次，方法内对 `self` 字段的写回直接更新调用方持有的值。
 
 接入后的程序仍接受阶段、类型、效果、可达性和资源检查。普通 Splice trait 的数据转换不替代这里的代码接入检查。
 
@@ -1810,7 +1823,7 @@ const result = saved.value;
 comptime fn run() -> bool { result }
 ```
 
-常量物化、生成器字段推导和 NIR 解释执行复用保留 Type／值类别的布局替换。具体值进入解释器时还要检查声明域；即使没有任何字段，错误的索引也不能被空布局掩盖。定义期字段推导则允许合法的抽象参数，不把它误作已经完成的具体值。这个支持同样覆盖 enum payload 和带值参数的 NIR trait 分派；它不取消 runtime 使用常量时的 Splice 要求。
+常量物化、生成器字段推导和 `comptime_vm` 解释执行复用保留 Type／值类别的布局替换。具体值进入解释器时还要检查声明域；即使没有任何字段，错误的索引也不能被空布局掩盖。定义期字段推导则允许合法的抽象参数，不把它误作已经完成的具体值。这个支持同样覆盖 enum payload 和带值参数的 trait 分派；它不取消 runtime 使用常量时的 Splice 要求。
 
 
 抽象值 invocation 的解释器基础现已加入：调用宿主可以显式提供声明身份及类型域，解释器据此接收不透明数据输入。输入可以被传递、封装到记录并再次投影；提供错误类型域、未授权身份或把 Type 输入冒充数据输入都会被拒绝。需要观察实际值的条件、标量比较和判别模式不会据此选择结果，已完成常量导出也拒绝包含这类输入的对象。其 dump 保留声明身份与类型域。
@@ -1821,7 +1834,7 @@ comptime fn run() -> bool { result }
 类型计算不会仅因捕获抽象数据就被拒绝。例如，下面的字段类型计算不观察 `tag`，可以在泛型声明检查时完成：
 
 ```flurry
-comptime fn Payload(flag: bool) -> .Type'builtin { bool }
+comptime fn Payload(flag: bool) -> Type { bool }
 struct Flag where tag: bool { value: Payload(tag) }
 ```
 
@@ -1880,7 +1893,8 @@ comptime fn build_snapshot() -> <|-bool> {
 struct Flag { value: bool }
 impl Flag {
     comptime fn build(self) -> <|-bool>
-        where ensures self.value and not self'old.value {
+        where ensures self.value and not self'old.value
+    {
         self.value = true;
         '(self.value)
     }

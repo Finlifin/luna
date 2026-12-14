@@ -58,8 +58,8 @@ struct TextPacket {
     view: str,
 }
 
-fn make_packet() -> !std.mem.AllocErr TextPacket {
-    let storage = String.from_str("hello")!;
+fn make_packet() -> TextPacket {
+    let storage = String.from_str("hello");
     let view = storage.as_str();
     TextPacket { storage: storage, view: view }
 }

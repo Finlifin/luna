@@ -41,12 +41,14 @@ comptime {
 
 ~~~flurry
 pure comptime fn checked_index(index: Integer, length: Integer) -> Integer
-where requires 0 <= index and index < length {
+where requires 0 <= index and index < length
+{
     index
 }
 
 pure comptime fn advance(index: Integer, length: Integer) -> Integer
-where requires 0 <= index and index + 1 < length {
+where requires 0 <= index and index + 1 < length
+{
     checked_index(index + 1, length)
 }
 

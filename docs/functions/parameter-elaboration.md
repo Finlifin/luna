@@ -50,8 +50,6 @@ lambda 是形参的语法角色，不是一个新的调用阶段。带标记的�
 开放签名中的 lambda 标记也使用这套边界。调用处先形成 callback 的可调用类型，再按完整参数表检查 tactic lambda：
 
 ~~~flurry
-typealias Type = .Type'builtin;
-
 comptime fn Select(flag: bool, T: Type) -> Type {
     if flag { T } else { bool }
 }
@@ -92,8 +90,6 @@ implicit 输入在 elaboration 时由协议供应，可以带 comptime 或 quote
 开放签名也支持 explicit named supply，包括显式提供 comptime 输入以形成依赖域：
 
 ~~~flurry
-typealias Type = .Type'builtin;
-
 fn identity(implicit comptime T: Type, value: defer T) -> defer T {
     value
 }
@@ -190,12 +186,12 @@ fn with_peer(comptime flag: bool) -> bool {
 显式类型子句也会先为普通开放调用的计算型展开包建立上下文：
 
 ~~~flurry
-typealias Type = .Type'builtin;
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 comptime fn Select(flag: bool, T: Type) -> Type { T }
 
 fn first(comptime flag: bool, a: T, b: U) -> defer Select(flag, T)
-    where T, .U: Type = T {
+    where T, .U: Type = T
+{
     a
 }
 
@@ -207,7 +203,6 @@ fn use_packet() -> Byte {
 这里默认子句 U 也取 Byte，包内两个数字都按 Byte 检查。包中的 runtime producer 仍按源码顺序执行一次；若包提前返回，callee 不执行。一个 comptime 包供应多个 staged 输入时，类型形成从同一份已冻结包值读取各元素，不单独求值临时绑定。包含 runtime 调用的包不能借由混合展开供应 comptime 参数。 即使后面的输入域尚待形成，也保留固定参数的阶段标记；类型未知不等于 runtime。例如下面第一个包供应阶段依赖，第二个包仍可执行 runtime 计算：
 
 ~~~flurry
-typealias Type = .Type'builtin;
 comptime fn Select(flag: bool, T: Type) -> Type { T }
 fn produce() -> bool { true }
 fn identity(comptime flag: bool, comptime T: Type,
@@ -253,8 +248,6 @@ fn forward(comptime flag: bool) -> bool {
 属性包的目标域可以依赖同次调用显式供应的 comptime 输入：
 
 ~~~flurry
-typealias Type = .Type'builtin;
-
 comptime fn schema(...properties: T) -> T where T {
     properties
 }
@@ -473,7 +466,7 @@ elaboration 产物应是普通调用、闭包构造或受检代码接入。运�
 收集入口内部的已知元素同样提供推导依据，不必等待整个收集值形成。例如：
 
 ```flurry
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 fn seed() -> Byte { 9 }
 fn accept(comptime flag: bool, ...items: Tuple<T, T>) -> bool where T { true }
 fn forward(comptime flag: bool) -> bool {

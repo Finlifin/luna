@@ -46,4 +46,4 @@ python3 -B development/host_examples.py arithmetic number-theory library-tuple l
 
 其他 host 示例中的 S-expression 返回值由开发驱动打印；上面的 `println`
 演示则由标准库写入 stdout。运行和证据入口见[工具说明](../working-guide.md)，
-实现边界见[架构审计](../architecture-audit.md)。
+当前编译器架构见[FCU 架构总览](../../docs/compilation/fcu-architecture/00-overview-and-roadmap.md)（早期历史基线审计保存在[archive/architecture-audit.md](../archive/architecture-audit.md)）。

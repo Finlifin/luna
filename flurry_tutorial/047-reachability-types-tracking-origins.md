@@ -75,8 +75,8 @@ pub fn longest(first: str, second: str) -> &first &second str {
 
 ```text
   调用端环境：
-  let buf_a = String.from_str("ring_buffer_alpha")!;  ──► 堆缓冲区: Alloc_A
-  let buf_b = String.from_str("beta")!;               ──► 堆缓冲区: Alloc_B
+  let buf_a = String.from_str("ring_buffer_alpha");   ──► 堆缓冲区: Alloc_A
+  let buf_b = String.from_str("beta");                ──► 堆缓冲区: Alloc_B
 
   调用：
   let result = longest(buf_a.as_str(), buf_b.as_str());
@@ -111,15 +111,15 @@ pub fn longest(first: str, second: str) -> &first &second str {
     }
 }
 
-fn broken_caller() -> !std.mem.AllocErr void {
-    let buf_a = String.from_str("ring_buffer_alpha")!;
-    let buf_b = String.from_str("beta")!;
+fn broken_caller() {
+    let buf_a = String.from_str("ring_buffer_alpha");
+    let buf_b = String.from_str("beta");
 
     -- result 携带了 &{buf_a.buffer()} &{buf_b.buffer()} 的可达性要求
     let result = longest(buf_a.as_str(), buf_b.as_str());
 
     -- 破坏了 buf_b 的字符分配世代。
-    buf_b.push_str("_reallocated_and_invalidated")!;
+    buf_b.push_str("_reallocated_and_invalidated");
 
     -- 错误：使用 result 要求 buf_a 和 buf_b 的原字符分配均保持有效，
     -- 但 buf_b 的原分配已在上一行失效。
@@ -140,9 +140,9 @@ pub fn longest(first: str, second: str) -> &first &second str {
     }
 }
 
-fn valid_caller() -> !std.mem.AllocErr void {
-    let buf_a = String.from_str("ring_buffer_alpha")!;
-    let buf_b = String.from_str("beta")!;
+fn valid_caller() {
+    let buf_a = String.from_str("ring_buffer_alpha");
+    let buf_b = String.from_str("beta");
 
     let result = longest(buf_a.as_str(), buf_b.as_str());
     println("longest is: {}", result);

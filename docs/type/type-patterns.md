@@ -85,7 +85,6 @@ test {
 成功的常量 Type 模式也为同一保留头中的后续依赖参数提供类型依据：
 
 ```flurry
-typealias Type = .Type'builtin;
 typealias Bool = bool;
 pure comptime fn Box<T, value: T> -> Type { T }
 
@@ -143,7 +142,6 @@ comptime fn NestedContents() -> bool {
 前面的完成值参数也可以决定后面的 nominal 参数类型。例如，布尔参数决定 Config 的实例身份：
 
 ```flurry
-typealias Type = .Type'builtin;
 struct Config where enabled: bool { flag: bool }
 pure comptime fn Packet<enabled: bool, value: Config<enabled>> -> Type { bool }
 

@@ -54,12 +54,14 @@ PTC 的完整目录列出核心原子模式；公开谓词可以展开到这些�
 
 ~~~flurry
 pure comptime fn checked_index(index: Integer, length: Integer) -> Integer
-where requires 0 <= index and index < length {
+where requires 0 <= index and index < length
+{
     index
 }
 
 pure comptime fn next_checked_index(index: Integer, length: Integer) -> Integer
-where requires 0 <= index and index + 1 < length {
+where requires 0 <= index and index + 1 < length
+{
     checked_index(index + 1, length)
 }
 
@@ -75,7 +77,8 @@ test {
 
 ~~~flurry
 pure comptime fn missing_upper_bound(index: Integer, length: Integer) -> Integer
-where requires 0 <= index {
+where requires 0 <= index
+{
     checked_index(index + 1, length)
 }
 ~~~

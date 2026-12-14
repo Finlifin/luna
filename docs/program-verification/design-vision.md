@@ -14,7 +14,7 @@
   - Outcome Logic 的多分支结果分解（$\langle P \rangle\ C\ \langle \Phi \rangle$）与 Flurry 的 `outcomes` 条件分支及错误行天然对应，能为正常出口与各错误出口分别提供精确的后置保证（例如容器扩容失败时保留旧缓冲区与原内容的强失败保证）。
   - Separation Logic 的分离合取（`*`）与 Frame Rule 为指针、切片与堆容器提供局部内存推理底座。
 - **检查载体：Host Pipeline IIR（具体实例）**
-  - 检查不放在 HIR 或泛型 NIR，而是放在进入 **host pipeline 的具体 IIR** 上执行：
+  - 检查不放在 HIR 或泛型 `BodyIr`，而是放在进入 **host pipeline 的具体 IIR** 上执行：
     - 此时所有 `comptime` 计算、`inline if`、`quote fn`、CMTT splice、泛型实参、已选 trait / `Drop` / `Allocator` 实现以及宿主目标布局（字长、字段偏移、对齐、零大小类型）均已确定，OSL 只需面对具体布局的一阶堆；
     - 与此同时，IIR 仍保留结构化控制流（`while` / `if` / `match`）、闭包捕获、显式错误行 `!E` 与资源清理语义，无需从底层 SSA 反推控制结构；
     - 未来若为 GPU 等设备管线设计专用并发验证器，可在各自 target pipeline IIR 上独立接入，与 host OSL 解耦。
@@ -94,7 +94,7 @@ SPO 将观测执行划分为三个协作角色：
 -- decode_instruction 是仿真器定义的采样点，遵循 object_path.motion.moment 路径规范。
 -- 被观测者在仿真代码位置准备参数，观测者经由函数模板复用同一签名消费参数。
 fn oh_my_little_gpu_observer use GPUDevice.cluster.cta.sm.warp.decode_instruction.after {
-    return if not (cluster_id, cta_id, sm_id, warp_id) matches (0, 0, 0, 0);
+    return while not (cluster_id, cta_id, sm_id, warp_id) matches (0, 0, 0, 0);
 
     if decoded_instruction.opcode == .yield {
         println("Instruction: {}", decoded_instruction);

@@ -190,10 +190,9 @@ use std.prelude.*;
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }
@@ -215,8 +214,8 @@ enum Packet {
 ```
 
 看看 `enum Packet` 肚子里的那两行配置（Configuration，以 `.name expr` 的形式写在定义体开头）：
-1. **`.base_type Byte`**：告诉编译器，这个 `enum` 的底层承载类型就是一个 `u8`（8 比特）。
-2. **`.discrete_tag true`**：告诉编译器，**不要额外分配 tag 字段**。变体之间的区分（判别条件），完全由变体后面写的表达式或位模式自己负责。
+1. **`^attrs.layout.base_type(Byte)`**：告诉编译器，这个 `enum` 的底层承载类型就是一个 `u8`（8 比特）。
+2. **`^attrs.layout.discrete_tag`**：告诉编译器，**不要额外分配 tag 字段**。变体之间的区分（判别条件），完全由变体后面写的表达式或位模式自己负责。
 3. **`empty = 0`** 与 **`data: 0xA (payload: Nibble)`**：
    - `empty = 0` 是**表达式变体**：它的编码就是整数 `0`（即 `0x00`）。
    - `data: 0xA (payload: Nibble)` 是**模式变体**：只要高 4 位是 `0xA`，它就是 `data`，而低 4 位直接就是它的命名载荷字段 `payload`。
@@ -225,7 +224,7 @@ enum Packet {
 
 当你写下上面这个 `enum Packet` 的瞬间，Flurry 编译器（在定义端的 Normalization 阶段）就已经在后台帮你完成了严格的数学核验：
 
-- **宽度核验**：`data` 的模式是 `0xA`（4 位）+ `Nibble`（4 位）= 8 位，刚好等于 `.base_type Byte` 的 8 位。如果你把 `Nibble` 写成 `BitVec<5>`，直接报错。
+- **宽度核验**：`data` 的模式是 `0xA`（4 位）+ `Nibble`（4 位）= 8 位，刚好等于 `^attrs.layout.base_type(Byte)` 的 8 位。如果你把 `Nibble` 写成 `BitVec<5>`，直接报错。
 - **值域核验**：`empty = 0` 在 `Byte`（`0..=255`）范围内。如果你写成 `empty = 256`，直接报错。
 - **互斥性核验（Disjointness）**：`empty` 要求高 4 位是 `0000`（因为值是 `0`），而 `data` 要求高 4 位是 `1010`（`0xA`）。两者不可能同时成立。
   想象一下，如果你不小心把 `empty` 写成了 `empty = 0xA5`：
@@ -235,9 +234,9 @@ enum Packet {
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum BadPacket {
-    .base_type Byte,
-    .discrete_tag true,
     empty = 0xA5,                 -- 0xA5 的高 4 位也是 0xA。
     data: 0xA (payload: Nibble),  -- 与 empty = 0xA5 发生编码重叠。
 }
@@ -255,10 +254,9 @@ use std.prelude.*;
 typealias Byte = u8;
 typealias Nibble = BitVec<4>;
 
+^attrs.layout.base_type(Byte)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
-
     empty = 0,
     data: 0xA (payload: Nibble),
 }
@@ -312,7 +310,7 @@ test {
 | :--- | :--- | :--- |
 | **初版** | `u8` + `'bitvec` 切片 `bits[4..8]` | 手算 LSB 下标反直觉，校验与提取分离，缺少类型保护 |
 | **改进版** | 后缀 `match` + 位向量模式 `0xA (payload: Nibble)` | 从高位到低位自然书写，宽度由编译器静态核验，绑定作用域安全 |
-| **进阶版** | 定宽 `enum Packet`（`.base_type` + `.discrete_tag`） | 零额外内存开销，编译期证明变体互斥，一套模式同时完成构造与匹配 |
+| **进阶版** | 定宽 `enum Packet`（`^attrs.layout.base_type(...)` + `^attrs.layout.discrete_tag`） | 零额外内存开销，编译期证明变体互斥，一套模式同时完成构造与匹配 |
 
 在这一篇里，我们顺着一个 8 比特传感器的需求，自然而然地遇到了 Flurry 的几个核心积木：
 - **词法与基本习惯**：`--` 注释、中缀运算符两侧的空格规则、以 `}` 结尾省略分号、逻辑词 `and`/`or`/`not`。

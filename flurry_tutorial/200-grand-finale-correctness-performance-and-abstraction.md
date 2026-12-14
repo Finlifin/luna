@@ -43,7 +43,7 @@
 |         v                                                           v             |
 |   [第七卷: 代数效应、延续与并发 (141 ~ 170)]    [第八卷: 异构投影、内核与验证 (171 ~ 200)]|
 |     - !Err 短路值返回 (前后置双 catch)           - ^cuda.global 同源管线投影        |
-|     - #Effect 代数效应 + ^direct_passing         - ^attrs.compilation.intrinsic_enum|
+|     - #Effect 代数效应 + ^attrs.effects.direct_passing - ^attrs.compilation.intrinsic_enum|
 |     - #Async 零染色无栈/有栈混合协程             - safe / unsafe / verified 三级    |
 |     - atomic STM 乐观事务 + Commit-Then-Act      - OSL 分离逻辑 + outcomes 读写视图 |
 |     - 多 Prompt 限定延续与资源作用域绑定          - BitVec<n> 跨元素位模式零拷贝解码 |

@@ -58,19 +58,19 @@ RowContains 只表达存在性。它不能独自提供 split 结果，也不能�
 先看错误行。两道检查可以返回同一种错误；传播两次不要求返回类型列出两个同名分支：
 
 ~~~flurry
-enum InputError {
-    out_of_range(u32),
+enum InputErr {
+    OutOfRange(u32),
 }
 
-fn checked_byte(value: u32) -> ![InputError] u32 {
+fn checked_byte(value: u32) -> ![InputErr] u32 {
     if value <= 255 {
         value
     } else {
-        error InputError.out_of_range(value)
+        error InputErr.OutOfRange(value)
     }
 }
 
-fn byte_pair(left: u32, right: u32) -> ![InputError] Tuple<u32, u32> {
+fn byte_pair(left: u32, right: u32) -> ![InputErr] Tuple<u32, u32> {
     let first = checked_byte(left)!;
     let second = checked_byte(right)!;
     (first, second)
@@ -79,12 +79,12 @@ fn byte_pair(left: u32, right: u32) -> ![InputError] Tuple<u32, u32> {
 test {
     byte_pair(12, 300) match {
         (left, right)! => println("pair: {}, {}", left, right),
-        error .out_of_range(value) => println("invalid byte: {}", value),
+        error .OutOfRange(value) => println("invalid byte: {}", value),
     }
 }
 ~~~
 
-输出 `invalid byte: 300`。错误身份是 `InputError`，载荷说明哪一个数失败。`byte_pair` 的行不记录错误可能来自第几次调用。
+输出 `invalid byte: 300`。错误身份是 `InputErr`，载荷说明哪一个数失败。`byte_pair` 的行不记录错误可能来自第几次调用。
 
 效应也不按调用次数增长，但嵌套处理会区分同名入口：
 
@@ -119,13 +119,13 @@ test {
 同类限定的规则也可以直接写成类型别名。以下代码接续上面的声明：
 
 ~~~flurry
-typealias OneError = ![InputError] u32;
-typealias RepeatedError = ![InputError] ![InputError] u32;
+typealias OneErr = ![InputErr] u32;
+typealias RepeatedErr = ![InputErr] ![InputErr] u32;
 typealias OneLayer = #[read_number] u32;
 typealias TwoLayers = #[read_number] #[read_number] u32;
 
 comptime {
-    assumes OneError == RepeatedError;
+    assumes OneErr == RepeatedErr;
     assumes OneLayer != TwoLayers;
 }
 ~~~

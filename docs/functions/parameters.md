@@ -222,7 +222,7 @@ fn forward(action: Action) -> Action { action }
 
 pure fn run() -> bool {
     var action = invert;
-    var remaining: .u8'builtin = 2;
+    var remaining: u8 = 2;
     while remaining > 0 {
         action = false match {
             _ and do {
@@ -258,7 +258,7 @@ fn example() -> bool {
 具体 trait 调用可以根据已选实现的主体取得默认计算所需的行为证据，即使接口声明了程序前置／后置条件。选择实现仅用于分析行为，原始接口调用仍承担完整契约。例如：
 
 ```flurry
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 trait Next {
     fn next(value: Byte) -> Byte where requires value < 255;
 }
@@ -314,11 +314,11 @@ test {
 方法可以同时捕获容器的值参数，并在普通参数表中接收 comptime Type 输入。调用约束使用各自声明的参数种类；捕获的布尔值不会因为与 Type 实参一起替换而变成类型。
 
 ```flurry
-typealias Type = .Type'builtin;
 struct Tagged where enabled: bool {flag: bool}
 struct Holder where enabled: bool {
     pub fn keep(comptime T: Type, value: T) -> T
-        where requires T == Tagged<enabled> {
+        where requires T == Tagged<enabled>
+    {
         value
     }
 }

@@ -58,17 +58,20 @@ test {
 
 ~~~flurry
 pure comptime fn next_index(index: Integer) -> result: Integer
-where ensures result == index + 1 {
+where ensures result == index + 1
+{
     index + 1
 }
 
 pure comptime fn checked_index(index: Integer, length: Integer) -> Integer
-where requires 0 <= index and index < length {
+where requires 0 <= index and index < length
+{
     index
 }
 
 pure comptime fn next_checked_index(index: Integer, length: Integer) -> Integer
-where requires 0 <= index and index + 1 < length {
+where requires 0 <= index and index + 1 < length
+{
     let next = next_index(index);
     checked_index(next, length)
 }

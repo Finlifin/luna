@@ -141,26 +141,15 @@ query(key):
 
 对固定依赖图，失效传播可以按访问的节点和边计费；重新计算的求解与执行成本另计。源码变更、候选数及实例数会改变图规模，不以固定图复杂度承诺整个增量构建耗时。
 
-### 包级增量构建与并行编译（Package Snapshot / Sysroot Cache & Parallel Waves）
+### 包级增量构建、纯 FCU 查询与零拷贝 `.flimg` 持久化
 
-在不把 `elaboration::Checker` 一次性改写为函数级持久化查询前，编译器按**闭上游包快照 + DAG/SCC 并行波次**推进包级增量与并行构建：
+编译器已全面切换至纯 FCU 架构（`semantic_pool`、`body_ir`、`fcu`、`fcu_elab`、`fcu_verify`、`fcu_iir`），取代旧的 `elaboration::Checker`、`nir::Package` 与 `.flpkg` 手写编解码缓存：
 
 1. **闭上游分区与 Tarjan SCC 波次调度**：
-   - **闭上游分区**（`partition_closed_upstream`）：从入口包 `primary` 出发沿反向依赖边标记下游集合 `D`（包含 `primary` 及直接/间接依赖它的包）；其余包构成向上闭合集合 `B`（如 6 个 sysroot 内置包 `{builtin, std, meta, build, attrs, verification}` 或未改动的第三方/工作区依赖），`B` 中没有任何包依赖 `D`。
-   - **SCC 缩点与波次并行**（`schedule_package_waves`）：使用 Tarjan 强连通分量把存在相互可见环的包集合并（例如 6 个 sysroot 包组成一个闭环单元 `PackageUnit`），再按无环 DAG 拓扑分层为 `Wave 0, Wave 1, ...`。同一波次内彼此独立的 `PackageUnit` 可并发执行；前一轮波次任一单元失败即中止，不启动后续波次，保证并发调度下错误报告与输出顺序完全确定。
-2. **内容寻址快照键（Merkle `PackageSnapshotKey`）**：
-   - 使用确定性 SHA-256 对格式化版本、编译器二进制指纹、上游 SCC/包拓扑、各上游包的规范目录树与 `.fl` 原文（支持按包并行哈希并按规范顺序折叠，线程数变化不改变键字节）、外部绑定配置文件（如 `language-items.conf`）、目标平台 `TargetData`、仅过滤到上游包语义身份的 `build.mode` / `build.target` / `build.package_metadata`、协议选择器以及直接依赖单元的 Merkle 键共同摘要。
-   - 修改下游用户源码或仅更改用户包的 `build.mode` 不会使闭上游快照键失效；修改任一上游源码字节、新增/删除上游文件、更改目标平台、上游 `build.mode` 或编译器二进制本身会立即使对应上游快照键失效。
-3. **两级缓存与并行验证**：
-   - 进程内线程安全有界 LRU 缓存 `MemoryPackageCache` 与原子落盘 `.flpkg` 文件缓存 `DiskPackageCache`（含魔数 `FLPK`、版本、`ArtifactKind`、完整 256 位键校验、负载长度与 SHA-256 校验和，写入采用同目录临时文件 + 原子 rename；损坏/截断/版本不匹配时安全退回缓存未命中并重建）。
-   - `program_verification` 在 `flow` 与 `contracts` 阶段分别提供 `VerifiedUpstream` 增量跳过门禁（跳过已冻结上游函数体、impl 关联初始化程序与契约继承证明，同时保持完整上游签名、前提/后置条件对下游可见），并在 `flow::validate_machine_owners` 中支持多核确定性并行验证（`LUNA_JOBS` 控制并行度，始终按声明顺序返回首个诊断）。
-
-#### 当前实现分层状态
-
-- **已落地（Layer 1 & Layer 2）**：`program_verification` 增量上游跳过门禁与多核确定性并行 `flow` 验证；`luna::package_cache` 的 SHA-256 指纹引擎、并行目录/文件哈希、闭上游分区与 Tarjan SCC 并行波次调度器、两级 `.flpkg` / 内存快照缓存引擎。
-- **已落地（Layer 3A：源码加载/解析并行化 + `ParsedPackage` AST / `VerifiedUpstream` 跨进程增量缓存）**：
-  - `ast` 支持 `NodeKind::from_u32` 与 `Ast::rebase`，`package_cache` 提供带长度/结构/checksum 校验的 `ParsedPackage`（`.flpkg`，带字符串表重驻留与基于 `BytePos(1)` 的相对 span）及 `VerifiedUpstream` 跨进程证书编码。
-  - `luna` 驱动接入 `--cache-dir <path>`、`--no-cache`（及 `LUNA_NO_CACHE`）、`-j/--jobs <count>`（及 `LUNA_JOBS`），实现全包源码发现/读取并行化、无宏上游包两级 AST 快照复用、非宏文件多线程解析，以及 `contracts::inherit_incremental_skip_proofs` / `purity::validate_runtime_promises_incremental` / `flow::validate_machine_operations_with_jobs` 增量验证接线（已核验上游包跳过重证但完整保留继承契约、下游及动态生成定义仍全量检查）。
-- **已落地（Layer 3B-1：规范上游优先序 + 进程内 `ElaboratedBase` 函数体缓存）**：
-  - `luna::packages` 对非单文件 AST 请求按闭上游升序排列包并在 `HirQueryInput::prefix_files` / `ast_lowering` 中先于下游 lowering，保证闭上游声明身份跨下游增删保持不变；`elaboration` 在上游跳过闭上游-闭上游 formation 重复证明，并对无副作用上游函数体提供 `CachedUpstreamBodies` 复用（经 `global_elaborated_cache()` 按 `UpstreamKey` 存储，下游编辑后输出 NIR 与 `--no-cache` 逐字节一致）。
-- **待推进（Layer 3B-2：`.flpkg` `ResolvedBase` / `NirBase` 磁盘持久化）**：在 `luna::package_cache` 实现跨进程 `.flpkg` 符号表与 NIR 编解码，进一步在 CLI 冷启动场景跳过未改动上游 sysroot 的 `resolve` / `ast_lowering` / `elaboration`。
+   - **闭上游分区**（`partition_closed_upstream`）：从入口包 `primary` 出发沿反向依赖边标记下游集合 `D`；其余包构成向上闭合集合 `B`（如 6 个 sysroot 内置包或未改动的第三方/工作区依赖），`B` 中没有任何包依赖 `D`。
+   - **SCC 缩点与波次并行**（`schedule_package_waves`）：使用 Tarjan 强连通分量合并相互可见包环，按无环 DAG 拓扑分层并发执行；同一波次失败即中止，诊断与产物输出始终按规范声明顺序确定性重排。
+2. **内容寻址指纹与零拷贝 `.flimg` 镜像**：
+   - 使用确定性内容指纹汇总编译器版本、上游包拓扑、规范源码文本、外部绑定配置（`language-items.conf`）、目标平台 `TargetData`、过滤至本包语义身份的 `build.mode` / `build.target` / `build.package_metadata` 以及直接依赖摘要。
+   - 上游语义产物以 4KB 页对齐、内容寻址、原子 `rename` 落盘的只读 `.flimg` 镜像（`MappedFlimg`）零拷贝 `mmap` 挂载，支持 `--cache-dir <path>`、`--no-cache`（`LUNA_NO_CACHE`）与 `-j/--jobs <count>`（`LUNA_JOBS`）。
+3. **函数级单飞并发查询与 `DepGraph` 早停**：
+   - 每个 `AnalUnit`（声明签名、结构体布局、函数体 `UnitElab`、单函数 `FnVerify` 验证摘要 `FnVerificationSummary`）由 `UnitSlot` 单飞并发计算；修改函数体不改变其公开签名或验证摘要哈希时在 `DepGraph` 边界早停，跳过下游重算。详细规格见 [FCU 架构总览与实施路线](fcu-architecture/00-overview-and-roadmap.md)。

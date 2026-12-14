@@ -85,8 +85,8 @@ property -> id: expr
 #### 3. 当前实现现状
 
 - `library/attrs` 已提供 `^attrs.packed.byte` 与 `^attrs.packed.bit`（生成 `{ __flurry_packed_mode: .byte | .bit }`），`library/meta` 已提供 `Type.packed_mode() -> ?Symbol` 与 `Type.is_packed() -> bool`。
-- **字节级紧凑链路（`^attrs.packed.byte`）**：`elaboration` / `nir` / `comptime_interpretor` / `host/llvm` 已全面消费 `PackedMode::Byte`（兼容过渡键 `.packed`），支持字节级紧凑布局计算、禁止字段取对齐指针、LLVM `<{ ... }>` (`align 1`) 代码生成与读写回写。
-- **位级紧凑链路（`^attrs.packed.bit`）**：`elaboration` / `nir` / `materialization` / `program_verification` / `comptime_interpretor`（树解释器与字节码 VM）与 `host/llvm` 已全面消费 `PackedMode::Bit`，完成字段位可表示与 POD/`Drop`/环/指针校验、超过 256 位非致命编译警告（`[W_PACKED_BIT_WIDTH]`，按单态实例去重）、`s'bitvec` 与 safe/`unsafe` `bits.as(S)`、`BitVec<W>`/`iW` 降码、`bitvec_opt` 共享代数/CEGIS 合成管线（如 4 字节位打包反转合成 `bswap`）、非原子静态掩码 RMW 字段写回及常量全局求值。
+- **字节级紧凑链路（`^attrs.packed.byte`）**：`fcu_elab` / `comptime_vm` / `fcu_iir`（LLVM 后端）已全面消费 `PackedMode::Byte`，支持字节级紧凑布局计算、禁止字段取对齐指针、LLVM `<{ ... }>` (`align 1`) 代码生成与读写回写。
+- **位级紧凑链路（`^attrs.packed.bit`）**：`fcu_elab` / `fcu_verify` / `comptime_vm` 与 `fcu_iir`（LLVM 后端）已全面消费 `PackedMode::Bit`，完成字段位可表示与 POD/`Drop`/环/指针校验、超过 256 位非致命编译警告（`[W_PACKED_BIT_WIDTH]`，按单态实例去重）、`s'bitvec` 与 safe/`unsafe` `bits.as(S)`、`BitVec<W>`/`iW` 降码、`bitvec_opt` 共享代数/CEGIS 合成管线（如 4 字节位打包反转合成 `bswap`）、非原子静态掩码 RMW 字段写回及常量全局求值。
 
 ## 常见示例
 

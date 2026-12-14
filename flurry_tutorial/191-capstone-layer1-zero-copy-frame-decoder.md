@@ -13,7 +13,7 @@
 | Layer 9 (199): 全链路确定性混沌测试 (template test + 虚拟效应故障注入)         |
 | Layer 8 (198): 声明式配置与热插拔插件 (derive fn + dyn Trait + 扩展调用)      |
 | Layer 7 (197): 多通道实时指标协同 (atomic STM 事务 + P3~P5 纯度守卫)          |
-| Layer 6 (196): 容错异步流水线编排 (#Async + ^direct_passing + 前后置 catch)   |
+| Layer 6 (196): 容错异步流水线编排 (#Async + ^attrs.effects.direct_passing + 前后置 catch)   |
 | Layer 5 (195): 硬件加速管线投射 (^attrs.compilation.intrinsic_enum + ^cuda.global) |
 | Layer 4 (194): 编译期滤波器代码生成 (2LTT + CMTT 单孔链式展开 FIR 卷积)        |
 | Layer 3 (193): 队列分离性与无溢出证明 (verified fn + outcomes 读写视图证明)    |
@@ -60,9 +60,9 @@ if (buf[0] & 0x80) == 0 {
 
 ---
 
-## 二、 第一步：用跨元素 BitVec 模式定义 `.dst true` 帧枚举
+## 二、 第一步：用跨元素 BitVec 模式定义 `^attrs.layout.dst` 帧枚举
 
-在第 184 篇与第 189 篇中我们学过，Flurry 的 `enum` 支持 `.base_type`、`.discrete_tag` 与 `.dst`（动态大小变体）配置，允许直接在变体定义中写出**跨底层数组元素的二进制位级模式（Cross-Element BitVec Pattern）**。
+在第 184 篇与第 189 篇中我们学过，Flurry 的 `enum` 支持 `^attrs.layout.base_type(...)`、`^attrs.layout.discrete_tag` 与 `^attrs.layout.dst`（动态大小变体）配置，允许直接在变体定义中写出**跨底层数组元素的二进制位级模式（Cross-Element BitVec Pattern）**。
 
 让我们直接把 Orion 协议的位布局翻译成 `OrionWireFrame` 类型定义：
 
@@ -87,11 +87,10 @@ if (buf[0] & 0x80) == 0 {
 
 ```flurry
 -- 定义 Orion 协议层的零拷贝跨字节电报帧
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+^attrs.layout.dst
 enum OrionWireFrame {
-    .base_type u8,
-    .discrete_tag true,
-    .dst true,
-
     -- 1 字节紧凑帧：1 + 3 + 4 = 8 bits (恰好 1 个 u8)
     compact: 0b0(channel: BitVec<3>) (delta_sample: BitVec<4>),
 
@@ -109,19 +108,19 @@ enum OrionWireFrame {
 ```
 
 注意这段声明背后的三道编译期铁闸：
-1. **元素边界宽度对齐**：因为 `.base_type` 是 `u8`（8 位），每个空格分隔的位段组（或连续位段）总宽度必须是 8 的整数倍。比如 `compact` 是 `1 + 3 + 4 = 8`，`extended` 的三个字节分别是 `2 + 6 = 8`、`2 + 6 = 8`、`8 = 8`。
-2. **离散标签合法性（`.discrete_tag true`）**：`extended` 不仅在 Byte 0 的头部有固定位 `10`，还在 Byte 1 的头部嵌入了同步校验位 `10`。开启 `.discrete_tag true` 后，编译器会自动将分散在不同字节位置的固定位合并为联合判别掩码。
-3. **动态大小变体（`.dst true`）**：三个变体分别占据 1、3、2 个 `u8` 元素。开启 `.dst true` 后，编译器知道该枚举的不同分支拥有不同的字节长度，只允许通过引用/切片视图或模式匹配安全地访问它。
+1. **元素边界宽度对齐**：因为 `^attrs.layout.base_type(...)` 是 `u8`（8 位），每个空格分隔的位段组（或连续位段）总宽度必须是 8 的整数倍。比如 `compact` 是 `1 + 3 + 4 = 8`，`extended` 的三个字节分别是 `2 + 6 = 8`、`2 + 6 = 8`、`8 = 8`。
+2. **离散标签合法性（`^attrs.layout.discrete_tag`）**：`extended` 不仅在 Byte 0 的头部有固定位 `10`，还在 Byte 1 的头部嵌入了同步校验位 `10`。开启 `^attrs.layout.discrete_tag` 后，编译器会自动将分散在不同字节位置的固定位合并为联合判别掩码。
+3. **动态大小变体（`^attrs.layout.dst`）**：三个变体分别占据 1、3、2 个 `u8` 元素。开启 `^attrs.layout.dst` 后，编译器知道该枚举的不同分支拥有不同的字节长度，只允许通过引用/切片视图或模式匹配安全地访问它。
 
 ### 编译器如何拦截位宽算错的协议定义？（负向示例）
 
-如果协议工程师偶有疏忽把 `compact` 的 `delta_sample` 写成了 `BitVec<5>`（导致总位宽变成 `1 + 3 + 5 = 9` bits，无法对齐 `.base_type u8`），会发生什么？
+如果协议工程师偶有疏忽把 `compact` 的 `delta_sample` 写成了 `BitVec<5>`（导致总位宽变成 `1 + 3 + 5 = 9` bits，无法对齐 `^attrs.layout.base_type(u8)`），会发生什么？
 
 ```flurry
--- ❌ 负例：位段总宽度无法对齐 .base_type u8
+-- ❌ 负例：位段总宽度无法对齐 ^attrs.layout.base_type(u8)
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
 enum BrokenWireFrame {
-    .base_type u8,
-    .discrete_tag true,
     -- 编译错误：enum pattern width differs from the whole representation (1 + 3 + 5 = 9 != 8)
     compact: 0b0(channel: BitVec<3>) (delta_sample: BitVec<5>),
 }
@@ -164,10 +163,10 @@ test calibration_gain_decode {
 进一步地，我们可以用自定义 `case` 模式视图把底层 `OrionWireFrame` 归一化为领域事件 `DecodedSample`：
 
 ```flurry
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+^attrs.layout.dst
 enum OrionWireFrame {
-    .base_type u8,
-    .discrete_tag true,
-    .dst true,
     compact: 0b0(channel: BitVec<3>) (delta_sample: BitVec<4>),
     extended: 0b10(channel: BitVec<6>) 10(sample_hi: BitVec<6>) (sample_lo: BitVec<8>),
     beacon: 0b110(urgent: BitVec<1>) (subsystem: BitVec<4>) (status_code: BitVec<8>),
@@ -284,7 +283,7 @@ fn bad_remap_width(raw_byte: *u8, wide_ch: BitVec<4>) {
 ## 五、 本层通关小结与下一层预告
 
 在这一篇中，我们为 **Orion 信号处理引擎** 铸造了稳健可靠的第一层——**协议解码层（Layer 1）**：
-- 用 `.base_type u8`、`.discrete_tag true` 与 `.dst true` 的 `OrionWireFrame` 枚举，将跨字节紧凑位协议直接声明为受编译器宽度校验的一等类型；
+- 用 `^attrs.layout.base_type(u8)`、`^attrs.layout.discrete_tag` 与 `^attrs.layout.dst` 的 `OrionWireFrame` 枚举，将跨字节紧凑位协议直接声明为受编译器宽度校验的一等类型；
 - 用 `'bitvec` 视图、`.as(T)` 与 `case NormalizedSample` 模式视图，消除了全凭心算的移位掩码；
 - 用可验证宽度的 `BitVec` 位置切片写回，实现了零拷贝的帧头通道重映射。
 

@@ -149,8 +149,14 @@ test {
 ### 条件 `outcomes` 与 `Vec` 的扩容/清空区分
 
 ~~~flurry
-impl Vec<T> where T {
-    pub fn push(*self, value: T) -> !AllocErr void
+impl Vec<T, .A = A, .allocator = allocator>
+where
+    T,
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- std.mem.Allocator,
+    quote .allocator: lift *A = std.mem.DefaultAllocator.default,
+{
+    pub fn push(*self, value: T) -> !std.mem.DecideAllocErr(allocator) void
     where outcomes
         case:within_cap self.length() < self.capacity() =>
             modify(self) and write(self.at_view(self.length())),
@@ -706,14 +712,15 @@ fn select(a: *bool, b: *bool) -> *bool {
 
 
 ```flurry
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 fn choose(flag: bool, p: *Byte, q: *Byte) -> *Byte {
     if flag { p } else { q }
 }
 
 fn read(flag: bool, p: *Byte, q: *Byte) -> Byte
-where requires p.* <= 250 and q.* <= 252 {
+where requires p.* <= 250 and q.* <= 252
+{
     let selected = choose(flag, p, q);
     selected.* + 3
 }
@@ -730,7 +737,8 @@ fn select_link(flag: bool, links: Links) -> *Byte {
 }
 
 fn read_links(flag: bool, p: *Byte, q: *Byte) -> Byte
-where requires p.* <= 250 and q.* <= 252 {
+where requires p.* <= 250 and q.* <= 252
+{
     let links = Links { p: p, q: q };
     select_link(flag, links).* + 3
 }
@@ -781,7 +789,8 @@ fn loop_read(flag: bool) -> Byte {
 
 ```flurry
 fn read_selected(flag: bool, links: Links) -> Byte
-where requires links.p.* <= 250 and links.q.* <= 252 {
+where requires links.p.* <= 250 and links.q.* <= 252
+{
     select_link(flag, links).* + 3
 }
 ```
@@ -793,7 +802,8 @@ where requires links.p.* <= 250 and links.q.* <= 252 {
 
 ```flurry
 fn read_mixed(flag: bool, p: *Byte) -> Byte
-where requires p.* <= 252 {
+where requires p.* <= 252
+{
     let local: Byte = 10;
     let selected = choose(flag, local.ref, p);
     selected.* + 3
@@ -866,7 +876,8 @@ fn use_loaded(slot: **Byte) -> Byte {
 
 ```flurry
 fn difference(first: **Byte, second: **Byte) -> Byte
-    where requires first.*.* <= second.*.* {
+    where requires first.*.* <= second.*.*
+{
     second.*.* - first.*.*
 }
 
@@ -885,7 +896,8 @@ fn checked_difference(first: **Byte, second: **Byte) -> Byte {
 
 ```flurry
 fn read_default(source: **Byte, .slot: **Byte = source) -> Byte
-    where requires slot.*.* <= 252 {
+    where requires slot.*.* <= 252
+{
     slot.*.* + 3
 }
 ```
@@ -899,7 +911,8 @@ fn read_default(source: **Byte, .slot: **Byte = source) -> Byte
 
 ```flurry
 fn read_indirect(slot: **Byte) -> result: Byte
-    where ensures result == slot.*.* {
+    where ensures result == slot.*.*
+{
     slot.*.*
 }
 
@@ -918,7 +931,8 @@ fn checked_read(slot: **Byte) -> Byte {
 
 ```flurry
 fn read_loaded(slot: **Byte, .pointer: *Byte = slot.*) -> Byte
-    where requires pointer.* <= 252 {
+    where requires pointer.* <= 252
+{
     pointer.* + 3
 }
 ```
@@ -932,7 +946,8 @@ fn read_loaded(slot: **Byte, .pointer: *Byte = slot.*) -> Byte
 fn load_pointer(slot: **Byte) -> *Byte { slot.* }
 
 fn read_via_helper(slot: **Byte, .pointer: *Byte = load_pointer(slot)) -> Byte
-    where requires pointer.* <= 252 {
+    where requires pointer.* <= 252
+{
     pointer.* + 3
 }
 ```
@@ -976,7 +991,7 @@ fn read_via_helper(slot: **Byte, .pointer: *Byte = load_pointer(slot)) -> Byte
 只读默认实参也可沿这些稳定槽取得来源，并把结果传给后续默认实参。例如：
 
 ```flurry
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 fn write(slot: **Byte, .target: *Byte = slot.*) {
     target.* = 255;
