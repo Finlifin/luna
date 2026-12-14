@@ -289,6 +289,6 @@ where
             error _ => return error JsonErr.OutOfMemory,
         };
         self.encode_node_to(self.root.*, buf.ref)!;
-        unsafe { String.from_utf8_unchecked(buf) }
+        unsafe { String.from_utf8_vec_unchecked(buf) }
     }
 }

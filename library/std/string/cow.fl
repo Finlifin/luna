@@ -113,11 +113,9 @@ where
     fn to_owned_string_alloc(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
         let len = self.raw_len.*;
         return String<.A = A, .allocator = alloc>.new() while len == 0;
-        var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(len)!;
         unsafe {
-            builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), self.raw_addr.*, len);
-            buf.set_len(len);
-            String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf)
+            let slice = Slice<u8>.from_raw_parts(self.raw_addr.*, len);
+            String<.A = A, .allocator = alloc>.try_from_utf8_unchecked(slice)
         }
     }
 

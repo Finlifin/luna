@@ -378,7 +378,7 @@ where
         error _ => return error JsonErr.OutOfMemory,
     };
     value.encode_json(buf.ref)!;
-    unsafe { String.from_utf8_unchecked(buf) }
+    unsafe { String.from_utf8_vec_unchecked(buf) }
 }
 
 -- ============================================================================

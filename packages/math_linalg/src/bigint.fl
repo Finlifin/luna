@@ -364,7 +364,7 @@ where
             let chunk = chunks.ref.get(ci) match { v? => v, null => 0u32 };
             push_u32_decimal(chunk, ci != num_chunks.wrapping_sub(1usize), bytes.ref)!;
         }
-        unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(bytes) }
+        unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(bytes) }
     }
 }
 

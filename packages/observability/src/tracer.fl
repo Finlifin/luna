@@ -276,7 +276,7 @@ where
     pub fn to_tree_string(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
         var buf = Vec<u8, .A = A, .allocator = alloc>.new();
         self.format_tree_buf(buf.ref)!;
-        String<.A = A, .allocator = alloc>.from_utf8(buf)! {
+        String<.A = A, .allocator = alloc>.from_utf8_vec(buf)! {
             _ => error AllocErr.InvalidLayout,
         }
     }

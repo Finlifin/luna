@@ -594,7 +594,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let raw = percent_decode_bytes<.A = A, .allocator = allocator>(input, .plus_as_space = plus_as_space)!;
-    String<.A = A, .allocator = allocator>.from_utf8(raw)! {
+    String<.A = A, .allocator = allocator>.from_utf8_vec(raw)! {
         _ => error WireErr.InvalidUri,
     }
 }

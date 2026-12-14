@@ -190,7 +190,7 @@ test neo_streaming_derive_json_encode_decode_and_arena {
     var arena = ArenaAllocator.new();
     var out = Vec<u8, .A = ArenaAllocator, .allocator = arena.ref>.new();
     to_json_vec(parsed.ref, out.ref)! { _ => fail() };
-    let encoded = unsafe { String<.A = ArenaAllocator, .allocator = arena.ref>.from_utf8_unchecked(out) };
+    let encoded = unsafe { String<.A = ArenaAllocator, .allocator = arena.ref>.from_utf8_vec_unchecked(out) };
     expect(encoded.as_str() == "{\"id\":7,\"ok\":true,\"tag\":null,\"metrics\":[{\"name\":\"rps\",\"value\":42}]}");
 
     -- Missing required field fails cleanly with `JsonErr.MissingField`

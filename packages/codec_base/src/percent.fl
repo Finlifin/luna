@@ -124,7 +124,7 @@ where
 {
     var buf = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(input.len())!;
     write_percent(input, buf.ref, uppercase, space_as_plus)!;
-    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
+    unsafe { String<.A = A, .allocator = allocator>.from_utf8_vec_unchecked(buf) }
 }
 
 pub fn encode_percent(

@@ -337,7 +337,7 @@ impl JsonReader {
             json_string_byte(b) match {
                 .dquote => {
                     self.cur.* = unsafe { p.padding_add(1usize) }
-                    return unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
+                    return unsafe { String<.A = A, .allocator = allocator>.from_utf8_vec_unchecked(buf) }
                 },
                 .ctrl_0x { lo: _ } or .ctrl_1x { lo: _ } => {
                     return error JsonErr.ControlCharInString;

@@ -409,12 +409,8 @@ where
                     builtin.mem.raw_read(u8, builtin.math.wrapping_add(name_start, 1))
                 } == 46;
             if not is_dot and not is_dotdot and name_len > 0 {
-                var raw_bytes = Vec<u8, .A = A, .allocator = allocator>.with_capacity(name_len)!;
-                unsafe {
-                    builtin.mem.copy_bytes_nonoverlapping(raw_bytes.as_addr(), name_start, name_len);
-                    raw_bytes.set_len(name_len);
-                }
-                let entry_name = String<.A = A, .allocator = allocator>.try_from_utf8_lossy(raw_bytes)!;
+                let raw_slice = unsafe { Slice<u8>.from_raw_parts(name_start, name_len) };
+                let entry_name = String<.A = A, .allocator = allocator>.try_from_utf8_lossy(raw_slice)!;
                 entries.push(DirEntry<.A = A, .allocator = allocator> {
                     name: entry_name,
                     raw_ino: d_ino,

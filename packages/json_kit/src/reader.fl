@@ -677,11 +677,11 @@ where
     }
 
     if done {
-        return unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
+        return unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf) }
     }
 
     read_string_escaped_tail<A, alloc>(reader, buf.ref, out_len, p, e)!;
-    unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
+    unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf) }
 }
 
 impl JsonRawReader {
@@ -1010,7 +1010,7 @@ impl JsonRawReader {
                     builtin.mem.copy_nonoverlapping(start, buf.as_ptr(), first_clean);
                 }
                 buf.set_len(first_clean);
-                return String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf);
+                return String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf);
             }
         }
         return error DeserializeErr.SyntaxError while b < 32;

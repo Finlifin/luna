@@ -181,7 +181,7 @@ where
         let cap = self.records.len().saturating_mul(96usize).saturating_add(64usize);
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(cap)!;
         self.format_jsonl_buf(buf.ref)!;
-        String<.A = A, .allocator = alloc>.from_utf8(buf)! {
+        String<.A = A, .allocator = alloc>.from_utf8_vec(buf)! {
             _ => error AllocErr.InvalidLayout,
         }
     }
@@ -205,7 +205,7 @@ where
         let cap = self.records.len().saturating_mul(64usize).saturating_add(64usize);
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(cap)!;
         self.format_logfmt_buf(buf.ref)!;
-        String<.A = A, .allocator = alloc>.from_utf8(buf)! {
+        String<.A = A, .allocator = alloc>.from_utf8_vec(buf)! {
             _ => error AllocErr.InvalidLayout,
         }
     }

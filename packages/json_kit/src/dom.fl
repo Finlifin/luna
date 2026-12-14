@@ -2167,7 +2167,7 @@ where
         } else {
             self.emit_into(buf.ref, .pretty = pretty, .indent = indent)!;
         }
-        unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
+        unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf) }
     }
 
     pub fn to_json_string(
@@ -6979,7 +6979,7 @@ where
         slab.set_len(res.slab_len);
     }
     let has_pad64 = slab.capacity().wrapping_sub(res.slab_len) >= 64usize;
-    let string_slab = unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(slab) }
+    let string_slab = unsafe { String<.A = A, .allocator = allocator>.from_utf8_vec_unchecked(slab) }
 
     JsonDoc<.A = A, .allocator = allocator> {
         nodes: nodes,
@@ -7408,7 +7408,7 @@ where
         } else {
             self.write_node_compact(self.root.*, raw.ref)!;
         }
-        unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(raw) }
+        unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(raw) }
     }
 
     pub fn to_compact_json_string(*self) -> !DecideAllocErr(alloc) !SerializeErr String<.A = A, .allocator = alloc> {
@@ -7683,7 +7683,7 @@ where
         entries.set_len(res.entries_len);
         items.set_len(res.items_len);
     }
-    let slab_str = unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(unescape_slab) }
+    let slab_str = unsafe { String<.A = A, .allocator = allocator>.from_utf8_vec_unchecked(unescape_slab) }
     JsonBorrowedDoc<.A = A, .allocator = allocator> {
         input_base: base,
         input_len: unsafe { end.byte_diff(base) },

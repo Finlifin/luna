@@ -342,7 +342,7 @@ where
 {
     var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(256usize)!;
     render_help_into_vec(cmd_spec, buf.ref, node_idx)!;
-    String<.A = A, .allocator = alloc>.from_utf8(buf)! {
+    String<.A = A, .allocator = alloc>.from_utf8_vec(buf)! {
         _ => builtin.control.runtime_abort(),
     }
 }

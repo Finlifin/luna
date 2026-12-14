@@ -136,7 +136,7 @@ where
 {
     var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
     write_fmt_tuple(bytes.ref, format, varargs)!;
-    String<.A = A, .allocator = allocator>.try_from_utf8_lossy(bytes)
+    String<.A = A, .allocator = allocator>.try_from_utf8_vec_lossy(bytes)
 }
 
 pub fn format_into(target: *String<.A = A, .allocator = a>, comptime format: str, ...varargs: defer Parse(format)) -> !AllocErr void
@@ -189,5 +189,5 @@ where
 {
     var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
     value.write_debug(bytes.ref)!;
-    String<.A = A, .allocator = allocator>.try_from_utf8_lossy(bytes)
+    String<.A = A, .allocator = allocator>.try_from_utf8_vec_lossy(bytes)
 }
