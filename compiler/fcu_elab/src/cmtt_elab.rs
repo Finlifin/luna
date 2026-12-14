@@ -176,11 +176,17 @@ pub fn elaborate_code_quote(
             slot.name,
         ));
         debug_assert_eq!(body_idx, tbl_idx);
+        let in_loop = elab.control.iter().any(|c| c.is_loop);
         let outer_extra = elab.locals.extra(LocalIdx(outer_idx as u32)).cloned();
-        let has_ct_or_code = outer_extra
-            .as_ref()
-            .is_some_and(|ex| ex.comptime_const_val.is_some() || ex.code_handle.is_some());
-        if let Some(ex) = outer_extra {
+        let has_ct_or_code = !in_loop
+            && outer_extra
+                .as_ref()
+                .is_some_and(|ex| ex.comptime_const_val.is_some() || ex.code_handle.is_some());
+        if let Some(mut ex) = outer_extra {
+            if in_loop {
+                ex.code_handle = None;
+                ex.comptime_const_val = None;
+            }
             *frag_locals.extra_mut(tbl_idx) = ex;
         }
         if outer_idx < bridge_runtime_local_limit
@@ -869,12 +875,55 @@ pub fn eval_code_producing_comptime_call(
     elab.modal = prev_modal;
 
     let (ret_expr, ret_ty) = body_res?;
-    let Some(res_handle) = resolve_expr_code_handle_in(
+    let static_handle = resolve_expr_code_handle_in(
         &callee_builder,
         &callee_locals,
         &callee_expr_handles,
         ret_expr,
-    ) else {
+    );
+
+    // Execute the elaborated `comptime fn` body in `ComptimeVm` when concrete comptime
+    // arguments / CMTT code handles are available so loops, branches, captured comptime locals,
+    // and nested splices (`while ... { code = '(... ~<previous>) }`) evaluate dynamically.
+    let vm_args: Option<Vec<comptime_vm::ComptimeVal>> = if pre_args.len() == fn_sig.params.len() {
+        arg_handles
+            .iter()
+            .zip(arg_ct_vals.iter())
+            .map(|(h, ct)| {
+                if let Some(handle) = h {
+                    Some(comptime_vm::ComptimeVal::code(*handle))
+                } else {
+                    ct.map(comptime_vm::ComptimeVal::term)
+                }
+            })
+            .collect()
+    } else {
+        None
+    };
+
+    let vm_res_handle = if let Some(args_v) = vm_args {
+        let callee_ir = Arc::new(callee_builder.finish(ret_expr));
+        let mut host = FcuComptimeHost::with_services(elab.pt, exec, &exec.comptime_services);
+        let mut diags = Vec::new();
+        let mut vm = comptime_vm::ComptimeVm::new(
+            &mut host,
+            elab.unit,
+            comptime_vm::VmBudget::default(),
+            &mut elab.staged_synth,
+            &mut diags,
+        );
+        std::mem::swap(&mut vm.code_store, &mut elab.code_store);
+        let eval_res = vm.eval_body_val(&callee_ir, &args_v);
+        std::mem::swap(&mut vm.code_store, &mut elab.code_store);
+        match eval_res {
+            Ok(val) => val.as_code(),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let Some(res_handle) = vm_res_handle.or(static_handle) else {
         return Ok(None);
     };
 

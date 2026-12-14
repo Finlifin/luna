@@ -3304,7 +3304,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .ok_or_else(|| {
                         VmError::CmttError(format!("invalid quote fragment index {}", fragment.0))
                     })?;
-                self.materialize_captured_comptime_locals(&mut frag)?;
+                self.materialize_captured_comptime_locals(body, &mut frag)?;
                 validate_runtime_interface(self.host, self.staged_synth, &frag)?;
                 let handle = self.code_store.insert_expr(Arc::new(frag));
                 Ok(EvalFlow::Value(VmVal::code(handle)))
@@ -3325,17 +3325,54 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
     }
 
-    /// Bake live captured comptime locals from the active VM frame into a quoted `BodyFragment`
-    /// so cross-stage `Splice` values (`let name = implicit_caller(caller); '( name )`,
-    /// `'( computed_struct )`, etc.) remain closed and self-contained when spliced at the call site.
+    /// Bake live captured comptime locals and nested code splices from the active VM frame into a
+    /// quoted `BodyFragment` so cross-stage values (`let name = implicit_caller(caller); '( name )`,
+    /// loop-chained `'(if ... { tgt } else { ~<previous> })`, etc.) remain closed and
+    /// self-contained when spliced at the call site.
     fn materialize_captured_comptime_locals(
         &mut self,
+        enclosing_body: &BodyIr,
         frag: &mut body_ir::BodyFragment,
     ) -> VmResult<()> {
         let Some(frame) = self.frames.last() else {
             return Ok(());
         };
         let frame_locals = frame.locals.clone();
+
+        // Map mirrored fragment local indices back to their exact outer `enclosing_body` indices.
+        // `elaborate_code_quote` pushes `frag.context` entries first, then mirrors every
+        // non-shadowed outer local in order.
+        let mut ctx_names: rustc_hash::FxHashSet<SymId> = rustc_hash::FxHashSet::default();
+        for c in frag.context.iter() {
+            if let Some(name) = frag
+                .ir
+                .locals
+                .get(c.local.index())
+                .and_then(|m| m.name.get())
+            {
+                ctx_names.insert(name);
+            }
+        }
+        let mut frag_to_outer: rustc_hash::FxHashMap<LocalIdx, LocalIdx> =
+            rustc_hash::FxHashMap::default();
+        let mut next_frag_idx = frag.context.len();
+        for (outer_idx, outer_meta) in enclosing_body.locals.iter().enumerate() {
+            let shadowed = outer_meta
+                .name
+                .get()
+                .is_some_and(|s| ctx_names.contains(&s));
+            if shadowed {
+                continue;
+            }
+            if next_frag_idx < frag.ir.locals.len() {
+                frag_to_outer.insert(
+                    LocalIdx(next_frag_idx as u32),
+                    LocalIdx(outer_idx as u32),
+                );
+                next_frag_idx += 1;
+            }
+        }
+
         let mut defined: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
         for p in frag.ports.iter() {
             defined.insert(p.fragment_local.0);
@@ -3354,6 +3391,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
         }
         let mut used: SmallVec<[LocalIdx; 8]> = SmallVec::new();
+        let mut nested_splice_sites: SmallVec<[(ExprId, ExprId, LocalIdx, Vec<(SymId, LocalIdx)>); 4]> =
+            SmallVec::new();
         for raw in 0..frag.ir.ops.len() {
             let eid = ExprId(raw as u32);
             match frag.ir.expr_view(eid) {
@@ -3365,6 +3404,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         defined.insert(p.0);
                     }
                 }
+                ExprView::SpliceExpr { code, ports } => {
+                    if let ExprView::Local(code_loc) = frag.ir.expr_view(code) {
+                        let explicit_ports: Vec<(SymId, LocalIdx)> =
+                            ports.iter().map(|pb| (pb.port, pb.local)).collect();
+                        nested_splice_sites.push((eid, code, code_loc, explicit_ports));
+                    }
+                }
                 ExprView::Local(loc) => {
                     if !used.contains(&loc) {
                         used.push(loc);
@@ -3373,23 +3419,59 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 _ => {}
             }
         }
+
+        let resolve_outer_val = |vm: &mut Self, frag_loc: LocalIdx| -> VmResult<Option<ComptimeVal>> {
+            let outer_loc = frag_to_outer.get(&frag_loc).copied().unwrap_or(frag_loc);
+            let Some(&binding) = frame_locals.get(outer_loc.index()) else {
+                return Ok(None);
+            };
+            let raw_val = match binding {
+                LocalBinding::Val(v) => v,
+                LocalBinding::Cell(c) => vm.slots.read_cell_val(c, outer_loc)?,
+            };
+            if raw_val.is_uninit() {
+                return Ok(None);
+            }
+            let val = vm.materialize_val(raw_val)?;
+            if val.is_uninit() {
+                return Ok(None);
+            }
+            Ok(Some(val))
+        };
+
+        let mut resolved_nested: Vec<(ExprId, ExprId, Arc<body_ir::BodyFragment>, Vec<(SymId, LocalIdx)>)> =
+            Vec::new();
+        for (splice_eid, code_eid, code_loc, explicit_ports) in nested_splice_sites {
+            if defined.contains(&code_loc.0) {
+                continue;
+            }
+            let Some(val) = resolve_outer_val(self, code_loc)? else {
+                continue;
+            };
+            let Some(handle) = val.as_code() else {
+                continue;
+            };
+            let inner_frag = Arc::clone(self.code_store.get_expr(handle)?);
+            let mut inner_ports = explicit_ports;
+            for ip in inner_frag.ports.iter() {
+                if !inner_ports.iter().any(|&(s, _)| s == ip.name) {
+                    if let Some(op) = frag.ports.iter().find(|p| p.name == ip.name) {
+                        inner_ports.push((ip.name, op.fragment_local));
+                    }
+                }
+            }
+            resolved_nested.push((splice_eid, code_eid, inner_frag, inner_ports));
+        }
+
         let mut captured: SmallVec<[(LocalIdx, TermId, TypeRef); 8]> = SmallVec::new();
         for loc in used {
             if defined.contains(&loc.0) {
                 continue;
             }
-            let Some(&binding) = frame_locals.get(loc.index()) else {
+            let Some(val) = resolve_outer_val(self, loc)? else {
                 continue;
             };
-            let raw_val = match binding {
-                LocalBinding::Val(v) => v,
-                LocalBinding::Cell(c) => self.slots.read_cell_val(c, loc)?,
-            };
-            if raw_val.is_uninit() {
-                continue;
-            }
-            let val = self.materialize_val(raw_val)?;
-            if val.is_uninit() || val.as_code().is_some() {
+            if val.as_code().is_some() {
                 continue;
             }
             let Ok(term) = self.freeze_to_term(val, FreezeMode::MaterializeClosed) else {
@@ -3403,7 +3485,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
             captured.push((loc, term, cap_ty));
         }
-        if captured.is_empty() {
+        if captured.is_empty() && resolved_nested.is_empty() {
             return Ok(());
         }
         let span = frag.ir.header.body_span;
@@ -3422,16 +3504,80 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             span,
         );
         let tid = self.host.tid();
-        if let ExprView::Local(root_loc) = frag.ir.expr_view(frag.ir.root)
+        if resolved_nested.is_empty()
+            && let ExprView::Local(root_loc) = frag.ir.expr_view(frag.ir.root)
             && let Some(&(_, term, _)) = captured.iter().find(|&&(l, _, _)| l == root_loc)
         {
             let e = emit_term_into_builder(&mut builder, self.pool(), term, frag.result_ty, span);
             frag.ir = builder.finish(e);
             return Ok(());
         }
+
+        // Preserve original fragment context/port locals first so `frag.ports` and `frag.context`
+        // keep stable, valid `LocalIdx`s after materialization!
+        let mut port_args: SmallVec<[(SymId, LocalIdx); 8]> = SmallVec::new();
+        let mut new_ctx_entries: Vec<body_ir::FragmentContextEntry> =
+            Vec::with_capacity(frag.context.len());
+        let mut new_port_entries: Vec<body_ir::FragmentPortEntry> =
+            Vec::with_capacity(frag.ports.len());
+        let mut old_to_new_port: rustc_hash::FxHashMap<LocalIdx, LocalIdx> =
+            rustc_hash::FxHashMap::default();
+        for p in frag.ports.iter() {
+            let new_loc = if let Some(&existing) = old_to_new_port.get(&p.fragment_local) {
+                existing
+            } else {
+                let meta = frag
+                    .ir
+                    .locals
+                    .get(p.fragment_local.index())
+                    .copied()
+                    .unwrap_or_else(|| {
+                        body_ir::LocalMeta::new(
+                            TypeRef::from_closed(TermId::ANY_TYPE),
+                            fcu::OptSymId::some(p.name),
+                            body_ir::LocalFlags::empty(),
+                            0,
+                        )
+                    });
+                let nl = builder.push_local(meta);
+                old_to_new_port.insert(p.fragment_local, nl);
+                nl
+            };
+            port_args.push((p.name, new_loc));
+            new_port_entries.push(body_ir::FragmentPortEntry {
+                name: p.name,
+                fragment_local: new_loc,
+                default_caller_local: p.default_caller_local,
+            });
+        }
+        for c in frag.context.iter() {
+            let new_loc = old_to_new_port
+                .get(&c.local)
+                .copied()
+                .unwrap_or_else(|| {
+                    let meta = frag
+                        .ir
+                        .locals
+                        .get(c.local.index())
+                        .copied()
+                        .unwrap_or_else(|| {
+                            body_ir::LocalMeta::new(
+                                c.ty,
+                                fcu::OptSymId::NONE,
+                                body_ir::LocalFlags::empty(),
+                                0,
+                            )
+                        });
+                    builder.push_local(meta)
+                });
+            new_ctx_entries.push(body_ir::FragmentContextEntry {
+                local: new_loc,
+                ty: c.ty,
+            });
+        }
+
         let mut preamble: SmallVec<[ExprId; 8]> = SmallVec::new();
         let mut extra_ports: Vec<body_ir::FragmentPortEntry> = frag.ports.to_vec();
-        let mut port_args: SmallVec<[(SymId, LocalIdx); 8]> = SmallVec::new();
         for (i, &(cap_loc, term, cap_ty)) in captured.iter().enumerate() {
             let sym = self
                 .pool()
@@ -3459,8 +3605,20 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             ports: extra_ports.into_boxed_slice(),
             ir: frag.ir.clone(),
         };
-        let spliced_root = builder.splice_fragment(&tmp_frag, &port_args, span);
-        let final_root = builder.emit_block(&preamble, spliced_root, frag.result_ty, span);
+        let nested_refs: Vec<(ExprId, ExprId, &body_ir::BodyFragment, Vec<(SymId, LocalIdx)>)> =
+            resolved_nested
+                .iter()
+                .map(|(se, ce, f, ps)| (*se, *ce, f.as_ref(), ps.clone()))
+                .collect();
+        let spliced_root =
+            builder.splice_fragment_with_nested_splices(&tmp_frag, &port_args, &nested_refs, span);
+        let final_root = if preamble.is_empty() {
+            spliced_root
+        } else {
+            builder.emit_block(&preamble, spliced_root, frag.result_ty, span)
+        };
+        frag.context = new_ctx_entries.into_boxed_slice();
+        frag.ports = new_port_entries.into_boxed_slice();
         frag.ir = builder.finish(final_root);
         Ok(())
     }

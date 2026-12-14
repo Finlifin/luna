@@ -2313,6 +2313,19 @@ impl BodyIrBuilder {
         port_args: &[(SymId, LocalIdx)],
         splice_site: SourceRange,
     ) -> ExprId {
+        self.splice_fragment_with_nested_splices(fragment, port_args, &[], splice_site)
+    }
+
+    /// Splice `fragment` into `self`, additionally replacing any listed nested
+    /// `SpliceExpr` expression IDs `(splice_expr_id, code_expr_id, inner_fragment, inner_ports)`
+    /// directly with the spliced `inner_fragment` while preserving dense local/pattern/expr maps.
+    pub fn splice_fragment_with_nested_splices(
+        &mut self,
+        fragment: &BodyFragment,
+        port_args: &[(SymId, LocalIdx)],
+        nested_splices: &[(ExprId, ExprId, &BodyFragment, Vec<(SymId, LocalIdx)>)],
+        splice_site: SourceRange,
+    ) -> ExprId {
         let src = &fragment.ir;
 
         // 1. Dense O(L) local map: ports map to caller locals; internal locals allocate fresh slots.
@@ -2330,6 +2343,25 @@ impl BodyIrBuilder {
         for (i, meta) in src.locals.iter().enumerate() {
             if local_map[i].is_none() {
                 local_map[i] = self.push_local(*meta);
+            }
+        }
+
+        // 1.5. Pre-splice nested CMTT fragments into `self` before computing `pat_base`/`expr_base`
+        // so all remaining expressions & patterns in `fragment` preserve exact 1-to-1 base shifts!
+        let mut pre_spliced: Vec<(ExprId, ExprId)> = Vec::with_capacity(nested_splices.len());
+        let mut dead_code_exprs: Vec<ExprId> = Vec::with_capacity(nested_splices.len());
+        for (splice_eid, code_eid, inner_frag, inner_ports) in nested_splices {
+            let mapped_ports: Vec<(SymId, LocalIdx)> = inner_ports
+                .iter()
+                .map(|&(sym, loc)| {
+                    let mapped = local_map.get(loc.index()).copied().unwrap_or(loc);
+                    (sym, mapped)
+                })
+                .collect();
+            let spliced_root = self.splice_fragment(inner_frag, &mapped_ports, splice_site);
+            pre_spliced.push((*splice_eid, spliced_root));
+            if code_eid.is_some() {
+                dead_code_exprs.push(*code_eid);
             }
         }
 
@@ -2361,6 +2393,8 @@ impl BodyIrBuilder {
         let map_expr = |e: ExprId| -> ExprId {
             if e.is_none() {
                 ExprId::NONE
+            } else if let Some(&(_, replacement)) = pre_spliced.iter().find(|&&(k, _)| k == e) {
+                replacement
             } else {
                 ExprId(e.0 + expr_base)
             }
@@ -2504,6 +2538,10 @@ impl BodyIrBuilder {
             let eid = ExprId::from_usize(ei);
             let ty = src.ty(eid);
             let span = self.push_expansion(relocate_span(src.span(eid)), splice_site);
+            if pre_spliced.iter().any(|&(k, _)| k == eid) || dead_code_exprs.contains(&eid) {
+                self.emit_unit(ty, span);
+                continue;
+            }
             match src.expr_view(eid) {
                 ExprView::Unit => {
                     self.emit_unit(ty, span);

@@ -1470,7 +1470,11 @@ fn elaborate_expr_guarded(
                     if decl.comptime {
                         flags |= LocalSlotFlags::COMPTIME;
                     }
-                    let code_handle_opt = resolve_expr_code_handle(elab, init_expr);
+                    let code_handle_opt = if elab.control.iter().any(|c| c.is_loop) {
+                        None
+                    } else {
+                        resolve_expr_code_handle(elab, init_expr)
+                    };
                     let local = elab.alloc_local(bind_ty, flags, pat.local_id, OptSymId::some(sym));
                     if mark_uninit_after_alloc && !elab.undo.in_speculative_probe() {
                         elab.uninit_locals.insert(local);
@@ -11875,18 +11879,64 @@ fn elaborate_call_expr(
                             eff_args.extend_from_slice(&explicit_clause_terms);
                         }
                         let nom_tparams = decode_param_decls(elab.pool(), hdr.type_params);
-                        if eff_args.is_empty() && !nom_tparams.is_empty() {
-                            if let Some(exp) = expected
-                                && let TermData::Nominal {
-                                    decl: ed,
-                                    args: exp_args,
-                                } = elab.pool().view(exp.core)
-                                && ed == nom_decl
-                                && !exp_args.is_empty()
-                            {
-                                eff_args.extend(exp_args);
+                        let peeled_expected_nom = expected.and_then(|exp| {
+                            let mut cur = exp.core;
+                            for _ in 0..4 {
+                                match elab.pool().view(cur) {
+                                    TermData::Nominal {
+                                        decl: ed,
+                                        args: exp_args,
+                                    } if ed == nom_decl => {
+                                        return Some((exp_args, exp.env));
+                                    }
+                                    TermData::Optional(inner)
+                                    | TermData::ErrorResult { result: inner, .. }
+                                    | TermData::DeferredErrorResult { result: inner, .. }
+                                    | TermData::Computation { result: inner, .. } => cur = inner,
+                                    _ => break,
+                                }
+                            }
+                            None
+                        });
+                        let self_nom_args: Option<SmallVec<[TermId; 4]>> =
+                            current_type_scope(elab).self_ty.and_then(|st| {
+                                match elab.pool().view(st) {
+                                    TermData::Nominal {
+                                        decl: sd,
+                                        args: sargs,
+                                    } if sd == nom_decl && !sargs.is_empty() => Some(sargs),
+                                    _ => None,
+                                }
+                            });
+                        if !nom_tparams.is_empty() {
+                            if eff_args.is_empty() {
+                                if let Some((ref exp_args, _)) = peeled_expected_nom
+                                    && !exp_args.is_empty()
+                                {
+                                    eff_args.extend_from_slice(exp_args);
+                                } else if let Some(ref sargs) = self_nom_args {
+                                    eff_args.extend_from_slice(sargs);
+                                } else {
+                                    eff_args.resize(nom_tparams.len(), TermId::ANY_TYPE);
+                                }
                             } else {
-                                eff_args.resize(nom_tparams.len(), TermId::ANY_TYPE);
+                                let fallback_args = peeled_expected_nom
+                                    .as_ref()
+                                    .filter(|(a, _)| a.len() == eff_args.len())
+                                    .map(|(a, _)| a.as_slice())
+                                    .or_else(|| {
+                                        self_nom_args
+                                            .as_ref()
+                                            .filter(|a| a.len() == eff_args.len())
+                                            .map(|a| a.as_slice())
+                                    });
+                                if let Some(fb) = fallback_args {
+                                    for (dst, &src) in eff_args.iter_mut().zip(fb.iter()) {
+                                        if *dst == TermId::ANY_TYPE && src != TermId::ANY_TYPE {
+                                            *dst = src;
+                                        }
+                                    }
+                                }
                             }
                         }
                         let mut ordered_exprs: Vec<Option<OwnedExprId>> = vec![None; fields.len()];
@@ -12050,10 +12100,21 @@ fn elaborate_call_expr(
                             }
                             if !atoms.is_empty() {
                                 elab.intern_runtime_env(&atoms)
-                            } else if let Some(exp) = expected {
+                            } else if let Some((_, exp_env)) = peeled_expected_nom
+                                && exp_env != fcu::RuntimeEnvId::EMPTY
+                            {
+                                exp_env
+                            } else if let Some(exp) = expected
+                                && exp.env != fcu::RuntimeEnvId::EMPTY
+                            {
                                 exp.env
                             } else {
-                                fcu::RuntimeEnvId::EMPTY
+                                let self_sym = elab.intern_sym("self");
+                                elab.locals
+                                    .lookup_name(self_sym)
+                                    .and_then(|loc| elab.locals.slots.get(loc.index()))
+                                    .map(|slot| slot.ty.env)
+                                    .unwrap_or(fcu::RuntimeEnvId::EMPTY)
                             }
                         } else {
                             fcu::RuntimeEnvId::EMPTY

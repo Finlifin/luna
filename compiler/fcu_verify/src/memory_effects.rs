@@ -3096,7 +3096,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         if let Some(slot_deps) = expanded_local {
                             for inner in slot_deps {
                                 let mut propagated = inner.clone();
-                                propagated.indirect_deref = true;
+                                let inner_is_local = state
+                                    .nodes
+                                    .get(inner.node.0 as usize)
+                                    .is_some_and(|n| {
+                                        matches!(
+                                            n.origin,
+                                            ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)
+                                        )
+                                    });
+                                if !inner_is_local {
+                                    propagated.indirect_deref = true;
+                                }
                                 insert_dep(&mut loaded_deps, propagated);
                             }
                         } else {

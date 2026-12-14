@@ -556,3 +556,179 @@ fn main() -> i32 {
         17
     );
 }
+
+#[test]
+fn cmtt_loop_chain_local_ptr_purity_and_rt_dep_self_optional_e2e() {
+    // 1. CMTT loop-chained single-hole DFA construction (`COMPTIME-23`).
+    let cmtt_dfa = r#"
+struct Transition {
+    source: u32,
+    byte: u8,
+    target: u32,
+}
+
+comptime fn build_step(edges: meta.List<Transition>) -> < state: u32, byte: u8 |- ?u32 > {
+    var code: < state: u32, byte: u8 |- ?u32 > = '(null);
+    var remaining = edges.len();
+    while remaining > 0usize {
+        remaining -= 1usize;
+        let edge = edges[remaining];
+        let src = edge.source;
+        let b = edge.byte;
+        let tgt = edge.target;
+        let previous = code;
+        code = '(if state == src and byte == b {
+            tgt
+        } else {
+            ~<previous>
+        });
+    }
+    code
+}
+
+fn step(state: u32, byte: u8) -> ?u32 {
+    const edges: meta.List<Transition> = [
+        Transition { source: 0u32, byte: 97u8, target: 1u32 },
+        Transition { source: 1u32, byte: 98u8, target: 1u32 },
+        Transition { source: 1u32, byte: 99u8, target: 1u32 },
+        Transition { source: 1u32, byte: 100u8, target: 2u32 },
+    ];
+    const dispatch = build_step(edges);
+    ~[state = state, byte = byte]<dispatch>
+}
+
+fn run_dfa(bytes: Array<u8, 4>, len: usize) -> bool {
+    var pos = 0usize;
+    var st = 0u32;
+    while pos < len {
+        let next? = step(st, bytes[pos].*) else { return false; };
+        st = next;
+        pos += 1usize;
+    }
+    st == 2u32
+}
+
+fn main() -> i32 {
+    var score = 0i32;
+    if run_dfa([97u8, 100u8, 0u8, 0u8], 2usize) { score = score + 10i32; }
+    if run_dfa([97u8, 98u8, 99u8, 100u8], 4usize) { score = score + 10i32; }
+    if not run_dfa([97u8, 98u8, 99u8, 0u8], 3usize) { score = score + 11i32; }
+    if not run_dfa([97u8, 100u8, 100u8, 0u8], 3usize) { score = score + 11i32; }
+    score
+}
+"#;
+    let r = check_source("cmtt_dfa_chain", cmtt_dfa);
+    assert_eq!(
+        r.error_count, 0,
+        "CMTT loop-chained DFA check failed: {:?}",
+        r.diagnostics
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("cmtt_dfa_chain_run", cmtt_dfa, opt),
+            42,
+            "CMTT loop-chained DFA failed at {opt:?}"
+        );
+    }
+
+    // 2. `pure fn` multi-hop private local pointer mutation is P4/P5, while multi-hop param
+    // pointer mutation remains rejected with E7501.
+    let good_local_ptr = r#"
+pure fn update_private() -> i32 {
+    var flag = 0i32;
+    let p = flag.ref;
+    let slot = p.ref;
+    slot.*.* = 42i32;
+    flag
+}
+
+fn main() -> i32 { update_private() }
+"#;
+    let r = check_source("pure_local_multihop_ok", good_local_ptr);
+    assert_eq!(
+        r.error_count, 0,
+        "pure fn private local 2-hop pointer write must pass: {:?}",
+        r.diagnostics
+    );
+    assert_eq!(
+        build_and_run_exit_code("pure_local_multihop_o2", good_local_ptr, OptimizationLevel::O2),
+        42
+    );
+
+    let bad_param_ptr = r#"
+pure fn mutate_param(out: *i32) -> void {
+    let slot = out.ref;
+    slot.*.* = 1i32;
+}
+
+fn main() -> i32 { 0i32 }
+"#;
+    let r = check_source("pure_param_multihop_bad", bad_param_ptr);
+    assert_has_error_code(&r, 7501, "pure fn 2-hop param pointer write must fail E7501");
+
+    // 3. Runtime-dependent `Self { ... }` inside `-> ?Self` preserves `storage` env.
+    let rt_dep_self = r#"
+struct NodeStorage {
+    values: Array<u32, 3>,
+    left_indices: Array<u32, 3>,
+}
+
+struct NodeIndex
+where quote storage: lift *NodeStorage
+{
+    index: u32,
+
+    unsafe fn value(*self) -> ?u32 {
+        let idx = self.index.*;
+        if idx < 3u32 {
+            storage.*.values[idx.as(usize)].*
+        } else {
+            null
+        }
+    }
+
+    unsafe fn left(*self) -> ?Self {
+        let idx = self.index.*;
+        if idx < 3u32 {
+            let child = storage.*.left_indices[idx.as(usize)].*;
+            if child < 3u32 {
+                Self { index: child }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+    }
+}
+
+fn main() -> i32 {
+    let storage = NodeStorage {
+        values: [10u32, 20u32, 22u32],
+        left_indices: [3u32, 0u32, 1u32],
+    };
+    let root = NodeIndex<storage.ref> { index: 2u32 };
+    unsafe {
+        let rv = root.value() match { v? => v, null => 0u32 };
+        let cv = root.left() match {
+            c? => c.value() match { v? => v, null => 0u32 },
+            null => 0u32,
+        };
+        (rv + cv).as(i32)
+    }
+}
+"#;
+    let r = check_source("rt_dep_self_opt", rt_dep_self);
+    assert_eq!(
+        r.error_count, 0,
+        "runtime-dependent Self in ?Self failed: {:?}",
+        r.diagnostics
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("rt_dep_self_opt_run", rt_dep_self, opt),
+            42,
+            "runtime-dependent Self in ?Self failed at {opt:?}"
+        );
+    }
+}
