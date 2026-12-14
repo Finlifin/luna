@@ -2383,3 +2383,403 @@ fn issue_0025_two_phase_shared_coherence_missing_phase_and_closure_subject() {
         "user blanket impl must not match closure subject, got {sel_clos:?}"
     );
 }
+
+#[test]
+fn coherence_blanket_inherent_ordered_local_identity_and_subtree_locality() {
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    let (pkg_base, mod_base) = add_pkg(&fcu, "base", PackageFlags::empty());
+    let (pkg_app, mod_app_root) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let mod_sub_a = fcu.modules.add_module(
+        pkg_app,
+        Some(mod_app_root),
+        false,
+        pool.intern_sym(tid, "a"),
+    );
+    let mod_sub_a_child = fcu.modules.add_module(
+        pkg_app,
+        Some(mod_sub_a),
+        false,
+        pool.intern_sym(tid, "child"),
+    );
+    let mod_sub_b = fcu.modules.add_module(
+        pkg_app,
+        Some(mod_app_root),
+        false,
+        pool.intern_sym(tid, "b"),
+    );
+
+    // Foreign trait `base.Label` and foreign generic wrapper `base.Pair<A, B>`.
+    let trait_label = add_decl(
+        &fcu,
+        pkg_base,
+        mod_base,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Label",
+    );
+    let pair_decl = add_decl(
+        &fcu,
+        pkg_base,
+        mod_base,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Pair",
+    );
+
+    // Local struct `app.a.LocalA` and `app.RootStruct`.
+    let local_a_decl = add_decl(
+        &fcu,
+        pkg_app,
+        mod_sub_a,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "LocalA",
+    );
+    let local_a_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: local_a_decl,
+            args: &[],
+        },
+    );
+    let root_struct_decl = add_decl(
+        &fcu,
+        pkg_app,
+        mod_app_root,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "RootStruct",
+    );
+    let root_struct_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: root_struct_decl,
+            args: &[],
+        },
+    );
+
+    let bound_t = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let pair_local_t = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: pair_decl,
+            args: &[local_a_ty, bound_t],
+        },
+    );
+    let pair_t_local = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: pair_decl,
+            args: &[bound_t, local_a_ty],
+        },
+    );
+    let assoc_of_t = pool.intern_term(
+        tid,
+        &TermKey::AssociatedType {
+            interface: trait_label,
+            member: DeclId(999),
+            subject: bound_t,
+            args: &[],
+        },
+    );
+    let pair_assoc_local = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: pair_decl,
+            args: &[assoc_of_t, local_a_ty],
+        },
+    );
+
+    // 1. Blanket inherent impl `impl T where T` MUST be rejected.
+    let impl_blanket_inh = add_decl(
+        &fcu,
+        pkg_app,
+        mod_app_root,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "blanket_inh",
+    );
+    assert!(matches!(
+        check_inherent_ownership(&fcu, impl_blanket_inh, bound_t),
+        Err(OwnershipError::InherentRequiresLocalHead { impl_pkg, .. }) if impl_pkg == pkg_app
+    ));
+
+    // 2. Closure inherent impl MUST be rejected for user packages (both `Closure` and `ContextualClosure`).
+    let fn_sig = pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[],
+            result: TermId::I32,
+        },
+    );
+    let clos_ty = pool.intern_term(
+        tid,
+        &TermKey::Closure {
+            environment: &[TermId::I32],
+            signature: fn_sig,
+        },
+    );
+    let ctx_clos_ty = pool.intern_term(
+        tid,
+        &TermKey::ContextualClosure {
+            context: TermId::CLOSURE_CONTEXT_TYPE,
+            signature: fn_sig,
+        },
+    );
+    assert!(matches!(
+        check_inherent_ownership(&fcu, impl_blanket_inh, clos_ty),
+        Err(OwnershipError::ClosureSubjectForbidden { impl_pkg }) if impl_pkg == pkg_app
+    ));
+    assert!(matches!(
+        check_closure_subject(&fcu, pkg_app, ctx_clos_ty),
+        Err(OwnershipError::ClosureSubjectForbidden { impl_pkg }) if impl_pkg == pkg_app
+    ));
+
+    // 3. Ordered local identity rule (`docs/traits/coherence.md`):
+    //    - `Pair<LocalA, T>`: LocalA appears before T -> ALLOWED.
+    //    - `Pair<T, LocalA>`: uncovered T precedes LocalA -> REJECTED.
+    //    - `Pair<T.Assoc, LocalA>`: undetermined structure precedes LocalA -> REJECTED.
+    //    - `Label<LocalA> for i32`: concrete foreign subject then local trait arg -> ALLOWED.
+    //    - `Label<LocalA> for T`: uncovered T in subject before local trait arg -> REJECTED.
+    let impl_in_a = add_decl(
+        &fcu,
+        pkg_app,
+        mod_sub_a,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_in_a",
+    );
+    assert_eq!(
+        check_impl_ownership(&fcu, impl_in_a, trait_label, pair_local_t, &[]),
+        Ok(OwnershipResult::LocalNominal(local_a_decl))
+    );
+    assert!(matches!(
+        check_impl_ownership(&fcu, impl_in_a, trait_label, pair_t_local, &[]),
+        Err(OwnershipError::OpenBeforeLocalIdentity { impl_pkg }) if impl_pkg == pkg_app
+    ));
+    assert!(matches!(
+        check_impl_ownership(&fcu, impl_in_a, trait_label, pair_assoc_local, &[]),
+        Err(OwnershipError::OpenBeforeLocalIdentity { impl_pkg }) if impl_pkg == pkg_app
+    ));
+    assert_eq!(
+        check_impl_ownership(&fcu, impl_in_a, trait_label, TermId::I32, &[local_a_ty]),
+        Ok(OwnershipResult::LocalNominal(local_a_decl))
+    );
+    assert!(matches!(
+        check_impl_ownership(&fcu, impl_in_a, trait_label, bound_t, &[local_a_ty]),
+        Err(OwnershipError::OpenBeforeLocalIdentity { impl_pkg }) if impl_pkg == pkg_app
+    ));
+
+    // 4. Non-root module-subtree locality (`docs/compilation/incremental-architecture.md`):
+    //    - Impl in `a` or `a.child` for `a.LocalA` (or `Pair<a.LocalA, T>`) -> ALLOWED.
+    //    - Impl in sibling `b` for `a.LocalA` -> REJECTED.
+    //    - Impl in `a` for root-module `RootStruct` -> REJECTED (root does NOT diffuse downward!).
+    //    - Named `impl:name` and block-local `IS_LOCAL_IMPL` bypass subtree check.
+    let impl_in_a_child = add_decl(
+        &fcu,
+        pkg_app,
+        mod_sub_a_child,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_in_a_child",
+    );
+    let impl_in_b = add_decl(
+        &fcu,
+        pkg_app,
+        mod_sub_b,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_in_b",
+    );
+    let named_in_b = add_decl(
+        &fcu,
+        pkg_app,
+        mod_sub_b,
+        DeclKind::Impl,
+        DeclFlags::NAMED_IMPL,
+        "named_in_b",
+    );
+    let local_in_b = add_decl(
+        &fcu,
+        pkg_app,
+        mod_sub_b,
+        DeclKind::Impl,
+        DeclFlags::IS_LOCAL_IMPL,
+        "local_in_b",
+    );
+    assert!(check_anonymous_subtree_locality(&fcu, impl_in_a, trait_label, pair_local_t).is_ok());
+    assert!(
+        check_anonymous_subtree_locality(&fcu, impl_in_a_child, trait_label, local_a_ty).is_ok()
+    );
+    assert!(matches!(
+        check_anonymous_subtree_locality(&fcu, impl_in_b, trait_label, local_a_ty),
+        Err(OwnershipError::AnonymousImplOutsideSubtree { impl_decl }) if impl_decl == impl_in_b
+    ));
+    assert!(matches!(
+        check_anonymous_subtree_locality(&fcu, impl_in_a, trait_label, root_struct_ty),
+        Err(OwnershipError::AnonymousImplOutsideSubtree { impl_decl }) if impl_decl == impl_in_a
+    ));
+    assert!(check_anonymous_subtree_locality(&fcu, named_in_b, trait_label, local_a_ty).is_ok());
+    assert!(check_anonymous_subtree_locality(&fcu, local_in_b, trait_label, local_a_ty).is_ok());
+}
+
+#[test]
+fn dyn_method_call_validation_rejects_non_receiver_self_generics_comptime_and_cycles() {
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+    let (pkg, root_mod) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let mut pt = fcu.per_thread(tid);
+    let exec = NoExec;
+
+    let tr = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Obj",
+    );
+    let self_param = pool.intern_term(
+        tid,
+        &TermKey::Rigid {
+            decl: tr,
+            sort: Sort::Type,
+        },
+    );
+    let ptr_self = pool.intern_term(tid, &TermKey::Pointer(self_param));
+    fcu.decls.traits.publish(
+        tr.0,
+        TraitHeaderData {
+            self_param,
+            type_params: ExtraSlice::EMPTY,
+            members: ExtraSlice::EMPTY,
+            member_phases: ExtraSlice::EMPTY,
+            super_capabilities: ExtraSlice::EMPTY,
+        },
+    );
+
+    let m_ok = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Method,
+        DeclFlags::empty(),
+        "read",
+    );
+    let ok_sig = pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[ParamSpec {
+                ty: ptr_self,
+                sort: Sort::Runtime,
+            }],
+            result: self_param,
+        },
+    );
+    // Returning `Self` is allowed for Flurry `dyn Trait` (re-boxes into `dyn Trait`).
+    assert!(
+        validate_dyn_method_call(
+            &mut pt,
+            Some(&exec),
+            tr,
+            tr,
+            m_ok,
+            self_param,
+            &[ptr_self],
+            ok_sig,
+            0,
+        )
+        .is_ok()
+    );
+
+    // Non-receiver `*Self` parameter MUST be rejected.
+    assert!(matches!(
+        validate_dyn_method_call(
+            &mut pt,
+            Some(&exec),
+            tr,
+            tr,
+            m_ok,
+            self_param,
+            &[ptr_self, ptr_self],
+            ok_sig,
+            0,
+        ),
+        Err(ObjectSafetyError::NonReceiverSelf { .. })
+    ));
+
+    // Method-level generic parameters MUST be rejected.
+    assert!(matches!(
+        validate_dyn_method_call(
+            &mut pt,
+            Some(&exec),
+            tr,
+            tr,
+            m_ok,
+            self_param,
+            &[ptr_self],
+            ok_sig,
+            1,
+        ),
+        Err(ObjectSafetyError::GenericMethod { .. })
+    ));
+
+    // Comptime parameter MUST be rejected.
+    let ct_sig = pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[
+                ParamSpec {
+                    ty: ptr_self,
+                    sort: Sort::Runtime,
+                },
+                ParamSpec {
+                    ty: TermId::U32,
+                    sort: Sort::ComptimeValue,
+                },
+            ],
+            result: TermId::I32,
+        },
+    );
+    assert!(matches!(
+        validate_dyn_method_call(
+            &mut pt,
+            Some(&exec),
+            tr,
+            tr,
+            m_ok,
+            self_param,
+            &[ptr_self, TermId::U32],
+            ct_sig,
+            0,
+        ),
+        Err(ObjectSafetyError::ComptimeOnlyMember { .. })
+    ));
+
+    // Missing `self` receiver MUST be rejected.
+    assert!(matches!(
+        validate_dyn_method_call(
+            &mut pt,
+            Some(&exec),
+            tr,
+            tr,
+            m_ok,
+            self_param,
+            &[TermId::I32],
+            ok_sig,
+            0,
+        ),
+        Err(ObjectSafetyError::MissingReceiver { .. })
+    ));
+}

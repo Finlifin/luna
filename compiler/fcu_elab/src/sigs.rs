@@ -1857,7 +1857,13 @@ pub fn eval_type_expr(
         }
         OwnedExprKind::Defer(inner) => eval_type_expr(exec, pt, file, *inner, scope),
         OwnedExprKind::TyTraitObject(inner) => {
-            if let Some((iface, args)) = eval_trait_application(exec, pt, file, *inner, scope)? {
+            if let Some((iface, args)) = eval_trait_application(exec, pt, file, *inner, scope)?
+                && pt
+                    .fcu
+                    .decls
+                    .meta(iface)
+                    .is_some_and(|m| m.kind == DeclKind::Trait)
+            {
                 Ok(pool.intern_term(
                     tid,
                     &TermKey::TraitObject {
@@ -1866,7 +1872,18 @@ pub fn eval_type_expr(
                     },
                 ))
             } else {
-                Ok(TermId::ANY_TYPE)
+                let got_str = eval_type_expr(exec, pt, file, *inner, scope)
+                    .ok()
+                    .filter(|&t| t != TermId::ANY_TYPE)
+                    .map(|t| crate::type_display::format_term(pt.fcu, t))
+                    .unwrap_or_else(|| "non-trait".to_string());
+                Err(sig_error(
+                    pt.fcu,
+                    pt.active_unit,
+                    file.file_id,
+                    expr.span,
+                    format!("expected a trait after `dyn`, found `{got_str}`"),
+                ))
             }
         }
         OwnedExprKind::RefinedType { requirement, base } => {
@@ -5851,6 +5868,50 @@ fn collect_super_traits(
     Ok(())
 }
 
+fn format_ownership_error(
+    fcu: &fcu::Fcu,
+    err: fcu_tyres::OwnershipError,
+    trait_decl: DeclId,
+    subject: TermId,
+) -> String {
+    let subj_str = crate::type_display::format_term(fcu, subject);
+    let trait_name = || {
+        fcu.decls
+            .meta(trait_decl)
+            .map(|m| fcu.pool.sym_str(m.name).to_string())
+            .unwrap_or_else(|| "foreign trait".to_string())
+    };
+    match err {
+        fcu_tyres::OwnershipError::ClosureSubjectForbidden { .. } => {
+            "closure types cannot be the subject of user `impl` or `derive` declarations"
+                .to_string()
+        }
+        fcu_tyres::OwnershipError::InherentRequiresLocalHead { .. } => {
+            if matches!(
+                fcu.pool.view(subject),
+                TermData::Bound { .. } | TermData::Rigid { .. }
+            ) {
+                "orphan inherent impl: cannot define blanket inherent impl for unconstrained type parameter; inherent impl requires a local nominal or normal-form type head".to_string()
+            } else {
+                format!(
+                    "orphan inherent impl: cannot define inherent impl for foreign or builtin type `{subj_str}` outside its defining package"
+                )
+            }
+        }
+        fcu_tyres::OwnershipError::OpenBeforeLocalIdentity { .. } => format!(
+            "orphan trait impl: uncovered type parameter precedes local type in `impl {} for {subj_str}`",
+            trait_name()
+        ),
+        fcu_tyres::OwnershipError::OrphanViolation { .. } => format!(
+            "orphan trait impl: neither trait `{}` nor target type `{subj_str}` is local to this package",
+            trait_name()
+        ),
+        fcu_tyres::OwnershipError::AnonymousImplOutsideSubtree { .. } => {
+            "anonymous impl must reside in the trait or target type module subtree".to_string()
+        }
+    }
+}
+
 pub fn elaborate_impl_header(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -5927,28 +5988,16 @@ pub fn elaborate_impl_header(
 
     // Closure types (`%c T` / `Closure`) cannot be the subject of user `impl` or `derive`
     // declarations (`docs/type/qualified-types/closure-type.md` & `implementation-resolution.md`).
-    {
-        let impl_pkg = file.pkg;
-        let is_builtin_pkg = pt
-            .fcu
-            .protocols
-            .builtin_implementation_packages
-            .contains(&impl_pkg);
-        if !is_builtin_pkg
-            && matches!(
-                pt.fcu.pool.view(subject),
-                TermData::Closure { .. } | TermData::ContextualClosure { .. }
-            )
-        {
-            let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-            return Err(sig_error(
-                pt.fcu,
-                AnalUnit::impl_header(decl),
-                impl_file,
-                item.span,
-                "closure types cannot be the subject of user `impl` or `derive` declarations",
-            ));
-        }
+    // Delegate to the authoritative `fcu_tyres::coherence` check (covers both anonymous and named impls).
+    if let Err(err) = fcu_tyres::check_closure_subject(pt.fcu, file.pkg, subject) {
+        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+        return Err(sig_error(
+            pt.fcu,
+            AnalUnit::impl_header(decl),
+            impl_file,
+            item.span,
+            format_ownership_error(pt.fcu, err, DeclId(u32::MAX), subject),
+        ));
     }
 
     // Reject `impl [Trait for] Target` when `Target` is a parameterized nominal type
@@ -6066,136 +6115,29 @@ pub fn elaborate_impl_header(
         .get(&item_idx)
         .map(|s| pt.fcu.pool.intern_sym(pt.tid, s));
 
-    // Enforce orphan rules & 6-package builtin impl exemption (`AGENTS.md` §3):
-    // - Inherent `impl T`: `T` must be local to this package, OR (`this_pkg` is one of the
-    //   6 builtin packages AND `T` is a builtin type).
-    // - Anonymous `impl Trait for T`: either `Trait` is local, or `T` is local, or (`this_pkg`
-    //   is one of the 6 builtin packages AND `T` is a builtin type).
-    if named_impl.is_none() && subject != TermId::ANY_TYPE {
-        let impl_pkg = file.pkg;
+    // Enforce orphan rules, blanket inherent impl prohibition (`impl T where T`), closure-subject
+    // prohibition, ordered local identity, and 6-package builtin impl exemption (`AGENTS.md` §3)
+    // through the single authoritative `fcu_tyres::coherence` engine.
+    if named_impl.is_none()
+        && (subject != TermId::ANY_TYPE
+            || matches!(file.expr(self_ty_expr).kind, OwnedExprKind::TyAny))
+    {
         let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-        let is_builtin_pkg = pt
-            .fcu
-            .protocols
-            .builtin_implementation_packages
-            .contains(&impl_pkg);
-        let is_subject_builtin = |ty: TermId| -> bool {
-            match pt.fcu.pool.view(ty) {
-                TermData::Primitive(_)
-                | TermData::Pointer(_)
-                | TermData::Optional(_)
-                | TermData::Tuple(_)
-                | TermData::ErrorResult { .. }
-                | TermData::DeferredErrorResult { .. }
-                | TermData::Function { .. }
-                | TermData::PureFunction(_)
-                | TermData::UnsafeFunction(_)
-                | TermData::AbiFunction { .. }
-                | TermData::ComptimeFunction(_)
-                | TermData::NormalFormFunction { .. }
-                | TermData::CodeExpr { .. }
-                | TermData::CodePattern { .. } => true,
-                TermData::NormalForm { head, .. } => pt.fcu.decls.meta(head).is_some_and(|m| {
-                    pt.fcu
-                        .protocols
-                        .builtin_implementation_packages
-                        .contains(&m.pkg)
-                }),
-                TermData::Nominal { decl: sd, .. } => pt.fcu.decls.meta(sd).is_some_and(|m| {
-                    pt.fcu
-                        .protocols
-                        .builtin_implementation_packages
-                        .contains(&m.pkg)
-                }),
-                _ => false,
-            }
-        };
-        let is_subject_local = match pt.fcu.pool.view(subject) {
-            TermData::Nominal { decl: sd, .. } | TermData::NormalForm { head: sd, .. } => {
-                pt.fcu.decls.meta(sd).is_some_and(|m| m.pkg == impl_pkg)
-            }
-            // Blanket `impl Trait for T where T` has a bound/rigid subject (checked against trait locality).
-            TermData::Bound { .. } | TermData::Rigid { .. } => false,
-            _ => false,
-        };
-        let subject_is_builtin = is_subject_builtin(subject);
-        let subject_is_param = matches!(
-            pt.fcu.pool.view(subject),
-            TermData::Bound { .. } | TermData::Rigid { .. }
-        );
-        if trait_decl == DeclId(u32::MAX) {
-            if !subject_is_param && !is_subject_local && !(is_builtin_pkg && subject_is_builtin) {
-                return Err(sig_error(
-                    pt.fcu,
-                    AnalUnit::impl_header(decl),
-                    impl_file,
-                    item.span,
-                    "orphan inherent impl: cannot define inherent impl for foreign or builtin type outside its defining package",
-                ));
-            }
+        let ownership_res = if trait_ref_opt.is_none() {
+            fcu_tyres::check_inherent_ownership(pt.fcu, decl, subject)
+        } else if trait_decl != DeclId(u32::MAX) {
+            fcu_tyres::check_impl_ownership(pt.fcu, decl, trait_decl, subject, &derive_trait_args)
         } else {
-            let trait_is_local = pt
-                .fcu
-                .decls
-                .meta(trait_decl)
-                .is_some_and(|m| m.pkg == impl_pkg);
-            fn term_contains_local_type(
-                fcu: &fcu::Fcu,
-                term: TermId,
-                impl_pkg: fcu::PackageId,
-                depth: u32,
-            ) -> bool {
-                if depth > 16 {
-                    return false;
-                }
-                match fcu.pool.view(term) {
-                    TermData::Nominal { decl, args } => {
-                        fcu.decls.meta(decl).is_some_and(|m| m.pkg == impl_pkg)
-                            || args
-                                .into_iter()
-                                .any(|a| term_contains_local_type(fcu, a, impl_pkg, depth + 1))
-                    }
-                    TermData::NormalForm { head, args, .. } => {
-                        fcu.decls.meta(head).is_some_and(|m| m.pkg == impl_pkg)
-                            || args
-                                .into_iter()
-                                .any(|a| term_contains_local_type(fcu, a, impl_pkg, depth + 1))
-                    }
-                    TermData::Pointer(t) | TermData::Optional(t) | TermData::Lift(t) => {
-                        term_contains_local_type(fcu, t, impl_pkg, depth + 1)
-                    }
-                    TermData::Tuple(ts) => ts
-                        .into_iter()
-                        .any(|t| term_contains_local_type(fcu, t, impl_pkg, depth + 1)),
-                    _ => false,
-                }
-            }
-            let mut has_ordered_local = false;
-            for t in std::iter::once(subject).chain(derive_trait_args.iter().copied()) {
-                if matches!(
-                    pt.fcu.pool.view(t),
-                    TermData::Bound { .. } | TermData::Rigid { .. }
-                ) {
-                    break;
-                }
-                if term_contains_local_type(pt.fcu, t, impl_pkg, 0) {
-                    has_ordered_local = true;
-                    break;
-                }
-            }
-            if !trait_is_local
-                && !is_subject_local
-                && !has_ordered_local
-                && !(is_builtin_pkg && subject_is_builtin)
-            {
-                return Err(sig_error(
-                    pt.fcu,
-                    AnalUnit::impl_header(decl),
-                    impl_file,
-                    item.span,
-                    "orphan trait impl: neither the trait nor the target type is local to this package",
-                ));
-            }
+            Ok(fcu_tyres::OwnershipResult::LocalTrait(trait_decl))
+        };
+        if let Err(err) = ownership_res {
+            return Err(sig_error(
+                pt.fcu,
+                AnalUnit::impl_header(decl),
+                impl_file,
+                item.span,
+                format_ownership_error(pt.fcu, err, trait_decl, subject),
+            ));
         }
 
         // Enforce `Copy`/`Drop` and `Linear` vs `Copy`/`Clone`/`Drop` mutual exclusion.

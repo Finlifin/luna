@@ -89,6 +89,7 @@ pub fn is_builtin_type_head(pool: &SemanticPool, term: TermId) -> bool {
             | TermData::Pointer(_)
             | TermData::Optional(_)
             | TermData::ErrorResult { .. }
+            | TermData::DeferredErrorResult { .. }
             | TermData::Computation { .. }
             | TermData::Tuple(_)
             | TermData::Record(_)

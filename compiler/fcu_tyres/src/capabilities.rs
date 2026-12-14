@@ -373,7 +373,8 @@ pub fn discharge_clauses<E: UnitExecutor>(
                     subst_term(&pt.fcu.pool, pt.tid, *subject, 0, &core_args)
                 };
                 let inst_subj = normalize(pt, raw_subj);
-                let mut inst_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(trait_args.len());
+                let mut inst_args: SmallVec<[TermId; 4]> =
+                    SmallVec::with_capacity(trait_args.len());
                 for &a in trait_args {
                     let raw_a = if core_args.is_empty() {
                         a

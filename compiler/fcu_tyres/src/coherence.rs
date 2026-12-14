@@ -66,6 +66,27 @@ pub fn is_builtin_target_type(fcu: &Fcu, term: TermId) -> bool {
     }
 }
 
+/// Reject closure types (`%c T` / `Closure`) as the subject of user `impl` or `derive`
+/// declarations (`docs/type/qualified-types/closure-type.md` & `implementation-resolution.md`).
+///
+/// Builtin-exempt packages retain internal capability wiring on closure types.
+#[inline]
+pub fn check_closure_subject(
+    fcu: &Fcu,
+    impl_pkg: PackageId,
+    subject: TermId,
+) -> Result<(), OwnershipError> {
+    if !is_builtin_impl_exempt_pkg(fcu, impl_pkg)
+        && matches!(
+            fcu.pool.view(subject),
+            TermData::Closure { .. } | TermData::ContextualClosure { .. }
+        )
+    {
+        return Err(OwnershipError::ClosureSubjectForbidden { impl_pkg });
+    }
+    Ok(())
+}
+
 /// Check orphan / ownership rules for a trait implementation `impl Trait<trait_args> for subject`.
 pub fn check_impl_ownership(
     fcu: &Fcu,
@@ -85,14 +106,7 @@ pub fn check_impl_ownership(
 
     // 0. Closure types cannot be the subject of user `impl` declarations
     //    (`docs/type/qualified-types/closure-type.md` & `implementation-resolution.md`).
-    if !is_builtin_impl_exempt_pkg(fcu, impl_pkg)
-        && matches!(
-            fcu.pool.view(subject),
-            TermData::Closure { .. } | TermData::ContextualClosure { .. }
-        )
-    {
-        return Err(OwnershipError::ClosureSubjectForbidden { impl_pkg });
-    }
+    check_closure_subject(fcu, impl_pkg, subject)?;
 
     // 1. Local trait always authorizes the implementation.
     if let Some(trait_meta) = fcu.decls.meta(trait_id) {
@@ -126,6 +140,7 @@ pub fn check_impl_ownership(
 ///
 /// Inherent impls require the subject's own head to belong to the impl's package, unless the
 /// impl's package is one of the 6 builtin exempt packages implementing on a builtin type.
+/// Blanket inherent impls (`impl T where T`) are always rejected.
 pub fn check_inherent_ownership(
     fcu: &Fcu,
     impl_decl: DeclId,
@@ -139,14 +154,7 @@ pub fn check_inherent_ownership(
     };
     let impl_pkg = impl_meta.pkg;
 
-    if !is_builtin_impl_exempt_pkg(fcu, impl_pkg)
-        && matches!(
-            fcu.pool.view(subject),
-            TermData::Closure { .. } | TermData::ContextualClosure { .. }
-        )
-    {
-        return Err(OwnershipError::ClosureSubjectForbidden { impl_pkg });
-    }
+    check_closure_subject(fcu, impl_pkg, subject)?;
 
     if is_builtin_impl_exempt_pkg(fcu, impl_pkg) && is_builtin_target_type(fcu, subject) {
         return Ok(OwnershipResult::BuiltinExempt(impl_pkg));
@@ -156,6 +164,11 @@ pub fn check_inherent_ownership(
         TermData::Nominal { decl, .. } => {
             if fcu.decls.meta(decl).is_some_and(|m| m.pkg == impl_pkg) {
                 return Ok(OwnershipResult::LocalNominal(decl));
+            }
+        }
+        TermData::TraitObject { interface, .. } => {
+            if fcu.decls.meta(interface).is_some_and(|m| m.pkg == impl_pkg) {
+                return Ok(OwnershipResult::LocalNominal(interface));
             }
         }
         TermData::NormalForm {
@@ -178,7 +191,9 @@ pub fn check_inherent_ownership(
 
 /// Check non-root module-subtree locality for anonymous `impl` blocks (`02-fcu-and-concurrency.md` §2.2.3).
 ///
-/// Named `impl:name` blocks and builtin-exempt packages on builtin types bypass this check.
+/// Named `impl:name` blocks, block-local impls (`IS_LOCAL_IMPL`), and builtin-exempt packages on
+/// builtin types bypass this check. Package root modules (`lib.fl` / `main.fl`) do NOT diffuse
+/// downward to submodules (`docs/compilation/incremental-architecture.md`).
 pub fn check_anonymous_subtree_locality(
     fcu: &Fcu,
     impl_decl: DeclId,
@@ -188,7 +203,9 @@ pub fn check_anonymous_subtree_locality(
     let Some(impl_meta) = fcu.decls.meta(impl_decl) else {
         return Ok(());
     };
-    if impl_meta.flags.contains(DeclFlags::NAMED_IMPL) {
+    if impl_meta.flags.contains(DeclFlags::NAMED_IMPL)
+        || impl_meta.flags.contains(DeclFlags::IS_LOCAL_IMPL)
+    {
         return Ok(());
     }
     if is_builtin_impl_exempt_pkg(fcu, impl_meta.pkg) && is_builtin_target_type(fcu, subject) {
@@ -204,13 +221,32 @@ pub fn check_anonymous_subtree_locality(
         }
     }
 
-    // Check local subject nominal/normal-form module subtree.
-    let subject_decl = match fcu.pool.view(subject) {
-        TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. } => Some(decl),
-        TermData::TraitObject { interface, .. } => Some(interface),
-        _ => None,
+    // Check authorizing local subject nominal/normal-form/trait-object module subtree
+    // (including local identities nested inside foreign wrappers like `Pair<Local, T>`).
+    let local_decl = match fcu.pool.view(subject) {
+        TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. }
+            if fcu.decls.meta(decl).is_some_and(|m| m.pkg == impl_meta.pkg) =>
+        {
+            Some(decl)
+        }
+        TermData::TraitObject { interface, .. }
+            if fcu
+                .decls
+                .meta(interface)
+                .is_some_and(|m| m.pkg == impl_meta.pkg) =>
+        {
+            Some(interface)
+        }
+        _ => match find_local_identity(fcu, subject, impl_meta.pkg) {
+            Ok(Some(
+                OwnershipResult::LocalNominal(d)
+                | OwnershipResult::LocalNormalForm(d)
+                | OwnershipResult::LocalTrait(d),
+            )) => Some(d),
+            _ => None,
+        },
     };
-    if let Some(s_decl) = subject_decl {
+    if let Some(s_decl) = local_decl {
         if let Some(s_meta) = fcu.decls.meta(s_decl) {
             if s_meta.pkg == impl_meta.pkg
                 && is_in_module_subtree(fcu, impl_meta.module, s_meta.module)
@@ -227,16 +263,8 @@ fn is_in_module_subtree(fcu: &Fcu, candidate: ModuleId, anchor: ModuleId) -> boo
     if candidate == anchor {
         return true;
     }
+    // Package root modules (`lib.fl` / `main.fl`) do NOT diffuse downward into submodules.
     if fcu.modules.is_pkg_root(anchor) {
-        // Any submodule walking up to `anchor` is inside the package root subtree.
-        let mut cur = Some(candidate);
-        for _ in 0..256 {
-            let Some(m) = cur else { break };
-            if m == anchor {
-                return true;
-            }
-            cur = fcu.modules.parent(m);
-        }
         return false;
     }
     let mut cur = fcu.modules.parent(candidate);
@@ -265,7 +293,18 @@ fn find_local_identity(
             break;
         }
         match fcu.pool.view(term) {
-            TermData::Bound { .. } | TermData::Rigid { .. } => {
+            // Uncovered open parameters or undetermined structures before a local nominal
+            // identity immediately fail the ordered local identity rule (`docs/traits/coherence.md`).
+            TermData::Bound { .. }
+            | TermData::Rigid { .. }
+            | TermData::Hole { .. }
+            | TermData::AssociatedType { .. }
+            | TermData::AssociatedValue { .. }
+            | TermData::AssociatedTypeCall { .. }
+            | TermData::ComptimeCall { .. }
+            | TermData::FieldType { .. }
+            | TermData::VariantFieldType { .. }
+            | TermData::TupleAppend { .. } => {
                 return Err(OwnershipError::OpenBeforeLocalIdentity { impl_pkg });
             }
             TermData::Nominal { decl, args } => {
@@ -284,12 +323,23 @@ fn find_local_identity(
                     stack.push(a);
                 }
             }
-            TermData::NormalForm {
-                head,
-                sort: semantic_pool::Sort::Type,
+            TermData::RefinedTrait {
+                base,
+                interface,
                 args,
             } => {
-                if fcu.decls.meta(head).is_some_and(|m| m.pkg == impl_pkg) {
+                if fcu.decls.meta(interface).is_some_and(|m| m.pkg == impl_pkg) {
+                    return Ok(Some(OwnershipResult::LocalNominal(interface)));
+                }
+                for a in args.into_iter().rev() {
+                    stack.push(a);
+                }
+                stack.push(base);
+            }
+            TermData::NormalForm { head, sort, args } => {
+                if sort == semantic_pool::Sort::Type
+                    && fcu.decls.meta(head).is_some_and(|m| m.pkg == impl_pkg)
+                {
                     return Ok(Some(OwnershipResult::LocalNormalForm(head)));
                 }
                 for a in args.into_iter().rev() {
@@ -303,13 +353,16 @@ fn find_local_identity(
             | TermData::UnsafeFunction(a)
             | TermData::PureFunction(a)
             | TermData::AbiFunction { inner: a, .. }
-            | TermData::NormalFormFunction { inner: a, .. } => stack.push(a),
-            TermData::Tuple(items) => {
+            | TermData::NormalFormFunction { inner: a, .. }
+            | TermData::RuntimeField { base: a, .. } => stack.push(a),
+            TermData::Tuple(items)
+            | TermData::ClosureContextValue(items)
+            | TermData::ValTuple(items) => {
                 for a in items.into_iter().rev() {
                     stack.push(a);
                 }
             }
-            TermData::Record(fields) => {
+            TermData::Record(fields) | TermData::ValRecord(fields) => {
                 for (_, ty) in fields.into_iter().rev() {
                     stack.push(ty);
                 }
@@ -326,7 +379,119 @@ fn find_local_identity(
                     stack.push(e);
                 }
             }
-            _ => {}
+            TermData::DeferredErrorResult { errors, result } => {
+                stack.push(result);
+                stack.push(errors);
+            }
+            TermData::Computation { effects, result } => {
+                stack.push(result);
+                for eff in effects.into_iter().rev() {
+                    for a in eff.args.into_iter().rev() {
+                        stack.push(a);
+                    }
+                }
+            }
+            TermData::Closure {
+                environment,
+                signature,
+            } => {
+                stack.push(signature);
+                for e in environment.into_iter().rev() {
+                    stack.push(e);
+                }
+            }
+            TermData::ContextualClosure { context, signature } => {
+                stack.push(signature);
+                stack.push(context);
+            }
+            TermData::CodeExpr { context, result } => {
+                stack.push(result);
+                for (_, ty) in context.into_iter().rev() {
+                    stack.push(ty);
+                }
+            }
+            TermData::CodePattern { subject, context } => {
+                for (_, ty) in context.into_iter().rev() {
+                    stack.push(ty);
+                }
+                stack.push(subject);
+            }
+            TermData::TypeCore { holes, body } => {
+                stack.push(body);
+                for h in holes.into_iter().rev() {
+                    stack.push(h.ty);
+                }
+            }
+            TermData::ValNominal {
+                ty,
+                variant: _,
+                fields,
+            } => {
+                for f in fields.into_iter().rev() {
+                    stack.push(f);
+                }
+                stack.push(ty);
+            }
+            TermData::ValListConcat { ty, parts } => {
+                for p in parts.into_iter().rev() {
+                    stack.push(p);
+                }
+                stack.push(ty);
+            }
+            TermData::ValOptional { ty, value } => {
+                if let Some(v) = value {
+                    stack.push(v);
+                }
+                stack.push(ty);
+            }
+            TermData::ValError { ty, label, value } => {
+                stack.push(value);
+                if let Some(l) = label {
+                    stack.push(l);
+                }
+                stack.push(ty);
+            }
+            TermData::ValFunction { args, .. } | TermData::ValClosureSnapshot { args, .. } => {
+                for a in args.into_iter().rev() {
+                    stack.push(a);
+                }
+            }
+            TermData::ValMethod {
+                subject,
+                interface_args,
+                method_args,
+                ..
+            } => {
+                for a in method_args.into_iter().rev() {
+                    stack.push(a);
+                }
+                for a in interface_args.into_iter().rev() {
+                    stack.push(a);
+                }
+                stack.push(subject);
+            }
+            TermData::ValClosure { ty, captures, .. } => {
+                for c in captures.into_iter().rev() {
+                    stack.push(c);
+                }
+                stack.push(ty);
+            }
+            TermData::Primitive(_)
+            | TermData::DomainMarker(_)
+            | TermData::RuntimeGlobal(_)
+            | TermData::ValUnit
+            | TermData::ValBool(_)
+            | TermData::ValChar(_)
+            | TermData::ValFloat16(_)
+            | TermData::ValBFloat16(_)
+            | TermData::ValFloat32(_)
+            | TermData::ValFloat64(_)
+            | TermData::ValInt(_)
+            | TermData::ValDecimal(_)
+            | TermData::ValBitVec(_)
+            | TermData::ValString(_)
+            | TermData::ValSymbol(_)
+            | TermData::ValStoreHandle { .. } => {}
         }
     }
     Ok(None)

@@ -56,12 +56,12 @@ pub use codec::{
 };
 pub use coherence::{
     CoherenceReport, OwnershipResult, PairAssessment, check_anonymous_subtree_locality,
-    check_bucket_coherence, check_impl_ownership, check_inherent_ownership, heads_overlap,
-    is_builtin_impl_exempt_pkg, is_builtin_target_type,
+    check_bucket_coherence, check_closure_subject, check_impl_ownership, check_inherent_ownership,
+    heads_overlap, is_builtin_impl_exempt_pkg, is_builtin_target_type,
 };
 pub use dispatch::{
-    DispatchSlot, ObjectSafetyError, VtableLayout, build_vtable_layout, resolve_dyn_method,
-    verify_dyn_coercion,
+    DispatchSlot, ObjectSafetyError, VtableLayout, build_vtable_layout, check_supertrait_acyclic,
+    resolve_dyn_method, validate_dyn_method_call, verify_dyn_coercion,
 };
 pub use error::{
     Budget, BudgetExhausted, COHERENCE_OVERLAP_CODE, CallError, CoherenceConflict,

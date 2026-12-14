@@ -1336,7 +1336,6 @@ fn elaborate_expr_guarded(
                                         )
                                     );
                             if exp.core != TermId::ANY_TYPE
-                                && cty.core != TermId::ANY_TYPE
                                 && cty.core != TermId::NEVER
                                 && !is_unsuffixed_num_lit_for_rigid
                                 && !matches!(elab.pool().view(exp.core), TermData::Bound { .. })
@@ -1357,7 +1356,15 @@ fn elaborate_expr_guarded(
                 }
             };
             let init_val_ty = unwrap_computation(elab.pool(), init_ty);
-            let bind_ty = if decl.mutable {
+            let is_comptime_binding_ctx = decl.comptime
+                || elab.in_const_local_init
+                || elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+                || elab.modal.contains(UnitModalFlags::IN_SPEC)
+                || matches!(
+                    elab.body.header.phase(),
+                    Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+                );
+            let bind_ty = if decl.mutable && is_comptime_binding_ctx {
                 ann_ty.unwrap_or(init_val_ty)
             } else {
                 ann_ty
@@ -2590,7 +2597,10 @@ fn elaborate_expr_guarded(
                     let mut inner_ok = result;
                     for _ in 0..8 {
                         match elab.pool().view(inner_ok) {
-                            TermData::ErrorResult { errors: more, result: next } => {
+                            TermData::ErrorResult {
+                                errors: more,
+                                result: next,
+                            } => {
                                 for e in more {
                                     if !all_errors.contains(&e) {
                                         all_errors.push(e);
@@ -2683,7 +2693,8 @@ fn elaborate_expr_guarded(
                         guard: ExprId::NONE,
                         body: ok_body,
                     });
-                    let mut sorted_errors: SmallVec<[TermId; 4]> = all_errors.iter().copied().collect();
+                    let mut sorted_errors: SmallVec<[TermId; 4]> =
+                        all_errors.iter().copied().collect();
                     sort_errors_canonical(elab.pt.fcu, &mut sorted_errors);
                     for err_t in sorted_errors {
                         let err_tr = TypeRef::from_closed(err_t);
@@ -2726,12 +2737,9 @@ fn elaborate_expr_guarded(
                         let rw = elab.body.pat_wild(range);
                         let rb = elab.body.pat_binding(rem_loc, rw, range);
                         let rv = elab.body.emit_local(rem_loc, v_ty, range);
-                        let embedded = elab.body.emit_error_convert(
-                            ErrorConversion::Embed,
-                            rv,
-                            ret_ty,
-                            range,
-                        );
+                        let embedded =
+                            elab.body
+                                .emit_error_convert(ErrorConversion::Embed, rv, ret_ty, range);
                         let ret_e = elab.body.emit_return(
                             embedded,
                             TypeRef::from_closed(TermId::NEVER),
@@ -9954,7 +9962,30 @@ fn elaborate_index_expr(
                 }
             }
         }
-        None => expected.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE)),
+        None => {
+            if !is_comptime
+                && !elab.in_symbolic_inline_fallback
+                && !elab.undo.in_speculative_probe()
+                && inner_core != TermId::ANY_TYPE
+                && !matches!(
+                    elab.pool().view(inner_core),
+                    TermData::Bound { .. }
+                        | TermData::Rigid { .. }
+                        | TermData::AssociatedType { .. }
+                        | TermData::FieldType { .. }
+                        | TermData::ComptimeCall { .. }
+                )
+            {
+                let ty_str = elab.format_term(inner_core);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2266),
+                    format!("cannot index into value of type `{ty_str}`"),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            expected.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE))
+        }
     };
     let e = elab
         .body
@@ -10471,14 +10502,22 @@ fn elaborate_call_expr(
                         } if family == DeclId(0)
                             && variant == comptime_vm::comptime_intrinsic::TYPE_OF =>
                         {
-                            inputs
-                                .iter()
-                                .next()
-                                .map(|inner_arg| elab.body.expr_ty(inner_arg).core)
-                                .unwrap_or(TermId::ANY_TYPE)
+                            if let Some(inner_arg) = inputs.iter().next() {
+                                elab.body.expr_ty(inner_arg).core
+                            } else {
+                                let diag = elab.emit_error(
+                                    file.expr(ae).span,
+                                    Some(2268),
+                                    "`Type.of(...)` requires an expression argument",
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
                         }
-                        _ => eval_type_expr(exec, elab.pt, file, ae, &scope)
-                            .unwrap_or(TermId::ANY_TYPE),
+                        _ => match eval_type_expr(exec, elab.pt, file, ae, &scope) {
+                            Ok(t) => t,
+                            Err(e) if !elab.undo.in_speculative_probe() => return Err(e),
+                            Err(_) => TermId::ANY_TYPE,
+                        },
                     };
                     eval_args.push(tv);
                 }
@@ -11811,39 +11850,32 @@ fn elaborate_call_expr(
                 let scope = current_type_scope(elab);
                 if let Ok(target_core) = eval_type_expr(exec, elab.pt, file, ty_expr, &scope) {
                     let target_ty = TypeRef::from_closed(target_core);
-                    validate_as_cast(exec, elab, recv_ty, target_ty, span)?;
                     // Typed intrinsic call `target.Memory.raw_read'intrinsic(addr).as(T)`:
-                    // attach the concrete result type directly to the intrinsic node!
-                    let e = if recv_ty.core == TermId::ANY_TYPE {
-                        if let body_ir::ExprView::Intrinsic {
+                    // attach the concrete result type directly to the intrinsic node before
+                    // running `.as(...)` value-cast validation.
+                    let e = if recv_ty.core == TermId::ANY_TYPE
+                        && let body_ir::ExprView::Intrinsic {
                             family,
                             variant,
                             binding,
                             inputs,
                         } = elab.body.expr_view(recv_e)
-                        {
-                            let inputs_copy: SmallVec<[ExprId; 8]> = inputs.iter().collect();
-                            let updated_binding = binding.map(|mut b| {
-                                b.sig_term = target_ty.core;
-                                b
-                            });
-                            elab.body.emit_intrinsic(
-                                family,
-                                variant,
-                                updated_binding,
-                                &inputs_copy,
-                                target_ty,
-                                range,
-                            )
-                        } else {
-                            elab.body.emit_unary_conv(
-                                body_ir::UnaryConvOp::PrimitiveConvert,
-                                recv_e,
-                                target_ty,
-                                range,
-                            )
-                        }
+                    {
+                        let inputs_copy: SmallVec<[ExprId; 8]> = inputs.iter().collect();
+                        let updated_binding = binding.map(|mut b| {
+                            b.sig_term = target_ty.core;
+                            b
+                        });
+                        elab.body.emit_intrinsic(
+                            family,
+                            variant,
+                            updated_binding,
+                            &inputs_copy,
+                            target_ty,
+                            range,
+                        )
                     } else {
+                        validate_as_cast(exec, elab, recv_ty, target_ty, span)?;
                         elab.body.emit_unary_conv(
                             body_ir::UnaryConvOp::PrimitiveConvert,
                             recv_e,
@@ -13071,70 +13103,49 @@ fn finish_decl_call_with_positionals(
                 };
                 if let Some((dyn_if, dyn_if_args)) = dyn_iface {
                     if !elab.undo.in_speculative_probe() {
-                        let method_name = meta
-                            .map(|m| elab.pool().sym_str(m.name).to_string())
-                            .unwrap_or_else(|| format!("method#{}", decl.0));
-                        let trait_name = elab
-                            .pt
-                            .fcu
-                            .decls
-                            .meta(dyn_if)
-                            .map(|m| elab.pool().sym_str(m.name).to_string())
-                            .unwrap_or_else(|| format!("trait#{}", dyn_if.0));
-                        // D28-A: Non-receiver parameters referencing `Self` cannot be called on
-                        // `dyn Trait` without proof that both values share identical concrete `Self`.
-                        if param_tys
-                            .iter()
-                            .skip(1)
-                            .any(|&pt| term_contains_exact_target(elab.pool(), pt, trait_self, 0))
-                        {
-                            let diag = elab.emit_error(
-                                span,
-                                Some(2268),
-                                format!(
+                        if let Err(obj_err) = fcu_tyres::validate_dyn_method_call(
+                            elab.pt,
+                            Some(exec),
+                            dyn_if,
+                            parent_trait,
+                            decl,
+                            trait_self,
+                            &param_tys,
+                            sig_data.sig,
+                            type_param_decls.len(),
+                        ) {
+                            let method_name = meta
+                                .map(|m| elab.pool().sym_str(m.name).to_string())
+                                .unwrap_or_else(|| format!("method#{}", decl.0));
+                            let trait_name = elab
+                                .pt
+                                .fcu
+                                .decls
+                                .meta(dyn_if)
+                                .map(|m| elab.pool().sym_str(m.name).to_string())
+                                .unwrap_or_else(|| format!("trait#{}", dyn_if.0));
+                            let msg = match obj_err {
+                                fcu_tyres::ObjectSafetyError::NonReceiverSelf { .. } => format!(
                                     "cannot call method `{method_name}` on `dyn {trait_name}`: non-receiver parameter references `Self`, and two `dyn {trait_name}` values do not prove identical hidden concrete `Self` types"
                                 ),
-                            );
-                            return Err(ElabError::Failed(diag));
-                        }
-                        // D28-C: Trait methods declaring their own generic clause parameters
-                        // (`where T`) or `comptime` value parameters cannot be dynamically dispatched.
-                        let tr_tparam_count = elab
-                            .pt
-                            .ensure_trait_header(parent_trait, exec)
-                            .map(|hdr| decode_param_decls(elab.pool(), hdr.type_params).len())
-                            .unwrap_or(0);
-                        let has_method_generics = type_param_decls.len() > tr_tparam_count;
-                        let has_comptime_params = {
-                            let mut cur = sig_data.sig;
-                            let mut has_ct = false;
-                            for _ in 0..4 {
-                                match elab.pool().view(cur) {
-                                    TermData::PureFunction(inner)
-                                    | TermData::UnsafeFunction(inner)
-                                    | TermData::AbiFunction { inner, .. } => cur = inner,
-                                    TermData::ComptimeFunction(_)
-                                    | TermData::NormalFormFunction { .. } => {
-                                        has_ct = true;
-                                        break;
-                                    }
-                                    TermData::Function { params, .. } => {
-                                        has_ct = params.iter().any(|p| p.sort != Sort::Runtime);
-                                        break;
-                                    }
-                                    _ => break,
+                                fcu_tyres::ObjectSafetyError::GenericMethod { .. }
+                                | fcu_tyres::ObjectSafetyError::ComptimeOnlyMember { .. } => {
+                                    format!(
+                                        "cannot call generic or comptime-parameterized method `{method_name}` on `dyn {trait_name}`: method-level clause/comptime parameters cannot be dynamically dispatched"
+                                    )
                                 }
-                            }
-                            has_ct
-                        };
-                        if has_method_generics || has_comptime_params {
-                            let diag = elab.emit_error(
-                                span,
-                                Some(2268),
-                                format!(
-                                    "cannot call generic or comptime-parameterized method `{method_name}` on `dyn {trait_name}`: method-level clause/comptime parameters cannot be dynamically dispatched"
+                                fcu_tyres::ObjectSafetyError::MissingReceiver { .. } => format!(
+                                    "cannot call method `{method_name}` on `dyn {trait_name}`: method has no `self` receiver and cannot be dynamically dispatched"
                                 ),
-                            );
+                                fcu_tyres::ObjectSafetyError::SuperTraitCycle(_) => format!(
+                                    "cannot dispatch on `dyn {trait_name}`: cyclic super-trait hierarchy"
+                                ),
+                                fcu_tyres::ObjectSafetyError::NotATrait(_) => {
+                                    format!("expected a trait in `dyn {trait_name}`")
+                                }
+                                fcu_tyres::ObjectSafetyError::ElabError(e) => return Err(e),
+                            };
+                            let diag = elab.emit_error(span, Some(2268), msg);
                             return Err(ElabError::Failed(diag));
                         }
                     }
@@ -17512,7 +17523,7 @@ fn check_tuple_against_refined_expected(
                     }
                     _ => act_ty,
                 };
-                if is_closed_concrete_term(elab.pool(), check_ty) {
+                if is_closed_concrete_term_rec(elab.pool(), check_ty, 0, true) {
                     let qctx =
                         ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
                     let mut world = FcuPtcWorld::new(elab.pt.fcu);
@@ -20287,11 +20298,12 @@ fn enforce_instantiated_capabilities(
         subst_term(elab.pool(), elab.tid(), t, 0, &equality_inputs)
     };
     let is_checkable_subj = |pool: &semantic_pool::SemanticPool, t: TermId| -> bool {
-        is_closed_concrete_term(pool, t)
+        is_closed_concrete_term_rec(pool, t, 0, true)
             && matches!(
                 pool.view(t),
                 TermData::Nominal { .. }
                     | TermData::NormalForm { .. }
+                    | TermData::TraitObject { .. }
                     | TermData::Primitive(_)
                     | TermData::Pointer(_)
                     | TermData::Optional(_)
@@ -20305,9 +20317,24 @@ fn enforce_instantiated_capabilities(
                     | TermData::ContextualClosure { .. }
             )
     };
+    let env_for_subject =
+        |pool: &semantic_pool::SemanticPool, subj_template: TermId| -> fcu::RuntimeEnvId {
+            match pool.view(subj_template) {
+                TermData::Bound {
+                    depth: 0, index, ..
+                } => inputs
+                    .get(index as usize)
+                    .map_or(fcu::RuntimeEnvId::EMPTY, |tr| tr.env),
+                _ => inputs
+                    .iter()
+                    .find(|tr| !tr.env.is_empty())
+                    .map_or(fcu::RuntimeEnvId::EMPTY, |tr| tr.env),
+            }
+        };
     let check_trait_sat = |exec: &FcuElabExecutor,
                            elab: &mut UnitElab<'_, '_, '_>,
                            inst_subj: TermId,
+                           subj_env: fcu::RuntimeEnvId,
                            trait_id: DeclId,
                            inst_args: &SmallVec<[TermId; 4]>|
      -> bool {
@@ -20316,7 +20343,7 @@ fn enforce_instantiated_capabilities(
         let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let mut budget = TyBudget::default();
         let goal = fcu_tyres::TraitGoal::new(
-            TypeRef::from_closed(inst_subj),
+            TypeRef::new(inst_subj, subj_env),
             trait_id,
             inst_args.clone(),
             phase,
@@ -20338,7 +20365,7 @@ fn enforce_instantiated_capabilities(
                     let mut ptc_adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
                     let mut budget2 = TyBudget::default();
                     let rt_goal = fcu_tyres::TraitGoal::new(
-                        TypeRef::from_closed(inst_subj),
+                        TypeRef::new(inst_subj, subj_env),
                         trait_id,
                         inst_args.clone(),
                         QueryPhase::Runtime,
@@ -20434,7 +20461,8 @@ fn enforce_instantiated_capabilities(
                         && !term_contains_symbolic_binder(elab.pool(), a, 0)
                 });
                 if is_checkable_subj(elab.pool(), inst_subj) && args_closed {
-                    if !check_trait_sat(exec, elab, inst_subj, trait_id, &inst_args) {
+                    let subj_env = env_for_subject(elab.pool(), subject);
+                    if !check_trait_sat(exec, elab, inst_subj, subj_env, trait_id, &inst_args) {
                         let subj_str = elab.format_term(inst_subj);
                         let trait_name = elab
                             .pt
@@ -20475,7 +20503,8 @@ fn enforce_instantiated_capabilities(
                         && !term_contains_symbolic_binder(elab.pool(), a, 0)
                 });
                 if is_checkable_subj(elab.pool(), inst_subj) && args_closed {
-                    if check_trait_sat(exec, elab, inst_subj, trait_id, &inst_args) {
+                    let subj_env = env_for_subject(elab.pool(), subject);
+                    if check_trait_sat(exec, elab, inst_subj, subj_env, trait_id, &inst_args) {
                         let subj_str = elab.format_term(inst_subj);
                         let trait_name = elab
                             .pt
@@ -20679,9 +20708,10 @@ fn validate_as_cast(
     }
     let in_unsafe = is_in_unsafe_or_exempt(elab);
     let is_direct_newtype = is_direct_newtype_cast(elab.pt.fcu, elab.tid(), base_src, base_dst);
+    let had_body_error = elab.had_body_error.is_some();
     if !in_unsafe
         && !is_direct_newtype
-        && base_src != TermId::ANY_TYPE
+        && !(had_body_error && base_src == TermId::ANY_TYPE)
         && base_src != base_dst
         && !matches!(elab.pool().view(base_dst), TermData::TraitObject { .. })
         && (matches!(elab.pool().view(base_src), TermData::Pointer(_))
@@ -20698,8 +20728,33 @@ fn validate_as_cast(
         );
         return Err(ElabError::Failed(diag));
     }
+    let in_deriver = elab
+        .pt
+        .fcu
+        .decls
+        .meta(elab.owner_decl)
+        .and_then(|m| m.parent.get())
+        .and_then(|p| elab.pt.fcu.decls.meta(p))
+        .is_some_and(|pm| pm.kind == DeclKind::CodeGenerator);
+    let allow_symbolic_deferred = elab.in_symbolic_inline_fallback
+        || in_deriver
+        || elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+        || elab.modal.contains(UnitModalFlags::IN_SPEC)
+        || matches!(
+            elab.body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        );
     if !matches!(elab.pool().view(dst_ty.core), TermData::TraitObject { .. })
-        && !is_valid_as_cast(elab.pt.fcu, elab.tid(), src_ty.core, dst_ty.core, in_unsafe)
+        && !is_valid_as_cast(
+            elab.pt.fcu,
+            elab.tid(),
+            &elab.ptc,
+            src_ty.core,
+            dst_ty.core,
+            in_unsafe,
+            allow_symbolic_deferred,
+            had_body_error,
+        )
     {
         let src_str = elab.format_type_ref(src_ty);
         let dst_str = elab.format_type_ref(dst_ty);
@@ -20716,40 +20771,97 @@ fn validate_as_cast(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_valid_as_cast(
     fcu: &fcu::Fcu,
     tid: fcu::ThreadId,
+    ptc: &fcu_ptc::LocalPtcStack,
     src: TermId,
     dst: TermId,
     in_unsafe: bool,
+    allow_symbolic_deferred: bool,
+    had_body_error: bool,
 ) -> bool {
     let pool = &fcu.pool;
     let src = unwrap_lift_term(pool, src);
     let dst = unwrap_lift_term(pool, dst);
-    if src == dst {
+    if src == dst || src == TermId::NEVER {
         return true;
     }
-    let is_flex = |t: TermId| {
-        t == TermId::ANY_TYPE
-            || t == TermId::NEVER
-            || match pool.view(t) {
-                TermData::Bound { .. }
-                | TermData::Rigid { .. }
-                | TermData::AssociatedType { .. }
-                | TermData::FieldType { .. }
-                | TermData::ComptimeCall { .. } => true,
-                TermData::NormalForm { head, .. } => fcu
+    if had_body_error && (src == TermId::ANY_TYPE || dst == TermId::ANY_TYPE) {
+        return true;
+    }
+    let is_trait_or_impl = |t: TermId| {
+        matches!(
+            pool.view(t),
+            TermData::Nominal { decl, .. }
+                if fcu
                     .decls
-                    .meta(head)
-                    .is_some_and(|m| matches!(m.kind, DeclKind::AssocType | DeclKind::AssocConst)),
-                _ => false,
-            }
+                    .meta(decl)
+                    .is_some_and(|m| matches!(m.kind, DeclKind::Trait | DeclKind::Impl))
+        )
     };
-    if is_flex(src) || is_flex(dst) {
+    if is_trait_or_impl(dst) {
         return true;
     }
-    let is_int = |t: TermId| is_integer_type(pool, t);
-    let is_num = |t: TermId| is_integer_type(pool, t) || is_float_type(pool, t);
+    let is_open_symbolic = |t: TermId| match pool.view(t) {
+        TermData::Bound { .. }
+        | TermData::Rigid { .. }
+        | TermData::AssociatedType { .. }
+        | TermData::FieldType { .. }
+        | TermData::ComptimeCall { .. } => true,
+        TermData::NormalForm { head, .. } => fcu
+            .decls
+            .meta(head)
+            .is_some_and(|m| matches!(m.kind, DeclKind::AssocType | DeclKind::AssocConst)),
+        _ => false,
+    };
+    // Inside symbolic `inline when`/`inline for` templates, derivers, or comptime contexts,
+    // casts involving an uninstantiated symbolic type are deferred until concrete monomorphization;
+    // concrete-to-concrete casts are still strictly checked below.
+    if allow_symbolic_deferred && (is_open_symbolic(src) || is_open_symbolic(dst)) {
+        return true;
+    }
+    if allow_symbolic_deferred && (src == TermId::ANY_TYPE || dst == TermId::ANY_TYPE) {
+        return true;
+    }
+    let ptc_entails = |goal: fcu_ptc::Formula| -> bool {
+        let mut world = FcuPtcWorld::new(fcu);
+        matches!(
+            ptc.entails(&mut world, &goal, fcu_ptc::Budget::default()),
+            fcu_ptc::QueryOutcome::Valid
+        )
+    };
+    if (is_open_symbolic(src) || is_open_symbolic(dst))
+        && ptc_entails(fcu_ptc::Formula::type_eq(
+            TypeRef::from_closed(src),
+            TypeRef::from_closed(dst),
+        ))
+    {
+        return true;
+    }
+    let is_int = |t: TermId| {
+        is_integer_type(pool, t)
+            || (is_open_symbolic(t)
+                && (ptc_entails(fcu_ptc::Formula::has_kind(t, fcu_ptc::TypeKind::Integer))
+                    || ptc_entails(fcu_ptc::Formula::has_kind(
+                        t,
+                        fcu_ptc::TypeKind::SignedInteger,
+                    ))
+                    || ptc_entails(fcu_ptc::Formula::has_kind(
+                        t,
+                        fcu_ptc::TypeKind::UnsignedInteger,
+                    ))))
+    };
+    let is_num = |t: TermId| {
+        is_int(t)
+            || is_float_type(pool, t)
+            || (is_open_symbolic(t)
+                && ptc_entails(fcu_ptc::Formula::has_kind(
+                    t,
+                    fcu_ptc::TypeKind::FloatingPoint,
+                )))
+    };
     let is_bv = |t: TermId| matches!(pool.view(t), TermData::Primitive(Primitive::BitVec(_)));
     let is_ptr = |t: TermId| matches!(pool.view(t), TermData::Pointer(_));
     let is_unit_enum = |t: TermId| {
@@ -20769,19 +20881,6 @@ fn is_valid_as_cast(
         let variants = decode_nominal_variants(pool, hdr.variants);
         !variants.is_empty() && variants.iter().all(|v| v.fields.is_empty())
     };
-    let is_trait_or_impl = |t: TermId| {
-        matches!(
-            pool.view(t),
-            TermData::Nominal { decl, .. }
-                if fcu
-                    .decls
-                    .meta(decl)
-                    .is_some_and(|m| matches!(m.kind, DeclKind::Trait | DeclKind::Impl))
-        )
-    };
-    if is_trait_or_impl(dst) {
-        return true;
-    }
     if is_num(src) && is_num(dst) {
         return true;
     }
@@ -20794,7 +20893,15 @@ fn is_valid_as_cast(
     if src == TermId::CHAR && is_int(dst) {
         return true;
     }
-    if dst == TermId::CHAR && (src == TermId::U8 || (in_unsafe && is_int(src))) {
+    if dst == TermId::CHAR
+        && (src == TermId::U8
+            || (is_open_symbolic(src)
+                && ptc_entails(fcu_ptc::Formula::type_eq(
+                    TypeRef::from_closed(src),
+                    TypeRef::from_closed(TermId::U8),
+                )))
+            || (in_unsafe && is_int(src)))
+    {
         return true;
     }
     // BitVec `.as(...)` rules per `docs/program-synthesis/bitvec-algebra.md`:
@@ -20898,7 +21005,16 @@ fn is_valid_as_cast(
         return true;
     }
     if let (TermData::Optional(s), TermData::Optional(d)) = (pool.view(src), pool.view(dst)) {
-        return is_valid_as_cast(fcu, tid, s, d, in_unsafe);
+        return is_valid_as_cast(
+            fcu,
+            tid,
+            ptc,
+            s,
+            d,
+            in_unsafe,
+            allow_symbolic_deferred,
+            had_body_error,
+        );
     }
     false
 }
@@ -22304,7 +22420,7 @@ fn try_eval_comptime_bool(
         OwnedExprKind::TraitBound(subj_expr, trait_expr) => {
             let scope = current_type_scope(elab);
             let subj_ty = eval_type_in_elab(exec, elab, file, *subj_expr, &scope)?;
-            if !is_closed_concrete_term(elab.pool(), subj_ty)
+            if !is_closed_concrete_term_rec(elab.pool(), subj_ty, 0, true)
                 && !matches!(
                     elab.pool().view(subj_ty),
                     TermData::Pointer(_) | TermData::Optional(_) | TermData::Tuple(_)
@@ -22794,7 +22910,7 @@ pub(crate) fn is_type_provably_non_copy(
                 .any(|it| is_type_provably_non_copy(exec, elab, it))
         }
         TermData::Nominal { .. }
-            if is_closed_concrete_term(elab.pool(), ty)
+            if is_closed_concrete_term_rec(elab.pool(), ty, 0, true)
                 && !term_contains_symbolic_binder(elab.pool(), ty, 0) =>
         {
             let Some(copy_trait) = elab.pt.fcu.protocols.copy_trait else {
@@ -23329,7 +23445,7 @@ fn try_eval_comptime_u64(
                     if let Some(OwnedArg::Positional(ae)) = args.first() {
                         let scope = current_type_scope(elab);
                         if let Ok(ty) = eval_type_expr(exec, elab.pt, file, *ae, &scope) {
-                            if is_closed_concrete_term(elab.pool(), ty)
+                            if is_closed_concrete_term_rec(elab.pool(), ty, 0, true)
                                 || matches!(
                                     elab.pool().view(ty),
                                     TermData::Pointer(_) | TermData::Tuple(_)
@@ -24639,9 +24755,52 @@ fn apply_symbolic_type_pat_refinement(
         return;
     }
     match &file.pat(pat_id).kind {
-        OwnedPatternKind::Wild | OwnedPatternKind::Or(_) => {
-            // Wildcard and disjunction patterns (`'u8 or 'u16`) do not establish a single
-            // equality `T == ConcreteType`.
+        OwnedPatternKind::Wild => {}
+        OwnedPatternKind::Or(alts) => {
+            // Disjunction patterns (`'u8 or 'u16`) do not establish a single equality,
+            // but DO establish a disjunctive PTC fact `(T == u8) \/ (T == u16)` so CDCL(T)
+            // proves shared properties (e.g., `HasKind(T, Integer)`) while rejecting
+            // unsound mixed arms like `'u8 or 'MyStruct => v.as(u32)`.
+            fn collect_or_type_alts(
+                exec: &FcuElabExecutor,
+                elab: &mut UnitElab<'_, '_, '_>,
+                file: &OwnedFileHir,
+                pat_id: OwnedPatId,
+                out: &mut SmallVec<[TermId; 4]>,
+            ) -> bool {
+                match &file.pat(pat_id).kind {
+                    OwnedPatternKind::Or(inner) => inner
+                        .iter()
+                        .all(|&p| collect_or_type_alts(exec, elab, file, p, out)),
+                    OwnedPatternKind::Comptime(ty_expr) | OwnedPatternKind::Const(ty_expr) => {
+                        let scope = current_type_scope(elab);
+                        if let Ok(pat_ty) = eval_type_expr(exec, elab.pt, file, *ty_expr, &scope)
+                            && pat_ty != TermId::ANY_TYPE
+                            && elab.pool().sort(pat_ty) == Sort::Type
+                        {
+                            out.push(pat_ty);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            let mut alt_tys = SmallVec::<[TermId; 4]>::new();
+            if alts
+                .iter()
+                .all(|&p| collect_or_type_alts(exec, elab, file, p, &mut alt_tys))
+                && !alt_tys.is_empty()
+            {
+                let scrut_tr = TypeRef::from_closed(scrut_type_term);
+                let disj = fcu_ptc::Formula::or(
+                    alt_tys
+                        .into_iter()
+                        .map(|t| fcu_ptc::Formula::type_eq(scrut_tr, TypeRef::from_closed(t))),
+                );
+                elab.ptc.assume(disj);
+            }
         }
         OwnedPatternKind::Comptime(ty_expr) | OwnedPatternKind::Const(ty_expr) => {
             let scope = current_type_scope(elab);
@@ -24950,10 +25109,34 @@ fn unify_expected_inner(
 ) -> ElabResult<()> {
     if found == expected
         || (allow_value_lifting && found.core == TermId::NEVER)
-        || found.core == TermId::ANY_TYPE
         || expected.core == TermId::ANY_TYPE
     {
         return Ok(());
+    }
+    if found.core == TermId::ANY_TYPE {
+        let in_deriver_or_trait_default = elab
+            .pt
+            .fcu
+            .decls
+            .meta(elab.owner_decl)
+            .and_then(|m| m.parent.get())
+            .and_then(|p| elab.pt.fcu.decls.meta(p))
+            .is_some_and(|pm| matches!(pm.kind, DeclKind::CodeGenerator | DeclKind::Trait));
+        let owner_has_gradual_any_param = (0..elab.body.header.param_count as u32)
+            .any(|i| elab.current_local_ty(LocalIdx(i)).core == TermId::ANY_TYPE);
+        let allow_found_any = elab.had_body_error.is_some()
+            || elab.in_symbolic_inline_fallback
+            || in_deriver_or_trait_default
+            || owner_has_gradual_any_param
+            || elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+            || elab.modal.contains(UnitModalFlags::IN_SPEC)
+            || matches!(
+                elab.body.header.phase(),
+                Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+            );
+        if allow_found_any {
+            return Ok(());
+        }
     }
     if elab.in_symbolic_inline_fallback
         && (matches!(elab.pool().view(found.core), TermData::ComptimeCall { .. })
@@ -26193,88 +26376,189 @@ fn eval_type_expr_to_type_ref(
 pub(crate) fn term_contains_hole(
     pool: &semantic_pool::SemanticPool,
     term: TermId,
-    depth: u32,
+    _depth: u32,
 ) -> bool {
-    if term.is_preinterned() || depth > 12 {
-        return false;
+    let mut pending: SmallVec<[TermId; 16]> = smallvec::smallvec![term];
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let Some(cur) = pending.pop() {
+        if cur.is_preinterned() || !seen.insert(cur) {
+            continue;
+        }
+        match pool.view(cur) {
+            TermData::Hole { .. } => return true,
+            TermData::Pointer(t)
+            | TermData::Optional(t)
+            | TermData::Lift(t)
+            | TermData::PureFunction(t)
+            | TermData::UnsafeFunction(t)
+            | TermData::ComptimeFunction(t)
+            | TermData::AbiFunction { inner: t, .. }
+            | TermData::NormalFormFunction { inner: t, .. }
+            | TermData::RuntimeField { base: t, .. } => pending.push(t),
+            TermData::Nominal { args, .. }
+            | TermData::NormalForm { args, .. }
+            | TermData::TraitObject { args, .. }
+            | TermData::ValFunction { args, .. }
+            | TermData::ValClosureSnapshot { args, .. } => pending.extend(args),
+            TermData::RefinedTrait { base, args, .. } => {
+                pending.push(base);
+                pending.extend(args);
+            }
+            TermData::Tuple(elems)
+            | TermData::ClosureContextValue(elems)
+            | TermData::ValTuple(elems) => pending.extend(elems),
+            TermData::Record(fields) | TermData::ValRecord(fields) => {
+                for (_, fty) in fields {
+                    pending.push(fty);
+                }
+            }
+            TermData::ValNominal { ty, fields, .. } => {
+                pending.push(ty);
+                pending.extend(fields);
+            }
+            TermData::ValListConcat { ty, parts } => {
+                pending.push(ty);
+                pending.extend(parts);
+            }
+            TermData::ValOptional { ty, value } => {
+                pending.push(ty);
+                if let Some(v) = value {
+                    pending.push(v);
+                }
+            }
+            TermData::ValError { ty, label, value } => {
+                pending.push(ty);
+                if let Some(l) = label {
+                    pending.push(l);
+                }
+                pending.push(value);
+            }
+            TermData::ValMethod {
+                subject,
+                interface_args,
+                method_args,
+                ..
+            } => {
+                pending.push(subject);
+                pending.extend(interface_args);
+                pending.extend(method_args);
+            }
+            TermData::ValClosure { ty, captures, .. } => {
+                pending.push(ty);
+                pending.extend(captures);
+            }
+            TermData::ErrorResult { errors, result } => {
+                pending.push(result);
+                pending.extend(errors);
+            }
+            TermData::DeferredErrorResult { errors, result } => {
+                pending.push(result);
+                pending.push(errors);
+            }
+            TermData::Computation { effects, result } => {
+                pending.push(result);
+                for eff in effects {
+                    pending.extend(eff.args);
+                }
+            }
+            TermData::Function { params, result } => {
+                pending.push(result);
+                for p in params {
+                    pending.push(p.ty);
+                }
+            }
+            TermData::Closure {
+                environment,
+                signature,
+            } => {
+                pending.push(signature);
+                pending.extend(environment);
+            }
+            TermData::ContextualClosure { context, signature } => {
+                pending.push(signature);
+                pending.push(context);
+            }
+            TermData::FieldType { subject, field } => {
+                pending.push(subject);
+                pending.push(field);
+            }
+            TermData::VariantFieldType {
+                subject,
+                variant,
+                field,
+            } => {
+                pending.push(subject);
+                pending.push(variant);
+                pending.push(field);
+            }
+            TermData::TupleAppend { tuple, element } => {
+                pending.push(tuple);
+                pending.push(element);
+            }
+            TermData::AssociatedType { subject, args, .. }
+            | TermData::AssociatedValue { subject, args, .. } => {
+                pending.push(subject);
+                pending.extend(args);
+            }
+            TermData::AssociatedTypeCall {
+                subject,
+                args,
+                call_args,
+                ..
+            } => {
+                pending.push(subject);
+                pending.extend(args);
+                pending.extend(call_args);
+            }
+            TermData::ComptimeCall {
+                ty,
+                type_args,
+                args,
+                ..
+            } => {
+                pending.push(ty);
+                pending.extend(type_args);
+                pending.extend(args);
+            }
+            TermData::CodeExpr { context, result } => {
+                pending.push(result);
+                for (_, ty) in context {
+                    pending.push(ty);
+                }
+            }
+            TermData::CodePattern { subject, context } => {
+                pending.push(subject);
+                for (_, ty) in context {
+                    pending.push(ty);
+                }
+            }
+            TermData::TypeCore { holes, body } => {
+                pending.push(body);
+                for h in holes {
+                    pending.push(h.ty);
+                }
+            }
+            TermData::Primitive(_)
+            | TermData::DomainMarker(_)
+            | TermData::Bound { .. }
+            | TermData::Rigid { .. }
+            | TermData::RuntimeGlobal(_)
+            | TermData::ValUnit
+            | TermData::ValBool(_)
+            | TermData::ValChar(_)
+            | TermData::ValFloat16(_)
+            | TermData::ValBFloat16(_)
+            | TermData::ValFloat32(_)
+            | TermData::ValFloat64(_)
+            | TermData::ValInt(_)
+            | TermData::ValDecimal(_)
+            | TermData::ValBitVec(_)
+            | TermData::ValString(_)
+            | TermData::ValSymbol(_)
+            | TermData::ValStoreHandle { .. } => {}
+        }
     }
-    match pool.view(term) {
-        TermData::Hole { .. } => true,
-        TermData::Pointer(t)
-        | TermData::Optional(t)
-        | TermData::Lift(t)
-        | TermData::PureFunction(t)
-        | TermData::UnsafeFunction(t)
-        | TermData::ComptimeFunction(t)
-        | TermData::AbiFunction { inner: t, .. }
-        | TermData::NormalFormFunction { inner: t, .. } => term_contains_hole(pool, t, depth + 1),
-        TermData::Nominal { args, .. }
-        | TermData::NormalForm { args, .. }
-        | TermData::TraitObject { args, .. } => {
-            args.iter().any(|&a| term_contains_hole(pool, a, depth + 1))
-        }
-        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
-            .iter()
-            .any(|&e| term_contains_hole(pool, e, depth + 1)),
-        TermData::Record(fields) | TermData::ValRecord(fields) => fields
-            .iter()
-            .any(|&(_, fty)| term_contains_hole(pool, fty, depth + 1)),
-        TermData::ValNominal { ty, fields, .. } => {
-            term_contains_hole(pool, ty, depth + 1)
-                || fields
-                    .iter()
-                    .any(|&f| term_contains_hole(pool, f, depth + 1))
-        }
-        TermData::ValListConcat { ty, parts } => {
-            term_contains_hole(pool, ty, depth + 1)
-                || parts
-                    .iter()
-                    .any(|&p| term_contains_hole(pool, p, depth + 1))
-        }
-        TermData::ValOptional { ty, value } => {
-            term_contains_hole(pool, ty, depth + 1)
-                || value.is_some_and(|v| term_contains_hole(pool, v, depth + 1))
-        }
-        TermData::ValError { ty, label, value } => {
-            term_contains_hole(pool, ty, depth + 1)
-                || label.is_some_and(|l| term_contains_hole(pool, l, depth + 1))
-                || term_contains_hole(pool, value, depth + 1)
-        }
-        TermData::RuntimeField { base, .. } | TermData::RefinedTrait { base, .. } => {
-            term_contains_hole(pool, base, depth + 1)
-        }
-        TermData::ErrorResult { errors, result } => {
-            term_contains_hole(pool, result, depth + 1)
-                || errors
-                    .iter()
-                    .any(|&e| term_contains_hole(pool, e, depth + 1))
-        }
-        TermData::DeferredErrorResult { errors, result, .. } => {
-            term_contains_hole(pool, result, depth + 1)
-                || term_contains_hole(pool, errors, depth + 1)
-        }
-        TermData::Computation { result, .. } => term_contains_hole(pool, result, depth + 1),
-        TermData::Function { params, result } => {
-            term_contains_hole(pool, result, depth + 1)
-                || params
-                    .iter()
-                    .any(|p| term_contains_hole(pool, p.ty, depth + 1))
-        }
-        TermData::Closure {
-            environment,
-            signature,
-        } => {
-            term_contains_hole(pool, signature, depth + 1)
-                || environment
-                    .iter()
-                    .any(|&e| term_contains_hole(pool, e, depth + 1))
-        }
-        TermData::ContextualClosure { context, signature } => {
-            term_contains_hole(pool, signature, depth + 1)
-                || term_contains_hole(pool, context, depth + 1)
-        }
-        _ => false,
-    }
+    false
 }
 
 pub(crate) fn build_lexical_capability_env(
@@ -27568,10 +27852,15 @@ fn is_closed_concrete_term_rec(
         | TermData::ValSymbol(_)
         | TermData::ValUnit
         | TermData::RuntimeGlobal(_) => true,
-        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+        TermData::Nominal { args, .. }
+        | TermData::NormalForm { args, .. }
+        | TermData::TraitObject { args, .. } => args
             .into_iter()
             .all(|a| is_closed_concrete_term_rec(pool, a, depth + 1, bound_holes)),
-        TermData::Pointer(inner) | TermData::Optional(inner) | TermData::Lift(inner) => {
+        TermData::Pointer(inner)
+        | TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::RuntimeField { base: inner, .. } => {
             is_closed_concrete_term_rec(pool, inner, depth + 1, bound_holes)
         }
         TermData::Tuple(elems)
@@ -27653,89 +27942,6 @@ fn find_member_in_trait_hierarchy(
         }
     }
     None
-}
-
-fn term_contains_exact_target(
-    pool: &semantic_pool::SemanticPool,
-    t: TermId,
-    target: TermId,
-    depth: u32,
-) -> bool {
-    if t == target {
-        return true;
-    }
-    if depth > 24 {
-        return false;
-    }
-    match pool.view(t) {
-        TermData::Pointer(inner)
-        | TermData::Optional(inner)
-        | TermData::Lift(inner)
-        | TermData::PureFunction(inner)
-        | TermData::UnsafeFunction(inner)
-        | TermData::ComptimeFunction(inner)
-        | TermData::AbiFunction { inner, .. }
-        | TermData::NormalFormFunction { inner, .. } => {
-            term_contains_exact_target(pool, inner, target, depth + 1)
-        }
-        TermData::Tuple(es) | TermData::ValTuple(es) | TermData::ClosureContextValue(es) => es
-            .into_iter()
-            .any(|e| term_contains_exact_target(pool, e, target, depth + 1)),
-        TermData::Record(fs) | TermData::ValRecord(fs) => fs
-            .into_iter()
-            .any(|(_, ft)| term_contains_exact_target(pool, ft, target, depth + 1)),
-        TermData::Nominal { args, .. }
-        | TermData::NormalForm { args, .. }
-        | TermData::TraitObject { args, .. } => args
-            .into_iter()
-            .any(|a| term_contains_exact_target(pool, a, target, depth + 1)),
-        TermData::Function { params, result } => {
-            params
-                .into_iter()
-                .any(|p| term_contains_exact_target(pool, p.ty, target, depth + 1))
-                || term_contains_exact_target(pool, result, target, depth + 1)
-        }
-        TermData::ErrorResult { errors, result } => {
-            errors
-                .into_iter()
-                .any(|e| term_contains_exact_target(pool, e, target, depth + 1))
-                || term_contains_exact_target(pool, result, target, depth + 1)
-        }
-        TermData::DeferredErrorResult { result, .. } => {
-            term_contains_exact_target(pool, result, target, depth + 1)
-        }
-        TermData::Computation { effects, result } => {
-            effects.into_iter().any(|op| {
-                op.args
-                    .into_iter()
-                    .any(|a| term_contains_exact_target(pool, a, target, depth + 1))
-            }) || term_contains_exact_target(pool, result, target, depth + 1)
-        }
-        TermData::Closure {
-            environment,
-            signature,
-        } => {
-            environment
-                .into_iter()
-                .any(|e| term_contains_exact_target(pool, e, target, depth + 1))
-                || term_contains_exact_target(pool, signature, target, depth + 1)
-        }
-        TermData::ContextualClosure { context, signature } => {
-            term_contains_exact_target(pool, context, target, depth + 1)
-                || term_contains_exact_target(pool, signature, target, depth + 1)
-        }
-        TermData::AssociatedType { subject, .. } => {
-            term_contains_exact_target(pool, subject, target, depth + 1)
-        }
-        TermData::TupleAppend { tuple, element } => {
-            term_contains_exact_target(pool, tuple, target, depth + 1)
-                || term_contains_exact_target(pool, element, target, depth + 1)
-        }
-        TermData::ValListConcat { parts, .. } => parts
-            .into_iter()
-            .any(|p| term_contains_exact_target(pool, p, target, depth + 1)),
-        _ => false,
-    }
 }
 
 /// Infer the concrete return type of a specialized gradual `Any`-returning open instance body,
