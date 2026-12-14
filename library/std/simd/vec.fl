@@ -10,6 +10,7 @@
     compiler `issues/0006` lands.
 -}
 use asm.x86.X86;
+use attrs.compilation.inline_always;
 use builtin.fmt.{ByteWriter, Debug};
 use builtin.math;
 use builtin.mem as raw_mem;
@@ -81,6 +82,7 @@ pub typealias f64x8 = Simd<f64, 8>;
 -- Internal Zero-Cost Bit Reinterpretation & Scalar Lane Helpers
 -- ============================================================================
 
+^inline_always
 unsafe fn reinterpret(val: A, comptime B: Type) -> B
 where
     A: Type,
@@ -590,12 +592,10 @@ where
     requires T :- Copy,
 {
     var bits: u64 = 0u64;
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         if elem_eq<T>(a[i].*, b[i].*) {
             bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
         }
-        i = i + 1usize;
     }
     Mask<N>.from_bits(bits)
 }
@@ -607,12 +607,10 @@ where
     requires T :- Copy,
 {
     var bits: u64 = 0u64;
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         if elem_lt<T>(a[i].*, b[i].*) {
             bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
         }
-        i = i + 1usize;
     }
     Mask<N>.from_bits(bits)
 }
@@ -624,12 +622,10 @@ where
     requires T :- Copy,
 {
     var bits: u64 = 0u64;
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         if elem_gt<T>(a[i].*, b[i].*) {
             bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
         }
-        i = i + 1usize;
     }
     Mask<N>.from_bits(bits)
 }
@@ -668,10 +664,8 @@ where
 
 fn scalar_splat(value: T, comptime N: usize) -> Array<T, N> where T: Type, requires T :- Copy {
     var out: Array<T, N> = unsafe { raw_mem.zeroed(Array<T, N>) };
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         out[i].* = value;
-        i = i + 1usize;
     }
     out
 }
@@ -679,79 +673,63 @@ fn scalar_splat(value: T, comptime N: usize) -> Array<T, N> where T: Type, requi
 unsafe fn scalar_load(comptime T: Type, comptime N: usize, addr: usize) -> Array<T, N> where requires T :- Copy {
     var out: Array<T, N> = raw_mem.zeroed(Array<T, N>);
     let stride = elem_bytes(T);
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         out[i].* = raw_mem.raw_read(T, addr + i * stride);
-        i = i + 1usize;
     }
     out
 }
 
 unsafe fn scalar_store(data: Array<T, N>, addr: usize) where T: Type, N: usize, requires T :- Copy {
     let stride = elem_bytes(T);
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         raw_mem.raw_write(addr + i * stride, data[i].*);
-        i = i + 1usize;
     }
 }
 
 fn scalar_add(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
     var out = a;
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         out[i].* = elem_add<T>(a[i].*, b[i].*);
-        i = i + 1usize;
     }
     out
 }
 
 fn scalar_sub(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
     var out = a;
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         out[i].* = elem_sub<T>(a[i].*, b[i].*);
-        i = i + 1usize;
     }
     out
 }
 
 fn scalar_mul(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
     var out = a;
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         out[i].* = elem_mul<T>(a[i].*, b[i].*);
-        i = i + 1usize;
     }
     out
 }
 
 fn scalar_div(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
     var out = a;
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         out[i].* = elem_div<T>(a[i].*, b[i].*);
-        i = i + 1usize;
     }
     out
 }
 
 fn scalar_min(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
     var out = a;
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         out[i].* = elem_min<T>(a[i].*, b[i].*);
-        i = i + 1usize;
     }
     out
 }
 
 fn scalar_max(a: Array<T, N>, b: Array<T, N>) -> Array<T, N> where T: Type, N: usize, requires T :- Copy {
     var out = a;
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         out[i].* = elem_max<T>(a[i].*, b[i].*);
-        i = i + 1usize;
     }
     out
 }
@@ -1250,8 +1228,7 @@ where
     requires T :- Copy,
 {
     var out: Array<T, N> = unsafe { raw_mem.zeroed(Array<T, N>) };
-    var i: usize = 0usize;
-    while i < N {
+    for i in 0usize..N {
         let raw_idx = indices[i].*;
         if math.bit_and(raw_idx, 0x80u8) == 0u8 {
             let lane_base = math.bit_and(i, (not 15usize'bitvec).as(usize));
@@ -1260,7 +1237,6 @@ where
                 out[i].* = data[lane_base + local_i].*;
             }
         }
-        i = i + 1usize;
     }
     out
 }
@@ -1290,13 +1266,11 @@ fn hw_swizzle_u8(data: Array<T, N>, indices: Array<u8, N>) -> Array<T, N> where 
         } else { scalar_swizzle_u8_lane16(data, indices) },
         else => {
             var out: Array<T, N> = unsafe { raw_mem.zeroed(Array<T, N>) };
-            var i: usize = 0usize;
-            while i < N {
+            for i in 0usize..N {
                 let idx_u = indices[i].*.as(usize);
                 if idx_u < N {
                     out[i].* = data[idx_u].*;
                 }
-                i = i + 1usize;
             }
             out
         },
@@ -1336,13 +1310,11 @@ impl Hash for Simd<T, N> where T :- Hash, N: usize {
 impl Debug for Simd<T, N> where T :- Debug, N: usize {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Simd[")!;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             if i > 0usize {
                 output.write_str(", ")!;
             }
             self.data[i].as(Debug).write_debug(output)!;
-            i = i + 1usize;
         }
         output.write_str("]")
     }
@@ -1659,10 +1631,8 @@ where
     {- Constructs `[start, start + 1, start + 2, ..., start + N - 1]`. -}
     pub fn iota(start: T) -> Self where requires T :- Copy {
         var out: Array<T, N> = unsafe { raw_mem.zeroed(Array<T, N>) };
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             out[i].* = elem_add<T>(start, elem_from_usize<T>(i));
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
@@ -1729,15 +1699,9 @@ where
         var out = passthru.data;
         let base = raw_mem.ptr_addr(ptr);
         let stride = elem_bytes(T);
-        var it = mask.set_bits();
-        while true {
-            it.next() match {
-                i? => {
-                    if i < N {
-                        out[i].* = raw_mem.raw_read(T, base + i * stride);
-                    }
-                },
-                null => break,
+        for i in mask.set_bits() {
+            if i < N {
+                out[i].* = raw_mem.raw_read(T, base + i * stride);
             }
         }
         Simd<T, N> { data: out }
@@ -1775,15 +1739,9 @@ where
         }
         let base = raw_mem.ptr_addr(ptr);
         let stride = elem_bytes(T);
-        var it = mask.set_bits();
-        while true {
-            it.next() match {
-                i? => {
-                    if i < N {
-                        raw_mem.raw_write(base + i * stride, self.data[i].*);
-                    }
-                },
-                null => break,
+        for i in mask.set_bits() {
+            if i < N {
+                raw_mem.raw_write(base + i * stride, self.data[i].*);
             }
         }
     }
@@ -2190,40 +2148,32 @@ where
 
     pub fn rem(self, other: Self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             out[i].* = elem_rem<T>(self.data[i].*, other.data[i].*);
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn neg(self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             out[i].* = elem_neg<T>(self.data[i].*);
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn saturating_add(self, other: Self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             out[i].* = elem_sat_add<T>(self.data[i].*, other.data[i].*);
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn saturating_sub(self, other: Self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             out[i].* = elem_sat_sub<T>(self.data[i].*, other.data[i].*);
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
@@ -2250,8 +2200,7 @@ where
 
     pub fn abs(self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == i8 => unsafe { reinterpret(reinterpret(v, i8).wrapping_abs(), T) },
@@ -2262,7 +2211,6 @@ where
                 T == f64 => unsafe { reinterpret(math.abs(reinterpret(v, f64)), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
@@ -2272,8 +2220,7 @@ where
         inline when {
             T == f32 => {
                 var out = self.data;
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     out[i].* = unsafe {
                         reinterpret(math.fma(
                             reinterpret(self.data[i].*, f32),
@@ -2281,14 +2228,12 @@ where
                             reinterpret(add_rhs.data[i].*, f32),
                         ), T)
                     };
-                    i = i + 1usize;
                 }
                 Simd<T, N> { data: out }
             },
             T == f64 => {
                 var out = self.data;
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     out[i].* = unsafe {
                         reinterpret(math.fma(
                             reinterpret(self.data[i].*, f64),
@@ -2296,7 +2241,6 @@ where
                             reinterpret(add_rhs.data[i].*, f64),
                         ), T)
                     };
-                    i = i + 1usize;
                 }
                 Simd<T, N> { data: out }
             },
@@ -2306,83 +2250,72 @@ where
 
     pub fn sqrt(self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == f32 => unsafe { reinterpret(math.sqrt(reinterpret(v, f32)), T) },
                 T == f64 => unsafe { reinterpret(math.sqrt(reinterpret(v, f64)), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn floor(self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == f32 => unsafe { reinterpret(math.floor(reinterpret(v, f32)), T) },
                 T == f64 => unsafe { reinterpret(math.floor(reinterpret(v, f64)), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn ceil(self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == f32 => unsafe { reinterpret(math.ceil(reinterpret(v, f32)), T) },
                 T == f64 => unsafe { reinterpret(math.ceil(reinterpret(v, f64)), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn trunc(self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == f32 => unsafe { reinterpret(math.trunc(reinterpret(v, f32)), T) },
                 T == f64 => unsafe { reinterpret(math.trunc(reinterpret(v, f64)), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn round(self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == f32 => unsafe { reinterpret(math.round(reinterpret(v, f32)), T) },
                 T == f64 => unsafe { reinterpret(math.round(reinterpret(v, f64)), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn shl(self, shift: u32) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == u8 => unsafe { reinterpret(reinterpret(v, u8).wrapping_shl(shift), T) },
@@ -2395,15 +2328,13 @@ where
                 T == i64 => unsafe { reinterpret(reinterpret(v, i64).wrapping_shl(shift), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn shr(self, shift: u32) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == u8 => unsafe { reinterpret(reinterpret(v, u8).wrapping_shr(shift), T) },
@@ -2416,15 +2347,13 @@ where
                 T == i64 => unsafe { reinterpret(reinterpret(v, i64).wrapping_shr(shift), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn rotl(self, shift: u32) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == u8 => unsafe { reinterpret(reinterpret(v, u8).rotate_left(shift), T) },
@@ -2433,15 +2362,13 @@ where
                 T == u64 => unsafe { reinterpret(reinterpret(v, u64).rotate_left(shift), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn rotr(self, shift: u32) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == u8 => unsafe { reinterpret(reinterpret(v, u8).rotate_right(shift), T) },
@@ -2450,15 +2377,13 @@ where
                 T == u64 => unsafe { reinterpret(reinterpret(v, u64).rotate_right(shift), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
 
     pub fn swap_bytes(self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let v = self.data[i].*;
             out[i].* = inline when {
                 T == u16 => unsafe { reinterpret(reinterpret(v, u16).swap_bytes(), T) },
@@ -2469,7 +2394,6 @@ where
                 T == i64 => unsafe { reinterpret(reinterpret(v, i64).swap_bytes(), T) },
                 else => v,
             };
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
@@ -2481,15 +2405,9 @@ where
     {- Lane-wise select: lane `i` takes `self[i]` when `mask[i]` is true, else `other[i]`. -}
     pub fn select(self, mask: Mask<N>, other: Self) -> Self where requires T :- Copy {
         var out = other.data;
-        var it = mask.set_bits();
-        while true {
-            it.next() match {
-                i? => {
-                    if i < N {
-                        out[i].* = self.data[i].*;
-                    }
-                },
-                null => break,
+        for i in mask.set_bits() {
+            if i < N {
+                out[i].* = self.data[i].*;
             }
         }
         Simd<T, N> { data: out }
@@ -2512,13 +2430,11 @@ where
             T == u8 => hw_swizzle_u8<T, N>(self.data, indices.data),
             else => {
                 var out: Array<T, N> = unsafe { raw_mem.zeroed(Array<T, N>) };
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     let idx_u = indices.data[i].*.as(usize);
                     if idx_u < N {
                         out[i].* = self.data[idx_u].*;
                     }
-                    i = i + 1usize;
                 }
                 out
             },
@@ -2528,10 +2444,8 @@ where
 
     pub fn reverse_lanes(self) -> Self where requires T :- Copy {
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             out[i].* = self.data[N - 1usize - i].*;
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
@@ -2545,12 +2459,10 @@ where
             rot = rot - N;
         }
         var out = self.data;
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             let sum = i + rot;
             let src = if sum >= N { sum - N } else { sum };
             out[i].* = self.data[src].*;
-            i = i + 1usize;
         }
         Simd<T, N> { data: out }
     }
@@ -2668,10 +2580,8 @@ where
         requires U :- Copy,
     {
         var out: Array<U, N> = unsafe { raw_mem.zeroed(Array<U, N>) };
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             out[i].* = elem_cast<T, U>(self.data[i].*);
-            i = i + 1usize;
         }
         Simd<U, N> { data: out }
     }
@@ -2826,10 +2736,8 @@ impl Simd<u8, N> where N: usize {
     -}
     pub fn lookup_table_16(self, lut16: Simd<u8, 16>) -> Self {
         var tiled: Array<u8, N> = unsafe { raw_mem.zeroed(Array<u8, N>) };
-        var i: usize = 0usize;
-        while i < N {
+        for i in 0usize..N {
             tiled[i].* = lut16.data[math.bit_and(i, 15usize)].*;
-            i = i + 1usize;
         }
         Simd<u8, N> { data: tiled }.swizzle(self)
     }
@@ -2844,12 +2752,10 @@ impl Simd<u8, N> where N: usize {
                 }
             } else {
                 var bits: u64 = 0u64;
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     if math.bit_and(self.data[i].*, 0x80u8) != 0u8 {
                         bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
                     }
-                    i = i + 1usize;
                 }
                 Mask<N>.from_bits(bits)
             },
@@ -2860,12 +2766,10 @@ impl Simd<u8, N> where N: usize {
                 }
             } else {
                 var bits: u64 = 0u64;
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     if math.bit_and(self.data[i].*, 0x80u8) != 0u8 {
                         bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
                     }
-                    i = i + 1usize;
                 }
                 Mask<N>.from_bits(bits)
             },
@@ -2876,23 +2780,19 @@ impl Simd<u8, N> where N: usize {
                 }
             } else {
                 var bits: u64 = 0u64;
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     if math.bit_and(self.data[i].*, 0x80u8) != 0u8 {
                         bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
                     }
-                    i = i + 1usize;
                 }
                 Mask<N>.from_bits(bits)
             },
             else => {
                 var bits: u64 = 0u64;
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     if math.bit_and(self.data[i].*, 0x80u8) != 0u8 {
                         bits = math.bit_or(bits, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
                     }
-                    i = i + 1usize;
                 }
                 Mask<N>.from_bits(bits)
             },
@@ -2919,10 +2819,8 @@ impl Simd<u8, N> where N: usize {
                 }
             } else {
                 var out = self.data;
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     out[i].* = math.bit_and(self.data[i].wrapping_shr(4), 0x0Fu8);
-                    i = i + 1usize;
                 }
                 out
             },
@@ -2933,10 +2831,8 @@ impl Simd<u8, N> where N: usize {
                 }
             } else {
                 var out = self.data;
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     out[i].* = math.bit_and(self.data[i].wrapping_shr(4), 0x0Fu8);
-                    i = i + 1usize;
                 }
                 out
             },
@@ -2947,19 +2843,15 @@ impl Simd<u8, N> where N: usize {
                 }
             } else {
                 var out = self.data;
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     out[i].* = math.bit_and(self.data[i].wrapping_shr(4), 0x0Fu8);
-                    i = i + 1usize;
                 }
                 out
             },
             else => {
                 var out = self.data;
-                var i: usize = 0usize;
-                while i < N {
+                for i in 0usize..N {
                     out[i].* = math.bit_and(self.data[i].wrapping_shr(4), 0x0Fu8);
-                    i = i + 1usize;
                 }
                 out
             },

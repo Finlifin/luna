@@ -10,6 +10,7 @@ use asm.x86.X86;
 use builtin.math;
 use builtin.mem as raw_mem;
 use simd.backend;
+use simd.mask.ctz64_usize;
 use simd.vec.{NativeSimd, Simd};
 use simd.x86;
 
@@ -40,14 +41,10 @@ pub unsafe fn find_byte(addr: usize, len: usize, needle: u8) -> usize {
                 let chunk = X86.avx512.loadu_512'intrinsic(addr + i).as(Array<u8, 64>);
                 let m = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_needle).as(u64);
                 if m != 0u64 {
-                    let tz: usize = inline if x86.has_bmi1() {
-                        X86.bmi1.tzcnt64'intrinsic(m).as(u64)'bitvec[0..32].as(u32).as(usize)
-                    } else {
-                        m.trailing_zeros().as(usize)
-                    };
+                    let tz = ctz64_usize(m);
                     return i + tz;
                 }
-                i = i + 64usize;
+                i += 64usize;
             }
         }
     }
@@ -62,7 +59,7 @@ pub unsafe fn find_byte(addr: usize, len: usize, needle: u8) -> usize {
                 if m != 0u32 {
                     return i + m.trailing_zeros().as(usize);
                 }
-                i = i + 32usize;
+                i += 32usize;
             }
         }
     }
@@ -77,7 +74,7 @@ pub unsafe fn find_byte(addr: usize, len: usize, needle: u8) -> usize {
                 if m != 0u32 {
                     return i + m.trailing_zeros().as(usize);
                 }
-                i = i + 16usize;
+                i += 16usize;
             }
         }
     }
@@ -86,7 +83,7 @@ pub unsafe fn find_byte(addr: usize, len: usize, needle: u8) -> usize {
         if raw_mem.raw_read(u8, addr + i) == needle {
             return i;
         }
-        i = i + 1usize;
+        i += 1usize;
     }
     len
 }
@@ -114,14 +111,10 @@ pub unsafe fn find_json_escape(addr: usize, len: usize) -> usize {
                 let m_bslash = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_bslash).as(u64);
                 let m = math.bit_or(math.bit_or(m_ctrl, m_quote), m_bslash);
                 if m != 0u64 {
-                    let tz: usize = inline if x86.has_bmi1() {
-                        X86.bmi1.tzcnt64'intrinsic(m).as(u64)'bitvec[0..32].as(u32).as(usize)
-                    } else {
-                        m.trailing_zeros().as(usize)
-                    };
+                    let tz = ctz64_usize(m);
                     return i + tz;
                 }
-                i = i + 64usize;
+                i += 64usize;
             }
         }
     }
@@ -142,7 +135,7 @@ pub unsafe fn find_json_escape(addr: usize, len: usize) -> usize {
                 if m != 0u32 {
                     return i + m.trailing_zeros().as(usize);
                 }
-                i = i + 32usize;
+                i += 32usize;
             }
         }
     }
@@ -163,7 +156,7 @@ pub unsafe fn find_json_escape(addr: usize, len: usize) -> usize {
                 if m != 0u32 {
                     return i + m.trailing_zeros().as(usize);
                 }
-                i = i + 16usize;
+                i += 16usize;
             }
         }
     }
@@ -173,7 +166,7 @@ pub unsafe fn find_json_escape(addr: usize, len: usize) -> usize {
         if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
             return i;
         }
-        i = i + 1usize;
+        i += 1usize;
     }
     len
 }
@@ -200,14 +193,10 @@ pub unsafe fn copy_until_json_escape(dst: usize, src: usize, len: usize) -> usiz
                 let m_bslash = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_bslash).as(u64);
                 let m = math.bit_or(math.bit_or(m_ctrl, m_quote), m_bslash);
                 if m != 0u64 {
-                    let tz: usize = inline if x86.has_bmi1() {
-                        X86.bmi1.tzcnt64'intrinsic(m).as(u64)'bitvec[0..32].as(u32).as(usize)
-                    } else {
-                        m.trailing_zeros().as(usize)
-                    };
+                    let tz = ctz64_usize(m);
                     return i + tz;
                 }
-                i = i + 64usize;
+                i += 64usize;
             }
         }
     }
@@ -229,7 +218,7 @@ pub unsafe fn copy_until_json_escape(dst: usize, src: usize, len: usize) -> usiz
                 if m != 0u32 {
                     return i + m.trailing_zeros().as(usize);
                 }
-                i = i + 32usize;
+                i += 32usize;
             }
         }
     }
@@ -251,7 +240,7 @@ pub unsafe fn copy_until_json_escape(dst: usize, src: usize, len: usize) -> usiz
                 if m != 0u32 {
                     return i + m.trailing_zeros().as(usize);
                 }
-                i = i + 16usize;
+                i += 16usize;
             }
         }
     }
@@ -262,7 +251,7 @@ pub unsafe fn copy_until_json_escape(dst: usize, src: usize, len: usize) -> usiz
             return i;
         }
         raw_mem.raw_write(dst + i, b);
-        i = i + 1usize;
+        i += 1usize;
     }
     len
 }
@@ -366,7 +355,7 @@ pub unsafe fn skip_json_ws(addr: usize, pos: usize, len: usize) -> usize {
     if b1 != 0x20u8 and b1 != 0x09u8 and b1 != 0x0Au8 and b1 != 0x0Du8 {
         return i;
     }
-    i = i + 1usize;
+    i += 1usize;
 
     inline if x86.has_avx512bw() {
         if i + 64usize <= len {
@@ -394,7 +383,7 @@ pub unsafe fn skip_json_ws(addr: usize, pos: usize, len: usize) -> usize {
                     };
                     return i + tz;
                 }
-                i = i + 64usize;
+                i += 64usize;
             }
         }
     }
@@ -419,7 +408,7 @@ pub unsafe fn skip_json_ws(addr: usize, pos: usize, len: usize) -> usize {
                 if non_ws != 0u32 {
                     return i + non_ws.trailing_zeros().as(usize);
                 }
-                i = i + 32usize;
+                i += 32usize;
             }
         }
     }
@@ -444,7 +433,7 @@ pub unsafe fn skip_json_ws(addr: usize, pos: usize, len: usize) -> usize {
                 if non_ws != 0u32 {
                     return i + non_ws.trailing_zeros().as(usize);
                 }
-                i = i + 16usize;
+                i += 16usize;
             }
         }
     }
@@ -454,7 +443,7 @@ pub unsafe fn skip_json_ws(addr: usize, pos: usize, len: usize) -> usize {
         if b != 0x20u8 and b != 0x09u8 and b != 0x0Au8 and b != 0x0Du8 {
             return i;
         }
-        i = i + 1usize;
+        i += 1usize;
     }
     len
 }
@@ -696,7 +685,7 @@ pub unsafe fn classify_json_64(addr: usize) -> Tuple<u64, u64, u64, u64> {
                 } else if b == 0x5Cu8 {
                     backslash_mask = math.bit_or(backslash_mask, bit);
                 }
-                i = i + 1usize;
+                i += 1usize;
             }
             (ws_mask, struct_mask, quote_mask, backslash_mask)
         },
@@ -774,7 +763,7 @@ pub unsafe fn find_json_escape_mask_64(addr: usize) -> u64 {
                 if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
                     out = math.bit_or(out, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
                 }
-                i = i + 1usize;
+                i += 1usize;
             }
             out
         },
@@ -831,7 +820,7 @@ pub unsafe fn find_json_escape_mask_32(addr: usize) -> u32 {
                 if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
                     out = math.bit_or(out, 1u32.wrapping_shl(i'bitvec[0..32].as(u32)));
                 }
-                i = i + 1usize;
+                i += 1usize;
             }
             out
         },
@@ -864,7 +853,7 @@ pub unsafe fn find_json_escape_mask_16(addr: usize) -> u32 {
                 if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
                     out = math.bit_or(out, 1u32.wrapping_shl(i'bitvec[0..32].as(u32)));
                 }
-                i = i + 1usize;
+                i += 1usize;
             }
             out
         },
@@ -949,7 +938,7 @@ pub unsafe fn validate_utf8(addr: usize, len: usize) -> bool {
                 if X86.avx512.vmovb2m'intrinsic(merged).as(u64) != 0u64 {
                     break;
                 }
-                i = i + 256usize;
+                i += 256usize;
             }
             while i + 128usize <= len {
                 let c0 = X86.avx512.loadu_512'intrinsic(addr + i).as(Array<u8, 64>);
@@ -958,14 +947,14 @@ pub unsafe fn validate_utf8(addr: usize, len: usize) -> bool {
                 if X86.avx512.vmovb2m'intrinsic(merged).as(u64) != 0u64 {
                     break;
                 }
-                i = i + 128usize;
+                i += 128usize;
             }
             while i + 64usize <= len {
                 let c = X86.avx512.loadu_512'intrinsic(addr + i).as(Array<u8, 64>);
                 if X86.avx512.vmovb2m'intrinsic(c).as(u64) != 0u64 {
                     break;
                 }
-                i = i + 64usize;
+                i += 64usize;
             }
         }
         inline if x86.has_avx2() {
@@ -974,7 +963,7 @@ pub unsafe fn validate_utf8(addr: usize, len: usize) -> bool {
                 if X86.avx2.vpmovmskb'intrinsic(c).as(u32) != 0u32 {
                     break;
                 }
-                i = i + 32usize;
+                i += 32usize;
             }
         }
         inline if x86.has_sse2() {
@@ -983,7 +972,7 @@ pub unsafe fn validate_utf8(addr: usize, len: usize) -> bool {
                 if X86.sse2.pmovmskb'intrinsic(c).as(u32) != 0u32 {
                     break;
                 }
-                i = i + 16usize;
+                i += 16usize;
             }
         }
         while i + 8usize <= len {
@@ -991,7 +980,7 @@ pub unsafe fn validate_utf8(addr: usize, len: usize) -> bool {
             if math.bit_and(w, 0x8080808080808080u64) != 0u64 {
                 break;
             }
-            i = i + 8usize;
+            i += 8usize;
         }
         if i >= len {
             return true;
@@ -1083,7 +1072,7 @@ pub unsafe fn count_json_structure(addr: usize, len: usize) -> Tuple<usize, usiz
                 lbraces = lbraces + math.count_ones(m_lb)'bitvec[0..32].as(u32).as(usize);
                 lbrackets = lbrackets + math.count_ones(m_ls)'bitvec[0..32].as(u32).as(usize);
                 str_bytes = str_bytes + math.count_ones(m_sb)'bitvec[0..32].as(u32).as(usize);
-                i = i + 64usize;
+                i += 64usize;
             }
         }
     } else if x86.has_avx2() {
@@ -1151,7 +1140,7 @@ pub unsafe fn count_json_structure(addr: usize, len: usize) -> Tuple<usize, usiz
                 lbraces = lbraces + math.count_ones(m_lb)'bitvec[0..32].as(u32).as(usize);
                 lbrackets = lbrackets + math.count_ones(m_ls)'bitvec[0..32].as(u32).as(usize);
                 str_bytes = str_bytes + math.count_ones(m_sb)'bitvec[0..32].as(u32).as(usize);
-                i = i + 64usize;
+                i += 64usize;
             }
         }
     }
@@ -1185,7 +1174,7 @@ pub unsafe fn count_json_structure(addr: usize, len: usize) -> Tuple<usize, usiz
                 lbrackets = lbrackets + 1usize;
             }
         }
-        i = i + 1usize;
+        i += 1usize;
     }
 
     let max_obj_entries = colons;
@@ -1448,7 +1437,7 @@ pub fn all_ascii_slice(bytes: Slice<u8>) -> bool {
         if unsafe { raw_mem.raw_read(u8, base + i) } >= 0x80u8 {
             return false;
         }
-        i = i + 1usize;
+        i += 1usize;
     }
     true
 }
@@ -1470,7 +1459,7 @@ pub fn count_byte_slice(bytes: Slice<u8>, needle: u8) -> usize {
         if unsafe { raw_mem.raw_read(u8, base + i) } == needle {
             total = total + 1usize;
         }
-        i = i + 1usize;
+        i += 1usize;
     }
     total
 }
@@ -1497,7 +1486,7 @@ pub fn eq_bytes_slice(a: Slice<u8>, b: Slice<u8>) -> bool {
         if unsafe { raw_mem.raw_read(u8, pa + i) } != unsafe { raw_mem.raw_read(u8, pb + i) } {
             return false;
         }
-        i = i + 1usize;
+        i += 1usize;
     }
     true
 }
