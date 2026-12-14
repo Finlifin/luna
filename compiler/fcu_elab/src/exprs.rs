@@ -16218,18 +16218,34 @@ fn finish_decl_call_with_positionals(
             }
         }
     }
+    let is_code_pattern_ret = matches!(
+        elab.pool().view(final_ret.core),
+        TermData::CodePattern { .. }
+    );
+    let is_code_expr_or_any_ret =
+        matches!(elab.pool().view(final_ret.core), TermData::CodeExpr { .. })
+            || (final_ret.core == TermId::ANY_TYPE
+                && pre_args.iter().any(|&(arg_e, _)| {
+                    crate::cmtt_elab::resolve_expr_code_handle(elab, arg_e).is_some()
+                }));
     if callee_is_comptime_fn
-        && (matches!(
-            elab.pool().view(final_ret.core),
-            TermData::CodeExpr { .. } | TermData::CodePattern { .. }
-        ) || (final_ret.core == TermId::ANY_TYPE
-            && pre_args.iter().any(|&(arg_e, _)| {
-                crate::cmtt_elab::resolve_expr_code_handle(elab, arg_e).is_some()
-            })))
+        && (is_code_pattern_ret
+            || (!elab.modal.contains(UnitModalFlags::IN_COMPTIME) && is_code_expr_or_any_ret))
     {
-        if let Some((code_e, code_ty)) =
-            eval_code_producing_comptime_call(exec, elab, decl, &pre_args, final_ret, span)?
-        {
+        let clause_bindings: SmallVec<[(fcu::SymId, TermId, TermId); 4]> = type_param_decls
+            .iter()
+            .zip(frozen_core_inputs.iter())
+            .filter_map(|(pd, &val)| pd.name.get().map(|s| (s, val, pd.domain)))
+            .collect();
+        if let Some((code_e, code_ty)) = eval_code_producing_comptime_call(
+            exec,
+            elab,
+            decl,
+            &clause_bindings,
+            &pre_args,
+            final_ret,
+            span,
+        )? {
             if let Some(exp) = expected {
                 unify_expected(elab, code_ty, exp, span)?;
             }
@@ -22298,7 +22314,15 @@ fn try_eval_comptime_bool(
             let scope = current_type_scope(elab);
             let lt_raw = eval_type_in_elab(exec, elab, file, *l, &scope)?;
             let rt_raw = eval_type_in_elab(exec, elab, file, *r, &scope)?;
-            if lt_raw == TermId::ANY_TYPE || rt_raw == TermId::ANY_TYPE {
+            if lt_raw == TermId::ANY_TYPE
+                || rt_raw == TermId::ANY_TYPE
+                || crate::sigs::term_contains_any_marker(elab.pool(), lt_raw, 0)
+                || crate::sigs::term_contains_any_marker(elab.pool(), rt_raw, 0)
+                || elab.pool().sort(lt_raw) != semantic_pool::Sort::Type
+                || elab.pool().sort(rt_raw) != semantic_pool::Sort::Type
+                || matches!(elab.pool().view(lt_raw), TermData::ComptimeCall { .. })
+                || matches!(elab.pool().view(rt_raw), TermData::ComptimeCall { .. })
+            {
                 return None;
             }
             let canonicalize_tuple = |term: TermId| -> TermId {
@@ -22922,6 +22946,14 @@ fn try_elaborate_comptime_clause_call(
     }
     let type_param_decls = decode_param_decls(elab.pool(), sig_data.type_params);
     if type_param_decls.is_empty() {
+        return Ok(None);
+    }
+    // `executor.rs` exposes clause parameters as `BodyIr` `Param` locals only for free
+    // zero-ordinary-parameter `comptime fn`s (`owned_body.params.is_empty()`). When the callee
+    // has ordinary parameters (e.g. `comptime fn helper(xs, tail) where K: usize`), its `BodyIr`
+    // parameters are only the ordinary parameters and clause args must travel on `FunctionInstance`.
+    let (ord_param_tys, _) = extract_callable_sig(elab.pool(), sig_data.sig);
+    if !ord_param_tys.is_empty() || !ord_args.is_empty() {
         return Ok(None);
     }
 
@@ -23784,6 +23816,7 @@ fn elaborate_inline_for_impl(
         _ => TypeRef::from_closed(TermId::ANY_TYPE),
     };
     elab.locals.push_scope();
+    let before_pat_locals = elab.locals.slots.len();
     let el_pat = match elaborate_pattern(exec, elab, file, pat_id, elem_ty, false) {
         Ok(p) => p,
         Err(e) => {
@@ -23792,6 +23825,9 @@ fn elaborate_inline_for_impl(
             return Err(e);
         }
     };
+    for slot in &mut elab.locals.slots[before_pat_locals..] {
+        slot.flags |= LocalSlotFlags::COMPTIME;
+    }
     let bind_e = elab.body.emit_let_pattern(
         el_pat.pat_id,
         iter_e,

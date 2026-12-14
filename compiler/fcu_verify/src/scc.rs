@@ -346,6 +346,44 @@ pub fn run_scc_kleene_fixpoint(
         let (boundary, safety, is_spec) = resolve_body_contract_header(body_ref, meta, contract);
         let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
 
+        if is_spec
+            || body_ref.header.safety() == Some(body_ir::SafetyLevel::Spec)
+            || matches!(
+                body_ref.header.phase(),
+                Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+            )
+        {
+            let mut flags = VerifyFlags::EMPTY
+                .with(VerifyFlags::AFFINE_ONCE_VERIFIED)
+                .with(VerifyFlags::NO_SYNC)
+                .with(VerifyFlags::NO_FREE);
+            if declared_pure {
+                flags = flags.with(VerifyFlags::IS_PURE);
+            }
+            let draft = SummaryDraft {
+                flags,
+                safety_level: safety,
+                purity_tier: PurityTier::P4,
+                memory_effect: fcu::MemoryEffect::None,
+                boundary,
+                stack_bytes: 0,
+                stack_bound_kind: fcu::StackBoundKind::ExactBounded,
+                error_row: semantic_pool::TermId::EMPTY_ROW,
+                effect_row: semantic_pool::TermId::EMPTY_ROW,
+                footprint: Vec::new(),
+                reachability: Vec::new(),
+                param_contracts: Vec::new(),
+                separated_pairs: Vec::new(),
+                cleanup_sites: Vec::new(),
+                drop_glue_roots: Vec::new(),
+                flow_elisions: Default::default(),
+                text_regions: Vec::new(),
+                callsite_behaviors: Vec::new(),
+            };
+            final_results.push((decl, Ok(draft)));
+            continue;
+        }
+
         let mut oracle = SccOracle {
             scc_table: &frozen_table,
             provider,

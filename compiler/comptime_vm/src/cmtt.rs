@@ -6,11 +6,12 @@
 use std::sync::Arc;
 
 use body_ir::{
-    BodyFragment, BodyIrBuilder, ExprId, LocalIdx, PatId, PatView, PatternFragment, PortBinding,
-    SourceRange,
+    BodyFragment, BodyIrBuilder, ContractBoundary, ExprId, FragmentContextEntry, FragmentPortEntry,
+    FunctionPhase, LocalFlags, LocalIdx, LocalMeta, PatId, PatView, PatternFragment, PortBinding,
+    SafetyLevel, SourceRange,
 };
 use rustc_hash::FxHashSet;
-use semantic_pool::{SymId, TermData, TermId};
+use semantic_pool::{OptSymId, SemanticPool, SymId, TermData, TermId, TypeRef};
 
 use crate::error::{VmError, VmResult};
 use crate::synth::{StagedSynthDefs, is_staged_decl};
@@ -458,4 +459,239 @@ pub fn splice_pattern_fragment(
     }
 
     Ok((map_pat(fragment.root), local_map))
+}
+
+struct UnifiedFragmentEnv {
+    builder: BodyIrBuilder,
+    context: Vec<FragmentContextEntry>,
+    ports: Vec<FragmentPortEntry>,
+    port_args: Vec<(SymId, LocalIdx)>,
+    span: SourceRange,
+}
+
+fn unify_fragment_envs(fragments: &[&BodyFragment]) -> VmResult<UnifiedFragmentEnv> {
+    let first = fragments
+        .first()
+        .ok_or_else(|| VmError::CmttError("cannot compose empty fragment list".into()))?;
+    let hdr = &first.ir.header;
+    let span = hdr.body_span;
+    let mut builder = BodyIrBuilder::new(
+        hdr.owner,
+        hdr.decl,
+        FunctionPhase::Runtime,
+        hdr.safety().unwrap_or(SafetyLevel::Safe),
+        hdr.boundary().unwrap_or(ContractBoundary::Private),
+        span,
+    );
+    let mut context: Vec<FragmentContextEntry> = Vec::new();
+    let mut ports: Vec<FragmentPortEntry> = Vec::new();
+    let mut port_tys: Vec<TypeRef> = Vec::new();
+
+    // Helper: lookup or add a port/context binding by symbol name, enforcing type agreement.
+    let mut register_port = |sym: SymId,
+                             ty: TypeRef,
+                             default_caller: LocalIdx,
+                             is_ctx: bool|
+     -> VmResult<LocalIdx> {
+        if let Some(pos) = ports.iter().position(|p| p.name == sym) {
+            let existing_ty = port_tys[pos];
+            if existing_ty.core != ty.core
+                && existing_ty.core != TermId::ANY_TYPE
+                && ty.core != TermId::ANY_TYPE
+            {
+                return Err(VmError::CmttError(format!(
+                    "CMTT code composition context type mismatch for port sym {}",
+                    sym.0
+                )));
+            }
+            if existing_ty.core == TermId::ANY_TYPE && ty.core != TermId::ANY_TYPE {
+                port_tys[pos] = ty;
+            }
+            if default_caller.is_some() {
+                if ports[pos].default_caller_local.is_none() {
+                    ports[pos].default_caller_local = default_caller;
+                } else if ports[pos].default_caller_local != default_caller {
+                    return Err(VmError::CmttError(format!(
+                        "CMTT code composition conflicting default caller binding for port sym {}",
+                        sym.0
+                    )));
+                }
+            }
+            let loc = ports[pos].fragment_local;
+            if is_ctx && !context.iter().any(|c| c.local == loc) {
+                context.push(FragmentContextEntry {
+                    local: loc,
+                    ty: port_tys[pos],
+                });
+            }
+            return Ok(loc);
+        }
+        let loc = if is_ctx {
+            builder.push_param(ty, OptSymId::some(sym), false)
+        } else {
+            builder.push_local(LocalMeta::new(
+                ty,
+                OptSymId::some(sym),
+                LocalFlags::empty(),
+                0,
+            ))
+        };
+        ports.push(FragmentPortEntry {
+            name: sym,
+            fragment_local: loc,
+            default_caller_local: default_caller,
+        });
+        port_tys.push(ty);
+        if is_ctx {
+            context.push(FragmentContextEntry { local: loc, ty });
+        }
+        Ok(loc)
+    };
+
+    for frag in fragments {
+        for c in frag.context.iter() {
+            let port_match = frag.ports.iter().find(|p| p.fragment_local == c.local);
+            let sym = port_match
+                .map(|p| p.name)
+                .or_else(|| {
+                    frag.ir
+                        .locals
+                        .get(c.local.index())
+                        .and_then(|m| m.name.get())
+                })
+                .unwrap_or(SymId(0));
+            let default_caller = port_match
+                .map(|p| p.default_caller_local)
+                .unwrap_or(LocalIdx::NONE);
+            register_port(sym, c.ty, default_caller, true)?;
+        }
+        for p in frag.ports.iter() {
+            let ty = frag
+                .ir
+                .locals
+                .get(p.fragment_local.index())
+                .map(|m| m.ty)
+                .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+            register_port(p.name, ty, p.default_caller_local, false)?;
+        }
+    }
+
+    let port_args: Vec<(SymId, LocalIdx)> =
+        ports.iter().map(|p| (p.name, p.fragment_local)).collect();
+    Ok(UnifiedFragmentEnv {
+        builder,
+        context,
+        ports,
+        port_args,
+        span,
+    })
+}
+
+/// Checked CMTT sequential composition: `compose_seq(first: <Γ |- void>, second: <Γ |- T>) -> <Γ |- T>`.
+///
+/// Validates context/port type compatibility and verifies `first` yields `void` (or `NoReturn`),
+/// splicing both fragments hygienically into a fresh [`BodyFragment`].
+pub fn compose_seq_fragments(
+    first: &BodyFragment,
+    second: &BodyFragment,
+) -> VmResult<BodyFragment> {
+    if first.result_ty.core != TermId::VOID
+        && first.result_ty.core != TermId::NEVER
+        && first.result_ty.core != TermId::ANY_TYPE
+    {
+        return Err(VmError::CmttError(
+            "CMTT `compose_seq` requires first fragment to have `void` result type".into(),
+        ));
+    }
+    let mut env = unify_fragment_envs(&[first, second])?;
+    let e1 = env.builder.splice_fragment(first, &env.port_args, env.span);
+    let e2 = env
+        .builder
+        .splice_fragment(second, &env.port_args, env.span);
+    let root = env
+        .builder
+        .emit_block(&[e1], e2, second.result_ty, env.span);
+    Ok(BodyFragment {
+        result_ty: second.result_ty,
+        context: env.context.into_boxed_slice(),
+        ports: env.ports.into_boxed_slice(),
+        ir: env.builder.finish(root),
+    })
+}
+
+/// Checked CMTT conditional composition:
+/// `compose_branch(cond: <Γ |- bool>, then_b: <Γ |- T>, else_b: <Γ |- T>) -> <Γ |- T>`.
+///
+/// Validates `cond` produces `bool`, unifies contexts/ports across all three fragments, and
+/// reconciles `then_b` / `else_b` result types (including `NoReturn` and `T` -> `?T` optional lift).
+pub fn compose_branch_fragments(
+    cond: &BodyFragment,
+    then_b: &BodyFragment,
+    else_b: &BodyFragment,
+    pool: &SemanticPool,
+) -> VmResult<BodyFragment> {
+    if cond.result_ty.core != TermId::BOOL && cond.result_ty.core != TermId::ANY_TYPE {
+        return Err(VmError::CmttError(
+            "CMTT `compose_branch` condition fragment must have `bool` result type".into(),
+        ));
+    }
+    let mut lift_then_some = false;
+    let mut lift_else_some = false;
+    let join_ty = if then_b.result_ty.core == else_b.result_ty.core {
+        then_b.result_ty
+    } else if then_b.result_ty.core == TermId::NEVER {
+        else_b.result_ty
+    } else if else_b.result_ty.core == TermId::NEVER {
+        then_b.result_ty
+    } else if let TermData::Optional(inner) = pool.view(then_b.result_ty.core)
+        && inner == else_b.result_ty.core
+    {
+        lift_else_some = true;
+        then_b.result_ty
+    } else if let TermData::Optional(inner) = pool.view(else_b.result_ty.core)
+        && inner == then_b.result_ty.core
+    {
+        lift_then_some = true;
+        else_b.result_ty
+    } else if let (TermData::Optional(ti), TermData::Optional(ei)) = (
+        pool.view(then_b.result_ty.core),
+        pool.view(else_b.result_ty.core),
+    ) && (ti == TermId::ANY_TYPE || ei == TermId::ANY_TYPE)
+    {
+        if ti == TermId::ANY_TYPE {
+            else_b.result_ty
+        } else {
+            then_b.result_ty
+        }
+    } else if then_b.result_ty.core == TermId::ANY_TYPE {
+        else_b.result_ty
+    } else if else_b.result_ty.core == TermId::ANY_TYPE {
+        then_b.result_ty
+    } else {
+        return Err(VmError::CmttError(
+            "CMTT `compose_branch` branches have incompatible result types".into(),
+        ));
+    };
+
+    let mut env = unify_fragment_envs(&[cond, then_b, else_b])?;
+    let c_e = env.builder.splice_fragment(cond, &env.port_args, env.span);
+    let mut t_e = env
+        .builder
+        .splice_fragment(then_b, &env.port_args, env.span);
+    let mut f_e = env
+        .builder
+        .splice_fragment(else_b, &env.port_args, env.span);
+    if lift_then_some {
+        t_e = env.builder.emit_optional_present(t_e, join_ty, env.span);
+    }
+    if lift_else_some {
+        f_e = env.builder.emit_optional_present(f_e, join_ty, env.span);
+    }
+    let root = env.builder.emit_if(c_e, t_e, f_e, join_ty, env.span);
+    Ok(BodyFragment {
+        result_ty: join_ty,
+        context: env.context.into_boxed_slice(),
+        ports: env.ports.into_boxed_slice(),
+        ir: env.builder.finish(root),
+    })
 }

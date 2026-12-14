@@ -661,13 +661,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             if let Some(&first) = bargs.first() {
                                 if let TermData::ValSymbol(bsym) = self.pool().view(first) {
                                     let bname = self.pool().sym_str(bsym).to_string();
-                                    let mut frozen_args: SmallVec<[TermId; 8]> =
-                                        SmallVec::with_capacity(args.len());
-                                    for &a in args {
-                                        frozen_args.push(
-                                            self.freeze_to_term(a, FreezeMode::MaterializeClosed)?,
-                                        );
-                                    }
                                     let mut sig_cur = cval.ty;
                                     let ret_ty = loop {
                                         match self.pool().view(sig_cur) {
@@ -682,12 +675,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                             _ => break TermId::ANY_TYPE,
                                         }
                                     };
-                                    let res = self.eval_named_builtin_intrinsic(
-                                        &bname,
-                                        &frozen_args,
-                                        ret_ty,
-                                    )?;
-                                    return Ok(VmVal::term(res));
+                                    let mut mat_args: SmallVec<[ComptimeVal; 8]> =
+                                        SmallVec::with_capacity(args.len());
+                                    for &a in args {
+                                        mat_args.push(self.materialize_val(a)?);
+                                    }
+                                    return self.eval_named_builtin_intrinsic_val(
+                                        &bname, &mat_args, ret_ty,
+                                    );
                                 }
                             }
                         } else {
@@ -767,6 +762,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         //    specialized generic comptime body when concrete `call_type_args` are active,
         //    or staged `PublishLocalDef` (falling back to template body + binding captures).
         let mut is_specialized_body = false;
+        let mut spec_type_arg_count = 0usize;
         let (body, staged_captures) = if is_staged_decl(decl) {
             let local_def = self
                 .staged_synth
@@ -779,7 +775,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             };
             (resolved_body, local_def.captures)
         } else {
-            let spec_body_opt = if let Some((call_decl, top_tys)) =
+            let (spec_body_opt, top_tys_len) = if let Some((call_decl, top_tys)) =
                 self.call_type_args.last().cloned()
                 && call_decl == decl
                 && !top_tys.is_empty()
@@ -787,12 +783,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .iter()
                     .all(|&t| !self.term_has_symbolic_type_param(t))
             {
-                self.host.ensure_specialized_comptime_body(decl, &top_tys)?
+                let n = top_tys.len();
+                (
+                    self.host.ensure_specialized_comptime_body(decl, &top_tys)?,
+                    n,
+                )
             } else {
-                None
+                (None, 0)
             };
             if let Some(sb) = spec_body_opt {
                 is_specialized_body = true;
+                spec_type_arg_count = top_tys_len;
                 (sb, Vec::new())
             } else {
                 (self.host.ensure_comptime_body(decl)?, Vec::new())
@@ -854,6 +855,19 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 .push(vec![Dependee::SrcBodyHash(decl)]);
         }
 
+        // Specialized comptime bodies already substitute clause parameters out of their
+        // `BodyIr` parameter list, whereas `ValFunction` dispatch prepends bound clause
+        // args when checking against the unspecialized body's `param_count`. Strip that
+        // prefix so ordinary parameters bind to the right slots.
+        let exec_args: &[VmVal] = if is_specialized_body
+            && spec_type_arg_count > 0
+            && args.len() == spec_type_arg_count + body.header.param_count as usize
+        {
+            &args[spec_type_arg_count..]
+        } else {
+            args
+        };
+
         let eval_res = if use_tier1 {
             let tid = self.host.tid();
             let bc = if !is_staged_decl(decl)
@@ -864,9 +878,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             } else {
                 Arc::new(compile_body_ir(Arc::clone(&body), self.host.pool(), tid)?)
             };
-            self.exec_bytecode_val_with_captures(&bc, args, &staged_captures)
+            self.exec_bytecode_val_with_captures(&bc, exec_args, &staged_captures)
         } else {
-            self.eval_body_tier0_val_with_captures(&body, args, &staged_captures)
+            self.eval_body_tier0_val_with_captures(&body, exec_args, &staged_captures)
         };
 
         let collected_deps = if memo_eligible_body {
@@ -2770,19 +2784,74 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
                 match self.pool().view(callee_v) {
                     TermData::ValFunction { decl, .. } => {
-                        let canon_args = self.canonicalize_variadic_nf_args(decl, &args);
-                        Ok(EvalFlow::Value(VmVal::term(eval_normal_form_type(
-                            self.pool(),
-                            tid,
-                            decl,
-                            &canon_args,
-                        ))))
+                        let val = self.eval_apply_normal_form_fn(decl, &args)?;
+                        Ok(EvalFlow::Value(val))
                     }
                     _ => Ok(EvalFlow::Value(VmVal::term(callee_v))),
                 }
             }
             _ => Err(VmError::UnsupportedOp(body.op(expr))),
         }
+    }
+
+    /// Evaluate `ApplyNormalForm` (`callee<args...>`) uniformly across Tier 0 and Tier 1:
+    /// - Normal-form heads (`Tuple<...>`, `Array<T, N>`, nominal/NF type constructors) produce
+    ///   a canonical `NormalForm` type term.
+    /// - Generic `comptime fn`s that still take ordinary positional parameters (`foo<K>(a, b)`)
+    ///   instantiate their clause arguments into `ValFunction { decl, args }` rather than
+    ///   prematurely invoking `decl` with `[K]` as its ordinary parameters.
+    /// - Zero-ordinary-parameter `comptime fn`s invoked via `<...>` execute immediately.
+    pub(crate) fn eval_apply_normal_form_fn(
+        &mut self,
+        decl: DeclId,
+        raw_args: &[TermId],
+    ) -> VmResult<VmVal> {
+        let tid = self.host.tid();
+        let is_nf = self
+            .host
+            .ensure_decl_meta(decl)
+            .map(|m| m.kind == fcu::DeclKind::NormalFormHead)
+            .unwrap_or(false)
+            || self.host.normal_form_role(decl).is_some();
+        if is_nf {
+            let final_args = self.canonicalize_variadic_nf_args(decl, raw_args);
+            return Ok(VmVal::term(eval_normal_form_type(
+                self.pool(),
+                tid,
+                decl,
+                &final_args,
+            )));
+        }
+        let has_ordinary_params = self.host.ensure_decl_sig(decl).is_ok_and(|sig| {
+            let mut cur = sig.sig;
+            loop {
+                match self.pool().view(cur) {
+                    TermData::ComptimeFunction(i)
+                    | TermData::PureFunction(i)
+                    | TermData::UnsafeFunction(i)
+                    | TermData::AbiFunction { inner: i, .. }
+                    | TermData::NormalFormFunction { inner: i, .. } => cur = i,
+                    TermData::Function { params, .. } => break !params.is_empty(),
+                    _ => break false,
+                }
+            }
+        });
+        if has_ordinary_params {
+            let resolved: SmallVec<[TermId; 8]> = raw_args
+                .iter()
+                .map(|&t| self.resolve_active_type_term(t))
+                .collect();
+            let inst = self.pool().intern_term(
+                tid,
+                &TermKey::ValFunction {
+                    decl,
+                    args: &resolved,
+                },
+            );
+            return Ok(VmVal::term(inst));
+        }
+        let vm_args: SmallVec<[VmVal; 8]> = raw_args.iter().copied().map(VmVal::term).collect();
+        self.call_decl_val(decl, &vm_args)
     }
 
     /// Canonicalize variadic collector arguments of any `NormalFormFunction` (e.g.
@@ -3365,10 +3434,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 continue;
             }
             if next_frag_idx < frag.ir.locals.len() {
-                frag_to_outer.insert(
-                    LocalIdx(next_frag_idx as u32),
-                    LocalIdx(outer_idx as u32),
-                );
+                frag_to_outer.insert(LocalIdx(next_frag_idx as u32), LocalIdx(outer_idx as u32));
                 next_frag_idx += 1;
             }
         }
@@ -3391,8 +3457,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
         }
         let mut used: SmallVec<[LocalIdx; 8]> = SmallVec::new();
-        let mut nested_splice_sites: SmallVec<[(ExprId, ExprId, LocalIdx, Vec<(SymId, LocalIdx)>); 4]> =
-            SmallVec::new();
+        let mut nested_splice_sites: SmallVec<
+            [(ExprId, ExprId, LocalIdx, Vec<(SymId, LocalIdx)>); 4],
+        > = SmallVec::new();
         for raw in 0..frag.ir.ops.len() {
             let eid = ExprId(raw as u32);
             match frag.ir.expr_view(eid) {
@@ -3420,27 +3487,32 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
         }
 
-        let resolve_outer_val = |vm: &mut Self, frag_loc: LocalIdx| -> VmResult<Option<ComptimeVal>> {
-            let outer_loc = frag_to_outer.get(&frag_loc).copied().unwrap_or(frag_loc);
-            let Some(&binding) = frame_locals.get(outer_loc.index()) else {
-                return Ok(None);
+        let resolve_outer_val =
+            |vm: &mut Self, frag_loc: LocalIdx| -> VmResult<Option<ComptimeVal>> {
+                let outer_loc = frag_to_outer.get(&frag_loc).copied().unwrap_or(frag_loc);
+                let Some(&binding) = frame_locals.get(outer_loc.index()) else {
+                    return Ok(None);
+                };
+                let raw_val = match binding {
+                    LocalBinding::Val(v) => v,
+                    LocalBinding::Cell(c) => vm.slots.read_cell_val(c, outer_loc)?,
+                };
+                if raw_val.is_uninit() {
+                    return Ok(None);
+                }
+                let val = vm.materialize_val(raw_val)?;
+                if val.is_uninit() {
+                    return Ok(None);
+                }
+                Ok(Some(val))
             };
-            let raw_val = match binding {
-                LocalBinding::Val(v) => v,
-                LocalBinding::Cell(c) => vm.slots.read_cell_val(c, outer_loc)?,
-            };
-            if raw_val.is_uninit() {
-                return Ok(None);
-            }
-            let val = vm.materialize_val(raw_val)?;
-            if val.is_uninit() {
-                return Ok(None);
-            }
-            Ok(Some(val))
-        };
 
-        let mut resolved_nested: Vec<(ExprId, ExprId, Arc<body_ir::BodyFragment>, Vec<(SymId, LocalIdx)>)> =
-            Vec::new();
+        let mut resolved_nested: Vec<(
+            ExprId,
+            ExprId,
+            Arc<body_ir::BodyFragment>,
+            Vec<(SymId, LocalIdx)>,
+        )> = Vec::new();
         for (splice_eid, code_eid, code_loc, explicit_ports) in nested_splice_sites {
             if defined.contains(&code_loc.0) {
                 continue;
@@ -3510,6 +3582,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         {
             let e = emit_term_into_builder(&mut builder, self.pool(), term, frag.result_ty, span);
             frag.ir = builder.finish(e);
+            frag.ports = Box::new([]);
+            frag.context = Box::new([]);
             return Ok(());
         }
 
@@ -3551,25 +3625,22 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             });
         }
         for c in frag.context.iter() {
-            let new_loc = old_to_new_port
-                .get(&c.local)
-                .copied()
-                .unwrap_or_else(|| {
-                    let meta = frag
-                        .ir
-                        .locals
-                        .get(c.local.index())
-                        .copied()
-                        .unwrap_or_else(|| {
-                            body_ir::LocalMeta::new(
-                                c.ty,
-                                fcu::OptSymId::NONE,
-                                body_ir::LocalFlags::empty(),
-                                0,
-                            )
-                        });
-                    builder.push_local(meta)
-                });
+            let new_loc = old_to_new_port.get(&c.local).copied().unwrap_or_else(|| {
+                let meta = frag
+                    .ir
+                    .locals
+                    .get(c.local.index())
+                    .copied()
+                    .unwrap_or_else(|| {
+                        body_ir::LocalMeta::new(
+                            c.ty,
+                            fcu::OptSymId::NONE,
+                            body_ir::LocalFlags::empty(),
+                            0,
+                        )
+                    });
+                builder.push_local(meta)
+            });
             new_ctx_entries.push(body_ir::FragmentContextEntry {
                 local: new_loc,
                 ty: c.ty,
@@ -3605,11 +3676,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             ports: extra_ports.into_boxed_slice(),
             ir: frag.ir.clone(),
         };
-        let nested_refs: Vec<(ExprId, ExprId, &body_ir::BodyFragment, Vec<(SymId, LocalIdx)>)> =
-            resolved_nested
-                .iter()
-                .map(|(se, ce, f, ps)| (*se, *ce, f.as_ref(), ps.clone()))
-                .collect();
+        let nested_refs: Vec<(
+            ExprId,
+            ExprId,
+            &body_ir::BodyFragment,
+            Vec<(SymId, LocalIdx)>,
+        )> = resolved_nested
+            .iter()
+            .map(|(se, ce, f, ps)| (*se, *ce, f.as_ref(), ps.clone()))
+            .collect();
         let spliced_root =
             builder.splice_fragment_with_nested_splices(&tmp_frag, &port_args, &nested_refs, span);
         let final_root = if preamble.is_empty() {
@@ -4988,6 +5063,48 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         result_ty: TermId,
     ) -> VmResult<ComptimeVal> {
         match bname {
+            "code_seq" if args.len() >= 2 => {
+                let h1 = args[0].as_code().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`code_seq` first argument must be a CMTT expression code fragment".into(),
+                    )
+                })?;
+                let h2 = args[1].as_code().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`code_seq` second argument must be a CMTT expression code fragment".into(),
+                    )
+                })?;
+                let f1 = Arc::clone(self.code_store.get_expr(h1)?);
+                let f2 = Arc::clone(self.code_store.get_expr(h2)?);
+                let composed = crate::cmtt::compose_seq_fragments(&f1, &f2)?;
+                validate_runtime_interface(self.host, self.staged_synth, &composed)?;
+                let h = self.code_store.insert_expr(Arc::new(composed));
+                return Ok(ComptimeVal::code(h));
+            }
+            "code_branch" if args.len() >= 3 => {
+                let hc = args[0].as_code().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`code_branch` condition must be a CMTT expression code fragment".into(),
+                    )
+                })?;
+                let ht = args[1].as_code().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`code_branch` then-branch must be a CMTT expression code fragment".into(),
+                    )
+                })?;
+                let he = args[2].as_code().ok_or_else(|| {
+                    VmError::CmttError(
+                        "`code_branch` else-branch must be a CMTT expression code fragment".into(),
+                    )
+                })?;
+                let fc = Arc::clone(self.code_store.get_expr(hc)?);
+                let ft = Arc::clone(self.code_store.get_expr(ht)?);
+                let fe = Arc::clone(self.code_store.get_expr(he)?);
+                let composed = crate::cmtt::compose_branch_fragments(&fc, &ft, &fe, self.pool())?;
+                validate_runtime_interface(self.host, self.staged_synth, &composed)?;
+                let h = self.code_store.insert_expr(Arc::new(composed));
+                return Ok(ComptimeVal::code(h));
+            }
             "str_concat" if args.len() >= 2 => {
                 if let (Some(a), Some(b)) = (
                     self.arena.read_str(self.pool(), args[0]).map(str::to_owned),
@@ -5037,8 +5154,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
             }
             "list_length" if !args.is_empty() => {
-                if let Some(ArenaObj::List { elems, .. } | ArenaObj::Tuple { elems }) =
-                    self.arena.get(args[0])
+                if let Some(list_arg) = args.last().copied()
+                    && let Some(ArenaObj::List { elems, .. } | ArenaObj::Tuple { elems }) =
+                        self.arena.get(list_arg)
                 {
                     let len = elems.len();
                     return self.arena.from_usize(len);
@@ -5046,7 +5164,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             "list_concat" if args.len() >= 2 => {
                 let pool = self.host.pool();
-                return eval_list_concat_val(&mut self.arena, pool, args[0], args[1], result_ty);
+                let lhs = args[args.len() - 2];
+                let rhs = args[args.len() - 1];
+                return eval_list_concat_val(&mut self.arena, pool, lhs, rhs, result_ty);
             }
             "comptime_integer_div_trunc" if args.len() >= 2 => {
                 let target = self.host.target_data();
@@ -5662,11 +5782,22 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         }
                         TermData::ValNominal { fields, .. } => fields.len() as u64,
                         TermData::ValTuple(elems) => elems.len() as u64,
-                        _ => 0,
+                        _ => {
+                            return Err(VmError::TypeMismatch {
+                                expected: "comptime list or tuple",
+                                detail: format!(
+                                    "`list_length` called on non-list value: {:?}",
+                                    self.pool().view(list_term)
+                                ),
+                            });
+                        }
                     };
                     return Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, len));
                 }
-                Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, 0))
+                Err(VmError::TypeMismatch {
+                    expected: "comptime list or tuple",
+                    detail: "`list_length` requires a list argument".into(),
+                })
             }
             "list_concat" => {
                 // Accepts `(a, b)` or `(T, a, b)` -> returns concatenated list.

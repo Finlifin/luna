@@ -482,32 +482,36 @@ pub fn compile_cgus_parallel(
         let attrs_ref = &attrs;
 
         std::thread::scope(|scope| {
-            for _ in 0..worker_threads_used {
-                scope.spawn(|| {
-                    loop {
-                        let slot = next_miss.fetch_add(1, Ordering::Relaxed);
-                        if slot >= misses_ref.len() {
-                            break;
+            for w in 0..worker_threads_used {
+                std::thread::Builder::new()
+                    .name(format!("fcu-codegen-{w}"))
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let slot = next_miss.fetch_add(1, Ordering::Relaxed);
+                            if slot >= misses_ref.len() {
+                                break;
+                            }
+                            let cgu_idx = misses_ref[slot];
+                            let cgu = &cgus_ref[cgu_idx];
+                            let res = compile_single_cgu(
+                                engine,
+                                fcu,
+                                all_units,
+                                cgu,
+                                disk_cache_ref,
+                                target_ref,
+                                cpu_ref.clone(),
+                                attrs_ref.clone(),
+                                config,
+                            );
+                            compiled_out
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((cgu_idx, res));
                         }
-                        let cgu_idx = misses_ref[slot];
-                        let cgu = &cgus_ref[cgu_idx];
-                        let res = compile_single_cgu(
-                            engine,
-                            fcu,
-                            all_units,
-                            cgu,
-                            disk_cache_ref,
-                            target_ref,
-                            cpu_ref.clone(),
-                            attrs_ref.clone(),
-                            config,
-                        );
-                        compiled_out
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push((cgu_idx, res));
-                    }
-                });
+                    })
+                    .expect("spawn FCU codegen worker thread");
             }
         });
         release_allocator_pages();

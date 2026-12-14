@@ -1,0 +1,455 @@
+{-
+    Monomorphized compile-time regular expression APIs (following
+    `proposal_trace/2026-9-19-regex.fl`, `docs/cmtt/program-construction.md`,
+    and Tier 2 `ecosystem/regex_protocol` conventions).
+
+    Every call site with a static `comptime pattern: str` monomorphizes into a
+    specialized native matcher:
+      - Tier 1: Determinized Tagged-DFA (TDFA) — O(1) stack frame, O(n) single pass,
+        zero heap allocation, zero bytecode interpreter.
+      - Tier 2: Monomorphized linear-time Thompson/Pike-NFA — fixed stack arrays,
+        O(n * m) worst-case linear time (immune to ReDoS), exact leftmost-first +
+        greedy/lazy semantics, zero heap allocation.
+
+    Capture types are computed statically via `RegexCaptureType(pattern)`:
+      - Mandatory capture groups yield `str`.
+      - Possibly-absent capture groups (under `?`, `*`, `{0,n}`, or `|`) yield `?str`,
+        distinguishing absent (`null`) from empty match (`""`).
+-}
+
+use builtin.{Array, AsCell, MemoryView, Type, bool, emit_item, str, u8, u32, u64, usize, void}
+use builtin.mem.MaybeUninit;
+use ct_automaton.{ct_plan_cap_slots, ct_plan_nfa_len, ct_plan_uses_tdfa}
+use ct_codegen.{
+    PikeFrame,
+    PikeStepKind,
+    TdfaFrame,
+    compile_pike_byte_step,
+    compile_pike_eps_step,
+    compile_recog_accept,
+    compile_recog_step,
+    compile_tdfa_finish,
+    compile_tdfa_step,
+    ct_recog_uses_dfa,
+}
+use ct_parser.{RegexCaptureType, ct_capture_count, ct_is_valid_pattern}
+
+pub use ct_parser.{
+    RegexCaptureType,
+    ct_capture_count as regex_capture_count,
+    ct_is_valid_pattern as regex_is_valid,
+}
+pub use ct_automaton.ct_plan_uses_tdfa as regex_uses_tdfa;
+
+-- ── Byte Span Descriptor ─────────────────────────────────────────────────────
+
+pub struct RegexSpan {
+    start: usize,
+    end: usize,
+}
+
+derive Copy, Clone, Eq, Ord, Hash, Debug for RegexSpan;
+
+impl RegexSpan {
+    pub pure fn new(start: usize, end: usize) -> Self = RegexSpan { start: start, end: end };
+
+    pub pure fn start(self) -> usize = self.start;
+
+    pub pure fn end(self) -> usize = self.end;
+
+    pub pure fn len(self) -> usize {
+        if self.end >= self.start { self.end - self.start } else { 0usize }
+    }
+
+    pub pure fn is_empty(self) -> bool = self.start >= self.end;
+
+    pub pure fn as_str(self, text: str) -> &text str {
+        let s? = text.slice(self.start.as(u64), self.end.as(u64)) else { return ""; }
+        s
+    }
+}
+
+-- ── Capture Tuple Materialization (Exact Reachability `&input`) ──────────────
+
+pure fn slice_checked(input: str, start: usize, end: usize) -> &input str {
+    let s? = input.slice(start.as(u64), end.as(u64)) else { return ""; }
+    s
+}
+
+fn materialize_capture_tuple(
+    input: str,
+    starts: *Array<usize, K>,
+    ends: *Array<usize, K>,
+    sets: *Array<bool, K>,
+) -> &input OutT
+where
+    OutT: Type,
+    K: usize,
+    requires Type.predicates.is_tuple(OutT),
+{
+    -- SAFETY: Every element slot `0..OutT.arity()` is initialized exactly once via
+    -- `builtin.mem.write` before `out.assume_init()`; all `str` slices borrow `input`.
+    var out = unsafe { MaybeUninit<OutT>.uninit() };
+    let dst_ptr = unsafe { out.ref.as_mut_ptr() };
+    inline for i in 0usize..OutT.arity() {
+        const F: Type = OutT.ElementType(i);
+        let fp = dst_ptr.elem_ptr(i);
+        inline if F == str {
+            let s = slice_checked(input, starts[i].*, ends[i].*);
+            unsafe {
+                builtin.mem.write(fp, s);
+            }
+        } else {
+            let opt_s: ?str = if sets[i].* {
+                slice_checked(input, starts[i].*, ends[i].*)
+            } else {
+                null
+            };
+            unsafe {
+                builtin.mem.write(fp, opt_s);
+            }
+        }
+    }
+    unsafe { out.assume_init() }
+}
+
+-- ── Tier 1 TDFA Execution ────────────────────────────────────────────────────
+
+fn run_tdfa_whole(
+    input: str,
+    comptime pattern: str,
+) -> &input ?RegexCaptureType(pattern) {
+    const K: usize = ct_plan_cap_slots(pattern);
+    const step = compile_tdfa_step<K>(pattern);
+    const finish = compile_tdfa_finish<K>(pattern);
+
+    var storage = TdfaFrame<K>.new();
+    let frame = storage.ref;
+    let n = input.len();
+    while frame.position.* < n {
+        let b? = input.byte(frame.position.*.as(u64)) else { return null; }
+        frame.byte.* = b;
+        let next? = ~[frame = frame]<step> else { return null; }
+        frame.state.* = next;
+        frame.position.* += 1usize;
+    }
+    let accepted = ~[frame = frame]<finish>;
+    return null while not accepted;
+    materialize_capture_tuple<RegexCaptureType(pattern), K>(
+        input,
+        frame.cap_start,
+        frame.cap_end,
+        frame.cap_set,
+    )
+}
+
+-- ── Tier 2 Monomorphized Linear-Time Pike-NFA Execution ──────────────────────
+
+fn run_pike_whole(
+    input: str,
+    comptime pattern: str,
+) -> &input ?RegexCaptureType(pattern) {
+    const N: usize = ct_plan_nfa_len(pattern);
+    const K: usize = ct_plan_cap_slots(pattern);
+    const eps_step = compile_pike_eps_step<N, K>(pattern);
+    const byte_step = compile_pike_byte_step<N, K>(pattern);
+
+    var storage = PikeFrame<N, K>.new();
+    let frame = storage.ref;
+    let n = input.len();
+
+    -- Seed initial epsilon closure at position 0.
+    frame.reset_cur(0usize, true, n == 0usize);
+    frame.seed_eps_empty(0usize);
+    var visited_init = Array<bool, N>.from_repeat(false);
+    while frame.pop_eps(visited_init.ref) is pc? do {
+        ~[frame = frame]<eps_step> match {
+            .consume => frame.record_cur(pc),
+            .matched => frame.record_best_if_eof(),
+            .advanced => {},
+            .dead => {},
+        }
+    }
+
+    -- Process each byte in `input`, advancing all active threads in priority order.
+    for pos in 0usize..n {
+        return null while frame.cur_len.* == 0usize;
+        let b? = input.byte(pos.as(u64)) else { return null; }
+        let next_pos = pos + 1usize;
+        frame.begin_byte_step(b, next_pos, next_pos == n);
+
+        let cur_count = frame.cur_len.*;
+        for ti in 0usize..cur_count {
+            let pc = frame.cur_order[ti].*;
+            frame.work_pc.* = pc;
+            let next_pc? = ~[frame = frame]<byte_step> else { continue; }
+            frame.seed_eps_from_cur(next_pc, pc);
+            var visited_step = Array<bool, N>.from_repeat(false);
+            while frame.pop_eps(visited_step.ref) is epc? do {
+                ~[frame = frame]<eps_step> match {
+                    .consume => frame.record_next(epc),
+                    .matched => frame.record_best_if_eof(),
+                    .advanced => {},
+                    .dead => {},
+                }
+            }
+        }
+        frame.commit_next();
+    }
+
+    return null while not frame.matched.*;
+    materialize_capture_tuple<RegexCaptureType(pattern), K>(
+        input,
+        frame.best_start,
+        frame.best_end,
+        frame.best_set,
+    )
+}
+
+-- ── Public Monomorphized APIs ────────────────────────────────────────────────
+
+{-
+    Whole-input monomorphized regex match returning strongly typed captures:
+      - `RegexCaptureType("(ssh)://([^@/?#]+)@([^:/?#]+):([0-9]+)(/[^?#]*)(?:[?]([^#]*))?")`
+        == `Tuple<str, str, str, str, str, ?str>`
+      - `RegexCaptureType("(a)(b)?")` == `Tuple<str, ?str>`
+-}
+pub fn match_regex(
+    input: str,
+    comptime pattern: str,
+) -> &input ?RegexCaptureType(pattern)
+where
+    requires ct_is_valid_pattern(pattern),
+{
+    inline if ct_plan_uses_tdfa(pattern) {
+        run_tdfa_whole(input, pattern)
+    } else {
+        run_pike_whole(input, pattern)
+    }
+}
+
+{-
+    Whole-input monomorphized boolean match using a pure 2-register DFA when
+    determinizable (zero capture tracking overhead), falling back to the
+    monomorphized Pike-NFA otherwise.
+-}
+pub fn is_full_match(input: str, comptime pattern: str) -> bool
+where
+    requires ct_is_valid_pattern(pattern),
+{
+    inline if ct_recog_uses_dfa(pattern) {
+        const step = compile_recog_step(pattern);
+        const accept = compile_recog_accept(pattern);
+        var state: u32 = 0u32;
+        let n = input.len();
+        for pos in 0usize..n {
+            let byte? = input.byte(pos.as(u64)) else { return false; }
+            let next? = ~[state = state, byte = byte]<step> else { return false; }
+            state = next;
+        }
+        ~[state = state]<accept>
+    } else {
+        run_pike_whole(input, pattern).is_some()
+    }
+}
+
+{-
+    Unanchored leftmost-first span search starting at `byte_offset`: returns the
+    first `RegexSpan { start, end }` matching `pattern` at or after `byte_offset`.
+-}
+private fn find_from_impl(input: str, byte_offset: usize, comptime pattern: str) -> ?RegexSpan {
+    let n = input.len();
+    return null while byte_offset > n;
+
+    const N: usize = ct_plan_nfa_len(pattern);
+    const K: usize = ct_plan_cap_slots(pattern);
+    const eps_step = compile_pike_eps_step<N, K>(pattern);
+    const byte_step = compile_pike_byte_step<N, K>(pattern);
+
+    var storage = PikeFrame<N, K>.new();
+    let frame = storage.ref;
+
+    for start_pos in byte_offset..=n {
+        frame.reset_cur(start_pos, start_pos == 0usize, start_pos == n);
+        var best_end: ?usize = null;
+
+        -- Initial epsilon closure at `start_pos`.
+        frame.seed_eps_empty(0usize);
+        var visited_init = Array<bool, N>.from_repeat(false);
+        var stopped_init = false;
+        while not stopped_init {
+            let pc? = frame.pop_eps(visited_init.ref) else { break; }
+            ~[frame = frame]<eps_step> match {
+                .consume => frame.record_cur(pc),
+                .matched => {
+                    best_end = start_pos;
+                    -- Leftmost-first: lower-priority threads at this start cannot beat this match.
+                    stopped_init = true;
+                },
+                .advanced => {},
+                .dead => {},
+            }
+        }
+
+        for pos in start_pos..n {
+            break while frame.cur_len.* == 0usize;
+            let b? = input.byte(pos.as(u64)) else { break; }
+            let next_pos = pos + 1usize;
+            frame.begin_byte_step(b, next_pos, next_pos == n);
+
+            let cur_count = frame.cur_len.*;
+            var hit_match = false;
+            for ti in 0usize..cur_count {
+                break while hit_match;
+                let pc = frame.cur_order[ti].*;
+                frame.work_pc.* = pc;
+                let next_pc? = ~[frame = frame]<byte_step> else { continue; }
+                frame.seed_eps_from_cur(next_pc, pc);
+                var visited_step = Array<bool, N>.from_repeat(false);
+                while not hit_match {
+                    let epc? = frame.pop_eps(visited_step.ref) else { break; }
+                    ~[frame = frame]<eps_step> match {
+                        .consume => frame.record_next(epc),
+                        .matched => {
+                            best_end = next_pos;
+                            -- Stop expanding lower-priority threads at this step (leftmost-first),
+                            -- while preserving any higher-priority threads already added to `next`.
+                            hit_match = true;
+                        },
+                        .advanced => {},
+                        .dead => {},
+                    }
+                }
+            }
+            frame.commit_next();
+        }
+
+        if best_end is end_pos? do {
+            return RegexSpan.new(start_pos, end_pos);
+        }
+    }
+    null
+}
+
+{-
+    Unanchored leftmost-first span search starting at `byte_offset`: returns the
+    first `RegexSpan { start, end }` matching `pattern` at or after `byte_offset`.
+-}
+pub fn find_from(input: str, byte_offset: usize, comptime pattern: str) -> ?RegexSpan
+where
+    requires ct_is_valid_pattern(pattern),
+{
+    find_from_impl(input, byte_offset, pattern)
+}
+
+{-
+    Unanchored leftmost-first span search (`find_first`): returns the first
+    `RegexSpan { start, end }` matching `pattern` inside `input`.
+-}
+pub fn find_first(input: str, comptime pattern: str) -> ?RegexSpan
+where
+    requires ct_is_valid_pattern(pattern),
+{
+    find_from_impl(input, 0usize, pattern)
+}
+
+private inline fn find_all_impl(input: str, comptime pattern: str) -> #emit_item<RegexSpan> void {
+    let n = input.len();
+    var offset: usize = 0usize;
+    while offset <= n {
+        let span? = find_from_impl(input, offset, pattern) else { break; }
+        emit_item(span)#;
+        if span.end > span.start {
+            offset = span.end;
+        } else {
+            break while span.end >= n;
+            offset = span.end + 1usize;
+        }
+    }
+}
+
+{-
+    Zero-allocation push-based streaming enumeration of all non-overlapping
+    leftmost-first matches via Flurry's `inline effect emit_item<RegexSpan>`
+    (mirroring Tier 2 `regex_protocol.RegexMatchOps.find_all_spans`).
+-}
+pub inline fn find_all(input: str, comptime pattern: str) -> #emit_item<RegexSpan> void
+where
+    requires ct_is_valid_pattern(pattern),
+{
+    find_all_impl(input, pattern)
+}
+
+pub fn is_match(input: str, comptime pattern: str) -> bool
+where
+    requires ct_is_valid_pattern(pattern),
+{
+    find_first(input, pattern).is_some()
+}
+
+-- ── Borrowed Input-Bound Matcher View ────────────────────────────────────────
+
+{-
+    Ergonomic input-bound matcher view from `proposal_trace/2026-9-19-regex.fl`:
+        `let matcher = RegexMatcher.new(uri);`
+    Implements `builtin.AsCell` so `&matcher` directly denotes `matcher.input`.
+-}
+pub struct RegexMatcher {
+    input: str,
+}
+
+derive Copy, Clone, Eq, Debug for RegexMatcher;
+
+impl AsCell for RegexMatcher {
+    spec fn as_cell(self) -> MemoryView {
+        self.input
+    }
+}
+
+impl RegexMatcher {
+    pub pure fn new(input: str) -> &input Self = RegexMatcher { input: input };
+
+    pub pure fn input(self) -> &self str = self.input;
+
+    pub fn match_whole(self, comptime pattern: str) -> &self ?RegexCaptureType(pattern)
+    where
+        requires ct_is_valid_pattern(pattern),
+    {
+        match_regex(self.input, pattern)
+    }
+
+    pub fn full_match(self, comptime pattern: str) -> bool
+    where
+        requires ct_is_valid_pattern(pattern),
+    {
+        is_full_match(self.input, pattern)
+    }
+
+    pub fn has_match(self, comptime pattern: str) -> bool
+    where
+        requires ct_is_valid_pattern(pattern),
+    {
+        is_match(self.input, pattern)
+    }
+
+    pub fn find(self, comptime pattern: str) -> ?RegexSpan
+    where
+        requires ct_is_valid_pattern(pattern),
+    {
+        find_first(self.input, pattern)
+    }
+
+    pub fn find_from(self, byte_offset: usize, comptime pattern: str) -> ?RegexSpan
+    where
+        requires ct_is_valid_pattern(pattern),
+    {
+        find_from_impl(self.input, byte_offset, pattern)
+    }
+
+    pub inline fn find_all(self, comptime pattern: str) -> #emit_item<RegexSpan> void
+    where
+        requires ct_is_valid_pattern(pattern),
+    {
+        find_all_impl(self.input, pattern)
+    }
+}

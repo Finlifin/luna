@@ -2555,6 +2555,9 @@ pub fn eval_type_expr(
                         return Ok(val);
                     }
                 }
+                if base_ty == TermId::ANY_TYPE {
+                    return Ok(TermId::ANY_TYPE);
+                }
                 if pos_args.is_empty() {
                     let sym_term = pt
                         .fcu
@@ -2791,6 +2794,9 @@ pub fn eval_type_expr(
                         scope.self_ty,
                     );
                 }
+            }
+            if base_ty == TermId::ANY_TYPE {
+                return Ok(TermId::ANY_TYPE);
             }
             let sym_term = pool.intern_term(tid, &TermKey::ValSymbol(sym));
             Ok(pool.intern_term(

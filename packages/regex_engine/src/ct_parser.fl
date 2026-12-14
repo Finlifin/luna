@@ -1,0 +1,711 @@
+{-
+    Compile-time regular expression parser and static capture-participation analyzer.
+
+    Parses a regex pattern string entirely at `comptime` using `meta.List`, validates
+    syntax without runtime overhead, normalizes character classes into disjoint sorted
+    byte intervals, and computes static capture optionality (`str` vs `?str`) for
+    `RegexCaptureType(pattern)`.
+-}
+
+use builtin.{Integer, Type, bool, str, u8, u64, usize}
+use meta.List;
+
+const CT_MAX_NESTING: usize = 32usize;
+const CT_MAX_QUANTIFIER: usize = 128usize;
+
+-- Named ASCII byte constants (avoiding raw decimal magic numbers in comptime parsing).
+const ASCII_NUL: u8 = 0x00u8;
+const ASCII_TAB: u8 = 0x09u8;
+const ASCII_LF: u8 = 0x0Au8;
+const ASCII_CR: u8 = 0x0Du8;
+const ASCII_SPACE: u8 = 0x20u8;
+const ASCII_DOLLAR: u8 = 0x24u8;
+const ASCII_LPAREN: u8 = 0x28u8;
+const ASCII_RPAREN: u8 = 0x29u8;
+const ASCII_STAR: u8 = 0x2Au8;
+const ASCII_PLUS: u8 = 0x2Bu8;
+const ASCII_COMMA: u8 = 0x2Cu8;
+const ASCII_DASH: u8 = 0x2Du8;
+const ASCII_DOT: u8 = 0x2Eu8;
+const ASCII_ZERO: u8 = 0x30u8;
+const ASCII_NINE: u8 = 0x39u8;
+const ASCII_COLON: u8 = 0x3Au8;
+const ASCII_QUESTION: u8 = 0x3Fu8;
+const ASCII_UPPER_A: u8 = 0x41u8;
+const ASCII_UPPER_D: u8 = 0x44u8;
+const ASCII_UPPER_S: u8 = 0x53u8;
+const ASCII_UPPER_W: u8 = 0x57u8;
+const ASCII_UPPER_Z: u8 = 0x5Au8;
+const ASCII_LBRACKET: u8 = 0x5Bu8;
+const ASCII_BACKSLASH: u8 = 0x5Cu8;
+const ASCII_RBRACKET: u8 = 0x5Du8;
+const ASCII_CARET: u8 = 0x5Eu8;
+const ASCII_UNDERSCORE: u8 = 0x5Fu8;
+const ASCII_LOWER_A: u8 = 0x61u8;
+const ASCII_LOWER_D: u8 = 0x64u8;
+const ASCII_LOWER_N: u8 = 0x6Eu8;
+const ASCII_LOWER_R: u8 = 0x72u8;
+const ASCII_LOWER_S: u8 = 0x73u8;
+const ASCII_LOWER_T: u8 = 0x74u8;
+const ASCII_LOWER_W: u8 = 0x77u8;
+const ASCII_LOWER_Z: u8 = 0x7Au8;
+const ASCII_LBRACE: u8 = 0x7Bu8;
+const ASCII_PIPE: u8 = 0x7Cu8;
+const ASCII_RBRACE: u8 = 0x7Du8;
+
+struct CtByteRange {
+    lo: u8,
+    hi: u8,
+}
+
+derive Copy, Clone, Eq for CtByteRange;
+
+struct CtClass {
+    ranges: List<CtByteRange>,
+}
+
+enum CtAstNode {
+    empty,
+    byte_range(u8, u8),
+    class_ref(usize),
+    anchor_start,
+    anchor_end,
+    concat(usize, usize),
+    alt(usize, usize),
+    group(usize, ?usize),
+    repeat(usize, usize, ?usize, bool),
+}
+
+derive Copy, Clone for CtAstNode;
+
+struct CtParsedPattern {
+    ok: bool,
+    err_msg: str,
+    root: usize,
+    nodes: List<CtAstNode>,
+    children: List<usize>,
+    classes: List<CtClass>,
+    group_count: usize,
+    group_optional: List<bool>,
+}
+
+-- ── Byte-interval normalization helpers ──────────────────────────────────────
+
+pure comptime fn append_range(ranges: List<CtByteRange>, lo: u8, hi: u8) -> List<CtByteRange> {
+    if lo > hi {
+        return ranges;
+    }
+    var out = ranges;
+    out.append(CtByteRange { lo: lo, hi: hi });
+    out
+}
+
+pure comptime fn normalize_ranges(raw: List<CtByteRange>) -> List<CtByteRange> {
+    let n = raw.len();
+    if n == 0 {
+        return [];
+    }
+    -- Insertion sort by `lo` (character classes are tiny, typically < 16 ranges).
+    var sorted: List<CtByteRange> = [];
+    var i: Integer = 0;
+    while i < n {
+        let cur = raw[i];
+        var pos: Integer = sorted.len();
+        var j: Integer = 0;
+        while j < sorted.len() {
+            if cur.lo < sorted[j].lo {
+                pos = j;
+                break;
+            }
+            j += 1;
+        }
+        sorted.insert(pos, cur);
+        i += 1;
+    }
+
+    var merged: List<CtByteRange> = [];
+    var cur_lo = sorted[0].lo;
+    var cur_hi = sorted[0].hi;
+    var k: Integer = 1;
+    while k < sorted.len() {
+        let r = sorted[k];
+        if r.lo.as(u64) <= cur_hi.as(u64) + 1u64 {
+            if r.hi > cur_hi {
+                cur_hi = r.hi;
+            }
+        } else {
+            merged.append(CtByteRange { lo: cur_lo, hi: cur_hi });
+            cur_lo = r.lo;
+            cur_hi = r.hi;
+        }
+        k += 1;
+    }
+    merged.append(CtByteRange { lo: cur_lo, hi: cur_hi });
+    merged
+}
+
+pure comptime fn negate_ranges(norm: List<CtByteRange>) -> List<CtByteRange> {
+    var out: List<CtByteRange> = [];
+    var cursor: u64 = 0u64;
+    var i: Integer = 0;
+    let n = norm.len();
+    while i < n {
+        let r = norm[i];
+        let r_lo = r.lo.as(u64);
+        let r_hi = r.hi.as(u64);
+        if cursor < r_lo {
+            out.append(CtByteRange { lo: cursor.as(u8), hi: (r_lo - 1u64).as(u8) });
+        }
+        cursor = r_hi + 1u64;
+        i += 1;
+    }
+    if cursor <= 255u64 {
+        out.append(CtByteRange { lo: cursor.as(u8), hi: 255u8 });
+    }
+    out
+}
+
+pure comptime fn shorthand_digit_ranges() -> List<CtByteRange> {
+    [CtByteRange { lo: ASCII_ZERO, hi: ASCII_NINE }]
+}
+
+pure comptime fn shorthand_word_ranges() -> List<CtByteRange> {
+    [
+        CtByteRange { lo: ASCII_ZERO, hi: ASCII_NINE },
+        CtByteRange { lo: ASCII_UPPER_A, hi: ASCII_UPPER_Z },
+        CtByteRange { lo: ASCII_UNDERSCORE, hi: ASCII_UNDERSCORE },
+        CtByteRange { lo: ASCII_LOWER_A, hi: ASCII_LOWER_Z },
+    ]
+}
+
+pure comptime fn shorthand_space_ranges() -> List<CtByteRange> {
+    [
+        CtByteRange { lo: ASCII_TAB, hi: ASCII_CR },
+        CtByteRange { lo: ASCII_SPACE, hi: ASCII_SPACE },
+    ]
+}
+
+pure comptime fn shorthand_ranges_for_escape(esc: u8) -> ?List<CtByteRange> {
+    when {
+        esc == ASCII_LOWER_D => shorthand_digit_ranges(),
+        esc == ASCII_UPPER_D => negate_ranges(shorthand_digit_ranges()),
+        esc == ASCII_LOWER_W => shorthand_word_ranges(),
+        esc == ASCII_UPPER_W => negate_ranges(shorthand_word_ranges()),
+        esc == ASCII_LOWER_S => shorthand_space_ranges(),
+        esc == ASCII_UPPER_S => negate_ranges(shorthand_space_ranges()),
+        else => null,
+    }
+}
+
+pure comptime fn dot_ranges(dot_all: bool) -> List<CtByteRange> {
+    if dot_all {
+        [CtByteRange { lo: 0x00u8, hi: 0xFFu8 }]
+    } else {
+        [
+            CtByteRange { lo: 0x00u8, hi: ASCII_TAB },
+            CtByteRange { lo: 0x0Bu8, hi: 0xFFu8 },
+        ]
+    }
+}
+
+-- ── Comptime recursive-descent parser state ──────────────────────────────────
+
+struct CtParser {
+    src: str,
+    len: u64,
+    pos: u64,
+    dot_all: bool,
+    ok: bool,
+    err_msg: str,
+    nodes: List<CtAstNode>,
+    children: List<usize>,
+    classes: List<CtClass>,
+    group_count: usize,
+}
+
+impl CtParser {
+    pure comptime fn new(pattern: str, dot_all: bool) -> CtParser {
+        CtParser {
+            src: pattern,
+            len: pattern.byte_length(),
+            pos: 0u64,
+            dot_all: dot_all,
+            ok: true,
+            err_msg: "",
+            nodes: [],
+            children: [],
+            classes: [],
+            group_count: 0usize,
+        }
+    }
+
+    pure comptime fn fail(self, msg: str) -> usize {
+        if self.ok {
+            self.ok = false;
+            self.err_msg = msg;
+        }
+        0usize
+    }
+
+    pure comptime fn peek(self) -> ?u8 {
+        if self.pos >= self.len {
+            return null;
+        }
+        self.src.byte(self.pos)
+    }
+
+    pure comptime fn peek_at(self, offset: u64) -> ?u8 {
+        let idx = self.pos + offset;
+        if idx >= self.len {
+            return null;
+        }
+        self.src.byte(idx)
+    }
+
+    pure comptime fn bump(self) -> ?u8 {
+        let b? = self.peek() else { return null; }
+        self.pos += 1u64;
+        b
+    }
+
+    pure comptime fn push_node(self, node: CtAstNode) -> usize {
+        let id = self.nodes.len().as(usize);
+        self.nodes.append(node);
+        id
+    }
+
+    pure comptime fn push_class(self, ranges: List<CtByteRange>) -> usize {
+        let norm = normalize_ranges(ranges);
+        let id = self.classes.len().as(usize);
+        self.classes.append(CtClass { ranges: norm });
+        id
+    }
+
+    pure comptime fn parse_alt(self, depth: usize) -> usize {
+        if not self.ok {
+            return 0usize;
+        }
+        if depth > CT_MAX_NESTING {
+            return self.fail("regex nesting depth exceeded");
+        }
+        var branches: List<usize> = [];
+        branches.append(self.parse_concat(depth));
+        while self.ok {
+            let b? = self.peek() else { break; }
+            break while b != ASCII_PIPE;
+            self.pos += 1u64;
+            branches.append(self.parse_concat(depth));
+        }
+        if not self.ok {
+            return 0usize;
+        }
+        if branches.len() == 1 {
+            return branches[0];
+        }
+        let start = self.children.len().as(usize);
+        let count = branches.len().as(usize);
+        var i: Integer = 0;
+        while i < branches.len() {
+            self.children.append(branches[i]);
+            i += 1;
+        }
+        self.push_node(CtAstNode.alt(start, count))
+    }
+
+    pure comptime fn parse_concat(self, depth: usize) -> usize {
+        if not self.ok {
+            return 0usize;
+        }
+        var items: List<usize> = [];
+        while self.ok {
+            let b? = self.peek() else { break; }
+            break while b == ASCII_RPAREN or b == ASCII_PIPE;
+            items.append(self.parse_quantified(depth));
+        }
+        if not self.ok {
+            return 0usize;
+        }
+        if items.len() == 0 {
+            return self.push_node(CtAstNode.empty);
+        }
+        if items.len() == 1 {
+            return items[0];
+        }
+        let start = self.children.len().as(usize);
+        let count = items.len().as(usize);
+        var i: Integer = 0;
+        while i < items.len() {
+            self.children.append(items[i]);
+            i += 1;
+        }
+        self.push_node(CtAstNode.concat(start, count))
+    }
+
+    pure comptime fn parse_quantified(self, depth: usize) -> usize {
+        var atom = self.parse_atom(depth);
+        if not self.ok {
+            return 0usize;
+        }
+        while self.ok {
+            let b? = self.peek() else { break; }
+            when {
+                b == ASCII_STAR => {
+                    self.pos += 1u64;
+                    let greedy = self.consume_greedy();
+                    atom = self.push_node(CtAstNode.repeat(atom, 0usize, null, greedy));
+                },
+                b == ASCII_PLUS => {
+                    self.pos += 1u64;
+                    let greedy = self.consume_greedy();
+                    atom = self.push_node(CtAstNode.repeat(atom, 1usize, null, greedy));
+                },
+                b == ASCII_QUESTION => {
+                    self.pos += 1u64;
+                    let greedy = self.consume_greedy();
+                    atom = self.push_node(CtAstNode.repeat(atom, 0usize, 1usize, greedy));
+                },
+                b == ASCII_LBRACE => {
+                    atom = self.parse_brace_quantifier(atom);
+                },
+                else => break,
+            }
+        }
+        atom
+    }
+
+    pure comptime fn consume_greedy(self) -> bool {
+        let next? = self.peek() else { return true; }
+        if next == ASCII_QUESTION {
+            self.pos += 1u64;
+            false
+        } else {
+            true
+        }
+    }
+
+    pure comptime fn parse_uint(self) -> ?usize {
+        var saw = false;
+        var acc: usize = 0usize;
+        while true {
+            let b? = self.peek() else { break; }
+            break while b < ASCII_ZERO or b > ASCII_NINE;
+            saw = true;
+            self.pos += 1u64;
+            acc = acc * 10usize + (b - ASCII_ZERO).as(usize);
+            if acc > CT_MAX_QUANTIFIER {
+                let _ = self.fail("regex quantifier exceeds compile-time limit");
+                return null;
+            }
+        }
+        if saw { acc } else { null }
+    }
+
+    pure comptime fn parse_brace_quantifier(self, atom: usize) -> usize {
+        self.pos += 1u64;
+        let min_v? = self.parse_uint() else {
+            return self.fail("invalid regex brace quantifier: expected minimum count");
+        }
+        let next? = self.peek() else {
+            return self.fail("unclosed regex brace quantifier `{`");
+        }
+        var max_v: ?usize = min_v;
+        if next == ASCII_RBRACE {
+            self.pos += 1u64;
+        } else if next == ASCII_COMMA {
+            self.pos += 1u64;
+            let after_comma? = self.peek() else {
+                return self.fail("unclosed regex brace quantifier `{`");
+            }
+            if after_comma == ASCII_RBRACE {
+                self.pos += 1u64;
+                max_v = null;
+            } else {
+                let hi? = self.parse_uint() else {
+                    return self.fail("invalid regex brace quantifier upper bound");
+                }
+                if hi < min_v {
+                    return self.fail("regex brace quantifier upper bound smaller than lower bound");
+                }
+                let close? = self.bump() else {
+                    return self.fail("unclosed regex brace quantifier `{`");
+                }
+                if close != ASCII_RBRACE {
+                    return self.fail("expected `}` closing regex brace quantifier");
+                }
+                max_v = hi;
+            }
+        } else {
+            return self.fail("invalid syntax inside regex brace quantifier");
+        }
+        let greedy = self.consume_greedy();
+        self.push_node(CtAstNode.repeat(atom, min_v, max_v, greedy))
+    }
+
+    pure comptime fn parse_atom(self, depth: usize) -> usize {
+        let b? = self.peek() else {
+            return self.fail("unexpected end of regex pattern");
+        }
+        when {
+            b == ASCII_LPAREN => {
+                self.pos += 1u64;
+                var capture_idx: ?usize = null;
+                let is_non_cap = (self.peek() match {
+                    q? => q == ASCII_QUESTION,
+                    null => false,
+                }) and (self.peek_at(1u64) match {
+                    c? => c == ASCII_COLON,
+                    null => false,
+                });
+                if is_non_cap {
+                    self.pos += 2u64;
+                } else {
+                    let gid = self.group_count;
+                    self.group_count += 1usize;
+                    capture_idx = gid;
+                }
+                let inner = self.parse_alt(depth + 1usize);
+                return 0usize while not self.ok;
+                let close? = self.bump() else {
+                    return self.fail("unclosed group `(` in regex pattern");
+                }
+                if close != ASCII_RPAREN {
+                    return self.fail("expected `)` closing regex group");
+                }
+                self.push_node(CtAstNode.group(inner, capture_idx))
+            },
+            b == ASCII_LBRACKET => self.parse_char_class(),
+            b == ASCII_BACKSLASH => self.parse_escape_atom(),
+            b == ASCII_DOT => {
+                self.pos += 1u64;
+                let cid = self.push_class(dot_ranges(self.dot_all));
+                self.push_node(CtAstNode.class_ref(cid))
+            },
+            b == ASCII_CARET => {
+                self.pos += 1u64;
+                self.push_node(CtAstNode.anchor_start)
+            },
+            b == ASCII_DOLLAR => {
+                self.pos += 1u64;
+                self.push_node(CtAstNode.anchor_end)
+            },
+            b == ASCII_STAR or b == ASCII_PLUS or b == ASCII_QUESTION or b == ASCII_LBRACE => {
+                self.fail("dangling quantifier with no preceding atom in regex pattern")
+            },
+            b == ASCII_RPAREN => self.fail("unmatched closing `)` in regex pattern"),
+            else => {
+                self.pos += 1u64;
+                self.push_node(CtAstNode.byte_range(b, b))
+            },
+        }
+    }
+
+    pure comptime fn decode_escape_byte(esc: u8) -> u8 {
+        when {
+            esc == ASCII_LOWER_N => ASCII_LF,
+            esc == ASCII_LOWER_R => ASCII_CR,
+            esc == ASCII_LOWER_T => ASCII_TAB,
+            esc == ASCII_ZERO => ASCII_NUL,
+            else => esc,
+        }
+    }
+
+    pure comptime fn parse_escape_atom(self) -> usize {
+        self.pos += 1u64;
+        let esc? = self.bump() else {
+            return self.fail("trailing backslash `\\` in regex pattern");
+        }
+        if shorthand_ranges_for_escape(esc) is rs? do {
+            let cid = self.push_class(rs);
+            return self.push_node(CtAstNode.class_ref(cid));
+        }
+        let lit = CtParser.decode_escape_byte(esc);
+        self.push_node(CtAstNode.byte_range(lit, lit))
+    }
+
+    pure comptime fn parse_char_class(self) -> usize {
+        self.pos += 1u64;
+        let first_b? = self.peek() else {
+            return self.fail("unclosed character class `[` in regex pattern");
+        }
+        var negated = false;
+        if first_b == ASCII_CARET {
+            negated = true;
+            self.pos += 1u64;
+        }
+
+        var ranges: List<CtByteRange> = [];
+        var first_item = true;
+        var closed = false;
+        while self.ok {
+            let b? = self.peek() else { break; }
+            if b == ASCII_RBRACKET and not first_item {
+                self.pos += 1u64;
+                closed = true;
+                break;
+            }
+            first_item = false;
+            var is_shorthand = false;
+            var item_byte: u8 = 0u8;
+            if b == ASCII_BACKSLASH {
+                self.pos += 1u64;
+                let esc? = self.bump() else {
+                    return self.fail("trailing backslash inside regex character class");
+                }
+                if shorthand_ranges_for_escape(esc) is rs? do {
+                    ranges.append_all(rs);
+                    is_shorthand = true;
+                } else {
+                    item_byte = CtParser.decode_escape_byte(esc);
+                }
+            } else {
+                self.pos += 1u64;
+                item_byte = b;
+            }
+
+            if not is_shorthand {
+                let is_range = (self.peek() match {
+                    d? => d == ASCII_DASH,
+                    null => false,
+                }) and (self.peek_at(1u64) match {
+                    e? => e != ASCII_RBRACKET,
+                    null => false,
+                });
+                if is_range {
+                    self.pos += 1u64;
+                    let end_raw? = self.bump() else {
+                        return self.fail("unclosed character class range in regex pattern");
+                    }
+                    var end_byte = end_raw;
+                    if end_raw == ASCII_BACKSLASH {
+                        let esc2? = self.bump() else {
+                            return self.fail("trailing backslash in character class range");
+                        }
+                        end_byte = CtParser.decode_escape_byte(esc2);
+                    }
+                    if end_byte < item_byte {
+                        return self.fail("inverted character class range in regex pattern");
+                    }
+                    ranges = append_range(ranges, item_byte, end_byte);
+                } else {
+                    ranges = append_range(ranges, item_byte, item_byte);
+                }
+            }
+        }
+        return 0usize while not self.ok;
+        if not closed {
+            return self.fail("unclosed character class `[` in regex pattern");
+        }
+        let norm = normalize_ranges(ranges);
+        let final_ranges = if negated { negate_ranges(norm) } else { norm };
+        let cid = self.push_class(final_ranges);
+        self.push_node(CtAstNode.class_ref(cid))
+    }
+}
+
+-- ── Static Capture Participation Analysis ────────────────────────────────────
+
+pure comptime fn mark_capture_optionality(
+    nodes: List<CtAstNode>,
+    children: List<usize>,
+    node_id: usize,
+    mandatory: bool,
+    opt_flags: List<bool>,
+) -> List<bool> {
+    var flags = opt_flags;
+    let node = nodes[node_id.as(Integer)];
+    node match {
+        .concat(start, count) => {
+            var i: usize = 0usize;
+            while i < count {
+                let cid = children[(start + i).as(Integer)];
+                flags = mark_capture_optionality(nodes, children, cid, mandatory, flags);
+                i += 1usize;
+            }
+            flags
+        },
+        .alt(start, count) => {
+            -- Conservative analysis: captures inside any alternation arm may be skipped.
+            var i: usize = 0usize;
+            while i < count {
+                let cid = children[(start + i).as(Integer)];
+                flags = mark_capture_optionality(nodes, children, cid, false, flags);
+                i += 1usize;
+            }
+            flags
+        },
+        .group(body, cap_opt) => {
+            cap_opt match {
+                gid? => {
+                    if not mandatory {
+                        let _ = flags.replace(gid.as(Integer), true);
+                    }
+                },
+                null => {},
+            }
+            mark_capture_optionality(nodes, children, body, mandatory, flags)
+        },
+        .repeat(body, min_v, _, _) => {
+            let child_mandatory = mandatory and min_v >= 1usize;
+            mark_capture_optionality(nodes, children, body, child_mandatory, flags)
+        },
+        _ => flags,
+    }
+}
+
+pure comptime fn ct_parse_pattern(pattern: str, .dot_all: bool = false) -> CtParsedPattern {
+    var parser = CtParser.new(pattern, dot_all);
+    let root = parser.parse_alt(0usize);
+    if parser.ok and parser.pos < parser.len {
+        let _ = parser.fail("unexpected trailing token in regex pattern");
+    }
+    var opt_flags: List<bool> = [];
+    var g: usize = 0usize;
+    while g < parser.group_count {
+        opt_flags.append(false);
+        g += 1usize;
+    }
+    if parser.ok {
+        opt_flags = mark_capture_optionality(parser.nodes, parser.children, root, true, opt_flags);
+    }
+    CtParsedPattern {
+        ok: parser.ok,
+        err_msg: parser.err_msg,
+        root: root,
+        nodes: parser.nodes,
+        children: parser.children,
+        classes: parser.classes,
+        group_count: parser.group_count,
+        group_optional: opt_flags,
+    }
+}
+
+pub pure comptime fn ct_is_valid_pattern(pattern: str) -> bool {
+    ct_parse_pattern(pattern).ok
+}
+
+pub pure comptime fn ct_capture_count(pattern: str) -> usize {
+    let parsed = ct_parse_pattern(pattern);
+    if parsed.ok { parsed.group_count } else { 0usize }
+}
+
+pure comptime fn CtCaptureTypes(pattern: str) -> List<Type> {
+    let parsed = ct_parse_pattern(pattern);
+    if not parsed.ok {
+        return [];
+    }
+    var out: List<Type> = [];
+    var i: usize = 0usize;
+    while i < parsed.group_count {
+        if parsed.group_optional[i.as(Integer)] {
+            out.append(?str);
+        } else {
+            out.append(str);
+        }
+        i += 1usize;
+    }
+    out
+}
+
+pub pure comptime fn RegexCaptureType(pattern: str) -> Type {
+    Tuple<.Es = CtCaptureTypes(pattern)>
+}

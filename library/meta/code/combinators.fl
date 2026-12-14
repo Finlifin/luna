@@ -1,5 +1,6 @@
 use List;
 use ast.span.SourceSpan;
+use bindings;
 use builtin.{Any, Integer, Symbol, Type, bool, void}
 use code.types.{
     ArmCode,
@@ -231,4 +232,29 @@ pub pure comptime fn code_loop(
         void,
         .span = cond_or_iter.span().merge(body.span()),
     )
+}
+
+{- Checked CMTT fragment composition: sequence two quoted expression fragments (`first` must yield `void`). -}
+pub pure comptime fn compose_seq(first: Any, second: Any) -> Any {
+    bindings.code_seq_raw(first, second)
+}
+
+{- Checked CMTT fragment composition: combine a condition fragment and two branch fragments into an `if/else` fragment. -}
+pub pure comptime fn compose_branch(cond: Any, then_branch: Any, else_branch: Any) -> Any {
+    bindings.code_branch_raw(cond, then_branch, else_branch)
+}
+
+{- Checked CMTT fragment composition: fold a list of `void` expression code fragments in order. -}
+pub pure comptime fn compose_sequence(stmts: List<Any>) -> Any {
+    let n = stmts.len();
+    if n == 0 {
+        return '(());
+    }
+    var acc = stmts[0];
+    var i = 1;
+    while i < n {
+        acc = bindings.code_seq_raw(acc, stmts[i]);
+        i = i + 1;
+    }
+    acc
 }

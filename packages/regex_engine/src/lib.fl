@@ -1,9 +1,13 @@
 use boundaries;
 use charset;
 use compiler;
+use ct_automaton;
+use ct_codegen;
+use ct_parser;
 use errors;
 use parser;
 use regex;
+use staged;
 use tests;
 use vm;
 
@@ -11,3 +15,17 @@ pub use charset.CharClass;
 pub use compiler.{Inst, MAX_COMPILED_INSTS, MAX_QUANTIFIER}
 pub use errors.RegexErr;
 pub use regex.{Captures, MatchSpan, Regex}
+pub use staged.{
+    RegexCaptureType,
+    RegexMatcher,
+    RegexSpan,
+    find_all,
+    find_first,
+    find_from,
+    is_full_match,
+    is_match,
+    match_regex,
+    regex_capture_count,
+    regex_is_valid,
+    regex_uses_tdfa,
+}

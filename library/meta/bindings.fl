@@ -550,3 +550,11 @@ pub comptime fn emit_diagnostic_raw(
 pub pure comptime fn bounded_stack_bytes(entry_fn: F) -> ?usize where F: Type {
     compiler_bounded_stack_bytes(entry_fn)
 }
+
+pub pure comptime fn code_seq_raw(first: Any, second: Any) -> Any {
+    .code_seq'builtin(first, second)
+}
+
+pub pure comptime fn code_branch_raw(cond: Any, then_branch: Any, else_branch: Any) -> Any {
+    .code_branch'builtin(cond, then_branch, else_branch)
+}

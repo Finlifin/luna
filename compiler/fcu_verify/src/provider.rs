@@ -746,6 +746,9 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         | TermData::UnsafeFunction(_)
         | TermData::AbiFunction { .. }
         | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. }
+        | TermData::CodeExpr { .. }
+        | TermData::CodePattern { .. }
         | TermData::DomainMarker(_)
         | TermData::ValUnit
         | TermData::ValBool(_)

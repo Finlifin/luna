@@ -1,0 +1,719 @@
+{-
+    Compile-time Thompson NFA builder, alphabet interval partitioner, and
+    two-tier automaton compiler:
+      - Tier 1: Determinized Tagged-DFA (TDFA) with sound single-register
+        capture action verification (O(1) stack frame, O(n) single pass).
+      - Tier 2: Priority-preserving monomorphized Thompson/Pike-NFA plan
+        for ambiguous capture paths, lazy quantifiers, or budget overflow.
+-}
+
+use builtin.{Integer, bool, str, u8, u32, u64, usize}
+use ct_parser.{CtAstNode, CtByteRange, CtClass, CtParsedPattern, ct_parse_pattern}
+use meta.List;
+
+const CT_MAX_NFA_INSTS: usize = 256usize;
+const CT_MAX_DFA_STATES: usize = 96usize;
+const CT_MAX_DFA_EDGES: usize = 384usize;
+
+enum CtNfaInst {
+    byte_range(u8, u8, usize),
+    class_ref(usize, usize),
+    jump(usize),
+    split(usize, usize),
+    save_start(usize, usize),
+    save_end(usize, usize),
+    assert_start(usize),
+    assert_end(usize),
+    matched,
+}
+
+derive Copy, Clone for CtNfaInst;
+
+struct CtCapAction {
+    is_end: bool,
+    group: usize,
+}
+
+derive Copy, Clone, Eq for CtCapAction;
+
+struct CtDfaEdge {
+    source: u32,
+    lower: u8,
+    upper: u8,
+    target: u32,
+    actions: List<CtCapAction>,
+}
+
+struct CtDfaAccept {
+    state: u32,
+    actions: List<CtCapAction>,
+}
+
+struct CtCompiledPlan {
+    ok: bool,
+    err_msg: str,
+    group_count: usize,
+    group_optional: List<bool>,
+    is_tdfa: bool,
+    dfa_state_count: u32,
+    dfa_edges: List<CtDfaEdge>,
+    dfa_accepts: List<CtDfaAccept>,
+    nfa_insts: List<CtNfaInst>,
+    classes: List<CtClass>,
+}
+
+-- ── Thompson NFA Emission ────────────────────────────────────────────────────
+
+struct CtNfaBuilder {
+    nodes: List<CtAstNode>,
+    children: List<usize>,
+    insts: List<CtNfaInst>,
+    ok: bool,
+    err_msg: str,
+}
+
+impl CtNfaBuilder {
+    pure comptime fn new(parsed: CtParsedPattern) -> CtNfaBuilder {
+        CtNfaBuilder {
+            nodes: parsed.nodes,
+            children: parsed.children,
+            insts: [],
+            ok: parsed.ok,
+            err_msg: parsed.err_msg,
+        }
+    }
+
+    pure comptime fn emit(self, inst: CtNfaInst) -> usize {
+        let pc = self.insts.len().as(usize);
+        if pc >= CT_MAX_NFA_INSTS {
+            if self.ok {
+                self.ok = false;
+                self.err_msg = "compiled regex exceeds compile-time NFA instruction budget";
+            }
+            return 0usize;
+        }
+        self.insts.append(inst);
+        pc
+    }
+
+    pure comptime fn patch(self, pc: usize, inst: CtNfaInst) {
+        if self.ok and pc < self.insts.len().as(usize) {
+            let _ = self.insts.replace(pc.as(Integer), inst);
+        }
+    }
+
+    pure comptime fn emit_node(self, node_id: usize) {
+        if not self.ok {
+            return;
+        }
+        let node = self.nodes[node_id.as(Integer)];
+        node match {
+            .empty => {},
+            .byte_range(lo, hi) => {
+                let pc = self.insts.len().as(usize);
+                let _ = self.emit(CtNfaInst.byte_range(lo, hi, pc + 1usize));
+            },
+            .class_ref(cid) => {
+                let pc = self.insts.len().as(usize);
+                let _ = self.emit(CtNfaInst.class_ref(cid, pc + 1usize));
+            },
+            .anchor_start => {
+                let pc = self.insts.len().as(usize);
+                let _ = self.emit(CtNfaInst.assert_start(pc + 1usize));
+            },
+            .anchor_end => {
+                let pc = self.insts.len().as(usize);
+                let _ = self.emit(CtNfaInst.assert_end(pc + 1usize));
+            },
+            .concat(start, count) => {
+                var i: usize = 0usize;
+                while i < count and self.ok {
+                    let cid = self.children[(start + i).as(Integer)];
+                    self.emit_node(cid);
+                    i += 1usize;
+                }
+            },
+            .alt(start, count) => {
+                if count == 0usize {
+                    return;
+                }
+                var end_jumps: List<usize> = [];
+                var i: usize = 0usize;
+                while i + 1usize < count and self.ok {
+                    let sp = self.emit(CtNfaInst.split(0usize, 0usize));
+                    let cid = self.children[(start + i).as(Integer)];
+                    self.emit_node(cid);
+                    let jp = self.emit(CtNfaInst.jump(0usize));
+                    end_jumps.append(jp);
+                    let next_arm = self.insts.len().as(usize);
+                    self.patch(sp, CtNfaInst.split(sp + 1usize, next_arm));
+                    i += 1usize;
+                }
+                let last_cid = self.children[(start + count - 1usize).as(Integer)];
+                self.emit_node(last_cid);
+                let end_pc = self.insts.len().as(usize);
+                var j: Integer = 0;
+                while j < end_jumps.len() {
+                    self.patch(end_jumps[j], CtNfaInst.jump(end_pc));
+                    j += 1;
+                }
+            },
+            .group(body, cap_opt) => {
+                cap_opt match {
+                    gid? => {
+                        let pc0 = self.insts.len().as(usize);
+                        let _ = self.emit(CtNfaInst.save_start(gid, pc0 + 1usize));
+                        self.emit_node(body);
+                        let pc1 = self.insts.len().as(usize);
+                        let _ = self.emit(CtNfaInst.save_end(gid, pc1 + 1usize));
+                    },
+                    null => {
+                        self.emit_node(body);
+                    },
+                }
+            },
+            .repeat(body, min_v, max_opt, greedy) => {
+                var r: usize = 0usize;
+                while r < min_v and self.ok {
+                    let before = self.insts.len().as(usize);
+                    self.emit_node(body);
+                    break while self.insts.len().as(usize) == before;
+                    r += 1usize;
+                }
+                max_opt match {
+                    upper? => {
+                        var k = min_v;
+                        while k < upper and self.ok {
+                            let sp = self.emit(CtNfaInst.split(0usize, 0usize));
+                            self.emit_node(body);
+                            let exit_pc = self.insts.len().as(usize);
+                            if greedy {
+                                self.patch(sp, CtNfaInst.split(sp + 1usize, exit_pc));
+                            } else {
+                                self.patch(sp, CtNfaInst.split(exit_pc, sp + 1usize));
+                            }
+                            k += 1usize;
+                        }
+                    },
+                    null => {
+                        let sp = self.emit(CtNfaInst.split(0usize, 0usize));
+                        self.emit_node(body);
+                        let _ = self.emit(CtNfaInst.jump(sp));
+                        let exit_pc = self.insts.len().as(usize);
+                        if greedy {
+                            self.patch(sp, CtNfaInst.split(sp + 1usize, exit_pc));
+                        } else {
+                            self.patch(sp, CtNfaInst.split(exit_pc, sp + 1usize));
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+-- ── Alphabet Disjoint Interval Partitioner ───────────────────────────────────
+
+pure comptime fn insert_sorted_unique_u64(pts: List<u64>, v: u64) -> List<u64> {
+    var out = pts;
+    let n = out.len();
+    var i: Integer = 0;
+    while i < n {
+        let cur = out[i];
+        if cur == v {
+            return out;
+        }
+        if v < cur {
+            let _ = out.insert(i, v);
+            return out;
+        }
+        i += 1;
+    }
+    out.append(v);
+    out
+}
+
+pure comptime fn compute_alphabet_intervals(
+    insts: List<CtNfaInst>,
+    classes: List<CtClass>,
+) -> List<CtByteRange> {
+    var pts: List<u64> = [0u64, 256u64];
+    var i: Integer = 0;
+    while i < insts.len() {
+        insts[i] match {
+            .byte_range(lo, hi, _) => {
+                pts = insert_sorted_unique_u64(pts, lo.as(u64));
+                pts = insert_sorted_unique_u64(pts, hi.as(u64) + 1u64);
+            },
+            .class_ref(cid, _) => {
+                let cls = classes[cid.as(Integer)];
+                var j: Integer = 0;
+                while j < cls.ranges.len() {
+                    let r = cls.ranges[j];
+                    pts = insert_sorted_unique_u64(pts, r.lo.as(u64));
+                    pts = insert_sorted_unique_u64(pts, r.hi.as(u64) + 1u64);
+                    j += 1;
+                }
+            },
+            _ => {},
+        }
+        i += 1;
+    }
+    var intervals: List<CtByteRange> = [];
+    var k: Integer = 0;
+    while k + 1 < pts.len() {
+        let a = pts[k];
+        let b = pts[k + 1];
+        if a < b and b <= 256u64 {
+            intervals.append(CtByteRange { lo: a.as(u8), hi: (b - 1u64).as(u8) });
+        }
+        k += 1;
+    }
+    intervals
+}
+
+pure comptime fn class_matches_byte(cls: CtClass, b: u8) -> bool {
+    var i: Integer = 0;
+    while i < cls.ranges.len() {
+        let r = cls.ranges[i];
+        if b >= r.lo and b <= r.hi {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+-- ── Determinized Tagged-DFA (TDFA) Construction ──────────────────────────────
+
+struct CtDfaStateKey {
+    nfa_states: List<usize>,
+    at_start: bool,
+}
+
+pure comptime fn actions_equal(a: List<CtCapAction>, b: List<CtCapAction>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: Integer = 0;
+    while i < a.len() {
+        let x = a[i];
+        let y = b[i];
+        if x.is_end != y.is_end or x.group != y.group {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pure comptime fn usize_list_contains(xs: List<usize>, target: usize) -> bool {
+    var i: Integer = 0;
+    while i < xs.len() {
+        if xs[i] == target {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pure comptime fn state_key_equal(a: CtDfaStateKey, b: CtDfaStateKey) -> bool {
+    if a.at_start != b.at_start or a.nfa_states.len() != b.nfa_states.len() {
+        return false;
+    }
+    var i: Integer = 0;
+    while i < a.nfa_states.len() {
+        if a.nfa_states[i] != b.nfa_states[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pure comptime fn find_state_key(keys: List<CtDfaStateKey>, key: CtDfaStateKey) -> ?u32 {
+    var i: Integer = 0;
+    while i < keys.len() {
+        if state_key_equal(keys[i], key) {
+            return i.as(u32);
+        }
+        i += 1;
+    }
+    null
+}
+
+struct StepExploreResult {
+    deterministic: bool,
+    targets: List<usize>,
+    actions: List<CtCapAction>,
+    has_actions: bool,
+    visited: List<usize>,
+}
+
+pure comptime fn explore_step_dfs(
+    insts: List<CtNfaInst>,
+    classes: List<CtClass>,
+    pc: usize,
+    b: u8,
+    at_start: bool,
+    track_captures: bool,
+    cur_actions: List<CtCapAction>,
+    res: StepExploreResult,
+) -> StepExploreResult {
+    var out = res;
+    if not out.deterministic {
+        return out;
+    }
+    if usize_list_contains(out.visited, pc) {
+        return out;
+    }
+    out.visited.append(pc);
+
+    let inst = insts[pc.as(Integer)];
+    inst match {
+        .byte_range(lo, hi, next) => {
+            if b >= lo and b <= hi {
+                if not usize_list_contains(out.targets, next) {
+                    if track_captures {
+                        if not out.has_actions {
+                            out.actions = cur_actions;
+                            out.has_actions = true;
+                        } else if not actions_equal(out.actions, cur_actions) {
+                            out.deterministic = false;
+                            return out;
+                        }
+                    }
+                    out.targets.append(next);
+                }
+            }
+            out
+        },
+        .class_ref(cid, next) => {
+            if class_matches_byte(classes[cid.as(Integer)], b) {
+                if not usize_list_contains(out.targets, next) {
+                    if track_captures {
+                        if not out.has_actions {
+                            out.actions = cur_actions;
+                            out.has_actions = true;
+                        } else if not actions_equal(out.actions, cur_actions) {
+                            out.deterministic = false;
+                            return out;
+                        }
+                    }
+                    out.targets.append(next);
+                }
+            }
+            out
+        },
+        .jump(next) => explore_step_dfs(insts, classes, next, b, at_start, track_captures, cur_actions, out),
+        .split(first, second) => {
+            out = explore_step_dfs(insts, classes, first, b, at_start, track_captures, cur_actions, out);
+            explore_step_dfs(insts, classes, second, b, at_start, track_captures, cur_actions, out)
+        },
+        .save_start(g, next) => {
+            var next_acts = cur_actions;
+            if track_captures {
+                next_acts.append(CtCapAction { is_end: false, group: g });
+            }
+            explore_step_dfs(insts, classes, next, b, at_start, track_captures, next_acts, out)
+        },
+        .save_end(g, next) => {
+            var next_acts = cur_actions;
+            if track_captures {
+                next_acts.append(CtCapAction { is_end: true, group: g });
+            }
+            explore_step_dfs(insts, classes, next, b, at_start, track_captures, next_acts, out)
+        },
+        .assert_start(next) => {
+            if at_start {
+                explore_step_dfs(insts, classes, next, b, at_start, track_captures, cur_actions, out)
+            } else {
+                out
+            }
+        },
+        .assert_end(_) => out,
+        .matched => out,
+    }
+}
+
+struct EofExploreResult {
+    accepted: bool,
+    actions: List<CtCapAction>,
+    visited: List<usize>,
+}
+
+pure comptime fn explore_eof_dfs(
+    insts: List<CtNfaInst>,
+    pc: usize,
+    at_start: bool,
+    track_captures: bool,
+    cur_actions: List<CtCapAction>,
+    res: EofExploreResult,
+) -> EofExploreResult {
+    var out = res;
+    if out.accepted {
+        return out;
+    }
+    if usize_list_contains(out.visited, pc) {
+        return out;
+    }
+    out.visited.append(pc);
+
+    let inst = insts[pc.as(Integer)];
+    inst match {
+        .matched => {
+            out.accepted = true;
+            out.actions = cur_actions;
+            out
+        },
+        .jump(next) => explore_eof_dfs(insts, next, at_start, track_captures, cur_actions, out),
+        .split(first, second) => {
+            out = explore_eof_dfs(insts, first, at_start, track_captures, cur_actions, out);
+            if out.accepted {
+                return out;
+            }
+            explore_eof_dfs(insts, second, at_start, track_captures, cur_actions, out)
+        },
+        .save_start(g, next) => {
+            var next_acts = cur_actions;
+            if track_captures {
+                next_acts.append(CtCapAction { is_end: false, group: g });
+            }
+            explore_eof_dfs(insts, next, at_start, track_captures, next_acts, out)
+        },
+        .save_end(g, next) => {
+            var next_acts = cur_actions;
+            if track_captures {
+                next_acts.append(CtCapAction { is_end: true, group: g });
+            }
+            explore_eof_dfs(insts, next, at_start, track_captures, next_acts, out)
+        },
+        .assert_start(next) => {
+            if at_start {
+                explore_eof_dfs(insts, next, at_start, track_captures, cur_actions, out)
+            } else {
+                out
+            }
+        },
+        .assert_end(next) => explore_eof_dfs(insts, next, at_start, track_captures, cur_actions, out),
+        _ => out,
+    }
+}
+
+struct TdfaBuildResult {
+    ok: bool,
+    state_count: u32,
+    edges: List<CtDfaEdge>,
+    accepts: List<CtDfaAccept>,
+}
+
+pure comptime fn try_build_tdfa(
+    insts: List<CtNfaInst>,
+    classes: List<CtClass>,
+    track_captures: bool,
+) -> TdfaBuildResult {
+    let intervals = compute_alphabet_intervals(insts, classes);
+    var keys: List<CtDfaStateKey> = [CtDfaStateKey { nfa_states: [0usize], at_start: true }];
+    var edges: List<CtDfaEdge> = [];
+    var accepts: List<CtDfaAccept> = [];
+
+    var cursor: usize = 0usize;
+    while cursor < keys.len().as(usize) {
+        let key = keys[cursor.as(Integer)];
+        let src_id = cursor.as(u32);
+
+        -- Check EOF acceptance & final capture-close actions for this DFA state.
+        var eof_res = EofExploreResult {
+            accepted: false,
+            actions: [],
+            visited: [],
+        };
+        var s_idx: Integer = 0;
+        while s_idx < key.nfa_states.len() and not eof_res.accepted {
+            eof_res = explore_eof_dfs(
+                insts,
+                key.nfa_states[s_idx],
+                key.at_start,
+                track_captures,
+                [],
+                eof_res,
+            );
+            s_idx += 1;
+        }
+        if eof_res.accepted {
+            accepts.append(CtDfaAccept { state: src_id, actions: eof_res.actions });
+        }
+
+        -- Explore transitions for each uniform disjoint byte interval.
+        var state_edges: List<CtDfaEdge> = [];
+        var iv_idx: Integer = 0;
+        while iv_idx < intervals.len() {
+            let iv = intervals[iv_idx];
+            var step_res = StepExploreResult {
+                deterministic: true,
+                targets: [],
+                actions: [],
+                has_actions: false,
+                visited: [],
+            };
+            var st_i: Integer = 0;
+            while st_i < key.nfa_states.len() and step_res.deterministic {
+                step_res = explore_step_dfs(
+                    insts,
+                    classes,
+                    key.nfa_states[st_i],
+                    iv.lo,
+                    key.at_start,
+                    track_captures,
+                    [],
+                    step_res,
+                );
+                st_i += 1;
+            }
+            if not step_res.deterministic {
+                return TdfaBuildResult { ok: false, state_count: 0u32, edges: [], accepts: [] };
+            }
+            if step_res.targets.len() > 0 {
+                let next_key = CtDfaStateKey {
+                    nfa_states: step_res.targets,
+                    at_start: false,
+                };
+                let tgt_id = find_state_key(keys, next_key) match {
+                    existing? => existing,
+                    null => {
+                        let new_id = keys.len().as(u32);
+                        if new_id.as(usize) >= CT_MAX_DFA_STATES {
+                            return TdfaBuildResult {
+                                ok: false,
+                                state_count: 0u32,
+                                edges: [],
+                                accepts: [],
+                            };
+                        }
+                        keys.append(next_key);
+                        new_id
+                    },
+                };
+
+                -- Merge with previous edge from this state if byte intervals are adjacent
+                -- and target + capture actions match identically.
+                var merged = false;
+                if state_edges.len() > 0 {
+                    let last_idx = state_edges.len() - 1;
+                    let prev = state_edges[last_idx];
+                    if prev.upper.as(u64) + 1u64 == iv.lo.as(u64)
+                        and prev.target == tgt_id
+                        and actions_equal(prev.actions, step_res.actions)
+                    {
+                        let _ = state_edges.replace(
+                            last_idx,
+                            CtDfaEdge {
+                                source: src_id,
+                                lower: prev.lower,
+                                upper: iv.hi,
+                                target: tgt_id,
+                                actions: prev.actions,
+                            },
+                        );
+                        merged = true;
+                    }
+                }
+                if not merged {
+                    state_edges.append(CtDfaEdge {
+                        source: src_id,
+                        lower: iv.lo,
+                        upper: iv.hi,
+                        target: tgt_id,
+                        actions: step_res.actions,
+                    });
+                }
+            }
+            iv_idx += 1;
+        }
+
+        if edges.len().as(usize) + state_edges.len().as(usize) > CT_MAX_DFA_EDGES {
+            return TdfaBuildResult { ok: false, state_count: 0u32, edges: [], accepts: [] };
+        }
+        edges.append_all(state_edges);
+        cursor += 1usize;
+    }
+
+    TdfaBuildResult {
+        ok: true,
+        state_count: keys.len().as(u32),
+        edges: edges,
+        accepts: accepts,
+    }
+}
+
+-- ── Top-Level Compile-Time Plan Entrypoint ───────────────────────────────────
+
+pure comptime fn ct_compile_plan(
+    pattern: str,
+    .track_captures: bool = true,
+    .dot_all: bool = false,
+) -> CtCompiledPlan {
+    let parsed = ct_parse_pattern(pattern, .dot_all = dot_all);
+    if not parsed.ok {
+        return CtCompiledPlan {
+            ok: false,
+            err_msg: parsed.err_msg,
+            group_count: 0usize,
+            group_optional: [],
+            is_tdfa: false,
+            dfa_state_count: 0u32,
+            dfa_edges: [],
+            dfa_accepts: [],
+            nfa_insts: [],
+            classes: [],
+        };
+    }
+
+    var builder = CtNfaBuilder.new(parsed);
+    builder.emit_node(parsed.root);
+    let _ = builder.emit(CtNfaInst.matched);
+    if not builder.ok {
+        return CtCompiledPlan {
+            ok: false,
+            err_msg: builder.err_msg,
+            group_count: parsed.group_count,
+            group_optional: parsed.group_optional,
+            is_tdfa: false,
+            dfa_state_count: 0u32,
+            dfa_edges: [],
+            dfa_accepts: [],
+            nfa_insts: [],
+            classes: [],
+        };
+    }
+
+    let tdfa = try_build_tdfa(builder.insts, parsed.classes, track_captures);
+    CtCompiledPlan {
+        ok: true,
+        err_msg: "",
+        group_count: parsed.group_count,
+        group_optional: parsed.group_optional,
+        is_tdfa: tdfa.ok,
+        dfa_state_count: tdfa.state_count,
+        dfa_edges: tdfa.edges,
+        dfa_accepts: tdfa.accepts,
+        nfa_insts: builder.insts,
+        classes: parsed.classes,
+    }
+}
+
+pub pure comptime fn ct_plan_uses_tdfa(pattern: str) -> bool {
+    let plan = ct_compile_plan(pattern, .track_captures = true);
+    plan.ok and plan.is_tdfa
+}
+
+pure comptime fn ct_plan_nfa_len(pattern: str) -> usize {
+    let plan = ct_compile_plan(pattern, .track_captures = true);
+    if plan.ok { plan.nfa_insts.len().as(usize) } else { 1usize }
+}
+
+pure comptime fn ct_plan_cap_slots(pattern: str) -> usize {
+    let plan = ct_compile_plan(pattern, .track_captures = true);
+    if plan.ok and plan.group_count > 0usize { plan.group_count } else { 1usize }
+}

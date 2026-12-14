@@ -428,6 +428,7 @@ fn parity_optionals_error_results_and_match_plan_dag() {
         ],
         dag_extra,
         list_views: Vec::new(),
+        view_calls: Vec::new(),
         case_views: Vec::new(),
         unreachable_arms: Vec::new(),
     };

@@ -2703,18 +2703,22 @@ fn lower_reachable_mono_units(
                     std::thread::scope(|scope| {
                         for w in 1..worker_count {
                             let next_ref = &next_idx;
-                            scope.spawn(move || {
-                                let mut w_pt = PerThread::new(fcu, ThreadId(w as u16));
-                                loop {
-                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                                    if idx >= wave_ref.len() {
-                                        break;
+                            std::thread::Builder::new()
+                                .name(format!("fcu-mono-{w}"))
+                                .stack_size(16 * 1024 * 1024)
+                                .spawn_scoped(scope, move || {
+                                    let mut w_pt = PerThread::new(fcu, ThreadId(w as u16));
+                                    loop {
+                                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                        if idx >= wave_ref.len() {
+                                            break;
+                                        }
+                                        let res = lower_ref(&mut w_pt, wave_ref[idx]);
+                                        *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(res);
                                     }
-                                    let res = lower_ref(&mut w_pt, wave_ref[idx]);
-                                    *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(res);
-                                }
-                            });
+                                })
+                                .expect("spawn FCU mono worker thread");
                         }
                         loop {
                             let idx = next_idx.fetch_add(1, Ordering::Relaxed);
