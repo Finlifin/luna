@@ -20,8 +20,8 @@ use body_ir::{EffectAbi, FloatOp, IntegerOp, UnaryConvOp};
 use fcu::{DeclAttrBits, DeclFlags, DeclId, Fcu, TermId};
 use fcu_iir::{
     CallConv, CguArtifactKind, CguDescriptor, IirUnit, LlvmBlockId, LlvmBuilderSink, LlvmCmpPred,
-    LlvmFnAttr, LlvmFnId, LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId, LlvmValId,
-    LtoMode, MonoKey, OptimizationLevel as FcuOptLevel,
+    LlvmFnAttr, LlvmFnId, LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId,
+    LlvmTypeParamAttr, LlvmValId, LtoMode, MonoKey, OptimizationLevel as FcuOptLevel,
 };
 use semantic_pool::TermData;
 
@@ -125,8 +125,82 @@ pub struct ResolvedCalleeSpec {
     /// `None` for external C/FFI declarations whose parameter types are inferred at the callsite.
     pub param_tys: Option<Vec<ResolvedLlvmType>>,
     pub ret_ty: Option<ResolvedLlvmType>,
+    pub param_type_attrs: Vec<(u32, LlvmTypeParamAttr, ResolvedLlvmType)>,
     pub is_variadic: bool,
     pub is_weak: bool,
+}
+
+fn is_void_term_for_c_abi(fcu: &Fcu, term: TermId) -> bool {
+    match fcu.pool.view(term) {
+        TermData::Primitive(
+            semantic_pool::Primitive::Void
+            | semantic_pool::Primitive::Unit
+            | semantic_pool::Primitive::Never,
+        ) => true,
+        TermData::ErrorResult { errors, result } if errors.is_empty() => {
+            is_void_term_for_c_abi(fcu, result)
+        }
+        TermData::DeferredErrorResult { result, .. } | TermData::Computation { result, .. } => {
+            is_void_term_for_c_abi(fcu, result)
+        }
+        _ => false,
+    }
+}
+
+fn lower_c_abi_signature(
+    fcu: &Fcu,
+    raw_params: &[TermId],
+    raw_ret: TermId,
+) -> (
+    Vec<ResolvedLlvmType>,
+    ResolvedLlvmType,
+    Vec<(u32, LlvmTypeParamAttr, ResolvedLlvmType)>,
+) {
+    let mut param_tys = Vec::with_capacity(raw_params.len() + 2);
+    let mut param_type_attrs = Vec::new();
+    let ret_class = if is_void_term_for_c_abi(fcu, raw_ret) {
+        fcu_iir::c_abi::SysVClass::Direct
+    } else {
+        fcu_iir::c_abi::classify_sysv_amd64_type(fcu, raw_ret)
+    };
+    let ret_ty = match &ret_class {
+        fcu_iir::c_abi::SysVClass::Indirect { .. } => {
+            param_tys.push(ResolvedLlvmType::Ptr);
+            param_type_attrs.push((
+                0u32,
+                LlvmTypeParamAttr::SRet,
+                ResolvedLlvmType::from_term(fcu, raw_ret),
+            ));
+            ResolvedLlvmType::Void
+        }
+        fcu_iir::c_abi::SysVClass::Coerced { .. } => {
+            let coerced_phys = ret_class.coerced_ret_type().expect("coerced ret");
+            ResolvedLlvmType::from_physical(&coerced_phys)
+        }
+        fcu_iir::c_abi::SysVClass::Direct => ResolvedLlvmType::from_term(fcu, raw_ret),
+    };
+    for &p_term in raw_params {
+        match fcu_iir::c_abi::classify_sysv_amd64_type(fcu, p_term) {
+            fcu_iir::c_abi::SysVClass::Direct => {
+                param_tys.push(ResolvedLlvmType::from_term(fcu, p_term));
+            }
+            fcu_iir::c_abi::SysVClass::Indirect { .. } => {
+                let pidx = param_tys.len() as u32;
+                param_tys.push(ResolvedLlvmType::Ptr);
+                param_type_attrs.push((
+                    pidx,
+                    LlvmTypeParamAttr::ByVal,
+                    ResolvedLlvmType::from_term(fcu, p_term),
+                ));
+            }
+            fcu_iir::c_abi::SysVClass::Coerced { parts, .. } => {
+                for part in &parts {
+                    param_tys.push(ResolvedLlvmType::from_physical(part));
+                }
+            }
+        }
+    }
+    (param_tys, ret_ty, param_type_attrs)
 }
 
 /// Maps per-caller `callee_idx` slots and cross-CGU `external_decls` to their exact
@@ -158,19 +232,25 @@ impl CguSymbolResolver {
             };
             let ev_param_count: usize = ev_slots.iter().map(|s| s.param_count()).sum();
             let takes_ctx = usize::from(fcu_iir::unit_takes_exec_ctx(fcu, u));
-            let mut param_tys = Vec::with_capacity(
-                u.params.len() + u.env_params.len() + ev_param_count + takes_ctx,
-            );
-            for p in &u.params {
-                param_tys.push(ResolvedLlvmType::from_term(fcu, p.ty.core));
-            }
+            let (mut param_tys, ret_ty, param_type_attrs) =
+                if u.link_attrs.abi != fcu_iir::CallConv::FlurryFast {
+                    let raw_params: Vec<TermId> = u.params.iter().map(|p| p.ty.core).collect();
+                    lower_c_abi_signature(fcu, &raw_params, u.return_ty.core)
+                } else {
+                    let mut pts = Vec::with_capacity(
+                        u.params.len() + u.env_params.len() + ev_param_count + takes_ctx,
+                    );
+                    for p in &u.params {
+                        pts.push(ResolvedLlvmType::from_term(fcu, p.ty.core));
+                    }
+                    (pts, ResolvedLlvmType::from_term(fcu, u.return_ty.core), Vec::new())
+                };
             for ep in &u.env_params {
                 param_tys.push(ResolvedLlvmType::from_term(fcu, ep.ty.core));
             }
             for _ in 0..(ev_param_count + takes_ctx) {
                 param_tys.push(ResolvedLlvmType::Ptr);
             }
-            let ret_ty = ResolvedLlvmType::from_term(fcu, u.return_ty.core);
             by_symbol
                 .entry(u.symbol.clone())
                 .or_insert_with(|| ResolvedCalleeSpec {
@@ -178,6 +258,7 @@ impl CguSymbolResolver {
                     abi: u.link_attrs.abi,
                     param_tys: Some(param_tys),
                     ret_ty: Some(ret_ty),
+                    param_type_attrs,
                     is_variadic: u.link_attrs.is_variadic,
                     is_weak: u.link_attrs.is_weak,
                 });
@@ -263,10 +344,13 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
 
     let symbol = fcu_iir::symbol::fixed_name(fcu, key).unwrap_or_default();
 
+    let uses_c_abi = fcu_iir::FunctionLinkAttrs::from_decl(flags, attrs, false).abi
+        != CallConv::FlurryFast;
+
     // If the declaration has a concrete function signature in `fcu.decls.sigs`
     // (unwrapping `unsafe`/`pure`/`comptime`/NF function qualifiers), extract its
     // runtime parameter and return types; otherwise infer at the callsite.
-    let (param_tys, ret_ty) = if fcu.pool.term_slice(key.type_args).is_empty() {
+    let (param_tys, ret_ty, param_type_attrs) = if fcu.pool.term_slice(key.type_args).is_empty() {
         fcu.decls
             .sigs
             .get(key.decl.0)
@@ -275,14 +359,24 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
                 for _ in 0..4 {
                     match fcu.pool.view(cur) {
                         TermData::Function { params, result } => {
-                            let ptys = params
+                            let raw_params: Vec<TermId> = params
                                 .into_iter()
                                 .filter(|p| p.sort == fcu::Sort::Runtime)
-                                .map(|p| ResolvedLlvmType::from_term(fcu, p.ty))
+                                .map(|p| p.ty)
+                                .collect();
+                            if uses_c_abi {
+                                let (ptys, rty, tattrs) =
+                                    lower_c_abi_signature(fcu, &raw_params, result);
+                                return Some((Some(ptys), Some(rty), tattrs));
+                            }
+                            let ptys = raw_params
+                                .into_iter()
+                                .map(|t| ResolvedLlvmType::from_term(fcu, t))
                                 .collect();
                             return Some((
                                 Some(ptys),
                                 Some(ResolvedLlvmType::from_term(fcu, result)),
+                                Vec::new(),
                             ));
                         }
                         TermData::PureFunction(inner)
@@ -295,9 +389,9 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
                 }
                 None
             })
-            .unwrap_or((None, None))
+            .unwrap_or((None, None, Vec::new()))
     } else {
-        (None, None)
+        (None, None, Vec::new())
     };
 
     ResolvedCalleeSpec {
@@ -317,6 +411,7 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
         },
         param_tys,
         ret_ty,
+        param_type_attrs,
         is_variadic: flags.contains(DeclFlags::C_VARIADIC),
         is_weak: flags.contains(DeclFlags::WEAK_LINKAGE),
     }
@@ -611,6 +706,8 @@ mod imp {
         get_enum_attribute_kind_for_name: unsafe extern "C" fn(*const c_char, usize) -> c_uint,
         create_enum_attribute:
             unsafe extern "C" fn(LLVMContextRef, c_uint, u64) -> LLVMAttributeRef,
+        create_type_attribute:
+            unsafe extern "C" fn(LLVMContextRef, c_uint, LLVMTypeRef) -> LLVMAttributeRef,
         create_string_attribute: unsafe extern "C" fn(
             LLVMContextRef,
             *const c_char,
@@ -619,6 +716,8 @@ mod imp {
             c_uint,
         ) -> LLVMAttributeRef,
         add_attribute_at_index:
+            unsafe extern "C" fn(LLVMValueRef, LLVMAttributeIndex, LLVMAttributeRef),
+        add_call_site_attribute:
             unsafe extern "C" fn(LLVMValueRef, LLVMAttributeIndex, LLVMAttributeRef),
 
         // Constants & Globals
@@ -1238,8 +1337,10 @@ mod imp {
 
             get_enum_attribute_kind_for_name: sym!(c"LLVMGetEnumAttributeKindForName"),
             create_enum_attribute: sym!(c"LLVMCreateEnumAttribute"),
+            create_type_attribute: sym!(c"LLVMCreateTypeAttribute"),
             create_string_attribute: sym!(c"LLVMCreateStringAttribute"),
             add_attribute_at_index: sym!(c"LLVMAddAttributeAtIndex"),
+            add_call_site_attribute: sym!(c"LLVMAddCallSiteAttribute"),
 
             const_int: sym!(c"LLVMConstInt"),
             const_real: sym!(c"LLVMConstReal"),
@@ -1886,6 +1987,9 @@ mod imp {
         string_global_lens: HashMap<LLVMValueRef, u64>,
         /// Track element type for allocas so `build_store` can coerce string globals cleanly.
         alloca_elem_types: HashMap<LLVMValueRef, LLVMTypeRef>,
+        /// Most recently built `call` instruction (even when returning `void` / `sret`), so
+        /// `add_last_call_site_type_attr` attaches `byval(T)` / `sret(T)` directly to it.
+        last_call_inst: Option<LLVMValueRef>,
     }
 
     impl LlvmCapiBuilderSink {
@@ -1912,6 +2016,7 @@ mod imp {
                 current_fn_ret_is_void: false,
                 string_global_lens: HashMap::new(),
                 alloca_elem_types: HashMap::new(),
+                last_call_inst: None,
             }
         }
 
@@ -2487,6 +2592,7 @@ mod imp {
             self.current_fn_ret_is_void = false;
             self.string_global_lens.clear();
             self.alloca_elem_types.clear();
+            self.last_call_inst = None;
         }
 
         fn debug_function(
@@ -2690,6 +2796,11 @@ mod imp {
                 .and_then(|r| r.resolve_symbol(symbol))
                 .cloned();
 
+            let resolved_type_attrs: Vec<(u32, LlvmTypeParamAttr, ResolvedLlvmType)> =
+                resolved_spec
+                    .as_ref()
+                    .map(|s| s.param_type_attrs.clone())
+                    .unwrap_or_default();
             let (eff_abi, eff_params, eff_ret_ty, eff_ret_is_void, eff_vararg, eff_weak) =
                 if let Some(spec) = resolved_spec {
                     if let (Some(ptys), Some(rty)) = (spec.param_tys, spec.ret_ty) {
@@ -2751,6 +2862,13 @@ mod imp {
 
             let id = LlvmFnId(self.functions.len() as u32);
             self.functions.push(FnEntry::Concrete(info));
+            for (pidx, tattr, rty) in resolved_type_attrs {
+                let tid = self.intern_resolved_type(&rty);
+                self.add_param_type_attr(id, pidx, tattr, tid);
+                if tattr == LlvmTypeParamAttr::SRet {
+                    self.add_param_attr(id, pidx, LlvmParamAttr::NoAlias);
+                }
+            }
             id
         }
 
@@ -2968,6 +3086,72 @@ mod imp {
                 if kind != 0 {
                     let attr_ref = (sym.create_enum_attribute)(active.context, kind, 0);
                     (sym.add_attribute_at_index)(fn_val, param_index + 1, attr_ref);
+                }
+            }
+        }
+
+        fn add_param_type_attr(
+            &mut self,
+            func: LlvmFnId,
+            param_index: u32,
+            attr: LlvmTypeParamAttr,
+            ty: LlvmTypeId,
+        ) {
+            if self.error.is_some() {
+                return;
+            }
+            let Some(fn_val) = self.concrete_fn_value(func) else {
+                return;
+            };
+            let llvm_ty = self.get_value_type(ty);
+            let Some(active) = &self.active else { return };
+            let sym = &self.engine.sym;
+            unsafe {
+                if param_index >= (sym.count_params)(fn_val) {
+                    return;
+                }
+                let kind = match attr {
+                    LlvmTypeParamAttr::ByVal => {
+                        (sym.get_enum_attribute_kind_for_name)(c"byval".as_ptr(), "byval".len())
+                    }
+                    LlvmTypeParamAttr::SRet => {
+                        (sym.get_enum_attribute_kind_for_name)(c"sret".as_ptr(), "sret".len())
+                    }
+                };
+                if kind != 0 {
+                    let attr_ref = (sym.create_type_attribute)(active.context, kind, llvm_ty);
+                    (sym.add_attribute_at_index)(fn_val, param_index + 1, attr_ref);
+                }
+            }
+        }
+
+        fn add_last_call_site_type_attr(
+            &mut self,
+            param_index: u32,
+            attr: LlvmTypeParamAttr,
+            ty: LlvmTypeId,
+        ) {
+            if self.error.is_some() {
+                return;
+            }
+            let Some(call_inst) = self.last_call_inst else {
+                return;
+            };
+            let llvm_ty = self.get_value_type(ty);
+            let Some(active) = &self.active else { return };
+            let sym = &self.engine.sym;
+            unsafe {
+                let kind = match attr {
+                    LlvmTypeParamAttr::ByVal => {
+                        (sym.get_enum_attribute_kind_for_name)(c"byval".as_ptr(), "byval".len())
+                    }
+                    LlvmTypeParamAttr::SRet => {
+                        (sym.get_enum_attribute_kind_for_name)(c"sret".as_ptr(), "sret".len())
+                    }
+                };
+                if kind != 0 {
+                    let attr_ref = (sym.create_type_attribute)(active.context, kind, llvm_ty);
+                    (sym.add_call_site_attribute)(call_inst, param_index + 1, attr_ref);
                 }
             }
         }
@@ -4417,7 +4601,7 @@ mod imp {
                             let _ = fallback_ret_ty;
                             (self.get_raw_type(ret_ty), self.is_void_type(ret_ty))
                         };
-                        self.get_or_declare_concrete_fn_ext(
+                        let info = self.get_or_declare_concrete_fn_ext(
                             &spec.symbol,
                             spec.abi,
                             &p_llvm,
@@ -4425,7 +4609,70 @@ mod imp {
                             r_void,
                             spec.is_variadic,
                             spec.is_weak,
-                        )
+                        );
+                        if let Some(ref cinfo) = info
+                            && !spec.param_type_attrs.is_empty()
+                        {
+                            let tattrs: Vec<(u32, LlvmTypeParamAttr, LLVMTypeRef)> = spec
+                                .param_type_attrs
+                                .iter()
+                                .map(|(pidx, ta, rty)| {
+                                    let tid = self.intern_resolved_type(rty);
+                                    (*pidx, *ta, self.get_value_type(tid))
+                                })
+                                .collect();
+                            if let Some(active) = &self.active {
+                                let sym = &self.engine.sym;
+                                unsafe {
+                                    for (pidx, ta, lty) in tattrs {
+                                        if pidx >= (sym.count_params)(cinfo.value) {
+                                            continue;
+                                        }
+                                        let kind = match ta {
+                                            LlvmTypeParamAttr::ByVal => {
+                                                (sym.get_enum_attribute_kind_for_name)(
+                                                    c"byval".as_ptr(),
+                                                    "byval".len(),
+                                                )
+                                            }
+                                            LlvmTypeParamAttr::SRet => {
+                                                (sym.get_enum_attribute_kind_for_name)(
+                                                    c"sret".as_ptr(),
+                                                    "sret".len(),
+                                                )
+                                            }
+                                        };
+                                        if kind != 0 {
+                                            let a = (sym.create_type_attribute)(
+                                                active.context,
+                                                kind,
+                                                lty,
+                                            );
+                                            (sym.add_attribute_at_index)(cinfo.value, pidx + 1, a);
+                                        }
+                                        if ta == LlvmTypeParamAttr::SRet {
+                                            let na = (sym.get_enum_attribute_kind_for_name)(
+                                                c"noalias".as_ptr(),
+                                                "noalias".len(),
+                                            );
+                                            if na != 0 {
+                                                let a = (sym.create_enum_attribute)(
+                                                    active.context,
+                                                    na,
+                                                    0,
+                                                );
+                                                (sym.add_attribute_at_index)(
+                                                    cinfo.value,
+                                                    pidx + 1,
+                                                    a,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        info
                     } else {
                         self.record_error(format!(
                             "missing linked callee {callee_idx} in {caller_sym}"
@@ -4472,6 +4719,7 @@ mod imp {
                 )
             };
             unsafe { (sym.set_instruction_call_conv)(call_inst, info.call_conv) };
+            self.last_call_inst = Some(call_inst);
             if info.ret_is_void {
                 self.const_null(ret_ty)
             } else {
@@ -4542,6 +4790,7 @@ mod imp {
             };
             let cc = self.call_conv_code(abi);
             unsafe { (sym.set_instruction_call_conv)(call_inst, cc) };
+            self.last_call_inst = Some(call_inst);
             if ret_is_void {
                 self.const_null(ret_ty)
             } else {
@@ -4604,6 +4853,7 @@ mod imp {
             };
             let cc = self.call_conv_code(abi);
             unsafe { (sym.set_instruction_call_conv)(call_inst, cc) };
+            self.last_call_inst = Some(call_inst);
             if ret_is_void {
                 self.const_null(ret_ty)
             } else {

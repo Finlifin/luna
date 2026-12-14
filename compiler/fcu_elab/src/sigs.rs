@@ -8462,36 +8462,51 @@ fn check_foreign_abi_type(
                 }
                 match nh.kind {
                     DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
-                        let (field_count, raw_fty_opt) = {
+                        let field_tys: SmallVec<[TermId; 8]> = {
                             let fw = pt.fcu.pool.extra_slice(nh.fields);
-                            (fw.len() / 2, (fw.len() == 2).then(|| TermId(fw[1])))
+                            fw.chunks_exact(2).map(|pair| TermId(pair[1])).collect()
                         };
-                        if field_count == 0 {
+                        if field_tys.is_empty() {
                             reject(
                                 pt.fcu,
                                 "zero-sized struct cannot be passed or returned by value across C ABI",
                             )
-                        } else if let Some(raw_fty) = raw_fty_opt {
-                            let fty = if args.is_empty() {
-                                raw_fty
-                            } else {
-                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_fty, 0, &args)
-                            };
-                            check_foreign_abi_type(
-                                exec,
-                                pt,
-                                unit,
-                                file,
-                                span,
-                                fty,
-                                false,
-                                depth + 1,
-                            )
-                        } else {
+                        } else if field_tys.len() > 1
+                            && !pt
+                                .fcu
+                                .decls
+                                .meta(decl)
+                                .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI))
+                        {
                             reject(
                                 pt.fcu,
-                                "multi-field aggregate by-value C ABI classification is not yet supported; pass via pointer",
+                                "multi-field struct passed or returned by value across C ABI must be annotated with `^attrs.abi(.c)`",
                             )
+                        } else {
+                            for raw_fty in field_tys {
+                                let fty = if args.is_empty() {
+                                    raw_fty
+                                } else {
+                                    semantic_pool::subst_term(
+                                        &pt.fcu.pool,
+                                        pt.tid,
+                                        raw_fty,
+                                        0,
+                                        &args,
+                                    )
+                                };
+                                check_foreign_abi_type(
+                                    exec,
+                                    pt,
+                                    unit,
+                                    file,
+                                    span,
+                                    fty,
+                                    false,
+                                    depth + 1,
+                                )?;
+                            }
+                            Ok(())
                         }
                     }
                     DeclKind::Enum | DeclKind::SyntheticEnum => reject(

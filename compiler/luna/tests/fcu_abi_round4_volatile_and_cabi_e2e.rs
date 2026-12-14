@@ -441,3 +441,268 @@ pub fn main() -> i32 {
         "CallConv::C with ZST Empty struct must be rejected"
     );
 }
+
+#[test]
+fn issue_0042_sysv_amd64_c_abi_struct_aggregate_interop_with_real_c() {
+    let fl_src = r#"
+^attrs.abi(.c)
+pub struct S8Mix {
+    a: i32,
+    b: f32,
+}
+
+^attrs.abi(.c)
+pub struct S8Flt {
+    a: f32,
+    b: f32,
+}
+
+^attrs.abi(.c)
+pub struct S16Mix {
+    a: i64,
+    b: f64,
+}
+
+^attrs.abi(.c)
+pub struct S24Big {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+^attrs.abi(.c)
+pub struct Nested {
+    inner: S8Mix,
+    tag: i64,
+}
+
+^attrs.abi(.c)
+fn c_mix8(x: S8Mix) -> S8Mix;
+
+^attrs.abi(.c)
+fn c_flt8(x: S8Flt) -> S8Flt;
+
+^attrs.abi(.c)
+fn c_mix16(x: S16Mix) -> S16Mix;
+
+^attrs.abi(.c)
+fn c_big24(x: S24Big) -> S24Big;
+
+^attrs.abi(.c)
+fn c_nested(x: Nested) -> Nested;
+
+^attrs.abi(.c)
+fn c_verify_flurry_exports() -> i32;
+
+^attrs.abi(.c)
+pub fn fl_mix8(x: S8Mix) -> S8Mix {
+    S8Mix { a: x.a + 3i32, b: x.b + 1.5f32 }
+}
+
+^attrs.abi(.c)
+pub fn fl_flt8(x: S8Flt) -> S8Flt {
+    S8Flt { a: x.a * 2.0f32, b: x.b + 3.0f32 }
+}
+
+^attrs.abi(.c)
+pub fn fl_mix16(x: S16Mix) -> S16Mix {
+    S16Mix { a: x.a + 100i64, b: x.b * 2.0f64 }
+}
+
+^attrs.abi(.c)
+pub fn fl_big24(x: S24Big) -> S24Big {
+    S24Big { a: x.a + 1i64, b: x.b + 2i64, c: x.c + 3i64 }
+}
+
+^attrs.abi(.c)
+pub fn fl_nested(x: Nested) -> Nested {
+    Nested {
+        inner: S8Mix { a: x.inner.a + 5i32, b: x.inner.b + 2.5f32 },
+        tag: x.tag + 10i64,
+    }
+}
+
+fn call_indirect_big(
+    cb: ^attrs.abi(.c) fn(S24Big) -> S24Big,
+    v: S24Big,
+) -> S24Big {
+    cb(v)
+}
+
+fn call_indirect_mix16(
+    cb: ^attrs.abi(.c) fn(S16Mix) -> S16Mix,
+    v: S16Mix,
+) -> S16Mix {
+    cb(v)
+}
+
+pub fn main() -> i32 {
+    let m8 = c_mix8(S8Mix { a: 7i32, b: 2.5f32 });
+    if m8.a != 17i32 or m8.b != 5.0f32 { return 1i32; }
+
+    let f8 = c_flt8(S8Flt { a: 1.5f32, b: 4.5f32 });
+    if f8.a != 3.5f32 or f8.b != 9.0f32 { return 2i32; }
+
+    let m16 = c_mix16(S16Mix { a: 1000i64, b: 12.25f64 });
+    if m16.a != 1042i64 or m16.b != 24.5f64 { return 3i32; }
+
+    let b24 = c_big24(S24Big { a: 10i64, b: 20i64, c: 30i64 });
+    if b24.a != 110i64 or b24.b != 220i64 or b24.c != 330i64 { return 4i32; }
+
+    let n = c_nested(Nested { inner: S8Mix { a: 4i32, b: 1.25f32 }, tag: 99i64 });
+    if n.inner.a != 14i32 or n.inner.b != 3.75f32 or n.tag != 199i64 { return 5i32; }
+
+    let ib = call_indirect_big(c_big24, S24Big { a: 1i64, b: 2i64, c: 3i64 });
+    if ib.a != 101i64 or ib.b != 202i64 or ib.c != 303i64 { return 6i32; }
+
+    let im = call_indirect_mix16(c_mix16, S16Mix { a: 5i64, b: 3.5f64 });
+    if im.a != 47i64 or im.b != 7.0f64 { return 7i32; }
+
+    let c_side = c_verify_flurry_exports();
+    if c_side != 0i32 { return 10i32 + c_side; }
+
+    0i32
+}
+"#;
+
+    let c_src = r#"
+#include <stdint.h>
+
+typedef struct { int32_t a; float b; } S8Mix;
+typedef struct { float a; float b; } S8Flt;
+typedef struct { int64_t a; double b; } S16Mix;
+typedef struct { int64_t a; int64_t b; int64_t c; } S24Big;
+typedef struct { S8Mix inner; int64_t tag; } Nested;
+
+extern S8Mix fl_mix8(S8Mix x);
+extern S8Flt fl_flt8(S8Flt x);
+extern S16Mix fl_mix16(S16Mix x);
+extern S24Big fl_big24(S24Big x);
+extern Nested fl_nested(Nested x);
+
+S8Mix c_mix8(S8Mix x) {
+    S8Mix r = { x.a + 10, x.b * 2.0f };
+    return r;
+}
+
+S8Flt c_flt8(S8Flt x) {
+    S8Flt r = { x.a + 2.0f, x.b * 2.0f };
+    return r;
+}
+
+S16Mix c_mix16(S16Mix x) {
+    S16Mix r = { x.a + 42, x.b * 2.0 };
+    return r;
+}
+
+S24Big c_big24(S24Big x) {
+    S24Big r = { x.a + 100, x.b + 200, x.c + 300 };
+    return r;
+}
+
+Nested c_nested(Nested x) {
+    Nested r = { { x.inner.a + 10, x.inner.b + 2.5f }, x.tag + 100 };
+    return r;
+}
+
+int32_t c_verify_flurry_exports(void) {
+    S8Mix m8 = fl_mix8((S8Mix){ 9, 2.0f });
+    if (m8.a != 12 || m8.b != 3.5f) return 1;
+
+    S8Flt f8 = fl_flt8((S8Flt){ 2.5f, 1.0f });
+    if (f8.a != 5.0f || f8.b != 4.0f) return 2;
+
+    S16Mix m16 = fl_mix16((S16Mix){ 23, 6.25 });
+    if (m16.a != 123 || m16.b != 12.5) return 3;
+
+    S24Big b24 = fl_big24((S24Big){ 10, 20, 30 });
+    if (b24.a != 11 || b24.b != 22 || b24.c != 33) return 4;
+
+    Nested n = fl_nested((Nested){ { 2, 0.5f }, 7 });
+    if (n.inner.a != 7 || n.inner.b != 3.0f || n.tag != 17) return 5;
+
+    return 0;
+}
+"#;
+
+    // 1. Verify lowered LLVM IR signatures match SysV AMD64 C ABI.
+    let ir = emit_llvm_ir("cabi_sysv_ir", fl_src, OptimizationLevel::O0);
+    assert!(
+        ir.contains("define i64 @fl_mix8(i64"),
+        "S8Mix must coerce to i64 in LLVM IR:\n{ir}"
+    );
+    assert!(
+        ir.contains("define double @fl_flt8(double"),
+        "S8Flt must coerce to double (SSE eightbyte) in LLVM IR:\n{ir}"
+    );
+    assert!(
+        ir.contains("define { i64, double } @fl_mix16(i64")
+            && ir.contains("double"),
+        "S16Mix must coerce to {{ i64, double }} in LLVM IR:\n{ir}"
+    );
+    assert!(
+        ir.contains("define void @fl_big24(ptr noalias sret(") && ir.contains("byval("),
+        "S24Big must lower to hidden sret + byval in LLVM IR:\n{ir}"
+    );
+
+    // 2. Link real Flurry .o with real Clang/GCC-compiled helper.o and execute at O0 and O2!
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let case = TempCase::new(&format!("cabi_sysv_real_c_{opt:?}"));
+        let fl_path = case.write("main.fl", fl_src);
+        let c_path = case.write("helper.c", c_src);
+        let fl_obj = case.root.join("flurry.o");
+        let c_obj = case.root.join("helper.o");
+        let exe = case.root.join("interop_prog");
+
+        let obj_bytes = emit_artifact_path_fcu(
+            &fl_path,
+            &sysroot_dir(),
+            shared_cache_dir(),
+            FcuBuildOptions {
+                opt_level: opt,
+                lto_mode: LtoMode::None,
+                jobs: 2,
+                verify_modules: true,
+                ..FcuBuildOptions::default()
+            },
+            SingleModuleArtifact::Object,
+        )
+        .unwrap_or_else(|e| panic!("emit Flurry object failed at {opt:?}: {e}"));
+        fs::write(&fl_obj, obj_bytes).expect("write flurry.o");
+
+        let cc_compile = Command::new("cc")
+            .args(["-O2", "-c"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&c_obj)
+            .output()
+            .expect("invoke cc -c");
+        assert!(
+            cc_compile.status.success(),
+            "cc -c helper.c failed: {}",
+            String::from_utf8_lossy(&cc_compile.stderr)
+        );
+
+        let cc_link = Command::new("cc")
+            .arg(&fl_obj)
+            .arg(&c_obj)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("invoke cc link");
+        assert!(
+            cc_link.status.success(),
+            "cc link failed at {opt:?}: {}",
+            String::from_utf8_lossy(&cc_link.stderr)
+        );
+
+        let run = Command::new(&exe).output().expect("run interop_prog");
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "SysV AMD64 C↔Flurry interop failed at {opt:?} (exit={:?}): stderr={}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}

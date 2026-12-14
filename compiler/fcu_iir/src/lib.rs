@@ -8,6 +8,7 @@
 //! - `docs/compilation/fcu-architecture/04-downstream-no-package.md` (§3)
 //! - `docs/compilation/iir-and-codegen.md`
 
+pub mod c_abi;
 pub mod cgu;
 pub mod display;
 pub mod fl3;
@@ -32,8 +33,8 @@ pub use inline_effects::{
 };
 pub use llvm_emit::{
     EmitError, IirToLlvmEmitter, LlvmBlockId, LlvmBuilderSink, LlvmCmpPred, LlvmFnAttr, LlvmFnId,
-    LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId, LlvmValId, PhysicalLlvmType,
-    RecordedFn, RecordedOp, RecordingLlvmSink, lower_term_to_physical_type,
+    LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId, LlvmTypeParamAttr, LlvmValId,
+    PhysicalLlvmType, RecordedFn, RecordedOp, RecordingLlvmSink, lower_term_to_physical_type,
     physical_type_size_align,
 };
 pub use lower::{FcuLayoutWorld, lower_mono_unit, lower_mono_unit_with_shape};

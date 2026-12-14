@@ -609,18 +609,33 @@ impl<'a> VerifyCtx<'a> {
                 match hdr.kind {
                     DeclKind::Newtype | DeclKind::Struct | DeclKind::SyntheticStruct => {
                         let words = self.fcu.pool.extra_slice(hdr.fields);
-                        if words.len() != 2 {
+                        let field_count = words.len() / 2;
+                        if field_count == 0 {
                             return false;
                         }
-                        let raw_ft = TermId(words[1]);
-                        let ft = match self.fcu.pool.view(raw_ft) {
-                            TermData::Bound { index, .. } => {
-                                let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
-                                arg_vec.get(index as usize).copied().unwrap_or(raw_ft)
+                        if field_count > 1
+                            && !self
+                                .fcu
+                                .decls
+                                .meta(decl)
+                                .is_some_and(|m| m.flags.contains(fcu::DeclFlags::C_ABI))
+                        {
+                            return false;
+                        }
+                        let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                        for pair in words.chunks_exact(2) {
+                            let raw_ft = TermId(pair[1]);
+                            let ft = match self.fcu.pool.view(raw_ft) {
+                                TermData::Bound { index, .. } => {
+                                    arg_vec.get(index as usize).copied().unwrap_or(raw_ft)
+                                }
+                                _ => raw_ft,
+                            };
+                            if !self.is_valid_foreign_c_abi_type(ft, false, depth + 1) {
+                                return false;
                             }
-                            _ => raw_ft,
-                        };
-                        self.is_valid_foreign_c_abi_type(ft, false, depth + 1)
+                        }
+                        true
                     }
                     _ => false,
                 }
@@ -635,6 +650,7 @@ impl<'a> VerifyCtx<'a> {
         }
         match self.fcu.pool.view(ty) {
             TermData::Pointer(_) | TermData::AbiFunction { .. } => true,
+            TermData::Primitive(Primitive::Usize) if depth > 0 => true,
             TermData::Nominal { decl, args } => {
                 let Some(hdr) = self.fcu.decls.nominals.get(decl.0) else {
                     return false;

@@ -1649,7 +1649,15 @@ fn lower_units_for_inspection(
     };
     if let Some(main_decl) = target_decl {
         let main_key = MonoKey::monomorphic(main_decl);
-        let mut lowered = lower_reachable_mono_units(&sess.fcu, &sess.exec, &[main_key], false)?;
+        let mut root_keys = vec![main_key];
+        for exported_decl in
+            collect_primary_exported_fn_decls(&sess.fcu, &sess.exec, sess.primary_fcu_id)
+        {
+            if exported_decl != main_decl {
+                root_keys.push(MonoKey::monomorphic(exported_decl));
+            }
+        }
+        let mut lowered = lower_reachable_mono_units(&sess.fcu, &sess.exec, &root_keys, false)?;
         if let Some(main_unit_idx) = lowered
             .units
             .iter()
