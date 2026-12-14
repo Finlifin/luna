@@ -197,7 +197,8 @@ fn slab_layout(slot_bytes: usize, slots_per_slab: usize) -> ?Tuple<Layout, usize
         s? => s,
         null => return null,
     }
-    let data_offset = builtin.mem.align_up_usize(hdr_size, 16) match {
+    let slot_align = if slot_bytes >= 4096usize { 4096usize } else { 16usize };
+    let data_offset = builtin.mem.align_up_usize(hdr_size, slot_align) match {
         o? => o,
         null => return null,
     }
@@ -213,7 +214,8 @@ fn slab_layout(slot_bytes: usize, slots_per_slab: usize) -> ?Tuple<Layout, usize
         t? => t,
         null => return null,
     }
-    let layout = Layout.new(total_u64, 16) match {
+    let slab_align_u64 = if slot_bytes >= 4096usize { 4096u64 } else { 16u64 };
+    let layout = Layout.new(total_u64, slab_align_u64) match {
         l? => l,
         null => return null,
     };
@@ -275,9 +277,19 @@ where
 }
 
 {-
-    Fixed-size pooled stack allocator (`OQ-08-03`): address-stable fixed-slot
-    stack pool for call graphs whose static stack usage fits within `slot_bytes`
-    (verified at compile time via `require_bounded_stack_bytes` / `verify_bounded_stack_bytes`).
+    Unguarded fixed-slot segmented stack pool (`OQ-08-03`): address-stable
+    slab-backed stack pool with O(1) VMAs and lazy bump allocation.
+
+    Supports both:
+    - Dense small-slot pools (`slot_bytes <= 4 KiB`, e.g. 1 KiB–4 KiB for
+      statically bounded call graphs verified via `require_bounded_stack_bytes`),
+      which opt into `MADV_HUGEPAGE` on large slabs.
+    - Large virtual-stride unguarded pools (`slot_bytes > 4 KiB`, e.g. 64 KiB
+      FFI-safe stacks when users opt out of per-slot guard pages to avoid
+      per-task VMA overhead), which align slots to 4 KiB pages, store the
+      intrusive free-list link at the top of each slot, and opt out of THP via
+      `MADV_NOHUGEPAGE` so untouched stack headroom remains demand-paged at
+      0 RSS.
 -}
 pub struct BoundedStackPool
 where
@@ -290,6 +302,8 @@ where
     free_list_head: usize,
     slab_head: usize,
     slab_slots: usize,
+    bump_ptr: usize,
+    bump_remaining: usize,
     active_count: usize,
     total_count: usize,
 }
@@ -312,6 +326,8 @@ where
             free_list_head: 0,
             slab_head: 0,
             slab_slots: slots_per_slab,
+            bump_ptr: 0,
+            bump_remaining: 0,
             active_count: 0,
             total_count: 0,
         }
@@ -328,7 +344,24 @@ where
         Self.new(slots)
     }
 
+    fn drain_bump_to_free_list(*self) {
+        while self.bump_remaining.* > 0 {
+            let slot_addr = self.bump_ptr.*;
+            let next_bump = slot_addr + slot_bytes;
+            self.bump_ptr.* = next_bump;
+            self.bump_remaining.* = self.bump_remaining.* - 1;
+            let link_addr = next_bump - 8usize;
+            unsafe {
+                builtin.mem.raw_write(link_addr, self.free_list_head.*);
+            }
+            self.free_list_head.* = slot_addr;
+        }
+    }
+
     fn grow_one_slab(*self) -> !StackPoolErr void {
+        if self.bump_remaining.* > 0 {
+            self.drain_bump_to_free_list();
+        }
         let slots = self.slab_slots.*;
         let (layout, data_offset) = slab_layout(slot_bytes, slots) match {
             pair? => pair,
@@ -340,14 +373,21 @@ where
         }
         let slab_addr = block.address();
         inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-            if layout.byte_size() >= 2097152u64 {
-                let total_usize = layout.byte_size_usize() match {
-                    s? => s,
-                    null => 0usize,
-                };
+            -- Opt into 2 MiB transparent hugepages for dense small-slot pools
+            -- (`slot_bytes <= 4 KiB`). Larger virtual-stride slots (e.g. 64 KiB)
+            -- must explicitly opt out (`MADV_NOHUGEPAGE`) so systems with
+            -- `transparent_hugepage=always` keep 4 KiB demand paging and untouched
+            -- stack headroom costs 0 RSS.
+            let total_usize = layout.byte_size_usize() match {
+                s? => s,
+                null => 0usize,
+            };
+            if slot_bytes <= 4096usize {
                 if total_usize >= 2097152usize {
                     let _ = unsafe { linux.madvise(slab_addr, total_usize, linux.MADV_HUGEPAGE) };
                 }
+            } else if total_usize >= 4096usize {
+                let _ = unsafe { linux.madvise(slab_addr, total_usize, linux.MADV_NOHUGEPAGE) };
             }
         }
         let hdr = SlabHeader {
@@ -360,26 +400,12 @@ where
         }
         self.slab_head.* = slab_addr;
 
-        var idx = slots;
-        while idx > 0 {
-            idx = idx - 1;
-            let rel = builtin.mem.checked_mul_usize(idx, slot_bytes) match {
-                r? => r,
-                null => return error StackPoolErr.InvalidSlotAlignment,
-            }
-            let slot_offset = builtin.mem.checked_add_usize(data_offset, rel) match {
-                o? => o,
-                null => return error StackPoolErr.InvalidSlotAlignment,
-            }
-            let slot_addr = builtin.mem.checked_add_usize(slab_addr, slot_offset) match {
-                a? => a,
-                null => return error StackPoolErr.InvalidSlotAlignment,
-            }
-            unsafe {
-                builtin.mem.raw_write(slot_addr, self.free_list_head.*);
-            }
-            self.free_list_head.* = slot_addr;
-        }
+        let first_slot = builtin.mem.checked_add_usize(slab_addr, data_offset) match {
+            a? => a,
+            null => return error StackPoolErr.InvalidSlotAlignment,
+        };
+        self.bump_ptr.* = first_slot;
+        self.bump_remaining.* = slots;
         self.total_count.* = builtin.mem.checked_add_usize(self.total_count.*, slots) match {
             v? => v,
             null => return error StackPoolErr.PoolExhausted,
@@ -414,15 +440,22 @@ where
         if min_bytes > slot_bytes {
             return error StackPoolErr.StackSizeOverflow(min_bytes, slot_bytes);
         }
-        if self.free_list_head.* == 0 {
-            self.grow_one_slab()!;
+        var slot_addr = self.free_list_head.*;
+        if slot_addr != 0 {
+            let link_addr = slot_addr + slot_bytes - 8usize;
+            let next = unsafe { builtin.mem.raw_read(usize, link_addr) }
+            self.free_list_head.* = next;
+        } else {
+            if self.bump_remaining.* == 0 {
+                self.grow_one_slab()!;
+            }
+            if self.bump_remaining.* == 0 {
+                return error StackPoolErr.PoolExhausted;
+            }
+            slot_addr = self.bump_ptr.*;
+            self.bump_ptr.* = slot_addr + slot_bytes;
+            self.bump_remaining.* = self.bump_remaining.* - 1;
         }
-        let slot_addr = self.free_list_head.*;
-        if slot_addr == 0 {
-            return error StackPoolErr.PoolExhausted;
-        }
-        let next = unsafe { builtin.mem.raw_read(usize, slot_addr) }
-        self.free_list_head.* = next;
         self.active_count.* = builtin.mem.checked_add_usize(self.active_count.*, 1) match {
             v? => v,
             null => self.active_count.*,
@@ -445,7 +478,11 @@ where
             panic("StackSlot released to wrong BoundedStackPool");
         }
         let slot_addr = slot.token;
-        builtin.mem.raw_write(slot_addr, self.free_list_head.*);
+        -- Store intrusive free-list link at the top of the slot (the same 4 KiB page
+        -- already faulted by the stack) so large virtual-stride slots never touch their
+        -- lower demand-paged pages.
+        let link_addr = slot_addr + slot_bytes - 8usize;
+        builtin.mem.raw_write(link_addr, self.free_list_head.*);
         self.free_list_head.* = slot_addr;
         let active = self.active_count.*;
         if active > 0 {
@@ -476,11 +513,14 @@ where
         var cur = self.slab_head.*;
         self.slab_head.* = 0;
         self.free_list_head.* = 0;
+        self.bump_ptr.* = 0;
+        self.bump_remaining.* = 0;
         self.total_count.* = 0;
         while cur != 0 {
             let hdr = unsafe { builtin.mem.raw_read(SlabHeader, cur) }
             let next = hdr.prev_slab;
-            let layout = Layout.new(hdr.total_bytes, 16) match {
+            let slab_align_u64 = if slot_bytes >= 4096usize { 4096u64 } else { 16u64 };
+            let layout = Layout.new(hdr.total_bytes, slab_align_u64) match {
                 l? => l,
                 null => {
                     cur = next;
