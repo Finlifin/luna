@@ -155,14 +155,14 @@ pub fn main() -> i32 {
     let total_tasks: usize = 1_000_000usize;
     let cancel_count: usize = 500_000usize;
 
-    -- 4096B slots on 64 MiB contiguous slabs (1M * 4096B across ~64 VMAs!).
-    var rt = BoundedRuntime<4096usize>.with_slots_per_slab(16384usize, true);
     var drop_count: u64 = 0u64;
     var completed_sum: u64 = 0u64;
     var peak_vmas: usize = 0usize;
     var t_spawn_ms: u64 = 0u64;
     var t_cancel_ms: u64 = 0u64;
     var t_drain_ms: u64 = 0u64;
+    -- 4096B slots on 64 MiB contiguous slabs (1M * 4096B across ~64 VMAs!).
+    var rt = BoundedRuntime<4096usize>.with_slots_per_slab(16384usize, true);
 
     let drops_ptr = drop_count.ref;
     let sum_ptr = completed_sum.ref;

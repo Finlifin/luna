@@ -1515,23 +1515,25 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         body: &Arc<BodyIr>,
         expr: ExprId,
     ) -> VmResult<EvalFlow> {
-        self.budget.charge(1)?;
-        let raw_op = body.op(expr);
-        if raw_op.is_runtime_pointer_op() {
-            return Err(reject_pointer_op(raw_op));
-        }
+        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
+            self.budget.charge(1)?;
+            let raw_op = body.op(expr);
+            if raw_op.is_runtime_pointer_op() {
+                return Err(reject_pointer_op(raw_op));
+            }
 
-        match raw_op.0 {
-            0x00..=0x11 => self.eval_tier0_lit(body, expr),
-            0x12..=0x19 => self.eval_tier0_opt_err_eff(body, expr),
-            0x1A..=0x2C => self.eval_tier0_control(body, expr),
-            0x2D..=0x3E | 0x9B | 0x9C => self.eval_tier0_aggregates(body, expr),
-            0x3F..=0x63 | 0x75 | 0x9F..=0xA2 => self.eval_tier0_ops(body, expr),
-            0x6B..=0x74 => self.eval_tier0_types(body, expr),
-            0x76..=0x8F => self.eval_tier0_reflect_synth(body, expr),
-            0x90..=0x9A => self.eval_tier0_spec_cmtt(body, expr),
-            _ => Err(VmError::UnsupportedOp(raw_op)),
-        }
+            match raw_op.0 {
+                0x00..=0x11 => self.eval_tier0_lit(body, expr),
+                0x12..=0x19 => self.eval_tier0_opt_err_eff(body, expr),
+                0x1A..=0x2C => self.eval_tier0_control(body, expr),
+                0x2D..=0x3E | 0x9B | 0x9C => self.eval_tier0_aggregates(body, expr),
+                0x3F..=0x63 | 0x75 | 0x9F..=0xA2 => self.eval_tier0_ops(body, expr),
+                0x6B..=0x74 => self.eval_tier0_types(body, expr),
+                0x76..=0x8F => self.eval_tier0_reflect_synth(body, expr),
+                0x90..=0x9A => self.eval_tier0_spec_cmtt(body, expr),
+                _ => Err(VmError::UnsupportedOp(raw_op)),
+            }
+        })
     }
 
     #[inline(never)]

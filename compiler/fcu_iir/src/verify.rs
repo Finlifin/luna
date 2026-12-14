@@ -1656,7 +1656,21 @@ impl<'a> VerifyCtx<'a> {
                 ..
             } => {
                 self.check_inst_ref(id, *ptr);
+                let ptr_env_len = u
+                    .tys
+                    .get(ptr.index())
+                    .map(|ty| {
+                        if ty.env.is_empty() {
+                            0
+                        } else {
+                            self.fcu.pool.env_atoms(ty.env).len()
+                        }
+                    })
+                    .unwrap_or(0);
+                let prev = self.active_env_len;
+                self.active_env_len = ptr_env_len.max(prev);
                 self.check_term(&format!("inst[{}].drop_ty", id.0), *drop_ty, 0);
+                self.active_env_len = prev;
                 if (*drop_glue_idx as usize) >= u.drop_glues.len() {
                     self.errors.push(IirVerifyError::InvalidTableIndex {
                         inst: id,

@@ -4156,14 +4156,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         idx: u32,
         local: Option<LocalIdx>,
     ) -> Result<Vec<DropEnvSource>, EmitError> {
+        self.drop_env_sources_with_env(unit, idx, local, fcu::RuntimeEnvId::EMPTY)
+    }
+
+    fn drop_env_sources_with_env(
+        &self,
+        unit: &IirUnit,
+        idx: u32,
+        local: Option<LocalIdx>,
+        fallback_env: fcu::RuntimeEnvId,
+    ) -> Result<Vec<DropEnvSource>, EmitError> {
         let root = unit
             .drop_glues
             .get(idx as usize)
             .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
         let shape = crate::mono::resolve_runtime_env_shape(root.env_shape);
-        let env = local
+        let local_env = local
             .and_then(|l| unit.locals.get(l.index()))
             .map_or(fcu::RuntimeEnvId::EMPTY, |l| l.ty.env);
+        let env = if !local_env.is_empty() {
+            local_env
+        } else {
+            fallback_env
+        };
         let atoms = self.fcu.pool.env_atoms(env);
         shape
             .physical_slots()
@@ -4221,7 +4236,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         local: Option<LocalIdx>,
         ptr: LlvmValId,
     ) -> Result<Vec<LlvmValId>, EmitError> {
-        let sources = self.drop_env_sources(ctx.unit, idx, local)?;
+        self.drop_call_args_with_env(ctx, idx, local, fcu::RuntimeEnvId::EMPTY, ptr)
+    }
+
+    fn drop_call_args_with_env(
+        &mut self,
+        ctx: &FnEmitCtx<'_>,
+        idx: u32,
+        local: Option<LocalIdx>,
+        fallback_env: fcu::RuntimeEnvId,
+        ptr: LlvmValId,
+    ) -> Result<Vec<LlvmValId>, EmitError> {
+        let sources = self.drop_env_sources_with_env(ctx.unit, idx, local, fallback_env)?;
         let mut args = Vec::with_capacity(1 + sources.len());
         args.push(ptr);
         for source in sources {
@@ -7811,8 +7837,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let slot = self.emit_inst(ctx, ptr)?;
                 let fid = self.drop_callee(ctx.unit, drop_glue_idx)?;
                 let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
-                let call_args =
-                    self.drop_call_args(ctx, drop_glue_idx, partial.map(|p| p.0), slot)?;
+                let ptr_env = ctx
+                    .unit
+                    .tys
+                    .get(ptr.index())
+                    .map_or(fcu::RuntimeEnvId::EMPTY, |t| t.env);
+                let call_args = self.drop_call_args_with_env(
+                    ctx,
+                    drop_glue_idx,
+                    partial.map(|p| p.0),
+                    ptr_env,
+                    slot,
+                )?;
                 Ok(self
                     .sink
                     .build_call(fid, &call_args, void_ty, "drop_call_ptr"))

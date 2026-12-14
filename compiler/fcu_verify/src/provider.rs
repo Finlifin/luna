@@ -240,6 +240,15 @@ impl CalleeContractView {
         let mut separated_pairs = Vec::new();
         let mut sig_declares_system = false;
         let mut sig_declares_empty = false;
+        let is_clone_trait_method = meta.is_some_and(|m| {
+            m.parent.get().is_some_and(|p| {
+                fcu.protocols.clone_trait == Some(p)
+                    || fcu
+                        .decls
+                        .meta(p)
+                        .is_some_and(|pm| fcu.pool.sym_str(pm.name) == "Clone")
+            }) && fcu.pool.sym_str(m.name) == "clone"
+        });
         for g in SignatureGuarantee::decode(guarantees) {
             match g {
                 SignatureGuarantee::Separated(a, b) => {
@@ -253,7 +262,16 @@ impl CalleeContractView {
                 SignatureGuarantee::Empty => sig_declares_empty = true,
                 _ => {
                     footprint.extend(FootprintEntry::from_guarantee(g));
-                    reachability.extend(ReachabilityEdge::from_guarantee(g));
+                    if let Some(mut edge) = ReachabilityEdge::from_guarantee(g) {
+                        if is_clone_trait_method
+                            && edge.param_slot == 0
+                            && edge.field_index == ReachabilityEdge::WHOLE_SLOT
+                        {
+                            edge.field_index =
+                                crate::memory_effects::DEREF_VALUE_PROVENANCE_FIELD;
+                        }
+                        reachability.push(edge);
+                    }
                 }
             }
         }

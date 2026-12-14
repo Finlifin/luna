@@ -33,7 +33,7 @@ use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBu
 use super::tools::{ArtifactKind, TargetLayout, TargetTripleInfo, validate_artifact_bytes};
 
 /// Bump whenever the continuation runtime ABI or emitted IR changes so cached `.flobj`s refresh.
-const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 9;
+const CONTINUATION_RUNTIME_ABI_VERSION: u32 = 10;
 
 /// Default pooled stack usable size (256 KiB).
 const DEFAULT_STACK_BYTES: u64 = 262_144;

@@ -153,6 +153,7 @@ dependencies = [
  "rustc-hash",
  "semantic_pool",
  "smallvec",
+ "stacker",
 ]
 
 [[package]]

@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// v27 adds sized integers and binds runtime arguments in requires clauses.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_496f; // "FCU_FLIn"
+/// v28 (`FSM6`) encodes `DeclKind::CodeGenerator` `normal_params` as `ParamDecl`s.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4970; // "FCU_FLIp"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM4`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -54,7 +54,7 @@ const PKG_SEMANTIC_META_BLOB_KEY: u32 = u32::MAX - 1;
 /// per-file `OwnedFileHir` payloads (`FHF1`) for upstream `build`/`test` monomorphization.
 const PKG_HIR_FILES_BLOB_KEY: u32 = u32::MAX - 2;
 
-const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM5";
+const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM6";
 
 const PKG_HIR_FILES_MAGIC: [u8; 4] = *b"FHF1";
 
@@ -1949,11 +1949,16 @@ enum RawClause {
     ComptimePred(u32, bool),
 }
 
+enum RawNormalParams {
+    Terms(Vec<u32>),
+    ParamDecls(Vec<RawParamDecl>),
+}
+
 struct RawSigExtras {
     attrs_bits: u64,
     lexical_plan_id: u32,
     type_params: Vec<RawParamDecl>,
-    normal_params: Vec<u32>,
+    normal_params: RawNormalParams,
     param_domains: Vec<u32>,
     capabilities: Vec<RawClause>,
     requirements: Vec<RawClause>,
@@ -2103,7 +2108,7 @@ fn decode_semantic_meta_blob(
     bytes: &[u8],
 ) -> Result<(Vec<(u32, u32)>, Vec<RawDeclMetaRec>), FlimgError> {
     if bytes.len() < 8 || &bytes[0..4] != &PKG_SEMANTIC_META_MAGIC {
-        return Err(FlimgError::CorruptSection("FSM5 invalid magic"));
+        return Err(FlimgError::CorruptSection("FSM6 invalid magic"));
     }
     let mut r = BlobReader::new(&bytes[4..]);
     let modules = r.get_u32()? as usize;
@@ -2135,7 +2140,11 @@ fn decode_semantic_meta_blob(
                 attrs_bits: r.get_u64()?,
                 lexical_plan_id: r.get_u32()?,
                 type_params: r.get_raw_params()?,
-                normal_params: r.get_u32_vec()?,
+                normal_params: if r.get_u8()? != 0 {
+                    RawNormalParams::ParamDecls(r.get_raw_params()?)
+                } else {
+                    RawNormalParams::Terms(r.get_u32_vec()?)
+                },
                 param_domains: r.get_u32_vec()?,
                 capabilities: r.get_raw_clauses()?,
                 requirements: r.get_raw_clauses()?,
@@ -2705,7 +2714,13 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                 meta_blob.put_u64(s.attrs.bits());
                 meta_blob.put_u32(s.lexical_plan_id);
                 meta_blob.put_param_decls(&mut encoder, s.type_params);
-                meta_blob.put_term_slice(&mut encoder, s.normal_params);
+                if meta.kind == DeclKind::CodeGenerator {
+                    meta_blob.put_u8(1);
+                    meta_blob.put_param_decls(&mut encoder, s.normal_params);
+                } else {
+                    meta_blob.put_u8(0);
+                    meta_blob.put_term_slice(&mut encoder, s.normal_params);
+                }
                 meta_blob.put_term_slice(&mut encoder, s.param_domains);
                 meta_blob.put_clauses(&mut encoder, s.capabilities);
                 meta_blob.put_clauses(&mut encoder, s.requirements);
@@ -3212,11 +3227,14 @@ pub fn mount_upstream_flimg(
                         &fcu.pool,
                         &term_table,
                     ),
-                    normal_params: materialize_term_slice(
-                        &se.normal_params,
-                        &fcu.pool,
-                        &term_table,
-                    ),
+                    normal_params: match &se.normal_params {
+                        RawNormalParams::Terms(ts) => {
+                            materialize_term_slice(ts, &fcu.pool, &term_table)
+                        }
+                        RawNormalParams::ParamDecls(ps) => {
+                            materialize_params(ps, &flimg, &fcu.pool, &term_table)
+                        }
+                    },
                     param_domains: materialize_term_slice(
                         &se.param_domains,
                         &fcu.pool,

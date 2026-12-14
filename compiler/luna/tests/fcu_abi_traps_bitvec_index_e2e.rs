@@ -448,11 +448,11 @@ fn issue_0031_bitvec_oob_and_comptime_index_e2e() {
     );
     assert_check_rejects(
         "0031_reject_static_neg_index",
-        "pub fn main() -> i32 { let b: BitVec<4> = 0b1010; if b[-1] { 1i32 } else { 0i32 } }\n",
+        "pub fn main() -> i32 { let b: BitVec<4> = 0b1010; if b[-1] == 1 { 1i32 } else { 0i32 } }\n",
     );
     assert_check_rejects(
         "0031_reject_bitvec_zero_index",
-        "pub fn main() -> i32 { let b: BitVec<0> = 0; if b[0] { 1i32 } else { 0i32 } }\n",
+        "pub fn main() -> i32 { let b: BitVec<0> = 0; if b[0] == 1 { 1i32 } else { 0i32 } }\n",
     );
     assert_check_rejects(
         "0031_reject_static_oob_slice",
@@ -476,30 +476,30 @@ fn issue_0031_bitvec_oob_and_comptime_index_e2e() {
     assert_traps_o0_and_o2(
         "0031_dyn_oob_bit_index_9",
         r#"
-fn read_bit(b: BitVec<4>, idx: u32) -> bool { b[idx] }
+fn read_bit(b: BitVec<4>, idx: u32) -> BitVec<1> { b[idx] }
 pub fn main() -> i32 {
     let b: BitVec<4> = 0b1010;
-    if read_bit(b, 9u32) { 1i32 } else { 0i32 }
+    if read_bit(b, 9u32) == 1 { 1i32 } else { 0i32 }
 }
 "#,
     );
     assert_traps_o0_and_o2(
         "0031_dyn_oob_bit_index_16_no_trunc_wrap",
         r#"
-fn read_bit(b: BitVec<4>, idx: u32) -> bool { b[idx] }
+fn read_bit(b: BitVec<4>, idx: u32) -> BitVec<1> { b[idx] }
 pub fn main() -> i32 {
     let b: BitVec<4> = 0b1010;
-    if read_bit(b, 16u32) { 1i32 } else { 0i32 }
+    if read_bit(b, 16u32) == 1 { 1i32 } else { 0i32 }
 }
 "#,
     );
     assert_traps_o0_and_o2(
         "0031_dyn_oob_bit_index_neg",
         r#"
-fn read_bit(b: BitVec<4>, idx: i32) -> bool { b[idx] }
+fn read_bit(b: BitVec<4>, idx: i32) -> BitVec<1> { b[idx] }
 pub fn main() -> i32 {
     let b: BitVec<4> = 0b1010;
-    if read_bit(b, -1i32) { 1i32 } else { 0i32 }
+    if read_bit(b, -1i32) == 1 { 1i32 } else { 0i32 }
 }
 "#,
     );
@@ -518,11 +518,11 @@ pub fn main() -> i32 {
     let comptime_and_runtime = r#"
 const BIT1_OK: bool = do {
     let b: BitVec<4> = 0b1010;
-    b[1]
+    b[1] == 1
 };
 const BIT0_OK: bool = do {
     let b: BitVec<4> = 0b1010;
-    not b[0]
+    b[0] == 0
 };
 const SLICE_OK: bool = do {
     let b: BitVec<4> = 0b1010;
@@ -542,7 +542,7 @@ const NOT_OK: bool = do {
     (not b) == 0b0101
 };
 
-fn read_bit(b: BitVec<4>, idx: u32) -> bool { b[idx] }
+fn read_bit(b: BitVec<4>, idx: u32) -> BitVec<1> { b[idx] }
 
 pub fn main() -> i32 {
     if not BIT1_OK { return 1i32; }
@@ -553,7 +553,7 @@ pub fn main() -> i32 {
     if not NOT_OK { return 6i32; }
 
     let b: BitVec<4> = 0b1010;
-    if not read_bit(b, 1u32) or read_bit(b, 0u32) { return 7i32; }
+    if read_bit(b, 1u32) != 1 or read_bit(b, 0u32) != 0 { return 7i32; }
     if b[1..3] != 0b01 { return 8i32; }
     if b[4..4] != 0 { return 9i32; }
 

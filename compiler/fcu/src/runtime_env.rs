@@ -65,12 +65,44 @@ pub fn collect_carried_runtime_holes(
                 pending.extend(args);
             }
             TermData::Tuple(elems) | TermData::ValTuple(elems) => pending.extend(elems),
+            TermData::Record(fields) | TermData::ValRecord(fields) => {
+                for (_, fty) in fields {
+                    pending.push(fty);
+                }
+            }
+            TermData::ValNominal { ty, fields, .. } => {
+                pending.push(ty);
+                pending.extend(fields);
+            }
+            TermData::ValListConcat { ty, parts } => {
+                pending.push(ty);
+                pending.extend(parts);
+            }
+            TermData::ValOptional { ty, value } => {
+                pending.push(ty);
+                if let Some(v) = value {
+                    pending.push(v);
+                }
+            }
+            TermData::ValError { ty, label, value } => {
+                pending.push(ty);
+                if let Some(l) = label {
+                    pending.push(l);
+                }
+                pending.push(value);
+            }
             TermData::Optional(inner)
             | TermData::Pointer(inner)
             | TermData::Lift(inner)
+            | TermData::RuntimeField { base: inner, .. }
+            | TermData::RefinedTrait { base: inner, .. }
             | TermData::Computation { result: inner, .. } => pending.push(inner),
             TermData::ErrorResult { errors, result } => {
                 pending.extend(errors);
+                pending.push(result);
+            }
+            TermData::DeferredErrorResult { errors, result, .. } => {
+                pending.push(errors);
                 pending.push(result);
             }
             _ => {}

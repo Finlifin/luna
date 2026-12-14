@@ -3462,9 +3462,41 @@ fn term_mentions_clause_indices(
         }
         TermData::Nominal { args, .. }
         | TermData::NormalForm { args, .. }
-        | TermData::Tuple(args) => args
+        | TermData::Tuple(args)
+        | TermData::ValTuple(args) => args
             .into_iter()
             .any(|a| term_mentions_clause_indices(pool, a, target_depth, indices, rec_depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields.into_iter().any(|(_, f)| {
+            term_mentions_clause_indices(pool, f, target_depth, indices, rec_depth + 1)
+        }),
+        TermData::ValNominal { ty, fields, .. } => {
+            term_mentions_clause_indices(pool, ty, target_depth, indices, rec_depth + 1)
+                || fields.into_iter().any(|f| {
+                    term_mentions_clause_indices(pool, f, target_depth, indices, rec_depth + 1)
+                })
+        }
+        TermData::ValListConcat { ty, parts } => {
+            term_mentions_clause_indices(pool, ty, target_depth, indices, rec_depth + 1)
+                || parts.into_iter().any(|p| {
+                    term_mentions_clause_indices(pool, p, target_depth, indices, rec_depth + 1)
+                })
+        }
+        TermData::ValOptional { ty, value } => {
+            term_mentions_clause_indices(pool, ty, target_depth, indices, rec_depth + 1)
+                || value.is_some_and(|v| {
+                    term_mentions_clause_indices(pool, v, target_depth, indices, rec_depth + 1)
+                })
+        }
+        TermData::ValError { ty, label, value } => {
+            term_mentions_clause_indices(pool, ty, target_depth, indices, rec_depth + 1)
+                || label.is_some_and(|l| {
+                    term_mentions_clause_indices(pool, l, target_depth, indices, rec_depth + 1)
+                })
+                || term_mentions_clause_indices(pool, value, target_depth, indices, rec_depth + 1)
+        }
+        TermData::RuntimeField { base, .. } | TermData::RefinedTrait { base, .. } => {
+            term_mentions_clause_indices(pool, base, target_depth, indices, rec_depth + 1)
+        }
         TermData::ErrorResult { errors, result } => {
             term_mentions_clause_indices(pool, result, target_depth, indices, rec_depth + 1)
                 || errors.into_iter().any(|e| {

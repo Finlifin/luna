@@ -2233,10 +2233,16 @@ impl<'a> UnitLowerer<'a> {
                         TypeRef::new(local_ptr_ty, local_tr.env),
                         span,
                     );
+                    let field_ptr_env =
+                        if max_runtime_hole_index(&self.fcu.pool, field_ptr_ty, 0).is_some() {
+                            local_tr.env
+                        } else {
+                            RuntimeEnvId::EMPTY
+                        };
                     let fptr = self.unit.push_inst(
                         IirOp::PtrAnonField,
                         pack2(loc_addr.0, field_idx),
-                        TypeRef::from_closed(field_ptr_ty),
+                        TypeRef::new(field_ptr_ty, field_ptr_env),
                         span,
                     );
                     let extra_idx = self.unit.extra.len() as u32;
@@ -2347,10 +2353,16 @@ impl<'a> UnitLowerer<'a> {
                         TypeRef::new(local_ptr_ty, local_tr.env),
                         span,
                     );
+                    let field_ptr_env =
+                        if max_runtime_hole_index(&self.fcu.pool, field_ptr_ty, 0).is_some() {
+                            local_tr.env
+                        } else {
+                            RuntimeEnvId::EMPTY
+                        };
                     let fptr = self.unit.push_inst(
                         IirOp::PtrAnonField,
                         pack2(loc_addr.0, field_idx),
-                        TypeRef::from_closed(field_ptr_ty),
+                        TypeRef::new(field_ptr_ty, field_ptr_env),
                         span,
                     );
                     let extra_idx = self.unit.extra.len() as u32;
@@ -2431,10 +2443,16 @@ impl<'a> UnitLowerer<'a> {
                 .fcu
                 .pool
                 .intern_term(self.tid, &TermKey::Pointer(next_term));
+            let next_ptr_env =
+                if max_runtime_hole_index(&self.fcu.pool, next_ptr_ty, 0).is_some() {
+                    local_tr.env
+                } else {
+                    RuntimeEnvId::EMPTY
+                };
             cur_ptr = self.unit.push_inst(
                 IirOp::PtrAnonField,
                 pack2(cur_ptr.0, fidx),
-                TypeRef::from_closed(next_ptr_ty),
+                TypeRef::new(next_ptr_ty, next_ptr_env),
                 span,
             );
             cur_term = next_term;
@@ -2721,10 +2739,16 @@ impl<'a> UnitLowerer<'a> {
                     TypeRef::new(local_ptr_ty, root_v_ty.env),
                     span,
                 );
+                let field_ptr_env =
+                    if max_runtime_hole_index(&self.fcu.pool, field_ptr_ty, 0).is_some() {
+                        root_v_ty.env
+                    } else {
+                        RuntimeEnvId::EMPTY
+                    };
                 let fptr = self.unit.push_inst(
                     IirOp::PtrAnonField,
                     pack2(loc_addr.0, fi as u32),
-                    TypeRef::from_closed(field_ptr_ty),
+                    TypeRef::new(field_ptr_ty, field_ptr_env),
                     span,
                 );
                 let extra_idx = self.unit.extra.len() as u32;
@@ -6802,15 +6826,48 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
                             .first()
                             .is_some_and(|&elem| term_needs_drop_iir(fcu, elem, depth + 1))
                 }
-                "Tuple" => arg_vec.into_iter().any(|a| match fcu.pool.view(a) {
-                    TermData::ValTuple(es) | TermData::Tuple(es) => es
+                "Tuple" => {
+                    let mut elems = SmallVec::<[TermId; 8]>::new();
+                    for a in arg_vec {
+                        collect_tuple_nf_elems_iir(fcu, a, &mut elems, 0);
+                    }
+                    elems
                         .into_iter()
-                        .any(|e| term_needs_drop_iir(fcu, e, depth + 1)),
-                    _ => term_needs_drop_iir(fcu, a, depth + 1),
-                }),
+                        .any(|e| term_needs_drop_iir(fcu, e, depth + 1))
+                }
                 _ => false,
             }
         }
         _ => false,
+    }
+}
+
+fn collect_tuple_nf_elems_iir(
+    fcu: &Fcu,
+    term: TermId,
+    out: &mut SmallVec<[TermId; 8]>,
+    depth: usize,
+) {
+    if depth > 16 {
+        out.push(term);
+        return;
+    }
+    match fcu.pool.view(term) {
+        TermData::ValTuple(es) | TermData::Tuple(es) => {
+            for e in es {
+                out.push(e);
+            }
+        }
+        TermData::ValListConcat { parts, .. } => {
+            for p in parts {
+                collect_tuple_nf_elems_iir(fcu, p, out, depth + 1);
+            }
+        }
+        TermData::ValNominal { fields, .. } => {
+            for f in fields {
+                collect_tuple_nf_elems_iir(fcu, f, out, depth + 1);
+            }
+        }
+        _ => out.push(term),
     }
 }

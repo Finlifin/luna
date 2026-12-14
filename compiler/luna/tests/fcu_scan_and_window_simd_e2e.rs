@@ -867,7 +867,7 @@ where
                     buf.extend_from_slice(sl)!;
                 }
                 buf.push(0x5Cu8)!;
-                let owned = unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) };
+                let owned = unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf) };
                 return CowStr<.A = A, .allocator = alloc>.from_string(owned);
             },
             .ctrl_0x { lo: _ }? or .ctrl_1x { lo: _ }? => {

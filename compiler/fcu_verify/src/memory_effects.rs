@@ -1291,7 +1291,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .locals
                 .get(idx)
                 .is_some_and(|m| type_contains_continuation(self.pt.fcu, m.ty.core, 0));
-            if (self.scheduled_drops.contains(&(exit_expr, local)) || is_cont)
+            if self.scheduled_drops.contains(&(exit_expr, local))
                 && let Some(meta) = self.body.locals.get(idx)
             {
                 let ty = meta.ty.core;
@@ -2820,6 +2820,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let mut arm_results: SmallVec<[(DepSet, SmallVec<[(bool, bool, bool); 4]>); 4]> =
                     SmallVec::new();
 
+                let scrutinee_local = if !scrutinee_is_ptr {
+                    match self.body.expr_view(value) {
+                        ExprView::Local(loc) => Some(loc),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 for arm in arms {
                     let mut arm_state = base.clone();
                     arm_state.push_scope();
@@ -2833,6 +2841,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         scrutinee_ty,
                         expr,
                     );
+                    // On a by-value match arm that either matches a fieldless variant (e.g.
+                    // `.done`, `null`) or moves every payload field into bindings (e.g.
+                    // `.waiting(k)`), the scrutinee local no longer holds any live payload to
+                    // drop at scope exit (its moved payload's provenance now lives in the arm
+                    // bindings). Wildcard/observe arms keep `local_deps[scrut_loc]` intact so
+                    // dropck still checks any unmoved payload dropped at scope exit.
+                    if let Some(scrut_loc) = scrutinee_local
+                        && pattern_consumes_or_is_unit(self.body, arm.pattern)
+                        && let Some(slot) = arm_state.local_deps.get_mut(scrut_loc.index())
+                    {
+                        slot.clear();
+                    }
                     if arm.guard.is_some() {
                         self.eval_expr(&mut arm_state, arm.guard);
                     }
@@ -3082,32 +3102,39 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 {
                     let mut loaded_deps = DepSet::new();
                     for dep in &ptr_deps {
-                        let expanded_local =
+                        let local_origin =
                             state
                                 .nodes
                                 .get(dep.node.0 as usize)
                                 .and_then(|n| match n.origin {
-                                    ResourceOrigin::Local(loc) => state
-                                        .local_deps
-                                        .get(loc.index())
-                                        .filter(|sd| !sd.is_empty()),
+                                    ResourceOrigin::Local(loc) => Some(loc),
                                     _ => None,
                                 });
-                        if let Some(slot_deps) = expanded_local {
-                            for inner in slot_deps {
-                                let mut propagated = inner.clone();
-                                let inner_is_local =
-                                    state.nodes.get(inner.node.0 as usize).is_some_and(|n| {
-                                        matches!(
-                                            n.origin,
-                                            ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)
-                                        )
-                                    });
-                                if !inner_is_local {
-                                    propagated.indirect_deref = true;
+                        if let Some(loc) = local_origin {
+                            if let Some(slot_deps) =
+                                state.local_deps.get(loc.index()).filter(|sd| !sd.is_empty())
+                            {
+                                for inner in slot_deps {
+                                    let mut propagated = inner.clone();
+                                    let inner_is_local =
+                                        state.nodes.get(inner.node.0 as usize).is_some_and(|n| {
+                                            matches!(
+                                                n.origin,
+                                                ResourceOrigin::Local(_)
+                                                    | ResourceOrigin::Temporary(_)
+                                            )
+                                        });
+                                    if dep.indirect_deref || !inner_is_local {
+                                        propagated.indirect_deref = true;
+                                    }
+                                    insert_dep(&mut loaded_deps, propagated);
                                 }
-                                insert_dep(&mut loaded_deps, propagated);
                             }
+                            // Otherwise `loc` holds no stored view provenance (for a view-carrying
+                            // parameter, `local_deps[loc]` already contains `Param(loc)`). Reading
+                            // through a pointer derived from `loc` (e.g. `loc.ref.*` or
+                            // `field_ptr(loc.ref, key).*`) cannot fabricate a pointer to `loc`'s
+                            // own stack slot unless `loc` already holds one.
                         } else {
                             let mut propagated = dep.clone();
                             propagated.indirect_deref = true;
@@ -5152,7 +5179,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             });
             // If an indirect/closure call returns a view- or closure-carrying type,
             // conservatively propagate captured and argument view provenance so a closure
-            // cannot launder a local pointer past its scope (Issue 0022).
+            // cannot launder a local pointer past its scope (Issue 0022). Refresh each
+            // carried dep's generation/epoch to the post-call state of any still-alive
+            // node since the returned value is produced *after* the call completes.
             let call_ret_ty = self.body.ty(call_expr).core;
             if type_may_carry_view(self.pt.fcu, call_ret_ty)
                 || type_may_contain_closure(self.pt.fcu, call_ret_ty, 0)
@@ -5162,6 +5191,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     union_deps(&mut ret_deps, deps);
                 }
                 for dep in &mut ret_deps {
+                    if let Some(node) = state.nodes.get(dep.node.0 as usize)
+                        && node.alive == AliveState::Alive
+                    {
+                        dep.generation = node.generation;
+                        if dep.interior_generation.is_some() {
+                            dep.interior_generation = Some(node.interior_generation);
+                        }
+                        dep.layout_epoch = node.layout_epoch;
+                    }
                     dep.indirect_deref = true;
                 }
                 return ret_deps;
@@ -8083,6 +8121,7 @@ fn type_may_carry_view_inner(
         // never carry a runtime borrowed memory view.
         TermData::Rigid { .. }
         | TermData::Bound { .. }
+        | TermData::RuntimeGlobal(_)
         | TermData::DomainMarker(_)
         | TermData::ValUnit
         | TermData::ValBool(_)
@@ -9014,6 +9053,57 @@ fn type_can_hold_pointer_or_view_inner(
     };
     visited.pop();
     res
+}
+
+/// Returns `true` iff matching a by-value scrutinee against `pat` either proves the scrutinee
+/// is in a fieldless variant (`VariantUnit`, `OptionalAbsent`) or moves every payload value out
+/// into pattern bindings without leaving an unmoved wildcard payload behind.
+fn pattern_consumes_or_is_unit(body: BodyIrRef<'_>, pat: PatId) -> bool {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return false;
+    }
+    match body.patterns.view(pat) {
+        PatView::VariantUnit { .. } | PatView::OptionalAbsent | PatView::Binding { .. } => true,
+        PatView::OptionalPresent(inner) | PatView::ErrorResult { inner, .. } => {
+            pat_moves_all_payload(body, inner)
+        }
+        PatView::Variant { fields, .. }
+        | PatView::Tuple(fields)
+        | PatView::Record { fields, .. } => {
+            !fields.is_empty() && fields.iter().all(|f| pat_moves_all_payload(body, f))
+        }
+        PatView::AnonRecord(fields) => {
+            !fields.is_empty() && fields.iter().all(|(_, f)| pat_moves_all_payload(body, f))
+        }
+        PatView::Guard { pattern, .. } | PatView::Remap { pattern, .. } => {
+            pattern_consumes_or_is_unit(body, pattern)
+        }
+        PatView::Or(alts) => {
+            !alts.is_empty() && alts.iter().all(|a| pattern_consumes_or_is_unit(body, a))
+        }
+        _ => false,
+    }
+}
+
+fn pat_moves_all_payload(body: BodyIrRef<'_>, pat: PatId) -> bool {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return false;
+    }
+    match body.patterns.view(pat) {
+        PatView::Binding { .. } | PatView::VariantUnit { .. } | PatView::OptionalAbsent => true,
+        PatView::OptionalPresent(inner)
+        | PatView::ErrorResult { inner, .. }
+        | PatView::Guard { pattern: inner, .. }
+        | PatView::Remap { pattern: inner, .. } => pat_moves_all_payload(body, inner),
+        PatView::Variant { fields, .. }
+        | PatView::Tuple(fields)
+        | PatView::Record { fields, .. } => fields.iter().all(|f| pat_moves_all_payload(body, f)),
+        PatView::AnonRecord(fields) => fields.iter().all(|(_, f)| pat_moves_all_payload(body, f)),
+        PatView::Or(alts) => {
+            !alts.is_empty() && alts.iter().all(|a| pat_moves_all_payload(body, a))
+        }
+        _ => false,
+    }
 }
 
 /// Returns `true` iff `target` of `AddressOf(target)` evaluates an rvalue temporary (such as a

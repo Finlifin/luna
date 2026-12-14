@@ -4632,6 +4632,35 @@ pub fn verify_affine_and_cleanup(
             &mut proven_linear_rigids,
         );
     }
+    // For open-instance / partially-specialized bodies, locals may carry `Rigid`
+    // parameters owned by an enclosing generic caller (e.g., `OrderedSet<K>`
+    // calling `OrderedMap<K, bool>.try_insert` with `K` proven `Copy` by
+    // `OrderedSet`). Import proven `Copy`/`Linear` bounds from each referenced
+    // rigid owner declaration too.
+    {
+        let mut extra_rigid_owners: SmallVec<[fcu::DeclId; 4]> = SmallVec::new();
+        for meta in body.locals {
+            collect_rigid_owner_decls(&pt.fcu.pool, meta.ty.core, body.header.decl, &mut extra_rigid_owners, 0);
+        }
+        for rig_owner in extra_rigid_owners {
+            if pt.fcu.decls.meta(rig_owner).is_some()
+                && let Some(sig) = provider.resolve_decl_sig(pt, rig_owner)
+            {
+                collect_copy_rigids_from_capabilities(
+                    pt,
+                    rig_owner,
+                    sig.capabilities,
+                    &mut proven_copy_rigids,
+                );
+                collect_linear_rigids_from_capabilities(
+                    pt,
+                    rig_owner,
+                    sig.capabilities,
+                    &mut proven_linear_rigids,
+                );
+            }
+        }
+    }
     let pre_range = body.contracts.preconditions;
     let pre_start = pre_range.start as usize;
     let pre_end = (pre_start + pre_range.len as usize).min(body.extra.len());
@@ -5029,6 +5058,59 @@ fn trait_implies_copy(fcu: &fcu::Fcu, trait_id: fcu::DeclId, depth: u32) -> bool
         }
     }
     false
+}
+
+fn collect_rigid_owner_decls(
+    pool: &semantic_pool::SemanticPool,
+    ty: TermId,
+    skip_owner: fcu::DeclId,
+    out: &mut SmallVec<[fcu::DeclId; 4]>,
+    depth: u32,
+) {
+    if ty.is_preinterned() || depth > 8 {
+        return;
+    }
+    match pool.view(ty) {
+        semantic_pool::TermData::Rigid { decl, .. } => {
+            let rem = decl.0 % 1024;
+            if decl.0 >= 1024 && (1..512).contains(&rem) {
+                let owner = fcu::DeclId(decl.0 / 1024);
+                if owner != skip_owner && !out.contains(&owner) {
+                    out.push(owner);
+                }
+            }
+        }
+        semantic_pool::TermData::Pointer(inner)
+        | semantic_pool::TermData::Optional(inner)
+        | semantic_pool::TermData::Lift(inner) => {
+            collect_rigid_owner_decls(pool, inner, skip_owner, out, depth + 1);
+        }
+        semantic_pool::TermData::Nominal { args, .. }
+        | semantic_pool::TermData::NormalForm { args, .. }
+        | semantic_pool::TermData::Tuple(args)
+        | semantic_pool::TermData::ValTuple(args) => {
+            for a in args {
+                collect_rigid_owner_decls(pool, a, skip_owner, out, depth + 1);
+            }
+        }
+        semantic_pool::TermData::ValNominal { fields, .. } => {
+            for f in fields {
+                collect_rigid_owner_decls(pool, f, skip_owner, out, depth + 1);
+            }
+        }
+        semantic_pool::TermData::ValListConcat { parts, .. } => {
+            for p in parts {
+                collect_rigid_owner_decls(pool, p, skip_owner, out, depth + 1);
+            }
+        }
+        semantic_pool::TermData::ErrorResult { errors, result } => {
+            collect_rigid_owner_decls(pool, result, skip_owner, out, depth + 1);
+            for e in errors {
+                collect_rigid_owner_decls(pool, e, skip_owner, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_copy_rigids_from_capabilities(

@@ -3191,10 +3191,15 @@ fn synthesize_drop_glue_unit(
                                                 let fptr_ty = fcu
                                                     .pool
                                                     .intern_term(pt.tid, &TermKey::Pointer(ft));
+                                                let fptr_env = if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some() {
+                                                    ptr_env
+                                                } else {
+                                                    fcu::RuntimeEnvId::EMPTY
+                                                };
                                                 let base_ptr = unit.push_inst(
                                                     IirOp::Local,
                                                     0,
-                                                    TypeRef::from_closed(fptr_ty),
+                                                    TypeRef::new(fptr_ty, fptr_env),
                                                     SourceRange::DUMMY,
                                                 );
                                                 stmts.push(push_drop_ptr(
@@ -3216,10 +3221,15 @@ fn synthesize_drop_glue_unit(
                                                         ptr_tr,
                                                         SourceRange::DUMMY,
                                                     );
+                                                    let fptr_env = if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some() {
+                                                        ptr_env
+                                                    } else {
+                                                        fcu::RuntimeEnvId::EMPTY
+                                                    };
                                                     let fptr = unit.push_inst(
                                                         IirOp::PtrAnonField,
                                                         body_ir::pack2(base_ptr.0, fi as u32),
-                                                        TypeRef::from_closed(fptr_ty),
+                                                        TypeRef::new(fptr_ty, fptr_env),
                                                         SourceRange::DUMMY,
                                                     );
                                                     stmts.push(push_drop_ptr(
@@ -3272,10 +3282,15 @@ fn synthesize_drop_glue_unit(
                                             ptr_tr,
                                             SourceRange::DUMMY,
                                         );
+                                        let tup_env = if max_runtime_hole_in_term(&fcu.pool, tup_term, 0).is_some() {
+                                            ptr_env
+                                        } else {
+                                            fcu::RuntimeEnvId::EMPTY
+                                        };
                                         let pay_ptr = unit.push_inst(
                                             IirOp::PtrAnonField,
                                             body_ir::pack2(bptr.0, 1),
-                                            TypeRef::from_closed(tup_ptr_ty),
+                                            TypeRef::new(tup_ptr_ty, tup_env),
                                             SourceRange::DUMMY,
                                         );
                                         let mut v_stmts = Vec::new();
@@ -3284,10 +3299,15 @@ fn synthesize_drop_glue_unit(
                                                 let fptr_ty = fcu
                                                     .pool
                                                     .intern_term(pt.tid, &TermKey::Pointer(ft));
+                                                let fptr_env = if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some() {
+                                                    ptr_env
+                                                } else {
+                                                    fcu::RuntimeEnvId::EMPTY
+                                                };
                                                 let fptr = unit.push_inst(
                                                     IirOp::PtrAnonField,
                                                     body_ir::pack2(pay_ptr.0, fi as u32),
-                                                    TypeRef::from_closed(fptr_ty),
+                                                    TypeRef::new(fptr_ty, fptr_env),
                                                     SourceRange::DUMMY,
                                                 );
                                                 v_stmts.push(push_drop_ptr(
@@ -3355,11 +3375,16 @@ fn synthesize_drop_glue_unit(
             for (i, et) in elem_vec.into_iter().enumerate().rev() {
                 if term_needs_drop_shallow(fcu, et) {
                     let eptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(et));
+                    let eptr_env = if max_runtime_hole_in_term(&fcu.pool, et, 0).is_some() {
+                        ptr_env
+                    } else {
+                        fcu::RuntimeEnvId::EMPTY
+                    };
                     let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
                     let eptr = unit.push_inst(
                         IirOp::PtrAnonField,
                         body_ir::pack2(base_ptr.0, i as u32),
-                        TypeRef::from_closed(eptr_ty),
+                        TypeRef::new(eptr_ty, eptr_env),
                         SourceRange::DUMMY,
                     );
                     stmts.push(push_drop_ptr(&mut unit, &mut extra_drops, eptr, et));
@@ -3702,20 +3727,23 @@ fn synthesize_drop_glue_unit(
                 "Tuple" => {
                     let mut elems: Vec<TermId> = Vec::new();
                     for a in arg_vec {
-                        match fcu.pool.view(a) {
-                            TermData::ValTuple(es) | TermData::Tuple(es) => elems.extend(es),
-                            _ => elems.push(a),
-                        }
+                        collect_tuple_nf_elems_driver(fcu, a, &mut elems, 0);
                     }
                     for (i, et) in elems.into_iter().enumerate().rev() {
                         if term_needs_drop_shallow(fcu, et) {
                             let eptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(et));
+                            let eptr_env =
+                                if max_runtime_hole_in_term(&fcu.pool, et, 0).is_some() {
+                                    ptr_env
+                                } else {
+                                    fcu::RuntimeEnvId::EMPTY
+                                };
                             let base_ptr =
                                 unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
                             let eptr = unit.push_inst(
                                 IirOp::PtrAnonField,
                                 body_ir::pack2(base_ptr.0, i as u32),
-                                TypeRef::from_closed(eptr_ty),
+                                TypeRef::new(eptr_ty, eptr_env),
                                 SourceRange::DUMMY,
                             );
                             stmts.push(push_drop_ptr(&mut unit, &mut extra_drops, eptr, et));
@@ -4000,16 +4028,40 @@ fn term_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
                             .first()
                             .is_some_and(|&elem| term_needs_drop_rec(fcu, elem, depth + 1))
                 }
-                "Tuple" => arg_vec.into_iter().any(|a| match fcu.pool.view(a) {
-                    TermData::ValTuple(es) | TermData::Tuple(es) => es
+                "Tuple" => {
+                    let mut elems: Vec<TermId> = Vec::new();
+                    for a in arg_vec {
+                        collect_tuple_nf_elems_driver(fcu, a, &mut elems, 0);
+                    }
+                    elems
                         .into_iter()
-                        .any(|e| term_needs_drop_rec(fcu, e, depth + 1)),
-                    _ => term_needs_drop_rec(fcu, a, depth + 1),
-                }),
+                        .any(|e| term_needs_drop_rec(fcu, e, depth + 1))
+                }
                 _ => false,
             }
         }
         _ => false,
+    }
+}
+
+fn collect_tuple_nf_elems_driver(fcu: &Fcu, term: TermId, out: &mut Vec<TermId>, depth: usize) {
+    if depth > 16 {
+        out.push(term);
+        return;
+    }
+    match fcu.pool.view(term) {
+        TermData::ValTuple(es) | TermData::Tuple(es) => out.extend(es),
+        TermData::ValListConcat { parts, .. } => {
+            for p in parts {
+                collect_tuple_nf_elems_driver(fcu, p, out, depth + 1);
+            }
+        }
+        TermData::ValNominal { fields, .. } => {
+            for f in fields {
+                collect_tuple_nf_elems_driver(fcu, f, out, depth + 1);
+            }
+        }
+        _ => out.push(term),
     }
 }
 

@@ -344,11 +344,14 @@ pub(crate) fn env(fcu: &Fcu, shape: &RuntimeEnvShape) -> Digest {
         if let Some(id) = s.global_id {
             use fcu::GlobalRuntimeOrigin::*;
             fields.push(match fcu.runtime_origins.origin(id) {
+                Some(DefaultAllocator) => {
+                    node("singleton", &[atom("std.mem.DefaultAllocator.default")])
+                }
                 Some(StaticAddr(d)) => decl_digest(fcu, d),
                 Some(ConstAddr { decl, ty }) => {
                     node("constant", &[decl_digest(fcu, decl), term(fcu, ty)])
                 }
-                _ => node(
+                None => node(
                     "singleton",
                     &[atom(
                         fcu.pool

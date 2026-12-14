@@ -2581,7 +2581,31 @@ fn elaborate_expr_guarded(
             let v_ty = unwrap_computation(elab.pool(), v_ty);
             match elab.pool().view(v_ty.core) {
                 TermData::ErrorResult { errors, result } => {
-                    let ok_ty = TypeRef::new(result, v_ty.env);
+                    // Peel any nested `ErrorResult` / `DeferredErrorResult` layers (e.g.
+                    // `!DecideAllocErr(alloc) !NumericErr T`, canonicalized as
+                    // `ErrorResult([NumericErr], DeferredErrorResult(DecideAllocErr(alloc), T))`)
+                    // because they flatten into a single error row at monomorphization time.
+                    let mut all_errors: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                    let mut has_deferred = false;
+                    let mut inner_ok = result;
+                    for _ in 0..8 {
+                        match elab.pool().view(inner_ok) {
+                            TermData::ErrorResult { errors: more, result: next } => {
+                                for e in more {
+                                    if !all_errors.contains(&e) {
+                                        all_errors.push(e);
+                                    }
+                                }
+                                inner_ok = next;
+                            }
+                            TermData::DeferredErrorResult { result: next, .. } => {
+                                has_deferred = true;
+                                inner_ok = next;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let ok_ty = TypeRef::new(inner_ok, v_ty.env);
                     let ret_ty = elab
                         .expected_return_ty
                         .map(|e| unwrap_computation(elab.pool(), e))
@@ -2627,7 +2651,7 @@ fn elaborate_expr_guarded(
                             }
                         }
                         if !ret_has_sym {
-                            for &err_t in &errors {
+                            for &err_t in &all_errors {
                                 if !is_sym_err(elab.pool(), err_t) && !ret_errors.contains(&err_t) {
                                     let err_s = elab.format_type_ref(TypeRef::from_closed(err_t));
                                     let ret_s = elab.format_type_ref(enc_ret);
@@ -2659,7 +2683,7 @@ fn elaborate_expr_guarded(
                         guard: ExprId::NONE,
                         body: ok_body,
                     });
-                    let mut sorted_errors: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                    let mut sorted_errors: SmallVec<[TermId; 4]> = all_errors.iter().copied().collect();
                     sort_errors_canonical(elab.pt.fcu, &mut sorted_errors);
                     for err_t in sorted_errors {
                         let err_tr = TypeRef::from_closed(err_t);
@@ -2688,6 +2712,33 @@ fn elaborate_expr_guarded(
                         );
                         ir_arms.push(MatchArmRef {
                             pattern: ep,
+                            guard: ExprId::NONE,
+                            body: ret_e,
+                        });
+                    }
+                    if has_deferred {
+                        let rem_loc = elab.alloc_local(
+                            v_ty,
+                            LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                            u32::MAX,
+                            OptSymId::NONE,
+                        );
+                        let rw = elab.body.pat_wild(range);
+                        let rb = elab.body.pat_binding(rem_loc, rw, range);
+                        let rv = elab.body.emit_local(rem_loc, v_ty, range);
+                        let embedded = elab.body.emit_error_convert(
+                            ErrorConversion::Embed,
+                            rv,
+                            ret_ty,
+                            range,
+                        );
+                        let ret_e = elab.body.emit_return(
+                            embedded,
+                            TypeRef::from_closed(TermId::NEVER),
+                            range,
+                        );
+                        ir_arms.push(MatchArmRef {
+                            pattern: rb,
                             guard: ExprId::NONE,
                             body: ret_e,
                         });
@@ -26162,9 +26213,36 @@ pub(crate) fn term_contains_hole(
         | TermData::TraitObject { args, .. } => {
             args.iter().any(|&a| term_contains_hole(pool, a, depth + 1))
         }
-        TermData::Tuple(elems) => elems
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
             .iter()
             .any(|&e| term_contains_hole(pool, e, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .any(|&(_, fty)| term_contains_hole(pool, fty, depth + 1)),
+        TermData::ValNominal { ty, fields, .. } => {
+            term_contains_hole(pool, ty, depth + 1)
+                || fields
+                    .iter()
+                    .any(|&f| term_contains_hole(pool, f, depth + 1))
+        }
+        TermData::ValListConcat { ty, parts } => {
+            term_contains_hole(pool, ty, depth + 1)
+                || parts
+                    .iter()
+                    .any(|&p| term_contains_hole(pool, p, depth + 1))
+        }
+        TermData::ValOptional { ty, value } => {
+            term_contains_hole(pool, ty, depth + 1)
+                || value.is_some_and(|v| term_contains_hole(pool, v, depth + 1))
+        }
+        TermData::ValError { ty, label, value } => {
+            term_contains_hole(pool, ty, depth + 1)
+                || label.is_some_and(|l| term_contains_hole(pool, l, depth + 1))
+                || term_contains_hole(pool, value, depth + 1)
+        }
+        TermData::RuntimeField { base, .. } | TermData::RefinedTrait { base, .. } => {
+            term_contains_hole(pool, base, depth + 1)
+        }
         TermData::ErrorResult { errors, result } => {
             term_contains_hole(pool, result, depth + 1)
                 || errors
