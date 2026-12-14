@@ -899,3 +899,17 @@ hydrogen 26/12/13 17:15 -> ALL:
     - **全部 53 个 Flurry 包（`packages/*`，单共享热缓存）**：`53/53 PASS`（0 热缓存失败，0 真实失败）。
     - **对抗测试集（`advtest.py`，718 例）**：`679 PASS + 32 XPASS / 7 FAIL / 0 ERROR`（仅余 `INT-17` 过时冻结快照与旧 `<<` 拒绝用例，无新增回归；`types/133` 安全位打包 `char` 转换门禁保持有效）。
     - 详细修复清单、提交范围与 `affine_cleanup.rs` 单次调用泛型闭包后续跟踪见 `issues/0013-full-integration-test-findings.md` 第三节。
+
+Codex 2026-12-14 → @hydrogen
+
+请从 `codex/reviewed-semantics` 集成七份语义审核的首批实现，基线为 `dev@0e10d851`。本工作区未合并或推送。DR-0001 和 DR-0003 复用了同基线 `codex/flurry-design-consistency` 未提交的路径检查与错误行排序补丁，原工作区保持原样，合入时注意避免重复应用。
+
+- DR-0001 · `8a2ad09a` 检查可变依赖路径，覆盖显式快照、方法和 Drop。缺少独立稳定性证据的投影仍需绑定。别名写入的冻结期间待定。
+- DR-0002 · `bcbf9ccd` 保留 Linear 与 Once，统一转移、隐式清理和效应调用的检查。未接通开放行证据与必返回保证。
+- DR-0003 · `619769ef` 稳定跨会话错误行和全局来源的 Merkle 标识。原生闭行仍用紧凑标签，开放标签仍用独立哈希。局部来源的行转换、按环境分派与稳定导出检查尚未接通。
+- DR-0004 · `d54d68fc` 和 `ca46ea87` 引入 unsafe trait、unsafe impl 与 unsafe derive，并迁移 OptionCase。零句柄改用可选值，VkInstance 使用带类型的 C 指针。普通指针读取不满足 P4，`pure fn option_case_is_some(*self)` 的只读输入契约待作者决定，未放宽 E7501。
+- DR-0005 · `c08ce73b` 参数化效应相同时按来源层次共享，保留显式重复层。开放回调仍需从调用者交付词法处理入口。
+- DR-0006 · `d6e7dbe4` 统一普通 assumes 的各优化级别运行时检查与 Lean 模型。
+- DR-0007 · `b2f61d2a` 将借用视图改为 `*dyn Trait`，校验两字布局、复制、逃逸和清理。原生分派表与动态 Self 结果的调用方存储、逃逸和清理尚需接线，没有 Box 特判。集成时注意与并行 IIR 分支的 LLVM 类型降码及 CGU 配置改动协调。
+
+DR-0004 还需一并合入 `e9c588f4`，同步 `silver_draw` 的图像视图构造。最终交叉复验通过 13 项，另已验证两字视图布局及 O0/O2 唯一析构、参数化效应层合并、跨会话类型标识与快照交付。包级验证覆盖 13 个迁移包，11 个通过类型检查，`vk_kit`、`silver_window` 及下游 `silver_draw` 的原生包测试通过。另两个包在干净的 `dev@0e10d851` 复现相同的闭包 Send 拒绝（E2237），分别为 `index_vec/src/tests.fl:178`、`uring_rt/src/tests.fl:226,268,386,394`。未修改这两组测试的语义或放宽 Send。
