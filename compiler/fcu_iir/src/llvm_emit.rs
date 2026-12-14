@@ -34,6 +34,11 @@ use crate::verify::{IirVerifyError, verify_iir_unit};
 #[path = "match_dag_emit.rs"]
 mod match_dag_emit;
 
+#[path = "bitvec_region_emit.rs"]
+mod bitvec_region_emit;
+
+pub use bitvec_region_emit::BitVecOptConfig;
+
 // ── Opaque Direct LLVM-C Handle Types ────────────────────────────────────────
 
 #[repr(transparent)]
@@ -369,6 +374,12 @@ pub trait LlvmBuilderSink {
     fn build_and(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId;
 
     fn build_or(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId;
+
+    fn build_xor(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId;
+
+    fn build_shl(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId;
+
+    fn build_lshr(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId;
 
     fn build_conv(
         &mut self,
@@ -1782,6 +1793,8 @@ pub struct IirToLlvmEmitter<'a, S: LlvmBuilderSink> {
     type_cache: FxHashMap<TermId, LlvmTypeId>,
     fn_cache: FxHashMap<String, LlvmFnId>,
     block_counter: u32,
+    bitvec_opt_config: BitVecOptConfig,
+    bitvec_cache: bitvec_opt::SynthesisCache,
 }
 
 impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
@@ -1792,7 +1805,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             type_cache: FxHashMap::default(),
             fn_cache: FxHashMap::default(),
             block_counter: 0,
+            bitvec_opt_config: BitVecOptConfig::default(),
+            bitvec_cache: bitvec_opt::SynthesisCache::new(),
         }
+    }
+
+    pub fn with_bitvec_opt_config(mut self, config: BitVecOptConfig) -> Self {
+        self.bitvec_opt_config = config;
+        self
     }
 
     /// Emit a complete [`CguDescriptor`] into the sink and materialize its `.flobj` or `.flbc`
@@ -2026,10 +2046,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let may_direct_abort_unwind =
             self.sink.supports_direct_effect_dispatch() && unit.may_direct_effect_abort(self.fcu);
 
+        let immutable_locals = bitvec_region_emit::compute_immutable_locals(unit);
+
         let mut fn_ctx = FnEmitCtx {
             func,
             unit,
             local_slots,
+            immutable_locals: immutable_locals.clone(),
+            skip_bitvec_opt_id: None,
             loop_targets: FxHashMap::default(),
             current_bb: entry_bb,
             terminated: false,
@@ -2212,6 +2236,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     func: cl_fn,
                     unit,
                     local_slots: cl_slots,
+                    immutable_locals: immutable_locals.clone(),
+                    skip_bitvec_opt_id: None,
                     loop_targets: FxHashMap::default(),
                     current_bb: cl_entry,
                     terminated: false,
@@ -2412,6 +2438,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     func: hdl_fn,
                     unit,
                     local_slots: hdl_slots,
+                    immutable_locals: immutable_locals.clone(),
+                    skip_bitvec_opt_id: None,
                     loop_targets: FxHashMap::default(),
                     current_bb: hdl_entry,
                     terminated: false,
@@ -2661,6 +2689,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     func: body_fn,
                     unit,
                     local_slots: body_slots,
+                    immutable_locals: immutable_locals.clone(),
+                    skip_bitvec_opt_id: None,
                     loop_targets: FxHashMap::default(),
                     current_bb: body_entry,
                     terminated: false,
@@ -2832,6 +2862,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     func: hdl_fn,
                     unit,
                     local_slots: hdl_slots,
+                    immutable_locals: immutable_locals.clone(),
+                    skip_bitvec_opt_id: None,
                     loop_targets: FxHashMap::default(),
                     current_bb: hdl_entry,
                     terminated: false,
@@ -5513,8 +5545,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         return Ok(acc);
                     }
                 }
+                let items_vec: smallvec::SmallVec<[IirId; 8]> = items.into_iter().collect();
+                if let Some(opt_agg) =
+                    self.try_emit_multi_output_bitvec_tuple(ctx, &items_vec, inst_ty)?
+                {
+                    return Ok(opt_agg);
+                }
                 let mut agg = self.sink.const_undef(inst_ty);
-                for (fi, item) in items.into_iter().enumerate() {
+                for (fi, item) in items_vec.into_iter().enumerate() {
                     let v = self.emit_inst(ctx, item)?;
                     agg = self.sink.build_insert_value(agg, v, fi as u32, "agg_ins");
                 }
@@ -6030,11 +6068,25 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(self.sink.build_icmp(pred, l, r, "cmp"))
             }
             IirInstView::BitEq(l, r) => {
+                if let Some(opt_v) = self.try_emit_bitvec_region(ctx, id, inst_ty)? {
+                    return Ok(opt_v);
+                }
+                let prev_skip = ctx.skip_bitvec_opt_id.replace(id);
                 let lv = self.emit_inst(ctx, l)?;
                 let rv = self.emit_inst(ctx, r)?;
+                ctx.skip_bitvec_opt_id = prev_skip;
                 Ok(self.sink.build_icmp(LlvmCmpPred::Eq, lv, rv, "biteq"))
             }
             IirInstView::Not(e) => {
+                if matches!(
+                    self.fcu
+                        .pool
+                        .view(unwrap_value_term(self.fcu, inst_ty_term)),
+                    TermData::Primitive(Primitive::BitVec(_))
+                ) && let Some(opt_v) = self.try_emit_bitvec_region(ctx, id, inst_ty)?
+                {
+                    return Ok(opt_v);
+                }
                 let v = self.emit_inst(ctx, e)?;
                 Ok(self.sink.build_not(v, "not"))
             }
@@ -6064,6 +6116,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     ctx.current_bb = merge_bb;
                     ctx.terminated = false;
                     return Ok(self.sink.build_phi(inst_ty, &incoming, "and_res"));
+                }
+                if let Some(opt_v) = self.try_emit_bitvec_region(ctx, id, inst_ty)? {
+                    return Ok(opt_v);
                 }
                 let lv = self.emit_inst(ctx, l)?;
                 let rv = self.emit_inst(ctx, r)?;
@@ -6096,11 +6151,26 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     ctx.terminated = false;
                     return Ok(self.sink.build_phi(inst_ty, &incoming, "or_res"));
                 }
+                if let Some(opt_v) = self.try_emit_bitvec_region(ctx, id, inst_ty)? {
+                    return Ok(opt_v);
+                }
                 let lv = self.emit_inst(ctx, l)?;
                 let rv = self.emit_inst(ctx, r)?;
                 Ok(self.sink.build_or(lv, rv, "or"))
             }
             IirInstView::UnaryConv { op, operand } => {
+                if matches!(op, UnaryConvOp::PrimitiveConvert | UnaryConvOp::BitConvert)
+                    && matches!(
+                        self.fcu.pool.view(unwrap_value_term(
+                            self.fcu,
+                            ctx.unit.tys[operand.index()].core
+                        )),
+                        TermData::Primitive(semantic_pool::Primitive::BitVec(_))
+                    )
+                    && let Some(opt_v) = self.try_emit_bitvec_region(ctx, id, inst_ty)?
+                {
+                    return Ok(opt_v);
+                }
                 let v = self.emit_inst(ctx, operand)?;
                 let src_core = ctx.unit.tys[operand.index()].core;
                 let is_float = |t: TermId| {
@@ -6193,25 +6263,33 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(self.sink.build_bit_extract_dyn(v, i, inst_ty, "bitidx"))
             }
             IirInstView::BitConcat(l, r) => {
+                if let Some(opt_v) = self.try_emit_bitvec_region(ctx, id, inst_ty)? {
+                    return Ok(opt_v);
+                }
                 let lv = self.emit_inst(ctx, l)?;
                 let rv = self.emit_inst(ctx, r)?;
                 Ok(self.sink.build_bit_concat(lv, rv, "bitcat"))
             }
             IirInstView::BitSlice { value, start, end } => {
-                let v = self.emit_inst(ctx, value)?;
                 let val_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core);
                 if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
                     self.fcu.pool.view(val_ty_term)
                     && (start > end || end > w)
                 {
+                    let _v = self.emit_inst(ctx, value)?;
                     self.sink.build_trap();
                     self.sink.build_unreachable();
                     ctx.terminated = true;
                     return Ok(self.sink.const_undef(inst_ty));
                 }
                 if start == end {
+                    let _v = self.emit_inst(ctx, value)?;
                     return Ok(self.sink.const_int(inst_ty, 0, false));
                 }
+                if let Some(opt_v) = self.try_emit_bitvec_region(ctx, id, inst_ty)? {
+                    return Ok(opt_v);
+                }
+                let v = self.emit_inst(ctx, value)?;
                 Ok(self
                     .sink
                     .build_bit_extract(v, start, end - start, "bitslice"))
@@ -11616,6 +11694,8 @@ struct FnEmitCtx<'a> {
     func: LlvmFnId,
     unit: &'a IirUnit,
     local_slots: Vec<LlvmValId>,
+    immutable_locals: bitvec_region_emit::ImmutableLocalInfo,
+    skip_bitvec_opt_id: Option<IirId>,
     loop_targets: FxHashMap<LocalIdx, (LlvmBlockId, LlvmBlockId)>,
     current_bb: LlvmBlockId,
     terminated: bool,
@@ -11697,6 +11777,9 @@ pub enum RecordedOp {
     Not(LlvmValId),
     And(LlvmValId, LlvmValId),
     Or(LlvmValId, LlvmValId),
+    Xor(LlvmValId, LlvmValId),
+    Shl(LlvmValId, LlvmValId),
+    Lshr(LlvmValId, LlvmValId),
     Conv(UnaryConvOp, LlvmValId, LlvmTypeId),
     BitExtract {
         start: u32,
@@ -12049,6 +12132,21 @@ impl LlvmBuilderSink for RecordingLlvmSink {
 
     fn build_or(&mut self, lhs: LlvmValId, rhs: LlvmValId, _name: &str) -> LlvmValId {
         self.push_op(RecordedOp::Or(lhs, rhs));
+        self.fresh_val()
+    }
+
+    fn build_xor(&mut self, lhs: LlvmValId, rhs: LlvmValId, _name: &str) -> LlvmValId {
+        self.push_op(RecordedOp::Xor(lhs, rhs));
+        self.fresh_val()
+    }
+
+    fn build_shl(&mut self, lhs: LlvmValId, rhs: LlvmValId, _name: &str) -> LlvmValId {
+        self.push_op(RecordedOp::Shl(lhs, rhs));
+        self.fresh_val()
+    }
+
+    fn build_lshr(&mut self, lhs: LlvmValId, rhs: LlvmValId, _name: &str) -> LlvmValId {
+        self.push_op(RecordedOp::Lshr(lhs, rhs));
         self.fresh_val()
     }
 

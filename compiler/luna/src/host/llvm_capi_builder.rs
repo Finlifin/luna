@@ -4159,6 +4159,40 @@ mod imp {
             self.push_val(res)
         }
 
+        fn build_xor(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let l = self.get_val(lhs);
+            let r = self.get_val(rhs);
+            let c_name = Self::to_cstring(name);
+            let res = unsafe { (self.engine.sym.build_xor)(active.builder, l, r, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn build_shl(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let l = self.get_val(lhs);
+            let r = self.get_val(rhs);
+            let c_name = Self::to_cstring(name);
+            let res = unsafe { (self.engine.sym.build_shl)(active.builder, l, r, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn build_lshr(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let l = self.get_val(lhs);
+            let r = self.get_val(rhs);
+            let c_name = Self::to_cstring(name);
+            let res =
+                unsafe { (self.engine.sym.build_lshr)(active.builder, l, r, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
         fn build_conv(
             &mut self,
             op: UnaryConvOp,
@@ -7140,6 +7174,18 @@ mod imp {
         }
 
         fn build_or(&mut self, _lhs: LlvmValId, _rhs: LlvmValId, _name: &str) -> LlvmValId {
+            LlvmValId(0)
+        }
+
+        fn build_xor(&mut self, _lhs: LlvmValId, _rhs: LlvmValId, _name: &str) -> LlvmValId {
+            LlvmValId(0)
+        }
+
+        fn build_shl(&mut self, _lhs: LlvmValId, _rhs: LlvmValId, _name: &str) -> LlvmValId {
+            LlvmValId(0)
+        }
+
+        fn build_lshr(&mut self, _lhs: LlvmValId, _rhs: LlvmValId, _name: &str) -> LlvmValId {
             LlvmValId(0)
         }
 

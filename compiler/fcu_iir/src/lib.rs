@@ -22,6 +22,7 @@ pub mod verify;
 
 // ── Top-Level Canonical Re-Exports ───────────────────────────────────────────
 
+pub use bitvec_opt::{Budget as BitVecOptBudget, TargetProfile as BitVecTargetProfile};
 pub use cgu::{
     COMPILER_CODEGEN_ABI_VERSION, CguArtifactKind, CguCacheKey, CguDescriptor, CguDiskCache,
     CguKind, CguPlan, CguPlannerConfig, ExternalSymbolAbi, LtoMode, OptimizationLevel,
@@ -32,10 +33,10 @@ pub use inline_effects::{
     InlineEffectsStats, optimize_inline_effects, populate_callee_effect_rows,
 };
 pub use llvm_emit::{
-    EmitError, IirToLlvmEmitter, LlvmBlockId, LlvmBuilderSink, LlvmCmpPred, LlvmFnAttr, LlvmFnId,
-    LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId, LlvmTypeParamAttr, LlvmValId,
-    PhysicalLlvmType, RecordedFn, RecordedOp, RecordingLlvmSink, lower_term_to_physical_type,
-    physical_type_size_align,
+    BitVecOptConfig, EmitError, IirToLlvmEmitter, LlvmBlockId, LlvmBuilderSink, LlvmCmpPred,
+    LlvmFnAttr, LlvmFnId, LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId,
+    LlvmTypeParamAttr, LlvmValId, PhysicalLlvmType, RecordedFn, RecordedOp, RecordingLlvmSink,
+    lower_term_to_physical_type, physical_type_size_align,
 };
 pub use lower::{FcuLayoutWorld, lower_mono_unit, lower_mono_unit_with_shape};
 pub use mono::{

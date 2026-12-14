@@ -756,14 +756,49 @@ fn simplify_once(region: &Region) -> Result<(Region, Vec<RewriteStep>), IrError>
                                 });
                                 res
                             } else {
-                                builder.intern(
-                                    Node::Extract {
-                                        input: m_in,
-                                        start: ExtractStart::Const(*lo),
-                                        width: *width,
+                                // Slice crosses the `Concat(hi, c_lo)` boundary (`lo < w_lo < end`):
+                                // mechanically split into minimal slices on `hi` and `c_lo`.
+                                let lo_w = w_lo - *lo;
+                                let hi_w = end - w_lo;
+                                let w_hi = builder.width(hi);
+                                let lo_part = if *lo == 0 && lo_w == w_lo {
+                                    c_lo
+                                } else {
+                                    builder.intern(
+                                        Node::Extract {
+                                            input: c_lo,
+                                            start: ExtractStart::Const(*lo),
+                                            width: lo_w,
+                                        },
+                                        lo_w,
+                                    )
+                                };
+                                let hi_part = if hi_w == w_hi {
+                                    hi
+                                } else {
+                                    builder.intern(
+                                        Node::Extract {
+                                            input: hi,
+                                            start: ExtractStart::Const(0),
+                                            width: hi_w,
+                                        },
+                                        hi_w,
+                                    )
+                                };
+                                let res = builder.intern(Node::Concat(hi_part, lo_part), *width);
+                                steps.push(RewriteStep {
+                                    rule: "concat-extract-split",
+                                    original_node: orig_id,
+                                    rewritten_node: res,
+                                    justification: Justification::Axiom {
+                                        rule: "concat-extract-split",
+                                        theorem: "(a ++ b)[lo..hi] = a[0..hi-wb] ++ b[lo..wb]",
+                                        detail: format!(
+                                            "split cross-boundary slice [{lo}..{end}) at {w_lo}"
+                                        ),
                                     },
-                                    *width,
-                                )
+                                });
+                                res
                             }
                         } else if let Node::ZeroExtend { input: inner, .. } =
                             builder.node(m_in).clone()
@@ -812,14 +847,41 @@ fn simplify_once(region: &Region) -> Result<(Region, Vec<RewriteStep>), IrError>
                                 });
                                 res
                             } else {
-                                builder.intern(
-                                    Node::Extract {
-                                        input: m_in,
-                                        start: ExtractStart::Const(*lo),
+                                // Slice crosses the `ZeroExtend(inner, _)` boundary (`lo < inner_w < end`):
+                                // extract only the live portion of `inner` and zero-extend to `*width`.
+                                let live_w = inner_w - *lo;
+                                let live_part = if *lo == 0 && live_w == inner_w {
+                                    inner
+                                } else {
+                                    builder.intern(
+                                        Node::Extract {
+                                            input: inner,
+                                            start: ExtractStart::Const(*lo),
+                                            width: live_w,
+                                        },
+                                        live_w,
+                                    )
+                                };
+                                let res = builder.intern(
+                                    Node::ZeroExtend {
+                                        input: live_part,
                                         width: *width,
                                     },
                                     *width,
-                                )
+                                );
+                                steps.push(RewriteStep {
+                                    rule: "zext-extract-split",
+                                    original_node: orig_id,
+                                    rewritten_node: res,
+                                    justification: Justification::Axiom {
+                                        rule: "zext-extract-split",
+                                        theorem: "zext(x)[lo..hi] = zext(x[lo..wx], hi-lo)",
+                                        detail: format!(
+                                            "split cross-boundary zero-extend slice [{lo}..{end}) at {inner_w}"
+                                        ),
+                                    },
+                                });
+                                res
                             }
                         } else {
                             builder.intern(

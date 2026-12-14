@@ -2379,3 +2379,694 @@ fn pattern_cost(kind: &PatternKind, width: u32, model: &CostModel) -> u64 {
         PatternKind::ShlConst { .. } | PatternKind::LshrConst { .. } => model.shift_cost * scale,
     }
 }
+
+// ============================================================================
+// Mechanical (Stage-1 Deterministic) & Multi-Output BitVec Optimization
+// ============================================================================
+
+/// Multi-output pure finite-DAG BitVec region sharing inputs, domain constraints,
+/// and behavior boundary across multiple output roots (e.g., flag + payload, or
+/// multi-byte UTF-8 encoding outputs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiOutputRegion {
+    pub inputs: BTreeMap<InputIdentity, u32>,
+    pub domain: DomainConstraint,
+    pub nodes: Vec<Node>,
+    pub outputs: Vec<(NodeId, crate::ir::OutputKind)>,
+    pub boundary: BehaviorBoundary,
+}
+
+/// Verified multi-output SSA target program with cross-output CSE.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiOutputTargetProgram {
+    pub profile: TargetProfile,
+    pub declared_inputs: BTreeMap<InputIdentity, u32>,
+    pub domain: DomainConstraint,
+    pub boundary: BehaviorBoundary,
+    pub instructions: Vec<TargetInst>,
+    pub roots: Vec<(TargetReg, u32)>,
+    pub justifications: Vec<Justification>,
+}
+
+/// Mechanical target-op cost used to rank deterministic Stage-1 candidates
+/// (reflecting real LLVM lowering cost where odd-width `Concat` expands to
+/// `zext` + `shl` + `zext` + `or`).
+fn mechanical_program_cost(prog: &TargetProgram, model: &CostModel) -> u64 {
+    prog.instructions
+        .iter()
+        .map(|inst| {
+            let scale = inst.width.div_ceil(64).max(1) as u64;
+            match &inst.op {
+                TargetOp::Concat { .. } => {
+                    (2 * model.zext_cost + model.shift_cost + model.bitwise_cost) * scale
+                }
+                _ => model.op_cost(&inst.op, inst.width),
+            }
+        })
+        .sum()
+}
+
+/// Runs strictly the deterministic **mechanical** BitVec optimization pipeline
+/// (zero-width elimination, verified algebraic & bit-origin simplification,
+/// target-profile idiom selection, balanced flat shift-or assembly, and bounded
+/// CDCL SAT verification with caching) — without enumerative CEGIS search.
+///
+/// Always falls back cleanly to `BaselineFallback` when SAT hits `Unknown(Budget)`
+/// or when no verified candidate improves over the unoptimized lowering.
+pub fn synthesize_mechanical_with_budget(
+    region: &Region,
+    profile: TargetProfile,
+    cost_model: CostModel,
+    mut budget: Budget,
+    cache: &mut SynthesisCache,
+) -> Result<SynthesisOutcome, SynthError> {
+    region.validate()?;
+    let zw = eliminate_zero_width(region)?;
+    let zw_region = zw.region;
+    let baseline = lower_to_baseline(&zw_region, 64)?;
+    let baseline_cost = baseline.cost();
+
+    let (canon_region, canon_to_orig) = zw_region.canonicalize_with_map()?;
+    let cache_key = CacheKey::from_canonical(canon_region.clone(), profile, cost_model);
+
+    if let Some(cached) = cache.get(&cache_key) {
+        let rebound = cached.canonical_program.rebind(&canon_to_orig, &zw_region);
+        return Ok(SynthesisOutcome {
+            implementation: ChosenImplementation::Target(rebound),
+            cost: cached.cost,
+            status: ProofStatus::Verified(cached.certificate.clone()),
+            stats: SynthesisStats {
+                candidates_considered: 0,
+                counterexamples_pruned: 0,
+                smt_queries: 0,
+                cache_hit: true,
+            },
+        });
+    }
+
+    let mut stats = SynthesisStats::default();
+    let simplified = simplify_region(&zw_region)?;
+    let unopt_target = lower_region_to_target(&zw_region, &[], profile, &cost_model)?;
+    let unopt_mech_cost = mechanical_program_cost(&unopt_target, &cost_model);
+
+    let mut candidates: Vec<TargetProgram> = Vec::with_capacity(4);
+    let plain = lower_region_to_target(&simplified.region, &[], profile, &cost_model)?;
+    candidates.push(plain);
+    if !simplified.patterns.is_empty() {
+        candidates.push(lower_region_to_target(
+            &simplified.region,
+            &simplified.patterns,
+            profile,
+            &cost_model,
+        )?);
+    }
+    if let Some(flat) = lower_flat_concat_candidate(
+        &simplified.region,
+        &simplified.patterns,
+        profile,
+        &cost_model,
+    )? {
+        candidates.push(flat);
+    }
+
+    // Deduplicate identical candidates and sort cheapest-first by mechanical cost.
+    candidates.sort_by_key(|c| mechanical_program_cost(c, &cost_model));
+    candidates.dedup_by(|a, b| a.instructions == b.instructions && a.root == b.root);
+
+    let mut best_target: Option<(TargetProgram, ProofCertificate, u64)> = None;
+    let mut best_mech_cost = unopt_mech_cost;
+    let mut hit_unknown: Option<Budget> = None;
+    let simplified_changed = !simplified.steps.is_empty() || !simplified.patterns.is_empty();
+
+    for cand in candidates {
+        if !cand.is_legal_for_profile() {
+            continue;
+        }
+        let cand_mech_cost = mechanical_program_cost(&cand, &cost_model);
+        // Accept strictly cheaper candidates, or equal-cost simplified/pattern-matched
+        // rewrites (e.g. `Concat` flattened to `ZeroExtend`/`Shl`/`Or` or `And`/`Or` folded).
+        let worth_verifying = cand_mech_cost < best_mech_cost
+            || (best_target.is_none() && simplified_changed && cand_mech_cost <= best_mech_cost);
+        if !worth_verifying {
+            continue;
+        }
+        stats.candidates_considered += 1;
+        stats.smt_queries += 1;
+        match verify_target_program(&zw_region, &cand, &mut budget)? {
+            ProofOutcome::Equivalent(cert) => {
+                best_mech_cost = cand_mech_cost;
+                best_target = Some((cand, cert, cand_mech_cost));
+            }
+            ProofOutcome::Counterexample(_) => {}
+            ProofOutcome::Unknown(b) => {
+                hit_unknown = Some(b);
+                break;
+            }
+        }
+    }
+
+    if let Some((winning_prog, cert, winning_cost)) = best_target {
+        let orig_to_canon: BTreeMap<InputIdentity, InputIdentity> = canon_to_orig
+            .iter()
+            .map(|(canon_id, orig_id)| (orig_id.clone(), canon_id.clone()))
+            .collect();
+        let canonical_program = winning_prog.rebind(&orig_to_canon, &canon_region.region);
+        cache.insert(
+            cache_key,
+            CachedEntry {
+                canonical_program,
+                certificate: cert.clone(),
+                cost: winning_cost,
+            },
+        );
+        return Ok(SynthesisOutcome {
+            implementation: ChosenImplementation::Target(winning_prog),
+            cost: winning_cost,
+            status: ProofStatus::Verified(cert),
+            stats,
+        });
+    }
+
+    let reason = match hit_unknown {
+        Some(b) => FallbackReason::SolverUnknown(b),
+        None => FallbackReason::NoCheaperVerifiedCandidate,
+    };
+    Ok(SynthesisOutcome {
+        implementation: ChosenImplementation::Baseline(baseline),
+        cost: baseline_cost,
+        status: ProofStatus::BaselineFallback(reason),
+        stats,
+    })
+}
+
+/// Mechanically flattens a `Concat` / `ZeroExtend(Concat(...))` root of total width
+/// `1..=128` into a single merged constant (if any constant bits are set) plus direct
+/// final-width `ZeroExtend` + `ShlConst` + balanced binary `Or` tree.
+///
+/// Eliminates intermediate odd-width `Concat`s (e.g. `i4 -> i8 -> i12 -> i16 -> i32`
+/// in `parse_hex4_bytes`, or `i3 ++ i6 ++ i6 ++ i6 -> i21 -> i32` in UTF-8 decoding).
+fn lower_flat_concat_candidate(
+    region: &Region,
+    patterns: &[RecognizedPattern],
+    profile: TargetProfile,
+    model: &CostModel,
+) -> Result<Option<TargetProgram>, IrError> {
+    let widths = region.node_widths()?;
+    let root_w = widths[region.root.0];
+    if root_w == 0 || root_w > 128 {
+        return Ok(None);
+    }
+    // Only flatten roots that actually contain at least one `Concat` at the top spine.
+    let mut flat_segments: Vec<(u32, NodeId)> = Vec::new();
+    let mut const_bits: Vec<bool> = vec![false; root_w as usize];
+    let mut has_const_bits = false;
+    let mut concat_count = 0usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_flat(
+        nodes: &[Node],
+        widths: &[u32],
+        id: NodeId,
+        offset: u32,
+        const_bits: &mut [bool],
+        has_const_bits: &mut bool,
+        concat_count: &mut usize,
+        out: &mut Vec<(u32, NodeId)>,
+    ) {
+        match &nodes[id.0] {
+            Node::Concat(hi, lo) => {
+                *concat_count += 1;
+                let lo_w = widths[lo.0];
+                collect_flat(
+                    nodes,
+                    widths,
+                    *lo,
+                    offset,
+                    const_bits,
+                    has_const_bits,
+                    concat_count,
+                    out,
+                );
+                collect_flat(
+                    nodes,
+                    widths,
+                    *hi,
+                    offset + lo_w,
+                    const_bits,
+                    has_const_bits,
+                    concat_count,
+                    out,
+                );
+            }
+            Node::ZeroExtend { input, .. } => {
+                collect_flat(
+                    nodes,
+                    widths,
+                    *input,
+                    offset,
+                    const_bits,
+                    has_const_bits,
+                    concat_count,
+                    out,
+                );
+            }
+            Node::Constant { width, bits } => {
+                for i in 0..*width {
+                    if bits.bit(i).unwrap_or(false) {
+                        const_bits[(offset + i) as usize] = true;
+                        *has_const_bits = true;
+                    }
+                }
+            }
+            _ => {
+                if widths[id.0] > 0 {
+                    out.push((offset, id));
+                }
+            }
+        }
+    }
+
+    collect_flat(
+        &region.nodes,
+        &widths,
+        region.root,
+        0,
+        &mut const_bits,
+        &mut has_const_bits,
+        &mut concat_count,
+        &mut flat_segments,
+    );
+
+    if concat_count == 0 {
+        return Ok(None);
+    }
+
+    let const_acc = BitValue::from_bits_lsb(&const_bits);
+
+    let mut best_pattern: BTreeMap<NodeId, &RecognizedPattern> = BTreeMap::new();
+    for pat in patterns {
+        if !pattern_supported_by_profile(&pat.kind, profile) {
+            continue;
+        }
+        let replace = match best_pattern.get(&pat.node) {
+            None => true,
+            Some(prev) => {
+                pattern_cost(&pat.kind, widths[pat.node.0], model)
+                    < pattern_cost(&prev.kind, widths[pat.node.0], model)
+            }
+        };
+        if replace {
+            best_pattern.insert(pat.node, pat);
+        }
+    }
+
+    let mut insts = Vec::new();
+    let mut node_to_reg: Vec<Option<TargetReg>> = vec![None; region.nodes.len()];
+    let mut justifications = Vec::new();
+    let mut terms: Vec<TargetReg> = Vec::with_capacity(flat_segments.len() + 1);
+
+    if has_const_bits {
+        let reg = TargetReg(insts.len());
+        insts.push(TargetInst {
+            dst: reg,
+            width: root_w,
+            op: TargetOp::Const {
+                width: root_w,
+                bits: const_acc,
+            },
+        });
+        terms.push(reg);
+    }
+
+    for (offset, seg_node) in flat_segments {
+        let seg_w = widths[seg_node.0];
+        let mut reg = emit_node_to_target(
+            region,
+            &widths,
+            seg_node,
+            &best_pattern,
+            &mut node_to_reg,
+            &mut insts,
+            &mut justifications,
+        );
+        if seg_w < root_w {
+            let zext_reg = TargetReg(insts.len());
+            insts.push(TargetInst {
+                dst: zext_reg,
+                width: root_w,
+                op: TargetOp::ZeroExtend {
+                    input: reg,
+                    target_width: root_w,
+                },
+            });
+            reg = zext_reg;
+        }
+        if offset > 0 {
+            let shl_reg = TargetReg(insts.len());
+            insts.push(TargetInst {
+                dst: shl_reg,
+                width: root_w,
+                op: TargetOp::ShlConst {
+                    input: reg,
+                    width: root_w,
+                    amount: offset,
+                },
+            });
+            reg = shl_reg;
+        }
+        terms.push(reg);
+    }
+
+    let root_reg = if terms.is_empty() {
+        let reg = TargetReg(insts.len());
+        insts.push(TargetInst {
+            dst: reg,
+            width: root_w,
+            op: TargetOp::Const {
+                width: root_w,
+                bits: BitValue::zeros(root_w),
+            },
+        });
+        reg
+    } else {
+        // Combine terms in a balanced binary OR tree to minimize critical-path depth.
+        let mut cur = terms;
+        while cur.len() > 1 {
+            let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+            let mut i = 0;
+            while i + 1 < cur.len() {
+                let reg = TargetReg(insts.len());
+                insts.push(TargetInst {
+                    dst: reg,
+                    width: root_w,
+                    op: TargetOp::Or {
+                        width: root_w,
+                        lhs: cur[i],
+                        rhs: cur[i + 1],
+                    },
+                });
+                next.push(reg);
+                i += 2;
+            }
+            if i < cur.len() {
+                next.push(cur[i]);
+            }
+            cur = next;
+        }
+        cur[0]
+    };
+
+    justifications.push(Justification::Axiom {
+        rule: "flat-wide-concat-assembly",
+        theorem: "zext(s_k ++ ... ++ s_0, W) = |_{i} (zext(s_i, W) << off_i)",
+        detail: format!("flattened {concat_count} concat(s) directly at width {root_w}"),
+    });
+
+    Ok(Some(TargetProgram {
+        profile,
+        declared_inputs: region.inputs.clone(),
+        domain: region.domain.clone(),
+        boundary: region.boundary.clone(),
+        instructions: insts,
+        root: root_reg,
+        output_width: root_w,
+        justifications,
+    }))
+}
+
+/// Optimizes and formally verifies a [`MultiOutputRegion`] mechanically, deduplicating
+/// shared pure SSA instructions across all verified output programs via value numbering.
+///
+/// Returns `Ok(None)` (triggering clean fallback) if any output hits `Unknown(Budget)`
+/// or cannot be lowered to a verified target program.
+pub fn synthesize_multi_output_mechanical(
+    multi: &MultiOutputRegion,
+    profile: TargetProfile,
+    cost_model: CostModel,
+    budget: Budget,
+    cache: &mut SynthesisCache,
+) -> Result<Option<MultiOutputTargetProgram>, SynthError> {
+    if multi.outputs.is_empty() {
+        return Ok(None);
+    }
+
+    let mut per_out_progs: Vec<TargetProgram> = Vec::with_capacity(multi.outputs.len());
+    let mut justifications = Vec::new();
+    let mut any_improved = false;
+
+    for &(out_node, out_kind) in &multi.outputs {
+        let single_region = crate::zero_width::compact_reachable(
+            &multi.inputs,
+            &multi.domain,
+            &multi.nodes,
+            out_node,
+            out_kind,
+            multi.boundary.clone(),
+        )?;
+        let outcome =
+            synthesize_mechanical_with_budget(&single_region, profile, cost_model, budget, cache)?;
+        match outcome.implementation {
+            ChosenImplementation::Target(tp) => {
+                any_improved = true;
+                justifications.extend(tp.justifications.iter().cloned());
+                per_out_progs.push(tp);
+            }
+            ChosenImplementation::Baseline(_) => {
+                // If budget was exhausted on any output, abort cleanly so caller falls back.
+                if matches!(
+                    outcome.status,
+                    ProofStatus::BaselineFallback(FallbackReason::SolverUnknown(_))
+                ) {
+                    return Ok(None);
+                }
+                // Otherwise lower this unchanged output cleanly so other outputs can still share CSE.
+                let zw = eliminate_zero_width(&single_region)?;
+                let plain = lower_region_to_target(&zw.region, &[], profile, &cost_model)?;
+                per_out_progs.push(plain);
+            }
+        }
+    }
+
+    // Merge all verified output programs with pure SSA CSE so shared extracts/inputs/consts emit once.
+    let mut merged_insts: Vec<TargetInst> = Vec::new();
+    let mut cse: Vec<(u32, TargetOp, TargetReg)> = Vec::new();
+    let mut roots: Vec<(TargetReg, u32)> = Vec::with_capacity(per_out_progs.len());
+    let mut total_before = 0usize;
+
+    for prog in &per_out_progs {
+        total_before += prog.instructions.len();
+        let mut remap: Vec<TargetReg> = Vec::with_capacity(prog.instructions.len());
+        for inst in &prog.instructions {
+            let remapped_op = remap_target_op(&inst.op, &remap);
+            if let Some(&(_, _, existing)) = cse
+                .iter()
+                .find(|(w, op, _)| *w == inst.width && *op == remapped_op)
+            {
+                remap.push(existing);
+            } else {
+                let dst = TargetReg(merged_insts.len());
+                merged_insts.push(TargetInst {
+                    dst,
+                    width: inst.width,
+                    op: remapped_op.clone(),
+                });
+                cse.push((inst.width, remapped_op, dst));
+                remap.push(dst);
+            }
+        }
+        roots.push((remap[prog.root.0], prog.output_width));
+    }
+
+    let cse_saved = merged_insts.len() < total_before;
+    if !any_improved && !cse_saved {
+        return Ok(None);
+    }
+
+    Ok(Some(MultiOutputTargetProgram {
+        profile,
+        declared_inputs: multi.inputs.clone(),
+        domain: multi.domain.clone(),
+        boundary: multi.boundary.clone(),
+        instructions: merged_insts,
+        roots,
+        justifications,
+    }))
+}
+
+fn remap_target_op(op: &TargetOp, remap: &[TargetReg]) -> TargetOp {
+    let r = |reg: &TargetReg| remap[reg.0];
+    match op {
+        TargetOp::ZeroWidthEmpty { width } => TargetOp::ZeroWidthEmpty { width: *width },
+        TargetOp::Const { width, bits } => TargetOp::Const {
+            width: *width,
+            bits: bits.clone(),
+        },
+        TargetOp::Input { width, identity } => TargetOp::Input {
+            width: *width,
+            identity: identity.clone(),
+        },
+        TargetOp::Copy { width, src } => TargetOp::Copy {
+            width: *width,
+            src: r(src),
+        },
+        TargetOp::And { width, lhs, rhs } => TargetOp::And {
+            width: *width,
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        TargetOp::Or { width, lhs, rhs } => TargetOp::Or {
+            width: *width,
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        TargetOp::Xor { width, lhs, rhs } => TargetOp::Xor {
+            width: *width,
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        TargetOp::Not { width, src } => TargetOp::Not {
+            width: *width,
+            src: r(src),
+        },
+        TargetOp::AndNot {
+            width,
+            lhs,
+            inverted,
+        } => TargetOp::AndNot {
+            width: *width,
+            lhs: r(lhs),
+            inverted: r(inverted),
+        },
+        TargetOp::OrNot {
+            width,
+            lhs,
+            inverted,
+        } => TargetOp::OrNot {
+            width: *width,
+            lhs: r(lhs),
+            inverted: r(inverted),
+        },
+        TargetOp::Equal {
+            operand_width,
+            lhs,
+            rhs,
+        } => TargetOp::Equal {
+            operand_width: *operand_width,
+            lhs: r(lhs),
+            rhs: r(rhs),
+        },
+        TargetOp::Concat {
+            high,
+            high_width,
+            low,
+            low_width,
+        } => TargetOp::Concat {
+            high: r(high),
+            high_width: *high_width,
+            low: r(low),
+            low_width: *low_width,
+        },
+        TargetOp::ExtractConst {
+            input,
+            start,
+            width,
+        } => TargetOp::ExtractConst {
+            input: r(input),
+            start: *start,
+            width: *width,
+        },
+        TargetOp::ExtractDynamic {
+            input,
+            input_width,
+            start,
+            width,
+        } => TargetOp::ExtractDynamic {
+            input: r(input),
+            input_width: *input_width,
+            start: r(start),
+            width: *width,
+        },
+        TargetOp::ZeroExtend {
+            input,
+            target_width,
+        } => TargetOp::ZeroExtend {
+            input: r(input),
+            target_width: *target_width,
+        },
+        TargetOp::Bswap16 { input } => TargetOp::Bswap16 { input: r(input) },
+        TargetOp::Bswap32 { input } => TargetOp::Bswap32 { input: r(input) },
+        TargetOp::Bswap64 { input } => TargetOp::Bswap64 { input: r(input) },
+        TargetOp::RotrConst {
+            input,
+            width,
+            amount,
+        } => TargetOp::RotrConst {
+            input: r(input),
+            width: *width,
+            amount: *amount,
+        },
+        TargetOp::RotlConst {
+            input,
+            width,
+            amount,
+        } => TargetOp::RotlConst {
+            input: r(input),
+            width: *width,
+            amount: *amount,
+        },
+        TargetOp::ShlConst {
+            input,
+            width,
+            amount,
+        } => TargetOp::ShlConst {
+            input: r(input),
+            width: *width,
+            amount: *amount,
+        },
+        TargetOp::LshrConst {
+            input,
+            width,
+            amount,
+        } => TargetOp::LshrConst {
+            input: r(input),
+            width: *width,
+            amount: *amount,
+        },
+        TargetOp::Shl {
+            input,
+            width,
+            shift,
+        } => TargetOp::Shl {
+            input: r(input),
+            width: *width,
+            shift: r(shift),
+        },
+        TargetOp::Lshr {
+            input,
+            width,
+            shift,
+        } => TargetOp::Lshr {
+            input: r(input),
+            width: *width,
+            shift: r(shift),
+        },
+        TargetOp::Rotr {
+            input,
+            width,
+            shift,
+        } => TargetOp::Rotr {
+            input: r(input),
+            width: *width,
+            shift: r(shift),
+        },
+        TargetOp::Rotl {
+            input,
+            width,
+            shift,
+        } => TargetOp::Rotl {
+            input: r(input),
+            width: *width,
+            shift: r(shift),
+        },
+    }
+}

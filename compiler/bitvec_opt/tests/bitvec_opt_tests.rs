@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use bitvec_opt::{
     BehaviorBoundary, BitValue, BoundaryCheck, BoundaryInput, Budget, ChosenImplementation,
     CleanupAction, CmpOp, CostModel, CounterexampleReason, DomainConstraint, DomainTerm, EvalError,
-    FallbackReason, InputEffect, InputIdentity, IrError, Justification, Node, OutputKind,
-    PatternKind, ProofOutcome, ProofStatus, Region, RegionBuilder, SynthesisCache, TargetInst,
-    TargetOp, TargetProfile, TargetProgram, TargetReg, TraceEvent, VERIFIER_VERSION,
+    FallbackReason, InputEffect, InputIdentity, IrError, Justification, MultiOutputRegion, Node,
+    OutputKind, PatternKind, ProofOutcome, ProofStatus, Region, RegionBuilder, SynthesisCache,
+    TargetInst, TargetOp, TargetProfile, TargetProgram, TargetReg, TraceEvent, VERIFIER_VERSION,
     eliminate_zero_width, eval_region, eval_region_value, half_open_to_inclusive_extract,
-    lower_to_baseline, recognize_patterns, simplify_region, synthesize, synthesize_with_budget,
+    lower_to_baseline, recognize_patterns, simplify_region, synthesize,
+    synthesize_mechanical_with_budget, synthesize_multi_output_mechanical, synthesize_with_budget,
     top_word_mask, verify_region_equivalence, verify_target_program,
 };
 
@@ -1363,4 +1364,287 @@ fn test_lisp_sexpr_display_stability_and_escaping() {
     assert_eq!(cache.to_string(), cache.to_string());
     assert_eq!(VERIFIER_VERSION, "bitvec-cdcl-tseitin-v1");
     assert_eq!(OutputKind::Bool.bit_width(), 1);
+}
+
+#[test]
+fn test_mechanical_cross_boundary_extract_split() {
+    // ((a ++ b) ++ c)[4..12] where a:8, b:8, c:8 -> b[0..4] ++ c[4..8] (no full 24-bit concat!)
+    let mut b = RegionBuilder::new();
+    let a = b.pure_input("a", 1, 8);
+    let mid = b.pure_input("b", 2, 8);
+    let c = b.pure_input("c", 3, 8);
+    let ab = b.concat(a, mid).unwrap();
+    let abc = b.concat(ab, c).unwrap();
+    let slice = b.extract_const(abc, 4, 8).unwrap();
+    let region = b.build(slice).unwrap();
+
+    let simp = simplify_region(&region).unwrap();
+    assert!(
+        simp.steps.iter().any(|s| s.rule == "concat-extract-split"),
+        "expected concat-extract-split rule to fire, got {:?}",
+        simp.steps
+    );
+
+    let mut cache = SynthesisCache::new();
+    let out = synthesize_mechanical_with_budget(
+        &region,
+        TargetProfile::X86_64BmiBswap,
+        CostModel::for_target(TargetProfile::X86_64BmiBswap),
+        Budget::default(),
+        &mut cache,
+    )
+    .unwrap();
+    assert!(matches!(out.status, ProofStatus::Verified(_)));
+    let ChosenImplementation::Target(ref prog) = out.implementation else {
+        panic!("expected verified mechanical target program for cross-boundary slice");
+    };
+    let mut env = BTreeMap::new();
+    env.insert(
+        InputIdentity::pure("a", 1),
+        BitValue::from_u64(8, 0xAB).unwrap(),
+    );
+    env.insert(
+        InputIdentity::pure("b", 2),
+        BitValue::from_u64(8, 0xCD).unwrap(),
+    );
+    env.insert(
+        InputIdentity::pure("c", 3),
+        BitValue::from_u64(8, 0xEF).unwrap(),
+    );
+    // abc = 0xABCDEF; bits [4..12] = 0xDE
+    assert_eq!(prog.eval(&env).unwrap().value.to_u64(), Some(0xDE));
+
+    // ZeroExtend cross-boundary extract: zext(x:8, 32)[4..16] -> zext(x[4..8], 12)
+    let mut bz = RegionBuilder::new();
+    let x = bz.pure_input("x", 1, 8);
+    let zx = bz.zero_extend(x, 32).unwrap();
+    let sl = bz.extract_const(zx, 4, 12).unwrap();
+    let rz = bz.build(sl).unwrap();
+    let simp_z = simplify_region(&rz).unwrap();
+    assert!(
+        simp_z.steps.iter().any(|s| s.rule == "zext-extract-split"),
+        "expected zext-extract-split rule to fire, got {:?}",
+        simp_z.steps
+    );
+    let out_z = synthesize_mechanical_with_budget(
+        &rz,
+        TargetProfile::Generic,
+        CostModel::for_target(TargetProfile::Generic),
+        Budget::default(),
+        &mut cache,
+    )
+    .unwrap();
+    assert!(matches!(out_z.status, ProofStatus::Verified(_)));
+    let ChosenImplementation::Target(ref prog_z) = out_z.implementation else {
+        panic!("expected verified target program for zext-extract-split");
+    };
+    assert_eq!(
+        prog_z
+            .eval(&env_one(
+                InputIdentity::pure("x", 1),
+                BitValue::from_u64(8, 0xF3).unwrap(),
+            ))
+            .unwrap()
+            .value
+            .to_u64(),
+        Some(0x00F)
+    );
+}
+
+#[test]
+fn test_mechanical_flat_concat_parse_hex4_utf8_and_budget_fallback() {
+    let mut cache = SynthesisCache::new();
+
+    // 1. parse_hex4_bytes: ZeroExtend(d0[0..4] ++ d1[0..4] ++ d2[0..4] ++ d3[0..4], 32)
+    let mut bh = RegionBuilder::new();
+    let d0 = bh.pure_input("d0", 1, 32);
+    let d1 = bh.pure_input("d1", 2, 32);
+    let d2 = bh.pure_input("d2", 3, 32);
+    let d3 = bh.pure_input("d3", 4, 32);
+    let n0 = bh.extract_const(d0, 0, 4).unwrap();
+    let n1 = bh.extract_const(d1, 0, 4).unwrap();
+    let n2 = bh.extract_const(d2, 0, 4).unwrap();
+    let n3 = bh.extract_const(d3, 0, 4).unwrap();
+    let c01 = bh.concat(n0, n1).unwrap();
+    let c012 = bh.concat(c01, n2).unwrap();
+    let c0123 = bh.concat(c012, n3).unwrap();
+    let wide = bh.zero_extend(c0123, 32).unwrap();
+    let r_hex = bh.build(wide).unwrap();
+
+    let out_hex = synthesize_mechanical_with_budget(
+        &r_hex,
+        TargetProfile::X86_64BmiBswap,
+        CostModel::for_target(TargetProfile::X86_64BmiBswap),
+        Budget::default(),
+        &mut cache,
+    )
+    .unwrap();
+    assert!(matches!(out_hex.status, ProofStatus::Verified(_)));
+    let ChosenImplementation::Target(ref prog_hex) = out_hex.implementation else {
+        panic!("expected flat shift-or target program for parse_hex4_bytes");
+    };
+    assert!(
+        !prog_hex
+            .instructions
+            .iter()
+            .any(|i| matches!(i.op, TargetOp::Concat { .. })),
+        "flat concat lowering should eliminate all narrow TargetOp::Concat ops: {prog_hex}"
+    );
+    assert!(
+        prog_hex
+            .instructions
+            .iter()
+            .any(|i| matches!(i.op, TargetOp::ShlConst { width: 32, .. }))
+    );
+    let mut env = BTreeMap::new();
+    env.insert(
+        InputIdentity::pure("d0", 1),
+        BitValue::from_u64(32, 0x0A).unwrap(),
+    );
+    env.insert(
+        InputIdentity::pure("d1", 2),
+        BitValue::from_u64(32, 0x0B).unwrap(),
+    );
+    env.insert(
+        InputIdentity::pure("d2", 3),
+        BitValue::from_u64(32, 0x0C).unwrap(),
+    );
+    env.insert(
+        InputIdentity::pure("d3", 4),
+        BitValue::from_u64(32, 0x0D).unwrap(),
+    );
+    assert_eq!(prog_hex.eval(&env).unwrap().value.to_u64(), Some(0xABCD));
+
+    // 2. UTF-8 4-byte concat: ZeroExtend(ws:3 ++ xs:6 ++ ys:6 ++ zs:6, 32)
+    let mut bu = RegionBuilder::new();
+    let ws = bu.pure_input("ws", 1, 3);
+    let xs = bu.pure_input("xs", 2, 6);
+    let ys = bu.pure_input("ys", 3, 6);
+    let zs = bu.pure_input("zs", 4, 6);
+    let u01 = bu.concat(ws, xs).unwrap();
+    let u012 = bu.concat(u01, ys).unwrap();
+    let u0123 = bu.concat(u012, zs).unwrap();
+    let uwide = bu.zero_extend(u0123, 32).unwrap();
+    let r_utf8 = bu.build(uwide).unwrap();
+
+    let out_utf8 = synthesize_mechanical_with_budget(
+        &r_utf8,
+        TargetProfile::Generic,
+        CostModel::for_target(TargetProfile::Generic),
+        Budget::default(),
+        &mut cache,
+    )
+    .unwrap();
+    assert!(matches!(out_utf8.status, ProofStatus::Verified(_)));
+    let ChosenImplementation::Target(ref prog_utf8) = out_utf8.implementation else {
+        panic!("expected flat shift-or target program for UTF-8 4-byte concat");
+    };
+    assert!(
+        !prog_utf8
+            .instructions
+            .iter()
+            .any(|i| matches!(i.op, TargetOp::Concat { .. }))
+    );
+    let mut env_u = BTreeMap::new();
+    // U+1F600 (😀): F0 9F 98 80 -> ws=0, xs=0x1F, ys=0x18, zs=0x00
+    env_u.insert(
+        InputIdentity::pure("ws", 1),
+        BitValue::from_u64(3, 0).unwrap(),
+    );
+    env_u.insert(
+        InputIdentity::pure("xs", 2),
+        BitValue::from_u64(6, 0x1F).unwrap(),
+    );
+    env_u.insert(
+        InputIdentity::pure("ys", 3),
+        BitValue::from_u64(6, 0x18).unwrap(),
+    );
+    env_u.insert(
+        InputIdentity::pure("zs", 4),
+        BitValue::from_u64(6, 0x00).unwrap(),
+    );
+    assert_eq!(
+        prog_utf8.eval(&env_u).unwrap().value.to_u64(),
+        Some(0x1F600)
+    );
+
+    // 3. Exhausted budget forces safe Baseline fallback without poisoning cache.
+    let mut fresh_cache = SynthesisCache::new();
+    let out_exhausted = synthesize_mechanical_with_budget(
+        &r_utf8,
+        TargetProfile::Generic,
+        CostModel::for_target(TargetProfile::Generic),
+        Budget::with_limits(0, 0),
+        &mut fresh_cache,
+    )
+    .unwrap();
+    assert!(matches!(
+        out_exhausted.implementation,
+        ChosenImplementation::Baseline(_)
+    ));
+    assert!(matches!(
+        out_exhausted.status,
+        ProofStatus::BaselineFallback(FallbackReason::SolverUnknown(_))
+    ));
+}
+
+#[test]
+fn test_mechanical_multi_output_cse_and_budget_fallback() {
+    // Multi-output region computing both:
+    //   out0 = (a & !b) | (!a & b)        -> Xor(a, b)
+    //   out1 = ((a & !b) | (!a & b)) & a  -> Xor(a, b) & a (shares Xor(a, b) via CSE!)
+    let mut b = RegionBuilder::new();
+    let a = b.pure_input("a", 1, 8);
+    let bv = b.pure_input("b", 2, 8);
+    let na = b.not(a).unwrap();
+    let nb = b.not(bv).unwrap();
+    let anb = b.and(a, nb).unwrap();
+    let nab = b.and(na, bv).unwrap();
+    let xor0 = b.or(anb, nab).unwrap();
+    // Second output also swaps bytes of a 16-bit word? Let's share xor0 directly:
+    let xor_and_a = b.and(xor0, a).unwrap();
+    let region_tmp = b.build(xor_and_a).unwrap();
+
+    let multi = MultiOutputRegion {
+        inputs: region_tmp.inputs,
+        domain: region_tmp.domain,
+        nodes: region_tmp.nodes,
+        outputs: vec![
+            (xor0, OutputKind::BitVec(8)),
+            (xor_and_a, OutputKind::BitVec(8)),
+        ],
+        boundary: region_tmp.boundary,
+    };
+
+    let mut cache = SynthesisCache::new();
+    let prog = synthesize_multi_output_mechanical(
+        &multi,
+        TargetProfile::X86_64BmiBswap,
+        CostModel::for_target(TargetProfile::X86_64BmiBswap),
+        Budget::default(),
+        &mut cache,
+    )
+    .unwrap()
+    .expect("expected verified multi-output target program");
+
+    assert_eq!(prog.roots.len(), 2);
+    // Input `a` and `b` must each appear at most once in CSE-merged instruction stream.
+    let input_insts = prog
+        .instructions
+        .iter()
+        .filter(|i| matches!(i.op, TargetOp::Input { .. }))
+        .count();
+    assert_eq!(input_insts, 2, "expected inputs deduplicated via CSE");
+
+    // Exhausted budget must return Ok(None) cleanly.
+    let mut fresh_cache = SynthesisCache::new();
+    let fallback = synthesize_multi_output_mechanical(
+        &multi,
+        TargetProfile::X86_64BmiBswap,
+        CostModel::for_target(TargetProfile::X86_64BmiBswap),
+        Budget::with_limits(0, 0),
+        &mut fresh_cache,
+    )
+    .unwrap();
+    assert!(fallback.is_none());
 }

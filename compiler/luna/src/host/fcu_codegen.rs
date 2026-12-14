@@ -52,6 +52,8 @@ pub struct FcuCodegenConfig {
     pub extra_link_args: Vec<OsString>,
     /// Verify every CGU LLVM module before and after optimization passes.
     pub verify_modules: bool,
+    /// Mechanical `bitvec_opt` synthesis & SAT verification policy.
+    pub bitvec_opt: fcu_iir::BitVecOptConfig,
 }
 
 impl Default for FcuCodegenConfig {
@@ -72,6 +74,7 @@ impl FcuCodegenConfig {
             extra_link_args: Vec::new(),
             debug: Default::default(),
             verify_modules: true,
+            bitvec_opt: fcu_iir::BitVecOptConfig::default(),
         }
     }
 
@@ -86,6 +89,7 @@ impl FcuCodegenConfig {
             extra_link_args: Vec::new(),
             debug: Default::default(),
             verify_modules: true,
+            bitvec_opt: fcu_iir::BitVecOptConfig::default(),
         }
     }
 
@@ -623,7 +627,8 @@ pub fn emit_single_module_artifact(
     builder_opts.verify_module = config.verify_modules;
 
     let mut sink = LlvmCapiBuilderSink::for_cgu(engine, builder_opts, fcu, &cgu, all_units);
-    let mut emitter = IirToLlvmEmitter::new(fcu, &mut sink);
+    let mut emitter =
+        IirToLlvmEmitter::new(fcu, &mut sink).with_bitvec_opt_config(config.bitvec_opt);
     let emitted = emitter
         .emit_cgu(&cgu, all_units, &target.triple)
         .map_err(|e| format!("direct LLVM-C emission failed: {e}"))?;
@@ -656,7 +661,8 @@ fn compile_single_cgu(
     builder_opts.verify_module = config.verify_modules;
 
     let mut sink = LlvmCapiBuilderSink::for_cgu(engine, builder_opts, fcu, cgu, all_units);
-    let mut emitter = IirToLlvmEmitter::new(fcu, &mut sink);
+    let mut emitter =
+        IirToLlvmEmitter::new(fcu, &mut sink).with_bitvec_opt_config(config.bitvec_opt);
     let bytes = emitter
         .emit_cgu(cgu, all_units, &target.triple)
         .map_err(|e| format!("CGU `{}` direct LLVM-C emission failed: {e}", cgu.name))?;

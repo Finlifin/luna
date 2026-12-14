@@ -123,6 +123,7 @@ pub struct FcuBuildOptions {
     pub include_dev_dependencies: bool,
     pub copy_protocol: Option<String>,
     pub drop_protocol: Option<String>,
+    pub bitvec_opt: fcu_iir::BitVecOptConfig,
 }
 
 impl Default for FcuBuildOptions {
@@ -142,6 +143,7 @@ impl Default for FcuBuildOptions {
             include_dev_dependencies: false,
             copy_protocol: None,
             drop_protocol: None,
+            bitvec_opt: fcu_iir::BitVecOptConfig::default(),
         }
     }
 }
@@ -1578,6 +1580,7 @@ pub fn build_path_fcu(
         lto_mode: effective_lto,
         jobs: options.jobs,
         verify_modules: options.verify_modules,
+        bitvec_opt: options.bitvec_opt,
         ..FcuCodegenConfig::fast_debug(options.jobs)
     };
     if let Some(triple) = &options.target_triple {
@@ -1749,6 +1752,7 @@ pub fn emit_artifact_path_fcu(
         lto_mode: LtoMode::None,
         jobs: options.jobs,
         verify_modules: options.verify_modules,
+        bitvec_opt: options.bitvec_opt,
         ..FcuCodegenConfig::fast_debug(options.jobs)
     };
     if let Some(triple) = &options.target_triple {

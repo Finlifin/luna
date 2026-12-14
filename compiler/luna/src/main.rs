@@ -558,6 +558,7 @@ fn run_fcu_test(
         include_dev_dependencies: true,
         copy_protocol,
         drop_protocol,
+        ..Default::default()
     };
     let _materialized = if !options.overlays.is_empty() {
         Some(luna::agent::overlay::materialize_overlay_workspace(

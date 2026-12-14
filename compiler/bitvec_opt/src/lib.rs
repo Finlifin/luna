@@ -45,8 +45,10 @@ pub use smt::{
     verify_target_program,
 };
 pub use synth::{
-    CacheKey, CachedEntry, ChosenImplementation, CostModel, FallbackReason, ProofStatus,
-    SynthError, SynthesisCache, SynthesisOutcome, SynthesisStats, TargetInst, TargetOp,
-    TargetProfile, TargetProgram, TargetReg, VERIFIER_VERSION, synthesize, synthesize_with_budget,
+    CacheKey, CachedEntry, ChosenImplementation, CostModel, FallbackReason, MultiOutputRegion,
+    MultiOutputTargetProgram, ProofStatus, SynthError, SynthesisCache, SynthesisOutcome,
+    SynthesisStats, TargetInst, TargetOp, TargetProfile, TargetProgram, TargetReg,
+    VERIFIER_VERSION, synthesize, synthesize_mechanical_with_budget,
+    synthesize_multi_output_mechanical, synthesize_with_budget,
 };
 pub use zero_width::{ZeroWidthAction, ZeroWidthResult, eliminate_zero_width};
