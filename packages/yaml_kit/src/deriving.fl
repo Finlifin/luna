@@ -4,7 +4,7 @@ use config.{ConfigErr, ConfigLoad}
 use dom.YamlDoc;
 use emitter.write_yaml_scalar_str;
 use errors.yaml_err_to_deserialize_err;
-use grammar.{BYTE_LF, BYTE_SPACE}
+use grammar.YamlByte;
 use meta;
 use parser.parse_yaml_slice;
 use serialization.{ComptimeSchemaFieldOps, Deserialize, DeserializeErr, Schema, SchemaErr, SchemaField, SchemaKind, Serialize, SerializeErr}
@@ -155,16 +155,16 @@ where
 {
     return while skip_if_null and field_ptr.is_yaml_null();
     if emitted_any.* {
-        out.write_byte(BYTE_LF)!;
+        out.write_byte(YamlByte.nl.lf.as(u8))!;
     }
     emitted_any.* = true;
     write_yaml_scalar_str(out, wire_key)!;
     out.write_str(":")!;
     if field_ptr.is_yaml_block() {
-        out.write_byte(BYTE_LF)!;
+        out.write_byte(YamlByte.nl.lf.as(u8))!;
         field_ptr.encode_yaml(out, indent_step, 1usize, false, 1usize, 64usize)!;
     } else {
-        out.write_byte(BYTE_SPACE)!;
+        out.write_byte(YamlByte.space.as(u8))!;
         field_ptr.encode_yaml(out, indent_step, 1usize, true, 1usize, 64usize)!;
     }
 }
