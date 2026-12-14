@@ -202,6 +202,11 @@ impl StagedSynthDefs {
     }
 
     #[inline]
+    pub fn pkg(&self) -> PackageId {
+        self.pkg
+    }
+
+    #[inline]
     pub fn total_staged(&self) -> usize {
         self.nominals.len() + self.locals.len() + self.impls.len()
     }
@@ -324,9 +329,8 @@ impl StagedSynthDefs {
         }
         let builtin_pkg =
             |pkg| fcu.is_some_and(|f| f.protocols.builtin_implementation_packages.contains(&pkg));
-        fcu.and_then(|f| f.decls.meta(trait_decl)).is_some_and(|m| {
-            m.pkg == self.pkg || (builtin_pkg(self.pkg) && builtin_pkg(m.pkg))
-        })
+        fcu.and_then(|f| f.decls.meta(trait_decl))
+            .is_some_and(|m| m.pkg == self.pkg || (builtin_pkg(self.pkg) && builtin_pkg(m.pkg)))
     }
 
     /// Stage a complete inherent or trait method batch. A conflict leaves the checkpoint and all
@@ -884,7 +888,8 @@ impl StagedSynthDefs {
             let impl_decl = fcu.decls.intern_synth_decl(impl_fcu_key, impl_meta);
 
             // Publish any associated type bindings on trait impls.
-            let mut remapped_assocs: Vec<(SymId, TermId)> = Vec::with_capacity(imp.assoc_bindings.len());
+            let mut remapped_assocs: Vec<(SymId, TermId)> =
+                Vec::with_capacity(imp.assoc_bindings.len());
             let mut assoc_decls: Vec<u32> = Vec::with_capacity(imp.assoc_bindings.len());
             if trait_decl != DeclId(u32::MAX) && !imp.assoc_bindings.is_empty() {
                 let trait_members: Vec<DeclId> = fcu
@@ -902,15 +907,16 @@ impl StagedSynthDefs {
                     .unwrap_or_default();
                 let base_hash = u128::from_le_bytes(impl_stable_hash.0);
                 for (ai, &(aname, raw_aty)) in imp.assoc_bindings.iter().enumerate() {
-                    let aty = remap_staged_term(&fcu.pool, tid, raw_aty, &commit.staged_to_committed);
+                    let aty =
+                        remap_staged_term(&fcu.pool, tid, raw_aty, &commit.staged_to_committed);
                     remapped_assocs.push((aname, aty));
                     let member_decl = trait_members
                         .iter()
                         .copied()
                         .find(|&tm| {
-                            fcu.decls.meta(tm).is_some_and(|m| {
-                                m.name == aname && m.kind == DeclKind::AssocType
-                            })
+                            fcu.decls
+                                .meta(tm)
+                                .is_some_and(|m| m.name == aname && m.kind == DeclKind::AssocType)
                         })
                         .unwrap_or(DeclId(0));
                     let mut ah = StableHasher::new(0x5359_4E54_4841_5353);
@@ -1032,9 +1038,7 @@ impl StagedSynthDefs {
                         .intern_term(tid, &TermKey::ComptimeFunction(sig_term));
                 }
                 if m.is_pure {
-                    sig_term = fcu
-                        .pool
-                        .intern_term(tid, &TermKey::PureFunction(sig_term));
+                    sig_term = fcu.pool.intern_term(tid, &TermKey::PureFunction(sig_term));
                 } else if m.is_unsafe {
                     sig_term = fcu
                         .pool
@@ -1648,9 +1652,7 @@ fn extract_trait_decl(pool: &SemanticPool, fcu: Option<&Fcu>, ty: TermId) -> Opt
 
 fn type_head_of_committed_term(pool: &SemanticPool, ty: TermId) -> Option<TypeHeadKey> {
     match pool.view(ty) {
-        TermData::Nominal { decl, .. } if !is_staged_decl(decl) => {
-            Some(TypeHeadKey::nominal(decl))
-        }
+        TermData::Nominal { decl, .. } if !is_staged_decl(decl) => Some(TypeHeadKey::nominal(decl)),
         TermData::NormalForm { head, .. } if !is_staged_decl(head) => {
             Some(TypeHeadKey::normal_form(head))
         }

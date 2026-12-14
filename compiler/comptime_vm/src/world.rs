@@ -111,7 +111,28 @@ pub trait ComptimeHost {
         None
     }
 
+    /// Return canonical package `(name, version)` metadata for `pkg`.
+    ///
+    /// Used by `TypeIdWorld` so ABI `type_id` fingerprints depend on canonical package
+    /// identity and SemVer rather than build-local `PackageId` numbers.
+    fn package_metadata(&self, _pkg: PackageId) -> Option<(String, String)> {
+        None
+    }
+
+    /// Return the human-readable source file path for `file` when available.
+    fn source_file_path(&self, _file: FileId) -> Option<String> {
+        None
+    }
+
     fn decl_reflection_span(&self, _decl: DeclId) -> Option<(FileId, SourceSpan)> {
+        None
+    }
+
+    fn member_spans(&self, _decl: DeclId) -> Option<Vec<(FileId, SourceSpan)>> {
+        None
+    }
+
+    fn enum_variant_field_spans(&self, _decl: DeclId) -> Option<Vec<Vec<(FileId, SourceSpan)>>> {
         None
     }
 
@@ -266,6 +287,8 @@ pub struct ComptimeServices {
     nf_roles: RwLock<FxHashMap<DeclId, NormalFormRole>>,
     decl_attr_objects: RwLock<FxHashMap<DeclId, TermId>>,
     member_attr_objects: RwLock<FxHashMap<DeclId, Vec<TermId>>>,
+    member_spans: RwLock<FxHashMap<DeclId, Vec<(FileId, SourceSpan)>>>,
+    enum_variant_field_spans: RwLock<FxHashMap<DeclId, Vec<Vec<(FileId, SourceSpan)>>>>,
 }
 
 impl Default for ComptimeServices {
@@ -283,6 +306,8 @@ impl ComptimeServices {
             nf_roles: RwLock::new(FxHashMap::default()),
             decl_attr_objects: RwLock::new(FxHashMap::default()),
             member_attr_objects: RwLock::new(FxHashMap::default()),
+            member_spans: RwLock::new(FxHashMap::default()),
+            enum_variant_field_spans: RwLock::new(FxHashMap::default()),
         }
     }
 
@@ -308,6 +333,26 @@ impl ComptimeServices {
 
     pub fn member_attr_objects(&self, decl: DeclId) -> Option<Vec<TermId>> {
         self.member_attr_objects.read().get(&decl).cloned()
+    }
+
+    pub fn register_member_spans(&self, decl: DeclId, spans: Vec<(FileId, SourceSpan)>) {
+        self.member_spans.write().insert(decl, spans);
+    }
+
+    pub fn member_spans(&self, decl: DeclId) -> Option<Vec<(FileId, SourceSpan)>> {
+        self.member_spans.read().get(&decl).cloned()
+    }
+
+    pub fn register_enum_variant_field_spans(
+        &self,
+        decl: DeclId,
+        spans: Vec<Vec<(FileId, SourceSpan)>>,
+    ) {
+        self.enum_variant_field_spans.write().insert(decl, spans);
+    }
+
+    pub fn enum_variant_field_spans(&self, decl: DeclId) -> Option<Vec<Vec<(FileId, SourceSpan)>>> {
+        self.enum_variant_field_spans.read().get(&decl).cloned()
     }
 }
 
@@ -573,8 +618,37 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
         })
     }
 
+    fn package_metadata(&self, pkg: PackageId) -> Option<(String, String)> {
+        let fcu = self.pt.fcu;
+        let name_sym = fcu.packages.package_name(pkg)?;
+        let name = fcu.pool.sym_str(name_sym).to_string();
+        let version = fcu
+            .cold_meta
+            .package_versions
+            .read()
+            .get(&pkg)
+            .cloned()
+            .unwrap_or_else(|| "0.0.0".to_string());
+        Some((name, version))
+    }
+
+    fn source_file_path(&self, file: FileId) -> Option<String> {
+        let fcu = self.pt.fcu;
+        fcu.hir
+            .file(file)
+            .map(|f| fcu.pool.sym_str(f.path).to_string())
+    }
+
     fn decl_reflection_span(&self, decl: DeclId) -> Option<(FileId, SourceSpan)> {
         self.pt.fcu.cold_meta.reflection_span(decl)
+    }
+
+    fn member_spans(&self, decl: DeclId) -> Option<Vec<(FileId, SourceSpan)>> {
+        self.services.and_then(|s| s.member_spans(decl))
+    }
+
+    fn enum_variant_field_spans(&self, decl: DeclId) -> Option<Vec<Vec<(FileId, SourceSpan)>>> {
+        self.services.and_then(|s| s.enum_variant_field_spans(decl))
     }
 
     fn normal_form_role(&mut self, head: DeclId) -> Option<NormalFormRole> {

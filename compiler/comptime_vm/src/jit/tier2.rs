@@ -211,7 +211,7 @@ pub(crate) fn compile_osr(bc: &ComptimeBc) -> Result<EmittedNativeCode, JitError
             &baseline_labels,
             finished_lbl,
             epilogue_lbl,
-        );
+        )?;
     }
 
     asm.bind(epilogue_lbl);
@@ -1205,7 +1205,7 @@ fn emit_specialized_loop(
     baseline_labels: &[Label],
     finished_lbl: Label,
     epilogue_lbl: Label,
-) {
+) -> Result<(), JitError> {
     let fallback_lbl = baseline_labels[plan.header_pc];
 
     // 1. Guard `allow_osr_loops != 0` and `*deopt_ptr < MAX_DEOPTS`.
@@ -1314,7 +1314,8 @@ fn emit_specialized_loop(
             }
 
             bc_op::LOAD => {
-                let cv = load_const_val(bc, word).unwrap();
+                let cv = load_const_val(bc, word)
+                    .ok_or(JitError::UnsupportedBytecode("missing LOAD constant"))?;
                 if let Some(v) = cv.as_i64_small() {
                     asm.mov_ri64(GpReg::Rax, v as u64);
                     store_reg_val(asm, plan, dst, ScalarType::I64, GpReg::Rax, XmmReg::Xmm6);
@@ -1362,17 +1363,37 @@ fn emit_specialized_loop(
             }
 
             bc_op::MOV => {
-                let ty = cur_regs[s1 as usize].unwrap();
-                let sloc = plan.reg_locs[&(s1, ty)].loc;
-                let dloc = plan.reg_locs[&(dst, ty)].loc;
+                let ty = cur_regs
+                    .get(s1 as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or(JitError::UnsupportedBytecode("missing MOV source reg type"))?;
+                let sloc = plan
+                    .reg_locs
+                    .get(&(s1, ty))
+                    .ok_or(JitError::UnsupportedBytecode("missing MOV source reg loc"))?
+                    .loc;
+                let dloc = plan
+                    .reg_locs
+                    .get(&(dst, ty))
+                    .ok_or(JitError::UnsupportedBytecode("missing MOV dst reg loc"))?
+                    .loc;
                 emit_move_loc(asm, dloc, sloc, ty);
                 mark_reg_dirty(asm, plan, dst);
             }
 
             bc_op::SWAP => {
                 if dst != s1 {
-                    let ta = cur_regs[dst as usize].unwrap();
-                    let tb = cur_regs[s1 as usize].unwrap();
+                    let ta = cur_regs
+                        .get(dst as usize)
+                        .copied()
+                        .flatten()
+                        .ok_or(JitError::UnsupportedBytecode("missing SWAP dst reg type"))?;
+                    let tb = cur_regs
+                        .get(s1 as usize)
+                        .copied()
+                        .flatten()
+                        .ok_or(JitError::UnsupportedBytecode("missing SWAP src reg type"))?;
                     load_reg_any(asm, plan, dst, ta, GpReg::Rax, XmmReg::Xmm6);
                     load_reg_any(asm, plan, s1, tb, GpReg::Rcx, XmmReg::Xmm7);
                     store_reg_val(asm, plan, dst, tb, GpReg::Rcx, XmmReg::Xmm7);
@@ -1489,7 +1510,11 @@ fn emit_specialized_loop(
             | bc_op::CMP_LE
             | bc_op::CMP_GT
             | bc_op::CMP_GE => {
-                let ty = cur_regs[s1 as usize].unwrap();
+                let ty = cur_regs
+                    .get(s1 as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or(JitError::UnsupportedBytecode("missing CMP source reg type"))?;
                 match ty {
                     ScalarType::I64 | ScalarType::Bool | ScalarType::Unit => {
                         if ty == ScalarType::Unit {
@@ -1559,12 +1584,16 @@ fn emit_specialized_loop(
             }
 
             bc_op::JMP | bc_op::JMP_FAR => {
-                let off = jump_offset(word).unwrap();
+                let off =
+                    jump_offset(word).ok_or(JitError::UnsupportedBytecode("invalid JMP offset"))?;
                 let tgt = ((pc as isize) + (off as isize)) as usize;
                 if let Some(&tidx) = plan.pc_to_idx.get(&tgt) {
                     asm.jmp(fast_pc_labels[tidx]);
                 } else {
-                    asm.jmp(exit_stubs[&tgt].lbl);
+                    let stub = exit_stubs
+                        .get(&tgt)
+                        .ok_or(JitError::UnsupportedBytecode("missing JMP exit stub"))?;
+                    asm.jmp(stub.lbl);
                 }
             }
 
@@ -1638,7 +1667,7 @@ fn emit_specialized_loop(
             &stub.reg_state,
             stub.target_pc as u32,
             epilogue_lbl,
-        );
+        )?;
         if stub.target_pc >= bc.code.len() {
             asm.jmp(finished_lbl);
         } else {
@@ -1655,7 +1684,7 @@ fn emit_specialized_loop(
             &stub.reg_state,
             stub.deopt_pc as u32,
             epilogue_lbl,
-        );
+        )?;
         if stub.is_budget {
             emit_exit(
                 asm,
@@ -1678,6 +1707,7 @@ fn emit_specialized_loop(
             );
         }
     }
+    Ok(())
 }
 
 fn emit_guard_and_unbox_value(
@@ -1763,7 +1793,7 @@ fn emit_box_all_state(
     reg_state: &[Option<ScalarType>; GP_REG_COUNT],
     exit_pc: u32,
     epilogue_lbl: Label,
-) {
+) -> Result<(), JitError> {
     // Phase A (no C calls yet -> all LOOP_GP_POOL & LOOP_XMM_POOL regs intact):
     // 1. Box dirty modified `I64`, `Bool`, & `Unit` slots to `[r14 + slot*8]`.
     if plan.slots.iter().any(|s| {
@@ -1841,28 +1871,43 @@ fn emit_box_all_state(
     // 3. Save all modified `F64` values onto native stack save slots before any subnormal C call.
     for sv in &plan.slots {
         if sv.modified && sv.ty == ScalarType::F64 {
-            let save_disp = sv.f64_save_disp.unwrap();
+            let save_disp = sv
+                .f64_save_disp
+                .ok_or(JitError::UnsupportedBytecode("missing F64 slot save disp"))?;
             match sv.loc {
                 PhysLoc::Xmm(x) => asm.movsd_mx(GpReg::Rbp, save_disp, x),
                 PhysLoc::Spill(disp) => {
                     asm.mov_rm64(GpReg::Rax, GpReg::Rbp, disp);
                     asm.mov_mr64(GpReg::Rbp, save_disp, GpReg::Rax);
                 }
-                PhysLoc::Gp(_) | PhysLoc::ConstUnit => unreachable!(),
+                PhysLoc::Gp(_) | PhysLoc::ConstUnit => {
+                    return Err(JitError::UnsupportedBytecode(
+                        "non-F64 phys loc for F64 slot",
+                    ));
+                }
             }
         }
     }
     for (r, &opt) in reg_state.iter().enumerate() {
         if plan.reg_modified[r] && opt == Some(ScalarType::F64) {
-            let rl = plan.reg_locs[&(r as u8, ScalarType::F64)];
-            let save_disp = rl.f64_save_disp.unwrap();
+            let rl = plan
+                .reg_locs
+                .get(&(r as u8, ScalarType::F64))
+                .ok_or(JitError::UnsupportedBytecode("missing F64 reg loc"))?;
+            let save_disp = rl
+                .f64_save_disp
+                .ok_or(JitError::UnsupportedBytecode("missing F64 reg save disp"))?;
             match rl.loc {
                 PhysLoc::Xmm(x) => asm.movsd_mx(GpReg::Rbp, save_disp, x),
                 PhysLoc::Spill(disp) => {
                     asm.mov_rm64(GpReg::Rax, GpReg::Rbp, disp);
                     asm.mov_mr64(GpReg::Rbp, save_disp, GpReg::Rax);
                 }
-                PhysLoc::Gp(_) | PhysLoc::ConstUnit => unreachable!(),
+                PhysLoc::Gp(_) | PhysLoc::ConstUnit => {
+                    return Err(JitError::UnsupportedBytecode(
+                        "non-F64 phys loc for F64 reg",
+                    ));
+                }
             }
         }
     }
@@ -1872,11 +1917,14 @@ fn emit_box_all_state(
         if !sv.modified || sv.ty != ScalarType::F64 {
             continue;
         }
+        let save_disp = sv
+            .f64_save_disp
+            .ok_or(JitError::UnsupportedBytecode("missing F64 slot save disp"))?;
         emit_box_f64_to_mem(
             asm,
             plan.slot_dirty_disp,
             idx,
-            sv.f64_save_disp.unwrap(),
+            save_disp,
             GpReg::R14,
             ((sv.slot_idx as usize) * 8) as i32,
             exit_pc,
@@ -1887,18 +1935,25 @@ fn emit_box_all_state(
         if !plan.reg_modified[r] || opt != Some(ScalarType::F64) {
             continue;
         }
-        let rl = plan.reg_locs[&(r as u8, ScalarType::F64)];
+        let rl = plan
+            .reg_locs
+            .get(&(r as u8, ScalarType::F64))
+            .ok_or(JitError::UnsupportedBytecode("missing F64 reg loc"))?;
+        let save_disp = rl
+            .f64_save_disp
+            .ok_or(JitError::UnsupportedBytecode("missing F64 reg save disp"))?;
         emit_box_f64_to_mem(
             asm,
             plan.reg_dirty_disp,
             r,
-            rl.f64_save_disp.unwrap(),
+            save_disp,
             GpReg::R13,
             (r * 8) as i32,
             exit_pc,
             epilogue_lbl,
         );
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -4313,13 +4313,18 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
             }
             comptime_intrinsic::LIST_PUSH => {
+                let (Some(list_expr), Some(elem_expr)) = (inputs.get(0), inputs.get(1)) else {
+                    return Err(VmError::InvalidOperation(
+                        "list_push expects (list_ref, elem)".into(),
+                    ));
+                };
                 if inputs.len() != 2 {
                     return Err(VmError::InvalidOperation(
                         "list_push expects (list_ref, elem)".into(),
                     ));
                 }
-                let list_ref = self.eval_expr_as_slot_ref(body, inputs.get(0).unwrap(), false)?;
-                let elem = match self.eval_expr_tier0(body, inputs.get(1).unwrap())? {
+                let list_ref = self.eval_expr_as_slot_ref(body, list_expr, false)?;
+                let elem = match self.eval_expr_tier0(body, elem_expr)? {
                     EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
@@ -4329,12 +4334,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Ok(EvalFlow::Value(VmVal::UNIT))
             }
             comptime_intrinsic::LIST_POP => {
+                let Some(list_expr) = inputs.get(0) else {
+                    return Err(VmError::InvalidOperation(
+                        "list_pop expects (list_ref)".into(),
+                    ));
+                };
                 if inputs.len() != 1 {
                     return Err(VmError::InvalidOperation(
                         "list_pop expects (list_ref)".into(),
                     ));
                 }
-                let list_ref = self.eval_expr_as_slot_ref(body, inputs.get(0).unwrap(), false)?;
+                let list_ref = self.eval_expr_as_slot_ref(body, list_expr, false)?;
                 let pool = self.host.pool();
                 let popped = self
                     .slots
@@ -4343,30 +4353,42 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Ok(EvalFlow::Value(opt))
             }
             comptime_intrinsic::LIST_LEN => {
+                let Some(list_expr) = inputs.get(0) else {
+                    return Err(VmError::InvalidOperation(
+                        "list_len expects (list_ref)".into(),
+                    ));
+                };
                 if inputs.len() != 1 {
                     return Err(VmError::InvalidOperation(
                         "list_len expects (list_ref)".into(),
                     ));
                 }
-                let list_ref = self.eval_expr_as_slot_ref(body, inputs.get(0).unwrap(), false)?;
+                let list_ref = self.eval_expr_as_slot_ref(body, list_expr, false)?;
                 let len = self
                     .slots
                     .list_len_ref_val(&self.arena, self.host.pool(), list_ref)?;
                 Ok(EvalFlow::Value(self.arena.from_usize(len)?))
             }
             comptime_intrinsic::LIST_SET => {
+                let (Some(list_expr), Some(idx_expr), Some(val_expr)) =
+                    (inputs.get(0), inputs.get(1), inputs.get(2))
+                else {
+                    return Err(VmError::InvalidOperation(
+                        "list_set expects (list_ref, idx, val)".into(),
+                    ));
+                };
                 if inputs.len() != 3 {
                     return Err(VmError::InvalidOperation(
                         "list_set expects (list_ref, idx, val)".into(),
                     ));
                 }
-                let list_ref = self.eval_expr_as_slot_ref(body, inputs.get(0).unwrap(), false)?;
-                let idx_v = match self.eval_expr_tier0(body, inputs.get(1).unwrap())? {
+                let list_ref = self.eval_expr_as_slot_ref(body, list_expr, false)?;
+                let idx_v = match self.eval_expr_tier0(body, idx_expr)? {
                     EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
                 let idx = read_usize_val(&self.arena, self.pool(), idx_v)? as u32;
-                let val = match self.eval_expr_tier0(body, inputs.get(2).unwrap())? {
+                let val = match self.eval_expr_tier0(body, val_expr)? {
                     EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
@@ -6660,51 +6682,79 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     },
                 ))
             }
-            "record_field_spans" | "struct_field_spans" => {
+            "struct_field_spans" => {
                 let Some(&t) = args.first() else {
                     return Err(VmError::InvalidOperation(
-                        "field_spans requires a type argument".into(),
+                        "struct_field_spans requires a type argument".into(),
                     ));
                 };
-                let count = match self.pool().view(t) {
-                    TermData::Record(entries) => entries.len(),
-                    TermData::Nominal { decl, .. } => {
-                        if let Some(staged) = self.staged_synth.lookup_nominal(decl) {
-                            staged.fields.len()
-                        } else if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
-                            self.pool().extra_slice(hdr.fields).len() / 2
-                        } else {
-                            0
-                        }
-                    }
-                    _ => 0,
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::StructFieldSpans,
+                    t,
+                    _result_ty,
+                )
+            }
+            "record_field_spans" => {
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "record_field_spans requires a type argument".into(),
+                    ));
                 };
-                let span_elem_ty = match self.pool().view(_result_ty) {
-                    TermData::NormalForm { args: rargs, .. } => {
-                        rargs.first().copied().unwrap_or(TermId::ANY_TYPE)
-                    }
-                    _ => TermId::ANY_TYPE,
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::RecordFieldSpans,
+                    t,
+                    _result_ty,
+                )
+            }
+            "enum_variant_spans" => {
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "enum_variant_spans requires an enum type argument".into(),
+                    ));
                 };
-                let fsym = self.pool().intern_sym(tid, "<synthetic>");
-                let f_t = self.pool().intern_term(tid, &TermKey::ValString(fsym));
-                let z_t = self.pool().intern_term(tid, &TermKey::ValIntI32(0));
-                let span_val = self.pool().intern_term(
-                    tid,
-                    &TermKey::ValNominal {
-                        ty: span_elem_ty,
-                        variant: None,
-                        fields: &[f_t, z_t, z_t, z_t],
-                    },
-                );
-                let spans: SmallVec<[TermId; 8]> = SmallVec::from_elem(span_val, count);
-                Ok(self.pool().intern_term(
-                    tid,
-                    &TermKey::ValNominal {
-                        ty: _result_ty,
-                        variant: None,
-                        fields: &spans,
-                    },
-                ))
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::EnumVariantSpans,
+                    t,
+                    _result_ty,
+                )
+            }
+            "enum_variant_field_spans" => {
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "enum_variant_field_spans requires an enum type argument".into(),
+                    ));
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::EnumVariantFieldSpans,
+                    t,
+                    _result_ty,
+                )
+            }
+            "enum_group_paths" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::GroupPaths,
+                    _result_ty,
+                )
             }
             "enum_variant_paths" => {
                 let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
@@ -6746,39 +6796,125 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     _result_ty,
                 )
             }
+            "enum_symbol_values" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::SymbolValues,
+                    _result_ty,
+                )
+            }
+            "enum_bit_width" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::BitWidth,
+                    _result_ty,
+                )
+            }
+            "enum_bit_base_type" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::BitBaseType,
+                    _result_ty,
+                )
+            }
+            "enum_bit_masks" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::BitMasks,
+                    _result_ty,
+                )
+            }
+            "enum_bit_values" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::BitValues,
+                    _result_ty,
+                )
+            }
+            "enum_bit_offsets" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::BitOffsets,
+                    _result_ty,
+                )
+            }
+            "type_id" => {
+                let Some(&subj) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "type_id requires a type argument".into(),
+                    ));
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::TypeId,
+                    subj,
+                    _result_ty,
+                )
+            }
             "type_attributes" => {
                 let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
-                if let TermData::Nominal { decl, .. } = self.pool().view(subj) {
-                    let _ = self.host.ensure_nominal_header(decl);
-                    if let Some(obj) = self.host.decl_attr_object(decl) {
-                        return Ok(obj);
-                    }
-                }
-                Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&[])))
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::DefinitionAttributes,
+                    subj,
+                    _result_ty,
+                )
             }
-            "struct_field_attributes" | "enum_variant_attributes" => {
-                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
-                if let TermData::Nominal { decl, .. } = self.pool().view(subj) {
-                    let _ = self.host.ensure_nominal_header(decl);
-                    if let Some(objs) = self.host.member_attr_objects(decl) {
-                        return Ok(self.pool().intern_term(
-                            tid,
-                            &TermKey::ValNominal {
-                                ty: _result_ty,
-                                variant: None,
-                                fields: &objs,
-                            },
-                        ));
-                    }
-                }
-                Ok(self.pool().intern_term(
-                    tid,
-                    &TermKey::ValNominal {
-                        ty: _result_ty,
-                        variant: None,
-                        fields: &[],
-                    },
-                ))
+            "struct_field_attributes" => {
+                let Some(&subj) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "struct_field_attributes requires a struct type argument".into(),
+                    ));
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::StructFieldAttributes,
+                    subj,
+                    _result_ty,
+                )
+            }
+            "enum_variant_attributes" => {
+                let Some(&subj) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "enum_variant_attributes requires an enum type argument".into(),
+                    ));
+                };
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::EnumVariantAttributes,
+                    subj,
+                    _result_ty,
+                )
             }
             "type_predicate_is_anonymous_record" => {
                 let res = args
@@ -7167,24 +7303,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .intern_term(tid, &TermKey::ValRecord(&entries[start..end])))
             }
             "declaration_span" => {
-                let file_s = if let Some(&subj) = args.first()
-                    && let TermData::Nominal { decl, .. } = self.pool().view(subj)
-                    && let Ok(meta) = self.host.ensure_decl_meta(decl)
-                {
-                    format!("file#{}", meta.file.0)
-                } else {
-                    "<synthetic>".to_string()
-                };
-                let fsym = self.pool().intern_sym(tid, &file_s);
-                let f_t = self.pool().intern_term(tid, &TermKey::ValString(fsym));
-                let z_t = self.pool().intern_term(tid, &TermKey::ValIntI32(0));
-                Ok(self.pool().intern_term(
-                    tid,
-                    &TermKey::ValNominal {
-                        ty: _result_ty,
-                        variant: None,
-                        fields: &[f_t, z_t, z_t, z_t],
-                    },
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                let (file_path, span) = crate::reflection::resolve_decl_span_info(self.host, subj);
+                Ok(crate::reflection::make_source_span_term(
+                    self.host, _result_ty, &file_path, span,
                 ))
             }
             "comptime_field_entry" => {
@@ -7383,108 +7505,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             "reflect_callable" => {
                 let raw = args.first().copied().unwrap_or(TermId::ANY_TYPE);
-                let mut cur = raw;
-                let mut is_unsafe = false;
-                let mut is_pure = false;
-                let mut is_variadic = false;
-                let mut abi_str = "flurry";
-                for _ in 0..8 {
-                    match self.pool().view(cur) {
-                        TermData::AbiFunction {
-                            abi,
-                            variadic,
-                            inner,
-                        } => {
-                            abi_str = abi.sym_str();
-                            is_variadic = variadic;
-                            cur = inner;
-                        }
-                        TermData::UnsafeFunction(inner) => {
-                            is_unsafe = true;
-                            cur = inner;
-                        }
-                        TermData::PureFunction(inner) => {
-                            is_pure = true;
-                            cur = inner;
-                        }
-                        TermData::ComptimeFunction(inner)
-                        | TermData::NormalFormFunction { inner, .. } => cur = inner,
-                        _ => break,
-                    }
-                }
-                let (is_callable, param_list, ret_ty) = match self.pool().view(cur) {
-                    TermData::Function { params, result } => {
-                        let pterms: Vec<TermId> = params.into_iter().map(|p| p.ty).collect();
-                        let list = self.pool().intern_term(
-                            tid,
-                            &TermKey::ValListConcat {
-                                ty: TermId::ANY_TYPE,
-                                parts: &pterms,
-                            },
-                        );
-                        (true, list, result)
-                    }
-                    _ => (
-                        false,
-                        self.pool().intern_term(
-                            tid,
-                            &TermKey::ValListConcat {
-                                ty: TermId::ANY_TYPE,
-                                parts: &[],
-                            },
-                        ),
-                        TermId::VOID,
-                    ),
-                };
-                let k_callable = self.pool().intern_sym(tid, "is_callable");
-                let k_unsafe = self.pool().intern_sym(tid, "is_unsafe");
-                let k_pure = self.pool().intern_sym(tid, "is_pure");
-                let k_variadic = self.pool().intern_sym(tid, "is_variadic");
-                let k_abi = self.pool().intern_sym(tid, "abi");
-                let k_params = self.pool().intern_sym(tid, "param_types");
-                let k_ret = self.pool().intern_sym(tid, "return_type");
-                let abi_sym = self.pool().intern_sym(tid, abi_str);
-                let abi_val = self.pool().intern_term(tid, &TermKey::ValSymbol(abi_sym));
-                Ok(self.pool().intern_term(
-                    tid,
-                    &TermKey::ValRecord(&[
-                        (
-                            k_callable,
-                            if is_callable {
-                                TermId::VAL_TRUE
-                            } else {
-                                TermId::VAL_FALSE
-                            },
-                        ),
-                        (
-                            k_unsafe,
-                            if is_unsafe {
-                                TermId::VAL_TRUE
-                            } else {
-                                TermId::VAL_FALSE
-                            },
-                        ),
-                        (
-                            k_pure,
-                            if is_pure {
-                                TermId::VAL_TRUE
-                            } else {
-                                TermId::VAL_FALSE
-                            },
-                        ),
-                        (
-                            k_variadic,
-                            if is_variadic {
-                                TermId::VAL_TRUE
-                            } else {
-                                TermId::VAL_FALSE
-                            },
-                        ),
-                        (k_abi, abi_val),
-                        (k_params, param_list),
-                        (k_ret, ret_ty),
-                    ]),
-                ))
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::ReflectCallable,
+                    raw,
+                    _result_ty,
+                )
             }
             "value_type" => {
                 let v = args.first().copied().unwrap_or(TermId::VAL_UNIT);

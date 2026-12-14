@@ -6,15 +6,15 @@ use body_ir::{
     EnumStructureQuery, ImplicitQueryKind, ObjectEditKind, ObjectQueryKind, ReflectUnaryOp,
     TextQueryKind, TypeKindQuery, TypeLayoutQuery, TypeQualifier,
 };
-use fcu::{DeclKind, StackBoundKind};
+use fcu::{DeclKind, FileId, SourceSpan, StackBoundKind};
 use semantic_pool::{
     BigIntData, CanonicalPathRef, ConcreteEnumInfoIds, ConcreteStructInfoIds,
-    ConcreteVariantInfoIds, DeclId, FieldLookup, GlobalRuntimeId, LayoutError, LayoutWorld,
-    NominalKind, NominalLayoutIds, NormalFormRole, PackageId, PackageMetadata, PackedMode,
-    Primitive, SemanticPool, Sort, SymId, TargetData, TermData, TermDisplay, TermId, TermKey,
-    ThreadId, TypeIdError, TypeIdWorld, TypeRef, VariantShape, compute_bit_width,
-    compute_field_offset, compute_has_niche, compute_layout, compute_needs_drop, compute_stride,
-    compute_type_id,
+    ConcreteVariantInfoIds, DeclId, EnumEncodingSpec, FieldLookup, GlobalRuntimeId, LayoutError,
+    LayoutWorld, NominalKind, NominalLayoutIds, NormalFormRole, PackageId, PackageMetadata,
+    PackedMode, Primitive, SemanticPool, Sort, SymId, SymbolEncodingSpec, TargetData, TermData,
+    TermDisplay, TermId, TermKey, ThreadId, TypeIdError, TypeIdWorld, TypeRef, VariantShape,
+    compute_bit_width, compute_field_offset, compute_has_niche, compute_layout, compute_needs_drop,
+    compute_stride, compute_type_id,
 };
 use smallvec::SmallVec;
 
@@ -44,21 +44,63 @@ impl<'a, H: ComptimeHost + ?Sized> HostLayoutWorld<'a, H> {
         }
     }
 
-    /// Pre-populate package metadata and canonical paths for `TypeIdWorld` queries on `ty`.
+    /// Pre-populate package metadata and canonical paths for `TypeIdWorld` queries on `ty`,
+    /// including all transitively referenced nominal fields, newtype representations, and
+    /// enum variant payload types so `declaration_path` never falls back to session-local IDs.
     pub fn prime_type_id_metadata(&mut self, root_ty: TermId) {
+        const MAX_PRIME_NODES: usize = 8192;
         let mut stack = vec![root_ty];
         let mut seen = rustc_hash::FxHashSet::default();
+        let mut visited = 0usize;
         while let Some(ty) = stack.pop() {
-            if !seen.insert(ty) {
+            if visited >= MAX_PRIME_NODES || !seen.insert(ty) {
                 continue;
             }
+            visited += 1;
             match self.host.pool().view(ty) {
                 TermData::Nominal { decl, args } => {
                     self.prime_decl(decl);
-                    stack.extend(args);
+                    let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                    stack.extend(arg_vec.iter().copied());
+                    match self.nominal_kind(decl) {
+                        Some(NominalKind::Struct) => {
+                            if let Ok(fields) = self.resolve_nominal_fields(decl) {
+                                for f in fields {
+                                    let fty = instantiate_term(self.host, f.ty, &arg_vec);
+                                    stack.push(fty);
+                                }
+                            }
+                        }
+                        Some(NominalKind::Newtype) => {
+                            if let Some(rep_ty) = self.resolve_newtype_rep(decl) {
+                                let instantiated = instantiate_term(self.host, rep_ty, &arg_vec);
+                                stack.push(instantiated);
+                            }
+                        }
+                        Some(NominalKind::Enum) => {
+                            if let Ok(variants) = self.resolve_nominal_variants(decl) {
+                                for v in variants {
+                                    for f in v.fields {
+                                        let fty = instantiate_term(self.host, f.ty, &arg_vec);
+                                        stack.push(fty);
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
                 }
                 TermData::TraitObject { interface, args } => {
                     self.prime_decl(interface);
+                    stack.extend(args);
+                }
+                TermData::RefinedTrait {
+                    base,
+                    interface,
+                    args,
+                } => {
+                    self.prime_decl(interface);
+                    stack.push(base);
                     stack.extend(args);
                 }
                 TermData::NormalForm { head, args, .. } => {
@@ -82,11 +124,38 @@ impl<'a, H: ComptimeHost + ?Sized> HostLayoutWorld<'a, H> {
                     stack.extend(errors);
                     stack.push(result);
                 }
+                TermData::Computation { effects, result } => {
+                    for op in effects {
+                        self.prime_decl(op.decl);
+                        stack.extend(op.args);
+                    }
+                    stack.push(result);
+                }
+                TermData::Closure {
+                    environment,
+                    signature,
+                } => {
+                    stack.push(signature);
+                    stack.extend(environment);
+                }
+                TermData::ContextualClosure { context, signature } => {
+                    stack.push(signature);
+                    stack.push(context);
+                }
                 TermData::Function { params, result } => {
                     for p in params {
                         stack.push(p.ty);
                     }
                     stack.push(result);
+                }
+                TermData::ValNominal {
+                    ty: nty, fields, ..
+                } => {
+                    stack.push(nty);
+                    stack.extend(fields);
+                }
+                TermData::ValTuple(items) | TermData::ValListConcat { parts: items, .. } => {
+                    stack.extend(items);
                 }
                 _ => {}
             }
@@ -100,10 +169,10 @@ impl<'a, H: ComptimeHost + ?Sized> HostLayoutWorld<'a, H> {
         let tid = self.host.tid();
         if is_staged_decl(decl) {
             if let Some(nom) = self.staged.lookup_nominal(decl) {
-                let pkg = PackageId(0);
+                let pkg = self.staged.pkg();
                 let segs = SmallVec::from_slice(&[nom.name]);
                 self.path_cache.push((decl, pkg, segs));
-                self.ensure_pkg_meta(pkg, "staged");
+                self.ensure_pkg_meta(pkg, true);
             }
             return;
         }
@@ -114,24 +183,51 @@ impl<'a, H: ComptimeHost + ?Sized> HostLayoutWorld<'a, H> {
                 .unwrap_or_else(|| self.host.pool().sym_str(meta.name).to_string());
             let mut segs: SmallVec<[SymId; 4]> = SmallVec::new();
             for part in path_str.split('.') {
-                segs.push(self.host.pool().intern_sym(tid, part));
+                if !part.is_empty() {
+                    segs.push(self.host.pool().intern_sym(tid, part));
+                }
+            }
+            if segs.is_empty() {
+                segs.push(meta.name);
             }
             self.path_cache.push((decl, meta.pkg, segs));
-            self.ensure_pkg_meta(meta.pkg, &format!("pkg_{}", meta.pkg.0));
+            self.ensure_pkg_meta(meta.pkg, false);
         }
     }
 
-    fn ensure_pkg_meta(&mut self, pkg: PackageId, fallback_name: &str) {
+    fn ensure_pkg_meta(&mut self, pkg: PackageId, allow_staged_fallback: bool) {
         if self.pkg_meta_cache.iter().any(|(p, _)| *p == pkg) {
             return;
         }
-        self.pkg_meta_cache.push((
-            pkg,
-            PackageMetadata {
-                name: fallback_name.to_string(),
-                version: "0.0.0".to_string(),
-            },
-        ));
+        if let Some((name, version)) = self.host.package_metadata(pkg) {
+            self.pkg_meta_cache
+                .push((pkg, PackageMetadata { name, version }));
+        } else if allow_staged_fallback {
+            self.pkg_meta_cache.push((
+                pkg,
+                PackageMetadata {
+                    name: "staged".to_string(),
+                    version: "0.0.0".to_string(),
+                },
+            ));
+        }
+    }
+
+    fn resolve_newtype_rep(&mut self, decl: DeclId) -> Option<TermId> {
+        if is_staged_decl(decl) {
+            let nom = self.staged.lookup_nominal(decl)?;
+            return nom
+                .representation
+                .get()
+                .or_else(|| nom.fields.first().map(|f| f.ty));
+        }
+        let hdr = self.host.ensure_nominal_header(decl).ok()?;
+        if let Some(rep) = hdr.nf_result_ty.get() {
+            return Some(rep);
+        }
+        decode_nominal_fields(self.host.pool(), hdr.fields)
+            .first()
+            .map(|f| f.ty)
     }
 
     fn resolve_nominal_fields(&mut self, decl: DeclId) -> Result<Vec<SynthFieldSpec>, LayoutError> {
@@ -306,7 +402,7 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
                 {
                     return Ok(Some(NominalLayoutIds::EnumFixedBits {
                         width: pe.bit_width,
-                        exhaustive: false,
+                        exhaustive: pe.is_exhaustive(),
                         niche: None,
                     }));
                 }
@@ -384,8 +480,61 @@ impl<H: ComptimeHost + ?Sized> TypeIdWorld for HostLayoutWorld<'_, H> {
             })
     }
 
-    fn stable_since_attr(&mut self, _decl: DeclId) -> Result<Option<SymId>, TypeIdError> {
-        Ok(None)
+    fn stable_since_attr(&mut self, decl: DeclId) -> Result<Option<SymId>, TypeIdError> {
+        if is_staged_decl(decl) {
+            return Ok(None);
+        }
+        let attr_obj = match self.host.decl_attr_object(decl) {
+            Some(obj) => obj,
+            None => {
+                if let Ok(meta) = self.host.ensure_decl_meta(decl) {
+                    match meta.kind {
+                        DeclKind::Struct
+                        | DeclKind::SyntheticStruct
+                        | DeclKind::Enum
+                        | DeclKind::SyntheticEnum
+                        | DeclKind::Newtype => {
+                            let _ = self.host.ensure_nominal_header(decl);
+                        }
+                        _ => {
+                            let _ = self.host.ensure_decl_sig(decl);
+                        }
+                    }
+                }
+                let Some(obj) = self.host.decl_attr_object(decl) else {
+                    return Ok(None);
+                };
+                obj
+            }
+        };
+        let TermData::ValRecord(entries) = self.host.pool().view(attr_obj) else {
+            return Ok(None);
+        };
+        let found = entries
+            .iter()
+            .rev()
+            .find(|&&(k, _)| self.host.pool().sym_str(k) == "__flurry_stable_since");
+        let Some(&(_, val)) = found else {
+            return Ok(None);
+        };
+        match self.host.pool().view(val) {
+            TermData::ValString(sym) => {
+                let raw = self.host.pool().sym_str(sym);
+                if !is_valid_semver(raw) {
+                    return Err(TypeIdError::InvalidStableSince {
+                        decl: Some(decl),
+                        detail: format!(
+                            "`__flurry_stable_since` must be valid SemVer, got `{raw}`"
+                        ),
+                    });
+                }
+                Ok(Some(sym))
+            }
+            other => Err(TypeIdError::InvalidStableSince {
+                decl: Some(decl),
+                detail: format!("`__flurry_stable_since` must be a string, got {other:?}"),
+            }),
+        }
     }
 
     fn global_runtime_origin_digest(&mut self, origin: GlobalRuntimeId) -> Option<[u8; 32]> {
@@ -397,26 +546,52 @@ impl<H: ComptimeHost + ?Sized> TypeIdWorld for HostLayoutWorld<'_, H> {
         ty: TermId,
         _fuel: &mut usize,
     ) -> Result<Option<ConcreteStructInfoIds>, LayoutError> {
-        let TermData::Nominal { decl, .. } = self.host.pool().view(ty) else {
+        let TermData::Nominal { decl, args } = self.host.pool().view(ty) else {
             return Ok(None);
         };
-        let packed = if is_staged_decl(decl) {
-            self.staged
-                .lookup_nominal(decl)
-                .map(|n| n.packed_mode)
-                .unwrap_or(PackedMode::None)
-        } else {
-            match self.host.ensure_nominal_header(decl).map(|h| h.packed_mode) {
-                Ok(1) => PackedMode::Byte,
-                Ok(2) => PackedMode::Bit,
-                _ => PackedMode::None,
+        let kind = self.nominal_kind(decl);
+        match kind {
+            Some(NominalKind::Struct) => {
+                let packed = if is_staged_decl(decl) {
+                    self.staged
+                        .lookup_nominal(decl)
+                        .map(|n| n.packed_mode)
+                        .unwrap_or(PackedMode::None)
+                } else {
+                    match self.host.ensure_nominal_header(decl).map(|h| h.packed_mode) {
+                        Ok(1) => PackedMode::Byte,
+                        Ok(2) => PackedMode::Bit,
+                        _ => PackedMode::None,
+                    }
+                };
+                let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                let fields = self.resolve_nominal_fields(decl)?;
+                Ok(Some(ConcreteStructInfoIds {
+                    packed,
+                    fields: fields
+                        .into_iter()
+                        .map(|f| (f.name, instantiate_term(self.host, f.ty, &arg_vec)))
+                        .collect(),
+                }))
             }
-        };
-        let fields = self.resolve_nominal_fields(decl)?;
-        Ok(Some(ConcreteStructInfoIds {
-            packed,
-            fields: fields.into_iter().map(|f| (f.name, f.ty)).collect(),
-        }))
+            Some(NominalKind::Newtype) => {
+                // Hash the instantiated underlying representation type as a Merkle child
+                // dependency (`docs/type/type_id.md`: newtype keeps its own identity while
+                // committing to its underlying type's `type_id`).
+                let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                let rep_ty = self.resolve_newtype_rep(decl).unwrap_or(TermId::VOID);
+                let instantiated = instantiate_term(self.host, rep_ty, &arg_vec);
+                let rep_name = self.host.pool().intern_sym(self.host.tid(), "0");
+                let mut fields = SmallVec::new();
+                fields.push((rep_name, instantiated));
+                Ok(Some(ConcreteStructInfoIds {
+                    packed: PackedMode::None,
+                    fields,
+                }))
+            }
+            // Enums must return `None` here so `compute_type_id` dispatches to `concrete_enum_info`.
+            Some(NominalKind::Enum) | None => Ok(None),
+        }
     }
 
     fn concrete_enum_info(
@@ -424,21 +599,71 @@ impl<H: ComptimeHost + ?Sized> TypeIdWorld for HostLayoutWorld<'_, H> {
         ty: TermId,
         _fuel: &mut usize,
     ) -> Result<Option<ConcreteEnumInfoIds>, LayoutError> {
-        let TermData::Nominal { decl, .. } = self.host.pool().view(ty) else {
+        let TermData::Nominal { decl, args } = self.host.pool().view(ty) else {
             return Ok(None);
         };
+        if self.nominal_kind(decl) != Some(NominalKind::Enum) {
+            return Ok(None);
+        }
+        let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
         let variants = self.resolve_nominal_variants(decl)?;
-        Ok(Some(ConcreteEnumInfoIds {
-            variants: variants
-                .into_iter()
-                .map(|v| ConcreteVariantInfoIds {
-                    name: v.name,
-                    shape: v.shape,
-                    fields: v.fields.into_iter().map(|f| f.ty).collect(),
+        let concrete_variants: Vec<ConcreteVariantInfoIds> = variants
+            .iter()
+            .map(|v| ConcreteVariantInfoIds {
+                name: v.name,
+                shape: v.shape,
+                fields: v
+                    .fields
+                    .iter()
+                    .map(|f| instantiate_term(self.host, f.ty, &arg_vec))
+                    .collect(),
+            })
+            .collect();
+
+        let encoding = self
+            .host
+            .fcu()
+            .and_then(|f| f.pattern_enums.read().get(&decl).cloned())
+            .map(|pe| {
+                let mut discriminants = Vec::with_capacity(pe.variants.len() * 3);
+                for v in &pe.variants {
+                    discriminants.push(v.fixed_value);
+                    discriminants.push(v.fixed_mask);
+                    discriminants.push(u128::from(v.bit_width));
+                }
+                EnumEncodingSpec {
+                    width: pe.bit_width,
+                    exhaustive: pe.is_exhaustive(),
+                    discriminants,
+                }
+            });
+
+        let symbol_encoding = (!is_staged_decl(decl))
+            .then(|| self.host.decl_attr_object(decl))
+            .flatten()
+            .and_then(|attr_obj| {
+                let TermData::ValRecord(entries) = self.host.pool().view(attr_obj) else {
+                    return None;
+                };
+                let is_symbol_backed = entries
+                    .iter()
+                    .rev()
+                    .find(|&&(k, _)| self.host.pool().sym_str(k) == "__flurry_enum_base_type")
+                    .is_some_and(|&(_, v)| {
+                        matches!(
+                            self.host.pool().view(v),
+                            TermData::Primitive(Primitive::Symbol)
+                        )
+                    });
+                is_symbol_backed.then(|| SymbolEncodingSpec {
+                    symbols: variants.iter().map(|v| v.name).collect(),
                 })
-                .collect(),
-            encoding: None,
-            symbol_encoding: None,
+            });
+
+        Ok(Some(ConcreteEnumInfoIds {
+            variants: concrete_variants,
+            encoding,
+            symbol_encoding,
         }))
     }
 }
@@ -557,12 +782,13 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
             }
         }
         ReflectUnaryOp::NewtypeRepresentation => {
-            let TermData::Nominal { decl, .. } = host.pool().view(operand) else {
+            let TermData::Nominal { decl, args } = host.pool().view(operand) else {
                 return Err(VmError::TypeMismatch {
                     expected: "nominal newtype",
                     detail: format!("NewtypeRepresentation on {:?}", host.pool().view(operand)),
                 });
             };
+            let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
             if is_staged_decl(decl) {
                 let nom = staged
                     .lookup_nominal(decl)
@@ -570,6 +796,7 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
                 return nom
                     .representation
                     .get()
+                    .map(|r| instantiate_term(host, r, &arg_vec))
                     .ok_or_else(|| VmError::TypeMismatch {
                         expected: "newtype",
                         detail: format!("staged decl {} is not a newtype", decl.0),
@@ -577,12 +804,12 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
             }
             let hdr = host.ensure_nominal_header(decl)?;
             if let Some(rep) = hdr.nf_result_ty.get() {
-                return Ok(rep);
+                return Ok(instantiate_term(host, rep, &arg_vec));
             }
             let fields = decode_nominal_fields(host.pool(), hdr.fields);
             fields
                 .first()
-                .map(|f| f.ty)
+                .map(|f| instantiate_term(host, f.ty, &arg_vec))
                 .ok_or_else(|| VmError::TypeMismatch {
                     expected: "newtype with representation",
                     detail: format!("decl {} has no newtype representation", decl.0),
@@ -735,41 +962,257 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
             }),
         },
         ReflectUnaryOp::DefinitionAttributes => {
-            if let TermData::Nominal { decl, .. } = host.pool().view(operand) {
-                if !is_staged_decl(decl) {
+            match host.pool().view(operand) {
+                TermData::Nominal { decl, .. } if !is_staged_decl(decl) => {
                     let _ = host.ensure_nominal_header(decl);
                     if let Some(obj) = host.decl_attr_object(decl) {
                         return Ok(obj);
                     }
                 }
+                TermData::ValFunction { decl, .. }
+                | TermData::NormalForm { head: decl, .. }
+                | TermData::TraitObject {
+                    interface: decl, ..
+                } if !is_staged_decl(decl) => {
+                    let _ = host.ensure_decl_sig(decl);
+                    if let Some(obj) = host.decl_attr_object(decl) {
+                        return Ok(obj);
+                    }
+                }
+                _ => {}
             }
             Ok(host.pool().intern_term(tid, &TermKey::ValRecord(&[])))
         }
         ReflectUnaryOp::DeclarationSpan => {
-            let span_pair = match host.pool().view(operand) {
-                TermData::Nominal { decl, .. } | TermData::ValFunction { decl, .. } => host
-                    .decl_reflection_span(decl)
-                    .map(|(_, s)| (s.start, s.end))
-                    .unwrap_or((0, 0)),
-                _ => (0, 0),
-            };
-            let a = intern_usize_term(host.pool(), tid, u64::from(span_pair.0));
-            let b = intern_usize_term(host.pool(), tid, u64::from(span_pair.1));
-            Ok(host.pool().intern_term(tid, &TermKey::ValTuple(&[a, b])))
+            let (file_path, span) = resolve_decl_span_info(host, operand);
+            if matches!(host.pool().view(result_ty), TermData::Nominal { .. }) {
+                Ok(make_source_span_term(host, result_ty, &file_path, span))
+            } else {
+                let a = intern_usize_term(host.pool(), tid, u64::from(span.start));
+                let b = intern_usize_term(host.pool(), tid, u64::from(span.end));
+                Ok(host.pool().intern_term(tid, &TermKey::ValTuple(&[a, b])))
+            }
         }
-        ReflectUnaryOp::StructFieldSpans
-        | ReflectUnaryOp::StructFieldAttributes
-        | ReflectUnaryOp::RecordFieldSpans
-        | ReflectUnaryOp::EnumVariantSpans
-        | ReflectUnaryOp::EnumVariantAttributes
-        | ReflectUnaryOp::EnumVariantFieldSpans
-        | ReflectUnaryOp::ReflectCallable => Ok(host.pool().intern_term(
-            tid,
-            &TermKey::ValListConcat {
-                ty: result_ty,
-                parts: &[],
-            },
-        )),
+        ReflectUnaryOp::StructFieldSpans => {
+            let TermData::Nominal { decl, .. } = host.pool().view(operand) else {
+                return Err(VmError::TypeMismatch {
+                    expected: "nominal struct type",
+                    detail: format!("StructFieldSpans on {:?}", host.pool().view(operand)),
+                });
+            };
+            if nominal_kind_of(host, staged, operand) != Some(NominalKind::Struct) {
+                return Err(VmError::TypeMismatch {
+                    expected: "nominal struct type",
+                    detail: format!("StructFieldSpans on non-struct decl {}", decl.0),
+                });
+            }
+            let fields = nominal_or_record_fields(host, staged, operand)?;
+            let span_elem_ty = list_elem_type(host.pool(), result_ty);
+            let (fallback_file, fallback_span) = resolve_decl_span_info(host, operand);
+            let per_member = (!is_staged_decl(decl))
+                .then(|| host.member_spans(decl))
+                .flatten();
+            let mut spans: SmallVec<[TermId; 8]> = SmallVec::with_capacity(fields.len());
+            for idx in 0..fields.len() {
+                let (file_path, span) = per_member
+                    .as_ref()
+                    .and_then(|ms| ms.get(idx).copied())
+                    .map(|(f, s)| (resolve_span_file_path(host, f, s), s))
+                    .unwrap_or_else(|| (fallback_file.clone(), fallback_span));
+                spans.push(make_source_span_term(host, span_elem_ty, &file_path, span));
+            }
+            Ok(host.pool().intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: result_ty,
+                    parts: &spans,
+                },
+            ))
+        }
+        ReflectUnaryOp::StructFieldAttributes => {
+            let TermData::Nominal { decl, .. } = host.pool().view(operand) else {
+                return Err(VmError::TypeMismatch {
+                    expected: "nominal struct type",
+                    detail: format!("StructFieldAttributes on {:?}", host.pool().view(operand)),
+                });
+            };
+            if nominal_kind_of(host, staged, operand) != Some(NominalKind::Struct) {
+                return Err(VmError::TypeMismatch {
+                    expected: "nominal struct type",
+                    detail: format!("StructFieldAttributes on non-struct decl {}", decl.0),
+                });
+            }
+            let fields = nominal_or_record_fields(host, staged, operand)?;
+            if !is_staged_decl(decl) {
+                let _ = host.ensure_nominal_header(decl);
+                if let Some(objs) = host.member_attr_objects(decl) {
+                    return Ok(host.pool().intern_term(
+                        tid,
+                        &TermKey::ValListConcat {
+                            ty: result_ty,
+                            parts: &objs,
+                        },
+                    ));
+                }
+            }
+            let empty_obj = host.pool().intern_term(tid, &TermKey::ValRecord(&[]));
+            let objs: SmallVec<[TermId; 8]> = SmallVec::from_elem(empty_obj, fields.len());
+            Ok(host.pool().intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: result_ty,
+                    parts: &objs,
+                },
+            ))
+        }
+        ReflectUnaryOp::RecordFieldSpans => {
+            let TermData::Record(entries) = host.pool().view(operand) else {
+                return Err(VmError::TypeMismatch {
+                    expected: "anonymous record type",
+                    detail: format!("RecordFieldSpans on {:?}", host.pool().view(operand)),
+                });
+            };
+            let span_elem_ty = list_elem_type(host.pool(), result_ty);
+            let synth =
+                make_source_span_term(host, span_elem_ty, "<synthetic>", SourceSpan::new(0, 0));
+            let spans: SmallVec<[TermId; 8]> = SmallVec::from_elem(synth, entries.len());
+            Ok(host.pool().intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: result_ty,
+                    parts: &spans,
+                },
+            ))
+        }
+        ReflectUnaryOp::EnumVariantSpans => {
+            let TermData::Nominal { decl, .. } = host.pool().view(operand) else {
+                return Err(VmError::TypeMismatch {
+                    expected: "nominal enum type",
+                    detail: format!("EnumVariantSpans on {:?}", host.pool().view(operand)),
+                });
+            };
+            if nominal_kind_of(host, staged, operand) != Some(NominalKind::Enum) {
+                return Err(VmError::TypeMismatch {
+                    expected: "nominal enum type",
+                    detail: format!("EnumVariantSpans on non-enum decl {}", decl.0),
+                });
+            }
+            let variants = resolve_enum_variants(host, staged, decl)?;
+            let span_elem_ty = list_elem_type(host.pool(), result_ty);
+            let (fallback_file, fallback_span) = resolve_decl_span_info(host, operand);
+            let per_member = (!is_staged_decl(decl))
+                .then(|| host.member_spans(decl))
+                .flatten();
+            let mut spans: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
+            for idx in 0..variants.len() {
+                let (file_path, span) = per_member
+                    .as_ref()
+                    .and_then(|ms| ms.get(idx).copied())
+                    .map(|(f, s)| (resolve_span_file_path(host, f, s), s))
+                    .unwrap_or_else(|| (fallback_file.clone(), fallback_span));
+                spans.push(make_source_span_term(host, span_elem_ty, &file_path, span));
+            }
+            Ok(host.pool().intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: result_ty,
+                    parts: &spans,
+                },
+            ))
+        }
+        ReflectUnaryOp::EnumVariantAttributes => {
+            let TermData::Nominal { decl, .. } = host.pool().view(operand) else {
+                return Err(VmError::TypeMismatch {
+                    expected: "nominal enum type",
+                    detail: format!("EnumVariantAttributes on {:?}", host.pool().view(operand)),
+                });
+            };
+            if nominal_kind_of(host, staged, operand) != Some(NominalKind::Enum) {
+                return Err(VmError::TypeMismatch {
+                    expected: "nominal enum type",
+                    detail: format!("EnumVariantAttributes on non-enum decl {}", decl.0),
+                });
+            }
+            let variants = resolve_enum_variants(host, staged, decl)?;
+            if !is_staged_decl(decl) {
+                let _ = host.ensure_nominal_header(decl);
+                if let Some(objs) = host.member_attr_objects(decl) {
+                    return Ok(host.pool().intern_term(
+                        tid,
+                        &TermKey::ValListConcat {
+                            ty: result_ty,
+                            parts: &objs,
+                        },
+                    ));
+                }
+            }
+            let empty_obj = host.pool().intern_term(tid, &TermKey::ValRecord(&[]));
+            let objs: SmallVec<[TermId; 8]> = SmallVec::from_elem(empty_obj, variants.len());
+            Ok(host.pool().intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: result_ty,
+                    parts: &objs,
+                },
+            ))
+        }
+        ReflectUnaryOp::EnumVariantFieldSpans => {
+            let TermData::Nominal { decl, .. } = host.pool().view(operand) else {
+                return Err(VmError::TypeMismatch {
+                    expected: "nominal enum type",
+                    detail: format!("EnumVariantFieldSpans on {:?}", host.pool().view(operand)),
+                });
+            };
+            if nominal_kind_of(host, staged, operand) != Some(NominalKind::Enum) {
+                return Err(VmError::TypeMismatch {
+                    expected: "nominal enum type",
+                    detail: format!("EnumVariantFieldSpans on non-enum decl {}", decl.0),
+                });
+            }
+            let variants = resolve_enum_variants(host, staged, decl)?;
+            let inner_list_ty = list_elem_type(host.pool(), result_ty);
+            let span_elem_ty = list_elem_type(host.pool(), inner_list_ty);
+            let (fallback_file, fallback_span) = resolve_decl_span_info(host, operand);
+            let per_variant = (!is_staged_decl(decl))
+                .then(|| host.member_spans(decl))
+                .flatten();
+            let per_vfields = (!is_staged_decl(decl))
+                .then(|| host.enum_variant_field_spans(decl))
+                .flatten();
+            let mut outer: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
+            for (vi, v) in variants.iter().enumerate() {
+                let v_fallback = per_variant
+                    .as_ref()
+                    .and_then(|ms| ms.get(vi).copied())
+                    .map(|(f, s)| (resolve_span_file_path(host, f, s), s))
+                    .unwrap_or_else(|| (fallback_file.clone(), fallback_span));
+                let mut inner: SmallVec<[TermId; 4]> = SmallVec::with_capacity(v.fields.len());
+                for fi in 0..v.fields.len() {
+                    let (file_path, span) = per_vfields
+                        .as_ref()
+                        .and_then(|vfs| vfs.get(vi))
+                        .and_then(|fs| fs.get(fi).copied())
+                        .map(|(f, s)| (resolve_span_file_path(host, f, s), s))
+                        .unwrap_or_else(|| v_fallback.clone());
+                    inner.push(make_source_span_term(host, span_elem_ty, &file_path, span));
+                }
+                outer.push(host.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: inner_list_ty,
+                        parts: &inner,
+                    },
+                ));
+            }
+            Ok(host.pool().intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: result_ty,
+                    parts: &outer,
+                },
+            ))
+        }
+        ReflectUnaryOp::ReflectCallable => Ok(eval_reflect_callable(host, operand)),
     }
 }
 
@@ -976,12 +1419,30 @@ pub fn eval_type_layout<H: ComptimeHost + ?Sized>(
             let mut world = HostLayoutWorld::new(host, staged);
             let _layout = compute_layout(&mut world, operand, &mut fuel)
                 .map_err(|e| VmError::LayoutError(e.to_string()))?;
-            let zero = intern_usize_term(world.host.pool(), tid, 0);
+            let has_separate_tag = match world.host.pool().view(operand) {
+                TermData::Nominal { decl, .. }
+                    if world.nominal_kind(decl) == Some(NominalKind::Enum) =>
+                {
+                    let is_pattern_enum = world
+                        .host
+                        .fcu()
+                        .is_some_and(|f| f.pattern_enums.read().contains_key(&decl));
+                    if is_pattern_enum {
+                        false
+                    } else {
+                        world
+                            .resolve_nominal_variants(decl)
+                            .is_ok_and(|vs| vs.len() > 1)
+                    }
+                }
+                _ => false,
+            };
+            let opt_val = has_separate_tag.then(|| intern_usize_term(world.host.pool(), tid, 0));
             Ok(world.host.pool().intern_term(
                 tid,
                 &TermKey::ValOptional {
                     ty: TermId::TY_OPT_USIZE,
-                    value: Some(zero),
+                    value: opt_val,
                 },
             ))
         }
@@ -1020,21 +1481,14 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
     query: EnumStructureQuery,
     result_ty: TermId,
 ) -> VmResult<TermId> {
-    let TermData::Nominal { decl, .. } = host.pool().view(subject) else {
+    let TermData::Nominal { decl, args } = host.pool().view(subject) else {
         return Err(VmError::TypeMismatch {
             expected: "nominal enum type",
             detail: format!("EnumStructure on {:?}", host.pool().view(subject)),
         });
     };
-    let variants = if is_staged_decl(decl) {
-        staged
-            .lookup_nominal(decl)
-            .map(|n| n.variants.clone())
-            .ok_or(VmError::UnresolvedDecl(decl))?
-    } else {
-        let hdr = host.ensure_nominal_header(decl)?;
-        decode_nominal_variants(host.pool(), hdr.variants)
-    };
+    let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+    let variants = resolve_enum_variants(host, staged, decl)?;
     let tid = host.tid();
 
     match query {
@@ -1105,7 +1559,11 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
         EnumStructureQuery::FieldTypes => {
             let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
             for v in &variants {
-                let tys: SmallVec<[TermId; 4]> = v.fields.iter().map(|f| f.ty).collect();
+                let tys: SmallVec<[TermId; 4]> = v
+                    .fields
+                    .iter()
+                    .map(|f| instantiate_term(host, f.ty, &arg_vec))
+                    .collect();
                 out.push(host.pool().intern_term(
                     tid,
                     &TermKey::ValListConcat {
@@ -1247,21 +1705,14 @@ pub fn eval_variant_field_type<H: ComptimeHost + ?Sized>(
     variant: TermId,
     field: TermId,
 ) -> VmResult<TermId> {
-    let TermData::Nominal { decl, .. } = host.pool().view(subject) else {
+    let TermData::Nominal { decl, args } = host.pool().view(subject) else {
         return Err(VmError::TypeMismatch {
             expected: "nominal enum type",
             detail: format!("VariantFieldType on {:?}", host.pool().view(subject)),
         });
     };
-    let variants = if is_staged_decl(decl) {
-        staged
-            .lookup_nominal(decl)
-            .map(|n| n.variants.clone())
-            .ok_or(VmError::UnresolvedDecl(decl))?
-    } else {
-        let hdr = host.ensure_nominal_header(decl)?;
-        decode_nominal_variants(host.pool(), hdr.variants)
-    };
+    let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+    let variants = resolve_enum_variants(host, staged, decl)?;
     let var_sym = extract_sym(host.pool(), variant)?;
     let v = variants
         .iter()
@@ -1271,7 +1722,7 @@ pub fn eval_variant_field_type<H: ComptimeHost + ?Sized>(
         return v
             .fields
             .get(idx)
-            .map(|f| f.ty)
+            .map(|f| instantiate_term(host, f.ty, &arg_vec))
             .ok_or(VmError::FieldOutOfBounds {
                 index: idx as u32,
                 len: v.fields.len(),
@@ -1281,7 +1732,7 @@ pub fn eval_variant_field_type<H: ComptimeHost + ?Sized>(
     v.fields
         .iter()
         .find(|f| f.name == field_sym)
-        .map(|f| f.ty)
+        .map(|f| instantiate_term(host, f.ty, &arg_vec))
         .ok_or(VmError::UnknownField(field_sym))
 }
 
@@ -1607,22 +2058,293 @@ pub fn eval_text_query(
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+#[inline]
+fn instantiate_term<H: ComptimeHost + ?Sized>(host: &H, term: TermId, args: &[TermId]) -> TermId {
+    if args.is_empty() {
+        term
+    } else {
+        semantic_pool::subst_term(host.pool(), host.tid(), term, 0, args)
+    }
+}
+
+/// Validate strict SemVer 2.0.0 syntax (`MAJOR.MINOR.PATCH[-prerelease][+build]`).
+pub(crate) fn is_valid_semver(raw: &str) -> bool {
+    if raw.is_empty() || !raw.is_ascii() {
+        return false;
+    }
+    let (before_build, build) = match raw.split_once('+') {
+        Some((a, b)) => (a, Some(b)),
+        None => (raw, None),
+    };
+    if let Some(b) = build {
+        if b.is_empty()
+            || !b.split('.').all(|id| {
+                !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            })
+        {
+            return false;
+        }
+    }
+    let (core, pre) = match before_build.split_once('-') {
+        Some((a, p)) => (a, Some(p)),
+        None => (before_build, None),
+    };
+    if let Some(p) = pre {
+        if p.is_empty() {
+            return false;
+        }
+        for id in p.split('.') {
+            if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+                return false;
+            }
+            if id.bytes().all(|c| c.is_ascii_digit()) && id.len() > 1 && id.starts_with('0') {
+                return false;
+            }
+        }
+    }
+    let mut nums = core.split('.');
+    for _ in 0..3 {
+        let Some(part) = nums.next() else {
+            return false;
+        };
+        if part.is_empty()
+            || !part.bytes().all(|c| c.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return false;
+        }
+    }
+    nums.next().is_none()
+}
+
+fn list_elem_type(pool: &SemanticPool, list_ty: TermId) -> TermId {
+    match pool.view(list_ty) {
+        TermData::NormalForm { args, .. } | TermData::Nominal { args, .. } => {
+            args.into_iter().next().unwrap_or(TermId::ANY_TYPE)
+        }
+        _ => TermId::ANY_TYPE,
+    }
+}
+
+pub(crate) fn resolve_span_file_path<H: ComptimeHost + ?Sized>(
+    host: &H,
+    file: FileId,
+    span: SourceSpan,
+) -> String {
+    if let Some(p) = host.source_file_path(file) {
+        return p;
+    }
+    if let Some(fcu) = host.fcu()
+        && let Some((p, _)) = fcu.cold_meta.lookup_file_and_line(span.start)
+    {
+        return p;
+    }
+    format!("file#{}", file.0)
+}
+
+pub(crate) fn resolve_decl_span_info<H: ComptimeHost + ?Sized>(
+    host: &mut H,
+    operand: TermId,
+) -> (String, SourceSpan) {
+    let decl_opt = match host.pool().view(operand) {
+        TermData::Nominal { decl, .. }
+        | TermData::ValFunction { decl, .. }
+        | TermData::NormalForm { head: decl, .. }
+        | TermData::TraitObject {
+            interface: decl, ..
+        } => Some(decl),
+        _ => None,
+    };
+    if let Some(decl) = decl_opt {
+        if is_staged_decl(decl) {
+            return ("<synthetic>".to_string(), SourceSpan::new(0, 0));
+        }
+        if let Some((file, span)) = host.decl_reflection_span(decl) {
+            return (resolve_span_file_path(host, file, span), span);
+        }
+        if let Ok(meta) = host.ensure_decl_meta(decl) {
+            let span = SourceSpan::new(0, 0);
+            return (resolve_span_file_path(host, meta.file, span), span);
+        }
+    }
+    ("<synthetic>".to_string(), SourceSpan::new(0, 0))
+}
+
+pub(crate) fn make_source_span_term<H: ComptimeHost + ?Sized>(
+    host: &H,
+    span_elem_ty: TermId,
+    file_path: &str,
+    span: SourceSpan,
+) -> TermId {
+    let tid = host.tid();
+    let pool = host.pool();
+    let fsym = pool.intern_sym(tid, file_path);
+    let f_t = pool.intern_term(tid, &TermKey::ValString(fsym));
+    let start_t = intern_usize_term(pool, tid, u64::from(span.start));
+    let end_t = intern_usize_term(pool, tid, u64::from(span.end));
+    let exp_t = pool.intern_term(tid, &TermKey::ValIntI32(0));
+    pool.intern_term(
+        tid,
+        &TermKey::ValNominal {
+            ty: span_elem_ty,
+            variant: None,
+            fields: &[f_t, start_t, end_t, exp_t],
+        },
+    )
+}
+
+fn resolve_enum_variants<H: ComptimeHost + ?Sized>(
+    host: &mut H,
+    staged: &StagedSynthDefs,
+    decl: DeclId,
+) -> VmResult<Vec<SynthVariantSpec>> {
+    if is_staged_decl(decl) {
+        staged
+            .lookup_nominal(decl)
+            .map(|n| n.variants.clone())
+            .ok_or(VmError::UnresolvedDecl(decl))
+    } else {
+        let hdr = host.ensure_nominal_header(decl)?;
+        Ok(decode_nominal_variants(host.pool(), hdr.variants))
+    }
+}
+
+/// Build the structured callable reflection `Object` consumed by both
+/// `meta.reflect_callable` (`subject`/`callable`/`signature`/`is_comptime`/`is_unsafe`)
+/// and `std.ffi.c` (`is_callable`/`is_pure`/`is_variadic`/`abi`/`param_types`/`return_type`).
+pub(crate) fn eval_reflect_callable<H: ComptimeHost + ?Sized>(host: &H, subject: TermId) -> TermId {
+    let tid = host.tid();
+    let pool = host.pool();
+    let mut cur = subject;
+    let mut is_comptime = false;
+    let mut is_unsafe = false;
+    let mut is_pure = false;
+    let mut is_variadic = false;
+    let mut is_closure = false;
+    let mut abi_str = "flurry";
+    for _ in 0..8 {
+        match pool.view(cur) {
+            TermData::AbiFunction {
+                abi,
+                variadic,
+                inner,
+            } => {
+                abi_str = abi.sym_str();
+                is_variadic = variadic;
+                cur = inner;
+            }
+            TermData::UnsafeFunction(inner) => {
+                is_unsafe = true;
+                cur = inner;
+            }
+            TermData::PureFunction(inner) => {
+                is_pure = true;
+                cur = inner;
+            }
+            TermData::ComptimeFunction(inner) | TermData::NormalFormFunction { inner, .. } => {
+                is_comptime = true;
+                cur = inner;
+            }
+            TermData::Closure { signature, .. } | TermData::ContextualClosure { signature, .. } => {
+                is_closure = true;
+                cur = signature;
+            }
+            _ => break,
+        }
+    }
+    let (is_callable, signature_ty, param_list, ret_ty) = match pool.view(cur) {
+        TermData::Function { params, result } => {
+            let pterms: Vec<TermId> = params.into_iter().map(|p| p.ty).collect();
+            let list = pool.intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: TermId::ANY_TYPE,
+                    parts: &pterms,
+                },
+            );
+            (true, cur, list, result)
+        }
+        _ => (
+            false,
+            subject,
+            pool.intern_term(
+                tid,
+                &TermKey::ValListConcat {
+                    ty: TermId::ANY_TYPE,
+                    parts: &[],
+                },
+            ),
+            TermId::VOID,
+        ),
+    };
+    let k_subject = pool.intern_sym(tid, "subject");
+    let k_callable_ty = pool.intern_sym(tid, "callable");
+    let k_signature = pool.intern_sym(tid, "signature");
+    let k_is_callable = pool.intern_sym(tid, "is_callable");
+    let k_is_comptime = pool.intern_sym(tid, "is_comptime");
+    let k_is_unsafe = pool.intern_sym(tid, "is_unsafe");
+    let k_is_pure = pool.intern_sym(tid, "is_pure");
+    let k_is_variadic = pool.intern_sym(tid, "is_variadic");
+    let k_is_closure = pool.intern_sym(tid, "is_closure");
+    let k_abi = pool.intern_sym(tid, "abi");
+    let k_params = pool.intern_sym(tid, "param_types");
+    let k_ret = pool.intern_sym(tid, "return_type");
+    let abi_sym = pool.intern_sym(tid, abi_str);
+    let abi_val = pool.intern_term(tid, &TermKey::ValSymbol(abi_sym));
+    let bool_val = |b: bool| {
+        if b {
+            TermId::VAL_TRUE
+        } else {
+            TermId::VAL_FALSE
+        }
+    };
+    pool.intern_term(
+        tid,
+        &TermKey::ValRecord(&[
+            (k_subject, subject),
+            (k_callable_ty, subject),
+            (k_signature, signature_ty),
+            (k_is_callable, bool_val(is_callable)),
+            (k_is_comptime, bool_val(is_comptime)),
+            (k_is_unsafe, bool_val(is_unsafe)),
+            (k_is_pure, bool_val(is_pure)),
+            (k_is_variadic, bool_val(is_variadic)),
+            (k_is_closure, bool_val(is_closure)),
+            (k_abi, abi_val),
+            (k_params, param_list),
+            (k_ret, ret_ty),
+        ]),
+    )
+}
+
 pub(crate) fn nominal_or_record_fields<H: ComptimeHost + ?Sized>(
     host: &mut H,
     staged: &StagedSynthDefs,
     ty: TermId,
 ) -> VmResult<Vec<SynthFieldSpec>> {
     match host.pool().view(ty) {
-        TermData::Nominal { decl, .. } => {
-            if is_staged_decl(decl) {
-                Ok(staged
+        TermData::Nominal { decl, args } => {
+            let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+            let raw_fields = if is_staged_decl(decl) {
+                staged
                     .lookup_nominal(decl)
                     .ok_or(VmError::UnresolvedDecl(decl))?
                     .fields
-                    .clone())
+                    .clone()
             } else {
                 let hdr = host.ensure_nominal_header(decl)?;
-                Ok(decode_nominal_fields(host.pool(), hdr.fields))
+                decode_nominal_fields(host.pool(), hdr.fields)
+            };
+            if arg_vec.is_empty() {
+                Ok(raw_fields)
+            } else {
+                Ok(raw_fields
+                    .into_iter()
+                    .map(|f| SynthFieldSpec {
+                        name: f.name,
+                        ty: instantiate_term(host, f.ty, &arg_vec),
+                    })
+                    .collect())
             }
         }
         TermData::Record(entries) => Ok(entries

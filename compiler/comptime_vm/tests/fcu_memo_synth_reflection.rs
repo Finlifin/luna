@@ -1059,3 +1059,988 @@ fn staged_build_enum_newtype_and_publish_local_def() {
     );
     assert_eq!(out, expected);
 }
+
+#[test]
+fn type_id_uses_real_package_name_version_and_stable_since_independent_of_pkg_id() {
+    use comptime_vm::reflection::eval_reflect_unary;
+    use fcu::{PackageEntry, PackageFlags};
+    use semantic_pool::TermKey;
+
+    let eval_outer_u128 = |prefix_dummy_pkg: bool,
+                           pkg_version: &str,
+                           stable_since: Option<&str>|
+     -> Result<u128, VmError> {
+        let fcu = Fcu::new(1);
+        let services = ComptimeServices::new();
+        let exec = CountingExec::default();
+
+        if prefix_dummy_pkg {
+            let dummy_sym = fcu.pool.intern_sym(ThreadId::MAIN, "unrelated_dep");
+            let dummy_id = fcu.packages.push_package(PackageEntry {
+                id: PackageId(0),
+                name: dummy_sym,
+                semantic_id: 1,
+                flags: PackageFlags::empty(),
+                merkle_key: [0u8; 32],
+                root_module: ModuleId(0),
+                tests: Box::new([]),
+                mounted_flimg: None,
+            });
+            fcu.cold_meta
+                .package_versions
+                .write()
+                .insert(dummy_id, "9.9.9".to_string());
+            let _ = alloc_decl(&fcu, "Dummy", DeclKind::Struct, DeclFlags::empty());
+        }
+
+        let pkg_sym = fcu.pool.intern_sym(ThreadId::MAIN, "acme");
+        let pkg_id = fcu.packages.push_package(PackageEntry {
+            id: PackageId(0),
+            name: pkg_sym,
+            semantic_id: 42,
+            flags: PackageFlags::empty(),
+            merkle_key: [0u8; 32],
+            root_module: ModuleId(0),
+            tests: Box::new([]),
+            mounted_flimg: None,
+        });
+        fcu.cold_meta
+            .package_versions
+            .write()
+            .insert(pkg_id, pkg_version.to_string());
+
+        let alloc_in_pkg = |name: &str, canonical: &str| -> DeclId {
+            let d = fcu.decls.alloc_static_decl(DeclMeta {
+                pkg: pkg_id,
+                kind: DeclKind::Struct,
+                boundary: FcuBoundary::Public,
+                file: FileId(0),
+                module: ModuleId(0),
+                flags: DeclFlags::empty(),
+                hir_item: 0,
+                name: fcu.pool.intern_sym(ThreadId::MAIN, name),
+                parent: OptDeclId::NONE,
+                stable_hash: StableDefHash128::ZERO,
+            });
+            fcu.cold_meta.set_decl_path(d, canonical.to_string());
+            d
+        };
+
+        let inner_decl = alloc_in_pkg("Inner", "acme.model.Inner");
+        let inner_fields = encode_synth_fields(
+            &fcu.pool,
+            ThreadId::MAIN,
+            &[SynthFieldSpec {
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "code"),
+                ty: TermId::U32,
+            }],
+        );
+        fcu.decls.nominals.publish(
+            inner_decl.0,
+            NominalHeaderData {
+                kind: DeclKind::Struct,
+                packed_mode: 0,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: inner_fields,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: OptTermId::NONE,
+            },
+        );
+        let inner_ty = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Nominal {
+                decl: inner_decl,
+                args: &[],
+            },
+        );
+
+        let outer_decl = alloc_in_pkg("Outer", "acme.model.Outer");
+        let outer_fields = encode_synth_fields(
+            &fcu.pool,
+            ThreadId::MAIN,
+            &[SynthFieldSpec {
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "inner"),
+                ty: inner_ty,
+            }],
+        );
+        fcu.decls.nominals.publish(
+            outer_decl.0,
+            NominalHeaderData {
+                kind: DeclKind::Struct,
+                packed_mode: 0,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: outer_fields,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: OptTermId::NONE,
+            },
+        );
+        let outer_ty = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Nominal {
+                decl: outer_decl,
+                args: &[],
+            },
+        );
+
+        if let Some(ver) = stable_since {
+            let k = fcu.pool.intern_sym(ThreadId::MAIN, "__flurry_stable_since");
+            let v_sym = fcu.pool.intern_sym(ThreadId::MAIN, ver);
+            let v_term = fcu
+                .pool
+                .intern_term(ThreadId::MAIN, &TermKey::ValString(v_sym));
+            let attr_obj = fcu
+                .pool
+                .intern_term(ThreadId::MAIN, &TermKey::ValRecord(&[(k, v_term)]));
+            services.register_decl_attr_object(inner_decl, attr_obj);
+            services.register_decl_attr_object(outer_decl, attr_obj);
+        }
+
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let mut host = FcuComptimeHost::with_services(&mut pt, &exec, &services);
+        let staged = StagedSynthDefs::new(AnalUnit::NONE, pkg_id, FileId(0), ModuleId(0));
+        let mut sensitive = false;
+        let term = eval_reflect_unary(
+            &mut host,
+            &staged,
+            &mut VmBudget::default(),
+            &mut sensitive,
+            ReflectUnaryOp::TypeId,
+            outer_ty,
+            TermId::U128,
+        )?;
+        let TermData::ValInt(big) = fcu.pool.view(term) else {
+            panic!("expected ValInt from TypeId");
+        };
+        let mut acc = 0u128;
+        for (i, &limb) in big.limbs.iter().take(4).enumerate() {
+            acc |= u128::from(limb) << (i * 32);
+        }
+        Ok(acc)
+    };
+
+    // 1. PackageId(0) vs PackageId(1) + shifted DeclIds MUST yield the EXACT same type_id!
+    let id_pkg0 = eval_outer_u128(false, "1.2.3", None).unwrap();
+    let id_pkg1 = eval_outer_u128(true, "1.2.3", None).unwrap();
+    assert_ne!(id_pkg0, 0);
+    assert_eq!(
+        id_pkg0, id_pkg1,
+        "TypeId must depend on canonical package name/version, not build-local PackageId or DeclId"
+    );
+
+    // 2. Bumping package version changes TypeId when unpinned.
+    let id_v2 = eval_outer_u128(false, "2.0.0", None).unwrap();
+    assert_ne!(
+        id_pkg0, id_v2,
+        "TypeId must change when package version changes"
+    );
+
+    // 3. Pinning `__flurry_stable_since: "1.2.3"` on package v2.0.0 reproduces v1.2.3's exact TypeId!
+    let id_v2_pinned = eval_outer_u128(true, "2.0.0", Some("1.2.3")).unwrap();
+    assert_eq!(
+        id_pkg0, id_v2_pinned,
+        "`__flurry_stable_since` must pin effective version across package upgrades"
+    );
+
+    // 4. Changing `__flurry_stable_since` to another valid SemVer changes TypeId deterministically.
+    let id_v2_pinned_other = eval_outer_u128(false, "2.0.0", Some("1.0.0")).unwrap();
+    assert_ne!(id_v2_pinned, id_v2_pinned_other);
+
+    // 5. Invalid SemVer in `__flurry_stable_since` is rejected cleanly.
+    let bad_err = eval_outer_u128(false, "2.0.0", Some("not-a-semver")).unwrap_err();
+    assert!(
+        matches!(bad_err, VmError::TypeIdError(ref msg) if msg.contains("invalid-stable-since")),
+        "expected invalid-stable-since error, got {bad_err:?}"
+    );
+}
+
+#[test]
+fn type_id_instantiates_generic_fields_and_hashes_enum_encodings() {
+    use comptime_vm::reflection::{eval_reflect_unary, eval_type_layout};
+    use comptime_vm::{SynthVariantSpec, encode_synth_variants};
+    use fcu::{PackageEntry, PackageFlags, PatternEnumLayout, PatternEnumVariantSpec};
+    use semantic_pool::VariantShape;
+
+    let fcu = Fcu::new(1);
+    let services = ComptimeServices::new();
+    let exec = CountingExec::default();
+    let pkg_sym = fcu.pool.intern_sym(ThreadId::MAIN, "demo");
+    let pkg_id = fcu.packages.push_package(PackageEntry {
+        id: PackageId(0),
+        name: pkg_sym,
+        semantic_id: 7,
+        flags: PackageFlags::empty(),
+        merkle_key: [0u8; 32],
+        root_module: ModuleId(0),
+        tests: Box::new([]),
+        mounted_flimg: None,
+    });
+    fcu.cold_meta
+        .package_versions
+        .write()
+        .insert(pkg_id, "1.0.0".to_string());
+
+    let bound_t = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+
+    // 1. Generic struct `Pair<T> { tag: u32, value: T }`.
+    let pair_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: pkg_id,
+        kind: DeclKind::Struct,
+        boundary: FcuBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: fcu.pool.intern_sym(ThreadId::MAIN, "Pair"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    fcu.cold_meta
+        .set_decl_path(pair_decl, "demo.Pair".to_string());
+    let pair_fields = encode_synth_fields(
+        &fcu.pool,
+        ThreadId::MAIN,
+        &[
+            SynthFieldSpec {
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "tag"),
+                ty: TermId::U32,
+            },
+            SynthFieldSpec {
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "value"),
+                ty: bound_t,
+            },
+        ],
+    );
+    fcu.decls.nominals.publish(
+        pair_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: pair_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: OptTermId::NONE,
+        },
+    );
+    let pair_u32 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: pair_decl,
+            args: &[TermId::U32],
+        },
+    );
+    let pair_u64 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: pair_decl,
+            args: &[TermId::U64],
+        },
+    );
+    let pair_open = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: pair_decl,
+            args: &[],
+        },
+    );
+
+    // 2. Generic enum `Either<T> { left(u32), right(T) }`.
+    let either_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: pkg_id,
+        kind: DeclKind::Enum,
+        boundary: FcuBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: fcu.pool.intern_sym(ThreadId::MAIN, "Either"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    fcu.cold_meta
+        .set_decl_path(either_decl, "demo.Either".to_string());
+    let either_variants = encode_synth_variants(
+        &fcu.pool,
+        ThreadId::MAIN,
+        &[
+            SynthVariantSpec {
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "left"),
+                shape: VariantShape::Tuple,
+                fields: smallvec::smallvec![SynthFieldSpec {
+                    name: fcu.pool.intern_sym(ThreadId::MAIN, "0"),
+                    ty: TermId::U32,
+                }],
+            },
+            SynthVariantSpec {
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "right"),
+                shape: VariantShape::Tuple,
+                fields: smallvec::smallvec![SynthFieldSpec {
+                    name: fcu.pool.intern_sym(ThreadId::MAIN, "0"),
+                    ty: bound_t,
+                }],
+            },
+        ],
+    );
+    fcu.decls.nominals.publish(
+        either_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Enum,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: ExtraSlice::EMPTY,
+            variants: either_variants,
+            nf_result_ty: OptTermId::NONE,
+        },
+    );
+    let either_u32 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: either_decl,
+            args: &[TermId::U32],
+        },
+    );
+    let either_u64 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: either_decl,
+            args: &[TermId::U64],
+        },
+    );
+
+    // 3. Pattern enum with explicit fixed bit patterns.
+    let pat_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: pkg_id,
+        kind: DeclKind::Enum,
+        boundary: FcuBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::empty(),
+        hir_item: 0,
+        name: fcu.pool.intern_sym(ThreadId::MAIN, "Opcode"),
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    });
+    fcu.cold_meta
+        .set_decl_path(pat_decl, "demo.Opcode".to_string());
+    let pat_variants = encode_synth_variants(
+        &fcu.pool,
+        ThreadId::MAIN,
+        &[
+            SynthVariantSpec {
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "nop"),
+                shape: VariantShape::Unit,
+                fields: smallvec::SmallVec::new(),
+            },
+            SynthVariantSpec {
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "halt"),
+                shape: VariantShape::Unit,
+                fields: smallvec::SmallVec::new(),
+            },
+        ],
+    );
+    fcu.decls.nominals.publish(
+        pat_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Enum,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: ExtraSlice::EMPTY,
+            variants: pat_variants,
+            nf_result_ty: OptTermId::NONE,
+        },
+    );
+    fcu.pattern_enums.write().insert(
+        pat_decl,
+        PatternEnumLayout {
+            bit_width: 8,
+            is_dst: false,
+            variants: vec![
+                PatternEnumVariantSpec {
+                    bit_width: 8,
+                    fixed_mask: 0xFF,
+                    fixed_value: 0x00,
+                    fields: Vec::new(),
+                },
+                PatternEnumVariantSpec {
+                    bit_width: 8,
+                    fixed_mask: 0xFF,
+                    fixed_value: 0x01,
+                    fields: Vec::new(),
+                },
+            ],
+        },
+    );
+    let pat_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: pat_decl,
+            args: &[],
+        },
+    );
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let mut host = FcuComptimeHost::with_services(&mut pt, &exec, &services);
+    let staged = StagedSynthDefs::new(AnalUnit::NONE, pkg_id, FileId(0), ModuleId(0));
+    let mut sensitive = false;
+
+    let id_pair_u32 = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::TypeId,
+        pair_u32,
+        TermId::U128,
+    )
+    .expect("Pair<u32> TypeId must instantiate Bound field");
+    let id_pair_u64 = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::TypeId,
+        pair_u64,
+        TermId::U128,
+    )
+    .expect("Pair<u64> TypeId must instantiate Bound field");
+    assert_ne!(id_pair_u32, id_pair_u64);
+
+    let open_err = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::TypeId,
+        pair_open,
+        TermId::U128,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            open_err,
+            VmError::TypeIdError(ref m) if m.contains("open-generic") || m.contains("unresolved")
+        ),
+        "unapplied generic must fail TypeId computation, got {open_err:?}"
+    );
+
+    let id_either_u32 = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::TypeId,
+        either_u32,
+        TermId::U128,
+    )
+    .expect("Either<u32> TypeId must instantiate variant Bound field");
+    let id_either_u64 = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::TypeId,
+        either_u64,
+        TermId::U128,
+    )
+    .expect("Either<u64> TypeId must instantiate variant Bound field");
+    assert_ne!(id_either_u32, id_either_u64);
+
+    let id_pat_1 = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::TypeId,
+        pat_ty,
+        TermId::U128,
+    )
+    .expect("pattern enum TypeId");
+    // Mutating variant bit encoding must change the pattern enum's TypeId!
+    fcu.pattern_enums
+        .write()
+        .get_mut(&pat_decl)
+        .unwrap()
+        .variants[1]
+        .fixed_value = 0xFF;
+    let id_pat_2 = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::TypeId,
+        pat_ty,
+        TermId::U128,
+    )
+    .expect("pattern enum TypeId after encoding change");
+    assert_ne!(
+        id_pat_1, id_pat_2,
+        "changing pattern enum fixed_value encoding must change TypeId"
+    );
+
+    // VariantTagOffset: None for struct and pattern enum, Some(0) for tagged enum.
+    let tag_struct = eval_type_layout(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        TypeLayoutQuery::VariantTagOffset,
+        pair_u32,
+    )
+    .unwrap();
+    assert!(matches!(
+        fcu.pool.view(tag_struct),
+        TermData::ValOptional { value: None, .. }
+    ));
+    let tag_pat = eval_type_layout(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        TypeLayoutQuery::VariantTagOffset,
+        pat_ty,
+    )
+    .unwrap();
+    assert!(matches!(
+        fcu.pool.view(tag_pat),
+        TermData::ValOptional { value: None, .. }
+    ));
+    let tag_either = eval_type_layout(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        TypeLayoutQuery::VariantTagOffset,
+        either_u32,
+    )
+    .unwrap();
+    assert!(matches!(
+        fcu.pool.view(tag_either),
+        TermData::ValOptional { value: Some(_), .. }
+    ));
+}
+
+#[test]
+fn reflect_unary_seven_ops_return_structured_spans_attrs_and_callable() {
+    use comptime_vm::reflection::eval_reflect_unary;
+    use comptime_vm::{SynthVariantSpec, encode_synth_variants};
+    use fcu::SourceSpan;
+    use semantic_pool::{AbiKind, ParamSpec, VariantShape};
+
+    let fcu = Fcu::new(1);
+    let services = ComptimeServices::new();
+    let exec = CountingExec::default();
+
+    // Struct `Widget { a: u32, b: bool }` with per-field spans and attributes.
+    let struct_decl = alloc_decl(&fcu, "Widget", DeclKind::Struct, DeclFlags::empty());
+    let f_a = fcu.pool.intern_sym(ThreadId::MAIN, "a");
+    let f_b = fcu.pool.intern_sym(ThreadId::MAIN, "b");
+    let s_fields = encode_synth_fields(
+        &fcu.pool,
+        ThreadId::MAIN,
+        &[
+            SynthFieldSpec {
+                name: f_a,
+                ty: TermId::U32,
+            },
+            SynthFieldSpec {
+                name: f_b,
+                ty: TermId::BOOL,
+            },
+        ],
+    );
+    fcu.decls.nominals.publish(
+        struct_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: s_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: OptTermId::NONE,
+        },
+    );
+    fcu.cold_meta
+        .set_reflection_span(struct_decl, FileId(0), SourceSpan::new(10, 50));
+    services.register_member_spans(
+        struct_decl,
+        vec![
+            (FileId(0), SourceSpan::new(20, 26)),
+            (FileId(0), SourceSpan::new(30, 38)),
+        ],
+    );
+    let tag_key = fcu.pool.intern_sym(ThreadId::MAIN, "tag");
+    let attr_a = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValRecord(&[(tag_key, TermId::VAL_TRUE)]),
+    );
+    let attr_b = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::ValRecord(&[]));
+    services.register_member_attr_objects(struct_decl, vec![attr_a, attr_b]);
+    let struct_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: struct_decl,
+            args: &[],
+        },
+    );
+
+    // Enum `Event { ping, msg(u32, bool) }` with variant spans, variant attrs, and variant field spans.
+    let enum_decl = alloc_decl(&fcu, "Event", DeclKind::Enum, DeclFlags::empty());
+    let e_variants = encode_synth_variants(
+        &fcu.pool,
+        ThreadId::MAIN,
+        &[
+            SynthVariantSpec {
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "ping"),
+                shape: VariantShape::Unit,
+                fields: smallvec::SmallVec::new(),
+            },
+            SynthVariantSpec {
+                name: fcu.pool.intern_sym(ThreadId::MAIN, "msg"),
+                shape: VariantShape::Tuple,
+                fields: smallvec::smallvec![
+                    SynthFieldSpec {
+                        name: fcu.pool.intern_sym(ThreadId::MAIN, "0"),
+                        ty: TermId::U32,
+                    },
+                    SynthFieldSpec {
+                        name: fcu.pool.intern_sym(ThreadId::MAIN, "1"),
+                        ty: TermId::BOOL,
+                    },
+                ],
+            },
+        ],
+    );
+    fcu.decls.nominals.publish(
+        enum_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Enum,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: ExtraSlice::EMPTY,
+            variants: e_variants,
+            nf_result_ty: OptTermId::NONE,
+        },
+    );
+    services.register_member_spans(
+        enum_decl,
+        vec![
+            (FileId(0), SourceSpan::new(60, 64)),
+            (FileId(0), SourceSpan::new(70, 86)),
+        ],
+    );
+    services.register_enum_variant_field_spans(
+        enum_decl,
+        vec![
+            vec![],
+            vec![
+                (FileId(0), SourceSpan::new(74, 77)),
+                (FileId(0), SourceSpan::new(79, 83)),
+            ],
+        ],
+    );
+    services.register_member_attr_objects(enum_decl, vec![attr_b, attr_a]);
+    let enum_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: enum_decl,
+            args: &[],
+        },
+    );
+
+    // Anonymous record `{ a: u32, b: bool }`.
+    let rec_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Record(&[(f_a, TermId::U32), (f_b, TermId::BOOL)]),
+    );
+
+    // Callable type: `unsafe pure abi(.c, variadic) fn(u32, bool) -> i64`.
+    let base_fn = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Function {
+            params: &[
+                ParamSpec {
+                    ty: TermId::U32,
+                    sort: Sort::Runtime,
+                },
+                ParamSpec {
+                    ty: TermId::BOOL,
+                    sort: Sort::Runtime,
+                },
+            ],
+            result: TermId::I64,
+        },
+    );
+    let pure_fn = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::PureFunction(base_fn));
+    let unsafe_fn = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::UnsafeFunction(pure_fn));
+    let c_fn = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::AbiFunction {
+            abi: AbiKind::C,
+            variadic: true,
+            inner: unsafe_fn,
+        },
+    );
+    let ct_fn = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::ComptimeFunction(base_fn));
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let mut host = FcuComptimeHost::with_services(&mut pt, &exec, &services);
+    let staged = StagedSynthDefs::new(AnalUnit::NONE, PackageId(0), FileId(0), ModuleId(0));
+    let mut sensitive = false;
+
+    // 1. StructFieldSpans
+    let s_spans = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::StructFieldSpans,
+        struct_ty,
+        TermId::ANY_TYPE,
+    )
+    .unwrap();
+    let TermData::ValListConcat { parts: s_parts, .. } = fcu.pool.view(s_spans) else {
+        panic!("expected ValListConcat for StructFieldSpans");
+    };
+    assert_eq!(s_parts.len(), 2);
+    if let TermData::ValNominal { fields, .. } = fcu.pool.view(s_parts[0]) {
+        assert_eq!(fields.len(), 4);
+        assert_eq!(
+            fcu.pool.view(fields[1]),
+            TermData::ValInt(semantic_pool::BigIntData::from_i128(20))
+        );
+        assert_eq!(
+            fcu.pool.view(fields[2]),
+            TermData::ValInt(semantic_pool::BigIntData::from_i128(26))
+        );
+    } else {
+        panic!("expected SourceSpan ValNominal");
+    }
+
+    // 2. StructFieldAttributes
+    let s_attrs = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::StructFieldAttributes,
+        struct_ty,
+        TermId::ANY_TYPE,
+    )
+    .unwrap();
+    let TermData::ValListConcat {
+        parts: sa_parts, ..
+    } = fcu.pool.view(s_attrs)
+    else {
+        panic!("expected ValListConcat for StructFieldAttributes");
+    };
+    assert_eq!(sa_parts.as_slice(), &[attr_a, attr_b]);
+
+    // 3. RecordFieldSpans
+    let r_spans = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::RecordFieldSpans,
+        rec_ty,
+        TermId::ANY_TYPE,
+    )
+    .unwrap();
+    let TermData::ValListConcat { parts: r_parts, .. } = fcu.pool.view(r_spans) else {
+        panic!("expected ValListConcat for RecordFieldSpans");
+    };
+    assert_eq!(r_parts.len(), 2);
+
+    // 4. EnumVariantSpans
+    let ev_spans = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::EnumVariantSpans,
+        enum_ty,
+        TermId::ANY_TYPE,
+    )
+    .unwrap();
+    let TermData::ValListConcat {
+        parts: ev_parts, ..
+    } = fcu.pool.view(ev_spans)
+    else {
+        panic!("expected ValListConcat for EnumVariantSpans");
+    };
+    assert_eq!(ev_parts.len(), 2);
+
+    // 5. EnumVariantAttributes
+    let ev_attrs = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::EnumVariantAttributes,
+        enum_ty,
+        TermId::ANY_TYPE,
+    )
+    .unwrap();
+    let TermData::ValListConcat {
+        parts: eva_parts, ..
+    } = fcu.pool.view(ev_attrs)
+    else {
+        panic!("expected ValListConcat for EnumVariantAttributes");
+    };
+    assert_eq!(eva_parts.as_slice(), &[attr_b, attr_a]);
+
+    // 6. EnumVariantFieldSpans
+    let evf_spans = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::EnumVariantFieldSpans,
+        enum_ty,
+        TermId::ANY_TYPE,
+    )
+    .unwrap();
+    let TermData::ValListConcat {
+        parts: evf_outer, ..
+    } = fcu.pool.view(evf_spans)
+    else {
+        panic!("expected ValListConcat for EnumVariantFieldSpans");
+    };
+    assert_eq!(evf_outer.len(), 2);
+    let TermData::ValListConcat {
+        parts: v0_fields, ..
+    } = fcu.pool.view(evf_outer[0])
+    else {
+        panic!("expected inner list for variant 0");
+    };
+    assert_eq!(v0_fields.len(), 0);
+    let TermData::ValListConcat {
+        parts: v1_fields, ..
+    } = fcu.pool.view(evf_outer[1])
+    else {
+        panic!("expected inner list for variant 1");
+    };
+    assert_eq!(v1_fields.len(), 2);
+
+    // 7. ReflectCallable (both C variadic unsafe pure fn and comptime fn)
+    let lookup = |rec: TermId, key: &str| -> TermId {
+        let TermData::ValRecord(entries) = fcu.pool.view(rec) else {
+            panic!("expected ValRecord from ReflectCallable");
+        };
+        entries
+            .into_iter()
+            .find(|(k, _)| fcu.pool.sym_str(*k) == key)
+            .unwrap_or_else(|| panic!("missing key `{key}` in ReflectCallable"))
+            .1
+    };
+
+    let c_info = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::ReflectCallable,
+        c_fn,
+        TermId::OBJECT,
+    )
+    .unwrap();
+    assert_eq!(lookup(c_info, "subject"), c_fn);
+    assert_eq!(lookup(c_info, "signature"), base_fn);
+    assert_eq!(lookup(c_info, "is_callable"), TermId::VAL_TRUE);
+    assert_eq!(lookup(c_info, "is_comptime"), TermId::VAL_FALSE);
+    assert_eq!(lookup(c_info, "is_unsafe"), TermId::VAL_TRUE);
+    assert_eq!(lookup(c_info, "is_pure"), TermId::VAL_TRUE);
+    assert_eq!(lookup(c_info, "is_variadic"), TermId::VAL_TRUE);
+    assert_eq!(lookup(c_info, "return_type"), TermId::I64);
+    let TermData::ValSymbol(abi_s) = fcu.pool.view(lookup(c_info, "abi")) else {
+        panic!("expected Symbol for abi");
+    };
+    assert_eq!(fcu.pool.sym_str(abi_s), "c");
+
+    let ct_info = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::ReflectCallable,
+        ct_fn,
+        TermId::OBJECT,
+    )
+    .unwrap();
+    assert_eq!(lookup(ct_info, "is_callable"), TermId::VAL_TRUE);
+    assert_eq!(lookup(ct_info, "is_comptime"), TermId::VAL_TRUE);
+    assert_eq!(lookup(ct_info, "is_unsafe"), TermId::VAL_FALSE);
+
+    let non_call = eval_reflect_unary(
+        &mut host,
+        &staged,
+        &mut VmBudget::default(),
+        &mut sensitive,
+        ReflectUnaryOp::ReflectCallable,
+        TermId::U32,
+        TermId::OBJECT,
+    )
+    .unwrap();
+    assert_eq!(lookup(non_call, "is_callable"), TermId::VAL_FALSE);
+
+    // Negative checks: wrong subject kind returns structured TypeMismatch (not silent empty list).
+    assert!(matches!(
+        eval_reflect_unary(
+            &mut host,
+            &staged,
+            &mut VmBudget::default(),
+            &mut sensitive,
+            ReflectUnaryOp::StructFieldSpans,
+            enum_ty,
+            TermId::ANY_TYPE,
+        ),
+        Err(VmError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        eval_reflect_unary(
+            &mut host,
+            &staged,
+            &mut VmBudget::default(),
+            &mut sensitive,
+            ReflectUnaryOp::EnumVariantSpans,
+            struct_ty,
+            TermId::ANY_TYPE,
+        ),
+        Err(VmError::TypeMismatch { .. })
+    ));
+}

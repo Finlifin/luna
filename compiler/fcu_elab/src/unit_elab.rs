@@ -337,22 +337,38 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
 
     /// Record an explicit splice or implicit `quote fn` insertion point inside an active CMTT
     /// quote, enforcing the single-hole rule (`<= 1` code insertion point per quote).
+    ///
+    /// Per `docs/cmtt/quotation-and-stages.md`, mutually exclusive runtime branches (`if`/`match`)
+    /// inside the same quote still count toward the enclosing quote's single-hole limit.
     pub fn record_quote_hole(&mut self, span: SourceSpan, kind: &str) -> ElabResult<()> {
         if !self.modal.contains(UnitModalFlags::IN_QUOTE) || self.undo.in_speculative_probe() {
             return Ok(());
         }
-        if let Some(slot) = &mut self.active_quote_hole {
-            if slot.is_some() {
-                let diag = self.emit_error(
-                    span,
-                    Some(2401),
-                    format!(
-                        "CMTT quote may contain at most one code insertion point (second hole via {kind})"
-                    ),
-                );
-                return Err(ElabError::Failed(diag));
-            }
-            *slot = Some(span);
+        let existing_first = match &mut self.active_quote_hole {
+            Some(slot) => match *slot {
+                Some(first_span) => Some(first_span),
+                None => {
+                    *slot = Some(span);
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(first_span) = existing_first {
+            let note = fcu::DiagNote {
+                file: self.file,
+                span: first_span,
+                message: "first code insertion point in this enclosing quote is here (mutually exclusive branches still count toward the same quote's single-hole limit)".to_string(),
+            };
+            let diag = self.emit_error_with_notes(
+                span,
+                Some(2401),
+                format!(
+                    "CMTT quote may contain at most one code insertion point (second hole via {kind})"
+                ),
+                vec![note],
+            );
+            return Err(ElabError::Failed(diag));
         }
         Ok(())
     }
@@ -1439,8 +1455,40 @@ impl ComptimeHost for UnitComptimeHost<'_, '_, '_, '_> {
         self.inner.decl_path(decl)
     }
 
+    fn package_metadata(&self, pkg: PackageId) -> Option<(String, String)> {
+        self.inner.package_metadata(pkg)
+    }
+
+    fn source_file_path(&self, file: FileId) -> Option<String> {
+        self.inner.source_file_path(file)
+    }
+
     fn decl_reflection_span(&self, decl: DeclId) -> Option<(FileId, SourceSpan)> {
         self.inner.decl_reflection_span(decl)
+    }
+
+    fn member_spans(&self, decl: DeclId) -> Option<Vec<(FileId, SourceSpan)>> {
+        self.inner.member_spans(decl)
+    }
+
+    fn enum_variant_field_spans(&self, decl: DeclId) -> Option<Vec<Vec<(FileId, SourceSpan)>>> {
+        self.inner.enum_variant_field_spans(decl)
+    }
+
+    fn set_runtime_invoke_sandbox(&mut self, enabled: bool) {
+        self.inner.set_runtime_invoke_sandbox(enabled);
+    }
+
+    fn decl_code_hash(&mut self, decl: DeclId) -> [u8; 32] {
+        self.inner.decl_code_hash(decl)
+    }
+
+    fn global_runtime_digest(&self, origin: semantic_pool::GlobalRuntimeId) -> Option<[u8; 32]> {
+        self.inner.global_runtime_digest(origin)
+    }
+
+    fn jit_engine(&self) -> Option<&comptime_vm::ComptimeJitEngine> {
+        self.inner.jit_engine()
     }
 
     fn normal_form_role(&mut self, head: DeclId) -> Option<semantic_pool::NormalFormRole> {
