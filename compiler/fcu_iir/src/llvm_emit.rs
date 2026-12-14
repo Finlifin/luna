@@ -12528,7 +12528,7 @@ impl LlvmBuilderSink for RecordingLlvmSink {
 }
 
 #[inline]
-fn fnv1a_sym_hash(s: &str) -> u64 {
+pub(crate) fn fnv1a_sym_hash(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in s.as_bytes() {
         h ^= b as u64;

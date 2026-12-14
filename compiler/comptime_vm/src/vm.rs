@@ -8292,6 +8292,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::ValTuple(it) if it.len() == f_pats.len() => {
                         Some(it.into_iter().collect())
                     }
+                    TermData::ValNominal {
+                        variant: None,
+                        fields,
+                        ..
+                    } if fields.len() == f_pats.len() => Some(fields.into_iter().collect()),
                     _ => None,
                 };
                 let Some(items) = items else {

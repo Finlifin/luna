@@ -1337,6 +1337,12 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "StableStructPatternView", DeclKind::Trait) => {
             fcu.protocols.stable_struct_pattern_trait = Some(decl);
         }
+        ("builtin", "VariantPatternView", DeclKind::Trait) => {
+            fcu.protocols.variant_pattern_trait = Some(decl);
+        }
+        ("builtin", "StableVariantPatternView", DeclKind::Trait) => {
+            fcu.protocols.stable_variant_pattern_trait = Some(decl);
+        }
         ("meta", "TypePatternView", DeclKind::Trait) => {
             fcu.protocols.type_pattern_trait = Some(decl);
         }

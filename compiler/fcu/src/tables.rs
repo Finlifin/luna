@@ -1386,6 +1386,8 @@ pub struct Protocols {
     pub stable_map_pattern_trait: Option<DeclId>,
     pub struct_pattern_trait: Option<DeclId>,
     pub stable_struct_pattern_trait: Option<DeclId>,
+    pub variant_pattern_trait: Option<DeclId>,
+    pub stable_variant_pattern_trait: Option<DeclId>,
     pub type_pattern_trait: Option<DeclId>,
     pub tuple_pattern_trait: Option<DeclId>,
     pub code_binding_type: Option<DeclId>,

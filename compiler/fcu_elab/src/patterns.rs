@@ -122,6 +122,15 @@ pub struct CollectedViewCall {
     pub call_expr: body_ir::ExprId,
 }
 
+/// Virtual tagged-variant view metadata collected from pure/stable `VariantPatternView`
+/// at a `Place` across a `match` expression.
+#[derive(Clone, Debug)]
+pub struct CollectedVariantView {
+    pub tag_ty: TermId,
+    /// Maps variant tag name -> `Some(view_ty)` when payload is non-unit (`void`), `None` when unit.
+    pub payload_views: BTreeMap<String, Option<TermId>>,
+}
+
 /// Scoped collector active while elaborating the arm patterns of one `match` expression.
 #[derive(Clone, Debug, Default)]
 pub struct MatchViewCollector {
@@ -134,6 +143,8 @@ pub struct MatchViewCollector {
     /// Virtual record fields collected from pure/stable `StructPatternView` (`is_map = false`)
     /// or `MapPatternView` (`is_map = true`) keyed by `Place`.
     pub virtual_record_fields: rustc_hash::FxHashMap<PaPlace, (bool, BTreeMap<String, TermId>)>,
+    /// Virtual tagged-variant views collected from pure/stable `VariantPatternView` keyed by `Place`.
+    pub virtual_variant_views: rustc_hash::FxHashMap<PaPlace, CollectedVariantView>,
     /// Places where an impure view or incompatible mix occurred (forbids single-observation DAG).
     pub tainted_places: rustc_hash::FxHashSet<PaPlace>,
 }
@@ -222,6 +233,41 @@ impl MatchViewCollector {
             fields.insert(field_name, field_ty);
             self.virtual_record_fields
                 .insert(place, (is_map_view, fields));
+        }
+    }
+
+    pub fn record_variant_view(
+        &mut self,
+        place: PaPlace,
+        tag_ty: TermId,
+        tag_name: String,
+        payload_ty: Option<TermId>,
+    ) {
+        if let Some(existing) = self.virtual_variant_views.get_mut(&place) {
+            if existing.tag_ty != tag_ty {
+                self.tainted_places.insert(place);
+                return;
+            }
+            match existing.payload_views.get_mut(&tag_name) {
+                Some(slot) => {
+                    if slot.is_none() && payload_ty.is_some() {
+                        *slot = payload_ty;
+                    }
+                }
+                None => {
+                    existing.payload_views.insert(tag_name, payload_ty);
+                }
+            }
+        } else {
+            let mut payload_views = BTreeMap::new();
+            payload_views.insert(tag_name, payload_ty);
+            self.virtual_variant_views.insert(
+                place,
+                CollectedVariantView {
+                    tag_ty,
+                    payload_views,
+                },
+            );
         }
     }
 }
@@ -771,6 +817,34 @@ pub fn elaborate_pattern(
                 OwnedExprKind::Lit(OwnedLit::Symbol(s)) => {
                     let (enum_decl, vidx_opt) =
                         resolve_enum_variant(exec, elab, scrutinee_ty.core, s);
+                    if enum_decl.is_none() && scrutinee_ty.core != TermId::SYMBOL {
+                        if let Some(case_res) = try_elaborate_case_view_pattern(
+                            exec,
+                            elab,
+                            file,
+                            scrutinee_ty,
+                            s,
+                            &[],
+                            mutable,
+                            span,
+                        )? {
+                            return Ok(case_res);
+                        }
+                        if let Some(var_res) = try_elaborate_variant_pattern_view(
+                            exec,
+                            elab,
+                            file,
+                            pat_id,
+                            scrutinee_ty,
+                            s,
+                            VariantViewPayloadInput::Unit,
+                            mutable,
+                            pat.span,
+                            span,
+                        )? {
+                            return Ok(var_res);
+                        }
+                    }
                     let pat_ir = if let Some(d) = enum_decl {
                         if let Some(vidx) = vidx_opt {
                             elab.body.pat_variant(d, vidx, &[], span)
@@ -1118,6 +1192,47 @@ pub fn elaborate_pattern(
             {
                 return Ok(case_res);
             }
+            if enum_decl.is_none() && scrutinee_ty.core != TermId::ANY_TYPE {
+                if let Some(tag_sym_name) = extract_symbol_pat_head(file, *head) {
+                    if let Some(var_res) = try_elaborate_variant_pattern_view(
+                        exec,
+                        elab,
+                        file,
+                        pat_id,
+                        scrutinee_ty,
+                        tag_sym_name,
+                        VariantViewPayloadInput::Tuple(args),
+                        mutable,
+                        pat.span,
+                        span,
+                    )? {
+                        return Ok(var_res);
+                    }
+                    if !elab.undo.in_speculative_probe() {
+                        let ty_str = elab.format_type_ref(scrutinee_ty);
+                        let diag = elab.emit_error(
+                            pat.span,
+                            Some(2201),
+                            format!(
+                                "type `{ty_str}` does not implement `VariantPatternView` (or `case {tag_sym_name}`) for `.{tag_sym_name}(...)` pattern"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                } else if has_variant_pattern_view_impl(exec, elab, scrutinee_ty.core) {
+                    if !elab.undo.in_speculative_probe() {
+                        let ty_str = elab.format_type_ref(scrutinee_ty);
+                        let diag = elab.emit_error(
+                            file.pat(*head).span,
+                            Some(2201),
+                            format!(
+                                "application pattern on `VariantPatternView` type `{ty_str}` requires a `.symbol` head"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
+            }
             let vidx = if let Some(d) = enum_decl {
                 let vi = match vidx_opt {
                     Some(vi) => vi,
@@ -1212,7 +1327,49 @@ pub fn elaborate_pattern(
             let vname = extract_pat_head_name(file, *head);
             let (enum_decl, vidx_opt, ordered_fields) =
                 resolve_enum_variant_named_fields(exec, elab, scrutinee_ty.core, &vname);
-            if enum_decl.is_none() {
+            if enum_decl.is_none() && scrutinee_ty.core != TermId::ANY_TYPE {
+                if let Some(tag_sym_name) = extract_symbol_pat_head(file, *head) {
+                    if let Some(var_res) = try_elaborate_variant_pattern_view(
+                        exec,
+                        elab,
+                        file,
+                        pat_id,
+                        scrutinee_ty,
+                        tag_sym_name,
+                        VariantViewPayloadInput::Struct {
+                            fields,
+                            has_rest: false,
+                        },
+                        mutable,
+                        pat.span,
+                        span,
+                    )? {
+                        return Ok(var_res);
+                    }
+                    if !elab.undo.in_speculative_probe() {
+                        let ty_str = elab.format_type_ref(scrutinee_ty);
+                        let diag = elab.emit_error(
+                            pat.span,
+                            Some(2201),
+                            format!(
+                                "type `{ty_str}` does not implement `VariantPatternView` for `.{tag_sym_name} {{ ... }}` pattern"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                } else if has_variant_pattern_view_impl(exec, elab, scrutinee_ty.core) {
+                    if !elab.undo.in_speculative_probe() {
+                        let ty_str = elab.format_type_ref(scrutinee_ty);
+                        let diag = elab.emit_error(
+                            file.pat(*head).span,
+                            Some(2201),
+                            format!(
+                                "extended application pattern on `VariantPatternView` type `{ty_str}` requires a `.symbol` head"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
                 if let Some(res) = try_elaborate_struct_or_map_pattern_view(
                     exec,
                     elab,
@@ -1333,6 +1490,55 @@ pub fn elaborate_pattern(
             let vname = extract_pat_head_name(file, *head);
             let (is_enum, enum_decl, vidx_opt, ordered_fields) =
                 resolve_struct_or_variant_fields(exec, elab, scrutinee_ty.core, &vname);
+            if !is_enum && scrutinee_ty.core != TermId::ANY_TYPE {
+                if let Some(tag_sym_name) = extract_symbol_pat_head(file, *head) {
+                    if let Some(var_res) = try_elaborate_variant_pattern_view(
+                        exec,
+                        elab,
+                        file,
+                        pat_id,
+                        scrutinee_ty,
+                        tag_sym_name,
+                        VariantViewPayloadInput::Struct {
+                            fields,
+                            has_rest: *has_rest,
+                        },
+                        mutable,
+                        pat.span,
+                        span,
+                    )? {
+                        return Ok(var_res);
+                    }
+                    if !elab.undo.in_speculative_probe() {
+                        let ty_str = elab.format_type_ref(scrutinee_ty);
+                        let diag = elab.emit_error(
+                            pat.span,
+                            Some(2201),
+                            format!(
+                                "type `{ty_str}` does not implement `VariantPatternView` for `.{tag_sym_name} {{ ... }}` pattern"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                } else if !matches!(file.pat(*head).kind, OwnedPatternKind::Wild)
+                    && has_variant_pattern_view_impl(exec, elab, scrutinee_ty.core)
+                {
+                    let matches_own_struct_name = enum_decl
+                        .and_then(|d| elab.pt.fcu.decls.meta(d))
+                        .is_some_and(|m| elab.pool().sym_str(m.name) == vname);
+                    if !matches_own_struct_name && !elab.undo.in_speculative_probe() {
+                        let ty_str = elab.format_type_ref(scrutinee_ty);
+                        let diag = elab.emit_error(
+                            file.pat(*head).span,
+                            Some(2201),
+                            format!(
+                                "extended application pattern on `VariantPatternView` type `{ty_str}` requires a `.symbol` head"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
+            }
             if !is_enum {
                 let all_physical = !ordered_fields.is_empty()
                     && fields
@@ -3059,6 +3265,86 @@ fn term_to_type_desc_inner(
                 }
                 return TypeDesc::Record(fm);
             }
+            if let Some(vv) = coll.virtual_variant_views.get(&cur_place) {
+                if let TermData::Nominal { decl: tag_decl, .. } = elab.pool().view(vv.tag_ty)
+                    && let Ok(hdr) = elab.pt.ensure_nominal_header(tag_decl, exec).copied()
+                    && matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
+                {
+                    let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+                    let mut map = BTreeMap::new();
+                    for (idx, v) in variants.iter().enumerate() {
+                        let vname = elab.pool().sym_str(v.name).to_string();
+                        let tag = VariantTag::named(vname.clone());
+                        let payload = match vv.payload_views.get(&vname).copied().flatten() {
+                            Some(view_ty) => {
+                                cur_steps.push(PaPlaceStep::VariantTupleField {
+                                    tag: tag.clone(),
+                                    index: 0,
+                                });
+                                let inner_desc = term_to_type_desc_inner(
+                                    exec,
+                                    elab,
+                                    view_ty,
+                                    collector,
+                                    cur_steps,
+                                    depth + 1,
+                                );
+                                cur_steps.pop();
+                                VariantPayloadType::Tuple(vec![inner_desc])
+                            }
+                            None => VariantPayloadType::Unit,
+                        };
+                        map.insert(
+                            tag,
+                            VariantSchema {
+                                discrete_code: Some(idx as i128),
+                                payload,
+                            },
+                        );
+                    }
+                    let enum_name = elab
+                        .pt
+                        .fcu
+                        .decls
+                        .meta(tag_decl)
+                        .map(|m| elab.pool().sym_str(m.name).to_string())
+                        .unwrap_or_else(|| format!("Enum{}", tag_decl.0));
+                    return TypeDesc::Enum(EnumType::closed(enum_name, map));
+                }
+                if vv.tag_ty == TermId::SYMBOL {
+                    let mut map = BTreeMap::new();
+                    for (vname, &view_opt) in &vv.payload_views {
+                        let tag = VariantTag::named(vname.clone());
+                        let payload = match view_opt {
+                            Some(view_ty) => {
+                                cur_steps.push(PaPlaceStep::VariantTupleField {
+                                    tag: tag.clone(),
+                                    index: 0,
+                                });
+                                let inner_desc = term_to_type_desc_inner(
+                                    exec,
+                                    elab,
+                                    view_ty,
+                                    collector,
+                                    cur_steps,
+                                    depth + 1,
+                                );
+                                cur_steps.pop();
+                                VariantPayloadType::Tuple(vec![inner_desc])
+                            }
+                            None => VariantPayloadType::Unit,
+                        };
+                        map.insert(
+                            tag,
+                            VariantSchema {
+                                discrete_code: None,
+                                payload,
+                            },
+                        );
+                    }
+                    return TypeDesc::Enum(EnumType::open("Symbol", map));
+                }
+            }
         }
     }
     match elab.pool().view(ty) {
@@ -4172,6 +4458,7 @@ fn build_pattern_recv(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn eval_pattern_view_field_type(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -4182,12 +4469,38 @@ fn eval_pattern_view_field_type(
     field_sym: fcu::SymId,
     is_comptime: bool,
 ) -> ElabResult<Option<TermId>> {
-    let assoc_decls = fcu_tyres::decode_decl_slice(elab.pool(), impl_hdr.assoc_recipes);
-    let target_names: [&str; 2] = if is_comptime {
-        ["FieldTypeComptime", "FieldType"]
+    let (primary, fallback) = if is_comptime {
+        ("FieldTypeComptime", "FieldType")
     } else {
-        ["FieldType", "FieldTypeComptime"]
+        ("FieldType", "FieldTypeComptime")
     };
+    eval_pattern_view_symbol_type_fn(
+        exec,
+        elab,
+        impl_decl,
+        impl_hdr,
+        matched_args,
+        scrutinee_ty,
+        field_sym,
+        primary,
+        fallback,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_pattern_view_symbol_type_fn(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    impl_decl: DeclId,
+    impl_hdr: &fcu::ImplHeaderData,
+    matched_args: &[TermId],
+    scrutinee_ty: TypeRef,
+    field_sym: fcu::SymId,
+    primary_assoc: &str,
+    fallback_assoc: &str,
+) -> ElabResult<Option<TermId>> {
+    let assoc_decls = fcu_tyres::decode_decl_slice(elab.pool(), impl_hdr.assoc_recipes);
+    let target_names: [&str; 2] = [primary_assoc, fallback_assoc];
     let mut found_assoc: Option<DeclId> = None;
     'outer: for name in target_names {
         let sym = elab.intern_sym(name);
@@ -5465,6 +5778,609 @@ fn try_elaborate_struct_or_map_pattern_view(
             pat_id: cur_pat,
             pa_pat: PaPattern::Record(pa_fields),
             structural_exact: all_exact,
+        }));
+    }
+
+    if let Some(coll) = elab.match_view_collector.as_mut() {
+        coll.taint_current();
+    }
+    Ok(Some(ElabPattern::approx(
+        cur_pat,
+        PaPattern::Case {
+            id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            is_predicate: true,
+            payload_ty: None,
+            payload: Box::new(PaPattern::Wild),
+        },
+    )))
+}
+
+fn extract_symbol_pat_head<'a>(file: &'a OwnedFileHir, head: OwnedPatId) -> Option<&'a str> {
+    if let OwnedPatternKind::Const(eid) = &file.pat(head).kind
+        && let OwnedExprKind::Lit(OwnedLit::Symbol(s)) = &file.expr(*eid).kind
+    {
+        return Some(s.as_str());
+    }
+    None
+}
+
+fn has_variant_pattern_view_impl(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    target_ty: TermId,
+) -> bool {
+    let Some(vt) = elab.pt.fcu.protocols.variant_pattern_trait else {
+        return false;
+    };
+    let in_ct = in_comptime_pattern_ctx(elab);
+    let m_name = if in_ct {
+        "variant_pattern_view_tag_comptime"
+    } else {
+        "variant_pattern_view_tag"
+    };
+    find_protocol_impl(exec, elab, vt, target_ty, in_ct, m_name).is_some()
+}
+
+enum VariantViewPayloadInput<'a> {
+    Unit,
+    Tuple(&'a [OwnedPatId]),
+    Struct {
+        fields: &'a [crate::hir_repr::OwnedFieldPat],
+        has_rest: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn elaborate_struct_payload_fields(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    view_ty: TypeRef,
+    tag_name: &str,
+    fields: &[crate::hir_repr::OwnedFieldPat],
+    has_rest: bool,
+    mutable: bool,
+    pat_span: SourceSpan,
+    span: SourceRange,
+) -> ElabResult<ElabPattern> {
+    let (is_enum, nom_decl, _vidx_opt, ordered_fields) =
+        resolve_struct_or_variant_fields(exec, elab, view_ty.core, "");
+    if !is_enum {
+        let all_physical = !ordered_fields.is_empty()
+            && fields
+                .iter()
+                .all(|fp| ordered_fields.iter().any(|(n, _)| n == &fp.name));
+        let prefer_view =
+            !all_physical || has_struct_or_map_pattern_view_impl(exec, elab, view_ty.core);
+        if prefer_view {
+            if let Some(res) = try_elaborate_struct_or_map_pattern_view(
+                exec, elab, file, pat_id, view_ty, fields, true, mutable, pat_span, span,
+            )? {
+                return Ok(res);
+            }
+        }
+    }
+    if ordered_fields.is_empty() && !matches!(elab.pool().view(view_ty.core), TermData::Record(_)) {
+        if !elab.undo.in_speculative_probe() {
+            let view_str = elab.format_type_ref(view_ty);
+            let diag = elab.emit_error(
+                pat_span,
+                Some(2201),
+                format!(
+                    "variant `.{tag_name}` view type `{view_str}` does not support `{{ ... }}` struct pattern matching"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        return Err(ElabError::TransitiveFail);
+    }
+    if !elab.undo.in_speculative_probe() {
+        for fp in fields {
+            if !ordered_fields.iter().any(|(n, _)| n == &fp.name) {
+                let target_desc = nom_decl
+                    .and_then(|d| elab.pt.fcu.decls.meta(d))
+                    .map(|m| format!("struct `{}`", elab.pool().sym_str(m.name)))
+                    .unwrap_or_else(|| "record".to_string());
+                let diag = elab.emit_error(
+                    fp.span,
+                    Some(2201),
+                    format!("{target_desc} has no field `{}`", fp.name),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+    }
+    if has_rest {
+        if let TermData::Nominal {
+            decl: subj_decl, ..
+        } = elab.pool().view(view_ty.core)
+        {
+            let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
+                !elab
+                    .pt
+                    .fcu
+                    .impl_index
+                    .lookup_bucket(dt, fcu::TypeHeadKey::nominal(subj_decl))
+                    .is_empty()
+            });
+            if has_drop {
+                for fp in fields {
+                    if matches!(file.pat(fp.pat).kind, OwnedPatternKind::Wild) {
+                        continue;
+                    }
+                    if let Some(&(_, fc)) = ordered_fields.iter().find(|(n, _)| n == &fp.name)
+                        && crate::exprs::is_type_provably_non_copy(exec, elab, fc)
+                    {
+                        let diag = elab.emit_error(
+                            pat_span,
+                            Some(2236),
+                            format!(
+                                "cannot partially move non-Copy field `{}` out of a `Drop` type using `...`",
+                                fp.name
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
+            }
+        }
+    }
+    let mut body_fields = SmallVec::<[PatId; 4]>::with_capacity(ordered_fields.len());
+    let mut pa_fields = BTreeMap::new();
+    let mut all_exact = !matches!(elab.pool().view(view_ty.core), TermData::Pointer(_));
+    for (decl_name, decl_ty) in &ordered_fields {
+        if let Some(fp) = fields.iter().find(|f| f.name == *decl_name) {
+            let fty = TypeRef::new(*decl_ty, view_ty.env);
+            let el = with_place_step(elab, PaPlaceStep::RecordField(fp.name.clone()), |elab| {
+                elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)
+            })?;
+            all_exact &= el.structural_exact;
+            body_fields.push(el.pat_id);
+            pa_fields.insert(fp.name.clone(), el.pa_pat);
+        } else {
+            body_fields.push(elab.body.pat_wild(span));
+        }
+    }
+    if matches!(elab.pool().view(view_ty.core), TermData::Record(_)) {
+        let anon_fields: SmallVec<[(fcu::SymId, PatId); 4]> = ordered_fields
+            .iter()
+            .zip(body_fields.iter())
+            .map(|((fname, _), &pid)| (elab.intern_sym(fname), pid))
+            .collect();
+        Ok(ElabPattern {
+            pat_id: elab.body.pat_anon_record(&anon_fields, span),
+            pa_pat: PaPattern::Record(pa_fields),
+            structural_exact: all_exact,
+        })
+    } else {
+        Ok(ElabPattern {
+            pat_id: elab.body.pat_tuple(&body_fields, span),
+            pa_pat: PaPattern::Record(pa_fields),
+            structural_exact: all_exact,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_elaborate_variant_pattern_view(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    scrutinee_ty: TypeRef,
+    tag_name: &str,
+    payload_input: VariantViewPayloadInput<'_>,
+    mutable: bool,
+    pat_span: SourceSpan,
+    span: SourceRange,
+) -> ElabResult<Option<ElabPattern>> {
+    if scrutinee_ty.core == TermId::ANY_TYPE {
+        return Ok(None);
+    }
+    let Some(vt) = elab.pt.fcu.protocols.variant_pattern_trait else {
+        return Ok(None);
+    };
+    let in_ct = in_comptime_pattern_ctx(elab);
+    let tag_m_name = if in_ct {
+        "variant_pattern_view_tag_comptime"
+    } else {
+        "variant_pattern_view_tag"
+    };
+    let payload_m_name = if in_ct {
+        "variant_pattern_view_payload_comptime"
+    } else {
+        "variant_pattern_view_payload"
+    };
+    let Some((impl_decl, hdr, matched, tag_m)) =
+        find_protocol_impl(exec, elab, vt, scrutinee_ty.core, in_ct, tag_m_name)
+    else {
+        return Ok(None);
+    };
+    let payload_m_opt = find_impl_method(elab, &hdr, payload_m_name);
+
+    let tag_ty_core = resolve_impl_assoc_type(
+        exec,
+        elab,
+        &hdr,
+        &matched,
+        scrutinee_ty,
+        if in_ct { "TagComptime" } else { "Tag" },
+        Some(if in_ct { "Tag" } else { "TagComptime" }),
+        TermId::ANY_TYPE,
+    );
+    let tag_sym = elab.intern_sym(tag_name);
+
+    // 1. Validate `Tag` type (`enum` or `Symbol`) and build the tag-matching `BodyIr` pattern.
+    let (tag_body_pat, tag_is_supported_dag) = if let TermData::Nominal { decl: tag_decl, .. } =
+        elab.pool().view(tag_ty_core)
+        && elab
+            .pt
+            .ensure_nominal_header(tag_decl, exec)
+            .ok()
+            .is_some_and(|h| matches!(h.kind, DeclKind::Enum | DeclKind::SyntheticEnum))
+    {
+        let (_d, vidx_opt) = resolve_enum_variant(exec, elab, tag_ty_core, tag_name);
+        let Some(vidx) = vidx_opt else {
+            if !elab.undo.in_speculative_probe() {
+                let ename = elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(tag_decl)
+                    .map(|m| elab.pool().sym_str(m.name).to_string())
+                    .unwrap_or_else(|| format!("enum#{}", tag_decl.0));
+                let diag = elab.emit_error(
+                    pat_span,
+                    Some(2201),
+                    format!(
+                        "tag enum `{ename}` for `VariantPatternView` has no variant `{tag_name}`"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            return Err(ElabError::TransitiveFail);
+        };
+        (elab.body.pat_variant(tag_decl, vidx, &[], span), true)
+    } else if tag_ty_core == TermId::SYMBOL {
+        let term = elab
+            .pool()
+            .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(tag_sym));
+        (elab.body.pat_lit_term(term, span), true)
+    } else {
+        if !elab.undo.in_speculative_probe() {
+            let tag_str = elab.format_type_ref(TypeRef::from_closed(tag_ty_core));
+            let diag = elab.emit_error(
+                pat_span,
+                Some(2201),
+                format!("`VariantPatternView::Tag` must be an enum or `Symbol`, found `{tag_str}`"),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        return Err(ElabError::TransitiveFail);
+    };
+
+    // 2. Evaluate `View(tag_sym)` and reject `NoReturn` statically.
+    let (primary_view, fallback_view) = if in_ct {
+        ("ViewComptime", "View")
+    } else {
+        ("View", "ViewComptime")
+    };
+    let view_ty_opt = eval_pattern_view_symbol_type_fn(
+        exec,
+        elab,
+        impl_decl,
+        &hdr,
+        &matched,
+        scrutinee_ty,
+        tag_sym,
+        primary_view,
+        fallback_view,
+    )?;
+    if let Some(vt_ty) = view_ty_opt
+        && vt_ty == TermId::NEVER
+    {
+        if !elab.undo.in_speculative_probe() {
+            let ty_str = elab.format_type_ref(scrutinee_ty);
+            let diag = elab.emit_error(
+                pat_span,
+                Some(2201),
+                format!(
+                    "`{ty_str}` (VariantPatternView) has no variant `.{tag_name}` (`View` evaluated to `NoReturn`)"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        return Err(ElabError::TransitiveFail);
+    }
+    let view_ty_core = view_ty_opt.unwrap_or(TermId::ANY_TYPE);
+    let view_is_unit = view_ty_core == TermId::VOID
+        || matches!(elab.pool().view(view_ty_core), TermData::Tuple(ts) if ts.is_empty());
+
+    let needs_payload_call = match &payload_input {
+        VariantViewPayloadInput::Unit => false,
+        VariantViewPayloadInput::Tuple(args) => {
+            if view_is_unit {
+                if !args.is_empty() && !elab.undo.in_speculative_probe() {
+                    let diag = elab.emit_error(
+                        pat_span,
+                        Some(2202),
+                        format!(
+                            "unit variant `.{tag_name}` cannot be matched with a tuple payload pattern"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                false
+            } else {
+                true
+            }
+        }
+        VariantViewPayloadInput::Struct { fields, .. } => {
+            if view_is_unit {
+                if !fields.is_empty() && !elab.undo.in_speculative_probe() {
+                    let diag = elab.emit_error(
+                        pat_span,
+                        Some(2202),
+                        format!("unit variant `.{tag_name}` has no fields"),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                false
+            } else {
+                true
+            }
+        }
+    };
+
+    let is_stable = in_ct
+        || has_marker_trait_impl(
+            exec,
+            elab,
+            elab.pt.fcu.protocols.stable_variant_pattern_trait,
+            scrutinee_ty.core,
+        )
+        || (is_decl_pure_for_pattern_view(exec, elab, tag_m)
+            && (!needs_payload_call
+                || payload_m_opt.is_some_and(|pm| is_decl_pure_for_pattern_view(exec, elab, pm))));
+
+    // 3. Emit observe local + `variant_pattern_view_tag(*self)` call.
+    let s_loc = elab.alloc_local(
+        scrutinee_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let wild = elab.body.pat_wild(span);
+    let obs = elab.body.pat_observe(s_loc, wild, span);
+    let tag_ty_ref = TypeRef::new(tag_ty_core, scrutinee_ty.env);
+    let recv_tag = build_pattern_recv(elab, s_loc, scrutinee_ty, in_ct, span);
+    let (tag_e, tag_ret_ty) = crate::exprs::finish_decl_call_full(
+        exec,
+        elab,
+        file,
+        tag_m,
+        vec![recv_tag],
+        &matched,
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(tag_ty_ref),
+        None,
+        pat_span,
+    )?;
+    if tag_ret_ty.core != tag_ty_core && tag_ty_core != TermId::ANY_TYPE {
+        elab.body.set_ty(tag_e, tag_ty_ref);
+    }
+    let mut cur_pat = elab.body.pat_then(obs, tag_e, tag_body_pat, span);
+
+    if is_stable && let Some(coll) = elab.match_view_collector.as_mut() {
+        let place = coll.cur_place();
+        coll.record_variant_view(
+            place.clone(),
+            tag_ty_core,
+            tag_name.to_string(),
+            if view_is_unit {
+                None
+            } else {
+                Some(view_ty_core)
+            },
+        );
+        coll.record_view_call(CollectedViewCall {
+            place,
+            kind: view_call_kind::VARIANT_TAG,
+            flags: 0,
+            key: 0,
+            observe_local: s_loc,
+            call_expr: tag_e,
+        });
+    }
+
+    // 4. Unit or payload-skipped bare `.tag`: never call `variant_pattern_view_payload`.
+    if !needs_payload_call {
+        if is_stable && elab.match_view_collector.is_some() {
+            return Ok(Some(ElabPattern {
+                pat_id: cur_pat,
+                pa_pat: PaPattern::EnumVariant {
+                    tag: VariantTag::named(tag_name.to_string()),
+                    payload: if view_is_unit {
+                        VariantPayloadPattern::Unit
+                    } else {
+                        VariantPayloadPattern::Tuple(vec![PaPattern::Wild])
+                    },
+                },
+                structural_exact: tag_is_supported_dag
+                    && !matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)),
+            }));
+        }
+        if let Some(coll) = elab.match_view_collector.as_mut() {
+            coll.taint_current();
+        }
+        return Ok(Some(ElabPattern::approx(
+            cur_pat,
+            PaPattern::Case {
+                id: 0x8000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+                is_predicate: true,
+                payload_ty: None,
+                payload: Box::new(PaPattern::Wild),
+            },
+        )));
+    }
+
+    // 5. Emit `variant_pattern_view_payload(*self, .tag)` and delegate inner matching to `View(.tag)`.
+    let Some(payload_m) = payload_m_opt else {
+        if !elab.undo.in_speculative_probe() {
+            let ty_str = elab.format_type_ref(scrutinee_ty);
+            let diag = elab.emit_error(
+                pat_span,
+                Some(2201),
+                format!("`VariantPatternView` impl for `{ty_str}` is missing `{payload_m_name}`"),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+        return Err(ElabError::TransitiveFail);
+    };
+    let sym_ty = TypeRef::from_closed(TermId::SYMBOL);
+    let recv_pay = build_pattern_recv(elab, s_loc, scrutinee_ty, in_ct, span);
+    let sym_e = elab.body.emit_lit_sym(tag_sym, sym_ty, span);
+    let expected_view_ty =
+        (view_ty_core != TermId::ANY_TYPE).then(|| TypeRef::new(view_ty_core, scrutinee_ty.env));
+    let (payload_e, payload_ret_ty) = crate::exprs::finish_decl_call_full(
+        exec,
+        elab,
+        file,
+        payload_m,
+        vec![recv_pay, (sym_e, sym_ty)],
+        &matched,
+        &[],
+        &[],
+        &[],
+        &[],
+        expected_view_ty,
+        None,
+        pat_span,
+    )?;
+    let eff_view_ty = if view_ty_core != TermId::ANY_TYPE {
+        let env = if scrutinee_ty.env != semantic_pool::RuntimeEnvId::EMPTY {
+            scrutinee_ty.env
+        } else {
+            payload_ret_ty.env
+        };
+        TypeRef::new(view_ty_core, env)
+    } else {
+        payload_ret_ty
+    };
+    if payload_ret_ty.core != eff_view_ty.core && eff_view_ty.core != TermId::ANY_TYPE {
+        elab.body.set_ty(payload_e, eff_view_ty);
+    }
+
+    if is_stable && let Some(coll) = elab.match_view_collector.as_mut() {
+        let place = coll.cur_place();
+        coll.record_variant_view(
+            place.clone(),
+            tag_ty_core,
+            tag_name.to_string(),
+            Some(eff_view_ty.core),
+        );
+        coll.record_view_call(CollectedViewCall {
+            place,
+            kind: view_call_kind::VARIANT_PAYLOAD,
+            flags: 0,
+            key: tag_sym.0,
+            observe_local: s_loc,
+            call_expr: payload_e,
+        });
+    }
+
+    let payload_step = PaPlaceStep::VariantTupleField {
+        tag: VariantTag::named(tag_name.to_string()),
+        index: 0,
+    };
+    let sub_el = with_place_step(elab, payload_step, |elab| match payload_input {
+        VariantViewPayloadInput::Unit => unreachable!(),
+        VariantViewPayloadInput::Struct { fields, has_rest } => elaborate_struct_payload_fields(
+            exec,
+            elab,
+            file,
+            pat_id,
+            eff_view_ty,
+            tag_name,
+            fields,
+            has_rest,
+            mutable,
+            pat_span,
+            span,
+        ),
+        VariantViewPayloadInput::Tuple(args) => {
+            let elem_tys = extract_tuple_elem_tys(elab.pool(), eff_view_ty.core);
+            if args.len() == 1 && elem_tys.is_empty() {
+                elaborate_pattern(exec, elab, file, args[0], eff_view_ty, mutable)
+            } else {
+                if !elab.undo.in_speculative_probe() {
+                    if elem_tys.is_empty() && args.len() > 1 {
+                        let view_str = elab.format_type_ref(eff_view_ty);
+                        let diag = elab.emit_error(
+                            pat_span,
+                            Some(2202),
+                            format!(
+                                "variant `.{tag_name}` view type `{view_str}` expects 1 payload value, found {} arguments",
+                                args.len()
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    if !elem_tys.is_empty() && args.len() != elem_tys.len() {
+                        let diag = elab.emit_error(
+                            pat_span,
+                            Some(2202),
+                            format!(
+                                "variant `.{tag_name}` expects {} field(s), found {}",
+                                elem_tys.len(),
+                                args.len()
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
+                let mut body_pats = SmallVec::<[PatId; 8]>::with_capacity(args.len());
+                let mut pa_pats = Vec::with_capacity(args.len());
+                let mut all_exact = elem_tys.len() == args.len()
+                    && !matches!(elab.pool().view(eff_view_ty.core), TermData::Pointer(_));
+                for (i, &ap) in args.iter().enumerate() {
+                    let ety = elem_tys
+                        .get(i)
+                        .copied()
+                        .map(|c| TypeRef::new(c, eff_view_ty.env))
+                        .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+                    let el = with_place_step(elab, PaPlaceStep::TupleField(i), |elab| {
+                        elaborate_pattern(exec, elab, file, ap, ety, mutable)
+                    })?;
+                    all_exact &= el.structural_exact;
+                    body_pats.push(el.pat_id);
+                    pa_pats.push(el.pa_pat);
+                }
+                Ok(ElabPattern {
+                    pat_id: elab.body.pat_tuple(&body_pats, span),
+                    pa_pat: PaPattern::Tuple(pa_pats),
+                    structural_exact: all_exact,
+                })
+            }
+        }
+    })?;
+
+    cur_pat = elab.body.pat_then(cur_pat, payload_e, sub_el.pat_id, span);
+
+    if is_stable && elab.match_view_collector.is_some() {
+        return Ok(Some(ElabPattern {
+            pat_id: cur_pat,
+            pa_pat: PaPattern::EnumVariant {
+                tag: VariantTag::named(tag_name.to_string()),
+                payload: VariantPayloadPattern::Tuple(vec![sub_el.pa_pat]),
+            },
+            structural_exact: tag_is_supported_dag
+                && sub_el.structural_exact
+                && !matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)),
         }));
     }
 
