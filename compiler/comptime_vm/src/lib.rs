@@ -41,8 +41,10 @@ pub use bytecode::{
     BytecodeCache, ComptimeBc, ComptimeBytecode, LoopHeaderMeta, bc_mode, bc_op, compile_body_ir,
 };
 pub use cmtt::{
-    CodeStore, CodeWitness, splice_body_fragment, splice_pattern_fragment,
-    validate_pattern_runtime_interface, validate_runtime_interface,
+    BoundFragment, CodeStore, CodeWitness, TuplePatternConstValue, TuplePatternInputEntry,
+    TuplePatternSession, TuplePrepStep, TuplePrepStepKind, TupleSessionBinding,
+    splice_body_fragment, splice_pattern_fragment, validate_pattern_runtime_interface,
+    validate_runtime_interface,
 };
 pub use cont::{
     BytecodeActivation, HostObserve, HostReply, HostRequest, ResumeAction, SuspendedVmFrame,

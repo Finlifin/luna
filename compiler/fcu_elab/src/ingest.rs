@@ -1340,6 +1340,33 @@ pub(crate) fn register_protocol_if_match(
         ("meta", "TypePatternView", DeclKind::Trait) => {
             fcu.protocols.type_pattern_trait = Some(decl);
         }
+        ("meta", "TuplePatternView", DeclKind::Trait) => {
+            fcu.protocols.tuple_pattern_trait = Some(decl);
+        }
+        ("meta", "CodeBinding", DeclKind::Struct) => {
+            fcu.protocols.code_binding_type = Some(decl);
+        }
+        ("meta", "ExprCode", DeclKind::Struct) => {
+            fcu.protocols.expr_code_type = Some(decl);
+        }
+        ("meta", "PatternShape", DeclKind::Enum) => {
+            fcu.protocols.pattern_shape_type = Some(decl);
+        }
+        ("meta", "PatternInput", DeclKind::Struct) => {
+            fcu.protocols.pattern_input_type = Some(decl);
+        }
+        ("meta", "MatchPreparation", DeclKind::Struct) => {
+            fcu.protocols.match_preparation_type = Some(decl);
+        }
+        ("meta", "TuplePatternPrefix", DeclKind::Struct) => {
+            fcu.protocols.tuple_pattern_prefix_type = Some(decl);
+        }
+        ("meta", "TuplePatternStart", DeclKind::Struct) => {
+            fcu.protocols.tuple_pattern_start_type = Some(decl);
+        }
+        ("meta", "TuplePatternSlot", DeclKind::Struct) => {
+            fcu.protocols.tuple_pattern_slot_type = Some(decl);
+        }
         ("builtin", "runtime_abort", DeclKind::Function) => {
             fcu.protocols.runtime_abort_fn = Some(decl);
         }
@@ -1375,6 +1402,9 @@ pub(crate) fn register_protocol_if_match(
         }
         ("builtin", "Tuple", DeclKind::Const | DeclKind::NormalFormHead) => {
             fcu.protocols.tuple_nf_decl = Some(decl);
+        }
+        ("meta", "List", DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.list_nf_decl = Some(decl);
         }
         ("builtin", "Add", DeclKind::Trait) => fcu.protocols.add_trait = Some(decl),
         ("builtin", "Sub", DeclKind::Trait) => fcu.protocols.sub_trait = Some(decl),

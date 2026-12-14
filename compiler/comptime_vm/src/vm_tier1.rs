@@ -711,7 +711,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                         .ensure_decl_meta(decl)
                                         .map(|m| m.kind != fcu::DeclKind::Const)
                                         .unwrap_or(true);
-                                    is_fn.then_some(decl)
+                                    let needs_quote_spec = !call_args.is_empty()
+                                        && self.host.ensure_comptime_body(decl).is_ok_and(|b| {
+                                            b.header.flags.contains(body_ir::BodyFlags::HAS_QUOTES)
+                                        });
+                                    (is_fn && !needs_quote_spec).then_some(decl)
                                 }
                                 _ => None,
                             });

@@ -974,6 +974,28 @@ pub fn elaborate_pattern(
             }
         }
         OwnedPatternKind::Tuple(elems) => {
+            let is_native_tuple = matches!(elab.pool().view(scrutinee_ty.core), TermData::Tuple(_))
+                || matches!(
+                    elab.pool().view(scrutinee_ty.core),
+                    TermData::NormalForm { head, .. }
+                        if exec.comptime_services.normal_form_role(head)
+                            == Some(semantic_pool::NormalFormRole::Tuple)
+                );
+            if !is_native_tuple && scrutinee_ty.core != TermId::ANY_TYPE {
+                if let Some(tpv_res) = try_elaborate_tuple_pattern_view(
+                    exec,
+                    elab,
+                    file,
+                    pat_id,
+                    elems,
+                    scrutinee_ty,
+                    mutable,
+                    file.pat(pat_id).span,
+                    span,
+                )? {
+                    return Ok(tpv_res);
+                }
+            }
             let elem_tys = extract_tuple_elem_tys(elab.pool(), scrutinee_ty.core);
             let mut body_pats = SmallVec::<[PatId; 8]>::with_capacity(elems.len());
             let mut pa_pats = Vec::with_capacity(elems.len());
@@ -5585,6 +5607,895 @@ fn try_elaborate_type_pattern_view(
         PaPattern::EnumVariant {
             tag: VariantTag::named(format!("type_view:{}:{}", head_decl.0, pat_id.0)),
             payload: VariantPayloadPattern::Unit,
+        },
+    )))
+}
+
+// ============================================================================
+// `meta.patterns.TuplePatternView` — Dependent Left-to-Right Tuple View Protocol
+// ============================================================================
+
+fn classify_tuple_pattern_input(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pid: OwnedPatId,
+) -> comptime_vm::TuplePatternInputEntry {
+    use comptime_vm::{TuplePatternConstValue, TuplePatternInputEntry};
+    match &file.pat(pid).kind {
+        OwnedPatternKind::Wild => TuplePatternInputEntry {
+            shape_variant_idx: 0,
+            const_val: None,
+        },
+        OwnedPatternKind::Binding { .. } => TuplePatternInputEntry {
+            shape_variant_idx: 1,
+            const_val: None,
+        },
+        OwnedPatternKind::Const(expr_id) | OwnedPatternKind::Comptime(expr_id) => {
+            let is_explicit_comptime = matches!(file.pat(pid).kind, OwnedPatternKind::Comptime(_));
+            let effective_expr = match &file.expr(*expr_id).kind {
+                OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+                _ => *expr_id,
+            };
+            let const_val = match &file.expr(effective_expr).kind {
+                OwnedExprKind::Lit(OwnedLit::String(s)) => {
+                    Some(TuplePatternConstValue::Str(s.clone()))
+                }
+                OwnedExprKind::Lit(OwnedLit::Bool(b)) => Some(TuplePatternConstValue::Bool(*b)),
+                OwnedExprKind::Lit(OwnedLit::Char(c)) => Some(TuplePatternConstValue::Char(*c)),
+                OwnedExprKind::Lit(OwnedLit::Integer(s)) => parse_uint_pattern_literal(s)
+                    .and_then(|u| i128::try_from(u).ok())
+                    .map(TuplePatternConstValue::Int),
+                OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => {
+                    let inner_eff = match &file.expr(*inner).kind {
+                        OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+                        _ => *inner,
+                    };
+                    if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(inner_eff).kind {
+                        parse_uint_pattern_literal(s)
+                            .and_then(|u| i128::try_from(u).ok())
+                            .map(|v| TuplePatternConstValue::Int(-v))
+                    } else {
+                        None
+                    }
+                }
+                OwnedExprKind::Lit(OwnedLit::Symbol(sym_str)) => {
+                    let sym = elab.intern_sym(sym_str);
+                    Some(TuplePatternConstValue::Symbol(sym))
+                }
+                _ if is_explicit_comptime => {
+                    // Explicit `comptime CONST_EXPR` pattern: evaluate compile-time constant.
+                    if let Some(decl) = crate::sigs::resolve_expr_to_decl(elab.pt, file, *expr_id)
+                        && elab
+                            .pt
+                            .fcu
+                            .decls
+                            .meta(decl)
+                            .is_some_and(|m| m.kind == DeclKind::Const)
+                        && let Ok(cv) = elab.pt.ensure_const_val(decl, exec)
+                    {
+                        Some(TuplePatternConstValue::Term {
+                            val: cv.val,
+                            ty: cv.ty,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            TuplePatternInputEntry {
+                shape_variant_idx: 2,
+                const_val,
+            }
+        }
+        OwnedPatternKind::Tuple(_) => TuplePatternInputEntry {
+            shape_variant_idx: 3,
+            const_val: None,
+        },
+        OwnedPatternKind::Struct { .. } => TuplePatternInputEntry {
+            shape_variant_idx: 4,
+            const_val: None,
+        },
+        OwnedPatternKind::List { .. } => TuplePatternInputEntry {
+            shape_variant_idx: 5,
+            const_val: None,
+        },
+        OwnedPatternKind::Typed(_, _) => TuplePatternInputEntry {
+            shape_variant_idx: 6,
+            const_val: None,
+        },
+        _ => TuplePatternInputEntry {
+            shape_variant_idx: 7,
+            const_val: None,
+        },
+    }
+}
+
+fn tpv_read_struct_fields(
+    arena: &comptime_vm::ComptimeArena,
+    pool: &semantic_pool::SemanticPool,
+    val: comptime_vm::ComptimeVal,
+) -> Option<SmallVec<[comptime_vm::ComptimeVal; 6]>> {
+    if let Some(comptime_vm::ArenaObj::Struct { fields, .. }) = arena.get(val) {
+        return Some(fields.iter().copied().collect());
+    }
+    if let Some(t) = val.as_term()
+        && let TermData::ValNominal {
+            variant: None,
+            fields,
+            ..
+        } = pool.view(t)
+    {
+        return Some(
+            fields
+                .into_iter()
+                .map(comptime_vm::ComptimeVal::term)
+                .collect(),
+        );
+    }
+    None
+}
+
+fn tpv_read_u64_field(
+    arena: &comptime_vm::ComptimeArena,
+    pool: &semantic_pool::SemanticPool,
+    val: comptime_vm::ComptimeVal,
+) -> Option<u64> {
+    comptime_vm::val_ops::read_usize_val(arena, pool, val)
+        .ok()
+        .map(|u| u as u64)
+}
+
+fn tpv_read_u32_list(
+    arena: &comptime_vm::ComptimeArena,
+    pool: &semantic_pool::SemanticPool,
+    val: comptime_vm::ComptimeVal,
+) -> Option<Vec<u32>> {
+    if let Some(comptime_vm::ArenaObj::List { elems, .. }) = arena.get(val) {
+        let mut out = Vec::with_capacity(elems.len());
+        for &e in elems {
+            out.push(tpv_read_u64_field(arena, pool, e)? as u32);
+        }
+        return Some(out);
+    }
+    if let Some(t) = val.as_term() {
+        let mut flat = Vec::new();
+        if comptime_vm::reflection::flatten_list_term(pool, t, &mut flat).is_ok() {
+            let mut out = Vec::with_capacity(flat.len());
+            for ft in flat {
+                out.push(
+                    tpv_read_u64_field(arena, pool, comptime_vm::ComptimeVal::term(ft))? as u32,
+                );
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tpv_splice_bound_fragment(
+    elab: &mut UnitElab<'_, '_, '_>,
+    code_store: &comptime_vm::CodeStore,
+    session: &comptime_vm::TuplePatternSession,
+    bf: &comptime_vm::BoundFragment,
+    pat_span: SourceSpan,
+    span: SourceRange,
+) -> ElabResult<(body_ir::ExprId, TypeRef)> {
+    let frag = match code_store.get_expr(bf.code_handle) {
+        Ok(f) => std::sync::Arc::clone(f),
+        Err(e) => {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2503),
+                format!("TuplePatternView invalid code fragment: {e}"),
+            );
+            return Err(ElabError::Failed(d));
+        }
+    };
+    if let Err(e) = session.validate_all_ports_bound(code_store, elab.pool(), bf) {
+        let d = elab.emit_error(pat_span, Some(2503), format!("{e}"));
+        return Err(ElabError::Failed(d));
+    }
+
+    let mut port_args: SmallVec<[body_ir::PortBinding; 4]> =
+        SmallVec::with_capacity(bf.port_bindings.len());
+    let mut frag_local_to_caller: SmallVec<[(body_ir::LocalIdx, body_ir::LocalIdx, TypeRef); 4]> =
+        SmallVec::new();
+    for &(port_sym, bind_id) in &bf.port_bindings {
+        let Some(b) = session.bindings.get(bind_id as usize) else {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2503),
+                format!("TuplePatternView references unknown binding id {bind_id}"),
+            );
+            return Err(ElabError::Failed(d));
+        };
+        let Some(caller_local) = b.emitted_local else {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2503),
+                format!("TuplePatternView references binding {bind_id} before it has been emitted"),
+            );
+            return Err(ElabError::Failed(d));
+        };
+        port_args.push(body_ir::PortBinding {
+            port: port_sym,
+            local: caller_local,
+        });
+        if let Some(pe) = frag.ports.iter().find(|p| p.name == port_sym) {
+            frag_local_to_caller.push((pe.fragment_local, caller_local, b.ty));
+        }
+    }
+
+    let spliced_e = match comptime_vm::splice_body_fragment(&mut elab.body, &frag, &port_args, span)
+    {
+        Ok(e) => e,
+        Err(e) => {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2402),
+                format!("TuplePatternView fragment splice failed: {e}"),
+            );
+            return Err(ElabError::Failed(d));
+        }
+    };
+    while elab.locals.slots.len() < elab.body.local_count() {
+        elab.locals.push_slot(crate::locals::LocalSlot::new(
+            TypeRef::from_closed(TermId::ANY_TYPE),
+            LocalSlotFlags::SYNTHETIC,
+            crate::locals::NO_HIR_LOCAL,
+            OptSymId::NONE,
+        ));
+    }
+
+    // Remap any fragment-local reachability atoms onto the bound caller locals.
+    let mut res_ty = bf.result_ty;
+    if res_ty.env != fcu::RuntimeEnvId::EMPTY {
+        let mut atoms = elab.pool().env_atoms(res_ty.env);
+        let mut remapped = false;
+        for atom in atoms.iter_mut() {
+            if let semantic_pool::RuntimeAtomKind::Local { slot, .. } = atom.as_entry() {
+                if let Some(&(_, caller_loc, _)) = frag_local_to_caller
+                    .iter()
+                    .find(|&&(fl, _, _)| fl.0 == slot)
+                {
+                    *atom = semantic_pool::RuntimeAtom::local(elab.owner_decl.0, caller_loc.0);
+                    remapped = true;
+                }
+            }
+        }
+        if remapped {
+            res_ty.env = elab.intern_runtime_env(&atoms);
+        }
+    } else if !frag_local_to_caller.is_empty()
+        && matches!(
+            elab.pool().view(res_ty.core),
+            TermData::Optional(_)
+                | TermData::Tuple(_)
+                | TermData::NormalForm { .. }
+                | TermData::Primitive(Primitive::Str)
+        )
+    {
+        // Preserve caller env when projecting through a borrowed subject/tuple handle.
+        let mut env_atoms: SmallVec<[semantic_pool::RuntimeAtom; 4]> = SmallVec::new();
+        for &(_, _, cty) in &frag_local_to_caller {
+            if cty.env != fcu::RuntimeEnvId::EMPTY {
+                for a in elab.pool().env_atoms(cty.env) {
+                    if !env_atoms.contains(&a) {
+                        env_atoms.push(a);
+                    }
+                }
+            }
+        }
+        if !env_atoms.is_empty() {
+            res_ty.env = elab.intern_runtime_env(&env_atoms);
+        }
+    }
+
+    Ok((spliced_e, res_ty))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tpv_emit_preparation(
+    elab: &mut UnitElab<'_, '_, '_>,
+    arena: &comptime_vm::ComptimeArena,
+    code_store: &comptime_vm::CodeStore,
+    session: &mut comptime_vm::TuplePatternSession,
+    prep_val: comptime_vm::ComptimeVal,
+    mut cur_pat: PatId,
+    pat_span: SourceSpan,
+    span: SourceRange,
+) -> ElabResult<PatId> {
+    let Some(fields) = tpv_read_struct_fields(arena, elab.pool(), prep_val) else {
+        let d = elab.emit_error(
+            pat_span,
+            Some(2503),
+            "TuplePatternView hook returned malformed `MatchPreparation` value",
+        );
+        return Err(ElabError::Failed(d));
+    };
+    if fields.len() < 2 {
+        return Ok(cur_pat);
+    }
+    let prep_sid = tpv_read_u64_field(arena, elab.pool(), fields[0]).unwrap_or(0);
+    let steps = tpv_read_u32_list(arena, elab.pool(), fields[1]).unwrap_or_default();
+    if steps.is_empty() {
+        return Ok(cur_pat);
+    }
+    if let Err(e) = session.validate_session(prep_sid, "MatchPreparation") {
+        let d = elab.emit_error(pat_span, Some(2503), format!("{e}"));
+        return Err(ElabError::Failed(d));
+    }
+
+    let wild = elab.body.pat_wild(span);
+    for step_id in steps {
+        let Some(step_entry) = session.prep_steps.get_mut(step_id as usize) else {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2503),
+                format!("TuplePatternView: unknown MatchPreparation step {step_id}"),
+            );
+            return Err(ElabError::Failed(d));
+        };
+        if step_entry.emitted {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2503),
+                format!(
+                    "TuplePatternView: MatchPreparation step {step_id} cannot be emitted twice"
+                ),
+            );
+            return Err(ElabError::Failed(d));
+        }
+        step_entry.emitted = true;
+        let step_kind = step_entry.kind.clone();
+        match step_kind {
+            comptime_vm::TuplePrepStepKind::Bind {
+                binding_id,
+                frag_handle,
+            } => {
+                let bf = session
+                    .bound_fragments
+                    .get(frag_handle as usize)
+                    .cloned()
+                    .ok_or_else(|| {
+                        let d = elab.emit_error(
+                            pat_span,
+                            Some(2503),
+                            format!("TuplePatternView: missing ExprCode handle {frag_handle}"),
+                        );
+                        ElabError::Failed(d)
+                    })?;
+                let (e_q, q_ty) =
+                    tpv_splice_bound_fragment(elab, code_store, session, &bf, pat_span, span)?;
+                let loc = elab.alloc_local(
+                    q_ty,
+                    LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                    crate::locals::NO_HIR_LOCAL,
+                    OptSymId::NONE,
+                );
+                if let Some(b) = session.bindings.get_mut(binding_id as usize) {
+                    b.ty = q_ty;
+                    b.emitted_local = Some(loc);
+                }
+                let bind_pat = elab.body.pat_binding(loc, wild, span);
+                cur_pat = elab.body.pat_then(cur_pat, e_q, bind_pat, span);
+            }
+            comptime_vm::TuplePrepStepKind::TryBind {
+                binding_id,
+                frag_handle,
+            } => {
+                let bf = session
+                    .bound_fragments
+                    .get(frag_handle as usize)
+                    .cloned()
+                    .ok_or_else(|| {
+                        let d = elab.emit_error(
+                            pat_span,
+                            Some(2503),
+                            format!("TuplePatternView: missing ExprCode handle {frag_handle}"),
+                        );
+                        ElabError::Failed(d)
+                    })?;
+                let (e_q, q_ty) =
+                    tpv_splice_bound_fragment(elab, code_store, session, &bf, pat_span, span)?;
+                let inner_core = match elab.pool().view(q_ty.core) {
+                    TermData::Optional(inner) => inner,
+                    _ => {
+                        let d = elab.emit_error(
+                            pat_span,
+                            Some(2503),
+                            "TuplePatternView `try_bind` requires an optional `?T` expression",
+                        );
+                        return Err(ElabError::Failed(d));
+                    }
+                };
+                let inner_ty = TypeRef::new(inner_core, q_ty.env);
+                let loc = elab.alloc_local(
+                    inner_ty,
+                    LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                    crate::locals::NO_HIR_LOCAL,
+                    OptSymId::NONE,
+                );
+                if let Some(b) = session.bindings.get_mut(binding_id as usize) {
+                    b.ty = inner_ty;
+                    b.emitted_local = Some(loc);
+                }
+                let bind_pat = elab.body.pat_binding(loc, wild, span);
+                let opt_pat = elab.body.pat_optional_present(bind_pat, span);
+                cur_pat = elab.body.pat_then(cur_pat, e_q, opt_pat, span);
+            }
+            comptime_vm::TuplePrepStepKind::Test { frag_handle } => {
+                let bf = session
+                    .bound_fragments
+                    .get(frag_handle as usize)
+                    .cloned()
+                    .ok_or_else(|| {
+                        let d = elab.emit_error(
+                            pat_span,
+                            Some(2503),
+                            format!("TuplePatternView: missing ExprCode handle {frag_handle}"),
+                        );
+                        ElabError::Failed(d)
+                    })?;
+                let (e_q, _) =
+                    tpv_splice_bound_fragment(elab, code_store, session, &bf, pat_span, span)?;
+                cur_pat = elab.body.pat_guard(cur_pat, e_q, span);
+            }
+        }
+    }
+    Ok(cur_pat)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tpv_invoke_hook(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    hook_decl: DeclId,
+    matched_impl_args: &[TermId],
+    hook_args: &[comptime_vm::ComptimeVal],
+    code_store: &mut comptime_vm::CodeStore,
+    arena: &mut comptime_vm::ComptimeArena,
+    session: &mut Option<comptime_vm::TuplePatternSession>,
+    pat_span: SourceSpan,
+    hook_label: &str,
+) -> ElabResult<comptime_vm::ComptimeVal> {
+    let mut vm_diags = Vec::new();
+    let call_res = {
+        let mut host =
+            comptime_vm::FcuComptimeHost::with_services(elab.pt, exec, &exec.comptime_services);
+        let mut vm = comptime_vm::ComptimeVm::new(
+            &mut host,
+            elab.unit,
+            comptime_vm::VmBudget::default(),
+            &mut elab.staged_synth,
+            &mut vm_diags,
+        );
+        std::mem::swap(&mut vm.code_store, code_store);
+        std::mem::swap(&mut vm.arena, arena);
+        vm.tuple_pattern_session = session.take();
+        let has_ty_args = !matched_impl_args.is_empty();
+        if has_ty_args {
+            let ta: SmallVec<[TermId; 4]> = matched_impl_args.iter().copied().collect();
+            vm.push_call_type_args(hook_decl, ta);
+        }
+        let res = vm.call_decl_val(hook_decl, hook_args);
+        if has_ty_args {
+            vm.pop_call_type_args();
+        }
+        *session = vm.tuple_pattern_session.take();
+        std::mem::swap(&mut vm.arena, arena);
+        std::mem::swap(&mut vm.code_store, code_store);
+        res
+    };
+
+    let mut first_err = None;
+    for d in vm_diags {
+        match d.severity {
+            comptime_vm::DiagnosticSeverity::Error => {
+                let id = elab.emit_error(pat_span, Some(2503), d.message);
+                if first_err.is_none() {
+                    first_err = Some(id);
+                }
+            }
+            comptime_vm::DiagnosticSeverity::Warning => {
+                elab.emit_warning(pat_span, Some(2503), d.message);
+            }
+            comptime_vm::DiagnosticSeverity::Note => {}
+        }
+    }
+    if let Some(id) = first_err {
+        return Err(ElabError::Failed(id));
+    }
+    match call_res {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2503),
+                format!("TuplePatternView `{hook_label}` failed: {e}"),
+            );
+            Err(ElabError::Failed(d))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_elaborate_tuple_pattern_view(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    elems: &[OwnedPatId],
+    scrutinee_ty: TypeRef,
+    mutable: bool,
+    pat_span: SourceSpan,
+    span: SourceRange,
+) -> ElabResult<Option<ElabPattern>> {
+    let Some(tpv_trait) = elab.pt.fcu.protocols.tuple_pattern_trait else {
+        return Ok(None);
+    };
+    let (Some(cb_decl), Some(ps_decl), Some(pi_decl), Some(prefix_decl)) = (
+        elab.pt.fcu.protocols.code_binding_type,
+        elab.pt.fcu.protocols.pattern_shape_type,
+        elab.pt.fcu.protocols.pattern_input_type,
+        elab.pt.fcu.protocols.tuple_pattern_prefix_type,
+    ) else {
+        return Ok(None);
+    };
+
+    let Some((_imp_d, hdr, matched, begin_m)) = find_protocol_impl(
+        exec,
+        elab,
+        tpv_trait,
+        scrutinee_ty.core,
+        false,
+        "tuple_pattern_view_begin",
+    ) else {
+        return Ok(None);
+    };
+    let Some(next_m) = find_impl_method(elab, &hdr, "tuple_pattern_view_next") else {
+        return Ok(None);
+    };
+    let Some(finish_m) = find_impl_method(elab, &hdr, "tuple_pattern_view_finish") else {
+        return Ok(None);
+    };
+
+    // 1. Stabilize the scrutinee once without moving or copying it.
+    let s_loc = elab.alloc_local(
+        scrutinee_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let wild = elab.body.pat_wild(span);
+    let mut cur_pat = elab.body.pat_observe(s_loc, wild, span);
+
+    // 2. Classify all sub-pattern slots up front (read-only `PatternInput` table).
+    let pat_inputs: Vec<comptime_vm::TuplePatternInputEntry> = elems
+        .iter()
+        .map(|&ep| classify_tuple_pattern_input(exec, elab, file, ep))
+        .collect();
+
+    let mut code_store = comptime_vm::CodeStore::new();
+    let mut arena = comptime_vm::ComptimeArena::new(comptime_vm::DEFAULT_MAX_ARENA_BYTES);
+    let mut session = comptime_vm::TuplePatternSession::new(pat_inputs);
+    let session_id = session.session_id;
+    let subj_sym = elab.intern_sym("__tpv_subject");
+    let subj_bind_id =
+        session.register_emitted_binding(scrutinee_ty, OptSymId::some(subj_sym), s_loc);
+
+    let tid = elab.tid();
+    let cb_self_ty = elab.pool().intern_term(
+        tid,
+        &semantic_pool::TermKey::Nominal {
+            decl: cb_decl,
+            args: &[scrutinee_ty.core],
+        },
+    );
+    let cb_any_ty = elab.pool().intern_term(
+        tid,
+        &semantic_pool::TermKey::Nominal {
+            decl: cb_decl,
+            args: &[TermId::ANY_TYPE],
+        },
+    );
+    let prefix_ty = elab.pool().intern_term(
+        tid,
+        &semantic_pool::TermKey::Nominal {
+            decl: prefix_decl,
+            args: &[scrutinee_ty.core],
+        },
+    );
+    let ps_ty = elab.pool().intern_term(
+        tid,
+        &semantic_pool::TermKey::Nominal {
+            decl: ps_decl,
+            args: &[],
+        },
+    );
+    let pi_ty = elab.pool().intern_term(
+        tid,
+        &semantic_pool::TermKey::Nominal {
+            decl: pi_decl,
+            args: &[],
+        },
+    );
+    let list_cb_any_ty = elab
+        .pt
+        .fcu
+        .protocols
+        .list_nf_decl
+        .map(|ld| {
+            elab.pool().intern_term(
+                tid,
+                &semantic_pool::TermKey::NormalForm {
+                    head: ld,
+                    sort: semantic_pool::Sort::Type,
+                    args: &[cb_any_ty],
+                },
+            )
+        })
+        .unwrap_or(TermId::ANY_TYPE);
+
+    let make_binding_val = |arena: &mut comptime_vm::ComptimeArena,
+                            pool: &semantic_pool::SemanticPool,
+                            ty: TermId,
+                            name_sym: semantic_pool::SymId,
+                            bid: u32|
+     -> comptime_vm::ComptimeVal {
+        let sym_t = pool.intern_term(tid, &semantic_pool::TermKey::ValSymbol(name_sym));
+        let sid_v = arena.from_u64(session_id).expect("arena session u64");
+        let bid_v = arena.from_u64(bid as u64).expect("arena binding u32");
+        arena
+            .alloc_struct(
+                ty,
+                fcu::OptDeclId::some(cb_decl),
+                vec![
+                    comptime_vm::ComptimeVal::term(sym_t),
+                    comptime_vm::ComptimeVal::term(TermId::VAL_FALSE),
+                    sid_v,
+                    bid_v,
+                ],
+            )
+            .expect("alloc CodeBinding")
+    };
+
+    let subj_val = make_binding_val(&mut arena, elab.pool(), cb_self_ty, subj_sym, subj_bind_id);
+    let arity_val = arena
+        .from_usize(elems.len())
+        .expect("alloc tuple pattern arity");
+
+    let mut session_opt = Some(session);
+
+    // 3. Call `tuple_pattern_view_begin(subject, arity)`.
+    let start_val = tpv_invoke_hook(
+        exec,
+        elab,
+        begin_m,
+        &matched,
+        &[subj_val, arity_val],
+        &mut code_store,
+        &mut arena,
+        &mut session_opt,
+        pat_span,
+        "tuple_pattern_view_begin",
+    )?;
+    let Some(start_fields) = tpv_read_struct_fields(&arena, elab.pool(), start_val) else {
+        let d = elab.emit_error(
+            pat_span,
+            Some(2503),
+            "TuplePatternView `tuple_pattern_view_begin` must return `TuplePatternStart<Plan>`",
+        );
+        return Err(ElabError::Failed(d));
+    };
+    if start_fields.len() < 2 {
+        let d = elab.emit_error(
+            pat_span,
+            Some(2503),
+            "TuplePatternView `TuplePatternStart` is missing `prepare` or `plan`",
+        );
+        return Err(ElabError::Failed(d));
+    }
+    let start_prep = start_fields[0];
+    let mut plan_val = start_fields[1];
+
+    cur_pat = tpv_emit_preparation(
+        elab,
+        &arena,
+        &code_store,
+        session_opt.as_mut().expect("active tpv session"),
+        start_prep,
+        cur_pat,
+        pat_span,
+        span,
+    )?;
+
+    // 4. Left-to-right elaboration of each slot `0..elems.len()`.
+    let mut prefix_elem_vals: Vec<comptime_vm::ComptimeVal> = Vec::with_capacity(elems.len());
+    for (i, &ep) in elems.iter().enumerate() {
+        let idx_val = arena.from_usize(i).expect("alloc slot index");
+        let elems_list_val = arena
+            .alloc_list(list_cb_any_ty, prefix_elem_vals.clone())
+            .expect("alloc prefix elements list");
+        let prefix_val = arena
+            .alloc_struct(
+                prefix_ty,
+                fcu::OptDeclId::some(prefix_decl),
+                vec![subj_val, arity_val, idx_val, elems_list_val],
+            )
+            .expect("alloc TuplePatternPrefix");
+
+        let shape_idx = session_opt
+            .as_ref()
+            .and_then(|s| s.pattern_inputs.get(i))
+            .map_or(7u32, |e| e.shape_variant_idx);
+        let shape_val = arena
+            .alloc_enum(ps_ty, fcu::OptDeclId::some(ps_decl), shape_idx, Vec::new())
+            .expect("alloc PatternShape");
+        let sid_v = arena.from_u64(session_id).expect("alloc session id");
+        let iid_v = arena.from_u64(i as u64).expect("alloc input id");
+        let item_val = arena
+            .alloc_struct(
+                pi_ty,
+                fcu::OptDeclId::some(pi_decl),
+                vec![sid_v, iid_v, shape_val],
+            )
+            .expect("alloc PatternInput");
+
+        let slot_val = tpv_invoke_hook(
+            exec,
+            elab,
+            next_m,
+            &matched,
+            &[plan_val, prefix_val, item_val],
+            &mut code_store,
+            &mut arena,
+            &mut session_opt,
+            pat_span,
+            "tuple_pattern_view_next",
+        )?;
+        let Some(slot_fields) = tpv_read_struct_fields(&arena, elab.pool(), slot_val) else {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2503),
+                "TuplePatternView `tuple_pattern_view_next` must return `TuplePatternSlot<Plan>`",
+            );
+            return Err(ElabError::Failed(d));
+        };
+        if slot_fields.len() < 3 {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2503),
+                "TuplePatternView `TuplePatternSlot` is missing `prepare`, `value`, or `next_plan`",
+            );
+            return Err(ElabError::Failed(d));
+        }
+        let slot_prep = slot_fields[0];
+        let slot_expr_code = slot_fields[1];
+        let next_plan = slot_fields[2];
+
+        cur_pat = tpv_emit_preparation(
+            elab,
+            &arena,
+            &code_store,
+            session_opt.as_mut().expect("active tpv session"),
+            slot_prep,
+            cur_pat,
+            pat_span,
+            span,
+        )?;
+
+        // Unpack `ExprCode` (`raw_ctx, raw_result_type, raw_span, raw_session, raw_handle`).
+        let Some(ec_fields) = tpv_read_struct_fields(&arena, elab.pool(), slot_expr_code) else {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2503),
+                "TuplePatternView `TuplePatternSlot.value` must be a live `meta.ExprCode`",
+            );
+            return Err(ElabError::Failed(d));
+        };
+        if ec_fields.len() < 5 {
+            let d = elab.emit_error(
+                pat_span,
+                Some(2503),
+                "TuplePatternView `TuplePatternSlot.value` is not a live `ExprCode`",
+            );
+            return Err(ElabError::Failed(d));
+        }
+        let ec_sid = tpv_read_u64_field(&arena, elab.pool(), ec_fields[3]).unwrap_or(0);
+        let ec_hid = tpv_read_u64_field(&arena, elab.pool(), ec_fields[4]).unwrap_or(0) as u32;
+        let bf = {
+            let sess = session_opt.as_ref().expect("active tpv session");
+            match sess.get_bound_fragment(ec_sid, ec_hid) {
+                Ok(bf) => bf.clone(),
+                Err(e) => {
+                    let d = elab.emit_error(pat_span, Some(2503), format!("{e}"));
+                    return Err(ElabError::Failed(d));
+                }
+            }
+        };
+
+        let (val_expr, elem_ty) = tpv_splice_bound_fragment(
+            elab,
+            &code_store,
+            session_opt.as_ref().expect("active tpv session"),
+            &bf,
+            pat_span,
+            span,
+        )?;
+
+        // Stabilize element `ei: Ti` once and keep its handle in `prefix.elements[i]` even if
+        // the user wrote `_`.
+        let ei_sym = elab.intern_sym(&format!("__tpv_elem_{i}"));
+        let ei_loc = elab.alloc_local(
+            elem_ty,
+            LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+            crate::locals::NO_HIR_LOCAL,
+            OptSymId::some(ei_sym),
+        );
+        let ei_bind_id = session_opt
+            .as_mut()
+            .expect("active tpv session")
+            .register_emitted_binding(elem_ty, OptSymId::some(ei_sym), ei_loc);
+        let ei_binding_val =
+            make_binding_val(&mut arena, elab.pool(), cb_any_ty, ei_sym, ei_bind_id);
+
+        let sub_el = elaborate_pattern(exec, elab, file, ep, elem_ty, mutable)?;
+        let observed_sub = elab.body.pat_observe(ei_loc, sub_el.pat_id, span);
+        cur_pat = elab.body.pat_then(cur_pat, val_expr, observed_sub, span);
+
+        prefix_elem_vals.push(ei_binding_val);
+        plan_val = next_plan;
+    }
+
+    // 5. Call `tuple_pattern_view_finish(plan, final_prefix)` and emit its preparation steps.
+    let final_idx_val = arena
+        .from_usize(elems.len())
+        .expect("alloc final prefix index");
+    let final_elems_list = arena
+        .alloc_list(list_cb_any_ty, prefix_elem_vals)
+        .expect("alloc final prefix elements");
+    let final_prefix_val = arena
+        .alloc_struct(
+            prefix_ty,
+            fcu::OptDeclId::some(prefix_decl),
+            vec![subj_val, arity_val, final_idx_val, final_elems_list],
+        )
+        .expect("alloc final TuplePatternPrefix");
+
+    let finish_prep = tpv_invoke_hook(
+        exec,
+        elab,
+        finish_m,
+        &matched,
+        &[plan_val, final_prefix_val],
+        &mut code_store,
+        &mut arena,
+        &mut session_opt,
+        pat_span,
+        "tuple_pattern_view_finish",
+    )?;
+    cur_pat = tpv_emit_preparation(
+        elab,
+        &arena,
+        &code_store,
+        session_opt.as_mut().expect("active tpv session"),
+        finish_prep,
+        cur_pat,
+        pat_span,
+        span,
+    )?;
+
+    Ok(Some(ElabPattern::approx(
+        cur_pat,
+        PaPattern::Case {
+            id: 0x9000_0000 | (pat_id.0 & 0x7FFF_FFFF),
+            is_predicate: true,
+            payload_ty: None,
+            payload: Box::new(PaPattern::Wild),
         },
     )))
 }

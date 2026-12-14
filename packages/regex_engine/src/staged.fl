@@ -17,8 +17,19 @@
         distinguishing absent (`null`) from empty match (`""`).
 -}
 
-use builtin.{Array, AsCell, MemoryView, Type, bool, emit_item, str, u8, u32, u64, usize, void}
+use builtin.{Any, Array, AsCell, MemoryView, Type, bool, emit_item, str, u8, u32, u64, usize, void}
 use builtin.mem.MaybeUninit;
+use meta.{
+    CodeBinding,
+    ExprCode,
+    MatchPreparation,
+    PatternInput,
+    TuplePatternPrefix,
+    TuplePatternSlot,
+    TuplePatternStart,
+    TuplePatternView,
+}
+use meta.compilation;
 use ct_automaton.{ct_plan_cap_slots, ct_plan_nfa_len, ct_plan_uses_tdfa}
 use ct_codegen.{
     PikeFrame,
@@ -451,5 +462,94 @@ impl RegexMatcher {
         requires ct_is_valid_pattern(pattern),
     {
         find_all_impl(self.input, pattern)
+    }
+}
+
+-- ── `meta.patterns.TuplePatternView` Integration for `RegexMatcher` ──────────
+
+comptime fn compile_regex_for_matcher(
+    comptime pattern: str,
+) -> < matcher: RegexMatcher |- ?RegexCaptureType(pattern) > {
+    '(match_regex(matcher.input, pattern))
+}
+
+struct RegexTuplePlan {
+    subject: CodeBinding<RegexMatcher>,
+    arity: usize,
+    captures: ?CodeBinding<Any>,
+}
+
+impl TuplePatternView for RegexMatcher {
+    assoc Plan: Type = RegexTuplePlan;
+
+    comptime fn tuple_pattern_view_begin(
+        subject: CodeBinding<RegexMatcher>,
+        arity: usize,
+    ) -> TuplePatternStart<RegexTuplePlan> {
+        if arity == 0usize {
+            compilation.err("RegexMatcher tuple pattern requires a regex pattern string in slot 0");
+        }
+        TuplePatternStart<RegexTuplePlan>.new(
+            RegexTuplePlan {
+                subject: subject,
+                arity: arity,
+                captures: null,
+            },
+        )
+    }
+
+    comptime fn tuple_pattern_view_next(
+        plan: RegexTuplePlan,
+        prefix: TuplePatternPrefix<RegexMatcher>,
+        item: PatternInput,
+    ) -> TuplePatternSlot<RegexTuplePlan> {
+        let idx = prefix.index();
+        if idx == 0usize {
+            let pat? = item.constant_as(str) else {
+                compilation.err(
+                    "RegexMatcher tuple pattern requires a single compile-time string pattern in slot 0",
+                );
+            }
+            if not ct_is_valid_pattern(pat) {
+                compilation.err("invalid regular expression in RegexMatcher tuple pattern");
+            }
+            let expected_arity = 1usize + ct_capture_count(pat);
+            if plan.arity != expected_arity {
+                compilation.err(
+                    "RegexMatcher tuple pattern arity does not match regex capture count",
+                );
+            }
+            let matcher_code = ExprCode.from_quoted(compile_regex_for_matcher(pat))
+                .bind(.matcher, plan.subject);
+            var prep = MatchPreparation.empty();
+            let captures = prep.try_bind(matcher_code);
+            let pat_lit: <|- str> = '(pat);
+            let next_plan = RegexTuplePlan {
+                subject: plan.subject,
+                arity: plan.arity,
+                captures: captures,
+            };
+            TuplePatternSlot<RegexTuplePlan>.new(
+                ExprCode.from_quoted(pat_lit),
+                next_plan,
+                .prepare = prep,
+            )
+        } else {
+            let caps? = plan.captures else {
+                compilation.err("RegexMatcher tuple pattern internal state missing captures");
+            }
+            let elem_code = caps.tuple_elem(idx - 1usize);
+            TuplePatternSlot<RegexTuplePlan>.new(elem_code, plan)
+        }
+    }
+
+    comptime fn tuple_pattern_view_finish(
+        plan: RegexTuplePlan,
+        prefix: TuplePatternPrefix<RegexMatcher>,
+    ) -> MatchPreparation {
+        if prefix.index() != plan.arity {
+            compilation.err("RegexMatcher tuple pattern did not consume all capture slots");
+        }
+        MatchPreparation.empty()
     }
 }

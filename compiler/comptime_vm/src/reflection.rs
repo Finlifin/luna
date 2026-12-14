@@ -1747,11 +1747,7 @@ pub(crate) fn extract_sym(pool: &SemanticPool, term: TermId) -> VmResult<SymId> 
     }
 }
 
-pub(crate) fn flatten_list_term(
-    pool: &SemanticPool,
-    term: TermId,
-    out: &mut Vec<TermId>,
-) -> VmResult<()> {
+pub fn flatten_list_term(pool: &SemanticPool, term: TermId, out: &mut Vec<TermId>) -> VmResult<()> {
     match pool.view(term) {
         TermData::ValListConcat {
             ty: outer_ty,
