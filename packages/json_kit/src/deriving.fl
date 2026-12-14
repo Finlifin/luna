@@ -570,7 +570,7 @@ pub fn decode_named_slot_step(
     depth: usize,
     max_depth: usize,
     slots: *Slots,
-) -> !DeserializeErr bool
+) -> &prev !DeserializeErr bool
 where
     Path: Type,
     FieldType: Type,
@@ -812,7 +812,7 @@ pub fn field_drop_if_bit(fptr: *T, seen_mask: u64, bit: u64) where T: Type {
 }
 
 ^inline_always
-pub fn poll_first_object_key(reader: *JsonRawReader) -> !DeserializeErr ?RawKeySpan {
+pub fn poll_first_object_key(reader: *JsonRawReader) -> &reader.pos.* !DeserializeErr ?RawKeySpan {
     var ks: ?NonNull<u8> = null;
     var kl: usize = 0usize;
     let rc = reader.try_first_object_key_fast(ks.ref, kl.ref);
@@ -822,7 +822,7 @@ pub fn poll_first_object_key(reader: *JsonRawReader) -> !DeserializeErr ?RawKeyS
 }
 
 ^inline_always
-pub fn poll_next_object_key(reader: *JsonRawReader) -> !DeserializeErr ?RawKeySpan {
+pub fn poll_next_object_key(reader: *JsonRawReader) -> &reader.pos.* !DeserializeErr ?RawKeySpan {
     var ks: ?NonNull<u8> = null;
     var kl: usize = 0usize;
     let rc = reader.try_next_object_key_fast(ks.ref, kl.ref);
@@ -1036,7 +1036,7 @@ pub unsafe fn field_drop_in_place(out: *T) where T: Type {
     builtin.mem.drop_in_place(out);
 }
 
-pub fn begin_object_after_lbrace(reader: *JsonRawReader) -> !DeserializeErr ?RawKeySpan {
+pub fn begin_object_after_lbrace(reader: *JsonRawReader) -> &reader.pos.* !DeserializeErr ?RawKeySpan {
     reader.first_object_key_after_lbrace()
 }
 
@@ -1066,7 +1066,7 @@ pub fn scan_adjacent_header_raw(
     content_key: str,
     next_depth: usize,
     max_depth: usize,
-) -> !DeserializeErr EnumHeaderRaw {
+) -> &reader.pos.* !DeserializeErr EnumHeaderRaw {
     var tag_span = RawKeySpan.empty();
     var has_tag = false;
     var content_pos: ?NonNull<u8> = null;
@@ -1103,7 +1103,7 @@ pub fn scan_adjacent_header_raw(
     }
 }
 
-pub fn scan_internal_header_raw(reader: *JsonRawReader, tag_key: str, next_depth: usize, max_depth: usize) -> !DeserializeErr EnumHeaderRaw {
+pub fn scan_internal_header_raw(reader: *JsonRawReader, tag_key: str, next_depth: usize, max_depth: usize) -> &reader.pos.* !DeserializeErr EnumHeaderRaw {
     reader.skip_ws();
     let obj_start = unsafe { NonNull<u8>.new(reader.position()) }
     var tag_span = RawKeySpan.empty();
@@ -1133,7 +1133,7 @@ pub fn scan_internal_header_raw(reader: *JsonRawReader, tag_key: str, next_depth
 }
 
 ^inline_always
-pub fn scan_external_header_raw(reader: *JsonRawReader) -> !DeserializeErr EnumHeaderRaw {
+pub fn scan_external_header_raw(reader: *JsonRawReader) -> &reader.pos.* !DeserializeErr EnumHeaderRaw {
     let e = reader.end_ptr();
     let p = unsafe { skip_ws_ptr(reader.position(), e) }
     if unsafe { e.byte_diff(p) } == 0 {
@@ -1474,7 +1474,10 @@ pub derive fn without_allocation for Serialize<.json> {
                                                     unsafe {
                                                         sink_set_cur(writer, vp);
                                                     }
-                                                    fp.encode_json(writer)!;
+                                                    meta.enums.enum_variant_field_ptr(Self, self, variant_index, 0) match {
+                                                        fp2? => fp2.encode_json(writer)!,
+                                                        null => return error SerializeErr.InvalidValue,
+                                                    }
                                                     let _ = sink_reserve_spare(writer, 16)!;
                                                     vp = sink_spare_ptr(writer);
                                                 }
@@ -1880,11 +1883,8 @@ pub derive fn from_json for Deserialize<.json> {
                             inline if attr_is_skipped(field_attr) {
                                 inline if Type.predicates.has_field(Self, sym) {
                                     let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                    const skip_slow: Any = comptime {
-                                        if attr_is_skipped(field_attr) { '(field_write_default(fptr)) } else { '(()) }
-                                    }
                                     if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
-                                        ~<skip_slow>;
+                                        field_write_default(fptr);
                                         seen_mask = builtin.math.bit_or(seen_mask, bit_i);
                                     }
                                 }
@@ -1983,12 +1983,9 @@ pub derive fn from_json for Deserialize<.json> {
                             inline if Type.predicates.has_field(Self, sym) {
                                 const idx_sz: usize = i.as(usize);
                                 let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                const skip_slow: Any = comptime {
-                                    if attr_is_skipped(field_attr) { '(field_write_default(fptr)) } else { '(()) }
-                                }
                                 let slot_p = unsafe { present_ptr.padding_add(idx_sz) }
                                 if not slot_p.* {
-                                    ~<skip_slow>;
+                                    field_write_default(fptr);
                                     slot_p.* = true;
                                 }
                             }
@@ -2123,16 +2120,9 @@ pub derive fn from_json for Deserialize<.json> {
                                 }
                                 inline if field_count == 1 {
                                     let single_depth = inline if repr == .untagged { depth } else { next_depth }
-                                    const decode_single_tuple: Any = comptime {
-                                        var acc: Any = '(ok_empty_tuple());
-                                        if field_count == 1 {
-                                            const SingleFT: Type = meta.enums.VariantFieldType(Self, variant_index, 0usize);
-                                            acc = '(decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth));
-                                        }
-                                        acc
-                                    }
+                                    const SingleFT: Type = meta.enums.VariantFieldType(Self, variant_index, 0usize);
                                     inline if repr == .untagged {
-                                        let tr = ~<decode_single_tuple>;
+                                        let tr = decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth);
                                         tr match {
                                             tuple_val! => {
                                                 let fin = deserialize_finish_reader<A, allocator>(reader.ref);
@@ -2146,7 +2136,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             },
                                         }
                                     } else {
-                                        let tuple_val = ~<decode_single_tuple>!;
+                                        let tuple_val = decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth)!;
                                         let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
                                         inline if repr is do {
                                             .adjacent => reader_restore_pos(reader.ref, header.after_obj_pos),
@@ -2263,37 +2253,39 @@ pub derive fn from_json for Deserialize<.json> {
                                                 var obj_ok = true;
                                                 while obj_ok {
                                                     let raw_k? = f_key else { break; }
-                                                    const match_named_u: Any = comptime {
-                                                        const v_field_count = variant_field_types[v].len();
-                                                        var chain: Any = '(ok_false());
-                                                        if variant_shape != .tuple {
-                                                            for f in 0..v_field_count {
-                                                                const field_index: usize = f.as(usize);
-                                                                const field_key: str = variant_fields[f]'tag_name;
-                                                                const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
-                                                                const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
-                                                                let prev_chain = chain;
-                                                                chain =
-                                                                    '(
-                                                                        decode_named_slot_step<
-                                                                            SlotIndexPath,
-                                                                            FieldType>(
-                                                                            ~<prev_chain>,
-                                                                            reader.ref,
-                                                                            raw_k,
-                                                                            field_key,
-                                                                            body_depth,
-                                                                            max_depth,
-                                                                            vslots.ref,
-                                                                        )
-                                                                    );
+                                                    var f_matched = false;
+                                                    var fm_err: ?DeserializeErr = null;
+                                                    const v_field_count = variant_field_types[v].len();
+                                                    inline for f in 0..v_field_count {
+                                                        if not f_matched and fm_err.is_none() {
+                                                            const field_index: usize = f.as(usize);
+                                                            const field_key: str = variant_fields[f]'tag_name;
+                                                            const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                                                            const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
+                                                            reader.key_equals(raw_k, field_key) match {
+                                                                eq_v! => {
+                                                                    if eq_v {
+                                                                        FieldType.decode_json_raw(reader.ref, body_depth, max_depth) match {
+                                                                            dv! => {
+                                                                                set_slot_at<SlotIndexPath, FieldType>(vslots.ref, dv) match {
+                                                                                    _! => { f_matched = true; },
+                                                                                    error se => { fm_err = se; },
+                                                                                }
+                                                                            },
+                                                                            error de => { fm_err = de; },
+                                                                        }
+                                                                    }
+                                                                },
+                                                                error ke => { fm_err = ke; },
                                                             }
                                                         }
-                                                        chain
                                                     }
-                                                    let fm_res = ~<match_named_u>;
-                                                    fm_res match {
-                                                        f_matched! => {
+                                                    fm_err match {
+                                                        e? => {
+                                                            return error e while e matches DeserializeErr.AllocFailed;
+                                                            obj_ok = false;
+                                                        },
+                                                        null => {
                                                             if not f_matched {
                                                                 let sk = reader.skip_value(body_depth, max_depth);
                                                                 sk match {
@@ -2303,10 +2295,6 @@ pub derive fn from_json for Deserialize<.json> {
                                                                     },
                                                                 }
                                                             }
-                                                        },
-                                                        error e => {
-                                                            return error e while e matches DeserializeErr.AllocFailed;
-                                                            obj_ok = false;
                                                         },
                                                     }
                                                     if obj_ok {
@@ -2342,35 +2330,22 @@ pub derive fn from_json for Deserialize<.json> {
                                     var f_key = reader.begin_object()!;
                                     while true {
                                         let raw_k? = f_key else { break; }
-                                        const match_named_field: Any = comptime {
-                                            const v_field_count = variant_field_types[v].len();
-                                            var chain: Any = '(ok_false());
-                                            if variant_shape != .tuple {
-                                                for f in 0..v_field_count {
-                                                    const field_index: usize = f.as(usize);
-                                                    const field_key: str = variant_fields[f]'tag_name;
-                                                    const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
-                                                    const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
-                                                    let prev_chain = chain;
-                                                    chain =
-                                                        '(
-                                                            decode_named_slot_step<
-                                                                SlotIndexPath,
-                                                                FieldType>(
-                                                                ~<prev_chain>,
-                                                                reader.ref,
-                                                                raw_k,
-                                                                field_key,
-                                                                body_depth,
-                                                                max_depth,
-                                                                vslots.ref,
-                                                            )
-                                                        );
+                                        var f_matched = false;
+                                        const v_field_count = variant_field_types[v].len();
+                                        inline for f in 0..v_field_count {
+                                            if not f_matched {
+                                                const field_index: usize = f.as(usize);
+                                                const field_key: str = variant_fields[f]'tag_name;
+                                                const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                                                const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
+                                                let is_eq = reader.key_equals(raw_k, field_key)!;
+                                                if is_eq {
+                                                    let dv = FieldType.decode_json_raw(reader.ref, body_depth, max_depth)!;
+                                                    set_slot_at<SlotIndexPath, FieldType>(vslots.ref, dv)!;
+                                                    f_matched = true;
                                                 }
                                             }
-                                            chain
                                         }
-                                        let f_matched = ~<match_named_field>!;
                                         if not f_matched {
                                             reader.skip_value(body_depth, max_depth)!;
                                         }
@@ -2420,103 +2395,23 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("json_kit.deserialize_json only supports structs")
         } else {
-            inline if Id<allocator> == Id<DefaultAllocator.default> {
-                var reader = JsonRawReader.from_validated_slice(input)!;
-                let cur_depth: usize = 0usize;
-                return error DeserializeErr.DepthLimitExceeded while cur_depth >= max_depth;
-                const field_names = meta.reflection.struct_field_names(Self);
-                const field_attrs = meta.reflection.struct_field_attributes(Self);
-                const field_count = field_names.len();
-                let next_depth = 1usize;
-                const can_swar_fast: bool = struct_can_swar_fast(field_names, field_attrs);
+            let (init_r, cur_depth, caller_max) = deserialize_init_reader<A, allocator>(input, max_depth)!;
+            let eff_max = if caller_max < max_depth { caller_max } else { max_depth }
+            var reader = init_r;
+            return error DeserializeErr.DepthLimitExceeded while cur_depth >= eff_max;
+            const field_names = meta.reflection.struct_field_names(Self);
+            const field_attrs = meta.reflection.struct_field_attributes(Self);
+            const field_count = field_names.len();
+            let next_depth = cur_depth.wrapping_add(1usize);
 
-                reader.expect_lbrace()!;
-                let obj_body_pos = reader.position();
+            var out_uninit = unsafe { builtin.mem.MaybeUninit<Self>.uninit() }
+            let dst = unsafe { out_uninit.as_mut_ptr() }
 
-                inline if can_swar_fast {
-                    const fast_chain: Any = comptime {
-                        var acc: Any = '(fast_init_tuple());
-                        var emitted_any: bool = false;
-                        for i in 0..field_count {
-                            const sym: Symbol = field_names[i];
-                            const fa = member_attr_obj(field_attrs, i);
-                            if Type.predicates.has_field(Self, sym) {
-                                const FieldType: Type = meta.structs.FieldType(Self, sym);
-                                let prev_code = acc;
-                                if attr_is_skipped(fa) {
-                                    acc = '(fast_skip_field_step<FieldType>(~<prev_code>));
-                                } else {
-                                    const wk: str = attr_wire_name(fa, sym);
-                                    const klen_u64: u64 = baked_key_len(wk, 0);
-                                    const nwords_int: Integer = baked_key_word_count(klen_u64);
-                                    const nwords_us: usize = nwords_int.as(usize);
-                                    const total_sz: usize = klen_u64.as(usize);
-                                    const w0: u64 = pack_baked_key_word(wk, 0, 0);
-                                    const m0: u64 = pack_baked_key_mask(klen_u64, 0);
-                                    const w1: u64 = pack_baked_key_word(wk, 0, 1);
-                                    const m1: u64 = pack_baked_key_mask(klen_u64, 1);
-                                    const w2: u64 = pack_baked_key_word(wk, 0, 2);
-                                    const m2: u64 = pack_baked_key_mask(klen_u64, 2);
-                                    const need_c: bool = emitted_any;
-                                    emitted_any = true;
-                                    acc =
-                                        '(
-                                            fast_field_step<
-                                                FieldType>(
-                                                ~<prev_code>,
-                                                reader.ref,
-                                                need_c,
-                                                w0,
-                                                m0,
-                                                w1,
-                                                m1,
-                                                w2,
-                                                m2,
-                                                nwords_us,
-                                                total_sz,
-                                                next_depth,
-                                                max_depth,
-                                            )
-                                        );
-                                }
-                            }
-                        }
-                        acc
-                    }
-                    let fast_res = fast_finish_opt(~<fast_chain>)!;
-                    fast_res match {
-                        tuple_val? => {
-                            if reader_try_consume_rbrace(reader.ref) {
-                                let value = meta.structs.construct_struct(Self, tuple_val);
-                                reader.expect_eof()!;
-                                return value;
-                            }
-                        },
-                        null => {},
-                    }
-                    reader.set_position(obj_body_pos);
-                }
-
-                const init_slots: Any = comptime {
-                    var acc: Any = '(DecodeNil {});
-                    for i in 0..field_count {
-                        const sym: Symbol = field_names[i];
-                        const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                        if Type.predicates.has_field(Self, sym) {
-                            const FieldType: Type = meta.structs.FieldType(Self, sym);
-                            let tail_code = acc;
-                            if attr_is_skipped(field_attr) {
-                                acc = '(make_decode_pair(DecodeSkipSlot<FieldType>.empty(), ~<tail_code>));
-                            } else {
-                                acc = '(make_decode_pair(DecodeSlot<FieldType>.empty(), ~<tail_code>));
-                            }
-                        }
-                    }
-                    acc
-                }
-
-                var slots = ~<init_slots>;
-                var maybe_key = begin_object_after_lbrace(reader.ref)!;
+            reader.expect_lbrace()!;
+            inline if field_count <= 64 {
+                const all_fields_mask: u64 = comptime_low_bits_u64(field_count);
+                var seen_mask: u64 = 0u64;
+                var maybe_key = poll_first_object_key(reader.ref)!;
                 while true {
                     let raw_key? = maybe_key else { break; }
                     var matched = false;
@@ -2527,11 +2422,21 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                             inline if Type.predicates.has_field(Self, sym) {
                                 if not matched {
                                     const wire_key: str = attr_wire_name(field_attr, sym);
-                                    let is_key = reader.key_equals(raw_key, wire_key)!;
+                                    const bit_i: u64 = comptime_bit_u64(i);
+                                    let is_key = reader.key_equals(raw_key, wire_key)! {
+                                        err => {
+                                            drop_struct_fields_mask(dst, seen_mask);
+                                            return error err;
+                                        },
+                                    };
                                     if is_key {
-                                        const FieldType: Type = meta.structs.FieldType(Self, sym);
-                                        let val = FieldType.decode_json_raw(reader.ref, next_depth, max_depth)!;
-                                        set_slot_at<SlotPath(field_count - 1 - i), FieldType>(slots.ref, val)!;
+                                        let fptr = meta.structs.field_ptr(dst, sym);
+                                        field_match_and_decode_mask(reader.ref, seen_mask.ref, bit_i, fptr, next_depth, eff_max)! {
+                                            err => {
+                                                drop_struct_fields_mask(dst, seen_mask);
+                                                return error err;
+                                            },
+                                        }
                                         matched = true;
                                     }
                                 }
@@ -2540,116 +2445,63 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     }
                     if not matched {
                         inline if deny_unknown_fields {
+                            drop_struct_fields_mask(dst, seen_mask);
                             return error DeserializeErr.UnknownField;
                         } else {
-                            reader.skip_value(next_depth, max_depth)!;
+                            reader.skip_value(next_depth, eff_max)! {
+                                err => {
+                                    drop_struct_fields_mask(dst, seen_mask);
+                                    return error err;
+                                },
+                            };
                         }
                     }
-                    maybe_key = reader.next_object_key()!;
+                    maybe_key = poll_next_object_key(reader.ref)! {
+                        err => {
+                            drop_struct_fields_mask(dst, seen_mask);
+                            return error err;
+                        },
+                    };
                 }
-
-                let tuple_val = unpack_all_slots(slots.ref)!;
-                let value = meta.structs.construct_struct(Self, tuple_val);
-                reader.expect_eof()!;
+                if seen_mask != all_fields_mask {
+                    inline for i in 0..field_count {
+                        const sym: Symbol = field_names[i];
+                        const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                        const bit_i: u64 = comptime_bit_u64(i);
+                        inline if attr_is_skipped(field_attr) {
+                            inline if Type.predicates.has_field(Self, sym) {
+                                let fptr = meta.structs.field_ptr(dst, sym);
+                                if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
+                                    field_write_default(fptr);
+                                    seen_mask = builtin.math.bit_or(seen_mask, bit_i);
+                                }
+                            }
+                        } else {
+                            inline if Type.predicates.has_field(Self, sym) {
+                                let fptr = meta.structs.field_ptr(dst, sym);
+                                field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
+                                    err => {
+                                        drop_struct_fields_mask(dst, seen_mask);
+                                        return error err;
+                                    },
+                                };
+                            }
+                        }
+                    }
+                }
+                let value = unsafe { builtin.mem.read(dst) }
+                deserialize_finish_reader<A, allocator>(reader.ref)!;
                 value
             } else {
-                let (init_r, cur_depth, caller_max) = deserialize_init_reader<A, allocator>(input, max_depth)!;
-                let eff_max = if caller_max < max_depth { caller_max } else { max_depth }
-                var reader = init_r;
-                return error DeserializeErr.DepthLimitExceeded while cur_depth >= eff_max;
-                const field_names = meta.reflection.struct_field_names(Self);
-                const field_attrs = meta.reflection.struct_field_attributes(Self);
-                const field_count = field_names.len();
-                let next_depth = cur_depth.wrapping_add(1usize);
-                const can_swar_fast: bool = struct_can_swar_fast(field_names, field_attrs);
-
-                reader.expect_lbrace()!;
-                let obj_body_pos = reader.position();
-
-                inline if can_swar_fast {
-                    const fast_chain: Any = comptime {
-                        var acc: Any = '(fast_init_tuple());
-                        var emitted_any: bool = false;
-                        for i in 0..field_count {
-                            const sym: Symbol = field_names[i];
-                            const fa = member_attr_obj(field_attrs, i);
-                            if Type.predicates.has_field(Self, sym) {
-                                const FieldType: Type = meta.structs.FieldType(Self, sym);
-                                let prev_code = acc;
-                                if attr_is_skipped(fa) {
-                                    acc = '(fast_skip_field_step<FieldType>(~<prev_code>));
-                                } else {
-                                    const wk: str = attr_wire_name(fa, sym);
-                                    const klen_u64: u64 = baked_key_len(wk, 0);
-                                    const nwords_int: Integer = baked_key_word_count(klen_u64);
-                                    const nwords_us: usize = nwords_int.as(usize);
-                                    const total_sz: usize = klen_u64.as(usize);
-                                    const w0: u64 = pack_baked_key_word(wk, 0, 0);
-                                    const m0: u64 = pack_baked_key_mask(klen_u64, 0);
-                                    const w1: u64 = pack_baked_key_word(wk, 0, 1);
-                                    const m1: u64 = pack_baked_key_mask(klen_u64, 1);
-                                    const w2: u64 = pack_baked_key_word(wk, 0, 2);
-                                    const m2: u64 = pack_baked_key_mask(klen_u64, 2);
-                                    const need_c: bool = emitted_any;
-                                    emitted_any = true;
-                                    acc =
-                                        '(
-                                            fast_field_step<
-                                                FieldType>(
-                                                ~<prev_code>,
-                                                reader.ref,
-                                                need_c,
-                                                w0,
-                                                m0,
-                                                w1,
-                                                m1,
-                                                w2,
-                                                m2,
-                                                nwords_us,
-                                                total_sz,
-                                                next_depth,
-                                                eff_max,
-                                            )
-                                        );
-                                }
-                            }
-                        }
-                        acc
-                    }
-                    let fast_res = fast_finish_opt(~<fast_chain>)!;
-                    fast_res match {
-                        tuple_val? => {
-                            if reader_try_consume_rbrace(reader.ref) {
-                                let value = meta.structs.construct_struct(Self, tuple_val);
-                                deserialize_finish_reader<A, allocator>(reader.ref)!;
-                                return value;
-                            }
-                        },
-                        null => {},
-                    }
-                    reader.set_position(obj_body_pos);
+                var present_heap = Vec<bool>.new();
+                const fc_sz: usize = field_count.as(usize);
+                present_heap.reserve(fc_sz);
+                let present_ptr = present_heap.as_ptr();
+                unsafe {
+                    builtin.mem.write_bytes(present_ptr, 0u8, fc_sz);
+                    present_heap.set_len(fc_sz);
                 }
-
-                const init_slots: Any = comptime {
-                    var acc: Any = '(DecodeNil {});
-                    for i in 0..field_count {
-                        const sym: Symbol = field_names[i];
-                        const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                        if Type.predicates.has_field(Self, sym) {
-                            const FieldType: Type = meta.structs.FieldType(Self, sym);
-                            let tail_code = acc;
-                            if attr_is_skipped(field_attr) {
-                                acc = '(make_decode_pair(DecodeSkipSlot<FieldType>.empty(), ~<tail_code>));
-                            } else {
-                                acc = '(make_decode_pair(DecodeSlot<FieldType>.empty(), ~<tail_code>));
-                            }
-                        }
-                    }
-                    acc
-                }
-
-                var slots = ~<init_slots>;
-                var maybe_key = begin_object_after_lbrace(reader.ref)!;
+                var maybe_key = reader.first_object_key_after_lbrace()!;
                 while true {
                     let raw_key? = maybe_key else { break; }
                     var matched = false;
@@ -2659,30 +2511,77 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                         inline if not attr_is_skipped(field_attr) {
                             inline if Type.predicates.has_field(Self, sym) {
                                 if not matched {
+                                    const idx_sz: usize = i.as(usize);
                                     const wire_key: str = attr_wire_name(field_attr, sym);
-                                    let is_key = reader.key_equals(raw_key, wire_key)!;
-                                    if is_key {
-                                        const FieldType: Type = meta.structs.FieldType(Self, sym);
-                                        let val = FieldType.decode_json_raw(reader.ref, next_depth, eff_max)!;
-                                        set_slot_at<SlotPath(field_count - 1 - i), FieldType>(slots.ref, val)!;
-                                        matched = true;
-                                    }
+                                    const wire_len: usize = pack_raw_str_len(wire_key).as(usize);
+                                    let fptr = meta.structs.field_ptr(dst, sym);
+                                    matched = slow_field_try_match(
+                                        reader.ref,
+                                        raw_key,
+                                        wire_key,
+                                        wire_len,
+                                        present_ptr,
+                                        idx_sz,
+                                        fptr,
+                                        next_depth,
+                                        eff_max,
+                                    )! {
+                                        err => {
+                                            drop_struct_fields_present(dst, present_ptr);
+                                            return error err;
+                                        },
+                                    };
                                 }
                             }
                         }
                     }
                     if not matched {
                         inline if deny_unknown_fields {
+                            drop_struct_fields_present(dst, present_ptr);
                             return error DeserializeErr.UnknownField;
                         } else {
-                            reader.skip_value(next_depth, eff_max)!;
+                            reader.skip_value(next_depth, eff_max)! {
+                                err => {
+                                    drop_struct_fields_present(dst, present_ptr);
+                                    return error err;
+                                },
+                            };
                         }
                     }
-                    maybe_key = reader.next_object_key()!;
+                    maybe_key = reader.next_object_key()! {
+                        err => {
+                            drop_struct_fields_present(dst, present_ptr);
+                            return error err;
+                        },
+                    };
                 }
-
-                let tuple_val = unpack_all_slots(slots.ref)!;
-                let value = meta.structs.construct_struct(Self, tuple_val);
+                inline for i in 0..field_count {
+                    const sym: Symbol = field_names[i];
+                    const field_attr: meta.Object = member_attr_obj(field_attrs, i);
+                    inline if attr_is_skipped(field_attr) {
+                        inline if Type.predicates.has_field(Self, sym) {
+                            const idx_sz: usize = i.as(usize);
+                            let fptr = meta.structs.field_ptr(dst, sym);
+                            let slot_p = unsafe { present_ptr.padding_add(idx_sz) }
+                            if not slot_p.* {
+                                field_write_default(fptr);
+                                slot_p.* = true;
+                            }
+                        }
+                    } else {
+                        inline if Type.predicates.has_field(Self, sym) {
+                            const idx_sz: usize = i.as(usize);
+                            let fptr = meta.structs.field_ptr(dst, sym);
+                            slow_field_fill_missing(present_ptr, idx_sz, fptr)! {
+                                err => {
+                                    drop_struct_fields_present(dst, present_ptr);
+                                    return error err;
+                                },
+                            };
+                        }
+                    }
+                }
+                let value = unsafe { builtin.mem.read(dst) }
                 deserialize_finish_reader<A, allocator>(reader.ref)!;
                 value
             }

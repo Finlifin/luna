@@ -1,7 +1,7 @@
 use attrs.compilation.{cold, inline_always, inline_never}
 use builtin.fmt.{ByteWriter, Display}
 use builtin.text.FromStr;
-use errors.JsonErr;
+use errors.{JsonErr, detach_ser_alloc_res};
 use fast_num.{
     eisel_lemire_bits,
     parse_json_number_dom,
@@ -472,27 +472,27 @@ struct EmitCtx {
     esc_lut: *u64,
     lit_lut: *u64,
     sink: *JsonRawSink,
-    p_end: *u8,
+    p_end_addr: usize,
     rem_depth: usize,
-    resume_cur: *u32,
+    resume_off: usize,
     err: u8,
 }
 
 ^cold
 unsafe fn emit_grow_ctx(ctx: *EmitCtx, p_in: *u8, need: usize) -> ?*u8 {
     let sink = ctx.sink.*;
-    sink.cur.* = p_in;
+    sink.set_offset(p_in.byte_diff(sink.base.*));
     let grown? = sink.grow_and_get(need) else {
         ctx.err.* = EMIT_OOM;
         return null;
     }
-    ctx.p_end.* = sink.end.*;
+    ctx.p_end_addr.* = sink.end.*.addr();
     grown
 }
 
 ^cold
 unsafe fn emit_grow_sink(sink: *JsonRawSink, p_ref: **u8, p_end_ref: **u8, need: usize) -> bool {
-    sink.cur.* = p_ref.*;
+    sink.set_offset(p_ref.*.byte_diff(sink.base.*));
     let grown? = sink.grow_and_get(need) else { return false; }
     p_ref.* = grown;
     p_end_ref.* = sink.end.*;
@@ -1087,7 +1087,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
     if (root.tag != TAG_ARRAY and root.tag != TAG_OBJECT) or root.aux == 0u32 {
         var pe = sink.end.*;
         let rc = emit_root_leaf_raw(root, ctx, sink, p.ref, pe.ref);
-        ctx.p_end.* = pe;
+        ctx.p_end_addr.* = pe.addr();
         p_ref.* = p;
         return rc;
     }
@@ -1102,7 +1102,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
 
     let r_start = root.payload.as(usize);
     let r_count = root.aux.as(usize);
-    if ctx.p_end.*.byte_diff(p) < 2usize {
+    if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 2usize {
         let gp? = emit_grow_ctx(ctx, p, 2usize) else { return EMIT_OOM; }
         p = gp;
     }
@@ -1119,7 +1119,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
     while true {
         var descended = false;
         while end_ptr.byte_diff(cur_ptr) > 0usize {
-            if ctx.p_end.*.byte_diff(p) < 128usize {
+            if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 128usize {
                 let gp? = emit_grow_ctx(ctx, p, 128usize) else { return EMIT_OOM; }
                 p = gp;
             }
@@ -1143,7 +1143,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
                 val_idx = cur_ptr.cast_ptr(u32).*.as(usize);
                 cur_ptr = cur_ptr.padding_add(4usize);
             }
-            if ctx.p_end.*.byte_diff(p) < 64usize {
+            if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 64usize {
                 let gp? = emit_grow_ctx(ctx, p, 64usize) else { return EMIT_OOM; }
                 p = gp;
             }
@@ -1204,7 +1204,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
         if descended {
             continue;
         }
-        if ctx.p_end.*.byte_diff(p) < 260usize {
+        if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 260usize {
             let gp? = emit_grow_ctx(ctx, p, 260usize) else { return EMIT_OOM; }
             p = gp;
         }
@@ -1237,13 +1237,13 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
 unsafe fn emit_clean_long_ctx(ctx: *EmitCtx, p_in: *u8, src: *u8, s_len: usize, append_colon: bool) -> ?*u8 {
     let sink = ctx.sink.*;
     var cp = p_in;
-    var ce = ctx.p_end.*;
+    var ce = sink.end.*;
     let crc = emit_clean_long_str_dom(sink, cp.ref, ce.ref, src, s_len, append_colon);
     if crc != EMIT_OK {
         ctx.err.* = crc;
         return null;
     }
-    ctx.p_end.* = ce;
+    ctx.p_end_addr.* = ce.addr();
     cp
 }
 
@@ -1251,7 +1251,7 @@ unsafe fn emit_clean_long_ctx(ctx: *EmitCtx, p_in: *u8, src: *u8, s_len: usize, 
 unsafe fn emit_str_slow_ctx(ctx: *EmitCtx, p_in: *u8, src: *u8, s_len: usize, append_colon: bool) -> ?*u8 {
     let sink = ctx.sink.*;
     var sp_p = p_in;
-    var sp_e = ctx.p_end.*;
+    var sp_e = sink.end.*;
     if not emit_str_slow_raw(sink, sp_p.ref, sp_e.ref, src, s_len, ctx.slab_end.*, append_colon) {
         ctx.err.* = EMIT_OOM;
         return null;
@@ -1262,7 +1262,7 @@ unsafe fn emit_str_slow_ctx(ctx: *EmitCtx, p_in: *u8, src: *u8, s_len: usize, ap
             return null;
         }
     }
-    ctx.p_end.* = sp_e;
+    ctx.p_end_addr.* = sp_e.addr();
     sp_p
 }
 
@@ -1273,7 +1273,7 @@ unsafe fn emit_str_esc_ctx(ctx: *EmitCtx, p_in: *u8, src: *u8, len: usize, appen
         simd.x86.has_avx512bw() => {
             var p = p_in;
             let need = len.wrapping_mul(6usize).wrapping_add(if append_colon { 512usize } else { 128usize });
-            if ctx.p_end.*.byte_diff(p) < need {
+            if ctx.p_end_addr.*.wrapping_sub(p.addr()) < need {
                 let gp? = emit_grow_ctx(ctx, p, need) else { return null; }
                 p = gp;
             }
@@ -1355,21 +1355,21 @@ unsafe fn emit_str_esc_ctx(ctx: *EmitCtx, p_in: *u8, src: *u8, len: usize, appen
 unsafe fn emit_array_special_ctx(ctx: *EmitCtx, p_in: *u8, cur_ptr_in: *u32, end_ptr: *u32, first_tag: u32) -> ?*u8 {
     let sink = ctx.sink.*;
     var np = p_in;
-    var ne = ctx.p_end.*;
+    var ne = sink.end.*;
     var cur = cur_ptr_in;
     let nst = if first_tag == TAG_ARRAY {
         emit_pair_array_fast(sink, np.ref, ne.ref, cur.ref, end_ptr, ctx.nodes_base.*, ctx.items_base.*)
     } else {
         emit_num_array_fast(sink, np.ref, ne.ref, cur.ref, end_ptr, ctx.nodes_base.*, ctx.d100_lut.*, first_tag)
     }
-    ctx.p_end.* = ne;
+    ctx.p_end_addr.* = ne.addr();
     if nst == EMIT_OK {
         ctx.err.* = EMIT_OK;
         return np;
     }
     if nst == 255u8 {
         ctx.err.* = 255u8;
-        ctx.resume_cur.* = cur;
+        ctx.resume_off.* = cur.byte_diff(ctx.items_base.*);
         return np;
     }
     ctx.err.* = nst;
@@ -1379,20 +1379,19 @@ unsafe fn emit_array_special_ctx(ctx: *EmitCtx, p_in: *u8, cur_ptr_in: *u32, end
 ^cold
 unsafe fn emit_depth_fallback_ctx(ctx: *EmitCtx, p_in: *u8, val_idx: usize) -> ?*u8 {
     let sink = ctx.sink.*;
-    sink.end.* = ctx.p_end.*;
     var cp = p_in;
     let irc = emit_compact_raw_iter(ctx, val_idx, sink, cp.ref);
     if irc != EMIT_OK {
         ctx.err.* = irc;
         return null;
     }
-    ctx.p_end.* = sink.end.*;
+    ctx.p_end_addr.* = sink.end.*.addr();
     cp
 }
 
 unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: *u8, e_start: usize, e_count: usize) -> ?*u8 {
     var p = p_in;
-    if ctx.p_end.*.byte_diff(p) < 2usize {
+    if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 2usize {
         let gp? = emit_grow_ctx(ctx, p, 2usize) else { return null; }
         p = gp;
     }
@@ -1405,7 +1404,7 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: *u8, e_start: usize, e_count: usi
     let end_ptr = cur_ptr.padding_add(e_count.wrapping_mul(12usize));
 
     while end_ptr.byte_diff(cur_ptr) > 0usize {
-        if ctx.p_end.*.byte_diff(p) < 896usize {
+        if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 896usize {
             let gp? = emit_grow_ctx(ctx, p, 896usize) else { return null; }
             p = gp;
         }
@@ -1516,7 +1515,7 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: *u8, e_start: usize, e_count: usi
         p = p.padding_add(if end_ptr.byte_diff(cur_ptr) > 0usize { 1usize } else { 0usize });
     }
 
-    if ctx.p_end.*.byte_diff(p) < 2usize {
+    if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 2usize {
         let gp? = emit_grow_ctx(ctx, p, 2usize) else { return null; }
         p = gp;
     }
@@ -1526,7 +1525,7 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: *u8, e_start: usize, e_count: usi
 
 unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: *u8, i_start: usize, i_count: usize) -> ?*u8 {
     var p = p_in;
-    if ctx.p_end.*.byte_diff(p) < 2usize {
+    if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 2usize {
         let gp? = emit_grow_ctx(ctx, p, 2usize) else { return null; }
         p = gp;
     }
@@ -1548,12 +1547,12 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: *u8, i_start: usize, i_count: usiz
                 return p;
             }
             ctx.err.* = EMIT_OK;
-            cur_ptr = ctx.resume_cur.*;
+            cur_ptr = ctx.items_base.*.padding_add(ctx.resume_off.*);
         }
     }
 
     while end_ptr.byte_diff(cur_ptr) > 0usize {
-        if ctx.p_end.*.byte_diff(p) < 896usize {
+        if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 896usize {
             let gp? = emit_grow_ctx(ctx, p, 896usize) else { return null; }
             p = gp;
         }
@@ -1644,7 +1643,7 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: *u8, i_start: usize, i_count: usiz
         p = p.padding_add(if end_ptr.byte_diff(cur_ptr) > 0usize { 1usize } else { 0usize });
     }
 
-    if ctx.p_end.*.byte_diff(p) < 2usize {
+    if ctx.p_end_addr.*.wrapping_sub(p.addr()) < 2usize {
         let gp? = emit_grow_ctx(ctx, p, 2usize) else { return null; }
         p = gp;
     }
@@ -1652,19 +1651,16 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: *u8, i_start: usize, i_count: usiz
     p.padding_add(1usize)
 }
 
-unsafe fn emit_compact_raw_dispatch(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSink, p_ref: **u8) -> u8 {
+unsafe fn emit_compact_raw_dispatch(ctx: *EmitCtx, root_idx: usize) -> Tuple<u8, usize> {
+    let sink = ctx.sink.*;
     let root = ctx.nodes_base.*.padding_add(root_idx.wrapping_shl(4u32)).*;
-    var p = p_ref.*;
+    var p = sink.cur.*;
     var p_end = sink.end.*;
     if (root.tag != TAG_ARRAY and root.tag != TAG_OBJECT) or root.aux == 0u32 {
         let rc = emit_root_leaf_raw(root, ctx, sink, p.ref, p_end.ref);
-        p_ref.* = p;
-        return rc;
+        return (rc, p.byte_diff(sink.base.*));
     }
-    ctx.esc_lut.* = DOM_ESC_U64_LUT.as_ptr();
-    ctx.lit_lut.* = DOM_CONST_LIT_U64.as_ptr();
-    ctx.sink.* = sink;
-    ctx.p_end.* = p_end;
+    ctx.p_end_addr.* = p_end.addr();
     ctx.rem_depth.* = 48usize;
     ctx.err.* = EMIT_OK;
     let out_p? = if root.tag == TAG_OBJECT {
@@ -1672,12 +1668,9 @@ unsafe fn emit_compact_raw_dispatch(ctx: *EmitCtx, root_idx: usize, sink: *JsonR
     } else {
         emit_array_rec(ctx, p, root.payload.as(usize), root.aux.as(usize))
     } else {
-        sink.end.* = ctx.p_end.*;
-        return ctx.err.*;
+        return (ctx.err.*, 0usize);
     }
-    sink.end.* = ctx.p_end.*;
-    p_ref.* = out_p;
-    EMIT_OK
+    (EMIT_OK, out_p.byte_diff(sink.base.*))
 }
 
 -- ============================================================================
@@ -2130,12 +2123,12 @@ where
                 esc_lut: unsafe { DOM_ESC_U64_LUT.as_ptr() },
                 lit_lut: unsafe { DOM_CONST_LIT_U64.as_ptr() },
                 sink: sink,
-                p_end: sink.end.*,
+                p_end_addr: unsafe { sink.end.*.addr() },
                 rem_depth: 48usize,
-                resume_cur: items_base,
+                resume_off: 0usize,
                 err: EMIT_OK,
             }
-            let rc = unsafe { emit_compact_raw_dispatch(ctx.ref, self.root.index(), sink, p.ref) }
+            let (rc, written) = unsafe { emit_compact_raw_dispatch(ctx.ref, self.root.index()) }
             if rc == EMIT_OOM {
                 out.write_byte(0u8)!;
                 return;
@@ -2143,7 +2136,7 @@ where
             return error SerializeErr.DepthLimitExceeded while rc == EMIT_DEPTH;
             return error SerializeErr.InvalidValue while rc != EMIT_OK;
             unsafe {
-                sink_set_cur(out, p);
+                sink.set_offset(written);
             }
             return;
         }
@@ -2163,9 +2156,9 @@ where
         if sink.is_supported() {
             let res = self.emit_into(sink.ref, .pretty = pretty, .indent = indent);
             sink.sync_len(buf.ref);
-            res!;
+            detach_ser_alloc_res(res)!;
         } else {
-            self.emit_into(buf.ref, .pretty = pretty, .indent = indent)!;
+            detach_ser_alloc_res(self.emit_into(buf.ref, .pretty = pretty, .indent = indent))!;
         }
         unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
     }
@@ -2529,10 +2522,11 @@ struct DomCursors {
     slab_len: usize,
     slab_cap: usize,
     slab_end: *u8,
+    input_base: *u8,
     input_end: *u8,
     pow10_f64_base: *f64,
     root_idx: u32,
-    p_out: *u8,
+    p_out_off: usize,
     val_idx_out: u32,
     k_start_out: u32,
     k_len_out: u32,
@@ -2540,8 +2534,6 @@ struct DomCursors {
     handoff_kind: u8,
     can_direct_arr: bool,
     max_depth_rem: usize,
-    obj_arr_dst_p: *u32,
-    obj_arr_dst_end: *u32,
     sink: ?*JsonRawSink,
 }
 
@@ -2761,7 +2753,7 @@ fn unescape_chunk_into_sink_borrowed(
             if dec_len > BORROWED_LEN_MASK.as(usize) {
                 return DOM_ERR_OVERFLOW;
             }
-            sink.cur.* = tsp;
+            unsafe { sink.set_offset(tsp.byte_diff(sink.base.*)); }
             out_p.* = tp;
             out_start.* = slab_start.as(u64)'bitvec[0..32].as(u32);
             out_len.* = (dec_len.as(u64)'bitvec[0..32] or BORROWED_SLAB_BIT'bitvec).as(u32);
@@ -2772,7 +2764,7 @@ fn unescape_chunk_into_sink_borrowed(
         -- Partial progress in `sp0..tsp`: commit prefix and continue slow from `tp`!
         let pre_len = unsafe { tsp.byte_diff(sp0) }
         let slab_start = unsafe { sp0.byte_diff(sink.base.*) }
-        sink.cur.* = tsp;
+        unsafe { sink.set_offset(tsp.byte_diff(sink.base.*)); }
         var ts2: u32 = 0u32;
         var tl2: u32 = 0u32;
         let erc = parse_borrowed_escape_into_sink(tp.ref, chunk_p, 0usize, end, sink, ts2.ref, tl2.ref);
@@ -3108,7 +3100,7 @@ fn parse_borrowed_escape_into_sink(
 
             while unsafe { end.byte_diff(p) } >= 128usize {
                 if unsafe { slab_end.byte_diff(sp) } < 136 {
-                    sink.cur.* = sp;
+                    unsafe { sink.set_offset(sp.byte_diff(slab_base)); }
                     let grown? = sink.grow_and_get(4096) else { return DOM_ERR_ALLOC; }
                     sp = grown;
                     slab_base = sink.base.*;
@@ -3151,7 +3143,7 @@ fn parse_borrowed_escape_into_sink(
                         if dec_len > BORROWED_LEN_MASK.as(usize) {
                             return DOM_ERR_OVERFLOW;
                         }
-                        sink.cur.* = sp;
+                        unsafe { sink.set_offset(sp.byte_diff(slab_base)); }
                         p_ref.* = unsafe { p.padding_add(1usize) }
                         out_start.* = slab_start.as(u64)'bitvec[0..32].as(u32);
                         out_len.* = builtin.math.bit_or(dec_len.as(u64)'bitvec[0..32].as(u32), BORROWED_SLAB_BIT);
@@ -3237,7 +3229,7 @@ fn parse_borrowed_escape_into_sink(
 
     while unsafe { end.byte_diff(p) } > 0usize {
         if unsafe { slab_end.byte_diff(sp) } < 16 {
-            sink.cur.* = sp;
+            unsafe { sink.set_offset(sp.byte_diff(slab_base)); }
             let grown? = sink.grow_and_get(4096) else { return DOM_ERR_ALLOC; }
             sp = grown;
             slab_base = sink.base.*;
@@ -3283,7 +3275,7 @@ fn parse_borrowed_escape_into_sink(
             if dec_len > BORROWED_LEN_MASK.as(usize) {
                 return DOM_ERR_OVERFLOW;
             }
-            sink.cur.* = sp;
+            unsafe { sink.set_offset(sp.byte_diff(slab_base)); }
             p_ref.* = unsafe { p.padding_add(1usize) }
             out_start.* = slab_start.as(u64)'bitvec[0..32].as(u32);
             out_len.* = builtin.math.bit_or(dec_len.as(u64)'bitvec[0..32].as(u32), BORROWED_SLAB_BIT);
@@ -4188,7 +4180,7 @@ fn handoff_obj_fast(
     cur.nodes_len.* = node_idx.as(usize);
     cur.entries_len.* = obj_start_idx.wrapping_add(cnt);
     cur.slab_len.* = unsafe { slab_p.byte_diff(cur.slab_base.*) }
-    cur.p_out.* = p_out;
+    cur.p_out_off.* = unsafe { p_out.byte_diff(cur.input_base.*) };
     cur.start_out.* = obj_start_idx;
     cur.k_start_out.* = k_start;
     cur.k_len_out.* = k_len;
@@ -4215,7 +4207,7 @@ fn finish_obj_fast(
     cur.nodes_len.* = node_idx.as(usize).wrapping_add(1usize);
     cur.entries_len.* = obj_start_idx.wrapping_add(obj_count);
     cur.slab_len.* = unsafe { slab_p.byte_diff(cur.slab_base.*) }
-    cur.p_out.* = p_after_brace;
+    cur.p_out_off.* = unsafe { p_after_brace.byte_diff(cur.input_base.*) };
     cur.val_idx_out.* = node_idx;
     DOM_ERR_OK
 }
@@ -4256,7 +4248,7 @@ fn finish_num_arr_fast(
     }
     cur.nodes_len.* = node_idx.as(usize).wrapping_add(1usize);
     cur.items_len.* = arr_start_idx.wrapping_add(arr_count);
-    cur.p_out.* = p_after;
+    cur.p_out_off.* = unsafe { p_after.byte_diff(cur.input_base.*) };
     cur.val_idx_out.* = node_idx;
     DOM_ERR_OK
 }
@@ -4292,7 +4284,7 @@ fn parse_num_array_tail_cold(
             }
             cur.nodes_len.* = arr_start_node_idx.as(usize);
             cur.items_len.* = arr_start_idx;
-            cur.p_out.* = arr_open_p;
+            cur.p_out_off.* = unsafe { arr_open_p.byte_diff(cur.input_base.*) };
             return DOM_ERR_HANDOFF;
         }
         var nt: u32 = 0u32;
@@ -4328,7 +4320,14 @@ fn parse_num_array_tail_cold(
 
 -- Ultra-lean SWAR + inline Eisel-Lemire direct parser for pure numeric arrays `[n0, n1, ...]`
 -- with `],[` continuation across arrays of numeric arrays (e.g., GeoJSON coordinate rings, matrices).
-fn parse_num_array_direct_fast(p_in: *u8, p_open_in: *u8, cur: *DomCursors, allow_arr_cont: bool) -> u8 {
+fn parse_num_array_direct_fast(
+    p_in: *u8,
+    p_open_in: *u8,
+    cur: *DomCursors,
+    dst_p_ref: **u32,
+    dst_end: *u32,
+    allow_arr_cont: bool,
+) -> u8 {
     var arr_start_idx = cur.items_len.*;
     var arr_start_ptr = unsafe { cur.items_base.*.padding_add(arr_start_idx.wrapping_shl(2u32)) }
     var item_p = arr_start_ptr;
@@ -4366,7 +4365,7 @@ fn parse_num_array_direct_fast(p_in: *u8, p_open_in: *u8, cur: *DomCursors, allo
             }
             cur.nodes_len.* = arr_start_node_idx.as(usize);
             cur.items_len.* = arr_start_idx;
-            cur.p_out.* = arr_open_p;
+            cur.p_out_off.* = unsafe { arr_open_p.byte_diff(cur.input_base.*) };
             return DOM_ERR_HANDOFF;
         }
 
@@ -4517,7 +4516,7 @@ fn parse_num_array_direct_fast(p_in: *u8, p_open_in: *u8, cur: *DomCursors, allo
             -- Direct `],[` continuation across arrays of numeric arrays!
             if
                 allow_arr_cont
-                    and unsafe { cur.obj_arr_dst_end.*.byte_diff(cur.obj_arr_dst_p.*) } > 0usize
+                    and unsafe { dst_end.byte_diff(dst_p_ref.*) } > 0usize
                     and unsafe { end.byte_diff(p) } > 143usize
                     and unsafe { p.read_padding(1usize, u16, .aligned = false) } == 0x5B2Cu16
             {
@@ -4529,9 +4528,9 @@ fn parse_num_array_direct_fast(p_in: *u8, p_open_in: *u8, cur: *DomCursors, allo
                     let acnt = unsafe { item_p.byte_diff(arr_start_ptr) }.wrapping_shr(2u32);
                     unsafe {
                         node_p.write_ptr(CompactNode.array_node(arr_start_idx, acnt));
-                        cur.obj_arr_dst_p.*.* = node_idx;
+                        dst_p_ref.*.* = node_idx;
                     }
-                    cur.obj_arr_dst_p.* = unsafe { cur.obj_arr_dst_p.*.padding_add(4usize) }
+                    dst_p_ref.* = unsafe { dst_p_ref.*.padding_add(4usize) }
                     node_p = unsafe { node_p.padding_add(16usize) }
                     node_idx = node_idx.wrapping_add(1u32);
                     arr_start_idx = arr_start_idx.wrapping_add(acnt);
@@ -4777,7 +4776,7 @@ fn rollback_obj_fast(cur: *DomCursors, obj_p0: *u8, obj_nl0: usize, obj_start_id
     cur.entries_len.* = obj_start_idx;
     cur.items_len.* = obj_il0;
     cur.slab_len.* = obj_sl0;
-    cur.p_out.* = obj_p0;
+    cur.p_out_off.* = unsafe { obj_p0.byte_diff(cur.input_base.*) };
     DOM_ERR_HANDOFF
 }
 
@@ -4794,12 +4793,18 @@ fn rollback_obj_borrowed_fast(
     cur.nodes_len.* = obj_nl0;
     cur.entries_len.* = obj_start_idx;
     cur.items_len.* = obj_il0;
-    sink.cur.* = unsafe { sink.base.*.padding_add(obj_sink0) }
-    cur.p_out.* = obj_p0;
+    unsafe { sink.set_offset(obj_sink0); }
+    cur.p_out_off.* = unsafe { obj_p0.byte_diff(cur.input_base.*) };
     DOM_ERR_HANDOFF
 }
 
-fn parse_direct_object_fast(comptime borrowed: bool, p_in: *u8, cur: *DomCursors) -> u8 {
+fn parse_direct_object_fast(
+    comptime borrowed: bool,
+    p_in: *u8,
+    cur: *DomCursors,
+    dst_p_ref: **u32,
+    dst_end: *u32,
+) -> u8 {
     var obj_start_idx = cur.entries_len.*;
     var entry_p = unsafe { cur.entries_base.*.padding_add(obj_start_idx.wrapping_mul(12usize)) }
     var node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
@@ -5210,13 +5215,14 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: *u8, cur: *DomCursors
                             node_p = saved_np;
                             node_idx = saved_ni;
                             cur.nodes_len.* = node_idx.as(usize);
-                            let arc = parse_num_array_direct_fast(unsafe { p.padding_add(1usize) }, p, cur, false);
+                            var dummy_dst = cur.items_base.*;
+                            let arc = parse_num_array_direct_fast(unsafe { p.padding_add(1usize) }, p, cur, dummy_dst.ref, dummy_dst, false);
                             if arc == DOM_ERR_OK {
                                 val_idx = cur.val_idx_out.*;
                                 val_already_written = true;
                                 node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
                                 node_p = unsafe { cur.nodes_base.*.padding_add(cur.nodes_len.wrapping_shl(4u32)) }
-                                p = cur.p_out.*;
+                                p = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) };
                             } else if arc == DOM_ERR_HANDOFF {
                                 return inline if borrowed {
                                     let sk? = cur.sink.* else { return DOM_ERR_ALLOC; }
@@ -5269,16 +5275,16 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: *u8, cur: *DomCursors
                     }
                     if
                         unsafe { p.read_padding(0, u32, .aligned = false) } == 0x227B2C7Du32
-                            and unsafe { cur.obj_arr_dst_end.*.byte_diff(cur.obj_arr_dst_p.*) } > 0usize
+                            and unsafe { dst_end.byte_diff(dst_p_ref.*) } > 0usize
                     {
                         if unsafe { cur.nodes_end.*.byte_diff(node_p) } == 0usize {
                             return DOM_ERR_OVERFLOW;
                         }
                         unsafe {
                             node_p.write_ptr(CompactNode.object_node(obj_start_idx, obj_count));
-                            cur.obj_arr_dst_p.*.* = node_idx;
+                            dst_p_ref.*.* = node_idx;
                         }
-                        cur.obj_arr_dst_p.* = unsafe { cur.obj_arr_dst_p.*.padding_add(4usize) }
+                        dst_p_ref.* = unsafe { dst_p_ref.*.padding_add(4usize) }
                         node_p = unsafe { node_p.padding_add(16usize) }
                         node_idx = node_idx.wrapping_add(1u32);
                         obj_start_idx = obj_start_idx.wrapping_add(obj_count);
@@ -5335,32 +5341,6 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: *u8, cur: *DomCursors
 -- Returns `0u8` to `continue` (child frame pushed or waiting for next key),
 -- `1u8` if empty child container was materialized in `out_val_idx` (caller sets `closing = true; continue`),
 -- or `>= 2u8` error code (`rc - 2`).
-^inline_always
-fn set_arr_cont_dst_fast(cur: *DomCursors, sc: *DomScratch, cur_is_obj: bool, cur_direct: bool, items_base: *u32, items_len: usize) {
-    if not cur_is_obj {
-        if cur_direct {
-            cur.obj_arr_dst_p.* = unsafe { items_base.padding_add(items_len.wrapping_shl(2u32)) }
-            cur.obj_arr_dst_end.* = cur.items_end.*;
-        } else {
-            cur.obj_arr_dst_p.* = unsafe { sc.items_base.*.padding_add(sc.items_len.wrapping_shl(2u32)) }
-            cur.obj_arr_dst_end.* = unsafe { sc.items_base.*.padding_add(sc.items_cap.wrapping_shl(2u32)) }
-        }
-    } else {
-        cur.obj_arr_dst_p.* = items_base;
-        cur.obj_arr_dst_end.* = items_base;
-    }
-}
-
-^inline_always
-fn sync_arr_cont_dst_fast(cur: *DomCursors, sc: *DomScratch, cur_is_obj: bool, cur_direct: bool, items_base: *u32, items_len_ref: *usize) {
-    if not cur_is_obj {
-        if cur_direct {
-            items_len_ref.* = unsafe { cur.obj_arr_dst_p.*.byte_diff(items_base) }.wrapping_shr(2u32);
-        } else {
-            sc.items_len.* = unsafe { cur.obj_arr_dst_p.*.byte_diff(sc.items_base.*) }.wrapping_shr(2u32);
-        }
-    }
-}
 
 fn parse_str_dom_esc_or_slow(
     p_ref: **u8,
@@ -5742,6 +5722,9 @@ where
     requires separated(heap_entries, p_in),
     requires separated(heap_items, cur),
     requires separated(heap_entries, cur),
+    requires separated(sc, p_in),
+    requires separated(sc, cur),
+    requires separated(heap_items, heap_entries),
 {
     let end = cur.input_end.*;
     let slab_base = cur.slab_base.*;
@@ -5764,7 +5747,7 @@ where
         }
         cur.nodes_len.* = nl.wrapping_add(1usize);
         cur.val_idx_out.* = nl.as(u64)'bitvec[0..32].as(u32);
-        cur.p_out.* = unsafe { p.padding_add(1usize) }
+        cur.p_out_off.* = unsafe { p.padding_add(1usize).byte_diff(cur.input_base.*) };
         return DOM_ERR_OK;
     }
     if first_b != 34u8 {
@@ -5918,7 +5901,7 @@ where
                 if orc != DOM_ERR_OK {
                     return orc;
                 }
-                p = cur.p_out.*;
+                p = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) };
                 val_idx = cur.val_idx_out.*;
                 val_written = true;
                 node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
@@ -5948,7 +5931,7 @@ where
                 if arc != DOM_ERR_OK {
                     return arc;
                 }
-                p = cur.p_out.*;
+                p = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) };
                 val_idx = cur.val_idx_out.*;
                 val_written = true;
                 node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
@@ -6045,7 +6028,7 @@ where
         cur.slab_len.* = unsafe { slab_p.byte_diff(slab_base) }
     }
     cur.val_idx_out.* = node_idx;
-    cur.p_out.* = p;
+    cur.p_out_off.* = unsafe { p.byte_diff(cur.input_base.*) };
     DOM_ERR_OK
 }
 
@@ -6074,14 +6057,14 @@ fn try_arr_flat_obj(
     }
     cur.can_direct_arr.* = true;
     cur.max_depth_rem.* = rem_depth.wrapping_sub(1usize);
-    cur.obj_arr_dst_p.* = dst_p0;
-    cur.obj_arr_dst_end.* = unsafe { sc.items_base.*.padding_add(sc.items_cap.wrapping_shl(2u32)) }
-    let frc = parse_direct_object_fast(borrowed, p1, cur);
+    var dst_p = dst_p0;
+    let dst_end = unsafe { sc.items_base.*.padding_add(sc.items_cap.wrapping_shl(2u32)) };
+    let frc = parse_direct_object_fast(borrowed, p1, cur, dst_p.ref, dst_end);
     cur.can_direct_arr.* = saved_fb;
     cur.max_depth_rem.* = saved_rem;
     if frc == DOM_ERR_OK or frc == DOM_ERR_HANDOFF {
-        cur_i_ref.* = unsafe { cur.obj_arr_dst_p.*.byte_diff(sc.items_base.*) }.wrapping_shr(2u32);
-        p_ref.* = cur.p_out.*;
+        cur_i_ref.* = unsafe { dst_p.byte_diff(sc.items_base.*) }.wrapping_shr(2u32);
+        p_ref.* = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) };
         node_idx_ref.* = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
         node_p_ref.* = unsafe { nodes_base.padding_add(cur.nodes_len.wrapping_shl(4u32)) }
         inline if not borrowed {
@@ -6109,6 +6092,9 @@ where
     requires separated(heap_entries, p_in),
     requires separated(heap_items, cur),
     requires separated(heap_entries, cur),
+    requires separated(sc, p_in),
+    requires separated(sc, cur),
+    requires separated(heap_items, heap_entries),
 {
     let end = cur.input_end.*;
     let slab_base = cur.slab_base.*;
@@ -6131,12 +6117,13 @@ where
         }
         cur.nodes_len.* = nl.wrapping_add(1usize);
         cur.val_idx_out.* = nl.as(u64)'bitvec[0..32].as(u32);
-        cur.p_out.* = unsafe { p.padding_add(1usize) }
+        cur.p_out_off.* = unsafe { p.padding_add(1usize).byte_diff(cur.input_base.*) };
         return DOM_ERR_OK;
     }
 
     if first_b == 45u8 or first_b.wrapping_sub(48u8) <= 9u8 {
-        let arc = parse_num_array_direct_fast(p, p_in, cur, false);
+        var dummy_dst = cur.items_base.*;
+        let arc = parse_num_array_direct_fast(p, p_in, cur, dummy_dst.ref, dummy_dst, false);
         if arc == DOM_ERR_OK {
             return DOM_ERR_OK;
         }
@@ -6205,7 +6192,7 @@ where
                     if orc != DOM_ERR_OK {
                         return orc;
                     }
-                    p = cur.p_out.*;
+                    p = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) };
                     val_idx = cur.val_idx_out.*;
                     val_written = true;
                     node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
@@ -6227,20 +6214,20 @@ where
                 node_payload = cur.items_len.*.as(u64);
             } else if unsafe { end.byte_diff(p1) } > 140usize and (unsafe { p1.* } == 45u8 or unsafe { p1.* }.wrapping_sub(48u8) <= 9u8) {
                 cur.nodes_len.* = node_idx.as(usize);
-                cur.obj_arr_dst_p.* = unsafe { sc.items_base.*.padding_add(cur_i.wrapping_shl(2u32)) }
-                cur.obj_arr_dst_end.* = unsafe { sc.items_base.*.padding_add(sc.items_cap.wrapping_shl(2u32)) }
-                let arc = parse_num_array_direct_fast(p1, p, cur, true);
+                var dst_p = unsafe { sc.items_base.*.padding_add(cur_i.wrapping_shl(2u32)) };
+                let dst_end = unsafe { sc.items_base.*.padding_add(sc.items_cap.wrapping_shl(2u32)) };
+                let arc = parse_num_array_direct_fast(p1, p, cur, dst_p.ref, dst_end, true);
                 if arc == DOM_ERR_OK or arc == DOM_ERR_HANDOFF {
-                    cur_i = unsafe { cur.obj_arr_dst_p.*.byte_diff(sc.items_base.*) }.wrapping_shr(2u32);
+                    cur_i = unsafe { dst_p.byte_diff(sc.items_base.*) }.wrapping_shr(2u32);
                     node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
                     node_p = unsafe { nodes_base.padding_add(cur.nodes_len.wrapping_shl(4u32)) }
                 }
                 if arc == DOM_ERR_OK {
-                    p = cur.p_out.*;
+                    p = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) };
                     val_idx = cur.val_idx_out.*;
                     val_written = true;
                 } else if arc == DOM_ERR_HANDOFF {
-                    p = cur.p_out.*;
+                    p = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) };
                     inline if not borrowed {
                         cur.slab_len.* = unsafe { slab_p.byte_diff(slab_base) }
                     }
@@ -6251,7 +6238,7 @@ where
                     if arc2 != DOM_ERR_OK {
                         return arc2;
                     }
-                    p = cur.p_out.*;
+                    p = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) };
                     val_idx = cur.val_idx_out.*;
                     val_written = true;
                     node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
@@ -6274,7 +6261,7 @@ where
                 if arc != DOM_ERR_OK {
                     return arc;
                 }
-                p = cur.p_out.*;
+                p = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) };
                 val_idx = cur.val_idx_out.*;
                 val_written = true;
                 node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
@@ -6426,11 +6413,13 @@ where
         cur.slab_len.* = unsafe { slab_p.byte_diff(slab_base) }
     }
     cur.val_idx_out.* = node_idx;
-    cur.p_out.* = p;
+    cur.p_out_off.* = unsafe { p.byte_diff(cur.input_base.*) };
     DOM_ERR_OK
 }
 
-fn parse_dom_loop(comptime borrowed: bool, base: *u8, end: *u8, max_depth: usize, cur: *DomCursors) -> u8 {
+fn parse_dom_loop(comptime borrowed: bool, max_depth: usize, cur: *DomCursors) -> u8 {
+    let base = cur.input_base.*;
+    let end = cur.input_end.*;
     let p = unsafe { skip_ws_opt_dom(base, end) }
     if unsafe { end.byte_diff(p) } == 0usize {
         return DOM_ERR_EOF;
@@ -6467,9 +6456,6 @@ fn parse_dom_loop(comptime borrowed: bool, base: *u8, end: *u8, max_depth: usize
             direct_obj_frame: NO_DIRECT_FRAME,
         }
 
-        inline if borrowed {
-            cur.slab_base.* = base;
-        }
         cur.max_depth_rem.* = if max_depth > 48usize { 47usize } else { max_depth.wrapping_sub(1usize) }
         cur.can_direct_arr.* = max_depth > 48usize;
         if rb == 123u8 {
@@ -6479,7 +6465,7 @@ fn parse_dom_loop(comptime borrowed: bool, base: *u8, end: *u8, max_depth: usize
         }
     }
     if rec_rc == DOM_ERR_OK {
-        let p_tr = unsafe { skip_ws_opt_dom(cur.p_out.*, end) }
+        let p_tr = unsafe { skip_ws_opt_dom(cur.input_base.*.padding_add(cur.p_out_off.*), end) }
         if unsafe { end.byte_diff(p_tr) } > 0usize {
             return DOM_ERR_TRAILING;
         }
@@ -6494,7 +6480,7 @@ fn parse_dom_loop(comptime borrowed: bool, base: *u8, end: *u8, max_depth: usize
     cur.items_len.* = 0usize;
     inline if borrowed {
         let sink? = cur.sink.* else { return DOM_ERR_ALLOC; }
-        sink.cur.* = sink.base.*;
+        unsafe { sink.set_offset(0usize); }
     } else {
         cur.slab_len.* = 0usize;
     }
@@ -6657,13 +6643,36 @@ fn parse_dom_loop_iter(comptime borrowed: bool, p_in: *u8, rb: u8, base: *u8, en
                         cur.nodes_len.* = nodes_len;
                         cur.items_len.* = items_len;
                         let allow_cont = not cur_is_obj;
-                        set_arr_cont_dst_fast(cur, sc.ref, cur_is_obj, cur_direct, items_base, items_len);
-                        let arc = parse_num_array_direct_fast(p1, p, cur, allow_cont);
+                        var dst_p = if allow_cont {
+                            if cur_direct {
+                                unsafe { items_base.padding_add(items_len.wrapping_shl(2u32)) }
+                            } else {
+                                unsafe { sc.items_base.padding_add(sc.items_len.wrapping_shl(2u32)) }
+                            }
+                        } else {
+                            items_base
+                        };
+                        let dst_end = if allow_cont {
+                            if cur_direct {
+                                cur.items_end.*
+                            } else {
+                                unsafe { sc.items_base.padding_add(sc.items_cap.wrapping_shl(2u32)) }
+                            }
+                        } else {
+                            items_base
+                        };
+                        let arc = parse_num_array_direct_fast(p1, p, cur, dst_p.ref, dst_end, allow_cont);
                         if arc == DOM_ERR_OK or arc == DOM_ERR_HANDOFF {
-                            sync_arr_cont_dst_fast(cur, sc.ref, cur_is_obj, cur_direct, items_base, items_len.ref);
+                            if allow_cont {
+                                if cur_direct {
+                                    items_len = unsafe { dst_p.byte_diff(items_base) }.wrapping_shr(2u32);
+                                } else {
+                                    sc.items_len = unsafe { dst_p.byte_diff(sc.items_base) }.wrapping_shr(2u32);
+                                }
+                            }
                             nodes_len = cur.nodes_len.*;
                             items_len = cur.items_len.*;
-                            p = cur.p_out.*;
+                            p = unsafe { cur.input_base.*.padding_add(cur.p_out_off.*) };
                             if arc == DOM_ERR_OK {
                                 val_idx = cur.val_idx_out.*;
                                 fast_done = true;
@@ -6895,14 +6904,15 @@ fn run_dom_parse(
         items_len: 0usize,
         items_cap: i_cap,
         items_end: unsafe { i_base.padding_add(i_cap.wrapping_shl(2u32)) },
-        slab_base: s_base,
+        slab_base: inline if borrowed { base } else { s_base },
         slab_len: 0usize,
         slab_cap: s_cap,
         slab_end: unsafe { s_base.padding_add(s_cap) },
+        input_base: base,
         input_end: end,
         pow10_f64_base: unsafe { POW10_F64_DOM.as_ptr() },
         root_idx: 0u32,
-        p_out: base,
+        p_out_off: 0usize,
         val_idx_out: 0u32,
         k_start_out: 0u32,
         k_len_out: 0u32,
@@ -6910,11 +6920,9 @@ fn run_dom_parse(
         handoff_kind: 0u8,
         can_direct_arr: false,
         max_depth_rem: 0usize,
-        obj_arr_dst_p: i_base,
-        obj_arr_dst_end: i_base,
         sink: sink,
     }
-    let rc = parse_dom_loop(borrowed, base, end, max_depth, cur.ref);
+    let rc = parse_dom_loop(borrowed, max_depth, cur.ref);
     let slab_written = inline if borrowed {
         sink match {
             s? => unsafe { s.cur.*.byte_diff(s.base.*) },
@@ -7404,9 +7412,9 @@ where
         if sink.is_supported() {
             let r = self.write_node_compact(self.root.*, sink.ref);
             sink.sync_len(raw.ref);
-            r!;
+            detach_ser_alloc_res(r)!;
         } else {
-            self.write_node_compact(self.root.*, raw.ref)!;
+            detach_ser_alloc_res(self.write_node_compact(self.root.*, raw.ref))!;
         }
         unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(raw) }
     }

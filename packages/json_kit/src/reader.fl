@@ -1,6 +1,6 @@
 use attrs.compilation.{cold, inline_always}
 use builtin.mem.NonNull;
-use errors.{JsonErr, json_err_to_deserialize_err, num_err_to_deserialize_err}
+use errors.{JsonErr, detach_deserialize_err, json_err_to_deserialize_err, num_err_as_deserialize_err, num_err_to_deserialize_err}
 use fast_num.{parse_f32_ptr, parse_f64_fast_inline, parse_f64_ptr, parse_i64_fast_inline, parse_int_ptr, parse_u64_fast_inline}
 use luts.{HEX_VAL_LUT, UNESC_CHAR_LUT}
 use parser.{json_raw_str_equals, push_utf8_codepoint}
@@ -56,7 +56,11 @@ pub fn cursor_begin(alloc: *A) -> Tuple<usize, usize> where A {
     (cur.depth.*, cur.max_depth.*)
 }
 
-pub fn cursor_finish(alloc: *A, pos: *u8) where A {
+pub fn cursor_finish(alloc: *A, pos: *u8)
+where
+    A,
+    outcomes write(alloc) and connect(pos, alloc),
+{
     let cur = unsafe { alloc.as(*JsonCursorAlloc) }
     cur.pos.* = pos;
 }
@@ -748,7 +752,8 @@ impl JsonRawReader {
 
     ^inline_always
     pub fn set_position(*self, pos: *u8) {
-        self.pos.* = pos;
+        let base = self.base.*;
+        self.pos.* = unsafe { base.padding_add(pos.byte_diff(base)) };
     }
 
     ^inline_always
@@ -889,9 +894,12 @@ impl JsonRawReader {
                     },
                     null => {},
                 }
-                let (v, np) = unsafe { parse_int_ptr(u64, p, e) }.use(num_err_to_deserialize_err)!;
+                let (v, np) = unsafe { parse_int_ptr(u64, p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
                 self.pos.* = np;
-                v
+                v.wrapping_add(0u64)
             },
             'i64 => {
                 var out: i64 = 0;
@@ -903,9 +911,12 @@ impl JsonRawReader {
                     },
                     null => {},
                 }
-                let (v, np) = unsafe { parse_int_ptr(i64, p, e) }.use(num_err_to_deserialize_err)!;
+                let (v, np) = unsafe { parse_int_ptr(i64, p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
                 self.pos.* = np;
-                v
+                v.wrapping_add(0i64)
             },
             'f64 => {
                 var out: f64 = 0.0;
@@ -917,20 +928,86 @@ impl JsonRawReader {
                     },
                     null => {},
                 }
-                let (v, np) = unsafe { parse_f64_ptr(p, e) }.use(num_err_to_deserialize_err)!;
+                let (v, np) = unsafe { parse_f64_ptr(p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
                 self.pos.* = np;
-                v
+                f64.from_bits(v.to_bits().wrapping_add(0u64))
             },
             'f32 => {
-                let (v, np) = unsafe { parse_f32_ptr(p, e) }.use(num_err_to_deserialize_err)!;
+                let (v, np) = unsafe { parse_f32_ptr(p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
                 self.pos.* = np;
-                v
+                f32.from_bits(v.to_bits().wrapping_add(0u32))
             },
-            _ => {
-                let (v, np) = unsafe { parse_int_ptr(T, p, e) }.use(num_err_to_deserialize_err)!;
+            'u32 => {
+                let (v, np) = unsafe { parse_int_ptr(u32, p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
                 self.pos.* = np;
-                v
+                v.wrapping_add(0u32)
             },
+            'u16 => {
+                let (v, np) = unsafe { parse_int_ptr(u16, p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
+                self.pos.* = np;
+                v.wrapping_add(0u16)
+            },
+            'u8 => {
+                let (v, np) = unsafe { parse_int_ptr(u8, p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
+                self.pos.* = np;
+                v.wrapping_add(0u8)
+            },
+            'i32 => {
+                let (v, np) = unsafe { parse_int_ptr(i32, p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
+                self.pos.* = np;
+                v.wrapping_add(0i32)
+            },
+            'i16 => {
+                let (v, np) = unsafe { parse_int_ptr(i16, p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
+                self.pos.* = np;
+                v.wrapping_add(0i16)
+            },
+            'i8 => {
+                let (v, np) = unsafe { parse_int_ptr(i8, p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
+                self.pos.* = np;
+                v.wrapping_add(0i8)
+            },
+            'usize => {
+                let (v, np) = unsafe { parse_int_ptr(usize, p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
+                self.pos.* = np;
+                v.wrapping_add(0usize)
+            },
+            'isize => {
+                let (v, np) = unsafe { parse_int_ptr(isize, p, e) } match {
+                    ok! => ok,
+                    error err => return error num_err_as_deserialize_err(err),
+                };
+                self.pos.* = np;
+                v.wrapping_add(0isize)
+            },
+            _ => error DeserializeErr.TypeMismatch,
         }
     }
 
@@ -988,7 +1065,10 @@ impl JsonRawReader {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        let (start, hit, e, b) = self.scan_string_open(true)!;
+        let (start, hit, e, b) = self.scan_string_open(true) match {
+            ok! => ok,
+            error err => return error detach_deserialize_err(err),
+        };
         let first_clean = unsafe { hit.byte_diff(start) }
         if b == 34 {
             self.pos.* = unsafe { hit.padding_add(1) }
@@ -1014,34 +1094,49 @@ impl JsonRawReader {
             }
         }
         return error DeserializeErr.SyntaxError while b < 32;
-        read_string_escaped_slow<A, alloc>(self, start, first_clean, hit, e)
+        read_string_escaped_slow<A, alloc>(self, start, first_clean, hit, e) match {
+            s! => s,
+            error err => error detach_deserialize_err(err),
+        }
     }
 
-    pub fn read_json_str(*self) -> !DeserializeErr JsonStr<.A = A, .allocator = alloc>
+    pub fn read_json_str(*self) -> &self.pos.* !DeserializeErr JsonStr<.A = A, .allocator = alloc>
     where
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        let (start, hit, e, b) = self.scan_string_open(true)!;
+        let (start, hit, e, b) = self.scan_string_open(true) match {
+            ok! => ok,
+            error err => return error detach_deserialize_err(err),
+        };
         let first_clean = unsafe { hit.byte_diff(start) }
         if b == 34 {
             self.pos.* = unsafe { hit.padding_add(1) }
             return unsafe { JsonStr<.A = A, .allocator = alloc>.from_borrowed_raw(start.addr(), first_clean) }
         }
         return error DeserializeErr.SyntaxError while b < 32;
-        let owned = read_string_escaped_slow<A, alloc>(self, start, first_clean, hit, e)!;
+        let owned = read_string_escaped_slow<A, alloc>(self, start, first_clean, hit, e) match {
+            s! => s,
+            error err => return error detach_deserialize_err(err),
+        };
         JsonStr<.A = A, .allocator = alloc>.from_string(owned)
     }
 
-    pub fn read_raw_key(*self) -> !DeserializeErr RawKeySpan {
-        let (start, hit, e, b) = self.scan_string_open(false)!;
+    pub fn read_raw_key(*self) -> &self.pos.* !DeserializeErr RawKeySpan {
+        let (start, hit, e, b) = self.scan_string_open(false) match {
+            ok! => ok,
+            error err => return error detach_deserialize_err(err),
+        };
         if b == 34 {
             self.pos.* = unsafe { hit.padding_add(1) }
             return unsafe { RawKeySpan.from_ptr(start, hit.byte_diff(start), false) }
         }
         return error DeserializeErr.SyntaxError while b < 32;
-        let after_quote = unsafe { skip_string_body_raw(hit, e) }!;
+        let after_quote = unsafe { skip_string_body_raw(hit, e) } match {
+            ok! => ok,
+            error err => return error detach_deserialize_err(err),
+        };
         self.pos.* = after_quote;
         unsafe { RawKeySpan.from_ptr(start, after_quote.padding_sub(1).byte_diff(start), true) }
     }
@@ -1108,7 +1203,7 @@ impl JsonRawReader {
         RawKeySpan.from_ptr(start, key_len, has_esc)
     }
 
-    pub fn begin_object(*self) -> !DeserializeErr ?RawKeySpan {
+    pub fn begin_object(*self) -> &self.pos.* !DeserializeErr ?RawKeySpan {
         self.expect_lbrace()!;
         self.first_object_key_after_lbrace()
     }
@@ -1200,13 +1295,13 @@ impl JsonRawReader {
 
     ^cold
     ^attrs.compilation.inline_never
-    pub fn first_object_key_after_lbrace(*self) -> !DeserializeErr ?RawKeySpan {
+    pub fn first_object_key_after_lbrace(*self) -> &self.pos.* !DeserializeErr ?RawKeySpan {
         self.object_key_impl(false)
     }
 
     ^cold
     ^attrs.compilation.inline_never
-    pub fn next_object_key(*self) -> !DeserializeErr ?RawKeySpan {
+    pub fn next_object_key(*self) -> &self.pos.* !DeserializeErr ?RawKeySpan {
         self.object_key_impl(true)
     }
 
@@ -1222,10 +1317,16 @@ impl JsonRawReader {
             let b = bp.*;
             when {
                 b == 34 => {
-                    self.pos.* = unsafe { skip_string_body_raw(self.pos.*.padding_add(1), e) }!;
+                    self.pos.* = unsafe { skip_string_body_raw(self.pos.*.padding_add(1), e) } match {
+                        ok! => ok,
+                        error err => return error detach_deserialize_err(err),
+                    };
                 },
                 b == 45 or (b >= 48 and b <= 57) => {
-                    self.pos.* = unsafe { skip_number_raw(self.pos.*, e) }!;
+                    self.pos.* = unsafe { skip_number_raw(self.pos.*, e) } match {
+                        ok! => ok,
+                        error err => return error detach_deserialize_err(err),
+                    };
                 },
                 b == 123 or b == 91 => {
                     let is_obj = b == 123;
@@ -1243,7 +1344,10 @@ impl JsonRawReader {
                         } else {
                             if is_obj {
                                 return error DeserializeErr.SyntaxError while np.* != 34;
-                                self.pos.* = unsafe { skip_string_body_raw(self.pos.*.padding_add(1), e) }!;
+                                self.pos.* = unsafe { skip_string_body_raw(self.pos.*.padding_add(1), e) } match {
+                                    ok! => ok,
+                                    error err => return error detach_deserialize_err(err),
+                                };
                                 let (cp, crem) = self.skip_ws_cursor();
                                 return error DeserializeErr.UnexpectedEof while crem == 0;
                                 return error DeserializeErr.SyntaxError while cp.* != 58;
@@ -1295,7 +1399,10 @@ impl JsonRawReader {
                 return error DeserializeErr.UnexpectedEof while arem == 0;
                 if is_obj {
                     return error DeserializeErr.SyntaxError while ap.* != 34;
-                    self.pos.* = unsafe { skip_string_body_raw(self.pos.*.padding_add(1), e) }!;
+                    self.pos.* = unsafe { skip_string_body_raw(self.pos.*.padding_add(1), e) } match {
+                        ok! => ok,
+                        error err => return error detach_deserialize_err(err),
+                    };
                     let (cp, crem) = self.skip_ws_cursor();
                     return error DeserializeErr.UnexpectedEof while crem == 0;
                     return error DeserializeErr.SyntaxError while cp.* != 58;

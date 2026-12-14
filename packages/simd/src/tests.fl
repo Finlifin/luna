@@ -211,7 +211,8 @@ test simd_bytes_find_and_escape {
 
     -- Exercise every tail, including the full input and the empty view.
     for len in 0usize..161usize {
-        let prefix = buf.ref.as_slice().ref.slice(0usize, len).unwrap();
+        let buf_slice = buf.ref.as_slice();
+        let prefix = buf_slice.ref.slice(0usize, len).unwrap();
         check(bytes.find_json_escape_slice(prefix).is_none());
 
         -- addr refers to the live 160-byte array and len never exceeds it.
@@ -472,10 +473,11 @@ test simd_slice_search_preserves_subslice_boundaries {
     input[0usize].* = 34u8;
     for i in 1usize..131usize {
         input[i].* = 34u8;
-        let before = input.ref.as_slice().ref.slice(1usize, i).unwrap();
+        let input_slice = input.ref.as_slice();
+        let before = input_slice.ref.slice(1usize, i).unwrap();
         check(bytes.find_byte_slice(before, 34u8).is_none());
         check(bytes.find_json_escape_slice(before).is_none());
-        let including = input.ref.as_slice().ref.slice(1usize, i + 1usize).unwrap();
+        let including = input_slice.ref.slice(1usize, i + 1usize).unwrap();
         check(bytes.find_byte_slice(including, 34u8).unwrap() == i - 1usize);
         check(bytes.find_json_escape_slice(including).unwrap() == i - 1usize);
         input[i].* = 97u8;
@@ -694,7 +696,7 @@ test bitvec_util_primitives_and_packed_derive {
 }
 
 test std_simd_operators_space_apply_and_ergonomics {
-    -- Arithmetic & compound-assign operators + Index/IndexMut
+    -- Arithmetic & compound-assign operators + Index
     var a = i32x4.from_array([10i32, 20i32, 30i32, 40i32]);
     let b = i32x4.from_array([1i32, 2i32, 3i32, 4i32]);
     let sum = a + b;

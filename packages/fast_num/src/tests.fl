@@ -32,7 +32,8 @@ test formatted_integer_round_trip {
     -- Unsigned decimal output takes at most 20 bytes in this stack buffer.
     let written = unsafe { write_num_ptr(buf.as_mut_ptr(), n) }
     assumes written == 20usize;
-    let bytes = buf.ref.as_slice().ref.slice(0usize, written).unwrap();
+    let buf_slice = buf.ref.as_slice();
+    let bytes = buf_slice.ref.slice(0usize, written).unwrap();
     let text = builtin.text.from_utf8(bytes.ref).unwrap();
     assumes parse_number(u64, text).unwrap() == n;
 }

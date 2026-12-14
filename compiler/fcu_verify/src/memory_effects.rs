@@ -3096,10 +3096,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         if let Some(slot_deps) = expanded_local {
                             for inner in slot_deps {
                                 let mut propagated = inner.clone();
-                                let inner_is_local = state
-                                    .nodes
-                                    .get(inner.node.0 as usize)
-                                    .is_some_and(|n| {
+                                let inner_is_local =
+                                    state.nodes.get(inner.node.0 as usize).is_some_and(|n| {
                                         matches!(
                                             n.origin,
                                             ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)
@@ -7355,7 +7353,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             // Also include signature-level `SignatureGuarantee::Reach` / `ReachDeref` entries
             // (e.g. declared via `meta.FunctionBuilder.add_return_reach`).
-            if let Some(sig) = self.provider.resolve_decl_sig(self.pt, self.body.header.decl)
+            if let Some(sig) = self
+                .provider
+                .resolve_decl_sig(self.pt, self.body.header.decl)
                 && !sig.result_guarantees.is_empty()
             {
                 let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
@@ -7727,13 +7727,29 @@ pub fn verify_memory_effects(
                 .to_vec()
         });
     let words = sig_guarantees.as_deref().unwrap_or_default();
-    if SignatureGuarantee::decode(words).any(|g| g == SignatureGuarantee::System) {
-        verifier.record_footprint(FootprintEntry {
-            kind: FootprintKind::System,
-            root_kind: FootprintRootKind::RootRegion,
-            slot: MemoryRootKind::External as u32,
-            field_or_target: FootprintEntry::WHOLE_SLOT,
-        });
+    let param_count = body.header.param_count as usize;
+    for g in SignatureGuarantee::decode(words) {
+        match g {
+            SignatureGuarantee::System => {
+                verifier.record_footprint(FootprintEntry {
+                    kind: FootprintKind::System,
+                    root_kind: FootprintRootKind::RootRegion,
+                    slot: MemoryRootKind::External as u32,
+                    field_or_target: FootprintEntry::WHOLE_SLOT,
+                });
+            }
+            SignatureGuarantee::Separated(a, b)
+                if (a as usize) < param_count && (b as usize) < param_count =>
+            {
+                if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
+                    verifier.assumed_separated.insert(pair);
+                    if !verifier.output.separated_pairs.contains(&pair) {
+                        verifier.output.separated_pairs.push(pair);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     // 3. Forward flow-sensitive two-graph evaluation over `body.root`.
