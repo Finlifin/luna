@@ -80,6 +80,19 @@ impl Default for AffineCleanupOutput {
     }
 }
 
+impl std::fmt::Display for AffineCleanupOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(affine-cleanup :sites {} :drop-roots {} :drop-purity {:?} :err {})",
+            self.cleanup_sites.len(),
+            self.drop_glue_roots.len(),
+            self.drop_purity_tier,
+            self.first_error.is_some()
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum InitState {
     Uninitialized,
@@ -1363,7 +1376,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 self.check_expr(&mut loop_state, body);
                 self.exit_top_scope(&mut loop_state, body);
 
-                let frame = self.loop_stack.pop().expect("balanced loop_stack");
+                let Some(frame) = self.loop_stack.pop() else {
+                    return None;
+                };
 
                 // Check back-edge: normal fallthrough AND every `Continue(identity)`.
                 if !loop_state.diverged {
@@ -1390,11 +1405,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     state.diverged = true;
                 } else {
                     let mut iter = frame.break_states.into_iter();
-                    let mut acc = iter.next().expect("non-empty break_states");
-                    for other in iter {
-                        self.join_flow_states(&mut acc, &other, expr);
+                    if let Some(mut acc) = iter.next() {
+                        for other in iter {
+                            self.join_flow_states(&mut acc, &other, expr);
+                        }
+                        *state = acc;
+                    } else {
+                        state.diverged = true;
                     }
-                    *state = acc;
                 }
                 None
             }

@@ -10,14 +10,21 @@
 //! deterministic 128-bit `summary_hash` (`flurry_hash::Sha256`) for `DepGraph` Early Cutoff.
 
 pub mod affine_cleanup;
+pub mod arith_prover;
 pub mod codec;
 pub mod driver;
 pub mod flow_behavior;
+pub mod formal_osl;
 pub mod memory_effects;
 pub mod provider;
 pub mod scc;
 
 pub use affine_cleanup::{AffineCleanupOutput, verify_affine_and_cleanup};
+pub use arith_prover::{
+    ArithEnv, ArithVal, Bound, EvalMode, Interval, LinExpr, MAX_DBM_VARS, eval_bool_predicate,
+    eval_expr_arith, extract_decreases_measures, primitive_int_domain, primitive_safe_arith_domain,
+    prove_lex_strict_decrease, prove_measures_well_founded, refine_env_with_expr,
+};
 pub use codec::{
     AffineParamDisposition, CallsiteBehaviorEntry, CallsiteBehaviorFlags, CleanupAction,
     CleanupSite, DecodedCleanupPlan, DecodedParamContracts, DepStrength, FlowElisionBitset,
@@ -31,6 +38,11 @@ pub use codec::{
 };
 pub use driver::{VerifyExecutor, verify_specialized_body_summary, verify_unit};
 pub use flow_behavior::verify_flow_and_certify_summary;
+pub use formal_osl::{
+    Lean4CheckResult, OslCertificate, OslCmd, OslEventSpec, OslExtractionGap, OslFindingStatus,
+    OslGradualSite, OslObligation, OslSeparation, OslShare, OslSlot, check_certificate_with_lean4,
+    extract_osl_certificate,
+};
 pub use memory_effects::{MemoryEffectOutput, verify_memory_effects};
 pub use provider::{
     CalleeContractView, CalleeOracle, DEFAULT_MAX_LOOP_ROUNDS, DEFAULT_MAX_SCC_ROUNDS,

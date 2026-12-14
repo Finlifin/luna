@@ -523,8 +523,16 @@ pub trait CalleeOracle {
     fn suppress_diagnostics(&self) -> bool;
 
     /// Returns `true` if the unit being verified belongs to a cyclic Tarjan SCC
-    /// (forces `TERMINATES = false`, `StackBoundKind::Unbounded`, `PurityTier <= P4`).
+    /// (forces `StackBoundKind::Unbounded`).
     fn is_in_cyclic_scc(&self) -> bool;
+
+    /// Returns `true` if the unit belongs to a **mutually** recursive cyclic SCC (`|SCC| > 1`).
+    /// Direct single-function self-recursion (`|SCC| == 1`) may certify `TERMINATES` when
+    /// `flow_behavior` proves a well-founded strictly decreasing `decreases` measure, while
+    /// keeping `StackBoundKind::Unbounded` because call depth depends on runtime inputs.
+    fn is_mutual_cyclic_scc(&self) -> bool {
+        self.is_in_cyclic_scc()
+    }
 }
 
 /// Body and semantic metadata provider for `FnVerify`.
@@ -1486,4 +1494,30 @@ pub fn resolve_body_contract_header(
     let safety = contract.map(|c| c.safety_level).unwrap_or(body_safety);
     let is_spec = body_spec || meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC));
     (boundary, safety, is_spec)
+}
+
+impl std::fmt::Display for VerifyOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(verify-options :check-mode {} :max-scc {} :max-loop {})",
+            self.check_mode, self.max_scc_rounds, self.max_loop_rounds
+        )
+    }
+}
+
+impl std::fmt::Display for CalleeContractView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(callee-contract :safety {:?} :purity {:?} :mem {:?} :flags 0x{:x})",
+            self.safety_level, self.purity_tier, self.memory_effect, self.flags.0
+        )
+    }
+}
+
+impl std::fmt::Display for FcuVerifyProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "(fcu-verify-provider {})", self.options)
+    }
 }

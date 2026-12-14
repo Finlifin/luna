@@ -228,6 +228,7 @@ impl Projection {
     // Preserve the compact three-word representation for whole views and a single field.
     // For nested views the high bits on the tag mark a length-prefixed vector of indices.
     const PATH: u32 = 1 << 31;
+
     const DEREF_PATH: u32 = 1 << 30;
 
     fn encode(&self, tag: u32, slot: u32, out: &mut Vec<u32>) {
@@ -244,9 +245,12 @@ impl Projection {
                 return;
             }
             Self::Field(_) | Self::Path(_) => {
-                let path = self.indices().expect("field projection");
-                out.extend([tag | Self::PATH, slot, path.len() as u32]);
-                out.extend_from_slice(path);
+                if let Some(path) = self.indices() {
+                    out.extend([tag | Self::PATH, slot, path.len() as u32]);
+                    out.extend_from_slice(path);
+                } else {
+                    out.extend([tag, slot, u32::MAX]);
+                }
                 return;
             }
         };
@@ -1186,17 +1190,39 @@ impl SummaryDraft {
     /// `Unbounded`, and `purity_tier` is capped at `P4` unless a structural termination measure
     /// is proven.
     pub fn scc_bottom(boundary: ContractBoundary, safety_level: SafetyLevel) -> Self {
+        Self::scc_bottom_for_scc(boundary, safety_level, true)
+    }
+
+    /// Lattice bottom `⊥` for SCC Kleene fixed-point iteration.
+    ///
+    /// Mutually recursive SCCs (`is_mutual = true`) start without `TERMINATES` and capped at `P4`.
+    /// Single-function self-recursive SCCs (`is_mutual = false`) start at `P5` + `TERMINATES` so
+    /// direct self-recursion with a proven well-founded `decreases` measure can converge to
+    /// `TERMINATES` / `P5` without being artificially capped by its own bottom seed, while
+    /// unproven self-recursion immediately drops to non-terminating `P4` on round 0.
+    pub fn scc_bottom_for_scc(
+        boundary: ContractBoundary,
+        safety_level: SafetyLevel,
+        is_mutual: bool,
+    ) -> Self {
         let mut flags = VerifyFlags::EMPTY
             .with(VerifyFlags::NO_TRAP_OR_UNWIND)
             .with(VerifyFlags::NO_FREE)
             .with(VerifyFlags::NO_SYNC);
+        if !is_mutual {
+            flags = flags.with(VerifyFlags::TERMINATES);
+        }
         if safety_level == SafetyLevel::Unsafe {
             flags = flags.with(VerifyFlags::IS_UNSAFE);
         }
         Self {
             flags,
             safety_level,
-            purity_tier: PurityTier::P4,
+            purity_tier: if is_mutual {
+                PurityTier::P4
+            } else {
+                PurityTier::P5
+            },
             memory_effect: MemoryEffect::None,
             boundary,
             stack_bytes: 0,
@@ -1580,5 +1606,156 @@ pub const fn convert_safety(s: body_ir::SafetyLevel) -> (SafetyLevel, bool) {
         body_ir::SafetyLevel::Spec => (SafetyLevel::Safe, true),
         body_ir::SafetyLevel::Verified => (SafetyLevel::Verified, false),
         body_ir::SafetyLevel::Unsafe => (SafetyLevel::Unsafe, false),
+    }
+}
+
+impl fmt::Display for FootprintKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.sexpr_name())
+    }
+}
+
+impl fmt::Display for FootprintRootKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Param => "param",
+            Self::EnvParam => "env-param",
+            Self::RootRegion => "root-region",
+            Self::GlobalStatic => "global-static",
+            Self::ReturnSlot => "return-slot",
+        })
+    }
+}
+
+impl fmt::Display for DepStrength {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Alive => "alive",
+            Self::LayoutStable => "layout-stable",
+        })
+    }
+}
+
+impl fmt::Display for ReachSourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Param => "param",
+            Self::EnvParam => "env-param",
+            Self::Constant => "constant",
+            Self::Global => "global",
+            Self::Heap => "heap",
+        })
+    }
+}
+
+impl fmt::Display for AffineParamDisposition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Copy => "copy",
+            Self::Move => "move",
+            Self::BorrowRead => "borrow-read",
+            Self::BorrowMut => "borrow-mut",
+        })
+    }
+}
+
+impl fmt::Display for ParamContractEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(param-contract :slot {} :disp {} :attrs 0x{:x})",
+            self.param_index,
+            self.disposition,
+            self.ptr_attrs.bits()
+        )
+    }
+}
+
+impl fmt::Display for SeparatedPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "(separated {} {})", self.param_a, self.param_b)
+    }
+}
+
+impl fmt::Display for DecodedParamContracts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(param-contracts :params {} :separated {})",
+            self.params.len(),
+            self.separated.len()
+        )
+    }
+}
+
+impl fmt::Display for CleanupAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.sexpr_name())
+    }
+}
+
+impl fmt::Display for DecodedCleanupPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(cleanup-plan :sites {} :drop-roots {})",
+            self.sites.len(),
+            self.drop_glue_roots.len()
+        )
+    }
+}
+
+impl fmt::Display for FlowElisionBitset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "(flow-elisions :words {})", self.as_words().len())
+    }
+}
+
+impl fmt::Display for TextRegionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ConstantStr => "constant-str",
+            Self::ParamStr => "param-str",
+            Self::DerivedFromParam => "derived-from-param",
+            Self::OwnedBuffer => "owned-buffer",
+        })
+    }
+}
+
+impl fmt::Display for TextRegionEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(text-region :kind {} :slot {} :flags {})",
+            self.kind, self.source_slot, self.flags
+        )
+    }
+}
+
+impl fmt::Display for CallsiteBehaviorEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(callsite :expr {} :target {} :flags 0x{:x})",
+            self.expr_id,
+            self.target_id,
+            self.flags.bits()
+        )
+    }
+}
+
+impl fmt::Display for SummaryDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(summary-draft :safety {:?} :purity {:?} :mem {:?} :flags 0x{:x} :fp {} :reach {} :cleanup {})",
+            self.safety_level,
+            self.purity_tier,
+            self.memory_effect,
+            self.flags.0,
+            self.footprint.len(),
+            self.reachability.len(),
+            self.cleanup_sites.len()
+        )
     }
 }

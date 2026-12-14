@@ -79,6 +79,20 @@ impl Default for MemoryEffectOutput {
     }
 }
 
+impl std::fmt::Display for MemoryEffectOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(memory-effect-output :mem {:?} :purity {:?} :fp {} :reach {} :err {})",
+            self.memory_effect,
+            self.purity_tier,
+            self.footprint.len(),
+            self.reachability.len(),
+            self.first_error.is_some()
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ResourceNodeId(u32);
 
@@ -2576,7 +2590,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             };
             match node.origin {
                 ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_) => {
-                    unreachable!("handled above")
+                    // Already checked and continued above; keep exhaustive without panicking.
+                    continue;
                 }
                 ResourceOrigin::Param(idx) => {
                     if let Some(cap) = self.param_captured.get_mut(idx as usize) {
@@ -5046,7 +5061,48 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 DepSet::new()
             }
 
-            _ => DepSet::new(),
+            // ── Comptime / Reflection / Type-level / CMTT expressions (no runtime memory effects) ──
+            ExprView::ComptimeFnInstance { .. }
+            | ExprView::PlannedFnInstance { .. }
+            | ExprView::BuildMetadata { .. }
+            | ExprView::TypeUnary { .. }
+            | ExprView::TraitObjectType { .. }
+            | ExprView::ClosureType { .. }
+            | ExprView::FunctionType { .. }
+            | ExprView::FunctionResultType { .. }
+            | ExprView::NominalType { .. }
+            | ExprView::WithTypeInputs { .. }
+            | ExprView::CheckTypeAlias { .. }
+            | ExprView::NormalFormType { .. }
+            | ExprView::ApplyNormalForm { .. }
+            | ExprView::TypeEqual(_, _)
+            | ExprView::ReflectUnary { .. }
+            | ExprView::ImplicitQuery { .. }
+            | ExprView::EnumStructure { .. }
+            | ExprView::TypeKind { .. }
+            | ExprView::TypeQualified { .. }
+            | ExprView::TypeLayout { .. }
+            | ExprView::ObjectEdit { .. }
+            | ExprView::ObjectQuery { .. }
+            | ExprView::TypeListIndex(_, _)
+            | ExprView::ListConcat(_, _)
+            | ExprView::TupleAppend { .. }
+            | ExprView::TypeHasField { .. }
+            | ExprView::TypeFieldType { .. }
+            | ExprView::StructFieldType { .. }
+            | ExprView::FieldPtr { .. }
+            | ExprView::FieldValue { .. }
+            | ExprView::ConstructStruct { .. }
+            | ExprView::ConstructEnum { .. }
+            | ExprView::VariantFieldType { .. }
+            | ExprView::ComptimeFieldEntry { .. }
+            | ExprView::EnumVariantFieldPtr { .. }
+            | ExprView::CompileError(_)
+            | ExprView::EmitDiagnostic(_)
+            | ExprView::BuildNominal { .. }
+            | ExprView::PublishLocalDef { .. }
+            | ExprView::QuoteExpr { .. }
+            | ExprView::SpliceExpr { .. } => DepSet::new(),
         };
         // Propagate any local runtime-dependent `TypeRef.env` atoms (e.g. `Res<e.ref>`)
         // onto value-producing expressions so escaping a `quote`-dependent value past its
@@ -5405,7 +5461,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         };
 
         // Propagate callee flags, purity, stack bound, and text provenance.
-        if !contract.flags.contains(VerifyFlags::TERMINATES) {
+        // Direct self-recursion termination is adjudicated by `flow_behavior`'s well-founded
+        // `decreases` prover (and mutually recursive SCCs remain non-terminating via `scc.rs`).
+        if !contract.flags.contains(VerifyFlags::TERMINATES) && callee_decl != self.body.header.decl
+        {
             self.output.clears_terminates = true;
         }
         if !contract.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {

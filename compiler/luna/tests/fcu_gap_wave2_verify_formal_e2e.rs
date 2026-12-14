@@ -1,0 +1,525 @@
+//! End-to-end verification suite for Wave 2F (`CMP-05-01` Sound Arithmetic & Termination Prover):
+//! 1. Provable well-founded `decreases` loops (countdown, count-up with invariants, halving)
+//!    certify `VerifyFlags::TERMINATES`, satisfy `verified fn` + `^attrs.purity.p5`, emit LLVM
+//!    `willreturn`, and execute with exact runtime results.
+//! 2. Provable direct self-recursion with well-founded `decreases` certifies `TERMINATES`,
+//!    passes `verified fn` + `^attrs.purity.p5`, emits LLVM `willreturn`, and runs cleanly.
+//! 3. Divergent, non-decreasing, conditional-skip, and overflow-unsafe `decreases` loops /
+//!    self-recursions remain strictly rejected in `verified fn` (`E7504`) and `^attrs.purity.p5`
+//!    (`E7501`) and NEVER emit LLVM `willreturn` (100% soundness preservation of Wave 1D `SND-05-01`).
+//! 4. Path-sensitive linear arithmetic, unsigned non-negativity, early-return refinement,
+//!    transitive difference constraints, `ensures` return-value binding, and pointer-alias
+//!    soundness in `verified fn`.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fcu_iir::{LtoMode, OptimizationLevel};
+use luna::fcu_driver::{
+    FcuBuildOptions, FcuCheckReport, build_path_fcu, check_path_fcu, emit_artifact_path_fcu,
+};
+use luna::host::fcu_codegen::SingleModuleArtifact;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("compiler dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn sysroot_dir() -> PathBuf {
+    repo_root().join("library")
+}
+
+fn shared_cache_dir() -> &'static PathBuf {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let cache = std::env::temp_dir().join(format!(
+            "luna_fcu_gap_w2_verify_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(&cache).expect("create shared cache dir");
+
+        let warm = std::env::temp_dir().join(format!(
+            "luna_fcu_gap_w2_verify_warm_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&warm);
+        fs::create_dir_all(&warm).expect("create warm dir");
+        let warm_src = warm.join("main.fl");
+        let warm_exe = warm.join("warm_bin");
+        fs::write(&warm_src, "pub fn main() -> i32 { 0i32 }\n").expect("write warm main.fl");
+
+        let sysroot = sysroot_dir();
+        let rep = check_path_fcu(&warm_src, &sysroot, &cache, 2).expect("warm check");
+        assert_eq!(
+            rep.error_count, 0,
+            "warm check errors: {:?}",
+            rep.diagnostics
+        );
+        build_path_fcu(
+            &warm_src,
+            &sysroot,
+            &cache,
+            &warm_exe,
+            FcuBuildOptions {
+                opt_level: OptimizationLevel::O0,
+                lto_mode: LtoMode::None,
+                jobs: 2,
+                verify_modules: true,
+                ..FcuBuildOptions::default()
+            },
+        )
+        .expect("warm build");
+        let _ = fs::remove_dir_all(&warm);
+        cache
+    })
+}
+
+struct TempCase {
+    root: PathBuf,
+}
+
+impl TempCase {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "luna_fcu_gap_w2_verify_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp case dir");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&p, content).expect("write test file");
+        p
+    }
+}
+
+impl Drop for TempCase {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn check_source(tag: &str, source: &str) -> FcuCheckReport {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", source);
+    check_path_fcu(&entry, &sysroot_dir(), shared_cache_dir(), 2).expect("check_path_fcu")
+}
+
+fn build_and_run(tag: &str, source: &str, opt: OptimizationLevel) -> Output {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", source);
+    let exe = case.root.join("prog");
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &exe,
+        FcuBuildOptions {
+            opt_level: opt,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("[{tag} {opt:?}] build failed: {e}"));
+    Command::new(&exe)
+        .output()
+        .unwrap_or_else(|e| panic!("[{tag} {opt:?}] run failed: {e}"))
+}
+
+fn emit_llvm_ir(tag: &str, source: &str, opt: OptimizationLevel) -> String {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", source);
+    let bytes = emit_artifact_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        FcuBuildOptions {
+            opt_level: opt,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+        SingleModuleArtifact::LlvmIr,
+    )
+    .unwrap_or_else(|e| panic!("[{tag} {opt:?}] emit LLVM IR failed: {e}"));
+    String::from_utf8(bytes).expect("LLVM IR is valid UTF-8")
+}
+
+fn assert_has_error_code(report: &FcuCheckReport, code: u32, ctx: &str) {
+    let needle = format!("E{code:04}");
+    assert!(
+        report.error_count > 0 && report.diagnostics.iter().any(|d| d.contains(&needle)),
+        "[{ctx}] expected diagnostic {needle}, got error_count={} diags={:?}",
+        report.error_count,
+        report.diagnostics
+    );
+}
+
+fn extract_fn_define_line<'a>(ir: &'a str, name_fragment: &str) -> Option<&'a str> {
+    ir.lines()
+        .find(|line| line.starts_with("define ") && line.contains(name_fragment))
+}
+
+fn fn_has_llvm_attr(ir: &str, name_fragment: &str, attr_needle: &str) -> bool {
+    let Some(def_line) = extract_fn_define_line(ir, name_fragment) else {
+        panic!("could not find LLVM define for `{name_fragment}` in IR:\n{ir}");
+    };
+    if def_line.contains(attr_needle) {
+        return true;
+    }
+    for token in def_line.split_whitespace() {
+        if let Some(rest) = token.strip_prefix('#')
+            && rest.chars().all(|c| c.is_ascii_digit())
+        {
+            let prefix = format!("attributes #{rest} =");
+            if let Some(attr_line) = ir.lines().find(|l| l.starts_with(&prefix))
+                && attr_line.contains(attr_needle)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn w2_provable_decreases_loops_emit_willreturn_and_pass_verified_p5() {
+    let src = r#"
+^attrs.purity.p5
+pub verified fn sum_countdown(n: i32) -> i32 {
+    var i: i32 = n;
+    var acc: i32 = 0i32;
+    while i > 0i32 {
+        decreases i;
+        acc = acc + i;
+        i = i - 1i32;
+    }
+    acc
+}
+
+^attrs.purity.p5
+pub verified fn count_up_invariant(n: i32) -> r: i32
+where
+    requires n >= 0i32,
+    ensures r == n,
+{
+    var i: i32 = 0i32;
+    while i < n {
+        invariant i >= 0i32;
+        invariant i <= n;
+        decreases n - i;
+        i = i + 1i32;
+    }
+    i
+}
+
+^attrs.purity.p5
+pub verified fn log2_steps(x: u32) -> i32 {
+    var n: u32 = x;
+    var steps: i32 = 0i32;
+    while n > 0u32 {
+        decreases n;
+        steps = steps + 1i32;
+        n = n / 2u32;
+    }
+    steps
+}
+
+pub fn call_proven_loops() -> i32 {
+    sum_countdown(5i32) + count_up_invariant(7i32) + log2_steps(8u32)
+}
+
+pub fn main() -> i32 {
+    call_proven_loops()
+}
+"#;
+    let rep = check_source("w2_provable_loops_check", src);
+    assert_eq!(
+        rep.error_count, 0,
+        "provable verified + p5 loops should pass cleanly: {:?}",
+        rep.diagnostics
+    );
+
+    // Note: `fcu_iir/src/llvm_emit.rs:3280` conservatively sets `may_trap` on any function whose
+    // own body contains a `TermId::NEVER` node (such as lowered `break`), so we verify `TERMINATES`
+    // + `NO_TRAP_OR_UNWIND` end-to-end via `call_proven_loops` (whose LLVM `willreturn` requires
+    // EVERY callee summary in `Fcu::summaries` to carry both `TERMINATES` and `NO_TRAP_OR_UNWIND`).
+    let ir = emit_llvm_ir("w2_provable_loops_ir", src, OptimizationLevel::O0);
+    assert!(
+        fn_has_llvm_attr(&ir, "call_proven_loops", "willreturn"),
+        "caller of proven P5/verified loops MUST emit LLVM `willreturn`:\n{ir}"
+    );
+
+    let out = build_and_run("w2_provable_loops_run", src, OptimizationLevel::O0);
+    // sum_countdown(5) = 15, count_up_invariant(7) = 7, log2_steps(8) = 4 => 26
+    assert_eq!(out.status.code(), Some(26));
+}
+
+#[test]
+fn w2_provable_self_recursion_emits_willreturn_and_passes_verified_p5() {
+    let src = r#"
+^attrs.purity.p5
+pub verified fn rec_sum(n: i32) -> i32
+where
+    decreases n,
+{
+    if n <= 0i32 {
+        0i32
+    } else {
+        n + rec_sum(n - 1i32)
+    }
+}
+
+pub fn main() -> i32 {
+    rec_sum(6i32)
+}
+"#;
+    let rep = check_source("w2_provable_rec_check", src);
+    assert_eq!(
+        rep.error_count, 0,
+        "provable verified + p5 self-recursion should pass cleanly: {:?}",
+        rep.diagnostics
+    );
+
+    let ir = emit_llvm_ir("w2_provable_rec_ir", src, OptimizationLevel::O0);
+    assert!(
+        fn_has_llvm_attr(&ir, "rec_sum", "willreturn"),
+        "proven self-recursion MUST emit LLVM `willreturn`:\n{ir}"
+    );
+
+    let out = build_and_run("w2_provable_rec_run", src, OptimizationLevel::O0);
+    assert_eq!(out.status.code(), Some(21));
+}
+
+#[test]
+fn w2_unproven_or_overflow_unsafe_decreases_remains_rejected_without_willreturn() {
+    // 1. Safe functions with unproven / overflow-unsafe / conditional-skip decreases MUST NOT get `willreturn`.
+    let safe_src = r#"
+pub fn bad_const_dec(flag: bool) -> i32 {
+    while flag {
+        decreases 1i32;
+    }
+    0i32
+}
+
+pub fn bad_overflow_step2(n: i32) -> i32 {
+    var i: i32 = 0i32;
+    while i < n {
+        decreases n - i;
+        i = i + 2i32;
+    }
+    i
+}
+
+pub fn bad_conditional_dec(n: i32, cond: bool) -> i32 {
+    var i: i32 = n;
+    while i > 0i32 {
+        decreases i;
+        if cond {
+            i = i - 1i32;
+        }
+    }
+    i
+}
+
+pub fn bad_rec_same(n: i32) -> i32
+where
+    decreases n,
+{
+    if n <= 0i32 {
+        0i32
+    } else {
+        bad_rec_same(n)
+    }
+}
+
+pub fn main() -> i32 {
+    bad_const_dec(false) + bad_overflow_step2(0i32) + bad_conditional_dec(0i32, true) + bad_rec_same(0i32)
+}
+"#;
+    let ir = emit_llvm_ir("w2_unproven_no_willreturn", safe_src, OptimizationLevel::O0);
+    for fname in [
+        "bad_const_dec",
+        "bad_overflow_step2",
+        "bad_conditional_dec",
+        "bad_rec_same",
+    ] {
+        assert!(
+            !fn_has_llvm_attr(&ir, fname, "willreturn"),
+            "unproven `{fname}` MUST NOT emit LLVM `willreturn`:\n{ir}"
+        );
+    }
+
+    // 2. Overflow-unsafe `i = i + 2` in `verified fn` MUST be rejected with `E7504`.
+    let bad_verified_step2 = r#"
+verified fn step2_unbounded(n: i32) -> i32 {
+    var i: i32 = 0i32;
+    while i < n {
+        decreases n - i;
+        i = i + 2i32;
+    }
+    i
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("w2_bad_verified_step2", bad_verified_step2);
+    assert_has_error_code(&rep, 7504, "verified fn overflow-unsafe step2 decreases");
+
+    // 3. Conditional-skip decrease in `verified fn` MUST be rejected with `E7504`.
+    let bad_verified_cond = r#"
+verified fn cond_dec(n: i32, flag: bool) -> i32 {
+    var i: i32 = n;
+    while i > 0i32 {
+        decreases i;
+        if flag {
+            i = i - 1i32;
+        }
+    }
+    i
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("w2_bad_verified_cond", bad_verified_cond);
+    assert_has_error_code(&rep, 7504, "verified fn conditional-skip decreases");
+}
+
+#[test]
+fn w2_verified_fn_linear_arithmetic_ensures_div_and_alias_soundness() {
+    // 1. Positive suite: checked_increment (`ensures result == value + 1`), abs_i32 (`ensures r >= 0`),
+    //    early-return div-by-zero refinement, unsigned `b + 1` non-zero div, and transitive DBM asserts.
+    let good_src = r#"
+verified fn checked_increment(value: u32) -> result: u32
+where
+    requires value < 4294967295u32,
+    ensures result == value + 1u32,
+{
+    value + 1u32
+}
+
+verified fn abs_i32(x: i32) -> r: i32
+where
+    requires x > -2147483648i32,
+    ensures r >= 0i32,
+{
+    if x >= 0i32 {
+        x
+    } else {
+        -x
+    }
+}
+
+verified fn safe_div_branch(a: i32, b: i32) -> i32 {
+    if b == 0i32 {
+        return 0i32;
+    }
+    a / b
+}
+
+verified fn safe_div_u32_plus1(a: u32, b: u32) -> u32
+where
+    requires b < 1000u32,
+{
+    a / (b + 1u32)
+}
+
+verified fn transitive_chain(a: i32, b: i32, c: i32) -> i32
+where
+    requires a < b,
+    requires b < c,
+    requires a >= 0i32,
+    requires c <= 1000i32,
+{
+    asserts a < c;
+    asserts c - a >= 2i32;
+    c - a
+}
+
+pub fn main() -> i32 {
+    let x = checked_increment(9u32);
+    let y = abs_i32(-7i32);
+    let d1 = safe_div_branch(20i32, 4i32);
+    let d2 = safe_div_u32_plus1(12u32, 3u32);
+    let t = transitive_chain(1i32, 2i32, 5i32);
+    x.as(i32) + y + d1 + d2.as(i32) + t
+}
+"#;
+    let rep = check_source("w2_verified_arith_good", good_src);
+    assert_eq!(
+        rep.error_count, 0,
+        "soundly provable verified fn suite should pass: {:?}",
+        rep.diagnostics
+    );
+    let out = build_and_run(
+        "w2_verified_arith_good_run",
+        good_src,
+        OptimizationLevel::O0,
+    );
+    // 10 + 7 + 5 + 3 + 4 = 29
+    assert_eq!(out.status.code(), Some(29));
+
+    // 2. Negative test: pointer-aliased mutation MUST invalidate local constant facts (`E7504`)!
+    let bad_alias = r#"
+verified fn aliased_mutation() -> i32 {
+    var x: i32 = 5i32;
+    let p = x.ref;
+    p.* = 0i32;
+    asserts x == 5i32;
+    x
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("w2_bad_alias_assert", bad_alias);
+    assert_has_error_code(
+        &rep,
+        7504,
+        "pointer-aliased write must invalidate local fact",
+    );
+
+    // 3. Negative test: unproven division without guard or unsigned +1 (`E7503`)!
+    let bad_div = r#"
+verified fn bad_u32_div(a: u32, b: u32) -> u32 {
+    a / b
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("w2_bad_u32_div", bad_div);
+    assert_has_error_code(&rep, 7503, "unproven u32 div-by-zero");
+
+    // 4. Negative test: false ensures postcondition (`E7504`)!
+    let bad_ensures = r#"
+verified fn bad_inc_ensures(value: u32) -> result: u32
+where
+    requires value < 100u32,
+    ensures result == value + 2u32,
+{
+    value + 1u32
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let rep = check_source("w2_bad_ensures_inc", bad_ensures);
+    assert_has_error_code(&rep, 7504, "false ensures postcondition");
+}

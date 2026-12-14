@@ -35,6 +35,18 @@ pub struct PrivateScc {
     pub module: ModuleId,
 }
 
+impl std::fmt::Display for PrivateScc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(private-scc :leader {} :module {} :members {})",
+            self.leader.0,
+            self.module.0,
+            self.members.len()
+        )
+    }
+}
+
 /// Discover whether `root` belongs to a cyclic same-module `Private` SCC (either `|SCC| >= 2`
 /// or a self-recursive private function `root -> root`).
 ///
@@ -182,6 +194,7 @@ struct SccOracle<'a> {
     scc_table: &'a FxHashMap<DeclId, SummaryDraft>,
     provider: &'a dyn VerifyBodyProvider,
     suppress_diags: bool,
+    is_mutual: bool,
 }
 
 impl CalleeOracle for SccOracle<'_> {
@@ -251,6 +264,10 @@ impl CalleeOracle for SccOracle<'_> {
     fn is_in_cyclic_scc(&self) -> bool {
         true
     }
+
+    fn is_mutual_cyclic_scc(&self) -> bool {
+        self.is_mutual
+    }
 }
 
 /// Execute the bounded monotone Kleene fixed-point for `scc` (called ONLY by the deterministic
@@ -263,6 +280,7 @@ pub fn run_scc_kleene_fixpoint(
 ) -> Result<FnSummaryId, DiagId> {
     let options = provider.options();
     let max_rounds = options.max_scc_rounds.max(1);
+    let is_mutual = scc.members.len() > 1;
 
     // 1. Pin all SCC member bodies (`Arc<BodyIr>`) and initialize every member to lattice bottom `⊥`.
     let mut bodies: FxHashMap<DeclId, Arc<BodyIr>> = FxHashMap::default();
@@ -279,14 +297,21 @@ pub fn run_scc_kleene_fixpoint(
             }
             scc_table.insert(
                 decl,
-                SummaryDraft::scc_bottom(ContractBoundary::Private, fcu::SafetyLevel::Safe),
+                SummaryDraft::scc_bottom_for_scc(
+                    ContractBoundary::Private,
+                    fcu::SafetyLevel::Safe,
+                    is_mutual,
+                ),
             );
             continue;
         };
         let meta = provider.resolve_meta(pt.fcu, decl);
         let contract = provider.resolve_contract(pt, decl);
         let (boundary, safety, _) = resolve_body_contract_header((*body).as_ref(), meta, contract);
-        scc_table.insert(decl, SummaryDraft::scc_bottom(boundary, safety));
+        scc_table.insert(
+            decl,
+            SummaryDraft::scc_bottom_for_scc(boundary, safety, is_mutual),
+        );
         bodies.insert(decl, body);
     }
 
@@ -304,6 +329,7 @@ pub fn run_scc_kleene_fixpoint(
                 scc_table: &snapshot,
                 provider,
                 suppress_diags: true,
+                is_mutual,
             };
             let (next_draft, _) = verify_body_with_oracle(
                 pt,
@@ -405,6 +431,7 @@ pub fn run_scc_kleene_fixpoint(
             scc_table: &frozen_table,
             provider,
             suppress_diags: false,
+            is_mutual,
         };
         let affine = verify_affine_and_cleanup(pt, unit, file, body_ref, provider, &mut oracle);
         let mem = verify_memory_effects(
@@ -435,13 +462,19 @@ pub fn run_scc_kleene_fixpoint(
             &oracle,
         );
 
-        // Enforce cyclic SCC soundness invariants verbatim (`04-downstream-no-package.md` §2.3).
-        draft.flags = draft.flags.without(VerifyFlags::TERMINATES);
+        // Enforce cyclic SCC soundness invariants (`04-downstream-no-package.md` §2.3):
+        // - Stack usage is always unbounded across any recursion cycle.
+        // - Mutually recursive SCCs (`|SCC| > 1`) never certify `TERMINATES` or `P5`.
+        // - Direct self-recursion (`|SCC| == 1`) retains `TERMINATES` / `P5` ONLY when
+        //   `flow_behavior` soundly proved a well-founded `decreases` measure.
+        if is_mutual {
+            draft.flags = draft.flags.without(VerifyFlags::TERMINATES);
+            if (draft.purity_tier as u8) > (PurityTier::P4 as u8) {
+                draft.purity_tier = PurityTier::P4;
+            }
+        }
         draft.stack_bound_kind = StackBoundKind::Unbounded;
         draft.stack_bytes = 0;
-        if (draft.purity_tier as u8) > (PurityTier::P4 as u8) {
-            draft.purity_tier = PurityTier::P4;
-        }
         if !converged {
             if let Some(top) = frozen_table.get(&decl) {
                 draft.join_monotone(top);
@@ -500,5 +533,14 @@ pub fn run_scc_kleene_fixpoint(
     // Keep unused import warning away if DynVerifyExecutor is used via driver helpers.
     let _ = std::marker::PhantomData::<DynVerifyExecutor<'_>>;
 
-    leader_outcome.expect("scc.leader present in scc.members")
+    leader_outcome.unwrap_or_else(|| {
+        Err(pt.fcu.diags.emit(
+            pt.active_unit,
+            FileId(0),
+            fcu::SourceSpan::DUMMY,
+            fcu::Severity::Error,
+            Some(crate::codec::diag_code::BUDGET_EXCEEDED),
+            "SCC leader missing from SCC member verification results",
+        ))
+    })
 }

@@ -1,10 +1,11 @@
-//! Sub-Verifier 3 — Scalar Flow & Check-Elision (`flow_elisions` bitset), Text Region
-//! Provenance (O(1) gated), Bounded Stack Frame Certification (`stack_bytes` / `StackBoundKind`),
-//! and LLVM Behavior / `VerifyFlags` Assembly (`04-downstream-no-package.md` §2.2–2.3).
+//! Sub-Verifier 3 — Scalar Flow & Check-Elision (`flow_elisions` bitset), Sound Arithmetic &
+//! Well-Founded Termination Prover (`arith_prover`), Text Region Provenance (O(1) gated),
+//! Bounded Stack Frame Certification (`stack_bytes` / `StackBoundKind`), and LLVM Behavior /
+//! `VerifyFlags` Assembly (`04-downstream-no-package.md` §2.2–2.3).
 
 use body_ir::{
-    BodyFlags, BodyIrRef, ExprId, ExprView, FieldOwner, IntegerOp, LocalIdx, PredicateKind,
-    PredicateRole,
+    BodyFlags, BodyIrRef, ExprId, ExprView, FieldOwner, IntegerOp, LocalFlags, LocalIdx,
+    PredicateKind, PredicateRole,
 };
 use fcu::{
     AnalUnit, ContractBoundary, DeclId, DeclSigData, DiagId, FileId, MemoryEffect, OptDeclId,
@@ -15,8 +16,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
 
 use crate::affine_cleanup::AffineCleanupOutput;
+use crate::arith_prover::{
+    ArithEnv, ArithVal, Bound, EvalMode, Interval, LinExpr, eval_bool_predicate, eval_expr_arith,
+    extract_decreases_measures, primitive_int_domain, prove_lex_strict_decrease,
+    prove_measures_well_founded, refine_env_with_expr,
+};
 use crate::codec::{
-    FlowElisionBitset, SummaryDraft, TextRegionEntry, TextRegionKind, diag_code, join_purity_tier,
+    CleanupAction, FlowElisionBitset, SummaryDraft, TextRegionEntry, TextRegionKind, diag_code,
+    join_purity_tier,
 };
 use crate::memory_effects::MemoryEffectOutput;
 use crate::provider::{
@@ -24,6 +31,15 @@ use crate::provider::{
     inspect_fn_signature, is_nominal_volatile_ty, stack_slot_bytes, type_contains_str,
     type_contains_volatile,
 };
+
+/// Base synthetic `LocalIdx` reserved for immutable entry-parameter snapshots (self-recursion `decreases`).
+const PARAM_SNAP_BASE: u32 = 0x2000_0000;
+
+/// Base synthetic `LocalIdx` reserved for per-loop iteration-start snapshots (loop `decreases`).
+const LOOP_SNAP_BASE: u32 = 0x4000_0000;
+
+/// Stride between nested loop snapshot namespaces.
+const LOOP_SNAP_STRIDE: u32 = 256;
 
 /// Issue a root-stack cleanup plan only when the function receives its
 /// caller's execution context and every destructor is a whole-value,
@@ -36,7 +52,7 @@ fn plan_root_cleanup(
     affine: &mut AffineCleanupOutput,
     mem: &MemoryEffectOutput,
 ) {
-    use crate::codec::{CallsiteBehaviorFlags, CleanupAction};
+    use crate::codec::CallsiteBehaviorFlags;
     if affine.has_implicit_drop || affine.drop_glue_roots.is_empty() || !mem.has_non_direct_effect {
         return;
     }
@@ -71,7 +87,13 @@ fn plan_root_cleanup(
                 }
                 planned.insert(site.drop_ty);
             }
-            _ => return,
+            CleanupAction::DropUnconditional
+            | CleanupAction::DropConditional
+            | CleanupAction::DropPartialField
+            | CleanupAction::SetDropFlag
+            | CleanupAction::ClearDropFlag
+            | CleanupAction::DropOnRoot
+            | CleanupAction::ConsumeClosureEnv => return,
         }
     }
     if !affine.drop_glue_roots.iter().all(|ty| planned.contains(ty)) {
@@ -133,54 +155,6 @@ fn stack_estimate(
         0
     };
     Some((initial.max(runtime), kind))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScalarVal {
-    Bool(bool),
-    Int(i64),
-    Uint(u64),
-    NonZero,
-    Unknown,
-}
-
-#[derive(Clone, Debug, Default)]
-struct FactEnv {
-    consts: FxHashMap<LocalIdx, ScalarVal>,
-    non_zero: FxHashSet<LocalIdx>,
-}
-
-impl FactEnv {
-    fn set_val(&mut self, local: LocalIdx, val: ScalarVal) {
-        match val {
-            ScalarVal::Int(v) if v != 0 => {
-                self.consts.insert(local, val);
-                self.non_zero.insert(local);
-            }
-            ScalarVal::Uint(v) if v != 0 => {
-                self.consts.insert(local, val);
-                self.non_zero.insert(local);
-            }
-            ScalarVal::NonZero => {
-                self.consts.remove(&local);
-                self.non_zero.insert(local);
-            }
-            ScalarVal::Unknown => {
-                self.consts.remove(&local);
-                self.non_zero.remove(&local);
-            }
-            other => {
-                self.consts.insert(local, other);
-                self.non_zero.remove(&local);
-            }
-        }
-    }
-
-    fn intersect_with(&mut self, other: &Self) {
-        self.consts
-            .retain(|k, v| other.consts.get(k).is_some_and(|ov| ov == v));
-        self.non_zero.retain(|k| other.non_zero.contains(k));
-    }
 }
 
 /// Monotone lattice of `str` text provenance origins (`LocalBuffer` > `Param` > `OwnedHeap` > `Constant`).
@@ -260,6 +234,593 @@ fn join_text_origin_slots(dst: &mut [TextOriginSet], src: &[TextOriginSet]) {
     }
 }
 
+struct LoopFlowFrame {
+    identity: LocalIdx,
+    break_envs: Vec<ArithEnv>,
+    continue_envs: Vec<ArithEnv>,
+    break_text_origins: Vec<Vec<TextOriginSet>>,
+    continue_text_origins: Vec<Vec<TextOriginSet>>,
+}
+
+struct WalkResult {
+    text: TextOriginSet,
+    arith: ArithVal,
+}
+
+impl WalkResult {
+    fn empty() -> Self {
+        Self {
+            text: TextOriginSet::default(),
+            arith: ArithVal::unknown_with_domain(Interval::TOP),
+        }
+    }
+}
+
+fn join_arith_vals(a: &ArithVal, b: &ArithVal) -> ArithVal {
+    ArithVal {
+        interval: a.interval.hull(b.interval),
+        lin: if a.lin == b.lin { a.lin.clone() } else { None },
+        bool_val: if a.bool_val == b.bool_val {
+            a.bool_val
+        } else {
+            None
+        },
+        is_nonzero: a.is_nonzero && b.is_nonzero,
+        strict_less_than: if a.strict_less_than == b.strict_less_than {
+            a.strict_less_than
+        } else {
+            None
+        },
+    }
+}
+
+/// Extract root local (if any) underlying an address-taken expression (`&x`, `&x.f`, ...).
+fn extract_address_root_local(body: BodyIrRef<'_>, mut expr: ExprId) -> Option<LocalIdx> {
+    for _ in 0..16 {
+        if expr.is_none() || expr.index() >= body.node_count() {
+            return None;
+        }
+        match body.expr_view(expr) {
+            ExprView::Local(l) => return Some(l),
+            ExprView::Field { value, .. }
+            | ExprView::AnonField { value, .. }
+            | ExprView::NamedField { value, .. }
+            | ExprView::UnaryConv { operand: value, .. } => expr = value,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Pre-scan an expression subtree to collect all modified locals, address-taken locals,
+/// and locally defined locals.
+fn scan_expr_locals(
+    body: BodyIrRef<'_>,
+    root: ExprId,
+    modified: &mut FxHashSet<LocalIdx>,
+    addr_taken: &mut FxHashSet<LocalIdx>,
+    defined: &mut FxHashSet<LocalIdx>,
+) {
+    if root.is_none() || root.index() >= body.node_count() {
+        return;
+    }
+    let mut stack = vec![root];
+    let mut visited = FxHashSet::default();
+    while let Some(e) = stack.pop() {
+        if e.is_none() || e.index() >= body.node_count() || !visited.insert(e) {
+            continue;
+        }
+        match body.expr_view(e) {
+            ExprView::Let { binding, value } => {
+                defined.insert(binding);
+                modified.insert(binding);
+                stack.push(value);
+            }
+            ExprView::LetPattern {
+                value,
+                guard,
+                otherwise,
+                ..
+            } => {
+                stack.push(value);
+                stack.push(guard);
+                stack.push(otherwise);
+            }
+            ExprView::AssignLocal { root, value } => {
+                modified.insert(root);
+                stack.push(value);
+            }
+            ExprView::AssignPlace { place, value } => {
+                modified.insert(place.root);
+                addr_taken.insert(place.root);
+                stack.push(value);
+            }
+            ExprView::BitAssign { place, value, .. } | ExprView::BitUpdate { place, value, .. } => {
+                modified.insert(place.root);
+                stack.push(value);
+            }
+            ExprView::AddressOf(inner) => {
+                if let Some(loc) = extract_address_root_local(body, inner) {
+                    addr_taken.insert(loc);
+                    modified.insert(loc);
+                }
+                stack.push(inner);
+            }
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                for s in statements.iter() {
+                    stack.push(s);
+                }
+                stack.push(result);
+            }
+            ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                stack.push(condition);
+                stack.push(then_branch);
+                stack.push(else_branch);
+            }
+            ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                stack.push(value);
+                for arm in ExprView::match_arms(arms_raw) {
+                    stack.push(arm.guard);
+                    stack.push(arm.body);
+                }
+            }
+            ExprView::Loop { body: lb, .. } => stack.push(lb),
+            ExprView::Call {
+                callee,
+                arguments,
+                env_arguments,
+                ..
+            } => {
+                stack.push(callee);
+                for a in arguments.iter() {
+                    stack.push(a.value);
+                }
+                for ev in env_arguments.iter() {
+                    stack.push(ev);
+                }
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                stack.push(callee);
+                for a in arguments.iter() {
+                    stack.push(a);
+                }
+            }
+            ExprView::DynCall {
+                receiver,
+                arguments,
+                ..
+            } => {
+                stack.push(receiver);
+                for a in arguments.iter() {
+                    stack.push(a.value);
+                }
+            }
+            ExprView::Intrinsic { inputs, .. } => {
+                for inp in inputs.iter() {
+                    stack.push(inp);
+                }
+            }
+            ExprView::EffectHandle {
+                computation,
+                handlers,
+                ..
+            } => {
+                stack.push(computation);
+                for h in handlers.iter() {
+                    for arm in h.arms() {
+                        stack.push(arm.guard);
+                        stack.push(arm.body);
+                    }
+                }
+            }
+            ExprView::Closure {
+                body: cb, captures, ..
+            } => {
+                for cap in captures.iter() {
+                    stack.push(cap.initializer);
+                }
+                stack.push(cb);
+            }
+            ExprView::Return(a)
+            | ExprView::Discard(a)
+            | ExprView::UnsafeScope(a)
+            | ExprView::OptionalPresent(a)
+            | ExprView::ErrorConvert { value: a, .. }
+            | ExprView::EffectResume(a)
+            | ExprView::EffectRun { computation: a, .. }
+            | ExprView::EffectComputation { body: a, .. }
+            | ExprView::IntNeg(a)
+            | ExprView::FloatNeg(a)
+            | ExprView::Not(a)
+            | ExprView::UnaryConv { operand: a, .. }
+            | ExprView::BitSlice { value: a, .. }
+            | ExprView::ReadPtr(a)
+            | ExprView::Field { value: a, .. }
+            | ExprView::AnonField { value: a, .. }
+            | ExprView::NamedField { value: a, .. }
+            | ExprView::PtrField { pointer: a, .. }
+            | ExprView::PtrAnonField { pointer: a, .. }
+            | ExprView::Predicate { condition: a, .. }
+            | ExprView::TextQuery { subject: a, .. }
+            | ExprView::CompileError(a)
+            | ExprView::EmitDiagnostic(a)
+            | ExprView::DynCast { value: a, .. }
+            | ExprView::ConstAddress { value: a, .. }
+            | ExprView::AssertReachability { value: a, .. } => stack.push(a),
+            ExprView::IntBinary {
+                left: a, right: b, ..
+            }
+            | ExprView::FloatBinary {
+                left: a, right: b, ..
+            }
+            | ExprView::ScalarEq(a, b)
+            | ExprView::TemplateEq(a, b)
+            | ExprView::ScalarLe(a, b)
+            | ExprView::ScalarLt(a, b)
+            | ExprView::ScalarGt(a, b)
+            | ExprView::ScalarGe(a, b)
+            | ExprView::BitEq(a, b)
+            | ExprView::And(a, b)
+            | ExprView::Or(a, b)
+            | ExprView::BitIndex(a, b)
+            | ExprView::BitConcat(a, b)
+            | ExprView::WritePtr {
+                pointer: a,
+                value: b,
+            }
+            | ExprView::BitWritePtr {
+                pointer: a,
+                value: b,
+                ..
+            } => {
+                stack.push(a);
+                stack.push(b);
+            }
+            ExprView::BitWindow { value, start, end } => {
+                stack.push(value);
+                stack.push(start);
+                stack.push(end);
+            }
+            ExprView::Tuple(items)
+            | ExprView::Array(items)
+            | ExprView::AnonRecord(items)
+            | ExprView::TypeList(items)
+            | ExprView::Record { fields: items, .. }
+            | ExprView::Variant { fields: items, .. }
+            | ExprView::EffectRequest {
+                arguments: items, ..
+            } => {
+                for it in items.iter() {
+                    stack.push(it);
+                }
+            }
+            ExprView::Object(entries) => {
+                for ent in entries.iter() {
+                    stack.push(ent.value);
+                }
+            }
+            ExprView::Unit
+            | ExprView::LitBool(_)
+            | ExprView::LitChar(_)
+            | ExprView::LitF16(_)
+            | ExprView::LitBf16(_)
+            | ExprView::LitF32(_)
+            | ExprView::LitF64(_)
+            | ExprView::LitI64(_)
+            | ExprView::LitU64(_)
+            | ExprView::LitStr(_)
+            | ExprView::LitSym(_)
+            | ExprView::LitTerm(_)
+            | ExprView::LitPendingNum { .. }
+            | ExprView::Local(_)
+            | ExprView::Function(_)
+            | ExprView::TypeValue(_)
+            | ExprView::ComptimeValue(_)
+            | ExprView::StagedValue(_)
+            | ExprView::OptionalAbsent
+            | ExprView::Break(_)
+            | ExprView::Continue(_)
+            | ExprView::VariantUnit { .. }
+            | ExprView::FunctionInstance { .. }
+            | ExprView::TraitMethod { .. }
+            | ExprView::AssociatedValue { .. }
+            | ExprView::ComptimeFnInstance { .. }
+            | ExprView::PlannedFnInstance { .. }
+            | ExprView::BuildMetadata { .. }
+            | ExprView::StaticAddress(_)
+            | ExprView::TypeUnary { .. }
+            | ExprView::TraitObjectType { .. }
+            | ExprView::ClosureType { .. }
+            | ExprView::FunctionType { .. }
+            | ExprView::FunctionResultType { .. }
+            | ExprView::NominalType { .. }
+            | ExprView::WithTypeInputs { .. }
+            | ExprView::CheckTypeAlias { .. }
+            | ExprView::NormalFormType { .. }
+            | ExprView::ApplyNormalForm { .. }
+            | ExprView::TypeEqual(_, _)
+            | ExprView::ReflectUnary { .. }
+            | ExprView::ImplicitQuery { .. }
+            | ExprView::EnumStructure { .. }
+            | ExprView::TypeKind { .. }
+            | ExprView::TypeQualified { .. }
+            | ExprView::TypeLayout { .. }
+            | ExprView::ObjectEdit { .. }
+            | ExprView::ObjectQuery { .. }
+            | ExprView::TypeListIndex(_, _)
+            | ExprView::ListConcat(_, _)
+            | ExprView::TupleAppend { .. }
+            | ExprView::TypeHasField { .. }
+            | ExprView::TypeFieldType { .. }
+            | ExprView::StructFieldType { .. }
+            | ExprView::FieldPtr { .. }
+            | ExprView::FieldValue { .. }
+            | ExprView::ConstructStruct { .. }
+            | ExprView::ConstructEnum { .. }
+            | ExprView::VariantFieldType { .. }
+            | ExprView::ComptimeFieldEntry { .. }
+            | ExprView::EnumVariantFieldPtr { .. }
+            | ExprView::BuildNominal { .. }
+            | ExprView::PublishLocalDef { .. }
+            | ExprView::MemoryViewRoot(_)
+            | ExprView::MemoryViewEmpty
+            | ExprView::MemSpecUnary { .. }
+            | ExprView::MemRefCellView { .. }
+            | ExprView::MemViewUnion(_)
+            | ExprView::MemEffectAtomic { .. }
+            | ExprView::MemEffectJoin(_, _)
+            | ExprView::MemSeparated(_, _)
+            | ExprView::QuoteExpr { .. }
+            | ExprView::SpliceExpr { .. }
+            | ExprView::Unknown(_, _) => {}
+        }
+    }
+}
+
+/// Collect every `LocalIdx` referenced inside an expression (used to identify `ensures` return bindings).
+fn collect_referenced_locals(body: BodyIrRef<'_>, root: ExprId, out: &mut FxHashSet<LocalIdx>) {
+    if root.is_none() || root.index() >= body.node_count() {
+        return;
+    }
+    let mut stack = vec![root];
+    let mut visited = FxHashSet::default();
+    while let Some(e) = stack.pop() {
+        if e.is_none() || e.index() >= body.node_count() || !visited.insert(e) {
+            continue;
+        }
+        match body.expr_view(e) {
+            ExprView::Local(l) => {
+                out.insert(l);
+            }
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                for s in statements.iter() {
+                    stack.push(s);
+                }
+                stack.push(result);
+            }
+            ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                stack.push(condition);
+                stack.push(then_branch);
+                stack.push(else_branch);
+            }
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::FloatBinary { left, right, .. }
+            | ExprView::ScalarEq(left, right)
+            | ExprView::TemplateEq(left, right)
+            | ExprView::ScalarLe(left, right)
+            | ExprView::ScalarLt(left, right)
+            | ExprView::ScalarGt(left, right)
+            | ExprView::ScalarGe(left, right)
+            | ExprView::BitEq(left, right)
+            | ExprView::And(left, right)
+            | ExprView::Or(left, right)
+            | ExprView::BitIndex(left, right)
+            | ExprView::BitConcat(left, right) => {
+                stack.push(left);
+                stack.push(right);
+            }
+            ExprView::IntNeg(a)
+            | ExprView::FloatNeg(a)
+            | ExprView::Not(a)
+            | ExprView::UnaryConv { operand: a, .. }
+            | ExprView::Field { value: a, .. }
+            | ExprView::AnonField { value: a, .. }
+            | ExprView::NamedField { value: a, .. }
+            | ExprView::BitSlice { value: a, .. }
+            | ExprView::ReadPtr(a) => stack.push(a),
+            ExprView::BitWindow { value, start, end } => {
+                stack.push(value);
+                stack.push(start);
+                stack.push(end);
+            }
+            ExprView::Tuple(items)
+            | ExprView::Array(items)
+            | ExprView::Record { fields: items, .. }
+            | ExprView::Variant { fields: items, .. } => {
+                for it in items.iter() {
+                    stack.push(it);
+                }
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } => {
+                stack.push(callee);
+                for a in arguments.iter() {
+                    stack.push(a.value);
+                }
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                stack.push(callee);
+                for a in arguments.iter() {
+                    stack.push(a);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Flatten top-level statements and tail expression of a loop body block (unwrapping `Discard`).
+fn flatten_block_stmts(body: BodyIrRef<'_>, expr: ExprId, out: &mut Vec<ExprId>) {
+    if expr.is_none() || expr.index() >= body.node_count() {
+        return;
+    }
+    match body.expr_view(expr) {
+        ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+            for s in statements.iter() {
+                flatten_block_stmts(body, s, out);
+            }
+            if result.is_some() {
+                flatten_block_stmts(body, result, out);
+            }
+        }
+        ExprView::Discard(inner) => flatten_block_stmts(body, inner, out),
+        _ => out.push(expr),
+    }
+}
+
+/// Check if an expression is a pure side-effect-free empty/unit branch (`None` or `Unit`).
+fn expr_is_noop(body: BodyIrRef<'_>, expr: ExprId) -> bool {
+    if expr.is_none() || expr.index() >= body.node_count() {
+        return true;
+    }
+    match body.expr_view(expr) {
+        ExprView::Unit => true,
+        ExprView::Discard(inner) => expr_is_noop(body, inner),
+        ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+            statements.is_empty() && expr_is_noop(body, result)
+        }
+        _ => false,
+    }
+}
+
+/// Check if an expression unconditionally executes `Break(target_loop)`.
+fn expr_is_unconditional_break(body: BodyIrRef<'_>, expr: ExprId, target_loop: LocalIdx) -> bool {
+    if expr.is_none() || expr.index() >= body.node_count() {
+        return false;
+    }
+    match body.expr_view(expr) {
+        ExprView::Break(id) => id == target_loop,
+        ExprView::Discard(inner) => expr_is_unconditional_break(body, inner, target_loop),
+        ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+            if statements
+                .iter()
+                .any(|s| expr_is_unconditional_break(body, s, target_loop))
+            {
+                return true;
+            }
+            result.is_some() && expr_is_unconditional_break(body, result, target_loop)
+        }
+        _ => false,
+    }
+}
+
+struct LoopHeaderInfo {
+    /// Leading exit guard `if cond { break :L; }` -> `(guard_cond, continue_truth)`.
+    /// For `while c { ... }` lowered as `if !c { break :L; }`, `guard_cond` is `!c` and
+    /// `continue_truth` is `false` (so refining `(guard_cond, false)` refines `c == true`!).
+    leading_guard: Option<(ExprId, bool)>,
+    /// Top-level `invariant` predicate nodes `(pred_expr, condition_expr)` at the start of the loop.
+    invariants: Vec<(ExprId, ExprId)>,
+    /// First top-level `decreases` predicate node `(pred_expr, measure_expr, stmt_index)` if valid.
+    decreases: Option<(ExprId, ExprId, usize)>,
+    /// Flattened top-level statements of the loop body.
+    stmts: Vec<ExprId>,
+}
+
+fn inspect_loop_header(
+    body: BodyIrRef<'_>,
+    identity: LocalIdx,
+    loop_body: ExprId,
+) -> LoopHeaderInfo {
+    let mut stmts = Vec::new();
+    flatten_block_stmts(body, loop_body, &mut stmts);
+
+    let mut leading_guard = None;
+    let mut invariants = Vec::new();
+    let mut decreases = None;
+
+    let mut start_idx = 0usize;
+    if let Some(&first) = stmts.first()
+        && let ExprView::If {
+            condition,
+            then_branch,
+            else_branch,
+        } = body.expr_view(first)
+    {
+        if expr_is_unconditional_break(body, then_branch, identity)
+            && expr_is_noop(body, else_branch)
+        {
+            leading_guard = Some((condition, false));
+            start_idx = 1;
+        } else if !expr_is_noop(body, else_branch)
+            && expr_is_unconditional_break(body, else_branch, identity)
+        {
+            leading_guard = Some((condition, true));
+            start_idx = 1;
+        }
+    }
+
+    // Collect top-level `invariant` and `decreases` clauses appearing before any mutation or `continue`.
+    let mut modified_prefix = FxHashSet::default();
+    let mut dummy_addr = FxHashSet::default();
+    let mut dummy_def = FxHashSet::default();
+    for (idx, &stmt) in stmts.iter().enumerate().skip(start_idx) {
+        match body.expr_view(stmt) {
+            ExprView::Predicate {
+                role: Some(PredicateRole::Invariant),
+                condition,
+                ..
+            } => {
+                if modified_prefix.is_empty() {
+                    invariants.push((stmt, condition));
+                }
+            }
+            ExprView::Predicate {
+                role: Some(PredicateRole::LoopDecreases),
+                condition,
+                ..
+            } => {
+                if decreases.is_none() {
+                    // Check whether any local used in `condition` was already modified in prefix.
+                    let mut used = FxHashSet::default();
+                    collect_referenced_locals(body, condition, &mut used);
+                    if used.is_disjoint(&modified_prefix) {
+                        decreases = Some((stmt, condition, idx));
+                    }
+                }
+            }
+            ExprView::Continue(id) if id == identity => break,
+            _ => {
+                scan_expr_locals(
+                    body,
+                    stmt,
+                    &mut modified_prefix,
+                    &mut dummy_addr,
+                    &mut dummy_def,
+                );
+            }
+        }
+    }
+
+    LoopHeaderInfo {
+        leading_guard,
+        invariants,
+        decreases,
+        stmts,
+    }
+}
+
 struct FlowBehaviorChecker<'a, 'fcu> {
     pt: &'a mut PerThread<'fcu>,
     unit: AnalUnit,
@@ -270,6 +831,7 @@ struct FlowBehaviorChecker<'a, 'fcu> {
     flow_elisions: FlowElisionBitset,
     has_unbounded_loop: bool,
     has_self_recursion: bool,
+    has_unproven_self_recursion: bool,
     has_volatile_access: bool,
     saw_unsafe_scope: bool,
     clears_no_trap: bool,
@@ -278,6 +840,21 @@ struct FlowBehaviorChecker<'a, 'fcu> {
     text_active: bool,
     text_origins: Vec<TextOriginSet>,
     text_regions: Vec<TextRegionEntry>,
+    /// Locals whose address is taken anywhere in the function (conservatively havoc'd on ptr writes/calls).
+    address_taken_locals: FxHashSet<LocalIdx>,
+    /// Active loop frames for `Break`/`Continue` environment collection.
+    loop_stack: Vec<LoopFlowFrame>,
+    /// Reachable explicit `Return(val)` paths for `ensures` checking.
+    return_paths: Vec<(ArithEnv, ArithVal)>,
+    /// Loop `invariant` and `decreases` predicate nodes already discharged by the loop prover.
+    proven_predicates: FxHashSet<ExprId>,
+    /// When `true`, we are running a read-only inductive probe pass (no diagnostics/side-effects).
+    in_probe: bool,
+    /// Depth counter for generating fresh non-overlapping loop snapshot `LocalIdx` ranges.
+    loop_depth: u32,
+    /// Parsed function-level `decreases` measures (over parameters) and their entry-snapshot forms.
+    self_dec_param_measures: Option<Vec<LinExpr>>,
+    self_dec_entry_measures: Option<Vec<LinExpr>>,
 }
 
 impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
@@ -288,6 +865,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         msg: impl Into<String>,
         notes: Vec<fcu::DiagNote>,
     ) -> DiagId {
+        if self.in_probe {
+            return DiagId(u32::MAX - 1);
+        }
         let span = if expr.is_some() && expr.index() < self.body.spans.len() {
             let r = self.body.span(expr);
             SourceSpan::new(r.start, r.end)
@@ -320,6 +900,12 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         self.emit_error_with_notes(expr, code, msg, Vec::new())
     }
 
+    fn havoc_address_taken(&self, env: &mut ArithEnv) {
+        for &loc in &self.address_taken_locals {
+            env.havoc_local(loc);
+        }
+    }
+
     fn nominal_decl_of_ty(&self, mut ty: TermId) -> Option<DeclId> {
         for _ in 0..8 {
             match self.pt.fcu.pool.view(ty) {
@@ -342,6 +928,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
     }
 
     fn check_volatile_whole_expr(&mut self, expr: ExprId) {
+        if self.in_probe {
+            return;
+        }
         if expr.is_some()
             && expr.index() < self.body.node_count()
             && self.type_is_volatile_whole(self.body.ty(expr).core)
@@ -357,6 +946,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         index: u32,
         result_expr: ExprId,
     ) {
+        if self.in_probe {
+            return;
+        }
         let decl = declaration.get().or_else(|| {
             (container_expr.is_some() && container_expr.index() < self.body.node_count())
                 .then(|| self.nominal_decl_of_ty(self.body.ty(container_expr).core))
@@ -380,6 +972,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         name: SymId,
         result_expr: ExprId,
     ) {
+        if self.in_probe {
+            return;
+        }
         if container_expr.is_some() && container_expr.index() < self.body.node_count() {
             if let Some(decl) = self.nominal_decl_of_ty(self.body.ty(container_expr).core) {
                 if self.pt.fcu.decls.is_nominal_volatile(decl) {
@@ -405,11 +1000,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
     }
 
     fn check_volatile_ptr_expr(&mut self, ptr_expr: ExprId) {
-        if ptr_expr.is_none() || ptr_expr.index() >= self.body.node_count() {
+        if self.in_probe || ptr_expr.is_none() || ptr_expr.index() >= self.body.node_count() {
             return;
         }
-        // Loading/storing through `ptr_expr` accesses its entire pointee value, so any
-        // struct/tuple/field-level volatile inside the pointee makes the access volatile.
         if let TermData::Pointer(pointee) = self.pt.fcu.pool.view(self.body.ty(ptr_expr).core)
             && type_contains_volatile(self.pt.fcu, pointee, 0)
         {
@@ -500,6 +1093,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
     }
 
     fn check_volatile_place(&mut self, place: &body_ir::PlaceView<'_>, value_expr: ExprId) {
+        if self.in_probe {
+            return;
+        }
         let mut has_fields = false;
         for pf in place.fields() {
             has_fields = true;
@@ -547,222 +1143,397 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         expr
     }
 
-    fn eval_scalar(&self, env: &FactEnv, expr: ExprId) -> ScalarVal {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
-            return ScalarVal::Unknown;
-        }
-        match self.body.expr_view(expr) {
-            ExprView::LitBool(b) => ScalarVal::Bool(b),
-            ExprView::LitI64(v) => ScalarVal::Int(v),
-            ExprView::LitU64(v) => ScalarVal::Uint(v),
-            ExprView::Local(l) => {
-                if let Some(&v) = env.consts.get(&l) {
-                    v
-                } else if env.non_zero.contains(&l) {
-                    ScalarVal::NonZero
-                } else {
-                    ScalarVal::Unknown
-                }
-            }
-            ExprView::Not(inner) => match self.eval_scalar(env, inner) {
-                ScalarVal::Bool(b) => ScalarVal::Bool(!b),
-                _ => ScalarVal::Unknown,
-            },
-            ExprView::And(l, r) => match (self.eval_scalar(env, l), self.eval_scalar(env, r)) {
-                (ScalarVal::Bool(false), _) | (_, ScalarVal::Bool(false)) => ScalarVal::Bool(false),
-                (ScalarVal::Bool(true), ScalarVal::Bool(true)) => ScalarVal::Bool(true),
-                _ => ScalarVal::Unknown,
-            },
-            ExprView::Or(l, r) => match (self.eval_scalar(env, l), self.eval_scalar(env, r)) {
-                (ScalarVal::Bool(true), _) | (_, ScalarVal::Bool(true)) => ScalarVal::Bool(true),
-                (ScalarVal::Bool(false), ScalarVal::Bool(false)) => ScalarVal::Bool(false),
-                _ => ScalarVal::Unknown,
-            },
-            ExprView::IntNeg(inner) => match self.eval_scalar(env, inner) {
-                ScalarVal::Int(v) => v.checked_neg().map_or(ScalarVal::Unknown, ScalarVal::Int),
-                _ => ScalarVal::Unknown,
-            },
-            ExprView::IntBinary { op, left, right } => {
-                let lv = self.eval_scalar(env, left);
-                let rv = self.eval_scalar(env, right);
-                match (op, lv, rv) {
-                    (IntegerOp::Add, ScalarVal::Int(a), ScalarVal::Int(b)) => {
-                        a.checked_add(b).map_or(ScalarVal::Unknown, ScalarVal::Int)
-                    }
-                    (IntegerOp::Subtract, ScalarVal::Int(a), ScalarVal::Int(b)) => {
-                        a.checked_sub(b).map_or(ScalarVal::Unknown, ScalarVal::Int)
-                    }
-                    (IntegerOp::Multiply, ScalarVal::Int(a), ScalarVal::Int(b)) => {
-                        a.checked_mul(b).map_or(ScalarVal::Unknown, ScalarVal::Int)
-                    }
-                    (IntegerOp::DivideTrunc, ScalarVal::Int(a), ScalarVal::Int(b)) if b != 0 => {
-                        a.checked_div(b).map_or(ScalarVal::Unknown, ScalarVal::Int)
-                    }
-                    (IntegerOp::RemainderTrunc, ScalarVal::Int(a), ScalarVal::Int(b)) if b != 0 => {
-                        a.checked_rem(b).map_or(ScalarVal::Unknown, ScalarVal::Int)
-                    }
-                    (IntegerOp::Equal, ScalarVal::Int(a), ScalarVal::Int(b)) => {
-                        ScalarVal::Bool(a == b)
-                    }
-                    (IntegerOp::NotEqual, ScalarVal::Int(a), ScalarVal::Int(b)) => {
-                        ScalarVal::Bool(a != b)
-                    }
-                    (IntegerOp::NotEqual, ScalarVal::NonZero, ScalarVal::Int(0))
-                    | (IntegerOp::NotEqual, ScalarVal::Int(0), ScalarVal::NonZero)
-                    | (IntegerOp::NotEqual, ScalarVal::NonZero, ScalarVal::Uint(0))
-                    | (IntegerOp::NotEqual, ScalarVal::Uint(0), ScalarVal::NonZero) => {
-                        ScalarVal::Bool(true)
-                    }
-                    (IntegerOp::Less, ScalarVal::Int(a), ScalarVal::Int(b)) => {
-                        ScalarVal::Bool(a < b)
-                    }
-                    (IntegerOp::LessEqual, ScalarVal::Int(a), ScalarVal::Int(b)) => {
-                        ScalarVal::Bool(a <= b)
-                    }
-                    (IntegerOp::Greater, ScalarVal::Int(a), ScalarVal::Int(b)) => {
-                        ScalarVal::Bool(a > b)
-                    }
-                    (IntegerOp::GreaterEqual, ScalarVal::Int(a), ScalarVal::Int(b)) => {
-                        ScalarVal::Bool(a >= b)
-                    }
-                    (IntegerOp::Equal, _, _) if left == right => ScalarVal::Bool(true),
-                    _ => ScalarVal::Unknown,
-                }
-            }
-            ExprView::ScalarEq(l, r) => {
-                if l == r {
-                    ScalarVal::Bool(true)
-                } else {
-                    match (self.eval_scalar(env, l), self.eval_scalar(env, r)) {
-                        (ScalarVal::Int(a), ScalarVal::Int(b)) => ScalarVal::Bool(a == b),
-                        (ScalarVal::Uint(a), ScalarVal::Uint(b)) => ScalarVal::Bool(a == b),
-                        (ScalarVal::Bool(a), ScalarVal::Bool(b)) => ScalarVal::Bool(a == b),
-                        _ => ScalarVal::Unknown,
-                    }
-                }
-            }
-            ExprView::ScalarLt(l, r) => {
-                match (self.eval_scalar(env, l), self.eval_scalar(env, r)) {
-                    (ScalarVal::Int(a), ScalarVal::Int(b)) => ScalarVal::Bool(a < b),
-                    (ScalarVal::Uint(a), ScalarVal::Uint(b)) => ScalarVal::Bool(a < b),
-                    _ => ScalarVal::Unknown,
-                }
-            }
-            ExprView::ScalarLe(l, r) => {
-                match (self.eval_scalar(env, l), self.eval_scalar(env, r)) {
-                    (ScalarVal::Int(a), ScalarVal::Int(b)) => ScalarVal::Bool(a <= b),
-                    (ScalarVal::Uint(a), ScalarVal::Uint(b)) => ScalarVal::Bool(a <= b),
-                    _ => ScalarVal::Unknown,
-                }
-            }
-            ExprView::ScalarGt(l, r) => {
-                match (self.eval_scalar(env, l), self.eval_scalar(env, r)) {
-                    (ScalarVal::Int(a), ScalarVal::Int(b)) => ScalarVal::Bool(a > b),
-                    (ScalarVal::Uint(a), ScalarVal::Uint(b)) => ScalarVal::Bool(a > b),
-                    _ => ScalarVal::Unknown,
-                }
-            }
-            ExprView::ScalarGe(l, r) => {
-                match (self.eval_scalar(env, l), self.eval_scalar(env, r)) {
-                    (ScalarVal::Int(a), ScalarVal::Int(b)) => ScalarVal::Bool(a >= b),
-                    (ScalarVal::Uint(a), ScalarVal::Uint(b)) => ScalarVal::Bool(a >= b),
-                    _ => ScalarVal::Unknown,
-                }
-            }
-            _ => ScalarVal::Unknown,
-        }
-    }
-
-    fn refine_env_with_condition(&self, env: &mut FactEnv, cond: ExprId, truth: bool) {
-        if cond.is_none() || cond.index() >= self.body.node_count() {
+    /// Check whether a direct self-recursive call satisfies the function's `decreases` measure
+    /// (both well-foundedness `M_entry >= 0` and strict lexicographic decrease `M_call < M_entry`
+    /// with overflow-free call arguments).
+    fn check_direct_self_call(&mut self, env: &ArithEnv, arg_exprs: &[ExprId]) {
+        if self.in_probe {
             return;
         }
-        match self.body.expr_view(cond) {
-            ExprView::Not(inner) => self.refine_env_with_condition(env, inner, !truth),
-            ExprView::And(l, r) if truth => {
-                self.refine_env_with_condition(env, l, true);
-                self.refine_env_with_condition(env, r, true);
-            }
-            ExprView::Local(l) => {
-                env.set_val(l, ScalarVal::Bool(truth));
-            }
-            ExprView::IntBinary { op, left, right } => {
-                let is_zero = |e: ExprId| {
-                    matches!(
-                        self.eval_scalar(env, e),
-                        ScalarVal::Int(0) | ScalarVal::Uint(0)
-                    )
+        self.has_self_recursion = true;
+        if env.is_unreachable() {
+            return;
+        }
+        let (Some(param_measures), Some(entry_measures)) = (
+            self.self_dec_param_measures.as_ref(),
+            self.self_dec_entry_measures.as_ref(),
+        ) else {
+            self.has_unproven_self_recursion = true;
+            return;
+        };
+
+        // 1. Entry measure must be well-founded (non-negative in `Z`) at this recursive call site.
+        if !prove_measures_well_founded(env, entry_measures) {
+            self.has_unproven_self_recursion = true;
+            return;
+        }
+
+        // 2. Build parameter substitution `param_i -> overflow-free LinExpr(arg_i)`.
+        let mut subst: FxHashMap<LocalIdx, LinExpr> = FxHashMap::default();
+        for m in param_measures {
+            for p_loc in m.used_locals() {
+                if subst.contains_key(&p_loc) {
+                    continue;
+                }
+                let Some(&arg_e) = arg_exprs.get(p_loc.index()) else {
+                    self.has_unproven_self_recursion = true;
+                    return;
                 };
-                match (op, truth) {
-                    (IntegerOp::NotEqual, true) | (IntegerOp::Equal, false) => {
-                        if let ExprView::Local(l) = self.body.expr_view(left) {
-                            if is_zero(right) {
-                                env.non_zero.insert(l);
-                            }
-                        } else if let ExprView::Local(l) = self.body.expr_view(right) {
-                            if is_zero(left) {
-                                env.non_zero.insert(l);
-                            }
-                        }
-                    }
-                    (IntegerOp::Greater, true) => {
-                        if let ExprView::Local(l) = self.body.expr_view(left) {
-                            if matches!(
-                                self.eval_scalar(env, right),
-                                ScalarVal::Int(v) if v >= 0
-                            ) || matches!(self.eval_scalar(env, right), ScalarVal::Uint(_))
-                            {
-                                env.non_zero.insert(l);
-                            }
-                        }
-                    }
-                    (IntegerOp::GreaterEqual, true) => {
-                        if let ExprView::Local(l) = self.body.expr_view(left) {
-                            if matches!(self.eval_scalar(env, right), ScalarVal::Int(v) if v >= 1)
-                                || matches!(
-                                    self.eval_scalar(env, right),
-                                    ScalarVal::Uint(v) if v >= 1
-                                )
-                            {
-                                env.non_zero.insert(l);
-                            }
-                        }
-                    }
-                    (IntegerOp::Less, true) => {
-                        if let ExprView::Local(l) = self.body.expr_view(left) {
-                            if matches!(self.eval_scalar(env, right), ScalarVal::Int(v) if v <= 0) {
-                                env.non_zero.insert(l);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                let arg_val =
+                    eval_expr_arith(self.pt.fcu, self.body, env, arg_e, EvalMode::RuntimeChecked);
+                let Some(arg_lin) = arg_val.lin else {
+                    self.has_unproven_self_recursion = true;
+                    return;
+                };
+                subst.insert(p_loc, arg_lin);
             }
-            ExprView::ScalarGt(left, right) if truth => {
-                if let ExprView::Local(l) = self.body.expr_view(left) {
-                    if matches!(self.eval_scalar(env, right), ScalarVal::Int(v) if v >= 0) {
-                        env.non_zero.insert(l);
-                    }
-                }
-            }
-            ExprView::ScalarGe(left, right) if truth => {
-                if let ExprView::Local(l) = self.body.expr_view(left) {
-                    if matches!(self.eval_scalar(env, right), ScalarVal::Int(v) if v >= 1) {
-                        env.non_zero.insert(l);
-                    }
-                }
-            }
-            _ => {}
+        }
+
+        // 3. Substitute arguments into `param_measures` and prove strict lexicographic decrease.
+        let mut call_measures = Vec::with_capacity(param_measures.len());
+        for m in param_measures {
+            let Some(cm) = m.substitute(&subst) else {
+                self.has_unproven_self_recursion = true;
+                return;
+            };
+            call_measures.push(cm);
+        }
+        if !prove_lex_strict_decrease(env, entry_measures, &call_measures) {
+            self.has_unproven_self_recursion = true;
         }
     }
 
-    fn walk_expr(&mut self, env: &mut FactEnv, expr: ExprId) -> TextOriginSet {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
-            return TextOriginSet::default();
+    /// Run a read-only probe walk of a slice of statements inside a loop to collect all
+    /// reachable back-edge environments (`Continue(identity)` + fallthrough).
+    fn probe_loop_back_edges(
+        &mut self,
+        identity: LocalIdx,
+        start_env: ArithEnv,
+        stmts: &[ExprId],
+    ) -> Vec<ArithEnv> {
+        let saved_probe = self.in_probe;
+        let saved_text_active = self.text_active;
+        self.in_probe = true;
+        self.text_active = false;
+
+        self.loop_stack.push(LoopFlowFrame {
+            identity,
+            break_envs: Vec::new(),
+            continue_envs: Vec::new(),
+            break_text_origins: Vec::new(),
+            continue_text_origins: Vec::new(),
+        });
+
+        let mut env = start_env;
+        for &s in stmts {
+            if env.is_unreachable() {
+                break;
+            }
+            self.walk_expr(&mut env, s);
         }
+
+        let mut back_edges = Vec::new();
+        if let Some(frame) = self.loop_stack.pop() {
+            back_edges.extend(frame.continue_envs);
+        }
+        if !env.is_unreachable() {
+            back_edges.push(env);
+        }
+
+        self.in_probe = saved_probe;
+        self.text_active = saved_text_active;
+        back_edges
+    }
+
+    /// Soundly verify a loop's invariants (Houdini inductive subset) and well-founded `decreases`
+    /// termination measure, then perform the single real walk over `loop_body`.
+    fn verify_loop(
+        &mut self,
+        env: &mut ArithEnv,
+        identity: LocalIdx,
+        loop_body: ExprId,
+    ) -> WalkResult {
+        if self.in_probe {
+            // Inside an enclosing loop's probe pass: conservatively havoc locals modified by
+            // this inner loop so outer loop variants mutated inside an inner loop are never trusted.
+            let mut inner_mod = FxHashSet::default();
+            let mut inner_addr = FxHashSet::default();
+            let mut inner_def = FxHashSet::default();
+            scan_expr_locals(
+                self.body,
+                loop_body,
+                &mut inner_mod,
+                &mut inner_addr,
+                &mut inner_def,
+            );
+            for loc in inner_mod {
+                env.havoc_local(loc);
+            }
+            for loc in inner_addr {
+                env.havoc_local(loc);
+            }
+            return WalkResult::empty();
+        }
+
+        // 1. Pre-scan locals modified inside this loop body.
+        let mut modified_locals = FxHashSet::default();
+        let mut loop_addr_taken = FxHashSet::default();
+        let mut loop_defined = FxHashSet::default();
+        scan_expr_locals(
+            self.body,
+            loop_body,
+            &mut modified_locals,
+            &mut loop_addr_taken,
+            &mut loop_defined,
+        );
+        let mut havoc_env = env.clone();
+        for &loc in &modified_locals {
+            havoc_env.havoc_local(loc);
+        }
+        for &loc in &self.address_taken_locals {
+            havoc_env.havoc_local(loc);
+        }
+
+        let header = inspect_loop_header(self.body, identity, loop_body);
+        let entry_env = env.clone();
+
+        // 2. Inductive Houdini verification for top-level `invariant` clauses.
+        //    - Header invariants hold at `entry_env` AND at every back-edge (valid on loop exit too!).
+        //    - Body invariants hold at `entry_env + continue_cond` AND at every `back_edge + continue_cond`.
+        let mut active_header_invs: Vec<(ExprId, ExprId)> = header
+            .invariants
+            .iter()
+            .copied()
+            .filter(|&(_, cond)| {
+                eval_bool_predicate(self.pt.fcu, self.body, &entry_env, cond) == Some(true)
+            })
+            .collect();
+
+        if !active_header_invs.is_empty() {
+            let max_rounds = active_header_invs.len() + 1;
+            for _ in 0..max_rounds {
+                let mut test_env = havoc_env.clone();
+                for &(_, cond) in &active_header_invs {
+                    refine_env_with_expr(self.pt.fcu, self.body, &mut test_env, cond, true);
+                }
+                let back_edges = self.probe_loop_back_edges(identity, test_env, &header.stmts);
+                let prev_len = active_header_invs.len();
+                active_header_invs.retain(|&(_, cond)| {
+                    back_edges.iter().all(|be| {
+                        eval_bool_predicate(self.pt.fcu, self.body, be, cond) == Some(true)
+                    })
+                });
+                if active_header_invs.len() == prev_len {
+                    break;
+                }
+            }
+        }
+        for &(pred_e, _) in &active_header_invs {
+            self.proven_predicates.insert(pred_e);
+        }
+
+        // Body-only invariants (not already proven as header invariants, when a leading guard exists).
+        let mut active_body_invs: Vec<(ExprId, ExprId)> = Vec::new();
+        if let Some((guard_cond, cont_truth)) = header.leading_guard {
+            let mut guarded_entry = entry_env.clone();
+            refine_env_with_expr(
+                self.pt.fcu,
+                self.body,
+                &mut guarded_entry,
+                guard_cond,
+                cont_truth,
+            );
+            active_body_invs = header
+                .invariants
+                .iter()
+                .copied()
+                .filter(|&(pe, cond)| {
+                    !self.proven_predicates.contains(&pe)
+                        && eval_bool_predicate(self.pt.fcu, self.body, &guarded_entry, cond)
+                            == Some(true)
+                })
+                .collect();
+            if !active_body_invs.is_empty() {
+                let max_rounds = active_body_invs.len() + 1;
+                for _ in 0..max_rounds {
+                    let mut test_env = havoc_env.clone();
+                    for &(_, cond) in &active_header_invs {
+                        refine_env_with_expr(self.pt.fcu, self.body, &mut test_env, cond, true);
+                    }
+                    refine_env_with_expr(
+                        self.pt.fcu,
+                        self.body,
+                        &mut test_env,
+                        guard_cond,
+                        cont_truth,
+                    );
+                    for &(_, cond) in &active_body_invs {
+                        refine_env_with_expr(self.pt.fcu, self.body, &mut test_env, cond, true);
+                    }
+                    let back_edges = self.probe_loop_back_edges(identity, test_env, &header.stmts);
+                    let prev_len = active_body_invs.len();
+                    active_body_invs.retain(|&(_, cond)| {
+                        back_edges.iter().all(|be| {
+                            let mut be_g = be.clone();
+                            refine_env_with_expr(
+                                self.pt.fcu,
+                                self.body,
+                                &mut be_g,
+                                guard_cond,
+                                cont_truth,
+                            );
+                            eval_bool_predicate(self.pt.fcu, self.body, &be_g, cond) == Some(true)
+                        })
+                    });
+                    if active_body_invs.len() == prev_len {
+                        break;
+                    }
+                }
+                for &(pred_e, _) in &active_body_invs {
+                    self.proven_predicates.insert(pred_e);
+                }
+            }
+        }
+
+        // 3. Sound well-founded `decreases` termination proof across every reachable back-edge.
+        let mut loop_proven_terminates = false;
+        if let Some((dec_pred_e, dec_measure_e, dec_stmt_idx)) = header.decreases {
+            let mut dec_env = havoc_env.clone();
+            for &(_, cond) in &active_header_invs {
+                refine_env_with_expr(self.pt.fcu, self.body, &mut dec_env, cond, true);
+            }
+            if let Some((guard_cond, cont_truth)) = header.leading_guard {
+                refine_env_with_expr(self.pt.fcu, self.body, &mut dec_env, guard_cond, cont_truth);
+            }
+            for &(_, cond) in &active_body_invs {
+                refine_env_with_expr(self.pt.fcu, self.body, &mut dec_env, cond, true);
+            }
+
+            if let Some(after_measures) = extract_decreases_measures(
+                self.pt.fcu,
+                self.body,
+                &dec_env,
+                dec_measure_e,
+                &self.address_taken_locals,
+            ) {
+                // Bind immutable ghost snapshots for every local mentioned in `after_measures`.
+                let snap_base = LOOP_SNAP_BASE + self.loop_depth.saturating_mul(LOOP_SNAP_STRIDE);
+                let mut rename: FxHashMap<LocalIdx, LocalIdx> = FxHashMap::default();
+                let mut next_snap = 0u32;
+                let mut snap_ok = true;
+                for m in &after_measures {
+                    for loc in m.used_locals() {
+                        if !rename.contains_key(&loc) {
+                            if next_snap >= LOOP_SNAP_STRIDE {
+                                snap_ok = false;
+                                break;
+                            }
+                            let snap = LocalIdx(snap_base + next_snap);
+                            next_snap += 1;
+                            dec_env.bind_snapshot(snap, loc);
+                            rename.insert(loc, snap);
+                        }
+                    }
+                }
+                let before_measures: Option<Vec<LinExpr>> = if snap_ok {
+                    after_measures
+                        .iter()
+                        .map(|m| m.rename_locals(&rename))
+                        .collect()
+                } else {
+                    None
+                };
+
+                if let Some(before_measures) = before_measures {
+                    let rest_stmts = if dec_stmt_idx + 1 < header.stmts.len() {
+                        &header.stmts[(dec_stmt_idx + 1)..]
+                    } else {
+                        &[]
+                    };
+                    let back_edges = self.probe_loop_back_edges(identity, dec_env, rest_stmts);
+                    // On EVERY reachable back-edge `be`:
+                    //   (a) iteration-start measure `before_measures >= 0` (well-founded in `N`), AND
+                    //   (b) `after_measures <_{lex} before_measures` in mathematical `Z`!
+                    let all_ok = back_edges.iter().all(|be| {
+                        prove_measures_well_founded(be, &before_measures)
+                            && prove_lex_strict_decrease(be, &before_measures, &after_measures)
+                    });
+                    if all_ok {
+                        loop_proven_terminates = true;
+                        self.proven_predicates.insert(dec_pred_e);
+                    }
+                }
+            }
+        }
+
+        if !loop_proven_terminates {
+            self.has_unbounded_loop = true;
+        }
+
+        // 4. Real single-pass walk of `loop_body` with proven header invariants active.
+        let entry_text = if self.text_active {
+            self.text_origins.clone()
+        } else {
+            Vec::new()
+        };
+        let mut body_env = havoc_env;
+        for &(_, cond) in &active_header_invs {
+            refine_env_with_expr(self.pt.fcu, self.body, &mut body_env, cond, true);
+        }
+
+        self.loop_depth = self.loop_depth.saturating_add(1);
+        self.loop_stack.push(LoopFlowFrame {
+            identity,
+            break_envs: Vec::new(),
+            continue_envs: Vec::new(),
+            break_text_origins: Vec::new(),
+            continue_text_origins: Vec::new(),
+        });
+
+        self.walk_expr(&mut body_env, loop_body);
+
+        let frame = self.loop_stack.pop();
+        self.loop_depth = self.loop_depth.saturating_sub(1);
+
+        if self.text_active {
+            join_text_origin_slots(&mut self.text_origins, &entry_text);
+            if let Some(ref f) = frame {
+                for b_slots in &f.break_text_origins {
+                    join_text_origin_slots(&mut self.text_origins, b_slots);
+                }
+                for c_slots in &f.continue_text_origins {
+                    join_text_origin_slots(&mut self.text_origins, c_slots);
+                }
+            }
+        }
+
+        // 5. Post-loop environment is the sound join of all reachable `Break(identity)` paths.
+        if let Some(f) = frame
+            && !f.break_envs.is_empty()
+        {
+            let mut post_env = ArithEnv::unreachable_env();
+            for be in &f.break_envs {
+                post_env.join_with(be);
+            }
+            *env = post_env;
+        } else {
+            // No reachable break out of this loop -> code after loop is unreachable.
+            env.mark_unreachable();
+        }
+
+        WalkResult::empty()
+    }
+
+    fn walk_expr(&mut self, env: &mut ArithEnv, expr: ExprId) -> WalkResult {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return WalkResult::empty();
+        }
+        let expr_dom =
+            primitive_int_domain(self.pt.fcu, self.body.ty(expr).core).unwrap_or(Interval::TOP);
+
         match self.body.expr_view(expr) {
             ExprView::LitStr(_) => {
-                if self.text_active {
+                let text = if self.text_active {
                     let entry = TextRegionEntry {
                         kind: TextRegionKind::ConstantStr,
                         source_slot: 0,
@@ -774,19 +1545,31 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     TextOriginSet::constant()
                 } else {
                     TextOriginSet::default()
+                };
+                WalkResult {
+                    text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
                 }
             }
 
             ExprView::Local(l) => {
-                if self.text_active {
+                let text = if self.text_active {
                     self.text_origins
                         .get(l.index())
                         .cloned()
                         .unwrap_or_default()
                 } else {
                     TextOriginSet::default()
-                }
+                };
+                let arith =
+                    eval_expr_arith(self.pt.fcu, self.body, env, expr, EvalMode::RuntimeChecked);
+                WalkResult { text, arith }
             }
+
+            ExprView::LitBool(_) | ExprView::LitI64(_) | ExprView::LitU64(_) => WalkResult {
+                text: TextOriginSet::default(),
+                arith: eval_expr_arith(self.pt.fcu, self.body, env, expr, EvalMode::RuntimeChecked),
+            },
 
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
                 for s in statements.iter() {
@@ -795,21 +1578,17 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 if result.is_some() {
                     self.walk_expr(env, result)
                 } else {
-                    TextOriginSet::default()
+                    WalkResult::empty()
                 }
             }
 
             ExprView::Let { binding, value } => {
-                let text_o = self.walk_expr(env, value);
-                let val = self.eval_scalar(env, value);
-                env.set_val(binding, val);
+                let res = self.walk_expr(env, value);
+                env.assign_val(binding, &res.arith);
                 if self.text_active {
                     if let Some(slot) = self.text_origins.get_mut(binding.index()) {
-                        // Only mark a binding as `LocalBuffer` if it holds an owned stack buffer
-                        // (`Array` / stack allocation), NOT when it holds a `str` slice view
-                        // returned by a call, field projection, or match arm!
-                        if !text_o.is_empty() {
-                            *slot = text_o;
+                        if !res.text.is_empty() {
+                            *slot = res.text;
                         } else if matches!(
                             self.body.expr_view(value),
                             ExprView::Array(_) | ExprView::AddressOf(_)
@@ -820,19 +1599,18 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         }
                     }
                 }
-                TextOriginSet::default()
+                WalkResult::empty()
             }
 
             ExprView::AssignLocal { root, value } => {
-                let text_o = self.walk_expr(env, value);
-                let val = self.eval_scalar(env, value);
-                env.set_val(root, val);
+                let res = self.walk_expr(env, value);
+                env.assign_val(root, &res.arith);
                 if self.text_active {
                     if let Some(slot) = self.text_origins.get_mut(root.index()) {
-                        *slot = text_o;
+                        *slot = res.text;
                     }
                 }
-                TextOriginSet::default()
+                WalkResult::empty()
             }
 
             ExprView::If {
@@ -842,9 +1620,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             } => {
                 self.walk_expr(env, condition);
                 let mut then_env = env.clone();
-                self.refine_env_with_condition(&mut then_env, condition, true);
+                refine_env_with_expr(self.pt.fcu, self.body, &mut then_env, condition, true);
                 let mut else_env = env.clone();
-                self.refine_env_with_condition(&mut else_env, condition, false);
+                refine_env_with_expr(self.pt.fcu, self.body, &mut else_env, condition, false);
 
                 let base_text = if self.text_active {
                     self.text_origins.clone()
@@ -852,25 +1630,38 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     Vec::new()
                 };
 
-                let mut merged_origin = self.walk_expr(&mut then_env, then_branch);
+                let then_res = self.walk_expr(&mut then_env, then_branch);
                 let then_text = if self.text_active {
                     std::mem::replace(&mut self.text_origins, base_text.clone())
                 } else {
                     Vec::new()
                 };
 
-                let e_origin = if else_branch.is_some() {
+                let else_res = if else_branch.is_some() {
                     self.walk_expr(&mut else_env, else_branch)
                 } else {
-                    TextOriginSet::default()
+                    WalkResult::empty()
                 };
                 if self.text_active {
                     join_text_origin_slots(&mut self.text_origins, &then_text);
                 }
-                then_env.intersect_with(&else_env);
+
+                let arith = match (then_env.is_unreachable(), else_env.is_unreachable()) {
+                    (true, false) => else_res.arith,
+                    (false, true) => then_res.arith,
+                    (false, false) => join_arith_vals(&then_res.arith, &else_res.arith),
+                    (true, true) => ArithVal::unknown_with_domain(expr_dom),
+                };
+
+                then_env.join_with(&else_env);
                 *env = then_env;
-                merged_origin.join(&e_origin);
-                merged_origin
+
+                let mut merged_origin = then_res.text;
+                merged_origin.join(&else_res.text);
+                WalkResult {
+                    text: merged_origin,
+                    arith,
+                }
             }
 
             ExprView::Match {
@@ -884,7 +1675,8 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 } else {
                     Vec::new()
                 };
-                let mut merged: Option<FactEnv> = None;
+                let mut merged_env = ArithEnv::unreachable_env();
+                let mut merged_arith: Option<ArithVal> = None;
                 let mut merged_text_slots: Option<Vec<TextOriginSet>> = None;
                 let mut text_res = TextOriginSet::default();
                 for arm in arms {
@@ -894,10 +1686,10 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     }
                     if arm.guard.is_some() {
                         self.walk_expr(&mut arm_env, arm.guard);
-                        self.refine_env_with_condition(&mut arm_env, arm.guard, true);
+                        refine_env_with_expr(self.pt.fcu, self.body, &mut arm_env, arm.guard, true);
                     }
-                    let o = self.walk_expr(&mut arm_env, arm.body);
-                    text_res.join(&o);
+                    let arm_res = self.walk_expr(&mut arm_env, arm.body);
+                    text_res.join(&arm_res.text);
                     if self.text_active {
                         if let Some(ref mut acc_slots) = merged_text_slots {
                             join_text_origin_slots(acc_slots, &self.text_origins);
@@ -905,53 +1697,82 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                             merged_text_slots = Some(self.text_origins.clone());
                         }
                     }
-                    if let Some(ref mut acc) = merged {
-                        acc.intersect_with(&arm_env);
-                    } else {
-                        merged = Some(arm_env);
+                    if !arm_env.is_unreachable() {
+                        merged_arith = Some(match merged_arith {
+                            Some(prev) => join_arith_vals(&prev, &arm_res.arith),
+                            None => arm_res.arith,
+                        });
                     }
+                    merged_env.join_with(&arm_env);
                 }
-                if let Some(m) = merged {
-                    *env = m;
+                if !arms_raw.is_empty() {
+                    *env = merged_env;
                 }
                 if self.text_active
                     && let Some(ms) = merged_text_slots
                 {
                     self.text_origins = ms;
                 }
-                text_res
+                WalkResult {
+                    text: text_res,
+                    arith: merged_arith.unwrap_or_else(|| ArithVal::unknown_with_domain(expr_dom)),
+                }
             }
 
-            ExprView::Loop { body, .. } => {
-                // Soundness (`SND-05-01` / `DIV-05-02`): never grant `TERMINATES` / `P5` / LLVM
-                // `willreturn` based solely on a syntactic `decreases` clause. Until a well-founded
-                // decreasing variant prover discharges loop termination, every loop is conservatively
-                // treated as potentially non-terminating.
-                self.has_unbounded_loop = true;
-                let entry_text = if self.text_active {
-                    self.text_origins.clone()
-                } else {
-                    Vec::new()
-                };
-                let mut loop_env = FactEnv::default();
-                self.walk_expr(&mut loop_env, body);
-                if self.text_active {
-                    join_text_origin_slots(&mut self.text_origins, &entry_text);
+            ExprView::Loop { identity, body } => self.verify_loop(env, identity, body),
+
+            ExprView::Break(label) => {
+                if !env.is_unreachable() {
+                    if let Some(frame) = self
+                        .loop_stack
+                        .iter_mut()
+                        .rev()
+                        .find(|f| f.identity == label)
+                    {
+                        frame.break_envs.push(env.clone());
+                        if self.text_active {
+                            frame.break_text_origins.push(self.text_origins.clone());
+                        }
+                    }
                 }
-                // Loops conservatively clear mutated scalar constants outside.
-                env.consts.clear();
-                env.non_zero.clear();
-                TextOriginSet::default()
+                env.mark_unreachable();
+                WalkResult::empty()
+            }
+
+            ExprView::Continue(label) => {
+                if !env.is_unreachable() {
+                    if let Some(frame) = self
+                        .loop_stack
+                        .iter_mut()
+                        .rev()
+                        .find(|f| f.identity == label)
+                    {
+                        frame.continue_envs.push(env.clone());
+                        if self.text_active {
+                            frame.continue_text_origins.push(self.text_origins.clone());
+                        }
+                    }
+                }
+                env.mark_unreachable();
+                WalkResult::empty()
             }
 
             ExprView::Return(val) => {
-                let origin = self.walk_expr(env, val);
-                self.check_text_return(&origin, expr);
-                TextOriginSet::default()
+                let res = self.walk_expr(env, val);
+                if !self.in_probe {
+                    self.check_text_return(&res.text, expr);
+                    if !env.is_unreachable() {
+                        self.return_paths.push((env.clone(), res.arith));
+                    }
+                }
+                env.mark_unreachable();
+                WalkResult::empty()
             }
 
             ExprView::UnsafeScope(inner) => {
-                self.saw_unsafe_scope = true;
+                if !self.in_probe {
+                    self.saw_unsafe_scope = true;
+                }
                 self.walk_expr(env, inner)
             }
 
@@ -961,27 +1782,61 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 condition,
             } => {
                 self.walk_expr(env, condition);
+                if self.in_probe {
+                    // During probe passes, do not emit errors or mutate `flow_elisions`;
+                    // only refine path conditions for `Require`/`Assume`/`Assert`.
+                    if matches!(kind, PredicateKind::Require) || role == Some(PredicateRole::Assume)
+                    {
+                        refine_env_with_expr(self.pt.fcu, self.body, env, condition, true);
+                    }
+                    return WalkResult::empty();
+                }
+
                 if role == Some(PredicateRole::LoopDecreases) {
-                    // Unproven syntactic `decreases` metric: never certifies termination (`SND-05-01`)
-                    // and must be rejected statically inside `verified fn` (`DIV-05-02` / `SND-05-05`).
-                    // Mark elided as a non-boolean metric so `fcu_iir` lowers it as `Discard` rather
-                    // than an invalid boolean `RuntimeCheck` branch on an integer variant value.
+                    // Always mark elided as a non-boolean metric so `fcu_iir` lowers it as `Discard`.
                     self.flow_elisions.set(expr.0);
-                    self.clears_no_trap = true;
-                    if self.safety_level == SafetyLevel::Verified {
+                    if !self.proven_predicates.contains(&expr) {
+                        self.clears_no_trap = true;
+                        if self.safety_level == SafetyLevel::Verified {
+                            self.emit_error(
+                                expr,
+                                diag_code::UNPROVEN_PREDICATE,
+                                "verified function `decreases` termination measure cannot be statically proven",
+                            );
+                        }
+                    }
+                    return WalkResult::empty();
+                }
+
+                if role == Some(PredicateRole::Invariant) {
+                    if self.proven_predicates.contains(&expr) {
+                        self.flow_elisions.set(expr.0);
+                        refine_env_with_expr(self.pt.fcu, self.body, env, condition, true);
+                        return WalkResult::empty();
+                    }
+                    let eval = eval_bool_predicate(self.pt.fcu, self.body, env, condition);
+                    if eval == Some(false) {
                         self.emit_error(
                             expr,
                             diag_code::UNPROVEN_PREDICATE,
-                            "verified function `decreases` termination measure cannot be statically proven",
+                            "loop `invariant` predicate statically evaluates to false",
+                        );
+                    } else if self.safety_level == SafetyLevel::Verified {
+                        self.emit_error(
+                            expr,
+                            diag_code::UNPROVEN_PREDICATE,
+                            "verified function loop `invariant` cannot be statically proven inductively",
                         );
                     }
-                    return TextOriginSet::default();
+                    self.clears_no_trap = true;
+                    return WalkResult::empty();
                 }
-                let eval = self.eval_scalar(env, condition);
+
+                let eval = eval_bool_predicate(self.pt.fcu, self.body, env, condition);
                 match (kind, role) {
                     (PredicateKind::Require, _) | (_, Some(PredicateRole::Assume)) => {
-                        self.refine_env_with_condition(env, condition, true);
-                        if eval == ScalarVal::Bool(true) {
+                        refine_env_with_expr(self.pt.fcu, self.body, env, condition, true);
+                        if eval == Some(true) {
                             self.flow_elisions.set(expr.0);
                         } else if role == Some(PredicateRole::Assume) {
                             if self.has_unproven_assume.is_none() {
@@ -991,11 +1846,11 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         }
                     }
                     (PredicateKind::Check | PredicateKind::Ensure, _) => match eval {
-                        ScalarVal::Bool(true) => {
-                            // Statically proven predicate -> record in `flow_elisions`!
+                        Some(true) => {
                             self.flow_elisions.set(expr.0);
+                            refine_env_with_expr(self.pt.fcu, self.body, env, condition, true);
                         }
-                        ScalarVal::Bool(false) => {
+                        Some(false) => {
                             self.emit_error(
                                 expr,
                                 diag_code::UNPROVEN_PREDICATE,
@@ -1003,7 +1858,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                             );
                             self.clears_no_trap = true;
                         }
-                        _ => {
+                        None => {
                             self.clears_no_trap = true;
                             if self.safety_level == SafetyLevel::Verified {
                                 self.emit_error(
@@ -1015,61 +1870,119 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         }
                     },
                 }
-                TextOriginSet::default()
+                WalkResult::empty()
             }
 
             ExprView::IntBinary { op, left, right } => {
                 self.walk_expr(env, left);
                 self.walk_expr(env, right);
-                if matches!(
-                    op,
-                    IntegerOp::DivideTrunc
-                        | IntegerOp::RemainderTrunc
-                        | IntegerOp::WrappingDivideTrunc
-                ) {
-                    match self.eval_scalar(env, right) {
-                        ScalarVal::Int(0) | ScalarVal::Uint(0) => {
+                if !self.in_probe
+                    && !env.is_unreachable()
+                    && matches!(
+                        op,
+                        IntegerOp::DivideTrunc
+                            | IntegerOp::RemainderTrunc
+                            | IntegerOp::WrappingDivideTrunc
+                    )
+                {
+                    let rv = eval_expr_arith(
+                        self.pt.fcu,
+                        self.body,
+                        env,
+                        right,
+                        EvalMode::RuntimeChecked,
+                    );
+                    if rv.interval.as_exact() == Some(0) {
+                        self.emit_error(
+                            expr,
+                            diag_code::UNPROVEN_DIV_BY_ZERO,
+                            "integer division or remainder by constant zero",
+                        );
+                        self.clears_no_trap = true;
+                    } else if rv.is_nonzero || rv.interval.is_proven_nonzero() {
+                        self.flow_elisions.set(expr.0);
+                    } else {
+                        self.clears_no_trap = true;
+                        if self.safety_level == SafetyLevel::Verified {
                             self.emit_error(
                                 expr,
                                 diag_code::UNPROVEN_DIV_BY_ZERO,
-                                "integer division or remainder by constant zero",
+                                "verified function integer division or remainder requires a statically proven non-zero divisor",
                             );
-                            self.clears_no_trap = true;
-                        }
-                        ScalarVal::Int(_) | ScalarVal::Uint(_) | ScalarVal::NonZero => {
-                            // Divisor proven non-zero -> elide runtime div-zero trap check!
-                            self.flow_elisions.set(expr.0);
-                        }
-                        _ => {
-                            self.clears_no_trap = true;
-                            if self.safety_level == SafetyLevel::Verified {
-                                self.emit_error(
-                                    expr,
-                                    diag_code::UNPROVEN_DIV_BY_ZERO,
-                                    "verified function integer division or remainder requires a statically proven non-zero divisor",
-                                );
-                            }
                         }
                     }
                 }
-                TextOriginSet::default()
+                WalkResult {
+                    text: TextOriginSet::default(),
+                    arith: eval_expr_arith(
+                        self.pt.fcu,
+                        self.body,
+                        env,
+                        expr,
+                        EvalMode::RuntimeChecked,
+                    ),
+                }
+            }
+
+            ExprView::IntNeg(inner) => {
+                self.walk_expr(env, inner);
+                WalkResult {
+                    text: TextOriginSet::default(),
+                    arith: eval_expr_arith(
+                        self.pt.fcu,
+                        self.body,
+                        env,
+                        expr,
+                        EvalMode::RuntimeChecked,
+                    ),
+                }
+            }
+
+            ExprView::Not(inner) => {
+                self.walk_expr(env, inner);
+                WalkResult {
+                    text: TextOriginSet::default(),
+                    arith: eval_expr_arith(
+                        self.pt.fcu,
+                        self.body,
+                        env,
+                        expr,
+                        EvalMode::RuntimeChecked,
+                    ),
+                }
+            }
+
+            ExprView::UnaryConv { operand, .. } => {
+                let inner = self.walk_expr(env, operand);
+                WalkResult {
+                    text: inner.text,
+                    arith: eval_expr_arith(
+                        self.pt.fcu,
+                        self.body,
+                        env,
+                        expr,
+                        EvalMode::RuntimeChecked,
+                    ),
+                }
             }
 
             ExprView::BitIndex(val, idx) => {
                 self.walk_expr(env, val);
                 self.walk_expr(env, idx);
-                let width = match self.pt.fcu.pool.view(self.body.ty(val).core) {
-                    TermData::Primitive(Primitive::BitVec(w)) => Some(w),
-                    _ => None,
-                };
-                match (width, self.eval_scalar(env, idx)) {
-                    (Some(w), ScalarVal::Int(i)) if i >= 0 && (i as u64) < (w as u64) => {
+                if !self.in_probe && !env.is_unreachable() {
+                    let width = match self.pt.fcu.pool.view(self.body.ty(val).core) {
+                        TermData::Primitive(Primitive::BitVec(w)) => Some(w),
+                        _ => None,
+                    };
+                    let idx_val =
+                        eval_expr_arith(self.pt.fcu, self.body, env, idx, EvalMode::RuntimeChecked);
+                    let in_bounds = width.is_some_and(|w| {
+                        idx_val.interval.lo >= Bound::Finite(0)
+                            && idx_val.interval.hi < Bound::Finite(w as i128)
+                    });
+                    if in_bounds {
                         self.flow_elisions.set(expr.0);
-                    }
-                    (Some(w), ScalarVal::Uint(u)) if u < (w as u64) => {
-                        self.flow_elisions.set(expr.0);
-                    }
-                    _ => {
+                    } else {
                         self.clears_no_trap = true;
                         if self.safety_level == SafetyLevel::Verified {
                             self.emit_error(
@@ -1080,17 +1993,64 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         }
                     }
                 }
-                TextOriginSet::default()
+                WalkResult::empty()
             }
 
             ExprView::BitSlice { value, start, end } => {
                 self.walk_expr(env, value);
-                let width = match self.pt.fcu.pool.view(self.body.ty(value).core) {
-                    TermData::Primitive(Primitive::BitVec(w)) => Some(w),
-                    _ => None,
-                };
-                if let Some(w) = width {
-                    if start <= end && end <= w {
+                if !self.in_probe && !env.is_unreachable() {
+                    let width = match self.pt.fcu.pool.view(self.body.ty(value).core) {
+                        TermData::Primitive(Primitive::BitVec(w)) => Some(w),
+                        _ => None,
+                    };
+                    if let Some(w) = width {
+                        if start <= end && end <= w {
+                            self.flow_elisions.set(expr.0);
+                        } else {
+                            self.clears_no_trap = true;
+                            if self.safety_level == SafetyLevel::Verified {
+                                self.emit_error(
+                                    expr,
+                                    diag_code::UNPROVEN_PREDICATE,
+                                    "verified function bit-vector slice bounds are out of range",
+                                );
+                            }
+                        }
+                    }
+                }
+                WalkResult::empty()
+            }
+
+            ExprView::BitWindow { value, start, end } => {
+                self.walk_expr(env, value);
+                self.walk_expr(env, start);
+                self.walk_expr(env, end);
+                if !self.in_probe && !env.is_unreachable() {
+                    let width = match self.pt.fcu.pool.view(self.body.ty(value).core) {
+                        TermData::Primitive(Primitive::BitVec(w)) => Some(w),
+                        _ => None,
+                    };
+                    let sv = eval_expr_arith(
+                        self.pt.fcu,
+                        self.body,
+                        env,
+                        start,
+                        EvalMode::RuntimeChecked,
+                    );
+                    let ev =
+                        eval_expr_arith(self.pt.fcu, self.body, env, end, EvalMode::RuntimeChecked);
+                    let start_le_end = match (&sv.lin, &ev.lin) {
+                        (Some(ls), Some(le)) => ls
+                            .sub(le)
+                            .is_some_and(|d| env.prove_lin_le_zero(&d) == Some(true)),
+                        _ => sv.interval.hi <= ev.interval.lo,
+                    };
+                    let in_bounds = width.is_some_and(|w| {
+                        sv.interval.lo >= Bound::Finite(0)
+                            && start_le_end
+                            && ev.interval.hi <= Bound::Finite(w as i128)
+                    });
+                    if in_bounds {
                         self.flow_elisions.set(expr.0);
                     } else {
                         self.clears_no_trap = true;
@@ -1098,39 +2058,26 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                             self.emit_error(
                                 expr,
                                 diag_code::UNPROVEN_PREDICATE,
-                                "verified function bit-vector slice bounds are out of range",
+                                "verified function dynamic bit-vector window bounds cannot be statically proven",
                             );
                         }
                     }
                 }
-                TextOriginSet::default()
-            }
-
-            ExprView::BitWindow { value, start, end } => {
-                self.walk_expr(env, value);
-                self.walk_expr(env, start);
-                self.walk_expr(env, end);
-                self.clears_no_trap = true;
-                if self.safety_level == SafetyLevel::Verified {
-                    self.emit_error(
-                        expr,
-                        diag_code::UNPROVEN_PREDICATE,
-                        "verified function dynamic bit-vector window bounds cannot be statically proven",
-                    );
-                }
-                TextOriginSet::default()
+                WalkResult::empty()
             }
 
             ExprView::CompileError(msg) => {
                 self.walk_expr(env, msg);
-                self.clears_no_trap = true;
-                TextOriginSet::default()
+                if !self.in_probe {
+                    self.clears_no_trap = true;
+                }
+                WalkResult::empty()
             }
 
             ExprView::TextQuery { subject, .. } => {
-                let origin = self.walk_expr(env, subject);
+                let res = self.walk_expr(env, subject);
                 if self.text_active {
-                    for &p in &origin.params {
+                    for &p in &res.text.params {
                         let entry = TextRegionEntry {
                             kind: TextRegionKind::DerivedFromParam,
                             source_slot: p,
@@ -1141,7 +2088,10 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         }
                     }
                 }
-                origin
+                WalkResult {
+                    text: res.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::Call {
@@ -1150,21 +2100,26 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 env_arguments,
                 ..
             } => {
-                // Soundness (`SND-05-01` / `DIV-05-02`): direct self-recursion is conservatively
-                // non-terminating regardless of unproven syntactic `decreases` clauses.
-                if extract_direct_callee_decl(self.body, callee) == Some(self.body.header.decl) {
-                    self.has_self_recursion = true;
-                }
+                let is_self_call =
+                    extract_direct_callee_decl(self.body, callee) == Some(self.body.header.decl);
                 self.walk_expr(env, callee);
                 let mut arg_origins = TextOriginSet::default();
+                let mut arg_exprs = Vec::with_capacity(arguments.len());
                 for arg in arguments.iter() {
                     let o = self.walk_expr(env, arg.value);
-                    arg_origins.join(&o);
+                    arg_origins.join(&o.text);
+                    arg_exprs.push(arg.value);
                 }
                 for e in env_arguments.iter() {
                     self.walk_expr(env, e);
                 }
-                if self.text_active && type_contains_str(self.pt.fcu, self.body.ty(expr).core) {
+                if is_self_call {
+                    self.check_direct_self_call(env, &arg_exprs);
+                }
+                self.havoc_address_taken(env);
+                let text = if self.text_active
+                    && type_contains_str(self.pt.fcu, self.body.ty(expr).core)
+                {
                     if arg_origins.is_empty() {
                         TextOriginSet::owned_heap()
                     } else {
@@ -1172,20 +2127,31 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     }
                 } else {
                     TextOriginSet::default()
+                };
+                WalkResult {
+                    text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
                 }
             }
 
             ExprView::CallSimple { callee, arguments } => {
-                if extract_direct_callee_decl(self.body, callee) == Some(self.body.header.decl) {
-                    self.has_self_recursion = true;
-                }
+                let is_self_call =
+                    extract_direct_callee_decl(self.body, callee) == Some(self.body.header.decl);
                 self.walk_expr(env, callee);
                 let mut arg_origins = TextOriginSet::default();
+                let mut arg_exprs = Vec::with_capacity(arguments.len());
                 for arg in arguments.iter() {
                     let o = self.walk_expr(env, arg);
-                    arg_origins.join(&o);
+                    arg_origins.join(&o.text);
+                    arg_exprs.push(arg);
                 }
-                if self.text_active && type_contains_str(self.pt.fcu, self.body.ty(expr).core) {
+                if is_self_call {
+                    self.check_direct_self_call(env, &arg_exprs);
+                }
+                self.havoc_address_taken(env);
+                let text = if self.text_active
+                    && type_contains_str(self.pt.fcu, self.body.ty(expr).core)
+                {
                     if arg_origins.is_empty() {
                         TextOriginSet::owned_heap()
                     } else {
@@ -1193,6 +2159,10 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     }
                 } else {
                     TextOriginSet::default()
+                };
+                WalkResult {
+                    text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
                 }
             }
 
@@ -1200,7 +2170,11 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 for inp in inputs.iter() {
                     self.walk_expr(env, inp);
                 }
-                TextOriginSet::default()
+                self.havoc_address_taken(env);
+                WalkResult {
+                    text: TextOriginSet::default(),
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::DynCall {
@@ -1212,28 +2186,37 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 for arg in arguments.iter() {
                     self.walk_expr(env, arg.value);
                 }
-                TextOriginSet::default()
+                self.havoc_address_taken(env);
+                WalkResult {
+                    text: TextOriginSet::default(),
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::StaticAddress(decl) => {
-                if self.pt.fcu.decls.is_static_volatile(decl)
-                    || self
-                        .pt
-                        .fcu
-                        .decls
-                        .statics
-                        .get(decl.0)
-                        .is_some_and(|st| type_contains_volatile(self.pt.fcu, st.ty, 0))
+                if !self.in_probe
+                    && (self.pt.fcu.decls.is_static_volatile(decl)
+                        || self
+                            .pt
+                            .fcu
+                            .decls
+                            .statics
+                            .get(decl.0)
+                            .is_some_and(|st| type_contains_volatile(self.pt.fcu, st.ty, 0)))
                 {
                     self.has_volatile_access = true;
                 }
-                TextOriginSet::default()
+                WalkResult::empty()
             }
 
             ExprView::ReadPtr(e) => {
                 self.check_volatile_ptr_expr(e);
                 self.check_volatile_whole_expr(expr);
-                self.walk_expr(env, e)
+                let r = self.walk_expr(env, e);
+                WalkResult {
+                    text: r.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::Field {
@@ -1242,13 +2225,18 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 index,
             } => {
                 self.check_volatile_field_access(e, declaration, index, expr);
-                if e.is_some()
+                if !self.in_probe
+                    && e.is_some()
                     && e.index() < self.body.node_count()
                     && is_nominal_volatile_ty(self.pt.fcu, self.body.ty(e).core)
                 {
                     self.has_volatile_access = true;
                 }
-                self.walk_expr(env, e)
+                let r = self.walk_expr(env, e);
+                WalkResult {
+                    text: r.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::PtrField {
@@ -1257,17 +2245,29 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 index,
             } => {
                 self.check_volatile_field_access(e, declaration, index, expr);
-                self.walk_expr(env, e)
+                let r = self.walk_expr(env, e);
+                WalkResult {
+                    text: r.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::NamedField { value: e, name } => {
                 self.check_volatile_named_field_access(e, name, expr);
-                self.walk_expr(env, e)
+                let r = self.walk_expr(env, e);
+                WalkResult {
+                    text: r.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::AnonField { value: e, .. } | ExprView::PtrAnonField { pointer: e, .. } => {
                 self.check_volatile_whole_expr(expr);
-                self.walk_expr(env, e)
+                let r = self.walk_expr(env, e);
+                WalkResult {
+                    text: r.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::Discard(e)
@@ -1276,56 +2276,122 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             | ExprView::EffectResume(e)
             | ExprView::EffectRun { computation: e, .. }
             | ExprView::EffectComputation { body: e, .. }
-            | ExprView::IntNeg(e)
             | ExprView::FloatNeg(e)
-            | ExprView::Not(e)
-            | ExprView::UnaryConv { operand: e, .. }
             | ExprView::AddressOf(e)
             | ExprView::AssertReachability { value: e, .. }
-            | ExprView::DynCast { value: e, .. } => self.walk_expr(env, e),
+            | ExprView::DynCast { value: e, .. }
+            | ExprView::ConstAddress { value: e, .. }
+            | ExprView::EmitDiagnostic(e) => {
+                let r = self.walk_expr(env, e);
+                WalkResult {
+                    text: r.text,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
+            }
 
             ExprView::WritePtr { pointer, value } => {
                 self.check_volatile_ptr_expr(pointer);
                 self.check_volatile_whole_expr(value);
                 self.walk_expr(env, pointer);
                 self.walk_expr(env, value);
-                TextOriginSet::default()
+                self.havoc_address_taken(env);
+                WalkResult::empty()
             }
 
-            ExprView::FloatBinary {
-                left: pointer,
-                right: value,
-                ..
+            ExprView::And(left, right) => {
+                self.walk_expr(env, left);
+                let mut r_env = env.clone();
+                refine_env_with_expr(self.pt.fcu, self.body, &mut r_env, left, true);
+                self.walk_expr(&mut r_env, right);
+                WalkResult {
+                    text: TextOriginSet::default(),
+                    arith: eval_expr_arith(
+                        self.pt.fcu,
+                        self.body,
+                        env,
+                        expr,
+                        EvalMode::RuntimeChecked,
+                    ),
+                }
             }
-            | ExprView::ScalarEq(pointer, value)
-            | ExprView::TemplateEq(pointer, value)
-            | ExprView::ScalarLe(pointer, value)
-            | ExprView::ScalarLt(pointer, value)
-            | ExprView::ScalarGt(pointer, value)
-            | ExprView::ScalarGe(pointer, value)
-            | ExprView::BitEq(pointer, value)
-            | ExprView::And(pointer, value)
-            | ExprView::Or(pointer, value)
-            | ExprView::BitConcat(pointer, value) => {
-                self.walk_expr(env, pointer);
-                self.walk_expr(env, value);
-                TextOriginSet::default()
+
+            ExprView::Or(left, right) => {
+                self.walk_expr(env, left);
+                let mut r_env = env.clone();
+                refine_env_with_expr(self.pt.fcu, self.body, &mut r_env, left, false);
+                self.walk_expr(&mut r_env, right);
+                WalkResult {
+                    text: TextOriginSet::default(),
+                    arith: eval_expr_arith(
+                        self.pt.fcu,
+                        self.body,
+                        env,
+                        expr,
+                        EvalMode::RuntimeChecked,
+                    ),
+                }
+            }
+
+            ExprView::ScalarEq(left, right)
+            | ExprView::ScalarLe(left, right)
+            | ExprView::ScalarLt(left, right)
+            | ExprView::ScalarGt(left, right)
+            | ExprView::ScalarGe(left, right) => {
+                self.walk_expr(env, left);
+                self.walk_expr(env, right);
+                WalkResult {
+                    text: TextOriginSet::default(),
+                    arith: eval_expr_arith(
+                        self.pt.fcu,
+                        self.body,
+                        env,
+                        expr,
+                        EvalMode::RuntimeChecked,
+                    ),
+                }
+            }
+
+            ExprView::FloatBinary { left, right, .. }
+            | ExprView::TemplateEq(left, right)
+            | ExprView::BitEq(left, right)
+            | ExprView::BitConcat(left, right) => {
+                self.walk_expr(env, left);
+                self.walk_expr(env, right);
+                WalkResult {
+                    text: TextOriginSet::default(),
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::Tuple(items)
             | ExprView::Array(items)
             | ExprView::AnonRecord(items)
             | ExprView::Record { fields: items, .. }
-            | ExprView::Variant { fields: items, .. }
-            | ExprView::EffectRequest {
+            | ExprView::Variant { fields: items, .. } => {
+                let mut res = TextOriginSet::default();
+                for it in items.iter() {
+                    let o = self.walk_expr(env, it);
+                    res.join(&o.text);
+                }
+                WalkResult {
+                    text: res,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
+            }
+
+            ExprView::EffectRequest {
                 arguments: items, ..
             } => {
                 let mut res = TextOriginSet::default();
                 for it in items.iter() {
                     let o = self.walk_expr(env, it);
-                    res.join(&o);
+                    res.join(&o.text);
                 }
-                res
+                self.havoc_address_taken(env);
+                WalkResult {
+                    text: res,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::EffectHandle {
@@ -1333,7 +2399,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 handlers,
                 ..
             } => {
-                let mut res = self.walk_expr(env, computation);
+                let mut res = self.walk_expr(env, computation).text;
                 for h in handlers.iter() {
                     for arm in h.arms() {
                         let mut arm_env = env.clone();
@@ -1341,19 +2407,28 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                             self.walk_expr(&mut arm_env, arm.guard);
                         }
                         let o = self.walk_expr(&mut arm_env, arm.body);
-                        res.join(&o);
+                        res.join(&o.text);
                     }
                 }
-                res
+                self.havoc_address_taken(env);
+                WalkResult {
+                    text: res,
+                    arith: ArithVal::unknown_with_domain(expr_dom),
+                }
             }
 
             ExprView::Closure { body, captures, .. } => {
                 for cap in captures.iter() {
                     self.walk_expr(env, cap.initializer);
                 }
-                let mut closure_env = FactEnv::default();
+                let mut closure_env = ArithEnv::new();
+                for (i, meta) in self.body.locals.iter().enumerate() {
+                    if let Some(dom) = primitive_int_domain(self.pt.fcu, meta.ty.core) {
+                        closure_env.seed_local_type(LocalIdx::new(i as u32), dom);
+                    }
+                }
                 self.walk_expr(&mut closure_env, body);
-                TextOriginSet::default()
+                WalkResult::empty()
             }
 
             ExprView::LetPattern {
@@ -1367,21 +2442,24 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     self.walk_expr(env, guard);
                 }
                 if otherwise.is_some() {
-                    self.walk_expr(env, otherwise);
+                    let mut oth_env = env.clone();
+                    self.walk_expr(&mut oth_env, otherwise);
                 }
-                TextOriginSet::default()
+                WalkResult::empty()
             }
 
             ExprView::AssignPlace { place, value } => {
                 self.check_volatile_place(&place, value);
                 self.walk_expr(env, value);
-                TextOriginSet::default()
+                env.havoc_local(place.root);
+                WalkResult::empty()
             }
 
             ExprView::BitAssign { place, value, .. } | ExprView::BitUpdate { place, value, .. } => {
                 self.check_volatile_place(&place, value);
                 self.walk_expr(env, value);
-                TextOriginSet::default()
+                env.havoc_local(place.root);
+                WalkResult::empty()
             }
 
             ExprView::BitWritePtr { pointer, value, .. } => {
@@ -1389,15 +2467,90 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 self.check_volatile_whole_expr(value);
                 self.walk_expr(env, pointer);
                 self.walk_expr(env, value);
-                TextOriginSet::default()
+                self.havoc_address_taken(env);
+                WalkResult::empty()
             }
 
-            _ => TextOriginSet::default(),
+            ExprView::Object(entries) => {
+                for ent in entries.iter() {
+                    self.walk_expr(env, ent.value);
+                }
+                WalkResult::empty()
+            }
+
+            // ── Leaf literals, type/comptime/reflection/spec/CMTT nodes (explicit exhaustive) ──
+            ExprView::Unit
+            | ExprView::LitChar(_)
+            | ExprView::LitF16(_)
+            | ExprView::LitBf16(_)
+            | ExprView::LitF32(_)
+            | ExprView::LitF64(_)
+            | ExprView::LitSym(_)
+            | ExprView::LitTerm(_)
+            | ExprView::LitPendingNum { .. }
+            | ExprView::Function(_)
+            | ExprView::TypeValue(_)
+            | ExprView::ComptimeValue(_)
+            | ExprView::StagedValue(_)
+            | ExprView::OptionalAbsent
+            | ExprView::TypeList(_)
+            | ExprView::VariantUnit { .. }
+            | ExprView::FunctionInstance { .. }
+            | ExprView::TraitMethod { .. }
+            | ExprView::AssociatedValue { .. }
+            | ExprView::ComptimeFnInstance { .. }
+            | ExprView::PlannedFnInstance { .. }
+            | ExprView::BuildMetadata { .. }
+            | ExprView::TypeUnary { .. }
+            | ExprView::TraitObjectType { .. }
+            | ExprView::ClosureType { .. }
+            | ExprView::FunctionType { .. }
+            | ExprView::FunctionResultType { .. }
+            | ExprView::NominalType { .. }
+            | ExprView::WithTypeInputs { .. }
+            | ExprView::CheckTypeAlias { .. }
+            | ExprView::NormalFormType { .. }
+            | ExprView::ApplyNormalForm { .. }
+            | ExprView::TypeEqual(_, _)
+            | ExprView::ReflectUnary { .. }
+            | ExprView::ImplicitQuery { .. }
+            | ExprView::EnumStructure { .. }
+            | ExprView::TypeKind { .. }
+            | ExprView::TypeQualified { .. }
+            | ExprView::TypeLayout { .. }
+            | ExprView::ObjectEdit { .. }
+            | ExprView::ObjectQuery { .. }
+            | ExprView::TypeListIndex(_, _)
+            | ExprView::ListConcat(_, _)
+            | ExprView::TupleAppend { .. }
+            | ExprView::TypeHasField { .. }
+            | ExprView::TypeFieldType { .. }
+            | ExprView::StructFieldType { .. }
+            | ExprView::FieldPtr { .. }
+            | ExprView::FieldValue { .. }
+            | ExprView::ConstructStruct { .. }
+            | ExprView::ConstructEnum { .. }
+            | ExprView::VariantFieldType { .. }
+            | ExprView::ComptimeFieldEntry { .. }
+            | ExprView::EnumVariantFieldPtr { .. }
+            | ExprView::BuildNominal { .. }
+            | ExprView::PublishLocalDef { .. }
+            | ExprView::MemoryViewRoot(_)
+            | ExprView::MemoryViewEmpty
+            | ExprView::MemSpecUnary { .. }
+            | ExprView::MemRefCellView { .. }
+            | ExprView::MemViewUnion(_)
+            | ExprView::MemEffectAtomic { .. }
+            | ExprView::MemEffectJoin(_, _)
+            | ExprView::MemSeparated(_, _)
+            | ExprView::QuoteExpr { .. }
+            | ExprView::SpliceExpr { .. }
+            | ExprView::Unknown(_, _) => WalkResult::empty(),
         }
     }
 
     fn check_text_return(&mut self, origin: &TextOriginSet, ret_expr: ExprId) {
-        if !self.text_active {
+        if !self.text_active || self.in_probe {
             return;
         }
         if let Some(local) = origin.local_buffer {
@@ -1497,6 +2650,34 @@ pub fn verify_flow_and_certify_summary(
         }
     }
 
+    // Pre-scan body for address-taken locals and locally defined locals.
+    let mut body_modified = FxHashSet::default();
+    let mut address_taken_locals = FxHashSet::default();
+    let mut body_defined_locals = FxHashSet::default();
+    if body.root.is_some() {
+        scan_expr_locals(
+            body,
+            body.root,
+            &mut body_modified,
+            &mut address_taken_locals,
+            &mut body_defined_locals,
+        );
+    }
+
+    // 2. Seed `ArithEnv` from primitive integer type domains (giving `u8..u128`/`usize >= 0`
+    //    and exact machine bounds for overflow-free proofs) and `requires` preconditions.
+    let mut env = ArithEnv::new();
+    for (idx, meta) in body.locals.iter().enumerate() {
+        if let Some(dom) = primitive_int_domain(pt.fcu, meta.ty.core) {
+            env.seed_local_type(LocalIdx::new(idx as u32), dom);
+        }
+    }
+
+    // Parse function-level `decreases` measures (for direct self-recursion termination).
+    let dec_clauses: Vec<ExprId> = body.contracts.decreases_slice(body.extra).iter().collect();
+    let mut self_dec_param_measures: Option<Vec<LinExpr>> = None;
+    let mut self_dec_entry_measures: Option<Vec<LinExpr>> = None;
+
     let mut checker = FlowBehaviorChecker {
         pt,
         unit,
@@ -1507,6 +2688,7 @@ pub fn verify_flow_and_certify_summary(
         flow_elisions: FlowElisionBitset::new(),
         has_unbounded_loop: false,
         has_self_recursion: false,
+        has_unproven_self_recursion: false,
         has_volatile_access: false,
         saw_unsafe_scope: false,
         clears_no_trap: false,
@@ -1515,10 +2697,16 @@ pub fn verify_flow_and_certify_summary(
         text_active,
         text_origins,
         text_regions: mem.callee_text_regions.clone(),
+        address_taken_locals,
+        loop_stack: Vec::new(),
+        return_paths: Vec::new(),
+        proven_predicates: FxHashSet::default(),
+        in_probe: false,
+        loop_depth: 0,
+        self_dec_param_measures: None,
+        self_dec_entry_measures: None,
     };
 
-    // 2. Seed `FactEnv` from preconditions and walk `body.root`.
-    let mut env = FactEnv::default();
     let preconds: Vec<ExprId> = body
         .contracts
         .preconditions_slice(body.extra)
@@ -1526,15 +2714,64 @@ pub fn verify_flow_and_certify_summary(
         .collect();
     for pre in preconds {
         checker.walk_expr(&mut env, pre);
-        checker.refine_env_with_condition(&mut env, pre, true);
+        refine_env_with_expr(checker.pt.fcu, body, &mut env, pre, true);
     }
+
+    // Prepare function-level `decreases` measures and immutable parameter snapshots after `requires`.
+    if !dec_clauses.is_empty() {
+        let mut disallowed = checker.address_taken_locals.clone();
+        // Function-level `decreases` may only reference parameter locals `0..param_count`.
+        for idx in param_count..body.locals.len() {
+            disallowed.insert(LocalIdx::new(idx as u32));
+        }
+        let mut all_measures = Vec::new();
+        let mut all_valid = true;
+        for &dec in &dec_clauses {
+            if let Some(ms) =
+                extract_decreases_measures(checker.pt.fcu, body, &env, dec, &disallowed)
+            {
+                all_measures.extend(ms);
+            } else {
+                all_valid = false;
+                break;
+            }
+        }
+        if all_valid && !all_measures.is_empty() {
+            let mut rename: FxHashMap<LocalIdx, LocalIdx> = FxHashMap::default();
+            for m in &all_measures {
+                for loc in m.used_locals() {
+                    if !rename.contains_key(&loc) {
+                        let snap = LocalIdx(PARAM_SNAP_BASE + loc.0);
+                        env.bind_snapshot(snap, loc);
+                        rename.insert(loc, snap);
+                    }
+                }
+            }
+            let entry_ms: Option<Vec<LinExpr>> = all_measures
+                .iter()
+                .map(|m| m.rename_locals(&rename))
+                .collect();
+            if let Some(entry_ms) = entry_ms {
+                self_dec_param_measures = Some(all_measures);
+                self_dec_entry_measures = Some(entry_ms);
+            }
+        }
+    }
+    checker.self_dec_param_measures = self_dec_param_measures;
+    checker.self_dec_entry_measures = self_dec_entry_measures;
+
+    let entry_env_for_dec = env.clone();
 
     if body.root.is_some() {
-        let tail_text = checker.walk_expr(&mut env, body.root);
-        checker.check_text_return(&tail_text, body.root);
+        let tail_res = checker.walk_expr(&mut env, body.root);
+        checker.check_text_return(&tail_res.text, body.root);
+        if !env.is_unreachable() {
+            checker.return_paths.push((env.clone(), tail_res.arith));
+        }
     }
 
-    // Check postconditions (`ensures`) with final `env`.
+    // Check postconditions (`ensures`) across EVERY reachable return path, binding any
+    // named return-value local (`-> result: T`) to each return path's abstract value.
     let postconds: Vec<ExprId> = body
         .contracts
         .postconditions_slice(body.extra)
@@ -1542,34 +2779,88 @@ pub fn verify_flow_and_certify_summary(
         .collect();
     for post in postconds {
         checker.walk_expr(&mut env, post);
-        match checker.eval_scalar(&env, post) {
-            ScalarVal::Bool(true) => {}
-            ScalarVal::Bool(false) => {
+
+        // Identify any return-value binding local referenced in `post`:
+        // either `body.header.result_local` or an immutable non-param local allocated for
+        // `ensures` (never defined in `body.root`).
+        let mut post_locals = FxHashSet::default();
+        collect_referenced_locals(body, post, &mut post_locals);
+        let mut ret_bind_locals: Vec<LocalIdx> = Vec::new();
+        for loc in post_locals {
+            let is_header_ret =
+                body.header.result_local.is_some() && loc == body.header.result_local;
+            let is_ensures_ret = loc.index() >= param_count
+                && loc.index() < body.locals.len()
+                && !body_defined_locals.contains(&loc)
+                && !body.locals[loc.index()].flags.contains(LocalFlags::MUTABLE);
+            if is_header_ret || is_ensures_ret {
+                ret_bind_locals.push(loc);
+            }
+        }
+
+        let mut any_false = false;
+        let mut all_true = true;
+        if checker.return_paths.is_empty() {
+            // Unreachable exit (e.g., diverges or always traps): check against `env`.
+            match eval_bool_predicate(checker.pt.fcu, body, &env, post) {
+                Some(true) => {}
+                Some(false) => {
+                    any_false = true;
+                    all_true = false;
+                }
+                None => all_true = false,
+            }
+        } else {
+            for (ret_env, ret_val) in &checker.return_paths {
+                let mut path_env = ret_env.clone();
+                for &rloc in &ret_bind_locals {
+                    path_env.assign_val(rloc, ret_val);
+                }
+                match eval_bool_predicate(checker.pt.fcu, body, &path_env, post) {
+                    Some(true) => {}
+                    Some(false) => {
+                        any_false = true;
+                        all_true = false;
+                    }
+                    None => all_true = false,
+                }
+            }
+        }
+
+        if any_false {
+            checker.emit_error(
+                post,
+                diag_code::UNPROVEN_PREDICATE,
+                "postcondition (`ensures`) statically evaluates to false",
+            );
+            checker.clears_no_trap = true;
+        } else if !all_true {
+            checker.clears_no_trap = true;
+            if safety_level == SafetyLevel::Verified {
                 checker.emit_error(
                     post,
                     diag_code::UNPROVEN_PREDICATE,
-                    "postcondition (`ensures`) statically evaluates to false",
+                    "verified function postcondition (`ensures`) cannot be statically proven",
                 );
-                checker.clears_no_trap = true;
-            }
-            _ => {
-                checker.clears_no_trap = true;
-                if safety_level == SafetyLevel::Verified {
-                    checker.emit_error(
-                        post,
-                        diag_code::UNPROVEN_PREDICATE,
-                        "verified function postcondition (`ensures`) cannot be statically proven",
-                    );
-                }
             }
         }
     }
 
     // Check function-level `decreases` termination clauses.
-    let dec_clauses: Vec<ExprId> = body.contracts.decreases_slice(body.extra).iter().collect();
+    let self_dec_proven = if dec_clauses.is_empty() {
+        !checker.has_self_recursion
+    } else if checker.has_self_recursion {
+        !checker.has_unproven_self_recursion && checker.self_dec_entry_measures.is_some()
+    } else {
+        // Non-recursive function with `decreases`: proven iff measure is valid and non-negative at entry.
+        checker
+            .self_dec_entry_measures
+            .as_ref()
+            .is_some_and(|ms| prove_measures_well_founded(&entry_env_for_dec, ms))
+    };
     for dec in dec_clauses {
         checker.walk_expr(&mut env, dec);
-        if safety_level == SafetyLevel::Verified {
+        if !self_dec_proven && safety_level == SafetyLevel::Verified {
             checker.emit_error(
                 dec,
                 diag_code::UNPROVEN_PREDICATE,
@@ -1605,12 +2896,14 @@ pub fn verify_flow_and_certify_summary(
         plan_root_cleanup(checker.pt.fcu, body, row, &mut affine, &mem);
     }
     let in_cyclic_scc = checker.oracle.is_in_cyclic_scc();
-    let (stack_bytes, stack_bound_kind) = if in_cyclic_scc || mem.has_dynamic_call {
-        (0, StackBoundKind::Unbounded)
-    } else {
-        stack_estimate(checker.pt, provider, body, &affine, &mem)
-            .unwrap_or((0, StackBoundKind::Unbounded))
-    };
+    let in_mutual_scc = checker.oracle.is_mutual_cyclic_scc();
+    let (stack_bytes, stack_bound_kind) =
+        if in_cyclic_scc || checker.has_self_recursion || mem.has_dynamic_call {
+            (0, StackBoundKind::Unbounded)
+        } else {
+            stack_estimate(checker.pt, provider, body, &affine, &mem)
+                .unwrap_or((0, StackBoundKind::Unbounded))
+        };
 
     // 4. Extract strictly separated `error_row` and `effect_row` (`AGENTS.md` §5).
     let (mut error_row, mut effect_row) = decl_sig
@@ -1648,9 +2941,15 @@ pub fn verify_flow_and_certify_summary(
     }
 
     // 5. Certify `VerifyFlags`, `PurityTier`, and `MemoryEffect`.
-    let terminates = !in_cyclic_scc
+    // Soundness (`SND-05-01` / `CMP-05-01`): `TERMINATES` is granted ONLY when:
+    // - not in a mutually recursive SCC (`|SCC| > 1`),
+    // - every loop has a soundly proven well-founded `decreases` measure (`!has_unbounded_loop`),
+    // - every direct self-recursive call has a soundly proven well-founded `decreases` measure
+    //   (`!has_unproven_self_recursion`), and
+    // - no called function, dynamic call, or implicit destructor clears termination.
+    let terminates = !in_mutual_scc
         && !checker.has_unbounded_loop
-        && !checker.has_self_recursion
+        && !checker.has_unproven_self_recursion
         && !mem.clears_terminates
         && !mem.has_dynamic_call
         && !affine.drop_clears_terminates;
@@ -1668,14 +2967,9 @@ pub fn verify_flow_and_certify_summary(
         purity_tier = PurityTier::P0;
     }
     if checker.has_volatile_access {
-        // Soundness (`SND-05-03` / `DIV-05-05`): volatile reads/writes have observable side effects
-        // and must synchronously downgrade `SummaryDraft.memory_effect` to `MemoryEffect::Unknown`
-        // so downstream LLVM emission never attaches `memory(none|read|argmem: ...)`.
         memory_effect = MemoryEffect::Unknown;
     }
     if !terminates && (purity_tier as u8) > (PurityTier::P4 as u8) {
-        // Soundness invariant (`04-downstream-no-package.md` §2.3): cyclic SCCs,
-        // unbounded recursion, and non-terminating loops are capped at `P4` (never `P5`).
         purity_tier = PurityTier::P4;
     }
     if !no_trap && (purity_tier as u8) > (PurityTier::P4 as u8) {
