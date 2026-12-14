@@ -4,8 +4,8 @@
 //! `VerifyFlags` Assembly (`04-downstream-no-package.md` §2.2–2.3).
 
 use body_ir::{
-    BodyFlags, BodyIrRef, ExprId, ExprView, FieldOwner, IntegerOp, LocalFlags, LocalIdx,
-    PredicateKind, PredicateRole,
+    BodyFlags, BodyIrRef, ExprId, ExprView, FieldOwner, IntegerOp, LocalFlags, LocalIdx, PatId,
+    PatView, PredicateKind, PredicateRole,
 };
 use fcu::{
     AnalUnit, ContractBoundary, DeclId, DeclSigData, DiagId, FileId, MemoryEffect, OptDeclId,
@@ -1522,6 +1522,52 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         back_edges
     }
 
+    fn walk_pattern_exprs(&mut self, env: &mut ArithEnv, pat: PatId) {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return;
+        }
+        match self.body.pat_view(pat) {
+            PatView::Guard { pattern, condition } => {
+                self.walk_pattern_exprs(env, pattern);
+                self.walk_expr(env, condition);
+            }
+            PatView::Then { first, value, next } => {
+                self.walk_pattern_exprs(env, first);
+                self.walk_expr(env, value);
+                self.walk_pattern_exprs(env, next);
+            }
+            PatView::Binding { inner, .. } | PatView::Observe { inner, .. } => {
+                if inner.is_some() {
+                    self.walk_pattern_exprs(env, inner);
+                }
+            }
+            PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
+                self.walk_pattern_exprs(env, inner);
+            }
+            PatView::Variant { fields, .. }
+            | PatView::Record { fields, .. }
+            | PatView::Tuple(fields)
+            | PatView::TypeTuple(fields)
+            | PatView::NominalType { fields, .. }
+            | PatView::NormalForm {
+                arguments: fields, ..
+            }
+            | PatView::Or(fields) => {
+                for f in fields.iter() {
+                    self.walk_pattern_exprs(env, f);
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                for (_, p) in fields.iter() {
+                    self.walk_pattern_exprs(env, p);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Soundly verify a loop's invariants (Houdini inductive subset) and well-founded `decreases`
     /// termination measure, then perform the single real walk over `loop_body`.
     fn verify_loop(
@@ -1958,8 +2004,8 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             } => {
                 self.walk_expr(env, value);
                 let arms: Vec<_> = ExprView::match_arms(arms_raw).collect();
-                let base = env.clone();
-                let base_text = if self.text_active {
+                let mut fallthrough_env = env.clone();
+                let mut fallthrough_text = if self.text_active {
                     self.text_origins.clone()
                 } else {
                     Vec::new()
@@ -1969,13 +2015,65 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 let mut merged_text_slots: Option<Vec<TextOriginSet>> = None;
                 let mut text_res = TextOriginSet::default();
                 for arm in arms {
-                    let mut arm_env = base.clone();
+                    if fallthrough_env.is_unreachable() {
+                        break;
+                    }
+                    let has_pat_expr = pattern_has_embedded_expr(self.body, arm.pattern);
+                    let pat_irrefutable =
+                        !has_pat_expr && pattern_is_irrefutable(self.body, arm.pattern);
+                    let mut arm_env = fallthrough_env.clone();
                     if self.text_active {
-                        self.text_origins = base_text.clone();
+                        self.text_origins = fallthrough_text.clone();
+                    }
+                    if has_pat_expr {
+                        self.walk_pattern_exprs(&mut arm_env, arm.pattern);
                     }
                     if arm.guard.is_some() {
-                        self.walk_expr(&mut arm_env, arm.guard);
-                        refine_env_with_expr(self.pt.fcu, self.body, &mut arm_env, arm.guard, true);
+                        let guard_res = self.walk_expr(&mut arm_env, arm.guard);
+                        let pure_guard = expr_is_pure_arith(self.body, arm.guard);
+                        // Issue 0076: if `arm.guard` evaluates to `false`, every mutation and
+                        // side effect performed by `arm.guard` (or embedded pattern expressions)
+                        // has ALREADY occurred before arm `i + 1` is tested; propagate
+                        // `guard_false_env` into `fallthrough_env`!
+                        let mut guard_false_env = arm_env.clone();
+                        if guard_res.arith.bool_val == Some(true) {
+                            guard_false_env.mark_unreachable();
+                        } else if pure_guard {
+                            refine_env_with_expr(
+                                self.pt.fcu,
+                                self.body,
+                                &mut guard_false_env,
+                                arm.guard,
+                                false,
+                            );
+                        }
+                        if pat_irrefutable {
+                            fallthrough_env = guard_false_env;
+                            if self.text_active {
+                                fallthrough_text = self.text_origins.clone();
+                            }
+                        } else if !guard_false_env.is_unreachable() {
+                            fallthrough_env.join_with(&guard_false_env);
+                            if self.text_active {
+                                join_text_origin_slots(&mut fallthrough_text, &self.text_origins);
+                            }
+                        }
+                        if guard_res.arith.bool_val == Some(false) {
+                            arm_env.mark_unreachable();
+                        } else if pure_guard {
+                            refine_env_with_expr(
+                                self.pt.fcu,
+                                self.body,
+                                &mut arm_env,
+                                arm.guard,
+                                true,
+                            );
+                        }
+                    } else if has_pat_expr && !arm_env.is_unreachable() {
+                        fallthrough_env.join_with(&arm_env);
+                        if self.text_active {
+                            join_text_origin_slots(&mut fallthrough_text, &self.text_origins);
+                        }
                     }
                     let arm_res = self.walk_expr(&mut arm_env, arm.body);
                     text_res.join(&arm_res.text);
@@ -3625,4 +3723,46 @@ pub fn verify_flow_and_certify_summary(
     draft.canonicalize();
 
     (draft, first_err)
+}
+
+fn pattern_has_embedded_expr(body: BodyIrRef<'_>, pat: PatId) -> bool {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return false;
+    }
+    match body.pat_view(pat) {
+        PatView::Guard { .. } | PatView::Then { .. } => true,
+        PatView::Binding { inner, .. } | PatView::Observe { inner, .. } => {
+            inner.is_some() && pattern_has_embedded_expr(body, inner)
+        }
+        PatView::OptionalPresent(inner)
+        | PatView::ErrorResult { inner, .. }
+        | PatView::Remap { pattern: inner, .. } => pattern_has_embedded_expr(body, inner),
+        PatView::Variant { fields, .. }
+        | PatView::Record { fields, .. }
+        | PatView::Tuple(fields)
+        | PatView::TypeTuple(fields)
+        | PatView::NominalType { fields, .. }
+        | PatView::NormalForm {
+            arguments: fields, ..
+        }
+        | PatView::Or(fields) => fields.iter().any(|f| pattern_has_embedded_expr(body, f)),
+        PatView::AnonRecord(fields) => fields
+            .iter()
+            .any(|(_, p)| pattern_has_embedded_expr(body, p)),
+        _ => false,
+    }
+}
+
+fn pattern_is_irrefutable(body: BodyIrRef<'_>, pat: PatId) -> bool {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return false;
+    }
+    match body.pat_view(pat) {
+        PatView::Wild | PatView::Unit => true,
+        PatView::Binding { inner, .. } | PatView::Observe { inner, .. } => {
+            inner.is_none() || pattern_is_irrefutable(body, inner)
+        }
+        PatView::Tuple(fields) => fields.iter().all(|f| pattern_is_irrefutable(body, f)),
+        _ => false,
+    }
 }

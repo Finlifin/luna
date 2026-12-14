@@ -26,7 +26,7 @@ use time.duration.Duration;
 
 mod pthread_c {
     ^attrs.abi(.c)
-    pub fn pthread_create(
+    pub unsafe fn pthread_create(
         thread: *usize,
         attr: usize,
         start_routine: ^attrs.abi(.c) unsafe fn(usize) -> usize,
@@ -34,31 +34,31 @@ mod pthread_c {
     ) -> i32;
 
     ^attrs.abi(.c)
-    pub fn pthread_join(thread: usize, retval: usize) -> i32;
+    pub unsafe fn pthread_join(thread: usize, retval: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn pthread_detach(thread: usize) -> i32;
+    pub unsafe fn pthread_detach(thread: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn pthread_attr_init(attr: usize) -> i32;
+    pub unsafe fn pthread_attr_init(attr: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn pthread_attr_setstacksize(attr: usize, stacksize: usize) -> i32;
+    pub unsafe fn pthread_attr_setstacksize(attr: usize, stacksize: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn pthread_attr_destroy(attr: usize) -> i32;
+    pub unsafe fn pthread_attr_destroy(attr: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn pthread_key_create(
+    pub unsafe fn pthread_key_create(
         key: *u32,
         destructor: ^attrs.abi(.c) unsafe fn(usize) -> void,
     ) -> i32;
 
     ^attrs.abi(.c)
-    pub fn pthread_getspecific(key: u32) -> usize;
+    pub unsafe fn pthread_getspecific(key: u32) -> usize;
 
     ^attrs.abi(.c)
-    pub fn pthread_setspecific(key: u32, value: usize) -> i32;
+    pub unsafe fn pthread_setspecific(key: u32, value: usize) -> i32;
 }
 
 {-

@@ -350,13 +350,13 @@ pub pure comptime fn EffectiveReturnType(
 
 mod dl {
     ^attrs.abi(.c)
-    pub fn dlopen(filename: usize, flags: i32) -> usize;
+    pub unsafe fn dlopen(filename: usize, flags: i32) -> usize;
 
     ^attrs.abi(.c)
-    pub fn dlsym(handle: usize, symbol: usize) -> usize;
+    pub unsafe fn dlsym(handle: usize, symbol: usize) -> usize;
 
     ^attrs.abi(.c)
-    pub fn dlclose(handle: usize) -> i32;
+    pub unsafe fn dlclose(handle: usize) -> i32;
 }
 
 const RTLD_NOW: i32 = 2;

@@ -2740,14 +2740,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         match self.fcu.pool.view(eff) {
             TermData::Nominal { decl, args } => {
                 // Canonical builtin `Slice<u8>` check: require builtin package + exact
-                // canonical path + structural `{ *u8, usize }` two-field layout so no
-                // user-defined `struct Slice` is ever misrouted.
+                // canonical path (`builtin.mem.slice.Slice`) + structural `{ usize, usize }`
+                // two-field `(raw_addr, raw_len)` layout so no user-defined `struct Slice`
+                // is ever misrouted.
                 let is_builtin_slice = self
                     .fcu
                     .decls
                     .meta(decl)
                     .is_some_and(|m| crate::lower::is_builtin_package(self.fcu, m.pkg))
-                    && self.fcu.cold_meta.decl_path(decl).as_deref() == Some("builtin.Slice");
+                    && matches!(
+                        self.fcu.cold_meta.decl_path(decl).as_deref(),
+                        Some("builtin.mem.slice.Slice" | "builtin.Slice")
+                    );
                 if !is_builtin_slice || args.len() != 1 {
                     return false;
                 }
@@ -2766,12 +2770,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 let f0 = TermId(words[1]);
                 let f1 = TermId(words[3]);
-                let f0_is_ptr = matches!(self.fcu.pool.view(f0), TermData::Pointer(_));
+                let f0_is_addr = matches!(
+                    self.fcu.pool.view(f0),
+                    TermData::Primitive(Primitive::Usize)
+                );
                 let f1_is_usize = matches!(
                     self.fcu.pool.view(f1),
                     TermData::Primitive(Primitive::Usize)
                 );
-                f0_is_ptr && f1_is_usize
+                f0_is_addr && f1_is_usize
             }
             _ => false,
         }
@@ -3627,9 +3634,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             self.emit_cursor_advance(ctx, cursor, c1);
             self.sink.build_br(scalar_bb);
         } else {
-            ctx.loop_targets.insert(label, (hdr_bb, exit_bb));
+            ctx.loop_depth += 1;
+            let this_loop_depth = ctx.loop_depth;
+            ctx.loop_targets
+                .insert(label, (hdr_bb, exit_bb, this_loop_depth));
             let _ = self.emit_inst(ctx, body)?;
             ctx.loop_targets.remove(&label);
+            ctx.loop_depth -= 1;
 
             if !ctx.terminated {
                 self.sink.build_br(hdr_bb);

@@ -22,10 +22,29 @@
       `interleave_lo`, `interleave_hi`).
 -}
 use builtin.fmt.{ByteWriter, Debug, Display}
-use simd.backend.{LlvmSimd, SimdStorage, is_float_lane, is_int_lane, is_simd_lane, is_valid_lane_count, native_lanes, zero_lane}
+use simd.backend.{LlvmSimd, SimdStorage, is_float_lane, is_int_lane, is_simd_lane, is_valid_lane_count, lane_bytes, native_lanes, zero_lane}
 use simd.mask.Mask;
 
-pub struct Simd where T: Type, N: usize {
+comptime fn check_simd_bitcast(src: Type, n: usize, dst: Type, m: usize) -> bool {
+    if not is_simd_lane(src) or not is_simd_lane(dst) {
+        builtin.compiler.compile_error("Simd.bitcast requires valid SIMD lane types");
+    }
+    if not is_valid_lane_count(n) or not is_valid_lane_count(m) {
+        builtin.compiler.compile_error("Simd.bitcast requires valid SIMD lane counts");
+    }
+    if lane_bytes(src) * n != lane_bytes(dst) * m {
+        builtin.compiler.compile_error("Simd.bitcast requires source and destination vectors to have identical byte sizes");
+    }
+    true
+}
+
+pub struct Simd
+where
+    T: Type,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     raw: SimdStorage<T, N>,
 }
 
@@ -69,7 +88,13 @@ pub pure comptime fn NativeSimd(T: Type) -> Type {
     Simd<T, native_lanes(T)>
 }
 
-impl Simd<T, N> where T :- Copy, N: usize {
+impl Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     pub pure fn lanes() -> usize = N;
 
     -- ── Construction & Conversion ───────────────────────────────────────────
@@ -189,12 +214,21 @@ impl Simd<T, N> where T :- Copy, N: usize {
     }
 
     -- Element-wise numeric cast (`int <-> int`, `int <-> float`, `float <-> float`).
-    pub pure fn cast(self, comptime U: Type) -> Simd<U, N> {
+    pub pure fn cast(self, comptime U: Type) -> Simd<U, N>
+    where
+        requires is_simd_lane(U),
+    {
         Simd<U, N> { raw: LlvmSimd.simd_cast'intrinsic(self.raw).as(SimdStorage<U, N>) }
     }
 
     -- Zero-cost register bitcast to another vector shape of equal total byte size.
-    pub pure fn bitcast(self, comptime U: Type, comptime M: usize) -> Simd<U, M> {
+    pub pure fn bitcast(self, comptime U: Type, comptime M: usize) -> Simd<U, M>
+    where
+        requires is_simd_lane(U),
+        requires is_valid_lane_count(M),
+        requires lane_bytes(T) * N == lane_bytes(U) * M,
+    {
+        let _ok = check_simd_bitcast(T, N, U, M);
         Simd<U, M> { raw: LlvmSimd.simd_bitcast'intrinsic(self.raw).as(SimdStorage<U, M>) }
     }
 
@@ -423,89 +457,185 @@ impl Simd<T, N> where T :- Copy, N: usize {
 }
 
 -- ── Standard Traits & Operator Overloading ──────────────────────────────────
-impl Clone for Simd<T, N> where T :- Copy, N: usize {
+impl Clone for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     fn clone(*self) -> Self = self.*;
 }
 
-impl Copy for Simd<T, N> where T :- Copy, N: usize {}
+impl Copy for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{}
 
-impl Eq for Simd<T, N> where T :- Copy, N: usize {
+impl Eq for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     fn eq(*self, other: *Self) -> bool = self.*.eq(other.*).all();
 }
 
-impl Add for Simd<T, N> where T :- Copy, N: usize {
+impl Add for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     assoc Output: Type = Self;
 
     fn add(self, rhs: Self) -> Self = Simd<T, N>.add(self, rhs);
 }
 
-impl Sub for Simd<T, N> where T :- Copy, N: usize {
+impl Sub for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     assoc Output: Type = Self;
 
     fn sub(self, rhs: Self) -> Self = Simd<T, N>.sub(self, rhs);
 }
 
-impl Mul for Simd<T, N> where T :- Copy, N: usize {
+impl Mul for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     assoc Output: Type = Self;
 
     fn mul(self, rhs: Self) -> Self = Simd<T, N>.mul(self, rhs);
 }
 
-impl Div for Simd<T, N> where T :- Copy, N: usize {
+impl Div for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     assoc Output: Type = Self;
 
     fn div(self, rhs: Self) -> Self = Simd<T, N>.div(self, rhs);
 }
 
-impl Rem for Simd<T, N> where T :- Copy, N: usize {
+impl Rem for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     assoc Output: Type = Self;
 
     fn rem(self, rhs: Self) -> Self = Simd<T, N>.rem(self, rhs);
 }
 
-impl Neg for Simd<T, N> where T :- Copy, N: usize {
+impl Neg for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     assoc Output: Type = Self;
 
     fn neg(self) -> Self = Simd<T, N>.neg(self);
 }
 
-impl Not for Simd<T, N> where T :- Copy, N: usize {
+impl Not for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     assoc Output: Type = Self;
 
     fn invert(self) -> Self = Simd<T, N>.bit_not(self);
 }
 
-impl AddAssign for Simd<T, N> where T :- Copy, N: usize {
+impl AddAssign for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     fn add_assign(*self, rhs: Self) {
         self.* = Simd<T, N>.add(self.*, rhs);
     }
 }
 
-impl SubAssign for Simd<T, N> where T :- Copy, N: usize {
+impl SubAssign for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     fn sub_assign(*self, rhs: Self) {
         self.* = Simd<T, N>.sub(self.*, rhs);
     }
 }
 
-impl MulAssign for Simd<T, N> where T :- Copy, N: usize {
+impl MulAssign for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     fn mul_assign(*self, rhs: Self) {
         self.* = Simd<T, N>.mul(self.*, rhs);
     }
 }
 
-impl DivAssign for Simd<T, N> where T :- Copy, N: usize {
+impl DivAssign for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     fn div_assign(*self, rhs: Self) {
         self.* = Simd<T, N>.div(self.*, rhs);
     }
 }
 
-impl RemAssign for Simd<T, N> where T :- Copy, N: usize {
+impl RemAssign for Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     fn rem_assign(*self, rhs: Self) {
         self.* = Simd<T, N>.rem(self.*, rhs);
     }
 }
 
-impl Debug for Simd<T, N> where T :- Display + Copy, N: usize {
+impl Debug for Simd<T, N>
+where
+    T :- Display + Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_valid_lane_count(N),
+{
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Simd[")!;
         var i: usize = 0usize;

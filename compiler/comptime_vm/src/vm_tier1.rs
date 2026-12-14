@@ -1450,23 +1450,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     captures,
                 } = body.expr_view(expr)
                 {
-                    let frame_idx = self.frames.len().saturating_sub(1);
                     let mut cap_vals: SmallVec<[(LocalIdx, Arc<parking_lot::Mutex<TermId>>); 4]> =
                         SmallVec::with_capacity(cap_len);
                     for (i, cap) in captures.iter().enumerate() {
-                        let frozen = self
-                            .freeze_to_term(local_slots[base + i], FreezeMode::MaterializeClosed)?;
-                        let cell = if let Some(existing) =
-                            self.shared_capture_cells.get(&(frame_idx, cap.binding))
-                        {
-                            *existing.lock() = frozen;
-                            Arc::clone(existing)
-                        } else {
-                            let c = Arc::new(parking_lot::Mutex::new(frozen));
-                            self.shared_capture_cells
-                                .insert((frame_idx, cap.binding), Arc::clone(&c));
-                            c
-                        };
+                        self.check_capture_not_active_value_ref(body, cap)?;
+                        let frozen =
+                            self.freeze_to_term(local_slots[base + i], FreezeMode::StrictClosed)?;
+                        // Fresh by-value capture cell per closure literal (`docs/comptime/index.md` L188).
+                        let cell = Arc::new(parking_lot::Mutex::new(frozen));
                         cap_vals.push((cap.binding, cell));
                     }
                     let cl_idx = self.closures.len() as u64;

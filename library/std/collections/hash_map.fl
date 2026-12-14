@@ -355,7 +355,10 @@ where
         unsafe { builtin.mem.raw_ptr(K, key_addr_fast(K, addr, k_off, index)) }
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
         self.raw_len.* = 0usize;
@@ -377,7 +380,16 @@ where
         }
     }
 
-    fn rehash_to(*self, new_cap: usize) -> !AllocErr void {
+    fn rehash_to(*self, new_cap: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let new_tl? = table_layout(K, V, new_cap) else { return error AllocErr.InvalidLayout; }
         let new_layout? = layout_for_table(new_tl) else { return error AllocErr.InvalidLayout; }
         let old_addr = self.raw_addr.*;
@@ -419,7 +431,16 @@ where
         self.raw_cap.* = new_cap;
     }
 
-    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let len = self.raw_len.*;
         let required? = builtin.mem.checked_add_usize(len, additional) else { return error AllocErr.InvalidLayout; }
         return while required == 0usize;
@@ -439,7 +460,16 @@ where
         self.rehash_to(next_cap)
     }
 
-    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void {
+    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_reserve(additional))
     }
 }
@@ -531,7 +561,16 @@ where
         }
     }
 
-    fn ensure_insert_capacity(*self) -> !AllocErr void {
+    fn ensure_insert_capacity(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let cap = self.raw_cap.*;
         let len = self.raw_len.*;
         let tombs = self.raw_tombstones.*;
@@ -551,7 +590,16 @@ where
         self.rehash_to(doubled)
     }
 
-    pub fn try_insert(*self, key: K, value: V) -> !AllocErr ?V {
+    pub fn try_insert(*self, key: K, value: V) -> !AllocErr ?V
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         var incoming_key = key;
         let target_hash = self.hash_key(incoming_key.ref);
 
@@ -618,11 +666,29 @@ where
         null
     }
 
-    pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V {
+    pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_insert(key, value))
     }
 
-    fn insert_at_new_slot(*self, key: K, value: V, target_hash: u64) -> !AllocErr usize {
+    fn insert_at_new_slot(*self, key: K, value: V, target_hash: u64) -> !AllocErr usize
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         var incoming_key = key;
         self.ensure_insert_capacity() match {
             _! => {},
@@ -656,7 +722,10 @@ where
         probe.slot
     }
 
-    fn remove_slot(*self, slot: usize) -> V {
+    fn remove_slot(*self, slot: usize) -> V
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
         let k_off = fast_keys_offset(K, cap);
@@ -680,7 +749,10 @@ where
         old_val
     }
 
-    pub fn remove(*self, key: K) -> ?V {
+    pub fn remove(*self, key: K) -> ?V
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         var needle = key;
         let target_hash = self.hash_key(needle.ref);
         let found = self.find_slot(needle.ref, target_hash);
@@ -689,7 +761,10 @@ where
         self.remove_slot(slot)
     }
 
-    pub fn remove_ref(*self, key: *K) -> ?V {
+    pub fn remove_ref(*self, key: *K) -> ?V
+    where
+        outcomes modify(self, key) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let target_hash = self.hash_key(key);
         let slot? = self.find_slot(key, target_hash) else { return null; }
         self.remove_slot(slot)
@@ -721,7 +796,7 @@ where
     pub fn get_mut(*self, key: *K) -> &self.buffer() ?*V = self.get_ptr(key);
 
     {- Lookup or prepare insertion via the SwissTable `Entry` API. -}
-    pub fn entry(*self, key: K) -> &self Entry<K, V, .S = S, .A = A, .allocator = alloc> {
+    pub fn entry(*self, key: K) -> &self.buffer() Entry<K, V, .S = S, .A = A, .allocator = alloc> {
         var incoming = key;
         let target_hash = self.hash_key(incoming.ref);
         self.find_slot(incoming.ref, target_hash) match {
@@ -763,7 +838,7 @@ where
     quote alloc: lift *A,
 {
     spec fn as_cell(self) -> MemoryView {
-        self.map
+        self.map.buffer()
     }
 }
 
@@ -815,7 +890,10 @@ where
         old
     }
 
-    pub fn remove(self) -> V = self.map.remove_slot(self.slot);
+    pub fn remove(self) -> V
+    where
+        outcomes modify(self.map) and read(.heap) and write(.heap) and kill(self.map.buffer()) and kill(.heap) and system(),
+    = self.map.remove_slot(self.slot);
 }
 
 pub struct VacantEntry
@@ -844,7 +922,7 @@ where
     quote alloc: lift *A,
 {
     spec fn as_cell(self) -> MemoryView {
-        self.map
+        self.map.buffer()
     }
 }
 
@@ -907,8 +985,8 @@ where
 {
     spec fn as_cell(self) -> MemoryView {
         self match {
-            .occupied(entry) => entry.map,
-            .vacant(entry) => entry.map,
+            .occupied(entry) => entry.map.buffer(),
+            .vacant(entry) => entry.map.buffer(),
         }
     }
 }

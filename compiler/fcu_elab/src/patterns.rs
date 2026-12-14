@@ -3909,6 +3909,7 @@ fn try_elaborate_case_view_pattern(
     let call_e = elab
         .body
         .emit_call(callee_e, &[call_arg], &[], &[], ret_ty, span);
+    elab.invalidate_mutable_aliases_and_effects();
 
     let (is_opt, is_bool_pred, inner_core) = match elab.pool().view(ret_ty_core) {
         TermData::Optional(inner) => (true, false, inner),

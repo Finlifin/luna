@@ -1540,6 +1540,7 @@ fn elaborate_expr_guarded(
                 _ => {
                     let el_pat =
                         elaborate_pattern(exec, elab, file, decl.pat, bind_ty, decl.mutable)?;
+                    let uninit_before_pat_extras = elab.uninit_locals.clone();
                     let guard_e = match decl.guard {
                         Some(g) => {
                             let (ge, _) = elaborate_expr(
@@ -1553,10 +1554,15 @@ fn elaborate_expr_guarded(
                         }
                         None => ExprId::NONE,
                     };
+                    // Pattern guard runs only when the pattern matches, and `else` runs only
+                    // when the pattern fails (and diverges): neither may clear `uninit_locals`
+                    // on the fall-through path!
+                    elab.uninit_locals = uninit_before_pat_extras.clone();
                     let other_e = match decl.otherwise {
                         Some(o) => elaborate_expr(exec, elab, file, o, None)?.0,
                         None => ExprId::NONE,
                     };
+                    elab.uninit_locals = uninit_before_pat_extras;
                     let lp = elab.body.emit_let_pattern(
                         el_pat.pat_id,
                         init_expr,
@@ -1944,6 +1950,9 @@ fn elaborate_expr_guarded(
                 expected_break_ty: expected,
                 is_loop: true,
             });
+            // Pre-scan the loop body for mutations/pointer writes/calls/effects so narrowed
+            // locals invalidated on a back-edge are already widened before iteration 0 elaborates.
+            invalidate_hir_block_mutations(elab, file, blk);
             let uninit_before_loop = elab.uninit_locals.clone();
             let body_res = elaborate_block(exec, elab, file, blk, None);
             elab.uninit_locals = uninit_before_loop;
@@ -2133,15 +2142,8 @@ fn elaborate_expr_guarded(
                 );
                 return Err(ElabError::Failed(diag));
             }
-            if let OwnedExprKind::ResolvedLocal(name, hid)
-            | OwnedExprKind::ResolvedFnParam(name, hid) = &file.expr(*inner).kind
-            {
-                if let Some(local) = elab.locals.lookup_hir(*hid).or_else(|| {
-                    let s = elab.intern_sym(name);
-                    elab.locals.lookup_name(s)
-                }) {
-                    elab.mark_local_written(local);
-                }
+            if let Some(root_local) = resolve_hir_local_root(elab, file, *inner) {
+                elab.mark_local_address_taken(root_local);
             }
             let (inner_e, inner_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
             // Reject taking an aligned pointer to any direct or nested field of a packed struct
@@ -2161,6 +2163,7 @@ fn elaborate_expr_guarded(
                 .intern_term(elab.tid(), &TermKey::Pointer(inner_ty.core));
             let ptr_ty = TypeRef::new(ptr_core, inner_ty.env);
             if let body_ir::ExprView::ReadPtr(base_ptr) = elab.body.expr_view(inner_e) {
+                elab.cancel_pending_static_read(inner_e);
                 return Ok((base_ptr, ptr_ty));
             }
             let e = elab.body.emit_address_of(inner_e, ptr_ty, range);
@@ -2189,7 +2192,20 @@ fn elaborate_expr_guarded(
                 )?;
                 let pointee = match elab.pool().view(ptr_ty.core) {
                     TermData::Pointer(t) => TypeRef::new(t, ptr_ty.env),
-                    _ => ptr_ty,
+                    _ => {
+                        if !elab.undo.in_speculative_probe()
+                            && is_concrete_non_pointer_term(elab.pool(), ptr_ty.core)
+                        {
+                            let ty_str = elab.format_type_ref(ptr_ty);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2224),
+                                format!("cannot dereference value of non-pointer type `{ty_str}`"),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                        ptr_ty
+                    }
                 };
                 if !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
                     && !elab.modal.contains(UnitModalFlags::IN_SPEC)
@@ -2211,7 +2227,20 @@ fn elaborate_expr_guarded(
             let (ptr_e, ptr_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
             let pointee = match elab.pool().view(ptr_ty.core) {
                 TermData::Pointer(t) => TypeRef::new(t, ptr_ty.env),
-                _ => ptr_ty,
+                _ => {
+                    if !elab.undo.in_speculative_probe()
+                        && is_concrete_non_pointer_term(elab.pool(), ptr_ty.core)
+                    {
+                        let ty_str = elab.format_type_ref(ptr_ty);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2224),
+                            format!("cannot dereference value of non-pointer type `{ty_str}`"),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    ptr_ty
+                }
             };
             if !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
                 && !elab.modal.contains(UnitModalFlags::IN_SPEC)
@@ -2892,6 +2921,7 @@ fn elaborate_expr_guarded(
                 return Ok((v_e, res_ty));
             }
             let e = elab.body.emit_effect_run(v_e, &[], res_ty, range);
+            elab.invalidate_mutable_aliases_and_effects();
             Ok((e, res_ty))
         }
         OwnedExprKind::EffectHandle(comp, arms) => {
@@ -5455,11 +5485,17 @@ fn elaborate_when_expr(
     // preceding arms (`!cond_0 && ... && !cond_{i-1}`), popped cleanly on arm/when exit!
     let mut elaborated_arms: SmallVec<[(Option<ExprId>, ExprId, TypeRef, SourceRange); 8]> =
         SmallVec::with_capacity(arms.len());
+    let uninit_before_when = elab.uninit_locals.clone();
+    let mut uninit_chain = uninit_before_when.clone();
+    let mut merged_when_uninit: Option<rustc_hash::FxHashSet<LocalIdx>> = None;
+    let mut has_when_else = false;
     let outer_cp = elab.begin_attempt(AttemptMode::RetainCode);
     for arm in arms {
         let arm_range = UnitElab::to_range(arm.span);
         match arm.cond {
             None => {
+                has_when_else = true;
+                elab.uninit_locals = uninit_chain.clone();
                 let prev_fb = elab.in_symbolic_inline_fallback;
                 if is_inline {
                     elab.in_symbolic_inline_fallback = true;
@@ -5473,16 +5509,24 @@ fn elaborate_when_expr(
                 match body_res {
                     Ok((b_e, b_ty)) => {
                         elab.rollback_attempt(arm_cp, true);
+                        if b_ty.core != TermId::NEVER {
+                            match &mut merged_when_uninit {
+                                Some(acc) => acc.extend(elab.uninit_locals.iter().copied()),
+                                None => merged_when_uninit = Some(elab.uninit_locals.clone()),
+                            }
+                        }
                         elaborated_arms.push((None, b_e, b_ty, arm_range));
                     }
                     Err(e) => {
                         elab.rollback_attempt(arm_cp, false);
                         elab.rollback_attempt(outer_cp, false);
+                        elab.uninit_locals = uninit_before_when;
                         return Err(e);
                     }
                 }
             }
             Some(cond_id) => {
+                elab.uninit_locals = uninit_chain.clone();
                 let prev_fb = elab.in_symbolic_inline_fallback;
                 if is_inline {
                     elab.in_symbolic_inline_fallback = true;
@@ -5506,6 +5550,7 @@ fn elaborate_when_expr(
                             ) {
                                 elab.in_symbolic_inline_fallback = prev_fb;
                                 elab.rollback_attempt(outer_cp, false);
+                                elab.uninit_locals = uninit_before_when;
                                 return Err(e);
                             }
                         }
@@ -5514,9 +5559,11 @@ fn elaborate_when_expr(
                     Err(e) => {
                         elab.in_symbolic_inline_fallback = prev_fb;
                         elab.rollback_attempt(outer_cp, false);
+                        elab.uninit_locals = uninit_before_when;
                         return Err(e);
                     }
                 };
+                uninit_chain = elab.uninit_locals.clone();
                 let arm_cp = elab.begin_attempt(AttemptMode::RetainCode);
                 apply_occurrence_refinement(exec, elab, file, cond_id, true);
                 let prev_arm_modal = elab.modal;
@@ -5527,11 +5574,18 @@ fn elaborate_when_expr(
                 match body_res {
                     Ok((b_e, b_ty)) => {
                         elab.rollback_attempt(arm_cp, true);
+                        if b_ty.core != TermId::NEVER {
+                            match &mut merged_when_uninit {
+                                Some(acc) => acc.extend(elab.uninit_locals.iter().copied()),
+                                None => merged_when_uninit = Some(elab.uninit_locals.clone()),
+                            }
+                        }
                         elaborated_arms.push((Some(c_e), b_e, b_ty, arm_range));
                     }
                     Err(e) => {
                         elab.rollback_attempt(arm_cp, false);
                         elab.rollback_attempt(outer_cp, false);
+                        elab.uninit_locals = uninit_before_when;
                         return Err(e);
                     }
                 }
@@ -5541,6 +5595,11 @@ fn elaborate_when_expr(
         }
     }
     elab.rollback_attempt(outer_cp, true);
+    elab.uninit_locals = if has_when_else {
+        merged_when_uninit.unwrap_or(uninit_before_when)
+    } else {
+        uninit_before_when
+    };
 
     // Fold elaborated arms right-to-left into nested `Op::If` with wrapper coercion.
     let mut cur: Option<(ExprId, TypeRef)> = None;
@@ -6184,9 +6243,11 @@ fn elaborate_as_async_thunk(
     }
     let inner_expected = expected_ret.map(|t| unwrap_computation(elab.pool(), t));
     let thunk_ret_exp = inner_expected.map(|t| wrap_async_runtime_comp_ty(elab, t));
+    let uninit_before_thunk = elab.uninit_locals.clone();
     let saved_expected_return = std::mem::replace(&mut elab.expected_return_ty, thunk_ret_exp);
     let body_res = elaborate_expr(exec, elab, file, body_expr_id, inner_expected);
     elab.expected_return_ty = saved_expected_return;
+    elab.uninit_locals = uninit_before_thunk;
     elab.handled_effect_ops.truncate(prev_handled_len);
     elab.locals.pop_scope();
     let frame = elab.captures.pop().unwrap_or(CaptureFrame {
@@ -6210,13 +6271,16 @@ fn elaborate_as_async_thunk(
         let init_e = if outer_local != cap_local
             && matches!(elab.pool().view(cap_ty.core), TermData::Pointer(_))
             && !matches!(
-                elab.pool().view(elab.current_local_ty(outer_local).core),
+                elab.pool()
+                    .view(elab.locals.slots[outer_local.index()].ty.core),
                 TermData::Pointer(_)
             ) {
-            let outer_ty = elab.current_local_ty(outer_local);
+            elab.mark_local_address_taken(outer_local);
+            let outer_ty = elab.locals.slots[outer_local.index()].ty;
             let base_e = elab.body.emit_local(outer_local, outer_ty, range);
             elab.body.emit_address_of(base_e, cap_ty, range)
         } else {
+            elab.check_local_initialized(outer_local, file.expr(body_expr_id).span)?;
             elab.body.emit_local(outer_local, cap_ty, range)
         };
         cap_specs.push(CaptureSpec {
@@ -7207,10 +7271,31 @@ fn elaborate_effect_handle_expr(
             }
         }
     }
+    // Pre-scan all handler arm bodies/guards for outer locals mutated or address-taken by
+    // handlers so effect requests / calls inside `comp_id` invalidate stale occurrence facts.
+    let mut arm_mutations = HirMutationSummary::default();
+    for arm in arms {
+        if let Some(g) = arm.guard {
+            scan_hir_expr_mutations(elab, file, g, &mut arm_mutations, 0);
+        }
+        scan_hir_expr_mutations(elab, file, arm.body, &mut arm_mutations, 0);
+    }
+    let handler_mutated_locals = arm_mutations.mutated_locals.clone();
+    elab.active_effect_mutated_locals
+        .push(handler_mutated_locals.clone());
     elab.handled_effect_ops.extend(added_handled);
+    let uninit_before_comp = elab.uninit_locals.clone();
     let comp_res = elaborate_expr(exec, elab, file, comp_id, None);
     elab.handled_effect_ops.truncate(prev_handled_len);
+    elab.active_effect_mutated_locals.pop();
+    for &loc in &handler_mutated_locals {
+        elab.mark_local_written(loc);
+    }
+    if arm_mutations.has_ptr_write {
+        elab.invalidate_address_taken_locals();
+    }
     let (comp_e, comp_ty) = comp_res?;
+    let uninit_after_comp = elab.uninit_locals.clone();
     let (handled_res_ty, comp_effects): (TypeRef, SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>) =
         match elab.pool().view(comp_ty.core) {
             TermData::Computation { .. } => {
@@ -7279,6 +7364,9 @@ fn elaborate_effect_handle_expr(
     };
 
     for arm in arms {
+        // Handler arms may run 0 times (if `comp` never performs the effect), so each arm starts
+        // from `uninit_after_comp` and cannot clear post-handle `uninit_locals`.
+        elab.uninit_locals = uninit_after_comp.clone();
         let arm_range = UnitElab::to_range(file.pat(arm.pat).span);
         let (op_decl_opt, pat_targs, sub_pats, arm_is_async) =
             resolve_effect_pat_op(exec, elab, file, arm.pat, &comp_effects);
@@ -7572,6 +7660,18 @@ fn elaborate_effect_handle_expr(
     }
     if !remaining_ops.is_empty() {
         check_effect_ops_allowed(elab, &remaining_ops, span)?;
+    }
+
+    // Restore `uninit_locals` after handler arms: arms may run 0 times. Furthermore, if any
+    // handler group uses `Capturing` ABI (which may abort `comp` without resuming), assignments
+    // inside `comp` after the effect might never execute, so union `uninit_before_comp`.
+    elab.uninit_locals = uninit_after_comp;
+    if groups
+        .iter()
+        .any(|g| g.abi == body_ir::EffectAbi::Capturing)
+    {
+        elab.uninit_locals
+            .extend(uninit_before_comp.iter().copied());
     }
 
     let handler_inputs: Vec<body_ir::EffectHandlerInput<'_>> = groups
@@ -7883,6 +7983,7 @@ fn elaborate_error_handle_expr(
             }
         };
 
+    let uninit_before_err_arms = elab.uninit_locals.clone();
     if before.is_some() || after.is_some() {
         let void_ty = TypeRef::from_closed(TermId::VOID);
         let scrut_loc = elab.alloc_local(
@@ -7908,6 +8009,7 @@ fn elaborate_error_handle_expr(
         // Error path: optional `before` catch -> ordinary `arms` -> optional `after` catch.
         let mut err_stmts: SmallVec<[ExprId; 4]> = SmallVec::new();
         if let Some(pre) = before {
+            elab.uninit_locals = uninit_before_err_arms.clone();
             elab.locals.push_scope();
             let pre_pat = elaborate_pattern(exec, elab, file, pre.pat, scrut_ty, false)?;
             let pre_guard = match pre.guard {
@@ -7960,6 +8062,7 @@ fn elaborate_error_handle_expr(
             if !arms.is_empty() {
                 let mut mid_arms = SmallVec::<[MatchArmRef; 8]>::with_capacity(arms.len() + 1);
                 for arm in arms {
+                    elab.uninit_locals = uninit_before_err_arms.clone();
                     elab.locals.push_scope();
                     let el_pat = elaborate_error_arm_pattern(
                         exec,
@@ -8017,6 +8120,7 @@ fn elaborate_error_handle_expr(
                 err_stmts.push(mid_match);
             }
 
+            elab.uninit_locals = uninit_before_err_arms.clone();
             elab.locals.push_scope();
             let post_pat = elaborate_pattern(exec, elab, file, post.pat, scrut_ty, false)?;
             let post_guard = match post.guard {
@@ -8056,6 +8160,7 @@ fn elaborate_error_handle_expr(
             let mut ord_arms =
                 SmallVec::<[MatchArmRef; 8]>::with_capacity(arms.len() + scrut_errors.len());
             for arm in arms {
+                elab.uninit_locals = uninit_before_err_arms.clone();
                 elab.locals.push_scope();
                 let el_pat = elaborate_error_arm_pattern(
                     exec,
@@ -8126,6 +8231,7 @@ fn elaborate_error_handle_expr(
             ok_ty,
             range,
         );
+        elab.uninit_locals = uninit_before_err_arms;
         return Ok((
             elab.body
                 .emit_block(&[let_scrut], outer_match, ok_ty, range),
@@ -8197,6 +8303,9 @@ fn elaborate_error_handle_expr(
     let mut any_arm_produced_error = false;
 
     for (idx, arm) in arms.iter().enumerate() {
+        // Error catch arms run ONLY on the error path (not on the `Ok` pass-through path), so
+        // isolate each arm from sibling arms and restore `uninit_before_err_arms` afterwards.
+        elab.uninit_locals = uninit_before_err_arms.clone();
         // Resolve the concrete error type targeted by this arm when the scrutinee has a multi-error row
         // (e.g. `AllocErr.OutOfMemory` inside `![SerializeErr, AllocErr] void` -> `AllocErr`).
         elab.locals.push_scope();
@@ -8259,6 +8368,7 @@ fn elaborate_error_handle_expr(
             pa_arms.push(pa_arm);
         }
     }
+    elab.uninit_locals = uninit_before_err_arms;
 
     let result_ty = if any_arm_produced_error {
         if let Some(exp_err) = expected_err_tr {
@@ -12813,6 +12923,7 @@ fn elaborate_call_expr(
     let e = elab
         .body
         .emit_call_simple(callee_e, &arg_exprs, final_ret, range);
+    elab.invalidate_mutable_aliases_and_effects();
     let e = wrap_call_prep_if_needed(elab, &prep_stmts, e, final_ret, range);
     Ok((e, final_ret))
 }
@@ -16363,6 +16474,7 @@ fn finish_decl_call_with_positionals(
             req_ret,
             range,
         );
+        elab.invalidate_mutable_aliases_and_effects();
         return Ok((e, req_ret));
     }
 
@@ -16427,6 +16539,7 @@ fn finish_decl_call_with_positionals(
             final_ret,
             range,
         );
+        elab.invalidate_mutable_aliases_and_effects();
         return Ok((dyn_e, final_ret));
     }
 
@@ -16655,6 +16768,9 @@ fn finish_decl_call_with_positionals(
         let raw = elab
             .body
             .emit_call_simple(callee_fn, &arg_expr_vec, final_ret, range);
+        if !callee_is_comptime_fn {
+            elab.invalidate_mutable_aliases_and_effects();
+        }
         wrap_call_prep_if_needed(elab, &call_prep_stmts, raw, final_ret, range)
     } else {
         let call_args: SmallVec<[CallArgument; 8]> = arg_expr_vec
@@ -16684,6 +16800,9 @@ fn finish_decl_call_with_positionals(
         let raw = elab
             .body
             .emit_call(callee_fn, &call_args, &env_arg_exprs, &[], final_ret, range);
+        if !callee_is_comptime_fn && !is_comptime_method_call {
+            elab.invalidate_mutable_aliases_and_effects();
+        }
         wrap_call_prep_if_needed(elab, &call_prep_stmts, raw, final_ret, range)
     };
 
@@ -18165,6 +18284,33 @@ fn elaborate_projection_inner(
                                 range,
                             );
                             (pe, ptr_fty)
+                        } else if hdr.packed_mode == semantic_pool::PackedMode::None as u8
+                            && let body_ir::ExprView::ReadPtr(base_ptr) =
+                                elab.body.expr_view(base_e)
+                            && is_static_rooted_ptr(elab, base_ptr)
+                        {
+                            // Project a field directly off `static` storage without moving the
+                            // enclosing non-`Copy` struct, then defer-check `Copy` on the field.
+                            elab.cancel_pending_static_read(base_e);
+                            let ptr_fty = TypeRef::new(
+                                elab.pool()
+                                    .intern_term(elab.tid(), &TermKey::Pointer(fty.core)),
+                                fty.env,
+                            );
+                            let pe = elab.body.emit_ptr_field(
+                                base_ptr,
+                                OptDeclId::some(decl),
+                                idx as u32,
+                                ptr_fty,
+                                range,
+                            );
+                            let re = elab.body.emit_read_ptr(pe, fty, range);
+                            if !is_in_unsafe_or_exempt(elab)
+                                && is_type_provably_non_copy(exec, elab, fty.core)
+                            {
+                                elab.record_pending_static_read(re, span, fty);
+                            }
+                            (re, fty)
                         } else {
                             let fe = elab.body.emit_field(
                                 base_e,
@@ -18354,6 +18500,9 @@ fn elaborate_closure_expr(
         }),
     };
 
+    // Closure body execution is deferred (may run 0 times), so assignments inside the closure
+    // must NEVER clear `uninit_locals` in the enclosing scope.
+    let uninit_before_closure = elab.uninit_locals.clone();
     let saved_expected_return = std::mem::replace(&mut elab.expected_return_ty, ret_exp);
     let body_res = if !body_id.is_none() {
         elaborate_expr(exec, elab, file, file.body(body_id).value, ret_exp)
@@ -18362,6 +18511,7 @@ fn elaborate_closure_expr(
         Ok((elab.body.emit_unit(t, range), t))
     };
     elab.expected_return_ty = saved_expected_return;
+    elab.uninit_locals = uninit_before_closure;
     let (body_e, body_ty) = body_res?;
 
     elab.locals.pop_scope();
@@ -18376,13 +18526,16 @@ fn elaborate_closure_expr(
         let init_e = if outer_local != cap_local
             && matches!(elab.pool().view(cap_ty.core), TermData::Pointer(_))
             && !matches!(
-                elab.pool().view(elab.current_local_ty(outer_local).core),
+                elab.pool()
+                    .view(elab.locals.slots[outer_local.index()].ty.core),
                 TermData::Pointer(_)
             ) {
-            let outer_ty = elab.current_local_ty(outer_local);
+            elab.mark_local_address_taken(outer_local);
+            let outer_ty = elab.locals.slots[outer_local.index()].ty;
             let base_e = elab.body.emit_local(outer_local, outer_ty, range);
             elab.body.emit_address_of(base_e, cap_ty, range)
         } else {
+            elab.check_local_initialized(outer_local, span)?;
             elab.body.emit_local(outer_local, cap_ty, range)
         };
         cap_specs.push(CaptureSpec {
@@ -18997,6 +19150,9 @@ fn elaborate_decl_ref(
             let addr_e = elab.body.emit_static_address(decl, ptr_ty, range);
             let val_ty = TypeRef::from_closed(st.ty);
             let e = elab.body.emit_read_ptr(addr_e, val_ty, range);
+            if !is_in_unsafe_or_exempt(elab) && is_type_provably_non_copy(exec, elab, st.ty) {
+                elab.record_pending_static_read(e, span, val_ty);
+            }
             Ok((e, val_ty))
         }
         DeclKind::Struct
@@ -19254,7 +19410,8 @@ fn emit_local_place_ptr(
     fields: &[body_ir::PlaceField],
     range: SourceRange,
 ) -> (ExprId, TypeRef) {
-    let root_ty = elab.current_local_ty(root);
+    elab.mark_local_address_taken(root);
+    let root_ty = elab.locals.slots[root.index()].ty;
     let root_e = elab.body.emit_local(root, root_ty, range);
     let ptr_root_core = elab
         .pool()
@@ -19419,13 +19576,37 @@ fn resolve_assign_place(
     lhs_span: SourceSpan,
     range: SourceRange,
 ) -> ElabResult<AssignPlace> {
+    resolve_assign_place_inner(exec, elab, file, lhs_id, lhs_span, range, false)
+}
+
+fn resolve_assign_place_inner(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    lhs_id: OwnedExprId,
+    lhs_span: SourceSpan,
+    range: SourceRange,
+    is_projection_base: bool,
+) -> ElabResult<AssignPlace> {
+    let local_assign_ty = |elab: &UnitElab<'_, '_, '_>, local: LocalIdx| -> TypeRef {
+        if is_projection_base {
+            elab.current_local_ty(local)
+        } else {
+            // Direct assignment (`x = null`) writes to the declared slot type, NOT any
+            // narrowed occurrence type (`*i32`), so reassigning `x = null` inside `if x != null`
+            // typechecks against `?*i32` and invalidates the refinement via `write_version`.
+            elab.locals
+                .get(local)
+                .map_or_else(|| elab.current_local_ty(local), |s| s.ty)
+        }
+    };
     match &file.expr(lhs_id).kind {
         OwnedExprKind::ResolvedLocal(name, hid) | OwnedExprKind::ResolvedFnParam(name, hid) => {
             if let Some(local) = elab.locals.lookup_hir(*hid).or_else(|| {
                 let s = elab.intern_sym(name);
                 elab.locals.lookup_name(s)
             }) {
-                let ty = elab.current_local_ty(local);
+                let ty = local_assign_ty(elab, local);
                 return Ok(AssignPlace::LocalPlace {
                     root: local,
                     root_name: name.clone(),
@@ -19443,7 +19624,7 @@ fn resolve_assign_place(
         OwnedExprKind::SelfValue => {
             let sym = elab.intern_sym("self");
             if let Some(local) = elab.locals.lookup_name(sym) {
-                let ty = elab.current_local_ty(local);
+                let ty = local_assign_ty(elab, local);
                 return Ok(AssignPlace::LocalPlace {
                     root: local,
                     root_name: "self".to_string(),
@@ -19461,7 +19642,7 @@ fn resolve_assign_place(
         OwnedExprKind::UnresolvedIdent(name) => {
             let sym = elab.intern_sym(name);
             if let Some(local) = elab.locals.lookup_name(sym) {
-                let ty = elab.current_local_ty(local);
+                let ty = local_assign_ty(elab, local);
                 return Ok(AssignPlace::LocalPlace {
                     root: local,
                     root_name: name.clone(),
@@ -19500,7 +19681,7 @@ fn resolve_assign_place(
         {
             let sym = elab.intern_sym(&segments[0].name);
             if let Some(local) = elab.locals.lookup_name(sym) {
-                let ty = elab.current_local_ty(local);
+                let ty = local_assign_ty(elab, local);
                 return Ok(AssignPlace::LocalPlace {
                     root: local,
                     root_name: segments[0].name.clone(),
@@ -19623,7 +19804,20 @@ fn resolve_assign_place(
             };
             let pointee = match elab.pool().view(ptr_ty.core) {
                 TermData::Pointer(inner) => Some(TypeRef::new(inner, ptr_ty.env)),
-                _ => None,
+                _ => {
+                    if !elab.undo.in_speculative_probe()
+                        && is_concrete_non_pointer_term(elab.pool(), ptr_ty.core)
+                    {
+                        let ty_str = elab.format_type_ref(ptr_ty);
+                        let diag = elab.emit_error(
+                            lhs_span,
+                            Some(2224),
+                            format!("cannot dereference value of non-pointer type `{ty_str}`"),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    None
+                }
             };
             Ok(AssignPlace::PtrPlace {
                 ptr_e,
@@ -19642,12 +19836,12 @@ fn resolve_assign_place(
                 | OwnedExprKind::MultiDeref(_)
                 | OwnedExprKind::Projection(_, _)
                 | OwnedExprKind::Index(_, _) => {
-                    resolve_assign_place(exec, elab, file, *base_id, base_span, range)?
+                    resolve_assign_place_inner(exec, elab, file, *base_id, base_span, range, true)?
                 }
                 OwnedExprKind::Path { segments, .. }
                     if segments.len() == 1 && segments[0].args.is_empty() =>
                 {
-                    resolve_assign_place(exec, elab, file, *base_id, base_span, range)?
+                    resolve_assign_place_inner(exec, elab, file, *base_id, base_span, range, true)?
                 }
                 _ => {
                     let (base_e, base_ty) = elaborate_expr(exec, elab, file, *base_id, None)?;
@@ -19826,14 +20020,14 @@ fn resolve_assign_place(
                 | OwnedExprKind::Deref(_)
                 | OwnedExprKind::MultiDeref(_)
                 | OwnedExprKind::Projection(_, _)
-                | OwnedExprKind::Index(_, _) => Some(resolve_assign_place(
-                    exec, elab, file, *base_id, base_span, range,
+                | OwnedExprKind::Index(_, _) => Some(resolve_assign_place_inner(
+                    exec, elab, file, *base_id, base_span, range, true,
                 )?),
                 OwnedExprKind::Path { segments, .. }
                     if segments.len() == 1 && segments[0].args.is_empty() =>
                 {
-                    Some(resolve_assign_place(
-                        exec, elab, file, *base_id, base_span, range,
+                    Some(resolve_assign_place_inner(
+                        exec, elab, file, *base_id, base_span, range, true,
                     )?)
                 }
                 _ => None,
@@ -20128,6 +20322,7 @@ fn commit_assign_place(
         AssignPlace::PtrPlace { ptr_e, elem_ty } => {
             let (coerced_rhs, _) = coerce_to_expected_wrapper(elab, rhs_e, rhs_ty, elem_ty, range);
             let e = elab.body.emit_write_ptr(ptr_e, coerced_rhs, void_ty, range);
+            elab.invalidate_address_taken_locals();
             Ok((e, void_ty))
         }
         AssignPlace::BitVecPlace {
@@ -21506,6 +21701,7 @@ fn elaborate_assign_op_expr(
         };
         let ptr_ref2 = elab.body.emit_local(tmp_ptr, ptr_ty, range);
         let write_e = elab.body.emit_write_ptr(ptr_ref2, bin, void_ty, range);
+        elab.invalidate_address_taken_locals();
         let blk = elab.body.emit_block(&[let_ptr], write_e, void_ty, range);
         return Ok((blk, void_ty));
     }
@@ -21715,7 +21911,16 @@ fn elaborate_binary_expr(
         } else {
             None
         };
-        let (re, rty) = elaborate_expr(exec, elab, file, rhs, r_exp)?;
+        let (re, rty) = if is_logical {
+            // Short-circuiting RHS of `and`/`or`/`==>` is not guaranteed to execute, so
+            // assignments inside RHS must NEVER clear `uninit_locals` after the expression!
+            let uninit_before_rhs = elab.uninit_locals.clone();
+            let res = elaborate_expr(exec, elab, file, rhs, r_exp);
+            elab.uninit_locals = uninit_before_rhs;
+            res?
+        } else {
+            elaborate_expr(exec, elab, file, rhs, r_exp)?
+        };
         (le, lty, re, rty)
     };
     let l_ty = unwrap_computation(elab.pool(), l_ty);
@@ -21868,6 +22073,7 @@ fn elaborate_binary_expr(
                             let r_addr = if let body_ir::ExprView::ReadPtr(base_p) =
                                 elab.body.expr_view(r_e)
                             {
+                                elab.cancel_pending_static_read(r_e);
                                 base_p
                             } else {
                                 elab.body.emit_address_of(r_e, r_ptr_ty, range)
@@ -23439,6 +23645,7 @@ fn try_elaborate_comptime_clause_call(
     let call_e = elab
         .body
         .emit_call(callee_fn, &call_arg_specs, &[], &[], final_ret, range);
+    elab.invalidate_mutable_aliases_and_effects();
     let out_e = if init_stmts.is_empty() {
         call_e
     } else {
@@ -24365,11 +24572,14 @@ fn elaborate_for_impl(
             expected_break_ty: Some(void_ty),
             is_loop: true,
         });
+        invalidate_hir_for_body_mutations(elab, file, guard_opt, body);
+        let uninit_before_for = elab.uninit_locals.clone();
         let body_res = elaborate_inline_for_body(exec, elab, file, body);
         let guard_res = match guard_opt {
             Some(g) => Some(elaborate_expr(exec, elab, file, g, Some(bool_ty))?.0),
             None => None,
         };
+        elab.uninit_locals = uninit_before_for;
         elab.control.pop();
         elab.locals.pop_scope();
         let (body_e, _) = body_res?;
@@ -24477,11 +24687,14 @@ fn elaborate_for_impl(
             expected_break_ty: Some(void_ty),
             is_loop: true,
         });
+        invalidate_hir_for_body_mutations(elab, file, guard_opt, body);
+        let uninit_before_for = elab.uninit_locals.clone();
         let body_res = elaborate_inline_for_body(exec, elab, file, body);
         let guard_res = match guard_opt {
             Some(g) => Some(elaborate_expr(exec, elab, file, g, Some(bool_ty))?.0),
             None => None,
         };
+        elab.uninit_locals = uninit_before_for;
         elab.control.pop();
         elab.locals.pop_scope();
         let (body_e, _) = body_res?;
@@ -24652,6 +24865,8 @@ fn elaborate_for_impl(
             );
             elab.locals.push_scope();
             let el_pat = elaborate_pattern(exec, elab, file, pat_id, item_ty, false)?;
+            invalidate_hir_for_body_mutations(elab, file, guard_opt, body);
+            let uninit_before_for = elab.uninit_locals.clone();
             let guard_e = match guard_opt {
                 Some(g) => elaborate_expr(exec, elab, file, g, Some(bool_ty))?.0,
                 None => ExprId::NONE,
@@ -24665,6 +24880,7 @@ fn elaborate_for_impl(
                 is_loop: true,
             });
             let body_res = elaborate_inline_for_body(exec, elab, file, body);
+            elab.uninit_locals = uninit_before_for;
             elab.control.pop();
             elab.locals.pop_scope();
             let (body_e, _) = body_res?;
@@ -25295,9 +25511,13 @@ fn unify_expected_inner(
                 return Ok(());
             }
         }
-        (TermData::Pointer(a), TermData::Pointer(b))
-        | (TermData::Optional(a), TermData::Optional(b))
+        (TermData::Optional(a), TermData::Optional(b))
             if a == TermId::ANY_TYPE || b == TermId::ANY_TYPE =>
+        {
+            return Ok(());
+        }
+        (TermData::Pointer(a), TermData::Pointer(b))
+            if (a == TermId::ANY_TYPE || b == TermId::ANY_TYPE) && allow_any_wildcard(elab) =>
         {
             return Ok(());
         }
@@ -25310,6 +25530,7 @@ fn unify_expected_inner(
         (TermData::Pointer(a), TermData::Optional(opt_inner))
             if allow_value_lifting
                 && a == TermId::ANY_TYPE
+                && allow_any_wildcard(elab)
                 && matches!(elab.pool().view(opt_inner), TermData::Pointer(_)) =>
         {
             return Ok(());
@@ -27816,7 +28037,11 @@ fn adapt_method_receiver_for_subject(
             .intern_term(elab.tid(), &TermKey::Pointer(recv_ty.core));
         let ptr_ty = TypeRef::new(ptr_core, recv_ty.env);
         if let body_ir::ExprView::ReadPtr(base_ptr) = elab.body.expr_view(recv_e) {
+            elab.cancel_pending_static_read(recv_e);
             return Ok((base_ptr, ptr_ty));
+        }
+        if let Some(root_loc) = expr_root_local(&elab.body, recv_e) {
+            elab.mark_local_address_taken(root_loc);
         }
         let addr_e = elab.body.emit_address_of(recv_e, ptr_ty, range);
         Ok((addr_e, ptr_ty))
@@ -27830,6 +28055,18 @@ fn adapt_method_receiver_for_subject(
                 break;
             };
             let inner_ty = TypeRef::new(inner, cur_ty.env);
+            if !is_in_unsafe_or_exempt(elab) && is_type_provably_non_copy(exec, elab, inner_ty.core)
+            {
+                let pt_str = elab.format_type_ref(inner_ty);
+                let diag = elab.emit_error(
+                    SourceSpan::new(range.start, range.end),
+                    Some(2225),
+                    format!(
+                        "cannot move out of a pointer via auto-deref: pointee type `{pt_str}` does not implement `Copy`"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
             cur_e = elab.body.emit_read_ptr(cur_e, inner_ty, range);
             cur_ty = inner_ty;
             actual_depth -= 1;
@@ -29974,4 +30211,403 @@ fn wrap_call_prep_if_needed(
     } else {
         elab.body.emit_call_prep(stmts, inner, res_ty, range)
     }
+}
+
+/// True when `term` is a concrete non-pointer type that cannot be dereferenced via `.*`.
+fn is_concrete_non_pointer_term(pool: &semantic_pool::SemanticPool, term: TermId) -> bool {
+    match pool.view(term) {
+        TermData::Pointer(_)
+        | TermData::Bound { .. }
+        | TermData::Rigid { .. }
+        | TermData::NormalForm { .. }
+        | TermData::AssociatedType { .. }
+        | TermData::FieldType { .. }
+        | TermData::ComptimeCall { .. }
+        | TermData::DomainMarker(_) => false,
+        TermData::Primitive(p) => {
+            !matches!(p, Primitive::Type | Primitive::Object | Primitive::Never)
+        }
+        _ => term != TermId::ANY_TYPE,
+    }
+}
+
+/// True when gradual `Any` wildcards are permitted in the current elaboration context
+/// (comptime/spec/deriver/trait-default/symbolic-inline-fallback/recovery/gradual-Any param).
+fn allow_any_wildcard(elab: &UnitElab<'_, '_, '_>) -> bool {
+    let in_deriver_or_trait_default = elab
+        .pt
+        .fcu
+        .decls
+        .meta(elab.owner_decl)
+        .and_then(|m| m.parent.get())
+        .and_then(|p| elab.pt.fcu.decls.meta(p))
+        .is_some_and(|pm| matches!(pm.kind, DeclKind::CodeGenerator | DeclKind::Trait));
+    let owner_has_gradual_any_param = (0..elab.body.header.param_count as u32)
+        .any(|i| elab.current_local_ty(LocalIdx(i)).core == TermId::ANY_TYPE);
+    elab.had_body_error.is_some()
+        || elab.in_symbolic_inline_fallback
+        || in_deriver_or_trait_default
+        || owner_has_gradual_any_param
+        || elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+        || elab.modal.contains(UnitModalFlags::IN_SPEC)
+        || matches!(
+            elab.body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        )
+}
+
+/// True when a `BodyIr` pointer expression is rooted at `StaticAddress` (possibly via `PtrField`).
+fn is_static_rooted_ptr(elab: &UnitElab<'_, '_, '_>, mut ptr: ExprId) -> bool {
+    for _ in 0..32 {
+        match elab.body.expr_view(ptr) {
+            body_ir::ExprView::StaticAddress(_) => return true,
+            body_ir::ExprView::PtrField { pointer, .. }
+            | body_ir::ExprView::PtrAnonField { pointer, .. } => ptr = pointer,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Extract the root `LocalIdx` of a `BodyIr` place expression (`Local`, `Field(Local)`).
+fn expr_root_local(body: &body_ir::BodyIrBuilder, mut expr: ExprId) -> Option<LocalIdx> {
+    for _ in 0..32 {
+        match body.expr_view(expr) {
+            body_ir::ExprView::Local(loc) => return Some(loc),
+            body_ir::ExprView::Field { value, .. }
+            | body_ir::ExprView::AnonField { value, .. }
+            | body_ir::ExprView::NamedField { value, .. } => expr = value,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolve the root `LocalIdx` of an HIR place expression (peeling projections/indices).
+fn resolve_hir_local_root(
+    elab: &UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    mut expr_id: OwnedExprId,
+) -> Option<LocalIdx> {
+    for _ in 0..32 {
+        if expr_id.is_none() {
+            return None;
+        }
+        match &file.expr(expr_id).kind {
+            OwnedExprKind::ResolvedLocal(name, hid) | OwnedExprKind::ResolvedFnParam(name, hid) => {
+                return elab.locals.lookup_hir(*hid).or_else(|| {
+                    let s = elab.intern_sym(name);
+                    elab.locals.lookup_name(s)
+                });
+            }
+            OwnedExprKind::SelfValue => {
+                let s = elab.intern_sym("self");
+                return elab.locals.lookup_name(s);
+            }
+            OwnedExprKind::UnresolvedIdent(name) => {
+                let s = elab.intern_sym(name);
+                return elab.locals.lookup_name(s);
+            }
+            OwnedExprKind::Path { segments, .. }
+                if segments.len() == 1 && segments[0].args.is_empty() =>
+            {
+                let s = elab.intern_sym(&segments[0].name);
+                return elab.locals.lookup_name(s);
+            }
+            OwnedExprKind::Projection(base, _) | OwnedExprKind::Index(base, _) => {
+                expr_id = *base;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct HirMutationSummary {
+    mutated_locals: SmallVec<[LocalIdx; 4]>,
+    has_ptr_write: bool,
+    has_call_or_effect: bool,
+}
+
+impl HirMutationSummary {
+    fn push_local(&mut self, loc: LocalIdx) {
+        if !self.mutated_locals.contains(&loc) {
+            self.mutated_locals.push(loc);
+        }
+    }
+}
+
+fn scan_hir_block_mutations(
+    elab: &UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    blk: &OwnedBlock,
+    out: &mut HirMutationSummary,
+    depth: u32,
+) {
+    if depth > 64 {
+        out.has_ptr_write = true;
+        out.has_call_or_effect = true;
+        return;
+    }
+    for &s in &blk.stmts {
+        scan_hir_expr_mutations(elab, file, s, out, depth + 1);
+    }
+    if let Some(e) = blk.expr {
+        scan_hir_expr_mutations(elab, file, e, out, depth + 1);
+    }
+}
+
+fn scan_hir_args_mutations(
+    elab: &UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    args: &[OwnedArg],
+    out: &mut HirMutationSummary,
+    depth: u32,
+) {
+    for arg in args {
+        let eid = match arg {
+            OwnedArg::Positional(e)
+            | OwnedArg::Named(_, e)
+            | OwnedArg::Expand(e)
+            | OwnedArg::Implicit(e)
+            | OwnedArg::PostLambda(e) => *e,
+        };
+        scan_hir_expr_mutations(elab, file, eid, out, depth + 1);
+    }
+}
+
+fn scan_hir_expr_mutations(
+    elab: &UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+    out: &mut HirMutationSummary,
+    depth: u32,
+) {
+    if expr_id.is_none() {
+        return;
+    }
+    if depth > 64 {
+        out.has_ptr_write = true;
+        out.has_call_or_effect = true;
+        return;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::Assign(lhs, rhs) | OwnedExprKind::AssignOp(_, lhs, rhs) => {
+            if let Some(loc) = resolve_hir_local_root(elab, file, *lhs) {
+                out.push_local(loc);
+            } else {
+                out.has_ptr_write = true;
+            }
+            scan_hir_expr_mutations(elab, file, *lhs, out, depth + 1);
+            scan_hir_expr_mutations(elab, file, *rhs, out, depth + 1);
+        }
+        OwnedExprKind::Ref(inner) => {
+            if let Some(loc) = resolve_hir_local_root(elab, file, *inner) {
+                out.push_local(loc);
+            }
+            scan_hir_expr_mutations(elab, file, *inner, out, depth + 1);
+        }
+        OwnedExprKind::Application(callee, args) | OwnedExprKind::NFApplication(callee, args) => {
+            out.has_call_or_effect = true;
+            scan_hir_expr_mutations(elab, file, *callee, out, depth + 1);
+            scan_hir_args_mutations(elab, file, args, out, depth);
+        }
+        OwnedExprKind::EffectRequest(inner) => {
+            out.has_call_or_effect = true;
+            scan_hir_expr_mutations(elab, file, *inner, out, depth + 1);
+        }
+        OwnedExprKind::HandlerApplication(comp, handler) => {
+            out.has_call_or_effect = true;
+            scan_hir_expr_mutations(elab, file, *comp, out, depth + 1);
+            scan_hir_expr_mutations(elab, file, *handler, out, depth + 1);
+        }
+        OwnedExprKind::Block(blk)
+        | OwnedExprKind::UnsafeBlock(blk)
+        | OwnedExprKind::ComptimeBlock(blk)
+        | OwnedExprKind::Loop(blk) => {
+            scan_hir_block_mutations(elab, file, blk, out, depth + 1);
+        }
+        OwnedExprKind::If(cond, then_blk, else_opt) => {
+            scan_hir_expr_mutations(elab, file, *cond, out, depth + 1);
+            scan_hir_block_mutations(elab, file, then_blk, out, depth + 1);
+            if let Some(el) = else_opt {
+                scan_hir_expr_mutations(elab, file, *el, out, depth + 1);
+            }
+        }
+        OwnedExprKind::InlineIf {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            scan_hir_expr_mutations(elab, file, *cond, out, depth + 1);
+            scan_hir_expr_mutations(elab, file, *then_expr, out, depth + 1);
+            if let Some(el) = else_expr {
+                scan_hir_expr_mutations(elab, file, *el, out, depth + 1);
+            }
+        }
+        OwnedExprKind::When(arms) => {
+            for arm in arms {
+                if let Some(c) = arm.cond {
+                    scan_hir_expr_mutations(elab, file, c, out, depth + 1);
+                }
+                scan_hir_expr_mutations(elab, file, arm.body, out, depth + 1);
+            }
+        }
+        OwnedExprKind::Match(scrut, arms) | OwnedExprKind::EffectHandle(scrut, arms) => {
+            scan_hir_expr_mutations(elab, file, *scrut, out, depth + 1);
+            for arm in arms {
+                if let Some(g) = arm.guard {
+                    scan_hir_expr_mutations(elab, file, g, out, depth + 1);
+                }
+                scan_hir_expr_mutations(elab, file, arm.body, out, depth + 1);
+            }
+        }
+        OwnedExprKind::ErrorHandle {
+            value,
+            before,
+            arms,
+            after,
+        } => {
+            scan_hir_expr_mutations(elab, file, *value, out, depth + 1);
+            if let Some(pre) = before {
+                if let Some(g) = pre.guard {
+                    scan_hir_expr_mutations(elab, file, g, out, depth + 1);
+                }
+                scan_hir_expr_mutations(elab, file, pre.body, out, depth + 1);
+            }
+            for arm in arms {
+                if let Some(g) = arm.guard {
+                    scan_hir_expr_mutations(elab, file, g, out, depth + 1);
+                }
+                scan_hir_expr_mutations(elab, file, arm.body, out, depth + 1);
+            }
+            if let Some(post) = after {
+                if let Some(g) = post.guard {
+                    scan_hir_expr_mutations(elab, file, g, out, depth + 1);
+                }
+                scan_hir_expr_mutations(elab, file, post.body, out, depth + 1);
+            }
+        }
+        OwnedExprKind::For {
+            guard, iter, body, ..
+        } => {
+            scan_hir_expr_mutations(elab, file, *iter, out, depth + 1);
+            if let Some(g) = guard {
+                scan_hir_expr_mutations(elab, file, *g, out, depth + 1);
+            }
+            scan_hir_block_mutations(elab, file, body, out, depth + 1);
+        }
+        OwnedExprKind::InlineFor { iter, body, .. } => {
+            scan_hir_expr_mutations(elab, file, *iter, out, depth + 1);
+            scan_hir_expr_mutations(elab, file, *body, out, depth + 1);
+        }
+        OwnedExprKind::Let(decl) => {
+            if let Some(init) = decl.init {
+                scan_hir_expr_mutations(elab, file, init, out, depth + 1);
+            }
+            if let Some(g) = decl.guard {
+                scan_hir_expr_mutations(elab, file, g, out, depth + 1);
+            }
+            if let Some(o) = decl.otherwise {
+                scan_hir_expr_mutations(elab, file, o, out, depth + 1);
+            }
+        }
+        OwnedExprKind::Binary(_, l, r) => {
+            scan_hir_expr_mutations(elab, file, *l, out, depth + 1);
+            scan_hir_expr_mutations(elab, file, *r, out, depth + 1);
+        }
+        OwnedExprKind::Unary(_, inner)
+        | OwnedExprKind::Semi(inner)
+        | OwnedExprKind::InlineControl(inner)
+        | OwnedExprKind::Deref(inner)
+        | OwnedExprKind::MultiDeref(inner)
+        | OwnedExprKind::DstDeref(inner)
+        | OwnedExprKind::Projection(inner, _)
+        | OwnedExprKind::Cast(inner, _)
+        | OwnedExprKind::DynCast(inner, _)
+        | OwnedExprKind::OptionPropagate(inner)
+        | OwnedExprKind::ErrorNew(inner)
+        | OwnedExprKind::ErrorPropagate(inner)
+        | OwnedExprKind::Defer(inner)
+        | OwnedExprKind::Await(inner)
+        | OwnedExprKind::Attributed(_, inner) => {
+            scan_hir_expr_mutations(elab, file, *inner, out, depth + 1);
+        }
+        OwnedExprKind::Index(base, args) => {
+            scan_hir_expr_mutations(elab, file, *base, out, depth + 1);
+            scan_hir_args_mutations(elab, file, args, out, depth);
+        }
+        OwnedExprKind::Return(opt) | OwnedExprKind::Resume(opt) => {
+            if let Some(e) = opt {
+                scan_hir_expr_mutations(elab, file, *e, out, depth + 1);
+            }
+        }
+        OwnedExprKind::Tuple(es) | OwnedExprKind::List(es) => {
+            for &e in es {
+                scan_hir_expr_mutations(elab, file, e, out, depth + 1);
+            }
+        }
+        OwnedExprKind::Object(entries) => {
+            for ent in entries {
+                let e = match ent {
+                    OwnedObjectEntry::Value(e) | OwnedObjectEntry::Property(_, e, _) => *e,
+                };
+                scan_hir_expr_mutations(elab, file, e, out, depth + 1);
+            }
+        }
+        OwnedExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                scan_hir_expr_mutations(elab, file, *s, out, depth + 1);
+            }
+            if let Some(e) = end {
+                scan_hir_expr_mutations(elab, file, *e, out, depth + 1);
+            }
+        }
+        OwnedExprKind::Closure { body, .. } | OwnedExprKind::PostLambdaBody(body) => {
+            if !body.is_none() {
+                scan_hir_expr_mutations(elab, file, file.body(*body).value, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_hir_mutation_summary(elab: &mut UnitElab<'_, '_, '_>, summary: &HirMutationSummary) {
+    for &loc in &summary.mutated_locals {
+        elab.mark_local_written(loc);
+    }
+    if summary.has_ptr_write {
+        elab.invalidate_address_taken_locals();
+    }
+    if summary.has_call_or_effect {
+        elab.invalidate_mutable_aliases_and_effects();
+    }
+}
+
+fn invalidate_hir_block_mutations(
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    blk: &OwnedBlock,
+) {
+    let mut summary = HirMutationSummary::default();
+    scan_hir_block_mutations(elab, file, blk, &mut summary, 0);
+    apply_hir_mutation_summary(elab, &summary);
+}
+
+fn invalidate_hir_for_body_mutations(
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    guard_opt: Option<OwnedExprId>,
+    body: InlineForBody<'_>,
+) {
+    let mut summary = HirMutationSummary::default();
+    if let Some(g) = guard_opt {
+        scan_hir_expr_mutations(elab, file, g, &mut summary, 0);
+    }
+    match body {
+        InlineForBody::Block(blk) => scan_hir_block_mutations(elab, file, blk, &mut summary, 0),
+        InlineForBody::Expr(eid) => scan_hir_expr_mutations(elab, file, eid, &mut summary, 0),
+    }
+    apply_hir_mutation_summary(elab, &summary);
 }

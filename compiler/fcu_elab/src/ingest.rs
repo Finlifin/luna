@@ -356,11 +356,20 @@ pub fn ingest_packages_into(
                         };
                         let is_mounted_named_impl = mounted_target_mod.is_some();
                         let is_named_impl = is_raw_named_impl && !is_mounted_named_impl;
+                        let parent_raw = owner_parent_raw.get(&ow.def_id.raw()).copied();
+                        let parent_is_trait = parent_raw.is_some_and(|p| {
+                            raw_owners
+                                .binary_search_by_key(&p, |o| o.def_id.raw())
+                                .ok()
+                                .and_then(|idx| file_in.hir.item(raw_owners[idx]))
+                                .is_some_and(|pit| matches!(pit.kind, hir::ItemKind::Trait(_)))
+                        });
                         let (kind, mut flags, boundary) = classify_hir_item(
                             item,
                             is_public,
                             is_named_impl,
-                            owner_parent_raw.contains_key(&ow.def_id.raw()),
+                            parent_raw.is_some(),
+                            parent_is_trait,
                         );
                         if lexical_impls.contains(&ow.def_id.raw())
                             || owner_parent_raw
@@ -1282,6 +1291,7 @@ fn classify_hir_item(
     is_public: bool,
     is_named_impl: bool,
     has_parent: bool,
+    parent_is_trait: bool,
 ) -> (DeclKind, DeclFlags, ContractBoundary) {
     let mut flags = DeclFlags::empty();
     if is_public {
@@ -1319,12 +1329,17 @@ fn classify_hir_item(
         }
         hir::ItemKind::FnDeclaration(sig) => {
             apply_fn_modifiers(&mut flags, &sig.modifiers, !sig.clause_params.is_empty());
-            if has_parent {
+            if parent_is_trait {
                 boundary = ContractBoundary::TraitMethod;
                 DeclKind::Method
             } else if sig.modifiers.is_normal_form_head {
                 DeclKind::NormalFormHead
             } else {
+                // Bodyless non-trait, non-normal-form function declarations are external FFI
+                // imports whose bodies the compiler cannot verify: they are always `unsafe`
+                // and can never be trusted as `pure`.
+                flags.insert(DeclFlags::IS_UNSAFE);
+                flags.remove(DeclFlags::IS_PURE);
                 DeclKind::Function
             }
         }

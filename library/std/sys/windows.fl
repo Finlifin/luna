@@ -35,10 +35,10 @@ const PAGE_READWRITE: u32 = 4u32;
 const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116444736000000000u64;
 
 ^attrs.abi(.system)
-fn GetStdHandle(nStdHandle: u32) -> usize;
+unsafe fn GetStdHandle(nStdHandle: u32) -> usize;
 
 ^attrs.abi(.system)
-fn WriteFile(
+unsafe fn WriteFile(
     hFile: usize,
     lpBuffer: usize,
     nNumberOfBytesToWrite: u32,
@@ -47,7 +47,7 @@ fn WriteFile(
 ) -> i32;
 
 ^attrs.abi(.system)
-fn ReadFile(
+unsafe fn ReadFile(
     hFile: usize,
     lpBuffer: usize,
     nNumberOfBytesToRead: u32,
@@ -56,7 +56,7 @@ fn ReadFile(
 ) -> i32;
 
 ^attrs.abi(.system)
-fn CreateFileA(
+unsafe fn CreateFileA(
     lpFileName: usize,
     dwDesiredAccess: u32,
     dwShareMode: u32,
@@ -67,13 +67,13 @@ fn CreateFileA(
 ) -> usize;
 
 ^attrs.abi(.system)
-fn CloseHandle(hObject: usize) -> i32;
+unsafe fn CloseHandle(hObject: usize) -> i32;
 
 ^attrs.abi(.system)
-fn FlushFileBuffers(hFile: usize) -> i32;
+unsafe fn FlushFileBuffers(hFile: usize) -> i32;
 
 ^attrs.abi(.system)
-fn SetFilePointerEx(
+unsafe fn SetFilePointerEx(
     hFile: usize,
     liDistanceToMove: i64,
     lpNewFilePointer: *i64,
@@ -81,22 +81,22 @@ fn SetFilePointerEx(
 ) -> i32;
 
 ^attrs.abi(.system)
-fn SetEndOfFile(hFile: usize) -> i32;
+unsafe fn SetEndOfFile(hFile: usize) -> i32;
 
 ^attrs.abi(.system)
-fn DeleteFileA(lpFileName: usize) -> i32;
+unsafe fn DeleteFileA(lpFileName: usize) -> i32;
 
 ^attrs.abi(.system)
-fn CreateDirectoryA(lpPathName: usize, lpSecurityAttributes: usize) -> i32;
+unsafe fn CreateDirectoryA(lpPathName: usize, lpSecurityAttributes: usize) -> i32;
 
 ^attrs.abi(.system)
-fn RemoveDirectoryA(lpPathName: usize) -> i32;
+unsafe fn RemoveDirectoryA(lpPathName: usize) -> i32;
 
 ^attrs.abi(.system)
-fn MoveFileExA(lpExistingFileName: usize, lpNewFileName: usize, dwFlags: u32) -> i32;
+unsafe fn MoveFileExA(lpExistingFileName: usize, lpNewFileName: usize, dwFlags: u32) -> i32;
 
 ^attrs.abi(.system)
-fn VirtualAlloc(
+unsafe fn VirtualAlloc(
     lpAddress: usize,
     dwSize: usize,
     flAllocationType: u32,
@@ -104,49 +104,49 @@ fn VirtualAlloc(
 ) -> usize;
 
 ^attrs.abi(.system)
-fn VirtualFree(lpAddress: usize, dwSize: usize, dwFreeType: u32) -> i32;
+unsafe fn VirtualFree(lpAddress: usize, dwSize: usize, dwFreeType: u32) -> i32;
 
 ^attrs.abi(.system)
-fn GetProcessHeap() -> usize;
+unsafe fn GetProcessHeap() -> usize;
 
 ^attrs.abi(.system)
-fn HeapAlloc(hHeap: usize, dwFlags: u32, dwBytes: usize) -> usize;
+unsafe fn HeapAlloc(hHeap: usize, dwFlags: u32, dwBytes: usize) -> usize;
 
 ^attrs.abi(.system)
-fn HeapFree(hHeap: usize, dwFlags: u32, lpMem: usize) -> i32;
+unsafe fn HeapFree(hHeap: usize, dwFlags: u32, lpMem: usize) -> i32;
 
 ^attrs.abi(.system)
-fn GetCurrentProcessId() -> u32;
+unsafe fn GetCurrentProcessId() -> u32;
 
 ^attrs.abi(.system)
-fn ExitProcess(uExitCode: u32);
+unsafe fn ExitProcess(uExitCode: u32);
 
 ^attrs.abi(.system)
-fn SwitchToThread() -> i32;
+unsafe fn SwitchToThread() -> i32;
 
 ^attrs.abi(.system)
-fn Sleep(dwMilliseconds: u32);
+unsafe fn Sleep(dwMilliseconds: u32);
 
 ^attrs.abi(.system)
-fn QueryPerformanceCounter(lpPerformanceCount: *i64) -> i32;
+unsafe fn QueryPerformanceCounter(lpPerformanceCount: *i64) -> i32;
 
 ^attrs.abi(.system)
-fn QueryPerformanceFrequency(lpFrequency: *i64) -> i32;
+unsafe fn QueryPerformanceFrequency(lpFrequency: *i64) -> i32;
 
 ^attrs.abi(.system)
-fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *u64);
+unsafe fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *u64);
 
 ^attrs.abi(.system)
-fn GetCurrentDirectoryA(nBufferLength: u32, lpBuffer: usize) -> u32;
+unsafe fn GetCurrentDirectoryA(nBufferLength: u32, lpBuffer: usize) -> u32;
 
 ^attrs.abi(.system)
-fn SetCurrentDirectoryA(lpPathName: usize) -> i32;
+unsafe fn SetCurrentDirectoryA(lpPathName: usize) -> i32;
 
 ^attrs.abi(.system)
-fn GetEnvironmentVariableA(lpName: usize, lpBuffer: usize, nSize: u32) -> u32;
+unsafe fn GetEnvironmentVariableA(lpName: usize, lpBuffer: usize, nSize: u32) -> u32;
 
 ^attrs.abi(.system)
-fn GetLastError() -> u32;
+unsafe fn GetLastError() -> u32;
 
 pure fn invalid_handle_value() -> usize {
     0usize -% 1usize

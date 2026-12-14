@@ -30,10 +30,29 @@ pub struct CStr {
     raw_len: usize, -- byte count EXCLUDING the trailing NUL
 }
 
-derive Clone, Copy for CStr;
+impl AsCell for CStr {
+    spec fn as_cell(self) -> MemoryView {
+        ptr_from_addr<u8>(self.raw_addr)'refcell(0usize..self.raw_len + 1usize)
+    }
+}
+
+impl Clone for CStr {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn clone(*self) -> Self {
+        CStr {
+            raw_addr: self.raw_addr.*,
+            raw_len: self.raw_len.*,
+        }
+    }
+}
+
+impl Copy for CStr {}
 
 impl CStr {
-    pub fn from_bytes_with_nul(bytes: Slice<u8>) -> !FromBytesWithNulErr Self {
+    pub fn from_bytes_with_nul(bytes: Slice<u8>) -> &bytes !FromBytesWithNulErr Self {
         let total = bytes.len();
         if total == 0usize {
             return error FromBytesWithNulErr.NotNulTerminated;
@@ -58,7 +77,7 @@ impl CStr {
         }
     }
 
-    pub unsafe fn from_ptr(ptr: *u8) -> Self {
+    pub unsafe fn from_ptr(ptr: *u8) -> &ptr Self {
         let base = builtin.mem.ptr_addr(ptr);
         var n: usize = 0usize;
         while builtin.mem.raw_read(u8, base +% n) != 0u8 {
@@ -78,7 +97,7 @@ impl CStr {
         self.raw_len == 0usize
     }
 
-    pub fn as_ptr(self) -> *u8 {
+    pub fn as_ptr(self) -> &self *u8 {
         unsafe { builtin.mem.raw_ptr(u8, self.raw_addr) }
     }
 
@@ -86,11 +105,11 @@ impl CStr {
         self.raw_addr
     }
 
-    pub fn to_bytes(self) -> Slice<u8> {
+    pub fn to_bytes(self) -> &self Slice<u8> {
         unsafe { Slice<u8>.from_raw_parts(self.raw_addr, self.raw_len) }
     }
 
-    pub fn to_bytes_with_nul(self) -> Slice<u8> {
+    pub fn to_bytes_with_nul(self) -> &self Slice<u8> {
         unsafe { Slice<u8>.from_raw_parts(self.raw_addr, self.raw_len + 1usize) }
     }
 
@@ -163,7 +182,11 @@ where
         self.len() == 0usize
     }
 
-    pub fn as_ptr(*self) -> *u8 {
+    pub spec fn buffer(*self) -> MemoryView {
+        self.bytes.buffer()
+    }
+
+    pub fn as_ptr(*self) -> &self.bytes.buffer() *u8 {
         unsafe { builtin.mem.raw_ptr(u8, self.bytes.as_addr()) }
     }
 
@@ -171,14 +194,14 @@ where
         self.bytes.as_addr()
     }
 
-    pub fn as_c_str(*self) -> CStr {
+    pub fn as_c_str(*self) -> &self.bytes.buffer() CStr {
         CStr {
             raw_addr: self.bytes.as_addr(),
             raw_len: self.len(),
         }
     }
 
-    pub fn as_bytes(*self) -> Slice<u8> {
+    pub fn as_bytes(*self) -> &self.bytes.buffer() Slice<u8> {
         unsafe { Slice<u8>.from_raw_parts(self.bytes.as_addr(), self.len()) }
     }
 

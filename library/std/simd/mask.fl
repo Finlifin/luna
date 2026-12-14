@@ -7,7 +7,7 @@
     yielding each set lane index via `tzcnt` + `blsr`.
 -}
 use builtin.fmt.{ByteWriter, Debug}
-use simd.backend.has_bmi1;
+use simd.backend.{has_bmi1, is_simd_lane, is_valid_lane_count}
 use simd.vec.Simd;
 use simd.x86;
 
@@ -122,7 +122,12 @@ impl Mask<N> where N: usize {
         Mask<N> { bits: ((not self.bits'bitvec) and lane_mask_u64(N)'bitvec).as(u64) }
     }
 
-    pub pure fn select(self, on_true: Simd<T, N>, on_false: Simd<T, N>) -> Simd<T, N> where T :- Copy {
+    pub pure fn select(self, on_true: Simd<T, N>, on_false: Simd<T, N>) -> Simd<T, N>
+    where
+        T :- Copy,
+        requires is_simd_lane(T),
+        requires is_valid_lane_count(N),
+    {
         Simd<T, N>.select(self, on_true, on_false)
     }
 }

@@ -129,6 +129,8 @@ pub struct UndoCheckpoint {
     pub occurrence_facts_len: usize,
     pub active_refinements_len: usize,
     pub runtime_atoms_len: usize,
+    pub address_taken_locals_len: usize,
+    pub pending_static_reads_len: usize,
     pub code_store_len: usize,
     pub control_depth: usize,
     pub effect_depth: usize,

@@ -1013,6 +1013,37 @@ fn elaborate_fn_sig_data(
         },
     );
 
+    let parent_is_trait = pt
+        .fcu
+        .decls
+        .meta(decl)
+        .and_then(|m| m.parent.get())
+        .and_then(|p| pt.fcu.decls.meta(p))
+        .is_some_and(|pm| pm.kind == DeclKind::Trait);
+    let is_bodyless_extern = matches!(item.kind, OwnedItemKind::FnDeclaration(_))
+        && !parent_is_trait
+        && !fn_sig.modifiers.is_normal_form_head;
+    if is_bodyless_extern && fn_sig.modifiers.is_pure {
+        pt.fcu.diags.emit(
+            sig_unit,
+            item_file,
+            fn_sig.span,
+            Severity::Error,
+            Some(2262),
+            "external bodyless function declarations are unconditionally `unsafe` and cannot be declared `pure`",
+        );
+    }
+    if is_bodyless_extern && fn_sig.modifiers.is_verified {
+        pt.fcu.diags.emit(
+            sig_unit,
+            item_file,
+            fn_sig.span,
+            Severity::Error,
+            Some(2262),
+            "external bodyless function declarations are unconditionally `unsafe` and cannot be declared `verified`",
+        );
+    }
+
     let mut sig_term = base_fn;
     if fn_sig.modifiers.is_normal_form_head {
         sig_term = pt.fcu.pool.intern_term(
@@ -1028,7 +1059,7 @@ fn elaborate_fn_sig_data(
             .pool
             .intern_term(pt.tid, &TermKey::ComptimeFunction(sig_term));
     }
-    if fn_sig.modifiers.is_pure {
+    if fn_sig.modifiers.is_pure && !is_bodyless_extern {
         sig_term = pt
             .fcu
             .pool
@@ -1036,21 +1067,22 @@ fn elaborate_fn_sig_data(
         if fn_sig.modifiers.is_comptime {
             attrs |= DeclAttrBits::PURE_COMPTIME;
         }
-    } else if fn_sig.modifiers.is_unsafe {
+    }
+    if fn_sig.modifiers.is_unsafe || is_bodyless_extern {
         sig_term = pt
             .fcu
             .pool
             .intern_term(pt.tid, &TermKey::UnsafeFunction(sig_term));
     }
 
-    if fn_sig.modifiers.is_verified {
+    if fn_sig.modifiers.is_verified && !is_bodyless_extern {
         attrs |= DeclAttrBits::VERIFIED;
     }
     if fn_sig.modifiers.is_test {
         attrs |= DeclAttrBits::TEST;
     }
 
-    let safety_level = if fn_sig.modifiers.is_unsafe {
+    let safety_level = if fn_sig.modifiers.is_unsafe || is_bodyless_extern {
         SafetyLevel::Unsafe
     } else if fn_sig.modifiers.is_verified {
         SafetyLevel::Verified
@@ -2017,7 +2049,8 @@ pub fn eval_type_expr(
             }
             if *is_pure {
                 t = pool.intern_term(tid, &TermKey::PureFunction(t));
-            } else if *is_unsafe {
+            }
+            if *is_unsafe {
                 t = pool.intern_term(tid, &TermKey::UnsafeFunction(t));
             }
             Ok(t)
@@ -2092,7 +2125,8 @@ pub fn eval_type_expr(
                 }
                 if *is_pure {
                     t = pool.intern_term(tid, &TermKey::PureFunction(t));
-                } else if *is_unsafe {
+                }
+                if *is_unsafe {
                     t = pool.intern_term(tid, &TermKey::UnsafeFunction(t));
                 }
                 return Ok(t);
@@ -2177,7 +2211,8 @@ pub fn eval_type_expr(
                             }
                             if *is_pure {
                                 t = pool.intern_term(tid, &TermKey::PureFunction(t));
-                            } else if *is_unsafe {
+                            }
+                            if *is_unsafe {
                                 t = pool.intern_term(tid, &TermKey::UnsafeFunction(t));
                             }
                             t
@@ -2224,7 +2259,8 @@ pub fn eval_type_expr(
                         }
                         if *is_pure {
                             t = pool.intern_term(tid, &TermKey::PureFunction(t));
-                        } else if *is_unsafe {
+                        }
+                        if *is_unsafe {
                             t = pool.intern_term(tid, &TermKey::UnsafeFunction(t));
                         }
                         t

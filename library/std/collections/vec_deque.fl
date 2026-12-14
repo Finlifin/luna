@@ -137,9 +137,22 @@ where
         self.raw_cap.*
     }
 
+    pub spec fn buffer(*self) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell
+    }
+
     pub fn is_empty(*self) -> bool = self.raw_len.* == 0usize;
 
-    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let len = self.raw_len.*;
         let required? = builtin.mem.checked_add_usize(len, additional) else { return error AllocErr.InvalidLayout; }
         if Type.size_of(T) == 0usize {
@@ -179,11 +192,29 @@ where
         dealloc_deque_buffer<T, A>(alloc, old_addr, cap);
     }
 
-    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void {
+    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_reserve(additional))
     }
 
-    pub fn try_push_back(*self, value: T) -> !AllocErr void {
+    pub fn try_push_back(*self, value: T) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let len = self.raw_len.*;
         let next_len? = builtin.mem.checked_add_usize(len, 1usize) else { return error AllocErr.InvalidLayout; }
         self.try_reserve(1usize)!;
@@ -194,11 +225,29 @@ where
         self.raw_len.* = next_len;
     }
 
-    pub fn push_back(*self, value: T) -> !DecideAllocErr(alloc) void {
+    pub fn push_back(*self, value: T) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_push_back(value))
     }
 
-    pub fn try_push_front(*self, value: T) -> !AllocErr void {
+    pub fn try_push_front(*self, value: T) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         let len = self.raw_len.*;
         let next_len? = builtin.mem.checked_add_usize(len, 1usize) else { return error AllocErr.InvalidLayout; }
         self.try_reserve(1usize)!;
@@ -211,11 +260,23 @@ where
         self.raw_len.* = next_len;
     }
 
-    pub fn push_front(*self, value: T) -> !DecideAllocErr(alloc) void {
+    pub fn push_front(*self, value: T) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<alloc>(self.try_push_front(value))
     }
 
-    pub fn pop_front(*self) -> ?T {
+    pub fn pop_front(*self) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let len = self.raw_len.*;
         return null while len == 0usize;
         let cap = self.raw_cap.*;
@@ -227,7 +288,10 @@ where
         value
     }
 
-    pub fn pop_back(*self) -> ?T {
+    pub fn pop_back(*self) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let len = self.raw_len.*;
         return null while len == 0usize;
         let new_len = len - 1usize;
@@ -237,7 +301,10 @@ where
         value
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
         let head = self.raw_head.*;
@@ -270,7 +337,10 @@ where
         true
     }
 
-    pub fn replace(*self, index: usize, value: T) -> ?T {
+    pub fn replace(*self, index: usize, value: T) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         if index >= self.raw_len.* {
             retire_value(value);
             return null;
@@ -284,7 +354,10 @@ where
         old
     }
 
-    pub fn set(*self, index: usize, value: T) -> bool {
+    pub fn set(*self, index: usize, value: T) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         self.replace(index, value) match {
             old? => {
                 retire_value(old);
@@ -565,10 +638,6 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub spec fn buffer(*self) -> MemoryView {
-        ptr_from_addr<T>(self.raw_addr.*)'refcell
-    }
-
     pub fn as_slices(*self) -> &self.buffer() VecDequeSlice<T> {
         let len = self.raw_len.*;
         return VecDequeSlice<T>.empty() while len == 0usize;

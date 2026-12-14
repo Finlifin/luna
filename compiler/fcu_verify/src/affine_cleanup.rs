@@ -1294,16 +1294,29 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if arms.is_empty() {
                     return None;
                 }
-                let base_state = state.clone();
+                let mut fallthrough_state = state.clone();
                 let mut joined: Option<FlowState> = None;
                 let mut joined_borrow: Option<BorrowTarget> = None;
 
                 for arm in arms {
-                    let mut arm_state = base_state.clone();
+                    if fallthrough_state.diverged {
+                        break;
+                    }
+                    let has_pat_expr = pattern_has_embedded_expr(self.body, arm.pattern);
+                    let has_guard = arm.guard.is_some() || has_pat_expr;
+                    let pat_irrefutable =
+                        !has_pat_expr && pattern_is_irrefutable(self.body, arm.pattern);
+                    let mut arm_state = fallthrough_state.clone();
                     arm_state.push_scope();
                     let mut discharge_linear_scrut: Option<LocalIdx> = None;
+                    let mut pre_consume_scrut: Option<(LocalIdx, LocalTrack)> = None;
                     if let Some(scrut_local) = direct_affine_local {
                         if pattern_consumes_scrutinee(self.body, arm.pattern) {
+                            pre_consume_scrut = arm_state
+                                .locals
+                                .get(scrut_local.index())
+                                .cloned()
+                                .map(|t| (scrut_local, t));
                             self.use_local_value(&mut arm_state, scrut_local, value);
                         } else if self
                             .local_is_linear
@@ -1333,8 +1346,67 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                     }
                     self.bind_pattern(&mut arm_state, arm.pattern, expr);
+                    let pat_binding_count = arm_state.scopes.last().map_or(0, |f| f.locals.len());
                     if arm.guard.is_some() {
                         self.check_expr(&mut arm_state, arm.guard);
+                    }
+                    if has_guard {
+                        let guard_site = if arm.guard.is_some() { arm.guard } else { expr };
+                        // Issue 0076: moving a non-Copy pattern binding inside a match guard leaves
+                        // the scrutinee holding an already-moved/freed payload on guard-false
+                        // fallthrough (UAF / double-drop). Reject moving any non-Copy pattern
+                        // binding inside a guard!
+                        let mut moved_pat_binding = false;
+                        if let Some(pat_frame) = arm_state.scopes.last() {
+                            let check_len = pat_binding_count.min(pat_frame.locals.len());
+                            for &pat_local in &pat_frame.locals[..check_len] {
+                                let idx = pat_local.index();
+                                if idx < self.local_is_copy.len()
+                                    && !self.local_is_copy[idx]
+                                    && !matches!(arm_state.locals[idx].state, InitState::Live)
+                                {
+                                    moved_pat_binding = true;
+                                    let name = self.local_label(pat_local);
+                                    self.emit_error(
+                                        guard_site,
+                                        diag_code::USE_AFTER_MOVE,
+                                        format!(
+                                            "cannot move non-Copy pattern binding {name} inside a match guard"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        // Issue 0076: when a guard evaluates to `false`, every outer move, borrow,
+                        // and `DirectPassing` consumption executed by the guard has ALREADY
+                        // occurred before arm `i + 1` is tested; propagate `guard_false_state`
+                        // into `fallthrough_state` without emitting cleanup sites on `arm.guard`.
+                        if !arm_state.diverged {
+                            let mut guard_false_state = arm_state.clone();
+                            if let Some(popped) = guard_false_state.scopes.pop() {
+                                for loc in popped.locals.into_iter().rev() {
+                                    guard_false_state.release_borrow_held_by(loc);
+                                }
+                            }
+                            if !moved_pat_binding
+                                && let Some((scrut_local, prev_track)) = pre_consume_scrut
+                                && let Some(slot) =
+                                    guard_false_state.locals.get_mut(scrut_local.index())
+                            {
+                                *slot = prev_track;
+                            }
+                            if pat_irrefutable {
+                                fallthrough_state = guard_false_state;
+                            } else {
+                                self.join_flow_states(
+                                    &mut fallthrough_state,
+                                    &guard_false_state,
+                                    guard_site,
+                                );
+                            }
+                        } else if pat_irrefutable {
+                            fallthrough_state.diverged = true;
+                        }
                     }
                     if let Some(scrut_local) = discharge_linear_scrut
                         && let Some(track) = arm_state.locals.get_mut(scrut_local.index())
@@ -5249,6 +5321,48 @@ fn pattern_consumes_scrutinee(body: BodyIrRef<'_>, pat: PatId) -> bool {
         | PatView::Guard { pattern: inner, .. }
         | PatView::Remap { pattern: inner, .. } => pattern_consumes_scrutinee(body, inner),
         PatView::Then { first, .. } => pattern_consumes_scrutinee(body, first),
+        _ => false,
+    }
+}
+
+fn pattern_has_embedded_expr(body: BodyIrRef<'_>, pat: PatId) -> bool {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return false;
+    }
+    match body.pat_view(pat) {
+        PatView::Guard { .. } | PatView::Then { .. } => true,
+        PatView::Binding { inner, .. } | PatView::Observe { inner, .. } => {
+            inner.is_some() && pattern_has_embedded_expr(body, inner)
+        }
+        PatView::OptionalPresent(inner)
+        | PatView::ErrorResult { inner, .. }
+        | PatView::Remap { pattern: inner, .. } => pattern_has_embedded_expr(body, inner),
+        PatView::Variant { fields, .. }
+        | PatView::Record { fields, .. }
+        | PatView::Tuple(fields)
+        | PatView::TypeTuple(fields)
+        | PatView::NominalType { fields, .. }
+        | PatView::NormalForm {
+            arguments: fields, ..
+        }
+        | PatView::Or(fields) => fields.iter().any(|f| pattern_has_embedded_expr(body, f)),
+        PatView::AnonRecord(fields) => fields
+            .iter()
+            .any(|(_, p)| pattern_has_embedded_expr(body, p)),
+        _ => false,
+    }
+}
+
+fn pattern_is_irrefutable(body: BodyIrRef<'_>, pat: PatId) -> bool {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return false;
+    }
+    match body.pat_view(pat) {
+        PatView::Wild | PatView::Unit => true,
+        PatView::Binding { inner, .. } | PatView::Observe { inner, .. } => {
+            inner.is_none() || pattern_is_irrefutable(body, inner)
+        }
+        PatView::Tuple(fields) => fields.iter().all(|f| pattern_is_irrefutable(body, f)),
         _ => false,
     }
 }

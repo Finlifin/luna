@@ -210,7 +210,6 @@ pub struct ComptimeVm<'a, H: ComptimeHost + ?Sized> {
 
     pub(crate) frames: Vec<VmFrame>,
     pub(crate) closures: Vec<LiveClosure>,
-    pub(crate) shared_capture_cells: FxHashMap<(usize, LocalIdx), Arc<parking_lot::Mutex<TermId>>>,
     pub(crate) effect_handlers: Vec<ActiveEffectHandler>,
     call_counts: FxHashMap<DeclId, u32>,
     /// Tracks whether the current evaluation remains pure & eligible for `MemoizedCall`.
@@ -247,7 +246,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             jit_override: None,
             frames: Vec::new(),
             closures: Vec::new(),
-            shared_capture_cells: FxHashMap::default(),
             effect_handlers: Vec::new(),
             call_counts: FxHashMap::default(),
             allow_memoize: true,
@@ -1195,13 +1193,34 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     }
 
     pub(crate) fn pop_frame(&mut self) {
-        let popped_idx = self.frames.len().saturating_sub(1);
-        self.shared_capture_cells
-            .retain(|&(fi, _), _| fi != popped_idx);
         if let Some(frame) = self.frames.pop() {
             self.slots.rollback_frame(frame.slots_cp);
         }
         self.budget.exit_call();
+    }
+
+    /// Reject capturing an active comptime value-reference (`SlotRef`, e.g. `self` in a
+    /// `comptime fn` method) into a closure snapshot (`docs/comptime/index.md` L5, L228).
+    pub(crate) fn check_capture_not_active_value_ref(
+        &self,
+        body: &BodyIr,
+        cap: body_ir::CaptureSpec,
+    ) -> VmResult<()> {
+        let src_local = if cap.initializer.is_none() {
+            Some(cap.binding)
+        } else if let ExprView::Local(loc) = body.expr_view(cap.initializer) {
+            Some(loc)
+        } else {
+            None
+        };
+        if let Some(loc) = src_local
+            && let Some(frame) = self.frames.last()
+            && let Some(LocalBinding::Val(raw)) = frame.locals.get(loc.index())
+            && raw.is_slot_ref()
+        {
+            return Err(VmError::EscapedValueReference);
+        }
+        Ok(())
     }
 
     pub(crate) fn ensure_local_capacity(&mut self, local: LocalIdx) {
@@ -2107,10 +2126,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 parameters,
                 captures,
             } => {
-                let frame_idx = self.frames.len().saturating_sub(1);
                 let mut cap_vals: SmallVec<[(LocalIdx, Arc<parking_lot::Mutex<TermId>>); 4]> =
                     SmallVec::with_capacity(captures.len());
                 for cap in captures.iter() {
+                    self.check_capture_not_active_value_ref(body, cap)?;
                     let v = if cap.initializer.is_none() {
                         self.read_local_val(cap.binding)?
                     } else {
@@ -2119,18 +2138,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             flow => return Ok(flow),
                         }
                     };
-                    let frozen = self.freeze_to_term(v, FreezeMode::MaterializeClosed)?;
-                    let cell = if let Some(existing) =
-                        self.shared_capture_cells.get(&(frame_idx, cap.binding))
-                    {
-                        *existing.lock() = frozen;
-                        Arc::clone(existing)
-                    } else {
-                        let c = Arc::new(parking_lot::Mutex::new(frozen));
-                        self.shared_capture_cells
-                            .insert((frame_idx, cap.binding), Arc::clone(&c));
-                        c
-                    };
+                    let frozen = self.freeze_to_term(v, FreezeMode::StrictClosed)?;
+                    // Each closure literal evaluation allocates its own fresh by-value
+                    // capture cells (`docs/comptime/index.md` L188): two separate lambdas
+                    // capturing the same local never alias each other's storage.
+                    let cell = Arc::new(parking_lot::Mutex::new(frozen));
                     cap_vals.push((cap.binding, cell));
                 }
                 let cl_idx = self.closures.len() as u64;
@@ -4163,12 +4175,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
     fn invoke_live_closure(&mut self, cl: &LiveClosure, args: &[VmVal]) -> VmResult<VmVal> {
         self.push_frame(&cl.source_body, &[])?;
-        let new_frame_idx = self.frames.len().saturating_sub(1);
         for (cap_local, cell) in &cl.captures {
             let cur_term = *cell.lock();
             self.init_local(&cl.source_body, *cap_local, VmVal::term(cur_term))?;
-            self.shared_capture_cells
-                .insert((new_frame_idx, *cap_local), Arc::clone(cell));
         }
         for (&param_local, &arg_val) in cl.parameters.iter().zip(args.iter()) {
             self.init_local(&cl.source_body, param_local, arg_val)?;

@@ -1473,3 +1473,199 @@ fn parity_issue_0031_bitvec_literal_and_bit_index() {
         assert_tier_parity(&fcu, &exec, &body, &[], expected);
     }
 }
+
+#[test]
+fn issue_0085_separate_comptime_lambdas_do_not_alias_and_reject_active_self_ref() {
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let exec = BodyMapExec::default();
+    let decl = alloc_fn_decl(&fcu, "issue_0085_closure_isolation", true);
+    let i32_ty = TypeRef::from_closed(TermId::I32);
+    let void_ty = TypeRef::from_closed(TermId::VOID);
+    let fn_ty = TypeRef::from_closed(fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[],
+            result: TermId::I32,
+        },
+    ));
+
+    // 1. Two separate lambdas capturing `var x = 10`:
+    //    `f1` increments its own capture (`11`); `f2` created AFTER `f1` (and called after `f1()`)
+    //    MUST still read `10` (never clobbering `f1` or sharing `f1`'s cell!).
+    //    Calling `f1()` a second time returns `12` -> `11 * 100 + 10 * 10 + 12 == 1212`.
+    {
+        let mut b = BodyIrBuilder::new(
+            body_ir::AnalUnitId(0),
+            decl,
+            FunctionPhase::Comptime,
+            SafetyLevel::Safe,
+            ContractBoundary::Public,
+            SPAN,
+        );
+        let x_loc = b.push_local(LocalMeta {
+            ty: i32_ty,
+            flags: LocalFlags::MUTABLE,
+            name: OptSymId::NONE,
+            scope_depth: 0,
+        });
+        let f1_loc = b.push_local(LocalMeta {
+            ty: fn_ty,
+            flags: LocalFlags::empty(),
+            name: OptSymId::NONE,
+            scope_depth: 0,
+        });
+        let f2_loc = b.push_local(LocalMeta {
+            ty: fn_ty,
+            flags: LocalFlags::empty(),
+            name: OptSymId::NONE,
+            scope_depth: 0,
+        });
+        let a_loc = b.push_local(LocalMeta {
+            ty: i32_ty,
+            flags: LocalFlags::empty(),
+            name: OptSymId::NONE,
+            scope_depth: 0,
+        });
+        let b_loc = b.push_local(LocalMeta {
+            ty: i32_ty,
+            flags: LocalFlags::empty(),
+            name: OptSymId::NONE,
+            scope_depth: 0,
+        });
+
+        let init_x = b.emit_lit_i64(10, i32_ty, SPAN);
+        let let_x = b.emit_let(x_loc, init_x, void_ty, SPAN);
+
+        // f1 = || { x = x + 1; x }
+        let x_r1 = b.emit_local(x_loc, i32_ty, SPAN);
+        let one = b.emit_lit_i64(1, i32_ty, SPAN);
+        let inc = b.emit_int_binary(IntegerOp::Add, x_r1, one, i32_ty, SPAN);
+        let assign_x = b.emit_assign(x_loc, &[], inc, void_ty, SPAN);
+        let x_r2 = b.emit_local(x_loc, i32_ty, SPAN);
+        let f1_body = b.emit_block(&[assign_x], x_r2, i32_ty, SPAN);
+        let cap1_init = b.emit_local(x_loc, i32_ty, SPAN);
+        let f1_expr = b.emit_closure(
+            &[],
+            &[body_ir::CaptureSpec {
+                binding: x_loc,
+                ty: i32_ty,
+                initializer: cap1_init,
+            }],
+            f1_body,
+            fn_ty,
+            SPAN,
+        );
+        let let_f1 = b.emit_let(f1_loc, f1_expr, void_ty, SPAN);
+
+        // let a = f1();  -> 11
+        let f1_ref1 = b.emit_local(f1_loc, fn_ty, SPAN);
+        let call_f1_a = b.emit_call_simple(f1_ref1, &[], i32_ty, SPAN);
+        let let_a = b.emit_let(a_loc, call_f1_a, void_ty, SPAN);
+
+        // f2 = || { x } (created AFTER calling f1() — must neither read 11 nor clobber f1!)
+        let f2_body = b.emit_local(x_loc, i32_ty, SPAN);
+        let cap2_init = b.emit_local(x_loc, i32_ty, SPAN);
+        let f2_expr = b.emit_closure(
+            &[],
+            &[body_ir::CaptureSpec {
+                binding: x_loc,
+                ty: i32_ty,
+                initializer: cap2_init,
+            }],
+            f2_body,
+            fn_ty,
+            SPAN,
+        );
+        let let_f2 = b.emit_let(f2_loc, f2_expr, void_ty, SPAN);
+
+        // let b = f2();  -> 10
+        let f2_ref = b.emit_local(f2_loc, fn_ty, SPAN);
+        let call_f2 = b.emit_call_simple(f2_ref, &[], i32_ty, SPAN);
+        let let_b = b.emit_let(b_loc, call_f2, void_ty, SPAN);
+
+        // let c = f1();  -> 12 (f1's cell was NOT clobbered back to 10 by creating f2!)
+        let f1_ref2 = b.emit_local(f1_loc, fn_ty, SPAN);
+        let call_f1_c = b.emit_call_simple(f1_ref2, &[], i32_ty, SPAN);
+
+        let a_val = b.emit_local(a_loc, i32_ty, SPAN);
+        let b_val = b.emit_local(b_loc, i32_ty, SPAN);
+        let k100 = b.emit_lit_i64(100, i32_ty, SPAN);
+        let k10 = b.emit_lit_i64(10, i32_ty, SPAN);
+        let t1 = b.emit_int_binary(IntegerOp::Multiply, a_val, k100, i32_ty, SPAN);
+        let t2 = b.emit_int_binary(IntegerOp::Multiply, b_val, k10, i32_ty, SPAN);
+        let s1 = b.emit_int_binary(IntegerOp::Add, t1, t2, i32_ty, SPAN);
+        let s2 = b.emit_int_binary(IntegerOp::Add, s1, call_f1_c, i32_ty, SPAN);
+        let root = b.emit_block(&[let_x, let_f1, let_a, let_f2, let_b], s2, i32_ty, SPAN);
+        let body = Arc::new(b.finish(root));
+
+        let expected = fcu.pool.intern_term(tid, &TermKey::ValIntI32(1212));
+        assert_tier_parity(&fcu, &exec, &body, &[], expected);
+    }
+
+    // 2. Capturing an active `SlotRef` (`self` value-ref) in a comptime closure MUST be
+    //    rejected with `VmError::EscapedValueReference` in BOTH Tier 0 and Tier 1!
+    {
+        let mut b = BodyIrBuilder::new(
+            body_ir::AnalUnitId(0),
+            decl,
+            FunctionPhase::Comptime,
+            SafetyLevel::Safe,
+            ContractBoundary::Public,
+            SPAN,
+        );
+        let self_loc = b.push_param(i32_ty, OptSymId::NONE, true);
+        let cl_body = b.emit_local(self_loc, i32_ty, SPAN);
+        let cap_init = b.emit_local(self_loc, i32_ty, SPAN);
+        let root = b.emit_closure(
+            &[],
+            &[body_ir::CaptureSpec {
+                binding: self_loc,
+                ty: i32_ty,
+                initializer: cap_init,
+            }],
+            cl_body,
+            fn_ty,
+            SPAN,
+        );
+        let body = Arc::new(b.finish(root));
+
+        let services = ComptimeServices::new();
+        for tier in [ExecutionTier::Tier0Only, ExecutionTier::Tier1Only] {
+            let mut pt = fcu.per_thread(tid);
+            let mut host = FcuComptimeHost::with_services(&mut pt, &exec, &services);
+            let mut staged = StagedSynthDefs::new(
+                AnalUnit::const_val(decl),
+                PackageId(0),
+                FileId(0),
+                ModuleId(0),
+            );
+            let mut diags: Vec<EmittedDiagnostic> = Vec::new();
+            let mut vm = ComptimeVm::new(
+                &mut host,
+                AnalUnit::const_val(decl),
+                VmBudget::default(),
+                &mut staged,
+                &mut diags,
+            )
+            .with_tier(tier);
+            let cell = vm
+                .slots
+                .alloc_cell_val(
+                    comptime_vm::ComptimeVal::term(
+                        fcu.pool.intern_term(tid, &TermKey::ValIntI32(10)),
+                    ),
+                    i32_ty,
+                    0,
+                    1,
+                )
+                .expect("alloc cell");
+            let slot_ref = vm.slots.make_root_ref(cell, false);
+            let res = vm.eval_body(&body, &[VmVal::slot_ref(slot_ref)]);
+            assert!(
+                matches!(res, Err(VmError::EscapedValueReference)),
+                "tier {tier:?}: capturing active SlotRef must fail with EscapedValueReference, got {res:?}"
+            );
+        }
+    }
+}

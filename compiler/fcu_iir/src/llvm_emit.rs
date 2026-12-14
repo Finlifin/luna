@@ -1502,18 +1502,41 @@ fn lower_term_with_subst(
             }
         }
         TermData::ContextualClosure { context, signature } => {
-            let is_trait_obj = matches!(fcu.pool.view(signature), TermData::TraitObject { .. });
+            let resolved_sig = resolve_in_env(fcu, signature, cur_env);
+            let is_trait_obj = matches!(
+                fcu.pool.view(resolved_sig.term),
+                TermData::TraitObject { .. }
+            );
             let mut fields = if is_trait_obj {
                 vec![PhysicalLlvmType::Ptr, PhysicalLlvmType::Ptr]
             } else {
                 vec![PhysicalLlvmType::FnPtr]
             };
-            if let TermData::ClosureContextValue(env) | TermData::Tuple(env) =
-                fcu.pool.view(context)
-            {
-                for cap in env {
-                    fields.push(lower_term_with_subst(fcu, cap, cur_env, depth + 1));
+            let resolved_ctx = resolve_in_env(fcu, context, cur_env);
+            match fcu.pool.view(resolved_ctx.term) {
+                TermData::ClosureContextValue(env)
+                | TermData::Tuple(env)
+                | TermData::ValTuple(env) => {
+                    for cap in env {
+                        fields.push(lower_term_with_subst(
+                            fcu,
+                            cap,
+                            &resolved_ctx.env,
+                            depth + 1,
+                        ));
+                    }
                 }
+                TermData::Record(env) => {
+                    for (_, cap) in env {
+                        fields.push(lower_term_with_subst(
+                            fcu,
+                            cap,
+                            &resolved_ctx.env,
+                            depth + 1,
+                        ));
+                    }
+                }
+                _ => {}
             }
             if !is_trait_obj && fields.len() == 1 {
                 PhysicalLlvmType::FnPtr
@@ -2278,6 +2301,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             all_units,
             unit_by_key,
             loop_targets: FxHashMap::default(),
+            loop_depth: 0,
             current_bb: entry_bb,
             terminated: false,
             fn_ret_ty: ret_ty,
@@ -2294,6 +2318,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             direct_evidence_envs,
             early_return_target: None,
             active_cleanup_scopes: Vec::new(),
+            active_dp_drop_frames: Vec::new(),
             capturing_resume: None,
             direct_resume: None,
             active_wild_drops: FxHashMap::default(),
@@ -2465,6 +2490,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     all_units,
                     unit_by_key,
                     loop_targets: FxHashMap::default(),
+                    loop_depth: 0,
                     current_bb: cl_entry,
                     terminated: false,
                     fn_ret_ty: cl.ret_ty,
@@ -2481,6 +2507,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     direct_evidence_envs: cl_direct_evidence_envs,
                     early_return_target: None,
                     active_cleanup_scopes: Vec::new(),
+                    active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
                     active_wild_drops: FxHashMap::default(),
@@ -2670,6 +2697,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     all_units,
                     unit_by_key,
                     loop_targets: FxHashMap::default(),
+                    loop_depth: 0,
                     current_bb: hdl_entry,
                     terminated: false,
                     fn_ret_ty: hdl.ret_ty,
@@ -2687,6 +2715,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     direct_evidence_envs: hdl_direct_envs,
                     early_return_target,
                     active_cleanup_scopes: Vec::new(),
+                    active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: Some(DirectResumeCtx {
                         is_void: is_void_ret,
@@ -2924,6 +2953,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     all_units,
                     unit_by_key,
                     loop_targets: FxHashMap::default(),
+                    loop_depth: 0,
                     current_bb: body_entry,
                     terminated: false,
                     fn_ret_ty: ptr_ty,
@@ -2940,6 +2970,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     direct_evidence_envs: Vec::new(),
                     early_return_target: None,
                     active_cleanup_scopes: Vec::new(),
+                    active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
                     active_wild_drops: FxHashMap::default(),
@@ -3100,6 +3131,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     all_units,
                     unit_by_key,
                     loop_targets: FxHashMap::default(),
+                    loop_depth: 0,
                     current_bb: hdl_entry,
                     terminated: false,
                     fn_ret_ty: ptr_ty,
@@ -3116,6 +3148,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     direct_evidence_envs: Vec::new(),
                     early_return_target: None,
                     active_cleanup_scopes: Vec::new(),
+                    active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
                     active_wild_drops: FxHashMap::default(),
@@ -3370,7 +3403,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let op_short = canon.rsplit('.').next().unwrap_or(canon);
                     if matches!(
                         op_short,
-                        "abort" | "panic" | "resume_raw" | "abort_raw" | "cont_drop_abort" | "trap"
+                        "abort"
+                            | "panic"
+                            | "resume_raw"
+                            | "abort_raw"
+                            | "cont_drop_abort"
+                            | "trap"
+                            | "simd_div"
+                            | "simd_rem"
                     ) {
                         may_trap = true;
                     }
@@ -4848,9 +4888,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 ctx.current_bb = hdr_bb;
                 ctx.terminated = false;
 
-                ctx.loop_targets.insert(label, (hdr_bb, exit_bb));
+                let this_loop_depth = ctx.loop_depth;
+                ctx.loop_depth += 1;
+                ctx.loop_targets
+                    .insert(label, (hdr_bb, exit_bb, this_loop_depth));
                 let _ = self.emit_inst(ctx, body)?;
                 ctx.loop_targets.remove(&label);
+                ctx.loop_depth = this_loop_depth;
 
                 if !ctx.terminated {
                     self.sink.build_br(hdr_bb);
@@ -4862,14 +4906,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(self.sink.const_null(inst_ty))
             }
             IirInstView::Break(label) => {
-                if let Some(&(_, exit_bb)) = ctx.loop_targets.get(&label) {
+                if let Some(&(_, exit_bb, target_loop_depth)) = ctx.loop_targets.get(&label) {
+                    self.emit_active_dp_drop_frames(ctx, Some(target_loop_depth));
                     self.sink.build_br(exit_bb);
                     ctx.terminated = true;
                 }
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::Continue(label) => {
-                if let Some(&(hdr_bb, _)) = ctx.loop_targets.get(&label) {
+                if let Some(&(hdr_bb, _, target_loop_depth)) = ctx.loop_targets.get(&label) {
+                    self.emit_active_dp_drop_frames(ctx, Some(target_loop_depth));
                     self.sink.build_br(hdr_bb);
                     ctx.terminated = true;
                 }
@@ -4923,6 +4969,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         ctx.active_cleanup_scopes = saved_scopes;
                         ctx.may_abort_unwind = prev_ab;
                         ctx.may_direct_abort_unwind = prev_dab;
+                        self.emit_active_dp_drop_frames(ctx, None);
 
                         self.emit_fn_epilogue_cleanup(ctx);
                         if ctx.fn_is_void || ctx.fn_sret_slot.is_some() {
@@ -4941,11 +4988,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         if !ctx.terminated {
                             let val_term = ctx.unit.tys[val.index()].core;
                             let ret_val = self.emit_error_coerce(v, val_term, ctx.fn_ret_term)?;
+                            self.emit_active_dp_drop_frames(ctx, None);
                             self.emit_fn_epilogue_cleanup(ctx);
                             self.emit_unit_return(ctx, ret_val);
                         }
                     } else {
                         // Bare `return;` inside a `-> !E void` function returns `Ok(())` (`tag = 0`).
+                        self.emit_active_dp_drop_frames(ctx, None);
                         self.emit_fn_epilogue_cleanup(ctx);
                         if ctx.fn_sret_slot.is_some() {
                             self.sink.build_ret_void();
@@ -4959,6 +5008,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         let _ = self.emit_inst(ctx, val)?;
                     }
                     if !ctx.terminated {
+                        self.emit_active_dp_drop_frames(ctx, None);
                         self.emit_fn_epilogue_cleanup(ctx);
                         self.sink.build_ret_void();
                     }
@@ -5848,7 +5898,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 let mut vals = Vec::with_capacity(inputs.len());
                 let mut arg_unsigned = Vec::with_capacity(inputs.len());
-                for inp in inputs {
+                for &inp in &inputs {
                     vals.push(self.emit_inst(ctx, inp)?);
                     arg_unsigned.push(is_unsigned_term(self.fcu, ctx.unit.tys[inp.index()].core));
                 }
@@ -5861,6 +5911,47 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     TermData::Optional(inner) => is_unsigned_term(self.fcu, inner),
                     _ => is_unsigned_term(self.fcu, inst_ty_term),
                 };
+                // Issue 0067: guard integer `simd_div` / `simd_rem` against any zero-divisor lane
+                // (and signed `INT_MIN / -1` or `INT_MIN % -1` lane) by branching to `llvm.trap`
+                // BEFORE emitting LLVM `sdiv`/`udiv`/`srem`/`urem`, keeping `ctx.current_bb` exact.
+                let op_short_name = canon_name.rsplit('.').next().unwrap_or(canon_name);
+                if matches!(op_short_name, "simd_div" | "simd_rem")
+                    && vals.len() >= 2
+                    && !matches!(
+                        lower_term_to_physical_type(self.fcu, ctx.unit.tys[inputs[0].index()].core),
+                        PhysicalLlvmType::Vector { elem, .. }
+                            if matches!(
+                                elem.as_ref(),
+                                PhysicalLlvmType::Float16
+                                    | PhysicalLlvmType::BFloat16
+                                    | PhysicalLlvmType::Float32
+                                    | PhysicalLlvmType::Float64
+                            )
+                    )
+                {
+                    let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+                    let has_bad = self.sink.build_intrinsic_named(
+                        family,
+                        variant,
+                        op_id,
+                        "LlvmSimd.simd_div_has_trap",
+                        &vals[..2],
+                        &arg_unsigned[..2],
+                        i1_ty,
+                        false,
+                        "simd_div_bad",
+                    );
+                    let trap_lbl = self.fresh_label("simd_div_trap");
+                    let ok_lbl = self.fresh_label("simd_div_ok");
+                    let trap_bb = self.sink.append_block(ctx.func, &trap_lbl);
+                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                    self.sink.build_cond_br(has_bad, trap_bb, ok_bb);
+                    self.sink.position_at_end(trap_bb);
+                    self.sink.build_trap();
+                    self.sink.build_unreachable();
+                    self.sink.position_at_end(ok_bb);
+                    ctx.current_bb = ok_bb;
+                }
                 Ok(self.sink.build_intrinsic_named(
                     family,
                     variant,
@@ -7473,79 +7564,105 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     ctx.active_evidence.iter().map(|(&k, &v)| (k, v)).collect();
                 outer_ev_snapshot.sort_by_key(|((d, h), _)| (d.0, *h));
 
-                let mut dp_drop_slots: Vec<(LlvmValId, LlvmTypeId, TermId)> = Vec::new();
+                ctx.active_dp_drop_frames.push(ActiveDpDropFrame {
+                    loop_depth: ctx.loop_depth,
+                    slots: Vec::new(),
+                });
+                // Phase 1a (Issue 0068): evaluate all `DirectPassing` provider arms FIRST
+                // in the enclosing evidence environment before pushing any `ev_entry` or
+                // installing handler evidence. If an arm diverges (`return`/`break`/`continue`),
+                // it has already drained previously installed `dp_drop_slots` on
+                // `ctx.active_dp_drop_frames`, and we bail immediately without emitting
+                // instructions after a terminator or leaving dangling `exec_ctx` entries.
+                let mut dp_pending_install: Vec<(
+                    (DeclId, u64),
+                    DeclId,
+                    fcu::ExtraSlice,
+                    LlvmValId,
+                )> = Vec::new();
+                for hd in handlers.iter() {
+                    if hd.abi != EffectAbi::DirectPassing {
+                        continue;
+                    }
+                    let ev_key = crate::unit::evidence_key(self.fcu, hd.op_decl, hd.op_args);
+                    let (_, ret_term) = self.extract_effect_sig_terms(hd.signature.core);
+                    let val_slot = if !self.is_void_term(ret_term) {
+                        let dp_ty = self.lower_type(ret_term);
+                        if crate::lower::term_needs_drop_iir(self.fcu, ret_term, 0) {
+                            // Issue 0034 (DP34-B): allocate `{ dp_ty, i8 }` with value at
+                            // offset 0 and `live = 1` at field 1; unconsumed slots run
+                            // `DropGlue(ret_term)` on handler exit or early exit.
+                            let dp_cell_ty = self.sink.define_type(LlvmTypeDesc::Struct {
+                                fields: vec![dp_ty, i8_ty],
+                                packed: false,
+                            });
+                            let cell_slot = self.sink.build_alloca(dp_cell_ty, "dp_installed_cell");
+                            let val_ptr =
+                                self.sink
+                                    .build_struct_gep(dp_cell_ty, cell_slot, 0, "dp_val_ptr");
+                            if let Some(arm0) = hd.arms.first() {
+                                let installed = self.emit_inst(ctx, arm0.body)?;
+                                if ctx.terminated {
+                                    ctx.active_dp_drop_frames.pop();
+                                    return Ok(self.sink.const_undef(inst_ty));
+                                }
+                                self.sink.build_store(installed, val_ptr);
+                            } else {
+                                let z = self.sink.const_null(dp_ty);
+                                self.sink.build_store(z, val_ptr);
+                            }
+                            let flag_ptr =
+                                self.sink
+                                    .build_struct_gep(dp_cell_ty, cell_slot, 1, "dp_live_ptr");
+                            let one_i8 = self.sink.const_int(i8_ty, 1, false);
+                            self.sink.build_store(one_i8, flag_ptr);
+                            if let Some(frame) = ctx.active_dp_drop_frames.last_mut() {
+                                frame.slots.push((cell_slot, dp_cell_ty, ret_term));
+                            }
+                            cell_slot
+                        } else {
+                            let slot = self.sink.build_alloca(dp_ty, "dp_installed_val");
+                            if let Some(arm0) = hd.arms.first() {
+                                let installed = self.emit_inst(ctx, arm0.body)?;
+                                if ctx.terminated {
+                                    ctx.active_dp_drop_frames.pop();
+                                    return Ok(self.sink.const_undef(inst_ty));
+                                }
+                                self.sink.build_store(installed, slot);
+                            } else {
+                                let z = self.sink.const_null(dp_ty);
+                                self.sink.build_store(z, slot);
+                            }
+                            slot
+                        }
+                    } else {
+                        if let Some(arm0) = hd.arms.first() {
+                            let _ = self.emit_inst(ctx, arm0.body)?;
+                            if ctx.terminated {
+                                ctx.active_dp_drop_frames.pop();
+                                return Ok(self.sink.const_undef(inst_ty));
+                            }
+                        }
+                        self.sink.const_null(ptr_ty)
+                    };
+                    dp_pending_install.push((ev_key, hd.op_decl, hd.op_args, val_slot));
+                }
+                for (ev_key, op_decl, op_args, val_slot) in dp_pending_install {
+                    let prev_ev = ctx
+                        .active_evidence
+                        .insert(ev_key, ActiveEvidence::DirectPassing { val_ptr: val_slot });
+                    saved_ev.push((ev_key, prev_ev));
+                    if use_ctx_ev && let Some(exec_ctx) = active_exec_ctx {
+                        let op_key_u64 = self.effect_op_key(op_decl, op_args);
+                        let null_p = self.sink.const_null(ptr_ty);
+                        let ev_entry = self.emit_ev_push(exec_ctx, op_key_u64, null_p, val_slot);
+                        pushed_ev_entries.push(ev_entry);
+                    }
+                }
                 for (hi, hd) in handlers.iter().enumerate() {
                     let ev_key = crate::unit::evidence_key(self.fcu, hd.op_decl, hd.op_args);
                     match hd.abi {
-                        EffectAbi::DirectPassing => {
-                            // Evaluate provider arm ONCE at installation time and store into a
-                            // stack slot passed via Evidence Passing (`val_ptr`) — zero TLS!
-                            let (_, ret_term) = self.extract_effect_sig_terms(hd.signature.core);
-                            let val_slot = if !self.is_void_term(ret_term) {
-                                let dp_ty = self.lower_type(ret_term);
-                                if crate::lower::term_needs_drop_iir(self.fcu, ret_term, 0) {
-                                    // Issue 0034 (DP34-B): allocate `{ dp_ty, i8 }` with value at
-                                    // offset 0 and `live = 1` at field 1; unconsumed slots run
-                                    // `DropGlue(ret_term)` on handler exit.
-                                    let dp_cell_ty = self.sink.define_type(LlvmTypeDesc::Struct {
-                                        fields: vec![dp_ty, i8_ty],
-                                        packed: false,
-                                    });
-                                    let cell_slot =
-                                        self.sink.build_alloca(dp_cell_ty, "dp_installed_cell");
-                                    let val_ptr = self.sink.build_struct_gep(
-                                        dp_cell_ty,
-                                        cell_slot,
-                                        0,
-                                        "dp_val_ptr",
-                                    );
-                                    if let Some(arm0) = hd.arms.first() {
-                                        let installed = self.emit_inst(ctx, arm0.body)?;
-                                        self.sink.build_store(installed, val_ptr);
-                                    } else {
-                                        let z = self.sink.const_null(dp_ty);
-                                        self.sink.build_store(z, val_ptr);
-                                    }
-                                    let flag_ptr = self.sink.build_struct_gep(
-                                        dp_cell_ty,
-                                        cell_slot,
-                                        1,
-                                        "dp_live_ptr",
-                                    );
-                                    let one_i8 = self.sink.const_int(i8_ty, 1, false);
-                                    self.sink.build_store(one_i8, flag_ptr);
-                                    dp_drop_slots.push((cell_slot, dp_cell_ty, ret_term));
-                                    cell_slot
-                                } else {
-                                    let slot = self.sink.build_alloca(dp_ty, "dp_installed_val");
-                                    if let Some(arm0) = hd.arms.first() {
-                                        let installed = self.emit_inst(ctx, arm0.body)?;
-                                        self.sink.build_store(installed, slot);
-                                    } else {
-                                        let z = self.sink.const_null(dp_ty);
-                                        self.sink.build_store(z, slot);
-                                    }
-                                    slot
-                                }
-                            } else {
-                                if let Some(arm0) = hd.arms.first() {
-                                    let _ = self.emit_inst(ctx, arm0.body)?;
-                                }
-                                self.sink.const_null(ptr_ty)
-                            };
-                            let prev_ev = ctx.active_evidence.insert(
-                                ev_key,
-                                ActiveEvidence::DirectPassing { val_ptr: val_slot },
-                            );
-                            saved_ev.push((ev_key, prev_ev));
-                            if use_ctx_ev && let Some(exec_ctx) = active_exec_ctx {
-                                let op_key_u64 = self.effect_op_key(hd.op_decl, hd.op_args);
-                                let null_p = self.sink.const_null(ptr_ty);
-                                let ev_entry =
-                                    self.emit_ev_push(exec_ctx, op_key_u64, null_p, val_slot);
-                                pushed_ev_entries.push(ev_entry);
-                            }
-                        }
+                        EffectAbi::DirectPassing => {}
                         EffectAbi::Capturing => {
                             let (mut arg_terms, y_term) =
                                 self.extract_effect_sig_terms(hd.signature.core);
@@ -7801,13 +7918,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             }
                         }
                     }
+                    let dp_frame = ctx.active_dp_drop_frames.pop();
                     if !ctx.terminated {
                         if let Some(exec_ctx) = active_exec_ctx {
                             for ev_entry in pushed_ev_entries.into_iter().rev() {
                                 self.emit_ev_pop(exec_ctx, ev_entry);
                             }
                         }
-                        self.emit_dp_drop_slots(ctx, &dp_drop_slots);
+                        if let Some(frame) = &dp_frame {
+                            self.emit_dp_drop_slots(ctx, &frame.slots);
+                        }
                         if let Some(fslot) = early_ret_flag_slot {
                             let flag = self.sink.build_load(i8_ty, fslot, "eff_er_flag_chk");
                             let zero_i8 = self.sink.const_int(i8_ty, 0, false);
@@ -7838,6 +7958,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             ctx.active_cleanup_scopes = saved_scopes;
                             ctx.may_abort_unwind = prev_ab;
                             ctx.may_direct_abort_unwind = prev_dab;
+                            self.emit_active_dp_drop_frames(ctx, None);
 
                             if let Some(outer_er) = ctx.early_return_target {
                                 if let (Some(dst_v), Some(src_v)) =
@@ -7987,12 +8108,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                     }
                 }
+                let dp_frame = ctx.active_dp_drop_frames.pop();
                 if let Some(exec_ctx) = active_exec_ctx {
                     for ev_entry in pushed_ev_entries.into_iter().rev() {
                         self.emit_ev_pop(exec_ctx, ev_entry);
                     }
                 }
-                self.emit_dp_drop_slots(ctx, &dp_drop_slots);
+                if let Some(frame) = &dp_frame {
+                    self.emit_dp_drop_slots(ctx, &frame.slots);
+                }
 
                 let null_ptr = self.sink.const_null(ptr_ty);
                 let ctrl_ok = self
@@ -10189,6 +10313,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let _ = self.sink.build_call(set_fn, &[exec_ctx, v], void_ty, "");
     }
 
+    fn emit_active_dp_drop_frames(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        min_loop_depth_exclusive: Option<usize>,
+    ) {
+        let frames: Vec<Vec<(LlvmValId, LlvmTypeId, TermId)>> = ctx
+            .active_dp_drop_frames
+            .iter()
+            .rev()
+            .filter(|f| min_loop_depth_exclusive.is_none_or(|d| f.loop_depth > d))
+            .map(|f| f.slots.clone())
+            .collect();
+        for slots in frames {
+            self.emit_dp_drop_slots(ctx, &slots);
+        }
+    }
+
     fn emit_dp_drop_slots(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
@@ -10606,6 +10747,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         ctx.active_cleanup_scopes = saved_scopes;
         ctx.may_abort_unwind = prev_may_abort;
         ctx.may_direct_abort_unwind = prev_may_direct_abort;
+        self.emit_active_dp_drop_frames(ctx, None);
 
         if let Some(dr) = ctx.direct_resume {
             let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
@@ -10928,7 +11070,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let op_short = canon.rsplit('.').next().unwrap_or(canon);
                     if matches!(
                         op_short,
-                        "abort" | "panic" | "resume_raw" | "abort_raw" | "cont_drop_abort"
+                        "abort"
+                            | "panic"
+                            | "resume_raw"
+                            | "abort_raw"
+                            | "cont_drop_abort"
+                            | "simd_div"
+                            | "simd_rem"
                     ) {
                         return true;
                     }
@@ -12828,6 +12976,11 @@ struct CAbiCallPlan {
     phys_fixed_count: usize,
 }
 
+struct ActiveDpDropFrame {
+    loop_depth: usize,
+    slots: Vec<(LlvmValId, LlvmTypeId, TermId)>,
+}
+
 struct FnEmitCtx<'a> {
     func: LlvmFnId,
     unit: &'a IirUnit,
@@ -12837,7 +12990,8 @@ struct FnEmitCtx<'a> {
     skip_scan_loop_id: Option<IirId>,
     all_units: &'a [IirUnit],
     unit_by_key: &'a FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
-    loop_targets: FxHashMap<LocalIdx, (LlvmBlockId, LlvmBlockId)>,
+    loop_targets: FxHashMap<LocalIdx, (LlvmBlockId, LlvmBlockId, usize)>,
+    loop_depth: usize,
     current_bb: LlvmBlockId,
     terminated: bool,
     fn_ret_ty: LlvmTypeId,
@@ -12859,6 +13013,7 @@ struct FnEmitCtx<'a> {
     direct_evidence_envs: Vec<LlvmValId>,
     early_return_target: Option<DirectEarlyReturnTarget>,
     active_cleanup_scopes: Vec<Vec<IirId>>,
+    active_dp_drop_frames: Vec<ActiveDpDropFrame>,
     capturing_resume: Option<CapturingResumeCtx>,
     direct_resume: Option<DirectResumeCtx>,
     active_wild_drops: FxHashMap<PatId, (LlvmValId, LlvmValId, u32)>,

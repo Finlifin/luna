@@ -35,64 +35,64 @@ mod posix_c {
     derive Clone, Copy for PollFd;
 
     ^attrs.abi(.c)
-    pub fn fork() -> i32;
+    pub unsafe fn fork() -> i32;
 
     ^attrs.abi(.c)
-    pub fn execvp(file: usize, argv: usize) -> i32;
+    pub unsafe fn execvp(file: usize, argv: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn pipe(fds: usize) -> i32;
+    pub unsafe fn pipe(fds: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn pipe2(fds: usize, flags: i32) -> i32;
+    pub unsafe fn pipe2(fds: usize, flags: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn dup2(oldfd: i32, newfd: i32) -> i32;
+    pub unsafe fn dup2(oldfd: i32, newfd: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    pub unsafe fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn open(path: usize, flags: i32, mode: u32) -> i32;
+    pub unsafe fn open(path: usize, flags: i32, mode: u32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn close(fd: i32) -> i32;
+    pub unsafe fn close(fd: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn read(fd: i32, buf: usize, count: usize) -> isize;
+    pub unsafe fn read(fd: i32, buf: usize, count: usize) -> isize;
 
     ^attrs.abi(.c)
-    pub fn write(fd: i32, buf: usize, count: usize) -> isize;
+    pub unsafe fn write(fd: i32, buf: usize, count: usize) -> isize;
 
     ^attrs.abi(.c)
-    pub fn waitpid(pid: i32, status: *i32, options: i32) -> i32;
+    pub unsafe fn waitpid(pid: i32, status: *i32, options: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn kill(pid: i32, sig: i32) -> i32;
+    pub unsafe fn kill(pid: i32, sig: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn poll(fds: usize, nfds: usize, timeout: i32) -> i32;
+    pub unsafe fn poll(fds: usize, nfds: usize, timeout: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn chdir(path: usize) -> i32;
+    pub unsafe fn chdir(path: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn setenv(name: usize, value: usize, overwrite: i32) -> i32;
+    pub unsafe fn setenv(name: usize, value: usize, overwrite: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn unsetenv(name: usize) -> i32;
+    pub unsafe fn unsetenv(name: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn clearenv() -> i32;
+    pub unsafe fn clearenv() -> i32;
 
     ^attrs.abi(.c)
-    pub fn _exit(status: i32);
+    pub unsafe fn _exit(status: i32);
 
     ^attrs.abi(.c)
-    pub fn __errno_location() -> *i32;
+    pub unsafe fn __errno_location() -> *i32;
 
     ^attrs.abi(.c)
-    pub fn __error() -> *i32;
+    pub unsafe fn __error() -> *i32;
 }
 
 const POSIX_EINTR: i32 = 4;

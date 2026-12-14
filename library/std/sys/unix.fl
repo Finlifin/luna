@@ -95,73 +95,73 @@ mod c {
     }
 
     ^attrs.abi(.c)
-    pub fn read(fd: i32, buf: usize, count: usize) -> isize;
+    pub unsafe fn read(fd: i32, buf: usize, count: usize) -> isize;
 
     ^attrs.abi(.c)
-    pub fn write(fd: i32, buf: usize, count: usize) -> isize;
+    pub unsafe fn write(fd: i32, buf: usize, count: usize) -> isize;
 
     ^attrs.abi(.c)
-    pub fn open(path: usize, flags: i32, mode: u32) -> i32;
+    pub unsafe fn open(path: usize, flags: i32, mode: u32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn close(fd: i32) -> i32;
+    pub unsafe fn close(fd: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn fsync(fd: i32) -> i32;
+    pub unsafe fn fsync(fd: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    pub unsafe fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
 
     ^attrs.abi(.c)
-    pub fn ftruncate(fd: i32, length: i64) -> i32;
+    pub unsafe fn ftruncate(fd: i32, length: i64) -> i32;
 
     ^attrs.abi(.c)
-    pub fn unlink(path: usize) -> i32;
+    pub unsafe fn unlink(path: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn mkdir(path: usize, mode: u32) -> i32;
+    pub unsafe fn mkdir(path: usize, mode: u32) -> i32;
 
     ^attrs.abi(.c)
-    pub fn rmdir(path: usize) -> i32;
+    pub unsafe fn rmdir(path: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn rename(oldpath: usize, newpath: usize) -> i32;
+    pub unsafe fn rename(oldpath: usize, newpath: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
+    pub unsafe fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
 
     ^attrs.abi(.c)
-    pub fn munmap(addr: usize, len: usize) -> i32;
+    pub unsafe fn munmap(addr: usize, len: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn posix_memalign(memptr: *usize, alignment: usize, size: usize) -> i32;
+    pub unsafe fn posix_memalign(memptr: *usize, alignment: usize, size: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn free(ptr: usize) -> void;
+    pub unsafe fn free(ptr: usize) -> void;
 
     ^attrs.abi(.c)
-    pub fn getpid() -> i32;
+    pub unsafe fn getpid() -> i32;
 
     ^attrs.abi(.c)
-    pub fn _exit(status: i32);
+    pub unsafe fn _exit(status: i32);
 
     ^attrs.abi(.c)
-    pub fn sched_yield() -> i32;
+    pub unsafe fn sched_yield() -> i32;
 
     ^attrs.abi(.c)
-    pub fn clock_gettime(clk_id: i32, tp: *PosixTimespec) -> i32;
+    pub unsafe fn clock_gettime(clk_id: i32, tp: *PosixTimespec) -> i32;
 
     ^attrs.abi(.c)
-    pub fn nanosleep(req: *PosixTimespec, rem: usize) -> i32;
+    pub unsafe fn nanosleep(req: *PosixTimespec, rem: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn getcwd(buf: usize, size: usize) -> usize;
+    pub unsafe fn getcwd(buf: usize, size: usize) -> usize;
 
     ^attrs.abi(.c)
-    pub fn chdir(path: usize) -> i32;
+    pub unsafe fn chdir(path: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub fn getenv(name: usize) -> usize;
+    pub unsafe fn getenv(name: usize) -> usize;
 }
 
 pure fn map_failed_addr() -> usize {

@@ -22,7 +22,7 @@ use fcu::{
     OptSymId, PackageId, PerThread, RuntimeEnvId, Severity, SourceSpan, SymId, TermId, ThreadId,
     TypeHeadKey, TypeRef,
 };
-use fcu_ptc::{Formula, LocalPtcStack};
+use fcu_ptc::LocalPtcStack;
 use fcu_tyres::{LocalImplOverlay, MountedNamedImpls};
 use semantic_pool::{
     InferTerm, InferTermId, InferenceArena, InferenceError, MetaId, RuntimeAtom, SemanticPool, Sort,
@@ -170,6 +170,19 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub mounted_named_impls: MountedNamedImpls,
     pub occurrence_facts: Vec<OccurrenceFact>,
     pub runtime_atoms: Vec<(LocalIdx, RuntimeAtom)>,
+    /// Locals whose address has been taken (`x.ref`, address-captured by a closure, or
+    /// `emit_local_place_ptr`). Pointer writes, runtime calls, and effects conservatively bump
+    /// their `write_version` so stale occurrence-typing refinements are invalidated.
+    pub address_taken_locals: smallvec::SmallVec<[LocalIdx; 8]>,
+    /// Stack of outer locals mutated by handler arms of enclosing `# { ... }` effect handlers.
+    /// Any effect request or runtime call inside the handled computation bumps their
+    /// `write_version` so stale occurrence-typing refinements cannot survive handler mutations.
+    pub active_effect_mutated_locals: Vec<smallvec::SmallVec<[LocalIdx; 4]>>,
+    /// Candidate safe by-value reads of non-`Copy` `static` items (or fields projected from
+    /// `static` storage). Place consumers (`x.ref`, `*self` auto-ref, field projection, `*self`
+    /// operator) cancel the pending read when peeling `ReadPtr`; any surviving entry at body
+    /// finalization is a real move out of `static` storage and emits `E2225`.
+    pub pending_static_reads: Vec<(ExprId, SourceSpan, TypeRef)>,
     pub code_store: CodeStore,
     /// Maps elaborated `QuoteExpr` / `ComptimeBlock` `ExprId`s in the active `body` to their
     /// concrete CMTT `CodeHandleId` in `code_store` so `let`/`var`/`=`/`~<...>` propagate fragments.
@@ -281,6 +294,9 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             mounted_named_impls: MountedNamedImpls::new(),
             occurrence_facts: Vec::new(),
             runtime_atoms: Vec::new(),
+            address_taken_locals: smallvec::SmallVec::new(),
+            active_effect_mutated_locals: Vec::new(),
+            pending_static_reads: Vec::new(),
             code_store: CodeStore::new(),
             expr_code_handles: rustc_hash::FxHashMap::default(),
             active_quote_hole: None,
@@ -534,7 +550,11 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
     }
 
     /// Record an occurrence-typing refinement for `local` in the current lexical branch
-    /// (both on `UnitElab::occurrence_facts` and in `LocalPtcStack`!).
+    /// on `UnitElab::occurrence_facts` (keyed by the local's current `write_version`).
+    ///
+    /// NOTE: Never globally assume `Formula::type_eq(slot.ty, refined_ty)` in `self.ptc` —
+    /// `slot.ty` (e.g. `?*i32`) is NOT equal to `refined_ty` (e.g. `*i32`), and equating them
+    /// in `ptc` would defeat `write_version` invalidation after `local` is mutated!
     pub fn refine_local_type(&mut self, local: LocalIdx, refined_ty: TypeRef) {
         let Some(slot) = self.locals.get(local).copied() else {
             return;
@@ -544,9 +564,101 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             write_version: slot.write_version,
             refined_ty,
         });
-        if slot.ty != refined_ty {
-            self.ptc.assume(Formula::type_eq(slot.ty, refined_ty));
+    }
+
+    /// Mark `local` as having had its address taken (`x.ref` / pointer capture) and bump its
+    /// `write_version` so subsequent pointer writes, calls, or effects invalidate any narrowed
+    /// occurrence-typing facts on `local`.
+    pub fn mark_local_address_taken(&mut self, local: LocalIdx) {
+        if let Some(prev) = self.locals.get(local).copied() {
+            let newly_taken = !prev.flags.contains(LocalSlotFlags::ADDRESS_TAKEN);
+            self.undo.push_op(UndoOp::SetLocalSlot { idx: local, prev });
+            if let Some(slot) = self.locals.get_mut(local) {
+                slot.flags.insert(LocalSlotFlags::ADDRESS_TAKEN);
+                slot.write_version = slot.write_version.wrapping_add(1);
+            }
+            if newly_taken {
+                self.address_taken_locals.push(local);
+            }
         }
+    }
+
+    /// Conservatively bump `write_version` on all address-taken locals (e.g. after a pointer
+    /// write `*p = ...` or raw memory write that could alias any `&local`).
+    pub fn invalidate_address_taken_locals(&mut self) {
+        if self.address_taken_locals.is_empty() {
+            return;
+        }
+        let locals: smallvec::SmallVec<[LocalIdx; 8]> = self.address_taken_locals.clone();
+        for local in locals {
+            self.mark_local_written(local);
+        }
+    }
+
+    /// Conservatively bump `write_version` on all outer locals mutated by any enclosing
+    /// effect handler arm (e.g. after an effect request or runtime call that may invoke a handler).
+    pub fn invalidate_effect_mutated_locals(&mut self) {
+        if self.active_effect_mutated_locals.is_empty() {
+            return;
+        }
+        let locals: smallvec::SmallVec<[LocalIdx; 8]> = self
+            .active_effect_mutated_locals
+            .iter()
+            .flat_map(|frame| frame.iter().copied())
+            .collect();
+        for local in locals {
+            self.mark_local_written(local);
+        }
+    }
+
+    /// Invalidate both address-taken locals and locals mutated by active enclosing effect
+    /// handlers (called at runtime calls and effect requests).
+    pub fn invalidate_mutable_aliases_and_effects(&mut self) {
+        self.invalidate_address_taken_locals();
+        self.invalidate_effect_mutated_locals();
+    }
+
+    /// Record a candidate safe by-value read of a non-`Copy` `static` (or static field).
+    pub fn record_pending_static_read(&mut self, expr: ExprId, span: SourceSpan, ty: TypeRef) {
+        self.pending_static_reads.push((expr, span, ty));
+    }
+
+    /// Cancel a pending static read when a place consumer (`x.ref`, `*self` auto-ref, field
+    /// projection, `*self` operator) peels the `ReadPtr` without moving the value.
+    pub fn cancel_pending_static_read(&mut self, expr: ExprId) {
+        if let Some(pos) = self
+            .pending_static_reads
+            .iter()
+            .rposition(|(eid, _, _)| *eid == expr)
+        {
+            self.pending_static_reads.swap_remove(pos);
+        }
+    }
+
+    /// Emit `E2225` for any uncancelled safe by-value read of a non-`Copy` `static` item.
+    pub fn flush_pending_static_reads(&mut self) -> ElabResult<()> {
+        if self.pending_static_reads.is_empty() {
+            return Ok(());
+        }
+        let reads = std::mem::take(&mut self.pending_static_reads);
+        let mut first_diag = None;
+        for (_, span, ty) in reads {
+            let ty_str = self.format_type_ref(ty);
+            let diag = self.emit_error(
+                span,
+                Some(2225),
+                format!(
+                    "cannot move out of `static` item: type `{ty_str}` does not implement `Copy`"
+                ),
+            );
+            if first_diag.is_none() {
+                first_diag = Some(diag);
+            }
+        }
+        if let Some(diag) = first_diag {
+            return Err(ElabError::Failed(diag));
+        }
+        Ok(())
     }
 
     /// Return the active type of `local`, honoring any live occurrence-typing refinement
@@ -686,6 +798,8 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             occurrence_facts_len: self.occurrence_facts.len(),
             active_refinements_len: self.active_refinements.len(),
             runtime_atoms_len: self.runtime_atoms.len(),
+            address_taken_locals_len: self.address_taken_locals.len(),
+            pending_static_reads_len: self.pending_static_reads.len(),
             code_store_len: self.code_store.len(),
             control_depth: self.control.len(),
             effect_depth: self.effects.len(),
@@ -722,7 +836,21 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             match op {
                 UndoOp::SetLocalSlot { idx, prev } => {
                     if idx.index() < cp.locals_len {
-                        self.locals.slots[idx.index()] = prev;
+                        if retain_body_code {
+                            // A retained branch (`if`/`match`/`when`) actually executes at runtime:
+                            // preserve monotonic `write_version` bumps and `ADDRESS_TAKEN` bits so
+                            // mutations or address-taking inside a branch cannot be forgotten on
+                            // branch exit!
+                            let cur = self.locals.slots[idx.index()];
+                            let mut restored = prev;
+                            if cur.write_version > restored.write_version {
+                                restored.write_version = cur.write_version;
+                            }
+                            restored.flags |= cur.flags & LocalSlotFlags::ADDRESS_TAKEN;
+                            self.locals.slots[idx.index()] = restored;
+                        } else {
+                            self.locals.slots[idx.index()] = prev;
+                        }
                     }
                 }
                 UndoOp::SetLocalExtra { extra_idx, prev } => {
@@ -744,6 +872,10 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         if !retain_body_code {
             self.locals.slots.truncate(cp.locals_len);
             self.locals.extras.truncate(cp.local_extras_len);
+            self.address_taken_locals
+                .truncate(cp.address_taken_locals_len);
+            self.pending_static_reads
+                .truncate(cp.pending_static_reads_len);
             while self.code_store.len() > cp.code_store_len {
                 // `CodeStore` is append-only; clearing only if reset to 0, otherwise truncate via clone.
                 if cp.code_store_len == 0 {
@@ -1285,6 +1417,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
     /// Run [`Self::validate_freeze_boundary`] with this unit's inferred [`ResidualMode`], emitting
     /// structured diagnostics into `Fcu::diags` on any violation.
     pub fn validate_and_emit_freeze_boundary(&mut self) -> ElabResult<()> {
+        self.flush_pending_static_reads()?;
         let mode = self.residual_mode();
         match self.validate_freeze_boundary(mode) {
             Ok(()) => Ok(()),

@@ -219,25 +219,61 @@ where
 
     pub fn into_bytes(self) -> Vec<u8, .A = A, .allocator = a> = self.bytes;
 
-    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         self.bytes.try_reserve(additional)
     }
 
-    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(a) void {
+    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(a) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<a>(self.try_reserve(additional))
     }
 
-    pub fn try_shrink_to_fit(*self) -> !AllocErr void {
+    pub fn try_shrink_to_fit(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         self.bytes.try_shrink_to_fit()
     }
 
-    pub fn shrink_to_fit(*self) -> !DecideAllocErr(a) void {
+    pub fn shrink_to_fit(*self) -> !DecideAllocErr(a) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<a>(self.try_shrink_to_fit())
     }
 
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and kill(self.sub_view(0usize, self.length())),
+        outcomes modify(self) and read(.heap) and kill(self.sub_view(0usize, self.length())) and kill(self.buffer()),
     {
         self.bytes.clear();
     }
@@ -275,6 +311,14 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes
+            modify(self, other, A.as(Allocator).alloc_state_view(a))
+                and read(other.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         let other_len = other.len();
         return while other_len == 0usize;
@@ -288,11 +332,28 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes
+            modify(self, other, A.as(Allocator).alloc_state_view(a))
+                and read(other.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<a>(self.try_push_string(other))
     }
 
-    pub fn try_push_char(*self, ch: char) -> !AllocErr void {
+    pub fn try_push_char(*self, ch: char) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         self.bytes.try_reserve(4usize)!;
         let old_len = self.bytes.len();
 
@@ -304,11 +365,23 @@ where
         }
     }
 
-    pub fn push_char(*self, ch: char) -> !DecideAllocErr(a) void {
+    pub fn push_char(*self, ch: char) -> !DecideAllocErr(a) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
         deliver_alloc<a>(self.try_push_char(ch))
     }
 
-    pub fn pop_char(*self) -> ?char {
+    pub fn pop_char(*self) -> ?char
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let len = self.bytes.len();
         return null while len == 0usize;
         var start = len - 1usize;
@@ -325,7 +398,10 @@ where
         ch
     }
 
-    pub fn truncate(*self, new_len: usize) -> bool {
+    pub fn truncate(*self, new_len: usize) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let len = self.bytes.len();
         return false while new_len > len or not self.is_char_boundary(new_len);
         self.bytes.truncate(new_len);

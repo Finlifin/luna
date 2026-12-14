@@ -13,18 +13,43 @@ pub struct IoSlice {
     iov_len: usize,
 }
 
-derive Clone, Copy, Eq for IoSlice;
+impl AsCell for IoSlice {
+    spec fn as_cell(self) -> MemoryView {
+        ptr_from_addr<u8>(self.iov_base)'refcell(0usize..self.iov_len)
+    }
+}
+
+impl Clone for IoSlice {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn clone(*self) -> Self {
+        IoSlice {
+            iov_base: self.iov_base.*,
+            iov_len: self.iov_len.*,
+        }
+    }
+}
+
+impl Copy for IoSlice {}
+
+impl Eq for IoSlice {
+    fn eq(*self, other: *Self) -> bool {
+        self.iov_base.* == other.iov_base.* and self.iov_len.* == other.iov_len.*
+    }
+}
 
 impl IoSlice {
-    pub pure fn from_raw_parts(addr: usize, len: usize) -> Self {
+    pub unsafe pure fn from_raw_parts(addr: usize, len: usize) -> Self {
         IoSlice { iov_base: addr, iov_len: len }
     }
 
-    pub fn from_slice(slice: Slice<u8>) -> Self {
+    pub fn from_slice(slice: Slice<u8>) -> &slice Self {
         IoSlice { iov_base: slice.as_addr(), iov_len: slice.len() }
     }
 
-    pub fn from_str(text: str) -> Self {
+    pub fn from_str(text: str) -> &text Self {
         let len_u64 = builtin.compiler.str_byte_length(text);
         let len = builtin.compiler.try_u64_to_usize(len_u64) match {
             v? => v,
@@ -58,14 +83,39 @@ pub struct IoSliceMut {
     iov_len: usize,
 }
 
-derive Clone, Copy, Eq for IoSliceMut;
+impl AsCell for IoSliceMut {
+    spec fn as_cell(self) -> MemoryView {
+        ptr_from_addr<u8>(self.iov_base)'refcell(0usize..self.iov_len)
+    }
+}
+
+impl Clone for IoSliceMut {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn clone(*self) -> Self {
+        IoSliceMut {
+            iov_base: self.iov_base.*,
+            iov_len: self.iov_len.*,
+        }
+    }
+}
+
+impl Copy for IoSliceMut {}
+
+impl Eq for IoSliceMut {
+    fn eq(*self, other: *Self) -> bool {
+        self.iov_base.* == other.iov_base.* and self.iov_len.* == other.iov_len.*
+    }
+}
 
 impl IoSliceMut {
-    pub pure fn from_raw_parts(addr: usize, len: usize) -> Self {
+    pub unsafe pure fn from_raw_parts(addr: usize, len: usize) -> Self {
         IoSliceMut { iov_base: addr, iov_len: len }
     }
 
-    pub fn from_slice(slice: Slice<u8>) -> Self {
+    pub fn from_slice(slice: Slice<u8>) -> &slice Self {
         IoSliceMut { iov_base: slice.as_addr(), iov_len: slice.len() }
     }
 

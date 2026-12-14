@@ -3600,3 +3600,107 @@ fn issue_0060_and_0061_trait_method_effect_abi_and_vtable_ownership_key() {
     assert!(!wl.record_vtable(&fcu.pool, owned));
     assert_eq!(wl.vtables().len(), 2);
 }
+
+#[test]
+fn issue_0072_generic_struct_contextual_closure_context_subst() {
+    use fcu_iir::{PhysicalLlvmType, lower_term_to_physical_type};
+    use semantic_pool::{Sort, TermKey};
+
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let pkg = PackageId(0);
+    let module = ModuleId(0);
+
+    // `struct Holder<c> { f: %c fn() -> i32 }`
+    let holder_decl = reg_decl(
+        &fcu,
+        pkg,
+        module,
+        "Holder",
+        "app.Holder",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let bound_c = fcu.pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let fn_sig = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[],
+            result: TermId::I32,
+        },
+    );
+    let ctx_closure = fcu.pool.intern_term(
+        tid,
+        &TermKey::ContextualClosure {
+            context: bound_c,
+            signature: fn_sig,
+        },
+    );
+
+    let s_c = fcu.pool.intern_sym(tid, "c");
+    let s_f = fcu.pool.intern_sym(tid, "f");
+    let tp = fcu.pool.alloc_extra(tid, &[s_c.0, TermId::TYPE.0]);
+    let fields = fcu.pool.alloc_extra(tid, &[s_f.0, ctx_closure.0]);
+    fcu.decls.nominals.publish(
+        holder_decl.0,
+        fcu::NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: tp,
+            fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+
+    // Instantiate `Holder<ClosureContextValue([i32, i64])>`
+    let cap_ctx = fcu.pool.intern_term(
+        tid,
+        &TermKey::ClosureContextValue(&[TermId::I32, TermId::I64]),
+    );
+    let holder_inst = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: holder_decl,
+            args: &[cap_ctx],
+        },
+    );
+
+    let lowered = lower_term_to_physical_type(&fcu, holder_inst);
+    match lowered {
+        PhysicalLlvmType::Struct {
+            fields: outer_fields,
+            packed: _,
+        } => {
+            assert_eq!(outer_fields.len(), 1, "Holder must have 1 field `f`");
+            match &outer_fields[0] {
+                PhysicalLlvmType::Struct {
+                    fields: closure_fields,
+                    packed: _,
+                } => {
+                    assert_eq!(
+                        closure_fields,
+                        &vec![
+                            PhysicalLlvmType::FnPtr,
+                            PhysicalLlvmType::Int(32),
+                            PhysicalLlvmType::Int(64),
+                        ],
+                        "substituted `%c fn() -> i32` must include fn_ptr + captured env"
+                    );
+                }
+                other => panic!("expected closure struct with captured env, got {other:?}"),
+            }
+        }
+        other => panic!("expected Holder struct, got {other:?}"),
+    }
+}
