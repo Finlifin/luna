@@ -13,3 +13,9 @@
 | [Rules](Flurry/Rules.lean) | 单格规则，写半权限与旧世代读取的拒绝证明 |
 
 模型是独立的研究工件。尚未从 Rust IIR 提取程序，尚未证明编译器对应关系。它不覆盖完整类型系统、任意分数、实际布局、一般递归、并发或可恢复续延。
+
+## 渐进验证
+
+[设计说明](../docs/program-verification/lean-osl.md)解释模型和编译器的接入边界。[VC](Flurry/VC.lean) 对全称保证与存在见证分别生成 Lean 命题。[Gradual](Flurry/Gradual.lean) 把静态证明或带正确性证明的动态判定器转换成执行计划。[Slice](Flurry/Slice.lean) 展示了边界检查与空间权限如何共同保证一次读取。
+
+在 Lean 中导入 `Flurry`，执行 `#print Flurry.vc_split` 可查看整个多出口规则，执行 `#print axioms Flurry.gradual_sound` 可检查证明依赖。
