@@ -54,19 +54,13 @@ pub unsafe fn map_aligned_region(bytes: usize, align: usize) -> !AllocErr usize 
     if bytes == 0 or align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return error AllocErr.InvalidLayout;
     }
-    let aligned_bytes = align_up_page(bytes) match {
-        v? => v,
-        null => return error AllocErr.InvalidLayout,
-    };
+    let aligned_bytes? = align_up_page(bytes) else { return error AllocErr.InvalidLayout; };
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         if align <= OS_PAGE_SIZE {
             return map_pages(aligned_bytes);
         }
         let extra = align - OS_PAGE_SIZE;
-        let total = builtin.mem.checked_add_usize(aligned_bytes, extra) match {
-            v? => v,
-            null => return error AllocErr.OutOfMemory,
-        };
+        let total? = builtin.mem.checked_add_usize(aligned_bytes, extra) else { return error AllocErr.OutOfMemory; };
         let raw = map_pages(total)!;
         let aligned = builtin.mem.align_up_usize(raw, align) match {
             v? => v,
@@ -140,14 +134,8 @@ impl Splice for PageAllocator {
 }
 
 fn page_layout_parts(layout: Layout) -> ?Tuple<usize, usize> {
-    let size = layout.byte_size_usize() match {
-        v? => v,
-        null => return null,
-    };
-    let align = layout.byte_alignment_usize() match {
-        v? => v,
-        null => return null,
-    };
+    let size? = layout.byte_size_usize() else { return null; };
+    let align? = layout.byte_alignment_usize() else { return null; };
     if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return null;
     }
@@ -165,10 +153,7 @@ pub fn page_allocate(layout: Layout) -> !AllocErr RawBlock {
             null => error AllocErr.InvalidLayout,
         };
     }
-    let mapped = align_up_page(size) match {
-        v? => v,
-        null => return error AllocErr.InvalidLayout,
-    };
+    let mapped? = align_up_page(size) else { return error AllocErr.InvalidLayout; };
     let addr = unsafe { map_aligned_region(mapped, align) }!;
     RawBlock.from_raw_parts(addr, layout)
 }
@@ -182,10 +167,7 @@ pub unsafe fn page_deallocate(block: RawBlock) {
     if size == 0 or addr == 0 {
         return;
     }
-    let mapped = align_up_page(size) match {
-        v? => v,
-        null => return,
-    };
+    let mapped? = align_up_page(size) else { return; };
     unmap_pages(addr, mapped);
 }
 
@@ -215,14 +197,8 @@ pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr 
                 },
         };
     }
-    let old_mapped = align_up_page(old_size) match {
-        v? => v,
-        null => return error AllocErr.InvalidLayout,
-    };
-    let new_mapped = align_up_page(new_size) match {
-        v? => v,
-        null => return error AllocErr.InvalidLayout,
-    };
+    let old_mapped? = align_up_page(old_size) else { return error AllocErr.InvalidLayout; };
+    let new_mapped? = align_up_page(new_size) else { return error AllocErr.InvalidLayout; };
     let old_addr = block.address();
     if old_mapped == new_mapped and is_aligned_usize(old_addr, new_align) {
         return RawBlock.from_raw_parts(old_addr, new_layout);

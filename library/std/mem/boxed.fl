@@ -64,11 +64,8 @@ where
     }
 
     pub fn try_new(value: T) -> !AllocErr Self {
-        let layout = Layout.of(T) match {
-            found? => found,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let block = alloc.as(Allocator).allocate(layout)!;
+        let layout? = Layout.of(T) else { return error AllocErr.InvalidLayout; };
+        let block = alloc.allocate(layout)!;
         unsafe {
             builtin.mem.raw_write(block.address(), value);
         }
@@ -110,7 +107,7 @@ where
         let value = unsafe { builtin.mem.raw_read(T, block.address()) }
         if block.byte_size() != 0 {
             unsafe {
-                alloc.as(Allocator).deallocate(block);
+                alloc.deallocate(block);
             }
         }
         value

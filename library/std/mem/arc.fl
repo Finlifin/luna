@@ -90,11 +90,8 @@ where
     }
 
     pub fn try_new(value: T) -> !AllocErr Self {
-        let layout = Layout.of(ArcInner<T>) match {
-            found? => found,
-            null => return error AllocErr.InvalidLayout,
-        };
-        let block = alloc.as(Allocator).allocate(layout)!;
+        let layout? = Layout.of(ArcInner<T>) else { return error AllocErr.InvalidLayout; };
+        let block = alloc.allocate(layout)!;
         unsafe {
             builtin.mem.raw_write(block.address(),
                 ArcInner<T> {
