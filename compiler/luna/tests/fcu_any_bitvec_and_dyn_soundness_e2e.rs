@@ -6,8 +6,8 @@
 //!   structs/newtypes, `Linear` structs/newtypes, pointers, and non-pattern enums instead of
 //!   silently falling back to `BitVec<64>`).
 //! - Issue 0028 (`dyn Trait` soundness: rejects heterogeneous `Self` arguments D28-A1/A2,
-//!   rejects erasing non-empty `quote` runtime environments to bare `dyn Trait` D28-B while
-//!   supporting `%c dyn Trait`, rejects generic/comptime methods on `dyn Trait` D28-C, and
+//!   rejects erasing non-empty `quote` runtime environments to bare `*dyn Trait` D28-B while
+//!   supporting `%c *dyn Trait`, rejects generic/comptime methods on `dyn Trait` D28-C, and
 //!   emits clean `DynCall` for `Self`-returning `d.dup().code()` D28-D).
 
 use std::fs;
@@ -467,7 +467,7 @@ pub fn main() -> i32 {
 
 #[test]
 fn issue_0028_dyn_trait_soundness_rejected() {
-    // D28-A1: Heterogeneous `*Self` parameter mix `db.same(da.ref)` must be rejected at check.
+    // D28-A1: Heterogeneous `*Self` parameter mix `db.same(da)` must be rejected at check.
     assert_check_rejects(
         "d28_a1_heterogeneous_ptr_self",
         r#"
@@ -487,9 +487,9 @@ pub fn main() -> i32 {
     let a = A { x: 1i32 };
     let v = 2i32;
     let b = B { p: v.ref, q: 3i64 };
-    let da: dyn Same = a.ref.dyn(Same);
-    let db: dyn Same = b.ref.dyn(Same);
-    db.same(da.ref)
+    let da: *dyn Same = a.ref.dyn(Same);
+    let db: *dyn Same = b.ref.dyn(Same);
+    db.same(da)
 }
 "#,
         &["E2268"],
@@ -515,8 +515,8 @@ pub fn main() -> i32 {
     let a = A { x: 1i32 };
     let v = 2i32;
     let b = B { p: v.ref, q: 3i64 };
-    let da: dyn SameVal = a.ref.dyn(SameVal);
-    let db: dyn SameVal = b.ref.dyn(SameVal);
+    let da: *dyn SameVal = a.ref.dyn(SameVal);
+    let db: *dyn SameVal = b.ref.dyn(SameVal);
     db.same(da)
 }
 "#,
@@ -524,7 +524,7 @@ pub fn main() -> i32 {
     );
 
     // D28-B: `Sensor<c.ref>.ref.dyn(Reading)` carries non-empty `quote` environment and must NOT
-    // silently erase to bare `dyn Reading`.
+    // silently erase to bare `*dyn Reading`.
     assert_check_rejects(
         "d28_b_erase_quote_env_to_bare_dyn",
         r#"
@@ -534,7 +534,7 @@ struct Sensor where quote cal: lift *Cal { value: i32 }
 impl Reading for Sensor<cal> where quote cal: lift *Cal {
     fn read(*self) -> i32 { self.value.* + cal.offset.* }
 }
-fn show(r: dyn Reading) -> i32 { r.read() }
+fn show(r: *dyn Reading) -> i32 { r.read() }
 
 pub fn main() -> i32 {
     let c = Cal { offset: 8i32 };
@@ -555,7 +555,7 @@ impl Gen for S { fn id(*self, x: T) -> T where T { x } }
 
 pub fn main() -> i32 {
     let s = S {};
-    let d: dyn Gen = s.ref.dyn(Gen);
+    let d: *dyn Gen = s.ref.dyn(Gen);
     d.id(42i32)
 }
 "#,
@@ -572,7 +572,7 @@ impl Scale for S { fn scale(*self, comptime k: i32) -> i32 { self.v.* * k } }
 
 pub fn main() -> i32 {
     let s = S { v: 3i32 };
-    let d: dyn Scale = s.ref.dyn(Scale);
+    let d: *dyn Scale = s.ref.dyn(Scale);
     d.scale(4i32)
 }
 "#,
@@ -582,7 +582,7 @@ pub fn main() -> i32 {
 
 #[test]
 fn issue_0028_dyn_trait_valid_frontend_check() {
-    // Bare `dyn Reading` + contextual `%c dyn Reading` (both empty-env and non-empty `quote` env)
+    // Borrowed `*dyn Reading` + contextual `%c *dyn Reading` (both empty-env and non-empty `quote` env)
     // + D28-D `Self`-returning `d.dup().code()` all pass frontend elaboration & verification cleanly.
     assert_check_ok(
         "d28_pos_bare_contextual_and_dup",
@@ -597,11 +597,11 @@ impl Reading for Sensor<cal> where quote cal: lift *Cal {
     fn read(*self) -> i32 { self.value.* + cal.offset.* }
 }
 
-fn show_bare(r: dyn Reading) -> i32 { r.read() }
-fn relay_reading(reading: %c dyn Reading) -> %c dyn Reading where c: Type.vars.Closure {
+fn show_bare(r: *dyn Reading) -> i32 { r.read() }
+fn relay_reading(reading: %c *dyn Reading) -> %c *dyn Reading where c: Type.vars.Closure {
     reading
 }
-fn read_contextual(reading: %c dyn Reading) -> i32 where c: Type.vars.Closure {
+fn read_contextual(reading: %c *dyn Reading) -> i32 where c: Type.vars.Closure {
     reading.read()
 }
 
@@ -617,7 +617,9 @@ impl Dup for Item {
 
 pub fn main() -> i32 {
     let g = Gauge { value: 27i32 };
-    let a = show_bare(g.ref.dyn(Reading));
+    let view: *dyn Reading = g.ref.dyn(Reading);
+    let other = view;
+    let a = show_bare(view) + show_bare(other);
     let b = read_contextual(relay_reading(g.ref.dyn(Reading)));
 
     let c = Cal { offset: 8i32 };
@@ -625,11 +627,99 @@ pub fn main() -> i32 {
     let d = read_contextual(relay_reading(s.ref.dyn(Reading)));
 
     let item = Item { n: 10i32 };
-    let dup_dyn: dyn Dup = item.ref.dyn(Dup);
+    let dup_dyn: *dyn Dup = item.ref.dyn(Dup);
     let e = dup_dyn.dup().code();
 
     a + b + d + e
 }
 "#,
     );
+}
+
+#[test]
+fn borrowed_dyn_does_not_convey_ownership() {
+    let src = r#"
+trait Finish { fn finish(self) -> i32; }
+struct Gauge { value: i32 }
+impl Finish for Gauge { fn finish(self) -> i32 { self.value } }
+fn main() -> i32 {
+    let g = Gauge { value: 21i32 };
+    let d: *dyn Finish = g.ref.dyn(Finish);
+    d.finish()
+}
+"#;
+    assert_check_rejects(
+        "borrowed_dyn_consume",
+        src,
+        &["E2268", "borrowed dynamic interface"],
+    );
+    let without_storage = src.replace("g.ref.dyn", "g.dyn");
+    assert_check_rejects(
+        "dyn_without_storage",
+        &without_storage,
+        &["E2268", "explicit storage"],
+    );
+    let escaping = r#"
+trait Reading { fn read(*self) -> i32; }
+struct Gauge { value: i32 }
+impl Reading for Gauge { fn read(*self) -> i32 { self.value.* } }
+fn escape() -> *dyn Reading {
+    let local = Gauge { value: 21i32 };
+    local.ref.dyn(Reading)
+}
+fn main() -> i32 { 0i32 }
+"#;
+    assert_check_rejects("dyn_view_escape", escaping, &["E7306"]);
+    let wrong_owner = src.replace("*dyn Finish", "dyn Finish");
+    assert_check_rejects("borrowed_dyn_to_owner", &wrong_owner, &["type mismatch"]);
+}
+
+#[test]
+fn borrowed_dyn_is_neither_a_thin_c_pointer_nor_a_copy_of_the_object() {
+    let src = r#"
+trait Reading { fn read(*self) -> i32; }
+fn take(r: *dyn Reading) -> dyn Reading { r.* }
+fn main() -> i32 { 0i32 }
+"#;
+    assert_check_rejects("dyn_read_owner", src, &["E2225", "Copy"]);
+    let ffi = r#"
+trait Reading { fn read(*self) -> i32; }
+^attrs.abi(.c)
+fn foreign(r: *dyn Reading) -> i32 { 0i32 }
+fn main() -> i32 { 0i32 }
+"#;
+    assert_check_rejects("dyn_c_pointer", ffi, &["non-C-ABI", "dynamic interface"]);
+    assert_check_rejects(
+        "dyn_c_nullable",
+        &ffi.replace("r: *dyn", "r: ?*dyn"),
+        &["non-C-ABI", "nullable"],
+    );
+}
+
+#[test]
+fn borrowed_dyn_copy_leaves_cleanup_with_the_original() {
+    let src = r#"
+trait Reading { fn read(*self) -> i32; }
+struct Gauge { count: *i32 }
+impl Reading for Gauge { fn read(*self) -> i32 { self.count.*.* } }
+impl Drop for Gauge {
+    fn drop(*self) { self.count.*.* = self.count.*.* + 1i32; }
+}
+fn observe(r: *dyn Reading) -> usize { Type.size_of(*dyn Reading) }
+fn main() -> i32 {
+    var count = 0i32;
+    let before = do {
+        let g = Gauge { count: count.ref };
+        let r = g.ref.dyn(Reading);
+        let a = observe(r);
+        let b = observe(r);
+        if a != 2usize * Type.size_of(usize) or a != b { return 99i32; }
+        count
+    };
+    10i32 * before + count
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("borrowed_dyn_owner", src, opt), 1);
+    }
 }

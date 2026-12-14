@@ -493,8 +493,8 @@ impl Same for Item {
 pub fn main() -> i32 {
     let a = Item { v: 1i32 };
     let b = Item { v: 1i32 };
-    let da: dyn Same = a.ref.dyn(Same);
-    let db: dyn Same = b.ref.dyn(Same);
+    let da: *dyn Same = a.ref.dyn(Same);
+    let db: *dyn Same = b.ref.dyn(Same);
     if da.eq_self(db) { 0i32 } else { 1i32 }
 }
 "#,
@@ -514,7 +514,7 @@ impl Gen for S {
 }
 pub fn main() -> i32 {
     let s = S {};
-    let d: dyn Gen = s.ref.dyn(Gen);
+    let d: *dyn Gen = s.ref.dyn(Gen);
     d.map(42i32)
 }
 "#,
@@ -751,7 +751,7 @@ pub fn main() -> i32 {
 "#,
     );
 
-    // Positive frontend check: runtime-dependent struct boxed into contextual `%c dyn Reading`
+    // Positive frontend check: runtime-dependent struct boxed into contextual `%c *dyn Reading`
     // retains its runtime hole through `relay_reading` and `read_contextual`.
     assert_check_ok(
         "runtime_holes_contextual_dyn_ok",
@@ -778,13 +778,13 @@ where quote store: lift *Storage
     }
 }
 
-fn relay_reading(r: %c dyn Reading) -> %c dyn Reading
+fn relay_reading(r: %c *dyn Reading) -> %c *dyn Reading
 where c: Type.vars.Closure
 {
     r
 }
 
-fn read_contextual(r: %c dyn Reading) -> i32
+fn read_contextual(r: %c *dyn Reading) -> i32
 where c: Type.vars.Closure
 {
     r.read()

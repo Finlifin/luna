@@ -8254,7 +8254,8 @@ fn is_ffi_nullable_pointer_inner(
     pt: &mut PerThread<'_>,
     inner: TermId,
 ) -> bool {
-    if matches!(pt.fcu.pool.view(inner), TermData::Pointer(_))
+    if (matches!(pt.fcu.pool.view(inner), TermData::Pointer(_))
+        && pt.fcu.pool.borrowed_dyn_target(inner).is_none())
         || is_foreign_abi_fn_type(&pt.fcu.pool, inner)
     {
         return true;
@@ -8284,10 +8285,12 @@ fn is_ffi_nullable_pointer_inner(
                 } else {
                     semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_fty, 0, &args)
                 };
-                return matches!(
-                    pt.fcu.pool.view(fty),
-                    TermData::Pointer(_) | TermData::Primitive(Primitive::Usize)
-                ) || is_foreign_abi_fn_type(&pt.fcu.pool, fty);
+                return pt.fcu.pool.borrowed_dyn_target(fty).is_none()
+                    && matches!(
+                        pt.fcu.pool.view(fty),
+                        TermData::Pointer(_) | TermData::Primitive(Primitive::Usize)
+                    )
+                    || is_foreign_abi_fn_type(&pt.fcu.pool, fty);
             }
         }
     }
@@ -8480,6 +8483,9 @@ fn check_foreign_abi_type(
             ),
             _ => reject(pt.fcu, "primitive type is not C ABI compatible"),
         },
+        TermData::Pointer(_) if pt.fcu.pool.borrowed_dyn_target(ty).is_some() => {
+            reject(pt.fcu, "a borrowed dynamic interface has no C pointer ABI")
+        }
         TermData::Pointer(_) => Ok(()),
         TermData::AbiFunction { .. } => Ok(()),
         TermData::PureFunction(_) | TermData::UnsafeFunction(_) => {

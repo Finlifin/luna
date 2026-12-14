@@ -1179,6 +1179,17 @@ fn lower_term_with_subst(
             Primitive::Continuation => PhysicalLlvmType::Ptr,
             _ => PhysicalLlvmType::Int(ptr_bits),
         },
+        TermData::Pointer(inner)
+            if matches!(
+                fcu.pool.view(resolve_in_env(fcu, inner, cur_env).term),
+                TermData::TraitObject { .. }
+            ) =>
+        {
+            PhysicalLlvmType::Struct {
+                fields: vec![PhysicalLlvmType::Ptr, PhysicalLlvmType::Ptr],
+                packed: false,
+            }
+        }
         TermData::Pointer(_) => PhysicalLlvmType::Ptr,
         TermData::Lift(inner) => lower_term_with_subst(fcu, inner, cur_env, depth + 1),
         TermData::Optional(inner) => {
@@ -1469,8 +1480,12 @@ fn lower_term_with_subst(
                 }
             }
         }
-        TermData::ContextualClosure { context, .. } => {
-            let mut fields = vec![PhysicalLlvmType::FnPtr];
+        TermData::ContextualClosure { context, signature } => {
+            let mut fields = if fcu.pool.borrowed_dyn_target(signature).is_some() {
+                vec![PhysicalLlvmType::Ptr, PhysicalLlvmType::Ptr]
+            } else {
+                vec![PhysicalLlvmType::FnPtr]
+            };
             if let TermData::ClosureContextValue(env) | TermData::Tuple(env) =
                 fcu.pool.view(context)
             {

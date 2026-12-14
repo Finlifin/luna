@@ -1279,6 +1279,19 @@ impl SemanticPool {
         }
     }
 
+    /// The two words of a borrowed dynamic interface travel together.
+    /// Further indirection (a pointer to such a view) is an ordinary pointer.
+    pub fn borrowed_dyn_target(&self, ty: TermId) -> Option<TermId> {
+        match self.view(ty) {
+            TermData::Pointer(target)
+                if matches!(self.view(target), TermData::TraitObject { .. }) =>
+            {
+                Some(target)
+            }
+            _ => None,
+        }
+    }
+
     // ── Deterministic Thread-Independent Structural Ordering ─────────────────
 
     /// Canonical, thread-independent, lane-independent total ordering over `TermId`s.

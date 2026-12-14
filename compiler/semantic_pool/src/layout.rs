@@ -918,24 +918,15 @@ fn layout_with_niche_at(
         | TermData::CodeExpr { .. }
         | TermData::CodePattern { .. } => Err(LayoutError::ComptimeOnly(ty)),
 
-        TermData::Pointer(_) => {
-            let layout = pointer_layout(world, ty)?;
-            Ok(LayoutWithNiche {
-                layout,
-                niche: Some(Niche {
-                    path: SmallVec::new(),
-                    scalar: NicheScalar::Pointer,
-                    start: 0,
-                    count: 1,
-                    needs_bool_widen: false,
-                }),
-            })
-        }
-        TermData::TraitObject { .. } => {
+        TermData::Pointer(_) | TermData::TraitObject { .. } => {
             let ptr = pointer_layout(world, ty)?;
-            let layout = struct_layout(&[ptr, ptr])?;
-            let mut path = SmallVec::new();
-            path.push(0);
+            let wide = matches!(world.pool().view(ty), TermData::TraitObject { .. })
+                || world.pool().borrowed_dyn_target(ty).is_some();
+            let (layout, path) = if wide {
+                (struct_layout(&[ptr, ptr])?, smallvec::smallvec![0])
+            } else {
+                (ptr, SmallVec::new())
+            };
             Ok(LayoutWithNiche {
                 layout,
                 niche: Some(Niche {
@@ -1024,10 +1015,13 @@ fn layout_with_niche_at(
                 }),
             })
         }
-        TermData::ContextualClosure { context, .. } => {
+        TermData::ContextualClosure { context, signature } => {
             let ptr = pointer_layout(world, ty)?;
             let mut layouts = SmallVec::<[TypeLayout; 8]>::new();
             layouts.push(ptr);
+            if world.pool().borrowed_dyn_target(signature).is_some() {
+                layouts.push(ptr);
+            }
             if let TermData::ClosureContextValue(env) | TermData::Tuple(env) =
                 world.pool().view(context)
             {
@@ -1291,6 +1285,13 @@ fn bit_width_at(
         | TermData::ComptimeFunction(_)
         | TermData::NormalFormFunction { .. }
         | TermData::Lift(_) => Err(LayoutError::ComptimeOnly(ty)),
+        TermData::Pointer(_) if world.pool().borrowed_dyn_target(ty).is_some() => Ok(2
+            * u64::from(
+                world
+                    .target()
+                    .ok_or(LayoutError::TargetRequired)?
+                    .pointer_bits(),
+            )),
         TermData::Pointer(_) => Ok(u64::from(
             world
                 .target()

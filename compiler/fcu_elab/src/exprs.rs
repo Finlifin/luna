@@ -3324,9 +3324,16 @@ fn elaborate_expr_guarded(
                 );
                 return Err(ElabError::Failed(diag));
             };
-            let (by_pointer, subj_core) = match elab.pool().view(v_ty.core) {
-                TermData::Pointer(inner) => (true, inner),
-                _ => (false, v_ty.core),
+            let TermData::Pointer(subj_core) = elab.pool().view(v_ty.core) else {
+                if elab.undo.in_speculative_probe() {
+                    return Err(ElabError::TransitiveFail);
+                }
+                let diag = elab.emit_error(
+                    span,
+                    Some(2268),
+                    "dynamic ownership requires explicit storage. Use `.ref.dyn(...)` for a borrowed view",
+                );
+                return Err(ElabError::Failed(diag));
             };
             let mut impl_requires_runtime_env = false;
             if !elab.undo.in_speculative_probe()
@@ -3419,6 +3426,9 @@ fn elaborate_expr_guarded(
                     args: &trait_args,
                 },
             );
+            let bare_dyn_core = elab
+                .pool()
+                .intern_term(elab.tid(), &TermKey::Pointer(bare_dyn_core));
             let has_non_empty_env = !v_ty.env.is_empty()
                 || term_contains_hole(elab.pool(), subj_core, 0)
                 || impl_requires_runtime_env;
@@ -3469,7 +3479,7 @@ fn elaborate_expr_guarded(
                 iface,
                 iface_args_slice,
                 TypeRef::new(subj_core, v_ty.env),
-                by_pointer,
+                true,
                 &[],
                 &[],
                 dyn_ty,
@@ -11635,7 +11645,11 @@ fn elaborate_call_expr(
             let dyn_iface_opt = match elab.pool().view(search_ty) {
                 TermData::TraitObject { interface, .. } => Some(interface),
                 TermData::ContextualClosure { signature, .. } => {
-                    match elab.pool().view(signature) {
+                    let target = elab
+                        .pool()
+                        .borrowed_dyn_target(signature)
+                        .unwrap_or(signature);
+                    match elab.pool().view(target) {
                         TermData::TraitObject { interface, .. } => Some(interface),
                         _ => None,
                     }
@@ -13063,7 +13077,11 @@ fn finish_decl_call_with_positionals(
                         args.into_iter().collect::<SmallVec<[TermId; 4]>>(),
                     )),
                     TermData::ContextualClosure { signature, .. } => {
-                        match elab.pool().view(signature) {
+                        let target = elab
+                            .pool()
+                            .borrowed_dyn_target(signature)
+                            .unwrap_or(signature);
+                        match elab.pool().view(target) {
                             TermData::TraitObject { interface, args } => Some((
                                 interface,
                                 args.into_iter().collect::<SmallVec<[TermId; 4]>>(),
@@ -16409,20 +16427,15 @@ fn finish_decl_call_with_positionals(
         let p0_is_ptr = param_tys
             .first()
             .is_some_and(|&p| matches!(elab.pool().view(p), TermData::Pointer(_)));
+        // A borrowed interface already carries the object address and
+        // dispatch table. Loading through it would read the concrete object.
         let dyn_recv_e = match elab.body.expr_view(raw_recv_e) {
-            body_ir::ExprView::AddressOf(inner) if p0_is_ptr => inner,
-            _ => match elab.pool().view(raw_recv_ty.core) {
-                TermData::Pointer(inner)
-                    if matches!(
-                        elab.pool().view(inner),
-                        TermData::TraitObject { .. } | TermData::ContextualClosure { .. }
-                    ) =>
-                {
-                    elab.body
-                        .emit_read_ptr(raw_recv_e, TypeRef::new(inner, raw_recv_ty.env), range)
-                }
-                _ => raw_recv_e,
-            },
+            body_ir::ExprView::AddressOf(inner)
+                if p0_is_ptr && elab.pool().borrowed_dyn_target(raw_recv_ty.core).is_none() =>
+            {
+                inner
+            }
+            _ => raw_recv_e,
         };
         let raw_if_args: SmallVec<[u32; 4]> = dyn_if_args.iter().map(|t| t.0).collect();
         let iface_args_slice = if raw_if_args.is_empty() {
@@ -19561,6 +19574,14 @@ fn resolve_assign_place(
             } else {
                 elaborate_expr(exec, elab, file, *ptr_expr, None)?
             };
+            if elab.pool().borrowed_dyn_target(ptr_ty.core).is_some() {
+                let diag = elab.emit_error(
+                    lhs_span,
+                    Some(2268),
+                    "cannot replace a hidden object through a borrowed dynamic interface",
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let pointee = match elab.pool().view(ptr_ty.core) {
                 TermData::Pointer(inner) => Some(TypeRef::new(inner, ptr_ty.env)),
                 _ => None,
@@ -22836,6 +22857,7 @@ pub(crate) fn is_type_provably_non_copy(
         return true;
     }
     match elab.pool().view(ty) {
+        TermData::TraitObject { .. } => true,
         TermData::Primitive(Primitive::Continuation) => true,
         TermData::Primitive(_)
         | TermData::Pointer(_)
@@ -25492,15 +25514,19 @@ fn unify_expected_inner(
             };
             return unify_expected_inner(elab, fnd_sig_tr, exp_sig_tr, span, false);
         }
-        // D28-B: A dynamic interface carrying a non-empty runtime environment (`%c dyn Trait`)
-        // must NEVER silently drop its environment when coerced to a bare `dyn Trait`.
+        // D28-B: A dynamic interface carrying a non-empty runtime environment (`%c *dyn Trait`)
+        // must NEVER silently drop its environment when coerced to a bare `*dyn Trait`.
         (
             TermData::ContextualClosure {
                 context: fnd_ctx,
                 signature: fnd_sig,
             },
-            TermData::TraitObject { .. },
-        ) => {
+            _,
+        ) if matches!(
+            elab.pool().view(expected.core),
+            TermData::TraitObject { .. }
+        ) || elab.pool().borrowed_dyn_target(expected.core).is_some() =>
+        {
             let ctx_is_empty = fnd_ctx == TermId::VAL_EMPTY_CLOSURE_CTX
                 || match elab.pool().view(fnd_ctx) {
                     TermData::ClosureContextValue(tys) | TermData::Tuple(tys) => tys.is_empty(),
@@ -25529,15 +25555,18 @@ fn unify_expected_inner(
             }
             return Err(ElabError::Failed(fcu::DiagId(0)));
         }
-        // Bare `dyn Trait` (empty environment) is assignable to `%c dyn Trait` when `c` is a
+        // Bare `*dyn Trait` (empty environment) is assignable to `%c *dyn Trait` when `c` is a
         // closure-context variable or empty context `%{}`.
         (
-            TermData::TraitObject { .. },
+            _,
             TermData::ContextualClosure {
                 context: exp_ctx,
                 signature: exp_sig,
             },
-        ) if found.env.is_empty() => {
+        ) if found.env.is_empty()
+            && (matches!(elab.pool().view(found.core), TermData::TraitObject { .. })
+                || elab.pool().borrowed_dyn_target(found.core).is_some()) =>
+        {
             let accepts_empty_env = exp_ctx == TermId::VAL_EMPTY_CLOSURE_CTX
                 || exp_ctx == TermId::ANY_TYPE
                 || match elab.pool().view(exp_ctx) {
@@ -27724,6 +27753,29 @@ fn adapt_method_receiver_for_subject(
             (d, t)
         };
     let (expected_depth, expected_leaf) = count_ptr_depth_and_leaf(elab.pool(), expected_self);
+    let signature = match elab.pool().view(recv_ty.core) {
+        TermData::ContextualClosure { signature, .. } => signature,
+        _ => recv_ty.core,
+    };
+    if expected_depth == 0
+        && elab.pool().borrowed_dyn_target(signature).is_some()
+        && matched_subject_ty.is_some_and(|subj| {
+            matches!(
+                elab.pool().view(subj),
+                TermData::TraitObject { .. } | TermData::ContextualClosure { .. }
+            )
+        })
+    {
+        if elab.undo.in_speculative_probe() {
+            return Err(ElabError::TransitiveFail);
+        }
+        let diag = elab.emit_error(
+            SourceSpan::new(range.start, range.end),
+            Some(2268),
+            "cannot consume a hidden object through a borrowed dynamic interface",
+        );
+        return Err(ElabError::Failed(diag));
+    }
     let (mut actual_depth, _) = count_ptr_depth_and_leaf(elab.pool(), recv_ty.core);
     let subject_ty_opt = elab
         .pt

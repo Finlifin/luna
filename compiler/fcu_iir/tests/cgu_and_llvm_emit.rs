@@ -1237,6 +1237,34 @@ fn issue_0016_and_0018_q3_semantic_and_physical_layout_parity() {
         assert_eq!((ps, pa), expected, "unexpected layout for {:?}", phys);
     };
 
+    let iface = fcu.pool.intern_term(
+        tid,
+        &TermKey::TraitObject {
+            interface: DeclId(220),
+            args: &[],
+        },
+    );
+    let view = fcu.pool.intern_term(tid, &TermKey::Pointer(iface));
+    let view_ptr = fcu.pool.intern_term(tid, &TermKey::Pointer(view));
+    let maybe = fcu.pool.intern_term(tid, &TermKey::Optional(view));
+    assert_parity(&fcu, view, (16, 8));
+    assert_parity(&fcu, view_ptr, (8, 8));
+    // The view has two words. This world supplies no OptionCase evidence
+    // for it, so the enclosing optional must also store a discriminant.
+    assert!(!fcu.has_option_case_impl(view));
+    assert_parity(&fcu, maybe, (24, 8));
+    let context = fcu
+        .pool
+        .intern_term(tid, &TermKey::ClosureContextValue(&[TermId::TY_PTR_U8]));
+    let contextual = fcu.pool.intern_term(
+        tid,
+        &TermKey::ContextualClosure {
+            context,
+            signature: view,
+        },
+    );
+    assert_parity(&fcu, contextual, (24, 8));
+
     // L1: nested optionals, Pair struct with ??u8 fields, Array<??u8, 2>
     let opt_u8 = fcu.pool.intern_term(tid, &TermKey::Optional(TermId::U8));
     let opt2_u8 = fcu.pool.intern_term(tid, &TermKey::Optional(opt_u8));
