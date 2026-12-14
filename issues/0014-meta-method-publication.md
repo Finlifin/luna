@@ -1,5 +1,7 @@
 # Issue 0014 · meta 方法发布尚不能表达的三类声明
 
+> **状态：已实现（`dev@0f088ce8`，2026-12-14）** — `META-01`（`FunctionBuilder.{add_return_reach, return_reach_params}` 与 `SignatureGuarantee::Reach` E7304 接线）、`META-02`（`.comptime_fn`/`.pure_comptime_fn` 与命名可选默认参数 `.flimg` 持久化及求值）及 `META-03`（`ImplBuilder.{new_trait, set_assoc_type}` 经 `.build_trait_impl'builtin` 发布）均已落地并通过 `fcu_builder_publication_e2e`（8/8）与 `fcu_comptime_method_stage_e2e`（2/2）端到端验证。
+
 2026-12-13 核对 `dev@bb7e71a1`。三项均为已知功能缺口，状态为待实现。
 当前支持范围见 [meta 受检定义构造](../library/meta/definitions/README.md#具体结构体和固有方法的发布)。
 下文区分已覆盖的拒绝行为和将来需要补齐的正例。仅核对现有接口、用例和既有验收记录，本轮未重跑编译器。

@@ -2,6 +2,7 @@
 
 - **日期**：2026-12-11
 - **基线提交**：`391d119b`（`dev`）
+- **状态**：§1 全部 6 项阻塞性编译器缺陷（#1 `.flimg` 持久化 `pattern_enums`、#2 `.dst true` 与 `'dst_deref`、#3 纯常量 `.discrete_tag true`、#4 分组位模式路径匹配、#5 完备 `pattern enum` 安全 `pure` `.as(...)` 与非完备 `try_from`、#6 `*Enum` 匹配降码）均已修复并由 `fcu_contract_parity_e2e` 与 `library/std/text/utf8.fl` 覆盖验证；§2 为后续位向量与模式匹配超优化性能路线图。
 - **背景**：按最终语言设计（参考 `/home/fin/vilya/examples/2025-2-21-tagged-dynamic-sized-occurrence-type.fl` 与 `docs/control-flow/pattern-matching/bitvec.md`）基于 `pattern enum` + `BitVec` 代数重新实现了 `library/std/text/utf8.fl` 并新建了 `packages/json_kit_neo`，以此作为推动位向量超优化与模式匹配超优化的两个核心驱动案例。实际落地过程中暴露出 6 个编译器缺陷与明确的超优化目标。
 
 ---

@@ -1,5 +1,6 @@
 # Issue 0042: `^attrs.abi(.c)` Accepts Non-C-ABI Types, Closures & `quote env` Parameters, and Miscompiles Aggregates Under System V AMD64 ABI
 
+- **Status**: Resolved (`dev@9036a763`, 2026-12-14) — C ABI boundary validation rejects Flurry-internal types, closures, `quote env`, ZSTs, `^attrs.packed.bit`, and unannotated multi-field structs across `fcu_elab` and `fcu_iir`; `^attrs.abi(.c)` structs now lower via System V AMD64 eightbyte coercion (`<= 16B`) and hidden `sret(T)`/`byval(T)` (`> 16B`), verified with bidirectional C↔Flurry native object interop at `O0`/`O2` (`fcu_abi_round4_volatile_and_cabi_e2e` + `fcu_case_enum_cabi_e2e`).
 - **Severity**: High (Silent FFI ABI Corruption / Invalid Unmangled C Symbols)
 - **Category**: FFI / C ABI Boundary Validation & LLVM Calling Convention Lowering
 - **Baseline Binary**: `/home/fin/luna/tmp/formals/row-layout-consistency/temp/luna`
