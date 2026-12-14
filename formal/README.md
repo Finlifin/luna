@@ -1,0 +1,15 @@
+# Flurry 的 Lean 语义模型
+
+这里研究已实例化 host IIR 的**有限、顺序、标量片段**。Lean 4.36.0 和随附的 Std 即可在本目录执行 `lake build`。默认目标包含所有定理及反例，警告按错误处理。没有对 luna 添加构建依赖。
+
+从 [Examples.lean](Flurry/Examples.lean) 的 `strong_failure` 开始读。外部准备操作可能成功或交付 `AllocErr`，调用方只在成功时写描述符。证明同时给出两条路径的见证、各自的堆与完整轨迹。`publish_framed` 将结论推广到有额外资源的调用者。`default_delivery` 单独验证默认分配器身份已选定后的中止分支。例子抽象了分配器内部，不构成对实际 `std.mem` 的证明。
+
+| 模块 | 要核对的内容 |
+| --- | --- |
+| [Heap](Flurry/Heap.lean) | 同一世代和版本的两份半权限可合并，独占权限不可复制 |
+| [Semantics](Flurry/Semantics.lean) | 结构化命令、带轨迹的解释器、错误交付与传播、逆序清理、直接传值 |
+| [Locality](Flurry/Locality.lean) | 对命令归纳，证明无非法访问时添加相容堆保持双向可达性 |
+| [Logic](Flurry/Logic.lean) | 结果集合分解、顺序与选择、Frame Rule、入口快照与效果上界 |
+| [Rules](Flurry/Rules.lean) | 单格规则，写半权限与旧世代读取的拒绝证明 |
+
+模型是独立的研究工件。尚未从 Rust IIR 提取程序，尚未证明编译器对应关系。它不覆盖完整类型系统、任意分数、实际布局、一般递归、并发或可恢复续延。

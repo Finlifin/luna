@@ -1,0 +1,9 @@
+name = "flurry"
+version = "0.1.0"
+defaultTargets = ["Flurry"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Flurry"
