@@ -4107,9 +4107,15 @@ mod imp {
             let l = self.get_val(lhs);
             let r = self.get_val(rhs);
             let c_name = Self::to_cstring(name);
-            let lhs_kind = unsafe { (sym.get_type_kind)((sym.type_of)(l)) };
+            let lhs_ty = unsafe { (sym.type_of)(l) };
+            let lhs_kind = unsafe { (sym.get_type_kind)(lhs_ty) };
+            let eff_kind = if lhs_kind == LLVM_VECTOR_TYPE_KIND {
+                unsafe { (sym.get_type_kind)((sym.get_element_type)(lhs_ty)) }
+            } else {
+                lhs_kind
+            };
             let is_float = matches!(
-                lhs_kind,
+                eff_kind,
                 LLVM_HALF_TYPE_KIND
                     | LLVM_BFLOAT_TYPE_KIND
                     | LLVM_FLOAT_TYPE_KIND
@@ -4222,6 +4228,11 @@ mod imp {
 
             let res = unsafe {
                 match (src_kind, dst_kind) {
+                    (LLVM_VECTOR_TYPE_KIND, LLVM_INTEGER_TYPE_KIND)
+                    | (LLVM_INTEGER_TYPE_KIND, LLVM_VECTOR_TYPE_KIND)
+                    | (LLVM_VECTOR_TYPE_KIND, LLVM_VECTOR_TYPE_KIND) => {
+                        (sym.build_bit_cast)(active.builder, v, dst, c_name.as_ptr())
+                    }
                     (LLVM_INTEGER_TYPE_KIND, LLVM_INTEGER_TYPE_KIND) => {
                         let sw = (sym.get_int_type_width)(src);
                         let dw = (sym.get_int_type_width)(dst);

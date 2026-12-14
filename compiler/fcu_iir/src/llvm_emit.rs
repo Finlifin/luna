@@ -7915,6 +7915,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 acc
             }
+            PhysicalLlvmType::Vector { elem, len } => {
+                let pred = match elem.as_ref() {
+                    PhysicalLlvmType::Float16
+                    | PhysicalLlvmType::BFloat16
+                    | PhysicalLlvmType::Float32
+                    | PhysicalLlvmType::Float64 => LlvmCmpPred::Oeq,
+                    _ => LlvmCmpPred::Eq,
+                };
+                let vcmp = self.sink.build_icmp(pred, l, r, "veq_c");
+                let in_ty = self.sink.define_type(LlvmTypeDesc::Int((*len).max(1)));
+                let bits = self
+                    .sink
+                    .build_conv(UnaryConvOp::BitConvert, vcmp, in_ty, "veq_b");
+                let all_ones = self.sink.const_int(in_ty, u64::MAX, true);
+                self.sink.build_icmp(LlvmCmpPred::Eq, bits, all_ones, "veq")
+            }
             _ => self.sink.build_icmp(LlvmCmpPred::Eq, l, r, "peq"),
         }
     }
