@@ -6,9 +6,13 @@
 
 use std::fmt;
 
+use body_ir::{
+    CompactDagNodeView, CompactMatchPlanRef, CompactPlaceStep, CompactSwitchView,
+    CompactVariantTag, LowerPoint, PatId, PatInlineLit, PatView, UpperPoint, decode_bindings,
+};
 use fcu::{Fcu, write_escaped_sexpr_str};
 use flurry_hash::hex_encode;
-use semantic_pool::{TermDisplay, TypeRefDisplay};
+use semantic_pool::{SemanticPool, TermDisplay, TypeRefDisplay};
 
 use crate::cgu::{CguKind, CguPlan};
 use crate::mono::{EnvAbiKind, MonoKey, PhysicalCodegenKey, resolve_runtime_env_shape};
@@ -115,12 +119,14 @@ impl fmt::Display for IirUnitDisplay<'_> {
         )?;
         write!(
             f,
-            "(link (abi {}) (inline {}) (cold {}) (no-mangle {}) (export-c {})) ",
+            "(link (abi {}) (inline {}) (cold {}) (no-mangle {}) (export-c {}) (variadic {}) (weak {})) ",
             u.link_attrs.abi.sexpr_name(),
             u.link_attrs.inline_hint.sexpr_name(),
             u.link_attrs.cold,
             u.link_attrs.no_mangle,
             u.link_attrs.export_c,
+            u.link_attrs.is_variadic,
+            u.link_attrs.is_weak,
         )?;
 
         // Params
@@ -188,6 +194,37 @@ impl fmt::Display for IirUnitDisplay<'_> {
             TermDisplay(pool, u.effect_row),
         )?;
 
+        // Locals
+        f.write_str("(locals")?;
+        for (idx, loc) in u.locals.iter().enumerate() {
+            write!(f, " (local %{idx} ")?;
+            match loc.name.get() {
+                Some(sym) => write_escaped_sexpr_str(f, pool.sym_str(sym))?,
+                None => f.write_str("_")?,
+            }
+            write!(
+                f,
+                " (flags 0x{:x}) (scope {}) {})",
+                loc.flags.bits(),
+                loc.scope_depth,
+                TypeRefDisplay(pool, loc.ty),
+            )?;
+        }
+        f.write_str(") ")?;
+
+        // Callsite behaviors
+        f.write_str("(callsite-behaviors")?;
+        for cs in &u.callsite_behaviors {
+            write!(
+                f,
+                " (callsite (expr {}) (flags 0x{:x}) (memory {}))",
+                cs.body_expr_id,
+                cs.flags.0,
+                cs.memory_effect.sexpr_name(),
+            )?;
+        }
+        f.write_str(") ")?;
+
         // Cleanup sites & drop glues
         f.write_str("(cleanups")?;
         for c in &u.cleanup_sites {
@@ -211,6 +248,76 @@ impl fmt::Display for IirUnitDisplay<'_> {
         f.write_str(") (callees")?;
         for callee in &u.callees {
             write!(f, " {}", MonoKeyDisplay(fcu, *callee))?;
+        }
+        f.write_str(") (callee-effect-rows")?;
+        for &eff_row in &u.callee_effect_rows {
+            write!(f, " {}", TermDisplay(pool, eff_row))?;
+        }
+        f.write_str(") (callee-takes-exec-ctx")?;
+        for &takes in &u.callee_takes_exec_ctx {
+            write!(f, " {takes}")?;
+        }
+        f.write_str(") (vtables")?;
+        for vt in &u.vtables {
+            write!(f, " (vtable (interface {}) (args", vt.interface.0)?;
+            for arg in pool.term_slice(vt.interface_args) {
+                write!(f, " {}", TermDisplay(pool, arg))?;
+            }
+            let shape = resolve_runtime_env_shape(vt.env_shape);
+            write!(
+                f,
+                ") (subject {}) (env-shape (elim-alloc-err {}) (slots",
+                TermDisplay(pool, vt.subject_ty),
+                shape.eliminates_alloc_err,
+            )?;
+            for s in &shape.slots {
+                write!(f, " (slot {} {})", s.hole_id, s.kind.sexpr_name())?;
+            }
+            f.write_str(")))")?;
+        }
+        f.write_str(") (nominals")?;
+        for &nom in &u.nominals {
+            write!(f, " {}", TermDisplay(pool, nom))?;
+        }
+        f.write_str(") (statics")?;
+        for &decl in &u.statics {
+            write!(f, " (static (decl {})", decl.0)?;
+            if let Some(meta) = fcu.decls.meta(decl) {
+                f.write_str(" (name ")?;
+                write_escaped_sexpr_str(f, pool.sym_str(meta.name))?;
+                f.write_str(")")?;
+            }
+            if let Some(st) = fcu.decls.statics.get(decl.0) {
+                write!(
+                    f,
+                    " (ty {}) (mut {}) (volatile {})",
+                    TermDisplay(pool, st.ty),
+                    st.is_mut,
+                    st.volatile,
+                )?;
+            }
+            f.write_str(")")?;
+        }
+        f.write_str(") (patterns")?;
+        for p_idx in 0..u.patterns.ops.len() {
+            let pid = PatId(p_idx as u32);
+            write!(f, " (pat p{p_idx} ")?;
+            fmt_pat_entry(f, pool, &u.patterns, pid)?;
+            f.write_str(")")?;
+        }
+        f.write_str(")")?;
+        if !u.pat_exprs.is_empty() {
+            f.write_str(" (pat-exprs")?;
+            for &(pid, iid) in &u.pat_exprs {
+                write!(f, " (p{} i{})", pid.0, iid.0)?;
+            }
+            f.write_str(")")?;
+        }
+        f.write_str(" (match-plans")?;
+        for (i, plan) in u.match_plans.iter().enumerate() {
+            write!(f, " (plan #{i} ")?;
+            fmt_match_plan_sexpr(f, pool, plan.as_ref())?;
+            f.write_str(")")?;
         }
         f.write_str(") (root ")?;
         if u.root.is_some() {
@@ -791,6 +898,414 @@ fn fmt_bit_sels(
     Ok(())
 }
 
+fn fmt_pat_entry(
+    f: &mut fmt::Formatter<'_>,
+    pool: &SemanticPool,
+    patterns: &body_ir::PatternStore,
+    id: PatId,
+) -> fmt::Result {
+    match patterns.view(id) {
+        PatView::Wild => f.write_str("(wild)"),
+        PatView::Unit => f.write_str("(unit-pat)"),
+        PatView::OptionalAbsent => f.write_str("(opt-absent-pat)"),
+        PatView::OptionalPresent(inner) => write!(f, "(opt-present-pat p{})", inner.0),
+        PatView::Binding { local, inner } => write!(f, "(binding-pat %{} p{})", local.0, inner.0),
+        PatView::Observe { local, inner } => write!(f, "(observe-pat %{} p{})", local.0, inner.0),
+        PatView::ErrorResult { label, inner } => {
+            f.write_str("(error-result-pat ")?;
+            match label.get() {
+                Some(t) => write!(f, "(err {}) ", TermDisplay(pool, t))?,
+                None => f.write_str("ok ")?,
+            }
+            write!(f, "p{})", inner.0)
+        }
+        PatView::LitInline(lit) => match lit {
+            PatInlineLit::Bool(v) => write!(f, "(lit-pat {v})"),
+            PatInlineLit::Char(c) => write!(f, "(lit-pat (char {}))", c as u32),
+            PatInlineLit::Float16(bits) => write!(f, "(lit-pat (f16 0x{bits:04x}))"),
+            PatInlineLit::BFloat16(bits) => write!(f, "(lit-pat (bf16 0x{bits:04x}))"),
+            PatInlineLit::Float32(bits) => write!(f, "(lit-pat (f32 0x{bits:08x}))"),
+            PatInlineLit::I32(v) => write!(f, "(lit-pat {v}i32)"),
+            PatInlineLit::U32(v) => write!(f, "(lit-pat {v}u32)"),
+        },
+        PatView::LitTerm(t) => write!(f, "(lit-term-pat {})", TermDisplay(pool, t)),
+        PatView::LitPending {
+            is_float,
+            negative,
+            spelling,
+        } => {
+            write!(f, "(lit-pending-pat (float {is_float}) (neg {negative}) ")?;
+            write_escaped_sexpr_str(f, pool.sym_str(spelling))?;
+            f.write_str(")")
+        }
+        PatView::VariantUnit { declaration, index } => {
+            write!(f, "(variant-pat {} {index})", declaration.0)
+        }
+        PatView::Variant {
+            declaration,
+            index,
+            fields,
+        } => {
+            write!(f, "(variant-pat {} {index}", declaration.0)?;
+            for p in fields.iter() {
+                write!(f, " p{}", p.0)?;
+            }
+            f.write_str(")")
+        }
+        PatView::Record {
+            declaration,
+            fields,
+        } => {
+            write!(f, "(record-pat {}", declaration.0)?;
+            for p in fields.iter() {
+                write!(f, " p{}", p.0)?;
+            }
+            f.write_str(")")
+        }
+        PatView::AnonRecord(fields) => {
+            f.write_str("(anon-record-pat")?;
+            for (sym, p) in fields.iter() {
+                f.write_str(" (")?;
+                write_escaped_sexpr_str(f, pool.sym_str(sym))?;
+                write!(f, " p{})", p.0)?;
+            }
+            f.write_str(")")
+        }
+        PatView::Tuple(fields) => {
+            f.write_str("(tuple-pat")?;
+            for p in fields.iter() {
+                write!(f, " p{}", p.0)?;
+            }
+            f.write_str(")")
+        }
+        PatView::TypeTuple(fields) => {
+            f.write_str("(type-tuple-pat")?;
+            for p in fields.iter() {
+                write!(f, " p{}", p.0)?;
+            }
+            f.write_str(")")
+        }
+        PatView::NominalType {
+            declaration,
+            fields,
+        } => {
+            write!(f, "(nominal-type-pat {}", declaration.0)?;
+            for p in fields.iter() {
+                write!(f, " p{}", p.0)?;
+            }
+            f.write_str(")")
+        }
+        PatView::NormalForm { head, arguments } => {
+            write!(f, "(normal-form-pat {}", head.0)?;
+            for p in arguments.iter() {
+                write!(f, " p{}", p.0)?;
+            }
+            f.write_str(")")
+        }
+        PatView::Or(alts) => {
+            f.write_str("(or-pat")?;
+            for p in alts.iter() {
+                write!(f, " p{}", p.0)?;
+            }
+            f.write_str(")")
+        }
+        PatView::Guard { pattern, condition } => {
+            write!(f, "(guard-pat p{} e{})", pattern.0, condition.0)
+        }
+        PatView::Then { first, value, next } => {
+            write!(f, "(then-pat p{} e{} p{})", first.0, value.0, next.0)
+        }
+        PatView::Remap { pattern, bindings } => {
+            write!(f, "(remap-pat p{}", pattern.0)?;
+            for (dst, src) in bindings.iter() {
+                write!(f, " (%{} %{})", dst.0, src.0)?;
+            }
+            f.write_str(")")
+        }
+        PatView::CodeEvidence(outs) => {
+            f.write_str("(code-evidence-pat")?;
+            for (loc, ty) in outs.iter() {
+                write!(f, " (%{} {})", loc.0, TypeRefDisplay(pool, ty))?;
+            }
+            f.write_str(")")
+        }
+        PatView::Unknown(raw_op, data) => {
+            write!(f, "(unknown-pat 0x{:02x} 0x{data:x})", raw_op.0)
+        }
+    }
+}
+
+fn fmt_match_plan_sexpr(
+    f: &mut fmt::Formatter<'_>,
+    pool: &SemanticPool,
+    plan: CompactMatchPlanRef<'_>,
+) -> fmt::Result {
+    write!(
+        f,
+        "(match-plan (scrutinee {}) (root @{}) (flags 0x{:x})",
+        TypeRefDisplay(pool, plan.scrutinee_ty),
+        plan.dag_root,
+        plan.flags.bits(),
+    )?;
+    if !plan.unreachable_arms.is_empty() {
+        f.write_str(" (unreachable")?;
+        for &arm in plan.unreachable_arms {
+            write!(f, " {arm}")?;
+        }
+        f.write_str(")")?;
+    }
+    if !plan.view_calls.is_empty() {
+        f.write_str(" (view-calls")?;
+        for vc in plan.view_calls {
+            write!(
+                f,
+                " (view-call %{} i{} (kind {}))",
+                vc.observe_local.0, vc.call_expr_raw, vc.kind
+            )?;
+        }
+        f.write_str(")")?;
+    }
+    f.write_str(" (nodes")?;
+    for i in 0..plan.dag_nodes.len() {
+        write!(f, " (@{i} ")?;
+        match plan.node_view(i as u32) {
+            CompactDagNodeView::Fail => f.write_str("(fail)")?,
+            CompactDagNodeView::Leaf {
+                arm_index,
+                bindings_raw,
+            } => {
+                write!(f, "(leaf (arm {arm_index})")?;
+                fmt_dag_bindings(f, pool, plan, bindings_raw)?;
+                f.write_str(")")?;
+            }
+            CompactDagNodeView::Bind {
+                arm_index,
+                next,
+                bindings_raw,
+            } => {
+                write!(f, "(bind (arm {arm_index}) (next @{next})")?;
+                fmt_dag_bindings(f, pool, plan, bindings_raw)?;
+                f.write_str(")")?;
+            }
+            CompactDagNodeView::GuardCheck {
+                guard_id,
+                on_pass,
+                on_fail,
+                bindings_raw,
+            } => {
+                write!(
+                    f,
+                    "(guard-check (guard {guard_id}) (pass @{on_pass}) (fail @{on_fail})"
+                )?;
+                fmt_dag_bindings(f, pool, plan, bindings_raw)?;
+                f.write_str(")")?;
+            }
+            CompactDagNodeView::Switch { place_extra, kind } => {
+                f.write_str("(switch ")?;
+                fmt_dag_place(f, pool, plan, place_extra)?;
+                f.write_str(" ")?;
+                match kind {
+                    CompactSwitchView::Bool { on_false, on_true } => {
+                        write!(f, "(bool (false @{on_false}) (true @{on_true}))")?;
+                    }
+                    CompactSwitchView::Optional {
+                        on_null,
+                        on_present,
+                    } => {
+                        write!(f, "(optional (null @{on_null}) (present @{on_present}))")?;
+                    }
+                    CompactSwitchView::Error {
+                        on_ok, default_err, ..
+                    } => {
+                        write!(f, "(error (ok @{on_ok})")?;
+                        if let Some(cases) = kind.error_cases() {
+                            for (sym, target) in cases {
+                                f.write_str(" (")?;
+                                write_escaped_sexpr_str(f, pool.sym_str(sym))?;
+                                write!(f, " @{target})")?;
+                            }
+                        }
+                        if let Some(d) = default_err {
+                            write!(f, " (default @{d})")?;
+                        }
+                        f.write_str(")")?;
+                    }
+                    CompactSwitchView::Enum { default, .. } => {
+                        f.write_str("(enum")?;
+                        if let Some(cases) = kind.enum_cases() {
+                            for (tag, target) in cases {
+                                f.write_str(" (")?;
+                                match tag {
+                                    CompactVariantTag::Named(s) => {
+                                        write_escaped_sexpr_str(f, pool.sym_str(s))?;
+                                    }
+                                    CompactVariantTag::Discrete(c) => write!(f, "{c}")?,
+                                }
+                                write!(f, " @{target})")?;
+                            }
+                        }
+                        if let Some(d) = default {
+                            write!(f, " (default @{d})")?;
+                        }
+                        f.write_str(")")?;
+                    }
+                    CompactSwitchView::Int { default, .. } => {
+                        f.write_str("(int")?;
+                        if let Some(cases) = kind.int_cases() {
+                            for c in cases {
+                                f.write_str(" (range ")?;
+                                match c.lo {
+                                    LowerPoint::NegInf => f.write_str("-inf")?,
+                                    LowerPoint::Finite(v) => write!(f, "{v}")?,
+                                }
+                                f.write_str(" ")?;
+                                match c.hi {
+                                    UpperPoint::PosInf => f.write_str("+inf")?,
+                                    UpperPoint::Finite(v) => write!(f, "{v}")?,
+                                }
+                                write!(f, " @{})", c.target)?;
+                            }
+                        }
+                        if let Some(d) = default {
+                            write!(f, " (default @{d})")?;
+                        }
+                        f.write_str(")")?;
+                    }
+                    CompactSwitchView::Char { default, .. } => {
+                        f.write_str("(char")?;
+                        if let Some(cases) = kind.char_cases() {
+                            for c in cases {
+                                write!(
+                                    f,
+                                    " (range {} {} @{})",
+                                    c.lo as u32, c.hi as u32, c.target
+                                )?;
+                            }
+                        }
+                        if let Some(d) = default {
+                            write!(f, " (default @{d})")?;
+                        }
+                        f.write_str(")")?;
+                    }
+                    CompactSwitchView::ListLen { default, .. } => {
+                        f.write_str("(list-len")?;
+                        if let Some(cases) = kind.list_len_cases() {
+                            for c in cases {
+                                match c.max_inclusive {
+                                    Some(max) => {
+                                        write!(f, " (range {} {} @{})", c.min, max, c.target)?
+                                    }
+                                    None => write!(f, " (range {} +inf @{})", c.min, c.target)?,
+                                }
+                            }
+                        }
+                        if let Some(d) = default {
+                            write!(f, " (default @{d})")?;
+                        }
+                        f.write_str(")")?;
+                    }
+                    CompactSwitchView::BitSlice {
+                        lo, hi, default, ..
+                    } => {
+                        write!(f, "(bit-slice {lo} {hi}")?;
+                        if let Some(cases) = kind.bit_slice_cases() {
+                            for c in cases {
+                                write!(f, " (target @{})", c.target)?;
+                            }
+                        }
+                        if let Some(d) = default {
+                            write!(f, " (default @{d})")?;
+                        }
+                        f.write_str(")")?;
+                    }
+                    CompactSwitchView::Case {
+                        id,
+                        is_predicate,
+                        on_miss,
+                        on_hit,
+                    } => {
+                        write!(
+                            f,
+                            "(case {id} (pred {is_predicate}) (miss @{on_miss}) (hit @{on_hit}))"
+                        )?;
+                    }
+                    CompactSwitchView::Unknown(t) => write!(f, "(unknown-switch {t})")?,
+                }
+                f.write_str(")")?;
+            }
+            CompactDagNodeView::Unknown(t) => write!(f, "(unknown-node {t})")?,
+        }
+        f.write_str(")")?;
+    }
+    f.write_str("))")
+}
+
+fn fmt_dag_place(
+    f: &mut fmt::Formatter<'_>,
+    pool: &SemanticPool,
+    plan: CompactMatchPlanRef<'_>,
+    place_extra: body_ir::ExtraIdx,
+) -> fmt::Result {
+    f.write_str("(place root")?;
+    for step in plan.place_steps(place_extra) {
+        f.write_str(" ")?;
+        match step {
+            CompactPlaceStep::TupleField(i) => write!(f, "(tuple-field {i})")?,
+            CompactPlaceStep::RecordField(s) => {
+                f.write_str("(record-field ")?;
+                write_escaped_sexpr_str(f, pool.sym_str(s))?;
+                f.write_str(")")?;
+            }
+            CompactPlaceStep::OptionalInner => f.write_str("(opt-inner)")?,
+            CompactPlaceStep::ErrorOkInner => f.write_str("(ok-inner)")?,
+            CompactPlaceStep::ErrorErrInner => f.write_str("(err-inner)")?,
+            CompactPlaceStep::VariantTupleField { tag, index } => {
+                f.write_str("(variant-field ")?;
+                match tag {
+                    CompactVariantTag::Named(s) => write_escaped_sexpr_str(f, pool.sym_str(s))?,
+                    CompactVariantTag::Discrete(c) => write!(f, "{c}")?,
+                }
+                write!(f, " {index})")?;
+            }
+            CompactPlaceStep::VariantRecordField { tag, field } => {
+                f.write_str("(variant-record-field ")?;
+                match tag {
+                    CompactVariantTag::Named(s) => write_escaped_sexpr_str(f, pool.sym_str(s))?,
+                    CompactVariantTag::Discrete(c) => write!(f, "{c}")?,
+                }
+                f.write_str(" ")?;
+                write_escaped_sexpr_str(f, pool.sym_str(field))?;
+                f.write_str(")")?;
+            }
+            CompactPlaceStep::ListElem(i) => write!(f, "(list-elem {i})")?,
+            CompactPlaceStep::ListRest(from) => write!(f, "(list-rest {from})")?,
+            CompactPlaceStep::BitSlice { lo, hi } => write!(f, "(bit-slice {lo} {hi})")?,
+            CompactPlaceStep::CasePayload(id) => write!(f, "(case-payload {id})")?,
+        }
+    }
+    f.write_str(")")
+}
+
+fn fmt_dag_bindings(
+    f: &mut fmt::Formatter<'_>,
+    pool: &SemanticPool,
+    plan: CompactMatchPlanRef<'_>,
+    bindings_raw: &[u32],
+) -> fmt::Result {
+    if bindings_raw.is_empty() {
+        return Ok(());
+    }
+    f.write_str(" (bindings")?;
+    for b in decode_bindings(bindings_raw) {
+        f.write_str(" (")?;
+        write_escaped_sexpr_str(f, pool.sym_str(b.name))?;
+        f.write_str(" ")?;
+        fmt_dag_place(f, pool, plan, b.place_extra)?;
+        f.write_str(")")?;
+    }
+    f.write_str(")")
+}
+
 /// Deterministic S-expression formatter for a [`CguPlan`].
 pub struct CguPlanDisplay<'a>(pub &'a CguPlan);
 
@@ -823,5 +1338,236 @@ impl fmt::Display for CguPlanDisplay<'_> {
             )?;
         }
         f.write_str(")")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::lower_mono_unit;
+    use crate::mono::{DynVtableKey, RuntimeEnvShapeId};
+    use crate::unit::{CallsiteBehaviorEntry, IirLocalMeta};
+    use body_ir::{
+        AnalUnitId, BodyIrBuilder, CompactDagNode, CompactMatchPlan, CompactViewCall,
+        ContractBoundary as BodyBoundary, ExtraIdx, FunctionPhase, LocalFlags, LocalIdx,
+        MatchPlanFlags, SafetyLevel as BodySafety, SourceRange,
+    };
+    use fcu::{
+        ContractBoundary, DeclFlags, DeclKind, DeclMeta, ExtraSlice, FileId, MemoryEffect,
+        ModuleId, OptDeclId, OptSymId, PackageId, PurityTier, SafetyLevel, StableDefHash128,
+        StaticData, SummaryInput, TermId, ThreadId, TypeRef, VerifyFlags,
+    };
+
+    fn assert_balanced_sexpr(s: &str) {
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut escaped = false;
+        for ch in s.chars() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    assert!(depth >= 0, "unmatched ')' in S-expression:\n{s}");
+                }
+                _ => {}
+            }
+        }
+        assert!(!in_str, "unterminated string literal in S-expression:\n{s}");
+        assert_eq!(depth, 0, "unbalanced parentheses in S-expression:\n{s}");
+    }
+
+    #[test]
+    fn iir_unit_display_renders_all_sections_with_escaping_and_determinism() {
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+
+        let fn_decl = fcu.decls.alloc_static_decl(DeclMeta {
+            name: fcu.pool.intern_sym(tid, "display_demo"),
+            kind: DeclKind::Function,
+            pkg: PackageId(0),
+            module: ModuleId(0),
+            file: FileId(0),
+            boundary: ContractBoundary::Public,
+            hir_item: 0,
+            flags: DeclFlags::IS_PUBLIC,
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128::from_u128(0xD150_0001),
+        });
+        let st_decl = fcu.decls.alloc_static_decl(DeclMeta {
+            name: fcu.pool.intern_sym(tid, "my\"static\\(x)"),
+            kind: DeclKind::Static,
+            pkg: PackageId(0),
+            module: ModuleId(0),
+            file: FileId(0),
+            boundary: ContractBoundary::Public,
+            hir_item: 0,
+            flags: DeclFlags::IS_PUBLIC,
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128::from_u128(0xD150_0002),
+        });
+        fcu.decls.statics.publish(
+            st_decl.0,
+            StaticData {
+                ty: TermId::I64,
+                init: TermId::VAL_UNIT,
+                is_mut: true,
+                volatile: true,
+            },
+        );
+        let tr_decl = fcu.decls.alloc_static_decl(DeclMeta {
+            name: fcu.pool.intern_sym(tid, "Show"),
+            kind: DeclKind::Trait,
+            pkg: PackageId(0),
+            module: ModuleId(0),
+            file: FileId(0),
+            boundary: ContractBoundary::Public,
+            hir_item: 0,
+            flags: DeclFlags::IS_PUBLIC,
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128::from_u128(0xD150_0003),
+        });
+
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            fn_decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            SourceRange::new(0, 20),
+        );
+        let p_wild = b.pat_wild(SourceRange::new(1, 2));
+        let lit = b.emit_lit_u64(
+            42,
+            TypeRef::from_closed(TermId::U64),
+            SourceRange::new(3, 5),
+        );
+        let body = b.finish(lit);
+
+        let sum_id = fcu.summaries.publish(&SummaryInput {
+            flags: VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED),
+            safety_level: SafetyLevel::Safe,
+            purity_tier: PurityTier::P3,
+            memory_effect: MemoryEffect::None,
+            boundary: ContractBoundary::Public,
+            ..SummaryInput::default()
+        });
+        let summary = *fcu.summaries.get(sum_id).unwrap();
+        let mut pt = fcu.per_thread(tid);
+        let mut unit = lower_mono_unit(
+            &mut pt,
+            MonoKey::monomorphic(fn_decl),
+            body.as_ref(),
+            &summary,
+        )
+        .expect("lower unit");
+
+        let weird_local_sym = fcu.pool.intern_sym(tid, "loc\"1\\(\n)");
+        unit.locals.push(IirLocalMeta {
+            ty: TypeRef::from_closed(TermId::I32),
+            name: OptSymId::some(weird_local_sym),
+            flags: LocalFlags::MUTABLE,
+            scope_depth: 1,
+        });
+        unit.statics.push(st_decl);
+        unit.vtables.push(DynVtableKey {
+            interface: tr_decl,
+            interface_args: ExtraSlice::EMPTY,
+            subject_ty: TermId::I32,
+            env_shape: RuntimeEnvShapeId::EMPTY,
+        });
+        unit.nominals.push(TermId::U64);
+        unit.callsite_behaviors.push(CallsiteBehaviorEntry {
+            body_expr_id: 0,
+            flags: VerifyFlags(0x5),
+            memory_effect: MemoryEffect::ReadOnly,
+        });
+        unit.callee_effect_rows.push(TermId::EMPTY_ROW);
+        unit.callee_takes_exec_ctx.push(false);
+        unit.match_plans.push(CompactMatchPlan {
+            scrutinee_ty: TypeRef::from_closed(TermId::I32),
+            flags: MatchPlanFlags::EXHAUSTIVE,
+            dag_root: 0,
+            dag_nodes: vec![CompactDagNode::fail()],
+            dag_extra: Vec::new(),
+            list_views: Vec::new(),
+            case_views: Vec::new(),
+            view_calls: vec![CompactViewCall {
+                place_extra: ExtraIdx(0),
+                kind: 0,
+                flags: 0,
+                _pad: 0,
+                key: 0,
+                observe_local: LocalIdx(0),
+                call_expr_raw: 0,
+            }],
+            unreachable_arms: vec![1],
+        });
+        let _ = p_wild;
+
+        let dump1 = IirUnitDisplay(&fcu, &unit).to_string();
+        let dump2 = IirUnitDisplay(&fcu, &unit).to_string();
+        assert_eq!(dump1, dump2, "IirUnitDisplay must be 100% deterministic");
+        assert_balanced_sexpr(&dump1);
+
+        assert!(dump1.contains("(locals "), "missing (locals): {dump1}");
+        assert!(
+            dump1.contains(r#""loc\"1\\(\n)""#),
+            "local name must be escaped: {dump1}"
+        );
+        assert!(
+            dump1.contains("(callsite-behaviors (callsite (expr 0)"),
+            "missing (callsite-behaviors): {dump1}"
+        );
+        assert!(
+            dump1.contains("(callee-effect-rows "),
+            "missing (callee-effect-rows): {dump1}"
+        );
+        assert!(
+            dump1.contains("(callee-takes-exec-ctx false)"),
+            "missing (callee-takes-exec-ctx): {dump1}"
+        );
+        assert!(
+            dump1.contains(&format!("(vtables (vtable (interface {})", tr_decl.0)),
+            "missing (vtables): {dump1}"
+        );
+        assert!(dump1.contains("(nominals "), "missing (nominals): {dump1}");
+        assert!(
+            dump1.contains(&format!(
+                r#"(statics (static (decl {}) (name "my\"static\\(x)")"#,
+                st_decl.0
+            )),
+            "missing escaped (statics): {dump1}"
+        );
+        assert!(
+            dump1.contains("(mut true) (volatile true)"),
+            "missing static mut/volatile metadata: {dump1}"
+        );
+        assert!(
+            dump1.contains("(patterns (pat p0 (wild)))"),
+            "missing (patterns): {dump1}"
+        );
+        assert!(
+            dump1.contains("(match-plans (plan #0 (match-plan "),
+            "missing (match-plans): {dump1}"
+        );
+        assert!(
+            dump1.contains("(view-calls (view-call %0 i0 (kind 0)))"),
+            "missing view-calls in match-plan: {dump1}"
+        );
+        assert!(
+            dump1.contains("(unreachable 1)"),
+            "missing unreachable arms in match-plan: {dump1}"
+        );
     }
 }

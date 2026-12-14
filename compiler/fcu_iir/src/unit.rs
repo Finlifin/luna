@@ -3146,7 +3146,7 @@ fn hash_effect_arguments(fcu: &Fcu, args: &[TermId]) -> u64 {
 
 // Computation.result is a strict subterm in the interned type DAG. Walk
 // every layer, stopping before any nested function's own effect row.
-fn effect_operations(
+pub(crate) fn effect_operations(
     fcu: &Fcu,
     mut row: TermId,
 ) -> impl Iterator<Item = semantic_pool::EffectOp> + '_ {

@@ -2573,3 +2573,398 @@ fn compact_match_plan_emits_llvm_switch_shared_arm_and_respects_structural_exact
         "fallback must use sequential arm_test blocks"
     );
 }
+
+#[test]
+fn layer2_trap_guard_suppresses_purity_attrs_on_unsummarized_and_indirect_calls() {
+    use semantic_pool::{ParamSpec, Sort, TermKey};
+
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let sp = span(0, 40);
+
+    let publish_optimistic_pure_summary = || {
+        let sid = fcu.summaries.publish(&SummaryInput {
+            flags: VerifyFlags::EMPTY
+                .with(VerifyFlags::TERMINATES)
+                .with(VerifyFlags::NO_TRAP_OR_UNWIND)
+                .with(VerifyFlags::NO_FREE)
+                .with(VerifyFlags::NO_SYNC)
+                .with(VerifyFlags::AFFINE_ONCE_VERIFIED),
+            safety_level: SafetyLevel::Verified,
+            purity_tier: PurityTier::P5,
+            memory_effect: MemoryEffect::None,
+            boundary: ContractBoundary::Public,
+            ..SummaryInput::default()
+        });
+        (sid, *fcu.summaries.get(sid).unwrap())
+    };
+    let (pure_sid, pure_summary) = publish_optimistic_pure_summary();
+
+    // Helper: emit `unit` and return recorded fn attrs.
+    let emit_and_get_attrs = |unit: &IirUnit| -> Vec<LlvmFnAttr> {
+        let mut sink = RecordingLlvmSink::new();
+        IirToLlvmEmitter::new(&fcu, &mut sink)
+            .emit_unit(unit, "x86_64-unknown-linux-gnu")
+            .expect("emit unit");
+        sink.find_fn(&unit.symbol)
+            .expect("recorded fn")
+            .fn_attrs
+            .clone()
+    };
+
+    // 1. Direct call to an UNSUMMARIZED external/FFI callee must suppress `willreturn`,
+    //    `nofree`, `nosync`, and `memory(...)` even if upstream summary is optimistically pure.
+    let ext_callee = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "ext_unknown_c_fn",
+        "app.ext_unknown_c_fn",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let caller_ext = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "caller_ext",
+        "app.caller_ext",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let mut b1 = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        caller_ext,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        sp,
+    );
+    let px1 = b1.push_param(TypeRef::from_closed(TermId::U64), OptSymId::NONE, false);
+    let lx1 = b1.emit_local(px1, TypeRef::from_closed(TermId::U64), sp);
+    let fref1 = b1.emit_function(ext_callee, TypeRef::from_closed(TermId::U64), sp);
+    let call1 = b1.emit_call_simple(fref1, &[lx1], TypeRef::from_closed(TermId::U64), sp);
+    let mut pt = fcu.per_thread(tid);
+    let u1 = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(caller_ext),
+        b1.finish(call1).as_ref(),
+        &pure_summary,
+    )
+    .expect("lower caller_ext");
+    let attrs1 = emit_and_get_attrs(&u1);
+    assert!(
+        !attrs1.contains(&LlvmFnAttr::WillReturn),
+        "unsummarized CallDirect must NOT emit willreturn: {attrs1:?}"
+    );
+    assert!(
+        !attrs1.contains(&LlvmFnAttr::NoFree),
+        "unsummarized CallDirect must NOT emit nofree: {attrs1:?}"
+    );
+    assert!(
+        !attrs1.contains(&LlvmFnAttr::NoSync),
+        "unsummarized CallDirect must NOT emit nosync: {attrs1:?}"
+    );
+    assert!(
+        !attrs1.iter().any(|a| matches!(a, LlvmFnAttr::Memory(_))),
+        "unsummarized CallDirect must NOT emit memory(...): {attrs1:?}"
+    );
+
+    // 2. Direct call to a CERTIFIED pure terminating callee WITH summary RETAINS `willreturn`
+    //    and `memory(none)`.
+    let pure_callee = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "certified_pure_callee",
+        "app.certified_pure_callee",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    fcu.decls.verify_summaries.publish(pure_callee.0, pure_sid);
+    let caller_pure = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "caller_pure",
+        "app.caller_pure",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let mut b2 = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        caller_pure,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        sp,
+    );
+    let px2 = b2.push_param(TypeRef::from_closed(TermId::U64), OptSymId::NONE, false);
+    let lx2 = b2.emit_local(px2, TypeRef::from_closed(TermId::U64), sp);
+    let fref2 = b2.emit_function(pure_callee, TypeRef::from_closed(TermId::U64), sp);
+    let call2 = b2.emit_call_simple(fref2, &[lx2], TypeRef::from_closed(TermId::U64), sp);
+    let u2 = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(caller_pure),
+        b2.finish(call2).as_ref(),
+        &pure_summary,
+    )
+    .expect("lower caller_pure");
+    let attrs2 = emit_and_get_attrs(&u2);
+    assert!(
+        attrs2.contains(&LlvmFnAttr::WillReturn),
+        "certified pure CallDirect must retain willreturn: {attrs2:?}"
+    );
+    assert!(
+        attrs2.contains(&LlvmFnAttr::Memory(LlvmMemoryAttr::None)),
+        "certified pure CallDirect must retain memory(none): {attrs2:?}"
+    );
+
+    // 3. `CallIndirect` through a function pointer must suppress `willreturn`, `nofree`,
+    //    `nosync`, and `memory(...)`.
+    let fn_ptr_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[ParamSpec {
+                ty: TermId::U64,
+                sort: Sort::Runtime,
+            }],
+            result: TermId::U64,
+        },
+    );
+    let caller_ind = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "caller_indirect",
+        "app.caller_indirect",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let mut b3 = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        caller_ind,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        sp,
+    );
+    let pf = b3.push_param(TypeRef::from_closed(fn_ptr_ty), OptSymId::NONE, false);
+    let px3 = b3.push_param(TypeRef::from_closed(TermId::U64), OptSymId::NONE, false);
+    let lf = b3.emit_local(pf, TypeRef::from_closed(fn_ptr_ty), sp);
+    let lx3 = b3.emit_local(px3, TypeRef::from_closed(TermId::U64), sp);
+    let call3 = b3.emit_call_simple(lf, &[lx3], TypeRef::from_closed(TermId::U64), sp);
+    let u3 = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(caller_ind),
+        b3.finish(call3).as_ref(),
+        &pure_summary,
+    )
+    .expect("lower caller_indirect");
+    let attrs3 = emit_and_get_attrs(&u3);
+    assert!(
+        !attrs3.contains(&LlvmFnAttr::WillReturn),
+        "CallIndirect must NOT emit willreturn: {attrs3:?}"
+    );
+    assert!(
+        !attrs3.contains(&LlvmFnAttr::NoFree),
+        "CallIndirect must NOT emit nofree: {attrs3:?}"
+    );
+    assert!(
+        !attrs3.contains(&LlvmFnAttr::NoSync),
+        "CallIndirect must NOT emit nosync: {attrs3:?}"
+    );
+    assert!(
+        !attrs3.iter().any(|a| matches!(a, LlvmFnAttr::Memory(_))),
+        "CallIndirect must NOT emit memory(...): {attrs3:?}"
+    );
+}
+
+#[test]
+fn c_abi_llvm_emit_dispatches_sysv_aapcs64_and_win64_signatures() {
+    use fcu::{NominalHeaderData, OptTermId};
+    use fcu_iir::{CallConv, LlvmTypeDesc, LlvmTypeParamAttr};
+    use semantic_pool::{PackedMode, TermKey};
+
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let sp = span(0, 40);
+
+    // Define `^attrs.abi(.c) struct Hfa4 { a: f64, b: f64, c: f64, d: f64 }` (32 bytes).
+    let hfa_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        module: ModuleId(0),
+        file: FileId(0),
+        name: fcu.pool.intern_sym(tid, "Hfa4"),
+        kind: DeclKind::Struct,
+        boundary: ContractBoundary::Public,
+        hir_item: 0,
+        flags: DeclFlags::C_ABI | DeclFlags::IS_PUBLIC,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::from_u128(0xAB10_0001),
+    });
+    let fa = fcu.pool.intern_sym(tid, "a");
+    let fb = fcu.pool.intern_sym(tid, "b");
+    let fc = fcu.pool.intern_sym(tid, "c");
+    let fd = fcu.pool.intern_sym(tid, "d");
+    let fields = fcu.pool.alloc_extra(
+        tid,
+        &[
+            fa.0,
+            TermId::F64.0,
+            fb.0,
+            TermId::F64.0,
+            fc.0,
+            TermId::F64.0,
+            fd.0,
+            TermId::F64.0,
+        ],
+    );
+    fcu.decls.nominals.publish(
+        hfa_decl.0,
+        NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: PackedMode::None as u8,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: OptTermId::NONE,
+        },
+    );
+    let hfa_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: hfa_decl,
+            args: &[],
+        },
+    );
+
+    let fn_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        module: ModuleId(0),
+        file: FileId(0),
+        name: fcu.pool.intern_sym(tid, "id_hfa4"),
+        kind: DeclKind::Function,
+        boundary: ContractBoundary::Public,
+        hir_item: 0,
+        flags: DeclFlags::C_ABI | DeclFlags::IS_PUBLIC,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::from_u128(0xAB10_0002),
+    });
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        fn_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        sp,
+    );
+    let p0 = b.push_param(TypeRef::from_closed(hfa_ty), OptSymId::NONE, false);
+    let r = b.emit_local(p0, TypeRef::from_closed(hfa_ty), sp);
+    let sum_id = fcu.summaries.publish(&SummaryInput {
+        flags: VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED),
+        safety_level: SafetyLevel::Safe,
+        purity_tier: PurityTier::P3,
+        memory_effect: MemoryEffect::None,
+        boundary: ContractBoundary::Public,
+        ..SummaryInput::default()
+    });
+    let summary = *fcu.summaries.get(sum_id).unwrap();
+    let mut pt = fcu.per_thread(tid);
+    let mut unit = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(fn_decl),
+        b.finish(r).as_ref(),
+        &summary,
+    )
+    .expect("lower id_hfa4");
+    unit.link_attrs.abi = CallConv::C;
+
+    // 1. x86_64-unknown-linux-gnu (SysV AMD64): 32B struct -> `sret` + `byval`.
+    let mut sink_sysv = RecordingLlvmSink::new();
+    IirToLlvmEmitter::new(&fcu, &mut sink_sysv)
+        .emit_unit(&unit, "x86_64-unknown-linux-gnu")
+        .expect("emit SysV");
+    let rec_sysv = sink_sysv.find_fn(&unit.symbol).expect("sysv fn");
+    assert_eq!(
+        sink_sysv.types[rec_sysv.ret_ty.0 as usize],
+        LlvmTypeDesc::Void
+    );
+    assert_eq!(rec_sysv.param_tys.len(), 2);
+    assert!(
+        rec_sysv
+            .param_type_attrs
+            .iter()
+            .any(|&(idx, a, _)| idx == 0 && a == LlvmTypeParamAttr::SRet),
+        "SysV >16B return must use sret: {:?}",
+        rec_sysv.param_type_attrs
+    );
+    assert!(
+        rec_sysv
+            .param_type_attrs
+            .iter()
+            .any(|&(idx, a, _)| idx == 1 && a == LlvmTypeParamAttr::ByVal),
+        "SysV >16B param must use byval: {:?}",
+        rec_sysv.param_type_attrs
+    );
+
+    // 2. aarch64-unknown-linux-gnu (AAPCS64): 4x f64 HFA -> `[4 x double]` direct register ABI!
+    let mut sink_arm = RecordingLlvmSink::new();
+    IirToLlvmEmitter::new(&fcu, &mut sink_arm)
+        .emit_unit(&unit, "aarch64-unknown-linux-gnu")
+        .expect("emit AAPCS64");
+    let rec_arm = sink_arm.find_fn(&unit.symbol).expect("aapcs64 fn");
+    let expected_arr = LlvmTypeDesc::Array {
+        elem: sink_arm
+            .types
+            .iter()
+            .position(|t| *t == LlvmTypeDesc::Float64)
+            .map(|i| fcu_iir::LlvmTypeId(i as u32))
+            .expect("f64 defined"),
+        len: 4,
+    };
+    assert_eq!(
+        sink_arm.types[rec_arm.ret_ty.0 as usize], expected_arr,
+        "AAPCS64 4x f64 HFA must return [4 x double]"
+    );
+    assert_eq!(rec_arm.param_tys.len(), 1);
+    assert_eq!(
+        sink_arm.types[rec_arm.param_tys[0].0 as usize], expected_arr,
+        "AAPCS64 4x f64 HFA param must be [4 x double]"
+    );
+    assert!(
+        rec_arm.param_type_attrs.is_empty(),
+        "AAPCS64 HFA must NOT use sret or byval: {:?}",
+        rec_arm.param_type_attrs
+    );
+
+    // 3. x86_64-pc-windows-msvc (Win64): >8B struct -> `sret` + hidden pointer (NO `byval`!).
+    let mut sink_win = RecordingLlvmSink::new();
+    IirToLlvmEmitter::new(&fcu, &mut sink_win)
+        .emit_unit(&unit, "x86_64-pc-windows-msvc")
+        .expect("emit Win64");
+    let rec_win = sink_win.find_fn(&unit.symbol).expect("win64 fn");
+    assert_eq!(
+        sink_win.types[rec_win.ret_ty.0 as usize],
+        LlvmTypeDesc::Void
+    );
+    assert_eq!(rec_win.param_tys.len(), 2);
+    assert!(
+        rec_win
+            .param_type_attrs
+            .iter()
+            .any(|&(idx, a, _)| idx == 0 && a == LlvmTypeParamAttr::SRet),
+        "Win64 >8B return must use sret"
+    );
+    assert!(
+        !rec_win
+            .param_type_attrs
+            .iter()
+            .any(|&(_, a, _)| a == LlvmTypeParamAttr::ByVal),
+        "Win64 hidden-pointer param must NOT attach byval: {:?}",
+        rec_win.param_type_attrs
+    );
+}

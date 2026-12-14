@@ -1923,6 +1923,7 @@ fn enum_physical_repr(fcu: &Fcu, decl: DeclId, args: &[TermId]) -> EnumPhysicalR
 pub struct IirToLlvmEmitter<'a, S: LlvmBuilderSink> {
     fcu: &'a Fcu,
     sink: &'a mut S,
+    target_triple: String,
     type_cache: FxHashMap<TermId, LlvmTypeId>,
     fn_cache: FxHashMap<String, LlvmFnId>,
     block_counter: u32,
@@ -1935,6 +1936,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Self {
             fcu,
             sink,
+            target_triple: String::new(),
             type_cache: FxHashMap::default(),
             fn_cache: FxHashMap::default(),
             block_counter: 0,
@@ -1956,6 +1958,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         all_units: &[IirUnit],
         target_triple: &str,
     ) -> Result<Vec<u8>, EmitError> {
+        self.target_triple = target_triple.to_string();
         self.sink.begin_module(&cgu.name, target_triple);
 
         // 1. Validate all units in this CGU before emitting a single LLVM instruction.
@@ -1997,6 +2000,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         target_triple: &str,
     ) -> Result<LlvmFnId, EmitError> {
         verify_iir_unit(self.fcu, unit).map_err(EmitError::VerificationFailed)?;
+        self.target_triple = target_triple.to_string();
         self.sink.begin_module(&unit.symbol, target_triple);
         let empty_map = FxHashMap::default();
         let fid = self.emit_unit_body_unchecked(unit, &[], &empty_map)?;
@@ -2021,9 +2025,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let is_c_abi = unit.link_attrs.abi != CallConv::FlurryFast;
         let orig_ret_ty = self.lower_type(unit.return_ty.core);
         let ret_class = if is_c_abi && !self.is_void_term(unit.return_ty.core) {
-            crate::c_abi::classify_sysv_amd64_type(self.fcu, unit.return_ty.core)
+            crate::c_abi::classify_c_abi_type_for_target(
+                self.fcu,
+                &self.target_triple,
+                unit.link_attrs.abi,
+                unit.return_ty.core,
+            )
         } else {
-            crate::c_abi::SysVClass::Direct
+            crate::c_abi::CAbiClass::Direct
         };
 
         let mut param_tys: Vec<LlvmTypeId> = Vec::with_capacity(
@@ -2035,51 +2044,68 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         );
         let mut param_type_attrs: Vec<(u32, LlvmTypeParamAttr, LlvmTypeId)> = Vec::new();
         let (ret_ty, has_sret, fn_coerced_ret) = match &ret_class {
-            crate::c_abi::SysVClass::Indirect { .. } => {
+            crate::c_abi::CAbiClass::Indirect { .. } => {
                 param_tys.push(ptr_ty);
                 param_type_attrs.push((0, LlvmTypeParamAttr::SRet, orig_ret_ty));
                 (self.sink.define_type(LlvmTypeDesc::Void), true, None)
             }
-            crate::c_abi::SysVClass::Coerced { .. } => {
+            crate::c_abi::CAbiClass::Coerced { size, align, .. } => {
                 let coerced_phys = ret_class.coerced_ret_type().expect("coerced ret");
                 let coerced_ty = self.intern_physical_type(&coerced_phys);
-                (coerced_ty, false, Some((orig_ret_ty, coerced_ty)))
+                (
+                    coerced_ty,
+                    false,
+                    Some((orig_ret_ty, coerced_ty, *size, *align)),
+                )
             }
-            crate::c_abi::SysVClass::Direct => (orig_ret_ty, false, None),
+            crate::c_abi::CAbiClass::Direct => (orig_ret_ty, false, None),
         };
 
         enum ParamIncoming {
             Direct(u32),
             ByVal(u32, LlvmTypeId),
-            Coerced(u32, usize, LlvmTypeId),
+            Coerced(u32, usize, LlvmTypeId, u64, u64),
         }
         let mut param_incomings: Vec<ParamIncoming> = Vec::with_capacity(unit.params.len());
         let mut param_phys_indices: Vec<Option<u32>> = Vec::with_capacity(unit.params.len());
         for p in &unit.params {
             let orig_p_ty = self.lower_type(p.ty.core);
             let p_class = if is_c_abi {
-                crate::c_abi::classify_sysv_amd64_type(self.fcu, p.ty.core)
+                crate::c_abi::classify_c_abi_type_for_target(
+                    self.fcu,
+                    &self.target_triple,
+                    unit.link_attrs.abi,
+                    p.ty.core,
+                )
             } else {
-                crate::c_abi::SysVClass::Direct
+                crate::c_abi::CAbiClass::Direct
             };
             let phys_idx = param_tys.len() as u32;
             match p_class {
-                crate::c_abi::SysVClass::Direct => {
+                crate::c_abi::CAbiClass::Direct => {
                     param_tys.push(orig_p_ty);
                     param_incomings.push(ParamIncoming::Direct(phys_idx));
                     param_phys_indices.push(Some(phys_idx));
                 }
-                crate::c_abi::SysVClass::Indirect { .. } => {
+                crate::c_abi::CAbiClass::Indirect { byval, .. } => {
                     param_tys.push(ptr_ty);
-                    param_type_attrs.push((phys_idx, LlvmTypeParamAttr::ByVal, orig_p_ty));
+                    if byval {
+                        param_type_attrs.push((phys_idx, LlvmTypeParamAttr::ByVal, orig_p_ty));
+                    }
                     param_incomings.push(ParamIncoming::ByVal(phys_idx, orig_p_ty));
                     param_phys_indices.push(None);
                 }
-                crate::c_abi::SysVClass::Coerced { parts, .. } => {
+                crate::c_abi::CAbiClass::Coerced { parts, size, align } => {
                     for part in &parts {
                         param_tys.push(self.intern_physical_type(part));
                     }
-                    param_incomings.push(ParamIncoming::Coerced(phys_idx, parts.len(), orig_p_ty));
+                    param_incomings.push(ParamIncoming::Coerced(
+                        phys_idx,
+                        parts.len(),
+                        orig_p_ty,
+                        size,
+                        align,
+                    ));
                     param_phys_indices.push(None);
                 }
             }
@@ -2138,12 +2164,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let byval_ptr = self.sink.fn_param(func, phys_idx);
                     self.sink.build_load(orig_p_ty, byval_ptr, "c_byval_arg")
                 }
-                ParamIncoming::Coerced(phys_idx, part_count, orig_p_ty) => {
+                ParamIncoming::Coerced(phys_idx, part_count, orig_p_ty, size, align) => {
                     let mut part_vals = smallvec::SmallVec::<[LlvmValId; 2]>::new();
                     for k in 0..part_count {
                         part_vals.push(self.sink.fn_param(func, phys_idx + k as u32));
                     }
-                    self.c_abi_unpack_coerced(orig_p_ty, &part_vals)
+                    self.c_abi_unpack_coerced(orig_p_ty, &part_vals, size, align)
                 }
             };
             self.sink.build_store(val, local_slots[p.local.index()]);
@@ -3223,11 +3249,36 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(func)
     }
 
-    fn unit_may_trap_at_llvm_emit(&self, unit: &IirUnit) -> bool {
+    /// Layer-2 soundness guard (`SND-06-01`): scan the lowered `IirUnit` for any trap path or
+    /// opaque/unsummarized call that could trap, fail to return, free memory, synchronize, or
+    /// mutate arbitrary memory.
+    ///
+    /// Returns `(may_trap, has_opaque_call)`.
+    fn scan_emit_safety(&self, unit: &IirUnit) -> (bool, bool) {
+        let mut local_handled_ops: smallvec::SmallVec<[DeclId; 4]> = smallvec::SmallVec::new();
+        for idx in 0..unit.ops.len() {
+            if let Some(IirInstView::EffectHandle { handlers, .. }) =
+                unit.inst_view(IirId::from_usize(idx))
+            {
+                for hd in handlers {
+                    if !local_handled_ops.contains(&hd.op_decl) {
+                        local_handled_ops.push(hd.op_decl);
+                    }
+                }
+            }
+        }
+        let open_effect_ops: smallvec::SmallVec<[DeclId; 4]> =
+            crate::unit::effect_operations(self.fcu, unit.effect_row)
+                .map(|op| op.decl)
+                .collect();
+
+        let mut may_trap = false;
+        let mut has_opaque_call = false;
+
         for idx in 0..unit.ops.len() {
             let id = IirId::from_usize(idx);
             if unwrap_value_term(self.fcu, unit.tys[idx].core) == TermId::NEVER {
-                return true;
+                may_trap = true;
             }
             match unit.inst_view(id) {
                 Some(
@@ -3235,14 +3286,30 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     | IirInstView::AbortOom
                     | IirInstView::BitIndex(_, _)
                     | IirInstView::BitWindow { .. },
-                ) => return true,
+                ) => {
+                    may_trap = true;
+                }
+                Some(
+                    IirInstView::BitUpdate { selections, .. }
+                    | IirInstView::BitWritePtr { selections, .. },
+                ) => {
+                    if selections.iter().any(|s| {
+                        matches!(
+                            s,
+                            crate::unit::IirBitSelection::Index(_)
+                                | crate::unit::IirBitSelection::Window { .. }
+                        )
+                    }) {
+                        may_trap = true;
+                    }
+                }
                 Some(IirInstView::BitSlice { value, start, end }) => {
                     let vty = unwrap_value_term(self.fcu, unit.tys[value.index()].core);
                     if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
                         self.fcu.pool.view(vty)
                         && (start > end || end > w)
                     {
-                        return true;
+                        may_trap = true;
                     }
                 }
                 Some(IirInstView::IntBinary {
@@ -3251,7 +3318,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         | IntegerOp::WrappingDivideTrunc
                         | IntegerOp::RemainderTrunc,
                     ..
-                }) => return true,
+                }) => {
+                    may_trap = true;
+                }
                 Some(IirInstView::Intrinsic { variant, .. }) => {
                     let canon = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
                     let op_short = canon.rsplit('.').next().unwrap_or(canon);
@@ -3259,33 +3328,71 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         op_short,
                         "abort" | "panic" | "resume_raw" | "abort_raw" | "cont_drop_abort" | "trap"
                     ) {
-                        return true;
+                        may_trap = true;
                     }
                 }
                 Some(IirInstView::CallDirect { callee_idx, .. }) => {
-                    if let Some(summary) = unit
+                    let summary_opt = unit
                         .callees
                         .get(callee_idx as usize)
                         .and_then(|k| self.fcu.decls.verify_summaries.get(k.decl.0))
-                        .and_then(|&sid| self.fcu.summaries.get(sid))
-                        && (!summary.flags.contains(fcu::VerifyFlags::NO_TRAP_OR_UNWIND)
-                            || !summary.flags.contains(fcu::VerifyFlags::TERMINATES))
+                        .and_then(|&sid| self.fcu.summaries.get(sid));
+                    match summary_opt {
+                        None => {
+                            // External FFI / unsummarized / synthetic callee: conservatively
+                            // assume it may trap, diverge, free, sync, or mutate memory.
+                            may_trap = true;
+                            has_opaque_call = true;
+                        }
+                        Some(summary) => {
+                            if !summary.flags.contains(fcu::VerifyFlags::NO_TRAP_OR_UNWIND)
+                                || !summary.flags.contains(fcu::VerifyFlags::TERMINATES)
+                            {
+                                may_trap = true;
+                            }
+                        }
+                    }
+                }
+                Some(
+                    IirInstView::CallIndirect { .. }
+                    | IirInstView::DynCall { .. }
+                    | IirInstView::DropTraitObject { .. },
+                ) => {
+                    // Indirect function-pointer / closure / vtable calls invoke unknown targets
+                    // that may trap, diverge, free, sync, or write arbitrary memory.
+                    may_trap = true;
+                    has_opaque_call = true;
+                }
+                Some(IirInstView::EffectRequest { op_decl, abi, .. }) => {
+                    if matches!(abi, EffectAbi::Capturing | EffectAbi::Async)
+                        || open_effect_ops.contains(&op_decl)
+                        || !local_handled_ops.contains(&op_decl)
                     {
-                        return true;
+                        may_trap = true;
+                        has_opaque_call = true;
                     }
                 }
                 _ => {}
             }
+            if may_trap && has_opaque_call {
+                break;
+            }
         }
-        false
+        (may_trap, has_opaque_call)
+    }
+
+    #[allow(dead_code)]
+    fn unit_may_trap_at_llvm_emit(&self, unit: &IirUnit) -> bool {
+        let (may_trap, has_opaque_call) = self.scan_emit_safety(unit);
+        may_trap || has_opaque_call
     }
 
     fn attach_certified_fn_attrs(&mut self, func: LlvmFnId, unit: &IirUnit) {
         let b = &unit.behavior;
         let uses_cap = unit.uses_capturing_continuations(self.fcu);
         let returns_never = unwrap_value_term(self.fcu, unit.return_ty.core) == TermId::NEVER;
-        let may_trap =
-            returns_never || !b.no_trap_or_unwind() || self.unit_may_trap_at_llvm_emit(unit);
+        let (scan_may_trap, has_opaque_call) = self.scan_emit_safety(unit);
+        let may_trap = returns_never || !b.no_trap_or_unwind() || scan_may_trap || has_opaque_call;
         let has_volatile = self.unit_accesses_volatile(unit);
         // Under OSDCU (Proposal 0004 §3.3), Flurry never uses Itanium/DWARF `invoke`/`landingpad`;
         // every Flurry function is LLVM `nounwind` while capturing functions still omit `willreturn`.
@@ -3294,17 +3401,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             self.sink.add_fn_attr(func, LlvmFnAttr::NoReturn);
         }
         // In LLVM IR semantics, `willreturn` promises the function always returns normally;
-        // trapping/aborting (`@llvm.trap()` / `unreachable`) or `Never`-returning functions
-        // violate `willreturn` and allow LLVM O2 to delete the trap as UB.
+        // trapping/aborting (`@llvm.trap()` / `unreachable`), opaque calls, or `Never`-returning
+        // functions violate `willreturn` and allow LLVM O2 to delete traps/loops as UB.
         if b.terminates() && !uses_cap && !may_trap {
             self.sink.add_fn_attr(func, LlvmFnAttr::WillReturn);
         }
-        if b.no_free() && !uses_cap {
+        if b.no_free() && !uses_cap && !has_opaque_call {
             self.sink.add_fn_attr(func, LlvmFnAttr::NoFree);
         }
         // Volatile / MMIO accesses are PurityTier::P0 (`docs/resource-management/runtime-purity.md`):
         // forbid `nosync` and `memory(none|read|argmem: ...)` so LLVM O2 never eliminates or merges them.
-        if b.no_sync() && !uses_cap && !has_volatile {
+        if b.no_sync() && !uses_cap && !has_volatile && !has_opaque_call {
             self.sink.add_fn_attr(func, LlvmFnAttr::NoSync);
         }
         if !uses_cap && !may_trap && !has_volatile {
@@ -3371,12 +3478,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
-    fn c_abi_scratch_slot(&mut self, name: &str) -> LlvmValId {
-        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-        let scratch_ty = self.sink.define_type(LlvmTypeDesc::Array {
-            elem: i64_ty,
-            len: 2,
-        });
+    fn c_abi_scratch_slot(&mut self, byte_size: u64, align: u64, name: &str) -> LlvmValId {
+        let scratch_ty = if align >= 16 {
+            let i128_ty = self.sink.define_type(LlvmTypeDesc::Int(128));
+            self.sink.define_type(LlvmTypeDesc::Array {
+                elem: i128_ty,
+                len: byte_size.div_ceil(16).max(1),
+            })
+        } else {
+            let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+            self.sink.define_type(LlvmTypeDesc::Array {
+                elem: i64_ty,
+                len: byte_size.div_ceil(8).max(2),
+            })
+        };
         let slot = self.sink.build_alloca(scratch_ty, name);
         let zero = self.sink.const_null(scratch_ty);
         self.sink.build_store(zero, slot);
@@ -3387,8 +3502,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         &mut self,
         val: LlvmValId,
         parts: &[PhysicalLlvmType],
+        size: u64,
+        align: u64,
     ) -> smallvec::SmallVec<[LlvmValId; 2]> {
-        let scratch = self.c_abi_scratch_slot("c_pack");
+        let scratch = self.c_abi_scratch_slot(size, align, "c_pack");
         self.sink.build_store(val, scratch);
         let mut out = smallvec::SmallVec::<[LlvmValId; 2]>::new();
         for (idx, part) in parts.iter().enumerate() {
@@ -3406,8 +3523,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         out
     }
 
-    fn c_abi_unpack_coerced(&mut self, orig_ty: LlvmTypeId, part_vals: &[LlvmValId]) -> LlvmValId {
-        let scratch = self.c_abi_scratch_slot("c_unpack");
+    fn c_abi_unpack_coerced(
+        &mut self,
+        orig_ty: LlvmTypeId,
+        part_vals: &[LlvmValId],
+        size: u64,
+        align: u64,
+    ) -> LlvmValId {
+        let scratch = self.c_abi_scratch_slot(size, align, "c_unpack");
         for (idx, &pv) in part_vals.iter().enumerate() {
             let ptr = if idx == 0 {
                 scratch
@@ -3426,8 +3549,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if let Some((sret_ptr, _orig_ty)) = ctx.fn_sret_slot {
             self.sink.build_store(val, sret_ptr);
             self.sink.build_ret_void();
-        } else if let Some((_orig_ty, coerced_ty)) = ctx.fn_coerced_ret {
-            let scratch = self.c_abi_scratch_slot("c_ret_pack");
+        } else if let Some((_orig_ty, coerced_ty, size, align)) = ctx.fn_coerced_ret {
+            let scratch = self.c_abi_scratch_slot(size, align, "c_ret_pack");
             self.sink.build_store(val, scratch);
             let packed = self.sink.build_load(coerced_ty, scratch, "c_ret_val");
             self.sink.build_ret(packed);
@@ -3436,9 +3559,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
-    fn decl_uses_c_abi(&self, decl: DeclId) -> bool {
+    fn decl_call_conv(&self, decl: DeclId) -> CallConv {
         let Some(meta) = self.fcu.decls.meta(decl) else {
-            return false;
+            return CallConv::FlurryFast;
         };
         let attrs = self
             .fcu
@@ -3448,11 +3571,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             .map(|s| s.attrs)
             .unwrap_or_default();
         crate::unit::FunctionLinkAttrs::from_decl(meta.flags, attrs, false).abi
-            != CallConv::FlurryFast
     }
 
     fn prepare_c_abi_call(
         &mut self,
+        call_conv: CallConv,
         ret_term: TermId,
         orig_ret_ty: LlvmTypeId,
         arg_terms: &[TermId],
@@ -3460,51 +3583,63 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         fixed_logical_count: Option<usize>,
     ) -> CAbiCallPlan {
         let ret_class = if self.is_void_term(ret_term) {
-            crate::c_abi::SysVClass::Direct
+            crate::c_abi::CAbiClass::Direct
         } else {
-            crate::c_abi::classify_sysv_amd64_type(self.fcu, ret_term)
+            crate::c_abi::classify_c_abi_type_for_target(
+                self.fcu,
+                &self.target_triple,
+                call_conv,
+                ret_term,
+            )
         };
         let mut phys_args = Vec::with_capacity(raw_args.len() + 2);
         let mut call_site_attrs = Vec::new();
         let (call_ret_ty, sret_slot, coerced_ret) = match &ret_class {
-            crate::c_abi::SysVClass::Indirect { .. } => {
+            crate::c_abi::CAbiClass::Indirect { .. } => {
                 let slot = self.sink.build_alloca(orig_ret_ty, "c_sret_slot");
                 phys_args.push(slot);
                 call_site_attrs.push((0u32, LlvmTypeParamAttr::SRet, orig_ret_ty));
-                (self.sink.define_type(LlvmTypeDesc::Void), Some(slot), false)
+                (self.sink.define_type(LlvmTypeDesc::Void), Some(slot), None)
             }
-            crate::c_abi::SysVClass::Coerced { .. } => {
+            crate::c_abi::CAbiClass::Coerced { size, align, .. } => {
                 let coerced_phys = ret_class.coerced_ret_type().expect("coerced ret");
                 let coerced_ty = self.intern_physical_type(&coerced_phys);
-                (coerced_ty, None, true)
+                (coerced_ty, None, Some((*size, *align)))
             }
-            crate::c_abi::SysVClass::Direct => {
+            crate::c_abi::CAbiClass::Direct => {
                 let rty = if self.is_void_term(ret_term) {
                     self.sink.define_type(LlvmTypeDesc::Void)
                 } else {
                     orig_ret_ty
                 };
-                (rty, None, false)
+                (rty, None, None)
             }
         };
 
         let mut phys_fixed_count = phys_args.len();
         for (idx, (&arg_term, &arg_val)) in arg_terms.iter().zip(raw_args.iter()).enumerate() {
-            let arg_class = crate::c_abi::classify_sysv_amd64_type(self.fcu, arg_term);
+            let arg_class = crate::c_abi::classify_c_abi_type_for_target(
+                self.fcu,
+                &self.target_triple,
+                call_conv,
+                arg_term,
+            );
             match arg_class {
-                crate::c_abi::SysVClass::Direct => {
+                crate::c_abi::CAbiClass::Direct => {
                     phys_args.push(arg_val);
                 }
-                crate::c_abi::SysVClass::Indirect { .. } => {
+                crate::c_abi::CAbiClass::Indirect { byval, .. } => {
                     let orig_arg_ty = self.lower_type(arg_term);
                     let slot = self.sink.build_alloca(orig_arg_ty, "c_byval_slot");
                     self.sink.build_store(arg_val, slot);
                     let pidx = phys_args.len() as u32;
                     phys_args.push(slot);
-                    call_site_attrs.push((pidx, LlvmTypeParamAttr::ByVal, orig_arg_ty));
+                    if byval {
+                        call_site_attrs.push((pidx, LlvmTypeParamAttr::ByVal, orig_arg_ty));
+                    }
                 }
-                crate::c_abi::SysVClass::Coerced { parts, .. } => {
-                    let packed = self.c_abi_pack_coerced(arg_val, &parts);
+                crate::c_abi::CAbiClass::Coerced { parts, size, align } => {
+                    let packed = self.c_abi_pack_coerced(arg_val, &parts, size, align);
                     phys_args.extend(packed);
                 }
             }
@@ -3539,8 +3674,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
         if let Some(slot) = plan.sret_slot {
             self.sink.build_load(orig_ret_ty, slot, "c_sret_val")
-        } else if plan.coerced_ret {
-            let scratch = self.c_abi_scratch_slot("c_ret_unpack");
+        } else if let Some((size, align)) = plan.coerced_ret {
+            let scratch = self.c_abi_scratch_slot(size, align, "c_ret_unpack");
             self.sink.build_store(raw_res, scratch);
             self.sink.build_load(orig_ret_ty, scratch, "c_ret_val")
         } else {
@@ -4960,11 +5095,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let mut call_vals = Vec::with_capacity(
                     args.len() + env_args.len() + ev_count + usize::from(callee_takes_ctx),
                 );
-                let callee_is_c_abi = ctx
+                let callee_abi = ctx
                     .unit
                     .callees
                     .get(callee_idx as usize)
-                    .is_some_and(|callee_key| self.decl_uses_c_abi(callee_key.decl));
+                    .map_or(CallConv::FlurryFast, |callee_key| {
+                        self.decl_call_conv(callee_key.decl)
+                    });
+                let callee_is_c_abi = callee_abi != CallConv::FlurryFast;
                 let mut arg_terms = Vec::new();
                 if callee_is_c_abi {
                     arg_terms.reserve(args.len());
@@ -5055,6 +5193,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
                 let call_res = if callee_is_c_abi {
                     let plan = self.prepare_c_abi_call(
+                        callee_abi,
                         inst_ty_term,
                         inst_ty,
                         &arg_terms,
@@ -5269,6 +5408,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                         if is_abi_c_call {
                             let plan = self.prepare_c_abi_call(
+                                cc,
                                 inst_ty_term,
                                 inst_ty,
                                 &indirect_arg_terms,
@@ -5296,6 +5436,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                     } else if is_abi_c_call {
                         let plan = self.prepare_c_abi_call(
+                            cc,
                             inst_ty_term,
                             inst_ty,
                             &indirect_arg_terms,
@@ -11987,7 +12128,7 @@ struct CAbiCallPlan {
     call_site_attrs: Vec<(u32, LlvmTypeParamAttr, LlvmTypeId)>,
     call_ret_ty: LlvmTypeId,
     sret_slot: Option<LlvmValId>,
-    coerced_ret: bool,
+    coerced_ret: Option<(u64, u64)>,
     phys_fixed_count: usize,
 }
 
@@ -12007,7 +12148,7 @@ struct FnEmitCtx<'a> {
     fn_ret_term: TermId,
     fn_is_void: bool,
     fn_sret_slot: Option<(LlvmValId, LlvmTypeId)>,
-    fn_coerced_ret: Option<(LlvmTypeId, LlvmTypeId)>,
+    fn_coerced_ret: Option<(LlvmTypeId, LlvmTypeId, u64, u64)>,
     in_capturing_body: bool,
     may_abort_unwind: bool,
     may_direct_abort_unwind: bool,
@@ -12147,6 +12288,7 @@ pub struct RecordedFn {
     pub fn_attrs: Vec<LlvmFnAttr>,
     pub section: Option<String>,
     pub param_attrs: Vec<(u32, LlvmParamAttr)>,
+    pub param_type_attrs: Vec<(u32, LlvmTypeParamAttr, LlvmTypeId)>,
     pub blocks: Vec<(LlvmBlockId, String, Vec<RecordedOp>)>,
 }
 
@@ -12231,6 +12373,7 @@ impl LlvmBuilderSink for RecordingLlvmSink {
             fn_attrs: Vec::new(),
             section: None,
             param_attrs: Vec::new(),
+            param_type_attrs: Vec::new(),
             blocks: Vec::new(),
         });
         id
@@ -12254,6 +12397,7 @@ impl LlvmBuilderSink for RecordingLlvmSink {
             fn_attrs: Vec::new(),
             section: None,
             param_attrs: Vec::new(),
+            param_type_attrs: Vec::new(),
             blocks: Vec::new(),
         });
         id
@@ -12278,6 +12422,21 @@ impl LlvmBuilderSink for RecordingLlvmSink {
             let pair = (param_index, attr);
             if !f.param_attrs.contains(&pair) {
                 f.param_attrs.push(pair);
+            }
+        }
+    }
+
+    fn add_param_type_attr(
+        &mut self,
+        func: LlvmFnId,
+        param_index: u32,
+        attr: LlvmTypeParamAttr,
+        ty: LlvmTypeId,
+    ) {
+        if let Some(f) = self.functions.get_mut(func.0 as usize) {
+            let entry = (param_index, attr, ty);
+            if !f.param_type_attrs.contains(&entry) {
+                f.param_type_attrs.push(entry);
             }
         }
     }

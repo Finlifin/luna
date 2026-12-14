@@ -157,6 +157,7 @@ fn is_void_term_for_c_abi(fcu: &Fcu, term: TermId) -> bool {
 
 fn lower_c_abi_signature(
     fcu: &Fcu,
+    call_conv: fcu_iir::CallConv,
     raw_params: &[TermId],
     raw_ret: TermId,
 ) -> (
@@ -167,12 +168,12 @@ fn lower_c_abi_signature(
     let mut param_tys = Vec::with_capacity(raw_params.len() + 2);
     let mut param_type_attrs = Vec::new();
     let ret_class = if is_void_term_for_c_abi(fcu, raw_ret) {
-        fcu_iir::c_abi::SysVClass::Direct
+        fcu_iir::c_abi::CAbiClass::Direct
     } else {
-        fcu_iir::c_abi::classify_sysv_amd64_type(fcu, raw_ret)
+        fcu_iir::c_abi::classify_c_abi_type_for_target(fcu, "", call_conv, raw_ret)
     };
     let ret_ty = match &ret_class {
-        fcu_iir::c_abi::SysVClass::Indirect { .. } => {
+        fcu_iir::c_abi::CAbiClass::Indirect { .. } => {
             param_tys.push(ResolvedLlvmType::Ptr);
             param_type_attrs.push((
                 0u32,
@@ -181,27 +182,29 @@ fn lower_c_abi_signature(
             ));
             ResolvedLlvmType::Void
         }
-        fcu_iir::c_abi::SysVClass::Coerced { .. } => {
+        fcu_iir::c_abi::CAbiClass::Coerced { .. } => {
             let coerced_phys = ret_class.coerced_ret_type().expect("coerced ret");
             ResolvedLlvmType::from_physical(&coerced_phys)
         }
-        fcu_iir::c_abi::SysVClass::Direct => ResolvedLlvmType::from_term(fcu, raw_ret),
+        fcu_iir::c_abi::CAbiClass::Direct => ResolvedLlvmType::from_term(fcu, raw_ret),
     };
     for &p_term in raw_params {
-        match fcu_iir::c_abi::classify_sysv_amd64_type(fcu, p_term) {
-            fcu_iir::c_abi::SysVClass::Direct => {
+        match fcu_iir::c_abi::classify_c_abi_type_for_target(fcu, "", call_conv, p_term) {
+            fcu_iir::c_abi::CAbiClass::Direct => {
                 param_tys.push(ResolvedLlvmType::from_term(fcu, p_term));
             }
-            fcu_iir::c_abi::SysVClass::Indirect { .. } => {
+            fcu_iir::c_abi::CAbiClass::Indirect { byval, .. } => {
                 let pidx = param_tys.len() as u32;
                 param_tys.push(ResolvedLlvmType::Ptr);
-                param_type_attrs.push((
-                    pidx,
-                    LlvmTypeParamAttr::ByVal,
-                    ResolvedLlvmType::from_term(fcu, p_term),
-                ));
+                if byval {
+                    param_type_attrs.push((
+                        pidx,
+                        LlvmTypeParamAttr::ByVal,
+                        ResolvedLlvmType::from_term(fcu, p_term),
+                    ));
+                }
             }
-            fcu_iir::c_abi::SysVClass::Coerced { parts, .. } => {
+            fcu_iir::c_abi::CAbiClass::Coerced { parts, .. } => {
                 for part in &parts {
                     param_tys.push(ResolvedLlvmType::from_physical(part));
                 }
@@ -243,7 +246,7 @@ impl CguSymbolResolver {
             let (mut param_tys, ret_ty, param_type_attrs) =
                 if u.link_attrs.abi != fcu_iir::CallConv::FlurryFast {
                     let raw_params: Vec<TermId> = u.params.iter().map(|p| p.ty.core).collect();
-                    lower_c_abi_signature(fcu, &raw_params, u.return_ty.core)
+                    lower_c_abi_signature(fcu, u.link_attrs.abi, &raw_params, u.return_ty.core)
                 } else {
                     let mut pts = Vec::with_capacity(
                         u.params.len() + u.env_params.len() + ev_param_count + takes_ctx,
@@ -356,8 +359,8 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
 
     let symbol = fcu_iir::symbol::fixed_name(fcu, key).unwrap_or_default();
 
-    let uses_c_abi =
-        fcu_iir::FunctionLinkAttrs::from_decl(flags, attrs, false).abi != CallConv::FlurryFast;
+    let decl_abi = fcu_iir::FunctionLinkAttrs::from_decl(flags, attrs, false).abi;
+    let uses_c_abi = decl_abi != CallConv::FlurryFast;
 
     // If the declaration has a concrete function signature in `fcu.decls.sigs`
     // (unwrapping `unsafe`/`pure`/`comptime`/NF function qualifiers), extract its
@@ -378,7 +381,7 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
                                 .collect();
                             if uses_c_abi {
                                 let (ptys, rty, tattrs) =
-                                    lower_c_abi_signature(fcu, &raw_params, result);
+                                    lower_c_abi_signature(fcu, decl_abi, &raw_params, result);
                                 return Some((Some(ptys), Some(rty), tattrs));
                             }
                             let ptys = raw_params
@@ -7948,15 +7951,412 @@ mod imp {
                             let is_i8 = unsafe { (sym.get_type_kind)(elem) }
                                 == LLVM_INTEGER_TYPE_KIND
                                 && unsafe { (sym.get_int_type_width)(elem) } == 8;
-                            if is_i8 && matches!(lanes, 16 | 32 | 64) {
-                                let intr = match lanes {
-                                    64 => "llvm.x86.avx512.pshuf.b.512",
-                                    32 => "llvm.x86.avx2.pshuf.b",
-                                    _ => "llvm.x86.ssse3.pshuf.b.128",
+                            let idx_vty = unsafe { (sym.type_of)(vals[1]) };
+                            let idx_elem = unsafe { (sym.get_element_type)(idx_vty) };
+                            let idx_is_i8 = unsafe { (sym.get_type_kind)(idx_elem) }
+                                == LLVM_INTEGER_TYPE_KIND
+                                && unsafe { (sym.get_int_type_width)(idx_elem) } == 8;
+
+                            if is_i8 && idx_is_i8 && matches!(lanes, 16 | 32 | 64) {
+                                let triple_lower = self
+                                    .active
+                                    .as_ref()
+                                    .map_or("", |a| a.effective_triple.as_str())
+                                    .to_ascii_lowercase();
+                                let attrs_str = self.options.attrs.as_deref().unwrap_or("");
+                                let cpu_lower = self
+                                    .options
+                                    .cpu
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+
+                                let is_x86 = triple_lower.starts_with("x86_64")
+                                    || triple_lower.starts_with("amd64")
+                                    || triple_lower.starts_with("i686")
+                                    || triple_lower.starts_with("i386");
+                                let is_aarch64 = triple_lower.starts_with("aarch64")
+                                    || triple_lower.starts_with("arm64");
+
+                                // Parse comma-separated LLVM feature tokens (`+feat`/`-feat`),
+                                // honoring last-writer-wins override semantics.
+                                let feat_override = |name: &str| -> Option<bool> {
+                                    let mut state = None;
+                                    for tok in attrs_str.split(',').map(str::trim) {
+                                        if let Some(rest) = tok.strip_prefix('+') {
+                                            if rest.eq_ignore_ascii_case(name) {
+                                                state = Some(true);
+                                            }
+                                        } else if let Some(rest) = tok.strip_prefix('-')
+                                            && rest.eq_ignore_ascii_case(name)
+                                        {
+                                            state = Some(false);
+                                        }
+                                    }
+                                    state
                                 };
-                                let mut ca = [vals[0], vals[1]];
-                                let r = call_llvm_intr(intr, &mut [], &mut ca, false);
-                                return self.push_val(r);
+
+                                let cpu_v4 = matches!(
+                                    cpu_lower.as_str(),
+                                    "x86-64-v4"
+                                        | "skylake-avx512"
+                                        | "icelake-client"
+                                        | "icelake-server"
+                                        | "sapphirerapids"
+                                        | "znver4"
+                                        | "znver5"
+                                );
+                                let cpu_v3 = cpu_v4
+                                    || matches!(
+                                        cpu_lower.as_str(),
+                                        "x86-64-v3"
+                                            | "haswell"
+                                            | "broadwell"
+                                            | "skylake"
+                                            | "znver1"
+                                            | "znver2"
+                                            | "znver3"
+                                    );
+                                let cpu_v2 = cpu_v3 || cpu_lower == "x86-64-v2";
+
+                                let has_avx512bw = is_x86
+                                    && feat_override("avx512bw") != Some(false)
+                                    && feat_override("avx512f") != Some(false)
+                                    && feat_override("avx2") != Some(false)
+                                    && feat_override("avx") != Some(false)
+                                    && (feat_override("avx512bw") == Some(true) || cpu_v4);
+                                let has_avx2 = is_x86
+                                    && feat_override("avx2") != Some(false)
+                                    && feat_override("avx") != Some(false)
+                                    && (has_avx512bw
+                                        || feat_override("avx2") == Some(true)
+                                        || feat_override("avx512f") == Some(true)
+                                        || cpu_v3);
+                                let has_ssse3 = is_x86
+                                    && feat_override("ssse3") != Some(false)
+                                    && (has_avx2
+                                        || feat_override("ssse3") == Some(true)
+                                        || feat_override("sse4.1") == Some(true)
+                                        || feat_override("sse4.2") == Some(true)
+                                        || feat_override("avx") == Some(true)
+                                        || cpu_v2);
+                                let has_neon = is_aarch64 && feat_override("neon") != Some(false);
+
+                                let splat_i8 = |n: u32, val: u8| -> LLVMValueRef {
+                                    let c = unsafe { (sym.const_int)(i8_ty, val as u64, 0) };
+                                    let mut elems = vec![c; n as usize];
+                                    unsafe { (sym.const_vector)(elems.as_mut_ptr(), n) }
+                                };
+                                let shuffle_v = |lhs: LLVMValueRef,
+                                                 rhs: LLVMValueRef,
+                                                 mask_indices: &[u32]|
+                                 -> LLVMValueRef {
+                                    let mut idxs: Vec<LLVMValueRef> = mask_indices
+                                        .iter()
+                                        .map(|&m| unsafe { (sym.const_int)(i32_ty, m as u64, 0) })
+                                        .collect();
+                                    let mask = unsafe {
+                                        (sym.const_vector)(idxs.as_mut_ptr(), idxs.len() as c_uint)
+                                    };
+                                    unsafe {
+                                        (sym.build_shuffle_vector)(
+                                            builder,
+                                            lhs,
+                                            rhs,
+                                            mask,
+                                            c"sw_shuf".as_ptr(),
+                                        )
+                                    }
+                                };
+                                let has_intr = |intr_name: &str| -> bool {
+                                    let c_intr = Self::to_cstring(intr_name);
+                                    unsafe {
+                                        (sym.lookup_intrinsic_id)(c_intr.as_ptr(), intr_name.len())
+                                            != 0
+                                    }
+                                };
+                                let call_pshufb_clamped =
+                                    |intr_name: &str,
+                                     n: u32,
+                                     tbl_v: LLVMValueRef,
+                                     idx_v: LLVMValueRef|
+                                     -> LLVMValueRef {
+                                        // `pshufb` zeros only when bit 7 is set (`>= 128`) and
+                                        // wraps `16..127` mod 16; clamp any `idx >= 16` to `0x80`
+                                        // so all out-of-range indices produce `0`.
+                                        let c16 = splat_i8(n, 16);
+                                        let c80 = splat_i8(n, 0x80);
+                                        let in_lo = unsafe {
+                                            (sym.build_icmp)(
+                                                builder,
+                                                LLVM_INT_ULT,
+                                                idx_v,
+                                                c16,
+                                                c"sw_in16".as_ptr(),
+                                            )
+                                        };
+                                        let ctrl = unsafe {
+                                            (sym.build_select)(
+                                                builder,
+                                                in_lo,
+                                                idx_v,
+                                                c80,
+                                                c"sw_ctrl".as_ptr(),
+                                            )
+                                        };
+                                        let mut ca = [tbl_v, ctrl];
+                                        call_llvm_intr(intr_name, &mut [], &mut ca, false)
+                                    };
+
+                                if lanes == 16 {
+                                    if has_ssse3 && has_intr("llvm.x86.ssse3.pshuf.b.128") {
+                                        let r = call_pshufb_clamped(
+                                            "llvm.x86.ssse3.pshuf.b.128",
+                                            16,
+                                            vals[0],
+                                            vals[1],
+                                        );
+                                        return self.push_val(r);
+                                    }
+                                    if has_neon && has_intr("llvm.aarch64.neon.tbl1") {
+                                        // AArch64 NEON `TBL` natively returns 0 for all `idx >= 16`.
+                                        let mut ov = [vty];
+                                        let mut ca = [vals[0], vals[1]];
+                                        let r = call_llvm_intr(
+                                            "llvm.aarch64.neon.tbl1",
+                                            &mut ov,
+                                            &mut ca,
+                                            false,
+                                        );
+                                        return self.push_val(r);
+                                    }
+                                } else if lanes == 32 {
+                                    if has_avx2 && has_intr("llvm.x86.avx2.pshuf.b") {
+                                        // Cross-lane 32B swizzle: broadcast each 16B half across
+                                        // both 128-bit AVX2 lanes, run clamped `vpshufb`, and OR.
+                                        let undef32 = unsafe { (sym.get_undef)(vty) };
+                                        let lo_mask: Vec<u32> = (0..16).chain(0..16).collect();
+                                        let hi_mask: Vec<u32> = (16..32).chain(16..32).collect();
+                                        let tbl_lo = shuffle_v(vals[0], undef32, &lo_mask);
+                                        let tbl_hi = shuffle_v(vals[0], undef32, &hi_mask);
+                                        let res_lo = call_pshufb_clamped(
+                                            "llvm.x86.avx2.pshuf.b",
+                                            32,
+                                            tbl_lo,
+                                            vals[1],
+                                        );
+                                        let idx_sub16 = unsafe {
+                                            (sym.build_sub)(
+                                                builder,
+                                                vals[1],
+                                                splat_i8(32, 16),
+                                                c"sw_s16".as_ptr(),
+                                            )
+                                        };
+                                        let res_hi = call_pshufb_clamped(
+                                            "llvm.x86.avx2.pshuf.b",
+                                            32,
+                                            tbl_hi,
+                                            idx_sub16,
+                                        );
+                                        let r = unsafe {
+                                            (sym.build_or)(builder, res_lo, res_hi, c_name.as_ptr())
+                                        };
+                                        return self.push_val(r);
+                                    }
+                                    if has_ssse3 && has_intr("llvm.x86.ssse3.pshuf.b.128") {
+                                        let undef32 = unsafe { (sym.get_undef)(vty) };
+                                        let lo16: Vec<u32> = (0..16).collect();
+                                        let hi16: Vec<u32> = (16..32).collect();
+                                        let t0 = shuffle_v(vals[0], undef32, &lo16);
+                                        let t1 = shuffle_v(vals[0], undef32, &hi16);
+                                        let i0 = shuffle_v(vals[1], undef32, &lo16);
+                                        let i1 = shuffle_v(vals[1], undef32, &hi16);
+                                        let c16 = splat_i8(16, 16);
+                                        let mut out_halves = [null_mut(); 2];
+                                        for (h, &ik) in [i0, i1].iter().enumerate() {
+                                            let p0 = call_pshufb_clamped(
+                                                "llvm.x86.ssse3.pshuf.b.128",
+                                                16,
+                                                t0,
+                                                ik,
+                                            );
+                                            let sub16 = unsafe {
+                                                (sym.build_sub)(
+                                                    builder,
+                                                    ik,
+                                                    c16,
+                                                    c"sw_s16".as_ptr(),
+                                                )
+                                            };
+                                            let p1 = call_pshufb_clamped(
+                                                "llvm.x86.ssse3.pshuf.b.128",
+                                                16,
+                                                t1,
+                                                sub16,
+                                            );
+                                            out_halves[h] = unsafe {
+                                                (sym.build_or)(builder, p0, p1, c"sw_h".as_ptr())
+                                            };
+                                        }
+                                        let concat32: Vec<u32> = (0..32).collect();
+                                        let r = shuffle_v(out_halves[0], out_halves[1], &concat32);
+                                        return self.push_val(r);
+                                    }
+                                    if has_neon && has_intr("llvm.aarch64.neon.tbl2") {
+                                        let undef32 = unsafe { (sym.get_undef)(vty) };
+                                        let lo16: Vec<u32> = (0..16).collect();
+                                        let hi16: Vec<u32> = (16..32).collect();
+                                        let v16i8_ty = unsafe { (sym.vector_type)(i8_ty, 16) };
+                                        let t0 = shuffle_v(vals[0], undef32, &lo16);
+                                        let t1 = shuffle_v(vals[0], undef32, &hi16);
+                                        let i0 = shuffle_v(vals[1], undef32, &lo16);
+                                        let i1 = shuffle_v(vals[1], undef32, &hi16);
+                                        let mut ov0 = [v16i8_ty];
+                                        let mut ca0 = [t0, t1, i0];
+                                        let o0 = call_llvm_intr(
+                                            "llvm.aarch64.neon.tbl2",
+                                            &mut ov0,
+                                            &mut ca0,
+                                            false,
+                                        );
+                                        let mut ov1 = [v16i8_ty];
+                                        let mut ca1 = [t0, t1, i1];
+                                        let o1 = call_llvm_intr(
+                                            "llvm.aarch64.neon.tbl2",
+                                            &mut ov1,
+                                            &mut ca1,
+                                            false,
+                                        );
+                                        let concat32: Vec<u32> = (0..32).collect();
+                                        let r = shuffle_v(o0, o1, &concat32);
+                                        return self.push_val(r);
+                                    }
+                                } else if lanes == 64 {
+                                    if has_avx512bw && has_intr("llvm.x86.avx512.pshuf.b.512") {
+                                        // Cross-lane 64B swizzle: broadcast each 16B chunk across
+                                        // all four 128-bit lanes, run clamped `vpshufb`, and OR.
+                                        let undef64 = unsafe { (sym.get_undef)(vty) };
+                                        let mut acc = null_mut();
+                                        for chunk in 0..4u32 {
+                                            let base = chunk * 16;
+                                            let mask: Vec<u32> =
+                                                (0..4).flat_map(|_| base..(base + 16)).collect();
+                                            let tbl_c = shuffle_v(vals[0], undef64, &mask);
+                                            let shifted = if chunk == 0 {
+                                                vals[1]
+                                            } else {
+                                                unsafe {
+                                                    (sym.build_sub)(
+                                                        builder,
+                                                        vals[1],
+                                                        splat_i8(64, base as u8),
+                                                        c"sw_s".as_ptr(),
+                                                    )
+                                                }
+                                            };
+                                            let part = call_pshufb_clamped(
+                                                "llvm.x86.avx512.pshuf.b.512",
+                                                64,
+                                                tbl_c,
+                                                shifted,
+                                            );
+                                            acc = if chunk == 0 {
+                                                part
+                                            } else {
+                                                unsafe {
+                                                    (sym.build_or)(
+                                                        builder,
+                                                        acc,
+                                                        part,
+                                                        c"sw_or".as_ptr(),
+                                                    )
+                                                }
+                                            };
+                                        }
+                                        return self.push_val(acc);
+                                    }
+                                    if has_avx2 && has_intr("llvm.x86.avx2.pshuf.b") {
+                                        // Cross-lane 64B swizzle lowered to two 32B AVX2 halves.
+                                        let undef64 = unsafe { (sym.get_undef)(vty) };
+                                        let lo32: Vec<u32> = (0..32).collect();
+                                        let hi32: Vec<u32> = (32..64).collect();
+                                        let idx_halves = [
+                                            shuffle_v(vals[1], undef64, &lo32),
+                                            shuffle_v(vals[1], undef64, &hi32),
+                                        ];
+                                        let mut out_halves = [null_mut(); 2];
+                                        for chunk in 0..4u32 {
+                                            let base = chunk * 16;
+                                            let mask32: Vec<u32> =
+                                                (0..2).flat_map(|_| base..(base + 16)).collect();
+                                            let tbl_c = shuffle_v(vals[0], undef64, &mask32);
+                                            for h in 0..2 {
+                                                let shifted = if chunk == 0 {
+                                                    idx_halves[h]
+                                                } else {
+                                                    unsafe {
+                                                        (sym.build_sub)(
+                                                            builder,
+                                                            idx_halves[h],
+                                                            splat_i8(32, base as u8),
+                                                            c"sw_s".as_ptr(),
+                                                        )
+                                                    }
+                                                };
+                                                let part = call_pshufb_clamped(
+                                                    "llvm.x86.avx2.pshuf.b",
+                                                    32,
+                                                    tbl_c,
+                                                    shifted,
+                                                );
+                                                out_halves[h] = if chunk == 0 {
+                                                    part
+                                                } else {
+                                                    unsafe {
+                                                        (sym.build_or)(
+                                                            builder,
+                                                            out_halves[h],
+                                                            part,
+                                                            c"sw_or".as_ptr(),
+                                                        )
+                                                    }
+                                                };
+                                            }
+                                        }
+                                        let concat64: Vec<u32> = (0..64).collect();
+                                        let r = shuffle_v(out_halves[0], out_halves[1], &concat64);
+                                        return self.push_val(r);
+                                    }
+                                    if has_neon && has_intr("llvm.aarch64.neon.tbl4") {
+                                        let undef64 = unsafe { (sym.get_undef)(vty) };
+                                        let v16i8_ty = unsafe { (sym.vector_type)(i8_ty, 16) };
+                                        let mut t = [null_mut(); 4];
+                                        let mut idx_q = [null_mut(); 4];
+                                        for k in 0..4u32 {
+                                            let m: Vec<u32> = (k * 16..((k + 1) * 16)).collect();
+                                            t[k as usize] = shuffle_v(vals[0], undef64, &m);
+                                            idx_q[k as usize] = shuffle_v(vals[1], undef64, &m);
+                                        }
+                                        let mut o = [null_mut(); 4];
+                                        for k in 0..4 {
+                                            let mut ov = [v16i8_ty];
+                                            let mut ca = [t[0], t[1], t[2], t[3], idx_q[k]];
+                                            o[k] = call_llvm_intr(
+                                                "llvm.aarch64.neon.tbl4",
+                                                &mut ov,
+                                                &mut ca,
+                                                false,
+                                            );
+                                        }
+                                        let concat32: Vec<u32> = (0..32).collect();
+                                        let concat64: Vec<u32> = (0..64).collect();
+                                        let o01 = shuffle_v(o[0], o[1], &concat32);
+                                        let o23 = shuffle_v(o[2], o[3], &concat32);
+                                        let r = shuffle_v(o01, o23, &concat64);
+                                        return self.push_val(r);
+                                    }
+                                }
                             }
                             let zero_e = unsafe { (sym.const_null)(elem) };
                             let mut acc = unsafe { (sym.get_undef)(vty) };

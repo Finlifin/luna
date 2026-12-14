@@ -110,6 +110,19 @@ pub enum IirVerifyError {
 }
 
 impl IirVerifyError {
+    pub const fn inst(&self) -> Option<IirId> {
+        let id = match self {
+            Self::MalformedInstruction { inst, .. }
+            | Self::InvalidLocal { inst, .. }
+            | Self::InvalidLoopTarget { inst, .. }
+            | Self::InvalidTableIndex { inst, .. }
+            | Self::UnverifiedSafetyObligation { inst, .. }
+            | Self::UnverifiedEffectObligation { inst, .. } => *inst,
+            _ => IirId::NONE,
+        };
+        if id.is_some() { Some(id) } else { None }
+    }
+
     pub const fn error_code(&self) -> u32 {
         match self {
             Self::ColumnLengthMismatch { .. } | Self::MalformedInstruction { .. } => 8100,
@@ -286,10 +299,24 @@ pub fn verify_iir_unit_and_emit(fcu: &Fcu, unit: &IirUnit) -> Result<(), DiagId>
             let anal_unit = AnalUnit::fn_verify(VerifyKey::Decl(unit.key.decl));
             let mut first_diag = None;
             for err in errors {
+                let span = err
+                    .inst()
+                    .and_then(|id| unit.spans.get(id.index()))
+                    .filter(|sr| sr.start != 0 || sr.end != 0)
+                    .map(|sr| SourceSpan::new(sr.start, sr.end))
+                    .or_else(|| {
+                        unit.root
+                            .is_some()
+                            .then(|| unit.spans.get(unit.root.index()))
+                            .flatten()
+                            .filter(|sr| sr.start != 0 || sr.end != 0)
+                            .map(|sr| SourceSpan::new(sr.start, sr.end))
+                    })
+                    .unwrap_or(SourceSpan::DUMMY);
                 let diag = fcu.diags.emit(
                     anal_unit,
                     file,
-                    SourceSpan::DUMMY,
+                    span,
                     Severity::Error,
                     Some(err.error_code()),
                     err.to_string(),
@@ -301,6 +328,11 @@ pub fn verify_iir_unit_and_emit(fcu: &Fcu, unit: &IirUnit) -> Result<(), DiagId>
             Err(first_diag.expect("non-empty verify error list"))
         }
     }
+}
+
+struct BoundSubst<'s> {
+    args: &'s [TermId],
+    parent: Option<&'s BoundSubst<'s>>,
 }
 
 struct VerifyCtx<'a> {
@@ -408,6 +440,102 @@ impl<'a> VerifyCtx<'a> {
                 }
                 _ => {}
             }
+        }
+
+        // 3b. Outgoing codegen tables: statics, drop_glues, vtables, callees (`SND-06-04`).
+        let decl_count = self.fcu.decls.decl_count() as usize;
+        for (i, &decl) in u.statics.iter().enumerate() {
+            let Some(meta) = self.fcu.decls.meta(decl) else {
+                self.errors.push(IirVerifyError::InvalidTableIndex {
+                    inst: IirId::NONE,
+                    table: "statics",
+                    index: decl.0,
+                    len: decl_count,
+                });
+                continue;
+            };
+            if !matches!(meta.kind, DeclKind::Static | DeclKind::Const) {
+                self.errors.push(IirVerifyError::InvalidTableIndex {
+                    inst: IirId::NONE,
+                    table: "statics",
+                    index: decl.0,
+                    len: decl_count,
+                });
+                continue;
+            }
+            if let Some(st) = self.fcu.decls.statics.get(decl.0) {
+                self.check_term(&format!("static[{i}].ty"), st.ty, 0);
+                if st.init != TermId::VAL_UNIT
+                    && st.init != TermId::ANY_TYPE
+                    && st.init != TermId(0)
+                {
+                    self.check_term(&format!("static[{i}].init"), st.init, 0);
+                }
+            }
+        }
+        for (i, dg) in u.drop_glues.iter().enumerate() {
+            let shape_slots = crate::mono::resolve_runtime_env_shape(dg.env_shape)
+                .slots
+                .len();
+            let prev = self.active_env_len;
+            self.active_env_len = shape_slots;
+            self.check_term(&format!("drop_glue[{i}].ty"), dg.ty, 0);
+            self.active_env_len = prev;
+        }
+        for (i, vt) in u.vtables.iter().enumerate() {
+            if !self
+                .fcu
+                .decls
+                .meta(vt.interface)
+                .is_some_and(|m| m.kind == DeclKind::Trait)
+            {
+                self.errors.push(IirVerifyError::InvalidTableIndex {
+                    inst: IirId::NONE,
+                    table: "vtables.interface",
+                    index: vt.interface.0,
+                    len: decl_count,
+                });
+            }
+            let shape_slots = crate::mono::resolve_runtime_env_shape(vt.env_shape)
+                .slots
+                .len();
+            let prev = self.active_env_len;
+            self.active_env_len = shape_slots;
+            for arg in self.fcu.pool.term_slice(vt.interface_args) {
+                self.check_term(&format!("vtable[{i}].interface_arg"), arg, 0);
+            }
+            self.check_term(&format!("vtable[{i}].subject_ty"), vt.subject_ty, 0);
+            self.active_env_len = prev;
+        }
+        for (i, callee) in u.callees.iter().enumerate() {
+            let shape_slots = crate::mono::resolve_runtime_env_shape(callee.env_shape)
+                .slots
+                .len();
+            let prev = self.active_env_len;
+            self.active_env_len = shape_slots;
+            for arg in self.fcu.pool.term_slice(callee.type_args) {
+                self.check_term(&format!("callee[{i}].type_arg"), arg, 0);
+            }
+            self.active_env_len = prev;
+        }
+        if u.callee_effect_rows.len() > u.callees.len() {
+            self.errors.push(IirVerifyError::InvalidTableIndex {
+                inst: IirId::NONE,
+                table: "callee_effect_rows",
+                index: u.callee_effect_rows.len() as u32,
+                len: u.callees.len(),
+            });
+        }
+        for (i, &eff_row) in u.callee_effect_rows.iter().enumerate() {
+            self.check_term(&format!("callee_effect_row[{i}]"), eff_row, 0);
+        }
+        if u.callee_takes_exec_ctx.len() > u.callees.len() {
+            self.errors.push(IirVerifyError::InvalidTableIndex {
+                inst: IirId::NONE,
+                table: "callee_takes_exec_ctx",
+                index: u.callee_takes_exec_ctx.len() as u32,
+                len: u.callees.len(),
+            });
         }
 
         // 4. All instructions: types, decoding, table bounds, safety/effect contracts.
@@ -585,36 +713,53 @@ impl<'a> VerifyCtx<'a> {
     }
 
     fn is_valid_foreign_c_abi_type(&self, raw_ty: TermId, is_return: bool, depth: usize) -> bool {
+        self.is_valid_foreign_c_abi_type_in(raw_ty, None, is_return, depth)
+    }
+
+    fn resolve_bound_in<'s>(
+        &self,
+        mut ty: TermId,
+        mut subst: Option<&'s BoundSubst<'s>>,
+    ) -> (TermId, Option<&'s BoundSubst<'s>>) {
+        for _ in 0..8 {
+            let TermData::Bound { index, .. } = self.fcu.pool.view(ty) else {
+                break;
+            };
+            let Some(env) = subst else {
+                break;
+            };
+            let Some(&replacement) = env.args.get(index as usize) else {
+                break;
+            };
+            ty = replacement;
+            subst = env.parent;
+        }
+        (ty, subst)
+    }
+
+    fn is_valid_foreign_c_abi_type_in<'s>(
+        &self,
+        raw_ty: TermId,
+        subst: Option<&'s BoundSubst<'s>>,
+        is_return: bool,
+        depth: usize,
+    ) -> bool {
         if depth > 8 {
             return false;
         }
-        let ty = match self.fcu.pool.view(raw_ty) {
+        let (resolved_ty, active_subst) = self.resolve_bound_in(raw_ty, subst);
+        let ty = match self.fcu.pool.view(resolved_ty) {
             TermData::ErrorResult { errors, result } if errors.is_empty() => result,
             TermData::Computation { effects, result } if effects.is_empty() => result,
-            _ => raw_ty,
+            _ => resolved_ty,
         };
         match self.fcu.pool.view(ty) {
-            TermData::Primitive(p) => match p {
-                Primitive::I8
-                | Primitive::I16
-                | Primitive::I32
-                | Primitive::I64
-                | Primitive::Isize
-                | Primitive::U8
-                | Primitive::U16
-                | Primitive::U32
-                | Primitive::U64
-                | Primitive::Usize
-                | Primitive::F32
-                | Primitive::F64
-                | Primitive::Bool => true,
-                Primitive::Void | Primitive::Unit | Primitive::Never => is_return,
-                _ => false,
-            },
+            TermData::Primitive(p) => crate::c_abi::is_c_abi_primitive(p, is_return),
             TermData::Pointer(_) | TermData::AbiFunction { .. } => true,
             TermData::Optional(inner) => {
-                self.fcu.has_option_case_impl(inner)
-                    && self.is_c_pointer_like_type(inner, depth + 1)
+                let (resolved_inner, inner_subst) = self.resolve_bound_in(inner, active_subst);
+                self.fcu.has_option_case_impl(resolved_inner)
+                    && self.is_c_pointer_like_type_in(resolved_inner, inner_subst, depth + 1)
             }
             TermData::Nominal { decl, args } => {
                 let Some(hdr) = self.fcu.decls.nominals.get(decl.0) else {
@@ -640,15 +785,18 @@ impl<'a> VerifyCtx<'a> {
                             return false;
                         }
                         let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                        let child_subst = BoundSubst {
+                            args: &arg_vec,
+                            parent: active_subst,
+                        };
                         for pair in words.chunks_exact(2) {
                             let raw_ft = TermId(pair[1]);
-                            let ft = match self.fcu.pool.view(raw_ft) {
-                                TermData::Bound { index, .. } => {
-                                    arg_vec.get(index as usize).copied().unwrap_or(raw_ft)
-                                }
-                                _ => raw_ft,
-                            };
-                            if !self.is_valid_foreign_c_abi_type(ft, false, depth + 1) {
+                            if !self.is_valid_foreign_c_abi_type_in(
+                                raw_ft,
+                                Some(&child_subst),
+                                false,
+                                depth + 1,
+                            ) {
                                 return false;
                             }
                         }
@@ -661,10 +809,16 @@ impl<'a> VerifyCtx<'a> {
         }
     }
 
-    fn is_c_pointer_like_type(&self, ty: TermId, depth: usize) -> bool {
+    fn is_c_pointer_like_type_in<'s>(
+        &self,
+        raw_ty: TermId,
+        subst: Option<&'s BoundSubst<'s>>,
+        depth: usize,
+    ) -> bool {
         if depth > 8 {
             return false;
         }
+        let (ty, active_subst) = self.resolve_bound_in(raw_ty, subst);
         match self.fcu.pool.view(ty) {
             TermData::Pointer(_) | TermData::AbiFunction { .. } => true,
             TermData::Primitive(Primitive::Usize) if depth > 0 => true,
@@ -683,14 +837,12 @@ impl<'a> VerifyCtx<'a> {
                     return false;
                 }
                 let raw_ft = TermId(words[1]);
-                let ft = match self.fcu.pool.view(raw_ft) {
-                    TermData::Bound { index, .. } => {
-                        let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
-                        arg_vec.get(index as usize).copied().unwrap_or(raw_ft)
-                    }
-                    _ => raw_ft,
+                let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                let child_subst = BoundSubst {
+                    args: &arg_vec,
+                    parent: active_subst,
                 };
-                self.is_c_pointer_like_type(ft, depth + 1)
+                self.is_c_pointer_like_type_in(raw_ft, Some(&child_subst), depth + 1)
             }
             _ => false,
         }
@@ -1300,7 +1452,7 @@ impl<'a> VerifyCtx<'a> {
                 callee_idx,
                 args,
                 env_args,
-                ..
+                callsite_behavior_idx,
             } => {
                 if (*callee_idx as usize) >= u.callees.len() {
                     self.errors.push(IirVerifyError::InvalidTableIndex {
@@ -1308,6 +1460,16 @@ impl<'a> VerifyCtx<'a> {
                         table: "callees",
                         index: *callee_idx,
                         len: u.callees.len(),
+                    });
+                }
+                if let Some(cs_idx) = *callsite_behavior_idx
+                    && (cs_idx as usize) >= u.callsite_behaviors.len()
+                {
+                    self.errors.push(IirVerifyError::InvalidTableIndex {
+                        inst: id,
+                        table: "callsite_behaviors",
+                        index: cs_idx,
+                        len: u.callsite_behaviors.len(),
                     });
                 }
                 for &a in args {
@@ -1321,9 +1483,19 @@ impl<'a> VerifyCtx<'a> {
                 callee,
                 args,
                 env_args,
-                ..
+                callsite_behavior_idx,
             } => {
                 self.check_inst_ref(id, *callee);
+                if let Some(cs_idx) = *callsite_behavior_idx
+                    && (cs_idx as usize) >= u.callsite_behaviors.len()
+                {
+                    self.errors.push(IirVerifyError::InvalidTableIndex {
+                        inst: id,
+                        table: "callsite_behaviors",
+                        index: cs_idx,
+                        len: u.callsite_behaviors.len(),
+                    });
+                }
                 for &a in args {
                     self.check_inst_ref(id, a);
                 }
@@ -1685,6 +1857,21 @@ impl<'a> VerifyCtx<'a> {
                 self.check_inst_ref(id, *index);
             }
             IirInstView::DropTraitObject { local, .. } => self.check_local(id, *local),
+            IirInstView::StaticAddr(decl) => {
+                if !self
+                    .fcu
+                    .decls
+                    .meta(*decl)
+                    .is_some_and(|m| matches!(m.kind, DeclKind::Static | DeclKind::Const))
+                {
+                    self.errors.push(IirVerifyError::InvalidTableIndex {
+                        inst: id,
+                        table: "statics",
+                        index: decl.0,
+                        len: self.fcu.decls.decl_count() as usize,
+                    });
+                }
+            }
             IirInstView::Unit
             | IirInstView::LitBool(_)
             | IirInstView::LitChar(_)
@@ -1696,7 +1883,6 @@ impl<'a> VerifyCtx<'a> {
             | IirInstView::LitU64(_)
             | IirInstView::LitStr(_)
             | IirInstView::LitSym(_)
-            | IirInstView::StaticAddr(_)
             | IirInstView::VariantUnit { .. }
             | IirInstView::OptionalAbsent
             | IirInstView::AbortOom => {}
@@ -2480,5 +2666,311 @@ mod capturing_tests {
             .expect_err("EffectResume inside Closure in Capturing arm must fail verify_iir_unit");
         let msg2 = &fcu.diags.get(err2).expect("diag").message;
         assert!(msg2.contains("EffectResume"), "unexpected error: {msg2}");
+    }
+
+    #[test]
+    fn verify_rejects_bad_statics_drop_glues_vtables_and_preserves_spans() {
+        use crate::mono::{DropGlueRoot, DynVtableKey, RuntimeEnvShapeId};
+        use body_ir::{AnalUnitId, BodyIrBuilder, FunctionPhase, SourceRange};
+        use fcu::{ExtraSlice, StaticData, ThreadId};
+        use semantic_pool::{Sort, TermKey};
+
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let fn_decl = reg_decl(&fcu, "table_check_fn", DeclKind::Function);
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            fn_decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(10, 40),
+        );
+        let lit = b.emit_lit_u64(7, TypeRef::from_closed(TermId::U32), sp(15, 20));
+        let body = b.finish(lit);
+        let sum = summary_with_flags(&fcu, VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED));
+        let mut pt = fcu.per_thread(tid);
+        let base_unit =
+            lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body.as_ref(), &sum)
+                .expect("baseline unit must verify");
+
+        // 1. Unregistered static decl in `u.statics` is rejected.
+        let mut bad_static = base_unit.clone();
+        bad_static.statics.push(DeclId(9999));
+        let errs = verify_iir_unit(&fcu, &bad_static).expect_err("must reject unregistered static");
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                IirVerifyError::InvalidTableIndex {
+                    table: "statics",
+                    ..
+                }
+            )),
+            "unexpected errors: {errs:?}"
+        );
+
+        // 2. Non-static DeclKind (Function) in `u.statics` is rejected.
+        let mut bad_static_kind = base_unit.clone();
+        bad_static_kind.statics.push(fn_decl);
+        let errs = verify_iir_unit(&fcu, &bad_static_kind)
+            .expect_err("must reject Function decl in statics");
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                IirVerifyError::InvalidTableIndex {
+                    table: "statics",
+                    ..
+                }
+            )),
+            "unexpected errors: {errs:?}"
+        );
+
+        // 3. Static with unresolved Rigid type in `fcu.decls.statics` is rejected.
+        let bad_st_decl = reg_decl(&fcu, "bad_rigid_static", DeclKind::Static);
+        let rigid_ty = fcu.pool.intern_term(
+            tid,
+            &TermKey::Rigid {
+                decl: fn_decl,
+                sort: Sort::Type,
+            },
+        );
+        fcu.decls.statics.publish(
+            bad_st_decl.0,
+            StaticData {
+                ty: rigid_ty,
+                init: TermId::VAL_UNIT,
+                is_mut: false,
+                volatile: false,
+            },
+        );
+        let mut bad_static_ty = base_unit.clone();
+        bad_static_ty.statics.push(bad_st_decl);
+        let errs = verify_iir_unit(&fcu, &bad_static_ty)
+            .expect_err("must reject static with unresolved Rigid ty");
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, IirVerifyError::UnresolvedRigid { location, .. } if location.starts_with("static[0].ty"))),
+            "unexpected errors: {errs:?}"
+        );
+
+        // 4. `drop_glues` entry with unresolved Hole/Rigid is rejected.
+        let hole_ty = fcu.pool.intern_term(
+            tid,
+            &TermKey::Hole {
+                index: 0,
+                sort: Sort::Type,
+            },
+        );
+        let mut bad_dg = base_unit.clone();
+        bad_dg
+            .drop_glues
+            .push(DropGlueRoot::new(hole_ty, RuntimeEnvShapeId::EMPTY));
+        let errs = verify_iir_unit(&fcu, &bad_dg).expect_err("must reject unresolved drop_glue ty");
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, IirVerifyError::UnresolvedHole { location, .. } if location == "drop_glue[0].ty")),
+            "unexpected errors: {errs:?}"
+        );
+
+        // 5. `vtables` entry with non-Trait interface or unresolved subject_ty is rejected.
+        let struct_decl = reg_decl(&fcu, "NotATrait", DeclKind::Struct);
+        let trait_decl = reg_decl(&fcu, "MyTrait", DeclKind::Trait);
+        let mut bad_vt_iface = base_unit.clone();
+        bad_vt_iface.vtables.push(DynVtableKey {
+            interface: struct_decl,
+            interface_args: ExtraSlice::EMPTY,
+            subject_ty: TermId::U32,
+            env_shape: RuntimeEnvShapeId::EMPTY,
+        });
+        let errs = verify_iir_unit(&fcu, &bad_vt_iface)
+            .expect_err("must reject non-Trait interface in vtable");
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                IirVerifyError::InvalidTableIndex {
+                    table: "vtables.interface",
+                    ..
+                }
+            )),
+            "unexpected errors: {errs:?}"
+        );
+
+        let mut bad_vt_subj = base_unit.clone();
+        bad_vt_subj.vtables.push(DynVtableKey {
+            interface: trait_decl,
+            interface_args: ExtraSlice::EMPTY,
+            subject_ty: rigid_ty,
+            env_shape: RuntimeEnvShapeId::EMPTY,
+        });
+        let errs = verify_iir_unit(&fcu, &bad_vt_subj)
+            .expect_err("must reject unresolved Rigid subject_ty in vtable");
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, IirVerifyError::UnresolvedRigid { location, .. } if location == "vtable[0].subject_ty")),
+            "unexpected errors: {errs:?}"
+        );
+
+        // 6. Instruction-anchored error preserves non-dummy SourceSpan in `verify_iir_unit_and_emit`.
+        let mut bad_span_unit = base_unit.clone();
+        bad_span_unit.push_inst(
+            crate::unit::IirOp::Local,
+            999u64,
+            TypeRef::from_closed(TermId::U32),
+            SourceRange::new(123, 145),
+        );
+        let diag_id =
+            verify_iir_unit_and_emit(&fcu, &bad_span_unit).expect_err("must reject invalid local");
+        let diag = fcu.diags.get(diag_id).expect("emitted diag");
+        assert_eq!(diag.span, SourceSpan::new(123, 145));
+    }
+
+    #[test]
+    fn foreign_c_abi_validates_nested_generic_bound_and_i128() {
+        use fcu::{DeclFlags, ExtraSlice, NominalHeaderData, ThreadId};
+        use semantic_pool::{PackedMode, Sort, TermKey};
+
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+
+        // Inner<T> { x: T, y: i128 } (C ABI struct)
+        let inner_decl = fcu.decls.alloc_static_decl(fcu::DeclMeta {
+            name: fcu.pool.intern_sym(tid, "InnerC"),
+            kind: DeclKind::Struct,
+            pkg: fcu::PackageId(0),
+            module: fcu::ModuleId(0),
+            file: FileId(0),
+            boundary: fcu::ContractBoundary::Public,
+            hir_item: 0,
+            flags: DeclFlags::C_ABI | DeclFlags::IS_PUBLIC,
+            parent: fcu::OptDeclId::NONE,
+            stable_hash: fcu::StableDefHash128::from_u128(0xC001_0001),
+        });
+        let bound0 = fcu.pool.intern_term(
+            tid,
+            &TermKey::Bound {
+                depth: 0,
+                index: 0,
+                sort: Sort::Type,
+            },
+        );
+        let f_x = fcu.pool.intern_sym(tid, "x");
+        let f_y = fcu.pool.intern_sym(tid, "y");
+        let inner_fields = fcu
+            .pool
+            .alloc_extra(tid, &[f_x.0, bound0.0, f_y.0, TermId::I128.0]);
+        fcu.decls.nominals.publish(
+            inner_decl.0,
+            NominalHeaderData {
+                kind: DeclKind::Struct,
+                packed_mode: PackedMode::None as u8,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: inner_fields,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: fcu::OptTermId::NONE,
+            },
+        );
+
+        // Outer<T> { nested: InnerC<T>, tag: u32 } (C ABI struct with nested generic field!)
+        let outer_decl = fcu.decls.alloc_static_decl(fcu::DeclMeta {
+            name: fcu.pool.intern_sym(tid, "OuterC"),
+            kind: DeclKind::Struct,
+            pkg: fcu::PackageId(0),
+            module: fcu::ModuleId(0),
+            file: FileId(0),
+            boundary: fcu::ContractBoundary::Public,
+            hir_item: 0,
+            flags: DeclFlags::C_ABI | DeclFlags::IS_PUBLIC,
+            parent: fcu::OptDeclId::NONE,
+            stable_hash: fcu::StableDefHash128::from_u128(0xC001_0002),
+        });
+        let inner_of_b0 = fcu.pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: inner_decl,
+                args: &[bound0],
+            },
+        );
+        let f_nested = fcu.pool.intern_sym(tid, "nested");
+        let f_tag = fcu.pool.intern_sym(tid, "tag");
+        let outer_fields = fcu
+            .pool
+            .alloc_extra(tid, &[f_nested.0, inner_of_b0.0, f_tag.0, TermId::U32.0]);
+        fcu.decls.nominals.publish(
+            outer_decl.0,
+            NominalHeaderData {
+                kind: DeclKind::Struct,
+                packed_mode: PackedMode::None as u8,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: outer_fields,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: fcu::OptTermId::NONE,
+            },
+        );
+
+        let fn_decl = reg_decl(&fcu, "c_nested_fn", DeclKind::Function);
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            fn_decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(0, 20),
+        );
+        let unit_e = b.emit_unit(TypeRef::from_closed(TermId::VOID), sp(0, 2));
+        let body = b.finish(unit_e);
+        let sum = summary_with_flags(&fcu, VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED));
+        let mut pt = fcu.per_thread(tid);
+        let mut unit = lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body.as_ref(), &sum)
+            .expect("base unit");
+        unit.link_attrs.abi = crate::unit::CallConv::C;
+
+        // Valid instantiation: OuterC<f64> (nested Bound(0) -> f64, plus i128 field).
+        let outer_f64 = fcu.pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: outer_decl,
+                args: &[TermId::F64],
+            },
+        );
+        unit.locals.push(crate::unit::IirLocalMeta {
+            ty: TypeRef::from_closed(outer_f64),
+            name: OptSymId::NONE,
+            flags: LocalFlags::PARAM,
+            scope_depth: 0,
+        });
+        unit.params.push(crate::unit::IirParam {
+            local: LocalIdx(0),
+            name: OptSymId::NONE,
+            ty: TypeRef::from_closed(outer_f64),
+            ptr_attrs: crate::unit::PointerParamAttrs::empty(),
+            disposition: crate::unit::AffineParamDisposition::Copy,
+        });
+        verify_iir_unit(&fcu, &unit).expect("OuterC<f64> with nested Bound and i128 must verify");
+
+        // Invalid instantiation: OuterC<str> (str is NOT a C ABI scalar!).
+        let outer_str = fcu.pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: outer_decl,
+                args: &[TermId::STR],
+            },
+        );
+        unit.locals[0].ty = TypeRef::from_closed(outer_str);
+        unit.params[0].ty = TypeRef::from_closed(outer_str);
+        let errs =
+            verify_iir_unit(&fcu, &unit).expect_err("OuterC<str> must fail C ABI verification");
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                IirVerifyError::ErrorEffectAbiContamination { location, .. } if location == "param[0]"
+            )),
+            "unexpected errors: {errs:?}"
+        );
     }
 }
