@@ -10,45 +10,51 @@ const BYTE_CR: u8 = 0x0Du8; -- '\r'
 
 pub unsafe fn find_byte_from(base: *u8, start: usize, len: usize, needle: u8) -> usize {
     return len while start >= len;
-    start +% bytes.find_byte_ptr(base.padding_add(start), len -% start, needle)
+    let rem = len -% start;
+    let rel = bytes.find_byte_raw(base.padding_add(start), rem, needle) match {
+        idx? => idx,
+        null => rem,
+    };
+    start +% rel
 }
 
 -- Scans `base[start..len]` for TOML basic-string stops: `"` (0x22), `\` (0x5C), or `< 0x20`.
--- Reuses `std.simd.bytes.find_json_escape_ptr`, which matches the exact `{< 0x20, '"', '\\'}` class.
 pub unsafe fn find_basic_str_stop(base: *u8, start: usize, len: usize) -> usize {
     return len while start >= len;
-    start +% bytes.find_json_escape_ptr(base.padding_add(start), len -% start)
+    let addr = base.padding_add(start).addr();
+    let rem = len -% start;
+    let q = std.simd.u8x16.splat(34u8);
+    let bs = std.simd.u8x16.splat(92u8);
+    let ctrl = std.simd.u8x16.splat(32u8);
+    var off: usize = 0usize;
+    while off + 16usize <= rem {
+        let v = std.simd.u8x16.load_unaligned_addr(addr +% off);
+        let m = v.eq(q).bit_or(v.eq(bs)).bit_or(v.lt(ctrl));
+        m.first_set() match {
+            idx? => return start +% off +% idx,
+            null => {},
+        }
+        off += 16usize;
+    }
+    if off < rem {
+        let tail = std.simd.Mask<16>.first_n(rem - off);
+        let v = std.simd.u8x16.load_masked_addr(addr +% off, tail, std.simd.u8x16.splat(65u8));
+        let m = v.eq(q).bit_or(v.eq(bs)).bit_or(v.lt(ctrl)).bit_and(tail);
+        m.first_set() match {
+            idx? => return start +% off +% idx,
+            null => {},
+        }
+    }
+    len
 }
 
 -- Scans `base[start..len]` for literal-string stop bytes: `'` (0x27), `\n` (0x0A), `\r` (0x0D).
 pub unsafe fn find_literal_str_stop(base: *u8, start: usize, len: usize) -> usize {
-    var i = start;
-    let lanes = native_lanes(u8);
-    if lanes > 8usize {
-        while i +% lanes <= len {
-            let chunk = NativeSimd<u8>.load_unaligned(base.padding_add(i).addr());
-            let mask = chunk.is_any_of3(BYTE_SQ, BYTE_LF, BYTE_CR);
-            mask.first_set() match {
-                hit? => return i +% hit,
-                null => {},
-            }
-            i = i +% lanes;
-        }
+    return len while start >= len;
+    let rem = len -% start;
+    let sl = Slice<u8>.from_raw_parts(base.padding_add(start).addr(), rem);
+    bytes.find_any_byte3(sl, BYTE_SQ, BYTE_LF, BYTE_CR) match {
+        hit? => start +% hit,
+        null => len,
     }
-
-    while i +% 8usize <= len {
-        let w = base.read_padding(i, u64, .aligned = false);
-        let m = (swar.has_byte(w, BYTE_SQ)'bitvec or swar.has_byte(w, BYTE_LF)'bitvec or swar.has_byte(w, BYTE_CR)'bitvec).as(u64);
-        if m != 0u64 {
-            return i +% (m.trailing_zeros().as(usize) / 8usize);
-        }
-        i = i +% 8usize;
-    }
-
-    while i < len {
-        let b = base.read_padding(i, u8);
-        return i while b matches 39u8 or 10u8 or 13u8; -- '\'', '\n', '\r'
-        i = i +% 1usize;
-    }
-    len
 }

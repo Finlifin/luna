@@ -46,7 +46,7 @@ fn make_repetitive_payload(repeats: usize) -> Vec<u8> {
 
     var out = Vec<u8>.new();
     for i in 0usize..repeats {
-        out.ref.extend_from_str(phrase).unwrap();
+        out.ref.extend_from_str(phrase);
     }
     out
 }

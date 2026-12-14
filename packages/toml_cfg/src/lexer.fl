@@ -470,7 +470,7 @@ where
     if prev_us {
         return error TomlErr.InvalidNumber;
     }
-    let clean_str = unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(clean) }
+    let clean_str = unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(clean) }
     builtin.text.parse_f64(clean_str.ref.as_str())! {
         _ => error TomlErr.InvalidNumber,
     }

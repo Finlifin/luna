@@ -29,10 +29,7 @@ derive Clone, Copy for RawBlock;
 
 impl RawBlock {
     pub pure fn dangling(layout: Layout) -> ?Self {
-        let align = layout.byte_alignment_usize() match {
-            found? => found,
-            null => return null,
-        }
+        let align? = layout.byte_alignment_usize() else { return null; };
         if align == 0 {
             return null;
         }
@@ -85,7 +82,7 @@ pub trait Allocator {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock
     where
         outcomes
-            modify(Self.as(Allocator).alloc_state_view(self))
+            modify(Self.alloc_state_view(self))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
@@ -94,7 +91,7 @@ pub trait Allocator {
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock
     where
         outcomes
-            modify(Self.as(Allocator).alloc_state_view(self))
+            modify(Self.alloc_state_view(self))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
@@ -103,7 +100,7 @@ pub trait Allocator {
     unsafe fn deallocate(*self, block: RawBlock)
     where
         outcomes
-            modify(Self.as(Allocator).alloc_state_view(self))
+            modify(Self.alloc_state_view(self))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
@@ -112,7 +109,7 @@ pub trait Allocator {
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock
     where
         outcomes
-            modify(Self.as(Allocator).alloc_state_view(self))
+            modify(Self.alloc_state_view(self))
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
@@ -153,7 +150,7 @@ pub pure comptime fn DecideAllocErr(quote allocator: lift Type.vars.Any) -> meta
     }
 }
 
-pub fn deliver_alloc(result: !AllocErr T) -> !DecideAllocErr(allocator) T
+pub fn deliver_alloc(result: !AllocErr T) -> &result !DecideAllocErr(allocator) T
 where
     quote allocator: lift Type.vars.Any,
     T: Type,
@@ -192,14 +189,8 @@ fn fallback_allocate(layout: Layout) -> !AllocErr RawBlock {
             null => error AllocErr.InvalidLayout,
         }
     }
-    let size = layout.byte_size_usize() match {
-        s? => s,
-        null => return error AllocErr.InvalidLayout,
-    };
-    let align = layout.byte_alignment_usize() match {
-        a? => a,
-        null => return error AllocErr.InvalidLayout,
-    };
+    let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; };
+    let align? = layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; };
     let addr = unsafe { sys.heap_alloc(size, align) }
     if addr == 0 {
         return error AllocErr.OutOfMemory;
@@ -211,17 +202,11 @@ fn fallback_allocate(layout: Layout) -> !AllocErr RawBlock {
 }
 
 fn fallback_deallocate(block: RawBlock) {
-    let size = block.layout().byte_size_usize() match {
-        s? => s,
-        null => return,
-    };
+    let size? = block.layout().byte_size_usize() else { return; };
     if size == 0 or block.address() == 0 {
         return;
     }
-    let align = block.layout().byte_alignment_usize() match {
-        a? => a,
-        null => return,
-    };
+    let align? = block.layout().byte_alignment_usize() else { return; };
     unsafe {
         sys.heap_dealloc(block.address(), size, align);
     }
@@ -231,14 +216,8 @@ unsafe fn fallback_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr 
     if not valid_usize_layout(new_layout) {
         return error AllocErr.InvalidLayout;
     }
-    let new_size = new_layout.byte_size_usize() match {
-        bytes? => bytes,
-        null => return error AllocErr.InvalidLayout,
-    };
-    let old_size = block.layout().byte_size_usize() match {
-        bytes? => bytes,
-        null => return error AllocErr.InvalidLayout,
-    };
+    let new_size? = new_layout.byte_size_usize() else { return error AllocErr.InvalidLayout; };
+    let old_size? = block.layout().byte_size_usize() else { return error AllocErr.InvalidLayout; };
     if new_size == 0 {
         fallback_deallocate(block);
         return RawBlock.dangling(new_layout) match {

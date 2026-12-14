@@ -117,7 +117,7 @@ where
         }
     }
 
-    unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
+    unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf) }
 }
 
 pub fn number_has_float_syntax(raw: str) -> bool {

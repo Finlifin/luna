@@ -321,6 +321,7 @@ fn eval_has_field<W: PtcQueryWorld + ?Sized>(
                     | NormalFormRole::Array
                     | NormalFormRole::MaybeUninitStorage
                     | NormalFormRole::ManuallyDropStorage
+                    | NormalFormRole::SimdVector
             )
         ) =>
         {
@@ -434,7 +435,8 @@ pub fn eval_not_sized<W: PtcQueryWorld + ?Sized>(
             Some(
                 NormalFormRole::Array
                 | NormalFormRole::MaybeUninitStorage
-                | NormalFormRole::ManuallyDropStorage,
+                | NormalFormRole::ManuallyDropStorage
+                | NormalFormRole::SimdVector,
             ) => {
                 if let Some(&elem) = args.first() {
                     eval_not_sized(world, elem, depth + 1)

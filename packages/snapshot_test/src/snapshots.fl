@@ -143,7 +143,7 @@ impl Snapshot<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     ) -> !DecideAllocErr(alloc) ![IoErr, Utf8Err, SnapshotErr] Self {
         return error SnapshotErr.InvalidPath while path.is_empty() or path.contains("\x{0}");
         let bytes = std.fs.read_str<.A = A, .allocator = alloc>(path)!;
-        let old = String<.A = A, .allocator = alloc>.from_utf8(bytes)!;
+        let old = String<.A = A, .allocator = alloc>.from_utf8_vec(bytes)!;
         Self.compare(old.as_str(), actual, .rules = rules, .max_lines = max_lines)!
     }
 

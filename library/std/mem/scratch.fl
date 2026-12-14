@@ -71,16 +71,10 @@ impl ScratchAllocator {
     fn alloc_bytes_raw(*self, size: usize, align: usize) -> !AllocErr usize {
         let cur = self.cursor.*;
         let mask = align - 1;
-        let rounded = builtin.mem.checked_add_usize(cur, mask) match {
-            v? => v,
-            null => return error AllocErr.OutOfMemory,
-        };
+        let rounded? = builtin.mem.checked_add_usize(cur, mask) else { return error AllocErr.OutOfMemory; };
         let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
         let aligned = builtin.math.bit_and(rounded, inv_mask);
-        let next = builtin.mem.checked_add_usize(aligned, size) match {
-            v? => v,
-            null => return error AllocErr.OutOfMemory,
-        };
+        let next? = builtin.mem.checked_add_usize(aligned, size) else { return error AllocErr.OutOfMemory; };
         if next > self.end.* {
             return error AllocErr.OutOfMemory;
         }
@@ -89,14 +83,8 @@ impl ScratchAllocator {
     }
 
     fn alloc_raw(*self, layout: Layout) -> !AllocErr RawBlock {
-        let size = layout.byte_size_usize() match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
-        let align = layout.byte_alignment_usize() match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
+        let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; };
+        let align? = layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; };
         if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
             return error AllocErr.InvalidLayout;
         }
@@ -123,10 +111,7 @@ impl Allocator for ScratchAllocator {
 
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
         let block = self.alloc_raw(layout)!;
-        let size = layout.byte_size_usize() match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
+        let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; };
         if size > 0 {
             unsafe { builtin.mem.set_bytes(block.address(), 0, size); }
         }
@@ -138,21 +123,12 @@ impl Allocator for ScratchAllocator {
     }
 
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
-        let new_size = new_layout.byte_size_usize() match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
-        let new_align = new_layout.byte_alignment_usize() match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
+        let new_size? = new_layout.byte_size_usize() else { return error AllocErr.InvalidLayout; };
+        let new_align? = new_layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; };
         if new_align == 0 or builtin.math.bit_and(new_align, new_align - 1) != 0 {
             return error AllocErr.InvalidLayout;
         }
-        let old_size = block.layout().byte_size_usize() match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
+        let old_size? = block.layout().byte_size_usize() else { return error AllocErr.InvalidLayout; };
         if new_size == 0 {
             return RawBlock.dangling(new_layout) match {
                 empty? => empty,

@@ -140,9 +140,9 @@ test slot_map_crud_free_list_and_aba_protection {
 
 test slot_map_affine_drop_strings_and_with_ref {
     var sm = SlotMap<String>.new();
-    let s1 = String.from_str("alpha").expect("test allocation");
-    let s2 = String.from_str("beta").expect("test allocation");
-    let s3 = String.from_str("gamma").expect("test allocation");
+    let s1 = String.from_str("alpha");
+    let s2 = String.from_str("beta");
+    let s3 = String.from_str("gamma");
 
     let k1 = sm.insert(s1);
     let k2 = sm.insert(s2);
@@ -159,11 +159,7 @@ test slot_map_affine_drop_strings_and_with_ref {
             .with_ref(
                 k2,
                 |sp| {
-                    sp.push_str("-updated")! {
-                        _ => {
-                            check(false);
-                        },
-                    }
+                    sp.push_str("-updated");
                     sp.len()
                 },
             );
@@ -197,8 +193,8 @@ test secondary_map_dense_ecs_aba_and_prune_dead {
     check(prev3.is_none());
     check(health.len() == 3);
 
-    let n1 = String.from_str("hero").expect("test allocation");
-    let n2 = String.from_str("mage").expect("test allocation");
+    let n1 = String.from_str("hero");
+    let n2 = String.from_str("mage");
     let _ = names.insert(e1, n1);
     let _ = names.insert(e2, n2);
 

@@ -2,6 +2,7 @@ use errors.JsonErr;
 use luts.SCAN_CLASS_LUT;
 use simd;
 use std.prelude.*;
+use simd_json;
 use writer.{find_json_escape_fast, swar_escape_mask}
 
 {-
@@ -360,7 +361,7 @@ impl JsonScanner {
             cur = cur.wrapping_add(1);
         }
         if cur < len {
-            cur = unsafe { simd.bytes.skip_json_ws(base.addr(), cur, len) }
+            cur = unsafe { simd_json.skip_json_ws(base.addr(), cur, len) }
         }
         cur
     }

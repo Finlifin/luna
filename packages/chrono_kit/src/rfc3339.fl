@@ -43,7 +43,7 @@ where
     unsafe {
         vec.ref.write_raw_bytes(stack_buf.as_ptr().addr(), written)!;
     }
-    String<.A = A, .allocator = alloc>.from_utf8(vec)! {
+    String<.A = A, .allocator = alloc>.from_utf8_vec(vec)! {
         _ => error DateTimeErr.FormatFailed,
     }
 }

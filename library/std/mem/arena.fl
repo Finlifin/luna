@@ -16,14 +16,8 @@ use mem.layout.Layout;
 
 ^attrs.compilation.inline_always
 fn layout_parts_usize(layout: Layout) -> ?Tuple<usize, usize> {
-    let size = layout.byte_size_usize() match {
-        value? => value,
-        null => return null,
-    }
-    let align = layout.byte_alignment_usize() match {
-        value? => value,
-        null => return null,
-    }
+    let size? = layout.byte_size_usize() else { return null; };
+    let align? = layout.byte_alignment_usize() else { return null; };
     if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return null;
     }
@@ -33,10 +27,7 @@ fn layout_parts_usize(layout: Layout) -> ?Tuple<usize, usize> {
 ^attrs.compilation.inline_always
 pure fn fast_align_up(addr: usize, align: usize) -> ?usize {
     let mask = align - 1;
-    let rounded = builtin.mem.checked_add_usize(addr, mask) match {
-        v? => v,
-        null => return null,
-    };
+    let rounded? = builtin.mem.checked_add_usize(addr, mask) else { return null; };
     let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
     builtin.math.bit_and(rounded, inv_mask)
 }
@@ -142,18 +133,9 @@ impl FixedBufferAllocator {
             return error AllocErr.OutOfMemory;
         }
         let current = builtin.math.wrapping_add(base, self.offset.*);
-        let aligned = fast_align_up(current, align) match {
-            addr? => addr,
-            null => return error AllocErr.OutOfMemory,
-        }
-        let next_end = builtin.mem.checked_add_usize(aligned, size) match {
-            addr? => addr,
-            null => return error AllocErr.OutOfMemory,
-        }
-        let limit = builtin.mem.checked_add_usize(base, cap) match {
-            addr? => addr,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let aligned? = fast_align_up(current, align) else { return error AllocErr.OutOfMemory; };
+        let next_end? = builtin.mem.checked_add_usize(aligned, size) else { return error AllocErr.OutOfMemory; };
+        let limit? = builtin.mem.checked_add_usize(base, cap) else { return error AllocErr.InvalidLayout; };
         if next_end > limit or next_end < base {
             return error AllocErr.OutOfMemory;
         }
@@ -618,26 +600,14 @@ where
 
     ^attrs.compilation.cold
     fn allocate_chunk(*self, min_payload: usize, align: usize) -> !AllocErr void {
-        let next_chunks = builtin.mem.checked_add_usize(self.raw_chunk_count.*, 1) match {
-            value? => value,
-            null => return error AllocErr.OutOfMemory,
-        }
-        let hdr_layout = Layout.of(ArenaChunkHeader) match {
-            found? => found,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let next_chunks? = builtin.mem.checked_add_usize(self.raw_chunk_count.*, 1) else { return error AllocErr.OutOfMemory; };
+        let hdr_layout? = Layout.of(ArenaChunkHeader) else { return error AllocErr.InvalidLayout; };
         let (hdr_size, _) = layout_parts_usize(hdr_layout) match {
             parts? => parts,
             null => return error AllocErr.InvalidLayout,
         }
-        let hdr_plus_align = builtin.mem.checked_add_usize(hdr_size, align) match {
-            value? => value,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let min_total = builtin.mem.checked_add_usize(hdr_plus_align, min_payload) match {
-            value? => value,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let hdr_plus_align? = builtin.mem.checked_add_usize(hdr_size, align) else { return error AllocErr.InvalidLayout; };
+        let min_total? = builtin.mem.checked_add_usize(hdr_plus_align, min_payload) else { return error AllocErr.InvalidLayout; };
         let planned = self.raw_next_chunk_size.*;
         let raw_chunk_bytes = if min_total > planned {
             min_total
@@ -645,34 +615,22 @@ where
             planned
         };
         -- Ensure chunk_bytes is a multiple of 8 so data_end is always 8-byte aligned
-        let chunk_bytes = fast_align_up(raw_chunk_bytes, 8) match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
-        let chunk_bytes_u64 = builtin.compiler.try_usize_to_u64(chunk_bytes) match {
-            value? => value,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let align_u64 = builtin.compiler.try_usize_to_u64(align) match {
-            value? => value,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let chunk_bytes? = fast_align_up(raw_chunk_bytes, 8) else { return error AllocErr.InvalidLayout; };
+        let chunk_bytes_u64? = builtin.compiler.try_usize_to_u64(chunk_bytes) else { return error AllocErr.InvalidLayout; };
+        let align_u64? = builtin.compiler.try_usize_to_u64(align) else { return error AllocErr.InvalidLayout; };
         let hdr_align_u64 = hdr_layout.byte_alignment();
         let chunk_align = if hdr_align_u64 >= align_u64 {
             hdr_align_u64
         } else {
             align_u64
         }
-        let chunk_layout = Layout.new(chunk_bytes_u64, chunk_align) match {
-            found? => found,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let block = backing.as(Allocator).allocate(chunk_layout)!;
+        let chunk_layout? = Layout.new(chunk_bytes_u64, chunk_align) else { return error AllocErr.InvalidLayout; };
+        let block = backing.allocate(chunk_layout)!;
         let raw_data_start = builtin.mem.checked_add_usize(block.address(), hdr_size) match {
             addr? => addr,
             null => {
                 unsafe {
-                    backing.as(Allocator).deallocate(block);
+                    backing.deallocate(block);
                 }
                 return error AllocErr.InvalidLayout;
             },
@@ -682,7 +640,7 @@ where
                 addr? => addr,
                 null => {
                     unsafe {
-                        backing.as(Allocator).deallocate(block);
+                        backing.deallocate(block);
                     }
                     return error AllocErr.InvalidLayout;
                 },
@@ -694,14 +652,14 @@ where
             addr? => addr,
             null => {
                 unsafe {
-                    backing.as(Allocator).deallocate(block);
+                    backing.deallocate(block);
                 }
                 return error AllocErr.InvalidLayout;
             },
         };
         if data_start > data_end {
             unsafe {
-                backing.as(Allocator).deallocate(block);
+                backing.deallocate(block);
             }
             return error AllocErr.OutOfMemory;
         }
@@ -819,10 +777,7 @@ where
     ^attrs.compilation.inline_always
     fn tail_reclaim(*self, block: RawBlock) {
         let addr = block.address();
-        let size = block.layout().byte_size_usize() match {
-            v? => v,
-            null => return,
-        };
+        let size? = block.layout().byte_size_usize() else { return; };
         if size == 0 or addr == 0 {
             return;
         }
@@ -843,7 +798,7 @@ where
     quote backing: lift *Backing,
 {
     spec fn alloc_state_view(*self) -> MemoryView {
-        union_view(self, Backing.as(Allocator).alloc_state_view(backing))
+        union_view(self, Backing.alloc_state_view(backing))
     }
 
     ^attrs.compilation.inline_always

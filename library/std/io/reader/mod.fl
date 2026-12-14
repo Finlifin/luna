@@ -37,20 +37,14 @@ pub trait Reader {
         if max_bytes == 0 {
             return 0;
         }
-        target.reserve(max_bytes)!;
+        target.try_reserve(max_bytes)!;
         let old_len = target.len();
-        let dst = builtin.mem.checked_add_usize(target.as_addr(), old_len) match {
-            addr? => addr,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let dst? = builtin.mem.checked_add_usize(target.as_addr(), old_len) else { return error AllocErr.InvalidLayout; };
         let n = unsafe { self.read_raw(dst, max_bytes) }!;
         if n > max_bytes {
             return error AllocErr.InvalidLayout;
         }
-        let new_len = builtin.mem.checked_add_usize(old_len, n) match {
-            len? => len,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let new_len? = builtin.mem.checked_add_usize(old_len, n) else { return error AllocErr.InvalidLayout; };
         if n > 0 {
             unsafe {
                 target.set_len(new_len);
@@ -72,7 +66,7 @@ pub trait Reader {
         if count == 0 {
             return;
         }
-        target.reserve(count)!;
+        target.try_reserve(count)!;
         var remaining: usize = count;
         while remaining > 0 {
             let n = self.read_into(target, remaining)!;
@@ -121,8 +115,8 @@ pub trait Reader {
     {
         var tmp = Vec<u8, .A = A, .allocator = a>.new();
         let total = self.read_to_end(tmp.ref)!;
-        let decoded = String<.A = A, .allocator = a>.from_utf8(tmp)!;
-        target.push_string(decoded.ref)!;
+        let decoded = String<.A = A, .allocator = a>.from_utf8_vec(tmp)!;
+        target.try_push_string(decoded.ref)!;
         total
     }
 }
@@ -219,10 +213,7 @@ where
         }
         let avail = data_len - pos;
         let to_copy = if avail < len { avail } else { len }
-        let src = builtin.mem.checked_add_usize(self.data.as_addr(), pos) match {
-            addr? => addr,
-            null => return error IoErr.Os(22),
-        }
+        let src? = builtin.mem.checked_add_usize(self.data.as_addr(), pos) else { return error IoErr.Os(22); };
         builtin.mem.copy_bytes_nonoverlapping(dst, src, to_copy);
         self.pos.* = pos + to_copy;
         to_copy

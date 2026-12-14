@@ -1090,6 +1090,27 @@ fn layout_with_niche_at(
                 }
                 layout_with_niche_at(world, args[0], depth + 1, visiting, fuel)
             }
+            Some(NormalFormRole::SimdVector) => {
+                let Some((elem, len)) = extract_array_nf(world.pool(), &args) else {
+                    return Err(LayoutError::Unresolved(ty));
+                };
+                let elem_l = layout_with_niche_at(world, elem, depth + 1, visiting, fuel)?;
+                let total = elem_l
+                    .layout
+                    .size
+                    .checked_mul(len)
+                    .ok_or(LayoutError::Overflow)?;
+                let align = if total == 0 {
+                    elem_l.layout.align.max(1)
+                } else {
+                    total
+                        .checked_next_power_of_two()
+                        .unwrap_or(64)
+                        .clamp(elem_l.layout.align.max(1), 64)
+                };
+                let size = align_up(total, align)?;
+                Ok(no_niche(TypeLayout { size, align }))
+            }
             _ => Err(LayoutError::Unsupported(ty)),
         },
         TermData::Nominal { decl, .. } => {
@@ -1514,9 +1535,11 @@ fn needs_drop_at(
             args,
         } => match world.normal_form_role(head) {
             Some(NormalFormRole::List) => Err(LayoutError::ComptimeOnly(ty)),
-            Some(NormalFormRole::MaybeUninitStorage | NormalFormRole::ManuallyDropStorage) => {
-                Ok(false)
-            }
+            Some(
+                NormalFormRole::MaybeUninitStorage
+                | NormalFormRole::ManuallyDropStorage
+                | NormalFormRole::SimdVector,
+            ) => Ok(false),
             Some(NormalFormRole::Tuple) => {
                 if let Some(elems) = extract_tuple_nf_elements(world, &args) {
                     for elem in elems {

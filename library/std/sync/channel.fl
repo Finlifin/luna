@@ -1,6 +1,6 @@
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.drop as retire_value;
-use mem.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem.layout.Layout;
 use sync.thread.panic;
 use runtime.task.AsyncCore;
@@ -126,17 +126,11 @@ fn slot_stride() -> ?usize where T {
 }
 
 fn slot_addr_at(base: usize, index: usize) -> usize where T {
-    let stride = slot_stride<T>() match {
-        s? => s,
-        null => return Type.align_of(T),
-    }
+    let stride? = slot_stride<T>() else { return Type.align_of(T); };
     if stride == 0 {
         return Type.align_of(T);
     }
-    let off = builtin.mem.checked_mul_usize(index, stride) match {
-        o? => o,
-        null => return 0,
-    }
+    let off? = builtin.mem.checked_mul_usize(index, stride) else { return 0; };
     builtin.mem.checked_add_usize(base, off) match {
         a? => a,
         null => 0,
@@ -144,10 +138,7 @@ fn slot_addr_at(base: usize, index: usize) -> usize where T {
 }
 
 fn ring_layout(cap: usize) -> ?Layout where T {
-    let count_u64 = builtin.compiler.try_usize_to_u64(cap) match {
-        c? => c,
-        null => return null,
-    }
+    let count_u64? = builtin.compiler.try_usize_to_u64(cap) else { return null; };
     Layout.array(T, count_u64)
 }
 
@@ -160,11 +151,8 @@ where
     if cap == 0 or Type.size_of(T) == 0 {
         return 0;
     }
-    let layout = ring_layout<T>(cap) match {
-        l? => l,
-        null => return error AllocErr.InvalidLayout,
-    }
-    let block = alloc.as(Allocator).allocate(layout)!;
+    let layout? = ring_layout<T>(cap) else { return error AllocErr.InvalidLayout; };
+    let block = alloc.allocate(layout)!;
     block.address()
 }
 
@@ -177,10 +165,7 @@ where
     if cap == 0 or addr == 0 or Type.size_of(T) == 0 {
         return;
     }
-    let layout = ring_layout<T>(cap) match {
-        l? => l,
-        null => return,
-    }
+    let layout? = ring_layout<T>(cap) else { return; };
     unsafe {
         alloc
             .as(Allocator)
@@ -266,10 +251,7 @@ where
             i = i + 1;
         }
         dealloc_ring_buffer<T, A>(alloc, st.buf_addr, st.cap);
-        let layout = Layout.of(MpscShared<T>) match {
-            l? => l,
-            null => return,
-        }
+        let layout? = Layout.of(MpscShared<T>) else { return; };
         unsafe {
             alloc
                 .as(Allocator)
@@ -355,10 +337,10 @@ where
     A: Type,
     requires A :- Allocator,
 {
-    alloc.as(Allocator).allocate(layout)
+    alloc.allocate(layout)
 }
 
-pub fn mpsc_channel() -> !AllocErr Tuple<MpscSender<T, .A = A, .allocator = allocator>, MpscReceiver<T, .A = A, .allocator = allocator>>
+pub fn try_mpsc_channel() -> !AllocErr Tuple<MpscSender<T, .A = A, .allocator = allocator>, MpscReceiver<T, .A = A, .allocator = allocator>>
 where
     T: Type,
     requires T :- Send,
@@ -369,7 +351,18 @@ where
     mpsc_create<T, A, allocator>(0)
 }
 
-pub fn mpsc_sync_channel(
+pub fn mpsc_channel() -> !DecideAllocErr(allocator) Tuple<MpscSender<T, .A = A, .allocator = allocator>, MpscReceiver<T, .A = A, .allocator = allocator>>
+where
+    T: Type,
+    requires T :- Send,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator + Sync,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(mpsc_create<T, A, allocator>(0))
+}
+
+pub fn try_mpsc_sync_channel(
     bound: usize,
 ) -> !AllocErr Tuple<MpscSender<T, .A = A, .allocator = allocator>, MpscReceiver<T, .A = A, .allocator = allocator>>
 where
@@ -383,6 +376,20 @@ where
     mpsc_create<T, A, allocator>(eff_bound)
 }
 
+pub fn mpsc_sync_channel(
+    bound: usize,
+) -> !DecideAllocErr(allocator) Tuple<MpscSender<T, .A = A, .allocator = allocator>, MpscReceiver<T, .A = A, .allocator = allocator>>
+where
+    T: Type,
+    requires T :- Send,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator + Sync,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let eff_bound: usize = if bound == 0 { 1 } else { bound }
+    deliver_alloc<allocator>(mpsc_create<T, A, allocator>(eff_bound))
+}
+
 fn mpsc_grow_ring(alloc: *A, st: *MpscQueueState<T>) -> !AllocErr void
 where
     T: Type,
@@ -390,10 +397,7 @@ where
     requires A :- Allocator,
 {
     let old_cap = st.cap.*;
-    let new_cap = builtin.mem.checked_mul_usize(old_cap, 2) match {
-        c? => c,
-        null => return error AllocErr.InvalidLayout,
-    }
+    let new_cap? = builtin.mem.checked_mul_usize(old_cap, 2) else { return error AllocErr.InvalidLayout; };
     let new_buf = alloc_ring_buffer<T, A>(alloc, new_cap)!;
     let len = st.len.*;
     let head = st.head.*;
@@ -702,10 +706,7 @@ where
             i = i + 1;
         }
         dealloc_ring_buffer<T, A>(alloc, st.buf_addr, st.cap);
-        let layout = Layout.of(MpmcShared<T>) match {
-            l? => l,
-            null => return,
-        }
+        let layout? = Layout.of(MpmcShared<T>) else { return; };
         unsafe {
             alloc
                 .as(Allocator)
@@ -736,7 +737,7 @@ where
     shared_addr: usize,
 }
 
-pub fn mpmc_channel(
+pub fn try_mpmc_channel(
     capacity: usize,
 ) -> !AllocErr Tuple<MpmcSender<T, .A = A, .allocator = allocator>, MpmcReceiver<T, .A = A, .allocator = allocator>>
 where
@@ -1052,10 +1053,7 @@ where
     if prev == 1 {
         let owned = unsafe { builtin.mem.raw_read(OneshotShared<T>, shared_addr) }
         retire_opt(owned.value);
-        let layout = Layout.of(OneshotShared<T>) match {
-            l? => l,
-            null => return,
-        }
+        let layout? = Layout.of(OneshotShared<T>) else { return; };
         unsafe {
             alloc
                 .as(Allocator)
@@ -1086,7 +1084,7 @@ where
     shared_addr: usize,
 }
 
-pub fn oneshot_channel() -> !AllocErr Tuple<OneshotSender<T, .A = A, .allocator = allocator>, OneshotReceiver<T, .A = A, .allocator = allocator>>
+pub fn try_oneshot_channel() -> !AllocErr Tuple<OneshotSender<T, .A = A, .allocator = allocator>, OneshotReceiver<T, .A = A, .allocator = allocator>>
 where
     T: Type,
     requires T :- Send,
@@ -1094,10 +1092,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let layout = Layout.of(OneshotShared<T>) match {
-        l? => l,
-        null => return error AllocErr.InvalidLayout,
-    }
+    let layout? = Layout.of(OneshotShared<T>) else { return error AllocErr.InvalidLayout; };
     let block = alloc_shared_block(allocator, layout)!;
     let shared = OneshotShared<T> {
         state_tag: AtomicUsize.new(0),
@@ -1339,10 +1334,7 @@ where
             i = i + 1;
         }
         dealloc_ring_buffer<BroadcastSlot<T>, A>(alloc, st.buf_addr, st.cap);
-        let layout = Layout.of(BroadcastShared<T>) match {
-            l? => l,
-            null => return,
-        }
+        let layout? = Layout.of(BroadcastShared<T>) else { return; };
         unsafe {
             alloc
                 .as(Allocator)
@@ -1374,7 +1366,7 @@ where
     cursor: u64,
 }
 
-pub fn broadcast_channel(
+pub fn try_broadcast_channel(
     capacity: usize,
 ) -> !AllocErr Tuple<BroadcastSender<T, .A = A, .allocator = allocator>, BroadcastReceiver<T, .A = A, .allocator = allocator>>
 where
@@ -1675,3 +1667,41 @@ where
     requires A :- Allocator + Sync + Send,
     quote alloc: lift *A,
 {}
+
+
+pub fn mpmc_channel(
+    capacity: usize,
+) -> !DecideAllocErr(allocator) Tuple<MpmcSender<T, .A = A, .allocator = allocator>, MpmcReceiver<T, .A = A, .allocator = allocator>>
+where
+    T: Type,
+    requires T :- Send,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator + Sync,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(try_mpmc_channel<T, .A = A, .allocator = allocator>(capacity))
+}
+
+pub fn oneshot_channel() -> !DecideAllocErr(allocator) Tuple<OneshotSender<T, .A = A, .allocator = allocator>, OneshotReceiver<T, .A = A, .allocator = allocator>>
+where
+    T: Type,
+    requires T :- Send,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator + Sync,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(try_oneshot_channel<T, .A = A, .allocator = allocator>())
+}
+
+pub fn broadcast_channel(
+    capacity: usize,
+) -> !DecideAllocErr(allocator) Tuple<BroadcastSender<T, .A = A, .allocator = allocator>, BroadcastReceiver<T, .A = A, .allocator = allocator>>
+where
+    T: Type,
+    requires T :- Send + Clone,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator + Sync,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(try_broadcast_channel<T, .A = A, .allocator = allocator>(capacity))
+}

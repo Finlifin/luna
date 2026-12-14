@@ -117,7 +117,7 @@ impl Ulid {
         }
 
         -- Every appended byte belongs to the ASCII encoding alphabet.
-        unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(raw_chars) }
+        unsafe { String<.A = A, .allocator = allocator>.from_utf8_vec_unchecked(raw_chars) }
     }
 
     pub fn to_string(*self) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>

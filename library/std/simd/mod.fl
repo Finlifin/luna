@@ -1,37 +1,42 @@
-pub use backend.{has_hardware_simd, native_bytes, native_lanes, simd_lane_bytes}
-pub use bytes.{
-    all_ascii_slice,
-    classify_json_64,
-    copy_bytes_short_64,
-    copy_json_clean_prefix,
-    copy_until_json_escape,
-    count_byte_slice,
-    count_json_structure,
-    eq_bytes_slice,
-    find_byte,
-    find_byte_ptr,
-    find_byte_slice,
-    find_json_escape,
-    find_json_escape_mask_16,
-    find_json_escape_mask_32,
-    find_json_escape_mask_64,
-    find_json_escape_ptr,
-    find_json_escape_slice,
-    prefix_xor,
-    scan_int_array_64,
-    skip_json_ws,
-    validate_utf8,
-    validate_utf8_slice,
-    write_escaped_copy_fast,
+pub mod backend;
+pub mod bytes;
+pub mod mask;
+pub mod swar;
+pub mod vec;
+pub mod x86;
+
+pub use backend.{
+    has_avx2,
+    has_avx512bw,
+    has_avx512f,
+    has_bmi1,
+    has_bmi2,
+    has_neon,
+    has_pclmulqdq,
+    has_sse2,
+    has_sse4_2,
+    has_ssse3,
+    native_lanes,
+    native_vector_bytes,
 }
-pub use mask.{Mask, MaskLaneIndex, mask16, mask2, mask32, mask4, mask64, mask8}
+pub use bytes.{
+    all_ascii,
+    copy_bytes_short_64,
+    count_byte,
+    eq_bytes,
+    eq_bytes_raw,
+    find_any_byte2,
+    find_any_byte3,
+    find_byte,
+    find_byte_raw,
+    prefix_xor,
+    validate_utf8,
+}
+pub use mask.{Mask, blsi64_fast, blsr64_fast, clz64_usize, ctz64_usize}
 pub use vec.{
-    NativeMask,
     NativeSimd,
     Simd,
-    SimdSelector,
     f32x16,
-    f32x2,
     f32x4,
     f32x8,
     f64x2,
@@ -39,10 +44,8 @@ pub use vec.{
     f64x8,
     i16x16,
     i16x32,
-    i16x4,
     i16x8,
     i32x16,
-    i32x2,
     i32x4,
     i32x8,
     i64x2,
@@ -51,13 +54,10 @@ pub use vec.{
     i8x16,
     i8x32,
     i8x64,
-    i8x8,
     u16x16,
     u16x32,
-    u16x4,
     u16x8,
     u32x16,
-    u32x2,
     u32x4,
     u32x8,
     u64x2,
@@ -66,11 +66,4 @@ pub use vec.{
     u8x16,
     u8x32,
     u8x64,
-    u8x8,
 }
-
-pub mod x86;
-
-pub mod swar;
-
-pub mod bytes;

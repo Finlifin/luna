@@ -13,6 +13,7 @@ pub use dom.{JsonBorrowedDoc, JsonDoc, JsonEntry, JsonNode, JsonNodeId, JsonSpan
 pub use errors.JsonErr;
 pub use reader.{JsonCursorAlloc, JsonRawReader, RawKeySpan}
 pub use scanner.{JsonScanner, JsonToken, JsonTokenKind, JsonTokenSpan, is_json_ws, on_json_token, scan_json_stream}
+pub mod simd_json;
 pub use serialization.{
     ComptimeSchemaFieldOps,
     Deserialize,

@@ -1056,7 +1056,7 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                 .map(|m| fcu.pool.sym_str(m.name))
                 .unwrap_or("");
             match head_name {
-                "ManuallyDropStorage" | "MaybeUninitStorage" => false,
+                "ManuallyDropStorage" | "MaybeUninitStorage" | "SimdStorage" => false,
                 "Array" => {
                     let len = args
                         .get(1)

@@ -1,80 +1,199 @@
 {-
-    Target-independent SIMD architecture queries and LLVM lowering seam for
-    `std.simd`.
+    Compiler SIMD vector storage (`SimdStorage<T, N>`) and portable LLVM `<N x T>`
+    host intrinsics (`LlvmSimd`), plus compile-time lane validation and target
+    capability queries.
 
-    DIRECT-TO-LLVM ROADMAP (see `issues/0006-std-simd-llvm-and-bitvec-compiler-support.md`):
-    Once the compiler backend lands first-class LLVM vector lowering (`Ty::Vector` /
-    `SimdStorage<T, N>` -> `<N x T>`) and portable `host-intrinsic.simd_*` operations
-    (`LlvmSimd.*'intrinsic`), this module switches its internal lowering calls 1-to-1
-    to portable LLVM vector IR (`add <N x T>`, `icmp`/`fcmp` -> `bitcast <N x i1>`,
-    `select <N x i1>`, `shufflevector`, `@llvm.masked.load`/`store`,
-    `@llvm.vector.reduce.*`, `@llvm.uadd.sat`/`fma`/`abs`/`min`/`max`) with zero
-    public API changes across `std.simd`.
-
-    Today, this seam already lowers hot vector shapes directly to LLVM vector IR via
-    `std.asm.X86.*'intrinsic` (which emit `<16 x i8>`, `<32 x i8>`, `<64 x i8>`,
-    `<4 x i32>`, `<8 x i32>`, `<16 x i32>`, `<2 x double>`, `<4 x double>`,
-    `<8 x double>`) and falls back to LLVM-autovectorizable scalar loops for other
-    element types/targets.
+    `SimdStorage<T, N>` lowers directly to an LLVM `<N x T>` SSA vector with
+    natural power-of-two ABI alignment (up to 64 bytes). User code interacts with
+    `Simd<T, N>` and `Mask<N>` rather than touching `SimdStorage` directly.
 -}
-use simd.x86;
+pub const SimdStorage: pure comptime fn<T: Type, N: usize> -> Type = .SimdStorage'builtin;
 
-{- Returns whether the current compile target exposes hardware SIMD registers. -}
-pub pure comptime fn has_hardware_simd() -> bool {
-    x86.has_sse2()
-        or build.target.is_arch(.aarch64)
-        or build.target.has_feature(.neon)
-        or build.target.has_feature(.simd128)
+impl Clone for SimdStorage<T, N> where T :- Copy, N: usize {
+    fn clone(*self) -> Self = self.*;
 }
 
-{-
-    Preferred native hardware SIMD vector width in bytes for the current
-    compilation target:
-    - 64 bytes on x86-64 AVX-512BW / AVX-512F
-    - 32 bytes on x86-64 AVX2
-    - 16 bytes on x86-64 SSE2, AArch64 NEON, or WebAssembly SIMD128
-    - 8 bytes fallback (SWAR-width portable vector)
--}
-pub pure comptime fn native_bytes() -> usize {
+impl Copy for SimdStorage<T, N> where T :- Copy, N: usize {}
+
+pub enum LlvmSimd {
+    simd_load_unaligned,
+    simd_load_aligned,
+    simd_store_unaligned,
+    simd_store_aligned,
+    simd_masked_load,
+    simd_masked_store,
+    simd_splat,
+    simd_extract,
+    simd_insert,
+    simd_bitcast,
+    simd_cast,
+    simd_add,
+    simd_sub,
+    simd_mul,
+    simd_div,
+    simd_rem,
+    simd_neg,
+    simd_abs,
+    simd_min,
+    simd_max,
+    simd_sat_add,
+    simd_sat_sub,
+    simd_fma,
+    simd_sqrt,
+    simd_floor,
+    simd_ceil,
+    simd_trunc,
+    simd_round,
+    simd_and,
+    simd_or,
+    simd_xor,
+    simd_not,
+    simd_andnot,
+    simd_shl,
+    simd_shr,
+    simd_rotl,
+    simd_rotr,
+    simd_ctpop,
+    simd_ctlz,
+    simd_cttz,
+    simd_bswap,
+    simd_eq,
+    simd_ne,
+    simd_lt,
+    simd_le,
+    simd_gt,
+    simd_ge,
+    simd_select,
+    simd_msb_mask,
+    simd_reduce_add,
+    simd_reduce_mul,
+    simd_reduce_min,
+    simd_reduce_max,
+    simd_reduce_and,
+    simd_reduce_or,
+    simd_reduce_xor,
+    simd_swizzle_dyn,
+    simd_reverse,
+    simd_interleave_lo,
+    simd_interleave_hi,
+}
+
+-- ── Compile-Time Lane & Width Validation ────────────────────────────────────
+pub pure comptime fn is_int_lane(T: Type) -> bool {
+    T == u8 or T == i8 or T == u16 or T == i16 or T == u32 or T == i32 or T == u64 or T == i64
+}
+
+pub pure comptime fn is_signed_int_lane(T: Type) -> bool {
+    T == i8 or T == i16 or T == i32 or T == i64
+}
+
+pub pure comptime fn is_unsigned_int_lane(T: Type) -> bool {
+    T == u8 or T == u16 or T == u32 or T == u64
+}
+
+pub pure comptime fn is_float_lane(T: Type) -> bool {
+    T == f32 or T == f64
+}
+
+pub pure comptime fn is_simd_lane(T: Type) -> bool {
+    is_int_lane(T) or is_float_lane(T)
+}
+
+pub pure comptime fn lane_bytes(T: Type) -> usize {
     when {
-        x86.has_avx512bw() => 64usize,
-        x86.has_avx2() => 32usize,
-        x86.has_sse2() => 16usize,
-        build.target.is_arch(.aarch64) => 16usize,
-        build.target.has_feature(.simd128) => 16usize,
-        else => 8usize,
-    }
-}
-
-{-
-    Preferred native SIMD lane count for element type `T` on the current target
-    (e.g. on AVX2: `native_lanes(u8) == 32`, `native_lanes(i32) == 8`,
-    `native_lanes(f64) == 4`). Always at least 1.
--}
-pub pure comptime fn native_lanes(comptime T: Type) -> usize {
-    let elem = Type.size_of(T);
-    if elem == 0usize {
-        1usize
-    } else {
-        var rem = native_bytes();
-        var n = 0usize;
-        while rem >= elem {
-            rem = rem - elem;
-            n = n + 1usize;
-        }
-        if n == 0usize { 1usize } else { n }
-    }
-}
-
-{-
-    Returns the compile-time active byte-scanning SIMD width:
-    64 for AVX-512BW, 32 for AVX2, 16 for SSE2/NEON/SIMD128, 1 for scalar.
--}
-pub pure comptime fn simd_lane_bytes() -> usize {
-    when {
-        x86.has_avx512bw() => 64usize,
-        x86.has_avx2() => 32usize,
-        x86.has_sse2() => 16usize,
+        T == u8 or T == i8 => 1usize,
+        T == u16 or T == i16 => 2usize,
+        T == u32 or T == i32 or T == f32 => 4usize,
+        T == u64 or T == i64 or T == f64 => 8usize,
         else => 1usize,
+    }
+}
+
+pub pure comptime fn is_valid_lane_count(N: usize) -> bool {
+    N == 2usize or N == 4usize or N == 8usize or N == 16usize or N == 32usize or N == 64usize
+}
+
+pub pure fn zero_lane(comptime T: Type) -> T {
+    inline when {
+        T == u8 => 0u8,
+        T == i8 => 0i8,
+        T == u16 => 0u16,
+        T == i16 => 0i16,
+        T == u32 => 0u32,
+        T == i32 => 0i32,
+        T == u64 => 0u64,
+        T == i64 => 0i64,
+        T == f32 => 0.0f32,
+        T == f64 => 0.0f64,
+        else => 0u8.as(T),
+    }
+}
+
+-- ── Compile-Time Target ISA Feature Queries ─────────────────────────────────
+pub pure comptime fn has_sse2() -> bool {
+    build.target.is_arch(.x86_64) and build.target.has_feature(.sse2)
+}
+
+pub pure comptime fn has_ssse3() -> bool {
+    has_sse2() and build.target.has_feature(.ssse3)
+}
+
+pub pure comptime fn has_sse4_2() -> bool {
+    has_ssse3() and build.target.has_feature(.sse4_2)
+}
+
+pub pure comptime fn has_avx2() -> bool {
+    build.target.is_arch(.x86_64) and build.target.has_feature(.avx2)
+}
+
+pub pure comptime fn has_avx512f() -> bool {
+    build.target.is_arch(.x86_64) and build.target.has_feature(.avx512f)
+}
+
+pub pure comptime fn has_avx512bw() -> bool {
+    has_avx512f() and build.target.has_feature(.avx512bw)
+}
+
+pub pure comptime fn has_bmi1() -> bool {
+    build.target.is_arch(.x86_64) and build.target.has_feature(.bmi1)
+}
+
+pub pure comptime fn has_bmi2() -> bool {
+    build.target.is_arch(.x86_64) and build.target.has_feature(.bmi2)
+}
+
+pub pure comptime fn has_pclmulqdq() -> bool {
+    has_sse2() and build.target.has_feature(.pclmulqdq)
+}
+
+pub pure comptime fn has_neon() -> bool {
+    build.target.is_arch(.aarch64)
+}
+
+pub pure comptime fn native_vector_bytes() -> usize {
+    when {
+        has_avx512bw() => 64usize,
+        has_avx2() => 32usize,
+        has_sse2() or has_neon() => 16usize,
+        else => 16usize,
+    }
+}
+
+pub pure comptime fn native_lanes(T: Type) -> usize {
+    let bytes = native_vector_bytes();
+    let eb = lane_bytes(T);
+    when {
+        bytes == 64usize and eb == 1usize => 64usize,
+        bytes == 64usize and eb == 2usize => 32usize,
+        bytes == 64usize and eb == 4usize => 16usize,
+        bytes == 64usize and eb == 8usize => 8usize,
+        bytes == 32usize and eb == 1usize => 32usize,
+        bytes == 32usize and eb == 2usize => 16usize,
+        bytes == 32usize and eb == 4usize => 8usize,
+        bytes == 32usize and eb == 8usize => 4usize,
+        eb == 1usize => 16usize,
+        eb == 2usize => 8usize,
+        eb == 4usize => 4usize,
+        else => 2usize,
     }
 }

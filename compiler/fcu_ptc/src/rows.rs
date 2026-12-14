@@ -97,6 +97,7 @@ pub fn is_closed_non_error_class<W: PtcQueryWorld + ?Sized>(
                                 | NormalFormRole::Array
                                 | NormalFormRole::MaybeUninitStorage
                                 | NormalFormRole::ManuallyDropStorage
+                                | NormalFormRole::SimdVector
                                 | NormalFormRole::Other
                         )
                     ) {

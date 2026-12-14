@@ -704,7 +704,7 @@ fn build_ascii_str(n: usize) -> String {
         c = if c == 25u8 { 0u8 } else { c.wrapping_add(1u8) }
         i = i.wrapping_add(1usize);
     }
-    unsafe { String.from_utf8_unchecked(buf) }
+    unsafe { String.from_utf8_vec_unchecked(buf) }
 }
 
 fn verify_string_all_engines(expected: str, expect_clean: bool) {

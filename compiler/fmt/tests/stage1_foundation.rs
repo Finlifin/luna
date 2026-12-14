@@ -277,7 +277,12 @@ fn exact_token_bounds_and_outer_parens_recover_transparent_syntax() {
 
     // Find `*` operator token at depth 0 between lhs and rhs.
     let star_tok = parsed
-        .find_depth_zero_token(mul_f, mul_l, |k| k == lex::TokenKind::SeparatedStar(lex::OpPostfix::EMPTY), true)
+        .find_depth_zero_token(
+            mul_f,
+            mul_l,
+            |k| k == lex::TokenKind::SeparatedStar(lex::OpPostfix::EMPTY),
+            true,
+        )
         .unwrap();
     let (lhs_parens, _, _) = parsed.count_outer_parens(lhs_add, mul_f, star_tok - 1);
     let (rhs_parens, _, _) = parsed.count_outer_parens(rhs_three, star_tok + 1, mul_l);
@@ -532,4 +537,34 @@ fn f(x: u8) -> u8 {
         "must not accumulate extra blank lines:\n{}",
         pass1.formatted
     );
+}
+
+#[test]
+fn formats_postfix_binary_operators_without_verify_recursion() {
+    let src = "\
+use attrs.compilation.inline_always;
+use builtin.math;
+
+const ONES_64: u64 = 0x0101_0101_0101_0101u64;
+const HIGHS_64: u64 = 0x8080_8080_8080_8080u64;
+
+^inline_always
+pub pure fn splat_u8_u64(b: u8) -> u64 = b.as(u64) *% ONES_64;
+
+^inline_always
+pub pure fn has_zero_byte(w: u64) -> u64 {
+    let sub = (w -% ONES_64)'bitvec;
+    let inv = not w'bitvec;
+    (sub and inv and HIGHS_64'bitvec).as(u64)
+}
+
+pub pure fn mix(a: u64, b: u64) -> u64 {
+    (a +% b) *% (a -% b)
+}
+";
+    let cfg = FormatConfig::default();
+    let pass1 = fmt::format_source(src, "postfix_ops.fl", &cfg, false).expect("pass 1");
+    let pass2 =
+        fmt::format_source(&pass1.formatted, "postfix_ops.fl", &cfg, false).expect("pass 2");
+    assert_eq!(pass1.formatted, pass2.formatted);
 }

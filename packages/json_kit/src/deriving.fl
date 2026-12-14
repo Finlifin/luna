@@ -749,6 +749,7 @@ pub fn batch_key_p3(p: *u8, e: *u8, word0: u64, word1: u64, word2: u64, mask2: u
     unsafe { p.padding_add(total_sz) }
 }
 
+^inline_always
 pub fn batch_decode_val(p: *u8, e: *u8, out: *T) -> &p ?*u8
 where
     T: Type,
@@ -2019,6 +2020,82 @@ pub derive fn from_json for Deserialize<.json> {
 
                 let next_depth = depth.wrapping_add(1usize);
                 let untagged_start = reader.position();
+                inline if repr == .external {
+                    let ep = reader.position();
+                    let ee = reader.end_ptr();
+                    let erem = unsafe { ee.byte_diff(ep) }
+                    if erem >= 2usize {
+                        let b0 = unsafe { ep.* }
+                        if b0 == 34u8 and erem >= 9usize {
+                            inline for v in 0..variant_field_types.len() {
+                                const variant_index: usize = v.as(usize);
+                                const v_fc = variant_field_types[v].len();
+                                inline if v_fc == 0 {
+                                    const v_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
+                                    const v_qlen: u64 = v_wire.byte_length() + 2u64;
+                                    inline if v_qlen <= 8u64 {
+                                        const v_raw_len: u64 = pack_raw_str_len(v_wire);
+                                        const v_w0: u64 = pack_raw_str_word(v_wire, 0);
+                                        const v_m0: u64 = pack_baked_key_mask(v_raw_len, 0);
+                                        const v_sz: usize = v_qlen.as(usize);
+                                        if
+                                            unsafe { ep.padding_add(v_sz.wrapping_sub(1usize)).* } == 34u8
+                                                and (unsafe { ep.padding_add(1usize).read_padding(0, u64, .aligned = false) }'bitvec and v_m0'bitvec).as(u64) == v_w0
+                                        {
+                                            reader.set_position(unsafe { ep.padding_add(v_sz) });
+                                            deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                            return meta.enums.construct_enum(Self, variant_index, ());
+                                        }
+                                    }
+                                }
+                            }
+                        } else if b0 == 123u8 and erem >= 16usize and depth < max_depth {
+                            inline for v in 0..variant_field_types.len() {
+                                const variant_index: usize = v.as(usize);
+                                const v_fc = variant_field_types[v].len();
+                                const v_sh: Symbol = variant_shapes[v];
+                                inline if v_sh == .tuple and v_fc == 1 {
+                                    const v_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
+                                    const klen_u64: u64 = baked_key_len(v_wire, 123u8);
+                                    const nwords_int: Integer = baked_key_word_count(klen_u64);
+                                    inline if nwords_int <= 2 {
+                                        const w0: u64 = pack_baked_key_word(v_wire, 123u8, 0);
+                                        let kp = inline when {
+                                            klen_u64 == 8 => batch_key_p1_exact(ep, ee, w0),
+                                            nwords_int == 1 => {
+                                                const m0: u64 = pack_baked_key_mask(klen_u64, 0);
+                                                batch_key_p1(ep, ee, w0, m0, klen_u64.as(usize))
+                                            },
+                                            else => {
+                                                const w1: u64 = pack_baked_key_word(v_wire, 123u8, 1);
+                                                const m1: u64 = pack_baked_key_mask(klen_u64, 1);
+                                                batch_key_p2(ep, ee, w0, w1, m1, klen_u64.as(usize))
+                                            },
+                                        }
+                                        kp match {
+                                            kp_p? => {
+                                                const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, 0usize);
+                                                var slot = unsafe { builtin.mem.MaybeUninit<FieldType>.uninit() }
+                                                batch_decode_val(kp_p, ee, unsafe { slot.as_mut_ptr() }) match {
+                                                    np? => {
+                                                        if unsafe { ee.byte_diff(np) } > 0usize and unsafe { np.* } == 125u8 {
+                                                            reader.set_position(unsafe { np.padding_add(1usize) });
+                                                            deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                                            return meta.enums.construct_enum(Self, variant_index, (unsafe { slot.assume_init() },));
+                                                        }
+                                                        unsafe { builtin.mem.drop_in_place(slot.as_mut_ptr()); }
+                                                    },
+                                                    null => {},
+                                                }
+                                            },
+                                            null => {},
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 inline if repr is do {
                     .adjacent => return error DeserializeErr.DepthLimitExceeded while depth >= max_depth,
                     .internal => return error DeserializeErr.DepthLimitExceeded while depth >= max_depth,

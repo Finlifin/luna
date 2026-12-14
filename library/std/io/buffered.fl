@@ -5,7 +5,7 @@ use collections.vec.Vec;
 use io.reader.Reader;
 use io.scan.find_byte_fast;
 use io.writer.Write;
-use mem.allocator.{AllocErr, Allocator, DefaultAllocator}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use string.string.{String, Utf8Err}
 
 {-
@@ -35,22 +35,30 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(inner: R) -> !AllocErr Self {
-        BufReader<R, .A = A, .allocator = alloc>.with_capacity(8192, inner)
+    pub fn try_new(inner: R) -> !AllocErr Self {
+        Self.try_with_capacity(8192usize, inner)
     }
 
-    pub fn with_capacity(capacity: usize, inner: R) -> !AllocErr Self {
-        let cap: usize = if capacity == 0 { 1 } else { capacity }
-        let buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(cap)!;
+    pub fn new(inner: R) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(inner))
+    }
+
+    pub fn try_with_capacity(capacity: usize, inner: R) -> !AllocErr Self {
+        let cap: usize = if capacity == 0usize { 1usize } else { capacity };
+        let buf = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
         if builtin.mem.checked_add_usize(buf.as_addr(), cap).is_none() {
             return error AllocErr.InvalidLayout;
         }
         BufReader<R, .A = A, .allocator = alloc> {
             inner: inner,
             buf: buf,
-            pos: 0,
+            pos: 0usize,
             cap: cap,
         }
+    }
+
+    pub fn with_capacity(capacity: usize, inner: R) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_with_capacity(capacity, inner))
     }
 
     pub fn capacity(*self) -> usize {
@@ -195,17 +203,11 @@ where
             let rel = unsafe { find_byte_fast(src, rem, delim) };
             let found = rel < rem;
             let chunk_len: usize = if found { rel + 1 } else { rem };
-            let next_total = builtin.mem.checked_add_usize(total, chunk_len) match {
-                v? => v,
-                null => return error AllocErr.InvalidLayout,
-            };
+            let next_total? = builtin.mem.checked_add_usize(total, chunk_len) else { return error AllocErr.InvalidLayout; };
             if chunk_len > 0 {
-                out.reserve(chunk_len)!;
+                out.try_reserve(chunk_len)!;
                 let old_len = out.len();
-                let next_out_len = builtin.mem.checked_add_usize(old_len, chunk_len) match {
-                    v? => v,
-                    null => return error AllocErr.InvalidLayout,
-                };
+                let next_out_len? = builtin.mem.checked_add_usize(old_len, chunk_len) else { return error AllocErr.InvalidLayout; };
                 let dst = builtin.math.wrapping_add(out.as_addr(), old_len);
                 unsafe {
                     builtin.mem.copy_bytes_nonoverlapping(dst, src, chunk_len);
@@ -235,8 +237,8 @@ where
         if total == 0 {
             return 0;
         }
-        let line = String<.A = B, .allocator = b>.from_utf8(tmp)!;
-        out.push_string(line.ref)!;
+        let line = String<.A = B, .allocator = b>.from_utf8_vec(tmp)!;
+        out.try_push_string(line.ref)!;
         total
     }
 }
@@ -348,13 +350,17 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(inner: W) -> !AllocErr Self {
-        BufWriter<W, .A = A, .allocator = alloc>.with_capacity(8192, inner)
+    pub fn try_new(inner: W) -> !AllocErr Self {
+        Self.try_with_capacity(8192usize, inner)
     }
 
-    pub fn with_capacity(capacity: usize, inner: W) -> !AllocErr Self {
-        let cap: usize = if capacity == 0 { 1 } else { capacity }
-        let buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(cap)!;
+    pub fn new(inner: W) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(inner))
+    }
+
+    pub fn try_with_capacity(capacity: usize, inner: W) -> !AllocErr Self {
+        let cap: usize = if capacity == 0usize { 1usize } else { capacity };
+        let buf = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
         if builtin.mem.checked_add_usize(buf.as_addr(), cap).is_none() {
             return error AllocErr.InvalidLayout;
         }
@@ -363,6 +369,10 @@ where
             buf: buf,
             cap: cap,
         }
+    }
+
+    pub fn with_capacity(capacity: usize, inner: W) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_with_capacity(capacity, inner))
     }
 
     pub fn capacity(*self) -> usize {
@@ -505,17 +515,11 @@ where
             return self.inner.as(Write).write_raw(src, len);
         }
         let after_len = self.buf.len();
-        let new_len = builtin.mem.checked_add_usize(after_len, len) match {
-            v? => v,
-            null => return self.inner.as(Write).write_raw(src, len),
-        }
+        let new_len? = builtin.mem.checked_add_usize(after_len, len) else { return self.inner.as(Write).write_raw(src, len); };
         if new_len > cap {
             return self.inner.as(Write).write_raw(src, len);
         }
-        let dst = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) match {
-            addr? => addr,
-            null => return self.inner.as(Write).write_raw(src, len),
-        }
+        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) else { return self.inner.as(Write).write_raw(src, len); };
         builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
         self.buf.set_len(new_len);
         len
@@ -534,17 +538,11 @@ where
             return self.inner.as(Write).write_all_raw(src, len);
         }
         let after_len = self.buf.len();
-        let new_len = builtin.mem.checked_add_usize(after_len, len) match {
-            v? => v,
-            null => return self.inner.as(Write).write_all_raw(src, len),
-        }
+        let new_len? = builtin.mem.checked_add_usize(after_len, len) else { return self.inner.as(Write).write_all_raw(src, len); };
         if new_len > cap {
             return self.inner.as(Write).write_all_raw(src, len);
         }
-        let dst = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) match {
-            addr? => addr,
-            null => return self.inner.as(Write).write_all_raw(src, len),
-        }
+        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) else { return self.inner.as(Write).write_all_raw(src, len); };
         builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
         self.buf.set_len(new_len);
     }

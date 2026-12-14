@@ -17,6 +17,7 @@ use reader.{JsonCursorAlloc, JsonRawReader, skip_ws_ptr}
 use scanner.JsonScanner;
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use simd;
+use simd_json;
 use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
@@ -159,8 +160,19 @@ where
         decode_custom_deserialize_fallback(T, reader, saved_pos, depth, max_depth)
     }
 
-    fn try_decode_inline(_p: *u8, _e: *u8, _out: *Self) -> &_p ?*u8 {
-        null
+    fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8 {
+        let rem_len = unsafe { e.byte_diff(p) }
+        return null while rem_len < 2usize;
+        let rem_slice = unsafe { Slice<u8>.from_raw_parts(p.addr(), rem_len) }
+        var cursor = JsonCursorAlloc.new_batch(p, 0usize, 16usize, null, 0usize);
+        let val = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>(rem_slice)! {
+            _ => return null,
+        }
+        return null while not cursor.consumed;
+        unsafe {
+            out.write_ptr(val);
+        }
+        cursor.pos
     }
 }
 
@@ -550,17 +562,30 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if unsafe { e.byte_diff(p) } < 65usize or unsafe { p.* } != 34u8 {
+    let avail = unsafe { e.byte_diff(p) }
+    if avail < 65usize or unsafe { p.* } != 34u8 {
         return null;
     }
     let start = unsafe { p.padding_add(1usize) }
-    let m64 = unsafe { simd.bytes.find_json_escape_mask_64(start.addr()) }
-    return null while m64 == 0u64;
-    let len: usize = inline if simd.x86.has_bmi1() {
-        unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
-    } else {
-        m64.trailing_zeros().as(usize)
+    let body_avail = avail.wrapping_sub(1usize);
+    var cur_off: usize = 0usize;
+    var len: usize = 0usize;
+    var found = false;
+    while cur_off + 64usize <= body_avail {
+        let m64 = unsafe { simd_json.find_json_escape_mask_64(start.padding_add(cur_off).addr()) }
+        if m64 != 0u64 {
+            let tz: usize = inline if simd.x86.has_bmi1() {
+                unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
+            } else {
+                m64.trailing_zeros().as(usize)
+            }
+            len = cur_off.wrapping_add(tz);
+            found = true;
+            break;
+        }
+        cur_off = cur_off.wrapping_add(64usize);
     }
+    return null while not found;
     let hit = unsafe { start.padding_add(len) }
     if unsafe { hit.* } != 34u8 {
         return null;
@@ -572,7 +597,7 @@ where
         }
         return next_p;
     }
-    var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(len) match {
+    var buf = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(len) match {
         v! => v,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -583,9 +608,13 @@ where
         },
     }
     unsafe {
-        simd.bytes.copy_bytes_short_64(buf.as_ptr().addr(), start.addr(), len);
+        if len <= 64usize {
+            simd.bytes.copy_bytes_short_64(buf.as_ptr().addr(), start.addr(), len);
+        } else {
+            builtin.mem.copy_bytes_nonoverlapping(buf.as_ptr().addr(), start.addr(), len);
+        }
         buf.set_len(len);
-        out.write_ptr(String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf));
+        out.write_ptr(String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf));
     }
     next_p
 }
@@ -615,7 +644,7 @@ where
         return null;
     }
     let start = unsafe { p.padding_add(1usize) }
-    let m64 = unsafe { simd.bytes.find_json_escape_mask_64(start.addr()) }
+    let m64 = unsafe { simd_json.find_json_escape_mask_64(start.addr()) }
     return null while m64 == 0u64;
     let tz: usize = inline if simd.x86.has_bmi1() {
         unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
@@ -1255,7 +1284,7 @@ where
     inline if simd.x86.has_avx512bw() {
         var m_delim: u64 = 0u64;
         var m_minus: u64 = 0u64;
-        let scan = unsafe { simd.bytes.scan_int_array_64(base.addr(), m_delim.ref, m_minus.ref) }
+        let scan = unsafe { simd_json.scan_int_array_64(base.addr(), m_delim.ref, m_minus.ref) }
         return null while scan == 0u64 or (not signed and m_minus != 0u64);
         if scan == 0x8000000000000000u64 {
             unsafe {
@@ -1906,7 +1935,7 @@ where
 
     -- Sound: `JsonEncode` exclusively emits valid ASCII structural tokens, ASCII numbers,
     -- and UTF-8 bytes copied from valid `str`/`String`/`char` inputs.
-    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
+    unsafe { String<.A = A, .allocator = allocator>.from_utf8_vec_unchecked(buf) }
 }
 
 pub fn from_json_str(comptime T: Type, input: str, .max_depth: usize = 64usize) -> &input !DeserializeErr T

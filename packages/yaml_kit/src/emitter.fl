@@ -348,7 +348,7 @@ where
         emit_yaml_doc_writer(self, buf.ref, .indent = indent, .max_depth = max_depth)!;
 
         -- SAFETY: `emit_yaml_doc_writer` writes only ASCII structure/escapes and validated UTF-8 strings.
-        unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
+        unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(buf) }
     }
 
     pub fn to_yaml_string(

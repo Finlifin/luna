@@ -649,10 +649,7 @@ unsafe fn large_cache_try_extend_in_place(
 }
 
 fn mim_large_allocate(layout: Layout, size: usize, align: usize, zero_needed: bool) -> !AllocErr RawBlock {
-    let mapped = page.align_up_page(size) match {
-        v? => v,
-        null => return error AllocErr.InvalidLayout,
-    };
+    let mapped? = page.align_up_page(size) else { return error AllocErr.InvalidLayout; };
     let heap_addr = ensure_global_heap()!;
     unsafe {
         large_cache_pop(heap_addr, mapped, align) match {
@@ -680,10 +677,7 @@ unsafe fn mim_large_deallocate(block: RawBlock, size: usize) {
     if size == 0 or addr == 0 {
         return;
     }
-    let mapped = page.align_up_page(size) match {
-        v? => v,
-        null => return,
-    };
+    let mapped? = page.align_up_page(size) else { return; };
     let heap_u64 = mim_heap_addr.load(AtomicOrdering.acquire);
     if heap_u64 == 0 {
         page.unmap_pages(addr, mapped);
@@ -699,14 +693,8 @@ unsafe fn mim_large_reallocate(
     new_size: usize,
     new_align: usize,
 ) -> !AllocErr RawBlock {
-    let old_mapped = page.align_up_page(old_size) match {
-        v? => v,
-        null => return error AllocErr.InvalidLayout,
-    };
-    let new_mapped = page.align_up_page(new_size) match {
-        v? => v,
-        null => return error AllocErr.InvalidLayout,
-    };
+    let old_mapped? = page.align_up_page(old_size) else { return error AllocErr.InvalidLayout; };
+    let new_mapped? = page.align_up_page(new_size) else { return error AllocErr.InvalidLayout; };
     let addr = block.address();
     let aligned = builtin.math.bit_and(addr, new_align - 1) == 0;
     if old_mapped == new_mapped and aligned {
@@ -747,14 +735,8 @@ unsafe fn mim_large_reallocate(
 -- ── Core MimAllocator Operations ─────────────────────────────────────────────
 
 fn mim_layout_parts(layout: Layout) -> ?Tuple<usize, usize> {
-    let size = layout.byte_size_usize() match {
-        v? => v,
-        null => return null,
-    };
-    let align = layout.byte_alignment_usize() match {
-        v? => v,
-        null => return null,
-    };
+    let size? = layout.byte_size_usize() else { return null; };
+    let align? = layout.byte_alignment_usize() else { return null; };
     if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return null;
     }

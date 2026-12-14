@@ -137,9 +137,9 @@ test lru_algebraic_effect_on_evict_telemetry {
 
 test lru_affine_drop_strings_and_effectful_evict {
     var cache = LruCache<i64, String>.new(2).expect("valid cache operation");
-    let s1 = String.from_str("first").expect("valid cache operation");
-    let s2 = String.from_str("second").expect("valid cache operation");
-    let s3 = String.from_str("third").expect("valid cache operation");
+    let s1 = String.from_str("first");
+    let s2 = String.from_str("second");
+    let s3 = String.from_str("third");
 
     let _ = cache.put(1i64, s1);
     let _ = cache.put(2i64, s2);
@@ -151,7 +151,7 @@ test lru_affine_drop_strings_and_effectful_evict {
             .get_with(
                 k1.ref,
                 |sp| {
-                    sp.push_str("!").expect("test allocation");
+                    sp.push_str("!");
                     sp.len()
                 },
             );

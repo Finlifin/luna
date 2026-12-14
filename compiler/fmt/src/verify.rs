@@ -173,6 +173,12 @@ fn canonical_core_fingerprint(
                 .collect::<Vec<_>>();
             return format!("(FnType {flags} [{}])", params.join(","));
         }
+        k if k.is_postfix_binary() => {
+            let lhs = canonical_node_fingerprint(parsed, slots[0], allow_import_reorder);
+            let rhs = canonical_node_fingerprint(parsed, slots[1], allow_import_reorder);
+            let postfix = slots[2];
+            return format!("({k:?} {lhs} {rhs} {postfix})");
+        }
         NodeKind::ProjectionMultiPath => {
             let base = canonical_node_fingerprint(parsed, slots[0], allow_import_reorder);
             let mut subs = parsed

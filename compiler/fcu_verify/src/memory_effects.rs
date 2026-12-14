@@ -3607,6 +3607,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             | "copy"
                             | "copy_nonoverlapping"
                             | "set_bytes"
+                            | "simd_store_unaligned"
+                            | "simd_store_aligned"
+                            | "simd_masked_store"
                     );
                 let is_mem_read = op_short.starts_with("loadu_")
                     || op_short.starts_with("loada_")
@@ -3620,12 +3623,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             | "enum_variant_index"
                             | "str_byte"
                             | "symbol_byte"
+                            | "simd_load_unaligned"
+                            | "simd_load_aligned"
+                            | "simd_masked_load"
                     );
                 let is_ptr_escape = matches!(
                     op_short,
                     "ptr_addr" | "raw_ptr" | "ptr_cast" | "borrow_str" | "enum_variant_field_ptr"
                 );
                 let is_known_pure_value_op = is_type_layout_query
+                    || (op_short.starts_with("simd_") && !is_mem_read && !is_mem_write)
                     || matches!(
                         op_short,
                         // Pointer arithmetic / aggregate / string view / conversion ops

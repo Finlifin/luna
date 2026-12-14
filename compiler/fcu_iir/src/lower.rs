@@ -100,6 +100,7 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
             "Array" => Some(NormalFormRole::Array),
             "MaybeUninitStorage" => Some(NormalFormRole::MaybeUninitStorage),
             "ManuallyDropStorage" => Some(NormalFormRole::ManuallyDropStorage),
+            "SimdStorage" => Some(NormalFormRole::SimdVector),
             _ => None,
         }
     }
@@ -6787,7 +6788,7 @@ pub(crate) fn term_needs_drop_iir(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
                 .unwrap_or("");
             let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
             match head_name {
-                "ManuallyDropStorage" | "MaybeUninitStorage" => false,
+                "ManuallyDropStorage" | "MaybeUninitStorage" | "SimdStorage" => false,
                 "Array" => {
                     let len = arg_vec
                         .get(1)

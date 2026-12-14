@@ -321,6 +321,7 @@ impl TypeKind {
                             | NormalFormRole::Array
                             | NormalFormRole::MaybeUninitStorage
                             | NormalFormRole::ManuallyDropStorage
+                            | NormalFormRole::SimdVector
                     )
                 ) {
                     return Some(false);

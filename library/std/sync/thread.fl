@@ -76,7 +76,7 @@ impl Debug for ThreadId {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("ThreadId(")!;
         let raw = self.*.as(u64);
-        raw.as(Debug).write_debug(output)!;
+        raw.write_debug(output)!;
         output.write_byte(41)
     }
 }
@@ -156,13 +156,10 @@ where
             pkt.outcome.assume_init_drop();
         }
     }
-    let layout = Layout.of(ThreadPacket<T>) match {
-        l? => l,
-        null => return,
-    };
+    let layout? = Layout.of(ThreadPacket<T>) else { return; };
     let alloc = unsafe { builtin.mem.raw_ptr(A, alloc_addr) };
     unsafe {
-        alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(pkt_addr, layout));
+        alloc.deallocate(RawBlock.from_raw_parts(pkt_addr, layout));
     }
 }
 
@@ -197,7 +194,7 @@ where
         l? => {
             let alloc = unsafe { builtin.mem.raw_ptr(A, alloc_addr) };
             unsafe {
-                alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(box_addr, l));
+                alloc.deallocate(RawBlock.from_raw_parts(box_addr, l));
             }
         },
         null => {},
@@ -482,11 +479,8 @@ where
     {
         let _ = self.thread_name;
         let stack_sz = self.thread_stack_size;
-        let layout = Layout.of(ThreadPacket<T>) match {
-            l? => l,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let block = alloc.as(Allocator).allocate(layout)!;
+        let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; };
+        let block = alloc.allocate(layout)!;
         let pkt_addr = block.address();
         let alloc_addr = unsafe { builtin.mem.ptr_addr(alloc) };
         let tid = allocate_thread_id();
@@ -495,14 +489,14 @@ where
             let box_layout = Layout.of(ThreadStartBox<T, %c fn() -> T>) match {
                 l? => l,
                 null => {
-                    unsafe { alloc.as(Allocator).deallocate(block) };
+                    unsafe { alloc.deallocate(block) };
                     return error AllocErr.InvalidLayout;
                 },
             };
-            let box_block = alloc.as(Allocator).allocate(box_layout) match {
+            let box_block = alloc.allocate(box_layout) match {
                 b! => b,
                 error err => {
-                    unsafe { alloc.as(Allocator).deallocate(block) };
+                    unsafe { alloc.deallocate(block) };
                     return error err;
                 },
             };
@@ -539,8 +533,8 @@ where
                 h! => h,
                 error err => {
                     let _ = unsafe { builtin.mem.raw_read(ThreadStartBox<T, %c fn() -> T>, box_addr) };
-                    unsafe { alloc.as(Allocator).deallocate(box_block) };
-                    unsafe { alloc.as(Allocator).deallocate(block) };
+                    unsafe { alloc.deallocate(box_block) };
+                    unsafe { alloc.deallocate(block) };
                     return error err;
                 },
             };
@@ -599,11 +593,8 @@ where
         requires T :- Send,
         c: Type.vars.Closure,
     {
-        let layout = Layout.of(ThreadPacket<T>) match {
-            l? => l,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let block = alloc.as(Allocator).allocate(layout)!;
+        let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; };
+        let block = alloc.allocate(layout)!;
         let pkt_addr = block.address();
         let alloc_addr = unsafe { builtin.mem.ptr_addr(alloc) };
         let tid = allocate_thread_id();
@@ -612,14 +603,14 @@ where
             let box_layout = Layout.of(ThreadStartBox<T, %c fn() -> T>) match {
                 l? => l,
                 null => {
-                    unsafe { alloc.as(Allocator).deallocate(block) };
+                    unsafe { alloc.deallocate(block) };
                     return error AllocErr.InvalidLayout;
                 },
             };
-            let box_block = alloc.as(Allocator).allocate(box_layout) match {
+            let box_block = alloc.allocate(box_layout) match {
                 b! => b,
                 error err => {
-                    unsafe { alloc.as(Allocator).deallocate(block) };
+                    unsafe { alloc.deallocate(block) };
                     return error err;
                 },
             };
@@ -627,8 +618,8 @@ where
             self.children.push(pkt_addr) match {
                 _! => {},
                 error err => {
-                    unsafe { alloc.as(Allocator).deallocate(box_block) };
-                    unsafe { alloc.as(Allocator).deallocate(block) };
+                    unsafe { alloc.deallocate(box_block) };
+                    unsafe { alloc.deallocate(block) };
                     return error err;
                 },
             };
@@ -666,8 +657,8 @@ where
                     let _ = self.active_threads.fetch_sub(1, AtomicOrdering.acq_rel);
                     let _ = self.children.pop();
                     let _ = unsafe { builtin.mem.raw_read(ThreadStartBox<T, %c fn() -> T>, box_addr) };
-                    unsafe { alloc.as(Allocator).deallocate(box_block) };
-                    unsafe { alloc.as(Allocator).deallocate(block) };
+                    unsafe { alloc.deallocate(box_block) };
+                    unsafe { alloc.deallocate(block) };
                     return error err;
                 },
             };
@@ -860,9 +851,9 @@ impl Debug for CallerLocation {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str(self.raw_file.*)!;
         output.write_byte(58)!;
-        self.raw_line.as(Display).fmt(output)!;
+        self.raw_line.fmt(output)!;
         output.write_byte(58)!;
-        self.raw_column.as(Display).fmt(output)
+        self.raw_column.fmt(output)
     }
 }
 
@@ -908,14 +899,14 @@ derive Clone, Copy for PanicInfo;
 impl Debug for PanicInfo {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("PanicInfo { message: ")!;
-        self.raw_message.as(Debug).write_debug(output)!;
+        self.raw_message.write_debug(output)!;
         output.write_str(", location: ")!;
         self.raw_location.* match {
-            loc? => loc.as(Debug).write_debug(output)!,
+            loc? => loc.write_debug(output)!,
             null => output.write_str("null")!,
         }
         output.write_str(", is_unwind: ")!;
-        self.raw_is_unwind.as(Display).fmt(output)!;
+        self.raw_is_unwind.fmt(output)!;
         output.write_str(" }")
     }
 }

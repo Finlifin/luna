@@ -179,7 +179,7 @@ where
             buf.ref.set_len(out_len);
         }
     }
-    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
+    unsafe { String<.A = A, .allocator = allocator>.from_utf8_vec_unchecked(buf) }
 }
 
 pub fn encode_hex(input: Slice<u8>, .uppercase: bool = false) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>

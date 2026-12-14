@@ -366,7 +366,7 @@ where
             buf.ref.set_len(written);
         }
     }
-    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
+    unsafe { String<.A = A, .allocator = allocator>.from_utf8_vec_unchecked(buf) }
 }
 
 pub fn encode_base64(

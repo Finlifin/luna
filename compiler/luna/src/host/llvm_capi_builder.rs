@@ -84,6 +84,10 @@ pub enum ResolvedLlvmType {
         elem: Box<ResolvedLlvmType>,
         len: u64,
     },
+    Vector {
+        elem: Box<ResolvedLlvmType>,
+        len: u32,
+    },
 }
 
 impl ResolvedLlvmType {
@@ -109,6 +113,10 @@ impl ResolvedLlvmType {
                 packed: *packed,
             },
             fcu_iir::PhysicalLlvmType::Array { elem, len } => Self::Array {
+                elem: Box::new(Self::from_physical(elem)),
+                len: *len,
+            },
+            fcu_iir::PhysicalLlvmType::Vector { elem, len } => Self::Vector {
                 elem: Box::new(Self::from_physical(elem)),
                 len: *len,
             },
@@ -608,6 +616,8 @@ mod imp {
 
     const LLVM_POINTER_TYPE_KIND: c_int = 12;
 
+    const LLVM_VECTOR_TYPE_KIND: c_int = 13;
+
     const LLVM_BFLOAT_TYPE_KIND: c_int = 18;
 
     // LLVMIntPredicate
@@ -1035,6 +1045,8 @@ mod imp {
             LLVMBool,
         ) -> LLVMValueRef,
         vector_type: unsafe extern "C" fn(LLVMTypeRef, c_uint) -> LLVMTypeRef,
+        get_element_type: unsafe extern "C" fn(LLVMTypeRef) -> LLVMTypeRef,
+        get_vector_size: unsafe extern "C" fn(LLVMTypeRef) -> c_uint,
         build_extract_element: unsafe extern "C" fn(
             LLVMBuilderRef,
             LLVMValueRef,
@@ -1426,6 +1438,8 @@ mod imp {
             build_atomic_rmw: sym!(c"LLVMBuildAtomicRMW"),
             build_atomic_cmpxchg: sym!(c"LLVMBuildAtomicCmpXchg"),
             vector_type: sym!(c"LLVMVectorType"),
+            get_element_type: sym!(c"LLVMGetElementType"),
+            get_vector_size: sym!(c"LLVMGetVectorSize"),
             build_extract_element: sym!(c"LLVMBuildExtractElement"),
             build_insert_element: sym!(c"LLVMBuildInsertElement"),
             build_shuffle_vector: sym!(c"LLVMBuildShuffleVector"),
@@ -2245,6 +2259,13 @@ mod imp {
                 ResolvedLlvmType::Array { elem, len } => {
                     let eid = self.intern_resolved_type(elem);
                     LlvmTypeDesc::Array {
+                        elem: eid,
+                        len: *len,
+                    }
+                }
+                ResolvedLlvmType::Vector { elem, len } => {
+                    let eid = self.intern_resolved_type(elem);
+                    LlvmTypeDesc::Vector {
                         elem: eid,
                         len: *len,
                     }
@@ -4097,9 +4118,15 @@ mod imp {
             let l = self.get_val(lhs);
             let r = self.get_val(rhs);
             let c_name = Self::to_cstring(name);
-            let lhs_kind = unsafe { (sym.get_type_kind)((sym.type_of)(l)) };
+            let lhs_ty = unsafe { (sym.type_of)(l) };
+            let lhs_kind = unsafe { (sym.get_type_kind)(lhs_ty) };
+            let eff_kind = if lhs_kind == LLVM_VECTOR_TYPE_KIND {
+                unsafe { (sym.get_type_kind)((sym.get_element_type)(lhs_ty)) }
+            } else {
+                lhs_kind
+            };
             let is_float = matches!(
-                lhs_kind,
+                eff_kind,
                 LLVM_HALF_TYPE_KIND
                     | LLVM_BFLOAT_TYPE_KIND
                     | LLVM_FLOAT_TYPE_KIND
@@ -4287,7 +4314,10 @@ mod imp {
             let triple = active.effective_triple.as_str();
             let attrs = self.options.attrs.as_deref().unwrap_or("");
             let cpu = self.options.cpu.as_deref().unwrap_or("");
-            if triple.starts_with("x86_64") || triple.starts_with("i686") || triple.starts_with("i386") {
+            if triple.starts_with("x86_64")
+                || triple.starts_with("i686")
+                || triple.starts_with("i386")
+            {
                 if attrs.contains("-ssse3") {
                     return false;
                 }
@@ -4316,20 +4346,32 @@ mod imp {
             let i8_ty = unsafe { (sym.int_type_in_context)(active.context, 8) };
             let v16i8_ty = unsafe { (sym.vector_type)(i8_ty, 16) };
             let intr_name = "llvm.umax";
-            let id = unsafe { (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len()) };
+            let id =
+                unsafe { (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len()) };
             if id == 0 {
-                let gt = unsafe { (sym.build_icmp)(active.builder, LLVM_INT_UGT, va, vb, c"umax_gt".as_ptr()) };
+                let gt = unsafe {
+                    (sym.build_icmp)(active.builder, LLVM_INT_UGT, va, vb, c"umax_gt".as_ptr())
+                };
                 let c_name = Self::to_cstring(name);
-                let sel = unsafe { (sym.build_select)(active.builder, gt, va, vb, c_name.as_ptr()) };
+                let sel =
+                    unsafe { (sym.build_select)(active.builder, gt, va, vb, c_name.as_ptr()) };
                 return self.push_val(sel);
             }
             let mut ov = [v16i8_ty];
-            let decl = unsafe { (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 1) };
+            let decl =
+                unsafe { (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 1) };
             let fn_ty = unsafe { (sym.global_get_value_type)(decl) };
             let mut args = [va, vb];
             let c_name = Self::to_cstring(name);
             let res = unsafe {
-                (sym.build_call2)(active.builder, fn_ty, decl, args.as_mut_ptr(), 2, c_name.as_ptr())
+                (sym.build_call2)(
+                    active.builder,
+                    fn_ty,
+                    decl,
+                    args.as_mut_ptr(),
+                    2,
+                    c_name.as_ptr(),
+                )
             };
             self.push_val(res)
         }
@@ -4344,22 +4386,34 @@ mod imp {
             let i8_ty = unsafe { (sym.int_type_in_context)(active.context, 8) };
             let v16i8_ty = unsafe { (sym.vector_type)(i8_ty, 16) };
             let intr_name = "llvm.usub.sat";
-            let id = unsafe { (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len()) };
+            let id =
+                unsafe { (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len()) };
             if id == 0 {
-                let gt = unsafe { (sym.build_icmp)(active.builder, LLVM_INT_UGT, va, vb, c"usub_gt".as_ptr()) };
+                let gt = unsafe {
+                    (sym.build_icmp)(active.builder, LLVM_INT_UGT, va, vb, c"usub_gt".as_ptr())
+                };
                 let diff = unsafe { (sym.build_sub)(active.builder, va, vb, c"usub_d".as_ptr()) };
                 let zero = unsafe { (sym.const_null)(v16i8_ty) };
                 let c_name = Self::to_cstring(name);
-                let sel = unsafe { (sym.build_select)(active.builder, gt, diff, zero, c_name.as_ptr()) };
+                let sel =
+                    unsafe { (sym.build_select)(active.builder, gt, diff, zero, c_name.as_ptr()) };
                 return self.push_val(sel);
             }
             let mut ov = [v16i8_ty];
-            let decl = unsafe { (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 1) };
+            let decl =
+                unsafe { (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 1) };
             let fn_ty = unsafe { (sym.global_get_value_type)(decl) };
             let mut args = [va, vb];
             let c_name = Self::to_cstring(name);
             let res = unsafe {
-                (sym.build_call2)(active.builder, fn_ty, decl, args.as_mut_ptr(), 2, c_name.as_ptr())
+                (sym.build_call2)(
+                    active.builder,
+                    fn_ty,
+                    decl,
+                    args.as_mut_ptr(),
+                    2,
+                    c_name.as_ptr(),
+                )
             };
             self.push_val(res)
         }
@@ -4379,15 +4433,29 @@ mod imp {
             let triple = active.effective_triple.as_str();
             let c_name = Self::to_cstring(name);
 
-            if triple.starts_with("x86_64") || triple.starts_with("i686") || triple.starts_with("i386") {
+            if triple.starts_with("x86_64")
+                || triple.starts_with("i686")
+                || triple.starts_with("i386")
+            {
                 let intr_name = "llvm.x86.ssse3.pshuf.b.128";
-                let id = unsafe { (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len()) };
+                let id = unsafe {
+                    (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len())
+                };
                 if id != 0 {
-                    let decl = unsafe { (sym.get_intrinsic_declaration)(active.module, id, null_mut(), 0) };
+                    let decl = unsafe {
+                        (sym.get_intrinsic_declaration)(active.module, id, null_mut(), 0)
+                    };
                     let fn_ty = unsafe { (sym.global_get_value_type)(decl) };
                     let mut args = [tbl, idx];
                     let res = unsafe {
-                        (sym.build_call2)(active.builder, fn_ty, decl, args.as_mut_ptr(), 2, c_name.as_ptr())
+                        (sym.build_call2)(
+                            active.builder,
+                            fn_ty,
+                            decl,
+                            args.as_mut_ptr(),
+                            2,
+                            c_name.as_ptr(),
+                        )
                     };
                     return self.push_val(res);
                 }
@@ -4395,23 +4463,45 @@ mod imp {
                 let i8_ty = unsafe { (sym.int_type_in_context)(active.context, 8) };
                 let v16i8_ty = unsafe { (sym.vector_type)(i8_ty, 16) };
                 let intr_name = "llvm.aarch64.neon.tbl1";
-                let id = unsafe { (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len()) };
+                let id = unsafe {
+                    (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len())
+                };
                 if id != 0 {
                     let mut ov = [v16i8_ty];
-                    let decl = unsafe { (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 1) };
+                    let decl = unsafe {
+                        (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 1)
+                    };
                     let fn_ty = unsafe { (sym.global_get_value_type)(decl) };
                     let mut mask_elems = [unsafe { (sym.const_int)(i8_ty, 0x0F, 0) }; 16];
                     let mask15 = unsafe { (sym.const_vector)(mask_elems.as_mut_ptr(), 16) };
-                    let masked_idx = unsafe { (sym.build_and)(active.builder, idx, mask15, c"tbl_lo".as_ptr()) };
+                    let masked_idx =
+                        unsafe { (sym.build_and)(active.builder, idx, mask15, c"tbl_lo".as_ptr()) };
                     let mut args = [tbl, masked_idx];
                     let looked = unsafe {
-                        (sym.build_call2)(active.builder, fn_ty, decl, args.as_mut_ptr(), 2, c"tbl_raw".as_ptr())
+                        (sym.build_call2)(
+                            active.builder,
+                            fn_ty,
+                            decl,
+                            args.as_mut_ptr(),
+                            2,
+                            c"tbl_raw".as_ptr(),
+                        )
                     };
                     let mut hi_elems = [unsafe { (sym.const_int)(i8_ty, 128, 0) }; 16];
                     let c128 = unsafe { (sym.const_vector)(hi_elems.as_mut_ptr(), 16) };
-                    let in_lo = unsafe { (sym.build_icmp)(active.builder, LLVM_INT_ULT, idx, c128, c"tbl_ok".as_ptr()) };
+                    let in_lo = unsafe {
+                        (sym.build_icmp)(
+                            active.builder,
+                            LLVM_INT_ULT,
+                            idx,
+                            c128,
+                            c"tbl_ok".as_ptr(),
+                        )
+                    };
                     let zero = unsafe { (sym.const_null)(v16i8_ty) };
-                    let res = unsafe { (sym.build_select)(active.builder, in_lo, looked, zero, c_name.as_ptr()) };
+                    let res = unsafe {
+                        (sym.build_select)(active.builder, in_lo, looked, zero, c_name.as_ptr())
+                    };
                     return self.push_val(res);
                 }
             }
@@ -4465,6 +4555,11 @@ mod imp {
 
             let res = unsafe {
                 match (src_kind, dst_kind) {
+                    (LLVM_VECTOR_TYPE_KIND, LLVM_INTEGER_TYPE_KIND)
+                    | (LLVM_INTEGER_TYPE_KIND, LLVM_VECTOR_TYPE_KIND)
+                    | (LLVM_VECTOR_TYPE_KIND, LLVM_VECTOR_TYPE_KIND) => {
+                        (sym.build_bit_cast)(active.builder, v, dst, c_name.as_ptr())
+                    }
                     (LLVM_INTEGER_TYPE_KIND, LLVM_INTEGER_TYPE_KIND) => {
                         let sw = (sym.get_int_type_width)(src);
                         let dw = (sym.get_int_type_width)(dst);
@@ -6677,6 +6772,23 @@ mod imp {
                 "pclmulqdq" => {
                     let v2i64 = unsafe { (sym.vector_type)(i64_ty, 2) };
                     let to_v2 = |v: LLVMValueRef| -> LLVMValueRef {
+                        let v_raw = if unsafe { (sym.get_type_kind)((sym.type_of)(v)) }
+                            == LLVM_STRUCT_TYPE_KIND
+                        {
+                            unsafe { (sym.build_extract_value)(builder, v, 0, c"pc_e".as_ptr()) }
+                        } else {
+                            v
+                        };
+                        if unsafe { (sym.get_type_kind)((sym.type_of)(v_raw)) }
+                            == LLVM_VECTOR_TYPE_KIND
+                        {
+                            if unsafe { (sym.type_of)(v_raw) } == v2i64 {
+                                return v_raw;
+                            }
+                            return unsafe {
+                                (sym.build_bit_cast)(builder, v_raw, v2i64, c"pc_bc".as_ptr())
+                            };
+                        }
                         let slot = entry_alloca(self, v2i64, c"pc_a".as_ptr());
                         unsafe { (sym.set_alignment)(slot, 16) };
                         unsafe { (sym.build_store)(builder, v, slot) };
@@ -6689,6 +6801,36 @@ mod imp {
                     let vb = to_v2(vals[1]);
                     let mut ca = [va, vb, vals[2]];
                     let prod = call_llvm_intr("llvm.x86.pclmulqdq", &mut [], &mut ca, false);
+                    let ret_kind = unsafe { (sym.get_type_kind)(ret_llvm) };
+                    if ret_kind == LLVM_VECTOR_TYPE_KIND {
+                        let r = if ret_llvm == v2i64 {
+                            prod
+                        } else {
+                            unsafe {
+                                (sym.build_bit_cast)(builder, prod, ret_llvm, c_name.as_ptr())
+                            }
+                        };
+                        return self.push_val(r);
+                    }
+                    if ret_kind == LLVM_STRUCT_TYPE_KIND {
+                        let f0 = unsafe { (sym.struct_get_type_at_index)(ret_llvm, 0) };
+                        if !f0.is_null()
+                            && unsafe { (sym.get_type_kind)(f0) } == LLVM_VECTOR_TYPE_KIND
+                        {
+                            let cast = if f0 == v2i64 {
+                                prod
+                            } else {
+                                unsafe {
+                                    (sym.build_bit_cast)(builder, prod, f0, c"pc_bc".as_ptr())
+                                }
+                            };
+                            let u = unsafe { (sym.get_undef)(ret_llvm) };
+                            let r = unsafe {
+                                (sym.build_insert_value)(builder, u, cast, 0, c_name.as_ptr())
+                            };
+                            return self.push_val(r);
+                        }
+                    }
                     let slot = entry_alloca(self, v2i64, c"pc_r".as_ptr());
                     unsafe { (sym.set_alignment)(slot, 16) };
                     let st = unsafe { (sym.build_store)(builder, prod, slot) };
@@ -6713,6 +6855,32 @@ mod imp {
                     };
                     let vld = unsafe { (sym.build_load2)(builder, vty, p, c"vl_v".as_ptr()) };
                     unsafe { (sym.set_alignment)(vld, if aligned { bytes } else { 1 }) };
+                    let ret_kind = unsafe { (sym.get_type_kind)(ret_llvm) };
+                    if ret_kind == LLVM_VECTOR_TYPE_KIND {
+                        let r = if ret_llvm == vty {
+                            vld
+                        } else {
+                            unsafe { (sym.build_bit_cast)(builder, vld, ret_llvm, c_name.as_ptr()) }
+                        };
+                        return self.push_val(r);
+                    }
+                    if ret_kind == LLVM_STRUCT_TYPE_KIND {
+                        let f0 = unsafe { (sym.struct_get_type_at_index)(ret_llvm, 0) };
+                        if !f0.is_null()
+                            && unsafe { (sym.get_type_kind)(f0) } == LLVM_VECTOR_TYPE_KIND
+                        {
+                            let cast = if f0 == vty {
+                                vld
+                            } else {
+                                unsafe { (sym.build_bit_cast)(builder, vld, f0, c"vl_bc".as_ptr()) }
+                            };
+                            let u = unsafe { (sym.get_undef)(ret_llvm) };
+                            let r = unsafe {
+                                (sym.build_insert_value)(builder, u, cast, 0, c_name.as_ptr())
+                            };
+                            return self.push_val(r);
+                        }
+                    }
                     let slot = entry_alloca(self, vty, c"vl_s".as_ptr());
                     unsafe { (sym.set_alignment)(slot, bytes) };
                     let st = unsafe { (sym.build_store)(builder, vld, slot) };
@@ -6732,12 +6900,32 @@ mod imp {
                         16u32
                     };
                     let vty = unsafe { (sym.vector_type)(i8_ty, bytes) };
-                    let slot = entry_alloca(self, vty, c"vs_s".as_ptr());
-                    unsafe { (sym.set_alignment)(slot, bytes) };
-                    let st0 = unsafe { (sym.build_store)(builder, vals[1], slot) };
-                    unsafe { (sym.set_alignment)(st0, bytes) };
-                    let vval = unsafe { (sym.build_load2)(builder, vty, slot, c"vs_v".as_ptr()) };
-                    unsafe { (sym.set_alignment)(vval, bytes) };
+                    let v_unwrapped = if unsafe { (sym.get_type_kind)((sym.type_of)(vals[1])) }
+                        == LLVM_STRUCT_TYPE_KIND
+                    {
+                        unsafe { (sym.build_extract_value)(builder, vals[1], 0, c"vs_e".as_ptr()) }
+                    } else {
+                        vals[1]
+                    };
+                    let vval = if unsafe { (sym.get_type_kind)((sym.type_of)(v_unwrapped)) }
+                        == LLVM_VECTOR_TYPE_KIND
+                    {
+                        if unsafe { (sym.type_of)(v_unwrapped) } == vty {
+                            v_unwrapped
+                        } else {
+                            unsafe {
+                                (sym.build_bit_cast)(builder, v_unwrapped, vty, c"vs_bc".as_ptr())
+                            }
+                        }
+                    } else {
+                        let slot = entry_alloca(self, vty, c"vs_s".as_ptr());
+                        unsafe { (sym.set_alignment)(slot, bytes) };
+                        let st0 = unsafe { (sym.build_store)(builder, vals[1], slot) };
+                        unsafe { (sym.set_alignment)(st0, bytes) };
+                        let ld = unsafe { (sym.build_load2)(builder, vty, slot, c"vs_v".as_ptr()) };
+                        unsafe { (sym.set_alignment)(ld, bytes) };
+                        ld
+                    };
                     let p = unsafe {
                         (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"vs_p".as_ptr())
                     };
@@ -6772,6 +6960,32 @@ mod imp {
                     let sv = unsafe {
                         (sym.build_shuffle_vector)(builder, v0, undef, mask, c"splat".as_ptr())
                     };
+                    let ret_kind = unsafe { (sym.get_type_kind)(ret_llvm) };
+                    if ret_kind == LLVM_VECTOR_TYPE_KIND {
+                        let r = if ret_llvm == vty {
+                            sv
+                        } else {
+                            unsafe { (sym.build_bit_cast)(builder, sv, ret_llvm, c_name.as_ptr()) }
+                        };
+                        return self.push_val(r);
+                    }
+                    if ret_kind == LLVM_STRUCT_TYPE_KIND {
+                        let f0 = unsafe { (sym.struct_get_type_at_index)(ret_llvm, 0) };
+                        if !f0.is_null()
+                            && unsafe { (sym.get_type_kind)(f0) } == LLVM_VECTOR_TYPE_KIND
+                        {
+                            let cast = if f0 == vty {
+                                sv
+                            } else {
+                                unsafe { (sym.build_bit_cast)(builder, sv, f0, c"sp_bc".as_ptr()) }
+                            };
+                            let u = unsafe { (sym.get_undef)(ret_llvm) };
+                            let r = unsafe {
+                                (sym.build_insert_value)(builder, u, cast, 0, c_name.as_ptr())
+                            };
+                            return self.push_val(r);
+                        }
+                    }
                     let slot = entry_alloca(self, vty, c"sp_s".as_ptr());
                     unsafe { (sym.set_alignment)(slot, bytes) };
                     let st = unsafe { (sym.build_store)(builder, sv, slot) };
@@ -6784,6 +6998,23 @@ mod imp {
                 | "vpcmpgtb_mask" => {
                     let vty = unsafe { (sym.vector_type)(i8_ty, 64) };
                     let to_vec64 = |v: LLVMValueRef| -> LLVMValueRef {
+                        let v_raw = if unsafe { (sym.get_type_kind)((sym.type_of)(v)) }
+                            == LLVM_STRUCT_TYPE_KIND
+                        {
+                            unsafe { (sym.build_extract_value)(builder, v, 0, c"tv64_e".as_ptr()) }
+                        } else {
+                            v
+                        };
+                        if unsafe { (sym.get_type_kind)((sym.type_of)(v_raw)) }
+                            == LLVM_VECTOR_TYPE_KIND
+                        {
+                            if unsafe { (sym.type_of)(v_raw) } == vty {
+                                return v_raw;
+                            }
+                            return unsafe {
+                                (sym.build_bit_cast)(builder, v_raw, vty, c"tv64_bc".as_ptr())
+                            };
+                        }
                         let slot = entry_alloca(self, vty, c"tv64".as_ptr());
                         unsafe { (sym.set_alignment)(slot, 64) };
                         let st = unsafe { (sym.build_store)(builder, v, slot) };
@@ -6844,6 +7075,23 @@ mod imp {
                     let lanes = bytes / elem_bytes;
                     let vty = unsafe { (sym.vector_type)(elem_ty, lanes) };
                     let to_vec = |v: LLVMValueRef| -> LLVMValueRef {
+                        let v_raw = if unsafe { (sym.get_type_kind)((sym.type_of)(v)) }
+                            == LLVM_STRUCT_TYPE_KIND
+                        {
+                            unsafe { (sym.build_extract_value)(builder, v, 0, c"tv_e".as_ptr()) }
+                        } else {
+                            v
+                        };
+                        if unsafe { (sym.get_type_kind)((sym.type_of)(v_raw)) }
+                            == LLVM_VECTOR_TYPE_KIND
+                        {
+                            if unsafe { (sym.type_of)(v_raw) } == vty {
+                                return v_raw;
+                            }
+                            return unsafe {
+                                (sym.build_bit_cast)(builder, v_raw, vty, c"tv_bc".as_ptr())
+                            };
+                        }
                         let slot = entry_alloca(self, vty, c"tv".as_ptr());
                         unsafe { (sym.set_alignment)(slot, bytes) };
                         let st = unsafe { (sym.build_store)(builder, v, slot) };
@@ -6853,6 +7101,34 @@ mod imp {
                         ld
                     };
                     let from_vec = |v: LLVMValueRef| -> LLVMValueRef {
+                        let ret_kind = unsafe { (sym.get_type_kind)(ret_llvm) };
+                        if ret_kind == LLVM_VECTOR_TYPE_KIND {
+                            return if ret_llvm == vty {
+                                v
+                            } else {
+                                unsafe {
+                                    (sym.build_bit_cast)(builder, v, ret_llvm, c_name.as_ptr())
+                                }
+                            };
+                        }
+                        if ret_kind == LLVM_STRUCT_TYPE_KIND {
+                            let f0 = unsafe { (sym.struct_get_type_at_index)(ret_llvm, 0) };
+                            if !f0.is_null()
+                                && unsafe { (sym.get_type_kind)(f0) } == LLVM_VECTOR_TYPE_KIND
+                            {
+                                let cast = if f0 == vty {
+                                    v
+                                } else {
+                                    unsafe {
+                                        (sym.build_bit_cast)(builder, v, f0, c"fv_bc".as_ptr())
+                                    }
+                                };
+                                let u = unsafe { (sym.get_undef)(ret_llvm) };
+                                return unsafe {
+                                    (sym.build_insert_value)(builder, u, cast, 0, c_name.as_ptr())
+                                };
+                            }
+                        }
                         let slot = entry_alloca(self, vty, c"fv".as_ptr());
                         unsafe { (sym.set_alignment)(slot, bytes) };
                         let st = unsafe { (sym.build_store)(builder, v, slot) };
@@ -6964,6 +7240,798 @@ mod imp {
                                 _ => unsafe { (sym.build_fdiv)(builder, va, vb, c"vf".as_ptr()) },
                             };
                             return self.push_val(from_vec(rv));
+                        }
+                        _ => {}
+                    }
+                }
+                // ── 8. Portable First-Class LLVM `<N x T>` SIMD Intrinsics ────────
+                op if op.starts_with("simd_") => {
+                    let is_float_kind = |k: c_int| -> bool {
+                        matches!(
+                            k,
+                            LLVM_HALF_TYPE_KIND
+                                | LLVM_BFLOAT_TYPE_KIND
+                                | LLVM_FLOAT_TYPE_KIND
+                                | LLVM_DOUBLE_TYPE_KIND
+                        )
+                    };
+                    let vec_align_bytes = |vty: LLVMTypeRef| -> u32 {
+                        let lanes = unsafe { (sym.get_vector_size)(vty) }.max(1);
+                        let elem = unsafe { (sym.get_element_type)(vty) };
+                        let elem_bytes = match unsafe { (sym.get_type_kind)(elem) } {
+                            LLVM_INTEGER_TYPE_KIND => {
+                                unsafe { (sym.get_int_type_width)(elem) }.div_ceil(8).max(1)
+                            }
+                            LLVM_HALF_TYPE_KIND | LLVM_BFLOAT_TYPE_KIND => 2,
+                            LLVM_FLOAT_TYPE_KIND => 4,
+                            LLVM_DOUBLE_TYPE_KIND => 8,
+                            _ => 8,
+                        };
+                        let total = elem_bytes.saturating_mul(lanes);
+                        total
+                            .checked_next_power_of_two()
+                            .unwrap_or(64)
+                            .clamp(elem_bytes, 64)
+                    };
+                    let u0 = arg_unsigned.first().copied().unwrap_or(false);
+                    match op {
+                        "simd_load_unaligned" | "simd_load_aligned" => {
+                            let aligned = op == "simd_load_aligned";
+                            let p = unsafe {
+                                (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"svl_p".as_ptr())
+                            };
+                            let ld =
+                                unsafe { (sym.build_load2)(builder, ret_llvm, p, c_name.as_ptr()) };
+                            let align = if aligned {
+                                vec_align_bytes(ret_llvm)
+                            } else {
+                                1
+                            };
+                            unsafe { (sym.set_alignment)(ld, align) };
+                            return self.push_val(ld);
+                        }
+                        "simd_store_unaligned" | "simd_store_aligned" => {
+                            let aligned = op == "simd_store_aligned";
+                            let vty = unsafe { (sym.type_of)(vals[1]) };
+                            let p = unsafe {
+                                (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"svs_p".as_ptr())
+                            };
+                            let st = unsafe { (sym.build_store)(builder, vals[1], p) };
+                            let align = if aligned { vec_align_bytes(vty) } else { 1 };
+                            unsafe { (sym.set_alignment)(st, align) };
+                            return self.const_null(ret_ty);
+                        }
+                        "simd_masked_load" => {
+                            let lanes = unsafe { (sym.get_vector_size)(ret_llvm) }.max(1);
+                            let in_ty = unsafe { (sym.int_type_in_context)(ctx, lanes) };
+                            let m_int = if lanes < 64 {
+                                unsafe {
+                                    (sym.build_trunc)(builder, vals[1], in_ty, c"sml_t".as_ptr())
+                                }
+                            } else {
+                                vals[1]
+                            };
+                            let mask_vty = unsafe { (sym.vector_type)(i1_ty, lanes) };
+                            let mask_v = unsafe {
+                                (sym.build_bit_cast)(builder, m_int, mask_vty, c"sml_m".as_ptr())
+                            };
+                            let p = unsafe {
+                                (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"sml_p".as_ptr())
+                            };
+                            let align_c = unsafe { (sym.const_int)(i32_ty, 1, 0) };
+                            let mut ov = [ret_llvm, ptr_ty];
+                            let mut ca = [p, align_c, mask_v, vals[2]];
+                            let r = call_llvm_intr("llvm.masked.load", &mut ov, &mut ca, false);
+                            return self.push_val(r);
+                        }
+                        "simd_masked_store" => {
+                            let vty = unsafe { (sym.type_of)(vals[2]) };
+                            let lanes = unsafe { (sym.get_vector_size)(vty) }.max(1);
+                            let in_ty = unsafe { (sym.int_type_in_context)(ctx, lanes) };
+                            let m_int = if lanes < 64 {
+                                unsafe {
+                                    (sym.build_trunc)(builder, vals[1], in_ty, c"sms_t".as_ptr())
+                                }
+                            } else {
+                                vals[1]
+                            };
+                            let mask_vty = unsafe { (sym.vector_type)(i1_ty, lanes) };
+                            let mask_v = unsafe {
+                                (sym.build_bit_cast)(builder, m_int, mask_vty, c"sms_m".as_ptr())
+                            };
+                            let p = unsafe {
+                                (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"sms_p".as_ptr())
+                            };
+                            let align_c = unsafe { (sym.const_int)(i32_ty, 1, 0) };
+                            let mut ov = [vty, ptr_ty];
+                            let mut ca = [vals[2], p, align_c, mask_v];
+                            call_llvm_intr("llvm.masked.store", &mut ov, &mut ca, true);
+                            return self.const_null(ret_ty);
+                        }
+                        "simd_splat" => {
+                            let lanes = unsafe { (sym.get_vector_size)(ret_llvm) }.max(1);
+                            let undef = unsafe { (sym.get_undef)(ret_llvm) };
+                            let idx0 = unsafe { (sym.const_int)(i32_ty, 0, 0) };
+                            let v0 = unsafe {
+                                (sym.build_insert_element)(
+                                    builder,
+                                    undef,
+                                    vals[0],
+                                    idx0,
+                                    c"ssp0".as_ptr(),
+                                )
+                            };
+                            let mask =
+                                unsafe { (sym.const_null)((sym.vector_type)(i32_ty, lanes)) };
+                            let r = unsafe {
+                                (sym.build_shuffle_vector)(
+                                    builder,
+                                    v0,
+                                    undef,
+                                    mask,
+                                    c_name.as_ptr(),
+                                )
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_extract" => {
+                            let idx = unsafe {
+                                (sym.build_trunc)(builder, vals[1], i32_ty, c"se_i".as_ptr())
+                            };
+                            let r = unsafe {
+                                (sym.build_extract_element)(builder, vals[0], idx, c_name.as_ptr())
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_insert" => {
+                            let idx = unsafe {
+                                (sym.build_trunc)(builder, vals[1], i32_ty, c"si_i".as_ptr())
+                            };
+                            let r = unsafe {
+                                (sym.build_insert_element)(
+                                    builder,
+                                    vals[0],
+                                    vals[2],
+                                    idx,
+                                    c_name.as_ptr(),
+                                )
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_bitcast" => {
+                            let r = unsafe {
+                                (sym.build_bit_cast)(builder, vals[0], ret_llvm, c_name.as_ptr())
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_cast" => {
+                            let src_ty = unsafe { (sym.type_of)(vals[0]) };
+                            if src_ty == ret_llvm {
+                                return self.push_val(vals[0]);
+                            }
+                            let se = unsafe { (sym.get_element_type)(src_ty) };
+                            let de = unsafe { (sym.get_element_type)(ret_llvm) };
+                            let sk = unsafe { (sym.get_type_kind)(se) };
+                            let dk = unsafe { (sym.get_type_kind)(de) };
+                            let r = match (is_float_kind(sk), is_float_kind(dk)) {
+                                (true, true) => {
+                                    let sb = if sk == LLVM_DOUBLE_TYPE_KIND {
+                                        64
+                                    } else if sk == LLVM_FLOAT_TYPE_KIND {
+                                        32
+                                    } else {
+                                        16
+                                    };
+                                    let db = if dk == LLVM_DOUBLE_TYPE_KIND {
+                                        64
+                                    } else if dk == LLVM_FLOAT_TYPE_KIND {
+                                        32
+                                    } else {
+                                        16
+                                    };
+                                    if db > sb {
+                                        unsafe {
+                                            (sym.build_fp_ext)(
+                                                builder,
+                                                vals[0],
+                                                ret_llvm,
+                                                c_name.as_ptr(),
+                                            )
+                                        }
+                                    } else {
+                                        unsafe {
+                                            (sym.build_fp_trunc)(
+                                                builder,
+                                                vals[0],
+                                                ret_llvm,
+                                                c_name.as_ptr(),
+                                            )
+                                        }
+                                    }
+                                }
+                                (true, false) => {
+                                    if ret_unsigned {
+                                        unsafe {
+                                            (sym.build_fp_to_ui)(
+                                                builder,
+                                                vals[0],
+                                                ret_llvm,
+                                                c_name.as_ptr(),
+                                            )
+                                        }
+                                    } else {
+                                        unsafe {
+                                            (sym.build_fp_to_si)(
+                                                builder,
+                                                vals[0],
+                                                ret_llvm,
+                                                c_name.as_ptr(),
+                                            )
+                                        }
+                                    }
+                                }
+                                (false, true) => {
+                                    if u0 {
+                                        unsafe {
+                                            (sym.build_ui_to_fp)(
+                                                builder,
+                                                vals[0],
+                                                ret_llvm,
+                                                c_name.as_ptr(),
+                                            )
+                                        }
+                                    } else {
+                                        unsafe {
+                                            (sym.build_si_to_fp)(
+                                                builder,
+                                                vals[0],
+                                                ret_llvm,
+                                                c_name.as_ptr(),
+                                            )
+                                        }
+                                    }
+                                }
+                                (false, false) => {
+                                    let sw = unsafe { (sym.get_int_type_width)(se) };
+                                    let dw = unsafe { (sym.get_int_type_width)(de) };
+                                    if dw < sw {
+                                        unsafe {
+                                            (sym.build_trunc)(
+                                                builder,
+                                                vals[0],
+                                                ret_llvm,
+                                                c_name.as_ptr(),
+                                            )
+                                        }
+                                    } else if dw > sw {
+                                        if u0 {
+                                            unsafe {
+                                                (sym.build_zext)(
+                                                    builder,
+                                                    vals[0],
+                                                    ret_llvm,
+                                                    c_name.as_ptr(),
+                                                )
+                                            }
+                                        } else {
+                                            unsafe {
+                                                (sym.build_sext)(
+                                                    builder,
+                                                    vals[0],
+                                                    ret_llvm,
+                                                    c_name.as_ptr(),
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        vals[0]
+                                    }
+                                }
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_add" | "simd_sub" | "simd_mul" | "simd_div" | "simd_rem" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let elem = unsafe { (sym.get_element_type)(vty) };
+                            let is_f = is_float_kind(unsafe { (sym.get_type_kind)(elem) });
+                            let r = match (op, is_f, u0) {
+                                ("simd_add", true, _) => unsafe {
+                                    (sym.build_fadd)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                ("simd_add", false, _) => unsafe {
+                                    (sym.build_add)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                ("simd_sub", true, _) => unsafe {
+                                    (sym.build_fsub)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                ("simd_sub", false, _) => unsafe {
+                                    (sym.build_sub)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                ("simd_mul", true, _) => unsafe {
+                                    (sym.build_fmul)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                ("simd_mul", false, _) => unsafe {
+                                    (sym.build_mul)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                ("simd_div", true, _) => unsafe {
+                                    (sym.build_fdiv)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                ("simd_div", false, true) => unsafe {
+                                    (sym.build_udiv)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                ("simd_div", false, false) => unsafe {
+                                    (sym.build_sdiv)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                ("simd_rem", true, _) => unsafe {
+                                    (sym.build_frem)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                ("simd_rem", false, true) => unsafe {
+                                    (sym.build_urem)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                _ => unsafe {
+                                    (sym.build_srem)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_neg" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let elem = unsafe { (sym.get_element_type)(vty) };
+                            let is_f = is_float_kind(unsafe { (sym.get_type_kind)(elem) });
+                            let r = if is_f {
+                                unsafe { (sym.build_fneg)(builder, vals[0], c_name.as_ptr()) }
+                            } else {
+                                unsafe { (sym.build_neg)(builder, vals[0], c_name.as_ptr()) }
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_abs" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let elem = unsafe { (sym.get_element_type)(vty) };
+                            let is_f = is_float_kind(unsafe { (sym.get_type_kind)(elem) });
+                            let r = if is_f {
+                                let mut ov = [vty];
+                                let mut ca = [vals[0]];
+                                call_llvm_intr("llvm.fabs", &mut ov, &mut ca, false)
+                            } else if u0 {
+                                vals[0]
+                            } else {
+                                let z = unsafe { (sym.const_int)(i1_ty, 0, 0) };
+                                let mut ov = [vty];
+                                let mut ca = [vals[0], z];
+                                call_llvm_intr("llvm.abs", &mut ov, &mut ca, false)
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_min" | "simd_max" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let elem = unsafe { (sym.get_element_type)(vty) };
+                            let is_f = is_float_kind(unsafe { (sym.get_type_kind)(elem) });
+                            let intr = match (op, is_f, u0) {
+                                ("simd_min", true, _) => "llvm.minnum",
+                                ("simd_max", true, _) => "llvm.maxnum",
+                                ("simd_min", false, true) => "llvm.umin",
+                                ("simd_max", false, true) => "llvm.umax",
+                                ("simd_min", false, false) => "llvm.smin",
+                                _ => "llvm.smax",
+                            };
+                            let mut ov = [vty];
+                            let mut ca = [vals[0], vals[1]];
+                            let r = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                            return self.push_val(r);
+                        }
+                        "simd_sat_add" | "simd_sat_sub" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let intr = match (op, u0) {
+                                ("simd_sat_add", true) => "llvm.uadd.sat",
+                                ("simd_sat_add", false) => "llvm.sadd.sat",
+                                ("simd_sat_sub", true) => "llvm.usub.sat",
+                                _ => "llvm.ssub.sat",
+                            };
+                            let mut ov = [vty];
+                            let mut ca = [vals[0], vals[1]];
+                            let r = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                            return self.push_val(r);
+                        }
+                        "simd_fma" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let mut ov = [vty];
+                            let mut ca = [vals[0], vals[1], vals[2]];
+                            let r = call_llvm_intr("llvm.fma", &mut ov, &mut ca, false);
+                            return self.push_val(r);
+                        }
+                        "simd_sqrt" | "simd_floor" | "simd_ceil" | "simd_trunc" | "simd_round" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let intr = match op {
+                                "simd_sqrt" => "llvm.sqrt",
+                                "simd_floor" => "llvm.floor",
+                                "simd_ceil" => "llvm.ceil",
+                                "simd_trunc" => "llvm.trunc",
+                                _ => "llvm.roundeven",
+                            };
+                            let mut ov = [vty];
+                            let mut ca = [vals[0]];
+                            let r = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                            return self.push_val(r);
+                        }
+                        "simd_and" | "simd_or" | "simd_xor" | "simd_not" | "simd_andnot"
+                        | "simd_shl" | "simd_shr" => {
+                            let r = match op {
+                                "simd_and" => unsafe {
+                                    (sym.build_and)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                "simd_or" => unsafe {
+                                    (sym.build_or)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                "simd_xor" => unsafe {
+                                    (sym.build_xor)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                "simd_not" => unsafe {
+                                    (sym.build_not)(builder, vals[0], c_name.as_ptr())
+                                },
+                                "simd_andnot" => {
+                                    let na = unsafe {
+                                        (sym.build_not)(builder, vals[0], c"san_n".as_ptr())
+                                    };
+                                    unsafe {
+                                        (sym.build_and)(builder, na, vals[1], c_name.as_ptr())
+                                    }
+                                }
+                                "simd_shl" => unsafe {
+                                    (sym.build_shl)(builder, vals[0], vals[1], c_name.as_ptr())
+                                },
+                                _ => {
+                                    if u0 {
+                                        unsafe {
+                                            (sym.build_lshr)(
+                                                builder,
+                                                vals[0],
+                                                vals[1],
+                                                c_name.as_ptr(),
+                                            )
+                                        }
+                                    } else {
+                                        unsafe {
+                                            (sym.build_ashr)(
+                                                builder,
+                                                vals[0],
+                                                vals[1],
+                                                c_name.as_ptr(),
+                                            )
+                                        }
+                                    }
+                                }
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_rotl" | "simd_rotr" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let intr = if op == "simd_rotl" {
+                                "llvm.fshl"
+                            } else {
+                                "llvm.fshr"
+                            };
+                            let mut ov = [vty];
+                            let mut ca = [vals[0], vals[0], vals[1]];
+                            let r = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                            return self.push_val(r);
+                        }
+                        "simd_ctpop" | "simd_bswap" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let intr = if op == "simd_ctpop" {
+                                "llvm.ctpop"
+                            } else {
+                                "llvm.bswap"
+                            };
+                            let mut ov = [vty];
+                            let mut ca = [vals[0]];
+                            let r = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                            return self.push_val(r);
+                        }
+                        "simd_ctlz" | "simd_cttz" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let intr = if op == "simd_ctlz" {
+                                "llvm.ctlz"
+                            } else {
+                                "llvm.cttz"
+                            };
+                            let z = unsafe { (sym.const_int)(i1_ty, 0, 0) };
+                            let mut ov = [vty];
+                            let mut ca = [vals[0], z];
+                            let r = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                            return self.push_val(r);
+                        }
+                        "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let lanes = unsafe { (sym.get_vector_size)(vty) }.max(1);
+                            let elem = unsafe { (sym.get_element_type)(vty) };
+                            let is_f = is_float_kind(unsafe { (sym.get_type_kind)(elem) });
+                            let cmp = if is_f {
+                                let pred = match op {
+                                    "simd_eq" => LLVM_REAL_OEQ,
+                                    "simd_ne" => LLVM_REAL_UNE,
+                                    "simd_lt" => LLVM_REAL_OLT,
+                                    "simd_le" => LLVM_REAL_OLE,
+                                    "simd_gt" => LLVM_REAL_OGT,
+                                    _ => LLVM_REAL_OGE,
+                                };
+                                unsafe {
+                                    (sym.build_fcmp)(
+                                        builder,
+                                        pred,
+                                        vals[0],
+                                        vals[1],
+                                        c"sc".as_ptr(),
+                                    )
+                                }
+                            } else {
+                                let pred = match (op, u0) {
+                                    ("simd_eq", _) => LLVM_INT_EQ,
+                                    ("simd_ne", _) => LLVM_INT_NE,
+                                    ("simd_lt", true) => LLVM_INT_ULT,
+                                    ("simd_lt", false) => LLVM_INT_SLT,
+                                    ("simd_le", true) => LLVM_INT_ULE,
+                                    ("simd_le", false) => LLVM_INT_SLE,
+                                    ("simd_gt", true) => LLVM_INT_UGT,
+                                    ("simd_gt", false) => LLVM_INT_SGT,
+                                    ("simd_ge", true) => LLVM_INT_UGE,
+                                    _ => LLVM_INT_SGE,
+                                };
+                                unsafe {
+                                    (sym.build_icmp)(
+                                        builder,
+                                        pred,
+                                        vals[0],
+                                        vals[1],
+                                        c"sc".as_ptr(),
+                                    )
+                                }
+                            };
+                            let in_ty = unsafe { (sym.int_type_in_context)(ctx, lanes) };
+                            let m_int = unsafe {
+                                (sym.build_bit_cast)(builder, cmp, in_ty, c"sm_i".as_ptr())
+                            };
+                            let r = if lanes < 64 {
+                                unsafe { (sym.build_zext)(builder, m_int, i64_ty, c_name.as_ptr()) }
+                            } else {
+                                m_int
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_msb_mask" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let lanes = unsafe { (sym.get_vector_size)(vty) }.max(1);
+                            let zv = unsafe { (sym.const_null)(vty) };
+                            let cmp = unsafe {
+                                (sym.build_icmp)(
+                                    builder,
+                                    LLVM_INT_SLT,
+                                    vals[0],
+                                    zv,
+                                    c"smsb".as_ptr(),
+                                )
+                            };
+                            let in_ty = unsafe { (sym.int_type_in_context)(ctx, lanes) };
+                            let m_int = unsafe {
+                                (sym.build_bit_cast)(builder, cmp, in_ty, c"smsb_i".as_ptr())
+                            };
+                            let r = if lanes < 64 {
+                                unsafe { (sym.build_zext)(builder, m_int, i64_ty, c_name.as_ptr()) }
+                            } else {
+                                m_int
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_select" => {
+                            let vty = unsafe { (sym.type_of)(vals[1]) };
+                            let lanes = unsafe { (sym.get_vector_size)(vty) }.max(1);
+                            let in_ty = unsafe { (sym.int_type_in_context)(ctx, lanes) };
+                            let m_int = if lanes < 64 {
+                                unsafe {
+                                    (sym.build_trunc)(builder, vals[0], in_ty, c"ssel_t".as_ptr())
+                                }
+                            } else {
+                                vals[0]
+                            };
+                            let mask_vty = unsafe { (sym.vector_type)(i1_ty, lanes) };
+                            let mask_v = unsafe {
+                                (sym.build_bit_cast)(builder, m_int, mask_vty, c"ssel_m".as_ptr())
+                            };
+                            let r = unsafe {
+                                (sym.build_select)(
+                                    builder,
+                                    mask_v,
+                                    vals[1],
+                                    vals[2],
+                                    c_name.as_ptr(),
+                                )
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_reduce_add" | "simd_reduce_mul" | "simd_reduce_min"
+                        | "simd_reduce_max" | "simd_reduce_and" | "simd_reduce_or"
+                        | "simd_reduce_xor" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let elem = unsafe { (sym.get_element_type)(vty) };
+                            let is_f = is_float_kind(unsafe { (sym.get_type_kind)(elem) });
+                            let r = match (op, is_f, u0) {
+                                ("simd_reduce_add", true, _) => {
+                                    let z = unsafe { (sym.const_real)(elem, -0.0) };
+                                    let mut ov = [vty];
+                                    let mut ca = [z, vals[0]];
+                                    call_llvm_intr(
+                                        "llvm.vector.reduce.fadd",
+                                        &mut ov,
+                                        &mut ca,
+                                        false,
+                                    )
+                                }
+                                ("simd_reduce_mul", true, _) => {
+                                    let one = unsafe { (sym.const_real)(elem, 1.0) };
+                                    let mut ov = [vty];
+                                    let mut ca = [one, vals[0]];
+                                    call_llvm_intr(
+                                        "llvm.vector.reduce.fmul",
+                                        &mut ov,
+                                        &mut ca,
+                                        false,
+                                    )
+                                }
+                                _ => {
+                                    let intr = match (op, is_f, u0) {
+                                        ("simd_reduce_add", false, _) => "llvm.vector.reduce.add",
+                                        ("simd_reduce_mul", false, _) => "llvm.vector.reduce.mul",
+                                        ("simd_reduce_min", true, _) => "llvm.vector.reduce.fmin",
+                                        ("simd_reduce_max", true, _) => "llvm.vector.reduce.fmax",
+                                        ("simd_reduce_min", false, true) => {
+                                            "llvm.vector.reduce.umin"
+                                        }
+                                        ("simd_reduce_max", false, true) => {
+                                            "llvm.vector.reduce.umax"
+                                        }
+                                        ("simd_reduce_min", false, false) => {
+                                            "llvm.vector.reduce.smin"
+                                        }
+                                        ("simd_reduce_max", false, false) => {
+                                            "llvm.vector.reduce.smax"
+                                        }
+                                        ("simd_reduce_and", _, _) => "llvm.vector.reduce.and",
+                                        ("simd_reduce_or", _, _) => "llvm.vector.reduce.or",
+                                        _ => "llvm.vector.reduce.xor",
+                                    };
+                                    let mut ov = [vty];
+                                    let mut ca = [vals[0]];
+                                    call_llvm_intr(intr, &mut ov, &mut ca, false)
+                                }
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_reverse" | "simd_interleave_lo" | "simd_interleave_hi" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let lanes = unsafe { (sym.get_vector_size)(vty) }.max(1);
+                            let mut idxs = Vec::with_capacity(lanes as usize);
+                            let (lhs, rhs) = if op == "simd_reverse" {
+                                for i in 0..lanes {
+                                    idxs.push(unsafe {
+                                        (sym.const_int)(i32_ty, (lanes - 1 - i) as u64, 0)
+                                    });
+                                }
+                                (vals[0], unsafe { (sym.get_undef)(vty) })
+                            } else if op == "simd_interleave_lo" {
+                                for i in 0..lanes {
+                                    let src = if i % 2 == 0 { i / 2 } else { lanes + (i / 2) };
+                                    idxs.push(unsafe { (sym.const_int)(i32_ty, src as u64, 0) });
+                                }
+                                (vals[0], vals[1])
+                            } else {
+                                let half = lanes / 2;
+                                for i in 0..lanes {
+                                    let src = if i % 2 == 0 {
+                                        half + (i / 2)
+                                    } else {
+                                        lanes + half + (i / 2)
+                                    };
+                                    idxs.push(unsafe { (sym.const_int)(i32_ty, src as u64, 0) });
+                                }
+                                (vals[0], vals[1])
+                            };
+                            let mask = unsafe { (sym.const_vector)(idxs.as_mut_ptr(), lanes) };
+                            let r = unsafe {
+                                (sym.build_shuffle_vector)(builder, lhs, rhs, mask, c_name.as_ptr())
+                            };
+                            return self.push_val(r);
+                        }
+                        "simd_swizzle_dyn" => {
+                            let vty = unsafe { (sym.type_of)(vals[0]) };
+                            let lanes = unsafe { (sym.get_vector_size)(vty) }.max(1);
+                            let elem = unsafe { (sym.get_element_type)(vty) };
+                            let is_i8 = unsafe { (sym.get_type_kind)(elem) }
+                                == LLVM_INTEGER_TYPE_KIND
+                                && unsafe { (sym.get_int_type_width)(elem) } == 8;
+                            if is_i8 && matches!(lanes, 16 | 32 | 64) {
+                                let intr = match lanes {
+                                    64 => "llvm.x86.avx512.pshuf.b.512",
+                                    32 => "llvm.x86.avx2.pshuf.b",
+                                    _ => "llvm.x86.ssse3.pshuf.b.128",
+                                };
+                                let mut ca = [vals[0], vals[1]];
+                                let r = call_llvm_intr(intr, &mut [], &mut ca, false);
+                                return self.push_val(r);
+                            }
+                            let zero_e = unsafe { (sym.const_null)(elem) };
+                            let mut acc = unsafe { (sym.get_undef)(vty) };
+                            let max_c = unsafe { (sym.const_int)(i32_ty, lanes as u64, 0) };
+                            for i in 0..lanes {
+                                let ic = unsafe { (sym.const_int)(i32_ty, i as u64, 0) };
+                                let raw_idx = unsafe {
+                                    (sym.build_extract_element)(
+                                        builder,
+                                        vals[1],
+                                        ic,
+                                        c"sw_i".as_ptr(),
+                                    )
+                                };
+                                let idx32 = unsafe {
+                                    let iw = (sym.get_int_type_width)((sym.type_of)(raw_idx));
+                                    if iw < 32 {
+                                        (sym.build_zext)(builder, raw_idx, i32_ty, c"sw_z".as_ptr())
+                                    } else if iw > 32 {
+                                        (sym.build_trunc)(
+                                            builder,
+                                            raw_idx,
+                                            i32_ty,
+                                            c"sw_t".as_ptr(),
+                                        )
+                                    } else {
+                                        raw_idx
+                                    }
+                                };
+                                let in_b = unsafe {
+                                    (sym.build_icmp)(
+                                        builder,
+                                        LLVM_INT_ULT,
+                                        idx32,
+                                        max_c,
+                                        c"sw_b".as_ptr(),
+                                    )
+                                };
+                                let safe_idx = unsafe {
+                                    (sym.build_select)(
+                                        builder,
+                                        in_b,
+                                        idx32,
+                                        (sym.const_int)(i32_ty, 0, 0),
+                                        c"sw_si".as_ptr(),
+                                    )
+                                };
+                                let val_e = unsafe {
+                                    (sym.build_extract_element)(
+                                        builder,
+                                        vals[0],
+                                        safe_idx,
+                                        c"sw_v".as_ptr(),
+                                    )
+                                };
+                                let chosen = unsafe {
+                                    (sym.build_select)(
+                                        builder,
+                                        in_b,
+                                        val_e,
+                                        zero_e,
+                                        c"sw_c".as_ptr(),
+                                    )
+                                };
+                                acc = unsafe {
+                                    (sym.build_insert_element)(
+                                        builder,
+                                        acc,
+                                        chosen,
+                                        ic,
+                                        c"sw_a".as_ptr(),
+                                    )
+                                };
+                            }
+                            return self.push_val(acc);
                         }
                         _ => {}
                     }

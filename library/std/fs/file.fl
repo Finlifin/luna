@@ -232,12 +232,12 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let bytes = read_alloc<A, allocator>(path)!;
-    String<.A = A, .allocator = allocator>.from_utf8(bytes)!
+    String<.A = A, .allocator = allocator>.from_utf8_vec(bytes)!
 }
 
 pub fn write_str(path: str, text: str) -> !IoErr void {
     var file = File.create_str(path)!;
-    file.as(ByteWriter).write_str(text)!;
+    file.write_str(text)!;
     file.close()
 }
 

@@ -61,10 +61,10 @@ where
 {
     let opts: FormatOptions = parse_debug_options(field_fmt);
     if not opts.has_len {
-        return value.as(Debug).write_debug(output);
+        return value.write_debug(output);
     }
     var probe = ProbeWriter.new();
-    let probed = value.as(Debug).write_debug(probe.ref) match {
+    let probed = value.write_debug(probe.ref) match {
         _! => true,
         error _ => false,
     }
@@ -73,7 +73,7 @@ where
     if pads.left > 0 {
         write_char_repeat(opts.placeholder, pads.left, output)!;
     }
-    value.as(Debug).write_debug(output)!;
+    value.write_debug(output)!;
     if pads.right > 0 {
         write_char_repeat(opts.placeholder, pads.right, output)!;
     }
@@ -95,7 +95,7 @@ fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)
             }
         } else {
             inline if T :- Display {
-                value.as(Display).fmt(output, .format = field_fmt)!;
+                value.fmt(output, .format = field_fmt)!;
             }
         }
     }
@@ -136,7 +136,7 @@ where
 {
     var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
     write_fmt_tuple(bytes.ref, format, varargs)!;
-    String<.A = A, .allocator = allocator>.from_utf8_lossy(bytes)
+    String<.A = A, .allocator = allocator>.try_from_utf8_vec_lossy(bytes)
 }
 
 pub fn format_into(target: *String<.A = A, .allocator = a>, comptime format: str, ...varargs: defer Parse(format)) -> !AllocErr void
@@ -171,12 +171,12 @@ pub fn eprintln(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr
 
 pub fn print_value(value: T) -> !IoErr void where T :- Display {
     var output = stdout();
-    value.as(Display).fmt(output.ref)
+    value.fmt(output.ref)
 }
 
 pub fn println_value(value: T) -> !IoErr void where T :- Display {
     var output = stdout();
-    value.as(Display).fmt(output.ref)!;
+    value.fmt(output.ref)!;
     output.write_byte(10)
 }
 
@@ -188,6 +188,6 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     var bytes = Vec<u8, .A = A, .allocator = allocator>.new();
-    value.as(Debug).write_debug(bytes.ref)!;
-    String<.A = A, .allocator = allocator>.from_utf8_lossy(bytes)
+    value.write_debug(bytes.ref)!;
+    String<.A = A, .allocator = allocator>.try_from_utf8_vec_lossy(bytes)
 }

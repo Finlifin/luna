@@ -54,7 +54,7 @@ impl Fixtures<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
             continue while not info.is_file();
             return error SnapshotErr.TooManyFiles while files.len() >= max_files;
             let bytes = std.fs.read_str<.A = A, .allocator = alloc>(path.as_str())!;
-            let content = String<.A = A, .allocator = alloc>.from_utf8(bytes)!;
+            let content = String<.A = A, .allocator = alloc>.from_utf8_vec(bytes)!;
             var j = 0usize;
             while j < files.len() and (order(files[j].name.as_str(), name) matches .less) {
                 j += 1usize;

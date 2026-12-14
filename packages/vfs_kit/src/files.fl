@@ -160,7 +160,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn read_text(*self, path: str) -> !DecideAllocErr(alloc) ![IoErr, VfsErr] String<.A = A, .allocator = alloc> {
         let bytes = self.read(path)!;
-        String<.A = A, .allocator = alloc>.from_utf8(bytes)! {
+        String<.A = A, .allocator = alloc>.from_utf8_vec(bytes)! {
             _ => return error VfsErr.InvalidUtf8,
         }
     }

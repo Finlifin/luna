@@ -336,7 +336,7 @@ test http1_request_response_zero_copy_parse_and_serialize {
     write_response_head(st200, resp_hdrs.ref, resp_buf.ref)! {
         _ => assumes false,
     }
-    let resp_str = String.from_utf8(resp_buf)! {
+    let resp_str = String.from_utf8_vec(resp_buf)! {
         _ => {
             assumes false;
             return;
@@ -516,7 +516,7 @@ test linear_chunked_writer_mandatory_finish {
             return;
         },
     }
-    let s = String.from_utf8(decoded)! {
+    let s = String.from_utf8_vec(decoded)! {
         _ => {
             assumes false;
             return;
