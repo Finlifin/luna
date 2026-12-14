@@ -482,6 +482,7 @@ impl Display for ItemKind<'_> {
                 form!(f, "test-template-instance", "template" => template, "interface" => Maybe(interface.as_ref()), "ports" => List(ports), "body" => body)
             }
             Self::Struct(def) => form!(f, "struct", "definition" => def),
+            Self::Union(def) => form!(f, "union", "definition" => def),
             Self::Enum(def) => form!(f, "enum", "definition" => def),
             Self::Mod(def) => form!(f, "mod", "items" => Owners(&def.items)),
             Self::Impl(def) => form!(f, "impl", "definition" => def),
@@ -614,6 +615,12 @@ impl Display for TyParamKind<'_> {
 impl Display for StructDef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         form!(f, "struct-definition", "fields" => List(self.fields), "clause-params" => List(self.clause_params), "constraints" => List(self.clause_constraints), "nested-items" => Owners(&self.nested_items))
+    }
+}
+
+impl Display for UnionDef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        form!(f, "union-definition", "fields" => List(self.fields), "clause-params" => List(self.clause_params), "constraints" => List(self.clause_constraints), "nested-items" => Owners(&self.nested_items))
     }
 }
 

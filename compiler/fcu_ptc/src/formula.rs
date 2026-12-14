@@ -277,6 +277,8 @@ impl TypeKind {
             | (Self::Pointer, Self::Pointer)
             | (Self::Function, Self::Function) => true,
             (Self::Nominal(a), Self::Nominal(b)) => (a as u8) == (b as u8),
+            (Self::Nominal(NominalKind::Union), Self::Union)
+            | (Self::Union, Self::Nominal(NominalKind::Union)) => true,
             (Self::SignedInteger | Self::UnsignedInteger, Self::Integer) => true,
             _ => false,
         }
@@ -407,6 +409,7 @@ impl fmt::Display for TypeKind {
             Self::Nominal(NominalKind::Struct) => f.write_str("struct"),
             Self::Nominal(NominalKind::Enum) => f.write_str("enum"),
             Self::Nominal(NominalKind::Newtype) => f.write_str("newtype"),
+            Self::Nominal(NominalKind::Union) => f.write_str("union"),
             Self::Record => f.write_str("record"),
             Self::Union => f.write_str("union"),
             Self::Module => f.write_str("module"),

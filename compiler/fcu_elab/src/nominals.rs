@@ -58,7 +58,7 @@ pub fn elaborate_nominal_header(
         && let Some((_, parent_item)) = exec.load_decl_hir(pt.fcu, parent_decl)
     {
         match &parent_item.kind {
-            OwnedItemKind::Struct(ps) => {
+            OwnedItemKind::Struct(ps) | OwnedItemKind::Union(ps) => {
                 for (i, cp) in ps.clause_params.iter().enumerate() {
                     let b = pt.fcu.pool.intern_term(
                         pt.tid,
@@ -200,6 +200,52 @@ pub fn elaborate_nominal_header(
             NominalHeaderData {
                 kind: DeclKind::Struct,
                 packed_mode: packed_mode as u8,
+                is_sized: true,
+                is_comptime_only: has_comptime_only_field,
+                align_override,
+                type_params: encode_param_decls(&pt.fcu.pool, pt.tid, &tparams),
+                fields: fields_slice,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: OptTermId::NONE,
+            }
+        }
+        OwnedItemKind::Union(u) => {
+            let (tparams, _) = elaborate_clauses(
+                exec,
+                pt,
+                &file,
+                decl,
+                &u.clause_params,
+                &u.clause_constraints,
+                &mut scope,
+            )?;
+            let mut fields = Vec::with_capacity(u.fields.len());
+            let mut has_comptime_only_field = false;
+            let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+            for f in &u.fields {
+                let name = pt.fcu.pool.intern_sym(pt.tid, &f.name);
+                if fields.iter().any(|prev: &SynthFieldSpec| prev.name == name) {
+                    let diag = pt.fcu.diags.emit(
+                        AnalUnit::nominal_header(decl),
+                        file_id,
+                        f.span,
+                        Severity::Error,
+                        Some(2103),
+                        format!("duplicate field `{}` in union `{}`", f.name, item.name),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                let ty = eval_type_expr(exec, pt, &file, f.ty, &scope)?;
+                if is_comptime_only_term(&pt.fcu.pool, ty) {
+                    has_comptime_only_field = true;
+                }
+                fields.push(SynthFieldSpec { name, ty });
+            }
+            let fields_slice = encode_synth_fields(&pt.fcu.pool, pt.tid, &fields);
+
+            NominalHeaderData {
+                kind: DeclKind::Union,
+                packed_mode: 0,
                 is_sized: true,
                 is_comptime_only: has_comptime_only_field,
                 align_override,
@@ -864,7 +910,7 @@ pub fn elaborate_nominal_header(
         exec.comptime_services.register_decl_attr_object(decl, obj);
     }
     match &item.kind {
-        OwnedItemKind::Struct(s) => {
+        OwnedItemKind::Struct(s) | OwnedItemKind::Union(s) => {
             let mut objs = Vec::with_capacity(s.fields.len());
             let mut field_spans = Vec::with_capacity(s.fields.len());
             let mut any_nonempty = false;
@@ -1235,7 +1281,9 @@ pub fn elaborate_nominal_layout(
 
     let (size_bytes, align_bytes) = match compute_layout(&mut world, nom_ty, &mut fuel) {
         Ok(tl) => {
-            if hdr.kind == DeclKind::Struct && hdr.packed_mode != PackedMode::Bit as u8 {
+            if (hdr.kind == DeclKind::Struct && hdr.packed_mode != PackedMode::Bit as u8)
+                || hdr.kind == DeclKind::Union
+            {
                 let fields = decode_nominal_fields(&world.pt.fcu.pool, hdr.fields);
                 for f in &fields {
                     if let Ok(off) = compute_field_offset(&mut world, nom_ty, f.name, &mut fuel) {
@@ -1363,6 +1411,7 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
         match meta.kind {
             DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
             DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
+            DeclKind::Union => Some(NominalKind::Union),
             DeclKind::Newtype => Some(NominalKind::Newtype),
             _ => None,
         }
@@ -1403,6 +1452,19 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
                     _ => NominalLayoutIds::Struct(field_tys),
                 };
                 Ok(Some(ids))
+            }
+            DeclKind::Union => {
+                let raw_fields = decode_nominal_fields(pool, hdr.fields);
+                let mut field_tys = SmallVec::<[TermId; 8]>::with_capacity(raw_fields.len());
+                for f in raw_fields {
+                    let fty = if args.is_empty() {
+                        f.ty
+                    } else {
+                        subst_term(pool, tid, f.ty, 0, &args)
+                    };
+                    field_tys.push(fty);
+                }
+                Ok(Some(NominalLayoutIds::Union(field_tys)))
             }
             DeclKind::Newtype => {
                 let raw_fields = decode_nominal_fields(pool, hdr.fields);

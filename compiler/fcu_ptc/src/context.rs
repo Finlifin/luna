@@ -210,6 +210,7 @@ impl<'fcu> FcuPtcWorld<'fcu> {
         match kind {
             DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
             DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
+            DeclKind::Union => Some(NominalKind::Union),
             DeclKind::Newtype => Some(NominalKind::Newtype),
             _ => None,
         }
@@ -385,7 +386,10 @@ impl PtcWorld for FcuPtcWorld<'_> {
     fn struct_fields(&mut self, decl: DeclId) -> Option<StructFieldSummaryRef<'_>> {
         if !self.struct_field_cache.contains_key(&decl) {
             let nom = self.fcu.decls.nominals.get(decl.0)?;
-            if !matches!(nom.kind, DeclKind::Struct | DeclKind::SyntheticStruct) {
+            if !matches!(
+                nom.kind,
+                DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Union
+            ) {
                 return None;
             }
             let raw = self.fcu.pool.extra_slice(nom.fields);

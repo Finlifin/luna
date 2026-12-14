@@ -281,6 +281,7 @@ pub fn verify_iir_unit(fcu: &Fcu, unit: &IirUnit) -> Result<(), Vec<IirVerifyErr
         errors: Vec::new(),
         checked_terms: FxHashSet::default(),
         active_env_len: 0,
+        active_shape_holes: None,
     };
     ctx.run();
     if ctx.errors.is_empty() {
@@ -343,6 +344,10 @@ struct VerifyCtx<'a> {
     checked_terms: FxHashSet<(TermId, u32)>,
     /// Number of runtime atoms bound by the currently checked `TypeRef.env`.
     active_env_len: usize,
+    /// Exact runtime `hole_id`s bound by the currently checked `RuntimeEnvShapeId`
+    /// (`drop_glues`, `vtables`, `callees`), which may be sparse when earlier holes
+    /// are statically satisfied (e.g. default allocator elided to zero physical slots).
+    active_shape_holes: Option<SmallVec<[u32; 4]>>,
 }
 
 impl<'a> VerifyCtx<'a> {
@@ -474,13 +479,15 @@ impl<'a> VerifyCtx<'a> {
             }
         }
         for (i, dg) in u.drop_glues.iter().enumerate() {
-            let shape_slots = crate::mono::resolve_runtime_env_shape(dg.env_shape)
-                .slots
-                .len();
-            let prev = self.active_env_len;
-            self.active_env_len = shape_slots;
+            let shape_holes: SmallVec<[u32; 4]> =
+                crate::mono::resolve_runtime_env_shape(dg.env_shape)
+                    .slots
+                    .iter()
+                    .map(|s| s.hole_id)
+                    .collect();
+            let prev = self.active_shape_holes.replace(shape_holes);
             self.check_term(&format!("drop_glue[{i}].ty"), dg.ty, 0);
-            self.active_env_len = prev;
+            self.active_shape_holes = prev;
         }
         for (i, vt) in u.vtables.iter().enumerate() {
             if !self
@@ -496,27 +503,31 @@ impl<'a> VerifyCtx<'a> {
                     len: decl_count,
                 });
             }
-            let shape_slots = crate::mono::resolve_runtime_env_shape(vt.env_shape)
-                .slots
-                .len();
-            let prev = self.active_env_len;
-            self.active_env_len = shape_slots;
+            let shape_holes: SmallVec<[u32; 4]> =
+                crate::mono::resolve_runtime_env_shape(vt.env_shape)
+                    .slots
+                    .iter()
+                    .map(|s| s.hole_id)
+                    .collect();
+            let prev = self.active_shape_holes.replace(shape_holes);
             for arg in self.fcu.pool.term_slice(vt.interface_args) {
                 self.check_term(&format!("vtable[{i}].interface_arg"), arg, 0);
             }
             self.check_term(&format!("vtable[{i}].subject_ty"), vt.subject_ty, 0);
-            self.active_env_len = prev;
+            self.active_shape_holes = prev;
         }
         for (i, callee) in u.callees.iter().enumerate() {
-            let shape_slots = crate::mono::resolve_runtime_env_shape(callee.env_shape)
-                .slots
-                .len();
-            let prev = self.active_env_len;
-            self.active_env_len = shape_slots;
+            let shape_holes: SmallVec<[u32; 4]> =
+                crate::mono::resolve_runtime_env_shape(callee.env_shape)
+                    .slots
+                    .iter()
+                    .map(|s| s.hole_id)
+                    .collect();
+            let prev = self.active_shape_holes.replace(shape_holes);
             for arg in self.fcu.pool.term_slice(callee.type_args) {
                 self.check_term(&format!("callee[{i}].type_arg"), arg, 0);
             }
-            self.active_env_len = prev;
+            self.active_shape_holes = prev;
         }
         if u.callee_effect_rows.len() > u.callees.len() {
             self.errors.push(IirVerifyError::InvalidTableIndex {
@@ -769,6 +780,29 @@ impl<'a> VerifyCtx<'a> {
                     return false;
                 }
                 match hdr.kind {
+                    DeclKind::Union => {
+                        let words = self.fcu.pool.extra_slice(hdr.fields);
+                        if words.is_empty() {
+                            return false;
+                        }
+                        let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                        let child_subst = BoundSubst {
+                            args: &arg_vec,
+                            parent: active_subst,
+                        };
+                        for pair in words.chunks_exact(2) {
+                            let raw_ft = TermId(pair[1]);
+                            if !self.is_valid_foreign_c_abi_type_in(
+                                raw_ft,
+                                Some(&child_subst),
+                                false,
+                                depth + 1,
+                            ) {
+                                return false;
+                            }
+                        }
+                        true
+                    }
                     DeclKind::Newtype | DeclKind::Struct | DeclKind::SyntheticStruct => {
                         let words = self.fcu.pool.extra_slice(hdr.fields);
                         let field_count = words.len() / 2;
@@ -946,7 +980,12 @@ impl<'a> VerifyCtx<'a> {
                             .env_delivery_plan
                             .find_by_hole(param_index)
                             .is_some()
-                            || (param_index as usize) < self.unit.env_params.len());
+                            || (param_index as usize) < self.unit.env_params.len()
+                            || self
+                                .unit
+                                .env_params
+                                .iter()
+                                .any(|ep| ep.hole_id == param_index));
                     if !backed {
                         self.errors.push(IirVerifyError::DanglingRuntimeEnv {
                             location: location.to_string(),
@@ -976,7 +1015,10 @@ impl<'a> VerifyCtx<'a> {
         if term.is_preinterned() {
             return;
         }
-        if self.active_env_len == 0 && !self.checked_terms.insert((term, binder_depth)) {
+        if self.active_env_len == 0
+            && self.active_shape_holes.is_none()
+            && !self.checked_terms.insert((term, binder_depth))
+        {
             return;
         }
         let pool: &SemanticPool = &self.fcu.pool;
@@ -1013,7 +1055,16 @@ impl<'a> VerifyCtx<'a> {
             TermData::Hole { index, sort } => {
                 let bound_runtime_hole = sort == Sort::Runtime
                     && ((index as usize) < self.active_env_len
-                        || (index as usize) < self.unit.env_params.len());
+                        || self
+                            .active_shape_holes
+                            .as_ref()
+                            .is_some_and(|holes| holes.contains(&u32::from(index)))
+                        || (index as usize) < self.unit.env_params.len()
+                        || self
+                            .unit
+                            .env_params
+                            .iter()
+                            .any(|ep| ep.hole_id == u32::from(index)));
                 if !bound_runtime_hole {
                     self.errors.push(IirVerifyError::UnresolvedHole {
                         location: location.to_string(),
@@ -1593,6 +1644,7 @@ impl<'a> VerifyCtx<'a> {
             | IirInstView::AnonField { value, .. }
             | IirInstView::PtrField { pointer: value, .. }
             | IirInstView::PtrAnonField { pointer: value, .. }
+            | IirInstView::UnionInit { value, .. }
             | IirInstView::BitSlice { value, .. } => self.check_inst_ref(id, *value),
             IirInstView::Closure {
                 body,
@@ -2301,6 +2353,7 @@ fn direct_child_insts(view: &IirInstView) -> Vec<IirId> {
         | IirInstView::AnonRecord(items)
         | IirInstView::Record { fields: items, .. }
         | IirInstView::Variant { fields: items, .. } => out.extend_from_slice(items),
+        IirInstView::UnionInit { value, .. } => out.push(*value),
         IirInstView::IntBinary { left, right, .. }
         | IirInstView::FloatBinary { left, right, .. }
         | IirInstView::ScalarCmp { left, right, .. }
@@ -2991,6 +3044,177 @@ mod capturing_tests {
             errs.iter().any(|e| matches!(
                 e,
                 IirVerifyError::ErrorEffectAbiContamination { location, .. } if location == "param[0]"
+            )),
+            "unexpected errors: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn union_init_verify_display_and_c_abi_classification() {
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+
+        let union_decl = reg_decl(&fcu, "FloatBits", DeclKind::Union);
+        let f_u = fcu.pool.intern_sym(tid, "u");
+        let f_f = fcu.pool.intern_sym(tid, "f");
+        let fields_slice = fcu
+            .pool
+            .alloc_extra(tid, &[f_u.0, TermId::U32.0, f_f.0, TermId::F32.0]);
+        fcu.decls.nominals.publish(
+            union_decl.0,
+            fcu::NominalHeaderData {
+                kind: DeclKind::Union,
+                packed_mode: 0,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: fields_slice,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: fcu::OptTermId::NONE,
+            },
+        );
+        let union_ty = fcu.pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: union_decl,
+                args: &[],
+            },
+        );
+
+        // Verify C ABI classification: `union { u: u32, f: f32 }` merges INTEGER + SSE -> Int(32) on SysV AMD64 & Win64.
+        assert_eq!(
+            crate::c_abi::classify_c_abi_type(&fcu, union_ty, crate::c_abi::CAbiTarget::SysVAmd64),
+            crate::c_abi::CAbiClass::Coerced {
+                parts: smallvec::smallvec![crate::llvm_emit::PhysicalLlvmType::Int(32)],
+                size: 4,
+                align: 4,
+            }
+        );
+        assert_eq!(
+            crate::c_abi::classify_c_abi_type(&fcu, union_ty, crate::c_abi::CAbiTarget::Win64),
+            crate::c_abi::CAbiClass::Coerced {
+                parts: smallvec::smallvec![crate::llvm_emit::PhysicalLlvmType::Int(32)],
+                size: 4,
+                align: 4,
+            }
+        );
+
+        // Lower `Variant` on `DeclKind::Union` -> `IirOp::UnionInit`, verify & check S-expr display.
+        let fn_decl = reg_decl(&fcu, "make_bits", DeclKind::Function);
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            fn_decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(0, 20),
+        );
+        let lit = b.emit_lit_u64(0x3f80_0000, TypeRef::from_closed(TermId::U32), sp(0, 10));
+        let uinit = b.emit_variant(
+            union_decl,
+            0,
+            &[lit],
+            TypeRef::from_closed(union_ty),
+            sp(0, 20),
+        );
+        let body = b.finish(uinit);
+        let sum = summary_with_flags(&fcu, VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED));
+        let mut pt = fcu.per_thread(tid);
+        let mut unit = lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body.as_ref(), &sum)
+            .expect("union lower");
+        unit.link_attrs.abi = crate::unit::CallConv::C;
+        verify_iir_unit(&fcu, &unit).expect("C ABI union function must verify");
+
+        let sexpr = format!("{}", crate::display::IirUnitDisplay(&fcu, &unit));
+        assert!(
+            sexpr.contains("(union-init "),
+            "expected `(union-init ...)` in IIR display:\n{sexpr}"
+        );
+    }
+
+    #[test]
+    fn verify_accepts_sparse_runtime_hole_ids_in_drop_glue_and_rejects_unbound() {
+        let fcu = Fcu::new(1);
+        let tid = ThreadId(0);
+        let fn_decl = reg_decl(&fcu, "sparse_env_fn", DeclKind::Function);
+        let box_decl = reg_decl(&fcu, "SparseBox", DeclKind::Struct);
+
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            fn_decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(0, 10),
+        );
+        let unit_lit = b.emit_unit(TypeRef::from_closed(TermId::VOID), sp(0, 10));
+        let body = b.finish(unit_lit);
+        let sum = summary_with_flags(&fcu, VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED));
+        let mut pt = fcu.per_thread(tid);
+        let base_unit =
+            lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body.as_ref(), &sum)
+                .expect("lower base unit");
+
+        let hole1 = fcu.pool.intern_term(
+            tid,
+            &TermKey::Hole {
+                index: 1,
+                sort: Sort::Runtime,
+            },
+        );
+        let hole2 = fcu.pool.intern_term(
+            tid,
+            &TermKey::Hole {
+                index: 2,
+                sort: Sort::Runtime,
+            },
+        );
+        let ty_hole1 = fcu.pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: box_decl,
+                args: &[hole1],
+            },
+        );
+        let ty_hole2 = fcu.pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: box_decl,
+                args: &[hole2],
+            },
+        );
+
+        let ptr_u8 = fcu.pool.intern_term(tid, &TermKey::Pointer(TermId::U8));
+        let sparse_shape = crate::mono::intern_runtime_env_shape(crate::mono::RuntimeEnvShape {
+            slots: smallvec::smallvec![crate::mono::RuntimeEnvSlotSpec::custom_allocator_ptr(
+                1, 42, ptr_u8,
+            )],
+            eliminates_alloc_err: false,
+            alloc_err_ty: None,
+        });
+
+        let mut ok_unit = base_unit.clone();
+        ok_unit
+            .drop_glues
+            .push(crate::mono::DropGlueRoot::new(ty_hole1, sparse_shape));
+        verify_iir_unit(&fcu, &ok_unit)
+            .expect("drop_glue with sparse hole_id=1 must accept Hole(1, Runtime)");
+
+        let mut bad_unit = base_unit;
+        bad_unit
+            .drop_glues
+            .push(crate::mono::DropGlueRoot::new(ty_hole2, sparse_shape));
+        let errs = verify_iir_unit(&fcu, &bad_unit)
+            .expect_err("drop_glue with sparse hole_id=1 must reject Hole(2, Runtime)");
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                IirVerifyError::UnresolvedHole {
+                    location,
+                    index: 2,
+                    sort: Sort::Runtime,
+                } if location == "drop_glue[0].ty"
             )),
             "unexpected errors: {errs:?}"
         );

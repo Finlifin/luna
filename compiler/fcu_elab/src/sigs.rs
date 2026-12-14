@@ -212,7 +212,7 @@ pub fn elaborate_decl_sig(
                         parent_tparams.extend(tp);
                         parent_caps.extend(caps);
                     }
-                    OwnedItemKind::Struct(st) => {
+                    OwnedItemKind::Struct(st) | OwnedItemKind::Union(st) => {
                         let (tp, caps) = elaborate_clauses(
                             exec,
                             pt,
@@ -430,7 +430,7 @@ pub fn elaborate_decl_sig(
                 None,
             )
         }
-        OwnedItemKind::Struct(s) => {
+        OwnedItemKind::Struct(s) | OwnedItemKind::Union(s) => {
             let (tparams, caps) = elaborate_clauses(
                 exec,
                 pt,
@@ -4037,6 +4037,7 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
         }
         DeclKind::Struct
         | DeclKind::Enum
+        | DeclKind::Union
         | DeclKind::Newtype
         | DeclKind::SyntheticStruct
         | DeclKind::SyntheticEnum => {
@@ -6868,13 +6869,67 @@ const KNOWN_RESERVED_ATTR_KEYS: &[&str] = &[
     "__flurry_packed_mode",
     "__flurry_pattern_stable",
     "__flurry_pipeline",
+    "__flurry_pipeline_projection",
     "__flurry_purity",
     "__flurry_quote_fn_template_allow_non_exhaustive_instance",
     "__flurry_quote_fn_template_for_match_arms",
     "__flurry_stable",
     "__flurry_stable_since",
+    "__flurry_target_feature",
     "__flurry_volatile",
 ];
+
+fn extract_target_feature_strings(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+    out: &mut Vec<String>,
+) -> bool {
+    match pool.view(term) {
+        TermData::ValString(sym) => {
+            for part in pool.sym_str(sym).split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            true
+        }
+        TermData::ValListConcat { parts, .. } => {
+            for elem in parts {
+                if !extract_target_feature_strings(pool, elem, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        TermData::ValTuple(elems) => {
+            for elem in elems {
+                if !extract_target_feature_strings(pool, elem, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        TermData::ValNominal { fields, .. } if fields.len() == 1 => {
+            extract_target_feature_strings(pool, fields[0], out)
+        }
+        _ => false,
+    }
+}
+
+fn extract_pipeline_projection_decl(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+) -> Option<DeclId> {
+    match pool.view(term) {
+        TermData::ValFunction { decl, .. } => Some(decl),
+        TermData::ValMethod { member, .. } => Some(member),
+        TermData::ValNominal { fields, .. } if fields.len() == 1 => {
+            extract_pipeline_projection_decl(pool, fields[0])
+        }
+        _ => None,
+    }
+}
 
 pub(crate) fn validate_item_attrs(
     exec: &FcuElabExecutor,
@@ -7131,6 +7186,7 @@ pub(crate) fn validate_item_attrs(
                             item.kind,
                             OwnedItemKind::Struct(_)
                                 | OwnedItemKind::Enum(_)
+                                | OwnedItemKind::Union(_)
                                 | OwnedItemKind::Newtype { .. }
                         );
                         if !is_nominal {
@@ -7139,7 +7195,7 @@ pub(crate) fn validate_item_attrs(
                                 unit,
                                 file.file_id,
                                 attr.span,
-                                "`^attrs.layout.align(...)` is only valid on struct, enum, or newtype declarations",
+                                "`^attrs.layout.align(...)` is only valid on struct, enum, union, or newtype declarations",
                             ));
                         }
                         let align_ok = matches!(
@@ -7180,20 +7236,23 @@ pub(crate) fn validate_item_attrs(
                             OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
                                 if !sig.modifiers.is_comptime
                         );
-                        let is_struct = matches!(&item.kind, OwnedItemKind::Struct(_));
-                        if !is_runtime_fn && !is_struct {
+                        let is_struct_or_union = matches!(
+                            &item.kind,
+                            OwnedItemKind::Struct(_) | OwnedItemKind::Union(_)
+                        );
+                        if !is_runtime_fn && !is_struct_or_union {
                             return Err(sig_error(
                                 pt.fcu,
                                 unit,
                                 file.file_id,
                                 attr.span,
-                                "`^attrs.abi` attribute is only valid on runtime function or struct declarations",
+                                "`^attrs.abi` attribute is only valid on runtime function, struct, or union declarations",
                             ));
                         }
                         let abi_ok = match pt.fcu.pool.view(vterm) {
                             TermData::ValSymbol(asym) => {
                                 let name = pt.fcu.pool.sym_str(asym);
-                                if is_struct {
+                                if is_struct_or_union {
                                     name == "c"
                                 } else {
                                     matches!(name, "c" | "system" | "stdcall" | "win64" | "sysv64")
@@ -7207,11 +7266,65 @@ pub(crate) fn validate_item_attrs(
                                 unit,
                                 file.file_id,
                                 attr.span,
-                                if is_struct {
-                                    "unsupported layout ABI in `^attrs.abi` on struct (expected `.c`)"
+                                if is_struct_or_union {
+                                    "unsupported layout ABI in `^attrs.abi` on struct/union (expected `.c`)"
                                 } else {
                                     "unsupported calling convention in `^attrs.abi` (expected `.c`, `.system`, `.stdcall`, `.win64`, or `.sysv64`)"
                                 },
+                            ));
+                        }
+                    }
+                    if k == "__flurry_target_feature" {
+                        let is_fn = matches!(
+                            &item.kind,
+                            OwnedItemKind::Fn(_, _) | OwnedItemKind::FnDeclaration(_)
+                        );
+                        if !is_fn {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`^attrs.compilation.target_feature` attribute is only valid on function declarations",
+                            ));
+                        }
+                        let mut feats = Vec::new();
+                        if !extract_target_feature_strings(&pt.fcu.pool, vterm, &mut feats) {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`__flurry_target_feature` value must be a `str` or list of `str` feature names",
+                            ));
+                        }
+                    }
+                    if k == "__flurry_pipeline_projection" {
+                        let is_fn = matches!(
+                            &item.kind,
+                            OwnedItemKind::Fn(_, _) | OwnedItemKind::FnDeclaration(_)
+                        );
+                        if !is_fn {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`__flurry_pipeline_projection` attribute is only valid on function declarations",
+                            ));
+                        }
+                        let cb_ok = extract_pipeline_projection_decl(&pt.fcu.pool, vterm).is_some()
+                            || matches!(
+                                pt.fcu.pool.view(vterm),
+                                TermData::ValClosure { .. } | TermData::ValClosureSnapshot { .. }
+                            );
+                        if !cb_ok {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`__flurry_pipeline_projection` value must be a function callback",
                             ));
                         }
                     }
@@ -7281,8 +7394,10 @@ pub fn eval_item_attr_bits(
     else {
         return bits;
     };
+    exec.comptime_services.register_decl_attr_object(decl, obj);
     if let TermData::ValRecord(entries) = pt.fcu.pool.view(obj) {
-        for (ksym, vterm) in entries {
+        let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();
+        for (ksym, vterm) in pairs {
             match pt.fcu.pool.sym_str(ksym) {
                 "__flurry_inline_always" => {
                     if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
@@ -7318,6 +7433,24 @@ pub fn eval_item_attr_bits(
                 "__flurry_derivation_default" => {
                     if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
                         bits |= DeclAttrBits::DERIVE_STRATEGY;
+                    }
+                }
+                "__flurry_pipeline" => {
+                    if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
+                        bits |= DeclAttrBits::PIPELINE;
+                    }
+                }
+                "__flurry_target_feature" => {
+                    let mut feats = Vec::new();
+                    if extract_target_feature_strings(&pt.fcu.pool, vterm, &mut feats)
+                        && !feats.is_empty()
+                    {
+                        pt.fcu.decls.set_target_features(decl, feats.join(","));
+                    }
+                }
+                "__flurry_pipeline_projection" => {
+                    if let Some(cb_decl) = extract_pipeline_projection_decl(&pt.fcu.pool, vterm) {
+                        pt.fcu.decls.set_pipeline_projection(decl, cb_decl);
                     }
                 }
                 "__flurry_purity" => {
@@ -8177,6 +8310,7 @@ pub fn is_type_linear(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                     }
                 };
                 match nh.kind {
+                    DeclKind::Union => return false,
                     DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
                         let fw = fcu.pool.extra_slice(nh.fields);
                         let mut i = 0;
@@ -8492,6 +8626,43 @@ fn check_foreign_abi_type(
                     );
                 }
                 match nh.kind {
+                    DeclKind::Union => {
+                        let field_tys: SmallVec<[TermId; 8]> = {
+                            let fw = pt.fcu.pool.extra_slice(nh.fields);
+                            fw.chunks_exact(2).map(|pair| TermId(pair[1])).collect()
+                        };
+                        if field_tys.is_empty() {
+                            reject(
+                                pt.fcu,
+                                "zero-sized union cannot be passed or returned by value across C ABI",
+                            )
+                        } else {
+                            for raw_fty in field_tys {
+                                let fty = if args.is_empty() {
+                                    raw_fty
+                                } else {
+                                    semantic_pool::subst_term(
+                                        &pt.fcu.pool,
+                                        pt.tid,
+                                        raw_fty,
+                                        0,
+                                        &args,
+                                    )
+                                };
+                                check_foreign_abi_type(
+                                    exec,
+                                    pt,
+                                    unit,
+                                    file,
+                                    span,
+                                    fty,
+                                    is_return,
+                                    depth + 1,
+                                )?;
+                            }
+                            Ok(())
+                        }
+                    }
                     DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
                         let field_tys: SmallVec<[TermId; 8]> = {
                             let fw = pt.fcu.pool.extra_slice(nh.fields);

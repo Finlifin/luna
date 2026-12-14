@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 6;
+pub const OWNED_FILE_HIR_VERSION: u32 = 7;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -161,7 +161,7 @@ impl OwnedFileHir {
                         insert_valid(d);
                     }
                 }
-                OwnedItemKind::Struct(s) => {
+                OwnedItemKind::Struct(s) | OwnedItemKind::Union(s) => {
                     for &d in &s.nested_items {
                         insert_valid(d);
                     }
@@ -228,7 +228,7 @@ impl OwnedFileHir {
                         *d = remap(*d);
                     }
                 }
-                OwnedItemKind::Struct(s) => {
+                OwnedItemKind::Struct(s) | OwnedItemKind::Union(s) => {
                     for d in &mut s.nested_items {
                         *d = remap(*d);
                     }
@@ -298,6 +298,7 @@ pub enum OwnedItemKind {
     Associated(OwnedAssociatedDecl),
     Struct(OwnedStructDef),
     Enum(OwnedEnumDef),
+    Union(OwnedStructDef),
     Newtype {
         repr: OwnedExprId,
         clause_params: Vec<OwnedClauseParam>,
@@ -1175,6 +1176,16 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 clause_params: self.lower_clause_params(s.clause_params),
                 clause_constraints: self.lower_clause_constraints(s.clause_constraints),
                 nested_items: s
+                    .nested_items
+                    .iter()
+                    .filter_map(|o| self.owner_decl(*o))
+                    .collect(),
+            }),
+            hir::ItemKind::Union(u) => OwnedItemKind::Union(OwnedStructDef {
+                fields: u.fields.iter().map(|f| self.lower_field_def(f)).collect(),
+                clause_params: self.lower_clause_params(u.clause_params),
+                clause_constraints: self.lower_clause_constraints(u.clause_constraints),
+                nested_items: u
                     .nested_items
                     .iter()
                     .filter_map(|o| self.owner_decl(*o))
@@ -2162,6 +2173,15 @@ pub fn hash_owned_item(file: &OwnedFileHir, item: &OwnedItem) -> ([u8; 16], [u8;
                 }
             }
             hash_clause_params(&mut hh, file, &s.clause_params);
+        }
+        OwnedItemKind::Union(u) => {
+            hh.update(b"union");
+            for f in &u.fields {
+                hh.update(f.name.as_bytes());
+                hh.update(&[f.visibility]);
+                hash_expr(&mut hh, file, f.ty);
+            }
+            hash_clause_params(&mut hh, file, &u.clause_params);
         }
         OwnedItemKind::Enum(e) => {
             hh.update(b"enum");
@@ -3242,6 +3262,19 @@ fn enc_item(e: &mut Enc, item: &OwnedItem) {
                 e.u32(d.0);
             }
         }
+        OwnedItemKind::Union(u) => {
+            e.u8(21);
+            e.u32(u.fields.len() as u32);
+            for f in &u.fields {
+                enc_field_def(e, f);
+            }
+            enc_clause_params(e, &u.clause_params);
+            enc_clause_constraints(e, &u.clause_constraints);
+            e.u32(u.nested_items.len() as u32);
+            for d in &u.nested_items {
+                e.u32(d.0);
+            }
+        }
         OwnedItemKind::Enum(en) => {
             e.u8(7);
             e.bool(en.is_intrinsic);
@@ -3673,6 +3706,26 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
                 body,
                 span,
             }
+        }
+        21 => {
+            let fn_cnt = d.u32()? as usize;
+            let mut fields = Vec::with_capacity(fn_cnt);
+            for _ in 0..fn_cnt {
+                fields.push(dec_field_def(d)?);
+            }
+            let clause_params = dec_clause_params(d)?;
+            let clause_constraints = dec_clause_constraints(d)?;
+            let nn = d.u32()? as usize;
+            let mut nested_items = Vec::with_capacity(nn);
+            for _ in 0..nn {
+                nested_items.push(DeclId(d.u32()?));
+            }
+            OwnedItemKind::Union(OwnedStructDef {
+                fields,
+                clause_params,
+                clause_constraints,
+                nested_items,
+            })
         }
         _ => return Err(format!("invalid item kind tag {tag}")),
     };

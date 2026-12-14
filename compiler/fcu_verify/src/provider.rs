@@ -434,7 +434,10 @@ pub(crate) fn type_contains_volatile(fcu: &Fcu, ty: TermId, depth: u32) -> bool 
             if let Some(hdr) = fcu.decls.nominals.get(decl.0)
                 && matches!(
                     hdr.kind,
-                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype
+                    DeclKind::Struct
+                        | DeclKind::SyntheticStruct
+                        | DeclKind::Union
+                        | DeclKind::Newtype
                 )
             {
                 let words = fcu.pool.extra_slice(hdr.fields);
@@ -986,6 +989,7 @@ fn default_is_linear_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                     }
                 };
                 match nh.kind {
+                    DeclKind::Union => return false,
                     DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
                         let fw = fcu.pool.extra_slice(nh.fields);
                         let mut i = 0;
@@ -1108,6 +1112,7 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                     }
                 };
                 match nh.kind {
+                    DeclKind::Union => return false,
                     DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
                         let words = fcu.pool.extra_slice(nh.fields);
                         for pair in words.chunks_exact(2) {

@@ -68,6 +68,7 @@ pub enum NominalKind {
     Struct = 0,
     Enum = 1,
     Newtype = 2,
+    Union = 3,
 }
 
 /// Optional physical layout/lowering role attached to a canonical builtin normal-form

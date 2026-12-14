@@ -1016,7 +1016,7 @@ impl FcuElabExecutor {
                 OwnedItemKind::Trait(tr) => tr.clause_params.as_slice(),
                 OwnedItemKind::Deriver { clause_params, .. }
                 | OwnedItemKind::Newtype { clause_params, .. } => clause_params.as_slice(),
-                OwnedItemKind::Struct(st) => st.clause_params.as_slice(),
+                OwnedItemKind::Struct(st) | OwnedItemKind::Union(st) => st.clause_params.as_slice(),
                 OwnedItemKind::Enum(en) => en.clause_params.as_slice(),
                 _ => &[],
             })
@@ -2567,7 +2567,7 @@ impl FcuElabExecutor {
                 OwnedItemKind::Trait(tr) => tr.clause_params.as_slice(),
                 OwnedItemKind::Deriver { clause_params, .. }
                 | OwnedItemKind::Newtype { clause_params, .. } => clause_params.as_slice(),
-                OwnedItemKind::Struct(st) => st.clause_params.as_slice(),
+                OwnedItemKind::Struct(st) | OwnedItemKind::Union(st) => st.clause_params.as_slice(),
                 OwnedItemKind::Enum(en) => en.clause_params.as_slice(),
                 _ => &[],
             })
@@ -3504,7 +3504,7 @@ pub(crate) fn remap_staged_decls_in_term(
     }
 }
 
-fn term_mentions_clause_indices(
+pub(crate) fn term_mentions_clause_indices(
     pool: &semantic_pool::SemanticPool,
     term: TermId,
     target_depth: u32,

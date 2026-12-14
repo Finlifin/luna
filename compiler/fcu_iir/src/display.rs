@@ -596,6 +596,15 @@ fn fmt_inst(f: &mut fmt::Formatter<'_>, fcu: &Fcu, u: &IirUnit, id: IirId) -> fm
             }
             f.write_str(")")
         }
+        IirInstView::UnionInit {
+            decl,
+            field_index,
+            value,
+        } => {
+            write!(f, "(union-init {} :field {field_index} ", decl.0)?;
+            fmt_inst(f, fcu, u, value)?;
+            f.write_str(")")
+        }
         IirInstView::Field { value, index, .. } => {
             f.write_str("(field ")?;
             fmt_inst(f, fcu, u, value)?;

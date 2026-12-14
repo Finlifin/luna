@@ -2010,6 +2010,7 @@ impl Parser<'_> {
             }
 
             let block = p.try_block_with_rules(&[
+                Rule::comma("configuration", |p| p.try_configuration()),
                 Rule::comma("union variant", |p| p.try_union_variant()),
                 Rule::comma("property", |p| p.try_property()),
                 Rule::semicolon("statement or definition", |p| {
@@ -2025,9 +2026,23 @@ impl Parser<'_> {
         })
     }
 
-    // union_variant -> id : expr
+    // union_variant -> (pub | private)? id : expr
     fn try_union_variant(&mut self) -> ParseResult {
-        self.scoped_with_expected_prefix(&[TokenKind::Id, TokenKind::Colon], |p| {
+        let vis_kind = if self.peek(&[TokenKind::Pub, TokenKind::Id, TokenKind::Colon]) {
+            Some(NodeKind::Pub)
+        } else if self.peek(&[TokenKind::Private, TokenKind::Id, TokenKind::Colon]) {
+            Some(NodeKind::Private)
+        } else if self.peek(&[TokenKind::Id, TokenKind::Colon]) {
+            None
+        } else {
+            return Ok(0);
+        };
+        self.scoped(|p| {
+            let vis_start = p.next_token_span().lo();
+            if vis_kind.is_some() {
+                p.eat_tokens(1);
+            }
+            let field_start = p.next_token_span().lo();
             let id = p.try_id()?;
             p.eat_tokens(1); // eat ':'
             let ty = p.try_expr_without_extended_call()?;
@@ -2042,10 +2057,20 @@ impl Parser<'_> {
             {
                 return Err(err);
             }
-            Ok(NodeBuilder::new(NodeKind::UnionVariant, p.current_span())
-                .add_single_child(id)
-                .add_single_child(ty)
-                .build(&mut p.ast))
+            let end_hi = p.current_span().hi();
+            let variant = NodeBuilder::new(
+                NodeKind::UnionVariant,
+                rustc_span::Span::new(field_start, end_hi),
+            )
+            .add_single_child(id)
+            .add_single_child(ty)
+            .build(&mut p.ast);
+            Ok(match vis_kind {
+                Some(kind) => NodeBuilder::new(kind, rustc_span::Span::new(vis_start, end_hi))
+                    .add_single_child(variant)
+                    .build(&mut p.ast),
+                None => variant,
+            })
         })
     }
 

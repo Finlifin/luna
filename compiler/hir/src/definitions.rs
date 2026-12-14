@@ -612,6 +612,7 @@ fn children<'a>(kind: &'a ItemKind<'_>) -> &'a [OwnerId] {
         ItemKind::Trait(definition) => &definition.items,
         ItemKind::Struct(definition) => &definition.nested_items,
         ItemKind::Enum(definition) => &definition.nested_items,
+        ItemKind::Union(definition) => &definition.nested_items,
         ItemKind::EffectGroup(definition) => &definition.operations,
         _ => &[],
     }

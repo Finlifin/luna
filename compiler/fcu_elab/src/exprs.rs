@@ -10828,6 +10828,90 @@ fn elaborate_call_expr(
                             let e = wrap_call_prep_if_needed(elab, &prep_stmts, e, res_ty, range);
                             return Ok((e, res_ty));
                         }
+                    } else if hdr.kind == DeclKind::Union {
+                        let fields = decode_nominal_fields(elab.pool(), hdr.fields);
+                        if let Some((f_idx, field)) = fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.name == method_sym)
+                        {
+                            let union_name = elab
+                                .pt
+                                .fcu
+                                .decls
+                                .meta(enum_decl)
+                                .map(|m| elab.pool().sym_str(m.name).to_string())
+                                .unwrap_or_else(|| format!("union#{}", enum_decl.0));
+                            let fname = elab.pool().sym_str(field.name).to_string();
+                            check_struct_field_visibility(
+                                exec, elab, enum_decl, f_idx, &fname, span,
+                            )?;
+                            if args.len() != 1 && !elab.undo.in_speculative_probe() {
+                                let diag = elab.emit_error(
+                                    span,
+                                    Some(2270),
+                                    format!(
+                                        "union constructor `{union_name}.{fname}` expects 1 argument, found {}",
+                                        args.len()
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                            let ae = match args.first() {
+                                Some(
+                                    OwnedArg::Positional(e)
+                                    | OwnedArg::Named(_, e)
+                                    | OwnedArg::Implicit(e)
+                                    | OwnedArg::Expand(e)
+                                    | OwnedArg::PostLambda(e),
+                                ) => *e,
+                                None => {
+                                    let diag = elab.emit_error(
+                                        span,
+                                        Some(2270),
+                                        format!(
+                                            "union constructor `{union_name}.{fname}` requires a field value"
+                                        ),
+                                    );
+                                    return Err(ElabError::Failed(diag));
+                                }
+                            };
+                            let inst_ty = if enum_args_vec.is_empty() {
+                                field.ty
+                            } else {
+                                subst_term(elab.pool(), elab.tid(), field.ty, 0, &enum_args_vec)
+                            };
+                            let f_exp = TypeRef::from_closed(inst_ty);
+                            let (ir_a, fty) = elaborate_expr(exec, elab, file, ae, Some(f_exp))?;
+                            let (ir_a, fty) =
+                                coerce_to_expected_wrapper(elab, ir_a, fty, Some(f_exp), range);
+                            if !elab.undo.in_speculative_probe()
+                                && f_exp.core != TermId::ANY_TYPE
+                                && fty.core != TermId::ANY_TYPE
+                                && fty.core != TermId::NEVER
+                            {
+                                unify_expected(elab, fty, f_exp, file.expr(ae).span)?;
+                            }
+                            let res_ty = TypeRef::from_closed(target_ty);
+                            let mut payload_exprs: SmallVec<[ExprId; 2]> = SmallVec::new();
+                            payload_exprs.push(ir_a);
+                            let prep_stmts =
+                                hoist_partial_eval_operands(elab, &mut payload_exprs, range);
+                            let e = elab.body.emit_variant(
+                                enum_decl,
+                                f_idx as u32,
+                                &payload_exprs,
+                                res_ty,
+                                range,
+                            );
+                            let e = wrap_call_prep_if_needed(elab, &prep_stmts, e, res_ty, range);
+                            let (e, res_ty) =
+                                coerce_to_expected_wrapper(elab, e, res_ty, expected, range);
+                            if let Some(exp) = expected {
+                                unify_expected(elab, res_ty, exp, span)?;
+                            }
+                            return Ok((e, res_ty));
+                        }
                     }
                 }
             }
@@ -12325,6 +12409,213 @@ fn elaborate_call_expr(
                             unify_expected(elab, res_ty, exp, span)?;
                         }
                         return Ok((e, res_ty));
+                    } else if hdr.kind == DeclKind::Union {
+                        let fields = decode_nominal_fields(elab.pool(), hdr.fields);
+                        let union_name = elab
+                            .pt
+                            .fcu
+                            .decls
+                            .meta(nom_decl)
+                            .map(|m| elab.pool().sym_str(m.name).to_string())
+                            .unwrap_or_else(|| format!("union#{}", nom_decl.0));
+                        let mut eff_args: SmallVec<[TermId; 4]> = nom_args;
+                        if eff_args.is_empty() && !explicit_clause_terms.is_empty() {
+                            eff_args.extend_from_slice(&explicit_clause_terms);
+                        }
+                        let nom_tparams = decode_param_decls(elab.pool(), hdr.type_params);
+                        if eff_args.len() < nom_tparams.len() {
+                            if let Some(exp) = expected {
+                                let mut cur = exp.core;
+                                for _ in 0..4 {
+                                    match elab.pool().view(cur) {
+                                        TermData::Nominal {
+                                            decl: ed,
+                                            args: exp_args,
+                                        } if ed == nom_decl => {
+                                            for (i, &ea) in exp_args.iter().enumerate() {
+                                                if i >= eff_args.len() {
+                                                    eff_args.push(ea);
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        TermData::Optional(inner)
+                                        | TermData::ErrorResult { result: inner, .. }
+                                        | TermData::DeferredErrorResult { result: inner, .. }
+                                        | TermData::Computation { result: inner, .. } => {
+                                            cur = inner;
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                        // Collect supplied field initializers from `Union { field: val }` object literal
+                        // or direct named argument form (`Union { field: val }` lowered as `OwnedArg::Named`).
+                        let mut supplied: SmallVec<[(String, OwnedExprId, SourceSpan); 2]> =
+                            SmallVec::new();
+                        let mut handled_object_arg = false;
+                        if args.len() == 1 {
+                            let first_arg = match &args[0] {
+                                OwnedArg::Positional(e)
+                                | OwnedArg::Named(_, e)
+                                | OwnedArg::Implicit(e)
+                                | OwnedArg::Expand(e)
+                                | OwnedArg::PostLambda(e) => *e,
+                            };
+                            if let OwnedExprKind::Object(entries) = &file.expr(first_arg).kind {
+                                handled_object_arg = true;
+                                for ent in entries {
+                                    match ent {
+                                        OwnedObjectEntry::Property(fname, ve, fspan) => {
+                                            supplied.push((fname.clone(), *ve, *fspan));
+                                        }
+                                        OwnedObjectEntry::Value(ve) => {
+                                            if !elab.undo.in_speculative_probe() {
+                                                let diag = elab.emit_error(
+                                                    file.expr(*ve).span,
+                                                    Some(2270),
+                                                    format!(
+                                                        "union `{union_name}` literal requires a named field (`{union_name} {{ field: value }}`)"
+                                                    ),
+                                                );
+                                                return Err(ElabError::Failed(diag));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !handled_object_arg {
+                            for a in args {
+                                match a {
+                                    OwnedArg::Named(fname, ve) => {
+                                        supplied.push((fname.clone(), *ve, file.expr(*ve).span));
+                                    }
+                                    OwnedArg::Positional(ve)
+                                    | OwnedArg::Implicit(ve)
+                                    | OwnedArg::Expand(ve)
+                                    | OwnedArg::PostLambda(ve) => {
+                                        if !elab.undo.in_speculative_probe() {
+                                            let diag = elab.emit_error(
+                                                file.expr(*ve).span,
+                                                Some(2270),
+                                                format!(
+                                                    "union `{union_name}` literal requires a named field (`{union_name} {{ field: value }}`)"
+                                                ),
+                                            );
+                                            return Err(ElabError::Failed(diag));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if supplied.len() != 1 {
+                            let msg = if supplied.is_empty() {
+                                format!(
+                                    "union `{union_name}` literal requires exactly 1 field initializer, found 0"
+                                )
+                            } else {
+                                format!(
+                                    "union `{union_name}` literal can initialize only 1 field, found {}",
+                                    supplied.len()
+                                )
+                            };
+                            let diag = elab.emit_error(span, Some(2270), msg);
+                            return Err(ElabError::Failed(diag));
+                        }
+                        let (fname, val_expr, fspan) = &supplied[0];
+                        let fsym = elab.intern_sym(fname);
+                        let Some(field_idx) = fields.iter().position(|f| f.name == fsym) else {
+                            let diag = elab.emit_error(
+                                *fspan,
+                                Some(2270),
+                                format!("unknown field `{fname}` in union `{union_name}`"),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        };
+                        check_struct_field_visibility(
+                            exec, elab, nom_decl, field_idx, fname, *fspan,
+                        )?;
+                        let f = &fields[field_idx];
+                        let inst_fty = if eff_args.is_empty() {
+                            f.ty
+                        } else {
+                            subst_term(elab.pool(), elab.tid(), f.ty, 0, &eff_args)
+                        };
+                        let f_exp = TypeRef::from_closed(inst_fty);
+                        let (fe, fty) = elaborate_expr(exec, elab, file, *val_expr, Some(f_exp))?;
+                        let (fe, fty) =
+                            coerce_to_expected_wrapper(elab, fe, fty, Some(f_exp), range);
+                        // Infer missing generic type params from the single union field value!
+                        if eff_args.len() < nom_tparams.len() {
+                            eff_args.resize(nom_tparams.len(), TermId::ANY_TYPE);
+                        }
+                        if let TermData::Bound { index, .. } = elab.pool().view(f.ty) {
+                            let idx = index as usize;
+                            if idx < eff_args.len()
+                                && eff_args[idx] == TermId::ANY_TYPE
+                                && fty.core != TermId::ANY_TYPE
+                            {
+                                eff_args[idx] = fty.core;
+                            }
+                        }
+                        let checked_fty = if eff_args.is_empty() {
+                            f.ty
+                        } else {
+                            subst_term(elab.pool(), elab.tid(), f.ty, 0, &eff_args)
+                        };
+                        let checked_exp = TypeRef::from_closed(checked_fty);
+                        if !elab.undo.in_speculative_probe()
+                            && checked_exp.core != TermId::ANY_TYPE
+                            && fty.core != TermId::ANY_TYPE
+                            && fty.core != TermId::NEVER
+                        {
+                            unify_expected(elab, fty, checked_exp, *fspan)?;
+                        }
+                        let final_res_core = elab.pool().intern_term(
+                            elab.tid(),
+                            &TermKey::Nominal {
+                                decl: nom_decl,
+                                args: &eff_args,
+                            },
+                        );
+                        let res_ty = TypeRef::from_closed(final_res_core);
+                        if !elab.undo.in_speculative_probe()
+                            && !eff_args.is_empty()
+                            && let Ok(nom_sig) = elab.pt.ensure_decl_sig(nom_decl, exec).copied()
+                            && !nom_sig.capabilities.is_empty()
+                        {
+                            let inputs: SmallVec<[TypeRef; 8]> = eff_args
+                                .iter()
+                                .map(|&core| TypeRef::new(core, res_ty.env))
+                                .collect();
+                            enforce_instantiated_capabilities(
+                                exec,
+                                elab,
+                                nom_sig.capabilities,
+                                &inputs,
+                                std::iter::empty(),
+                                span,
+                            )?;
+                        }
+                        let mut payload = SmallVec::<[ExprId; 2]>::new();
+                        payload.push(fe);
+                        let prep_stmts = hoist_partial_eval_operands(elab, &mut payload, range);
+                        let e = elab.body.emit_variant(
+                            nom_decl,
+                            field_idx as u32,
+                            &payload,
+                            res_ty,
+                            range,
+                        );
+                        let e = wrap_call_prep_if_needed(elab, &prep_stmts, e, res_ty, range);
+                        let (e, res_ty) =
+                            coerce_to_expected_wrapper(elab, e, res_ty, expected, range);
+                        if let Some(exp) = expected {
+                            unify_expected(elab, res_ty, exp, span)?;
+                        }
+                        return Ok((e, res_ty));
                     }
                 }
             }
@@ -12341,6 +12632,7 @@ fn elaborate_call_expr(
                     | DeclKind::SyntheticStruct
                     | DeclKind::Enum
                     | DeclKind::SyntheticEnum
+                    | DeclKind::Union
                     | DeclKind::Newtype
             );
             if is_nf_app || meta.kind == DeclKind::NormalFormHead {
@@ -15328,14 +15620,59 @@ fn finish_decl_call_with_positionals(
                                 index,
                                 sort: Sort::Runtime,
                             } => {
-                                if !solved.env.is_empty() {
+                                let resolved_env = if !solved.env.is_empty() {
+                                    solved.env
+                                } else {
+                                    let idx_slice = [idx as u32];
+                                    let from_arg =
+                                        param_tys.iter().enumerate().find_map(|(pi, &pty)| {
+                                            if crate::executor::term_mentions_clause_indices(
+                                                elab.pool(),
+                                                pty,
+                                                1,
+                                                &idx_slice,
+                                                0,
+                                            ) {
+                                                pre_args
+                                                    .get(pi)
+                                                    .map(|&(_, ty)| ty.env)
+                                                    .filter(|e| !e.is_empty())
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    from_arg
+                                        .or_else(|| {
+                                            expected.and_then(|exp| {
+                                                (!exp.env.is_empty()
+                                                && crate::executor::term_mentions_clause_indices(
+                                                    elab.pool(),
+                                                    ret_ty,
+                                                    1,
+                                                    &idx_slice,
+                                                    0,
+                                                ))
+                                            .then_some(exp.env)
+                                            })
+                                        })
+                                        .unwrap_or(fcu::RuntimeEnvId::EMPTY)
+                                };
+                                if !resolved_env.is_empty() {
                                     let atom_opt = elab
                                         .pool()
-                                        .env_atoms(solved.env)
+                                        .env_atoms(resolved_env)
                                         .get(index as usize)
                                         .copied();
                                     atom_opt.and_then(|atom| match atom.as_entry() {
-                                        semantic_pool::RuntimeAtomKind::Local { slot, .. } => {
+                                        semantic_pool::RuntimeAtomKind::Local { owner, slot }
+                                            if owner == elab.owner_decl.0
+                                                && (slot as usize) < elab.locals.slots.len() =>
+                                        {
+                                            Some((LocalIdx(slot), true))
+                                        }
+                                        semantic_pool::RuntimeAtomKind::Local { slot, .. }
+                                            if (slot as usize) < elab.locals.slots.len() =>
+                                        {
                                             Some((LocalIdx(slot), true))
                                         }
                                         semantic_pool::RuntimeAtomKind::Rigid(_)
@@ -15396,7 +15733,49 @@ fn finish_decl_call_with_positionals(
                     .get(idx)
                     .filter(|&&t| t != TermId::ANY_TYPE)
                 {
-                    TypeRef::from_closed(fb)
+                    let fb_tr = TypeRef::from_closed(fb);
+                    let fb_env_local: Option<(LocalIdx, bool)> = match elab.pool().view(fb) {
+                        TermData::Hole {
+                            index,
+                            sort: Sort::Runtime,
+                        } => elab
+                            .locals
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| {
+                                s.flags.contains(LocalSlotFlags::ENV_PARAM)
+                                    && !s.flags.contains(LocalSlotFlags::COMPTIME)
+                            })
+                            .nth(index as usize)
+                            .map(|(li, _)| (LocalIdx(li as u32), false)),
+                        TermData::Rigid {
+                            sort: Sort::Runtime,
+                            ..
+                        } => elab
+                            .locals
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .find(|(_, s)| {
+                                s.flags.contains(LocalSlotFlags::ENV_PARAM)
+                                    && !s.flags.contains(LocalSlotFlags::COMPTIME)
+                            })
+                            .map(|(li, _)| (LocalIdx(li as u32), false)),
+                        _ => None,
+                    };
+                    if let Some((loc, maybe_take_ref)) = fb_env_local {
+                        let loc_ty = elab.current_local_ty(loc);
+                        let domain =
+                            subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+                        let carrier = fcu::runtime_env::quote_carrier(elab.pt.fcu, domain);
+                        let take_ref = maybe_take_ref
+                            && matches!(elab.pool().view(carrier), TermData::Pointer(_));
+                        let (env_e, env_ty) =
+                            emit_env_local_expr(elab, loc, loc_ty, take_ref, range);
+                        explicit_runtime_deps.push((idx, fb_tr, env_ty, env_e));
+                    }
+                    fb_tr
                 } else if pd.default_val != TermId::ANY_TYPE {
                     let def_core = subst_term(
                         elab.pool(),
@@ -15421,7 +15800,48 @@ fn finish_decl_call_with_positionals(
                 .get(idx)
                 .filter(|&&t| t != TermId::ANY_TYPE)
             {
-                TypeRef::from_closed(fb)
+                let fb_tr = TypeRef::from_closed(fb);
+                let fb_env_local: Option<(LocalIdx, bool)> = match elab.pool().view(fb) {
+                    TermData::Hole {
+                        index,
+                        sort: Sort::Runtime,
+                    } => elab
+                        .locals
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| {
+                            s.flags.contains(LocalSlotFlags::ENV_PARAM)
+                                && !s.flags.contains(LocalSlotFlags::COMPTIME)
+                        })
+                        .nth(index as usize)
+                        .map(|(li, _)| (LocalIdx(li as u32), false)),
+                    TermData::Rigid {
+                        sort: Sort::Runtime,
+                        ..
+                    } => elab
+                        .locals
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .find(|(_, s)| {
+                            s.flags.contains(LocalSlotFlags::ENV_PARAM)
+                                && !s.flags.contains(LocalSlotFlags::COMPTIME)
+                        })
+                        .map(|(li, _)| (LocalIdx(li as u32), false)),
+                    _ => None,
+                };
+                if let Some((loc, maybe_take_ref)) = fb_env_local {
+                    let loc_ty = elab.current_local_ty(loc);
+                    let domain =
+                        subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+                    let carrier = fcu::runtime_env::quote_carrier(elab.pt.fcu, domain);
+                    let take_ref =
+                        maybe_take_ref && matches!(elab.pool().view(carrier), TermData::Pointer(_));
+                    let (env_e, env_ty) = emit_env_local_expr(elab, loc, loc_ty, take_ref, range);
+                    explicit_runtime_deps.push((idx, fb_tr, env_ty, env_e));
+                }
+                fb_tr
             } else if pd.default_val != TermId::ANY_TYPE {
                 let def_core = subst_term(
                     elab.pool(),
@@ -16582,7 +17002,9 @@ fn finish_decl_call_with_positionals(
                 }
             }
             // A nested element can depend on the very same allocator
-            // as its container. Bind the direct clause to that carried slot.
+            // as its container. Bind at most one direct clause to each carried slot
+            // (matching `executor.rs` where a carried slot is claimed at most once).
+            let mut claimed_carried: SmallVec<[u32; 4]> = SmallVec::new();
             for &(ci, _, _, expr) in &explicit_runtime_deps {
                 if let Some(&arg) = mono_args.get(ci)
                     && let TermData::Hole {
@@ -16590,8 +17012,12 @@ fn finish_decl_call_with_positionals(
                         sort: Sort::Runtime,
                     } = elab.pool().view(arg)
                     && holes.iter().any(|&(h, _)| h == u32::from(index))
+                    && !claimed_carried.contains(&u32::from(index))
                 {
-                    env_arg_exprs.retain(|&mut e| e != expr);
+                    claimed_carried.push(u32::from(index));
+                    if let Some(pos) = env_arg_exprs.iter().position(|&e| e == expr) {
+                        env_arg_exprs.remove(pos);
+                    }
                 }
             }
             let mut bindings: SmallVec<[_; 4]> = holes.into_iter().zip(sources).collect();
@@ -18050,10 +18476,34 @@ fn elaborate_projection_inner(
             if let TermData::Pointer(inner_core) = elab.pool().view(ptr_ty.core) {
                 if let TermData::Nominal { decl, args } = elab.pool().view(inner_core) {
                     if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() {
-                        if matches!(hdr.kind, DeclKind::Struct | DeclKind::SyntheticStruct) {
+                        if matches!(
+                            hdr.kind,
+                            DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Union
+                        ) {
+                            let is_union = hdr.kind == DeclKind::Union;
                             let fields = decode_nominal_fields(elab.pool(), hdr.fields);
                             for (idx, f) in fields.iter().enumerate() {
                                 if f.name == field_sym {
+                                    if is_union
+                                        && !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
+                                        && !elab.modal.contains(UnitModalFlags::IN_SPEC)
+                                    {
+                                        let uname = elab
+                                            .pt
+                                            .fcu
+                                            .decls
+                                            .meta(decl)
+                                            .map(|m| elab.pool().sym_str(m.name).to_string())
+                                            .unwrap_or_else(|| format!("union#{}", decl.0));
+                                        let diag = elab.emit_error(
+                                            span,
+                                            Some(2272),
+                                            format!(
+                                                "accessing field `{field_name}` of union `{uname}` requires an `unsafe` block or function"
+                                            ),
+                                        );
+                                        return Err(ElabError::Failed(diag));
+                                    }
                                     check_struct_field_visibility(
                                         exec, elab, decl, idx, field_name, span,
                                     )?;
@@ -18128,7 +18578,11 @@ fn elaborate_projection_inner(
 
     if let TermData::Nominal { decl, args } = elab.pool().view(inner_core) {
         if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() {
-            if matches!(hdr.kind, DeclKind::Struct | DeclKind::SyntheticStruct) {
+            if matches!(
+                hdr.kind,
+                DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Union
+            ) {
+                let is_union = hdr.kind == DeclKind::Union;
                 if is_ptr
                     && !allow_packed_ptr
                     && hdr.packed_mode != semantic_pool::PackedMode::None as u8
@@ -18143,6 +18597,27 @@ fn elaborate_projection_inner(
                 let fields = decode_nominal_fields(elab.pool(), hdr.fields);
                 for (idx, f) in fields.iter().enumerate() {
                     if f.name == field_sym {
+                        if is_union
+                            && !allow_packed_ptr
+                            && !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
+                            && !elab.modal.contains(UnitModalFlags::IN_SPEC)
+                        {
+                            let uname = elab
+                                .pt
+                                .fcu
+                                .decls
+                                .meta(decl)
+                                .map(|m| elab.pool().sym_str(m.name).to_string())
+                                .unwrap_or_else(|| format!("union#{}", decl.0));
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2272),
+                                format!(
+                                    "reading field `{field_name}` of union `{uname}` requires an `unsafe` block or function"
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
                         check_struct_field_visibility(exec, elab, decl, idx, field_name, span)?;
                         let fty_core = if args.is_empty() {
                             f.ty
@@ -19146,7 +19621,8 @@ pub(crate) fn check_struct_field_visibility(
     let field_vis = exec
         .load_decl_hir(elab.pt.fcu, struct_decl)
         .and_then(|(_, item)| match &item.kind {
-            crate::hir_repr::OwnedItemKind::Struct(s) => {
+            crate::hir_repr::OwnedItemKind::Struct(s)
+            | crate::hir_repr::OwnedItemKind::Union(s) => {
                 s.fields.get(field_idx).map(|f| f.visibility)
             }
             _ => None,
@@ -27537,6 +28013,7 @@ fn is_type_level_expr(
                             | DeclKind::SyntheticStruct
                             | DeclKind::Enum
                             | DeclKind::SyntheticEnum
+                            | DeclKind::Union
                             | DeclKind::Newtype
                             | DeclKind::TypeAlias
                     ) {
@@ -27563,6 +28040,7 @@ fn is_type_level_decl(
         | DeclKind::SyntheticStruct
         | DeclKind::Enum
         | DeclKind::SyntheticEnum
+        | DeclKind::Union
         | DeclKind::Newtype
         | DeclKind::TypeAlias
         | DeclKind::Trait

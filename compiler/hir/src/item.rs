@@ -80,6 +80,7 @@ pub enum ItemKind<'hir> {
     Associated(AssociatedDecl<'hir>),
     Struct(StructDef<'hir>),
     Enum(EnumDef<'hir>),
+    Union(UnionDef<'hir>),
     Mod(ModDef),
     Impl(ImplDef<'hir>),
     Trait(TraitDef<'hir>),
@@ -298,6 +299,15 @@ pub struct StructDef<'hir> {
     pub nested_items: Vec<OwnerId>,
 }
 
+/// Definition body of a `union` item (C-layout untagged shared storage).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnionDef<'hir> {
+    pub fields: &'hir [FieldDef<'hir>],
+    pub clause_params: &'hir [ClauseParam<'hir>],
+    pub clause_constraints: &'hir [ClauseConstraint<'hir>],
+    pub nested_items: Vec<OwnerId>,
+}
+
 /// A single field inside a struct or enum variant.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldDef<'hir> {
@@ -440,6 +450,7 @@ pub enum DefKind {
     EffectGroup,
     Struct,
     Enum,
+    Union,
     Mod,
     Impl,
     Trait,
@@ -466,6 +477,7 @@ impl DefKind {
             ItemKind::EffectGroup(..) => DefKind::EffectGroup,
             ItemKind::Struct(..) => DefKind::Struct,
             ItemKind::Enum(..) => DefKind::Enum,
+            ItemKind::Union(..) => DefKind::Union,
             ItemKind::Mod(..) => DefKind::Mod,
             ItemKind::Impl(..) => DefKind::Impl,
             ItemKind::Trait(..) => DefKind::Trait,

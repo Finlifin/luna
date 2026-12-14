@@ -44,7 +44,7 @@ use smallvec::SmallVec;
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
 /// v28 (`FSM6`) encodes `DeclKind::CodeGenerator` `normal_params` as `ParamDecl`s.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4971; // "FCU_FLIq"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4972; // "FCU_FLIr"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM4`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -85,6 +85,10 @@ const PRES_PATTERN_ENUM: u16 = 1 << 11;
 const PRES_SYNTH_METHOD: u16 = 1 << 12;
 
 const PRES_EXT_LINK_NAME: u16 = 1 << 13;
+
+const PRES_TARGET_FEATURES: u16 = 1 << 14;
+
+const PRES_PIPELINE_PROJECTION: u16 = 1 << 15;
 
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
@@ -2103,6 +2107,8 @@ struct RawDeclMetaRec {
     pattern_enum: Option<RawPatternEnumRec>,
     synth_method: Option<RawSynthMethodRec>,
     ext_link_name_str: Option<u32>,
+    target_features_str: Option<u32>,
+    pipeline_projection_disk: Option<u32>,
 }
 
 fn decode_semantic_meta_blob(
@@ -2391,6 +2397,16 @@ fn decode_semantic_meta_blob(
         } else {
             None
         };
+        let target_features_str = if (mask & PRES_TARGET_FEATURES) != 0 {
+            Some(r.get_u32()?)
+        } else {
+            None
+        };
+        let pipeline_projection_disk = if (mask & PRES_PIPELINE_PROJECTION) != 0 {
+            Some(r.get_u32()?)
+        } else {
+            None
+        };
         out.push(RawDeclMetaRec {
             parent_disk,
             module_rel,
@@ -2408,6 +2424,8 @@ fn decode_semantic_meta_blob(
             pattern_enum,
             synth_method,
             ext_link_name_str,
+            target_features_str,
+            pipeline_projection_disk,
         });
     }
     Ok((parents, out))
@@ -2665,6 +2683,8 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
             let pattern_enum_opt = fcu.pattern_enums.read().get(&decl).cloned();
             let synth_method_opt = fcu.decls.synth_methods.read().get(&decl).cloned();
             let ext_link_name_opt = fcu.decls.external_link_names.read().get(&decl).cloned();
+            let target_features_opt = fcu.decls.target_features(decl);
+            let pipeline_projection_opt = fcu.decls.pipeline_projection(decl);
 
             let mut mask = 0u16;
             if sig_opt.is_some() {
@@ -2708,6 +2728,12 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
             }
             if ext_link_name_opt.is_some() {
                 mask |= PRES_EXT_LINK_NAME;
+            }
+            if target_features_opt.is_some() {
+                mask |= PRES_TARGET_FEATURES;
+            }
+            if pipeline_projection_opt.is_some() {
+                mask |= PRES_PIPELINE_PROJECTION;
             }
             meta_blob.put_u16(mask);
 
@@ -2913,6 +2939,12 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
             }
             if let Some(link_name) = &ext_link_name_opt {
                 meta_blob.put_u32(encoder.builder.intern_string(link_name));
+            }
+            if let Some(feats) = &target_features_opt {
+                meta_blob.put_u32(encoder.builder.intern_string(feats));
+            }
+            if let Some(cb_decl) = pipeline_projection_opt {
+                meta_blob.put_u32(encoder.encode_decl_ref(cb_decl));
             }
         }
 
@@ -3523,6 +3555,15 @@ pub fn mount_upstream_flimg(
                     .external_link_names
                     .write()
                     .insert(decl_id, link_name.to_string());
+            }
+            if let Some(tf_str_idx) = rec.target_features_str
+                && let Ok(tf) = flimg.string_at(tf_str_idx)
+            {
+                fcu.decls.set_target_features(decl_id, tf.to_string());
+            }
+            if let Some(cb_disk) = rec.pipeline_projection_disk {
+                let cb_decl = flimg.resolve_disk_decl(cb_disk);
+                fcu.decls.set_pipeline_projection(decl_id, cb_decl);
             }
             if let Some(tr) = &rec.trait_hdr {
                 let self_param = term_table

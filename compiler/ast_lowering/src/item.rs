@@ -201,6 +201,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::NormalFormHeadDef => self.lower_normal_form_head_def(node),
             NodeKind::StructDef => self.lower_struct_def(node),
             NodeKind::EnumDef => self.lower_enum_def(node),
+            NodeKind::UnionDef => self.lower_union_def(node),
             NodeKind::TraitDef => self.lower_trait_def(node, false),
             NodeKind::DeriverDef => self.lower_callable(node, FnModifiers::default(), None),
             NodeKind::DeriveDef | NodeKind::NamedDeriveDef => {
@@ -1456,6 +1457,80 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         owner_id
     }
 
+    /// Lower `UnionDef`: a, N, b  (id, clauses, body)
+    fn lower_union_def(&mut self, node: NodeIndex) -> OwnerId {
+        let Some((NodeKind::UnionDef, span, children)) = self.ast.get_node(node) else {
+            let fallback_span = self.ast.get_span(node).unwrap_or_default();
+            self.emit_malformed(
+                &format!("invalid union definition node index {node}"),
+                fallback_span,
+            );
+            return self.make_error_item(fallback_span);
+        };
+
+        let id_node = children[0];
+        let clauses_multi = children[1];
+        let body_node = children[2];
+
+        let owner_id = self.package.alloc_owner_id();
+        let prev_owner = self.current_owner;
+        self.current_owner = owner_id;
+        self.ensure_owner_counter();
+
+        let ident = self.node_to_ident(id_node);
+        let previous_scope = self.file_scope;
+        if let Ok(binding) = self.resolve_declared(ident) {
+            if let resolve::BindingKind::Definition(definition, _) = binding.kind {
+                self.package.bind_definition(definition, owner_id);
+                if let Some(scope) = self.resolver.find_scope_for_def(definition) {
+                    self.file_scope = scope;
+                }
+            }
+        }
+
+        let clause_nodes = self.ast.get_multi_child_slice(clauses_multi).unwrap_or(&[]);
+        let lowered = self.lower_clauses(clause_nodes);
+        let clause_params = self.arena.alloc_clause_param_slice(lowered.params);
+        let clause_constraints = self.arena.alloc_clause_slice(lowered.constraints);
+
+        let (fields, nested_items) = self.lower_struct_body(body_node);
+        let fields_slice = self.arena.alloc_field_def_slice(fields);
+        let mut nodes = OwnerNodes::new();
+        for field in fields_slice {
+            nodes.insert(
+                field.hir_id.local_id,
+                ItemLocalId::ZERO,
+                hir::Node::FieldDef(field),
+            );
+        }
+
+        let union_def = UnionDef {
+            fields: fields_slice,
+            clause_params,
+            clause_constraints,
+            nested_items,
+        };
+
+        let item = Item {
+            owner_id,
+            ident,
+            kind: ItemKind::Union(union_def),
+            span,
+        };
+        let item_ref = self.arena.alloc_item(item);
+        self.package.insert_owner(
+            owner_id,
+            OwnerInfo {
+                node: OwnerNode::Item(item_ref),
+                nodes,
+            },
+        );
+
+        self.file_scope = previous_scope;
+        self.current_owner = prev_owner;
+        owner_id
+    }
+
     // Keep callable modifier wrappers intact so the shared item lowering path
     // recognizes phase keywords and diagnoses unsupported attributes.
     fn is_wrapped_callable_member(&self, mut node: NodeIndex) -> bool {
@@ -1578,14 +1653,17 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 Some(NodeKind::Configuration) => {
                     self.lower_definition_configuration(elem);
                 }
-                Some(NodeKind::StructField) => {
+                Some(NodeKind::StructField | NodeKind::UnionVariant) => {
                     if let Some(field) = self.lower_struct_field(elem) {
                         fields.push(field);
                     }
                 }
                 Some(NodeKind::Pub | NodeKind::Private)
                     if self.ast.get_children(elem).first().is_some_and(|inner| {
-                        self.ast.get_node_kind(*inner) == Some(NodeKind::StructField)
+                        matches!(
+                            self.ast.get_node_kind(*inner),
+                            Some(NodeKind::StructField | NodeKind::UnionVariant)
+                        )
                     }) =>
                 {
                     if let Some(field) = self.lower_struct_field(elem) {
@@ -1600,6 +1678,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::NewtypeDef
                     | NodeKind::StructDef
                     | NodeKind::EnumDef
+                    | NodeKind::UnionDef
                     | NodeKind::ConstDef
                     | NodeKind::ConstDecl
                     | NodeKind::StaticDef
@@ -1623,6 +1702,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::NewtypeDef
                                     | NodeKind::StructDef
                                     | NodeKind::EnumDef
+                                    | NodeKind::UnionDef
                                     | NodeKind::Function
                                     | NodeKind::CaseDef
                                     | NodeKind::NormalFormHeadDef
@@ -1650,6 +1730,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::NewtypeDef
                                     | NodeKind::StructDef
                                     | NodeKind::EnumDef
+                                    | NodeKind::UnionDef
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
@@ -1684,10 +1765,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         cursor = parts[1];
                     }
                     let is_struct_field_target = match self.ast.get_node_kind(cursor) {
-                        Some(NodeKind::StructField) => true,
+                        Some(NodeKind::StructField | NodeKind::UnionVariant) => true,
                         Some(NodeKind::Pub | NodeKind::Private) => {
                             self.ast.get_children(cursor).first().is_some_and(|inner| {
-                                self.ast.get_node_kind(*inner) == Some(NodeKind::StructField)
+                                matches!(
+                                    self.ast.get_node_kind(*inner),
+                                    Some(NodeKind::StructField | NodeKind::UnionVariant)
+                                )
                             })
                         }
                         _ => false,
@@ -1758,30 +1842,36 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             _ => (hir::Visibility::Package, target),
         };
         let (field_node, inner_attributes) = self.peel_member_attributes(field_node);
-        let Some((NodeKind::StructField, span, children)) = self.ast.get_node(field_node) else {
-            self.emit_invalid_struct_field(
-                &format!("expected struct field node, got index {field_node}"),
-                self.ast.get_span(node).unwrap_or_default(),
-            );
-            return None;
+        let (span, id_child, ty_child, default_child) = match self.ast.get_node(field_node) {
+            Some((NodeKind::StructField, span, children)) if children.len() >= 3 => {
+                (span, children[0], children[1], children[2])
+            }
+            Some((NodeKind::UnionVariant, span, children)) if children.len() >= 2 => {
+                (span, children[0], children[1], 0)
+            }
+            Some((NodeKind::StructField | NodeKind::UnionVariant, span, _)) => {
+                self.emit_invalid_struct_field("missing children", span);
+                return None;
+            }
+            _ => {
+                self.emit_invalid_struct_field(
+                    &format!("expected struct field node, got index {field_node}"),
+                    self.ast.get_span(node).unwrap_or_default(),
+                );
+                return None;
+            }
         };
 
-        // StructField: a, b, c  (id, type, default)
-        if children.len() < 3 {
-            self.emit_invalid_struct_field("missing children", span);
-            return None;
-        }
-
-        let ident = self.node_to_ident(children[0]);
-        let ty = if children[1] != 0 {
-            let ty_expr = self.lower_expr(ExprContext::Type, children[1]);
+        let ident = self.node_to_ident(id_child);
+        let ty = if ty_child != 0 {
+            let ty_expr = self.lower_expr(ExprContext::Type, ty_child);
             self.arena.alloc_expr(ty_expr)
         } else {
             self.arena.alloc_expr(self.make_invalid_expr(span))
         };
 
-        let default = if children[2] != 0 {
-            let def_expr = self.lower_expr(ExprContext::StructFieldDefault, children[2]);
+        let default = if default_child != 0 {
+            let def_expr = self.lower_expr(ExprContext::StructFieldDefault, default_child);
             Some(self.arena.alloc_expr(def_expr) as &_)
         } else {
             None
@@ -2049,6 +2139,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::NewtypeDef
                     | NodeKind::StructDef
                     | NodeKind::EnumDef
+                    | NodeKind::UnionDef
                     | NodeKind::ConstDef
                     | NodeKind::ConstDecl
                     | NodeKind::StaticDef
@@ -2066,6 +2157,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::NewtypeDef
                                     | NodeKind::StructDef
                                     | NodeKind::EnumDef
+                                    | NodeKind::UnionDef
                                     | NodeKind::Function
                                     | NodeKind::CaseDef
                                     | NodeKind::NormalFormHeadDef
@@ -2089,6 +2181,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::NewtypeDef
                                     | NodeKind::StructDef
                                     | NodeKind::EnumDef
+                                    | NodeKind::UnionDef
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
@@ -2371,6 +2464,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::StaticDef
                     | NodeKind::StructDef
                     | NodeKind::EnumDef
+                    | NodeKind::UnionDef
                     | NodeKind::TraitDef
                     | NodeKind::ModuleDef
                     | NodeKind::ImplDef

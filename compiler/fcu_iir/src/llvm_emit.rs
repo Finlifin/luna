@@ -1318,6 +1318,23 @@ fn lower_term_with_subst(
                             packed: hdr.packed_mode != 0,
                         };
                     }
+                    DeclKind::Union => {
+                        let words = fcu.pool.extra_slice(hdr.fields);
+                        let mut max_bytes = 0u64;
+                        let mut max_align = u64::from(hdr.align_override).max(1);
+                        for w in words.chunks_exact(2) {
+                            let fphys =
+                                lower_term_with_subst(fcu, TermId(w[1]), &resolved_args, depth + 1);
+                            let (fb, fa) = physical_type_size_align(&fphys, ptr_bits);
+                            if fb > max_bytes {
+                                max_bytes = fb;
+                            }
+                            if fa > max_align {
+                                max_align = fa;
+                            }
+                        }
+                        return union_payload_physical_type(max_bytes, max_align);
+                    }
                     DeclKind::Newtype => {
                         let words = fcu.pool.extra_slice(hdr.fields);
                         if let Some(w) = words.chunks_exact(2).next() {
@@ -3321,10 +3338,25 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         for idx in 0..unit.ops.len() {
             let id = IirId::from_usize(idx);
-            if unwrap_value_term(self.fcu, unit.tys[idx].core) == TermId::NEVER {
+            let inst = unit.inst_view(id);
+            if unwrap_value_term(self.fcu, unit.tys[idx].core) == TermId::NEVER
+                && !matches!(
+                    inst,
+                    Some(
+                        IirInstView::Break(_)
+                            | IirInstView::Continue(_)
+                            | IirInstView::Return(_)
+                            | IirInstView::Block { .. }
+                            | IirInstView::If { .. }
+                            | IirInstView::CleanupScope { .. }
+                            | IirInstView::Loop { .. }
+                            | IirInstView::UnsafeScope(_)
+                    )
+                )
+            {
                 may_trap = true;
             }
-            match unit.inst_view(id) {
+            match inst {
                 Some(
                     IirInstView::RuntimeCheck { .. }
                     | IirInstView::AbortOom
@@ -4743,10 +4775,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             return Ok(self.sink.const_null(inst_ty));
                         }
                     }
-                    let cur_ty = self.lower_type(cur_term);
-                    ptr = self
-                        .sink
-                        .build_struct_gep(cur_ty, ptr, fld.index, "place_gep");
+                    let is_union_or_newtype =
+                        if let TermData::Nominal { decl, .. } = self.fcu.pool.view(cur_term) {
+                            self.fcu.decls.nominals.get(decl.0).is_some_and(|h| {
+                                matches!(h.kind, DeclKind::Union | DeclKind::Newtype)
+                            })
+                        } else {
+                            false
+                        };
+                    if !is_union_or_newtype {
+                        let cur_ty = self.lower_type(cur_term);
+                        ptr = self
+                            .sink
+                            .build_struct_gep(cur_ty, ptr, fld.index, "place_gep");
+                    }
                     if let Some(next_t) = self.project_field_term(cur_term, fld.index) {
                         cur_term = next_t;
                         if self.term_contains_volatile(cur_term, 0) {
@@ -6175,9 +6217,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
             }
+            IirInstView::UnionInit { value, .. } => {
+                let fv = self.emit_inst(ctx, value)?;
+                let slot = self.sink.build_alloca(inst_ty, "union_init");
+                let zero = self.sink.const_null(inst_ty);
+                self.sink.build_store(zero, slot);
+                let val_term = ctx.unit.tys[value.index()].core;
+                if !self.is_void_term(val_term) {
+                    self.sink.build_store(fv, slot);
+                }
+                Ok(self.sink.build_load(inst_ty, slot, "union_val"))
+            }
             IirInstView::Field { value, index, .. } | IirInstView::AnonField { value, index } => {
                 let val_term = ctx.unit.tys[value.index()].core;
-                // Direct field read on a local holding a volatile struct/newtype or volatile field:
+                // Direct field read on a local holding a volatile struct/newtype/union or volatile field:
                 // GEP directly into the local's slot and issue `load volatile` instead of loading
                 // the enclosing aggregate non-volatily (`issues/0054`).
                 if let Some(IirInstView::Local(l)) = ctx.unit.inst_view(value)
@@ -6188,13 +6241,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .is_field_volatile(&self.fcu.pool, decl, index)
                 {
                     let slot = ctx.local_slots[l.index()];
-                    let is_newtype = self
+                    let is_offset_zero = self
                         .fcu
                         .decls
                         .nominals
                         .get(decl.0)
-                        .is_some_and(|h| h.kind == DeclKind::Newtype);
-                    let fld_ptr = if is_newtype {
+                        .is_some_and(|h| matches!(h.kind, DeclKind::Newtype | DeclKind::Union));
+                    let fld_ptr = if is_offset_zero {
                         slot
                     } else {
                         let struct_ty = self.lower_type(val_term);
@@ -6216,14 +6269,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     return Ok(self.sink.build_select(is_ok, zero, one, "err_nonzero"));
                 }
                 if let TermData::Nominal { decl, args } = self.fcu.pool.view(val_term) {
-                    if self
-                        .fcu
-                        .decls
-                        .nominals
-                        .get(decl.0)
-                        .is_some_and(|h| h.kind == DeclKind::Newtype)
-                    {
-                        return Ok(v);
+                    if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
+                        if hdr.kind == DeclKind::Newtype {
+                            return Ok(v);
+                        }
+                        if hdr.kind == DeclKind::Union {
+                            let union_llvm_ty = self.lower_type(val_term);
+                            let slot = self.sink.build_alloca(union_llvm_ty, "union_rd");
+                            self.sink.build_store(v, slot);
+                            if self.is_void_term(inst_ty_term) {
+                                return Ok(self.sink.const_null(inst_ty));
+                            }
+                            return Ok(self.sink.build_load(inst_ty, slot, "union_fld"));
+                        }
                     }
                     let arg_vec: Vec<TermId> = args.into_iter().collect();
                     if let Some((_, specs)) = bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0)
@@ -7065,7 +7123,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .decls
                         .nominals
                         .get(decl.0)
-                        .is_some_and(|h| h.kind == DeclKind::Newtype)
+                        .is_some_and(|h| matches!(h.kind, DeclKind::Newtype | DeclKind::Union))
                     {
                         return Ok(ptr);
                     }
@@ -10905,6 +10963,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 | IirInstView::AnonField { value, .. }
                 | IirInstView::PtrField { pointer: value, .. }
                 | IirInstView::PtrAnonField { pointer: value, .. }
+                | IirInstView::UnionInit { value, .. }
                 | IirInstView::OptionalPresent(value)
                 | IirInstView::ErrorWrap { value, .. }
                 | IirInstView::EffectComputation { body: value, .. }
@@ -11151,6 +11210,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             | IirInstView::AnonField { value, .. }
             | IirInstView::PtrField { pointer: value, .. }
             | IirInstView::PtrAnonField { pointer: value, .. }
+            | IirInstView::UnionInit { value, .. }
             | IirInstView::OptionalPresent(value)
             | IirInstView::ErrorWrap { value, .. }
             | IirInstView::EffectComputation { body: value, .. }
@@ -12132,6 +12192,7 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
             | IirInstView::AnonField { value: body, .. }
             | IirInstView::PtrField { pointer: body, .. }
             | IirInstView::PtrAnonField { pointer: body, .. }
+            | IirInstView::UnionInit { value: body, .. }
             | IirInstView::DropCallPtr { ptr: body, .. }
             | IirInstView::AddressOf(body)
             | IirInstView::ReadPtr(body)
@@ -12310,6 +12371,7 @@ fn inst_contains_nonlocal_return(unit: &IirUnit, root: IirId) -> bool {
             | IirInstView::AnonField { value: body, .. }
             | IirInstView::PtrField { pointer: body, .. }
             | IirInstView::PtrAnonField { pointer: body, .. }
+            | IirInstView::UnionInit { value: body, .. }
             | IirInstView::DropCallPtr { ptr: body, .. }
             | IirInstView::AddressOf(body)
             | IirInstView::ReadPtr(body)
