@@ -1,0 +1,127 @@
+use binary_kit.{BinaryErr, Cursor}
+use builtin.fmt.ByteWriter;
+use reader.{ArchiveErr, MAGIC}
+use std.prelude.*;
+
+pub struct Entry {
+    name: str,
+    bytes: Slice<u8>,
+    exports: Slice<str>,
+}
+
+derive Clone, Copy for Entry;
+
+impl AsCell for Entry {
+    spec fn as_cell(self) -> builtin.MemoryView = builtin.union_view(self.name, self.bytes, self.exports);
+}
+
+impl Entry {
+    pub fn new(name: str, bytes: Slice<u8>, exports: Slice<str>) -> &(name, bytes, exports) Self {
+        Entry { name: name, bytes: bytes, exports: exports }
+    }
+}
+
+fn plus(a: usize, b: usize) -> !ArchiveErr usize {
+    let sum? = a.checked_add(b) else { return error ArchiveErr.Overflow; }
+    sum
+}
+
+fn number(out: *Cursor, value: usize, width: usize) -> !BinaryErr void {
+    var v = value;
+    var digits = 1usize;
+    while v >= 10usize {
+        v /= 10usize;
+        digits += 1usize;
+    }
+    return error BinaryErr.Overflow while digits > width;
+    let pos = out.position();
+    v = value;
+    for i in 0usize..width {
+        let b = if i < digits { (v % 10usize).as(u64) + 48u64 } else { 32u64 }
+        let offset = if i < digits { digits - 1usize - i } else { i }
+        out.write_at(pos + offset, 1usize, b)!;
+        v /= 10usize;
+    }
+    out.seek(pos + width)
+}
+
+fn header(out: *Cursor, label: str, size: usize) -> !BinaryErr void {
+    out.write_str(label)!;
+    for i in label.len()..16usize {
+        out.write_byte(32u8)!;
+    }
+    out.write_str("0           0     0     644     ")!;
+    number(out, size, 10usize)!;
+    out.write_str("`\n")
+}
+
+fn encode(out: *Cursor, entries: Slice<Entry>, count: usize, length: usize) -> !BinaryErr void {
+    out.write_str(MAGIC)!;
+    if count > 0usize {
+        header(out, "/", length)!;
+        out.put(4usize, count.as(u64))!;
+        for i in 0usize..count {
+            out.put(4usize, 0u64)!;
+        }
+        for i in 0usize..entries.len() {
+            let entry? = entries.get(i) else { return error BinaryErr.Bounds; }
+            for j in 0usize..entry.exports.len() {
+                let name? = entry.exports.get(j) else { return error BinaryErr.Bounds; }
+                out.write_str(name)!;
+                out.write_byte(0u8)!;
+            }
+        }
+        if length % 2usize != 0usize {
+            out.write_byte(10u8)!;
+        }
+    }
+    var slot = 72usize;
+    for i in 0usize..entries.len() {
+        let entry? = entries.get(i) else { return error BinaryErr.Bounds; }
+        for j in 0usize..entry.exports.len() {
+            out.write_at(slot, 4usize, out.position().as(u64))!;
+            slot += 4usize;
+        }
+        let start = out.position();
+        header(out, entry.name, entry.bytes.len())!;
+        out.write_at(start + entry.name.len(), 1usize, 47u64)!;
+        out.write(entry.bytes)!;
+        if entry.bytes.len() % 2usize != 0usize {
+            out.write_byte(10u8)!;
+        }
+    }
+}
+
+-- Inputs must not overlap the destination. Validate all lengths before writing.
+pub fn write_into(output: Slice<u8>, entries: Slice<Entry>) -> !ArchiveErr usize {
+    var length = 4usize;
+    var count = 0usize;
+    var size = 8usize;
+    for i in 0usize..entries.len() {
+        let entry? = entries.get(i) else { return error ArchiveErr.Index; }
+        let label = entry.name;
+        return error ArchiveErr.Name while label.is_empty()
+            or label.len() > 15usize
+            or label.contains("/")
+            or label.contains("\n")
+            or label.contains("\0")
+            or label.contains(" ");
+        size = plus(plus(plus(size, 60usize)!, entry.bytes.len())!, entry.bytes.len() % 2usize)!;
+        for j in 0usize..entry.exports.len() {
+            let name? = entry.exports.get(j) else { return error ArchiveErr.Index; }
+            return error ArchiveErr.Name while name.is_empty() or name.contains("\0");
+            length = plus(plus(length, 5usize)!, name.len())!;
+            count = plus(count, 1usize)!;
+        }
+    }
+    if count > 0usize {
+        size = plus(plus(plus(size, 60usize)!, length)!, length % 2usize)!;
+    }
+    return error ArchiveErr.Overflow while size.as(u64) > u32.MAX.as(u64);
+    return error ArchiveErr.Capacity while size > output.len();
+    let out = Cursor.new(output, .endian = .big);
+    encode(out.ref, entries, count, length)! {
+        _ => return error ArchiveErr.Capacity,
+    }
+    out.position()
+}

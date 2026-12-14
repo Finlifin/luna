@@ -1080,6 +1080,13 @@ mod imp {
             LLVMBasicBlockRef,
             LLVMBasicBlockRef,
         ) -> LLVMValueRef,
+        build_switch: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMBasicBlockRef,
+            c_uint,
+        ) -> LLVMValueRef,
+        add_case: unsafe extern "C" fn(LLVMValueRef, LLVMValueRef, LLVMBasicBlockRef),
         build_phi: unsafe extern "C" fn(LLVMBuilderRef, LLVMTypeRef, *const c_char) -> LLVMValueRef,
         add_incoming:
             unsafe extern "C" fn(LLVMValueRef, *mut LLVMValueRef, *mut LLVMBasicBlockRef, c_uint),
@@ -1443,6 +1450,8 @@ mod imp {
 
             build_br: sym!(c"LLVMBuildBr"),
             build_cond_br: sym!(c"LLVMBuildCondBr"),
+            build_switch: sym!(c"LLVMBuildSwitch"),
+            add_case: sym!(c"LLVMAddCase"),
             build_phi: sym!(c"LLVMBuildPhi"),
             add_incoming: sym!(c"LLVMAddIncoming"),
             build_ret: sym!(c"LLVMBuildRet"),
@@ -1895,6 +1904,7 @@ mod imp {
         debug: Option<dwarf::Session>,
         // Drop order is load-bearing: `entry_builder`/`builder` -> `module` -> `target_machine` -> `context`!
         _module_name: String,
+        effective_triple: String,
         builder: LLVMBuilderRef,
         entry_builder: LLVMBuilderRef,
         module: LLVMModuleRef,
@@ -2596,6 +2606,7 @@ mod imp {
             self.active = Some(ActiveModule {
                 debug: None,
                 _module_name: name.to_string(),
+                effective_triple,
                 builder,
                 entry_builder,
                 module,
@@ -2785,7 +2796,7 @@ mod imp {
                 }
                 LlvmTypeDesc::Vector { elem, len } => {
                     let elem_ty = self.get_value_type(*elem);
-                    let t = unsafe { (sym.vector_type)(elem_ty, (*len).max(1)) };
+                    let t = unsafe { (sym.vector_type)(elem_ty, *len as c_uint) };
                     (t, t)
                 }
             };
@@ -4182,6 +4193,322 @@ mod imp {
             self.push_val(res)
         }
 
+        fn build_xor(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let l = self.get_val(lhs);
+            let r = self.get_val(rhs);
+            let c_name = Self::to_cstring(name);
+            let res = unsafe { (self.engine.sym.build_xor)(active.builder, l, r, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn build_shl(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let l = self.get_val(lhs);
+            let r = self.get_val(rhs);
+            let c_name = Self::to_cstring(name);
+            let res = unsafe { (self.engine.sym.build_shl)(active.builder, l, r, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn build_lshr(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let l = self.get_val(lhs);
+            let r = self.get_val(rhs);
+            let c_name = Self::to_cstring(name);
+            let res =
+                unsafe { (self.engine.sym.build_lshr)(active.builder, l, r, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn const_vector(&mut self, elems: &[LlvmValId]) -> LlvmValId {
+            let mut raw: Vec<LLVMValueRef> = elems.iter().map(|&v| self.get_val(v)).collect();
+            let res =
+                unsafe { (self.engine.sym.const_vector)(raw.as_mut_ptr(), raw.len() as c_uint) };
+            self.push_val(res)
+        }
+
+        fn build_bitcast(&mut self, val: LlvmValId, dst_ty: LlvmTypeId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let v = self.get_val(val);
+            let dt = self.get_value_type(dst_ty);
+            let c_name = Self::to_cstring(name);
+            let res =
+                unsafe { (self.engine.sym.build_bit_cast)(active.builder, v, dt, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn build_shuffle_vector(
+            &mut self,
+            v1: LlvmValId,
+            v2: LlvmValId,
+            mask: &[u32],
+            name: &str,
+        ) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let a = self.get_val(v1);
+            let b = self.get_val(v2);
+            let i32_ty = unsafe { (sym.int_type_in_context)(active.context, 32) };
+            let mut mvals: Vec<LLVMValueRef> = mask
+                .iter()
+                .map(|&idx| unsafe { (sym.const_int)(i32_ty, idx as u64, 0) })
+                .collect();
+            let mask_vec = unsafe { (sym.const_vector)(mvals.as_mut_ptr(), mvals.len() as c_uint) };
+            let c_name = Self::to_cstring(name);
+            let res = unsafe {
+                (sym.build_shuffle_vector)(active.builder, a, b, mask_vec, c_name.as_ptr())
+            };
+            self.push_val(res)
+        }
+
+        fn build_extract_element(&mut self, vec: LlvmValId, idx: u32, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let v = self.get_val(vec);
+            let i32_ty = unsafe { (sym.int_type_in_context)(active.context, 32) };
+            let idx_v = unsafe { (sym.const_int)(i32_ty, idx as u64, 0) };
+            let c_name = Self::to_cstring(name);
+            let res =
+                unsafe { (sym.build_extract_element)(active.builder, v, idx_v, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn build_insert_element(
+            &mut self,
+            vec: LlvmValId,
+            elem: LlvmValId,
+            idx: u32,
+            name: &str,
+        ) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let v = self.get_val(vec);
+            let e = self.get_val(elem);
+            let i32_ty = unsafe { (sym.int_type_in_context)(active.context, 32) };
+            let idx_v = unsafe { (sym.const_int)(i32_ty, idx as u64, 0) };
+            let c_name = Self::to_cstring(name);
+            let res =
+                unsafe { (sym.build_insert_element)(active.builder, v, e, idx_v, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
+        fn supports_vec_u8_lut16(&self) -> bool {
+            let Some(active) = &self.active else {
+                return false;
+            };
+            let triple = active.effective_triple.as_str();
+            let attrs = self.options.attrs.as_deref().unwrap_or("");
+            let cpu = self.options.cpu.as_deref().unwrap_or("");
+            if triple.starts_with("x86_64")
+                || triple.starts_with("i686")
+                || triple.starts_with("i386")
+            {
+                if attrs.contains("-ssse3") {
+                    return false;
+                }
+                if attrs.contains("+ssse3")
+                    || attrs.contains("+sse4.1")
+                    || attrs.contains("+sse4.2")
+                    || attrs.contains("+avx")
+                {
+                    return true;
+                }
+                !cpu.is_empty() && cpu != "generic" && cpu != "x86-64"
+            } else if triple.starts_with("aarch64") || triple.starts_with("arm64") {
+                !attrs.contains("-neon")
+            } else {
+                false
+            }
+        }
+
+        fn build_vec_u8_umax(&mut self, a: LlvmValId, b: LlvmValId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let va = self.get_val(a);
+            let vb = self.get_val(b);
+            let i8_ty = unsafe { (sym.int_type_in_context)(active.context, 8) };
+            let v16i8_ty = unsafe { (sym.vector_type)(i8_ty, 16) };
+            let intr_name = "llvm.umax";
+            let id =
+                unsafe { (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len()) };
+            if id == 0 {
+                let gt = unsafe {
+                    (sym.build_icmp)(active.builder, LLVM_INT_UGT, va, vb, c"umax_gt".as_ptr())
+                };
+                let c_name = Self::to_cstring(name);
+                let sel =
+                    unsafe { (sym.build_select)(active.builder, gt, va, vb, c_name.as_ptr()) };
+                return self.push_val(sel);
+            }
+            let mut ov = [v16i8_ty];
+            let decl =
+                unsafe { (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 1) };
+            let fn_ty = unsafe { (sym.global_get_value_type)(decl) };
+            let mut args = [va, vb];
+            let c_name = Self::to_cstring(name);
+            let res = unsafe {
+                (sym.build_call2)(
+                    active.builder,
+                    fn_ty,
+                    decl,
+                    args.as_mut_ptr(),
+                    2,
+                    c_name.as_ptr(),
+                )
+            };
+            self.push_val(res)
+        }
+
+        fn build_vec_u8_usub_sat(&mut self, a: LlvmValId, b: LlvmValId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let va = self.get_val(a);
+            let vb = self.get_val(b);
+            let i8_ty = unsafe { (sym.int_type_in_context)(active.context, 8) };
+            let v16i8_ty = unsafe { (sym.vector_type)(i8_ty, 16) };
+            let intr_name = "llvm.usub.sat";
+            let id =
+                unsafe { (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len()) };
+            if id == 0 {
+                let gt = unsafe {
+                    (sym.build_icmp)(active.builder, LLVM_INT_UGT, va, vb, c"usub_gt".as_ptr())
+                };
+                let diff = unsafe { (sym.build_sub)(active.builder, va, vb, c"usub_d".as_ptr()) };
+                let zero = unsafe { (sym.const_null)(v16i8_ty) };
+                let c_name = Self::to_cstring(name);
+                let sel =
+                    unsafe { (sym.build_select)(active.builder, gt, diff, zero, c_name.as_ptr()) };
+                return self.push_val(sel);
+            }
+            let mut ov = [v16i8_ty];
+            let decl =
+                unsafe { (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 1) };
+            let fn_ty = unsafe { (sym.global_get_value_type)(decl) };
+            let mut args = [va, vb];
+            let c_name = Self::to_cstring(name);
+            let res = unsafe {
+                (sym.build_call2)(
+                    active.builder,
+                    fn_ty,
+                    decl,
+                    args.as_mut_ptr(),
+                    2,
+                    c_name.as_ptr(),
+                )
+            };
+            self.push_val(res)
+        }
+
+        fn build_vec_u8_lut16(
+            &mut self,
+            table: LlvmValId,
+            indices: LlvmValId,
+            name: &str,
+        ) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let tbl = self.get_val(table);
+            let idx = self.get_val(indices);
+            let triple = active.effective_triple.as_str();
+            let c_name = Self::to_cstring(name);
+
+            if triple.starts_with("x86_64")
+                || triple.starts_with("i686")
+                || triple.starts_with("i386")
+            {
+                let intr_name = "llvm.x86.ssse3.pshuf.b.128";
+                let id = unsafe {
+                    (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len())
+                };
+                if id != 0 {
+                    let decl = unsafe {
+                        (sym.get_intrinsic_declaration)(active.module, id, null_mut(), 0)
+                    };
+                    let fn_ty = unsafe { (sym.global_get_value_type)(decl) };
+                    let mut args = [tbl, idx];
+                    let res = unsafe {
+                        (sym.build_call2)(
+                            active.builder,
+                            fn_ty,
+                            decl,
+                            args.as_mut_ptr(),
+                            2,
+                            c_name.as_ptr(),
+                        )
+                    };
+                    return self.push_val(res);
+                }
+            } else if triple.starts_with("aarch64") || triple.starts_with("arm64") {
+                let i8_ty = unsafe { (sym.int_type_in_context)(active.context, 8) };
+                let v16i8_ty = unsafe { (sym.vector_type)(i8_ty, 16) };
+                let intr_name = "llvm.aarch64.neon.tbl1";
+                let id = unsafe {
+                    (sym.lookup_intrinsic_id)(intr_name.as_ptr().cast(), intr_name.len())
+                };
+                if id != 0 {
+                    let mut ov = [v16i8_ty];
+                    let decl = unsafe {
+                        (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 1)
+                    };
+                    let fn_ty = unsafe { (sym.global_get_value_type)(decl) };
+                    let mut mask_elems = [unsafe { (sym.const_int)(i8_ty, 0x0F, 0) }; 16];
+                    let mask15 = unsafe { (sym.const_vector)(mask_elems.as_mut_ptr(), 16) };
+                    let masked_idx =
+                        unsafe { (sym.build_and)(active.builder, idx, mask15, c"tbl_lo".as_ptr()) };
+                    let mut args = [tbl, masked_idx];
+                    let looked = unsafe {
+                        (sym.build_call2)(
+                            active.builder,
+                            fn_ty,
+                            decl,
+                            args.as_mut_ptr(),
+                            2,
+                            c"tbl_raw".as_ptr(),
+                        )
+                    };
+                    let mut hi_elems = [unsafe { (sym.const_int)(i8_ty, 128, 0) }; 16];
+                    let c128 = unsafe { (sym.const_vector)(hi_elems.as_mut_ptr(), 16) };
+                    let in_lo = unsafe {
+                        (sym.build_icmp)(
+                            active.builder,
+                            LLVM_INT_ULT,
+                            idx,
+                            c128,
+                            c"tbl_ok".as_ptr(),
+                        )
+                    };
+                    let zero = unsafe { (sym.const_null)(v16i8_ty) };
+                    let res = unsafe {
+                        (sym.build_select)(active.builder, in_lo, looked, zero, c_name.as_ptr())
+                    };
+                    return self.push_val(res);
+                }
+            }
+            // Fallback (unreachable when `supports_vec_u8_lut16()` is checked).
+            self.push_val(tbl)
+        }
+
         fn build_conv(
             &mut self,
             op: UnaryConvOp,
@@ -4519,6 +4846,33 @@ mod imp {
             let eb = self.get_block(else_bb);
             if !c.is_null() && !tb.is_null() && !eb.is_null() {
                 unsafe { (self.engine.sym.build_cond_br)(active.builder, c, tb, eb) };
+            }
+        }
+
+        fn build_switch(
+            &mut self,
+            val: LlvmValId,
+            default_bb: LlvmBlockId,
+            cases: &[(LlvmValId, LlvmBlockId)],
+        ) {
+            let Some(active) = &self.active else { return };
+            let v = self.get_val(val);
+            let db = self.get_block(default_bb);
+            if v.is_null() || db.is_null() {
+                return;
+            }
+            let sw = unsafe {
+                (self.engine.sym.build_switch)(active.builder, v, db, cases.len() as c_uint)
+            };
+            if sw.is_null() {
+                return;
+            }
+            for &(case_val, dest_bb) in cases {
+                let cv = self.get_val(case_val);
+                let dbb = self.get_block(dest_bb);
+                if !cv.is_null() && !dbb.is_null() {
+                    unsafe { (self.engine.sym.add_case)(sw, cv, dbb) };
+                }
             }
         }
 
@@ -8117,6 +8471,18 @@ mod imp {
             LlvmValId(0)
         }
 
+        fn build_xor(&mut self, _lhs: LlvmValId, _rhs: LlvmValId, _name: &str) -> LlvmValId {
+            LlvmValId(0)
+        }
+
+        fn build_shl(&mut self, _lhs: LlvmValId, _rhs: LlvmValId, _name: &str) -> LlvmValId {
+            LlvmValId(0)
+        }
+
+        fn build_lshr(&mut self, _lhs: LlvmValId, _rhs: LlvmValId, _name: &str) -> LlvmValId {
+            LlvmValId(0)
+        }
+
         fn build_conv(
             &mut self,
             _op: UnaryConvOp,
@@ -8173,6 +8539,14 @@ mod imp {
             _cond: LlvmValId,
             _then_bb: LlvmBlockId,
             _else_bb: LlvmBlockId,
+        ) {
+        }
+
+        fn build_switch(
+            &mut self,
+            _val: LlvmValId,
+            _default_bb: LlvmBlockId,
+            _cases: &[(LlvmValId, LlvmBlockId)],
         ) {
         }
 

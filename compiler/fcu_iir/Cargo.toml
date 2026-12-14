@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 bitflags = "2.9.4"
+bitvec_opt = { path = "../bitvec_opt" }
 body_ir = { path = "../body_ir" }
 comptime_runtime = { path = "../comptime_runtime" }
 fcu = { path = "../fcu" }

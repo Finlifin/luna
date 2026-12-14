@@ -29,7 +29,8 @@ enum StorageKind {
 }
 
 pure comptime fn StorageType(kind: StorageKind) -> result: Type
-where ensures result == u32 or result == f32 {
+where ensures result == u32 or result == f32
+{
     kind match {
         .integer => u32,
         .real => f32,
@@ -37,7 +38,8 @@ where ensures result == u32 or result == f32 {
 }
 
 pure comptime fn supported_size(T: Type) -> usize
-where requires T == u32 or T == f32 {
+where requires T == u32 or T == f32
+{
     Type.size_of(T)
 }
 
@@ -70,7 +72,8 @@ test {
 
 ~~~flurry
 pure comptime fn BrokenStorageType(kind: StorageKind) -> result: Type
-where ensures result == u32 or result == f32 {
+where ensures result == u32 or result == f32
+{
     kind match {
         .integer => u32,
         .real => bool,

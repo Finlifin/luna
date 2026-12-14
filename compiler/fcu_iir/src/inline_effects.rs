@@ -666,6 +666,25 @@ impl<'a> RewriteCtx<'a> {
             pending_callee_drops_for_break: false,
         };
         let cloned_body = cloner.clone_inst(callee.root);
+        for (mp_off, src_mp) in callee.match_plans.iter().enumerate() {
+            if src_mp.view_calls.is_empty() {
+                continue;
+            }
+            let dst_idx = mp_base as usize + mp_off;
+            let mut remapped = Vec::with_capacity(src_mp.view_calls.len());
+            for vc in &src_mp.view_calls {
+                let mut cloned_vc = *vc;
+                cloned_vc.observe_local = cloner.map_local(vc.observe_local);
+                let src_inst = IirId(vc.call_expr_raw);
+                cloned_vc.call_expr_raw = if src_inst.is_some() {
+                    cloner.clone_inst(src_inst).0
+                } else {
+                    IirId::NONE.0
+                };
+                remapped.push(cloned_vc);
+            }
+            cloner.dst.match_plans[dst_idx].view_calls = remapped;
+        }
 
         if let Some(lbl) = ret_label {
             let mut loop_stmts: SmallVec<[IirId; 8]> = SmallVec::new();

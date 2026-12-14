@@ -711,7 +711,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                         .ensure_decl_meta(decl)
                                         .map(|m| m.kind != fcu::DeclKind::Const)
                                         .unwrap_or(true);
-                                    is_fn.then_some(decl)
+                                    let needs_quote_spec = !call_args.is_empty()
+                                        && self.host.ensure_comptime_body(decl).is_ok_and(|b| {
+                                            b.header.flags.contains(body_ir::BodyFlags::HAS_QUOTES)
+                                        });
+                                    (is_fn && !needs_quote_spec).then_some(decl)
                                 }
                                 _ => None,
                             });
@@ -1776,25 +1780,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             if let TermData::ValFunction { decl, .. } =
                                 self.pool().view(callee_term)
                             {
-                                let is_nf = self
-                                    .host
-                                    .ensure_decl_meta(decl)
-                                    .map(|m| m.kind == fcu::DeclKind::NormalFormHead)
-                                    .unwrap_or(false);
-                                if is_nf {
-                                    let final_args =
-                                        self.canonicalize_variadic_nf_args(decl, &raw_args);
-                                    regs[dst] = ComptimeVal::term(eval_normal_form_type(
-                                        self.pool(),
-                                        tid,
-                                        decl,
-                                        &final_args,
-                                    ));
-                                } else {
-                                    let vm_args: SmallVec<[ComptimeVal; 8]> =
-                                        raw_args.into_iter().map(ComptimeVal::term).collect();
-                                    regs[dst] = self.call_decl_val(decl, &vm_args)?;
-                                }
+                                regs[dst] = self.eval_apply_normal_form_fn(decl, &raw_args)?;
                             } else {
                                 let vm_args: SmallVec<[ComptimeVal; 8]> =
                                     raw_args.into_iter().map(ComptimeVal::term).collect();

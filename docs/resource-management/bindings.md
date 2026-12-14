@@ -64,7 +64,7 @@ let 和 var 声明都必须带初始化表达式，类型标注不能替代初�
 `+=`、`-=`、`*=`、`/=`、`%=` 复用对应算术运算和普通写回检查。目标位置先定位一次，再读取旧值、求值右侧并执行运算，最后写回结果；目标中的函数调用不因读写两次使用而重复执行。若右侧提前返回或失败，本次写回不执行，右侧已经产生的修改仍保留。
 
 ```flurry
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 fn increment(pointer: *Byte) {
     assumes pointer.* < 255;

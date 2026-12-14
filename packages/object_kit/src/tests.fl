@@ -1,0 +1,97 @@
+use bytes.ObjectErr;
+use file.{Format, ObjectFile}
+use fixtures.{COFF, ELF, MACH}
+use std.prelude.*;
+
+fn fail() -> NoReturn = std.process.abort();
+
+fn expect(ok: bool) {
+    if not ok {
+        fail()
+    }
+}
+
+fn decode(hex: str) -> Vec<u8> {
+    var bytes = Vec<u8>.new();
+    for i in 0usize..(hex.len() / 2usize) {
+        let h? = std.text.decode_hex_digit(hex.byte((2usize * i).as(u64)).unwrap_or(0u8)) else { fail() }
+        let l? = std.text.decode_hex_digit(hex.byte((2usize * i + 1usize).as(u64)).unwrap_or(0u8)) else { fail() }
+        bytes.push((h'bitvec[0..4] ++ l'bitvec[0..4]).as(u8));
+    }
+    bytes
+}
+
+fn inspect(input: Slice<u8>, format: Format, section: str, function: str, external: str, kind: u32) {
+    let file = ObjectFile.parse(input)! {
+        _ => fail(),
+    }
+    expect(file.format() == format);
+    let chosen = file.find_section(section)! {
+        _ => fail(),
+    }
+    let text? = chosen else { fail() }
+    expect(text.data().len() > 0usize);
+    let found = file.find_symbol(function)! {
+        _ => fail(),
+    }
+    let defined? = found else { fail() }
+    expect(defined.section_index().unwrap_or(usize.MAX) == text.index());
+    let refs = file.relocations(text.index())! {
+        _ => fail(),
+    }
+    expect(refs.len() == 1usize);
+    let rel = refs.get(0usize)! {
+        _ => fail(),
+    }
+    expect(rel.kind() == kind);
+    expect(rel.offset() < text.size().as(u64));
+    let index? = rel.symbol_index() else { fail() }
+    let referenced = file.symbol(index)! {
+        _ => fail(),
+    }
+    expect(referenced.name().equals(external));
+    expect(referenced.section_index() matches null);
+    if format matches .elf64 {
+        expect(rel.addend().unwrap_or(0i64) == -4i64);
+    }
+    expect(refs.get(1usize) matches error ObjectErr.Index);
+}
+
+test elf_object {
+    let bytes = decode(ELF);
+    inspect(bytes.as_slice(), .elf64, ".text", "total", "adjust", 4u32);
+}
+
+test coff_object {
+    let bytes = decode(COFF);
+    inspect(bytes.as_slice(), .coff, ".text", "total", "adjust", 4u32);
+}
+
+test mach_object {
+    let bytes = decode(MACH);
+    inspect(bytes.as_slice(), .mach64, "__text", "_total", "_adjust", 2u32);
+}
+
+test truncated_table {
+    let bytes = decode(ELF);
+    let full = bytes.as_slice();
+    let short? = full.slice(0usize, 64usize) else { fail() }
+    expect(ObjectFile.parse(short) matches error ObjectErr.Bounds);
+    expect(ObjectFile.parse(Slice<u8>.empty()) matches error ObjectErr.Bounds);
+}
+
+test corrupted_offsets {
+    let bytes = decode(ELF);
+    let data = bytes.as_slice();
+    let cursor = binary_kit.Cursor.new(data);
+    cursor.write_at(40usize, 8usize, u64.MAX)! {
+        _ => fail(),
+    }
+    expect(ObjectFile.parse(data) matches error ObjectErr.Overflow);
+    let win = decode(COFF);
+    let headers = binary_kit.Cursor.new(win.as_slice());
+    headers.write_at(8usize, 4usize, 0u64)! {
+        _ => fail(),
+    }
+    expect(ObjectFile.parse(win.as_slice()) matches error ObjectErr.InvalidTable);
+}

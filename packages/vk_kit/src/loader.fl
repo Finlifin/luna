@@ -2,30 +2,29 @@
     Dynamic Vulkan loader (`libvulkan.so.1` on Linux, `libvulkan.1.dylib` on
     macOS) built on `std.ffi.c.DynamicLib` with affine RAII cleanup.
 -}
-use builtin.mem.ptr_addr;
-use std.ffi.c.DynamicLib;
+use std.ffi.c as c;
 use structs.{VkApplicationInfo, VkInstanceCreateInfo}
-use types.{VK_API_VERSION_1_0, VkErr, VkInstance, VkResultRaw, vk_check}
+use types.{VkApiVersion, VkErr, VkInstance, VkResultRaw, vk_check}
 
 typealias PfnVkGetInstanceProcAddr =
     ^attrs.abi(.c)
-    fn(VkInstance, usize) -> usize;
+    fn(VkInstance, c.ConstPtr<c.c_char>) -> ?c.ConstPtr<c.void>;
 typealias PfnVkEnumerateInstanceVersion =
     ^attrs.abi(.c)
     fn(*u32) -> VkResultRaw;
 typealias PfnVkCreateInstance =
     ^attrs.abi(.c)
-    fn(*VkInstanceCreateInfo, usize, *VkInstance) -> VkResultRaw;
+    fn(*VkInstanceCreateInfo, ?c.ConstPtr<c.void>, *VkInstance) -> VkResultRaw;
 typealias PfnVkDestroyInstance =
     ^attrs.abi(.c)
-    fn(VkInstance, usize) -> void;
+    fn(VkInstance, ?c.ConstPtr<c.void>) -> void;
 
 {-
     Owned handle to the dynamically loaded Vulkan ICD loader (`libvulkan`).
     Automatically unloads the shared library on `Drop`.
 -}
 pub struct VkLoader {
-    lib: DynamicLib,
+    lib: c.DynamicLib,
     get_instance_proc_addr: PfnVkGetInstanceProcAddr,
     enumerate_instance_version: ?PfnVkEnumerateInstanceVersion,
     create_instance_fn: PfnVkCreateInstance,
@@ -38,7 +37,7 @@ impl VkLoader {
     }
 
     pub fn open(library_path: str) -> !VkErr Self {
-        let lib = DynamicLib.open(library_path)! {
+        let lib = c.DynamicLib.open(library_path)! {
             _ => return error VkErr.LoaderUnavailable,
         }
 
@@ -61,12 +60,12 @@ impl VkLoader {
     }
 
     {- Query the highest Vulkan instance API version supported by the host loader. -}
-    pub fn instance_version(*self) -> !VkErr u32 {
+    pub fn instance_version(*self) -> !VkErr VkApiVersion {
         -- Vulkan 1.0 loaders predate vkEnumerateInstanceVersion.
-        let f? = self.enumerate_instance_version.* else { return VK_API_VERSION_1_0; }
-        var version = VK_API_VERSION_1_0;
-        vk_check(f(version.ref))!;
-        version
+        let f? = self.enumerate_instance_version.* else { return VkApiVersion.V1_0; }
+        var raw_version = VkApiVersion.V1_0.raw_bits();
+        vk_check(f(raw_version.ref))!;
+        VkApiVersion.from_raw(raw_version)
     }
 
     {-
@@ -74,15 +73,15 @@ impl VkLoader {
         belongs to this loader, so drop the guard before unloading the library.
     -}
     pub fn create_instance(*self) -> !VkErr VkInstanceGuard {
-        var app_info = VkApplicationInfo.new(0usize, 0usize);
+        var app_info = VkApplicationInfo.new(null, null);
 
-        -- vkCreateInstance reads app_info synchronously before this call returns.
-        var create_info = VkInstanceCreateInfo.new(unsafe { ptr_addr(app_info.ref) });
-        var instance = VkInstance.from_raw(0u64);
+        -- vkCreateInstance reads `app_info` synchronously before this call returns.
+        var create_info = VkInstanceCreateInfo.new(c.ConstPtr<VkApplicationInfo>.from_flurry_ptr(app_info.ref));
+        var instance = VkInstance.null_handle();
         let create_fn = self.create_instance_fn.*;
-        let res = create_fn(create_info.ref, 0usize, instance.ref);
+        let res = create_fn(create_info.ref, null, instance.ref);
         vk_check(res)!;
-        return error VkErr.InitializationFailed while instance.raw_handle() == 0u64;
+        return error VkErr.InitializationFailed while instance.is_null();
         VkInstanceGuard { handle: instance, destroy_fn: self.destroy_instance_fn.* }
     }
 }
@@ -104,10 +103,10 @@ impl VkInstanceGuard {
 impl Drop for VkInstanceGuard {
     fn drop(*self) {
         let h = self.handle.*;
-        if h.raw_handle() != 0u64 {
-            self.handle.* = VkInstance.from_raw(0u64);
+        if not h.is_null() {
+            self.handle.* = VkInstance.null_handle();
             let destroy = self.destroy_fn.*;
-            destroy(h, 0usize);
+            destroy(h, null);
         }
     }
 }

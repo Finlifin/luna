@@ -3,7 +3,7 @@ use encoder.{CommandEncoder, Framebuffer}
 use graph.{PassKind, RenderGraph}
 use std.prelude.*;
 use types.{BufferId, GpuErr, LinearColor, ScissorRect, TextureFormat, TextureId, linear_to_srgb, srgb_to_linear}
-use vk_kit.{VK_FORMAT_R8G8B8A8_SRGB, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT}
+use vk_kit.{VkFormat, VkPipelineStageFlags2}
 
 fn check(cond: bool) {
     if not cond {
@@ -34,7 +34,7 @@ test wgpu_handles_and_vk_format_bridge {
     let b = BufferId.from_parts(42u32, 7u32);
     check(b.index() == 42u32);
     check(b.generation() == 7u32);
-    check(TextureFormat.rgba8_unorm_srgb.to_vk_format() == VK_FORMAT_R8G8B8A8_SRGB);
+    check(TextureFormat.rgba8_unorm_srgb.to_vk_format() == VkFormat.r8g8b8a8_srgb);
     check(TextureFormat.rgba16_float.bytes_per_pixel() == 8usize);
 }
 
@@ -57,8 +57,8 @@ test wgpu_render_graph_topological_sort_sync2_barriers_and_cycle_rejection {
     check(sched.pass_at(1usize) == p_raster);
     check(sched.pass_at(2usize) == p_composite);
     check(sched.barrier_count() == 2usize);
-    check(sched.barrier_at(0usize).src_stage_mask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
-    check(sched.barrier_at(1usize).src_stage_mask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    check(sched.barrier_at(0usize).src_stage_mask == VkPipelineStageFlags2.COMPUTE_SHADER);
+    check(sched.barrier_at(1usize).src_stage_mask == VkPipelineStageFlags2.COMPUTE_SHADER);
 
     -- Adversarial cyclic graph must be rejected with GpuErr.CyclicRenderGraph
     var bad = RenderGraph.new();

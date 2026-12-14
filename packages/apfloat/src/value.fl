@@ -1,0 +1,277 @@
+use formats.{Class, Format, Operation, Rounding, Status}
+use num_big.{BigInt, BigRational, NumericErr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+
+fn deliver(result: ![AllocErr, NumericErr] T) -> !DecideAllocErr(allocator) !NumericErr T where quote allocator: lift Type.vars.Any, T: Type {
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        result! {
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}
+
+-- Every finite value is (-1)^negative * significand * 2^scale.
+pub struct APFloat
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    format: Format,
+    kind: Class,
+    negative: bool,
+    scale: i64,
+    significand: BigInt<.A = A, .allocator = allocator>,
+    status: Status,
+}
+
+impl APFloat<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn class(*self) -> Class = self.kind.*;
+    pub fn format(*self) -> Format = self.format.*;
+    pub fn is_negative(*self) -> bool = self.negative.*;
+    pub fn status(*self) -> Status = self.status.*;
+    pub fn scale(*self) -> i64 = self.scale.*;
+    pub fn significand(*self) -> &self *BigInt<.A = A, .allocator = alloc> = self.significand;
+
+    fn short(fmt: Format, kind: Class, negative: bool, status: Status) -> Self {
+        Self { format: fmt, kind: kind, negative: negative, scale: 0i64, significand: BigInt<.A = A, .allocator = alloc>.zero(), status: status }
+    }
+
+    pub fn special(fmt: Format, kind: Class, .negative: bool = false) -> !NumericErr Self {
+        return error NumericErr.DomainError while not fmt.valid() or kind == .normal or kind == .subnormal;
+        Self.short(fmt, kind, negative, Status {})
+    }
+
+    fn overflow(fmt: Format, negative: bool, mode: Rounding) -> !AllocErr Self {
+        let status = Status { overflow: true, inexact: true }
+        return Self.short(fmt, .infinity, negative, status) while mode.nearest() or mode.away(negative);
+        let one = BigInt<.A = A, .allocator = alloc>.one()!;
+        let limit = one.try_shl(fmt.precision)!;
+        Self {
+            format: fmt,
+            kind: .normal,
+            negative: negative,
+            scale: fmt.bias() - fmt.fraction().as(i64),
+            significand: limit.sub(one.ref)!,
+            status: status,
+        }
+    }
+
+    -- Divide (n/d)*2^shift with a single rounding decision from the exact remainder.
+    fn rounded(
+        n: *BigInt<.A = A, .allocator = alloc>,
+        d: *BigInt<.A = A, .allocator = alloc>,
+        shift: i64,
+        negative: bool,
+        mode: Rounding,
+        flags: *Status,
+    ) -> ![AllocErr, NumericErr] BigInt<.A = A, .allocator = alloc> {
+        let top = n.try_shl(if shift > 0i64 { shift.as(usize) } else { 0usize })!;
+        let bottom = d.try_shl(if shift < 0i64 { (-shift).as(usize) } else { 0usize })!;
+        let (q, rem) = top.div_rem(bottom.ref)!;
+        return q while rem.is_zero();
+        flags.inexact.* = true;
+        var increment = mode.away(negative);
+        if mode.nearest() {
+            let twice = rem.try_shl(1usize)!;
+            let cmp = twice.cmp_ref(bottom.ref);
+            increment = (cmp matches .greater) or ((cmp matches .equal) and (mode == .nearest_away or not q.is_even()));
+        }
+        return q while not increment;
+        let one = BigInt<.A = A, .allocator = alloc>.one()!;
+        q.add(one.ref)
+    }
+
+    fn quantize(
+        fmt: Format,
+        negative: bool,
+        n: *BigInt<.A = A, .allocator = alloc>,
+        d: *BigInt<.A = A, .allocator = alloc>,
+        exp: i64,
+        mode: Rounding,
+    ) -> ![AllocErr, NumericErr] Self {
+        return error NumericErr.DomainError while not fmt.valid();
+        return error NumericErr.DivisionByZero while d.is_zero();
+        return Self.short(fmt, .zero, negative, Status {}) while n.is_zero();
+        let k = n.bit_len().as(i64) - d.bit_len().as(i64);
+        var exponent = exp + k;
+
+        -- The bit lengths determine floor(log2(n/d)) to within one.
+        if k >= 0i64 {
+            let threshold = d.try_shl(k.as(usize))!;
+            if n.cmp_ref(threshold.ref) matches .less {
+                exponent -= 1i64;
+            }
+        } else {
+            let scaled = n.try_shl((-k).as(usize))!;
+            if scaled.cmp_ref(d) matches .less {
+                exponent -= 1i64;
+            }
+        }
+        return Self.overflow(fmt, negative, mode)! while exponent > fmt.bias();
+        if exponent < fmt.minimum() {
+            exponent = fmt.minimum();
+        }
+        var scale = exponent - fmt.fraction().as(i64);
+        var status = Status {}
+        var sig = Self.rounded(n, d, exp - scale, negative, mode, status.ref)!;
+        if sig.bit_len() > fmt.precision {
+            return Self.overflow(fmt, negative, mode)! while exponent == fmt.bias();
+            scale += 1i64;
+            sig = sig.try_shr(1usize)!;
+        }
+        let kind: Class = if sig.is_zero() {
+            .zero
+        } else if sig.bit_len() < fmt.precision {
+            .subnormal
+        } else {
+            .normal
+        }
+        status.underflow = status.inexact and kind != .normal;
+        Self { format: fmt, kind: kind, negative: negative, scale: scale, significand: sig, status: status }
+    }
+
+    pub fn try_ratio(
+        fmt: Format,
+        num: *BigInt<.A = A, .allocator = alloc>,
+        den: *BigInt<.A = A, .allocator = alloc>,
+        .mode: Rounding = .nearest_even,
+    ) -> ![NumericErr, AllocErr] Self {
+        let a = num.abs_cloned()!;
+        let b = den.abs_cloned()!;
+        Self.quantize(fmt, num.is_negative() != den.is_negative(), a.ref, b.ref, 0i64, mode)
+    }
+
+    pub fn from_ratio(
+        fmt: Format,
+        ratio: *BigRational<.A = A, .allocator = alloc>,
+        .mode: Rounding = .nearest_even,
+    ) -> !DecideAllocErr(alloc) !NumericErr Self {
+        deliver<alloc>(Self.try_ratio(fmt, ratio.numerator(), ratio.denominator(), .mode = mode))
+    }
+
+    pub fn from_int(fmt: Format, n: *BigInt<.A = A, .allocator = alloc>, .mode: Rounding = .nearest_even) -> !DecideAllocErr(alloc) !NumericErr Self {
+        let one = deliver_alloc<alloc>(BigInt<.A = A, .allocator = alloc>.one())!;
+        deliver<alloc>(Self.try_ratio(fmt, n, one.ref, .mode = mode))
+    }
+
+    pub fn convert(*self, fmt: Format, .mode: Rounding = .nearest_even) -> !DecideAllocErr(alloc) !NumericErr Self {
+        return error NumericErr.DomainError while not fmt.valid();
+        if self.kind.* == .infinity or self.kind.* == .nan {
+            return Self.short(fmt, self.kind.*, self.negative.*, Status {});
+        }
+        let one = deliver_alloc<alloc>(BigInt<.A = A, .allocator = alloc>.one())!;
+        deliver<alloc>(Self.quantize(fmt, self.negative.*, self.significand, one.ref, self.scale.*, mode))
+    }
+
+    pub fn to_int(*self, .mode: Rounding = .toward_zero) -> !DecideAllocErr(alloc) !NumericErr BigInt<.A = A, .allocator = alloc> {
+        return error NumericErr.DomainError while self.kind.* == .infinity or self.kind.* == .nan;
+        let one = deliver_alloc<alloc>(BigInt<.A = A, .allocator = alloc>.one())!;
+        var flags = Status {}
+        let n = deliver<alloc>(Self.rounded(self.significand, one.ref, self.scale.*, self.negative.*, mode, flags.ref))!;
+        if self.negative.* { deliver_alloc<alloc>(n.neg_cloned())! } else { n }
+    }
+
+    fn sum(*self, rhs: *Self, right_sign: bool, mode: Rounding) -> ![AllocErr, NumericErr] Self {
+        let fmt = self.format.*;
+        let left_sign = self.negative.*;
+        if self.kind.* == .infinity or rhs.kind.* == .infinity {
+            if self.kind.* == rhs.kind.* and left_sign != right_sign {
+                return Self.short(fmt, .nan, false, Status { invalid: true });
+            }
+            return Self.short(fmt, .infinity, if self.kind.* == .infinity { left_sign } else { right_sign }, Status {});
+        }
+        let shift = if self.scale.* < rhs.scale.* { self.scale.* } else { rhs.scale.* }
+        let a = self.significand.try_shl((self.scale.* - shift).as(usize))!;
+        let b = rhs.significand.try_shl((rhs.scale.* - shift).as(usize))!;
+        let total = if left_sign == right_sign { a.add(b.ref)! } else { a.sub(b.ref)! }
+        let negative = if total.is_zero() and left_sign != right_sign { mode == .toward_negative } else { left_sign != total.is_negative() }
+        let mag = total.abs_cloned()!;
+        let one = BigInt<.A = A, .allocator = alloc>.one()!;
+        Self.quantize(fmt, negative, mag.ref, one.ref, shift, mode)
+    }
+
+    pub fn try_arithmetic(*self, op: Operation, rhs: *Self, .mode: Rounding = .nearest_even) -> ![AllocErr, NumericErr] Self {
+        let fmt = self.format.*;
+        return error NumericErr.DimensionMismatch while fmt != rhs.format.*;
+        let a = self.kind.*;
+        let b = rhs.kind.*;
+        let negative = self.negative.* != rhs.negative.*;
+        return Self.short(fmt, .nan, false, Status {}) while a == .nan or b == .nan;
+        return self.sum(rhs, rhs.negative.* != (op == .sub), mode) while op == .add or op == .sub;
+        if op == .mul {
+            if a == .infinity or b == .infinity {
+                return Self.short(fmt, .nan, false, Status { invalid: true }) while a == .zero or b == .zero;
+                return Self.short(fmt, .infinity, negative, Status {});
+            }
+            let product = self.significand.mul(rhs.significand)!;
+            let one = BigInt<.A = A, .allocator = alloc>.one()!;
+            return Self.quantize(fmt, negative, product.ref, one.ref, self.scale.* + rhs.scale.*, mode);
+        }
+        if (a == .infinity and b == .infinity) or (a == .zero and b == .zero) {
+            return Self.short(fmt, .nan, false, Status { invalid: true });
+        }
+        return Self.short(fmt, .infinity, negative, Status {}) while a == .infinity;
+        return Self.short(fmt, .zero, negative, Status {}) while b == .infinity;
+        return Self.short(fmt, .infinity, negative, Status { division_by_zero: true }) while b == .zero;
+        Self.quantize(fmt, negative, self.significand, rhs.significand, self.scale.* - rhs.scale.*, mode)
+    }
+
+    pub fn arithmetic(*self, op: Operation, rhs: *Self, .mode: Rounding = .nearest_even) -> !DecideAllocErr(alloc) !NumericErr Self {
+        deliver<alloc>(self.try_arithmetic(op, rhs, .mode = mode))
+    }
+
+    pub fn try_from_bits(fmt: Format, bits: *BigInt<.A = A, .allocator = alloc>) -> ![AllocErr, NumericErr] Self {
+        return error NumericErr.DomainError while not fmt.valid() or bits.is_negative() or bits.bit_len() > fmt.precision + fmt.exponent_bits;
+        let fraction = fmt.fraction();
+        let head = bits.try_shr(fraction)!;
+        let upper = head.try_shl(fraction)!;
+        let tail = bits.sub(upper.ref)!;
+        let raw = head.magnitude_word(0usize).as(u64);
+        let negative = raw > fmt.maximum_field();
+        let field = raw % (fmt.maximum_field() + 1u64);
+        if field == fmt.maximum_field() {
+            let kind: Class = if tail.is_zero() { .infinity } else { .nan }
+            return Self.short(fmt, kind, negative, Status {});
+        }
+        let exponent = if field == 0u64 { fmt.minimum() } else { field.as(i64) - fmt.bias() }
+        let scale = exponent - fraction.as(i64);
+        if field == 0u64 {
+            let kind: Class = if tail.is_zero() { .zero } else { .subnormal }
+            return Self { format: fmt, kind: kind, negative: negative, scale: scale, significand: tail, status: Status {} }
+        }
+        let one = BigInt<.A = A, .allocator = alloc>.one()!;
+        let hidden = one.try_shl(fraction)!;
+        Self { format: fmt, kind: .normal, negative: negative, scale: scale, significand: tail.add(hidden.ref)!, status: Status {} }
+    }
+
+    pub fn from_bits(fmt: Format, bits: *BigInt<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !NumericErr Self {
+        deliver<alloc>(Self.try_from_bits(fmt, bits))
+    }
+
+    pub fn try_to_bits(*self) -> !AllocErr BigInt<.A = A, .allocator = alloc> {
+        let fmt = self.format.*;
+        let fraction = fmt.fraction();
+        let field = self.kind.* match {
+            .infinity or .nan => fmt.maximum_field(),
+            -- The hidden bit from the significand supplies one exponent unit.
+            .normal => (self.scale.* + fraction.as(i64) + fmt.bias() - 1i64).as(u64),
+            _ => 0u64,
+        }
+        let sign = if self.negative.* { fmt.maximum_field() + 1u64 } else { 0u64 }
+        let header = BigInt<.A = A, .allocator = alloc>.from_u64(sign + field)!;
+        let high = header.try_shl(fraction)!;
+        if self.kind.* == .nan {
+            let one = BigInt<.A = A, .allocator = alloc>.one()!;
+            let quiet = one.try_shl(fraction - 1usize)!;
+            return high.add(quiet.ref);
+        }
+        high.add(self.significand)
+    }
+
+    pub fn to_bits(*self) -> !DecideAllocErr(alloc) BigInt<.A = A, .allocator = alloc> = deliver_alloc<alloc>(self.try_to_bits());
+}

@@ -19,7 +19,8 @@ use crate::handles::{
 };
 use crate::ir::{BodyIr, BodyIrRef, FragmentsRef, MatchPlansRef, TypeRefColumnRef};
 use crate::match_plan::{
-    CompactCaseViewOps, CompactDagNode, CompactListViewOps, CompactMatchPlanRef, MatchPlanFlags,
+    CompactCaseViewOps, CompactDagNode, CompactListViewOps, CompactMatchPlanRef, CompactViewCall,
+    MatchPlanFlags,
 };
 use crate::patterns::PatternStoreRef;
 use std::fmt;
@@ -28,7 +29,7 @@ use std::fmt;
 pub const BODY_POD_MAGIC: [u8; 4] = *b"BDIR";
 
 /// Current `BodyIr` Pod format version.
-pub const BODY_POD_VERSION: u32 = 1;
+pub const BODY_POD_VERSION: u32 = 2;
 
 /// Error returned when validating or zero-copy slicing a serialized `BodyIr` Pod blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +113,7 @@ pub struct BodyPodHeader {
     pub sec_expansions: PodSection,
 }
 
-/// Directory entry for a single zero-copy [`CompactMatchPlanRef`] (`56 B`, Pod).
+/// Directory entry for a single zero-copy [`CompactMatchPlanRef`] (`64 B`, Pod).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MatchPlanPodDirEntry {
@@ -124,6 +125,7 @@ pub struct MatchPlanPodDirEntry {
     pub sec_dag_extra: PodSection,
     pub sec_list_views: PodSection,
     pub sec_case_views: PodSection,
+    pub sec_view_calls: PodSection,
     pub sec_unreachable_arms: PodSection,
 }
 
@@ -187,6 +189,7 @@ unsafe impl Pod for CompactDagNode {}
 unsafe impl Pod for CompactListViewOps {}
 
 unsafe impl Pod for CompactCaseViewOps {}
+unsafe impl Pod for CompactViewCall {}
 
 unsafe impl Pod for FragmentContextEntry {}
 
@@ -332,6 +335,7 @@ pub fn write_body_ir_into(body: &BodyIr, out: &mut Vec<u8>) -> (usize, usize) {
         let sec_dag_extra = push_pod_slice(out, base, &mp.dag_extra);
         let sec_list_views = push_pod_slice(out, base, &mp.list_views);
         let sec_case_views = push_pod_slice(out, base, &mp.case_views);
+        let sec_view_calls = push_pod_slice(out, base, &mp.view_calls);
         let sec_unreachable_arms = push_pod_slice(out, base, &mp.unreachable_arms);
         mp_dir.push(MatchPlanPodDirEntry {
             scrutinee_ty: mp.scrutinee_ty,
@@ -342,6 +346,7 @@ pub fn write_body_ir_into(body: &BodyIr, out: &mut Vec<u8>) -> (usize, usize) {
             sec_dag_extra,
             sec_list_views,
             sec_case_views,
+            sec_view_calls,
             sec_unreachable_arms,
         });
     }
@@ -586,6 +591,7 @@ pub(crate) fn decode_match_plan_pod<'a>(
     let dag_extra = read_pod_slice::<u32>(blob, entry.sec_dag_extra)?;
     let list_views = read_pod_slice::<CompactListViewOps>(blob, entry.sec_list_views)?;
     let case_views = read_pod_slice::<CompactCaseViewOps>(blob, entry.sec_case_views)?;
+    let view_calls = read_pod_slice::<CompactViewCall>(blob, entry.sec_view_calls)?;
     let unreachable_arms = read_pod_slice::<u16>(blob, entry.sec_unreachable_arms)?;
     Ok(CompactMatchPlanRef {
         scrutinee_ty: entry.scrutinee_ty,
@@ -595,6 +601,7 @@ pub(crate) fn decode_match_plan_pod<'a>(
         dag_extra,
         list_views,
         case_views,
+        view_calls,
         unreachable_arms,
     })
 }
@@ -626,6 +633,6 @@ const _: () = {
     assert!(std::mem::size_of::<PodSection>() == 8);
     assert!(std::mem::size_of::<BodyPodHeader>() == 272);
     assert!(std::mem::align_of::<BodyPodHeader>() == 8);
-    assert!(std::mem::size_of::<MatchPlanPodDirEntry>() == 56);
+    assert!(std::mem::size_of::<MatchPlanPodDirEntry>() == 64);
     assert!(std::mem::size_of::<FragmentPodDirEntry>() == 32);
 };

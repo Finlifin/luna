@@ -59,7 +59,7 @@ fn run() -> bool {
 }
 ~~~
 
-这里的 `tag` 是实例化输入，不是运行时局部捕获。comptime 调用按选定实例取得其值；runtime 实例进入 IIR 前将已经确定的值重建为常量，包括闭包主体中的读取。值的域和整数范围仍由父类型的构造检查，不能借成员访问绕过。此过程只替换参数身份，不展开 normal-form 头。 NIR 的值读取节点不能装载 Type、未绑定的调用槽或与已知标量域不符的值；固定宽度整数也须满足范围。抽象域保留到实例化后检查，残余调用捕获使用同一边界。进入 IIR 前必须完成常量重建，不能将该节点直接交给运行时后端。 显式取得成员函数实例时还会检查继承的值参数域，即使函数体完全不读取该参数；准入发生在查询实例缓存和执行主体之前。依赖域按本次完整的声明实参替换，记录字段和整数范围仍须匹配。无函数体的 runtime 函数身份也遵循相同准入规则，取得身份不授予编译时调用 runtime 函数的权限。
+这里的 `tag` 是实例化输入，不是运行时局部捕获。comptime 调用按选定实例取得其值；runtime 实例进入 IIR 前将已经确定的值重建为常量，包括闭包主体中的读取。值的域和整数范围仍由父类型的构造检查，不能借成员访问绕过。此过程只替换参数身份，不展开 normal-form 头。`BodyIr` 的值读取节点不能装载 Type、未绑定的调用槽或与已知标量域不符的值；固定宽度整数也须满足范围。抽象域保留到实例化后检查，残余调用捕获使用同一边界。进入 IIR 前必须完成常量重建，不能将该节点直接交给运行时后端。 显式取得成员函数实例时还会检查继承的值参数域，即使函数体完全不读取该参数；准入发生在查询实例缓存和执行主体之前。依赖域按本次完整的声明实参替换，记录字段和整数范围仍须匹配。无函数体的 runtime 函数身份也遵循相同准入规则，取得身份不授予编译时调用 runtime 函数的权限。
 
 ### 依赖次序
 
@@ -85,7 +85,8 @@ fn run() -> bool {
 struct Flag where enabled: bool {}
 
 fn enabled(value: Flag<flag>) -> bool
-where flag: bool, .fallback: bool = flag {
+where flag: bool, .fallback: bool = flag
+{
     fallback
 }
 
@@ -122,7 +123,8 @@ runtime 函数的签名需要检查列表内容时，可以显式延后该类型
 
 ```flurry
 fn identity(value: defer First<Es>()) -> defer First<Es>()
-where Es: meta.List<Type> {
+where Es: meta.List<Type>
+{
     value
 }
 
@@ -154,7 +156,8 @@ fn example_callback() -> bool {
 
 ```flurry
 fn choose(value: defer First<Es>(), state: *bool) -> defer First<Es>()
-where Es: meta.List<Type>, flag: bool {
+where Es: meta.List<Type>, flag: bool
+{
     state.* = flag;
     value
 }
@@ -247,11 +250,11 @@ fn run() -> bool {
 值子句也能与普通参数表中的 comptime 输入共同推导。两者保留各自的位置：子句从类型身份取得值，普通 comptime 实参则按调用传入，依赖它的签名在实例化时完成。
 
 ~~~flurry
-typealias Type = .Type'builtin;
 struct Flag where enabled: bool {}
 
 fn read(comptime T: Type, value: Flag<flag>, result: T) -> Tuple<T, bool>
-where flag: bool, .fallback: bool = flag {
+where flag: bool, .fallback: bool = flag
+{
     (result, fallback)
 }
 
@@ -308,8 +311,6 @@ fn run() -> bool {
 类型子句实参可通过 `...packet` 展开一个 Type 值元组。位置输入跳过 optional 槽位；`.name = value` 显式覆盖对应可选项。先按源码次序求显式输入，再按声明次序补默认值，空包的生产表达式也必须执行。
 
 ~~~flurry
-typealias Type = .Type'builtin;
-
 struct Pair where A, .B: Type = A {
     first: A,
     second: B,
@@ -340,11 +341,11 @@ comptime fn element_types(T: Type) -> meta.List<Type> {
 
 comptime fn ProductOf(T: Type) -> Type {
     let elements: meta.List<Type> = element_types(T);
-    Tuple<...elements>
+    Tuple<.Es = elements>
 }
 ~~~
 
-这里 `Tuple` 收到的是一个完整的类型列表输入，保留 Tuple 的范式头；`[T, bool]` 与 Type 值元组 `(T, bool)` 不可互换。当前字面量构造需由已绑定的 `meta.List<Type>` 提供目标上下文；其它元素域和一般列表构造协议尚未接通。
+这里 `Tuple` 通过具名赋值 `.Es = elements` 直接接收完整的类型列表输入（避免先展开再收集），保留 Tuple 的范式头；`[T, bool]` 与 Type 值元组 `(T, bool)` 不可互换。
 
 带固定前缀的范式头也可以将字面元组展开与完整类型列表供应组合：
 
@@ -393,7 +394,7 @@ comptime fn CollectedPacket() -> Type {
 
 ~~~flurry
 pure comptime fn Tagged<T, value: T> -> Type { T }
-typealias Seven = Tagged<...(.u8'builtin, 7)>;
+typealias Seven = Tagged<...(u8, 7)>;
 ~~~
 
 这里的 `7` 按 `.u8'builtin` 检查；不会先把整个包的数字都默认为 Integer。展开后仍检查值域、依赖类型、参数个数和声明要求。带副作用的元素只求值一次，提前退出会跳过后续元素和默认值。
@@ -401,7 +402,7 @@ typealias Seven = Tagged<...(.u8'builtin, 7)>;
 固定参数的混合头也可以展开计算所得元组：
 
 ~~~flurry
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 comptime fn packet() -> Tuple<Type, Byte> { (Byte, 7) }
 comptime fn BuildTag() -> Type { Tagged<...packet()> }
 ~~~
@@ -550,8 +551,7 @@ test {
 comptime 函数也可以让输入域和结果域依赖调用点已完成的编译时计算：
 
 ~~~flurry
-typealias Type = .Type'builtin;
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 comptime fn Selected(flag: bool) -> Type {
     if flag { bool } else { Byte }
@@ -656,7 +656,6 @@ typealias Pair = PAIR'type;
 下面的包把接口默认方法交给 runtime 调用；`T` 在编译时取得，callback 保留所选方法身份：
 
 ```flurry
-typealias Type = .Type'builtin;
 trait Mapper {
     fn action(value: bool) -> bool { not value }
 }
@@ -943,8 +942,6 @@ comptime fn is_enabled(ty: Type) -> bool {
 高阶 comptime 输入也可以参与普通参数域和结果域的延迟计算。这里的 `Select` 是有显式 `comptime` 的普通函数，调用它会计算出 `T`：
 
 ~~~flurry
-typealias Type = .Type'builtin;
-
 comptime fn Select(T: Type) -> Type { T }
 
 comptime fn keep(
@@ -969,7 +966,7 @@ const answer = keep(Select, bool, true);
 comptime fn SelectFixed(ignored: Type) -> Type where T { T }
 
 const first = keep(SelectFixed<bool>, bool, true);
-const second = keep(SelectFixed<.u8'builtin>, bool, 7);
+const second = keep(SelectFixed<u8>, bool, 7);
 ~~~
 
 这里 `SelectFixed<bool>` 与 `SelectFixed<.u8'builtin>` 都接受 Type 并返回 Type，但返回的类型不同。恢复冻结输入时仍走函数实例化和约束检查；保存一个声明编号不能绕过 `requires`，也不能丢弃特化实参后调用未特化的主体。
@@ -999,8 +996,6 @@ comptime 函数的普通调用点现在可以把已经完成的捕获闭包作�
 runtime 函数的显式 comptime 参数也可接收具名 comptime 函数及其泛型实例，用它们完成延迟的参数域和返回域：
 
 ~~~flurry
-typealias Type = .Type'builtin;
-
 comptime fn Selected() -> Type where T { T }
 
 fn keep(
@@ -1011,7 +1006,7 @@ fn keep(
 }
 
 fn boolean() -> bool { keep(Selected<bool>, true) }
-fn byte() -> .u8'builtin { keep(Selected<.u8'builtin>, 9) }
+fn byte() -> u8 { keep(Selected<u8>, 9) }
 ~~~
 
 调用点补入回调的声明依赖；定义阶段保存的计算环境不能预先假定用户稍后会传入哪一个函数。实例身份保留回调声明及其泛型实参，最终 runtime 签名消除 select 参数槽。可选回调默认值、显式覆盖，以及具有延迟签名的函数间转发使用同一条路径；计算产生的具名回调也可作为显式 comptime 输入交付。普通 runtime 函数不能冒充 comptime 回调，实参仍按回调实际生成的类型检查。这不意味着具有固定签名的函数体已能延迟任意调用点类型计算，也不意味着捕获可变环境的闭包已经接通 runtime 实例化。
@@ -1140,7 +1135,7 @@ fn transform_config(comptime config: Tuple<comptime fn() -> Type, bool>) -> bool
 enum Choice where T { left(T, bool), right(bool, T) }
 
 comptime fn Pick(flag: bool) -> Type {
-    if flag { bool } else { .u8'builtin }
+    if flag { bool } else { u8 }
 }
 
 fn consume_choice(comptime flag: bool, value: defer Pick(flag)) -> defer Pick(flag) {
@@ -1275,7 +1270,7 @@ comptime fn alternating_selector() -> AlternatingSelector {
     var flag = false;
     || {
         flag = not flag;
-        if flag { bool } else { .u8'builtin }
+        if flag { bool } else { u8 }
     }
 }
 
@@ -1286,7 +1281,7 @@ comptime fn choose(
     7
 }
 
-// 参数域第一次调用 select 得到 bool，返回域第二次调用得到 u8。
+-- 参数域第一次调用 select 得到 bool，返回域第二次调用得到 u8。
 const chosen = choose(alternating_selector(), true);
 ~~~
 

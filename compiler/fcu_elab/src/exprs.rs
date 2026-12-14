@@ -5613,6 +5613,8 @@ fn elaborate_match_expr(
     let mut ir_arms = SmallVec::<[MatchArmRef; 8]>::with_capacity(arms.len());
     let mut arm_tys = SmallVec::<[TypeRef; 8]>::with_capacity(arms.len());
     let mut pa_arms = Vec::with_capacity(arms.len());
+    let mut all_structural_exact = true;
+    let mut view_collector = crate::patterns::MatchViewCollector::default();
     let mut res_ty = expected;
     let uninit_before_match = elab.uninit_locals.clone();
     let mut merged_match_uninit: Option<rustc_hash::FxHashSet<LocalIdx>> = None;
@@ -5622,7 +5624,11 @@ fn elaborate_match_expr(
         let arm_cp = elab.begin_attempt(AttemptMode::RetainCode);
         let saved_clause_len = elab.clause_scope.len();
         elab.locals.push_scope();
-        let el_pat = elaborate_pattern(exec, elab, file, arm.pat, scrut_ty, false)?;
+        let saved_collector = elab.match_view_collector.replace(view_collector);
+        let el_pat_res = elaborate_pattern(exec, elab, file, arm.pat, scrut_ty, false);
+        view_collector = elab.match_view_collector.take().unwrap_or_default();
+        elab.match_view_collector = saved_collector;
+        let el_pat = el_pat_res?;
         if let Some(scrut_type_term) = symbolic_type_scrut {
             apply_symbolic_type_pat_refinement(
                 exec,
@@ -5782,8 +5788,11 @@ fn elaborate_match_expr(
             body: body_e,
         });
         arm_tys.push(coerced_ty);
+        all_structural_exact &= el_pat.structural_exact;
         if let Ok(pa_arm) = PaMatchArm::new(idx, el_pat.pa_pat, arm.guard.is_some()) {
             pa_arms.push(pa_arm);
+        } else {
+            all_structural_exact = false;
         }
     }
     if let Some(m) = merged_match_uninit {
@@ -5801,7 +5810,16 @@ fn elaborate_match_expr(
         }
     }
 
-    let plan_idx = compile_match_plan(exec, elab, scrut_ty, pa_arms, arms, span);
+    let plan_idx = compile_match_plan(
+        exec,
+        elab,
+        scrut_ty,
+        pa_arms,
+        arms,
+        span,
+        all_structural_exact,
+        Some(view_collector),
+    );
     let final_ty = res_ty.unwrap_or(TypeRef::from_closed(TermId::VOID));
     let e = elab
         .body
@@ -8243,6 +8261,8 @@ fn elaborate_error_handle_expr(
         arms,
         span,
         false,
+        false,
+        None,
     );
     let e = elab.body.emit_match(
         scrut_e,
@@ -9181,9 +9201,11 @@ fn elaborate_error_arm_pattern(
         }
         let parts = parts?;
         let ids: SmallVec<[_; 4]> = parts.iter().map(|p| p.pat_id).collect();
+        let all_exact = parts.iter().all(|p| p.structural_exact);
         return Ok(crate::patterns::ElabPattern {
             pat_id: elab.body.pat_or(&ids, range),
             pa_pat: pattern_automata::Pattern::Or(parts.into_iter().map(|p| p.pa_pat).collect()),
+            structural_exact: all_exact,
         });
     }
     let label = resolve_error_arm_type(exec, elab, file, pat_id, errors)?
@@ -10871,36 +10893,48 @@ fn elaborate_call_expr(
                         range,
                     );
                     let scrut_e = elab.body.emit_local(tmp_loc, enum_tr, range);
-                    let mut ir_arms = SmallVec::<[MatchArmRef; 8]>::with_capacity(
-                        pe.variants.len().saturating_add(1),
-                    );
+                    if pe.variants.is_empty() {
+                        let absent_e = elab.body.emit_optional_absent(opt_tr, range);
+                        let blk_e = elab.body.emit_block(&[tmp_let], absent_e, opt_tr, range);
+                        if let Some(exp) = expected {
+                            unify_expected(elab, opt_tr, exp, span)?;
+                        }
+                        return Ok((blk_e, opt_tr));
+                    }
+                    let mut v_pats =
+                        SmallVec::<[body_ir::PatId; 8]>::with_capacity(pe.variants.len());
                     for (vi, vspec) in pe.variants.iter().enumerate() {
                         let wilds: SmallVec<[body_ir::PatId; 4]> = (0..vspec.fields.len())
                             .map(|_| elab.body.pat_wild(range))
                             .collect();
-                        let vpat = elab.body.pat_variant(enum_decl, vi as u32, &wilds, range);
-                        let ok_val = elab.body.emit_local(tmp_loc, enum_tr, range);
-                        let present_e = elab.body.emit_optional_present(ok_val, opt_tr, range);
-                        ir_arms.push(MatchArmRef {
-                            pattern: vpat,
-                            guard: ExprId::NONE,
-                            body: present_e,
-                        });
+                        v_pats.push(elab.body.pat_variant(enum_decl, vi as u32, &wilds, range));
                     }
+                    let ok_pat = if v_pats.len() == 1 {
+                        v_pats[0]
+                    } else {
+                        elab.body.pat_or(&v_pats, range)
+                    };
+                    let ok_val = elab.body.emit_local(tmp_loc, enum_tr, range);
+                    let present_e = elab.body.emit_optional_present(ok_val, opt_tr, range);
                     let wild_pat = elab.body.pat_wild(range);
                     let absent_e = elab.body.emit_optional_absent(opt_tr, range);
-                    ir_arms.push(MatchArmRef {
-                        pattern: wild_pat,
-                        guard: ExprId::NONE,
-                        body: absent_e,
-                    });
-                    let match_e = elab.body.emit_match(
-                        scrut_e,
-                        body_ir::MatchPlanIdx::NONE,
-                        &ir_arms,
-                        opt_tr,
-                        range,
-                    );
+                    let ir_arms = [
+                        MatchArmRef {
+                            pattern: ok_pat,
+                            guard: ExprId::NONE,
+                            body: present_e,
+                        },
+                        MatchArmRef {
+                            pattern: wild_pat,
+                            guard: ExprId::NONE,
+                            body: absent_e,
+                        },
+                    ];
+                    let try_from_plan =
+                        crate::patterns::build_pattern_enum_try_from_plan(elab, enum_tr, &pe);
+                    let match_e =
+                        elab.body
+                            .emit_match(scrut_e, try_from_plan, &ir_arms, opt_tr, range);
                     let blk_e = elab.body.emit_block(&[tmp_let], match_e, opt_tr, range);
                     if let Some(exp) = expected {
                         unify_expected(elab, opt_tr, exp, span)?;
@@ -11898,15 +11932,14 @@ fn elaborate_call_expr(
                             }
                             None
                         });
-                        let self_nom_args: Option<SmallVec<[TermId; 4]>> =
-                            current_type_scope(elab).self_ty.and_then(|st| {
-                                match elab.pool().view(st) {
-                                    TermData::Nominal {
-                                        decl: sd,
-                                        args: sargs,
-                                    } if sd == nom_decl && !sargs.is_empty() => Some(sargs),
-                                    _ => None,
-                                }
+                        let self_nom_args: Option<SmallVec<[TermId; 4]>> = current_type_scope(elab)
+                            .self_ty
+                            .and_then(|st| match elab.pool().view(st) {
+                                TermData::Nominal {
+                                    decl: sd,
+                                    args: sargs,
+                                } if sd == nom_decl && !sargs.is_empty() => Some(sargs),
+                                _ => None,
                             });
                         if !nom_tparams.is_empty() {
                             if eff_args.is_empty() {
@@ -13464,44 +13497,48 @@ fn finish_decl_call_with_positionals(
             }
         } else {
             // Ordinary named optional value parameter (e.g. `.format = field_fmt`, `.max_depth = 64usize`, `.align = 1`).
-            let named_exp = exec.load_decl_hir(elab.pt.fcu, decl).and_then(|(_, item)| {
-                let csig = match &item.kind {
-                    crate::hir_repr::OwnedItemKind::Fn(s, _)
-                    | crate::hir_repr::OwnedItemKind::Case(s, _)
-                    | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => s,
-                    _ => return None,
-                };
-                let p_idx = csig.params.iter().position(|p| p.name.as_str() == name)?;
-                let &pt = param_tys.get(p_idx)?;
-                if pt == TermId::ANY_TYPE {
-                    return None;
-                }
-                let raw_tr = if clause_metas.is_empty() {
-                    TypeRef::from_closed(pt)
-                } else {
-                    let solved_clauses: SmallVec<[TermId; 8]> = clause_metas
+            let named_exp = exec
+                .load_decl_hir(elab.pt.fcu, decl)
+                .and_then(|(_, item)| {
+                    let csig = match &item.kind {
+                        crate::hir_repr::OwnedItemKind::Fn(s, _)
+                        | crate::hir_repr::OwnedItemKind::Case(s, _)
+                        | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => s,
+                        _ => return None,
+                    };
+                    let p_idx = csig.params.iter().position(|p| p.name.as_str() == name)?;
+                    let &pt = param_tys.get(p_idx)?;
+                    if pt == TermId::ANY_TYPE {
+                        return None;
+                    }
+                    let raw_tr = if clause_metas.is_empty() {
+                        TypeRef::from_closed(pt)
+                    } else {
+                        let solved_clauses: SmallVec<[TermId; 8]> = clause_metas
+                            .iter()
+                            .map(|&m| {
+                                freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
+                                    .map(|tr| tr.core)
+                                    .unwrap_or(TermId::ANY_TYPE)
+                            })
+                            .collect();
+                        let subst_core =
+                            subst_term(elab.pool(), elab.tid(), pt, 1, &solved_clauses);
+                        TypeRef::from_closed(subst_core)
+                    };
+                    let norm_core =
+                        crate::sigs::normalize_deferred_error_result(exec, elab.pt, raw_tr.core);
+                    (norm_core != TermId::ANY_TYPE).then_some(TypeRef::from_closed(norm_core))
+                })
+                .or_else(|| {
+                    let sm = elab.pt.fcu.decls.synth_methods.read().get(&decl).cloned()?;
+                    let p_idx = sm
+                        .params
                         .iter()
-                        .map(|&m| {
-                            freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
-                                .map(|tr| tr.core)
-                                .unwrap_or(TermId::ANY_TYPE)
-                        })
-                        .collect();
-                    let subst_core = subst_term(elab.pool(), elab.tid(), pt, 1, &solved_clauses);
-                    TypeRef::from_closed(subst_core)
-                };
-                let norm_core =
-                    crate::sigs::normalize_deferred_error_result(exec, elab.pt, raw_tr.core);
-                (norm_core != TermId::ANY_TYPE).then_some(TypeRef::from_closed(norm_core))
-            }).or_else(|| {
-                let sm = elab.pt.fcu.decls.synth_methods.read().get(&decl).cloned()?;
-                let p_idx = sm
-                    .params
-                    .iter()
-                    .position(|&(psym, _)| elab.pool().sym_str(psym) == name)?;
-                let pt = sm.params[p_idx].1;
-                (pt != TermId::ANY_TYPE).then_some(TypeRef::from_closed(pt))
-            });
+                        .position(|&(psym, _)| elab.pool().sym_str(psym) == name)?;
+                    let pt = sm.params[p_idx].1;
+                    (pt != TermId::ANY_TYPE).then_some(TypeRef::from_closed(pt))
+                });
             if check_call_stage
                 && callee_is_comptime_fn
                 && expr_uses_runtime_local(elab, file, expr_id)
@@ -16193,18 +16230,34 @@ fn finish_decl_call_with_positionals(
             }
         }
     }
+    let is_code_pattern_ret = matches!(
+        elab.pool().view(final_ret.core),
+        TermData::CodePattern { .. }
+    );
+    let is_code_expr_or_any_ret =
+        matches!(elab.pool().view(final_ret.core), TermData::CodeExpr { .. })
+            || (final_ret.core == TermId::ANY_TYPE
+                && pre_args.iter().any(|&(arg_e, _)| {
+                    crate::cmtt_elab::resolve_expr_code_handle(elab, arg_e).is_some()
+                }));
     if callee_is_comptime_fn
-        && (matches!(
-            elab.pool().view(final_ret.core),
-            TermData::CodeExpr { .. } | TermData::CodePattern { .. }
-        ) || (final_ret.core == TermId::ANY_TYPE
-            && pre_args.iter().any(|&(arg_e, _)| {
-                crate::cmtt_elab::resolve_expr_code_handle(elab, arg_e).is_some()
-            })))
+        && (is_code_pattern_ret
+            || (!elab.modal.contains(UnitModalFlags::IN_COMPTIME) && is_code_expr_or_any_ret))
     {
-        if let Some((code_e, code_ty)) =
-            eval_code_producing_comptime_call(exec, elab, decl, &pre_args, final_ret, span)?
-        {
+        let clause_bindings: SmallVec<[(fcu::SymId, TermId, TermId); 4]> = type_param_decls
+            .iter()
+            .zip(frozen_core_inputs.iter())
+            .filter_map(|(pd, &val)| pd.name.get().map(|s| (s, val, pd.domain)))
+            .collect();
+        if let Some((code_e, code_ty)) = eval_code_producing_comptime_call(
+            exec,
+            elab,
+            decl,
+            &clause_bindings,
+            &pre_args,
+            final_ret,
+            span,
+        )? {
             if let Some(exp) = expected {
                 unify_expected(elab, code_ty, exp, span)?;
             }
@@ -22273,7 +22326,15 @@ fn try_eval_comptime_bool(
             let scope = current_type_scope(elab);
             let lt_raw = eval_type_in_elab(exec, elab, file, *l, &scope)?;
             let rt_raw = eval_type_in_elab(exec, elab, file, *r, &scope)?;
-            if lt_raw == TermId::ANY_TYPE || rt_raw == TermId::ANY_TYPE {
+            if lt_raw == TermId::ANY_TYPE
+                || rt_raw == TermId::ANY_TYPE
+                || crate::sigs::term_contains_any_marker(elab.pool(), lt_raw, 0)
+                || crate::sigs::term_contains_any_marker(elab.pool(), rt_raw, 0)
+                || elab.pool().sort(lt_raw) != semantic_pool::Sort::Type
+                || elab.pool().sort(rt_raw) != semantic_pool::Sort::Type
+                || matches!(elab.pool().view(lt_raw), TermData::ComptimeCall { .. })
+                || matches!(elab.pool().view(rt_raw), TermData::ComptimeCall { .. })
+            {
                 return None;
             }
             let canonicalize_tuple = |term: TermId| -> TermId {
@@ -22897,6 +22958,14 @@ fn try_elaborate_comptime_clause_call(
     }
     let type_param_decls = decode_param_decls(elab.pool(), sig_data.type_params);
     if type_param_decls.is_empty() {
+        return Ok(None);
+    }
+    // `executor.rs` exposes clause parameters as `BodyIr` `Param` locals only for free
+    // zero-ordinary-parameter `comptime fn`s (`owned_body.params.is_empty()`). When the callee
+    // has ordinary parameters (e.g. `comptime fn helper(xs, tail) where K: usize`), its `BodyIr`
+    // parameters are only the ordinary parameters and clause args must travel on `FunctionInstance`.
+    let (ord_param_tys, _) = extract_callable_sig(elab.pool(), sig_data.sig);
+    if !ord_param_tys.is_empty() || !ord_args.is_empty() {
         return Ok(None);
     }
 
@@ -23759,6 +23828,7 @@ fn elaborate_inline_for_impl(
         _ => TypeRef::from_closed(TermId::ANY_TYPE),
     };
     elab.locals.push_scope();
+    let before_pat_locals = elab.locals.slots.len();
     let el_pat = match elaborate_pattern(exec, elab, file, pat_id, elem_ty, false) {
         Ok(p) => p,
         Err(e) => {
@@ -23767,6 +23837,9 @@ fn elaborate_inline_for_impl(
             return Err(e);
         }
     };
+    for slot in &mut elab.locals.slots[before_pat_locals..] {
+        slot.flags |= LocalSlotFlags::COMPTIME;
+    }
     let bind_e = elab.body.emit_let_pattern(
         el_pat.pat_id,
         iter_e,

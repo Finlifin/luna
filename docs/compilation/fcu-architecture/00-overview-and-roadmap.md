@@ -61,19 +61,19 @@
 flowchart TD
     S["symbol / lex / parse / ast / macro_expander / resolve / hir / ast_lowering"] --> FCU
     SP["semantic_pool (NEW)<br/>TermId, SymId, TypeRef, PoolLocal, Shards,<br/>LayoutWorld, TypeIdWorld, PtcTermView"] --> BI["body_ir (NEW)<br/>Flat SoA BodyIr, PatternStore,<br/>CompactMatchPlan, BodyIrDisplay"]
-    SP --> PTC["ptc (rewritten on TermId)"]
-    SP --> TR["type_resolution (rewritten on InferenceArena + FrozenImplIndex)"]
-    SP --> FCU["fcu (NEW)<br/>Fcu, PerThread, AnalUnit, UnitSlot, WaitGraph,<br/>DepGraph, DenseDeclTable, FrozenImplIndex,<br/>FnVerificationSummary, MappedFlimg (.flimg)"]
+    SP --> PTC["fcu_ptc (on TermId)"]
+    SP --> TR["fcu_tyres (on InferenceArena + FrozenImplIndex)"]
+    SP --> FCU["fcu<br/>Fcu, PerThread, AnalUnit, UnitSlot, WaitGraph,<br/>DepGraph, DenseDeclTable, FrozenImplIndex,<br/>FnVerificationSummary, MappedFlimg (.flimg)"]
     BI --> FCU
-    CR["comptime_runtime (kept leaf)"] --> CVM["comptime_vm (NEW — ComptimeVm v2)<br/>64-bit ComptimeVal + Reclaimable ComptimeArena + ComptimeSlots<br/>Tier-0 BodyIr + Tier-1 32-bit ComptimeBc + Tier-2 Zero-LLVM W^X x86_64 OSR JIT<br/>(replaces comptime_interpretor/compiler/executor)"]
+    CR["comptime_runtime (kept leaf)"] --> CVM["comptime_vm (ComptimeVm v2)<br/>64-bit ComptimeVal + Reclaimable ComptimeArena + ComptimeSlots<br/>Tier-0 BodyIr + Tier-1 32-bit ComptimeBc + Tier-2 Zero-LLVM W^X x86_64 OSR JIT<br/>(replaced comptime_interpretor/compiler/executor)"]
     FCU --> CVM
-    PTC --> ELAB["elaboration (rewritten as UnitElab + LocalUndoLog)<br/>Deletes Checker, parallel.rs, world_cache.rs, incremental.rs, required.rs"]
+    PTC --> ELAB["fcu_elab (UnitElab + LocalUndoLog)<br/>Replaced legacy Checker, parallel.rs, world_cache.rs, incremental.rs, required.rs"]
     TR --> ELAB
     CVM --> ELAB
     FCU --> ELAB
-    FCU --> PV["program_verification + verification_core<br/>(per-unit FnVerify + local Tarjan SCC)"]
+    FCU --> PV["fcu_verify<br/>(per-unit FnVerify + local Tarjan SCC)"]
     ELAB --> PV
-    FCU --> MAT["materialization + iir<br/>(per-MonoKey IirUnit; deletes iir::Package)"]
+    FCU --> MAT["fcu_iir<br/>(per-MonoKey IirUnit; replaced iir::Package)"]
     PV --> MAT
     MAT --> LUNA["luna<br/>check_fcu, streaming BodyIr drop,<br/>direct LLVM-C parallel CGUs + ThinLTO + .flimg"]
     ELAB --> LUNA

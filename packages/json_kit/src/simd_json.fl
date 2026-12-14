@@ -249,7 +249,7 @@ pub unsafe fn count_json_structure(base: usize, len: usize) -> Tuple<usize, usiz
         if bs != 0u64 {
             let potential = builtin.math.wrapping_shl(bs, 1u32);
             let odd_starts = (bs'bitvec and (not builtin.math.wrapping_shl(bs, 1u32)'bitvec) and (not prev_escaped'bitvec)).as(u64);
-            let even_series = ((odd_starts +% bs)'bitvec xor bs'bitvec).as(u64);
+            let even_series = builtin.math.bit_xor(odd_starts +% bs, bs);
             esc_mask = (esc_mask'bitvec or (potential'bitvec and (not (even_series'bitvec and 0xAAAAAAAAAAAAAAAAu64'bitvec)))).as(u64);
             prev_escaped = builtin.math.wrapping_shr(bs, 63u32);
         } else {
@@ -283,19 +283,51 @@ pub unsafe fn count_json_structure(base: usize, len: usize) -> Tuple<usize, usiz
 }
 
 -- ── 64-byte integer array fast scanner ──────────────────────────────────────
-pub unsafe fn scan_int_array_64(addr: usize, out_delim: *u64, out_minus: *u64) -> bool {
+pub unsafe fn scan_int_array_64(addr: usize, out_delim: *u64, out_minus: *u64) -> u64 {
     let v = u8x64.load_unaligned_addr(addr);
-    let is_digit = v.ge(u8x64.splat(48u8)).bit_and(v.le(u8x64.splat(57u8)));
-    let is_minus = v.eq(u8x64.splat(45u8));
-    let is_comma = v.eq(u8x64.splat(44u8));
-    let is_ws = v.eq(u8x64.splat(32u8))
-        .bit_or(v.eq(u8x64.splat(9u8)))
-        .bit_or(v.eq(u8x64.splat(10u8)))
-        .bit_or(v.eq(u8x64.splat(13u8)));
-    let is_close = v.eq(u8x64.splat(93u8));
-    let delim = is_comma.bit_or(is_ws).bit_or(is_close);
-    let valid = is_digit.bit_or(is_minus).bit_or(delim);
-    out_delim.* = delim.to_bitmask();
-    out_minus.* = is_minus.to_bitmask();
-    valid.all()
+    let m_rbrack = v.eq(u8x64.splat(0x5Du8)).to_bitmask();
+    if m_rbrack == 0u64 {
+        return 0u64;
+    }
+    let end_off = m_rbrack.trailing_zeros().as(u64);
+    if end_off == 0u64 {
+        return 0x8000000000000000u64;
+    }
+    let end_bit = builtin.math.wrapping_shl(1u64, end_off.as(u32));
+    let in_mask = end_bit -% 1u64;
+    let m_digit = (v.sub(u8x64.splat(0x30u8)).lt(u8x64.splat(10u8)).to_bitmask()'bitvec and in_mask'bitvec).as(u64);
+    let m_comma = (v.eq(u8x64.splat(0x2Cu8)).to_bitmask()'bitvec and in_mask'bitvec).as(u64);
+    let m_minus = (v.eq(u8x64.splat(0x2Du8)).to_bitmask()'bitvec and in_mask'bitvec).as(u64);
+    let m_zero = (v.eq(u8x64.splat(0x30u8)).to_bitmask()'bitvec and in_mask'bitvec).as(u64);
+
+    let m_delim = (m_comma'bitvec or end_bit'bitvec).as(u64);
+    let m_elem_start = (builtin.math.wrapping_shl(m_comma, 1u32)'bitvec or 1u64'bitvec).as(u64);
+    let not_elem_start = (not m_elem_start'bitvec).as(u64);
+    let not_digit = (not m_digit'bitvec).as(u64);
+    let not_minus = (not m_minus'bitvec).as(u64);
+    let m_num_start = ((m_elem_start'bitvec and not_minus'bitvec) or builtin.math.wrapping_shl(m_minus, 1u32)'bitvec).as(u64);
+
+    let d2 = (m_digit'bitvec and builtin.math.wrapping_shr(m_digit, 1u32)'bitvec).as(u64);
+    let d4 = (d2'bitvec and builtin.math.wrapping_shr(d2, 2u32)'bitvec).as(u64);
+    let d8 = (d4'bitvec and builtin.math.wrapping_shr(d4, 4u32)'bitvec).as(u64);
+
+    let bad_chars = builtin.math.bit_xor((m_digit'bitvec or m_comma'bitvec or m_minus'bitvec).as(u64), in_mask);
+    let bad_empty = (m_delim'bitvec and m_elem_start'bitvec).as(u64);
+    let bad_minus_pos = (m_minus'bitvec and not_elem_start'bitvec).as(u64);
+    let bad_minus_next = (builtin.math.wrapping_shl(m_minus, 1u32)'bitvec and not_digit'bitvec).as(u64);
+    let bad_lead_zero = (builtin.math.wrapping_shl((m_num_start'bitvec and m_zero'bitvec).as(u64), 1u32)'bitvec and m_digit'bitvec).as(u64);
+    let bad_len9 = (d8'bitvec and builtin.math.wrapping_shr(d8, 1u32)'bitvec).as(u64);
+
+    let bad = (bad_chars'bitvec or bad_empty'bitvec or bad_minus_pos'bitvec or bad_minus_next'bitvec or bad_lead_zero'bitvec or bad_len9'bitvec).as(u64);
+    if bad != 0u64 {
+        return 0u64;
+    }
+    out_delim.* = m_delim;
+    out_minus.* = m_minus;
+    let all_le4_bit: u64 = if (d4'bitvec and builtin.math.wrapping_shr(d4, 1u32)'bitvec).as(u64) == 0u64 {
+        256u64
+    } else {
+        0u64
+    };
+    (end_off'bitvec or all_le4_bit'bitvec).as(u64)
 }

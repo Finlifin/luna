@@ -1,0 +1,139 @@
+use snapshots.{Rules, Snapshot, SnapshotErr}
+use std.io.IoErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+use std.string.Utf8Err;
+
+pub enum FileChange {
+    removed(usize),
+    added(usize),
+    changed(usize, usize),
+}
+
+derive Clone, Copy, Eq, Debug for FileChange;
+
+struct Fixture where A :- Allocator, quote alloc: lift *A {
+    name: String<.A = A, .allocator = alloc>,
+    content: String<.A = A, .allocator = alloc>,
+}
+
+fn order(left: str, right: str) -> Order {
+    var a = left.bytes();
+    var b = right.bytes();
+    while a.next() is x? do {
+        let y? = b.next() else { return Order.greater; }
+        return Order.less while x < y;
+        return Order.greater while x > y;
+    }
+    if b.next() == null { Order.equal } else { Order.less }
+}
+
+pub struct Fixtures
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    files: Vec<Fixture<A, allocator>, .A = A, .allocator = allocator>,
+}
+
+impl Fixtures<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn load(directory: str, .suffix: str = ".snap", .max_files: usize = 1024usize) -> !DecideAllocErr(alloc) ![IoErr, Utf8Err, SnapshotErr] Self {
+        return error SnapshotErr.InvalidPath while directory.is_empty() or directory.contains("\x{0}");
+        var entries = std.fs.read_dir<.A = A, .allocator = alloc>(directory)!;
+        var files = Vec<Fixture<A, alloc>, .A = A, .allocator = alloc>.new();
+        while entries.ref.pop() is entry? do {
+            let name = entry.file_name();
+            continue while not name.ends_with(suffix);
+            var path = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(directory))!;
+            if not directory.ends_with("/") {
+                deliver_alloc<alloc>(path.push_char('/'))!;
+            }
+            deliver_alloc<alloc>(path.push_str(name))!;
+            let info = std.fs.symlink_metadata(path.as_str())!;
+            continue while not info.is_file();
+            return error SnapshotErr.TooManyFiles while files.len() >= max_files;
+            let bytes = std.fs.read_str<.A = A, .allocator = alloc>(path.as_str())!;
+            let content = String<.A = A, .allocator = alloc>.from_utf8_vec(bytes)!;
+            var j = 0usize;
+            while j < files.len() and (order(files[j].name.as_str(), name) matches .less) {
+                j += 1usize;
+            }
+            let item = Fixture<A, alloc> { name: entry.into_name(), content: content }
+            let inserted = deliver_alloc<alloc>(files.insert(j, item))!;
+            assumes inserted;
+        }
+        Self { files: files }
+    }
+
+    spec fn storage(*self, count: usize) -> MemoryView {
+        if count == 0usize {
+            empty_view()
+        } else {
+            union_view(self.storage(count - 1usize), self.files[count - 1usize].name.buffer(), self.files[count - 1usize].content.buffer())
+        }
+    }
+
+    pub spec fn buffer(*self) -> MemoryView = self.storage(self.files.length());
+    pub fn len(*self) -> usize = self.files.len();
+
+    pub fn name(*self, index: usize) -> &self.buffer() ?str {
+        let item? = self.files.get_ref(index) else { return null; }
+        item.name.as_str()
+    }
+
+    pub fn content(*self, index: usize) -> &self.buffer() ?str {
+        let item? = self.files.get_ref(index) else { return null; }
+        item.content.as_str()
+    }
+
+    pub fn compare(
+        *self,
+        name: str,
+        actual: str,
+        .rules: Rules = Rules.EXACT,
+        .max_lines: usize = 4096usize,
+    ) -> !DecideAllocErr(alloc) !SnapshotErr Snapshot<.A = A, .allocator = alloc> {
+        for i in 0usize..self.len() {
+            if self.files[i].name.equals_str(name) {
+                return Snapshot<.A = A, .allocator = alloc>.compare(self.files[i].content.as_str(), actual, .rules = rules, .max_lines = max_lines);
+            }
+        }
+        error SnapshotErr.MissingFixture
+    }
+
+    pub fn changes(*self, actual: *Self, .rules: Rules = Rules.EXACT) -> !DecideAllocErr(alloc) Vec<FileChange, .A = A, .allocator = alloc> {
+        var changes = Vec<FileChange, .A = A, .allocator = alloc>.new();
+        var i = 0usize;
+        var j = 0usize;
+        while i < self.len() or j < actual.len() {
+            let cmp = if i == self.len() {
+                Order.greater
+            } else if j == actual.len() {
+                Order.less
+            } else {
+                order(self.files[i].name.as_str(), actual.files[j].name.as_str())
+            }
+            cmp match {
+                .less => {
+                    deliver_alloc<alloc>(changes.try_push(.removed(i)))!;
+                    i += 1usize;
+                },
+                .greater => {
+                    deliver_alloc<alloc>(changes.try_push(.added(j)))!;
+                    j += 1usize;
+                },
+                .equal => {
+                    let a = rules.normalize<.A = A, .allocator = alloc>(self.files[i].content.as_str())!;
+                    let b = rules.normalize<.A = A, .allocator = alloc>(actual.files[j].content.as_str())!;
+                    if not a.equals_str(b.as_str()) {
+                        deliver_alloc<alloc>(changes.try_push(.changed(i, j)))!;
+                    }
+                    i += 1usize;
+                    j += 1usize;
+                },
+            }
+        }
+        changes
+    }
+}

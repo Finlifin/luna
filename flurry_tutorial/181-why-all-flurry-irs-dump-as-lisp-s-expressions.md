@@ -3,7 +3,7 @@
 在[上一篇（第 180 篇）](./180-parsing-outer-boundaries-and-hir-lowering.md)中，我们学习了多属性前缀、控制流花括号边界以及链式后缀视图如何直接降级为专用 HIR 节点（如 `TypeOf`、`BitVecView`、`IntrinsicView`）。
 
 在开发编译器、底层协议库或高性能序列化框架时，无论是编译器开发者还是系统程序员，都需要一种**零歧义、结构稳定、工具友好**的方式来审视程序的内部表示与编译期收敛结果：
-- 为什么 `luna dump file.fl --emit ast | hir | nir | iir` 的每一层 IR 都统一实现 `Display` 并输出 **Lisp 风格 S-expression**？
+- 为什么 `luna dump file.fl --emit ast | hir | iir` 的每一层 IR 都统一实现 `Display` 并输出 **Lisp 风格 S-expression**？
 - 在源码内部，又如何利用 **`'type` 视图、`Type.size_of` / `Type.align_of` / `Type.repr_of` 与编译期常量断言**，在编译期自检类型结构与物理布局？
 
 今天，我们就从**编译器 IR 的 S-expression 转储设计**与**源码级编译期结构内省**两个维度，揭开 Flurry 透明架构的面纱。
@@ -14,7 +14,7 @@
 
 在许多编译器工程里，AST、HIR、类型系统和后端 IR 各自发明了一套“人类肉眼凑合能看”的自定义调试打印格式——有的用缩进树、有的用 Rust `{:#?}` Debug、有的混杂花括号和箭头。一旦嵌套变深，既难以对齐阅读，也无法直接丢进编辑器自动格式化或做回归 diff。
 
-Flurry 的 `luna` 编译器对 **每一层 IR（AST / HIR / NIR / IIR）** 确立了一条硬性架构规范：
+Flurry 的 `luna` 编译器对 **每一层 IR（AST / HIR / BodyIr / IIR）** 确立了一条硬性架构规范：
 1. **统一采用 Lisp 风格 S-expression 输出**：括号严格表达语法与语义树层级，节点种类（node kind）、字段与子节点关系一目了然，可直接复用任意编辑器的 Lisp/S-expression formatter 缩进折叠；
 2. **字符串与符号严格转义、输出顺序确定稳定**：保证跨平台、跨运行次数的 snapshot diff 完全确定；
 3. **需要上下文展开的节点采用携带上下文的 `Display` 适配器**：避免裸输出晦涩的内部整数索引，直接把声明身份与类型语义以可读 S-expression 呈现出来。

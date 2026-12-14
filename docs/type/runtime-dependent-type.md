@@ -47,7 +47,8 @@ struct NodeStorage {
 }
 
 struct NodeIndex
-where quote storage: lift *NodeStorage {
+where quote storage: lift *NodeStorage
+{
     index: u32,
 
     unsafe fn value(*self) -> ?u32 {

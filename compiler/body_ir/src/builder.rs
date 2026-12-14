@@ -132,6 +132,12 @@ impl BodyIrBuilder {
         self.patterns.view(pat)
     }
 
+    /// Update the recorded `TypeRef` of an already-emitted expression.
+    #[inline]
+    pub fn set_ty(&mut self, id: ExprId, ty: TypeRef) {
+        self.tys.set(id, ty);
+    }
+
     /// Capture an O(1) rollback checkpoint.
     pub fn checkpoint(&self) -> BodyBuilderCheckpoint {
         BodyBuilderCheckpoint {

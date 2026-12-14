@@ -112,8 +112,9 @@ Trait 的 runtime phase 与 comptime phase 共享同一个实现世界、结构�
 
 | Trait | Phase 与阶段安排 | 在编译时计算中的作用 |
 |---|---|---|
-| `Eq` / `Hash` 的 comptime 相 | `^comptime_phase` 成员，由 `comptime impl` / `comptime derive` 提供 | 参与编译时值的 query 缓存比较与键处理 |
+| `builtin.Eq` / `builtin.Hash` 与 `meta.ComptimeEq` / `meta.ComptimeHash` | 双轨分离：runtime 普通 trait + 独立 `pure comptime trait`（方法名均为 `eq`/`ne`/`hash`，不加 `comptime_` 前缀） | 编译时值的 query 缓存比较与键处理显式绑定 `ComptimeEq`/`ComptimeHash` |
 | `Splice` | 默认 runtime phase，方法 `fn splice(comptime data: Self) -> RuntimeTarget` | 用 comptime 输入实例化 runtime 转换方法 |
+| 编译器协议（如模式视图、变参收集器等非用户直接调用协议） | 优先单 trait 两相：同一 trait 上用 `^attrs.comptime_phase` 声明 comptime phase 成员，分别用 `impl` 与 `comptime impl` 兑现 | 按上下文阶段自动路由至 runtime phase 或 comptime phase |
 
 `Eq`/`Hash` 的缓存作用不把它们等同于 PTC 逻辑相等证明。`Splice` 的有限自动派生规则见[跨阶段值传递](./quoting-and-splicing.md#有限自动派生)。
 
@@ -144,14 +145,14 @@ impl OptionalOps<T> for ?T where T {
     fn is_some(self) -> bool = self match {
         _? => true,
         null => false,
-    };
+    }
 }
 
 comptime impl ComptimeOptionalOps<T> for ?T where T {
     comptime fn is_some(self) -> bool = self match {
         _? => true,
         null => false,
-    };
+    }
 }
 
 fn runtime_check(value: ?bool) -> bool { value.is_some() }
@@ -167,9 +168,7 @@ comptime fn explicit_check(value: ?bool) -> bool {
 选择。两份 `is_some` 都保持自己的阶段契约；不能因为输入 bool 可在两阶段存在，
 就让 runtime 方法在 comptime 被隐式执行。
 
-如果再引入另一份适用的 pure comptime trait，也提供 `is_some`，非限定调用
-仍有歧义；“优先 comptime-only 接口”不意味着任意选择一份这样的接口。
-上述声明是本次确认的设计示例，当前 parser、成员选择及内置包仍需按此迁移。
+如果再引入另一份适用的 pure comptime trait，也提供 `is_some`，非限定调用仍有歧义；“优先 comptime-only 接口”不意味着任意选择一份这样的接口。
 
 
 下面的 `ReadCode` 同时包含默认 runtime phase 成员、带 `^comptime_phase` 的 comptime phase 成员，以及跨相共享的只读签名关联类型 `Code`：

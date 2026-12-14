@@ -1,14 +1,13 @@
 use builtin.emit_item;
-use builtin.fmt.{ByteWriter, Debug};
-use header.{dealloc_thin_block, drop_range, read_header, sentinel_addr, slot_address};
-use std.mem.{Allocator, DefaultAllocator, Id};
+use builtin.fmt.{ByteWriter, Debug}
+use header.{ThinHeader, dealloc_thin_block, drop_range, read_header, sentinel_header, slot_ptr}
+use std.mem.{Allocator, DefaultAllocator, Id, NonNull}
 use thin_vec.ThinVec;
 
 {-
     Standard protocol implementations (`Clone`, `Eq`, `Hash`, `Debug`, `Index`,
-    `IndexMut`, `IntoIterator` / `ThinVecIter`) for `ThinVec<T>`.
+    `IntoIterator` / `ThinVecIter`) for `ThinVec<T>`.
 -}
-
 impl:thin_vec_clone Clone for ThinVec<T, .A = A, .allocator = alloc>
 where
     T :- Clone,
@@ -30,27 +29,19 @@ where
     quote alloc: lift *A,
 {
     fn eq(*self, other: *Self) -> bool {
-        let addr_a = self.header_addr.*;
-        let addr_b = other.header_addr.*;
-        if addr_a == addr_b {
+        let hdr_a = self.header.*;
+        let hdr_b = other.header.*;
+        if hdr_a == hdr_b {
             return true;
         }
-        let len_a = read_header(addr_a).len;
-        let len_b = read_header(addr_b).len;
+        let len_a = read_header(hdr_a).len;
+        let len_b = read_header(hdr_b).len;
         if len_a != len_b {
             return false;
         }
         var i: usize = 0usize;
         while i < len_a {
-            let slot_a = slot_address<T>(addr_a, i);
-            let slot_b = slot_address<T>(addr_b, i);
-            var left = unsafe { builtin.mem.raw_read(T, slot_a) };
-            var right = unsafe { builtin.mem.raw_read(T, slot_b) };
-            let same = left.ref.eq(right.ref);
-            unsafe {
-                builtin.mem.raw_write(slot_a, left);
-                builtin.mem.raw_write(slot_b, right);
-            }
+            let same = slot_ptr<T>(self.header.*, i).eq(slot_ptr<T>(other.header.*, i));
             if not same {
                 return false;
             }
@@ -67,18 +58,16 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        let addr = self.header_addr.*;
-        let len = read_header(addr).len;
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        let len = read_header(self.header.*).len;
         state.write_length_prefix(len);
         var i: usize = 0usize;
         while i < len {
-            let slot = slot_address<T>(addr, i);
-            var item = unsafe { builtin.mem.raw_read(T, slot) };
-            item.ref.hash(state);
-            unsafe {
-                builtin.mem.raw_write(slot, item);
-            }
+            slot_ptr<T>(self.header.*, i).hash(state);
             i = i + 1usize;
         }
     }
@@ -94,14 +83,17 @@ where
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(91u8)!;
         var first = true;
-        self.try_for_each_ref(|elem| {
-            if not first {
-                output.write_byte(44u8)!;
-                output.write_byte(32u8)!;
-            }
-            first = false;
-            elem.write_debug(output)
-        })!;
+        self
+            .try_for_each_ref(
+                |elem| {
+                    if not first {
+                        output.write_byte(44u8)!;
+                        output.write_byte(32u8)!;
+                    }
+                    first = false;
+                    elem.write_debug(output)
+                },
+            )!;
         output.write_byte(93u8)
     }
 }
@@ -116,25 +108,10 @@ where
     assoc Output: Type = T;
 
     fn index(*self, idx: usize) -> *T {
-        let addr = self.header_addr.*;
-        let len = read_header(addr).len;
+        let header = self.header.*;
+        let len = read_header(header).len;
         assumes idx < len;
-        unsafe { builtin.mem.raw_ptr(T, slot_address<T>(addr, idx)) }
-    }
-}
-
-impl:thin_vec_index_mut IndexMut<usize> for ThinVec<T, .A = A, .allocator = alloc>
-where
-    T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    fn index_mut(*self, idx: usize) -> *T {
-        let addr = self.header_addr.*;
-        let len = read_header(addr).len;
-        assumes idx < len;
-        unsafe { builtin.mem.raw_ptr(T, slot_address<T>(addr, idx)) }
+        slot_ptr<T>(header, idx)
     }
 }
 
@@ -145,7 +122,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    header_addr: usize,
+    header: NonNull<ThinHeader>,
     head: usize,
 }
 
@@ -157,17 +134,17 @@ where
     quote alloc: lift *A,
 {
     fn drop(*self) {
-        let addr = self.header_addr.*;
-        let sentinel = sentinel_addr();
-        if addr == sentinel or addr == 0usize {
+        let header = self.header.*;
+        let sentinel = sentinel_header();
+        if header == sentinel {
             return;
         }
-        let hdr = read_header(addr);
+        let hdr = read_header(header);
         let head = self.head.*;
-        self.header_addr.* = sentinel;
+        self.header.* = sentinel;
         self.head.* = hdr.len;
-        drop_range<T>(addr, head, hdr.len);
-        dealloc_thin_block<T, A>(alloc, addr, hdr.cap);
+        drop_range<T>(header, head, hdr.len);
+        dealloc_thin_block<T, A>(alloc, header, hdr.cap);
     }
 }
 
@@ -182,12 +159,12 @@ where
 
     inline fn iterate(self) -> #emit_item<T> void {
         var iter = self;
-        let addr = iter.header_addr;
-        let len = read_header(addr).len;
+        let header = iter.header;
+        let len = read_header(header).len;
         while iter.head < len {
             let idx = iter.head;
             iter.head = idx + 1usize;
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address<T>(addr, idx)) };
+            let elem = unsafe { builtin.mem.read(slot_ptr<T>(header, idx)) }
             emit_item(elem)#;
         }
     }
@@ -204,11 +181,8 @@ where
 
     fn into_iter(self) -> ThinVecIter<T, .A = A, .allocator = alloc> {
         var this = self;
-        let addr = this.header_addr;
-        this.header_addr = sentinel_addr();
-        ThinVecIter<T, .A = A, .allocator = alloc> {
-            header_addr: addr,
-            head: 0usize,
-        }
+        let header = this.header;
+        this.header = sentinel_header();
+        ThinVecIter<T, .A = A, .allocator = alloc> { header: header, head: 0usize }
     }
 }

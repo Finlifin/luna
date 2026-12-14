@@ -3,11 +3,11 @@
     and Track-1 damped-spring compositor animations with `PresentationState`
     read-back for accurate hit-testing of moving UI layers.
 -}
-use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp};
+use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp}
 use silver_raster.FillStyle;
 use silver_text.TextLayout;
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator};
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use wgpu_kit.LinearColor;
 
@@ -25,14 +25,7 @@ derive Clone, Copy, Eq for LayerFlags;
 
 impl LayerFlags {
     pub pure fn standard() -> Self {
-        LayerFlags {
-            use_squircle: false,
-            has_border: false,
-            has_shadow: false,
-            compositor_track1: false,
-            occluded: false,
-            hdr_bloom: false,
-        }
+        LayerFlags { use_squircle: false, has_border: false, has_shadow: false, compositor_track1: false, occluded: false, hdr_bloom: false }
     }
 }
 
@@ -82,7 +75,6 @@ pub enum DrawCmd {
 derive Clone, Copy, Debug for DrawCmd;
 
 -- ── Track-1 Compositor Damped-Spring Animator ────────────────────────────────
-
 pub struct SpringTrack {
     position: f32,
     velocity: f32,
@@ -111,8 +103,13 @@ impl SpringTrack {
         self.settled.* = false;
     }
 
-    pub fn value(*self) -> f32 { self.position.* }
-    pub fn is_settled(*self) -> bool { self.settled.* }
+    pub fn value(*self) -> f32 {
+        self.position.*
+    }
+
+    pub fn is_settled(*self) -> bool {
+        self.settled.*
+    }
 
     {-
         Semi-implicit Euler integration step (`dt_sec` clamped to 33ms for stability).
@@ -124,7 +121,7 @@ impl SpringTrack {
         }
         let dt = f32_clamp(dt_sec, 0.0001f32, 0.0333f32);
         let disp = self.position.* - self.target.*;
-        let accel = (0.0f32 - self.stiffness.* * disp) - (self.damping.* * self.velocity.*);
+        let accel = 0.0f32 - self.stiffness.* * disp - (self.damping.* * self.velocity.*);
         let new_v = self.velocity.* + accel * dt;
         let new_p = self.position.* + new_v * dt;
         if f32_abs(new_p - self.target.*) < 0.05f32 and f32_abs(new_v) < 0.05f32 {
@@ -155,12 +152,7 @@ derive Clone, Copy, Debug for PresentationState;
 
 impl PresentationState {
     pub pure fn identity() -> Self {
-        PresentationState {
-            offset_x: 0.0f32,
-            offset_y: 0.0f32,
-            opacity: 1.0f32,
-            frame_number: 0u64,
-        }
+        PresentationState { offset_x: 0.0f32, offset_y: 0.0f32, opacity: 1.0f32, frame_number: 0u64 }
     }
 
     pub pure fn transform_rect(self, r: Rect) -> Rect {
@@ -169,7 +161,6 @@ impl PresentationState {
 }
 
 -- ── PrimitiveStream (Allocator-Parameterized Per-Frame Command List) ─────────
-
 pub struct PrimitiveStream
 where
     .A: Type = DefaultAllocator,
@@ -209,10 +200,21 @@ where
         self.text_count.* = 0usize;
     }
 
-    pub fn command_count(*self) -> usize { self.commands.len() }
-    pub fn quad_count(*self) -> usize { self.quad_count.* }
-    pub fn shadow_count(*self) -> usize { self.shadow_count.* }
-    pub fn text_count(*self) -> usize { self.text_count.* }
+    pub fn command_count(*self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn quad_count(*self) -> usize {
+        self.quad_count.*
+    }
+
+    pub fn shadow_count(*self) -> usize {
+        self.shadow_count.*
+    }
+
+    pub fn text_count(*self) -> usize {
+        self.text_count.*
+    }
 
     pub fn command_at(*self, idx: usize) -> DrawCmd {
         self.commands[idx].*
@@ -250,13 +252,8 @@ where
         let ox = slot match {
             s? => self.spring_value(s),
             null => 0.0f32,
-        };
-        PresentationState {
-            offset_x: ox,
-            offset_y: 0.0f32,
-            opacity: 1.0f32,
-            frame_number: frame,
         }
+        PresentationState { offset_x: ox, offset_y: 0.0f32, opacity: 1.0f32, frame_number: frame }
     }
 
     pub fn emit_clear(*self, color: LinearColor) -> !DecideAllocErr(alloc) void {
@@ -285,12 +282,7 @@ where
         self.commands.push(DrawCmd.bezier(bezier))!;
     }
 
-    pub fn emit_text(
-        *self,
-        layout: TextLayout,
-        origin: Vec2,
-        color: LinearColor,
-    ) -> !DecideAllocErr(alloc) void {
+    pub fn emit_text(*self, layout: TextLayout, origin: Vec2, color: LinearColor) -> !DecideAllocErr(alloc) void {
         let run_idx = self.text_runs.len();
         self.text_runs.push(layout);
         self.commands.push(DrawCmd.text_run(run_idx, origin, color))!;

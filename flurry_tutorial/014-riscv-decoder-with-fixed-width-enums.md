@@ -68,7 +68,7 @@ fn describe_instruction(word: u32) {
 
 现在，让我们请出 Flurry 的定宽模式枚举（详见 `docs/type/user-defined-types/fixed-width-enum-example.md`）。
 
-在 Flurry 中，当你在 `enum` 内部配置了 **`.base_type u32`** 和 **`.discrete_tag true`** 后，每个变体都可以直接用一个 32 位的位向量模式来定义。
+在 Flurry 中，当你为 `enum` 附着官方布局属性 **`^attrs.layout.base_type(u32)`** 和 **`^attrs.layout.discrete_tag`** 后，每个变体都可以直接用一个 32 位的位向量模式来定义。
 而且，那三个 5 比特宽的寄存器编号，在完整语言设计中可用任意位宽无符号整数 **`u5`** 表示；在当前 `luna` 编译器（`u5` 整数族尚未接入）下，可直接用等价 5 位宽度的 **`BitVec<5>`** 作为命名载荷段 `(rs2: BitVec<5>)`、`(rs1: BitVec<5>)`、`(rd: BitVec<5>)` 嵌在模式中间（与官方可执行示例 `development/examples/fixed-enum-encoding.fl` 一致，编码布局完全相同）。
 
 来看使用定宽位模式枚举的定义方式：
@@ -76,10 +76,9 @@ fn describe_instruction(word: u32) {
 ```flurry
 use std.prelude.*;
 
+^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
 enum ArithmeticInstruction {
-    .base_type u32,
-    .discrete_tag true,
-
     -- 直接从最高位 (Bit 31) 到最低位 (Bit 0) 照抄 RISC-V 手册表格！
     -- 宽度自动核验：7 + 5 + 5 + 3 + 5 + 7 = 32 bits。
     add: 0b0000000 (rs2: BitVec<5>) (rs1: BitVec<5>) 000 (rd: BitVec<5>) 0110011,
@@ -116,7 +115,7 @@ test {
 接下来，我们要写一个接收任意原始 32 位机器字 `word: u32` 的反汇编打印函数 `describe_instruction(word: u32)`。
 
 请注意一个尤为重要的语义区分：
-- 在 `enum ArithmeticInstruction` **声明内部**，因为配置了 `.base_type u32`，变体模式享有 base type 豁免，直接作用于 32 位表示；
+- 在 `enum ArithmeticInstruction` **声明内部**，因为配置了 `^attrs.layout.base_type(u32)`，变体模式享有 base type 豁免，直接作用于 32 位表示；
 - 但在**普通函数里**，参数 `word` 只是一个普通的 `u32` 整数。对普通整数做位向量模式匹配时，**必须显式通过 `'bitvec` 取得它的位视图 `word'bitvec`**，并且因为任意 `u32` 可能是 `0x00000000` 等不是 `ADD`/`SUB` 的指令，必须保留 `_` 兜底分支。
 
 ```flurry
@@ -163,7 +162,7 @@ not an ADD/SUB encoding
 现在，让我们揭开本篇最硬核的悬念：
 当你在 `enum ArithmeticInstruction` 里写下 `add` 和 `sub` 两个 32 位模式时，Flurry 编译器必须强制验证两件事：
 1. **宽度合法性**：每一段宽度之和是否恰好等于 `u32` 的 32 位？
-2. **变体互斥性（Disjointness）**：由于 `.discrete_tag true` 没有额外分配 tag，编译器必须 100% 确认——**宇宙中没有任何一个 32 位整数，既能匹配 `add`，又能匹配 `sub`。**
+2. **变体互斥性（Disjointness）**：由于 `^attrs.layout.discrete_tag` 没有额外分配 tag，编译器必须 100% 确认——**宇宙中没有任何一个 32 位整数，既能匹配 `add`，又能匹配 `sub`。**
 
 如果让你写一个检查器去证明两个 32 位模式互不重叠，甚至以后面对 64 位、128 位指令时互不重叠，难道要写个循环从 `0` 跑到 `4294967295`（$2^{32}-1$）去暴力穷举吗？
 
@@ -210,9 +209,9 @@ $$(word \text{ AND } M_{\text{ADD}}) == V_{\text{ADD}}$$
 
 ```flurry
 -- ❌ 编译期直接报错 1：宽度失配（33 bits != 32 bits）
+^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
 enum BadWidthInstruction {
-    .base_type u32,
-    .discrete_tag true,
     -- 手滑把 rd 的类型写成了 BitVec<6>（6 比特），总宽度变成 7+5+5+3+6+7 = 33 位！
     add: 0b0000000 (rs2: BitVec<5>) (rs1: BitVec<5>) 000 (rd: BitVec<6>) 0110011,
 }
@@ -220,9 +219,9 @@ enum BadWidthInstruction {
 
 ```flurry
 -- ❌ 编译期直接报错 2：变体编码重叠（Conflict == 0，不互斥！）
+^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
 enum OverlappingInstruction {
-    .base_type u32,
-    .discrete_tag true,
     add: 0b0000000 (rs2: BitVec<5>) (rs1: BitVec<5>) 000 (rd: BitVec<5>) 0110011,
     -- 复制粘贴 sub 时忘了把开头的 0000000 改成 0100000！
     sub: 0b0000000 (rs2: BitVec<5>) (rs1: BitVec<5>) 000 (rd: BitVec<5>) 0110011,
@@ -236,7 +235,7 @@ enum OverlappingInstruction {
 在结束这一篇之前，请务必分清定宽模式验证中两个截然不同的概念（详见 `docs/type/user-defined-types/fixed-width-enum-example.md`）：
 
 1. **互斥性（Disjointness）**：问的是“有没有任何一个 `u32` 会**同时属于两个变体**？”
-   - 定义 `.discrete_tag true` 的 `enum ArithmeticInstruction` 时，要求的是**变体之间必须互斥**。
+   - 定义 `^attrs.layout.discrete_tag` 的 `enum ArithmeticInstruction` 时，要求的是**变体之间必须互斥**。
 2. **覆盖性 / 穷尽性（Exhaustiveness / Coverage）**：问的是“是否**每一个 `u32`** 都至少属于其中一个变体？”
    - `ArithmeticInstruction` 的两个变体只占用了 $2^{15}$ 种编码（三个 5 位寄存器的组合），远远没有覆盖全部 $2^{32}$ 个 `u32`（比如全零 `0x00000000` 就不属于 `ArithmeticInstruction`）。
    - 这也是为什么**不能**把一个未经检验的任意 `u32` 直接强转成 `ArithmeticInstruction`，以及为什么在 `describe_instruction(word: u32)` 里对 `word'bitvec` 做 `match` 时，编译器会找出一目了然的反例见证（如 `0x00000000`），强制要求你写上 `_ => ...` 兜底分支。
@@ -250,14 +249,14 @@ enum OverlappingInstruction {
 | 阶段 / 概念 | 核心做法与机制 | 解决的工程问题 |
 | :--- | :--- | :--- |
 | **`v0` 手写切片** | `bits[0..7]`、`bits[7..12]` 等命令式切片 | 下标从 LSB 算起反直觉，无法防止同宽寄存器槽互换，无 4 字节名义类型 |
-| **`v1` 定宽指令 `enum`** | `.base_type u32` + `.discrete_tag true` + 多段 `0b...` 模式 | 从 MSB 到 LSB 直接对应 RISC-V 手册，零额外 tag 空间开销（`size_of == 4`），按绑定名重排 `rd, rs1, rs2` |
+| **`v1` 定宽指令 `enum`** | `^attrs.layout.base_type(u32)` + `^attrs.layout.discrete_tag` + 多段 `0b...` 模式 | 从 MSB 到 LSB 直接对应 RISC-V 手册，零额外 tag 空间开销（`size_of == 4`），按绑定名重排 `rd, rs1, rs2` |
 | **`v2` 掩码互斥证明** | `(V1 XOR V2) AND (M1 AND M2) != 0` | 无需枚举 $2^{32}$ 个值即可在编译期秒证变体互斥，并严格区分变体互斥性与 `u32` 全域覆盖性 |
 
 ---
 
 ### 下一篇预告
 
-到现在为止，无论是第 001 篇的 8 位传感器包（`.base_type u8`），还是本篇的 32 位 RISC-V 指令（`.base_type u32`），都有一个共同的前提：**每一个枚举实例的比特总宽度都是固定不变的，且恰好等于单个 `.base_type` 元素的宽度。**
+到现在为止，无论是第 001 篇的 8 位传感器包（`^attrs.layout.base_type(u8)`），还是本篇的 32 位 RISC-V 指令（`^attrs.layout.base_type(u32)`），都有一个共同的前提：**每一个枚举实例的比特总宽度都是固定不变的，且恰好等于单个 `^attrs.layout.base_type(...)` 元素的宽度。**
 
 但是，真实世界的通信协议和文本编码并不总是这么整齐划一。
 假设现在传感器网关要通过串口发送一段包含多国语言告警文本的 **UTF-8 字节流**（或者一种变长压缩的传感器遥测帧）：
@@ -266,6 +265,6 @@ enum OverlappingInstruction {
 - 汉字占 **3 个 `u8` 字节**（`0b1110... 10... 10...`）；
 - Emoji 表情占 **4 个 `u8` 字节**（`0b11110... 10... 10... 10...`）。
 
-如果 `.base_type` 是 `u8`（8 比特），而四个变体的宽度分别是 **8 位、16 位、24 位和 32 位**——难道位向量模式在变长协议面前就失效了吗？
+如果 `^attrs.layout.base_type(...)` 是 `u8`（8 比特），而四个变体的宽度分别是 **8 位、16 位、24 位和 32 位**——难道位向量模式在变长协议面前就失效了吗？
 
-在下一篇（也是第一卷的收官之作）**《Flurry 演进手记 (015)：跨越字节边界的比特流——跨元素 `BitVec` 模式与 UTF-8 变长解码》** 中，我们将开启 `.dst true`（动态大小跨元素布局），用短短四行位向量模式直接定义出完整的 `enum Utf8CodePoint`。
+在下一篇（也是第一卷的收官之作）**《Flurry 演进手记 (015)：跨越字节边界的比特流——跨元素 `BitVec` 模式与 UTF-8 变长解码》** 中，我们将开启 `^attrs.layout.dst`（动态大小跨元素布局），用短短四行位向量模式直接定义出完整的 `enum Utf8CodePoint`。

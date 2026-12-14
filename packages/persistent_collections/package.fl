@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "persistent_collections",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Persistent sorted maps, sets and indexed vectors with shared leaves",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}

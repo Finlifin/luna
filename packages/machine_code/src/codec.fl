@@ -1,0 +1,83 @@
+use binary_kit.{BinaryErr, Cursor}
+use builtin.fmt.ByteWriter;
+use x86.{Branch, CodeErr, Instruction, Operation, Register}
+
+fn encode_pair(out: *Cursor, op: Operation, dst: Register, src: Register) -> !BinaryErr void {
+    -- IMUL encodes its destination in reg. The other operations use r/m.
+    let (reg, rm) = if op matches .imul { (dst.number(), src.number()) } else { (src.number(), dst.number()) }
+    let rex = 0x48u8'bitvec[3..8] ++ reg'bitvec[3..4] ++ 0u8'bitvec[0..1] ++ rm'bitvec[3..4];
+    let modrm = 3u8'bitvec[0..2] ++ reg'bitvec[0..3] ++ rm'bitvec[0..3];
+    out.write_byte(rex.as(u8))!;
+    if op matches .imul {
+        out.write_byte(0x0fu8)!;
+    }
+    out.write_byte(op.opcode())!;
+    out.write_byte(modrm.as(u8))
+}
+
+fn byte(input: *Cursor) -> !CodeErr u8 {
+    let v = input.read(1usize)! {
+        _ => return error CodeErr.Truncated,
+    }
+    v.as(u8)
+}
+
+fn operation(input: *Cursor) -> !CodeErr Operation {
+    let op = byte(input)!;
+    op match {
+        137u8 => .mov,
+        1u8 => .add,
+        41u8 => .sub,
+        49u8 => .xor,
+        57u8 => .cmp,
+        15u8 => {
+            return error CodeErr.Opcode while byte(input)! != 0xafu8;
+            Operation.imul
+        },
+        _ => error CodeErr.Opcode,
+    }
+}
+
+impl Instruction {
+    fn write(self, out: *Cursor) -> !BinaryErr void {
+        self match {
+            .ret => out.write_byte(0xc3u8),
+            .branch { kind, displacement } => {
+                out.write_byte(kind.opcode())!;
+                out.put(4usize, displacement'bitvec.as(u32).as(u64))
+            },
+            .binary { op, dst, src } => encode_pair(out, op, dst, src),
+        }
+    }
+
+    pub fn encode(self, output: Slice<u8>) -> !CodeErr usize {
+        return error CodeErr.Capacity while output.len() < self.size();
+        let out = Cursor.new(output);
+        self.write(out.ref)! {
+            _ => return error CodeErr.Capacity,
+        }
+        out.position()
+    }
+
+    -- Decodes one instruction. Advance by size() to process subsequent bytes.
+    pub fn decode(source: Slice<u8>) -> !CodeErr Self {
+        let input = Cursor.new(source);
+        let prefix = byte(input.ref)!;
+        return Instruction.ret while prefix == 0xc3u8;
+        if prefix == 0xe8u8 or prefix == 0xe9u8 {
+            let kind = if prefix == 0xe8u8 { Branch.call } else { Branch.jump }
+            let bits = input.read(4usize)! {
+                _ => return error CodeErr.Truncated,
+            }
+            return Instruction.branch { kind: kind, displacement: bits'bitvec[0..32].as(i32) }
+        }
+        return error CodeErr.Opcode while prefix < 0x48u8 or prefix > 0x4du8 or prefix'bitvec[1..2].as(u8) != 0u8;
+        let op = operation(input.ref)!;
+        let fields = byte(input.ref)!;
+        return error CodeErr.Operand while fields'bitvec[6..8].as(u8) != 3u8;
+        let reg = Register.decode((prefix'bitvec[2..3] ++ fields'bitvec[3..6]).as(u8))!;
+        let rm = Register.decode((prefix'bitvec[0..1] ++ fields'bitvec[0..3]).as(u8))!;
+        let (dst, src) = if op matches .imul { (reg, rm) } else { (rm, reg) }
+        Instruction.binary { op: op, dst: dst, src: src }
+    }
+}

@@ -325,6 +325,7 @@ name = "fcu_iir"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.9.4",
+ "bitvec_opt",
  "body_ir",
  "comptime_runtime",
  "fcu",

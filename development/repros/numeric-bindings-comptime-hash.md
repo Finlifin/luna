@@ -1,5 +1,7 @@
 # Numeric bindings validation and comptime hash failure
 
+> **Historical Repro Note**: Recorded on the pre-FCU baseline (`1feb3125`, `NIR`/`materialization` crates have since been replaced by pure FCU `fcu_elab`/`fcu_iir`). Kept for regression history.
+
 Worktree: `/home/fin/luna`, base `1feb3125`, branch `dev`.
 Numeric modules now reuse `builtin.primitives` instead of repeating raw
 builtin accesses. Public sysroot checks and isolated fixture checks follow.

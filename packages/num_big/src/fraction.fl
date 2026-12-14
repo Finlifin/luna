@@ -1,0 +1,67 @@
+use bigint.BigInt;
+use natural.deliver;
+use numerics.NumericErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+
+pub struct BigRational
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    num: BigInt<.A = A, .allocator = allocator>,
+    den: BigInt<.A = A, .allocator = allocator>,
+}
+
+impl BigRational<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(num: BigInt<.A = A, .allocator = alloc>, den: BigInt<.A = A, .allocator = alloc>) -> ![AllocErr, NumericErr] Self {
+        return error NumericErr.DivisionByZero while den.is_zero();
+        let gcd = num.gcd(den.ref)!;
+        let divisor = if den.is_negative() { gcd.neg_cloned()! } else { gcd }
+        let (n, nr) = num.div_rem(divisor.ref)!;
+        let (d, dr) = den.div_rem(divisor.ref)!;
+        Self { num: n, den: d }
+    }
+
+    pub fn new(num: BigInt<.A = A, .allocator = alloc>, den: BigInt<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !NumericErr Self {
+        deliver<alloc>(Self.try_new(num, den))
+    }
+
+    pub fn from_dec_str(num: str, den: str) -> !DecideAllocErr(alloc) !NumericErr Self {
+        let n = deliver<alloc>(BigInt<.A = A, .allocator = alloc>.from_dec_str(num))!;
+        let d = deliver<alloc>(BigInt<.A = A, .allocator = alloc>.from_dec_str(den))!;
+        Self.new(n, d)
+    }
+
+    pub fn numerator(*self) -> &self *BigInt<.A = A, .allocator = alloc> = self.num;
+    pub fn denominator(*self) -> &self *BigInt<.A = A, .allocator = alloc> = self.den;
+    pub fn is_zero(*self) -> bool = self.num.is_zero();
+    pub fn is_negative(*self) -> bool = self.num.is_negative();
+    pub fn equals(*self, rhs: *Self) -> bool = self.num.equals(rhs.num) and self.den.equals(rhs.den);
+
+    pub fn cmp_ref(*self, rhs: *Self) -> !DecideAllocErr(alloc) Order {
+        let left = deliver_alloc<alloc>(self.num.mul(rhs.den))!;
+        let right = deliver_alloc<alloc>(rhs.num.mul(self.den))!;
+        left.cmp_ref(right.ref)
+    }
+
+    fn sum(*self, rhs: *Self, subtract: bool) -> ![AllocErr, NumericErr] Self {
+        let left = self.num.mul(rhs.den)!;
+        let right = rhs.num.mul(self.den)!;
+        let n = if subtract { left.sub(right.ref)! } else { left.add(right.ref)! }
+        Self.try_new(n, self.den.mul(rhs.den)!)
+    }
+
+    pub fn add(*self, rhs: *Self) -> !DecideAllocErr(alloc) !NumericErr Self = deliver<alloc>(self.sum(rhs, false));
+    pub fn sub(*self, rhs: *Self) -> !DecideAllocErr(alloc) !NumericErr Self = deliver<alloc>(self.sum(rhs, true));
+
+    pub fn mul(*self, rhs: *Self) -> !DecideAllocErr(alloc) !NumericErr Self {
+        Self.new(deliver_alloc<alloc>(self.num.mul(rhs.num))!, deliver_alloc<alloc>(self.den.mul(rhs.den))!)
+    }
+
+    pub fn div(*self, rhs: *Self) -> !DecideAllocErr(alloc) !NumericErr Self {
+        return error NumericErr.DivisionByZero while rhs.is_zero();
+        Self.new(deliver_alloc<alloc>(self.num.mul(rhs.den))!, deliver_alloc<alloc>(self.den.mul(rhs.num))!)
+    }
+}

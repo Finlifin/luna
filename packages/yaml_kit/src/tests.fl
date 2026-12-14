@@ -21,12 +21,8 @@ fn fail() -> NoReturn {
 
 fn str_to_bytes(s: str) -> Vec<u8> {
     var out = Vec<u8>.new();
-    let len = s.byte_length();
-    var i: u64 = 0u64;
-    while i < len {
-        let b = s.byte(i).unwrap_or(0u8);
+    for b in s.bytes() {
         out.push(b);
-        i += 1u64;
     }
     out
 }
@@ -451,60 +447,10 @@ test yaml_allocator_arena_zero_copy_and_fixed_buffer_oom {
     expect(arena_str.len() > 0usize);
 
     -- 2. FixedBufferAllocator OOM recovery via `.use(handler)` without aborting!
-    var backing_buf: Array<u8, 48> =
-        [
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-        ];
+    var backing_buf = Array<u64, 6>.from_repeat(0u64);
     let layout? = Layout.new(48u64, 8u64) else { fail() }
 
-    -- SAFETY: `backing_buf` is a live 48-byte stack array outliving `fba`.
+    -- SAFETY: `backing_buf` is a live 48-byte, 8-byte-aligned stack array outliving `fba`.
     let block = std.mem.RawBlock.from_raw_parts(unsafe { backing_buf.as_ptr().addr() }, layout);
     var fba = FixedBufferAllocator.from_raw_block(block);
     do {

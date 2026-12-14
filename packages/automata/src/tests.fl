@@ -1,0 +1,126 @@
+use alphabet.{AutomatonErr, CharSet, State}
+use nondeterministic.Nfa;
+use std.prelude.*;
+
+fn fail() -> NoReturn = std.process.abort();
+
+test equivalent_automata {
+    var n = Nfa<>.new();
+    let s = n.add_state();
+    let loop_state = n.add_state();
+    let a = n.add_state(.accepting = true);
+    let b = n.add_state(.accepting = true);
+    n.epsilon(s, loop_state)! {
+        _ => fail(),
+    }
+    n.epsilon(loop_state, s)! {
+        _ => fail(),
+    }
+    n.on_char(loop_state, 'x', s)! {
+        _ => fail(),
+    }
+    n.on_char(s, 'a', a)! {
+        _ => fail(),
+    }
+    n.on_char(loop_state, '水', b)! {
+        _ => fail(),
+    }
+    let d = n.determinize(s)! {
+        _ => fail(),
+    }
+    let m = d.minimize();
+    assumes d.state_count() == 4usize and m.state_count() == 3usize;
+    let samples = ["", "a", "x", "xa", "xxx水", "x水a", "😀", "水"];
+    let expected = [false, true, false, true, true, false, false, true];
+    for i in 0usize..samples.len() {
+        let input = samples[i].*;
+        let ok = n.accepts(s, input)! {
+            _ => fail(),
+        }
+        assumes ok == expected[i].* and ok == d.accepts(input) and ok == m.accepts(input);
+    }
+    assumes n.determinize(s, .max_states = 1usize) matches error AutomatonErr.StateLimit;
+    assumes n.determinize(s, .max_cells = 1usize) matches error AutomatonErr.TableLimit;
+    assumes n.epsilon(s, State { index: 9usize }) matches error AutomatonErr.InvalidState;
+}
+
+test merged_ranges_and_unicode_columns {
+    var set = CharSet<>.new();
+    set.add_range('d', 'h')! {
+        _ => fail(),
+    }
+    set.add_range('a', 'b')! {
+        _ => fail(),
+    }
+    set.add_range('c', 'e')! {
+        _ => fail(),
+    }
+    set.add_range('\x{d7ff}', '\x{e000}')! {
+        _ => fail(),
+    }
+    set.add_range('😀', '\x{10ffff}')! {
+        _ => fail(),
+    }
+    assumes set.range_count() == 3usize and set.contains('g') and not set.contains('i');
+    assumes set.add_range('z', 'a') matches error AutomatonErr.InvalidRange;
+    var n = Nfa<>.new();
+    let start = n.add_state();
+    let end = n.add_state(.accepting = true);
+    n.on_set(start, set.ref, end)! {
+        _ => fail(),
+    }
+    n.on_char(start, 'a', start)! {
+        _ => fail(),
+    }
+    let d = n.determinize(start)! {
+        _ => fail(),
+    }
+    assumes d.accepts("aaa😀") and d.accepts("ac") and not d.accepts("ca");
+    assumes d.accepts("\x{10ffff}") and d.accepts("\x{e000}") and d.accepts("\x{d7ff}");
+    let col? = d.transition(d.start(), d.column_count() - 1usize) else { fail() }
+    assumes col.last == '\x{10ffff}' and d.accepting(col.target).contains(true);
+    assumes d.transition(d.start(), d.column_count()) == null;
+}
+
+test epsilon_only {
+    var n = Nfa<>.new();
+    let start = n.add_state();
+    var previous = start;
+    for i in 0usize..100usize {
+        let state = n.add_state(.accepting = i == 99usize);
+        n.epsilon(previous, state)! {
+            _ => fail(),
+        }
+        previous = state;
+    }
+    let d = n.determinize(start)! {
+        _ => fail(),
+    }
+    let m = d.minimize();
+    assumes m.accepts("") and not m.accepts("a");
+    assumes m.state_count() == 2usize and m.column_count() == 1usize;
+}
+
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+
+test subset_alloc {
+    var bytes = Array<u64, 32>.from_repeat(0u64);
+    let layout? = Layout.new(256u64, 8u64) else { std.process.abort() }
+
+    -- Aligned backing storage stays live and is used exclusively by this allocator.
+    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
+    var fba = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var n = Nfa<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
+        let start = n.add_state()! {
+            _ => fail(),
+        }
+        for i in 0usize..64usize {
+            let q = n.add_state()! {
+                _ => fail(),
+            }
+        }
+        assumes n.determinize(start) matches error AllocErr.OutOfMemory;
+    }
+    assumes fba.live_allocations() == 0usize;
+}

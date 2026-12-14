@@ -37,11 +37,11 @@ segment -> id
 
 ### Base type 与宽度
 
-参与此类布局的类型须通过**属性**声明 base type（属性语法见 [属性系统](../../comptime/attribute.md)；数据定义体内的配置写法亦可）。Base type 的宽度是对齐基准。
+参与此类布局的类型须通过官方属性 `^attrs.layout.base_type(...)` 声明 base type（见 [属性系统](../../comptime/attribute.md) 与 [官方属性键集中规范](../../comptime/official-attribute-keys.md)）。Base type 的宽度是对齐基准。
 
 - 整段 pattern 必须与适用的对齐约束在宽度上对齐。
 - **未启用跨元素**时：pattern 总宽度必须**等于** base type 宽度。
-- **启用跨元素**时：一个逻辑值可跨越多个 base 元素；总宽度须与该逻辑布局对齐（仍由属性声明；见下节示例中的 `.dst`）。
+- **启用跨元素**时：一个逻辑值可跨越多个 base 元素；总宽度须与该逻辑布局对齐（由 `^attrs.layout.dst` 属性声明；见下节示例）。
 
 ### 与运算的边界
 
@@ -52,8 +52,8 @@ segment -> id
 ### 取反、替代模式与候选绑定
 
 ```flurry
-typealias Bits = .BitVec'builtin<4>;
-typealias Tail = .BitVec'builtin<2>;
+typealias Bits = BitVec<4>;
+typealias Tail = BitVec<2>;
 
 fn outside_prefix(value: Bits) -> bool {
     value match {
@@ -96,16 +96,15 @@ test {
 
 输出 `sign: 0, exponent: 130, mantissa: 5898240`，随后输出 finite。每个模式的宽度都是 1+8+23=32。第一个模式绑定三个字段，再由 guard 检查其值；分类模式直接固定八位指数，不再重复添加指数绑定段。
 
-跨元素（base / DST 等用配置属性声明；变体右侧为 bitvec pattern）：
+跨元素（base / DST 等用 `^attrs.layout.*` 属性声明；变体右侧为 bitvec pattern）：
 
 ```flurry
 use std.prelude.*;
 
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+^attrs.layout.dst
 enum Utf8CodePoint {
-    .base_type u8,
-    .discrete_tag true,
-    .dst true,
-
     one: 0b0(ascii_char: BitVec<7>),
     two: 0b110(ys: BitVec<5>) 10(zs: BitVec<6>),
     three: 0b1110(xs: BitVec<4>) 10(ys: BitVec<6>) 10(zs: BitVec<6>),
@@ -171,7 +170,7 @@ BitVec 的 `and`、`or` 求值两个操作数。因此 `(unknown(x) and 0b0000) 
 
 1. **字面段词法**：语法上为 `id` 或 `integer`；分析阶段溯源回源码字形，再按 `0b` / `0o` / `0x` 进制解释为固定比特约束。
 2. **解析**：`0b` / `0o` / `0x` 后接 `segment+`；`<expr>` 与 `(pattern : expr)` 进入既有表达式/模式管线。
-3. **属性**：读取 base type 与跨元素相关属性（配置写法或 `^` 属性）；缺失 base type 或宽度冲突 → 诊断。
+3. **属性**：读取 `^attrs.layout.base_type(...)` 与 `^attrs.layout.dst` 等布局属性；缺失 base type 或宽度冲突 → 诊断。
 4. **类型与宽度**：普通值主语必须是 `BitVec`，enum 表示模式按其 base type 契约检查；对 `(pattern : expr)` 检查类型有确定大小并可得到宽度；对各段宽度求和并与对齐规则比较。
 5. **降码**：生成可超优化的比较 / 掩码 / 决策树；不把具体优化算法升格为语义定义。
 6. **与枚举 / DST 布局**：跨元素匹配依赖布局属性；布局属性的完整集合在数据/枚举文档定义，本章只消费「base 宽度」与「是否跨元素」两类事实。

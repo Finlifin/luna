@@ -53,10 +53,6 @@ impl Index<Idx<Tag>> for IndexSlice<Tag, T> where Tag, T {
     fn index(*self, id: Idx<Tag>) -> *T = self.*.get_ref(id).expect("index outside view");
 }
 
-impl IndexMut<Idx<Tag>> for IndexSlice<Tag, T> where Tag, T {
-    fn index_mut(*self, id: Idx<Tag>) -> *T = self.*.get_ref(id).expect("index outside view");
-}
-
 pub struct IndexVec
 where
     Tag,
@@ -195,8 +191,4 @@ impl Index<Idx<Tag>> for IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag,
 
     spec fn index_view(*self) -> MemoryView = self.buffer();
     fn index(*self, id: Idx<Tag>) -> *T = self.get_ref(id).expect("index outside vector");
-}
-
-impl IndexMut<Idx<Tag>> for IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, quote alloc: lift *A {
-    fn index_mut(*self, id: Idx<Tag>) -> *T = self.get_ref(id).expect("index outside vector");
 }

@@ -77,18 +77,16 @@ fn escape_address() -> *i32 {
 -- ✅ 完全合法。
 use std.prelude.*;
 
-fn make_values() -> !std.mem.AllocErr Vec<i32> {
+fn make_values() -> Vec<i32> {
     let values = Vec<i32>.new();
     let local = 23i32;
     -- 把 local 的数值 23 复制进 Vec 的堆缓冲区，与 local 的栈槽位脱钩。
-    values.push(local)!;
+    values.push(local);
     values
 }
 
 test {
-    let v = make_values()! {
-        _ => return,
-    }
+    let v = make_values();
     let len = v.len();
     assumes len == 1usize;
 }
@@ -100,11 +98,11 @@ test {
 -- ❌ 编译期直接报错（设计契约：堆中元素仍携带对即将终结的 local 的外部依赖）。
 use std.prelude.*;
 
-fn make_addresses() -> !std.mem.AllocErr Vec<*i32> {
+fn make_addresses() -> Vec<*i32> {
     let values = Vec<*i32>.new();
     let local = 23i32;
     -- 试图把指向局部栈槽的指针 `local.ref` 塞进堆上的 Vec 里泄漏出去。
-    values.push(local.ref)!;
+    values.push(local.ref);
     -- 错误：虽然 `values` 自己的堆缓冲区可以转交，但元素仍携带对即将终结的 `local` 的依赖。
     values
 }

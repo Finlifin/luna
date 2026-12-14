@@ -8,16 +8,14 @@
 在仓库根目录执行：
 
 ```sh
-python3 -B development/check.py --timeout 900 -- test -p luna --test type_model_inference
-python3 -B development/check.py --timeout 900 -- test -p ptc
+python3 -B development/check.py --timeout 900 -- test -p fcu_elab
+python3 -B development/check.py --timeout 900 -- test -p fcu_ptc
+python3 -B development/check.py --timeout 900 -- test -p luna --test sysroot_preludes
 python3 -B development/check.py --timeout 120 -- fmt --check
 python3 -B development/command.py --timeout 120 -- cargo fmt --all -- --check
 ```
 
-Cargo 经 `development/cargo.py` 固定复用 `/tmp/luna-dev-002/target`，并行、locked、offline，
-关闭 incremental 和 dev/test debuginfo。入口管理共享维护锁、预算空间及可重建缓存清理，
-不能同时再启动直接 Cargo。编辑编译中的源码会使结果对应旧输入，不应当作当前验证。
-开发通常用 dev/test；release 用于性能或确需优化的验收，同一阶段不要来回重建 profile。
+Cargo 经 `development/cargo.py` 固定复用 `/tmp/luna-dev-002/target`，自动添加 `--locked --offline`、允许编译用满 100% CPU 并受 90% 系统内存熔断上限保护，关闭 incremental 和 dev/test debuginfo。入口通过共享排他锁 `/tmp/luna-dev-002/cargo-maintenance.lock` 串行化构建/测试并管理缓存预算，严禁同时启动裸 `cargo` 命令。编辑编译中的源码会使结果对应旧输入，不应当作当前验证。开发通常用 dev/test；release 用于性能或确需优化的验收，同一阶段不要来回重建 profile。
 
 在执行 `build`/`check`/`test`/`run` 前，`development/cargo.py` 会自动对当前 git 变更中
 涉及的 `.rs` 文件执行格式化（遵循仓库根目录 [rustfmt.toml](../rustfmt.toml) 与
@@ -30,14 +28,18 @@ Cargo 经 `development/cargo.py` 固定复用 `/tmp/luna-dev-002/target`，并�
 ```sh
 python3 -B development/check.py --timeout 900 -- run -p luna -- check app.fl --sysroot library
 python3 -B development/check.py --timeout 900 -- run -p luna -- test app.fl --sysroot library
-python3 -B development/check.py --timeout 900 -- run -p luna -- comptime app.fl --entry Schema
-python3 -B development/check.py --timeout 900 -- run -p luna -- dump app.fl --emit iir --entry main
+python3 -B development/check.py --timeout 900 -- run -p luna -- build app.fl --sysroot library -o /tmp/app
+python3 -B development/check.py --timeout 900 -- run -p luna -- comptime app.fl --entry Schema --sysroot library
+python3 -B development/check.py --timeout 900 -- run -p luna -- dump app.fl --emit iir --item main --sysroot library
 ```
 
-示例中的 app.fl/Schema 是占位输入。实际帮助用 `luna help <command>` 或
-`luna <command> --help`。子命令包括 check/build/test/dump/comptime/interpret/analyze、
-packages 和 serve packages-v1。check 不是完整程序验证；reference 执行也不是 LLVM 验收。
-语义选择器使用点路径，文件路径仍用操作系统路径。
+示例中的 `app.fl`/`Schema` 是占位输入。实际帮助用 `luna help <command>` 或 `luna <command> --help`。当前单二进制 `luna` 子命令覆盖：
+
+- **构建、运行与测试**：`check`、`build`、`run`、`test`（默认 native LLVM 引擎，可选 `--engine reference`）、`comptime`、`clean`
+- **包与工程管理**：`init`、`new`、`add`、`tree`、`lock`、`metadata`
+- **语义查询、检视与重构（Agent / IDE）**：`outline`、`query`、`inspect`（`item`/`verify`）、`expand`、`explain`、`eval`、`refactor`、`dump`（`ast`/`hir`/`iir`/`llvm`/`asm`）、`demangle`、`symbolize`、`fmt`、`lsp`、`mcp`
+
+旧 NIR 时代的 `analyze`、`interpret`、`packages`、`serve packages-v1` 与 `--emit nir` 均已退役。`check` 不替代完整程序形式验证；reference 执行也不是 LLVM 原生验收。语义选择器使用点路径，文件路径仍用操作系统路径。
 
 ## 现有验收与测量工具
 

@@ -1,0 +1,61 @@
+use features.CpuFeatures;
+use layout.{DataLayout, Endian}
+use triple.{Architecture, Environment, ObjectFormat, OperatingSystem, TargetErr, Triple}
+
+fn fail() -> NoReturn = std.process.abort();
+
+fn expect(ok: bool) {
+    if not ok {
+        fail()
+    }
+}
+
+test platform_layout {
+    let host = Triple.parse("x86_64-unknown-linux-gnu")! {
+        _ => fail(),
+    }
+    expect(host.vendor_name() == "unknown");
+    let short = Triple.parse("x86_64-linux-gnu")! {
+        _ => fail(),
+    }
+    expect(short.eq(host.ref));
+    expect(host.architecture() matches .x86_64);
+    expect(host.operating_system() matches .linux);
+    expect(host.abi() matches .gnu);
+    expect(host.format() matches .elf);
+    expect(host.layout().pointer_offset(9usize) matches 16usize!);
+    expect(host.layout().pointer_offset(usize.MAX) matches error TargetErr.Overflow);
+    expect(DataLayout.align_to(7usize, 3usize) matches error TargetErr.Alignment);
+    let win = Triple.parse("i686-pc-windows-msvc")! {
+        _ => fail(),
+    }
+    expect(win.format() matches .coff);
+    expect(win.layout().pointer_bytes() == 4usize);
+    let mac = Triple.parse("arm64-apple-darwin")! {
+        _ => fail(),
+    }
+    expect(mac.format() matches .mach_o);
+    let be = Triple.parse("powerpc64-unknown-linux-gnu")! {
+        _ => fail(),
+    }
+    expect(be.layout().endian() matches .big);
+    let wasm = Triple.parse("wasm32-unknown-wasi")! {
+        _ => fail(),
+    }
+    expect(wasm.format() matches .wasm);
+    expect(Triple.parse("x86_64--linux") matches error TargetErr.Malformed);
+    expect(Triple.parse("riscv64-unknown-linux-msvc") matches error TargetErr.Incompatible);
+    expect(Triple.parse("wasm32-unknown-linux") matches error TargetErr.Incompatible);
+}
+
+test feature_overrides {
+    let cpu = CpuFeatures.parse("+sse4.2,-avx,+avx2,-avx2")! {
+        _ => fail(),
+    }
+    expect(cpu.get("avx2") matches false?);
+    expect(cpu.get("sse4.2") matches true?);
+    expect(cpu.get("sse") matches null);
+    expect(CpuFeatures.parse("+") matches error TargetErr.Feature);
+    expect(CpuFeatures.parse("+avx,") matches error TargetErr.Feature);
+    expect(CpuFeatures.parse("avx") matches error TargetErr.Feature);
+}

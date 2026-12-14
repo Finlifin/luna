@@ -11,14 +11,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Modern WebGPU-spec portable GPU abstraction, RenderGraph with Sync2 barrier synthesis, and reference sRGB framebuffer",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        vk_kit: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../vk_kit",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" }, vk_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../vk_kit" } },
 }

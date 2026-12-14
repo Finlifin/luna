@@ -1,0 +1,128 @@
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+
+fn check(ok: bool) {
+    if not ok {
+        std.process.abort();
+    }
+}
+
+use engine.{Database, QueryErr}
+
+test dynamic_dependencies {
+    var db = Database<usize, usize>.new();
+    check(db.request(0usize).unwrap().is_none());
+    check(db.request(1usize).unwrap().is_none());
+    check(db.request(3usize).unwrap().is_none());
+    db.finish(10usize).unwrap();
+    db.finish(11usize).unwrap();
+    check(db.request(2usize).unwrap().is_none());
+    check(db.request(3usize).unwrap().contains(10usize));
+    check(db.request(3usize).unwrap().contains(10usize));
+    db.finish(12usize).unwrap();
+    db.finish(23usize).unwrap();
+    check(db.request(0usize).unwrap().contains(23usize));
+    check(db.dependency_count(0usize) == 2usize);
+    check(db.dependency_count(2usize) == 1usize);
+    check(db.dependency(2usize, 0usize).contains(3usize));
+    check(db.invalidate(3usize).unwrap() == 4usize);
+    check(db.invalidate(3usize).unwrap() == 0usize);
+    check(db.request(0usize).unwrap().is_none());
+    check(db.request(2usize).unwrap().is_none());
+    db.finish(88usize).unwrap();
+    db.finish(88usize).unwrap();
+    check(db.invalidate(3usize).unwrap() == 0usize);
+    check(db.request(0usize).unwrap().contains(88usize));
+    check(db.invalidate(2usize).unwrap() == 2usize);
+}
+
+test cycle_and_recovery {
+    var db = Database<usize, usize>.new();
+    for i in 0usize..4usize {
+        check(db.request(i).unwrap().is_none());
+    }
+    check(db.request(1usize) matches error QueryErr.Cycle);
+    check(db.cycle_len() == 4usize);
+    check(db.cycle_key(0usize).contains(1usize));
+    check(db.cycle_key(2usize).contains(3usize));
+    check(db.cycle_key(3usize).contains(1usize));
+    check(db.invalidate(1usize) matches error QueryErr.Busy);
+    db.cancel().unwrap();
+    check(db.current().contains(2usize));
+    check(db.cycle_len() == 0usize);
+    db.finish(33usize).unwrap();
+    db.cancel_all();
+    check(db.request(2usize).unwrap().contains(33usize));
+    check(db.request(1usize).unwrap().is_none());
+    db.finish(47usize).unwrap();
+    check(db.invalidate(2usize).unwrap() == 1usize);
+    check(db.request(1usize).unwrap().contains(47usize));
+    check(db.finish(42usize) matches error QueryErr.NoActiveQuery);
+}
+
+test oom_preserves_stack {
+    let layout = Layout.new(4096, 8).unwrap();
+    var backing = Array<u64, 512>.from_repeat(0u64);
+
+    -- The aligned stack array outlives the arena and all its clients.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var db = Database<usize, usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        var i = 0usize;
+        while i < 64usize {
+            let _ = db.request(i)! {
+                AllocErr.OutOfMemory => break,
+                _ => std.process.abort(),
+            }
+            i += 1usize;
+        }
+        check(i > 0usize and i < 64usize and db.depth() == i);
+        db.cancel_all();
+        check(db.depth() == 0usize);
+    }
+    check(arena.live_allocations() == 0usize);
+}
+
+test failed_publication {
+    let layout = Layout.new(4096, 8).unwrap();
+    var backing = Array<u64, 512>.from_repeat(0u64);
+
+    -- The stack block outlives both the query database and the pressure buffer.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        var db = Database<usize, usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        check(
+            db.request(1usize)! {
+                _ => std.process.abort(),
+            }
+                .is_none(),
+        );
+        check(
+            db.request(2usize)! {
+                _ => std.process.abort(),
+            }
+                .is_none(),
+        );
+        let guard = Vec<u8, .A = FixedBufferAllocator, .allocator = arena.ref>.with_capacity(arena.remaining())! {
+            _ => std.process.abort(),
+        }
+        check(db.finish(10usize) matches error AllocErr.OutOfMemory);
+        check(db.current().contains(2usize));
+        check(db.dependency_count(1usize) == 0usize);
+        db.cancel().unwrap();
+        db.finish(20usize)! {
+            _ => std.process.abort(),
+        }
+        check(db.invalidate(1usize) matches error AllocErr.OutOfMemory);
+        check(
+            db.request(1usize)! {
+                _ => std.process.abort(),
+            }
+                .contains(20usize),
+        );
+        check(guard.is_empty());
+    }
+    check(arena.live_allocations() == 0usize);
+}

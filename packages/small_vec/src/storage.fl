@@ -1,48 +1,30 @@
-use std.mem.{AllocErr, Allocator, Layout, RawBlock};
+use std.mem.{AllocErr, Allocator, Layout, NonNull, RawBlock}
 
 {-
-    Low-level raw buffer, stride, alignment, and drop helpers for `SmallVec`.
+    Low-level typed-pointer buffer, stride, alignment, and drop helpers for `SmallVec`.
 -}
-
-pub pure fn elem_stride_fast() -> usize where T {
-    let size = builtin.mem.size_of(T);
-    if size == 0usize {
-        return 0usize;
-    }
-    if size == 1usize {
-        return 1usize;
-    }
-    let align = builtin.mem.align_of(T);
-    let mask = align - 1usize;
-    let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
-    builtin.math.bit_and(builtin.math.wrapping_add(size, mask), inv_mask)
+pub fn dangling_ptr(comptime T: Type) -> *T {
+    unsafe { NonNull<T>.dangling().as_ptr() }
 }
 
-pub pure fn slot_address(base: usize, index: usize) -> usize where T {
-    let size = builtin.mem.size_of(T);
-    if size == 0usize {
-        return builtin.mem.align_of(T);
-    }
-    if size == 1usize {
-        return builtin.math.wrapping_add(base, index);
-    }
-    builtin.math.wrapping_add(base,
-        builtin.math.wrapping_mul(index, elem_stride_fast<T>()),)
+pub fn slot_ptr(base: *T, index: usize) -> &base *T where T {
+    let stride = builtin.mem.stride_of(T);
+    unsafe { base.padding_add(index * stride) }
 }
 
 pub fn buffer_layout(cap: usize) -> ?Layout where T {
     let count_u64 = builtin.compiler.try_usize_to_u64(cap) match {
         value? => value,
         null => return null,
-    };
+    }
     let layout = Layout.array(T, count_u64) match {
         value? => value,
         null => return null,
-    };
+    }
     let _ = layout.byte_size_usize() match {
         value? => value,
         null => return null,
-    };
+    }
     layout
 }
 
@@ -52,35 +34,35 @@ pub fn map_realloc_err(err: AllocErr) -> AllocErr {
 
 pub fn retire_value(value: T) where T {}
 
-pub fn dealloc_heap_buffer(alloc: *A, addr: usize, cap: usize)
+pub fn dealloc_heap_buffer(alloc: *A, heap: NonNull<u8>, cap: usize)
 where
     T,
     A: Type,
     requires A :- Allocator,
 {
-    if builtin.mem.size_of(T) == 0usize or cap == 0usize or addr == 0usize {
+    if builtin.mem.size_of(T) == 0usize or cap == 0usize {
         return;
     }
     let layout = buffer_layout<T>(cap) match {
         value? => value,
         null => return,
-    };
+    }
     unsafe {
-        alloc.deallocate(RawBlock.from_raw_parts(addr, layout));
+        alloc.deallocate(RawBlock.from_ptr(heap.as_ptr(), layout));
     }
 }
 
-pub fn drop_range(base: usize, start: usize, end: usize) where T {
+pub fn drop_range(base: *T, start: usize, end: usize) where T {
     var i = start;
     while i < end {
-        let elem = unsafe { builtin.mem.raw_read(T, slot_address<T>(base, i)) };
+        let elem = unsafe { builtin.mem.read(slot_ptr(base, i)) }
         retire_value(elem);
         i = i + 1usize;
     }
 }
 
 pub fn compute_growth_cap(cur_cap: usize, required: usize, inline_n: usize) -> usize where T {
-    let min_cap: usize = if builtin.mem.size_of(T) == 1usize { 32usize } else { 4usize };
+    let min_cap: usize = if builtin.mem.size_of(T) == 1usize { 32usize } else { 4usize }
     let doubled = if cur_cap == 0usize {
         min_cap
     } else {
@@ -88,8 +70,8 @@ pub fn compute_growth_cap(cur_cap: usize, required: usize, inline_n: usize) -> u
             v? => v,
             null => required,
         }
-    };
-    var target = if doubled > required { doubled } else { required };
+    }
+    var target = if doubled > required { doubled } else { required }
     if target < min_cap {
         target = min_cap;
     }

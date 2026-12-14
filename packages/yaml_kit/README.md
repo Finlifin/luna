@@ -8,7 +8,7 @@ Production-grade **YAML 1.2 Core Schema** parser, zero-copy allocator-parametric
 |---|---|
 | `src/lib.fl` | Package entry — explicit `pub use` re-exports only (no glob re-exports). |
 | `src/errors.fl` | `YamlErr` (`Display`/`Debug`/`Eq`), `deliver_domain_alloc`, and zero-sized `HandleError` adaptors (`yaml_err_to_deserialize_err`, `yaml_err_to_config_err`, `alloc_err_to_*`, `utf8_err_to_yaml_err`). |
-| `src/grammar.fl` | Declarative `discrete_tag` pattern enums (`YamlByte`, `YamlEscapeByte`, `YamlEmitByte`, `YamlOctalByte`, `YamlDigitByte`), 1-byte `^attrs.packed.bit` structs (`BlockScalarHeader`, `ParserFlags`), `BitVec` hex helpers, and YAML 1.2 Core Schema scalar resolver. |
+| `src/grammar.fl` | Declarative `^attrs.layout.base_type(u8)` pattern enums (`YamlByte`, `YamlEscapeByte`, `YamlEmitByte`, `YamlOctalByte`, `YamlDigitByte`), 1-byte `^attrs.packed.bit` structs (`BlockScalarHeader`, `ParserFlags`), `BitVec` hex helpers, and YAML 1.2 Core Schema scalar resolver. |
 | `src/types.fl` | Zero-niche `OptionCase` `YamlNodeId` (4-byte `?YamlNodeId`), `YamlSpan`, `YamlNode`, `YamlEntry`, `YamlOptions`, `YamlEvent` (`AsCell`), and `effect on_yaml_event`. |
 | `src/scanner.fl` | `YamlCursor` (`AsCell`) with zero-copy `CowStr` fast paths for plain, single-quoted, and double-quoted scalars, all YAML 1.2 escapes (`\0`..`\UXXXXXXXX` + UTF-16 surrogates), and `|`/`>` block scalars (`-`/`+`, `1`..`9`). |
 | `src/dom.fl` | Flat cache-friendly `YamlDoc<.A, .allocator>` with named `spec fn buffer(*self)` views, multi-document stream roots, dot-path queries (`get_path`), cross-allocator `Eq`, `#on_yaml_event` replay, and `impl use` protocol mounts. |

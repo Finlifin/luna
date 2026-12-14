@@ -1,0 +1,9 @@
+# rope
+
+用 `Rope<>.from_str(text)` 构建 AVL 树，每片最多 1024 字节并对齐 UTF-8 边界。分支记录两棵子树的字节数和标量数。`byte_to_char`、`char_to_byte` 接受末尾位置，对越界和拆开的 UTF-8 标量返回 null。
+
+`insert`、`delete`、`replace` 和 `slice` 使用半开字节区间，`replace_chars` 使用半开 Unicode 标量区间。增量编辑沿搜索路径拆分、拼接并旋转，仅复制新插入的文本。更新失败时回滚节点和片段，原内容保持不变。
+
+`to_string` 和 `slice` 返回拥有型字符串。历史节点与文本在池中保留至 `compact()` 或对象析构，长期编辑时可定期压实。常规方法支持自定义分配器。
+
+从仓库根目录运行 `luna test packages/rope --sysroot library`。

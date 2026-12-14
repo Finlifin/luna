@@ -1,26 +1,6 @@
 use dom.YamlDoc;
 use errors.{YamlErr, deliver_domain_alloc}
-use grammar.{
-    BYTE_AMP,
-    BYTE_COLON,
-    BYTE_COMMA,
-    BYTE_DASH,
-    BYTE_DQUOTE,
-    BYTE_GT,
-    BYTE_HASH,
-    BYTE_LBRACE,
-    BYTE_LBRACKET,
-    BYTE_PERCENT,
-    BYTE_PIPE,
-    BYTE_RBRACE,
-    BYTE_RBRACKET,
-    BYTE_SPACE,
-    BYTE_SQUOTE,
-    BYTE_STAR,
-    CoreScalar,
-    is_line_break,
-    resolve_core_plain_scalar,
-}
+use grammar.{CoreScalar, YamlByte, resolve_core_plain_scalar}
 use scanner.YamlCursor;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -44,6 +24,31 @@ use types.{YamlEntry, YamlNode, YamlNodeId, YamlOptions, YamlSpan, on_yaml_event
     - Full `DecideAllocErr` / `deliver_domain_alloc` compliance: `DefaultAllocator`
       callers see only `!YamlErr`, while custom allocators receive `![AllocErr, YamlErr]`.
 -}
+^attrs.layout.base_type(u8)
+enum YamlInlineLeadByte {
+    amp = 0x26,
+    star = 0x2A,
+    lbracket = 0x5B,
+    lbrace = 0x7B,
+    pipe = 0x7C,
+    gt = 0x3E,
+    squote = 0x27,
+    dquote = 0x22,
+}
+
+^attrs.layout.base_type(u8)
+enum YamlFlowLeadByte {
+    amp = 0x26,
+    star = 0x2A,
+    lbracket = 0x5B,
+    lbrace = 0x7B,
+    squote = 0x27,
+    dquote = 0x22,
+    rbracket = 0x5D,
+    rbrace = 0x7D,
+    comma = 0x2C,
+}
+
 struct AnchorBinding {
     name: YamlSpan,
     node: YamlNodeId,
@@ -130,7 +135,7 @@ where
     }
 
     fn add_weight_capped(*self, acc: usize, add: usize) -> usize {
-        let cap = self.options.max_alias_expansions.*.wrapping_add(1usize);
+        let cap = self.options.max_alias_expansions.*.saturating_add(1usize);
         let sum = acc.checked_add(add).unwrap_or(cap);
         if sum > cap { cap } else { sum }
     }
@@ -172,6 +177,11 @@ where
         self.active_anchors.clear();
     }
 
+    fn emit_cow_str_node(*self, cow: CowStr<.A = A, .allocator = alloc>) -> ![AllocErr, YamlErr] YamlNodeId {
+        let si = self.doc.push_cow_str_raw(cow)!;
+        self.emit_node(YamlNode.str_val(si), 1usize)
+    }
+
     fn emit_plain_scalar_node(*self, cow: CowStr<.A = A, .allocator = alloc>) -> ![AllocErr, YamlErr] YamlNodeId {
         let resolved = resolve_core_plain_scalar(cow.as_str());
         resolved match {
@@ -180,11 +190,15 @@ where
             .int_scalar(i) => self.emit_node(YamlNode.int_val(i), 1usize),
             .uint_scalar(u) => self.emit_node(YamlNode.uint_val(u), 1usize),
             .float_scalar(f) => self.emit_node(YamlNode.float_val(f), 1usize),
-            .plain_str => {
-                let si = self.doc.push_cow_str_raw(cow)!;
-                self.emit_node(YamlNode.str_val(si), 1usize)
-            },
+            .plain_str => self.emit_cow_str_node(cow),
         }
+    }
+
+    fn scan_anchor_span(*self) -> !YamlErr YamlSpan {
+        self.cursor.advance(1usize);
+        let name_start = self.cursor.position();
+        let name_str = self.cursor.scan_anchor_name()!;
+        YamlSpan.new(name_start, name_str.len())
     }
 
     fn expect_end_of_line_or_comment(*self) -> !YamlErr void {
@@ -209,7 +223,7 @@ where
 
             -- Skip optional `%YAML` / `%TAG` directives preceding `---`
             var saw_directive = false;
-            while self.cursor.at_line_start() and self.cursor.peek_is(BYTE_PERCENT) {
+            while self.cursor.at_line_start() and self.cursor.peek_is(YamlByte.percent.as(u8)) {
                 self.cursor.skip_directive_line()!;
                 saw_directive = true;
                 self.cursor.skip_blank_and_comment_lines()!;
@@ -297,6 +311,28 @@ where
         self.parse_inline_block_value(parent_indent, min_cont, depth, is_root, is_root)
     }
 
+    fn parse_anchored_inline_value(
+        *self,
+        parent_indent: usize,
+        min_indent: usize,
+        depth: usize,
+        is_root: bool,
+        allow_same_indent_seq: bool,
+    ) -> ![AllocErr, YamlErr] YamlNodeId {
+        let anchor_span = self.scan_anchor_span()!;
+        self.active_anchors.try_push(anchor_span)!;
+        let _guard = ActiveAnchorGuard<A, alloc> { active: self.active_anchors }
+
+        self.cursor.skip_inline_ws_and_comment();
+        let val_id = if self.cursor.is_eof() or self.cursor.consume_line_break() {
+            self.parse_next_line_value(parent_indent, min_indent, depth, allow_same_indent_seq)!
+        } else {
+            self.parse_inline_block_value(parent_indent, min_indent, depth, is_root, allow_same_indent_seq)!
+        }
+        self.bind_anchor(anchor_span, val_id)!;
+        val_id
+    }
+
     {-
         Parses a value positioned inline (after `key: `, `- `, `--- `, or at a
         non-collection block start): handles `&anchor`, `*alias`, flow `[`/`{`,
@@ -313,80 +349,48 @@ where
         return error YamlErr.DepthLimitExceeded while depth > self.options.max_depth.*;
         let b? = self.cursor.peek() else { return self.emit_node(YamlNode.null_val, 1usize); }
 
-        -- Anchor definition `&name ...`
-        if b == BYTE_AMP {
-            self.cursor.advance(1usize);
-            let name_start = self.cursor.position();
-            let name_str = self.cursor.scan_anchor_name()!;
-            let anchor_span = YamlSpan.new(name_start, name_str.len());
-            self.active_anchors.try_push(anchor_span)!;
-            let _guard = ActiveAnchorGuard<A, alloc> { active: self.active_anchors }
-
-            self.cursor.skip_inline_ws_and_comment();
-            let val_id = if self.cursor.is_eof() or self.cursor.consume_line_break() {
-                self.parse_next_line_value(parent_indent, min_indent, depth, allow_same_indent_seq)!
-            } else {
-                self.parse_inline_block_value(parent_indent, min_indent, depth, is_root, allow_same_indent_seq)!
-            }
-            self.bind_anchor(anchor_span, val_id)!;
-            return val_id;
-        }
-
-        -- Alias reference `*name`
-        if b == BYTE_STAR {
-            let aliased = self.resolve_alias_at_cursor()!;
+        let lead? = YamlInlineLeadByte.try_from(b) else {
+            let cow = self.cursor.read_plain_scalar<.A = A, .allocator = alloc>(min_indent, false, true)!;
             self.expect_end_of_line_or_comment()!;
-            return aliased;
+            return self.emit_plain_scalar_node(cow);
         }
 
-        -- Flow sequence `[...]`
-        if b == BYTE_LBRACKET {
-            let id = self.parse_flow_seq(depth)!;
-            self.expect_end_of_line_or_comment()!;
-            return id;
+        lead match {
+            .amp => self.parse_anchored_inline_value(parent_indent, min_indent, depth, is_root, allow_same_indent_seq),
+            .star => {
+                let aliased = self.resolve_alias_at_cursor()!;
+                self.expect_end_of_line_or_comment()!;
+                aliased
+            },
+            .lbracket => {
+                let id = self.parse_flow_seq(depth)!;
+                self.expect_end_of_line_or_comment()!;
+                id
+            },
+            .lbrace => {
+                let id = self.parse_flow_map(depth)!;
+                self.expect_end_of_line_or_comment()!;
+                id
+            },
+            .pipe or .gt => {
+                let cow = self.cursor.read_block_scalar<.A = A, .allocator = alloc>(parent_indent, is_root)!;
+                self.emit_cow_str_node(cow)
+            },
+            .squote => {
+                let cow = self.cursor.read_single_quoted<.A = A, .allocator = alloc>()!;
+                self.expect_end_of_line_or_comment()!;
+                self.emit_cow_str_node(cow)
+            },
+            .dquote => {
+                let cow = self.cursor.read_double_quoted<.A = A, .allocator = alloc>()!;
+                self.expect_end_of_line_or_comment()!;
+                self.emit_cow_str_node(cow)
+            },
         }
-
-        -- Flow mapping `{...}`
-        if b == BYTE_LBRACE {
-            let id = self.parse_flow_map(depth)!;
-            self.expect_end_of_line_or_comment()!;
-            return id;
-        }
-
-        -- Block scalar (`|` literal / `>` folded)
-        if b == BYTE_PIPE or b == BYTE_GT {
-            let cow = self.cursor.read_block_scalar<.A = A, .allocator = alloc>(parent_indent, is_root)!;
-            let si = self.doc.push_cow_str_raw(cow)!;
-            return self.emit_node(YamlNode.str_val(si), 1usize);
-        }
-
-        -- Single-quoted string (never Core-Schema-coerced)
-        if b == BYTE_SQUOTE {
-            let cow = self.cursor.read_single_quoted<.A = A, .allocator = alloc>()!;
-            self.expect_end_of_line_or_comment()!;
-            let si = self.doc.push_cow_str_raw(cow)!;
-            return self.emit_node(YamlNode.str_val(si), 1usize);
-        }
-
-        -- Double-quoted string (never Core-Schema-coerced)
-        if b == BYTE_DQUOTE {
-            let cow = self.cursor.read_double_quoted<.A = A, .allocator = alloc>()!;
-            self.expect_end_of_line_or_comment()!;
-            let si = self.doc.push_cow_str_raw(cow)!;
-            return self.emit_node(YamlNode.str_val(si), 1usize);
-        }
-
-        -- Plain scalar (Core Schema resolved, zero-copy when single-line)
-        let cow = self.cursor.read_plain_scalar<.A = A, .allocator = alloc>(min_indent, false, true)!;
-        self.expect_end_of_line_or_comment()!;
-        self.emit_plain_scalar_node(cow)
     }
 
     fn resolve_alias_at_cursor(*self) -> !YamlErr YamlNodeId {
-        self.cursor.advance(1usize);
-        let name_start = self.cursor.position();
-        let name_str = self.cursor.scan_anchor_name()!;
-        let alias_span = YamlSpan.new(name_start, name_str.len());
+        let alias_span = self.scan_anchor_span()!;
 
         return error YamlErr.CyclicAlias while self.is_anchor_active(alias_span);
         let binding? = self.lookup_anchor(alias_span) else { return error YamlErr.UnknownAlias; }
@@ -492,11 +496,11 @@ where
     fn read_mapping_key(*self, in_flow: bool) -> ![AllocErr, YamlErr] ParsedKey<A, alloc> {
         let b? = self.cursor.peek() else { return error YamlErr.UnexpectedEof; }
         when {
-            b == BYTE_SQUOTE => {
+            b == YamlByte.squote.as(u8) => {
                 let cow = self.cursor.read_single_quoted<.A = A, .allocator = alloc>()!;
                 ParsedKey<A, alloc> { text: cow, is_plain: false }
             },
-            b == BYTE_DQUOTE => {
+            b == YamlByte.dquote.as(u8) => {
                 let cow = self.cursor.read_double_quoted<.A = A, .allocator = alloc>()!;
                 ParsedKey<A, alloc> { text: cow, is_plain: false }
             },
@@ -646,54 +650,48 @@ where
     -- ========================================================================
     -- Flow Collection Parsers (`[...]` and `{...}`)
     -- ========================================================================
+    fn parse_anchored_flow_value(*self, depth: usize) -> ![AllocErr, YamlErr] YamlNodeId {
+        let anchor_span = self.scan_anchor_span()!;
+        self.active_anchors.try_push(anchor_span)!;
+        let _guard = ActiveAnchorGuard<A, alloc> { active: self.active_anchors }
+
+        self.cursor.skip_flow_ws()!;
+        let next_b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
+        let val_id = if
+            next_b == YamlByte.flow_ind.comma.as(u8) or next_b == YamlByte.flow_ind.rbracket.as(u8) or next_b == YamlByte.flow_ind.rbrace.as(u8)
+        {
+            self.emit_node(YamlNode.null_val, 1usize)!
+        } else {
+            self.parse_flow_node(depth)!
+        }
+        self.bind_anchor(anchor_span, val_id)!;
+        val_id
+    }
+
     fn parse_flow_node(*self, depth: usize) -> ![AllocErr, YamlErr] YamlNodeId {
         return error YamlErr.DepthLimitExceeded while depth > self.options.max_depth.*;
         self.cursor.skip_flow_ws()!;
         let b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
 
-        -- Anchor in flow context (`&a value`)
-        if b == BYTE_AMP {
-            self.cursor.advance(1usize);
-            let name_start = self.cursor.position();
-            let name_str = self.cursor.scan_anchor_name()!;
-            let anchor_span = YamlSpan.new(name_start, name_str.len());
-            self.active_anchors.try_push(anchor_span)!;
-            let _guard = ActiveAnchorGuard<A, alloc> { active: self.active_anchors }
-
-            self.cursor.skip_flow_ws()!;
-            let next_b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
-            let val_id = if next_b == BYTE_COMMA or next_b == BYTE_RBRACKET or next_b == BYTE_RBRACE {
-                self.emit_node(YamlNode.null_val, 1usize)!
-            } else {
-                self.parse_flow_node(depth)!
-            }
-            self.bind_anchor(anchor_span, val_id)!;
-            return val_id;
+        let lead? = YamlFlowLeadByte.try_from(b) else {
+            let cow = self.cursor.read_plain_scalar<.A = A, .allocator = alloc>(0usize, true, true)!;
+            return self.emit_plain_scalar_node(cow);
         }
 
-        -- Alias in flow context (`*a`)
-        if b == BYTE_STAR {
-            return self.resolve_alias_at_cursor();
-        }
-
-        when {
-            b == BYTE_LBRACKET => self.parse_flow_seq(depth),
-            b == BYTE_LBRACE => self.parse_flow_map(depth),
-            b == BYTE_SQUOTE => {
+        lead match {
+            .amp => self.parse_anchored_flow_value(depth),
+            .star => self.resolve_alias_at_cursor(),
+            .lbracket => self.parse_flow_seq(depth),
+            .lbrace => self.parse_flow_map(depth),
+            .squote => {
                 let cow = self.cursor.read_single_quoted<.A = A, .allocator = alloc>()!;
-                let si = self.doc.push_cow_str_raw(cow)!;
-                self.emit_node(YamlNode.str_val(si), 1usize)
+                self.emit_cow_str_node(cow)
             },
-            b == BYTE_DQUOTE => {
+            .dquote => {
                 let cow = self.cursor.read_double_quoted<.A = A, .allocator = alloc>()!;
-                let si = self.doc.push_cow_str_raw(cow)!;
-                self.emit_node(YamlNode.str_val(si), 1usize)
+                self.emit_cow_str_node(cow)
             },
-            b == BYTE_RBRACKET or b == BYTE_RBRACE or b == BYTE_COMMA => error YamlErr.UnexpectedToken,
-            else => {
-                let cow = self.cursor.read_plain_scalar<.A = A, .allocator = alloc>(0usize, true, true)!;
-                self.emit_plain_scalar_node(cow)
-            },
+            .rbracket or .rbrace or .comma => error YamlErr.UnexpectedToken,
         }
     }
 
@@ -707,7 +705,7 @@ where
         while true {
             self.cursor.skip_flow_ws()!;
             let b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
-            if b == BYTE_RBRACKET {
+            if b == YamlByte.flow_ind.rbracket.as(u8) {
                 self.cursor.advance(1usize);
                 break;
             }
@@ -717,11 +715,11 @@ where
 
             self.cursor.skip_flow_ws()!;
             let sep? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
-            if sep == BYTE_COMMA {
+            if sep == YamlByte.flow_ind.comma.as(u8) {
                 self.cursor.advance(1usize);
                 continue;
             }
-            if sep == BYTE_RBRACKET {
+            if sep == YamlByte.flow_ind.rbracket.as(u8) {
                 self.cursor.advance(1usize);
                 break;
             }
@@ -747,7 +745,7 @@ where
         while true {
             self.cursor.skip_flow_ws()!;
             let b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
-            if b == BYTE_RBRACE {
+            if b == YamlByte.flow_ind.rbrace.as(u8) {
                 self.cursor.advance(1usize);
                 break;
             }
@@ -756,16 +754,16 @@ where
             self.cursor.skip_flow_ws()!;
 
             let sep? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
-            let val_id = if sep == BYTE_COLON {
+            let val_id = if sep == YamlByte.colon.as(u8) {
                 self.cursor.advance(1usize);
                 self.cursor.skip_flow_ws()!;
                 let after? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
-                if after == BYTE_COMMA or after == BYTE_RBRACE {
+                if after == YamlByte.flow_ind.comma.as(u8) or after == YamlByte.flow_ind.rbrace.as(u8) {
                     self.emit_node(YamlNode.null_val, 1usize)!
                 } else {
                     self.parse_flow_node(depth + 1usize)!
                 }
-            } else if sep == BYTE_COMMA or sep == BYTE_RBRACE {
+            } else if sep == YamlByte.flow_ind.comma.as(u8) or sep == YamlByte.flow_ind.rbrace.as(u8) {
                 self.emit_node(YamlNode.null_val, 1usize)!
             } else {
                 return error YamlErr.UnexpectedToken;
@@ -775,11 +773,11 @@ where
 
             self.cursor.skip_flow_ws()!;
             let end_sep? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
-            if end_sep == BYTE_COMMA {
+            if end_sep == YamlByte.flow_ind.comma.as(u8) {
                 self.cursor.advance(1usize);
                 continue;
             }
-            if end_sep == BYTE_RBRACE {
+            if end_sep == YamlByte.flow_ind.rbrace.as(u8) {
                 self.cursor.advance(1usize);
                 break;
             }

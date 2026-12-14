@@ -301,7 +301,7 @@ alias 解析到目标，newtype 保存独立声明身份及底层表示边。结
 类型等式、布局查询、cast 和成员解析分别访问所需信息。验收应同时检查：alias 相等、newtype 不等、布局一致、字段不继承、trait 不自动继承以及合法双向转换。
 
 
-当前共享 NIR 的 newtype 描述已保存有序参数域，能区分 Type 与 comptime value binder。后续参数域可以引用前面的 Type 参数；未声明引用、前向引用、错误 sort 和域数量不匹配均被拒绝。表示替换保留值索引与 opaque head；即使底层表示相同，两个不同索引的 wrapper 也不会获得彼此之间的直接 cast。参数域参与 S-expression dump 与复制预算，已完成实参另有域校验入口。
+共享 `SemanticPool` / FCU 的 newtype 描述保存有序参数域，能区分 `Type` 与 comptime value binder。后续参数域可以引用前面的 `Type` 参数；未声明引用、前向引用、错误 sort 和域数量不匹配均被拒绝。表示替换保留值索引与 opaque head；即使底层表示相同，两个不同索引的 wrapper 也不会获得彼此之间的直接 cast。参数域参与 S-expression dump 与复制预算，已完成实参另有域校验入口。
 
 源码 newtype 已接入自身声明的值子句、依赖前序 Type 的值域和默认值；具体 IIR 布局及 comptime 值校验使用相同参数域。转换只沿声明的直接表示边，不把不同值索引的 wrapper 视为相等：
 
@@ -403,7 +403,7 @@ comptime fn ByteIndexed(ty:Type,choose:bool) -> Type {
 }
 ```
 
-`ByteIndexed(u8,true)` 按 u8 检查两个整数字面量，得到 `Indexed<u8,7>`。将未选中的 `255` 改成 `256` 仍会失败；字面量的合法性不取决于执行时选中了哪一条分支。普通已具备类型的值保留其类型，不能借上下文输入把一个 u16 值隐式当作 u8。NIR 的 nominal 构造现在复用上下文输入表示，dump 保留字面量拼写、块、分支和源码位置；延迟处理不会重复执行已经发生的副作用。
+`ByteIndexed(u8,true)` 按 u8 检查两个整数字面量，得到 `Indexed<u8,7>`。将未选中的 `255` 改成 `256` 仍会失败；字面量的合法性不取决于执行时选中了哪一条分支。普通已具备类型的值保留其类型，不能借上下文输入把一个 u16 值隐式当作 u8。FCU 的 nominal 构造复用上下文输入表示，dump 保留字面量拼写、块、分支和源码位置；延迟处理不会重复执行已经发生的副作用。
 
 
 省略的值参数也保留上下文输入，不先把整数字面量固定为某种默认整数类型。例如：

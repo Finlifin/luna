@@ -3,7 +3,7 @@
     generational resource handles, and exact sRGB / Oklab perceptual color math.
 -}
 use builtin.math.{cbrt, pow}
-use vk_kit.{VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_D32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8_UNORM}
+use vk_kit.VkFormat;
 
 pub enum GpuErr {
     DeviceLost,
@@ -28,13 +28,13 @@ pub enum TextureFormat {
 derive Clone, Copy, Eq, Debug for TextureFormat;
 
 impl TextureFormat {
-    pub pure fn to_vk_format(self) -> u32 {
+    pub pure fn to_vk_format(self) -> VkFormat {
         self match {
-            .rgba8_unorm_srgb => VK_FORMAT_R8G8B8A8_SRGB,
-            .bgra8_unorm_srgb => VK_FORMAT_B8G8R8A8_SRGB,
-            .rgba16_float => VK_FORMAT_R16G16B16A16_SFLOAT,
-            .r8_unorm => VK_FORMAT_R8_UNORM,
-            .depth32_float => VK_FORMAT_D32_SFLOAT,
+            .rgba8_unorm_srgb => VkFormat.r8g8b8a8_srgb,
+            .bgra8_unorm_srgb => VkFormat.b8g8r8a8_srgb,
+            .rgba16_float => VkFormat.r16g16b16a16_sfloat,
+            .r8_unorm => VkFormat.r8_unorm,
+            .depth32_float => VkFormat.d32_sfloat,
         }
     }
 

@@ -123,6 +123,7 @@ pub struct FcuBuildOptions {
     pub include_dev_dependencies: bool,
     pub copy_protocol: Option<String>,
     pub drop_protocol: Option<String>,
+    pub bitvec_opt: fcu_iir::BitVecOptConfig,
 }
 
 impl Default for FcuBuildOptions {
@@ -142,6 +143,7 @@ impl Default for FcuBuildOptions {
             include_dev_dependencies: false,
             copy_protocol: None,
             drop_protocol: None,
+            bitvec_opt: fcu_iir::BitVecOptConfig::default(),
         }
     }
 }
@@ -1581,6 +1583,7 @@ pub fn build_path_fcu(
         lto_mode: effective_lto,
         jobs: options.jobs,
         verify_modules: options.verify_modules,
+        bitvec_opt: options.bitvec_opt,
         ..FcuCodegenConfig::fast_debug(options.jobs)
     };
     if let Some(triple) = &options.target_triple {
@@ -1752,6 +1755,7 @@ pub fn emit_artifact_path_fcu(
         lto_mode: LtoMode::None,
         jobs: options.jobs,
         verify_modules: options.verify_modules,
+        bitvec_opt: options.bitvec_opt,
         ..FcuCodegenConfig::fast_debug(options.jobs)
     };
     if let Some(triple) = &options.target_triple {
@@ -2706,18 +2710,22 @@ fn lower_reachable_mono_units(
                     std::thread::scope(|scope| {
                         for w in 1..worker_count {
                             let next_ref = &next_idx;
-                            scope.spawn(move || {
-                                let mut w_pt = PerThread::new(fcu, ThreadId(w as u16));
-                                loop {
-                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                                    if idx >= wave_ref.len() {
-                                        break;
+                            std::thread::Builder::new()
+                                .name(format!("fcu-mono-{w}"))
+                                .stack_size(16 * 1024 * 1024)
+                                .spawn_scoped(scope, move || {
+                                    let mut w_pt = PerThread::new(fcu, ThreadId(w as u16));
+                                    loop {
+                                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                        if idx >= wave_ref.len() {
+                                            break;
+                                        }
+                                        let res = lower_ref(&mut w_pt, wave_ref[idx]);
+                                        *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(res);
                                     }
-                                    let res = lower_ref(&mut w_pt, wave_ref[idx]);
-                                    *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(res);
-                                }
-                            });
+                                })
+                                .expect("spawn FCU mono worker thread");
                         }
                         loop {
                             let idx = next_idx.fetch_add(1, Ordering::Relaxed);

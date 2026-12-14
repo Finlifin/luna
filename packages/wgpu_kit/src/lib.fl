@@ -8,8 +8,8 @@ pub mod graph;
 pub mod types;
 mod tests;
 
-pub use encoder.{CommandEncoder, DrawCmd, Framebuffer};
-pub use graph.{CompiledSchedule, PassEdge, PassKind, PassNode, RenderGraph};
+pub use encoder.{CommandEncoder, DrawCmd, Framebuffer}
+pub use graph.{CompiledSchedule, PassEdge, PassKind, PassNode, RenderGraph}
 pub use types.{
     BlendMode,
     BufferId,
@@ -24,4 +24,4 @@ pub use types.{
     clamp01,
     linear_to_srgb,
     srgb_to_linear,
-};
+}

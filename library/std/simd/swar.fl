@@ -44,38 +44,51 @@ pub unsafe fn load_u64_unaligned(addr: usize) -> u64 {
     builtin.mem.read_unaligned(builtin.mem.raw_ptr(u64, addr))
 }
 
+pure comptime fn word_start_u64(word_idx: Integer) -> u64 {
+    word_idx.as(u64) * 8u64
+}
+
 -- Bitmask with the lowest `k` bytes set to `0xFF` for chunk `word_idx` of a `total_len`-byte buffer.
-pub pure fn pack_prefix_mask(total_len: usize, word_idx: usize) -> u64 {
-    let base = word_idx * 8usize;
-    return 0u64 while base >= total_len;
-    let rem = total_len - base;
-    return 0xFFFFFFFFFFFFFFFFu64 while rem >= 8usize;
-    builtin.math.wrapping_shl(1u64, (rem * 8usize).as(u32)) -% 1u64
+pub pure comptime fn pack_prefix_mask(total_len: u64, word_idx: Integer) -> u64 {
+    let start = word_start_u64(word_idx);
+    return 0u64 while start >= total_len;
+    (total_len - start) match {
+        1u64 => 0x0000_0000_0000_00FFu64,
+        2u64 => 0x0000_0000_0000_FFFFu64,
+        3u64 => 0x0000_0000_00FF_FFFFu64,
+        4u64 => 0x0000_0000_FFFF_FFFFu64,
+        5u64 => 0x0000_00FF_FFFF_FFFFu64,
+        6u64 => 0x0000_FFFF_FFFF_FFFFu64,
+        7u64 => 0x00FF_FFFF_FFFF_FFFFu64,
+        _ => 0xFFFF_FFFF_FFFF_FFFFu64,
+    }
 }
 
 -- Number of valid bytes (`0..=8`) in chunk `word_idx` of a `total_len`-byte buffer.
-pub pure fn pack_chunk_len(total_len: usize, word_idx: usize) -> usize {
-    let base = word_idx * 8usize;
-    return 0usize while base >= total_len;
-    let rem = total_len - base;
-    if rem >= 8usize { 8usize } else { rem }
+pub pure comptime fn pack_chunk_len(total_len: u64, word_idx: Integer) -> usize {
+    let start = word_start_u64(word_idx);
+    return 0usize while start >= total_len;
+    let rem = total_len - start;
+    if rem >= 8u64 { 8usize } else { rem.as(usize) }
 }
 
 -- Packs up to 8 bytes of `s` starting at `word_idx * 8` into a little-endian `u64` (zero-padded).
-pub fn pack_str_word(s: str, word_idx: usize) -> u64 {
-    let total = s.len();
-    let base = word_idx * 8usize;
-    return 0u64 while base >= total;
-    let rem = total - base;
-    if rem >= 8usize {
-        return unsafe { load_u64_unaligned(builtin.mem.ptr_addr(s.ptr()) +% base) }
-    }
+pub pure comptime fn pack_str_word(s: str, word_idx: Integer) -> u64 {
+    let total = s.byte_length();
+    let start = word_start_u64(word_idx);
     var acc: u64 = 0u64;
-    var i: usize = 0usize;
-    while i < rem {
-        let b = unsafe { builtin.mem.raw_read(u8, builtin.mem.ptr_addr(s.ptr()) +% base +% i) }
-        acc = (acc'bitvec or builtin.math.wrapping_shl(b.as(u64), (i * 8usize).as(u32))'bitvec).as(u64);
-        i += 1usize;
+    var mul: u64 = 1u64;
+    var i: u64 = 0u64;
+    while i < 8u64 {
+        let pos = start + i;
+        if pos < total {
+            let b: u8 = s.byte(pos).unwrap_or(0u8);
+            acc += b.as(u64) * mul;
+        }
+        if i < 7u64 {
+            mul *= 256u64;
+        }
+        i += 1u64;
     }
     acc
 }

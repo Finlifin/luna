@@ -154,9 +154,9 @@ typealias U32Buf = TaggedBuffer<u32>;
 
 当前处于不稳定文档与分层预备阶段，尚未接通部分明确包括：
 
-- **包版本元数据接入**：驱动与包图加载层需要向 NIR 暴露每包的规范包名、当前语义版本与有效导出路径。
+- **包版本元数据接入**：驱动与包图加载层需要向 FCU / `SemanticPool` 暴露每包的规范包名、当前语义版本与有效导出路径。
 - **通用 Normal-Form 属性传播机制（Elaboration / Attrs）**：在属性系统中为需要继承到实例化产物的属性提供统一宣言或传递机制，覆盖结构定义、newtype、enum 以及 normal-form 类型构造器产出的实例，并与实例局部位属性合并顺序一致。
-- **规范化 Merkle 序列化与计算服务（NIR）**：应在 NIR 表示与布局服务（参考 [反射与布局](reflection-and-layout.md)）之后建立单一 `type_id` 计算入口：
+- **规范化 Merkle 序列化与计算服务（`TypeIdWorld`）**：在 `SemanticPool` 表示与 `LayoutWorld` 布局服务（参考 [反射与布局](reflection-and-layout.md)）之上建立单一 `type_id` 计算入口：
   1. 解析并规范化 `FullPath`（包名 + `__flurry_stable_since` 或包版本 + 规范模块路径 + 声明名 + 规范实参列表与全局 lift 来源）；
   2. 请求目标平台确定后的 `LayoutPlan`（含大小、对齐、表示策略、字段偏移、枚举判别值与对齐细节）；
   3. 沿字段、变体载荷、基元依赖与符号依赖递归求取子 `type_id`，并在访问栈中检测并确定性编码递归回边；
@@ -165,4 +165,4 @@ typealias U32Buf = TaggedBuffer<u32>;
 
 ---
 
-**当前总体状态总结**：本规范处于**不稳定**状态；`library/attrs` 已提供 `attrs.stable_since("...")` 包装构造器（生成 `{ __flurry_stable_since: ... }`），但尚未确定哈希原语与序列化字节编码、尚未实现通用 normal-form 属性传递机制，也尚未将包版本元数据与 `!E T` 128 位 `type_id` 标签迁入 NIR 与 LLVM 后端。
+**当前总体状态总结**：本规范处于**不稳定**状态；`library/attrs` 已提供 `attrs.stable_since("...")` 包装构造器（生成 `{ __flurry_stable_since: ... }`），但尚未确定哈希原语与序列化字节编码、尚未实现通用 normal-form 属性传递机制，也尚未将包版本元数据与 `!E T` 128 位 `type_id` 标签迁入 `TypeIdWorld` 与 LLVM 后端。

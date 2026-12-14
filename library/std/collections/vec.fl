@@ -917,19 +917,6 @@ where
     }
 }
 
-impl IndexMut<usize> for Vec<T, .A = A, .allocator = alloc>
-where
-    T,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    fn index_mut(*self, idx: usize) -> *T {
-        assumes idx < self.raw_len.*;
-        unsafe { builtin.mem.raw_ptr(T, slot_address(T, self.raw_addr.*, idx)) }
-    }
-}
-
 impl SpaceApply for Vec<T, .A = A, .allocator = alloc>
 where
     T,

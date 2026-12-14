@@ -20,7 +20,7 @@ struct Pair {
 }
 ```
 
-当你声明 `var pair = Pair { first: String.from_str("a")!, second: String.from_str("b")! }` 并移走 `pair.first` 时，编译器内部的位置树发生了什么变化？
+当你声明 `var pair = Pair { first: String.from_str("a"), second: String.from_str("b") }` 并移走 `pair.first` 时，编译器内部的位置树发生了什么变化？
 
 ### 位置树的状态分裂、局部清理与重初始化愈合
 
@@ -32,7 +32,7 @@ struct Pair {
                                        │                  │
                                   ❌ 不可读/不析构      ✅ 依然可读/退出时单独析构。
 
-[ 步骤 3：pair.first = String.from_str("c")!; ]
+[ 步骤 3：pair.first = String.from_str("c"); ]
         pair (Init —— 整棵树重新愈合为完整状态。)
          /        \
   .first (Init)  .second (Init)
@@ -49,10 +49,10 @@ struct Pair {
     second: String,
 }
 
-fn partial_move_and_heal() -> !std.mem.AllocErr Pair {
+fn partial_move_and_heal() -> Pair {
     var pair = Pair {
-        first: String.from_str("a")!,
-        second: String.from_str("b")!,
+        first: String.from_str("a"),
+        second: String.from_str("b"),
     }
 
     -- 1. 局部移动 pair.first：只消耗 .first，兄弟字段 .second 完好无损
@@ -60,16 +60,14 @@ fn partial_move_and_heal() -> !std.mem.AllocErr Pair {
     println("taken len={}, second len={}", taken.len(), pair.second.len());
 
     -- 2. 重新初始化被移走的字段：位置树重新愈合。
-    pair.first = String.from_str("c")!;
+    pair.first = String.from_str("c");
 
     -- ✅ 合法。现在整个 pair 恢复为完全初始化状态，可以整体返回
     pair
 }
 
 test {
-    let p = partial_move_and_heal()! {
-        _ => return,
-    }
+    let p = partial_move_and_heal();
     let l1 = p.first.len();
     let l2 = p.second.len();
     assumes l1 == 1 and l2 == 1;
@@ -85,8 +83,8 @@ use std.prelude.*;
 
 fn consume(s: String) {}
 
-fn conditional_move(flag: bool) -> !std.mem.AllocErr void {
-    let text = String.from_str("hello")!;
+fn conditional_move(flag: bool) {
+    let text = String.from_str("hello");
     if flag {
         consume(text);
     }
@@ -97,8 +95,8 @@ fn conditional_move(flag: bool) -> !std.mem.AllocErr void {
 }
 
 test {
-    conditional_move(true)! { _ => return }
-    conditional_move(false)! { _ => return }
+    conditional_move(true);
+    conditional_move(false);
 }
 ```
 
@@ -110,8 +108,8 @@ use std.prelude.*;
 
 fn consume(s: String) {}
 
-fn conditional_move_bad(flag: bool) -> !std.mem.AllocErr usize {
-    let text = String.from_str("hello")!;
+fn conditional_move_bad(flag: bool) -> usize {
+    let text = String.from_str("hello");
     if flag {
         consume(text);
     }
@@ -147,10 +145,10 @@ impl Drop for LabeledText {
     }
 }
 
-fn extract_text_safely(label: u32) -> !std.mem.AllocErr String {
+fn extract_text_safely(label: u32) -> String {
     let item = LabeledText {
         label: label,
-        text: String.from_str("zero-copy payload")!,
+        text: String.from_str("zero-copy payload"),
     }
 
     -- ✅ 在 Flurry 中完全合法。
@@ -160,7 +158,7 @@ fn extract_text_safely(label: u32) -> !std.mem.AllocErr String {
 }
 
 test {
-    let s = extract_text_safely(7)! { _ => return }
+    let s = extract_text_safely(7);
     let len = s.len();
     assumes len == 17;
 }
@@ -183,8 +181,8 @@ impl Drop for HungryDrop {
     }
 }
 
-fn bad_extract() -> !std.mem.AllocErr String {
-    let item = HungryDrop { text: String.from_str("payload")! }
+fn bad_extract() -> String {
+    let item = HungryDrop { text: String.from_str("payload") }
     -- 移走 item.text 会使该字段进入 MovedOut 状态，
     -- 但作用域退出时 HungryDrop.drop 需要读取 self.text。
     item.text

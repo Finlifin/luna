@@ -131,7 +131,7 @@ Flurry 的模板宏（单文件先定义后使用）与构造宏（来自依赖�
 2. **DOD 内存/磁盘同构布局与模块/函数级并行化**：将 `Term` / `Expr` / AST / HIR / 槽位表改造为 32 位密集句柄、SoA 冷热分离、无指针 `mmap` 零拷贝镜像，并以函数级线程局部 Bump Arena 打通全包无锁并行（详见 [DOD 数据布局、同构持久化与并行化](dod-and-parallelism.md)）。
 3. **常驻 Streaming Service**：让 CLI（`luna check` / `build` / `test`）与 LSP 共享同一个常驻编译服务进程；sysroot 与未变上游常驻内存，结合 OS 文件监听在保存瞬间沿五级漏斗流式推送脏标记并预热前端，消灭冷进程启动、全树 `stat`、重复绑定与缺页开销。
 4. **验证下沉至单函数并行单元与 Comptime 引擎提速**：
-   - 依托公开接口详写内存效果与可达性契约，将 `flow` / `purity` / `cleanup` 从“整包 NIR 拼齐后的全局后处理”下沉到单函数并行工作单元内部，就地签发单函数验证证书，杜绝整包深拷贝与重复扫描；
+   - 依托公开接口详写内存效果与可达性契约，将 `flow` / `purity` / `cleanup` 从旧整包全局后处理下沉到单函数并行工作单元内部（`fcu_verify` / `FnVerificationSummary`），就地签发单函数验证证书，杜绝整包深拷贝与重复扫描；
    - 保持 `comptime` 与宏语言表达力不收窄的前提下，从引擎侧加速：常驻增量共享 `RequiredWorld`、`pure comptime fn` 按 `(BodyHash, NormArgsHash)` 跨会话记忆化、VM 自身 DOD 化（紧凑字节码 / Tagged 值 / 校验标记免重复 O(N) 扫描 / 唯一引用原地 COW），以及面向 `scripts/` 构造宏与重型 `derive` 的宿主 AOT 预编译或轻量 JIT。
 5. **开发期极速后端、同 ABI 单态共享与快速/增量链接**：
    - Debug / `luna test` 等开发期构建可采用直出机器码的轻量快速后端（如 Cranelift 或从 IIR 直接降码的原生后端），`-O2`/`-O3` 发布构建再交由 LLVM；

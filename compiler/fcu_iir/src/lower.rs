@@ -676,7 +676,7 @@ impl<'a> UnitLowerer<'a> {
         self.unit.effect_row = self.subst_term_concrete(shifted_eff);
 
         // 5. Lower patterns & match_plans (substituting concrete types).
-        self.lower_patterns_and_match_plans();
+        self.lower_patterns_and_match_plans()?;
 
         // 6. Lower expression DAG rooted at `body.root`.
         if self.body.root.is_some() {
@@ -1044,7 +1044,7 @@ impl<'a> UnitLowerer<'a> {
         }
     }
 
-    fn lower_patterns_and_match_plans(&mut self) {
+    fn lower_patterns_and_match_plans(&mut self) -> Result<(), DiagId> {
         let mut pat_store = self.body.patterns.to_owned();
         for i in 0..pat_store.ops.len() {
             match pat_store.ops[i] {
@@ -1084,9 +1084,59 @@ impl<'a> UnitLowerer<'a> {
             if let Ok(Some(mp_ref)) = self.body.match_plan(MatchPlanIdx::from_usize(i)) {
                 let mut mp: CompactMatchPlan = mp_ref.to_owned();
                 mp.scrutinee_ty = self.subst_type_ref_concrete(mp.scrutinee_ty);
+                for lv in &mut mp.list_views {
+                    lv.size_type = self.subst_term_concrete(lv.size_type);
+                    lv.element_type = self.subst_term_concrete(lv.element_type);
+                    if let Some(rt) = lv.rest_type.get() {
+                        lv.rest_type = OptTermId::some(self.subst_term_concrete(rt));
+                    }
+                }
+                for cv in &mut mp.case_views {
+                    cv.payload_type = self.subst_term_concrete(cv.payload_type);
+                }
+                for vc in &mut mp.view_calls {
+                    let body_expr = body_ir::ExprId(vc.call_expr_raw);
+                    if body_expr.is_some() && body_expr.index() < self.body.ops.len() {
+                        let lowered_iir = self.lower_expr(body_expr)?;
+                        vc.call_expr_raw = lowered_iir.0;
+                    } else {
+                        vc.call_expr_raw = IirId::NONE.0;
+                    }
+                }
+                // Concretize generic `"E{term_id}"` error tags in `Switch::Error` nodes.
+                for node in &mp.dag_nodes {
+                    if node.tag == body_ir::dag_tag::SWITCH
+                        && node.flags == body_ir::switch_tag::ERROR
+                    {
+                        let base = node.b as usize;
+                        if base + 2 <= mp.dag_extra.len() {
+                            let len = mp.dag_extra[base + 1] as usize;
+                            if base + 2 + len * 2 <= mp.dag_extra.len() {
+                                for k in 0..len {
+                                    let sym_idx = base + 2 + k * 2;
+                                    let sym = fcu::SymId(mp.dag_extra[sym_idx]);
+                                    let s = self.fcu.pool.sym_str(sym);
+                                    if let Some(raw) =
+                                        s.strip_prefix('E').and_then(|d| d.parse::<u32>().ok())
+                                    {
+                                        let concrete = self.subst_term_concrete(TermId(raw));
+                                        if concrete.0 != raw {
+                                            let new_sym = self.fcu.pool.intern_sym(
+                                                semantic_pool::ThreadId::MAIN,
+                                                &format!("E{}", concrete.0),
+                                            );
+                                            mp.dag_extra[sym_idx] = new_sym.0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 self.unit.match_plans.push(mp);
             }
         }
+        Ok(())
     }
 
     // ── Type & Environment Substitution Helpers ──────────────────────────────

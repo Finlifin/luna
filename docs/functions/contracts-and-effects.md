@@ -71,7 +71,8 @@ struct Holder where enabled: bool {}
 impl Flags<enabled> for Holder<enabled> where enabled: bool {}
 
 comptime fn checked(value: bool) -> bool
-    where requires value or Holder<false>.as(Flags<false>).flag {
+    where requires value or Holder<false>.as(Flags<false>).flag
+{
     true
 }
 fn decide(comptime value: bool) -> bool { value }
@@ -84,7 +85,8 @@ fn example() -> bool { decide(checked(true)) }
 
 ~~~flurry
 comptime fn guarded() -> bool
-    where requires Holder<false>.as(Flags<false>).flag {
+    where requires Holder<false>.as(Flags<false>).flag
+{
     true
 }
 ~~~
@@ -107,14 +109,15 @@ fn staged() -> bool {
 同一规则也用于关联整数上界。下面是独立例子，生产者的后置条件可直接用于后续调用：
 
 ~~~flurry
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 comptime fn keep(value: Byte) -> Byte { value }
 trait Limits where maximum: Byte { assoc bound: Byte = keep(maximum); }
 struct Holder where maximum: Byte {}
 impl Limits<maximum> for Holder<maximum> where maximum: Byte {}
 
 comptime fn produce() -> result: Byte
-    where ensures result < Holder<9>.as(Limits<9>).bound {
+    where ensures result < Holder<9>.as(Limits<9>).bound
+{
     let value: Byte = 8;
     assumes value < Holder<9>.as(Limits<9>).bound;
     value
@@ -130,12 +133,13 @@ fn example() -> Byte { decide(checked(produce())) }
 泛型成员的程序契约也可以引用由实现提供的关联值，不必重复声明编译器已能从实现证明的 trait 约束。例如：
 
 ```flurry
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 trait Bounds where limit: Byte { assoc bound: Byte = limit; }
 struct Holder where limit: Byte {
     pub comptime fn checked(value: Byte) -> result: Byte
         where requires value < Self.as(Bounds<limit>).bound,
-              ensures result < Self.as(Bounds<limit>).bound {
+              ensures result < Self.as(Bounds<limit>).bound
+    {
         value
     }
 }
@@ -151,13 +155,15 @@ impl Bounds<limit> for Holder<limit> where limit: Byte {}
 struct Limit where maximum: u8 {
     pub fn keep(value: u8) -> result: u8
         where requires value <= maximum,
-              ensures result <= maximum {
+              ensures result <= maximum
+    {
         value
     }
 
     pub fn forward(value: u8) -> result: u8
         where requires value <= maximum,
-              ensures result <= maximum {
+              ensures result <= maximum
+    {
         Self.keep(value)
     }
 }
@@ -215,7 +221,8 @@ test {
 effect poll() -> bool;
 
 fn keep(flag: bool) -> result: #poll bool
-    where ensures result == flag'old {
+    where ensures result == flag'old
+{
     poll()#;
     flag
 }
@@ -599,7 +606,7 @@ pure fn select(flag: bool) -> bool {
 循环可以重复调用具有不变代码身份的回调，P4 仍不承诺这个循环终止：
 
 ```flurry
-fn repeat(callback: fn(bool) -> bool, value: bool, count: .u8'builtin) -> bool {
+fn repeat(callback: fn(bool) -> bool, value: bool, count: u8) -> bool {
     var remaining = count;
     var result = value;
     while remaining > 0 {
@@ -622,7 +629,7 @@ pure fn run() -> bool { repeat(|value| not value, true, 2) }
 ```flurry
 pure fn alternate() -> bool {
     var action = |value: bool| value;
-    var remaining: .u8'builtin = 2;
+    var remaining: u8 = 2;
     var value = false;
     while remaining > 0 {
         value = action(value);
@@ -644,7 +651,7 @@ fn next(previous: fn(bool) -> bool, keep: bool) -> fn(bool) -> bool {
 }
 pure fn rotate() -> bool {
     var action = |value: bool| value;
-    var remaining: .u8'builtin = 2;
+    var remaining: u8 = 2;
     var value = false;
     while remaining > 0 {
         value = action(value);
@@ -707,8 +714,8 @@ pure fn update(state: State) -> bool {
 BitVec 的动态索引、切片和私有写回同样参与行为分析：
 
 ```flurry
-typealias Word = .u16'builtin;
-typealias Byte = .u8'builtin;
+typealias Word = u16;
+typealias Byte = u8;
 
 pure fn insert_nibble(word: Word, offset: Byte) -> Word
     where requires offset <= 12

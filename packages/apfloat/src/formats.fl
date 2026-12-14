@@ -1,0 +1,69 @@
+use std.prelude.*;
+
+pub enum Class {
+    zero,
+    subnormal,
+    normal,
+    infinity,
+    nan,
+}
+
+pub enum Rounding {
+    nearest_even,
+    nearest_away,
+    toward_zero,
+    toward_positive,
+    toward_negative,
+}
+
+pub enum Operation {
+    add,
+    sub,
+    mul,
+    div,
+}
+
+derive Clone, Copy, Eq, Debug for Class;
+derive Clone, Copy, Eq, Debug for Rounding;
+derive Clone, Copy, Eq, Debug for Operation;
+
+pub struct Status {
+    invalid: bool = false,
+    division_by_zero: bool = false,
+    overflow: bool = false,
+    underflow: bool = false,
+    inexact: bool = false,
+}
+
+derive Clone, Copy, Eq for Status;
+
+-- Precision includes the implicit leading bit of normal values.
+pub struct Format {
+    precision: usize,
+    exponent_bits: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Format;
+
+pub const BINARY16: Format = Format { precision: 11usize, exponent_bits: 5usize }
+pub const BFLOAT16: Format = Format { precision: 8usize, exponent_bits: 8usize }
+pub const BINARY32: Format = Format { precision: 24usize, exponent_bits: 8usize }
+pub const BINARY64: Format = Format { precision: 53usize, exponent_bits: 11usize }
+pub const BINARY128: Format = Format { precision: 113usize, exponent_bits: 15usize }
+
+impl Format {
+    pub fn valid(self) -> bool =
+        self.precision >= 2usize and self.precision <= 65536usize and self.exponent_bits >= 2usize and self.exponent_bits <= 16usize;
+    fn bias(self) -> i64 = 1i64.wrapping_shl((self.exponent_bits - 1usize).as(u32)) - 1i64;
+    fn fraction(self) -> usize = self.precision - 1usize;
+    fn minimum(self) -> i64 = 1i64 - self.bias();
+    fn maximum_field(self) -> u64 = (2i64 * self.bias() + 1i64).as(u64);
+}
+
+impl Rounding {
+    fn away(self, negative: bool) -> bool {
+        (self == .toward_positive and not negative) or (self == .toward_negative and negative)
+    }
+
+    fn nearest(self) -> bool = self == .nearest_even or self == .nearest_away;
+}

@@ -1,0 +1,81 @@
+use bigint.BigInt;
+use numerics.NumericErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+
+fn deliver(result: ![AllocErr, NumericErr] T) -> !DecideAllocErr(allocator) !NumericErr T where quote allocator: lift Type.vars.Any, T: Type {
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        result! {
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}
+
+pub struct BigNat
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    value: BigInt<.A = A, .allocator = allocator>,
+}
+
+impl BigNat<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn zero() -> Self = Self { value: BigInt<.A = A, .allocator = alloc>.zero() }
+
+    pub fn from_int(value: BigInt<.A = A, .allocator = alloc>) -> !NumericErr Self {
+        return error NumericErr.DomainError while value.is_negative();
+        Self { value: value }
+    }
+
+    pub fn from_u64(n: u64) -> !DecideAllocErr(alloc) Self {
+        let value = deliver_alloc<alloc>(BigInt<.A = A, .allocator = alloc>.from_u64(n))!;
+        Self { value: value }
+    }
+
+    pub fn from_dec_str(text: str) -> !DecideAllocErr(alloc) !NumericErr Self {
+        let value = deliver<alloc>(BigInt<.A = A, .allocator = alloc>.from_dec_str(text))!;
+        Self.from_int(value)
+    }
+
+    pub fn into_int(self) -> BigInt<.A = A, .allocator = alloc> = self.value;
+    pub fn is_zero(*self) -> bool = self.value.is_zero();
+    pub fn bit_len(*self) -> usize = self.value.bit_len();
+    pub fn bit(*self, index: usize) -> bool = self.value.magnitude_bit(index);
+    pub fn cmp_ref(*self, rhs: *Self) -> Order = self.value.cmp_ref(rhs.value);
+    pub fn equals(*self, rhs: *Self) -> bool = self.value.equals(rhs.value);
+
+    pub fn add(*self, rhs: *Self) -> !DecideAllocErr(alloc) Self {
+        Self { value: deliver_alloc<alloc>(self.value.add(rhs.value))! }
+    }
+
+    pub fn sub(*self, rhs: *Self) -> !DecideAllocErr(alloc) !NumericErr Self {
+        return error NumericErr.DomainError while self.cmp_ref(rhs) matches .less;
+        Self { value: deliver_alloc<alloc>(self.value.sub(rhs.value))! }
+    }
+
+    pub fn mul(*self, rhs: *Self) -> !DecideAllocErr(alloc) Self {
+        Self { value: deliver_alloc<alloc>(self.value.mul(rhs.value))! }
+    }
+
+    pub fn pow(*self, exp: u32) -> !DecideAllocErr(alloc) Self {
+        Self { value: deliver_alloc<alloc>(self.value.pow(exp))! }
+    }
+
+    pub fn gcd(*self, rhs: *Self) -> !DecideAllocErr(alloc) !NumericErr Self {
+        Self { value: deliver<alloc>(self.value.gcd(rhs.value))! }
+    }
+
+    pub fn div_rem(*self, rhs: *Self) -> !DecideAllocErr(alloc) !NumericErr Tuple<Self, Self> {
+        let (q, r) = deliver<alloc>(self.value.div_rem(rhs.value))!;
+        let result: Tuple<Self, Self> = (Self { value: q }, Self { value: r });
+        result
+    }
+
+    pub fn to_dec_str(*self) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
+        deliver_alloc<alloc>(self.value.to_dec_str())
+    }
+}

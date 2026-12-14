@@ -218,10 +218,22 @@ fn compact_match_plan_flattens_all_switch_kinds_and_places() {
         is_predicate: 1,
         _pad: [0; 3],
     });
+    plan.view_calls.push(body_ir::CompactViewCall {
+        place_extra: place_idx,
+        kind: body_ir::view_call_kind::CASE,
+        flags: 0,
+        _pad: 0,
+        key: 7,
+        observe_local: LocalIdx(0),
+        call_expr_raw: 42,
+    });
 
     let pref = plan.as_ref();
     assert_eq!(pref.dag_nodes.len(), dag.node_count());
     assert_eq!(pref.unreachable_arms, &[2, 5]);
+    assert_eq!(pref.view_calls.len(), 1);
+    assert_eq!(pref.view_calls[0].key, 7);
+    assert_eq!(pref.view_calls[0].call_expr_raw, 42);
     assert!(pref.flags.contains(MatchPlanFlags::EXHAUSTIVE));
     assert!(pref.list_views[0].by_value());
     assert!(!pref.list_views[0].endless());

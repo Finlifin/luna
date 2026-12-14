@@ -115,7 +115,7 @@ $$\text{multi\_element} \rightarrow \text{base\_element} \mid \text{\texttt{\tex
 2. **距离目标越远（越靠外）的前缀属性越晚应用，若遇到同名键则覆盖（Override）先前的值**；
 3. 因此：**内部配置 `.id expr` 先于外部前缀 `^expr` 应用；紧贴目标的内层 `^expr` 先于外层 `^expr` 应用**。最终外层前缀属性拥有最高覆盖权。
 
-读取目标合并后的属性对象，使用值视图 **`target'attribute`**，再调用 `Object.get<T>(.key)`（返回 `?T`）进行类型安全读取：
+读取目标合并后的属性对象，使用值视图 **`target'attribute`**，再调用 `Object.get(.key, T)`（返回 `?T`；必传类型 `T` 作为普通位置 `comptime` 参数）进行类型安全读取：
 
 ```flurry
 -- 离目标最近的 ^{ some_attr: 2 } 先应用，外层的 ^{ some_attr: 1 } 后应用并覆盖它
@@ -131,7 +131,7 @@ struct Configured {
 }
 
 pure comptime fn read_some_attr(attrs: meta.Object) -> i32 {
-    attrs.get<Integer>(.some_attr) match {
+    attrs.get(.some_attr, Integer) match {
         v? => v.to_i32(),
         null => -1i32,
     }
@@ -180,7 +180,7 @@ mod local_scope {
     }
 }
 
-const LOCAL_TAG: i32 = local_scope.LocalConfig'attribute.get<Integer>(.custom_tag) match {
+const LOCAL_TAG: i32 = local_scope.LocalConfig'attribute.get(.custom_tag, Integer) match {
     v? => v.to_i32(),
     null => -1i32,
 }
@@ -212,7 +212,7 @@ fn invalid_attribute_target() {}
 | **内部配置 `.id expr`** | 在定义体内部向宿主写入用户/领域元数据（并非运行期字段） | 模块、文件与类型可在内部优雅地自描述配置 |
 | **覆盖优先级** | 内部 `.id expr` $\rightarrow$ 内层 `^expr` $\rightarrow$ 外层 `^expr`（后者覆盖前者） | 允许外层装饰器自然覆盖内层默认配置 |
 | **名字查找规则** | 100% 遵循普通词法作用域查找，不给 `attrs` 开后门 | 避免幽灵命名空间，支持 `use ... as` 与局部遮蔽 |
-| **反射读取接口** | `target'attribute.get<T>(.key)`（返回 `?T`）与 `Type.is_byte_packed` / `Type.explicit_align` | 编译期元编程可以类型安全地读取任何目标的元数据与布局属性 |
+| **反射读取接口** | `target'attribute.get(.key, T)`（返回 `?T`）与 `Type.is_byte_packed` / `Type.explicit_align` | 编译期元编程可以类型安全地读取任何目标的元数据与布局属性 |
 
 ---
 

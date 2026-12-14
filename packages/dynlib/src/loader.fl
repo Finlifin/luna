@@ -1,0 +1,75 @@
+use std.ffi.c;
+use std.prelude.*;
+
+pub enum LoaderErr {
+    InvalidPath,
+    InvalidName,
+    OpenFailed,
+    MissingSymbol,
+    UnsupportedHost,
+}
+
+derive Clone, Copy, Eq, Debug for LoaderErr;
+
+-- The DynamicLib field owns the loader reference and closes it on Drop.
+pub struct Library {
+    handle: c.DynamicLib,
+}
+
+-- Keep the owning handle reachable for the entire use of a resolved function.
+pub struct Binding where F: Type {
+    owner: *Library,
+    function: F,
+}
+
+impl AsCell for Binding<F> where F: Type {
+    spec fn as_cell(self) -> builtin.MemoryView = self.owner;
+}
+
+impl Binding<F> where F: Type {
+    pub fn library(*self) -> &self.* *Library = self.owner.*;
+
+    -- The signature, preconditions and any results that outlive the call
+    -- remain the responsibility of the FFI caller.
+    pub unsafe fn get(*self) -> &self.* F
+    where
+        requires F :- Copy,
+    {
+        self.function.*
+    }
+}
+
+fn invalid(text: str) -> bool = text.is_empty() or text.contains("\0");
+
+impl Library {
+    -- Only open trusted local libraries. Their constructors can run at load time.
+    pub unsafe fn open(path: str) -> !LoaderErr Self {
+        return error LoaderErr.InvalidPath while invalid(path);
+        inline if build.target.is_unix() {
+            let handle = c.DynamicLib.open(path)! {
+                _ => return error LoaderErr.OpenFailed,
+            }
+            Library { handle: handle }
+        } else {
+            error LoaderErr.UnsupportedHost
+        }
+    }
+
+    pub fn contains(*self, name: str) -> !LoaderErr bool {
+        return error LoaderErr.InvalidName while invalid(name);
+        self.handle.symbol_addr(name).is_some()
+    }
+
+    -- F must exactly match the C ABI and signature of the named export.
+    pub unsafe fn optional(*self, name: str, comptime F: Type) -> &self !LoaderErr ?Binding<F> {
+        return error LoaderErr.InvalidName while invalid(name);
+        let function? = self.handle.weak_symbol(name, F) else { return null; }
+        Binding<F> { owner: self, function: function }
+    }
+
+    -- Same signature precondition as optional. Missing exports are errors.
+    pub unsafe fn require(*self, name: str, comptime F: Type) -> &self !LoaderErr Binding<F> {
+        let binding? = self.optional(name, F)! else { return error LoaderErr.MissingSymbol; }
+        binding
+    }
+}

@@ -101,7 +101,8 @@ comptime predicate valid_slot(index: Integer, length: Integer) {
 }
 
 pure comptime fn select_slot(index: Integer, length: Integer) -> Integer
-where requires valid_slot(index, length) {
+where requires valid_slot(index, length)
+{
     index
 }
 

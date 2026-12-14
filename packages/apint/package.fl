@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "apint",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Arbitrary-width two’s-complement bit patterns and constant arithmetic",
+    dependencies: { std: { namespace: "lang.flurry" }, num_big: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../num_big" } },
+}

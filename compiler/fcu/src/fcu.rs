@@ -630,9 +630,7 @@ fn term_has_symbolic_binder_shallow(pool: &SemanticPool, ty: TermId, depth: usiz
             .any(|a| term_has_symbolic_binder_shallow(pool, a, depth + 1)),
         semantic_pool::TermData::Pointer(i)
         | semantic_pool::TermData::Optional(i)
-        | semantic_pool::TermData::Lift(i) => {
-            term_has_symbolic_binder_shallow(pool, i, depth + 1)
-        }
+        | semantic_pool::TermData::Lift(i) => term_has_symbolic_binder_shallow(pool, i, depth + 1),
         semantic_pool::TermData::Tuple(es) => es
             .into_iter()
             .any(|e| term_has_symbolic_binder_shallow(pool, e, depth + 1)),

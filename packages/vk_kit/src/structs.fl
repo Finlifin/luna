@@ -1,37 +1,42 @@
 {-
-    Exact C-ABI (`^attrs.layout(.c)`) Vulkan 1.3+ structures for Instance/Device
-    creation, Dynamic Rendering (`VK_KHR_dynamic_rendering` core in 1.3), and
-    Synchronization2 (`VK_KHR_synchronization2` core in 1.3).
+    Exact C-ABI Vulkan 1.3+ structures for Instance/Device creation, Dynamic
+    Rendering (`VK_KHR_dynamic_rendering` core in 1.3), and Synchronization2
+    (`VK_KHR_synchronization2` core in 1.3).
+
+    Uses strong-typed `VkStructureType`, `VkImageLayout`, `VkAttachmentLoadOp`,
+    `VkAttachmentStoreOp`, `VkFlags32`/`VkFlags64` bitflags, `VkApiVersion`,
+    `VkBool32`, and nullable `std.ffi.c.ConstPtr` pointers (zero raw `usize`
+    pointer fields).
 -}
+use std.ffi.c as c;
 use types.{
-    VK_API_VERSION_1_3,
-    VK_ATTACHMENT_LOAD_OP_CLEAR,
-    VK_ATTACHMENT_STORE_OP_STORE,
-    VK_FALSE,
-    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-    VK_IMAGE_LAYOUT_UNDEFINED,
     VK_QUEUE_FAMILY_IGNORED,
-    VK_STRUCTURE_TYPE_APPLICATION_INFO,
-    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-    VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-    VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-    VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-    VK_STRUCTURE_TYPE_RENDERING_INFO,
-    VK_TRUE,
+    VkAccessFlags2,
+    VkApiVersion,
+    VkAttachmentLoadOp,
+    VkAttachmentStoreOp,
     VkBool32,
+    VkBufferCreateFlags,
+    VkBufferUsageFlags,
     VkDeviceSize,
-    VkFlags,
-    VkFlags64,
     VkImage,
+    VkImageAspectFlags,
+    VkImageLayout,
     VkImageView,
-};
+    VkInstanceCreateFlags,
+    VkPipelineStageFlags2,
+    VkRenderingFlags,
+    VkResolveMode,
+    VkSharingMode,
+    VkStructureType,
+}
 
 pub struct VkExtent2D {
     width: u32,
     height: u32,
 }
+
+derive Clone, Copy, Eq, Debug for VkExtent2D;
 
 pub struct VkExtent3D {
     width: u32,
@@ -39,15 +44,21 @@ pub struct VkExtent3D {
     depth: u32,
 }
 
+derive Clone, Copy, Eq, Debug for VkExtent3D;
+
 pub struct VkOffset2D {
     x: i32,
     y: i32,
 }
 
+derive Clone, Copy, Eq, Debug for VkOffset2D;
+
 pub struct VkRect2D {
     offset: VkOffset2D,
     extent: VkExtent2D,
 }
+
+derive Clone, Copy, Eq, Debug for VkRect2D;
 
 pub struct VkViewport {
     x: f32,
@@ -58,6 +69,8 @@ pub struct VkViewport {
     max_depth: f32,
 }
 
+derive Clone, Copy, Debug for VkViewport;
+
 pub struct VkClearColorValue {
     r: f32,
     g: f32,
@@ -65,67 +78,71 @@ pub struct VkClearColorValue {
     a: f32,
 }
 
+derive Clone, Copy, Debug for VkClearColorValue;
+
 pub struct VkImageSubresourceRange {
-    aspect_mask: VkFlags,
+    aspect_mask: VkImageAspectFlags,
     base_mip_level: u32,
     level_count: u32,
     base_array_layer: u32,
     layer_count: u32,
 }
 
+derive Clone, Copy, Eq, Debug for VkImageSubresourceRange;
+
 pub struct VkApplicationInfo {
-    s_type: u32,
-    p_next: usize,
-    p_application_name: usize,
+    s_type: VkStructureType,
+    p_next: ?c.ConstPtr<c.void>,
+    p_application_name: ?c.ConstPtr<c.c_char>,
     application_version: u32,
-    p_engine_name: usize,
+    p_engine_name: ?c.ConstPtr<c.c_char>,
     engine_version: u32,
-    api_version: u32,
+    api_version: VkApiVersion,
 }
 
 impl VkApplicationInfo {
-    pub pure fn new(app_name_cstr: usize, engine_name_cstr: usize) -> Self {
+    pub pure fn new(app_name: ?c.ConstPtr<c.c_char>, engine_name: ?c.ConstPtr<c.c_char>, .api_version: VkApiVersion = VkApiVersion.V1_3) -> Self {
         VkApplicationInfo {
-            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            p_next: 0usize,
-            p_application_name: app_name_cstr,
+            s_type: VkStructureType.application_info,
+            p_next: null,
+            p_application_name: app_name,
             application_version: 1u32,
-            p_engine_name: engine_name_cstr,
+            p_engine_name: engine_name,
             engine_version: 1u32,
-            api_version: VK_API_VERSION_1_3,
+            api_version: api_version,
         }
     }
 }
 
 pub struct VkInstanceCreateInfo {
-    s_type: u32,
-    p_next: usize,
-    flags: VkFlags,
-    p_application_info: usize,
+    s_type: VkStructureType,
+    p_next: ?c.ConstPtr<c.void>,
+    flags: VkInstanceCreateFlags,
+    p_application_info: ?c.ConstPtr<VkApplicationInfo>,
     enabled_layer_count: u32,
-    pp_enabled_layer_names: usize,
+    pp_enabled_layer_names: ?c.ConstPtr<c.ConstPtr<c.c_char>>,
     enabled_extension_count: u32,
-    pp_enabled_extension_names: usize,
+    pp_enabled_extension_names: ?c.ConstPtr<c.ConstPtr<c.c_char>>,
 }
 
 impl VkInstanceCreateInfo {
-    pub pure fn new(app_info_ptr: usize) -> Self {
+    pub pure fn new(app_info: ?c.ConstPtr<VkApplicationInfo>) -> Self {
         VkInstanceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-            p_next: 0usize,
-            flags: 0u32,
-            p_application_info: app_info_ptr,
+            s_type: VkStructureType.instance_create_info,
+            p_next: null,
+            flags: VkInstanceCreateFlags.empty(),
+            p_application_info: app_info,
             enabled_layer_count: 0u32,
-            pp_enabled_layer_names: 0usize,
+            pp_enabled_layer_names: null,
             enabled_extension_count: 0u32,
-            pp_enabled_extension_names: 0usize,
+            pp_enabled_extension_names: null,
         }
     }
 }
 
 pub struct VkPhysicalDeviceVulkan13Features {
-    s_type: u32,
-    p_next: usize,
+    s_type: VkStructureType,
+    p_next: ?c.ConstPtr<c.void>,
     robust_image_access: VkBool32,
     inline_uniform_block: VkBool32,
     descriptor_binding_inline_uniform_block_update_after_bind: VkBool32,
@@ -146,75 +163,74 @@ pub struct VkPhysicalDeviceVulkan13Features {
 impl VkPhysicalDeviceVulkan13Features {
     pub pure fn modern_defaults() -> Self {
         VkPhysicalDeviceVulkan13Features {
-            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-            p_next: 0usize,
-            robust_image_access: VK_FALSE,
-            inline_uniform_block: VK_FALSE,
-            descriptor_binding_inline_uniform_block_update_after_bind: VK_FALSE,
-            pipeline_creation_cache_control: VK_TRUE,
-            private_data: VK_FALSE,
-            shader_demote_to_helper_invocation: VK_FALSE,
-            shader_terminate_invocation: VK_FALSE,
-            subgroup_size_control: VK_FALSE,
-            compute_full_subgroups: VK_FALSE,
-            synchronization2: VK_TRUE,
-            texture_compression_astc_hdr: VK_FALSE,
-            shader_zero_initialize_workgroup_memory: VK_FALSE,
-            dynamic_rendering: VK_TRUE,
-            shader_integer_dot_product: VK_FALSE,
-            maintenance4: VK_TRUE,
+            s_type: VkStructureType.physical_device_vulkan_1_3_features,
+            p_next: null,
+            robust_image_access: VkBool32.FALSE,
+            inline_uniform_block: VkBool32.FALSE,
+            descriptor_binding_inline_uniform_block_update_after_bind: VkBool32.FALSE,
+            pipeline_creation_cache_control: VkBool32.TRUE,
+            private_data: VkBool32.FALSE,
+            shader_demote_to_helper_invocation: VkBool32.FALSE,
+            shader_terminate_invocation: VkBool32.FALSE,
+            subgroup_size_control: VkBool32.FALSE,
+            compute_full_subgroups: VkBool32.FALSE,
+            synchronization2: VkBool32.TRUE,
+            texture_compression_astc_hdr: VkBool32.FALSE,
+            shader_zero_initialize_workgroup_memory: VkBool32.FALSE,
+            dynamic_rendering: VkBool32.TRUE,
+            shader_integer_dot_product: VkBool32.FALSE,
+            maintenance4: VkBool32.TRUE,
         }
     }
 }
 
 pub struct VkBufferCreateInfo {
-    s_type: u32,
-    p_next: usize,
-    flags: VkFlags,
+    s_type: VkStructureType,
+    p_next: ?c.ConstPtr<c.void>,
+    flags: VkBufferCreateFlags,
     size: VkDeviceSize,
-    usage: VkFlags,
-    sharing_mode: u32,
+    usage: VkBufferUsageFlags,
+    sharing_mode: VkSharingMode,
     queue_family_index_count: u32,
-    p_queue_family_indices: usize,
+    p_queue_family_indices: ?c.ConstPtr<u32>,
 }
 
 impl VkBufferCreateInfo {
-    pub pure fn exclusive(size: VkDeviceSize, usage: VkFlags) -> Self {
+    pub pure fn exclusive(size: VkDeviceSize, usage: VkBufferUsageFlags) -> Self {
         VkBufferCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            p_next: 0usize,
-            flags: 0u32,
+            s_type: VkStructureType.buffer_create_info,
+            p_next: null,
+            flags: VkBufferCreateFlags.empty(),
             size: size,
             usage: usage,
-            sharing_mode: 0u32,
+            sharing_mode: VkSharingMode.exclusive,
             queue_family_index_count: 0u32,
-            p_queue_family_indices: 0usize,
+            p_queue_family_indices: null,
         }
     }
 }
 
 pub struct VkMemoryBarrier2 {
-    s_type: u32,
-    p_next: usize,
-    src_stage_mask: VkFlags64,
-    src_access_mask: VkFlags64,
-    dst_stage_mask: VkFlags64,
-    dst_access_mask: VkFlags64,
+    s_type: VkStructureType,
+    p_next: ?c.ConstPtr<c.void>,
+    src_stage_mask: VkPipelineStageFlags2,
+    src_access_mask: VkAccessFlags2,
+    dst_stage_mask: VkPipelineStageFlags2,
+    dst_access_mask: VkAccessFlags2,
 }
 
-derive Clone, Copy for VkMemoryBarrier2;
+derive Clone, Copy, Eq, Debug for VkMemoryBarrier2;
 
 impl VkMemoryBarrier2 {
     pub pure fn new(
-        src_stage: VkFlags64,
-        src_access: VkFlags64,
-        dst_stage: VkFlags64,
-        dst_access: VkFlags64,
-    ) -> Self
-    {
+        src_stage: VkPipelineStageFlags2,
+        src_access: VkAccessFlags2,
+        dst_stage: VkPipelineStageFlags2,
+        dst_access: VkAccessFlags2,
+    ) -> Self {
         VkMemoryBarrier2 {
-            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            p_next: 0usize,
+            s_type: VkStructureType.memory_barrier_2,
+            p_next: null,
             src_stage_mask: src_stage,
             src_access_mask: src_access,
             dst_stage_mask: dst_stage,
@@ -224,14 +240,14 @@ impl VkMemoryBarrier2 {
 }
 
 pub struct VkImageMemoryBarrier2 {
-    s_type: u32,
-    p_next: usize,
-    src_stage_mask: VkFlags64,
-    src_access_mask: VkFlags64,
-    dst_stage_mask: VkFlags64,
-    dst_access_mask: VkFlags64,
-    old_layout: u32,
-    new_layout: u32,
+    s_type: VkStructureType,
+    p_next: ?c.ConstPtr<c.void>,
+    src_stage_mask: VkPipelineStageFlags2,
+    src_access_mask: VkAccessFlags2,
+    dst_stage_mask: VkPipelineStageFlags2,
+    dst_access_mask: VkAccessFlags2,
+    old_layout: VkImageLayout,
+    new_layout: VkImageLayout,
     src_queue_family_index: u32,
     dst_queue_family_index: u32,
     image: VkImage,
@@ -241,17 +257,17 @@ pub struct VkImageMemoryBarrier2 {
 impl VkImageMemoryBarrier2 {
     pub pure fn transition(
         image: VkImage,
-        src_stage: VkFlags64,
-        src_access: VkFlags64,
-        dst_stage: VkFlags64,
-        dst_access: VkFlags64,
-        old_layout: u32,
-        new_layout: u32,
-    ) -> Self
-    {
+        src_stage: VkPipelineStageFlags2,
+        src_access: VkAccessFlags2,
+        dst_stage: VkPipelineStageFlags2,
+        dst_access: VkAccessFlags2,
+        old_layout: VkImageLayout,
+        new_layout: VkImageLayout,
+        .aspect: VkImageAspectFlags = VkImageAspectFlags.COLOR,
+    ) -> Self {
         VkImageMemoryBarrier2 {
-            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-            p_next: 0usize,
+            s_type: VkStructureType.image_memory_barrier_2,
+            p_next: null,
             src_stage_mask: src_stage,
             src_access_mask: src_access,
             dst_stage_mask: dst_stage,
@@ -262,7 +278,7 @@ impl VkImageMemoryBarrier2 {
             dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
             image: image,
             subresource_range: VkImageSubresourceRange {
-                aspect_mask: 1u32,
+                aspect_mask: aspect,
                 base_mip_level: 0u32,
                 level_count: 1u32,
                 base_array_layer: 0u32,
@@ -273,61 +289,61 @@ impl VkImageMemoryBarrier2 {
 }
 
 pub struct VkRenderingAttachmentInfo {
-    s_type: u32,
-    p_next: usize,
+    s_type: VkStructureType,
+    p_next: ?c.ConstPtr<c.void>,
     image_view: VkImageView,
-    image_layout: u32,
-    resolve_mode: u32,
+    image_layout: VkImageLayout,
+    resolve_mode: VkResolveMode,
     resolve_image_view: VkImageView,
-    resolve_image_layout: u32,
-    load_op: u32,
-    store_op: u32,
+    resolve_image_layout: VkImageLayout,
+    load_op: VkAttachmentLoadOp,
+    store_op: VkAttachmentStoreOp,
     clear_value: VkClearColorValue,
 }
 
 impl VkRenderingAttachmentInfo {
     pub pure fn color_clear(view: VkImageView, clear: VkClearColorValue) -> Self {
         VkRenderingAttachmentInfo {
-            s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            p_next: 0usize,
+            s_type: VkStructureType.rendering_attachment_info,
+            p_next: null,
             image_view: view,
-            image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            resolve_mode: 0u32,
-            resolve_image_view: VkImageView { raw: 0u64 },
-            resolve_image_layout: VK_IMAGE_LAYOUT_UNDEFINED,
-            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
-            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            image_layout: VkImageLayout.color_attachment_optimal,
+            resolve_mode: VkResolveMode.none,
+            resolve_image_view: VkImageView.null_handle(),
+            resolve_image_layout: VkImageLayout.undefined_layout,
+            load_op: VkAttachmentLoadOp.clear,
+            store_op: VkAttachmentStoreOp.store,
             clear_value: clear,
         }
     }
 }
 
 pub struct VkRenderingInfo {
-    s_type: u32,
-    p_next: usize,
-    flags: VkFlags,
+    s_type: VkStructureType,
+    p_next: ?c.ConstPtr<c.void>,
+    flags: VkRenderingFlags,
     render_area: VkRect2D,
     layer_count: u32,
     view_mask: u32,
     color_attachment_count: u32,
-    p_color_attachments: usize,
-    p_depth_attachment: usize,
-    p_stencil_attachment: usize,
+    p_color_attachments: ?c.ConstPtr<VkRenderingAttachmentInfo>,
+    p_depth_attachment: ?c.ConstPtr<VkRenderingAttachmentInfo>,
+    p_stencil_attachment: ?c.ConstPtr<VkRenderingAttachmentInfo>,
 }
 
 impl VkRenderingInfo {
-    pub pure fn single_color(area: VkRect2D, attachment_ptr: usize) -> Self {
+    pub pure fn single_color(area: VkRect2D, color_attachment: ?c.ConstPtr<VkRenderingAttachmentInfo>) -> Self {
         VkRenderingInfo {
-            s_type: VK_STRUCTURE_TYPE_RENDERING_INFO,
-            p_next: 0usize,
-            flags: 0u32,
+            s_type: VkStructureType.rendering_info,
+            p_next: null,
+            flags: VkRenderingFlags.empty(),
             render_area: area,
             layer_count: 1u32,
             view_mask: 0u32,
-            color_attachment_count: 1u32,
-            p_color_attachments: attachment_ptr,
-            p_depth_attachment: 0usize,
-            p_stencil_attachment: 0usize,
+            color_attachment_count: if color_attachment matches null { 0u32 } else { 1u32 },
+            p_color_attachments: color_attachment,
+            p_depth_attachment: null,
+            p_stencil_attachment: null,
         }
     }
 }

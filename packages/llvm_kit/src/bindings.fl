@@ -1,0 +1,316 @@
+use dynlib.{Binding, Library}
+use ir.LlvmErr;
+use std.ffi.c;
+
+pub typealias Handle = c.Ptr<c.void>;
+pub typealias MessagePtr = c.Ptr<u8>;
+
+typealias LLVMContextCreateFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> Handle;
+typealias LLVMContextDisposeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> void;
+typealias LLVMModuleCreateWithNameInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(*u8, Handle) -> Handle;
+typealias LLVMCloneModuleFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMDisposeModuleFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> void;
+typealias LLVMIntTypeInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> Handle;
+typealias LLVMFunctionTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *Handle, u32, i32) -> Handle;
+typealias LLVMGetNamedFunctionFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8) -> ?Handle;
+typealias LLVMAddFunctionFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, *u8, Handle) -> Handle;
+typealias LLVMGetParamFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u32) -> Handle;
+typealias LLVMAppendBasicBlockInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *u8) -> Handle;
+typealias LLVMGetFirstBasicBlockFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMGetBasicBlockTerminatorFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> ?Handle;
+typealias LLVMCreateBuilderInContextFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMDisposeBuilderFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> void;
+typealias LLVMPositionBuilderAtEndFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> void;
+typealias LLVMConstIntFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u64, i32) -> Handle;
+typealias LLVMBuildAddFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildSubFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildMulFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildRetFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> Handle;
+typealias LLVMVerifyModuleFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i32, *?MessagePtr) -> i32;
+typealias LLVMPrintModuleToStringFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> MessagePtr;
+typealias LLVMDisposeMessageFn =
+    ^attrs.abi(.c)
+    unsafe fn(MessagePtr) -> void;
+typealias LLVMInitializeX86TargetInfoFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> void;
+typealias LLVMInitializeX86TargetFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> void;
+typealias LLVMInitializeX86TargetMCFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> void;
+typealias LLVMInitializeX86AsmPrinterFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> void;
+typealias LLVMGetDefaultTargetTripleFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> MessagePtr;
+typealias LLVMGetTargetFromTripleFn =
+    ^attrs.abi(.c)
+    unsafe fn(c.ConstPtr<u8>, *?Handle, *?MessagePtr) -> i32;
+typealias LLVMCreateTargetMachineFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, c.ConstPtr<u8>, *u8, *u8, i32, i32, i32) -> ?Handle;
+typealias LLVMDisposeTargetMachineFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> void;
+typealias LLVMSetTargetFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, c.ConstPtr<u8>) -> void;
+typealias LLVMCreateTargetDataLayoutFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> Handle;
+typealias LLVMDisposeTargetDataFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> void;
+typealias LLVMSetModuleDataLayoutFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> void;
+typealias LLVMTargetMachineEmitToMemoryBufferFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, i32, *?MessagePtr, *?Handle) -> i32;
+typealias LLVMGetBufferStartFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> *u8;
+typealias LLVMGetBufferSizeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> usize;
+typealias LLVMDisposeMemoryBufferFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle) -> void;
+
+-- Raw LLVM-C functions borrow the same dynamic library throughout.
+pub struct Llvm {
+    owner: *Library,
+    LLVMContextCreate: Binding<LLVMContextCreateFn>,
+    LLVMContextDispose: Binding<LLVMContextDisposeFn>,
+    LLVMModuleCreateWithNameInContext: Binding<LLVMModuleCreateWithNameInContextFn>,
+    LLVMCloneModule: Binding<LLVMCloneModuleFn>,
+    LLVMDisposeModule: Binding<LLVMDisposeModuleFn>,
+    LLVMIntTypeInContext: Binding<LLVMIntTypeInContextFn>,
+    LLVMFunctionType: Binding<LLVMFunctionTypeFn>,
+    LLVMGetNamedFunction: Binding<LLVMGetNamedFunctionFn>,
+    LLVMAddFunction: Binding<LLVMAddFunctionFn>,
+    LLVMGetParam: Binding<LLVMGetParamFn>,
+    LLVMAppendBasicBlockInContext: Binding<LLVMAppendBasicBlockInContextFn>,
+    LLVMGetFirstBasicBlock: Binding<LLVMGetFirstBasicBlockFn>,
+    LLVMGetBasicBlockTerminator: Binding<LLVMGetBasicBlockTerminatorFn>,
+    LLVMCreateBuilderInContext: Binding<LLVMCreateBuilderInContextFn>,
+    LLVMDisposeBuilder: Binding<LLVMDisposeBuilderFn>,
+    LLVMPositionBuilderAtEnd: Binding<LLVMPositionBuilderAtEndFn>,
+    LLVMConstInt: Binding<LLVMConstIntFn>,
+    LLVMBuildAdd: Binding<LLVMBuildAddFn>,
+    LLVMBuildSub: Binding<LLVMBuildSubFn>,
+    LLVMBuildMul: Binding<LLVMBuildMulFn>,
+    LLVMBuildRet: Binding<LLVMBuildRetFn>,
+    LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
+    LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
+    LLVMDisposeMessage: Binding<LLVMDisposeMessageFn>,
+    LLVMInitializeX86TargetInfo: Binding<LLVMInitializeX86TargetInfoFn>,
+    LLVMInitializeX86Target: Binding<LLVMInitializeX86TargetFn>,
+    LLVMInitializeX86TargetMC: Binding<LLVMInitializeX86TargetMCFn>,
+    LLVMInitializeX86AsmPrinter: Binding<LLVMInitializeX86AsmPrinterFn>,
+    LLVMGetDefaultTargetTriple: Binding<LLVMGetDefaultTargetTripleFn>,
+    LLVMGetTargetFromTriple: Binding<LLVMGetTargetFromTripleFn>,
+    LLVMCreateTargetMachine: Binding<LLVMCreateTargetMachineFn>,
+    LLVMDisposeTargetMachine: Binding<LLVMDisposeTargetMachineFn>,
+    LLVMSetTarget: Binding<LLVMSetTargetFn>,
+    LLVMCreateTargetDataLayout: Binding<LLVMCreateTargetDataLayoutFn>,
+    LLVMDisposeTargetData: Binding<LLVMDisposeTargetDataFn>,
+    LLVMSetModuleDataLayout: Binding<LLVMSetModuleDataLayoutFn>,
+    LLVMTargetMachineEmitToMemoryBuffer: Binding<LLVMTargetMachineEmitToMemoryBufferFn>,
+    LLVMGetBufferStart: Binding<LLVMGetBufferStartFn>,
+    LLVMGetBufferSize: Binding<LLVMGetBufferSizeFn>,
+    LLVMDisposeMemoryBuffer: Binding<LLVMDisposeMemoryBufferFn>,
+}
+
+impl AsCell for Llvm {
+    spec fn as_cell(self) -> builtin.MemoryView = self.owner;
+}
+
+impl Llvm {
+    pub fn system_library() -> !LlvmErr Library {
+        inline if build.target.is_linux() {
+            -- Use only in an environment with a trusted system library search path.
+            unsafe { Library.open("libLLVM.so") }! {
+                _ => return error LlvmErr.Library,
+            }
+        } else {
+            error LlvmErr.Unsupported
+        }
+    }
+
+    -- The library must be a trusted implementation of the indicated LLVM-C ABI.
+    pub unsafe fn load(lib: *Library) -> &lib !LlvmErr Self {
+        Llvm {
+            owner: lib,
+            LLVMContextCreate: lib.require("LLVMContextCreate", LLVMContextCreateFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMContextDispose: lib.require("LLVMContextDispose", LLVMContextDisposeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMModuleCreateWithNameInContext: lib.require("LLVMModuleCreateWithNameInContext", LLVMModuleCreateWithNameInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMCloneModule: lib.require("LLVMCloneModule", LLVMCloneModuleFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDisposeModule: lib.require("LLVMDisposeModule", LLVMDisposeModuleFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMIntTypeInContext: lib.require("LLVMIntTypeInContext", LLVMIntTypeInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMFunctionType: lib.require("LLVMFunctionType", LLVMFunctionTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetNamedFunction: lib.require("LLVMGetNamedFunction", LLVMGetNamedFunctionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMAddFunction: lib.require("LLVMAddFunction", LLVMAddFunctionFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetParam: lib.require("LLVMGetParam", LLVMGetParamFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMAppendBasicBlockInContext: lib.require("LLVMAppendBasicBlockInContext", LLVMAppendBasicBlockInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetFirstBasicBlock: lib.require("LLVMGetFirstBasicBlock", LLVMGetFirstBasicBlockFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetBasicBlockTerminator: lib.require("LLVMGetBasicBlockTerminator", LLVMGetBasicBlockTerminatorFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMCreateBuilderInContext: lib.require("LLVMCreateBuilderInContext", LLVMCreateBuilderInContextFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDisposeBuilder: lib.require("LLVMDisposeBuilder", LLVMDisposeBuilderFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMPositionBuilderAtEnd: lib.require("LLVMPositionBuilderAtEnd", LLVMPositionBuilderAtEndFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMConstInt: lib.require("LLVMConstInt", LLVMConstIntFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildAdd: lib.require("LLVMBuildAdd", LLVMBuildAddFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildSub: lib.require("LLVMBuildSub", LLVMBuildSubFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildMul: lib.require("LLVMBuildMul", LLVMBuildMulFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildRet: lib.require("LLVMBuildRet", LLVMBuildRetFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMVerifyModule: lib.require("LLVMVerifyModule", LLVMVerifyModuleFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMPrintModuleToString: lib.require("LLVMPrintModuleToString", LLVMPrintModuleToStringFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDisposeMessage: lib.require("LLVMDisposeMessage", LLVMDisposeMessageFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMInitializeX86TargetInfo: lib.require("LLVMInitializeX86TargetInfo", LLVMInitializeX86TargetInfoFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMInitializeX86Target: lib.require("LLVMInitializeX86Target", LLVMInitializeX86TargetFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMInitializeX86TargetMC: lib.require("LLVMInitializeX86TargetMC", LLVMInitializeX86TargetMCFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMInitializeX86AsmPrinter: lib.require("LLVMInitializeX86AsmPrinter", LLVMInitializeX86AsmPrinterFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetDefaultTargetTriple: lib.require("LLVMGetDefaultTargetTriple", LLVMGetDefaultTargetTripleFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetTargetFromTriple: lib.require("LLVMGetTargetFromTriple", LLVMGetTargetFromTripleFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMCreateTargetMachine: lib.require("LLVMCreateTargetMachine", LLVMCreateTargetMachineFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDisposeTargetMachine: lib.require("LLVMDisposeTargetMachine", LLVMDisposeTargetMachineFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetTarget: lib.require("LLVMSetTarget", LLVMSetTargetFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMCreateTargetDataLayout: lib.require("LLVMCreateTargetDataLayout", LLVMCreateTargetDataLayoutFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDisposeTargetData: lib.require("LLVMDisposeTargetData", LLVMDisposeTargetDataFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMSetModuleDataLayout: lib.require("LLVMSetModuleDataLayout", LLVMSetModuleDataLayoutFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMTargetMachineEmitToMemoryBuffer: lib.require("LLVMTargetMachineEmitToMemoryBuffer", LLVMTargetMachineEmitToMemoryBufferFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetBufferStart: lib.require("LLVMGetBufferStart", LLVMGetBufferStartFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetBufferSize: lib.require("LLVMGetBufferSize", LLVMGetBufferSizeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDisposeMemoryBuffer: lib.require("LLVMDisposeMemoryBuffer", LLVMDisposeMemoryBufferFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+        }
+    }
+}

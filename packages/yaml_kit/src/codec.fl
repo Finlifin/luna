@@ -3,7 +3,7 @@ use config.{ConfigErr, ConfigLoad}
 use dom.YamlDoc;
 use emitter.{IndentedWriter, emit_yaml_doc_writer, emit_yaml_node, write_yaml_f64, write_yaml_scalar_str, write_yaml_spaces}
 use errors.{alloc_err_to_deserialize_err, deliver_domain_alloc, yaml_err_to_config_err, yaml_err_to_deserialize_err}
-use grammar.{BYTE_LF, BYTE_SPACE}
+use grammar.YamlByte;
 use parser.{parse_yaml_alloc, parse_yaml_slice_alloc}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
@@ -459,7 +459,7 @@ where
         let pad = level.wrapping_mul(indent_step);
         for i in 0usize..len {
             if i > 0usize {
-                out.write_byte(BYTE_LF)!;
+                out.write_byte(YamlByte.nl.lf.as(u8))!;
                 write_yaml_spaces(out, pad)!;
             } else if not inline_first {
                 write_yaml_spaces(out, pad)!;
@@ -467,10 +467,10 @@ where
             let elem? = self.get_ref(i) else { break; }
             out.write_str("-")!;
             if elem.is_yaml_block() {
-                out.write_byte(BYTE_LF)!;
+                out.write_byte(YamlByte.nl.lf.as(u8))!;
                 elem.encode_yaml(out, indent_step, level + 1usize, false, depth + 1usize, max_depth)!;
             } else {
-                out.write_byte(BYTE_SPACE)!;
+                out.write_byte(YamlByte.space.as(u8))!;
                 elem.encode_yaml(out, indent_step, level + 1usize, true, depth + 1usize, max_depth)!;
             }
         }

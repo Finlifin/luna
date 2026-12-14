@@ -1,0 +1,222 @@
+use intern_kit.{Idx, Interner}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub enum QueryErr {
+    Cycle,
+    NoActiveQuery,
+    Busy,
+}
+
+derive Clone, Copy, Eq, Debug for QueryErr;
+
+struct Query where K, V, A :- Allocator, quote allocator: lift *A {
+    value: ?V,
+    active: ?usize,
+    deps: Vec<Idx<K>, .A = A, .allocator = allocator>,
+    users: Vec<Idx<K>, .A = A, .allocator = allocator>,
+}
+
+impl Query<K, V, A, alloc> where K, V, A :- Allocator, quote alloc: lift *A {
+    pure fn empty() -> Self {
+        Self { value: null, active: null, deps: Vec<Idx<K>, .A = A, .allocator = alloc>.new(), users: Vec<Idx<K>, .A = A, .allocator = alloc>.new() }
+    }
+
+    fn forget_user(*self, id: Idx<K>) {
+        for i in 0usize..self.users.len() {
+            if self.users[i].* == id {
+                let _ = self.users.swap_remove(i);
+                return;
+            }
+        }
+    }
+}
+
+pub struct Database
+where
+    K :- Eq + Hash,
+    V,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    keys: Interner<K, .A = A, .allocator = allocator>,
+    rows: Vec<Query<K, V, A, allocator>, .A = A, .allocator = allocator>,
+    stack: Vec<Idx<K>, .A = A, .allocator = allocator>,
+    cycle: ?usize,
+}
+
+impl Database<K, V, .A = A, .allocator = alloc>
+where
+    K :- Copy + Eq + Hash,
+    V :- Copy,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self {
+            keys: Interner<K, .A = A, .allocator = alloc>.new(),
+            rows: Vec<Query<K, V, A, alloc>, .A = A, .allocator = alloc>.new(),
+            stack: Vec<Idx<K>, .A = A, .allocator = alloc>.new(),
+            cycle: null,
+        }
+    }
+
+    pub fn depth(*self) -> usize = self.stack.len();
+
+    pub fn current(*self) -> ?K {
+        let id? = self.stack.last() else { return null; }
+        self.keys.resolve(id)
+    }
+
+    fn row(*self, id: Idx<K>) -> &self.rows.buffer() *Query<K, V, A, alloc> = self.rows.get_ref(id.index()).unwrap();
+
+    pub fn dependency_count(*self, key: K) -> usize {
+        let id? = self.keys.lookup(key.ref) else { return 0usize; }
+        self.row(id).deps.len()
+    }
+
+    pub fn dependency(*self, key: K, index: usize) -> ?K {
+        let id? = self.keys.lookup(key.ref) else { return null; }
+        let dep? = self.row(id).deps.get(index) else { return null; }
+        self.keys.resolve(dep)
+    }
+
+    -- The closed cycle is a suffix of the suspended call stack plus its
+    -- first key. Reporting requires no allocation, even on an exhausted arena.
+    pub fn cycle_len(*self) -> usize {
+        let start? = self.cycle.* else { return 0usize; }
+        self.depth() - start + 1usize
+    }
+
+    pub fn cycle_key(*self, i: usize) -> ?K {
+        let start? = self.cycle.* else { return null; }
+        return null while i >= self.cycle_len();
+        let index = if start + i == self.depth() { start } else { start + i }
+        self.keys.resolve(self.stack[index].*)
+    }
+
+    fn check_cycle(*self, key: K) -> !QueryErr ?Idx<K> {
+        self.cycle.* = null;
+        let id? = self.keys.lookup(key.ref) else { return null; }
+        if self.row(id).active.* is start? do {
+            self.cycle.* = start;
+            return error QueryErr.Cycle;
+        }
+        id
+    }
+
+    fn connect(*self, user: Idx<K>, dep: Idx<K>) -> !AllocErr void {
+        return while self.row(user).deps.contains(dep);
+
+        -- Reserve both ends before publishing either edge.
+        self.row(user).deps.try_reserve(1usize)!;
+        self.row(dep).users.try_reserve(1usize)!;
+        self.row(user).deps.try_push(dep)!;
+        self.row(dep).users.try_push(user)
+    }
+
+    fn begin(*self, key: K, known: ?Idx<K>) -> !AllocErr ?V {
+        let id = known match {
+            index? => index,
+            null => {
+                self.rows.try_reserve(1usize)!;
+                let index = self.keys.try_intern(key)!;
+                self.rows.try_push(Query<K, V, A, alloc>.empty())!;
+                index
+            },
+        }
+        if self.row(id).value.* is hit? do {
+            if self.stack.last() is parent? do {
+                self.connect(parent, id)!;
+            }
+            return hit;
+        }
+        let depth = self.depth();
+        self.stack.try_push(id)!;
+        self.row(id).active.* = depth;
+        null
+    }
+
+    pub fn try_request(*self, key: K) -> ![AllocErr, QueryErr] ?V {
+        let known = self.check_cycle(key)!;
+        self.begin(key, known)
+    }
+
+    pub fn request(*self, key: K) -> !DecideAllocErr(alloc) !QueryErr ?V {
+        let known = self.check_cycle(key)!;
+        deliver_alloc<alloc>(self.begin(key, known))
+    }
+
+    fn publish(*self, id: Idx<K>, value: V) -> !AllocErr void {
+        if self.depth() > 1usize {
+            self.connect(self.stack[self.depth() - 2usize].*, id)!;
+        }
+        self.row(id).value.* = value;
+        self.row(id).active.* = null;
+        self.cycle.* = null;
+        let _ = self.stack.pop();
+    }
+
+    pub fn try_finish(*self, value: V) -> ![AllocErr, QueryErr] void {
+        let id? = self.stack.last() else { return error QueryErr.NoActiveQuery; }
+        self.publish(id, value)
+    }
+
+    pub fn finish(*self, value: V) -> !DecideAllocErr(alloc) !QueryErr void {
+        let id? = self.stack.last() else { return error QueryErr.NoActiveQuery; }
+        deliver_alloc<alloc>(self.publish(id, value))
+    }
+
+    fn detach(*self, id: Idx<K>) {
+        while self.row(id).deps.pop() is dep? do {
+            self.row(dep).forget_user(id);
+        }
+    }
+
+    pub fn cancel(*self) -> !QueryErr void {
+        let id? = self.stack.pop() else { return error QueryErr.NoActiveQuery; }
+        self.cycle.* = null;
+        self.row(id).active.* = null;
+        self.detach(id);
+    }
+
+    pub fn cancel_all(*self) {
+        while not self.stack.is_empty() {
+            self.cancel().unwrap();
+        }
+    }
+
+    fn evict(*self, key: K) -> !AllocErr usize {
+        let start? = self.keys.lookup(key.ref) else { return 0usize; }
+        return 0usize while self.row(start).value.*.is_none();
+
+        -- Preallocate the complete worklist before the first invalidation.
+        -- Clearing each value on enqueue deduplicates diamonds.
+        var work = Vec<Idx<K>, .A = A, .allocator = alloc>.try_with_capacity(self.rows.len())!;
+        work.try_push(start)!;
+        self.row(start).value.* = null;
+        var head = 0usize;
+        while head < work.len() {
+            let id = work[head].*;
+            head += 1usize;
+            while self.row(id).users.pop() is user? do {
+                continue while self.row(user).value.*.is_none();
+                self.row(user).value.* = null;
+                work.try_push(user)!;
+            }
+            self.detach(id);
+        }
+        head
+    }
+
+    pub fn try_invalidate(*self, key: K) -> ![AllocErr, QueryErr] usize {
+        return error QueryErr.Busy while self.depth() != 0usize;
+        self.evict(key)
+    }
+
+    pub fn invalidate(*self, key: K) -> !DecideAllocErr(alloc) !QueryErr usize {
+        return error QueryErr.Busy while self.depth() != 0usize;
+        deliver_alloc<alloc>(self.evict(key))
+    }
+}

@@ -58,7 +58,7 @@
         bounded + 1u32
     }
                                       │
-                                      ▼ 编译期必定展开接入 (NIR Quote Expansion)
+                                      ▼ 编译期必定展开接入 (Elaboration Quote Expansion)
   ┌─────────────────────────────────────────────────────────────────────────┐
   │ fn caller(x: u32) -> u32 {                                              │
   │     let bounded = ┌─ [clamp 的逻辑完成边界 (Logical Boundary)] ───────┐ │

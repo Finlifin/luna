@@ -205,18 +205,17 @@ test {
 
 更进一步：在很多跨模块协议或编译期配置中，我们既希望有一个类型安全的名义枚举 `enum WireMessage`，又希望它在底层的编码直接对应到一组特定的 `Symbol`（例如底层线缆符号叫 `.wire_ready`、`.wire_waiting`，而在高层业务代码里我们想叫它 `.ready`、`.waiting`）。
 
-还记得第一篇里的 `.base_type` 和 `.discrete_tag true` 吗？
-在 Flurry 中，**`Symbol` 也可以作为 `enum` 的 `.base_type`。**
+还记得第一篇里的 `^attrs.layout.base_type(...)` 和 `^attrs.layout.discrete_tag` 吗？
+在 Flurry 中，**`Symbol` 也可以作为 `enum` 的 `^attrs.layout.base_type(...)`。**
 
 ```flurry
 use std.prelude.*;
 
 comptime fn ready_code() -> Symbol { .wire_ready }
 
+^attrs.layout.base_type(Symbol)
+^attrs.layout.discrete_tag
 enum WireMessage {
-    .base_type Symbol,
-    .discrete_tag true,
-
     -- 可以用编译期函数计算的 Symbol 表达式编码：
     ready = ready_code(),
     -- 也可以用单个常量 Symbol 模式编码：
@@ -251,7 +250,7 @@ test {
   │ 变体身份: WireMessage.ready             │ ──► m'tag_name ──► "ready" (声明名称!)
   │ 匹配写法: .ready => ...                 │
   └────────────────────┬────────────────────┘
-                       │ (.base_type Symbol + .discrete_tag true)
+                       │ (^attrs.layout.base_type(Symbol ) + ^attrs.layout.discrete_tag)
                        ▼
   底层编码视角 (Representation Domain: Symbol)
   ┌─────────────────────────────────────────┐
@@ -259,19 +258,19 @@ test {
   └─────────────────────────────────────────┘
 ```
 
-而且，因为 `.discrete_tag true` 要求变体之间靠底层编码区分，如果你在定义 `WireMessage` 时一不小心让两个变体指向了同一个底层 `Symbol`：
+而且，因为 `^attrs.layout.discrete_tag` 要求变体之间靠底层编码区分，如果你在定义 `WireMessage` 时一不小心让两个变体指向了同一个底层 `Symbol`：
 
 ```flurry
 -- ❌ 编译期直接报错！
+^attrs.layout.base_type(Symbol)
+^attrs.layout.discrete_tag
 enum BadWireMessage {
-    .base_type Symbol,
-    .discrete_tag true,
     ready = .wire_same,
     closed = .wire_same, -- 与 ready 的 Symbol 编码冲突！
 }
 ```
 
-编译器会在定义检查阶段立刻报错，明确指出冲突的变体名与重复的 `Symbol`。同时，因为 `Symbol` 没有隐含的整数位宽，对 `.base_type Symbol` 的枚举**不能同时指定 `.width`，也不能附加变体载荷**——语义边界干净透明。
+编译器会在定义检查阶段立刻报错，明确指出冲突的变体名与重复的 `Symbol`。同时，因为 `Symbol` 没有隐含的整数位宽，对 `^attrs.layout.base_type(Symbol)` 的枚举**不能同时指定 `^attrs.layout.width(...)`，也不能附加变体载荷**——语义边界干净透明。
 
 ---
 
@@ -284,7 +283,7 @@ enum BadWireMessage {
 | **三种基础变体** | `quit` / `repeat(u32)` / `move_to { x: i32, y: i32 }` | 统一支持无载荷、位置载荷与命名字段载荷；在明确目标类型上下文下支持 `.variant` 简写 |
 | **层次化分组变体** | `network.{ connected, received(Byte), nested.{stalled} }` | 在同一 `enum` 内组织变体树；模式 `.network` 自动覆盖整棵子树的全部后代叶变体；分组名本身并非值或独立类型 |
 | **`'tag_name` 视图** | `val'tag_name` | 取得叶变体的声明路径名字符串（如 `"network.ready"`）或 `Symbol` 的名字；不转移枚举载荷所有权 |
-| **`Symbol` 编码枚举** | `.base_type Symbol` + `.discrete_tag true` | 用编译期 `Symbol` 表达式或常量模式直接编码变体，编译期强制检查 `Symbol` 编码互斥 |
+| **`Symbol` 编码枚举** | `^attrs.layout.base_type(Symbol)` + `^attrs.layout.discrete_tag` | 用编译期 `Symbol` 表达式或常量模式直接编码变体，编译期强制检查 `Symbol` 编码互斥 |
 
 ---
 
@@ -301,6 +300,6 @@ enum BadWireMessage {
 
 - 三个寄存器编号 `rs2`、`rs1`、`rd` 被夹在中间当三明治；
 - 决定它是 `ADD` 还是 `SUB` 的固定位，却分散在最高位的 `funct7`、中间的 `funct3` 和最低位的 `opcode` 三处。
-- 如果我们用 `.base_type u32` 定义 `enum ArithmeticInstruction`，编译器难不成要遍历 $2^{32} = 4294967296$ 个整数，才能证明 `add` 和 `sub` 不会撞车（互斥性）吗？
+- 如果我们用 `^attrs.layout.base_type(u32)` 定义 `enum ArithmeticInstruction`，编译器难不成要遍历 $2^{32} = 4294967296$ 个整数，才能证明 `add` 和 `sub` 不会撞车（互斥性）吗？
 
 在下一篇 **《Flurry 演进手记 (014)：手写 RISC-V 指令解码器——32 位定宽 `enum` 的互斥性与覆盖性证明》** 中，我们将亲手用两行位向量模式定义出零开销的 RISC-V 指令枚举，并揭秘编译器内部一招制敌的位掩码异或证明公式。

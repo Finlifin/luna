@@ -1,0 +1,118 @@
+use std.ffi.c;
+use std.fs.File;
+use std.os.linux;
+use std.prelude.*;
+use view.ReadView;
+
+pub enum MapErr {
+    Unsupported,
+    Empty,
+    Unaligned,
+    OutsideFile,
+    Metadata,
+    MapFailed,
+    ReadOnly,
+    FlushFailed,
+    NotShared,
+}
+
+derive Clone, Copy, Eq, Debug for MapErr;
+
+pub enum Access {
+    read_only,
+    shared_write,
+    private_copy,
+}
+
+derive Clone, Copy, Eq, Debug for Access;
+
+^attrs.abi(.c)
+fn msync(addr: *u8, len: usize, flags: i32) -> i32;
+
+const MS_SYNC: i32 = 4;
+
+pub struct Mapping {
+    base: c.ConstPtr<u8>,
+    count: usize,
+    access: Access,
+}
+
+impl Drop for Mapping {
+    fn drop(*self) {
+        -- The affine owner always describes one complete live mapping.
+        -- Drop has no error channel. Writeback errors are reported by flush.
+        let _ = unsafe { linux.munmap(self.base.*.addr(), self.count.*) }
+    }
+}
+
+impl Mapping {
+    pub spec fn buffer(*self) -> builtin.MemoryView = builtin.ptr_from_addr<u8>(self.base.*.addr())'refcell(0usize..self.count.*);
+
+    fn create(fd: i32, offset: i64, length: usize, access: Access, flags: i32) -> !MapErr Self {
+        return error MapErr.Empty while length == 0usize;
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            let prot = if access matches .read_only { linux.PROT_READ } else { builtin.math.bit_or(linux.PROT_READ, linux.PROT_WRITE) }
+
+            -- Non-fixed kernel-selected address, with bounded file range or anonymous pages.
+            let addr = unsafe { linux.mmap(0usize, length, prot, flags, fd, offset) }
+            return error MapErr.MapFailed while linux.is_syscall_err(addr);
+            if addr == 0i64 {
+                -- Slice requires non-null storage. Release an unusable mapping.
+                let _ = unsafe { linux.munmap(0usize, length) }
+                return error MapErr.MapFailed;
+            }
+
+            -- mmap returned a live region of exactly the requested visible length.
+            let base = unsafe { c.ConstPtr<u8>.from_raw_unchecked(addr.as(usize)) }
+            Mapping { base: base, count: length, access: access }
+        } else {
+            error MapErr.Unsupported
+        }
+    }
+
+    pub fn anonymous(length: usize) -> !MapErr Self {
+        Self.create(-1i32, 0i64, length, .private_copy, builtin.math.bit_or(linux.MAP_PRIVATE, linux.MAP_ANONYMOUS))
+    }
+
+    -- Caller must prevent truncation and conflicting external writes while mapped.
+    pub unsafe fn file(file: *File, offset: u64, length: usize, .access: Access = .read_only) -> !MapErr Self {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            return error MapErr.Empty while length == 0usize;
+            return error MapErr.Unaligned while offset % std.mem.OS_PAGE_SIZE.as(u64) != 0u64;
+            let stat = file.stat_raw()! {
+                _ => return error MapErr.Metadata,
+            }
+            let end? = offset.checked_add(length.as(u64)) else { return error MapErr.OutsideFile; }
+            return error MapErr.OutsideFile while stat.size() < 0i64 or end > stat.size().as(u64);
+            let flags = if access matches .shared_write { linux.MAP_SHARED } else { linux.MAP_PRIVATE }
+            Self.create(file.as_raw_fd(), offset.as(i64), length, access, flags)
+        } else {
+            error MapErr.Unsupported
+        }
+    }
+
+    pub fn len(*self) -> usize = self.count.*;
+    pub fn view(*self) -> &self ReadView = ReadView { owner: self, start: 0usize, count: self.len() }
+
+    pub fn get(*self, index: usize) -> ?u8 {
+        return null while index >= self.len();
+
+        -- Bounds are checked against the complete live mapping before reading.
+        unsafe { self.base.*.add(index).read() }
+    }
+
+    pub fn writable(*self) -> &self.buffer() !MapErr Slice<u8> {
+        return error MapErr.ReadOnly while self.access.* matches .read_only;
+
+        -- Only writable mappings can yield a mutable slice.
+        unsafe { Slice<u8>.from_raw_parts(self.base.*.addr(), self.len()) }
+    }
+
+    pub fn flush(*self) -> !MapErr void {
+        return error MapErr.NotShared while not (self.access.* matches .shared_write);
+
+        -- The live mapping begins at a page boundary and spans len bytes.
+        let status = unsafe { msync(self.writable()!.ptr(), self.len(), MS_SYNC) }
+        return error MapErr.FlushFailed while status != 0i32;
+    }
+}

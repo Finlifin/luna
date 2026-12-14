@@ -11,7 +11,7 @@
 ~~~text
 enum_variant -> id: pattern
     | id { struct_field* }
-configuration -> .id expr
+attribute -> ^expr
 ~~~
 
 这是与表示有关的局部语法，完整声明见[enum](enums.md)。位段采用[位向量模式](../../control-flow/pattern-matching/bitvec.md)的写法；本例在一个 32 位指令数值内匹配，不涉及跨元素解析。
@@ -46,10 +46,9 @@ ADD 与 SUB 的共同固定位在 bit 30 上要求相反，因此互斥。互斥
 先把编码表写成类型声明。每个模式从高位到低位列出指令的六个部分：
 
 ~~~flurry
+^attrs.layout.base_type(u32)
+^attrs.layout.discrete_tag
 enum ArithmeticInstruction {
-    .base_type u32,
-    .discrete_tag true,
-
     add: 0b0000000 (rs2: u5) (rs1: u5) 000 (rd: u5) 0110011,
     sub: 0b0100000 (rs2: u5) (rs1: u5) 000 (rd: u5) 0110011,
 }
@@ -107,7 +106,7 @@ C/C++ 可用掩码、移位和位域描述编码；Rust 可用整数操作及模
 
 ## 运行时实现设计引导
 
-当前实现已接通固定掩码变体的配置求值、构造、命名载荷匹配和只读位视图；NIR/IIR 保留 base type 与完整位布局。可执行的[开发示例](../../../development/examples/fixed-enum-encoding.fl)使用 `BitVec<5>` 表达寄存器槽，因为 `u5` 整数族尚未接入。这个替代只验证相同编码布局，不改变上文的语言设计。带 guard 的表示、一般模式协议和任意原始编码到 enum 的受检构造仍需后续实现。
+固定掩码变体的布局属性求值、构造、命名载荷匹配和只读位视图均由 FCU/IIR 完整保留 base type 与位布局，任意 1–128 位定宽整数（如 `u5`）可直接用于寄存器槽载荷。可执行的[开发示例](../../../development/examples/fixed-enum-encoding.fl)验证相同编码布局。
 
 降码可以先检查共同 opcode 与功能位，再以 bit 30 区分两个变体，最后按需要提取寄存器槽。优化前后必须对所有 base type 编码保持相同接纳集合。
 

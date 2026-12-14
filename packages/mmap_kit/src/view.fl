@@ -1,0 +1,29 @@
+use mapping.Mapping;
+use std.prelude.*;
+
+-- Keep the descriptor alive for each checked access to the underlying data.
+pub struct ReadView {
+    owner: *Mapping,
+    start: usize,
+    count: usize,
+}
+
+derive Clone, Copy for ReadView;
+
+impl AsCell for ReadView {
+    spec fn as_cell(self) -> builtin.MemoryView = self.owner;
+}
+
+impl ReadView {
+    pub fn len(self) -> usize = self.count;
+
+    pub fn get(self, index: usize) -> ?u8 {
+        return null while index >= self.count;
+        self.owner.get(self.start + index)
+    }
+
+    pub fn slice(self, start: usize, end: usize) -> &self ?Self {
+        return null while start > end or end > self.count;
+        ReadView { owner: self.owner, start: self.start + start, count: end - start }
+    }
+}

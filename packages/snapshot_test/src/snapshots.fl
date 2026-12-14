@@ -1,0 +1,162 @@
+use diff_kit.{EditOp, diff_lines, unified_diff}
+use std.io.IoErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+use std.string.Utf8Err;
+
+pub enum SnapshotErr {
+    TooManyLines,
+    TooManyFiles,
+    InvalidPath,
+    MissingFixture,
+}
+
+derive Clone, Copy, Eq, Debug for SnapshotErr;
+
+pub struct Rules {
+    newlines: bool,
+    trim_trailing: bool,
+    path_separators: bool,
+}
+
+derive Clone, Copy, Eq, Debug for Rules;
+
+impl Rules {
+    pub const EXACT: Rules = Rules { newlines: false, trim_trailing: false, path_separators: false }
+
+    pub fn new(.newlines: bool = false, .trim_trailing: bool = false, .path_separators: bool = false) -> Self {
+        Self { newlines: newlines, trim_trailing: trim_trailing, path_separators: path_separators }
+    }
+
+    pub fn try_normalize(self, input: str) -> !AllocErr String<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        return String<.A = A, .allocator = allocator>.from_str(input) while self == Self.EXACT;
+        var out = String<.A = A, .allocator = allocator>.new();
+        var it = input.chars();
+        var after_cr = false;
+        var keep = 0usize;
+        while it.next() is original? do {
+            if after_cr and original == '\n' {
+                after_cr = false;
+                continue;
+            }
+            after_cr = self.newlines and original == '\r';
+            let ch = if after_cr {
+                '\n'
+            } else if self.path_separators and original == '\\' {
+                '/'
+            } else {
+                original
+            }
+            if self.trim_trailing and ch == '\n' {
+                let valid = out.truncate(keep);
+                assumes valid;
+            }
+            out.push_char(ch)!;
+            if ch != ' ' and ch != '\t' {
+                keep = out.len();
+            }
+        }
+        if self.trim_trailing {
+            let valid = out.truncate(keep);
+            assumes valid;
+        }
+        out
+    }
+
+    pub fn normalize(self, input: str) -> !DecideAllocErr(allocator) String<.A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(self.try_normalize<.A = A, .allocator = allocator>(input))
+    }
+}
+
+fn line_count(input: str) -> usize {
+    var it = input.bytes();
+    var n = if input.is_empty() or input.ends_with("\n") { 0usize } else { 1usize }
+    while it.next() is b? do {
+        if b == 10u8 {
+            n += 1usize;
+        }
+    }
+    n
+}
+
+pub struct Snapshot
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    expected: String<.A = A, .allocator = allocator>,
+    actual: String<.A = A, .allocator = allocator>,
+    edits: Vec<EditOp, .A = A, .allocator = allocator>,
+}
+
+impl Snapshot<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn compare(
+        expected: str,
+        actual: str,
+        .rules: Rules = Rules.EXACT,
+        .max_lines: usize = 4096usize,
+    ) -> !DecideAllocErr(alloc) !SnapshotErr Self {
+        let old = rules.normalize<.A = A, .allocator = alloc>(expected)!;
+        let new = rules.normalize<.A = A, .allocator = alloc>(actual)!;
+        let a = old.as_str();
+        let b = new.as_str();
+        let before = line_count(a);
+        let after = line_count(b);
+        return error SnapshotErr.TooManyLines while before > max_lines or after > max_lines;
+        var edits = diff_lines<.A = A, .allocator = alloc>(a, b)!;
+
+        -- Line content alone does not distinguish a missing final LF. An
+        -- unchanged line may move to or from the end of either file.
+        if not a.ends_with("\n") or not b.ends_with("\n") {
+            for i in 0usize..edits.len() {
+                if edits[i].* is .equal(x, y) do {
+                    let left = x + 1usize == before and not a.ends_with("\n");
+                    let right = y + 1usize == after and not b.ends_with("\n");
+                    if left != right {
+                        edits[i].* = EditOp.delete(x);
+                        let inserted = deliver_alloc<alloc>(edits.insert(i + 1usize, EditOp.insert(y)))!;
+                        assumes inserted;
+                        break;
+                    }
+                }
+            }
+        }
+        Self { expected: old, actual: new, edits: edits }
+    }
+
+    pub fn from_file(
+        path: str,
+        actual: str,
+        .rules: Rules = Rules.EXACT,
+        .max_lines: usize = 4096usize,
+    ) -> !DecideAllocErr(alloc) ![IoErr, Utf8Err, SnapshotErr] Self {
+        return error SnapshotErr.InvalidPath while path.is_empty() or path.contains("\x{0}");
+        let bytes = std.fs.read_str<.A = A, .allocator = alloc>(path)!;
+        let old = String<.A = A, .allocator = alloc>.from_utf8_vec(bytes)!;
+        Self.compare(old.as_str(), actual, .rules = rules, .max_lines = max_lines)!
+    }
+
+    pub fn expected(*self) -> &self.expected.buffer() str = self.expected.as_str();
+    pub fn actual(*self) -> &self.actual.buffer() str = self.actual.as_str();
+    pub fn matches_snapshot(*self) -> bool = self.expected.equals_str(self.actual.as_str());
+    pub fn edit_count(*self) -> usize = self.edits.len();
+    pub fn edit(*self, i: usize) -> ?EditOp = self.edits.get(i);
+
+    pub fn unified(*self, .context: usize = 3usize) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
+        let limit = if context < self.edits.len() { context } else { self.edits.len() }
+        unified_diff<
+            .A = A,
+            .allocator = alloc>(self.expected.as_str(), self.actual.as_str(), .old_label = "expected", .new_label = "actual", .context = limit)
+    }
+}

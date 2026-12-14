@@ -1,0 +1,128 @@
+use jobs.{GroupStats, PoolErr, Task, TaskGroup}
+use scheduler.{Lane, Shared}
+use std.io.IoErr;
+use std.mem.Box;
+use std.mem.is_default_allocator;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use std.sync.thread.{ThreadBuilder, ThreadJoinHandle}
+use std.sync.{Send, Sync}
+
+pub struct ThreadPool
+where
+    T :- Task,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator + Send + Sync,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    shared: Box<Shared<T>, .A = A, .allocator = allocator>,
+    lanes: Vec<Lane, .A = A, .allocator = allocator>,
+    threads: Vec<ThreadJoinHandle<void, .A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl ThreadPool<T, .A = A, .allocator = alloc>
+where
+    T :- Task,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{
+    pub fn try_new(workers: usize) -> ![AllocErr, IoErr, PoolErr] Self {
+        return error PoolErr.NoWorkers while workers == 0usize;
+        inline if not (build.target.is_linux() or build.target.is_unix()) {
+            return error PoolErr.Unsupported;
+        }
+        var lanes = Vec<Lane, .A = A, .allocator = alloc>.try_with_capacity(workers)!;
+        for i in 0usize..workers {
+            lanes.try_push(Lane { front: 0usize, back: 0usize })!;
+        }
+        let inner = Shared<T>.new();
+        var pool = ThreadPool<T, .A = A, .allocator = alloc> {
+            lanes: lanes,
+            shared: Box<Shared<T>, .A = A, .allocator = alloc>.try_new(inner)!,
+            threads: Vec<ThreadJoinHandle<void, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(workers)!,
+        }
+
+        -- The Box keeps the scheduler at a stable address across pool moves.
+        -- The handle table is already reserved. Drop joins every started
+        -- worker before freeing the scheduler, including after spawn failure.
+        for worker in 0usize..workers {
+            let channel = pool.shared.as_ptr();
+            let handle =
+                ThreadBuilder<.A = A, .allocator = alloc>
+                    .new()
+                    .spawn(
+                        || {
+                            channel.serve(worker);
+                        },
+                    )!;
+            pool.threads.try_push(handle)!;
+        }
+        pool
+    }
+
+    pub fn new(workers: usize) -> !DecideAllocErr(alloc) ![IoErr, PoolErr] Self {
+        inline if is_default_allocator(alloc) {
+            Self.try_new(workers)! {
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            Self.try_new(workers)
+        }
+    }
+
+    pub fn workers(*self) -> usize = self.threads.len();
+
+    -- Workers only take elements. The submitting thread owns and releases
+    -- the group buffer, so it can use a separate, thread-local allocator.
+    pub fn run(*self, group: TaskGroup<T, .A = G, .allocator = ga>) -> !PoolErr GroupStats where G :- Allocator, quote ga: lift *G {
+        self.shared.as_ptr().execute(self.lanes.as_slice(), group.jobs.as_slice(), group.cancelled)
+    }
+
+    pub fn try_parallel_for(*self, start: usize, end: usize, make: %c fn(usize) -> T) -> ![AllocErr, PoolErr] GroupStats where c: Type.vars.Closure {
+        let group = TaskGroup<T, .A = A, .allocator = alloc>.try_generate(start, end, make)!;
+        self.run(group)
+    }
+
+    pub fn parallel_for(
+        *self,
+        start: usize,
+        end: usize,
+        make: %c fn(usize) -> T,
+    ) -> !DecideAllocErr(alloc) !PoolErr GroupStats where c: Type.vars.Closure {
+        inline if is_default_allocator(alloc) {
+            self.try_parallel_for(start, end, make)! {
+                AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.try_parallel_for(start, end, make)
+        }
+    }
+
+    pub fn close(*self) -> !PoolErr void {
+        self.shared.as_ptr().stop()!;
+        var failed = false;
+        while self.threads.pop() is worker? do {
+            worker.join()! {
+                _ => {
+                    failed = true;
+                },
+            }
+        }
+        if failed {
+            return error PoolErr.JoinFailed;
+        }
+    }
+}
+
+impl Drop for ThreadPool<T, .A = A, .allocator = alloc>
+where
+    T :- Task,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        self.close()! {
+            _ => std.process.abort(),
+        }
+    }
+}

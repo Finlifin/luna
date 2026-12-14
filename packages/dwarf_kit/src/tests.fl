@@ -1,0 +1,58 @@
+use binary_kit.{BinaryErr, Cursor}
+use info.write_abbrev;
+use std.prelude.*;
+use unit.{BaseType, DebugUnit, DwarfErr, Line, Routine}
+
+fn fail() -> NoReturn = std.process.abort();
+
+fn expect(ok: bool) {
+    if not ok {
+        fail()
+    }
+}
+
+test debug_sections {
+    let rows = [Line { address: 4096u64, number: 211u32, column: 3u32 }, Line { address: 4352u64, number: 2u32, column: 2u32 }];
+    let ty = BaseType { name: "i32", encoding: .signed, bytes: 4u8 }
+    let functions = [Routine { name: "sum", start: 4096u64, end: 4380u64, result: ty, rows: rows.as_slice() }];
+    let unit = DebugUnit { source: "sum.fl", routines: functions.as_slice() }
+    let row? = unit.row_for(4355u64)! {
+        _ => fail(),
+    } else {
+        fail()
+    }
+    expect(row.number == 2u32);
+    expect(unit.row_for(4380u64) matches null!);
+    let buf = Array<u8, 256>.from_repeat(0u8);
+    let bytes = buf.as_slice();
+    let len = unit.write_info(bytes)! {
+        _ => fail(),
+    }
+    let cursor = Cursor.new(bytes);
+    expect(
+        cursor.read(4usize)! {
+            _ => fail(),
+        }
+            == len.as(u64) - 4u64,
+    );
+    expect(cursor.read(2usize) matches 4u64!);
+    let lines = unit.write_lines(bytes)! {
+        _ => fail(),
+    }
+    expect(
+        cursor.read_at(0usize, 4usize)! {
+            _ => fail(),
+        }
+            == lines.as(u64) - 4u64,
+    );
+    expect(cursor.read_at(lines - 3usize, 3usize) matches 65792u64!);
+    expect(write_abbrev(Slice<u8>.empty()) matches error BinaryErr.Bounds);
+}
+
+test malformed_debug_input {
+    let rows = [Line { address: 3u64, number: 0u32, column: 3u32 }];
+    let ty = BaseType { name: "u8", encoding: .unsigned, bytes: 1u8 }
+    let functions = [Routine { name: "bad", start: 3u64, end: 8u64, result: ty, rows: rows.as_slice() }];
+    let unit = DebugUnit { source: "bad.fl", routines: functions.as_slice() }
+    expect(unit.write_info(Slice<u8>.empty()) matches error DwarfErr.InvalidLine);
+}

@@ -1,5 +1,7 @@
 # Conditional Copy and error wrappers
 
+> **Historical Repro Note**: Recorded on the pre-FCU crate layout (`type_resolution` is now `fcu_tyres`). Kept for regression history.
+
 The conditional half-precision `Copy` implementation formerly made the
 `impl Clone for !E T` body's `self.*` read fail during formation. This is fixed:
 `native_resources.fl` now shares both Clone and Copy across f16/bf16.

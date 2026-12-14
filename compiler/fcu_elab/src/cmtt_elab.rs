@@ -777,6 +777,7 @@ pub fn eval_code_producing_comptime_call(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     callee_decl: DeclId,
+    clause_bindings: &[(fcu::SymId, TermId, TermId)],
     pre_args: &[(ExprId, TypeRef)],
     final_ret: TypeRef,
     span: SourceSpan,
@@ -799,6 +800,18 @@ pub fn eval_code_producing_comptime_call(
         arg_ct_vals.push(ct);
     }
 
+    // If any positional argument is still symbolic (e.g. inside an unspecialized runtime function
+    // parameterized by `comptime pattern: str`), defer evaluation until specialization instead of
+    // splicing an unmaterialized fragment with uninitialized captured locals.
+    let has_symbolic_arg = pre_args.len() != fn_sig.params.len()
+        || arg_handles
+            .iter()
+            .zip(arg_ct_vals.iter())
+            .any(|(h, ct)| h.is_none() && ct.is_none());
+    if has_symbolic_arg {
+        return Ok(None);
+    }
+
     let range = UnitElab::to_range(span);
     let owner_id = AnalUnitId(elab.unit.pack_u64());
     let mut callee_builder = BodyIrBuilder::new(
@@ -810,7 +823,17 @@ pub fn eval_code_producing_comptime_call(
         range,
     );
     let mut callee_locals = crate::locals::LocalTable::new();
-    let scope = crate::sigs::TypeEvalScope::new();
+    let mut scope = crate::sigs::TypeEvalScope::new();
+    let mut new_clause_scope: Vec<(fcu::SymId, Option<(u32, u32)>, TermId, TermId)> =
+        Vec::with_capacity(clause_bindings.len());
+    for &(sym, val_term, dom_term) in clause_bindings {
+        let name_str = elab.pool().sym_str(sym).to_string();
+        let sort = elab.pool().sort(val_term);
+        scope
+            .params
+            .push((name_str, None, val_term, dom_term, sort));
+        new_clause_scope.push((sym, None, val_term, dom_term));
+    }
     let callee_body_hir = callee_file.body(*body_id);
     for (idx, p) in fn_sig.params.iter().enumerate() {
         let p_ty = pre_args
@@ -853,7 +876,12 @@ pub fn eval_code_producing_comptime_call(
     let prev_modal = elab.modal;
     let prev_exp_ret = elab.expected_return_ty;
     let prev_ct_block = elab.in_comptime_block;
+    let prev_loc = (elab.file, elab.pkg, elab.module);
+    let prev_clause_scope = std::mem::replace(&mut elab.clause_scope, new_clause_scope);
     let mut callee_expr_handles = rustc_hash::FxHashMap::default();
+    elab.file = callee_file.file_id;
+    elab.pkg = callee_file.pkg;
+    elab.module = callee_file.module;
     elab.modal |= crate::undo::UnitModalFlags::IN_COMPTIME;
     elab.in_comptime_block = true;
     elab.expected_return_ty = Some(final_ret);
@@ -870,6 +898,10 @@ pub fn eval_code_producing_comptime_call(
     std::mem::swap(&mut elab.expr_code_handles, &mut callee_expr_handles);
     std::mem::swap(&mut elab.locals, &mut callee_locals);
     std::mem::swap(&mut elab.body, &mut callee_builder);
+    elab.clause_scope = prev_clause_scope;
+    elab.file = prev_loc.0;
+    elab.pkg = prev_loc.1;
+    elab.module = prev_loc.2;
     elab.expected_return_ty = prev_exp_ret;
     elab.in_comptime_block = prev_ct_block;
     elab.modal = prev_modal;
@@ -884,27 +916,23 @@ pub fn eval_code_producing_comptime_call(
 
     // Execute the elaborated `comptime fn` body in `ComptimeVm` when concrete comptime
     // arguments / CMTT code handles are available so loops, branches, captured comptime locals,
-    // and nested splices (`while ... { code = '(... ~<previous>) }`) evaluate dynamically.
-    let vm_args: Option<Vec<comptime_vm::ComptimeVal>> = if pre_args.len() == fn_sig.params.len() {
-        arg_handles
-            .iter()
-            .zip(arg_ct_vals.iter())
-            .map(|(h, ct)| {
-                if let Some(handle) = h {
-                    Some(comptime_vm::ComptimeVal::code(*handle))
-                } else {
-                    ct.map(comptime_vm::ComptimeVal::term)
-                }
-            })
-            .collect()
-    } else {
-        None
-    };
+    // checked code combinators, and nested splices evaluate dynamically.
+    let vm_args: Vec<comptime_vm::ComptimeVal> = arg_handles
+        .iter()
+        .zip(arg_ct_vals.iter())
+        .map(|(h, ct)| {
+            if let Some(handle) = h {
+                comptime_vm::ComptimeVal::code(*handle)
+            } else {
+                comptime_vm::ComptimeVal::term(ct.unwrap_or(TermId::VAL_UNIT))
+            }
+        })
+        .collect();
 
-    let vm_res_handle = if let Some(args_v) = vm_args {
-        let callee_ir = Arc::new(callee_builder.finish(ret_expr));
+    let callee_ir = Arc::new(callee_builder.finish(ret_expr));
+    let mut diags = Vec::new();
+    let eval_res = {
         let mut host = FcuComptimeHost::with_services(elab.pt, exec, &exec.comptime_services);
-        let mut diags = Vec::new();
         let mut vm = comptime_vm::ComptimeVm::new(
             &mut host,
             elab.unit,
@@ -913,14 +941,51 @@ pub fn eval_code_producing_comptime_call(
             &mut diags,
         );
         std::mem::swap(&mut vm.code_store, &mut elab.code_store);
-        let eval_res = vm.eval_body_val(&callee_ir, &args_v);
+        let res = vm.eval_body_val(&callee_ir, &vm_args);
         std::mem::swap(&mut vm.code_store, &mut elab.code_store);
-        match eval_res {
-            Ok(val) => val.as_code(),
-            Err(_) => None,
+        res
+    };
+
+    let mut first_err_diag = None;
+    for d in diags {
+        match d.severity {
+            comptime_vm::DiagnosticSeverity::Error => {
+                if !elab.undo.in_speculative_probe() {
+                    let id = elab.emit_error(span, Some(2503), d.message);
+                    if first_err_diag.is_none() {
+                        first_err_diag = Some(id);
+                    }
+                }
+            }
+            comptime_vm::DiagnosticSeverity::Warning => {
+                if !elab.undo.in_speculative_probe() {
+                    elab.emit_warning(span, Some(2503), d.message);
+                }
+            }
+            comptime_vm::DiagnosticSeverity::Note => {}
         }
-    } else {
-        None
+    }
+    if let Some(id) = first_err_diag {
+        return Err(ElabError::Failed(id));
+    }
+
+    let vm_res_handle = match eval_res {
+        Ok(val) => val.as_code(),
+        Err(vm_err) => {
+            if static_handle.is_none() {
+                if !elab.undo.in_speculative_probe() {
+                    let msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
+                    let id = elab.emit_error(
+                        span,
+                        Some(2503),
+                        format!("CMTT code generation failed: {msg}"),
+                    );
+                    return Err(ElabError::Failed(id));
+                }
+                return Err(ElabError::TransitiveFail);
+            }
+            None
+        }
     };
 
     let Some(res_handle) = vm_res_handle.or(static_handle) else {

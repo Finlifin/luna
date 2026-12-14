@@ -130,7 +130,6 @@ pub use ops.{
     Gt,
     Implies,
     Index,
-    IndexMut,
     Lt,
     Mul,
     MulAssign,
@@ -170,7 +169,9 @@ pub use patterns.{
     StableRangePatternView,
     OptionCase,
     StableStructPatternView,
+    StableVariantPatternView,
     StructPatternView,
+    VariantPatternView,
 }
 pub use memory_protocol.{
     AsCell,
@@ -757,7 +758,6 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         Gt,
         Implies,
         Index,
-        IndexMut,
         Lt,
         Mul,
         MulAssign,
@@ -797,7 +797,9 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         StableMapPatternView,
         StableRangePatternView,
         StableStructPatternView,
+        StableVariantPatternView,
         StructPatternView,
+        VariantPatternView,
     }
     pub use memory_protocol.{
         AsCell,

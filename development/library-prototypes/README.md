@@ -1,26 +1,18 @@
 # Historical library prototypes
 
-These files preserve unfinished library drafts outside the compiled sysroot.
-They are not executable APIs, tests, or language specifications. Keeping them
-under library/ previously made every sysroot invocation fail name resolution,
-even when the user only needed builtin iteration or arithmetic.
+> **Archive Notice**: This directory preserves early pre-FCU library drafts outside the compiled sysroot. Current built-in packages live directly in `library/` (`builtin`, `meta`, `build`, `attrs`, `std`, `verification`), where native `?T` (`OptionalOps`/`OptionalUnwrap`) and `!E T` live in `library/builtin/types/` and runtime-dependent allocator containers live in `library/std/`. Flurry does **not** define `Option` or `Result` enums.
 
-| Draft | Missing work before reintroduction |
+These files are not executable APIs, tests, or language specifications.
+
+| Draft | Historical note |
 | --- | --- |
-| builtin/option_unwrap.fl, builtin/result_unwrap.fl | Define and implement panic/control-transfer behavior, including resource cleanup. Total optional/error-result operations remain in builtin. |
+| builtin/option_unwrap.fl, builtin/result_unwrap.fl | Historical panic/control-transfer drafts for native `?T` / `!E T` operations (superseded by `library/builtin/types/optional_ops.fl` and error-result operations in `library/builtin/`). |
 
 The public `println` uses a comptime format string. At each call,
 `std.fmt.Parse(format)` supplies the variadic domain and every field must
-implement Display. The [native demo](../std-host-foundation.md) exercises
-this interface through the real sysroot. The earlier formatting and I/O
-stubs have been removed.
+implement `Display` (see historical record [archive/std-host-foundation.md](../archive/std-host-foundation.md)).
 
-Allocation, containers, complete formatting, I/O and owned strings remain
-required work in the [library delivery design](../libraries-and-delivery.md).
+Historical library delivery and text-view provenance design notes are preserved in
+[archive/libraries-and-delivery.md](../archive/libraries-and-delivery.md) and
+[archive/solvers-resources-and-lowering.md](../archive/solvers-resources-and-lowering.md).
 Do not reintroduce placeholder bodies or aliases merely to make names resolve.
-
-`builtin/text_iteration.fl` is an executable algorithm prototype, not a
-historical shipped interface. Its tests demonstrate byte order and loop control
-in unchecked interpretation and retain the checked-execution rejection. It
-requires [text-view provenance](../solvers-resources-and-lowering.md) before public export;
-adding Copy alone cannot discharge that dependency.

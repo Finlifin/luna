@@ -21,6 +21,7 @@ pub use grammar.{
     json_escape_byte,
     json_keyword4,
     json_string_byte,
+    pack_be_u32,
 };
 pub use reader.{JsonReader, JsonStr};
 pub use writer.{write_byte, write_bytes, write_json_num, write_json_str};
@@ -30,6 +31,7 @@ use std.prelude.*;
 use std.text.utf8.{
     Utf8Byte,
     Utf8CodePoints,
+    decode_hex_digit,
     decode_utf8_step,
     encode_utf8_raw,
     utf8_byte,
@@ -197,4 +199,141 @@ test neo_streaming_derive_json_encode_decode_and_arena {
     expect(from_json_str(DerivedMetric, "{\"name\":\"only_name\"}").contains_err(JsonErr.MissingField));
     -- Duplicate field fails cleanly with `JsonErr.DuplicateField`
     expect(from_json_str(DerivedMetric, "{\"name\":\"a\",\"value\":1,\"value\":2}").contains_err(JsonErr.DuplicateField));
+}
+
+test neo_exhaustive_256_byte_checked_classification {
+    var jb_valid: u32 = 0u32;
+    var js_valid: u32 = 0u32;
+    var je_valid: u32 = 0u32;
+    var jd_valid: u32 = 0u32;
+
+    var raw: u16 = 0u16;
+    while raw < 256u16 {
+        let b: u8 = raw'bitvec[0..8].as(u8);
+
+        -- Reference linear predicates for whitespace, digit, delimiter, and string stops
+        let ref_ws = b == 0x09u8 or b == 0x0Au8 or b == 0x0Du8 or b == 0x20u8;
+        let ref_digit = b >= 0x30u8 and b <= 0x39u8;
+        let ref_delim = ref_ws or b == 0x2Cu8 or b == 0x5Du8 or b == 0x7Du8;
+
+        expect(is_json_ws(b) == ref_ws);
+        expect(is_json_digit(b) == ref_digit);
+        expect(is_json_delim(b) == ref_delim);
+
+        if json_byte(b) match { _? => true, null => false } {
+            jb_valid = jb_valid.wrapping_add(1u32);
+        }
+        if json_delim_byte(b) match { _? => true, null => false } {
+            jd_valid = jd_valid.wrapping_add(1u32);
+        }
+
+        -- Checked `JsonStringByte.try_from`: 162 valid bytes, exact payload on 0x00..=0x1F,
+        -- and `null` on ordinary ASCII such as `'A'` (0x41).
+        let ref_str_valid = b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 or b >= 0x80u8;
+        json_string_byte(b) match {
+            .dquote? => {
+                expect(b == 0x22u8);
+                js_valid = js_valid.wrapping_add(1u32);
+            },
+            .backslash? => {
+                expect(b == 0x5Cu8);
+                js_valid = js_valid.wrapping_add(1u32);
+            },
+            .ctrl_0x { lo }? => {
+                expect(b < 0x10u8);
+                expect(lo.as(u8) == b);
+                js_valid = js_valid.wrapping_add(1u32);
+            },
+            .ctrl_1x { lo }? => {
+                expect(b >= 0x10u8 and b < 0x20u8);
+                expect(lo.as(u8) == b.wrapping_sub(0x10u8));
+                js_valid = js_valid.wrapping_add(1u32);
+            },
+            .utf8_high { bits }? => {
+                expect(b >= 0x80u8);
+                expect(bits.as(u8) == b.wrapping_sub(0x80u8));
+                js_valid = js_valid.wrapping_add(1u32);
+            },
+            null => {
+                expect(not ref_str_valid);
+            },
+        }
+
+        -- Checked `JsonEscapeByte.try_from`: 137 valid bytes, 119 rejected.
+        let ref_esc_valid = b == 0x22u8 or b == 0x5Cu8 or b == 0x2Fu8 or b == 0x62u8
+            or b == 0x66u8 or b == 0x6Eu8 or b == 0x72u8 or b == 0x74u8 or b == 0x75u8
+            or b >= 0x80u8;
+        let esc_hit = json_escape_byte(b) match { _? => true, null => false };
+        expect(esc_hit == ref_esc_valid);
+        if esc_hit {
+            je_valid = je_valid.wrapping_add(1u32);
+        }
+
+        -- Reference linear hex digit check across all 256 inputs against `std.text.utf8.decode_hex_digit`
+        let ref_hex: ?u32 = when {
+            b >= 0x30u8 and b <= 0x39u8 => b.wrapping_sub(0x30u8)'bitvec.as(u32),
+            b >= 0x41u8 and b <= 0x46u8 => b.wrapping_sub(0x41u8).wrapping_add(10u8)'bitvec.as(u32),
+            b >= 0x61u8 and b <= 0x66u8 => b.wrapping_sub(0x61u8).wrapping_add(10u8)'bitvec.as(u32),
+            else => null,
+        };
+        let got_hex = decode_hex_digit(b);
+        (got_hex, ref_hex) match {
+            (g?, r?) => expect(g == r),
+            (null, null) => {},
+            _ => fail(),
+        }
+
+        raw = raw.wrapping_add(1u16);
+    }
+
+    -- Exact legal domain cardinalities documented in Proposal 0007 §3
+    expect(jb_valid == 187u32);
+    expect(js_valid == 162u32);
+    expect(je_valid == 137u32);
+    expect(jd_valid == 135u32);
+
+    -- Endianness-independent logical byte order for `JsonKeyword4`
+    let w_true = pack_be_u32(0x74u8, 0x72u8, 0x75u8, 0x65u8);
+    let w_null = pack_be_u32(0x6Eu8, 0x75u8, 0x6Cu8, 0x6Cu8);
+    let w_alse = pack_be_u32(0x61u8, 0x6Cu8, 0x73u8, 0x65u8);
+    let w_bad = pack_be_u32(0x74u8, 0x72u8, 0x75u8, 0x66u8);
+    expect(json_keyword4(w_true) match { .kw_true? => true, _ => false });
+    expect(json_keyword4(w_null) match { .kw_null? => true, _ => false });
+    expect(json_keyword4(w_alse) match { .kw_alse? => true, _ => false });
+    expect(json_keyword4(w_bad) match { null => true, _ => false });
+}
+
+test neo_single_scan_numbers_midpoints_and_escaped_keys {
+    -- Escaped object key (`"\u006eame"` == `"name"`) through hoisted `key_s = key.as_str()` dispatch DAG
+    let esc_metric = from_json_str(DerivedMetric, "{\"\\u006eame\":\"lat\",\"value\":123456789012345}")! { _ => fail() };
+    expect(esc_metric.name.as_str() == "lat");
+    expect(esc_metric.value == 123456789012345u64);
+
+    -- Syntax error precedence over numeric overflow (single-scan DOM preserves RFC 8259 grammar check first!)
+    expect(parse_json("999999999999999999999999e").contains_err(JsonErr.InvalidNumber));
+    expect(parse_json("01").contains_err(JsonErr.InvalidNumber));
+
+    -- Single-scan DOM: i64 overflow falls back cleanly to f64, negative zero preserves sign bit,
+    -- and Proposal 0007 §4.4 midpoint numbers round to opposite adjacent f64 values!
+    let src = "[18446744073709551615,-0.0,1.00000000000000011101,1.00000000000000011103]";
+    let doc = parse_json(src)! { _ => fail() };
+    let root_node? = doc.nodes.get(doc.root) else { fail() };
+    root_node match {
+        .array_val(start, len) => {
+            expect(len == 4usize);
+            let n0? = doc.children.get(start) else { fail() };
+            let n1? = doc.children.get(start.wrapping_add(1usize)) else { fail() };
+            let n2? = doc.children.get(start.wrapping_add(2usize)) else { fail() };
+            let n3? = doc.children.get(start.wrapping_add(3usize)) else { fail() };
+            let v0? = doc.nodes.get(n0) else { fail() };
+            let v1? = doc.nodes.get(n1) else { fail() };
+            let v2? = doc.nodes.get(n2) else { fail() };
+            let v3? = doc.nodes.get(n3) else { fail() };
+            v0 match { .float_val(f) => expect(f'bitvec.as(u64) == 4895412794951729152u64), _ => fail() };
+            v1 match { .float_val(f) => expect(f'bitvec.as(u64) == 9223372036854775808u64), _ => fail() };
+            v2 match { .float_val(f) => expect(f'bitvec.as(u64) == 4607182418800017408u64), _ => fail() };
+            v3 match { .float_val(f) => expect(f'bitvec.as(u64) == 4607182418800017409u64), _ => fail() };
+        },
+        _ => fail(),
+    };
 }

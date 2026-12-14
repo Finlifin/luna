@@ -129,7 +129,7 @@ pub use Workspace as PublicWorkspace;
 - **单项导入**：`use codec.Packet;`
 - **分组导入**：`use codec.{Packet, version}`（注意：以 `}` 结尾的 `use` 语句同样省略末尾分号。）
 - **别名导入**：`use codec.Packet as WirePacket;`
-- **通配导入**：`use first.*;` 或公开通配 `pub use implementation.*;`
+- **通配导入（仅限局部）**：`use first.*;`（注意：**禁止公开通配再导出 `pub use implementation.*;`**，报 `E4015`；公开门面必须显式列出重导出项，如 `pub use implementation.{Packet, version};`）
 
 当一个作用域里同时出现了直接声明、显式导入和通配导入 `*` 时，Flurry 的名称解析器遵循四条清晰明确的法则：
 
@@ -139,9 +139,11 @@ pub use Workspace as PublicWorkspace;
   [法则 1：显式优先于通配]
   本层的直接声明与显式 `use foo.bar;` 永远优先于通配 `use other.*;`。
 
-  [法则 2：公开通配自动过滤非 pub 项]
-  `pub use implementation.*;` 只会汇集并导出 `implementation` 中标了 `pub` 的成员，
-  自动忽略里面默认包内可见的辅助函数（如 `fn scratch_size()`），不会因为有内部辅助函数而报错。
+  [法则 2：公开再导出必须显式列明，禁止 `pub use A.*;`（E4015）]
+  公开再导出（包括 `prelude`）必须显式列出符号清单（例如 `pub use implementation.version;` 或
+  `pub use implementation.{Packet, version};`），不允许写 `pub use implementation.*;`；
+  从而确保编译器单趟扫描即可闭合模块公开导出集合，避免跨模块不动点迭代。
+  若显式 `pub use` 指向未标 `pub` 的包内项（如 `fn scratch_size()`），直接因可见性不足报错。
 
   [法则 3：菱形同源自动合并（按原始声明身份 Origin Identity 去重）]
            mod source { pub struct Packet {} }
@@ -156,10 +158,10 @@ pub use Workspace as PublicWorkspace;
         两条通配路径最终指向同一个原始声明 `source.Packet`。
         ──► 自动合并为唯一结果，不误报歧义。
 
-  [法则 4：不同原始身份触发通配歧义]
+  [法则 4：不同原始身份触发冲突或通配歧义]
   如果 `first.Packet` 和 `second.Packet` 是两个各自独立定义的 `struct Packet {}`，
   - 在内部 `use first.*; use second.*;` 时，直到实际使用 `Packet` 时报告歧义（或者你可以加一行显式 `use first.Packet;` 消歧。）；
-  - 但如果是包根对外写 `pub use first.*; pub use second.*;` 导致公开出口产生歧义，
+  - 但如果是包根对外显式写 `pub use first.Packet; pub use second.Packet;` 导致公开出口重名冲突，
     **提供该出口的包在编译时就会直接报错**，不会把问题留给下游用户。
 ```
 

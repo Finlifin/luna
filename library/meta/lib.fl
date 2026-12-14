@@ -91,6 +91,9 @@ pub use code_combinators.{
     code_loop,
     code_match,
     code_sequence,
+    compose_branch,
+    compose_seq,
+    compose_sequence,
     count_exprs,
     first_expr,
     keep,
@@ -113,6 +116,17 @@ pub use code_types.{
     PatternCode,
     Substitution,
     SubstitutionMap,
+}
+pub use patterns.{
+    MatchPreparation,
+    PatternInput,
+    PatternShape,
+    PatternViewErr,
+    TuplePatternPrefix,
+    TuplePatternSlot,
+    TuplePatternStart,
+    TuplePatternView,
+    TypePatternView,
 }
 pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFrom, ComptimeTryInto}
 pub use data_float.Float;
@@ -484,6 +498,170 @@ pub mod patterns {
 
         pure comptime fn type_pattern_view_destructure(target: Type) -> ?Args;
     }
+
+    use .List;
+    use bindings;
+    use code_types.{CodeBinding, ExprCode}
+    use builtin.{Any, Integer, Symbol, bool, u32, u64, usize, void}
+
+    {- Read-only compile-time description of one sub-pattern slot passed to
+       `TuplePatternView.tuple_pattern_view_next`. -}
+    pub struct PatternInput {
+        raw_session: u64,
+        raw_input_id: u32,
+        raw_shape: PatternShape,
+    }
+
+    impl PatternInput {
+        pub pure comptime fn shape(self) -> PatternShape = self.raw_shape;
+
+        pub pure comptime fn is_wildcard(self) -> bool = self.raw_shape == PatternShape.wildcard;
+
+        pub pure comptime fn is_binding(self) -> bool = self.raw_shape == PatternShape.binding;
+
+        pub pure comptime fn is_constant(self) -> bool = self.raw_shape == PatternShape.constant;
+
+        {- Return the compile-time constant value if and only if this sub-pattern is a
+           single constant pattern soundly interpretable as `T`; otherwise `null`. -}
+        pub pure comptime fn constant_as(self, comptime T: Type) -> ?T {
+            bindings.pattern_input_constant_as_raw(T, self.raw_session, self.raw_input_id)
+        }
+    }
+
+    {- Finite, compiler-checked preparation sequence for `TuplePatternView`.
+       Only three checked step constructors exist: `bind`, `try_bind`, and `test`. -}
+    pub struct MatchPreparation {
+        raw_session: u64,
+        raw_steps: List<u32>,
+    }
+
+    impl MatchPreparation {
+        pub pure comptime fn empty() -> Self {
+            Self {
+                raw_session: 0u64,
+                raw_steps: [],
+            }
+        }
+
+        pub pure comptime fn is_empty(self) -> bool = self.raw_steps.len() == 0;
+
+        pub pure comptime fn len(self) -> Integer = self.raw_steps.len();
+
+        {- Record `x := q` where `q: <Γ |- T>`, returning a fresh unforgeable binding handle. -}
+        pub comptime fn bind(self, q: ExprCode) -> CodeBinding<Any> {
+            let (sid, step_id, bind_id) =
+                bindings.tuple_pat_prep_bind_raw(q.session_id(), q.handle_id());
+            self.raw_session = sid;
+            self.raw_steps.append(step_id);
+            CodeBinding<Any>.from_live(.tuple_pat_bind, sid, bind_id)
+        }
+
+        {- Record `x? := q` where `q: <Γ |- ?T>`; `null` fails the current pattern arm. -}
+        pub comptime fn try_bind(self, q: ExprCode) -> CodeBinding<Any> {
+            let (sid, step_id, bind_id) =
+                bindings.tuple_pat_prep_try_bind_raw(q.session_id(), q.handle_id());
+            self.raw_session = sid;
+            self.raw_steps.append(step_id);
+            CodeBinding<Any>.from_live(.tuple_pat_try_bind, sid, bind_id)
+        }
+
+        {- Record boolean guard `q: <Γ |- bool>`; `false` fails the current pattern arm. -}
+        pub comptime fn check(self, q: ExprCode) -> void {
+            let (sid, step_id) = bindings.tuple_pat_prep_test_raw(q.session_id(), q.handle_id());
+            self.raw_session = sid;
+            self.raw_steps.append(step_id);
+        }
+    }
+
+    {- Read-only prefix state supplied by the compiler to each `TuplePatternView` step.
+       Retains internal element handles `elements[0..index]` even when a prior sub-pattern
+       was a wildcard `_`. -}
+    pub struct TuplePatternPrefix where S: Type {
+        raw_subject: CodeBinding<S>,
+        raw_arity: usize,
+        raw_index: usize,
+        raw_elements: List<CodeBinding<Any>>,
+    }
+
+    impl TuplePatternPrefix<S> where S: Type {
+        pub pure comptime fn subject(self) -> CodeBinding<S> = self.raw_subject;
+
+        pub pure comptime fn arity(self) -> usize = self.raw_arity;
+
+        pub pure comptime fn index(self) -> usize = self.raw_index;
+
+        pub pure comptime fn elements(self) -> List<CodeBinding<Any>> = self.raw_elements;
+
+        pub pure comptime fn element(self, idx: usize) -> ?CodeBinding<Any> {
+            let i = idx.as(Integer);
+            if i < 0 or i >= self.raw_elements.len() {
+                return null;
+            }
+            self.raw_elements[i]
+        }
+    }
+
+    {- Return payload of `TuplePatternView.tuple_pattern_view_begin`. -}
+    pub struct TuplePatternStart where P: Type {
+        prepare: MatchPreparation,
+        plan: P,
+    }
+
+    impl TuplePatternStart<P> where P: Type {
+        pub pure comptime fn new(
+            plan: P,
+            .prepare: MatchPreparation = MatchPreparation.empty(),
+        ) -> Self {
+            Self {
+                prepare: prepare,
+                plan: plan,
+            }
+        }
+    }
+
+    {- Return payload of `TuplePatternView.tuple_pattern_view_next`. -}
+    pub struct TuplePatternSlot where P: Type {
+        prepare: MatchPreparation,
+        value: ExprCode,
+        next_plan: P,
+    }
+
+    impl TuplePatternSlot<P> where P: Type {
+        pub pure comptime fn new(
+            value: ExprCode,
+            next_plan: P,
+            .prepare: MatchPreparation = MatchPreparation.empty(),
+        ) -> Self {
+            Self {
+                prepare: prepare,
+                value: value,
+                next_plan: next_plan,
+            }
+        }
+    }
+
+    {- Dependent, left-to-right tuple pattern view protocol.
+       Hooks execute at compile time and emit checked runtime code fragments observed
+       by the general pattern elaborator (`begin -> next * arity -> finish`). -}
+    pub trait TuplePatternView {
+        assoc Plan: Type;
+
+        comptime fn tuple_pattern_view_begin(
+            subject: CodeBinding<Self>,
+            arity: usize,
+        ) -> TuplePatternStart<Plan>;
+
+        comptime fn tuple_pattern_view_next(
+            plan: Plan,
+            prefix: TuplePatternPrefix<Self>,
+            item: PatternInput,
+        ) -> TuplePatternSlot<Plan>;
+
+        comptime fn tuple_pattern_view_finish(
+            plan: Plan,
+            prefix: TuplePatternPrefix<Self>,
+        ) -> MatchPreparation;
+    }
 }
 
 pub mod hash {
@@ -557,6 +735,7 @@ pub mod prelude {
     pub use optional.{ComptimeOptionalOps, ComptimeOptionalUnwrap};
     pub use ordering.{ComptimeOrd, ComptimeTotalOrd}
     pub use data_patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
+    pub use patterns.TuplePatternView;
     pub use range.ComptimeRangeBounds;
     pub use resources.ComptimeClone;
     pub use data_text.{ComptimeFromStr, ComptimeTextBytes};

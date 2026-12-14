@@ -1,0 +1,38 @@
+use std.prelude.*;
+use triple.TargetErr;
+
+-- Explicit command-line overrides, distinct from implied CPU capabilities.
+pub struct CpuFeatures {
+    overrides: str,
+}
+
+derive Clone, Copy, Eq, Debug for CpuFeatures;
+
+impl AsCell for CpuFeatures {
+    spec fn as_cell(self) -> builtin.MemoryView = self.overrides;
+}
+
+impl CpuFeatures {
+    pub fn parse(text: str) -> &text !TargetErr Self {
+        return CpuFeatures { overrides: text } while text.is_empty();
+        for flag in text.split(",") {
+            return error TargetErr.Feature while not (flag.starts_with("+") or flag.starts_with("-"));
+            return error TargetErr.Feature while flag.byte_length() == 1u64;
+            let name? = flag.slice(1u64, flag.byte_length()) else { return error TargetErr.Feature; }
+            for b in name.bytes() {
+                return error TargetErr.Feature while not (b matches 48u8..=57u8 or 65u8..=90u8 or 97u8..=122u8 or 95u8 or 45u8 or 46u8);
+            }
+        }
+        CpuFeatures { overrides: text }
+    }
+
+    pub fn as_str(self) -> &self str = self.overrides;
+
+    pub fn get(self, name: str) -> ?bool {
+        for flag in self.overrides.rsplit(",") {
+            let feature? = flag.slice(1u64, flag.byte_length()) else { continue; }
+            return flag.starts_with("+") while feature == name;
+        }
+        null
+    }
+}

@@ -1,0 +1,3 @@
+pub use files.{Backing, Snapshot, Vfs, VfsErr}
+pub use std.io.IoErr;
+use tests;

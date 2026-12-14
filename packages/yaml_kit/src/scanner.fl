@@ -1,23 +1,6 @@
 use attrs.compilation.{cold, inline_always}
 use errors.{YamlErr, utf8_err_to_yaml_err}
 use grammar.{
-    BYTE_AMP,
-    BYTE_BACKSLASH,
-    BYTE_COLON,
-    BYTE_CR,
-    BYTE_DASH,
-    BYTE_DOT,
-    BYTE_DQUOTE,
-    BYTE_GT,
-    BYTE_HASH,
-    BYTE_LF,
-    BYTE_PERCENT,
-    BYTE_PIPE,
-    BYTE_PLUS,
-    BYTE_SPACE,
-    BYTE_SQUOTE,
-    BYTE_STAR,
-    BYTE_TAB,
     BlockScalarHeader,
     YamlByte,
     YamlEscapeByte,
@@ -203,14 +186,14 @@ impl YamlCursor {
     {- Consumes one line break (`\r\n`, `\n`, or `\r`). Returns `true` if consumed. -}
     pub fn consume_line_break(*self) -> bool {
         let b? = self.peek() else { return false; }
-        if b == BYTE_CR {
+        if b == YamlByte.nl.cr.as(u8) {
             self.advance(1usize);
-            if self.peek_is(BYTE_LF) {
+            if self.peek_is(YamlByte.nl.lf.as(u8)) {
                 self.advance(1usize);
             }
             return true;
         }
-        if b == BYTE_LF {
+        if b == YamlByte.nl.lf.as(u8) {
             self.advance(1usize);
             return true;
         }
@@ -228,7 +211,7 @@ impl YamlCursor {
 
     {- Skips from `#` to end of line (does not consume the line break). -}
     pub fn skip_comment_to_eol(*self) {
-        return while not self.peek_is(BYTE_HASH);
+        return while not self.peek_is(YamlByte.hash.as(u8));
         while true {
             let b? = self.peek() else { break; }
             break while is_line_break(b);
@@ -255,8 +238,8 @@ impl YamlCursor {
         }
     }
 
-    pub fn is_doc_start_marker(*self) -> bool = self.matches_doc_marker(BYTE_DASH);
-    pub fn is_doc_end_marker(*self) -> bool = self.matches_doc_marker(BYTE_DOT);
+    pub fn is_doc_start_marker(*self) -> bool = self.matches_doc_marker(YamlByte.dash.as(u8));
+    pub fn is_doc_end_marker(*self) -> bool = self.matches_doc_marker(YamlByte.dot.as(u8));
 
     {-
         Skips blank lines and full-line `#` comments, leaving `self.pos` at
@@ -269,9 +252,9 @@ impl YamlCursor {
             var saw_tab = false;
             while true {
                 let b? = self.peek() else { break; }
-                if b == BYTE_SPACE {
+                if b == YamlByte.space.as(u8) {
                     self.advance(1usize);
-                } else if b == BYTE_TAB {
+                } else if b == YamlByte.tab.as(u8) {
                     saw_tab = true;
                     self.advance(1usize);
                 } else {
@@ -284,7 +267,7 @@ impl YamlCursor {
             if self.consume_line_break() {
                 continue;
             }
-            if self.peek_is(BYTE_HASH) {
+            if self.peek_is(YamlByte.hash.as(u8)) {
                 self.skip_comment_to_eol();
                 let _ = self.consume_line_break();
                 continue;
@@ -303,9 +286,9 @@ impl YamlCursor {
         var off: usize = 0usize;
         while true {
             let b? = self.peek_at(off) else { return off; }
-            if b == BYTE_SPACE {
+            if b == YamlByte.space.as(u8) {
                 off += 1usize;
-            } else if b == BYTE_TAB {
+            } else if b == YamlByte.tab.as(u8) {
                 -- Check if the line has non-whitespace/non-comment content after tabs
                 var scan = off + 1usize;
                 while true {
@@ -314,7 +297,7 @@ impl YamlCursor {
                     scan += 1usize;
                 }
                 let after? = self.peek_at(scan) else { return off; }
-                return off while is_line_break(after) or after == BYTE_HASH;
+                return off while is_line_break(after) or after == YamlByte.hash.as(u8);
                 return error YamlErr.TabInIndentation;
             } else {
                 return off;
@@ -329,7 +312,7 @@ impl YamlCursor {
             let b? = self.peek() else { break; }
             when {
                 is_space_or_tab(b) => self.advance(1usize),
-                b == BYTE_HASH => self.skip_comment_to_eol(),
+                b == YamlByte.hash.as(u8) => self.skip_comment_to_eol(),
                 is_line_break(b) => {
                     let _ = self.consume_line_break();
 
@@ -343,7 +326,7 @@ impl YamlCursor {
 
     {- Consumes a YAML directive line (`%YAML ...`, `%TAG ...`) at column 0. -}
     pub fn skip_directive_line(*self) -> !YamlErr void {
-        return while not self.peek_is(BYTE_PERCENT);
+        return while not self.peek_is(YamlByte.percent.as(u8));
         while true {
             let b? = self.peek() else { break; }
             break while is_line_break(b);
@@ -369,7 +352,7 @@ impl YamlCursor {
     {- Checks if current position is a block sequence entry indicator (`-` followed by ws/nl/EOF). -}
     pub fn is_seq_entry_here(*self) -> bool {
         let b0? = self.peek() else { return false; }
-        return false while b0 != BYTE_DASH;
+        return false while b0 != YamlByte.dash.as(u8);
         self.peek_at(1usize) match {
             b1? => is_ws_or_nl(b1),
             null => true,
@@ -379,7 +362,7 @@ impl YamlCursor {
     {- Checks if current position is an explicit mapping key indicator (`?` followed by ws/nl/EOF). -}
     pub fn is_explicit_key_here(*self) -> bool {
         let b0? = self.peek() else { return false; }
-        return false while b0 != 0x3Fu8;
+        return false while b0 != YamlByte.question.as(u8);
         self.peek_at(1usize) match {
             b1? => is_ws_or_nl(b1),
             null => true,
@@ -389,7 +372,7 @@ impl YamlCursor {
     {- Checks if current position is a mapping value indicator (`:` followed by ws/nl/EOF or flow indicator). -}
     pub fn is_colon_sep_here(*self, in_flow: bool) -> bool {
         let b0? = self.peek() else { return false; }
-        return false while b0 != BYTE_COLON;
+        return false while b0 != YamlByte.colon.as(u8);
         self.peek_at(1usize) match {
             b1? => is_ws_or_nl(b1) or (in_flow and is_flow_indicator(b1)),
             null => true,
@@ -414,14 +397,14 @@ impl YamlCursor {
         return false while self.is_seq_entry_here() or self.is_doc_start_marker() or self.is_doc_end_marker();
 
         when {
-            first == BYTE_SQUOTE => {
+            first == YamlByte.squote.as(u8) => {
                 self.advance(1usize);
                 while true {
                     let b? = self.peek() else { return false; }
                     return false while is_line_break(b);
-                    if b == BYTE_SQUOTE {
+                    if b == YamlByte.squote.as(u8) {
                         self.advance(1usize);
-                        if self.peek_is(BYTE_SQUOTE) {
+                        if self.peek_is(YamlByte.squote.as(u8)) {
                             self.advance(1usize);
                             continue;
                         }
@@ -432,16 +415,16 @@ impl YamlCursor {
                 self.skip_inline_ws();
                 self.is_colon_sep_here(false)
             },
-            first == BYTE_DQUOTE => {
+            first == YamlByte.dquote.as(u8) => {
                 self.advance(1usize);
                 while true {
                     let b? = self.peek() else { return false; }
                     return false while is_line_break(b);
-                    if b == BYTE_BACKSLASH {
+                    if b == YamlByte.backslash.as(u8) {
                         self.advance(2usize);
                         continue;
                     }
-                    if b == BYTE_DQUOTE {
+                    if b == YamlByte.dquote.as(u8) {
                         self.advance(1usize);
                         break;
                     }
@@ -450,11 +433,11 @@ impl YamlCursor {
                 self.skip_inline_ws();
                 self.is_colon_sep_here(false)
             },
-            first == BYTE_PIPE
-                or first == BYTE_GT
-                or first == BYTE_HASH
-                or first == BYTE_AMP
-                or first == BYTE_STAR
+            first == YamlByte.pipe.as(u8)
+                or first == YamlByte.gt.as(u8)
+                or first == YamlByte.hash.as(u8)
+                or first == YamlByte.amp.as(u8)
+                or first == YamlByte.star.as(u8)
                 or is_flow_indicator(first) => { false },
             else => {
                 -- Plain implicit key on a single line: scan until `:` followed by ws/nl/EOF
@@ -462,7 +445,7 @@ impl YamlCursor {
                 while true {
                     let b? = self.peek() else { return false; }
                     return false while is_line_break(b);
-                    return false while b == BYTE_HASH and prev_ws;
+                    return false while b == YamlByte.hash.as(u8) and prev_ws;
                     return true while self.is_colon_sep_here(false);
                     prev_ws = is_space_or_tab(b);
                     self.advance(1usize);
@@ -481,17 +464,17 @@ impl YamlCursor {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        return error YamlErr.UnexpectedToken while not self.peek_is(BYTE_SQUOTE);
+        return error YamlErr.UnexpectedToken while not self.peek_is(YamlByte.squote.as(u8));
         self.advance(1usize);
         let start = self.pos.*;
 
         -- Fast zero-copy scan while on a single line without `''`
         while true {
             let b? = self.peek() else { return error YamlErr.UnterminatedString; }
-            if b == BYTE_SQUOTE {
+            if b == YamlByte.squote.as(u8) {
                 let end = self.pos.*;
                 self.advance(1usize);
-                if self.peek_is(BYTE_SQUOTE) {
+                if self.peek_is(YamlByte.squote.as(u8)) {
                     -- Escaped `''`: switch to owned slow path
                     self.pos.* = end;
                     return self.read_single_quoted_slow<.A = A, .allocator = alloc>(start);
@@ -523,14 +506,14 @@ impl YamlCursor {
 
         while true {
             let b? = self.peek() else { return error YamlErr.UnterminatedString; }
-            if b == BYTE_SQUOTE {
+            if b == YamlByte.squote.as(u8) {
                 let seg_end = self.pos.*;
                 if seg_end > chunk_start {
                     let seg? = self.slice_str(chunk_start, seg_end) else { return error YamlErr.UnterminatedString; }
                     out.push_str(seg)!;
                 }
                 self.advance(1usize);
-                if self.peek_is(BYTE_SQUOTE) {
+                if self.peek_is(YamlByte.squote.as(u8)) {
                     self.advance(1usize);
                     out.push_str("'")!;
                     chunk_start = self.pos.*;
@@ -577,19 +560,19 @@ impl YamlCursor {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        return error YamlErr.UnexpectedToken while not self.peek_is(BYTE_DQUOTE);
+        return error YamlErr.UnexpectedToken while not self.peek_is(YamlByte.dquote.as(u8));
         self.advance(1usize);
         let start = self.pos.*;
 
         -- Fast zero-copy scan while single-line and unescaped
         while true {
             let b? = self.peek() else { return error YamlErr.UnterminatedString; }
-            if b == BYTE_DQUOTE {
+            if b == YamlByte.dquote.as(u8) {
                 let end = self.pos.*;
                 self.advance(1usize);
                 return self.borrow_cow_str<.A = A, .allocator = alloc>(start, end);
             }
-            if b == BYTE_BACKSLASH or is_line_break(b) {
+            if b == YamlByte.backslash.as(u8) or is_line_break(b) {
                 return self.read_double_quoted_slow<.A = A, .allocator = alloc>(start);
             }
             self.advance(1usize);
@@ -615,7 +598,7 @@ impl YamlCursor {
 
         while true {
             let b? = self.peek() else { return error YamlErr.UnterminatedString; }
-            if b == BYTE_DQUOTE {
+            if b == YamlByte.dquote.as(u8) {
                 let seg_end = self.pos.*;
                 if seg_end > chunk_start {
                     let seg? = self.slice_str(chunk_start, seg_end) else { return error YamlErr.UnterminatedString; }
@@ -624,7 +607,7 @@ impl YamlCursor {
                 self.advance(1usize);
                 return CowStr<.A = A, .allocator = alloc>.from_string(out);
             }
-            if b == BYTE_BACKSLASH {
+            if b == YamlByte.backslash.as(u8) {
                 let seg_end = self.pos.*;
                 if seg_end > chunk_start {
                     let seg? = self.slice_str(chunk_start, seg_end) else { return error YamlErr.UnterminatedString; }
@@ -726,7 +709,7 @@ impl YamlCursor {
                 if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
                     let s0? = self.peek_at(0usize) else { return error YamlErr.InvalidUnicode; }
                     let s1? = self.peek_at(1usize) else { return error YamlErr.InvalidUnicode; }
-                    return error YamlErr.InvalidUnicode while s0 != BYTE_BACKSLASH or s1 != 0x75u8;
+                    return error YamlErr.InvalidUnicode while s0 != YamlByte.backslash.as(u8) or s1 != YamlEscapeByte.esc_u.as(u8);
                     let c0? = self.peek_at(2usize) else { return error YamlErr.InvalidEscape; }
                     let c1? = self.peek_at(3usize) else { return error YamlErr.InvalidEscape; }
                     let c2? = self.peek_at(4usize) else { return error YamlErr.InvalidEscape; }
@@ -765,8 +748,8 @@ impl YamlCursor {
     fn parse_block_header(*self) -> !YamlErr BlockScalarHeader {
         let style_byte? = self.peek() else { return error YamlErr.UnexpectedEof; }
         let is_folded = when {
-            style_byte == BYTE_PIPE => false,
-            style_byte == BYTE_GT => true,
+            style_byte == YamlByte.pipe.as(u8) => false,
+            style_byte == YamlByte.gt.as(u8) => true,
             else => return error YamlErr.InvalidBlockHeader,
         }
         self.advance(1usize);
@@ -779,12 +762,12 @@ impl YamlCursor {
 
         while true {
             let b? = self.peek() else { break; }
-            if b == BYTE_DASH {
+            if b == YamlByte.dash.as(u8) {
                 return error YamlErr.InvalidBlockHeader while has_chomp;
                 has_chomp = true;
                 chomp_strip = true;
                 self.advance(1usize);
-            } else if b == BYTE_PLUS {
+            } else if b == YamlByte.plus.as(u8) {
                 return error YamlErr.InvalidBlockHeader while has_chomp;
                 has_chomp = true;
                 chomp_keep = true;
@@ -810,7 +793,7 @@ impl YamlCursor {
             saw_space = true;
             self.advance(1usize);
         }
-        if self.peek_is(BYTE_HASH) {
+        if self.peek_is(YamlByte.hash.as(u8)) {
             return error YamlErr.InvalidBlockHeader while not saw_space;
             self.skip_comment_to_eol();
         }
@@ -828,7 +811,7 @@ impl YamlCursor {
 
         while not self.is_eof() {
             var spaces: usize = 0usize;
-            while self.peek_is(BYTE_SPACE) {
+            while self.peek_is(YamlByte.space.as(u8)) {
                 spaces += 1usize;
                 self.advance(1usize);
             }
@@ -883,13 +866,13 @@ impl YamlCursor {
             break while self.is_doc_start_marker() or self.is_doc_end_marker();
 
             var spaces: usize = 0usize;
-            while self.peek_is(BYTE_SPACE) {
+            while self.peek_is(YamlByte.space.as(u8)) {
                 spaces += 1usize;
                 self.advance(1usize);
             }
 
             -- Empty or spaces-only line
-            if self.is_eof() or is_line_break(self.peek().unwrap_or(BYTE_LF)) {
+            if self.is_eof() or is_line_break(self.peek().unwrap_or(YamlByte.nl.lf.as(u8))) {
                 let had_nl = self.consume_line_break();
                 if spaces > block_indent {
                     -- Spaces beyond block_indent are literal content on this line
@@ -917,7 +900,7 @@ impl YamlCursor {
             }
 
             -- Tab before required block_indent is forbidden
-            if spaces < block_indent and self.peek_is(BYTE_TAB) {
+            if spaces < block_indent and self.peek_is(YamlByte.tab.as(u8)) {
                 self.pos.* = line_start;
                 return error YamlErr.TabInIndentation;
             }
@@ -931,8 +914,8 @@ impl YamlCursor {
             -- Content line starts at `line_start + block_indent`
             let content_start = line_start + block_indent;
             self.pos.* = content_start;
-            let first_ch = self.peek().unwrap_or(BYTE_SPACE);
-            let cur_more_indented = first_ch == BYTE_SPACE or first_ch == BYTE_TAB;
+            let first_ch = self.peek().unwrap_or(YamlByte.space.as(u8));
+            let cur_more_indented = first_ch == YamlByte.space.as(u8) or first_ch == YamlByte.tab.as(u8);
 
             while true {
                 let b? = self.peek() else { break; }
@@ -1008,7 +991,7 @@ impl YamlCursor {
         while true {
             let b? = self.peek() else { break; }
             break while is_line_break(b);
-            break while b == BYTE_HASH and prev_ws;
+            break while b == YamlByte.hash.as(u8) and prev_ws;
             break while in_flow and is_flow_indicator(b);
             break while self.is_colon_sep_here(in_flow);
             let is_ws = is_space_or_tab(b);
@@ -1056,7 +1039,7 @@ impl YamlCursor {
         while not self.is_eof() {
             return false while self.is_doc_start_marker() or self.is_doc_end_marker();
             var spaces: usize = 0usize;
-            while self.peek_is(BYTE_SPACE) {
+            while self.peek_is(YamlByte.space.as(u8)) {
                 spaces += 1usize;
                 self.advance(1usize);
             }
@@ -1065,8 +1048,8 @@ impl YamlCursor {
                 if self.is_eof() or self.consume_line_break() {
                     continue;
                 }
-                return false while self.peek_is(BYTE_HASH);
-                return error YamlErr.TabInIndentation while self.peek_is(BYTE_TAB) and spaces < min_indent;
+                return false while self.peek_is(YamlByte.hash.as(u8));
+                return error YamlErr.TabInIndentation while self.peek_is(YamlByte.tab.as(u8)) and spaces < min_indent;
                 return false while spaces < min_indent;
 
                 -- Do not swallow another block collection item or mapping key
@@ -1078,7 +1061,7 @@ impl YamlCursor {
                     continue;
                 }
                 let b? = self.peek() else { return false; }
-                return false while b == BYTE_HASH or is_flow_indicator(b) or self.is_colon_sep_here(true);
+                return false while b == YamlByte.hash.as(u8) or is_flow_indicator(b) or self.is_colon_sep_here(true);
                 return true;
             }
         }
@@ -1113,7 +1096,7 @@ impl YamlCursor {
             while not self.is_eof() {
                 break while self.is_doc_start_marker() or self.is_doc_end_marker();
                 var spaces: usize = 0usize;
-                while self.peek_is(BYTE_SPACE) {
+                while self.peek_is(YamlByte.space.as(u8)) {
                     spaces += 1usize;
                     self.advance(1usize);
                 }
@@ -1125,11 +1108,11 @@ impl YamlCursor {
                     continue;
                 }
                 let b? = self.peek() else { break; }
-                break while b == BYTE_HASH;
+                break while b == YamlByte.hash.as(u8);
                 if in_flow {
                     break while is_flow_indicator(b) or self.is_colon_sep_here(true);
                 } else {
-                    return error YamlErr.TabInIndentation while b == BYTE_TAB and spaces < min_indent;
+                    return error YamlErr.TabInIndentation while b == YamlByte.tab.as(u8) and spaces < min_indent;
                     break while spaces < min_indent;
                     break while self.is_seq_entry_here() or self.is_block_mapping_key_ahead();
                 }

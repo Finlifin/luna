@@ -1,0 +1,668 @@
+{-
+    `silver_desktop` — Native Interactive Desktop Window & GPU Presenter
+    using `std.ffi.c.DynamicLink` (`libSDL2-2.0.so.0`):
+    - Supports both streaming RGBA presentation (`present_rgba` for `SilverApp`)
+      and 2-phase hardware VRAM atlas blitting (`begin_frame`/`fill_rect`/`blit_atlas`/`end_frame`)
+    - Typed `DesktopKey`, `KeyMod`, `DesktopEvent`, HiDPI scaling, Wayland/X11 clipboard
+    - Affine RAII `Drop` cleans up textures, renderer, window, and SDL subsystem
+-}
+use std.collections.Vec;
+use std.ffi.c.DynamicLink;
+use std.ffi.with_cstr;
+use std.prelude.*;
+
+pub const GPU_ATLAS_DIM: u32 = 1024u32;
+const SDL_INIT_VIDEO: u32 = 0x20u32;
+const SDL_WINDOWPOS_CENTERED: i32 = 0x2FFF0000i32;
+const SDL_WINDOW_FLAGS: u32 = 0x2024u32; -- SHOWN | RESIZABLE | ALLOW_HIGHDPI
+const SDL_RENDERER_FLAGS: u32 = 0x6u32; -- ACCELERATED | PRESENTVSYNC
+const SDL_PIXELFORMAT_ABGR8888: u32 = 0x16762004u32;
+
+pub struct Rgb8 {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+derive Clone, Copy, Eq, Debug, Default for Rgb8;
+
+impl Rgb8 {
+    pub pure fn new(r: u8, g: u8, b: u8) -> Self = Rgb8 { r, g, b }
+
+    pub pure fn hex(v: u32) -> Self =
+        Rgb8 {
+            r: v'bitvec[16..24].as(u8),
+            g: v'bitvec[8..16].as(u8),
+            b: v'bitvec[0..8].as(u8),
+        }
+}
+
+^attrs.packed.byte
+pub struct GpuVertex {
+    x: f32,
+    y: f32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    u: f32,
+    v: f32,
+}
+
+derive Clone, Copy for GpuVertex;
+
+^attrs.packed.byte
+pub struct GpuRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+derive Clone, Copy for GpuRect;
+
+pub struct KeyMod {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+}
+
+derive Clone, Copy, Eq, Debug, Default for KeyMod;
+
+impl KeyMod {
+    pub pure fn from_sdl(bits: u16) -> Self {
+        let b = bits.as(u64);
+        KeyMod {
+            shift: builtin.math.bit_and(b, 0x3u64) != 0u64,
+            ctrl: builtin.math.bit_and(b, 0xC0u64) != 0u64,
+            alt: builtin.math.bit_and(b, 0x300u64) != 0u64,
+        }
+    }
+}
+
+pub enum DesktopKey {
+    enter,
+    backspace,
+    tab,
+    escape,
+    delete,
+    up,
+    down,
+    left,
+    right,
+    home,
+    end,
+    page_up,
+    page_down,
+    fn_key(u8),
+    char(u8),
+    unknown,
+}
+
+derive Clone, Copy, Eq, Debug for DesktopKey;
+
+impl DesktopKey {
+    pub pure fn from_sdl(sym: i32) -> Self =
+        when {
+            sym == 0x0Di32 => DesktopKey.enter,
+            sym == 0x08i32 => DesktopKey.backspace,
+            sym == 0x09i32 => DesktopKey.tab,
+            sym == 0x1Bi32 => DesktopKey.escape,
+            sym == 0x7Fi32 => DesktopKey.delete,
+            sym == 0x40000052i32 => DesktopKey.up,
+            sym == 0x40000051i32 => DesktopKey.down,
+            sym == 0x40000050i32 => DesktopKey.left,
+            sym == 0x4000004Fi32 => DesktopKey.right,
+            sym == 0x4000004Ai32 => DesktopKey.home,
+            sym == 0x4000004Di32 => DesktopKey.end,
+            sym == 0x4000004Bi32 => DesktopKey.page_up,
+            sym == 0x4000004Ei32 => DesktopKey.page_down,
+            sym >= 0x4000003Ai32
+                and sym <= 0x40000045i32 => DesktopKey.fn_key((sym - 0x4000003Ai32 + 1i32).as(u8)),
+            sym >= 32i32 and sym <= 126i32 => DesktopKey.char(sym.as(u8)),
+            else => DesktopKey.unknown,
+        }
+}
+
+pub enum DesktopErr {
+    SdlUnavailable,
+    InitFailed,
+    CreateWindowFailed,
+    CreateRendererFailed,
+    CreateTextureFailed,
+}
+
+derive Clone, Copy, Eq, Debug for DesktopErr;
+
+pub enum DesktopEvent {
+    quit,
+    exposed,
+    resized(u32, u32),
+    text_input(String),
+    key_down(DesktopKey, KeyMod),
+    mouse_down(i32, i32, u8),
+    mouse_move(i32, i32),
+    mouse_up(i32, i32, u8),
+    mouse_wheel(i32),
+}
+
+const SdlLib: Type =
+    DynamicLink(
+        .SDL_Init = fn(u32) -> i32,
+        .SDL_Quit = fn() -> void,
+        .SDL_SetHint = fn(usize, usize) -> i32,
+        .SDL_CreateWindow = fn(usize, i32, i32, i32, i32, u32) -> usize,
+        .SDL_DestroyWindow = fn(usize) -> void,
+        .SDL_SetWindowTitle = fn(usize, usize) -> void,
+        .SDL_GetWindowSize = fn(usize, usize, usize) -> void,
+        .SDL_CreateRenderer = fn(usize, i32, u32) -> usize,
+        .SDL_DestroyRenderer = fn(usize) -> void,
+        .SDL_GetRendererOutputSize = fn(usize, usize, usize) -> i32,
+        .SDL_CreateTexture = fn(usize, u32, i32, i32, i32) -> usize,
+        .SDL_DestroyTexture = fn(usize) -> void,
+        .SDL_UpdateTexture = fn(usize, usize, usize, i32) -> i32,
+        .SDL_SetTextureBlendMode = fn(usize, i32) -> i32,
+        .SDL_SetTextureColorMod = fn(usize, u8, u8, u8) -> i32,
+        .SDL_SetTextureAlphaMod = fn(usize, u8) -> i32,
+        .SDL_SetRenderDrawColor = fn(usize, u8, u8, u8, u8) -> i32,
+        .SDL_RenderClear = fn(usize) -> i32,
+        .SDL_RenderFillRect = fn(usize, usize) -> i32,
+        .SDL_RenderCopy = fn(usize, usize, usize, usize) -> i32,
+        .SDL_RenderPresent = fn(usize) -> void,
+        .SDL_PollEvent = fn(usize) -> i32,
+        .SDL_StartTextInput = fn() -> void,
+        .SDL_SetClipboardText = fn(usize) -> i32,
+        .SDL_GetClipboardText = fn() -> usize,
+        .SDL_free = fn(usize) -> void,
+        .SDL_Delay = fn(u32) -> void,
+        .SDL_GetTicks64 = fn() -> u64,
+    )!;
+
+fn read_u32_le(base: usize, off: usize) -> u32 = unsafe { builtin.mem.raw_read(u32, base + off) }
+fn read_u16_le(base: usize, off: usize) -> u16 = unsafe { builtin.mem.raw_read(u16, base + off) }
+
+pure fn pack_rgba(c: Rgb8, a: u8) -> u32 =
+    (a'bitvec ++ c.b'bitvec ++ c.g'bitvec ++ c.r'bitvec).as(u32);
+
+fn set_hint_str(sdl: *SdlLib, k: str, v: str) {
+    let _ =
+        with_cstr(
+            k,
+            |ck| with_cstr(v, |cv| unsafe { sdl.SDL_SetHint(ck.addr(), cv.addr()) }),
+        );
+}
+
+fn zero_clear_atlas(sdl: *SdlLib, atlas_tex: usize) {
+    let strip_h: u32 = 64u32;
+    let count = (GPU_ATLAS_DIM * strip_h).as(usize);
+    var zeros = Vec<u32>.with_capacity(count);
+    for _ in 0usize..count {
+        zeros.push(0u32);
+    }
+    let pitch = (GPU_ATLAS_DIM * 4u32).as(i32);
+    var y: u32 = 0u32;
+    while y < GPU_ATLAS_DIM {
+        var r = GpuRect {
+            x: 0i32,
+            y: y.as(i32),
+            w: GPU_ATLAS_DIM.as(i32),
+            h: strip_h.as(i32),
+        }
+        let _ = unsafe {
+            sdl
+                .SDL_UpdateTexture(
+                    atlas_tex,
+                    builtin.mem.ptr_addr(r.ref),
+                    zeros.as_addr(),
+                    pitch,
+                )
+        }
+        y += strip_h;
+    }
+}
+
+pub struct DesktopWindow {
+    sdl: SdlLib,
+    win: usize,
+    ren: usize,
+    atlas_tex: usize,
+    stream_tex: usize,
+    stream_w: u32,
+    stream_h: u32,
+    tex_w: u32,
+    tex_h: u32,
+    using_vulkan: bool,
+    last_mod_rgb: Rgb8,
+    last_mod_a: u8,
+    last_draw: u32,
+}
+
+impl DesktopWindow {
+    pub fn open(title: str, width: u32, height: u32) -> !DesktopErr Self {
+        let sdl = SdlLib.instantiate("libSDL2-2.0.so.0")! {
+            _ => return error DesktopErr.SdlUnavailable,
+        }
+        var w = DesktopWindow {
+            sdl,
+            win: 0usize,
+            ren: 0usize,
+            atlas_tex: 0usize,
+            stream_tex: 0usize,
+            stream_w: 0u32,
+            stream_h: 0u32,
+            tex_w: width,
+            tex_h: height,
+            using_vulkan: true,
+            last_mod_rgb: Rgb8.new(255u8, 255u8, 255u8),
+            last_mod_a: 255u8,
+            last_draw: 0u32,
+        }
+        w.init_resources(title, width, height)!;
+        w
+    }
+
+    fn init_resources(*self, title: str, width: u32, height: u32) -> !DesktopErr void {
+        set_hint_str(self.sdl, "SDL_RENDER_SCALE_QUALITY", "0");
+        set_hint_str(self.sdl, "SDL_RENDER_VSYNC", "1");
+        return error DesktopErr.InitFailed while unsafe { self.sdl.SDL_Init(SDL_INIT_VIDEO) }
+            != 0i32;
+
+        let sdl = self.sdl;
+        let win = with_cstr(
+            title,
+            |ct|
+                unsafe {
+                    sdl
+                        .SDL_CreateWindow(
+                            ct.addr(),
+                            SDL_WINDOWPOS_CENTERED,
+                            SDL_WINDOWPOS_CENTERED,
+                            width.as(i32),
+                            height.as(i32),
+                            SDL_WINDOW_FLAGS,
+                        )
+                },
+        )! {
+            _ => 0usize,
+        }
+        return error DesktopErr.CreateWindowFailed while win == 0usize;
+        self.win.* = win;
+
+        var drivers: Array<str, 3> = ["gpu", "vulkan", ""];
+        var ren: usize = 0usize;
+        for i in 0usize..3usize {
+            set_hint_str(self.sdl, "SDL_RENDER_DRIVER", drivers[i].*);
+            ren = unsafe {
+                self.sdl.SDL_CreateRenderer(win, -1i32, SDL_RENDERER_FLAGS)
+            }
+            if ren != 0usize {
+                self.using_vulkan.* = i < 2usize;
+                break;
+            }
+        }
+        if ren == 0usize {
+            self.using_vulkan.* = false;
+            ren = unsafe { self.sdl.SDL_CreateRenderer(win, -1i32, 0u32) }
+        }
+        return error DesktopErr.CreateRendererFailed while ren == 0usize;
+        self.ren.* = ren;
+
+        var out_w = width.as(i32);
+        var out_h = height.as(i32);
+        let _ = unsafe {
+            self
+                .sdl
+                .SDL_GetRendererOutputSize(
+                    ren,
+                    builtin.mem.ptr_addr(out_w.ref),
+                    builtin.mem.ptr_addr(out_h.ref),
+                )
+        }
+        if out_w > 0i32 {
+            self.tex_w.* = out_w.as(u32);
+        }
+        if out_h > 0i32 {
+            self.tex_h.* = out_h.as(u32);
+        }
+        unsafe { self.sdl.SDL_StartTextInput() };
+    }
+
+    fn ensure_atlas(*self) {
+        return while self.atlas_tex.* != 0usize or self.ren.* == 0usize;
+        let atlas = unsafe {
+            self.sdl.SDL_CreateTexture(
+                self.ren.*,
+                SDL_PIXELFORMAT_ABGR8888,
+                0i32,
+                GPU_ATLAS_DIM.as(i32),
+                GPU_ATLAS_DIM.as(i32),
+            )
+        };
+        return while atlas == 0usize;
+        self.atlas_tex.* = atlas;
+        let _ = unsafe { self.sdl.SDL_SetTextureBlendMode(atlas, 1i32) };
+        zero_clear_atlas(self.sdl, atlas);
+    }
+
+    pub fn is_vulkan(*self) -> bool = self.using_vulkan.*;
+    pub fn ticks_ms(*self) -> u64 = unsafe { self.sdl.SDL_GetTicks64() }
+
+    pub fn delay_ms(*self, ms: u32) {
+        unsafe { self.sdl.SDL_Delay(ms) };
+    }
+
+    pub fn end_frame(*self) {
+        unsafe { self.sdl.SDL_RenderPresent(self.ren.*) };
+    }
+
+    pub fn set_title(*self, title: str) {
+        let sdl = self.sdl;
+        let win = self.win.*;
+        let _ =
+            with_cstr(
+                title,
+                |ct| unsafe { sdl.SDL_SetWindowTitle(win, ct.addr()) },
+            );
+    }
+
+    pub fn set_clipboard(*self, text: str) {
+        let sdl = self.sdl;
+        let _ = with_cstr(text, |ct| unsafe { sdl.SDL_SetClipboardText(ct.addr()) });
+    }
+
+    pub fn physical_size(*self) -> Tuple<u32, u32> {
+        var w = self.tex_w.*.as(i32);
+        var h = self.tex_h.*.as(i32);
+        let _ = unsafe {
+            self
+                .sdl
+                .SDL_GetRendererOutputSize(
+                    self.ren.*,
+                    builtin.mem.ptr_addr(w.ref),
+                    builtin.mem.ptr_addr(h.ref),
+                )
+        };
+        (
+            (w > 0i32).select(w.as(u32), self.tex_w.*),
+            (h > 0i32).select(h.as(u32), self.tex_h.*),
+        )
+    }
+
+    pub fn dpi_scale(*self) -> f32 {
+        var lw: i32 = 1i32;
+        var lh: i32 = 1i32;
+        unsafe {
+            self
+                .sdl
+                .SDL_GetWindowSize(
+                    self.win.*,
+                    builtin.mem.ptr_addr(lw.ref),
+                    builtin.mem.ptr_addr(lh.ref),
+                )
+        }
+        return 1.0f32 while lw <= 0i32;
+        let (pw, _) = self.physical_size();
+        let s = pw.as(f32) / lw.as(f32);
+        (s < 0.75f32).select(1.0f32, s)
+    }
+
+    pub fn get_clipboard(*self) -> String {
+        let addr = unsafe { self.sdl.SDL_GetClipboardText() }
+        return String.new() while addr == 0usize;
+        var bytes = Vec<u8>.new();
+        for i in 0usize..65536usize {
+            let b = unsafe { builtin.mem.raw_read(u8, addr + i) }
+            if b == 0u8 {
+                break;
+            }
+            bytes.push(b);
+        }
+        unsafe { self.sdl.SDL_free(addr) }
+        String.from_utf8_lossy(bytes)! {
+            _ => String.new(),
+        }
+    }
+
+    pub fn upload_atlas_region(*self, rect: GpuRect, rgba_pixels: *Vec<u32>) {
+        return while rect.w <= 0i32 or rect.h <= 0i32 or rgba_pixels.len() == 0usize;
+        self.ensure_atlas();
+        return while self.atlas_tex.* == 0usize;
+        var r = rect;
+        let _ = unsafe {
+            self
+                .sdl
+                .SDL_UpdateTexture(
+                    self.atlas_tex.*,
+                    builtin.mem.ptr_addr(r.ref),
+                    rgba_pixels.as_addr(),
+                    r.w * 4i32,
+                )
+        }
+    }
+
+    pub fn clear_atlas_texture(*self) {
+        if self.atlas_tex.* != 0usize {
+            unsafe { self.sdl.SDL_DestroyTexture(self.atlas_tex.*) };
+        }
+        let tex = unsafe {
+            self
+                .sdl
+                .SDL_CreateTexture(
+                    self.ren.*,
+                    SDL_PIXELFORMAT_ABGR8888,
+                    0i32,
+                    GPU_ATLAS_DIM.as(i32),
+                    GPU_ATLAS_DIM.as(i32),
+                )
+        }
+        self.atlas_tex.* = tex;
+        return while tex == 0usize;
+        let _ = unsafe { self.sdl.SDL_SetTextureBlendMode(tex, 1i32) }
+        zero_clear_atlas(self.sdl, tex);
+    }
+
+    pub fn begin_frame(*self, bg: Rgb8) {
+        self.last_draw.* = pack_rgba(bg, 255u8);
+        let _ = unsafe {
+            self
+                .sdl
+                .SDL_SetRenderDrawColor(self.ren.*, bg.r, bg.g, bg.b, 255u8)
+        }
+        let _ = unsafe { self.sdl.SDL_RenderClear(self.ren.*) }
+    }
+
+    pub fn fill_rect(*self, x: i32, y: i32, w: i32, h: i32, col: Rgb8) {
+        let packed = pack_rgba(col, 255u8);
+        if packed != self.last_draw.* {
+            self.last_draw.* = packed;
+            let _ = unsafe {
+                self
+                    .sdl
+                    .SDL_SetRenderDrawColor(self.ren.*, col.r, col.g, col.b, 255u8)
+            }
+        }
+        var rect = GpuRect { x, y, w, h }
+        let _ = unsafe {
+            self
+                .sdl
+                .SDL_RenderFillRect(self.ren.*, builtin.mem.ptr_addr(rect.ref))
+        }
+    }
+
+    pub fn blit_atlas(*self, src: GpuRect, dst: GpuRect, col: Rgb8, a: u8) {
+        return while self.atlas_tex.* == 0usize;
+        if col != self.last_mod_rgb.* {
+            self.last_mod_rgb.* = col;
+            let _ = unsafe {
+                self
+                    .sdl
+                    .SDL_SetTextureColorMod(self.atlas_tex.*, col.r, col.g, col.b)
+            }
+        }
+        if a != self.last_mod_a.* {
+            self.last_mod_a.* = a;
+            let _ = unsafe { self.sdl.SDL_SetTextureAlphaMod(self.atlas_tex.*, a) }
+        }
+        var s = src;
+        var d = dst;
+        let _ = unsafe {
+            self
+                .sdl
+                .SDL_RenderCopy(
+                    self.ren.*,
+                    self.atlas_tex.*,
+                    builtin.mem.ptr_addr(s.ref),
+                    builtin.mem.ptr_addr(d.ref),
+                )
+        }
+    }
+
+    {- Present a packed ABGR8888 pixel buffer directly to the window (ideal for `SilverApp`). -}
+    pub fn present_rgba(*self, pixels: *Vec<u32>, width: u32, height: u32) {
+        return while width == 0u32 or height == 0u32 or pixels.len() < (width * height).as(usize);
+        if self.stream_tex.* == 0usize or width != self.stream_w.* or height != self.stream_h.* {
+            if self.stream_tex.* != 0usize {
+                unsafe { self.sdl.SDL_DestroyTexture(self.stream_tex.*) };
+            }
+            self.stream_tex.* = unsafe {
+                self
+                    .sdl
+                    .SDL_CreateTexture(
+                        self.ren.*,
+                        SDL_PIXELFORMAT_ABGR8888,
+                        1i32,
+                        width.as(i32),
+                        height.as(i32),
+                    )
+            }
+            self.stream_w.* = width;
+            self.stream_h.* = height;
+        }
+        return while self.stream_tex.* == 0usize;
+        let _ = unsafe {
+            self
+                .sdl
+                .SDL_UpdateTexture(
+                    self.stream_tex.*,
+                    0usize,
+                    pixels.as_addr(),
+                    (width * 4u32).as(i32),
+                )
+        }
+        let _ = unsafe { self.sdl.SDL_RenderClear(self.ren.*) }
+        let _ = unsafe {
+            self
+                .sdl
+                .SDL_RenderCopy(self.ren.*, self.stream_tex.*, 0usize, 0usize)
+        }
+        unsafe { self.sdl.SDL_RenderPresent(self.ren.*) };
+    }
+
+    fn scaled_mouse(*self, base: usize) -> Tuple<i32, i32> {
+        let s = self.dpi_scale();
+        (
+            (read_u32_le(base, 20usize).as(i32).as(f32) * s).as(i32),
+            (read_u32_le(base, 24usize).as(i32).as(f32) * s).as(i32),
+        )
+    }
+
+    pub fn poll_event(*self) -> ?DesktopEvent {
+        var raw = unsafe { builtin.mem.MaybeUninit<Array<u8, 64>>.uninit() }
+        let base = unsafe { builtin.mem.ptr_addr(raw.as_mut_ptr()) }
+        for _ in 0usize..32usize {
+            return null while unsafe { self.sdl.SDL_PollEvent(base) } == 0i32;
+            read_u32_le(base, 0usize) match {
+                256u32 => return DesktopEvent.quit,
+                512u32 => {
+                    let we = unsafe { builtin.mem.raw_read(u8, base + 12usize) }
+                    return DesktopEvent.exposed while we == 3u8;
+                    if we == 5u8 or we == 6u8 {
+                        let (pw, ph) = self.physical_size();
+                        return DesktopEvent.resized(pw, ph) while pw > 0u32 and ph > 0u32;
+                    }
+                },
+                768u32 =>
+                    return DesktopEvent
+                        .key_down(
+                            DesktopKey.from_sdl(read_u32_le(base, 20usize).as(i32)),
+                            KeyMod.from_sdl(read_u16_le(base, 24usize)),
+                        ),
+                771u32 => {
+                    var bytes = Vec<u8>.new();
+                    for i in 0usize..32usize {
+                        let b = unsafe { builtin.mem.raw_read(u8, base + 12usize + i) }
+                        if b == 0u8 {
+                            break;
+                        }
+                        bytes.push(b);
+                    }
+                    return DesktopEvent
+                        .text_input(
+                            String.from_utf8_lossy(bytes)! {
+                                _ => String.new(),
+                            },
+                        ) while bytes.len() > 0usize;
+                },
+                1024u32 => {
+                    let (mx, my) = self.scaled_mouse(base);
+                    return DesktopEvent.mouse_move(mx, my);
+                },
+                1025u32 => {
+                    let (mx, my) = self.scaled_mouse(base);
+                    return DesktopEvent
+                        .mouse_down(
+                            mx,
+                            my,
+                            unsafe { builtin.mem.raw_read(u8, base + 16usize) },
+                        );
+                },
+                1026u32 => {
+                    let (mx, my) = self.scaled_mouse(base);
+                    return DesktopEvent
+                        .mouse_up(
+                            mx,
+                            my,
+                            unsafe { builtin.mem.raw_read(u8, base + 16usize) },
+                        );
+                },
+                1027u32 => return DesktopEvent.mouse_wheel(read_u32_le(base, 20usize).as(i32)),
+                _ => {},
+            }
+        }
+        null
+    }
+}
+
+impl Drop for DesktopWindow {
+    fn drop(*self) {
+        if self.stream_tex.* != 0usize {
+            unsafe { self.sdl.SDL_DestroyTexture(self.stream_tex.*) };
+        }
+        if self.atlas_tex.* != 0usize {
+            unsafe { self.sdl.SDL_DestroyTexture(self.atlas_tex.*) };
+        }
+        if self.ren.* != 0usize {
+            unsafe { self.sdl.SDL_DestroyRenderer(self.ren.*) };
+        }
+        if self.win.* != 0usize {
+            unsafe { self.sdl.SDL_DestroyWindow(self.win.*) };
+        }
+        unsafe { self.sdl.SDL_Quit() };
+    }
+}
+
+test silver_desktop_layout_and_keys {
+    assert_eq(Type.size_of(GpuVertex), 20usize);
+    assert_eq(Type.size_of(GpuRect), 16usize);
+    assert(DesktopKey.from_sdl(0x0Di32) == DesktopKey.enter);
+    assert(
+        DesktopKey.from_sdl(0x4000003Ai32) == DesktopKey.fn_key(1u8),
+    );
+    assert(DesktopKey.from_sdl(65i32) == DesktopKey.char(65u8));
+    let m = KeyMod.from_sdl(0xC3u16);
+    assert(m.shift and m.ctrl and not m.alt);
+    let c = Rgb8.hex(0x3B82F6u32);
+    assert_eq(c.r, 0x3Bu8);
+    assert_eq(c.g, 0x82u8);
+    assert_eq(c.b, 0xF6u8);
+}

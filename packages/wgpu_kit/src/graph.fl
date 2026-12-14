@@ -6,19 +6,7 @@
 use std.collections.Vec;
 use std.prelude.*;
 use types.GpuErr;
-use vk_kit.{
-    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-    VK_ACCESS_2_SHADER_READ_BIT,
-    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-    VK_ACCESS_2_TRANSFER_READ_BIT,
-    VK_ACCESS_2_TRANSFER_WRITE_BIT,
-    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-    VkFlags64,
-    VkMemoryBarrier2,
-}
+use vk_kit.{VkAccessFlags2, VkMemoryBarrier2, VkPipelineStageFlags2}
 
 pub enum PassKind {
     compute,
@@ -29,35 +17,35 @@ pub enum PassKind {
 derive Clone, Copy, Eq, Debug for PassKind;
 
 impl PassKind {
-    pub pure fn write_stage(self) -> VkFlags64 {
+    pub pure fn write_stage(self) -> VkPipelineStageFlags2 {
         self match {
-            .compute => VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            .graphics => VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-            .transfer => VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            .compute => VkPipelineStageFlags2.COMPUTE_SHADER,
+            .graphics => VkPipelineStageFlags2.COLOR_ATTACHMENT_OUTPUT,
+            .transfer => VkPipelineStageFlags2.ALL_TRANSFER,
         }
     }
 
-    pub pure fn write_access(self) -> VkFlags64 {
+    pub pure fn write_access(self) -> VkAccessFlags2 {
         self match {
-            .compute => VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            .graphics => VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-            .transfer => VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .compute => VkAccessFlags2.SHADER_STORAGE_WRITE,
+            .graphics => VkAccessFlags2.COLOR_ATTACHMENT_WRITE,
+            .transfer => VkAccessFlags2.TRANSFER_WRITE,
         }
     }
 
-    pub pure fn read_stage(self) -> VkFlags64 {
+    pub pure fn read_stage(self) -> VkPipelineStageFlags2 {
         self match {
-            .compute => VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            .graphics => VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-            .transfer => VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            .compute => VkPipelineStageFlags2.COMPUTE_SHADER,
+            .graphics => VkPipelineStageFlags2.FRAGMENT_SHADER,
+            .transfer => VkPipelineStageFlags2.ALL_TRANSFER,
         }
     }
 
-    pub pure fn read_access(self) -> VkFlags64 {
+    pub pure fn read_access(self) -> VkAccessFlags2 {
         self match {
-            .compute => VK_ACCESS_2_SHADER_READ_BIT,
-            .graphics => VK_ACCESS_2_SHADER_READ_BIT,
-            .transfer => VK_ACCESS_2_TRANSFER_READ_BIT,
+            .compute => VkAccessFlags2.SHADER_READ,
+            .graphics => VkAccessFlags2.SHADER_READ,
+            .transfer => VkAccessFlags2.TRANSFER_READ,
         }
     }
 }

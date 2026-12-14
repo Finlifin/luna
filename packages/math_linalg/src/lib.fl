@@ -6,20 +6,8 @@
 -}
 use tests;
 
-pub use bigint.BigInt;
 pub use complex.Complex;
 pub use matrix.{LuDecomposition, Matrix}
-pub use rational.Rational;
+pub use num_big.{BigInt, BigNat, BigRational, Rational}
 pub use simd_kernels.dot_f64;
-pub use spectral.{
-    PI,
-    TAU,
-    fft,
-    fft_real,
-    ifft,
-    magnitude_spectrum,
-    mean,
-    median,
-    std_dev,
-    variance,
-}
+pub use spectral.{PI, TAU, fft, fft_real, ifft, magnitude_spectrum, mean, median, std_dev, variance}

@@ -13,13 +13,8 @@ pub struct TomlNodeId {
 derive Clone, Copy, Eq, Debug for TomlNodeId;
 
 impl TomlNodeId {
-    pub pure fn new(index: usize) -> Self {
-        TomlNodeId { index: index }
-    }
-
-    pub pure fn index(self) -> usize {
-        self.index
-    }
+    pub pure fn new(index: usize) -> Self = TomlNodeId { index: index }
+    pub pure fn index(self) -> usize = self.index;
 }
 
 pub struct TomlSpan {
@@ -30,17 +25,9 @@ pub struct TomlSpan {
 derive Clone, Copy, Eq, Debug for TomlSpan;
 
 impl TomlSpan {
-    pub pure fn new(start: usize, len: usize) -> Self {
-        TomlSpan { start: start, len: len }
-    }
-
-    pub pure fn start(self) -> usize {
-        self.start
-    }
-
-    pub pure fn len(self) -> usize {
-        self.len
-    }
+    pub pure fn new(start: usize, len: usize) -> Self = TomlSpan { start: start, len: len }
+    pub pure fn start(self) -> usize = self.start;
+    pub pure fn len(self) -> usize = self.len;
 
     pub fn slice_from(self, slab: str) -> &slab ?str {
         let end = self.start.checked_add(self.len)?;
@@ -48,10 +35,7 @@ impl TomlSpan {
         slab.slice(self.start.as(u64), end.as(u64))
     }
 
-    pub fn bytes_from(self, slab: Slice<u8>) -> &slab ?Slice<u8> {
-        let end = self.start.checked_add(self.len)?;
-        slab.slice(self.start, end)
-    }
+    pub fn bytes_from(self, slab: Slice<u8>) -> &slab ?Slice<u8> = slab.slice(self.start, self.start.checked_add(self.len)?);
 }
 
 pub struct TomlTableEntry {
@@ -63,21 +47,10 @@ pub struct TomlTableEntry {
 derive Clone, Copy, Eq, Debug for TomlTableEntry;
 
 impl TomlTableEntry {
-    pub pure fn new(key: TomlSpan, value: TomlNodeId, next: ?usize) -> Self {
-        TomlTableEntry { key: key, value: value, next: next }
-    }
-
-    pub pure fn key(self) -> TomlSpan {
-        self.key
-    }
-
-    pub pure fn value(self) -> TomlNodeId {
-        self.value
-    }
-
-    pub pure fn next(self) -> ?usize {
-        self.next
-    }
+    pub pure fn new(key: TomlSpan, value: TomlNodeId, next: ?usize) -> Self = TomlTableEntry { key: key, value: value, next: next }
+    pub pure fn key(self) -> TomlSpan = self.key;
+    pub pure fn value(self) -> TomlNodeId = self.value;
+    pub pure fn next(self) -> ?usize = self.next;
 }
 
 pub struct TomlTableData {
@@ -91,29 +64,13 @@ pub struct TomlTableData {
 derive Clone, Copy, Eq, Debug for TomlTableData;
 
 impl TomlTableData {
-    pub pure fn new(head: ?usize, tail: ?usize, count: usize, is_inline: bool, defined_explicitly: bool) -> Self {
+    pub pure fn new(head: ?usize, tail: ?usize, count: usize, is_inline: bool, defined_explicitly: bool) -> Self =
         TomlTableData { head: head, tail: tail, count: count, is_inline: is_inline, defined_explicitly: defined_explicitly }
-    }
-
-    pub pure fn head(self) -> ?usize {
-        self.head
-    }
-
-    pub pure fn tail(self) -> ?usize {
-        self.tail
-    }
-
-    pub pure fn count(self) -> usize {
-        self.count
-    }
-
-    pub pure fn is_inline(self) -> bool {
-        self.is_inline
-    }
-
-    pub pure fn defined_explicitly(self) -> bool {
-        self.defined_explicitly
-    }
+    pub pure fn head(self) -> ?usize = self.head;
+    pub pure fn tail(self) -> ?usize = self.tail;
+    pub pure fn count(self) -> usize = self.count;
+    pub pure fn is_inline(self) -> bool = self.is_inline;
+    pub pure fn defined_explicitly(self) -> bool = self.defined_explicitly;
 }
 
 pub struct TomlArrayItem {
@@ -124,17 +81,9 @@ pub struct TomlArrayItem {
 derive Clone, Copy, Eq, Debug for TomlArrayItem;
 
 impl TomlArrayItem {
-    pub pure fn new(value: TomlNodeId, next: ?usize) -> Self {
-        TomlArrayItem { value: value, next: next }
-    }
-
-    pub pure fn value(self) -> TomlNodeId {
-        self.value
-    }
-
-    pub pure fn next(self) -> ?usize {
-        self.next
-    }
+    pub pure fn new(value: TomlNodeId, next: ?usize) -> Self = TomlArrayItem { value: value, next: next }
+    pub pure fn value(self) -> TomlNodeId = self.value;
+    pub pure fn next(self) -> ?usize = self.next;
 }
 
 pub struct TomlArrayData {
@@ -147,25 +96,12 @@ pub struct TomlArrayData {
 derive Clone, Copy, Eq, Debug for TomlArrayData;
 
 impl TomlArrayData {
-    pub pure fn new(head: ?usize, tail: ?usize, count: usize, is_array_of_tables: bool) -> Self {
+    pub pure fn new(head: ?usize, tail: ?usize, count: usize, is_array_of_tables: bool) -> Self =
         TomlArrayData { head: head, tail: tail, count: count, is_array_of_tables: is_array_of_tables }
-    }
-
-    pub pure fn head(self) -> ?usize {
-        self.head
-    }
-
-    pub pure fn tail(self) -> ?usize {
-        self.tail
-    }
-
-    pub pure fn count(self) -> usize {
-        self.count
-    }
-
-    pub pure fn is_array_of_tables(self) -> bool {
-        self.is_array_of_tables
-    }
+    pub pure fn head(self) -> ?usize = self.head;
+    pub pure fn tail(self) -> ?usize = self.tail;
+    pub pure fn count(self) -> usize = self.count;
+    pub pure fn is_array_of_tables(self) -> bool = self.is_array_of_tables;
 }
 
 pub enum TomlNode {
@@ -224,7 +160,7 @@ impl TomlView {
         arrays: Slice<TomlArrayData>,
         array_items: Slice<TomlArrayItem>,
         root: TomlNodeId,
-    ) -> &(nodes, raw_bytes, tables, table_entries, arrays, array_items) Self {
+    ) -> &(nodes, raw_bytes, tables, table_entries, arrays, array_items) Self =
         TomlView {
             nodes: nodes,
             raw_bytes: raw_bytes,
@@ -234,11 +170,8 @@ impl TomlView {
             array_items: array_items,
             root: root,
         }
-    }
 
-    pub fn node(self, id: TomlNodeId) -> ?TomlNode {
-        self.nodes.get(id.index())
-    }
+    pub fn node(self, id: TomlNodeId) -> ?TomlNode = self.nodes.get(id.index());
 
     pub fn table_get_bytes(self, table_node: TomlNodeId, key: Slice<u8>) -> ?TomlNodeId {
         let .table_val(tid)? = self.node(table_node) else { return null; }
@@ -272,7 +205,7 @@ impl TomlView {
     pub fn resolve_path_bytes(self, path: Slice<u8>) -> ?TomlNodeId {
         let total = path.len();
         return self.root while total == 0usize;
-        let base = path.ref.as_addr();
+        let base = path.ref.as_ptr();
         var current = self.root;
         var pos = 0usize;
         while pos <= total {
@@ -294,9 +227,7 @@ impl TomlView {
         current
     }
 
-    pub fn require_node_bytes(self, path: Slice<u8>) -> !ConfigErr TomlNodeId {
-        self.resolve_path_bytes(path).ok_or(ConfigErr.KeyNotFound)
-    }
+    pub fn require_node_bytes(self, path: Slice<u8>) -> !ConfigErr TomlNodeId = self.resolve_path_bytes(path).ok_or(ConfigErr.KeyNotFound);
 
     pub fn require_i64_bytes(self, path: Slice<u8>) -> !ConfigErr i64 {
         let id = self.require_node_bytes(path)!;

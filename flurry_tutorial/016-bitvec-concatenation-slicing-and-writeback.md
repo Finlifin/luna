@@ -157,10 +157,9 @@ fn bad_literal() -> BitVec<4> {
 - **向 `BitVec<m>` 和 `uM` 以外的类型（如定宽枚举）重解释时，不仅位宽必须严格相等，还必须置于 `unsafe` 边界内并兑现合法编码前提**（注：将 `BitVec<8>` 经 `.as(ReadyFlag)` 重解释为定宽枚举已在正式文档 `docs/program-synthesis/bitvec-algebra.md` 规定，当前 `luna` 编译器尚未接通该目标转换）：
 
 ```flurry
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
 enum ReadyFlag {
-    .base_type u8,
-    .discrete_tag true,
-
     idle:  0b0000_0000,
     ready: 0b0000_0001,
 }
@@ -330,7 +329,7 @@ test {
 
 但是，硬件工程师又扔过来一份 C 语言写的 DMA 控制器驱动头文件。在那份头文件里，有一个 4 字节的硬件描述符槽位：当外部控制寄存器的模式位为 `0` 时，这 4 个字节代表一个 32 位有符号校准偏移 `i32`；当模式位为 `1` 时，**同一块 4 字节内存**里存放的却是一个 IEEE-754 单精度浮点数 `f32`。
 
-注意：这块内存里**没有任何多余的空间放 `enum` 的判别标签（tag）**，而且两种类型的有效位模式几乎全都重叠（无法用 `.discrete_tag true` 的互斥位模式区分）。
+注意：这块内存里**没有任何多余的空间放 `enum` 的判别标签（tag）**，而且两种类型的有效位模式几乎全都重叠（无法用 `^attrs.layout.discrete_tag` 的互斥位模式区分）。
 在 Flurry 里，当我们需要与 C 语言的 `union` 直接交互、在共享存储上切换不同成员视图时，为什么给 `union` 赋值**不会自动触发旧成员的 `Drop`**？我们又该如何守住 `unsafe` 的安全边界？
 
 在下一篇 **《Flurry 演进手记 (017)：与硬件寄存器直接交互——union 共享存储、C ABI 与显式初始化契约》** 中，我们将深入这块没有标签保护的共享内存无人区。

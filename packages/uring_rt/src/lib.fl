@@ -8,7 +8,7 @@ pub mod runtime;
 pub mod sys;
 mod tests;
 
-pub use reactor.{CoreWakeHandle, IoBackendKind, IoReactor, IoWaitGuard, IoWaitNode};
+pub use reactor.{CoreWakeHandle, IoBackendKind, IoOpKind, IoReactor, IoWaitGuard, IoWaitNode}
 pub use runtime.{
     AsyncTcpListener,
     AsyncTcpStream,
@@ -26,5 +26,5 @@ pub use runtime.{
     async_send_on,
     async_writev,
     async_writev_on,
-};
+}
 pub use sys.UringErr;

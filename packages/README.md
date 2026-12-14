@@ -23,6 +23,10 @@ and `ecosystem/` (Tier 2). Its [manifest](package.fl) lists every member.
 ./target/release/luna metadata packages --format json
 ```
 
+The full native test run includes `llvm_kit`. Its tests load `libLLVM.so`
+through the system loader and require the LLVM-C interface and x86 target
+symbols described in the [LLVM setup guide](llvm_kit/README.md).
+
 ## Flurry Language Sweet Spots Showcased
 
 - **Runtime-dependent Allocator paradigm & Zero-`AllocErr`**: containers and parsers parameterize `.A: Type = DefaultAllocator, requires A :- Allocator, quote .allocator: lift *A = DefaultAllocator.default`, use `DecideAllocErr`/`deliver_alloc`, and are natively verified with `DefaultAllocator`, `ArenaAllocator`, and `FixedBufferAllocator`.
@@ -45,6 +49,64 @@ Run `luna test tests/bootstrap --sysroot library` for the
 name in two Chinese source files and renders a diagnostic using both spans.
 [Renderer comparison](diagnostic/README.md#comparison-with-the-rust-renderer)
 explains how to compare the output with Ariadne 0.5.1.
+
+### Source text and input files
+
+| Package | Direct dependencies | Use |
+|---|---|---|
+| [vfs_kit](vfs_kit/README.md) | `std` | Overlay or hide disk files and capture owned snapshots of selected paths |
+| [mmap_kit](mmap_kit/README.md) | `std` | Map files and anonymous memory on x86-64 Linux with private or shared writes |
+| [rope](rope/README.md) | `std` | Edit UTF-8 text in a balanced tree and translate byte and scalar positions |
+| [unicode_kit](unicode_kit/README.md) | `std`, `ecosystem/unicode_protocol`, `source_map` | Check Unicode 16 identifiers, normalize text and measure widths with Unicode 15.1 data |
+| [automata](automata/README.md) | `std` | Simulate epsilon-NFAs and build minimized DFA tables over Unicode scalar ranges |
+| [pretty_print](pretty_print/README.md) | `std`, `unicode_kit` | Lay out document groups and S-expressions at a target display width |
+
+### Exact arithmetic and constant evaluation
+
+| Package | Direct dependencies | Use |
+|---|---|---|
+| [num_big](num_big/README.md) | `std`, `ecosystem/numerics` | Compute with arbitrary-precision natural numbers, signed integers and reduced rationals |
+| [apint](apint/README.md) | `std`, `num_big` | Evaluate fixed-width integer operations, shifts and overflow at arbitrary bit widths |
+| [apfloat](apfloat/README.md) | `std`, `num_big` | Round exact arithmetic to binary floating-point formats and inspect exception flags |
+
+### Collections and state management
+
+| Package | Direct dependencies | Use |
+|---|---|---|
+| [ordered_map](ordered_map/README.md) | `std` | Preserve insertion order in hash maps and sets with dense indexed access |
+| [persistent_collections](persistent_collections/README.md) | `std` | Branch sorted maps, sets and vectors while sharing unchanged pages of `Copy` elements |
+| [rollback_kit](rollback_kit/README.md) | `std` | Undo nested edits to vectors and maps or restore shadowed names on scope exit |
+| [union_find](union_find/README.md) | `std`, `rollback_kit` | Merge disjoint sets, check additive constraints or roll back speculative unions |
+| [incremental](incremental/README.md) | `std`, `intern_kit` | Cache dynamic queries, invalidate dependent results and recover from cycles |
+| [parallel_kit](parallel_kit/README.md) | `std` | Run task groups on reusable POSIX workers with work stealing and cooperative cancellation |
+
+### Control flow and register allocation
+
+| Package | Direct dependencies | Use |
+|---|---|---|
+| [graph_kit](graph_kit/README.md) | `std`, `ecosystem/collections_ext` | Analyze compressed graph snapshots for components, dominance, natural loops and coloring |
+| [dataflow](dataflow/README.md) | `std`, `graph_kit` | Solve forward and backward dataflow problems with a reusable worklist |
+| [regalloc](regalloc/README.md) | `std`, `index_vec` | Allocate a single register class by linear scan and plan spill loads and stores |
+
+### Binary formats and code generation
+
+| Package | Direct dependencies | Use |
+|---|---|---|
+| [binary_kit](binary_kit/README.md) | `std` | Read and write byte streams in either byte order and pack bits least significant first |
+| [target_kit](target_kit/README.md) | `std`, `binary_kit` | Parse target triples and feature overrides and determine pointer layout and object format |
+| [object_kit](object_kit/README.md) | `std`, `binary_kit` | Inspect sections, symbols and relocations in ELF64, COFF and 64-bit Mach-O object files |
+| [archive_kit](archive_kit/README.md) | `std`, `binary_kit` | Read GNU ar members and write deterministic static libraries with a 32-bit symbol index |
+| [dwarf_kit](dwarf_kit/README.md) | `std`, `binary_kit`, `codec_base` | Write DWARF 4 compilation units, scalar type descriptions and line programs |
+| [machine_code](machine_code/README.md) | `std`, `binary_kit` | Assemble and decode a subset of x86-64 integer instructions and patch relative displacements |
+| [dynlib](dynlib/README.md) | `std` | Own POSIX library handles and look up required or optional function symbols |
+| [llvm_kit](llvm_kit/README.md) | `std`, `dynlib` | Load LLVM-C, build and verify single-block integer functions and emit x86 objects |
+
+### Testing
+
+| Package | Direct dependencies | Use |
+|---|---|---|
+| [property_test](property_test/README.md) | `std`, `ecosystem/testing`, `ecosystem/random`, `prng` | Replay seeded tests, shrink failing values and minimize state-machine traces |
+| [snapshot_test](snapshot_test/README.md) | `std`, `diff_kit` | Compare text snapshots and fixture directories, normalize line endings and generate unified patches |
 
 ## Other selected packages
 
@@ -90,5 +152,5 @@ explains how to compare the output with Ariadne 0.5.1.
 | `http_wire` | `std`, `ecosystem/wire` | Zero-copy RFC 3986 URI (`UriView`), HTTP/1.1 request/response parser & serializer, RFC 9112 chunked codec (`Codec<.http1_chunked>`) |
 | `chrono_kit` | `std`, `ecosystem/datetime` | O(1) Howard Hinnant Gregorian calendar (`Calendar<.gregorian>` + `ComptimeCalendar`), ISO week, RFC 3339 / ISO-8601 (`DateTimeFormat`), `FixedTimeZone` |
 | `cli_kit` | `std`, `ecosystem/cli` | Declarative POSIX/GNU flag/subcommand parser, clustered switches, repeatable opts, aligned `--help` renderer (`ArgDescriptor`, `ArgValue<.gnu>`) |
-| `math_linalg` | `std`, `ecosystem/numerics` | Arbitrary-precision `BigInt`, GCD `Rational` (`Field`/`OrderedField`), `Complex` (`Field`), dense `Matrix` + partial-pivoting LU/det/solve/inverse, Radix-2 Cooley-Tukey FFT/IFFT |
+| [math_linalg](math_linalg/src/lib.fl) | `std`, `num_big`, `ecosystem/numerics`, `simd` | Re-export `num_big` types and provide complex arithmetic, dense matrix solvers, radix-2 FFTs and statistics |
 | `observability` | `std`, `ecosystem/telemetry` | Algebraic-effect structured JSON Lines/logfmt logger, nested parent-child `SpanTracer`, `Counter`/`Gauge`/`Histogram` + Prometheus 0.0.4 text exporter |

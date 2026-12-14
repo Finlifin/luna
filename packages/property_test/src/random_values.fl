@@ -1,0 +1,55 @@
+use builtin.emit_item;
+use prng.SplitMix64;
+use random.{RngCore, RngErr}
+use std.prelude.*;
+use testing.{Arbitrary, Shrink, TestErr}
+
+pub struct Seeded {
+    engine: SplitMix64,
+}
+
+impl Seeded {
+    pub fn new(seed: u64) -> Self = Self { engine: SplitMix64.from_seed(seed) }
+}
+
+impl RngCore for Seeded {
+    fn next_u64(*self) -> u64 = self.engine.next_u64();
+    fn next_u32(*self) -> u32 = self.engine.next_u32();
+    fn fill_bytes(*self, dest: Slice<u8>) = self.engine.fill_bytes(dest);
+
+    fn try_fill_bytes(*self, dest: Slice<u8>) -> !RngErr void {
+        self.engine.fill_bytes(dest);
+    }
+}
+
+pub struct Sample {
+    value: usize,
+}
+
+derive Clone, Copy, Debug, Eq for Sample;
+
+impl Arbitrary<.uniform> for Sample {
+    fn arbitrary(rng: *R, size_hint: usize) -> !TestErr Self where R :- RngCore {
+        let bound = size_hint.as(u64).wrapping_add(1u64);
+        return Self { value: rng.next_u64().as(usize) } while bound == 0u64;
+        let threshold = 0u64.wrapping_sub(bound) % bound;
+        for i in 0usize..128usize {
+            let n = rng.next_u64();
+            if n >= threshold {
+                return Self { value: (n % bound).as(usize) }
+            }
+        }
+        error TestErr.RngFailure
+    }
+}
+
+impl Shrink for Sample {
+    inline fn shrink(*self) -> #emit_item<Self> void {
+        let n = self.value.*;
+        var delta = n;
+        while delta > 0usize {
+            emit_item(Self { value: n - delta })#;
+            delta = delta / 2usize;
+        }
+    }
+}

@@ -77,7 +77,7 @@ test {
 
 ### 跨元素位向量模式与掩码彼此分离判定
 
-更强大的是，当我们在协议或编码解析中使用配置属性（`.base_type`、`.discrete_tag`、`.dst`）定义跨元素的位向量枚举模式时（见 `docs/control-flow/pattern-matching/bitvec.md`），编译器非但能自动校验每一条位模式的宽度对齐，还能利用**位向量约束求解器**，通过快速掩码公式：
+更强大的是，当我们在协议或编码解析中使用官方布局属性（`^attrs.layout.base_type(...)`、`^attrs.layout.discrete_tag`、`^attrs.layout.dst`）定义跨元素的位向量枚举模式时（见 `docs/control-flow/pattern-matching/bitvec.md`），编译器非但能自动校验每一条位模式的宽度对齐，还能利用**位向量约束求解器**，通过快速掩码公式：
 $$((v_1 \oplus v_2) \;\land\; (m_1 \land m_2)) \neq 0$$
 在编译期瞬间判定两条位段模式是否**互斥（Disjoint）**。如果两条分支的模式被证明互斥，合成引擎就可以在维持原状而未改语义的前提下，根据目标架构的代价模型自由选择最优的掩码合并与跳转表（Jump Table）布局。
 
@@ -85,11 +85,10 @@ $$((v_1 \oplus v_2) \;\land\; (m_1 \land m_2)) \neq 0$$
 -- 利用位向量分段模式定义 UTF-8 变长编码布局
 -- 编译器自动核验每条分支的段宽总和（8, 16, 24, 32 bits）都是 base_type (u8) 的整数倍，
 -- 并根据前导比特 0 / 110 / 1110 / 11110 合成零回溯的位掩码决策树。
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+^attrs.layout.dst
 enum Utf8CodePoint {
-    .base_type u8,
-    .discrete_tag true,
-    .dst true,
-
     one:   0b0(ascii_char: BitVec<7>),
     two:   0b110(ys: BitVec<5>) 10(zs: BitVec<6>),
     three: 0b1110(xs: BitVec<4>) 10(ys: BitVec<6>) 10(zs: BitVec<6>),

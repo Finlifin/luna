@@ -283,6 +283,63 @@ impl CompactCaseViewOps {
     }
 }
 
+/// Kind of pre-elaborated custom-view invocation attached to a [`CompactMatchPlan`].
+pub mod view_call_kind {
+    /// `ListPatternView::list_pattern_view_get_len(*self) -> usize` (`key = 0`).
+    pub const LIST_LEN: u8 = 0;
+
+    /// `ListPatternView::list_pattern_view_get_element(*self, comptime index)` (`key = index`).
+    pub const LIST_ELEM: u8 = 1;
+
+    /// `ListPatternView::list_pattern_view_rest(*self, comptime start)` (`key = start`).
+    pub const LIST_REST: u8 = 2;
+
+    /// `case` / `RangePatternView` / `ConcatPatternView` call (`key = case_id`).
+    pub const CASE: u8 = 3;
+
+    /// `StructPatternView::struct_pattern_view_get(*self, comptime field)` (`key = field_sym.0`).
+    pub const STRUCT_FIELD: u8 = 4;
+
+    /// `MapPatternView::map_pattern_view_get(*self, comptime field)` returning `?V` (`key = field_sym.0`).
+    pub const MAP_FIELD: u8 = 5;
+
+    /// `VariantPatternView::variant_pattern_view_tag(*self) -> Tag` (`key = 0`).
+    pub const VARIANT_TAG: u8 = 6;
+
+    /// `VariantPatternView::variant_pattern_view_payload(*self, comptime tag) -> View(tag)` (`key = tag_sym.0`).
+    pub const VARIANT_PAYLOAD: u8 = 7;
+}
+
+/// Pre-elaborated custom-view invocation entry (`20 B`, Pod) linking a Decision DAG view
+/// operation `(place_extra, kind, key)` to its lowered `(observe_local, call_expr)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CompactViewCall {
+    /// Offset into `CompactMatchPlan.dag_extra` holding the encoded receiver `Place`.
+    pub place_extra: ExtraIdx,
+    /// `view_call_kind::*`
+    pub kind: u8,
+    /// bit 0 (`FLAG_RETURNS_OPTIONAL`): `1` iff the call returns `?T` (vs direct `T`/`bool`).
+    pub flags: u8,
+    pub _pad: u16,
+    /// Operation key (`0` for `LIST_LEN`, index for `LIST_ELEM`/`LIST_REST`, `case_id` for `CASE`,
+    /// `SymId.0` for `STRUCT_FIELD`/`MAP_FIELD`).
+    pub key: u32,
+    /// Synthetic observe local whose slot receives the scrutinee value prior to invoking `call_expr_raw`.
+    pub observe_local: LocalIdx,
+    /// Raw `body_ir::ExprId` (in `BodyIr`) lowered in-place to `fcu_iir::IirId` (in `IirUnit`).
+    pub call_expr_raw: u32,
+}
+
+impl CompactViewCall {
+    pub const FLAG_RETURNS_OPTIONAL: u8 = 1 << 0;
+
+    #[inline]
+    pub const fn returns_optional(self) -> bool {
+        (self.flags & Self::FLAG_RETURNS_OPTIONAL) != 0
+    }
+}
+
 // ============================================================================
 // Decoded zero-allocation DAG views
 // ============================================================================
@@ -848,6 +905,7 @@ pub struct CompactMatchPlan {
     pub dag_extra: Vec<u32>,
     pub list_views: Vec<CompactListViewOps>,
     pub case_views: Vec<CompactCaseViewOps>,
+    pub view_calls: Vec<CompactViewCall>,
     pub unreachable_arms: Vec<u16>,
 }
 
@@ -861,6 +919,7 @@ pub struct CompactMatchPlanRef<'a> {
     pub dag_extra: &'a [u32],
     pub list_views: &'a [CompactListViewOps],
     pub case_views: &'a [CompactCaseViewOps],
+    pub view_calls: &'a [CompactViewCall],
     pub unreachable_arms: &'a [u16],
 }
 
@@ -884,6 +943,7 @@ impl<'a> CompactMatchPlanRef<'a> {
             dag_extra: self.dag_extra.to_vec(),
             list_views: self.list_views.to_vec(),
             case_views: self.case_views.to_vec(),
+            view_calls: self.view_calls.to_vec(),
             unreachable_arms: self.unreachable_arms.to_vec(),
         }
     }
@@ -900,6 +960,7 @@ impl CompactMatchPlan {
             dag_extra: &self.dag_extra,
             list_views: &self.list_views,
             case_views: &self.case_views,
+            view_calls: &self.view_calls,
             unreachable_arms: &self.unreachable_arms,
         }
     }
@@ -910,6 +971,7 @@ impl CompactMatchPlan {
             + self.dag_extra.len() * std::mem::size_of::<u32>()
             + self.list_views.len() * std::mem::size_of::<CompactListViewOps>()
             + self.case_views.len() * std::mem::size_of::<CompactCaseViewOps>()
+            + self.view_calls.len() * std::mem::size_of::<CompactViewCall>()
             + self.unreachable_arms.len() * std::mem::size_of::<u16>()
     }
 
@@ -991,6 +1053,7 @@ impl CompactMatchPlan {
             dag_extra,
             list_views: Vec::new(),
             case_views: Vec::new(),
+            view_calls: Vec::new(),
             unreachable_arms: unreachable_arms
                 .iter()
                 .map(|&a| u16::try_from(a).expect("match arm index exceeds u16::MAX"))
@@ -1329,4 +1392,5 @@ const _: () = {
     assert!(std::mem::size_of::<CompactDagNode>() == 16);
     assert!(std::mem::size_of::<CompactListViewOps>() == 36);
     assert!(std::mem::size_of::<CompactCaseViewOps>() == 24);
+    assert!(std::mem::size_of::<CompactViewCall>() == 20);
 };

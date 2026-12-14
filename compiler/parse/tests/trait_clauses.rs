@@ -43,7 +43,7 @@ fn declaration_sugar_and_explicit_requires_keep_distinct_ast_forms() {
             kinds
         );
     }
-    declaration("trait IndexMut :- Index<Idx> where Idx {}").unwrap();
+    declaration("trait SubIndex :- Index<Idx> where Idx {}").unwrap();
     declaration("impl Iterator for MapIterator where I :- Iterator, U {}").unwrap();
     declaration("impl Iterator for MapIterator where I, U, requires I :- Iterator {}").unwrap();
     declaration(

@@ -1,0 +1,96 @@
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+
+fn check(ok: bool) {
+    if not ok {
+        std.process.abort();
+    }
+}
+
+use sorted.{PersistentMap, PersistentSet}
+use vector.PersistentVector;
+
+test vector_versions {
+    var v = PersistentVector<usize>.new();
+    check(v.pop().is_none());
+    for i in 0usize..65usize {
+        v = v.push(i);
+    }
+    check(v.page_count() == 3usize);
+    let b = v.set(33usize, 777usize).unwrap();
+    check(v.shares_page(b.ref, 0usize));
+    check(not v.shares_page(b.ref, 1usize));
+    check(v.shares_page(b.ref, 2usize));
+    check(v.get(33usize).contains(33usize));
+    check(b.get(33usize).contains(777usize));
+    let (c, last) = b.pop().unwrap();
+    check(c.len() == 64usize and last == 64usize);
+    check(c.shares_page(b.ref, 1usize));
+    check(v.set(65usize, 0usize).is_none());
+}
+
+test map_split {
+    var m = PersistentMap<usize, usize>.new();
+    for i in 0usize..128usize {
+        let key = i * 73usize % 128usize;
+        m = m.insert(key, key);
+    }
+    check(m.len() == 128usize and m.page_count() >= 4usize);
+    let b = m.insert(1usize, 99usize);
+    check(b.len() == m.len());
+    check(b.shares_key(m.ref, 127usize));
+    check(not b.shares_key(m.ref, 1usize));
+    check(b.get(1usize).contains(99usize));
+    for i in 0usize..128usize {
+        check(m.get(i).contains(i));
+        m = m.remove(i).unwrap();
+    }
+    check(m.is_empty() and m.page_count() == 0usize);
+    check(b.get(127usize).contains(127usize));
+}
+
+test set_branches {
+    var s = PersistentSet<u32>.new();
+    for i in 0u32..65u32 {
+        s = s.insert(i);
+    }
+    let left = s.remove(1u32).unwrap();
+    let right = s.insert(77u32);
+    check(left.shares_key(right.ref, 32u32));
+    check(s.contains(1u32) and not left.contains(1u32));
+    check(right.contains(77u32) and not s.contains(77u32));
+    check(s.remove(99u32).is_none());
+}
+
+test oom_keeps_old_version {
+    let layout = Layout.new(4096, 8).unwrap();
+    var backing = Array<u64, 512>.from_repeat(0u64);
+
+    -- The aligned stack array outlives the arena and all its clients.
+    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
+    var arena = FixedBufferAllocator.from_raw_block(block);
+    do {
+        let empty = PersistentVector<usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        let one = empty.push(13usize)! {
+            _ => std.process.abort(),
+        }
+        let guard = Vec<u8, .A = FixedBufferAllocator, .allocator = arena.ref>.with_capacity(arena.remaining() - 128usize)! {
+            _ => std.process.abort(),
+        }
+        check(one.push(22usize) matches error AllocErr.OutOfMemory);
+        check(one.get(0usize).contains(13usize));
+        check(guard.is_empty());
+    }
+    check(arena.live_allocations() == 0usize);
+}
+
+test optional_elements {
+    var values = PersistentVector<?usize>.new();
+    values = values.push(null);
+    let elem? = values.get(0usize) else { std.process.abort(); }
+    check(elem.is_none());
+    check(values.get(1usize).is_none());
+    let changed = values.set(0usize, 15usize).unwrap();
+    check(changed.get(0usize).unwrap().contains(15usize));
+    check(values.get(0usize).unwrap().is_none());
+}

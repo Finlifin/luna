@@ -1,6 +1,7 @@
 use builtin.fmt.Debug;
 use fast_num.NumParseErr;
-use serialization.DeserializeErr;
+use serialization.{DeserializeErr, SerializeErr};
+use std.mem.AllocErr;
 use std.prelude.*;
 
 {-
@@ -65,6 +66,59 @@ impl HandleError<NumParseErr, !DeserializeErr T> for NumParseErrToDeserializeErr
 }
 
 pub const num_err_to_deserialize_err: NumParseErrToDeserializeErrAdaptor = NumParseErrToDeserializeErrAdaptor {}
+
+pub pure fn num_err_as_deserialize_err(value: NumParseErr) -> DeserializeErr {
+    value match {
+        .SyntaxError => DeserializeErr.SyntaxError,
+        .UnexpectedEof => DeserializeErr.UnexpectedEof,
+        .TypeMismatch => DeserializeErr.TypeMismatch,
+        .NumericOverflow => DeserializeErr.NumericOverflow,
+    }
+}
+
+pub pure fn detach_deserialize_err(e: DeserializeErr) -> DeserializeErr {
+    e match {
+        .UnexpectedEof => DeserializeErr.UnexpectedEof,
+        .SyntaxError => DeserializeErr.SyntaxError,
+        .TypeMismatch => DeserializeErr.TypeMismatch,
+        .MissingField => DeserializeErr.MissingField,
+        .DuplicateField => DeserializeErr.DuplicateField,
+        .UnknownField => DeserializeErr.UnknownField,
+        .NumericOverflow => DeserializeErr.NumericOverflow,
+        .InvalidUtf8 => DeserializeErr.InvalidUtf8,
+        .TrailingData => DeserializeErr.TrailingData,
+        .DepthLimitExceeded => DeserializeErr.DepthLimitExceeded,
+        .AllocFailed => DeserializeErr.AllocFailed,
+        .Custom(_) => DeserializeErr.SyntaxError,
+    }
+}
+
+pub pure fn detach_serialize_err(e: SerializeErr) -> SerializeErr {
+    e match {
+        .UnsupportedType => SerializeErr.UnsupportedType,
+        .InvalidValue => SerializeErr.InvalidValue,
+        .DepthLimitExceeded => SerializeErr.DepthLimitExceeded,
+        .SequenceLengthUnknown => SerializeErr.SequenceLengthUnknown,
+        .WriterFailed => SerializeErr.WriterFailed,
+        .AllocFailed => SerializeErr.AllocFailed,
+        .Custom(_) => SerializeErr.InvalidValue,
+    }
+}
+
+pub pure fn detach_ser_alloc_res(r: ![AllocErr, SerializeErr] void) -> ![AllocErr, SerializeErr] void {
+    r match {
+        _! => (),
+        error AllocErr.OutOfMemory => error AllocErr.OutOfMemory,
+        error AllocErr.InvalidLayout => error AllocErr.InvalidLayout,
+        error SerializeErr.UnsupportedType => error SerializeErr.UnsupportedType,
+        error SerializeErr.InvalidValue => error SerializeErr.InvalidValue,
+        error SerializeErr.DepthLimitExceeded => error SerializeErr.DepthLimitExceeded,
+        error SerializeErr.SequenceLengthUnknown => error SerializeErr.SequenceLengthUnknown,
+        error SerializeErr.WriterFailed => error SerializeErr.WriterFailed,
+        error SerializeErr.AllocFailed => error SerializeErr.AllocFailed,
+        error SerializeErr.Custom(_) => error SerializeErr.InvalidValue,
+    }
+}
 
 test json_error_categories {
     assumes JsonErr.InvalidPointer.to_deserialize_err() matches .SyntaxError;

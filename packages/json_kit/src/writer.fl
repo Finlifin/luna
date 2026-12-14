@@ -665,7 +665,13 @@ impl JsonRawSink {
 
     ^inline_always
     pub unsafe fn set_cur(*self, new_cur: *u8) {
-        self.cur.* = new_cur;
+        let base = self.base.*;
+        self.cur.* = base.padding_add(new_cur.byte_diff(base));
+    }
+
+    ^inline_always
+    pub unsafe fn set_offset(*self, off: usize) {
+        self.cur.* = self.base.*.padding_add(off);
     }
 
     unsafe fn try_write_escaped_long_body(*self, src: *u8, len: usize) -> bool {

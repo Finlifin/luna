@@ -389,7 +389,11 @@ mod tests {
             for chunk in data.chunks(13) {
                 streamed.update(chunk);
             }
-            assert_eq!(streamed.finish(), expected, "streamed mismatch at len {len}");
+            assert_eq!(
+                streamed.finish(),
+                expected,
+                "streamed mismatch at len {len}"
+            );
         }
     }
 }

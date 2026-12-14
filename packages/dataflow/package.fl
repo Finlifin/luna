@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "dataflow",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Reusable forward and backward fixed-point analysis over graph_kit CSR",
+    dependencies: { std: { namespace: "lang.flurry" }, graph_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../graph_kit" } },
+}

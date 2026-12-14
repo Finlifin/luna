@@ -8,7 +8,7 @@ use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.iterator.{IntoIterator, Iterator, emit_item}
-use protocols.ops.{Index, IndexMut, VariadicCollector}
+use protocols.ops.{Index, VariadicCollector}
 use protocols.patterns.{ListPatternView, StableListPatternView}
 use protocols.resources.{Clone, Copy, Drop}
 use protocols.traits.Default;
@@ -424,13 +424,6 @@ impl Index<usize> for Array<T, N> where T, N: usize {
     fn index(*self, idx: usize) -> *T {
         assumes idx < N;
         unsafe { raw.ptr_add(self.as_ptr(), idx) }
-    }
-}
-
-impl IndexMut<usize> for Array<T, N> where T, N: usize {
-    fn index_mut(*self, idx: usize) -> *T {
-        assumes idx < N;
-        unsafe { raw.ptr_add(self.as_mut_ptr(), idx) }
     }
 }
 

@@ -18,6 +18,7 @@
 //!   [`BaselineProgram`](baseline::BaselineProgram) on `Unknown(Budget)`, and
 //!   [`SynthesisCache`](synth::SynthesisCache).
 
+pub mod automata;
 pub mod baseline;
 pub mod ir;
 pub mod rewrites;
@@ -26,6 +27,12 @@ pub mod smt;
 pub mod synth;
 pub mod zero_width;
 
+pub use automata::{
+    AutomataError, BoundedHistoryProof, BoundedHistoryResult, ByteClassifierPlan, ByteDfa,
+    ByteRangeClause, ByteSet, MinimizedByteDfa, ParallelWindowValidator, PrefixRule, SingleTableOp,
+    StateTransitionTerm, ThreeTableValidator, synthesize_byte_classifier,
+    synthesize_nibble_lut_cover, synthesize_single_table_plan,
+};
 pub use baseline::{
     BaselineOp, BaselineProgram, EvalError, EvalResult, TraceEvent, eval_region, eval_region_value,
     lower_to_baseline,
@@ -45,8 +52,10 @@ pub use smt::{
     verify_target_program,
 };
 pub use synth::{
-    CacheKey, CachedEntry, ChosenImplementation, CostModel, FallbackReason, ProofStatus,
-    SynthError, SynthesisCache, SynthesisOutcome, SynthesisStats, TargetInst, TargetOp,
-    TargetProfile, TargetProgram, TargetReg, VERIFIER_VERSION, synthesize, synthesize_with_budget,
+    CacheKey, CachedEntry, ChosenImplementation, CostModel, FallbackReason, MultiOutputRegion,
+    MultiOutputTargetProgram, ProofStatus, SynthError, SynthesisCache, SynthesisOutcome,
+    SynthesisStats, TargetInst, TargetOp, TargetProfile, TargetProgram, TargetReg,
+    VERIFIER_VERSION, synthesize, synthesize_mechanical_with_budget,
+    synthesize_multi_output_mechanical, synthesize_with_budget,
 };
 pub use zero_width::{ZeroWidthAction, ZeroWidthResult, eliminate_zero_width};

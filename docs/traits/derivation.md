@@ -37,7 +37,8 @@ trait EnabledFlag {
 }
 
 derive fn enabled_only(allowed: bool) for EnabledFlag
-where requires allowed {
+where requires allowed
+    {
     fn enabled() -> bool { true }
 }
 

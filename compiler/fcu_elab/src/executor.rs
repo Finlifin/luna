@@ -1611,7 +1611,6 @@ impl FcuElabExecutor {
         Ok(handle.0)
     }
 
-
     /// Parse, lower, and elaborate a comptime-synthesized method body (`meta.ImplBuilder.publish`).
     fn elaborate_synth_method_body(
         &self,
@@ -2055,66 +2054,112 @@ impl FcuElabExecutor {
         let mut match_arms = Vec::with_capacity(case_arms.len());
         let mut pa_arms = Vec::with_capacity(case_arms.len());
         let mut arm_spans = Vec::with_capacity(case_arms.len());
+        let mut all_structural_exact = true;
+        let mut view_collector = crate::patterns::MatchViewCollector::default();
         for (arm_idx, (arm_sig, arm_body, arm_span)) in case_arms.into_iter().enumerate() {
             arm_spans.push(arm_span);
             let arm_range = UnitElab::to_range(arm_span);
             elab.locals.push_scope();
-            let (arm_pat, pa_pat) = if param_locals.len() == 1 {
-                let (_, pty) = param_locals[0];
-                match arm_sig.params[0].ty.kind {
-                    crate::hir_repr::OwnedTyParamKind::Case(pat_id) => {
-                        let el = crate::patterns::elaborate_pattern(
-                            self, &mut elab, file, pat_id, pty, false,
-                        )?;
-                        (el.pat_id, el.pa_pat)
-                    }
-                    _ => {
-                        let sym = elab.intern_sym(&arm_sig.params[0].name);
-                        let loc = elab.alloc_local(
-                            pty,
-                            crate::locals::LocalSlotFlags::IMMUTABLE,
-                            arm_sig.params[0].local_id,
-                            OptSymId::some(sym),
-                        );
-                        let w = elab.body.pat_wild(arm_range);
-                        (
-                            elab.body.pat_binding(loc, w, arm_range),
-                            pattern_automata::Pattern::Wild,
-                        )
-                    }
-                }
-            } else {
-                let mut sub_pats = smallvec::SmallVec::<[body_ir::PatId; 4]>::new();
-                let mut sub_pa = Vec::with_capacity(param_locals.len());
-                for (pi, arm_p) in arm_sig.params.iter().enumerate() {
-                    let (_, pty) = param_locals[pi];
-                    match arm_p.ty.kind {
+            let saved_collector = elab.match_view_collector.replace(view_collector);
+            let arm_pat_res: ElabResult<(body_ir::PatId, pattern_automata::Pattern, bool)> =
+                if param_locals.len() == 1 {
+                    let (_, pty) = param_locals[0];
+                    match arm_sig.params[0].ty.kind {
                         crate::hir_repr::OwnedTyParamKind::Case(pat_id) => {
-                            let el = crate::patterns::elaborate_pattern(
+                            crate::patterns::elaborate_pattern(
                                 self, &mut elab, file, pat_id, pty, false,
-                            )?;
-                            sub_pats.push(el.pat_id);
-                            sub_pa.push(el.pa_pat);
+                            )
+                            .map(|el| (el.pat_id, el.pa_pat, el.structural_exact))
                         }
                         _ => {
-                            let sym = elab.intern_sym(&arm_p.name);
+                            let sym = elab.intern_sym(&arm_sig.params[0].name);
                             let loc = elab.alloc_local(
                                 pty,
                                 crate::locals::LocalSlotFlags::IMMUTABLE,
-                                arm_p.local_id,
+                                arm_sig.params[0].local_id,
                                 OptSymId::some(sym),
                             );
                             let w = elab.body.pat_wild(arm_range);
-                            sub_pats.push(elab.body.pat_binding(loc, w, arm_range));
-                            sub_pa.push(pattern_automata::Pattern::Wild);
+                            let pa_p = if !arm_sig.params[0].name.is_empty()
+                                && arm_sig.params[0].name != "_"
+                            {
+                                pattern_automata::Pattern::bind_as(
+                                    arm_sig.params[0].name.clone(),
+                                    pattern_automata::Pattern::Wild,
+                                )
+                            } else {
+                                pattern_automata::Pattern::Wild
+                            };
+                            Ok((elab.body.pat_binding(loc, w, arm_range), pa_p, true))
                         }
                     }
-                }
-                (
-                    elab.body.pat_tuple(&sub_pats, arm_range),
-                    pattern_automata::Pattern::Tuple(sub_pa),
-                )
-            };
+                } else {
+                    let mut sub_pats = smallvec::SmallVec::<[body_ir::PatId; 4]>::new();
+                    let mut sub_pa = Vec::with_capacity(param_locals.len());
+                    let mut tuple_exact = true;
+                    let mut err_out = None;
+                    for (pi, arm_p) in arm_sig.params.iter().enumerate() {
+                        let (_, pty) = param_locals[pi];
+                        match arm_p.ty.kind {
+                            crate::hir_repr::OwnedTyParamKind::Case(pat_id) => {
+                                if let Some(c) = elab.match_view_collector.as_mut() {
+                                    c.cur_steps
+                                        .push(pattern_automata::PlaceStep::TupleField(pi));
+                                }
+                                let r = crate::patterns::elaborate_pattern(
+                                    self, &mut elab, file, pat_id, pty, false,
+                                );
+                                if let Some(c) = elab.match_view_collector.as_mut() {
+                                    c.cur_steps.pop();
+                                }
+                                match r {
+                                    Ok(el) => {
+                                        tuple_exact &= el.structural_exact;
+                                        sub_pats.push(el.pat_id);
+                                        sub_pa.push(el.pa_pat);
+                                    }
+                                    Err(e) => {
+                                        err_out = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {
+                                let sym = elab.intern_sym(&arm_p.name);
+                                let loc = elab.alloc_local(
+                                    pty,
+                                    crate::locals::LocalSlotFlags::IMMUTABLE,
+                                    arm_p.local_id,
+                                    OptSymId::some(sym),
+                                );
+                                let w = elab.body.pat_wild(arm_range);
+                                sub_pats.push(elab.body.pat_binding(loc, w, arm_range));
+                                let pa_p = if !arm_p.name.is_empty() && arm_p.name != "_" {
+                                    pattern_automata::Pattern::bind_as(
+                                        arm_p.name.clone(),
+                                        pattern_automata::Pattern::Wild,
+                                    )
+                                } else {
+                                    pattern_automata::Pattern::Wild
+                                };
+                                sub_pa.push(pa_p);
+                            }
+                        }
+                    }
+                    if let Some(e) = err_out {
+                        Err(e)
+                    } else {
+                        Ok((
+                            elab.body.pat_tuple(&sub_pats, arm_range),
+                            pattern_automata::Pattern::Tuple(sub_pa),
+                            tuple_exact,
+                        ))
+                    }
+                };
+            view_collector = elab.match_view_collector.take().unwrap_or_default();
+            elab.match_view_collector = saved_collector;
+            let (arm_pat, pa_pat, arm_exact) = arm_pat_res?;
+            all_structural_exact &= arm_exact;
             let arm_val_expr = file.body(arm_body).value;
             let (body_e, body_ty) =
                 elaborate_expr(self, &mut elab, file, arm_val_expr, Some(ret_tr))?;
@@ -2131,7 +2176,13 @@ impl FcuElabExecutor {
                 guard: body_ir::ExprId::NONE,
                 body: body_e,
             });
-            let pa_bindings = pa_pat.validate_binders().unwrap_or_default();
+            let pa_bindings = match pa_pat.validate_binders() {
+                Ok(b) => b,
+                Err(_) => {
+                    all_structural_exact = false;
+                    Default::default()
+                }
+            };
             pa_arms.push(pattern_automata::MatchArm {
                 arm_index: arm_idx,
                 pattern: pa_pat,
@@ -2141,7 +2192,14 @@ impl FcuElabExecutor {
         }
 
         let match_plan = crate::patterns::compile_case_fn_match_plan(
-            self, &mut elab, scrut_ty, pa_arms, &arm_spans, item.span,
+            self,
+            &mut elab,
+            scrut_ty,
+            pa_arms,
+            &arm_spans,
+            item.span,
+            all_structural_exact,
+            Some(view_collector),
         );
         let root_expr = elab
             .body
@@ -2346,7 +2404,6 @@ impl FcuElabExecutor {
         elab.pt.fcu.decls.bodies.set(decl.0, handle);
         Ok(handle.0)
     }
-
 
     /// Elaborate a concrete monomorphic specialization of `decl` with concrete `type_args`
     /// (`[clause_args..., comptime_value_args...]`) and `is_default_allocator` env hint directly
@@ -2731,25 +2788,30 @@ impl FcuElabExecutor {
             }
         }
 
-        // Register physical `RuntimeEnvParam` slots for non-default `quote` parameters!
-        for (hole_id, sym, hir_local, carrier_ty, is_def) in runtime_env_holes {
-            if !is_def {
-                let env_loc = elab.body.push_env_param(
-                    decl,
-                    hole_id,
-                    TypeRef::from_closed(carrier_ty),
-                    OptSymId::some(sym),
-                );
-                let tbl_loc = elab.locals.push_slot(crate::locals::LocalSlot::new(
-                    TypeRef::from_closed(carrier_ty),
-                    crate::locals::LocalSlotFlags::IMMUTABLE
-                        | crate::locals::LocalSlotFlags::ENV_PARAM,
-                    hir_local,
-                    OptSymId::some(sym),
-                ));
-                debug_assert_eq!(env_loc, tbl_loc);
-                let atom = semantic_pool::RuntimeAtom::local(decl.0, env_loc.0);
-                elab.set_local_runtime_atom(env_loc, atom);
+        // Register physical `RuntimeEnvParam` slots for non-default `quote` parameters in
+        // runtime functions. In `Comptime`/`NormalForm` functions (e.g. `pure comptime fn
+        // node_view_type(tag: Symbol) -> Type where quote ir: lift *IR`), `quote` clause params
+        // stay symbolic `Hole` tokens in `clause_scope` rather than uninitialized runtime locals.
+        if !matches!(phase, FunctionPhase::Comptime | FunctionPhase::NormalForm) {
+            for (hole_id, sym, hir_local, carrier_ty, is_def) in runtime_env_holes {
+                if !is_def {
+                    let env_loc = elab.body.push_env_param(
+                        decl,
+                        hole_id,
+                        TypeRef::from_closed(carrier_ty),
+                        OptSymId::some(sym),
+                    );
+                    let tbl_loc = elab.locals.push_slot(crate::locals::LocalSlot::new(
+                        TypeRef::from_closed(carrier_ty),
+                        crate::locals::LocalSlotFlags::IMMUTABLE
+                            | crate::locals::LocalSlotFlags::ENV_PARAM,
+                        hir_local,
+                        OptSymId::some(sym),
+                    ));
+                    debug_assert_eq!(env_loc, tbl_loc);
+                    let atom = semantic_pool::RuntimeAtom::local(decl.0, env_loc.0);
+                    elab.set_local_runtime_atom(env_loc, atom);
+                }
             }
         }
 

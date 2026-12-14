@@ -1,27 +1,20 @@
 use header.{
     ThinHeader,
     compute_growth_cap,
-    data_addr_from_header,
+    dangling_ptr,
+    data_ptr_from_header,
     dealloc_thin_block,
     drop_range,
-    elem_stride_fast,
     map_realloc_err,
     read_header,
     retire_value,
-    sentinel_addr,
-    slot_address,
+    sentinel_header,
+    slot_ptr,
     thin_block_layout,
     write_header,
-};
-use std.collections.{Slice, Vec};
-use std.mem.{
-    AllocErr,
-    Allocator,
-    DecideAllocErr,
-    DefaultAllocator,
-    RawBlock,
-    deliver_alloc,
-};
+}
+use std.collections.{Slice, Vec}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, NonNull, RawBlock, deliver_alloc}
 
 {-
     Single-pointer-width (8-byte) growable vector `ThinVec<T, .A, quote .allocator>`.
@@ -37,18 +30,10 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    header_addr: usize,
+    header: NonNull<ThinHeader>,
 }
 
-impl use traits.{
-    thin_vec_clone,
-    thin_vec_debug,
-    thin_vec_eq,
-    thin_vec_hash,
-    thin_vec_index,
-    thin_vec_index_mut,
-    thin_vec_into_iter,
-};
+impl use traits.{thin_vec_clone, thin_vec_debug, thin_vec_eq, thin_vec_hash, thin_vec_index, thin_vec_into_iter}
 
 impl Drop for ThinVec<T, .A = A, .allocator = alloc>
 where
@@ -58,15 +43,15 @@ where
     quote alloc: lift *A,
 {
     fn drop(*self) {
-        let addr = self.header_addr.*;
-        let sentinel = sentinel_addr();
-        if addr == sentinel or addr == 0usize {
+        let header = self.header.*;
+        let sentinel = sentinel_header();
+        if header == sentinel {
             return;
         }
-        let hdr = read_header(addr);
-        self.header_addr.* = sentinel;
-        drop_range<T>(addr, 0usize, hdr.len);
-        dealloc_thin_block<T, A>(alloc, addr, hdr.cap);
+        let hdr = read_header(header);
+        self.header.* = sentinel;
+        drop_range<T>(header, 0usize, hdr.len);
+        dealloc_thin_block<T, A>(alloc, header, hdr.cap);
     }
 }
 
@@ -78,30 +63,22 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        ThinVec<T, .A = A, .allocator = alloc> {
-            header_addr: sentinel_addr(),
-        }
+        ThinVec<T, .A = A, .allocator = alloc> { header: sentinel_header() }
     }
 
     fn with_capacity_raw(capacity: usize) -> !AllocErr Self {
         if capacity == 0usize {
             return Self.new();
         }
-        let alloc_cap = if builtin.mem.size_of(T) == 0usize {
-            builtin.mem.usize_max()
-        } else {
-            capacity
-        };
+        let alloc_cap = if builtin.mem.size_of(T) == 0usize { builtin.mem.usize_max() } else { capacity }
         let layout = thin_block_layout<T>(alloc_cap) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
-        let block = alloc.allocate(layout)!;
-        let addr = block.address();
-        write_header(addr, ThinHeader { len: 0usize, cap: alloc_cap });
-        ThinVec<T, .A = A, .allocator = alloc> {
-            header_addr: addr,
         }
+        let block = alloc.allocate(layout)!;
+        let header = unsafe { NonNull<ThinHeader>.new_unchecked(block.ptr().cast_ptr(ThinHeader)) }
+        write_header(header, ThinHeader { len: 0usize, cap: alloc_cap });
+        ThinVec<T, .A = A, .allocator = alloc> { header: header }
     }
 
     pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
@@ -109,11 +86,11 @@ where
     }
 
     pub fn len(*self) -> usize {
-        read_header(self.header_addr.*).len
+        read_header(self.header.*).len
     }
 
     pub fn capacity(*self) -> usize {
-        read_header(self.header_addr.*).cap
+        read_header(self.header.*).cap
     }
 
     pub fn is_empty(*self) -> bool {
@@ -121,30 +98,30 @@ where
     }
 
     pub fn is_sentinel(*self) -> bool {
-        self.header_addr.* == sentinel_addr()
+        self.header.* == sentinel_header()
     }
 
-    pub fn as_addr(*self) -> usize {
-        let addr = self.header_addr.*;
-        if addr == sentinel_addr() {
-            return builtin.mem.align_of(T);
+    pub fn as_ptr(*self) -> &self *T {
+        let header = self.header.*;
+        if header == sentinel_header() {
+            return dangling_ptr(T);
         }
-        data_addr_from_header<T>(addr)
+        data_ptr_from_header<T>(header)
     }
 
     pub fn as_slice(*self) -> &self Slice<T> {
         let len = self.len();
-        let data = self.as_addr();
-        unsafe { Slice<T>.from_raw_parts(data, len) }
+        let data = self.as_ptr();
+        unsafe { Slice<T>.from_raw_parts(data.addr(), len) }
     }
 
     pub fn get_ref(*self, index: usize) -> &self ?*T {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if index >= hdr.len {
             return null;
         }
-        unsafe { builtin.mem.raw_ptr(T, slot_address<T>(addr, index)) }
+        slot_ptr<T>(header, index)
     }
 
     pub fn first_ref(*self) -> &self ?*T {
@@ -160,60 +137,50 @@ where
     }
 
     fn grow_to_raw(*self, required: usize, exact: bool) -> !AllocErr void {
-        let old_addr = self.header_addr.*;
-        let sentinel = sentinel_addr();
-        let hdr = read_header(old_addr);
-        if old_addr != sentinel and required <= hdr.cap {
+        let old_header = self.header.*;
+        let sentinel = sentinel_header();
+        let hdr = read_header(old_header);
+        if old_header != sentinel and required <= hdr.cap {
             return;
         }
         if builtin.mem.size_of(T) == 0usize {
-            if old_addr != sentinel {
+            if old_header != sentinel {
                 return;
             }
             let layout = thin_block_layout<T>(1usize) match {
                 v? => v,
                 null => return error AllocErr.InvalidLayout,
-            };
+            }
             let block = alloc.allocate(layout)!;
-            let new_addr = block.address();
-            write_header(
-                new_addr,
-                ThinHeader {
-                    len: 0usize,
-                    cap: builtin.mem.usize_max(),
-                },
-            );
-            self.header_addr.* = new_addr;
+            let new_header = unsafe { NonNull<ThinHeader>.new_unchecked(block.ptr().cast_ptr(ThinHeader)) }
+            write_header(new_header, ThinHeader { len: 0usize, cap: builtin.mem.usize_max() });
+            self.header.* = new_header;
             return;
         }
-        let target_cap = if exact {
-            required
-        } else {
-            compute_growth_cap<T>(hdr.cap, required)
-        };
+        let target_cap = if exact { required } else { compute_growth_cap<T>(hdr.cap, required) }
         let new_layout = thin_block_layout<T>(target_cap) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
-        if old_addr == sentinel {
+        }
+        if old_header == sentinel {
             let block = alloc.allocate(new_layout)!;
-            let new_addr = block.address();
-            write_header(new_addr, ThinHeader { len: 0usize, cap: target_cap });
-            self.header_addr.* = new_addr;
+            let new_header = unsafe { NonNull<ThinHeader>.new_unchecked(block.ptr().cast_ptr(ThinHeader)) }
+            write_header(new_header, ThinHeader { len: 0usize, cap: target_cap });
+            self.header.* = new_header;
             return;
         }
         let old_layout = thin_block_layout<T>(hdr.cap) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
-        let old_block = RawBlock.from_raw_parts(old_addr, old_layout);
+        }
+        let old_block = unsafe { RawBlock.from_ptr(old_header.as_ptr().cast_ptr(u8), old_layout) }
         let new_block = unsafe { alloc.reallocate(old_block, new_layout) } match {
             blk! => blk,
             error reason => return error map_realloc_err(reason),
-        };
-        let new_addr = new_block.address();
-        write_header(new_addr, ThinHeader { len: hdr.len, cap: target_cap });
-        self.header_addr.* = new_addr;
+        }
+        let new_header = unsafe { NonNull<ThinHeader>.new_unchecked(new_block.ptr().cast_ptr(ThinHeader)) }
+        write_header(new_header, ThinHeader { len: hdr.len, cap: target_cap });
+        self.header.* = new_header;
     }
 
     pub fn reserve_raw(*self, additional: usize) -> !AllocErr void {
@@ -221,7 +188,7 @@ where
         let required = builtin.mem.checked_add_usize(len, additional) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
+        }
         if required == 0usize {
             return;
         }
@@ -241,7 +208,7 @@ where
         let required = builtin.mem.checked_add_usize(len, additional) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
+        }
         if required == 0usize {
             return;
         }
@@ -253,15 +220,15 @@ where
     }
 
     fn shrink_to_fit_raw(*self) -> !AllocErr void {
-        let old_addr = self.header_addr.*;
-        let sentinel = sentinel_addr();
-        if old_addr == sentinel {
+        let old_header = self.header.*;
+        let sentinel = sentinel_header();
+        if old_header == sentinel {
             return;
         }
-        let hdr = read_header(old_addr);
+        let hdr = read_header(old_header);
         if hdr.len == 0usize {
-            self.header_addr.* = sentinel;
-            dealloc_thin_block<T, A>(alloc, old_addr, hdr.cap);
+            self.header.* = sentinel;
+            dealloc_thin_block<T, A>(alloc, old_header, hdr.cap);
             return;
         }
         if builtin.mem.size_of(T) == 0usize {
@@ -273,20 +240,18 @@ where
         let old_layout = thin_block_layout<T>(hdr.cap) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
+        }
         let new_layout = thin_block_layout<T>(hdr.len) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
-        let new_block = unsafe {
-            alloc.reallocate(RawBlock.from_raw_parts(old_addr, old_layout), new_layout)
-        } match {
+        }
+        let new_block = unsafe { alloc.reallocate(RawBlock.from_ptr(old_header.as_ptr().cast_ptr(u8), old_layout), new_layout) } match {
             blk! => blk,
             error reason => return error map_realloc_err(reason),
-        };
-        let new_addr = new_block.address();
-        write_header(new_addr, ThinHeader { len: hdr.len, cap: hdr.len });
-        self.header_addr.* = new_addr;
+        }
+        let new_header = unsafe { NonNull<ThinHeader>.new_unchecked(new_block.ptr().cast_ptr(ThinHeader)) }
+        write_header(new_header, ThinHeader { len: hdr.len, cap: hdr.len });
+        self.header.* = new_header;
     }
 
     pub fn shrink_to_fit(*self) -> !DecideAllocErr(alloc) void {
@@ -294,15 +259,15 @@ where
     }
 
     pub fn push_raw(*self, value: T) -> !AllocErr void {
-        let hdr = read_header(self.header_addr.*);
+        let hdr = read_header(self.header.*);
         let next_len = builtin.mem.checked_add_usize(hdr.len, 1usize) match {
             v? => v,
             null => {
                 retire_value(value);
                 return error AllocErr.InvalidLayout;
             },
-        };
-        if self.header_addr.* == sentinel_addr() or hdr.len >= hdr.cap {
+        }
+        if self.header.* == sentinel_header() or hdr.len >= hdr.cap {
             self.grow_to_raw(next_len, false) match {
                 _! => {},
                 error e => {
@@ -311,12 +276,12 @@ where
                 },
             };
         }
-        let addr = self.header_addr.*;
-        let cur = read_header(addr);
+        let header = self.header.*;
+        let cur = read_header(header);
         unsafe {
-            builtin.mem.raw_write(slot_address<T>(addr, cur.len), value);
+            builtin.mem.write(slot_ptr<T>(header, cur.len), value);
         }
-        write_header(addr, ThinHeader { len: next_len, cap: cur.cap });
+        write_header(header, ThinHeader { len: next_len, cap: cur.cap });
     }
 
     pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void {
@@ -328,18 +293,18 @@ where
     }
 
     pub fn pop(*self) -> ?T {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if hdr.len == 0usize {
             return null;
         }
         let last = hdr.len - 1usize;
-        write_header(addr, ThinHeader { len: last, cap: hdr.cap });
-        unsafe { builtin.mem.raw_read(T, slot_address<T>(addr, last)) }
+        write_header(header, ThinHeader { len: last, cap: hdr.cap });
+        unsafe { builtin.mem.read(slot_ptr<T>(header, last)) }
     }
 
     fn insert_raw(*self, index: usize, value: T) -> !AllocErr bool {
-        let hdr = read_header(self.header_addr.*);
+        let hdr = read_header(self.header.*);
         if index > hdr.len {
             retire_value(value);
             return false;
@@ -350,8 +315,8 @@ where
                 retire_value(value);
                 return error AllocErr.InvalidLayout;
             },
-        };
-        if self.header_addr.* == sentinel_addr() or hdr.len >= hdr.cap {
+        }
+        if self.header.* == sentinel_header() or hdr.len >= hdr.cap {
             self.grow_to_raw(next_len, false) match {
                 _! => {},
                 error e => {
@@ -360,21 +325,21 @@ where
                 },
             };
         }
-        let addr = self.header_addr.*;
-        let cur = read_header(addr);
+        let header = self.header.*;
+        let cur = read_header(header);
         if builtin.mem.size_of(T) != 0usize and index < cur.len {
             let tail_count = cur.len - index;
-            let bytes = builtin.math.wrapping_mul(tail_count, elem_stride_fast<T>());
-            let src = slot_address<T>(addr, index);
-            let dst = slot_address<T>(addr, index + 1usize);
+            let bytes = tail_count * builtin.mem.stride_of(T);
+            let src = slot_ptr<T>(header, index);
+            let dst = slot_ptr<T>(header, index + 1usize);
             unsafe {
-                builtin.mem.copy_bytes(dst, src, bytes);
+                builtin.mem.copy(src.cast_ptr(u8), dst.cast_ptr(u8), bytes);
             }
         }
         unsafe {
-            builtin.mem.raw_write(slot_address<T>(addr, index), value);
+            builtin.mem.write(slot_ptr<T>(header, index), value);
         }
-        write_header(addr, ThinHeader { len: next_len, cap: cur.cap });
+        write_header(header, ThinHeader { len: next_len, cap: cur.cap });
         true
     }
 
@@ -383,207 +348,168 @@ where
     }
 
     pub fn remove(*self, index: usize) -> ?T {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if index >= hdr.len {
             return null;
         }
-        let value = unsafe { builtin.mem.raw_read(T, slot_address<T>(addr, index)) };
+        let value = unsafe { builtin.mem.read(slot_ptr<T>(header, index)) }
         let new_len = hdr.len - 1usize;
         if builtin.mem.size_of(T) != 0usize and index < new_len {
             let tail_count = new_len - index;
-            let bytes = builtin.math.wrapping_mul(tail_count, elem_stride_fast<T>());
-            let dst = slot_address<T>(addr, index);
-            let src = slot_address<T>(addr, index + 1usize);
+            let bytes = tail_count * builtin.mem.stride_of(T);
+            let dst = slot_ptr<T>(header, index);
+            let src = slot_ptr<T>(header, index + 1usize);
             unsafe {
-                builtin.mem.copy_bytes(dst, src, bytes);
+                builtin.mem.copy(src.cast_ptr(u8), dst.cast_ptr(u8), bytes);
             }
         }
-        write_header(addr, ThinHeader { len: new_len, cap: hdr.cap });
+        write_header(header, ThinHeader { len: new_len, cap: hdr.cap });
         value
     }
 
     pub fn swap_remove(*self, index: usize) -> ?T {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if index >= hdr.len {
             return null;
         }
         let last = hdr.len - 1usize;
-        let removed = unsafe { builtin.mem.raw_read(T, slot_address<T>(addr, index)) };
+        let removed = unsafe { builtin.mem.read(slot_ptr<T>(header, index)) }
         if index != last and builtin.mem.size_of(T) != 0usize {
-            let tail = unsafe { builtin.mem.raw_read(T, slot_address<T>(addr, last)) };
+            let tail = unsafe { builtin.mem.read(slot_ptr<T>(header, last)) }
             unsafe {
-                builtin.mem.raw_write(slot_address<T>(addr, index), tail);
+                builtin.mem.write(slot_ptr<T>(header, index), tail);
             }
         }
-        write_header(addr, ThinHeader { len: last, cap: hdr.cap });
+        write_header(header, ThinHeader { len: last, cap: hdr.cap });
         removed
     }
 
     pub fn swap(*self, a: usize, b: usize) -> bool {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if a >= hdr.len or b >= hdr.len {
             return false;
         }
         if a == b or builtin.mem.size_of(T) == 0usize {
             return true;
         }
-        let addr_a = slot_address<T>(addr, a);
-        let addr_b = slot_address<T>(addr, b);
-        let va = unsafe { builtin.mem.raw_read(T, addr_a) };
-        let vb = unsafe { builtin.mem.raw_read(T, addr_b) };
+        let ptr_a = slot_ptr<T>(header, a);
+        let ptr_b = slot_ptr<T>(header, b);
         unsafe {
-            builtin.mem.raw_write(addr_a, vb);
-            builtin.mem.raw_write(addr_b, va);
+            builtin.mem.swap(ptr_a, ptr_b);
         }
         true
     }
 
     pub fn replace(*self, index: usize, value: T) -> ?T {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if index >= hdr.len {
             retire_value(value);
             return null;
         }
-        let slot = slot_address<T>(addr, index);
-        let old = unsafe { builtin.mem.raw_read(T, slot) };
-        unsafe {
-            builtin.mem.raw_write(slot, value);
-        }
-        old
+        let slot = slot_ptr<T>(header, index);
+        unsafe { builtin.mem.replace(slot, value) }
     }
 
     pub fn set(*self, index: usize, value: T) -> bool {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if index >= hdr.len {
             retire_value(value);
             return false;
         }
-        let slot = slot_address<T>(addr, index);
-        let old = unsafe { builtin.mem.raw_read(T, slot) };
-        unsafe {
-            builtin.mem.raw_write(slot, value);
-        }
+        let slot = slot_ptr<T>(header, index);
+        let old = unsafe { builtin.mem.replace(slot, value) }
         retire_value(old);
         true
     }
 
     pub fn truncate(*self, new_len: usize) {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if new_len >= hdr.len {
             return;
         }
-        write_header(addr, ThinHeader { len: new_len, cap: hdr.cap });
-        drop_range<T>(addr, new_len, hdr.len);
+        write_header(header, ThinHeader { len: new_len, cap: hdr.cap });
+        drop_range<T>(header, new_len, hdr.len);
     }
 
     pub fn clear(*self) {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if hdr.len == 0usize {
             return;
         }
-        write_header(addr, ThinHeader { len: 0usize, cap: hdr.cap });
-        drop_range<T>(addr, 0usize, hdr.len);
+        write_header(header, ThinHeader { len: 0usize, cap: hdr.cap });
+        drop_range<T>(header, 0usize, hdr.len);
     }
 
     pub fn reverse(*self) {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if hdr.len <= 1usize or builtin.mem.size_of(T) == 0usize {
             return;
         }
         var lo: usize = 0usize;
         var hi: usize = hdr.len - 1usize;
         while lo < hi {
-            let addr_lo = slot_address<T>(addr, lo);
-            let addr_hi = slot_address<T>(addr, hi);
-            let left = unsafe { builtin.mem.raw_read(T, addr_lo) };
-            let right = unsafe { builtin.mem.raw_read(T, addr_hi) };
+            let ptr_lo = slot_ptr<T>(header, lo);
+            let ptr_hi = slot_ptr<T>(header, hi);
             unsafe {
-                builtin.mem.raw_write(addr_lo, right);
-                builtin.mem.raw_write(addr_hi, left);
+                builtin.mem.swap(ptr_lo, ptr_hi);
             }
             lo = lo + 1usize;
             hi = hi - 1usize;
         }
     }
 
-    pub fn with_ref(*self, index: usize, f: %c fn(*T) -> R) -> ?R
-    where
-        R,
-        c: Type.vars.Closure,
-    {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+    pub fn with_ref(*self, index: usize, f: %c fn(*T) -> R) -> ?R where R, c: Type.vars.Closure {
+        let header = self.header.*;
+        let hdr = read_header(header);
         if index >= hdr.len {
             return null;
         }
-        let slot = slot_address<T>(addr, index);
-        var elem = unsafe { builtin.mem.raw_read(T, slot) };
-        let result = f(elem.ref);
-        unsafe {
-            builtin.mem.raw_write(slot, elem);
-        }
-        result
+        f(slot_ptr<T>(header, index))
     }
 
     pub fn for_each_ref(*self, f: %c fn(*T)) where c: Type.vars.Closure {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let len = read_header(self.header.*).len;
         var i: usize = 0usize;
-        while i < hdr.len {
-            let slot = slot_address<T>(addr, i);
-            var elem = unsafe { builtin.mem.raw_read(T, slot) };
-            f(elem.ref);
-            unsafe {
-                builtin.mem.raw_write(slot, elem);
-            }
+        while i < len {
+            f(slot_ptr<T>(self.header.*, i));
             i = i + 1usize;
         }
     }
 
-    pub fn try_for_each_ref(
-        *self,
-        f: %c fn(*T) -> !E void,
-    ) -> !E void where E, c: Type.vars.Closure {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+    pub fn try_for_each_ref(*self, f: %c fn(*T) -> !E void) -> !E void where E, c: Type.vars.Closure {
+        let len = read_header(self.header.*).len;
         var i: usize = 0usize;
-        while i < hdr.len {
-            let slot = slot_address<T>(addr, i);
-            var elem = unsafe { builtin.mem.raw_read(T, slot) };
-            let res = f(elem.ref);
-            unsafe {
-                builtin.mem.raw_write(slot, elem);
-            }
-            res!;
+        while i < len {
+            f(slot_ptr<T>(self.header.*, i))!;
             i = i + 1usize;
         }
     }
 
     fn into_vec_raw(self) -> !AllocErr Vec<T, .A = A, .allocator = alloc> {
         var this = self;
-        let addr = this.header_addr;
-        let sentinel = sentinel_addr();
-        if addr == sentinel {
+        let header = this.header;
+        let sentinel = sentinel_header();
+        if header == sentinel {
             return Vec<T, .A = A, .allocator = alloc>.new();
         }
-        let hdr = read_header(addr);
+        let hdr = read_header(header);
         var out = Vec<T, .A = A, .allocator = alloc>.with_capacity(hdr.len)!;
-        this.header_addr = sentinel;
+        this.header = sentinel;
         var i: usize = 0usize;
         while i < hdr.len {
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address<T>(addr, i)) };
+            let elem = unsafe { builtin.mem.read(slot_ptr<T>(header, i)) }
             out.ref.push(elem)!;
             i = i + 1usize;
         }
-        dealloc_thin_block<T, A>(alloc, addr, hdr.cap);
+        dealloc_thin_block<T, A>(alloc, header, hdr.cap);
         out
     }
 
@@ -600,12 +526,12 @@ where
     quote alloc: lift *A,
 {
     pub fn get(*self, index: usize) -> ?T {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let header = self.header.*;
+        let hdr = read_header(header);
         if index >= hdr.len {
             return null;
         }
-        unsafe { builtin.mem.raw_read(T, slot_address<T>(addr, index)) }
+        unsafe { builtin.mem.read(slot_ptr<T>(header, index)) }
     }
 
     pub fn first(*self) -> ?T {
@@ -625,24 +551,24 @@ where
         if count == 0usize {
             return;
         }
-        let hdr = read_header(self.header_addr.*);
+        let hdr = read_header(self.header.*);
         let next_len = builtin.mem.checked_add_usize(hdr.len, count) match {
             v? => v,
             null => return error AllocErr.InvalidLayout,
-        };
-        if self.header_addr.* == sentinel_addr() or next_len > hdr.cap {
+        }
+        if self.header.* == sentinel_header() or next_len > hdr.cap {
             self.grow_to_raw(next_len, false)!;
         }
-        let addr = self.header_addr.*;
-        let cur = read_header(addr);
+        let header = self.header.*;
+        let cur = read_header(header);
         if builtin.mem.size_of(T) != 0usize {
-            let bytes = builtin.math.wrapping_mul(count, elem_stride_fast<T>());
-            let dst = slot_address<T>(addr, cur.len);
+            let bytes = count * builtin.mem.stride_of(T);
+            let dst = slot_ptr<T>(header, cur.len);
             unsafe {
-                builtin.mem.copy_bytes_nonoverlapping(dst, src.as_addr(), bytes);
+                builtin.mem.copy_nonoverlapping(src.ref.as_ptr().cast_ptr(u8), dst.cast_ptr(u8), bytes);
             }
         }
-        write_header(addr, ThinHeader { len: next_len, cap: cur.cap });
+        write_header(header, ThinHeader { len: next_len, cap: cur.cap });
     }
 
     pub fn extend_from_slice(*self, src: Slice<T>) -> !DecideAllocErr(alloc) void {
@@ -658,20 +584,14 @@ where
     quote alloc: lift *A,
 {
     pub fn try_clone_raw(*self) -> !AllocErr Self {
-        let addr = self.header_addr.*;
-        let hdr = read_header(addr);
+        let hdr = read_header(self.header.*);
         if hdr.len == 0usize {
             return Self.new();
         }
         var out = Self.with_capacity_raw(hdr.len)!;
         var i: usize = 0usize;
         while i < hdr.len {
-            let slot = slot_address<T>(addr, i);
-            var elem = unsafe { builtin.mem.raw_read(T, slot) };
-            let copied = elem.clone();
-            unsafe {
-                builtin.mem.raw_write(slot, elem);
-            }
+            let copied = T.as(Clone).clone(slot_ptr<T>(self.header.*, i));
             out.ref.push_raw(copied)!;
             i = i + 1usize;
         }

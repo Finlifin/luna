@@ -25,15 +25,15 @@ configuration -> .id expr
 
 属性表达式可使用对象表达式，例如 `^{ some_attr: 1 }`。多个前缀属性依次写在被修饰的元素之前。
 
-对象表达式在 AST lowering 中进入专用 HIR Object 节点，并在 comptime 函数中完成类型检查与求值。普通项与命名项按源码次序求值一次，嵌套对象和重复键保留原结构；前端不因存储方便而提前分组、合并或重排这些项。条目中的控制转移会立即传播，不执行后续条目。
+对象表达式在 AST lowering 中进入专用 HIR Object 节点，并在 comptime 阶段完成类型检查与求值。普通项与命名项按源码次序求值一次，嵌套对象和重复键保留原结构；前端不因存储方便而提前分组、合并或重排这些项。条目中的控制转移会立即传播，不执行后续条目。
 
-实现进展：编译器内部已有 `.Object'builtin` 类型及 VM Object 值；条目保存各自的类型和值，避免从载荷反推类型而丢失身份。类型可以用于 comptime 函数接口，不能用于 runtime 数据接口。模块与局部常量可以保存由可物化条目构成的 Object；嵌套对象不会放宽指针等载荷的常量逃逸限制。由可冻结条目构成的 Object 已支持 normal-form 输入编码，保留条目顺序、key、原始 Type 和值；指针等活动存储不能进入冻结输入。通用属性执行尚未接通；对象表达式可执行不代表本章属性附着示例已经可执行。
+`meta.Object`（编译器内置对象类型）用于 comptime 函数接口，不能用于 runtime 数据接口。模块与局部常量可以保存由可物化条目构成的 `meta.Object`，条目保留各自的类型和值，避免从载荷反推类型而丢失身份。由可冻结条目构成的 `meta.Object` 支持 normal-form 输入编码，保留条目顺序、键、原始 `Type` 与值；活动引用等不可冻结值不能进入冻结输入。
 
-下面的函数可以通过 `--invoke-comptime metadata` 求值；此例只构造元数据，不附着属性：
+下面的函数只构造元数据，不附着属性：
 
 ```flurry
-comptime fn metadata() -> .Object'builtin {
-    let result = {enabled:true, nested:{checked:false}, enabled:false};
+comptime fn metadata() -> meta.Object {
+    let result = { enabled: true, nested: { checked: false }, enabled: false };
     result
 }
 ```
@@ -43,33 +43,17 @@ comptime fn metadata() -> .Object'builtin {
 ```flurry
 const DEFAULT_METADATA = metadata();
 
-comptime fn reused_metadata() -> .Object'builtin {
+comptime fn reused_metadata() -> meta.Object {
     const local_metadata = DEFAULT_METADATA;
     local_metadata
 }
 ```
 
-常量物化保留条目自己的类型，包括以 Type 为值的条目中的 normal-form 头；不会把该类型函数的返回体当作类型身份。
-
-开发检查入口 `luna input.fl --emit attributes` 会对属性表达式进行类型检查和 comptime 求值，并输出带目标、词法 owner、源码范围及类型的 S-expression 描述。例如：
-
-```flurry
-comptime fn metadata(flag:bool) -> .Object'builtin {
-    let result = {enabled:flag};
-    result
-}
-
-^metadata(true)
-fn sample() {}
-```
-
-这个入口保留 configuration 和前缀对象的应用顺序，尚不合并属性或执行属性消费者。检查成功不表示布局、ABI 等契约已经兑现，普通 NIR 编译仍会拒绝尚未支持的属性。依赖泛型或 runtime 绑定的属性需要相应的具体调用上下文；此检查入口不为它们伪造值。
-
-`--emit merged-attributes` 在求值后执行按目标分组的命名属性合并：configuration 先应用，前缀按从内到外的顺序覆盖。输出同时保留原始求值对象和每个最终键选中的条目编号、来源范围及词法 owner，不把条目从其物化环境中拆出来当作独立代码。对象中的位置条目没有命名属性含义，因此该入口拒绝它们；仍可用 `--emit attributes` 查看原始对象。合并失败不交付部分结果，也不覆盖已有输出文件。此入口同样不执行 ABI、布局等消费者。
+常量物化保留条目自己的类型，包括以 `Type` 为值的条目中的 normal-form 头；不会把该类型函数的返回体当作类型身份。
 
 multi_element 是语法元素列表的通用元记号，base_element 为该列表原本允许的元素。前缀可递归嵌套；这不为任意内部操作数或原始 token 序列增加属性语法。
 
-`property` 是对象或扩展调用中的命名项。`configuration` 写在定义作用域内部，为所属定义编码属性，例如结构体中的 `.packed true`。字段、参数和一般项之间的逗号，遵循[语法风格](../grammar/index.md#分隔符)。
+`property` 是对象或扩展调用中的命名项。`configuration`（`.id expr`）写在定义作用域内部，为所属定义编码**用户自定义元数据键**（例如 `.my_tag true`）；所有 Flurry 官方属性（布局、ABI、纯度、效应策略等）一律通过 `^attrs.*` 包装接口附着，不再使用 `.id expr` 或裸键对象（见[官方属性键集中规范](./official-attribute-keys.md)）。字段、参数和一般项之间的逗号，遵循[语法风格](../grammar/index.md#分隔符)。
 
 ## 正式定义
 
@@ -81,7 +65,7 @@ multi_element 是语法元素列表的通用元记号，base_element 为该列�
 
 以 multi 规则解析的列表在每个元素前接受属性链，嵌套列表独立应用此规则；没有固定的属性前缀层数上限。每层仍修饰同一个紧随元素，而非整份列表。具体解析边界和实参示例见[源码准备、解析与 HIR](../compilation/syntax-and-hir.md)。
 
-当前前端会为尚未求值的定义属性保留结构化 HIR 表达式、原始文本、源码范围、目标定义和词法 owner，并在 HIR 中按同一目标的应用顺序记录。文件模块、嵌套模块和 struct 内的 configuration 也保留配置键、完整值表达式和所属目标；configuration 不建立字段或子定义，同一目标的内部配置先于前缀属性记录。函数参数、struct 字段、enum variant（含子 enum）及 record variant 字段上的多层前缀属性同样保留；目标记录区分整个定义与成员自身的 HirId，成员属性不会误附着到其所属类型，载荷与声明顺序也不会因属性包装而丢失。表达式中的可解析名称按原词法作用域绑定，尚未解析的名称保留为待处理节点；这不会把 `attrs` 的拼写当成编译器特殊指令。该记录还不是经过类型检查或求值的 Object；通用属性求值完成前，仍阻止生成已检查 NIR。
+前端为定义、函数参数、struct 字段、enum variant（含子 enum）及 record variant 字段上的多层前缀属性保留结构化 HIR 表达式、源码范围、目标定义与词法 owner，并在 HIR 中按同一目标的应用顺序记录。文件模块、嵌套模块和定义体内的 configuration 同样保留配置键、完整值表达式和所属目标；configuration 不建立字段或子定义，同一目标的内部配置先于前缀属性记录。成员属性不会误附着到其所属类型，载荷与声明顺序也不会因属性包装而丢失。表达式中的名称按原词法作用域绑定，不把 `attrs` 的拼写当作绕过名称解析的特殊指令。
 
 属性表达式遵循[普通名称解析](../code-organization/scope-and-paths.md)。attrs 提供语言的属性构造接口，可以写完整路径或经 use 引入名字；属性位置不额外优先搜索 attrs。
 
@@ -97,7 +81,7 @@ multi_element 是语法元素列表的通用元记号，base_element 为该列�
 
 ### Configuration 与属性读取
 
-configuration 通过键名和编译时值给所属定义提供属性。结构体中的 `.packed true` 将 `packed` 的值编码为 `true`；它本身不是一个运行时数据字段。
+configuration 通过键名和编译时值给所属定义提供**用户自定义元数据属性**（官方编译器属性一律通过 `^attrs.*` 前缀接口提供）。结构体中的 `.my_tag true` 将 `my_tag` 的值编码为 `true`；它本身不是一个运行时数据字段。
 
 模块主体与文件作用域也可以包含 configuration：文件中的配置附着到文件模块，目录 mod.fl 中的配置附着到目录模块。见[模块属性](../code-organization/modules-and-sources.md#模块的属性)。
 
@@ -120,7 +104,7 @@ fn identity(value: u32) -> u32 {
 
 `attrs.abi(.c)` 提供函数的 C ABI 属性。函数声明和调用见[定义、调用与返回](../functions/calls-and-returns.md#函数-abi)。
 
-该构造器是普通的 `pure comptime fn`，接收 Symbol 并返回含 `__flurry_abi` 键的 Object。可以通过普通 `use` 取得别名，并用 `--emit attributes` 检查求值结果。Elaboration 检查目标为 runtime 函数，约定为 `.c` 且效应行为空。LLVM host 为受支持的具体签名生成 C 入口，未处理的控制转移在边界触发 trap。
+该构造器是普通的 `pure comptime fn`，接收 `Symbol` 并返回含 `__flurry_abi` 键的 `meta.Object`。可以通过普通 `use` 取得别名；Elaboration 检查目标为 runtime 函数，约定为 `.c` 且效应行为空。LLVM 后端为受支持的具体签名生成 C 入口，未处理的控制转移在边界触发 trap。
 
 ### 直接提供元数据
 
@@ -158,17 +142,29 @@ struct Configured {
 
 `Configured` 的 `some_attr` 最终为 1：configuration 先提供值 2，前缀属性再覆盖它。
 
-### 在定义内部配置属性
+### 使用官方布局属性（`^attrs.packed.*`）
 
 ```flurry
+^attrs.packed.byte
 struct PackedPair {
-    .packed true,
     first: u8,
     second: u16,
 }
 ```
 
-`.packed true` 修饰 `PackedPair`。`first`、`second` 才是其实例的数据字段；具体布局约束由 `packed` 的契约规定。
+官方布局属性通过 `^attrs.packed.byte` 或 `^attrs.packed.bit` 附着到结构体上（详见[struct](../type/user-defined-types/structs.md#紧凑布局attrspackedbyte-与-attrspackedbit)）。`first`、`second` 是其实例的数据字段；不要使用旧的 `.packed true` configuration 写法。
+
+### 在定义内部配置用户自定义元数据
+
+```flurry
+struct TaggedPair {
+    .codec_version 2,
+    first: u8,
+    second: u16,
+}
+```
+
+`.codec_version 2` 修饰 `TaggedPair`，供反射或用户派生器通过 `TaggedPair'attribute.get(.codec_version, Integer)` 读取；它本身不是运行时数据字段。
 
 ## 与 Rust / Zig / C / C++ 的关键差异
 

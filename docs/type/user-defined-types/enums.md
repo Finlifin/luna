@@ -18,7 +18,7 @@ enum_variant -> id
     | id.{ enum_variant* }
 ~~~
 
-id: pattern 与 id = expr 是不同形式。圆括号只表达位置载荷；命名字段用大括号。width、base_type、discrete_tag 等配置使用[属性系统](../../comptime/attribute.md)的 configuration 形式。
+id: pattern 与 id = expr 是不同形式。圆括号只表达位置载荷；命名字段用大括号。`base_type`、`width`、`discrete_tag`、`dst` 等官方布局属性一律通过[属性系统](../../comptime/attribute.md)的 `^attrs.layout.*` 前缀接口（见[官方属性键集中规范](../../comptime/official-attribute-keys.md)）声明，不再使用定义体内的 `.id expr` configuration 写法。
 
 ## 正式定义
 
@@ -58,7 +58,7 @@ fn keep(value: Choice<T, true>) -> Choice<T, true> where T {
 
 fn run() -> bool {
     let stored = keep(.some(true));
-    let .some(value) = stored else { return false; };
+    let .some(value) = stored else { return false; }
     value
 }
 ```
@@ -69,10 +69,10 @@ fn run() -> bool {
 
 ```flurry
 struct Flag where enabled: bool {}
-enum Wrapped where flag: bool { Item(Flag<flag>) }
+enum Wrapped where flag: bool { item(Flag<flag>) }
 fn read(value: Wrapped<flag>) -> bool where flag: bool { flag }
 fn run() -> bool {
-    read(.Item(Flag<true>{})) and not read(.Item(Flag<false>{}))
+    read(.item(Flag<true>{})) and not read(.item(Flag<false>{}))
 }
 ```
 
@@ -121,18 +121,15 @@ test {
 固定宽度的表示也可以直接写一个编译时值。下面的空包编码为零，数据包使用高四位作为判别条件：
 
 ~~~flurry
-typealias Byte = .u8'builtin;
-typealias Nibble = .BitVec'builtin<4>;
-
+^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type Byte,
-    .discrete_tag true,
     empty = 0,
-    data: 0xA (payload: Nibble),
+    data: 0xA (payload: BitVec<4>),
 }
 
-fn encode(packet: Packet) -> Byte {
-    (packet'bitvec).as(Byte)
+fn encode(packet: Packet) -> u8 {
+    (packet'bitvec).as(u8)
 }
 
 fn example() -> bool {
@@ -141,18 +138,16 @@ fn example() -> bool {
 }
 ~~~
 
-表达式编码按 base type 检查，`empty = 256` 不属于 Byte 的域；`empty = 0xa5` 则与 data 的模式重叠，两者均拒绝。没有载荷的表达式变体仍通过成员名构造、通过成员模式匹配，并不授予任意整数到 Packet 的转换。同一编码出现在不同 enum 中，也不改变各自的名义类型身份。
-
-当前固定掩码实现支持这种混合，以及只给整体 width 时的 BitVec 表达式编码；配置和表达式均通过 comptime invocation 取得。一般表示协议仍未接通。
+表达式编码按 base type 检查，`empty = 256` 不属于 `u8` 的域；`empty = 0xa5` 则与 data 的模式重叠，两者均拒绝。没有载荷的表达式变体仍通过成员名构造、通过成员模式匹配，并不授予任意整数到 Packet 的转换。同一编码出现在不同 enum 中，也不改变各自的名义类型身份。
 
 Symbol 可以作为独立的编码域：
 
 ~~~flurry
 comptime fn ready_code() -> Symbol { .wire_ready }
 
+^attrs.layout.base_type(Symbol)
+^attrs.layout.discrete_tag
 enum Message {
-    .base_type Symbol,
-    .discrete_tag true,
     ready = ready_code(),
     waiting: .wire_waiting,
     closed = .wire_closed,
@@ -168,7 +163,7 @@ fn is_ready(message: Message) -> bool {
 
 `Message.ready` 的编码是 `.wire_ready`，但它的类型仍是 Message；编码相同的另一 enum 不因此成为同一 nominal 类型。编码之间必须互斥，重复时诊断给出冲突变体与 Symbol。有限个变体也不覆盖所有 Symbol，未列出的符号不属于这个 enum 的合法编码域。
 
-当前实现要求显式 Symbol base type 和 `discrete_tag true`，各叶变体提供表达式或单个常量 Symbol 模式；支持分组及已可求值的 comptime 表达式。Symbol 表示没有隐含整数位宽，不能同时指定 width，也不能借此接纳载荷。表示表随 NIR/IIR 保留并在执行入口验证，底层编码／判别接口共用此表。LLVM host 路径已支持这类 enum 的构造、传递和成员模式匹配，私有存储使用只读符号文本及其长度，不增加整数判别值；这不是对 FFI 表示的承诺。将原始 Symbol 受检转换为该 enum 仍待实现；runtime Symbol 的独立存储不能替代 enum 的合法编码接纳检查。
+Symbol 编码要求显式 `^attrs.layout.base_type(Symbol)` 与 `^attrs.layout.discrete_tag`，各叶变体提供表达式或单个常量 Symbol 模式；支持分组及已可求值的 comptime 表达式。Symbol 表示没有隐含整数位宽，不能同时指定 `^attrs.layout.width(...)`，也不能借此接纳载荷。表示表随 FCU/IIR 保留并在执行入口验证，底层编码／判别接口共用此表；runtime Symbol 的独立存储不替代 enum 的合法编码接纳检查。
 
 ### 分组构造与整组匹配
 
@@ -195,12 +190,10 @@ test {
 分组组织同一 enum 的叶变体，不引入新的载荷类型：
 
 ~~~flurry
-typealias Byte = .u8'builtin;
-
 enum Event {
     network.{
         connected,
-        received(Byte),
+        received(u8),
         nested.{stalled},
     },
     stopped,

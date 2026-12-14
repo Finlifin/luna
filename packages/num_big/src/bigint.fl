@@ -14,16 +14,7 @@ use bigint_limbs.{
     sub_limbs_ge,
     trim_limbs,
 }
-use numerics.{
-    AbelianGroup,
-    CommutativeRing,
-    EuclideanDomain,
-    Group,
-    Monoid,
-    NumericErr,
-    Ring,
-    Semigroup,
-}
+use numerics.{AbelianGroup, CommutativeRing, EuclideanDomain, Group, Monoid, NumericErr, Ring, Semigroup}
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -39,11 +30,7 @@ where
     negative: bool,
 }
 
-fn push_u32_decimal(
-    val: u32,
-    pad9: bool,
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-) -> !AllocErr void
+fn push_u32_decimal(val: u32, pad9: bool, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -90,10 +77,7 @@ where
     quote alloc: lift *A,
 {
     pub fn zero() -> Self {
-        BigInt<.A = A, .allocator = alloc> {
-            limbs: Vec<u32, .A = A, .allocator = alloc>.new(),
-            negative: false,
-        }
+        BigInt<.A = A, .allocator = alloc> { limbs: Vec<u32, .A = A, .allocator = alloc>.new(), negative: false }
     }
 
     pub fn one() -> !AllocErr Self {
@@ -118,11 +102,7 @@ where
             return Self.zero();
         }
         if val < 0i64 {
-            let mag: u64 = if val == -9223372036854775807i64 - 1i64 {
-                9223372036854775808u64
-            } else {
-                (-val)'bitvec.as(u64)
-            };
+            let mag: u64 = if val == -9223372036854775807i64 - 1i64 { 9223372036854775808u64 } else { (-val)'bitvec.as(u64) }
             var res = Self.from_u64(mag)!;
             res.negative = true;
             return res;
@@ -132,12 +112,16 @@ where
 
     pub fn from_dec_str(input: str) -> ![NumericErr, AllocErr] Self {
         let len = input.byte_length();
+        var previous_digit = false;
         if len == 0u64 {
             return error NumericErr.DomainError;
         }
         var i: u64 = 0u64;
         var neg = false;
-        let first = input.byte(0u64) match { v? => v, null => return error NumericErr.DomainError };
+        let first = input.byte(0u64) match {
+            v? => v,
+            null => return error NumericErr.DomainError,
+        }
         if first == 45u8 {
             neg = true;
             i = 1u64;
@@ -153,11 +137,17 @@ where
             var chunk_mul: u32 = 1u32;
             var count: u32 = 0u32;
             while i < len and count < 9u32 {
-                let b = input.byte(i) match { v? => v, null => return error NumericErr.DomainError };
+                let b = input.byte(i) match {
+                    v? => v,
+                    null => return error NumericErr.DomainError,
+                }
                 i = i.wrapping_add(1u64);
                 if b == 95u8 {
+                    return error NumericErr.DomainError while not previous_digit or i == len;
+                    previous_digit = false;
                     continue;
                 }
+                previous_digit = true;
                 let d = b.wrapping_sub(48u8);
                 if d > 9u8 {
                     return error NumericErr.DomainError;
@@ -171,27 +161,84 @@ where
             }
         }
         trim_limbs(limbs.ref);
-        let final_neg = if limbs.ref.is_empty() { false } else { neg };
+        let final_neg = if limbs.ref.is_empty() { false } else { neg }
         BigInt<.A = A, .allocator = alloc> { limbs: limbs, negative: final_neg }
     }
 
     pub fn try_clone(*self) -> !AllocErr Self {
-        BigInt<.A = A, .allocator = alloc> {
-            limbs: self.limbs.try_clone()!,
-            negative: self.negative.*,
-        }
+        BigInt<.A = A, .allocator = alloc> { limbs: self.limbs.try_clone()!, negative: self.negative.* }
     }
 
-    pub fn is_zero(*self) -> bool { self.limbs.is_empty() }
-    pub fn is_negative(*self) -> bool { self.negative.* and not self.limbs.is_empty() }
-    pub fn bit_len(*self) -> usize { limbs_bit_len(self.limbs) }
-    pub fn limb_count(*self) -> usize { self.limbs.len() }
+    pub fn is_zero(*self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    pub fn is_negative(*self) -> bool {
+        self.negative.* and not self.limbs.is_empty()
+    }
+
+    pub fn bit_len(*self) -> usize {
+        limbs_bit_len(self.limbs)
+    }
+
+    pub fn limb_count(*self) -> usize {
+        self.limbs.len()
+    }
+
+    pub fn magnitude_bit(*self, index: usize) -> bool = get_bit_at(self.limbs, index) != 0u32;
+    pub fn magnitude_word(*self, index: usize) -> u32 = self.limbs.get(index).unwrap_or(0u32);
+
+    pub fn from_words(words: Slice<u32>, .negative: bool = false) -> !AllocErr Self {
+        var n = Self.zero();
+        n.limbs.extend_from_slice(words)!;
+        trim_limbs(n.limbs.ref);
+        n.negative = negative and not n.limbs.is_empty();
+        n
+    }
+
+    pub fn try_shl(*self, count: usize) -> !AllocErr Self {
+        return Self.zero() while self.is_zero();
+        let words = count / 32usize;
+        let shift = (count % 32usize).as(u32);
+        let length = words.checked_add(self.limb_count()).ok_or(AllocErr.InvalidLayout)!;
+        var out = Vec<u32, .A = A, .allocator = alloc>.with_capacity(length)!;
+        for i in 0usize..words {
+            out.try_push(0u32)!;
+        }
+        var carry = 0u64;
+        for i in 0usize..self.limb_count() {
+            let v = self.limbs[i].*.as(u64).wrapping_shl(shift) + carry;
+            out.try_push(v'bitvec[0..32].as(u32))!;
+            carry = v.wrapping_shr(32u32);
+        }
+        if carry != 0u64 {
+            out.try_push(carry.as(u32))!;
+        }
+        Self { limbs: out, negative: self.is_negative() }
+    }
+
+    -- Truncate the magnitude towards zero, preserving the sign of nonzero results.
+    pub fn try_shr(*self, count: usize) -> !AllocErr Self {
+        let words = count / 32usize;
+        let shift = (count % 32usize).as(u32);
+        var out = Self.zero();
+        for i in words..self.limb_count() {
+            let pair = self.magnitude_word(i + 1usize)'bitvec ++ self.magnitude_word(i)'bitvec;
+            out.limbs.try_push(pair.as(u64).wrapping_shr(shift)'bitvec[0..32].as(u32))!;
+        }
+        trim_limbs(out.limbs.ref);
+        out.negative = self.is_negative() and not out.limbs.is_empty();
+        out
+    }
 
     pub fn is_even(*self) -> bool {
         if self.limbs.is_empty() {
             return true;
         }
-        let lo = self.limbs.get(0usize) match { v? => v, null => 0u32 };
+        let lo = self.limbs.get(0usize) match {
+            v? => v,
+            null => 0u32,
+        };
         (lo'bitvec and 1u32'bitvec).as(u32) == 0u32
     }
 
@@ -210,9 +257,15 @@ where
     }
 
     pub fn cmp_ref(*self, rhs: *Self) -> Order {
-        if self.is_zero() and rhs.is_zero() { return Order.equal; }
-        if self.negative.* and not rhs.negative.* { return Order.less; }
-        if not self.negative.* and rhs.negative.* { return Order.greater; }
+        if self.is_zero() and rhs.is_zero() {
+            return Order.equal;
+        }
+        if self.negative.* and not rhs.negative.* {
+            return Order.less;
+        }
+        if not self.negative.* and rhs.negative.* {
+            return Order.greater;
+        }
         let mag = cmp_limbs(self.limbs, rhs.limbs);
         if not self.negative.* {
             return mag;
@@ -231,19 +284,19 @@ where
     pub fn add(*self, rhs: *Self) -> !AllocErr Self {
         if self.negative.* == rhs.negative.* {
             let sum = add_limbs(self.limbs, rhs.limbs)!;
-            let neg = if sum.ref.is_empty() { false } else { self.negative.* };
-            return BigInt<.A = A, .allocator = alloc> { limbs: sum, negative: neg };
+            let neg = if sum.ref.is_empty() { false } else { self.negative.* }
+            return BigInt<.A = A, .allocator = alloc> { limbs: sum, negative: neg }
         }
         cmp_limbs(self.limbs, rhs.limbs) match {
             .equal => Self.zero(),
             .greater => {
                 let diff = sub_limbs_ge(self.limbs, rhs.limbs)!;
-                let neg = if diff.ref.is_empty() { false } else { self.negative.* };
+                let neg = if diff.ref.is_empty() { false } else { self.negative.* }
                 BigInt<.A = A, .allocator = alloc> { limbs: diff, negative: neg }
             },
             .less => {
                 let diff = sub_limbs_ge(rhs.limbs, self.limbs)!;
-                let neg = if diff.ref.is_empty() { false } else { rhs.negative.* };
+                let neg = if diff.ref.is_empty() { false } else { rhs.negative.* }
                 BigInt<.A = A, .allocator = alloc> { limbs: diff, negative: neg }
             },
         }
@@ -259,7 +312,7 @@ where
             return Self.zero();
         }
         let prod = mul_limbs(self.limbs, rhs.limbs)!;
-        let neg = if prod.ref.is_empty() { false } else { self.negative.* != rhs.negative.* };
+        let neg = if prod.ref.is_empty() { false } else { self.negative.* != rhs.negative.* }
         BigInt<.A = A, .allocator = alloc> { limbs: prod, negative: neg }
     }
 
@@ -268,12 +321,9 @@ where
             return error NumericErr.DivisionByZero;
         }
         let (ql, rl) = div_rem_limbs(self.limbs, rhs.limbs)!;
-        let q_neg = if ql.ref.is_empty() { false } else { self.negative.* != rhs.negative.* };
+        let q_neg = if ql.ref.is_empty() { false } else { self.negative.* != rhs.negative.* }
         let r_neg = if rl.ref.is_empty() { false } else { self.negative.* };
-        (
-            BigInt<.A = A, .allocator = alloc> { limbs: ql, negative: q_neg },
-            BigInt<.A = A, .allocator = alloc> { limbs: rl, negative: r_neg },
-        )
+        (BigInt<.A = A, .allocator = alloc> { limbs: ql, negative: q_neg }, BigInt<.A = A, .allocator = alloc> { limbs: rl, negative: r_neg })
     }
 
     pub fn gcd(*self, rhs: *Self) -> ![NumericErr, AllocErr] Self {
@@ -313,11 +363,7 @@ where
         }
         var result = Self.one()!;
         let (_q0, mut_base) = self.div_rem(modulus)!;
-        var base = if mut_base.ref.is_negative() {
-            mut_base.ref.add(modulus)!
-        } else {
-            mut_base
-        };
+        var base = if mut_base.ref.is_negative() { mut_base.ref.add(modulus)! } else { mut_base }
 
         let bits = exp.bit_len();
         var bi: usize = 0usize;
@@ -345,53 +391,79 @@ where
             let (next_q, rem) = div_rem_limbs_u32(cur.ref, 1000000000u32)! {
                 AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
                 AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-                _ => (Vec<u32, .A = A, .allocator = alloc>.new(), 0u32),
-            };
+                _ => std.process.abort(), -- Constant divisor is nonzero.
+            }
             chunks.ref.push(rem)!;
             cur = next_q;
         }
 
         let num_chunks = chunks.ref.len();
-        var bytes = Vec<u8, .A = A, .allocator = alloc>.with_capacity(
-            num_chunks.wrapping_mul(9usize).wrapping_add(2usize),
-        )!;
+        var bytes =
+            Vec<u8, .A = A, .allocator = alloc>
+                .with_capacity((num_chunks.checked_mul(9usize).ok_or(AllocErr.InvalidLayout)!).checked_add(2usize).ok_or(AllocErr.InvalidLayout)!)!;
         if self.negative.* {
             bytes.ref.push(45u8)!;
         }
         var ci = num_chunks;
         while ci > 0usize {
             ci = ci.wrapping_sub(1usize);
-            let chunk = chunks.ref.get(ci) match { v? => v, null => 0u32 };
+            let chunk = chunks.ref.get(ci) match {
+                v? => v,
+                null => 0u32,
+            }
             push_u32_decimal(chunk, ci != num_chunks.wrapping_sub(1usize), bytes.ref)!;
         }
+        -- The buffer contains only decimal ASCII digits and the optional minus sign.
         unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(bytes) }
     }
 }
 
 fn unwrap_bigint_alloc(res: !AllocErr BigInt) -> BigInt {
-    res! { _ => std.process.abort() }
+    res! {
+        _ => std.process.abort(),
+    }
 }
 
 impl Semigroup for BigInt {
-    fn op_combine(*self, rhs: *Self) -> Self { unwrap_bigint_alloc(self.add(rhs)) }
+    fn op_combine(*self, rhs: *Self) -> Self {
+        unwrap_bigint_alloc(self.add(rhs))
+    }
 }
 
 impl Monoid for BigInt {
-    fn identity() -> Self { BigInt.zero() }
+    fn identity() -> Self {
+        BigInt.zero()
+    }
 }
 
 impl Group for BigInt {
-    fn inverse(*self) -> Self { unwrap_bigint_alloc(self.neg_cloned()) }
+    fn inverse(*self) -> Self {
+        unwrap_bigint_alloc(self.neg_cloned())
+    }
 }
 
 impl AbelianGroup for BigInt {}
 
 impl Ring for BigInt {
-    fn zero() -> Self { BigInt.zero() }
-    fn one() -> Self { unwrap_bigint_alloc(BigInt.one()) }
-    fn ring_add(*self, rhs: *Self) -> Self { unwrap_bigint_alloc(self.add(rhs)) }
-    fn ring_neg(*self) -> Self { unwrap_bigint_alloc(self.neg_cloned()) }
-    fn ring_mul(*self, rhs: *Self) -> Self { unwrap_bigint_alloc(self.mul(rhs)) }
+    fn zero() -> Self {
+        BigInt.zero()
+    }
+
+    fn one() -> Self {
+        unwrap_bigint_alloc(BigInt.one())
+    }
+
+    fn ring_add(*self, rhs: *Self) -> Self {
+        unwrap_bigint_alloc(self.add(rhs))
+    }
+
+    fn ring_neg(*self) -> Self {
+        unwrap_bigint_alloc(self.neg_cloned())
+    }
+
+    fn ring_mul(*self, rhs: *Self) -> Self {
+        unwrap_bigint_alloc(self.mul(rhs))
+    }
 }
 
 impl CommutativeRing for BigInt {}

@@ -1,6 +1,7 @@
 use List;
 use ast.span.SourceSpan;
-use builtin.{Integer, Symbol, Type, bool, void}
+use bindings;
+use builtin.{Any, Integer, Symbol, Type, bool, u32, u64, usize, void}
 
 {- Failure categories for comptime code interface inspection and assembly. -}
 pub enum CodeErr {
@@ -28,10 +29,14 @@ pub enum CodeKind {
     pattern,
 }
 
-{- Typed variable binding handle for CMTT context construction. -}
+{- Typed variable binding handle for CMTT context construction and live
+   `TuplePatternView` match sessions. Live handles carry an unforgeable
+   compiler-issued `(raw_session, raw_binding_id)` pair (`raw_session != 0`). -}
 pub struct CodeBinding where T: Type {
     raw_name: Symbol,
     raw_is_mutable: bool,
+    raw_session: u64 = 0u64,
+    raw_binding_id: u32 = 0u32,
 }
 
 impl CodeBinding<T> where T: Type {
@@ -39,6 +44,22 @@ impl CodeBinding<T> where T: Type {
         Self {
             raw_name: name,
             raw_is_mutable: is_mutable,
+            raw_session: 0u64,
+            raw_binding_id: 0u32,
+        }
+    }
+
+    pub pure comptime fn from_live(
+        name: Symbol,
+        session_id: u64,
+        binding_id: u32,
+        .is_mutable: bool = false,
+    ) -> Self {
+        Self {
+            raw_name: name,
+            raw_is_mutable: is_mutable,
+            raw_session: session_id,
+            raw_binding_id: binding_id,
         }
     }
 
@@ -50,12 +71,40 @@ impl CodeBinding<T> where T: Type {
         self.raw_is_mutable
     }
 
+    pub pure comptime fn is_live(self) -> bool {
+        self.raw_session != 0u64
+    }
+
+    pub pure comptime fn session_id(self) -> u64 {
+        self.raw_session
+    }
+
+    pub pure comptime fn binding_id(self) -> u32 {
+        self.raw_binding_id
+    }
+
     pub pure comptime fn BindingType(self) -> Type {
-        T
+        if self.raw_session != 0u64 {
+            bindings.code_binding_type_raw(self.raw_session, self.raw_binding_id)
+        } else {
+            T
+        }
+    }
+
+    pub pure comptime fn as_expr(self) -> ExprCode {
+        let (sid, hid, res_ty) =
+            bindings.code_from_binding_raw(self.raw_session, self.raw_binding_id);
+        ExprCode.from_live(sid, hid, res_ty)
+    }
+
+    pub pure comptime fn tuple_elem(self, index: usize) -> ExprCode {
+        let (sid, hid, res_ty) =
+            bindings.code_binding_tuple_elem_raw(self.raw_session, self.raw_binding_id, index);
+        ExprCode.from_live(sid, hid, res_ty)
     }
 
     pub pure comptime fn into_entry(self, .has_default: bool = false) -> ContextEntry {
-        ContextEntry.new(self.raw_name, T, .has_default = has_default)
+        ContextEntry.new(self.raw_name, self.BindingType(), .has_default = has_default)
     }
 }
 
@@ -373,11 +422,14 @@ impl SubstitutionMap {
     }
 }
 
-{- First-class contextual expression code descriptor carrying checked context and result type. -}
+{- First-class contextual expression code descriptor carrying checked context,
+   result type, and optional live compiler-checked `BodyFragment` handle. -}
 pub struct ExprCode {
     raw_ctx: CodeContext,
     raw_result_type: Type,
     raw_span: SourceSpan,
+    raw_session: u64 = 0u64,
+    raw_handle: u32 = 0u32,
 }
 
 impl ExprCode {
@@ -390,6 +442,8 @@ impl ExprCode {
             raw_ctx: ctx,
             raw_result_type: result_type,
             raw_span: span,
+            raw_session: 0u64,
+            raw_handle: 0u32,
         }
     }
 
@@ -401,7 +455,59 @@ impl ExprCode {
             raw_ctx: CodeContext.empty(),
             raw_result_type: result_type,
             raw_span: span,
+            raw_session: 0u64,
+            raw_handle: 0u32,
         }
+    }
+
+    pub pure comptime fn from_live(
+        session_id: u64,
+        handle_id: u32,
+        result_type: Type,
+        .span: SourceSpan = SourceSpan.synthetic(),
+    ) -> ExprCode {
+        ExprCode {
+            raw_ctx: CodeContext.empty(),
+            raw_result_type: result_type,
+            raw_span: span,
+            raw_session: session_id,
+            raw_handle: handle_id,
+        }
+    }
+
+    {- Wrap a real quoted expression `< Γ |- T >` into a checked live `ExprCode`,
+       preserving its real result type and port interface. -}
+    pub pure comptime fn from_quoted(code: Any) -> ExprCode {
+        let (sid, hid, res_ty) = bindings.code_wrap_expr_raw(code);
+        ExprCode.from_live(sid, hid, res_ty)
+    }
+
+    {- Connect a named runtime port of this live `ExprCode` to an unforgeable
+       session `CodeBinding<U>`, verifying port existence and type agreement. -}
+    pub pure comptime fn bind(self, port: Symbol, binding: CodeBinding<U>) -> ExprCode
+    where
+        U: Type,
+    {
+        let (sid, hid, res_ty) = bindings.code_bind_port_raw(
+            self.raw_session,
+            self.raw_handle,
+            port,
+            binding.session_id(),
+            binding.binding_id(),
+        );
+        ExprCode.from_live(sid, hid, res_ty)
+    }
+
+    pub pure comptime fn is_live(self) -> bool {
+        self.raw_session != 0u64
+    }
+
+    pub pure comptime fn session_id(self) -> u64 {
+        self.raw_session
+    }
+
+    pub pure comptime fn handle_id(self) -> u32 {
+        self.raw_handle
     }
 
     pub pure comptime fn context(self) -> CodeContext {

@@ -1,7 +1,7 @@
 use builtin.fmt.{ByteWriter, Display}
 use dom.YamlDoc;
 use errors.{alloc_err_to_serialize_err, deliver_domain_alloc}
-use grammar.{BYTE_DQUOTE, BYTE_LF, BYTE_SPACE, YamlEmitByte, hex_nibble_upper, plain_scalar_needs_quoting}
+use grammar.{YamlByte, YamlEmitByte, hex_nibble_upper, plain_scalar_needs_quoting}
 use serialization.SerializeErr;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -18,6 +18,10 @@ use types.{YamlNode, YamlNodeId}
     - Exposes `IndentedWriter<W>` so nested `Serialize<.yaml>` values written
       at indent 0 automatically align inside enclosing mappings and sequences.
 -}
+const BYTE_LOWER_E: u8 = 0x65u8;
+const BYTE_UPPER_E: u8 = 0x45u8;
+const SPACE_CHUNK: str = "        ";
+
 struct StackBufFullErr {}
 
 derive Clone, Copy, Eq for StackBufFullErr;
@@ -29,76 +33,17 @@ struct StackFloatWriter {
 }
 
 impl StackFloatWriter {
-    pure fn new() -> Self {
-        StackFloatWriter {
-            buf: [
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-                0u8,
-            ],
-            len: 0usize,
-            has_dot_or_exp: false,
+    fn new() -> Self {
+        StackFloatWriter { buf: Array<u8, 64>.from_repeat(0u8), len: 0usize, has_dot_or_exp: false }
+    }
+
+    fn write_to(*self, out: *W) -> !W.Err void where W :- ByteWriter {
+        let n = self.len.*;
+        for i in 0usize..n {
+            out.write_byte(self.buf[i].*)!;
+        }
+        if not self.has_dot_or_exp.* {
+            out.write_str(".0")!;
         }
     }
 }
@@ -110,7 +55,7 @@ impl ByteWriter for StackFloatWriter {
         let i = self.len.*;
         return error StackBufFullErr {} while i >= 64usize;
         self.buf[i].* = byte;
-        if byte == 0x2Eu8 or byte == 0x65u8 or byte == 0x45u8 {
+        if byte == YamlByte.dot.as(u8) or byte == BYTE_LOWER_E or byte == BYTE_UPPER_E {
             self.has_dot_or_exp.* = true;
         }
         self.len.* = i + 1usize;
@@ -138,61 +83,81 @@ impl ByteWriter for IndentedWriter<W> where W :- ByteWriter {
 
     fn write_byte(*self, byte: u8) -> !W.Err void {
         self.inner.*.write_byte(byte)!;
-        if byte == BYTE_LF {
+        if byte == YamlByte.nl.lf.as(u8) {
             write_yaml_spaces(self.inner.*, self.indent_spaces.*)!;
         }
     }
 }
 
 pub fn write_yaml_spaces(out: *W, count: usize) -> !W.Err void where W :- ByteWriter {
-    for _ in 0usize..count {
-        out.write_byte(BYTE_SPACE)!;
+    var rem = count;
+    while rem >= 8usize {
+        out.write_str(SPACE_CHUNK)!;
+        rem -= 8usize;
+    }
+    if rem > 0usize {
+        let tail = SPACE_CHUNK.slice(0u64, rem.as(u64)).unwrap_or("");
+        out.write_str(tail)!;
+    }
+}
+
+fn flush_str_span(out: *W, text: str, start: u64, end: u64) -> !W.Err void where W :- ByteWriter {
+    return while start >= end;
+    let seg? = text.slice(start, end) else {
+        for j in start..end {
+            let raw? = text.byte(j) else { break; }
+            out.write_byte(raw)!;
+        }
+        return;
+    }
+    out.write_str(seg)
+}
+
+fn write_yaml_escape(out: *W, eb: YamlEmitByte) -> !W.Err void where W :- ByteWriter {
+    eb match {
+        .dquote => out.write_str("\\\""),
+        .backslash => out.write_str("\\\\"),
+        .ctrl_0x { lo } => {
+            lo match {
+                0x0 => out.write_str("\\0"),
+                0x7 => out.write_str("\\a"),
+                0x8 => out.write_str("\\b"),
+                0x9 => out.write_str("\\t"),
+                0xA => out.write_str("\\n"),
+                0xB => out.write_str("\\v"),
+                0xC => out.write_str("\\f"),
+                0xD => out.write_str("\\r"),
+                _ => {
+                    out.write_str("\\x0")!;
+                    out.write_byte(hex_nibble_upper(lo))
+                },
+            }
+        },
+        .ctrl_1x { lo } => {
+            if lo == 0xB {
+                out.write_str("\\e")
+            } else {
+                out.write_str("\\x1")!;
+                out.write_byte(hex_nibble_upper(lo))
+            }
+        },
+        .del => out.write_str("\\x7F"),
     }
 }
 
 pub fn write_yaml_quoted_str(out: *W, text: str) -> !W.Err void where W :- ByteWriter {
-    out.write_byte(BYTE_DQUOTE)!;
+    out.write_byte(YamlByte.dquote.as(u8))!;
     let len = text.byte_length();
-    var i: u64 = 0u64;
-    while i < len {
+    var run_start: u64 = 0u64;
+    for i in 0u64..len {
         let b? = text.byte(i) else { break; }
-        YamlEmitByte.try_from(b) match {
-            eb? => {
-                eb match {
-                    .dquote => out.write_str("\\\"")!,
-                    .backslash => out.write_str("\\\\")!,
-                    .ctrl_0x { lo } => {
-                        lo match {
-                            0x0 => out.write_str("\\0")!,
-                            0x7 => out.write_str("\\a")!,
-                            0x8 => out.write_str("\\b")!,
-                            0x9 => out.write_str("\\t")!,
-                            0xA => out.write_str("\\n")!,
-                            0xB => out.write_str("\\v")!,
-                            0xC => out.write_str("\\f")!,
-                            0xD => out.write_str("\\r")!,
-                            _ => {
-                                out.write_str("\\x0")!;
-                                out.write_byte(hex_nibble_upper(lo))!;
-                            },
-                        }
-                    },
-                    .ctrl_1x { lo } => {
-                        if lo == 0xB {
-                            out.write_str("\\e")!;
-                        } else {
-                            out.write_str("\\x1")!;
-                            out.write_byte(hex_nibble_upper(lo))!;
-                        }
-                    },
-                    .del => out.write_str("\\x7F")!,
-                }
-            },
-            null => out.write_byte(b)!,
-        }
-        i += 1u64;
+        let eb? = YamlEmitByte.try_from(b) else { continue; }
+        flush_str_span(out, text, run_start, i)!;
+        write_yaml_escape(out, eb)!;
+        run_start = i + 1u64;
     }
-    out.write_byte(BYTE_DQUOTE)
+    flush_str_span(out, text, run_start, len)!;
+    out.write_byte(YamlByte.dquote.as(u8))
 }
 
 pub fn write_yaml_scalar_str(out: *W, text: str) -> !W.Err void where W :- ByteWriter {
@@ -207,16 +172,12 @@ pub fn write_yaml_f64(out: *W, value: f64) -> !W.Err void where W :- ByteWriter 
         },
         else => {
             var sw = StackFloatWriter.new();
+
+            -- Finite f64 Display output fits well within 64 bytes; fallback keeps !W.Err pure.
             value.as(Display).fmt(sw.ref)! {
                 _ => return out.write_str("0.0"),
             }
-            let n = sw.len;
-            for i in 0usize..n {
-                out.write_byte(sw.buf[i].*)!;
-            }
-            if not sw.has_dot_or_exp {
-                out.write_str(".0")!;
-            }
+            sw.write_to(out)
         },
     }
 }
@@ -232,6 +193,39 @@ where
         .seq_val(_, len) => len > 0u32,
         .map_val(_, len) => len > 0u32,
         _ => false,
+    }
+}
+
+fn emit_block_item_prefix(out: *W, index: usize, pad: usize, inline_first: bool) -> !W.Err void where W :- ByteWriter {
+    if index > 0usize {
+        out.write_byte(YamlByte.nl.lf.as(u8))!;
+        write_yaml_spaces(out, pad)
+    } else if not inline_first {
+        write_yaml_spaces(out, pad)
+    }
+}
+
+fn emit_nested_yaml_child(
+    doc: *YamlDoc<.A = A, .allocator = alloc>,
+    child: YamlNodeId,
+    out: *W,
+    indent_step: usize,
+    level: usize,
+    depth: usize,
+    max_depth: usize,
+) -> ![SerializeErr, W.Err] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    if node_is_nonempty_block(doc, child) {
+        out.write_byte(YamlByte.nl.lf.as(u8))!;
+        emit_yaml_node(doc, child, out, indent_step, level + 1usize, false, depth + 1usize, max_depth)
+    } else {
+        out.write_byte(YamlByte.space.as(u8))!;
+        emit_yaml_node(doc, child, out, indent_step, level + 1usize, true, depth + 1usize, max_depth)
     }
 }
 
@@ -253,7 +247,7 @@ where
 {
     return error SerializeErr.DepthLimitExceeded while depth > max_depth;
     let n? = doc.node(id) else { return error SerializeErr.InvalidValue; }
-    let pad = level.wrapping_mul(indent_step);
+    let pad? = level.checked_mul(indent_step) else { return error SerializeErr.DepthLimitExceeded; }
 
     n match {
         .null_val => out.write_str("null")!,
@@ -272,21 +266,10 @@ where
                 return;
             }
             for i in 0usize..count {
-                if i > 0usize {
-                    out.write_byte(BYTE_LF)!;
-                    write_yaml_spaces(out, pad)!;
-                } else if not inline_first {
-                    write_yaml_spaces(out, pad)!;
-                }
+                emit_block_item_prefix(out, i, pad, inline_first)!;
                 let child? = doc.seq_get(id, i) else { return error SerializeErr.InvalidValue; }
                 out.write_str("-")!;
-                if node_is_nonempty_block(doc, child) {
-                    out.write_byte(BYTE_LF)!;
-                    emit_yaml_node(doc, child, out, indent_step, level + 1usize, false, depth + 1usize, max_depth)!;
-                } else {
-                    out.write_byte(BYTE_SPACE)!;
-                    emit_yaml_node(doc, child, out, indent_step, level + 1usize, true, depth + 1usize, max_depth)!;
-                }
+                emit_nested_yaml_child(doc, child, out, indent_step, level, depth, max_depth)!;
             }
         },
         .map_val(_, len) => {
@@ -296,22 +279,11 @@ where
                 return;
             }
             for i in 0usize..count {
-                if i > 0usize {
-                    out.write_byte(BYTE_LF)!;
-                    write_yaml_spaces(out, pad)!;
-                } else if not inline_first {
-                    write_yaml_spaces(out, pad)!;
-                }
+                emit_block_item_prefix(out, i, pad, inline_first)!;
                 let (key, val_id)? = doc.map_entry(id, i) else { return error SerializeErr.InvalidValue; }
                 write_yaml_scalar_str(out, key)!;
                 out.write_str(":")!;
-                if node_is_nonempty_block(doc, val_id) {
-                    out.write_byte(BYTE_LF)!;
-                    emit_yaml_node(doc, val_id, out, indent_step, level + 1usize, false, depth + 1usize, max_depth)!;
-                } else {
-                    out.write_byte(BYTE_SPACE)!;
-                    emit_yaml_node(doc, val_id, out, indent_step, level + 1usize, true, depth + 1usize, max_depth)!;
-                }
+                emit_nested_yaml_child(doc, val_id, out, indent_step, level, depth, max_depth)!;
             }
         },
     }
@@ -339,7 +311,7 @@ where
     }
     for i in 0usize..docs {
         if i > 0usize {
-            out.write_byte(BYTE_LF)!;
+            out.write_byte(YamlByte.nl.lf.as(u8))!;
         }
         out.write_str("---\n")!;
         let root? = doc.doc_root(i) else { break; }
