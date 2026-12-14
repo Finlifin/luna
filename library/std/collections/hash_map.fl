@@ -20,7 +20,7 @@ use collections.swiss_group.{
 use hash.sip.RandomState;
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, RawBlock}
 use mem.layout.Layout;
-use string.string.{String, raw_slot_equals_str}
+use string.string.String;
 
 {-
     SwissTable-architecture open-addressed `HashMap<K, V, .S, .A, .allocator>`
@@ -1668,7 +1668,10 @@ where
                 let lane = mask_lowest_bit_index(match_mask);
                 let slot = builtin.math.bit_and(pos + lane, mask);
                 let k_slot = key_addr_fast(String<.A = SA, .allocator = sa>, addr, k_off, slot);
-                if raw_slot_equals_str(k_slot, name) {
+                let key_ptr = unsafe {
+                    builtin.mem.raw_ptr(String<.A = SA, .allocator = sa>, k_slot)
+                };
+                if key_ptr.equals_str(name) {
                     return unsafe { builtin.mem.raw_read(V, val_addr_fast(V, addr, v_off, slot)) };
                 }
                 match_mask = mask_clear_lowest_bit(match_mask);

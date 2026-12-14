@@ -886,7 +886,7 @@ impl UnixListener {
                     i = i + 1;
                 }
             }
-            let peer_str = String<.A = A, .allocator = allocator>.from_utf8_lossy(name_bytes)!;
+            let peer_str = String<.A = A, .allocator = allocator>.try_from_utf8_lossy(name_bytes)!;
             return (stream, peer_str);
         }
         error net_enosys()

@@ -8,24 +8,24 @@ use std.string.String;
 test cache_affine_updates_and_slot_reuse {
     var lru = LruCache<u64, String>.new(2usize).unwrap();
     let key = 1u64;
-    assumes lru.put(key, String.from_str("one").unwrap()).is_none();
-    assumes lru.put(2u64, String.from_str("two").unwrap()).is_none();
+    assumes lru.put(key, String.from_str("one")).is_none();
+    assumes lru.put(2u64, String.from_str("two")).is_none();
     let changed =
         lru
             .get_with(
                 key.ref,
                 |s| {
-                    s.push_str("!").unwrap();
+                    s.push_str("!");
                     s.len()
                 },
             );
     assumes changed.contains(4usize);
-    assumes lru.put(3u64, String.from_str("three").unwrap()).is_none();
-    let old = lru.put(key, String.from_str("new").unwrap()).unwrap();
+    assumes lru.put(3u64, String.from_str("three")).is_none();
+    let old = lru.put(key, String.from_str("new")).unwrap();
     assumes old.equals_str("one!");
     let removed = lru.remove(key.ref).unwrap();
     assumes removed.equals_str("new");
-    assumes lru.put(4u64, String.from_str("four").unwrap()).is_none();
+    assumes lru.put(4u64, String.from_str("four")).is_none();
     assumes lru.len() == 2usize;
 }
 
@@ -123,10 +123,10 @@ test cache_single_slot_turnover {
 
 test cache_fallible_effect_reports_owned_value {
     var lru = LruCache<u64, String>.new(1usize).unwrap();
-    assumes lru.try_put(1u64, String.from_str("first").unwrap()).unwrap().is_none();
+    assumes lru.try_put(1u64, String.from_str("first")).unwrap().is_none();
     var deliveries = 0usize;
     let calls = deliveries.ref;
-    let added = (lru.try_put_with_evict(2u64, String.from_str("second").unwrap()))# {
+    let added = (lru.try_put_with_evict(2u64, String.from_str("second")))# {
         on_evict<u64, String>(key, value, reason) => {
             assumes key == 1u64;
             assumes value.equals_str("first");

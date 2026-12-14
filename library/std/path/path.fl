@@ -251,7 +251,7 @@ where
     };
     if part_abs {
         buf.clear();
-        buf.push_str(part)!;
+        buf.try_push_str(part)!;
         return;
     }
     let cur_len = buf.len();
@@ -261,10 +261,10 @@ where
             null => 0,
         };
         if last != SLASH {
-            buf.push_str("/")!;
+            buf.try_push_str("/")!;
         }
     }
-    buf.push_str(part)
+    buf.try_push_str(part)
 }
 
 fn join_alloc(
@@ -276,7 +276,7 @@ where
     requires A :- Allocator,
     quote a: lift *A,
 {
-    var s = String<.A = A, .allocator = a>.from_str(base)!;
+    var s = String<.A = A, .allocator = a>.try_from_str(base)!;
     push_alloc<A, a>(s.ref, child)!;
     PathBuf<.A = A, .allocator = a> { inner: s }
 }
@@ -361,20 +361,20 @@ where
     var out = String<.A = A, .allocator = a>.new();
     let count = seg_starts.len();
     if is_abs {
-        out.push_str("/")!;
+        out.try_push_str("/")!;
     } else if count == 0 {
-        out.push_str(".")!;
+        out.try_push_str(".")!;
         return PathBuf<.A = A, .allocator = a> { inner: out };
     }
     var i: usize = 0;
     while i < count {
         if i > 0 {
-            out.push_str("/")!;
+            out.try_push_str("/")!;
         }
         let s = seg_starts.get(i) match { v? => v, null => 0 };
         let e = seg_ends.get(i) match { v? => v, null => 0 };
         raw.slice(s, e) match {
-            piece? => out.push_str(piece)!,
+            piece? => out.try_push_str(piece)!,
             null => {},
         };
         i = i + 1;
@@ -400,7 +400,7 @@ where
 
     pub fn from_str(text: str) -> !DecideAllocErr(alloc) Self {
         deliver_alloc<alloc>(
-            String<.A = A, .allocator = alloc>.from_str(text) match {
+            String<.A = A, .allocator = alloc>.try_from_str(text) match {
                 s! => PathBuf<.A = A, .allocator = alloc> { inner: s },
                 error e => error e,
             }
@@ -507,13 +507,13 @@ where
             null => {},
         };
         s.slice(0, cut_end) match {
-            prefix? => out.push_str(prefix)!,
+            prefix? => out.try_push_str(prefix)!,
             null => {},
         };
         let ext_len = builtin.compiler.str_byte_length(ext);
         if ext_len > 0 {
-            out.push_str(".")!;
-            out.push_str(ext)!;
+            out.try_push_str(".")!;
+            out.try_push_str(ext)!;
         }
         PathBuf<.A = A, .allocator = alloc> { inner: out }
     }

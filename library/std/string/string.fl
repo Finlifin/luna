@@ -1,229 +1,26 @@
-use builtin.fmt.{ByteWriter, Debug, Display, FormatOptions}
-use builtin.text.str_data_addr;
 use builtin.fmt.options.{compute_pad_counts, parse_text_options, write_char_repeat}
+use builtin.fmt.{ByteWriter, Debug, Display, FormatOptions}
 use collections.vec.Vec;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use simd.bytes.{find_byte, find_byte_slice}
+use text.utf8.{decode_utf8_step, encode_utf8_raw, utf8_byte, validate_utf8_slice}
 
 pub use builtin.text.Utf8Err;
 
-fn is_cont(byte: u8) -> bool {
-    byte >= 128 and byte <= 191
-}
-
-unsafe fn validate_utf8_step_raw(base: usize, i: usize, len: usize) -> usize {
-    if i >= len {
-        return 0;
-    }
-    let b0 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i));
-    if b0 <= 127 {
-        return 1;
-    }
-    let rem = len - i;
-    if b0 >= 194 and b0 <= 223 {
-        if rem < 2 {
-            return 0;
-        }
-        let b1 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 1));
-        return if is_cont(b1) { 2 } else { 0 };
-    }
-    if b0 >= 224 and b0 <= 239 {
-        if rem < 3 {
-            return 0;
-        }
-        let b1 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 1));
-        let b2 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 2));
-        if not is_cont(b2) {
-            return 0;
-        }
-        if b0 == 224 {
-            return if b1 >= 160 and b1 <= 191 { 3 } else { 0 };
-        }
-        if b0 == 237 {
-            return if b1 >= 128 and b1 <= 159 { 3 } else { 0 };
-        }
-        return if is_cont(b1) { 3 } else { 0 };
-    }
-    if b0 >= 240 and b0 <= 244 {
-        if rem < 4 {
-            return 0;
-        }
-        let b1 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 1));
-        let b2 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 2));
-        let b3 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 3));
-        if not is_cont(b2) or not is_cont(b3) {
-            return 0;
-        }
-        if b0 == 240 {
-            return if b1 >= 144 and b1 <= 191 { 4 } else { 0 };
-        }
-        if b0 == 244 {
-            return if b1 >= 128 and b1 <= 143 { 4 } else { 0 };
-        }
-        return if is_cont(b1) { 4 } else { 0 };
-    }
-    0
-}
-
-fn validate_utf8_step(
-    bytes: *Vec<u8, .A = A, .allocator = a>,
-    i: usize,
-    len: usize,
-) -> usize
+fn add_str_alloc(lhs: String<.A = A, .allocator = a>, rhs: str) -> !AllocErr String<.A = A, .allocator = a>
 where
     A: Type,
     requires A :- Allocator,
     quote a: lift *A,
 {
-    if i >= len {
-        return 0;
-    }
-    unsafe { validate_utf8_step_raw(bytes.as_addr(), i, len) }
-}
-
-const ASCII_HIGH_BITS_U64: u64 = 9259542123273814144; -- 0x8080_8080_8080_8080
-
-fn validate_utf8(bytes: *Vec<u8, .A = A, .allocator = a>) -> ?usize
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    let len = bytes.len();
-    if len == 0 {
-        return null;
-    }
-    let base = bytes.as_addr();
-    var i: usize = 0;
-    while i < len {
-        -- Fast SWAR 8-byte ASCII scan
-        while i + 8 <= len {
-            let word = unsafe {
-                builtin
-                    .mem
-                    .raw_read_unaligned(u64, builtin.math.wrapping_add(base, i))
-            };
-            if builtin.math.bit_and(word, ASCII_HIGH_BITS_U64) != 0 {
-                break;
-            }
-            i = i + 8;
-        }
-        if i >= len {
-            break;
-        }
-        let step = unsafe { validate_utf8_step_raw(base, i, len) };
-        if step == 0 or step > len - i {
-            return i;
-        }
-        i = i + step;
-    }
-    null
-}
-
-fn decode_utf8_2(
-    bytes: *Vec<u8, .A = A, .allocator = a>,
-    start: usize,
-    len: usize,
-    b0: u8,
-) -> ?u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    if start >= len or len - start < 2 or b0 < 194 or b0 > 223 {
-        return null;
-    }
-    let b1 = bytes.get(start + 1) match {
-        v? => v,
-        null => return null,
-    }
-    if b1 < 128 or b1 > 191 {
-        return null;
-    }
-    let p0 = (b0 - 192)'bitvec.as(u32);
-    let p1 = (b1 - 128)'bitvec.as(u32);
-    if p0 > 31 or p1 > 63 {
-        return null;
-    }
-    p0 * 64 + p1
-}
-
-fn decode_utf8_3(
-    bytes: *Vec<u8, .A = A, .allocator = a>,
-    start: usize,
-    len: usize,
-    b0: u8,
-) -> ?u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    if start >= len or len - start < 3 or b0 < 224 or b0 > 239 {
-        return null;
-    }
-    let b1 = bytes.get(start + 1) match {
-        v? => v,
-        null => return null,
-    }
-    let b2 = bytes.get(start + 2) match {
-        v? => v,
-        null => return null,
-    }
-    if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191 {
-        return null;
-    }
-    let p0 = (b0 - 224)'bitvec.as(u32);
-    let p1 = (b1 - 128)'bitvec.as(u32);
-    let p2 = (b2 - 128)'bitvec.as(u32);
-    if p0 > 15 or p1 > 63 or p2 > 63 {
-        return null;
-    }
-    p0 * 4096 + p1 * 64 + p2
-}
-
-fn decode_utf8_4(
-    bytes: *Vec<u8, .A = A, .allocator = a>,
-    start: usize,
-    len: usize,
-    b0: u8,
-) -> ?u32
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    if start >= len or len - start < 4 or b0 < 240 or b0 > 244 {
-        return null;
-    }
-    let b1 = bytes.get(start + 1) match {
-        v? => v,
-        null => return null,
-    }
-    let b2 = bytes.get(start + 2) match {
-        v? => v,
-        null => return null,
-    }
-    let b3 = bytes.get(start + 3) match {
-        v? => v,
-        null => return null,
-    }
-    if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191 or b3 < 128 or b3 > 191 {
-        return null;
-    }
-    let p0 = (b0 - 240)'bitvec.as(u32);
-    let p1 = (b1 - 128)'bitvec.as(u32);
-    let p2 = (b2 - 128)'bitvec.as(u32);
-    let p3 = (b3 - 128)'bitvec.as(u32);
-    if p0 > 4 or p1 > 63 or p2 > 63 or p3 > 63 {
-        return null;
-    }
-    p0 * 262144 + p1 * 4096 + p2 * 64 + p3
+    var out = lhs;
+    out.try_push_str(rhs)!;
+    out
 }
 
 {-
     Owned, heap-allocated, UTF-8 encoded growable string. Inherits structural
-    affine Drop through its underlying Vec<u8, .A, .allocator> while
+    affine Drop through its underlying `Vec<u8, .A, .allocator>` while
     maintaining valid UTF-8 across all public mutators and constructors.
 -}
 pub struct String
@@ -233,56 +30,6 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
-}
-
-struct RawVecBytes {
-    raw_addr: usize,
-    raw_len: usize,
-    raw_cap: usize,
-}
-
-derive Clone, Copy for RawVecBytes;
-
-pub fn raw_slot_equals_str(slot_addr: usize, other: str) -> bool {
-    let header = unsafe { builtin.mem.raw_read(RawVecBytes, slot_addr) }
-    let other_u64 = builtin.compiler.str_byte_length(other);
-    let other_len = builtin.compiler.try_u64_to_usize(other_u64) match {
-        v? => v,
-        null => return false,
-    }
-    if header.raw_len != other_len {
-        return false;
-    }
-    if header.raw_len == 0 {
-        return true;
-    }
-    if header.raw_addr == 0 {
-        return false;
-    }
-    inline if build.target.is_64_bit() {
-        let other_addr = unsafe { str_data_addr(other) };
-        unsafe { builtin.mem.compare_bytes(header.raw_addr, other_addr, header.raw_len) == 0 }
-    } else {
-        var i: usize = 0;
-        var j: u64 = 0;
-        while i < header.raw_len and j < other_u64 {
-            let addr = builtin.mem.checked_add_usize(header.raw_addr, i) match {
-                v? => v,
-                null => return false,
-            }
-            let left = unsafe { builtin.mem.raw_read(u8, addr) }
-            let right = builtin.compiler.str_byte(other, j) match {
-                v? => v,
-                null => return false,
-            }
-            if left != right {
-                return false;
-            }
-            i = i + 1;
-            j = j + 1;
-        }
-        i == header.raw_len
-    }
 }
 
 impl String<.A = A, .allocator = a>
@@ -308,28 +55,28 @@ where
     }
 
     pub pure fn new() -> Self {
-        String<.A = A, .allocator = a> {
-            bytes: Vec<u8, .A = A, .allocator = a>.new(),
-        }
+        String<.A = A, .allocator = a> { bytes: Vec<u8, .A = A, .allocator = a>.new() }
     }
 
-    pub fn with_capacity(capacity: usize) -> !AllocErr Self {
-        let bytes = Vec<u8, .A = A, .allocator = a>.with_capacity(capacity)!;
+    pub fn try_with_capacity(capacity: usize) -> !AllocErr Self {
+        let bytes = Vec<u8, .A = A, .allocator = a>.try_with_capacity(capacity)!;
         String<.A = A, .allocator = a> { bytes: bytes }
     }
 
-    pub fn from_str(text: str) -> !AllocErr Self {
-        let len_u64 = builtin.compiler.str_byte_length(text);
-        if len_u64 == 0 {
-            return String<.A = A, .allocator = a>.new();
-        }
-        let len_usize = builtin.compiler.try_u64_to_usize(len_u64) match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
-        };
-        var out = String<.A = A, .allocator = a>.with_capacity(len_usize)!;
+    pub fn with_capacity(capacity: usize) -> !DecideAllocErr(a) Self {
+        deliver_alloc<a>(Self.try_with_capacity(capacity))
+    }
+
+    pub fn try_from_str(text: str) -> !AllocErr Self {
+        let len = text.len();
+        return Self.new() while len == 0usize;
+        var out = Self.try_with_capacity(len)!;
         out.bytes.extend_from_str(text)!;
         out
+    }
+
+    pub fn from_str(text: str) -> !DecideAllocErr(a) Self {
+        deliver_alloc<a>(Self.try_from_str(text))
     }
 
     pub unsafe fn from_utf8_unchecked(bytes: Vec<u8, .A = A, .allocator = a>) -> Self {
@@ -337,107 +84,105 @@ where
     }
 
     pub fn from_utf8(bytes: Vec<u8, .A = A, .allocator = a>) -> !Utf8Err Self {
-        var owned = bytes;
-        validate_utf8(owned.ref) match {
-            offset? => return error Utf8Err.InvalidByte { valid_up_to: offset, error_len: 1u8 },
-            null => {},
-        }
-        String<.A = A, .allocator = a> { bytes: owned }
+        validate_utf8_slice(bytes.as_slice())!;
+        String<.A = A, .allocator = a> { bytes: bytes }
     }
 
-    pub fn from_utf8_lossy(bytes: Vec<u8, .A = A, .allocator = a>) -> !AllocErr Self {
-        var owned = bytes;
-        validate_utf8(owned.ref) match {
-            null => return String<.A = A, .allocator = a> { bytes: owned },
-            _? => {},
+    pub fn try_from_utf8_lossy(bytes: Vec<u8, .A = A, .allocator = a>) -> !AllocErr Self {
+        let valid = validate_utf8_slice(bytes.as_slice()) match {
+            _! => true,
+            error _ => false,
         }
-        let len = owned.len();
-        var out = Vec<u8, .A = A, .allocator = a>.with_capacity(len)!;
-        var i: usize = 0;
+        return String<.A = A, .allocator = a> { bytes: bytes } while valid;
+
+        let slice = bytes.as_slice();
+        let len = slice.len();
+        let base_ptr = slice.as_ptr();
+        let base_addr = slice.as_addr();
+        var out = Vec<u8, .A = A, .allocator = a>.try_with_capacity(len)!;
+        var i: usize = 0usize;
+        var valid_start: usize = 0usize;
         while i < len {
-            let step = validate_utf8_step(owned.ref, i, len);
-            if step == 0 or step > len - i {
-                out.push(239)!;
-                out.push(191)!;
-                out.push(189)!;
-                i = i + 1;
-            } else {
-                let end = i + step;
-                var pos = i;
-                while pos < end {
-                    let b = owned.get(pos) match {
-                        v? => v,
-                        null => break,
+            let step_opt = unsafe { decode_utf8_step(base_ptr.padding_add(i), len - i) }
+            step_opt match {
+                (_, step)? => {
+                    i += step;
+                },
+                null => {
+                    if i > valid_start {
+                        unsafe {
+                            out.extend_from_raw(base_addr +% valid_start, i - valid_start)!;
+                        }
                     }
-                    out.push(b)!;
-                    pos = pos + 1;
-                }
-                i = end;
+                    out.extend_from_str("\x{FFFD}")!;
+                    i += 1usize;
+                    valid_start = i;
+                },
+            }
+        }
+        if len > valid_start {
+            unsafe {
+                out.extend_from_raw(base_addr +% valid_start, len - valid_start)!;
             }
         }
         String<.A = A, .allocator = a> { bytes: out }
     }
 
-    pub fn len(*self) -> usize {
-        self.bytes.len()
+    pub fn from_utf8_lossy(bytes: Vec<u8, .A = A, .allocator = a>) -> !DecideAllocErr(a) Self {
+        deliver_alloc<a>(Self.try_from_utf8_lossy(bytes))
     }
 
-    pub fn capacity(*self) -> usize {
-        self.bytes.capacity()
-    }
+    pub fn len(*self) -> usize = self.bytes.len();
 
-    pub fn is_empty(*self) -> bool {
-        self.bytes.is_empty()
-    }
+    pub fn capacity(*self) -> usize = self.bytes.capacity();
 
-    pub fn byte(*self, index: usize) -> ?u8 {
-        self.bytes.get(index)
-    }
+    pub fn is_empty(*self) -> bool = self.bytes.is_empty();
 
-    pub fn as_bytes_addr(*self) -> usize {
-        self.bytes.as_addr()
-    }
+    pub fn byte(*self, index: usize) -> ?u8 = self.bytes.get(index);
+
+    pub fn as_bytes_addr(*self) -> usize = self.bytes.as_addr();
+
+    pub fn as_bytes(*self) -> &self.buffer() Slice<u8> = self.bytes.as_slice();
 
     pub fn as_str(*self) -> &self.buffer() str {
         let slice = self.bytes.as_slice();
-        if slice.is_empty() {
-            return "";
-        }
+        return "" while slice.is_empty();
+
+        -- Invariant: `self.bytes` always contains valid UTF-8 bytes.
         unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), slice.as_addr(), slice.len()) }
     }
 
     pub fn is_char_boundary(*self, index: usize) -> bool {
         let len = self.bytes.len();
-        if index == 0 or index == len {
-            return true;
-        }
-        if index > len {
-            return false;
-        }
-        let b = self.bytes.get(index) match {
-            v? => v,
-            null => return false,
-        }
-        not is_cont(b)
+        return true while index == 0usize or index == len;
+        return false while index > len;
+        let b? = self.bytes.get(index) else { return false; }
+        not (utf8_byte(b) matches .cont { bits: _ })
     }
 
     pub fn is_valid_utf8(*self) -> bool {
-        validate_utf8(self.bytes) match {
-            _? => false,
-            null => true,
+        validate_utf8_slice(self.bytes.as_slice()) match {
+            _! => true,
+            error _ => false,
         }
     }
 
-    pub fn into_bytes(self) -> Vec<u8, .A = A, .allocator = a> {
-        self.bytes
+    pub fn into_bytes(self) -> Vec<u8, .A = A, .allocator = a> = self.bytes;
+
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+        self.bytes.try_reserve(additional)
     }
 
-    pub fn reserve(*self, additional: usize) -> !AllocErr void {
-        self.bytes.reserve(additional)
+    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(a) void {
+        deliver_alloc<a>(self.try_reserve(additional))
     }
 
-    pub fn shrink_to_fit(*self) -> !AllocErr void {
+    pub fn try_shrink_to_fit(*self) -> !AllocErr void {
         self.bytes.shrink_to_fit()
+    }
+
+    pub fn shrink_to_fit(*self) -> !DecideAllocErr(a) void {
+        deliver_alloc<a>(self.try_shrink_to_fit())
     }
 
     pub fn clear(*self)
@@ -447,7 +192,7 @@ where
         self.bytes.clear();
     }
 
-    pub fn push_str(*self, text: str) -> !AllocErr void
+    pub fn try_push_str(*self, text: str) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(a))
@@ -461,161 +206,117 @@ where
         self.bytes.extend_from_str(text)
     }
 
-    pub fn push_string(
-        *self,
-        other: *String<.A = B, .allocator = b>,
-    ) -> !AllocErr void
+    pub fn push_str(*self, text: str) -> !DecideAllocErr(a) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(a))
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        deliver_alloc<a>(self.try_push_str(text))
+    }
+
+    pub fn try_push_string(*self, other: *String<.A = B, .allocator = b>) -> !AllocErr void
     where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
     {
         let other_len = other.len();
-        if other_len == 0 {
-            return;
-        }
+        return while other_len == 0usize;
+
+        -- Invariant: `other` holds `other_len` valid UTF-8 bytes at `other.as_bytes_addr()`.
         unsafe { self.bytes.extend_from_raw(other.as_bytes_addr(), other_len) }
     }
 
-    pub fn push_char(*self, ch: char) -> !AllocErr void {
-        let code = ch'bitvec.as(u32);
-        if code <= 127 {
-            self.bytes.push(code'bitvec[0..8].as(u8))
-        } else if code <= 2047 {
-            self.bytes.reserve(2)!;
-            let first = (code / 64) + 192;
-            let second = (code % 64) + 128;
-            self.bytes.push(first'bitvec[0..8].as(u8))!;
-            self.bytes.push(second'bitvec[0..8].as(u8))
-        } else if code <= 65535 {
-            self.bytes.reserve(3)!;
-            let first = (code / 4096) + 224;
-            let second = (code / 64 % 64) + 128;
-            let third = (code % 64) + 128;
-            self.bytes.push(first'bitvec[0..8].as(u8))!;
-            self.bytes.push(second'bitvec[0..8].as(u8))!;
-            self.bytes.push(third'bitvec[0..8].as(u8))
-        } else {
-            self.bytes.reserve(4)!;
-            let first = (code / 262144) + 240;
-            let second = (code / 4096 % 64) + 128;
-            let third = (code / 64 % 64) + 128;
-            let fourth = (code % 64) + 128;
-            self.bytes.push(first'bitvec[0..8].as(u8))!;
-            self.bytes.push(second'bitvec[0..8].as(u8))!;
-            self.bytes.push(third'bitvec[0..8].as(u8))!;
-            self.bytes.push(fourth'bitvec[0..8].as(u8))
+    pub fn push_string(*self, other: *String<.A = B, .allocator = b>) -> !DecideAllocErr(a) void
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        deliver_alloc<a>(self.try_push_string(other))
+    }
+
+    pub fn try_push_char(*self, ch: char) -> !AllocErr void {
+        self.bytes.try_reserve(4usize)!;
+        let old_len = self.bytes.len();
+
+        -- Invariant: `try_reserve(4)` guarantees >= 4 writable bytes at `spare_capacity_addr()`.
+        unsafe {
+            let dst = builtin.mem.raw_ptr(u8, self.bytes.spare_capacity_addr());
+            let written = encode_utf8_raw(dst, ch'bitvec.as(u32));
+            self.bytes.set_len(old_len + written);
         }
+    }
+
+    pub fn push_char(*self, ch: char) -> !DecideAllocErr(a) void {
+        deliver_alloc<a>(self.try_push_char(ch))
     }
 
     pub fn pop_char(*self) -> ?char {
         let len = self.bytes.len();
-        if len == 0 {
-            return null;
+        return null while len == 0usize;
+        var start = len - 1usize;
+        while start > 0usize {
+            let b? = self.bytes.get(start) else { return null; }
+            break while not (utf8_byte(b) matches .cont { bits: _ });
+            start -= 1usize;
         }
-        var start = len - 1;
-        while start > 0 {
-            let b = self.bytes.get(start) match {
-                v? => v,
-                null => return null,
-            }
-            if not is_cont(b) {
-                break;
-            }
-            start = start - 1;
-        }
-        if start >= len {
-            return null;
-        }
-        let width = len - start;
-        let b0 = self.bytes.get(start) match {
-            v? => v,
-            null => return null,
-        }
-        let code_opt: ?u32 = if width == 1 and b0 <= 127 {
-            b0'bitvec.as(u32)
-        } else if width == 2 {
-            decode_utf8_2(self.bytes, start, len, b0)
-        } else if width == 3 {
-            decode_utf8_3(self.bytes, start, len, b0)
-        } else if width == 4 {
-            decode_utf8_4(self.bytes, start, len, b0)
-        } else {
-            null
-        }
-        let code = code_opt match {
-            v? => v,
-            null => return null,
-        }
-        let ch = char.from_u32(code) match {
-            c? => c,
-            null => return null,
-        }
+        let slice = self.bytes.as_slice();
+        let (code, width)? = unsafe { decode_utf8_step(slice.as_ptr().padding_add(start), len - start) } else { return null; }
+        return null while start + width != len;
+        let ch? = char.from_u32(code) else { return null; }
         self.bytes.truncate(start);
         ch
     }
 
     pub fn truncate(*self, new_len: usize) -> bool {
         let len = self.bytes.len();
-        if new_len > len or not self.is_char_boundary(new_len) {
-            return false;
-        }
+        return false while new_len > len or not self.is_char_boundary(new_len);
         self.bytes.truncate(new_len);
         true
     }
 
     pub fn try_clone(*self) -> !AllocErr Self {
         let len = self.len();
-        if len == 0 {
-            return String<.A = A, .allocator = a>.new();
+        return Self.new() while len == 0usize;
+        var out = Vec<u8, .A = A, .allocator = a>.try_with_capacity(len)!;
+        unsafe {
+            out.extend_from_raw(self.as_bytes_addr(), len)!;
         }
-        var out = Vec<u8, .A = A, .allocator = a>.with_capacity(len)!;
-        unsafe { out.extend_from_raw(self.as_bytes_addr(), len)!; }
         String<.A = A, .allocator = a> { bytes: out }
     }
 
-    pub fn equals(
-        *self,
-        other: *String<.A = B, .allocator = b>,
-    ) -> bool
+    pub fn clone(*self) -> !DecideAllocErr(a) Self {
+        deliver_alloc<a>(self.try_clone())
+    }
+
+    pub fn equals(*self, other: *String<.A = B, .allocator = b>) -> bool
     where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
     {
         let len = self.len();
-        if len != other.len() {
-            return false;
-        }
-        if len == 0 {
-            return true;
-        }
-        unsafe {
-            builtin
-                .mem
-                .compare_bytes(self.as_bytes_addr(), other.as_bytes_addr(), len)
-                == 0
-        }
+        return false while len != other.len();
+        return true while len == 0usize;
+        unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), other.as_bytes_addr(), len) == 0 }
     }
 
     pub fn equals_str(*self, other: str) -> bool {
         let len = self.len();
-        let other_len = builtin
-            .compiler
-            .try_u64_to_usize(builtin.compiler.str_byte_length(other)) match {
-            v? => v,
-            null => return false,
-        }
-        if len != other_len {
-            return false;
-        }
-        self.starts_with(other)
+        return false while len != other.len();
+        return true while len == 0usize;
+        let other_addr = unsafe { builtin.mem.ptr_addr(other.ptr()) }
+        unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), other_addr, len) == 0 }
     }
 
-    pub fn cmp_ref(
-        *self,
-        other: *String<.A = B, .allocator = b>,
-    ) -> Order
+    pub fn cmp_ref(*self, other: *String<.A = B, .allocator = b>) -> Order
     where
         B: Type,
         requires B :- Allocator,
@@ -624,231 +325,109 @@ where
         let a_len = self.len();
         let b_len = other.len();
         let min_len = if a_len < b_len { a_len } else { b_len }
-        var i: usize = 0;
-        while i < min_len {
-            let a_b = self.byte(i) match {
-                v? => v,
-                null => break,
-            }
-            let b_b = other.byte(i) match {
-                v? => v,
-                null => break,
-            }
-            if a_b < b_b {
-                return .less;
-            }
-            if a_b > b_b {
-                return .greater;
-            }
-            i = i + 1;
+        if min_len > 0usize {
+            let ord = unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), other.as_bytes_addr(), min_len) }
+            return .less while ord < 0;
+            return .greater while ord > 0;
         }
-        if a_len < b_len {
-            .less
-        } else if a_len > b_len {
-            .greater
-        } else {
-            .equal
+        when {
+            a_len < b_len => .less,
+            a_len > b_len => .greater,
+            else => .equal,
         }
     }
 
     pub fn starts_with(*self, prefix: str) -> bool {
-        let p_u64 = builtin.compiler.str_byte_length(prefix);
-        let p_len = builtin.compiler.try_u64_to_usize(p_u64) match {
-            v? => v,
-            null => return false,
-        }
-        if p_len == 0 {
-            return true;
-        }
-        if p_len > self.len() {
-            return false;
-        }
-        inline if build.target.is_64_bit() {
-            let p_addr = unsafe { str_data_addr(prefix) };
-            unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), p_addr, p_len) == 0 }
-        } else {
-            var i: usize = 0;
-            var j: u64 = 0;
-            while i < p_len and j < p_u64 {
-                let left = self.byte(i) match {
-                    v? => v,
-                    null => return false,
-                }
-                let right = builtin.compiler.str_byte(prefix, j) match {
-                    v? => v,
-                    null => return false,
-                }
-                if left != right {
-                    return false;
-                }
-                i = i + 1;
-                j = j + 1;
-            }
-            i == p_len
-        }
+        let p_len = prefix.len();
+        return true while p_len == 0usize;
+        return false while p_len > self.len();
+        let p_addr = unsafe { builtin.mem.ptr_addr(prefix.ptr()) }
+        unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), p_addr, p_len) == 0 }
     }
 
     pub fn ends_with(*self, suffix: str) -> bool {
         let len = self.len();
-        let s_u64 = builtin.compiler.str_byte_length(suffix);
-        let s_len = builtin.compiler.try_u64_to_usize(s_u64) match {
-            v? => v,
-            null => return false,
-        }
-        if s_len == 0 {
-            return true;
-        }
-        if s_len > len {
-            return false;
-        }
-        inline if build.target.is_64_bit() {
-            let s_addr = unsafe { str_data_addr(suffix) };
-            let start = builtin.math.wrapping_add(self.as_bytes_addr(), len - s_len);
-            unsafe { builtin.mem.compare_bytes(start, s_addr, s_len) == 0 }
-        } else {
-            var pos: usize = len - s_len;
-            var j: u64 = 0;
-            while pos < len and j < s_u64 {
-                let left = self.byte(pos) match {
-                    v? => v,
-                    null => return false,
-                }
-                let right = builtin.compiler.str_byte(suffix, j) match {
-                    v? => v,
-                    null => return false,
-                }
-                if left != right {
-                    return false;
-                }
-                pos = pos + 1;
-                j = j + 1;
-            }
-            pos == len
-        }
+        let s_len = suffix.len();
+        return true while s_len == 0usize;
+        return false while s_len > len;
+        let s_addr = unsafe { builtin.mem.ptr_addr(suffix.ptr()) }
+        unsafe { builtin.mem.compare_bytes(self.as_bytes_addr() +% (len - s_len), s_addr, s_len) == 0 }
     }
 
     pub fn find(*self, needle: str) -> ?usize {
-        let n_u64 = builtin.compiler.str_byte_length(needle);
-        let n_len = builtin.compiler.try_u64_to_usize(n_u64) match {
-            v? => v,
-            null => return null,
-        }
+        let n_len = needle.len();
+        return 0usize while n_len == 0usize;
         let len = self.len();
-        if n_len == 0 {
-            return 0;
-        }
-        if n_len > len {
-            return null;
-        }
+        return null while n_len > len;
+        let n_ptr = needle.ptr();
+        let first = unsafe { n_ptr.* }
+        let hay = self.bytes.as_slice();
+        return find_byte_slice(hay, first) while n_len == 1usize;
+
+        let n_addr = unsafe { builtin.mem.ptr_addr(n_ptr) }
+        let base_addr = hay.as_addr();
         let limit = len - n_len;
-        var start: usize = 0;
-        while start <= limit {
-            var pos: usize = start;
-            var j: u64 = 0;
-            var matched = true;
-            while j < n_u64 and pos < len {
-                let left = self.byte(pos) match {
-                    v? => v,
-                    null => {
-                        matched = false;
-                        break;
-                    },
-                }
-                let right = builtin.compiler.str_byte(needle, j) match {
-                    v? => v,
-                    null => {
-                        matched = false;
-                        break;
-                    },
-                }
-                if left != right {
-                    matched = false;
-                    break;
-                }
-                pos = pos + 1;
-                j = j + 1;
-            }
-            if matched and j == n_u64 {
-                return start;
-            }
-            if start >= limit {
-                break;
-            }
-            start = start + 1;
+        var offset: usize = 0usize;
+        while offset <= limit {
+            let window_len = limit - offset + 1usize;
+            let rel = unsafe { find_byte(base_addr +% offset, window_len, first) }
+            return null while rel >= window_len;
+            let pos = offset + rel;
+            let matched = unsafe { builtin.mem.compare_bytes(base_addr +% (pos + 1usize), n_addr +% 1usize, n_len - 1usize) == 0 }
+            return pos while matched;
+            offset = pos + 1usize;
         }
         null
     }
 
-    pub fn contains(*self, needle: str) -> bool {
-        self.find(needle) match {
-            _? => true,
-            null => false,
-        }
-    }
+    pub fn contains(*self, needle: str) -> bool = self.find(needle).is_some();
 
     pub fn hash_bytes(*self) -> u64 {
-        let len = self.len();
-        var i: usize = 0;
-        var state: u64 = 14695981039346656037;
-        while i < len {
-            let byte = self.byte(i) match {
-                v? => v,
-                null => return state,
-            }
-            let bits = state'bitvec;
-            let widened = byte'bitvec.as(u64);
-            let input = widened'bitvec;
-            let mixed = ((bits and not input) or (not bits and input)).as(u128);
-            assumes mixed <= 18446744073709551615;
-            let product = mixed * 1099511628211;
-            state = product'bitvec[0..64].as(u64);
-            i = i + 1;
+        let slice = self.bytes.as_slice();
+        let len = slice.len();
+        let ptr = slice.as_ptr();
+        var state: u64 = 0xcbf29ce484222325u64;
+        for i in 0usize..len {
+            let byte = unsafe { ptr.read_padding(i, u8) }
+            state = builtin.math.bit_xor(state, byte.as(u64));
+            state = state *% 0x00000100000001b3u64;
         }
         state
     }
 
     pub fn write_to(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         let len = self.len();
-        if len == 0 {
-            return;
-        }
-        unsafe { output.as(ByteWriter).write_raw_bytes(self.as_bytes_addr(), len) }
+        return while len == 0usize;
+        unsafe { output.write_raw_bytes(self.as_bytes_addr(), len) }
     }
 
-    pub fn write_formatted(
-        *self,
-        opts: FormatOptions,
-        output: *W,
-    ) -> !W.Err void where W :- ByteWriter {
-        if not opts.has_len and not opts.has_precision {
-            return self.write_to(output);
-        }
+    pub fn write_formatted(*self, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
+        return self.write_to(output) while not opts.has_len and not opts.has_precision;
         let byte_len = self.len();
-        var index: usize = 0;
-        var chars: u32 = 0;
+        let slice = self.bytes.as_slice();
+        let ptr = slice.as_ptr();
+        var chars: u32 = 0u32;
         var end_bytes: usize = byte_len;
-        while index < byte_len {
-            let byte = self.byte(index) match {
-                b? => b,
-                null => break,
-            }
-            if byte < 128 or byte >= 192 {
+        for index in 0usize..byte_len {
+            let byte = unsafe { ptr.read_padding(index, u8) }
+            if not (utf8_byte(byte) matches .cont { bits: _ }) {
                 if opts.has_precision and chars >= opts.precision {
                     end_bytes = index;
                     break;
                 }
-                if chars < 10000000 {
-                    chars = chars + 1;
+                if chars < 10000000u32 {
+                    chars += 1u32;
                 }
             }
-            index = index + 1;
         }
         let pads = compute_pad_counts(opts, chars, false, false);
         if pads.left > 0 {
             write_char_repeat(opts.placeholder, pads.left, output)!;
         }
-        if end_bytes > 0 {
-            unsafe { output.as(ByteWriter).write_raw_bytes(self.as_bytes_addr(), end_bytes)!; }
+        if end_bytes > 0usize {
+            unsafe {
+                output.write_raw_bytes(self.as_bytes_addr(), end_bytes)!;
+            }
         }
         if pads.right > 0 {
             write_char_repeat(opts.placeholder, pads.right, output)!;
@@ -862,103 +441,9 @@ where
     requires A :- Allocator,
     quote a: lift *A,
 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_text_options(format);
         self.write_formatted(opts, output)
-    }
-}
-
-impl Eq for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    fn eq(*self, other: *Self) -> bool {
-        self.equals(other)
-    }
-}
-
-impl Eq<.Rhs = str> for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    fn eq(*self, other: *str) -> bool {
-        self.equals_str(other.*)
-    }
-}
-
-impl Ord for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    fn cmp(*self, other: *Self) -> Order {
-        self.cmp_ref(other)
-    }
-}
-
-impl Hash for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        state.as(Hasher).write(self.bytes.as_slice());
-        state.as(Hasher).write_u8(255);
-    }
-}
-
-impl AsRef<Vec<u8, .A = A, .allocator = a>> for String<.A = A, .allocator = a>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote a: lift *A,
-{
-    fn as_ref(*self) -> *Vec<u8, .A = A, .allocator = a> {
-        self.bytes
-    }
-}
-
-fn debug_hex_digit(nibble: u8) -> u8 {
-    if nibble <= 9 {
-        48 + nibble
-    } else if nibble <= 15 {
-        87 + nibble
-    } else {
-        48
-    }
-}
-
-fn write_debug_escaped_byte(
-    byte: u8,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
-    if byte == 0 {
-        output.write_str("\\0")
-    } else if byte == 9 {
-        output.write_str("\\t")
-    } else if byte == 10 {
-        output.write_str("\\n")
-    } else if byte == 13 {
-        output.write_str("\\r")
-    } else if byte == 92 {
-        output.write_str("\\\\")
-    } else if byte == 34 {
-        output.write_str("\\\"")
-    } else if byte < 32 or byte == 127 {
-        output.write_str("\\x")!;
-        output.write_byte(debug_hex_digit(byte / 16))!;
-        output.write_byte(debug_hex_digit(byte % 16))
-    } else {
-        output.write_byte(byte)
     }
 }
 
@@ -969,19 +454,60 @@ where
     quote a: lift *A,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_byte(34)!;
-        let len = self.len();
-        var i: usize = 0;
-        while i < len {
-            let byte = self.byte(i) match {
-                v? => v,
-                null => break,
-            }
-            write_debug_escaped_byte(byte, output)!;
-            i = i + 1;
-        }
-        output.write_byte(34)
+        self.as_str().write_debug(output)
     }
+}
+
+impl Eq for String<.A = A, .allocator = a>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    fn eq(*self, other: *Self) -> bool = self.equals(other);
+}
+
+impl Eq<.Rhs = str> for String<.A = A, .allocator = a>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    fn eq(*self, other: *str) -> bool = self.equals_str(other.*);
+}
+
+impl Ord for String<.A = A, .allocator = a>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    fn cmp(*self, other: *Self) -> Order = self.cmp_ref(other);
+}
+
+impl Hash for String<.A = A, .allocator = a>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        state.write(self.bytes.as_slice());
+        state.write_u8(0xFFu8);
+    }
+}
+
+impl AsRef<Vec<u8, .A = A, .allocator = a>> for String<.A = A, .allocator = a>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    fn as_ref(*self) -> *Vec<u8, .A = A, .allocator = a> = self.bytes;
 }
 
 impl ConcatPatternView for String<.A = A, .allocator = a>
@@ -998,49 +524,21 @@ where
     }
 
     fn concat_pattern_view_strip_prefix(*self, part: str) -> ?str {
-        if not self.starts_with(part) {
-            return null;
-        }
-        let p_len = builtin
-            .compiler
-            .try_u64_to_usize(builtin.compiler.str_byte_length(part)) match {
-            v? => v,
-            null => return null,
-        }
+        return null while not self.starts_with(part);
+        let p_len = part.len();
         let total = self.len();
-        if p_len > total {
-            return null;
-        }
         let rem = total - p_len;
-        if rem == 0 {
-            return "";
-        }
+        return "" while rem == 0usize;
         let slice = self.bytes.as_slice();
-        let start_addr = builtin.mem.checked_add_usize(slice.as_addr(), p_len) match {
-            addr? => addr,
-            null => return null,
-        }
+        let start_addr? = builtin.mem.checked_add_usize(slice.as_addr(), p_len) else { return null; }
         unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), start_addr, rem) }
     }
 
     fn concat_pattern_view_strip_suffix(*self, part: str) -> ?str {
-        if not self.ends_with(part) {
-            return null;
-        }
-        let s_len = builtin
-            .compiler
-            .try_u64_to_usize(builtin.compiler.str_byte_length(part)) match {
-            v? => v,
-            null => return null,
-        }
+        return null while not self.ends_with(part);
         let total = self.len();
-        if s_len > total {
-            return null;
-        }
-        let rem = total - s_len;
-        if rem == 0 {
-            return "";
-        }
+        let rem = total - part.len();
+        return "" while rem == 0usize;
         let slice = self.bytes.as_slice();
         unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), slice.as_addr(), rem) }
     }
@@ -1062,14 +560,7 @@ where
     assoc Output: Type = !DecideAllocErr(a) String<.A = A, .allocator = a>;
 
     fn add(self, rhs: str) -> !DecideAllocErr(a) String<.A = A, .allocator = a> {
-        var out = self;
-        inline if Id<a> == Id<DefaultAllocator.default> {
-            deliver_alloc<a>(out.push_str(rhs));
-            out
-        } else {
-            out.push_str(rhs)!;
-            out
-        }
+        deliver_alloc<a>(add_str_alloc(self, rhs))
     }
 }
 
@@ -1086,17 +577,10 @@ where
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
-        if len == 0usize {
-            return;
-        }
-        self.bytes.reserve(len)!;
-        let old_len = self.bytes.len();
-        let dst = self.bytes.as_addr() +% old_len;
-        builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
-        self.bytes.set_len(old_len + len);
+        self.bytes.extend_from_raw(src, len)
     }
 
     fn write_str(*self, text: str) -> !AllocErr void {
-        self.push_str(text)
+        self.try_push_str(text)
     }
 }

@@ -420,7 +420,7 @@ where
                     builtin.mem.copy_bytes_nonoverlapping(raw_bytes.as_addr(), name_start, name_len);
                     raw_bytes.set_len(name_len);
                 }
-                let entry_name = String<.A = A, .allocator = allocator>.from_utf8_lossy(raw_bytes)!;
+                let entry_name = String<.A = A, .allocator = allocator>.try_from_utf8_lossy(raw_bytes)!;
                 entries.push(DirEntry<.A = A, .allocator = allocator> {
                     name: entry_name,
                     raw_ino: d_ino,

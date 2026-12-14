@@ -236,7 +236,7 @@ where
             return 0;
         }
         let line = String<.A = B, .allocator = b>.from_utf8(tmp)!;
-        out.push_string(line.ref)!;
+        out.try_push_string(line.ref)!;
         total
     }
 }

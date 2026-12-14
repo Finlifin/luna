@@ -371,7 +371,7 @@ where
     quote alloc: lift *A,
 {
     let ch? = char.from_u32(cp) else { return false; };
-    out.push_char(ch)!;
+    out.try_push_char(ch)!;
     true
 }
 
