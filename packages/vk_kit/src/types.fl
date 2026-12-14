@@ -1,37 +1,80 @@
-{-
-    Core Vulkan 1.3+ opaque handle types, error mapping, API version packing,
-    formats, image layouts, and Synchronization2 stage/access bitmasks.
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.math.{bit_and, bit_or, wrapping_shl}
+use std.prelude.*;
 
-    Optional device, queue, buffer, image, instance and pipeline handles use
-    `OptionCase` with 0 as the null niche,
-    so `?VkDevice`, `?VkBuffer`, `?VkPipeline`, etc. occupy exactly 8 bytes.
+{-
+    Core Vulkan 1.3+ strong-typed handles, C-ABI enums, type-safe bitflags,
+    API version packing, and structured error mapping.
+
+    - All opaque handles share `VkHandle<Tag>` with zero-niche `OptionCase`
+      (`0` as `null`), so `?VkDevice`, `?VkBuffer`, `?VkImageView`, etc. occupy
+      8 bytes while preserving nominal type distinction.
+    - All C enums (`VkStructureType`, `VkFormat`, `VkImageLayout`, etc.) use
+      `^attrs.layout.base_type(u32)` for 4-byte Vulkan C-ABI compatibility
+      without raw integer constants.
+    - Bitmask families (`VkPipelineStageFlags2`, `VkAccessFlags2`,
+      `VkBufferUsageFlags`, etc.) are strong-typed flag structs preventing
+      cross-domain mixing or accidental `+` arithmetic.
 -}
-pub typealias VkBool32 = u32;
-pub typealias VkFlags = u32;
-pub typealias VkFlags64 = u64;
 pub typealias VkDeviceSize = u64;
 pub typealias VkDeviceAddress = u64;
 pub typealias VkResultRaw = i32;
 
-pub const VK_FALSE: VkBool32 = 0u32;
-pub const VK_TRUE: VkBool32 = 1u32;
-pub const VK_WHOLE_SIZE: VkDeviceSize = 18446744073709551615u64;
-pub const VK_QUEUE_FAMILY_IGNORED: u32 = 4294967295u32;
-pub const VK_REMAINING_MIP_LEVELS: u32 = 4294967295u32;
-pub const VK_REMAINING_ARRAY_LAYERS: u32 = 4294967295u32;
+pub const VK_WHOLE_SIZE: VkDeviceSize = u64.MAX;
+pub const VK_QUEUE_FAMILY_IGNORED: u32 = u32.MAX;
+pub const VK_REMAINING_MIP_LEVELS: u32 = u32.MAX;
+pub const VK_REMAINING_ARRAY_LAYERS: u32 = u32.MAX;
 
--- ── Vulkan API Version Packing ───────────────────────────────────────────────
-pub pure fn vk_make_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {
-    (variant'bitvec[0..3] ++ major'bitvec[0..7] ++ minor'bitvec[0..10] ++ patch'bitvec[0..12]).as(u32)
+-- ── C-ABI Boolean (`VkBool32`) ───────────────────────────────────────────────
+pub struct VkBool32 {
+    raw: u32,
 }
 
-pub pure fn vk_api_version_major(version: u32) -> u32 = (0u32'bitvec[0..25] ++ version'bitvec[22..29]).as(u32);
-pub pure fn vk_api_version_minor(version: u32) -> u32 = (0u32'bitvec[0..22] ++ version'bitvec[12..22]).as(u32);
-pub pure fn vk_api_version_patch(version: u32) -> u32 = (0u32'bitvec[0..20] ++ version'bitvec[0..12]).as(u32);
+derive Clone, Copy, Eq, Debug for VkBool32;
 
-pub const VK_API_VERSION_1_0: u32 = 4194304u32;
-pub const VK_API_VERSION_1_3: u32 = 4206592u32;
-pub const VK_API_VERSION_1_4: u32 = 4210688u32;
+impl VkBool32 {
+    pub const FALSE: Self = VkBool32 { raw: 0u32 }
+    pub const TRUE: Self = VkBool32 { raw: 1u32 }
+
+    pub pure fn from_bool(v: bool) -> Self {
+        VkBool32 { raw: if v { 1u32 } else { 0u32 } }
+    }
+
+    pub pure fn is_true(self) -> bool = self.raw != 0u32;
+}
+
+-- ── Packed Vulkan API Version (`VkApiVersion`) ───────────────────────────────
+pub struct VkApiVersion {
+    raw: u32,
+}
+
+derive Clone, Copy, Eq, Ord, Debug for VkApiVersion;
+
+pure comptime fn ct_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> VkApiVersion {
+    VkApiVersion {
+        raw: (variant'bitvec[0..3] ++ major'bitvec[0..7] ++ minor'bitvec[0..10] ++ patch'bitvec[0..12]).as(u32),
+    }
+}
+
+impl VkApiVersion {
+    pub const V1_0: Self = ct_api_version(0u32, 1u32, 0u32, 0u32);
+    pub const V1_3: Self = ct_api_version(0u32, 1u32, 3u32, 0u32);
+    pub const V1_4: Self = ct_api_version(0u32, 1u32, 4u32, 0u32);
+
+    pub pure fn new(variant: u32, major: u32, minor: u32, patch: u32) -> Self {
+        VkApiVersion { raw: (variant'bitvec[0..3] ++ major'bitvec[0..7] ++ minor'bitvec[0..10] ++ patch'bitvec[0..12]).as(u32) }
+    }
+
+    pub pure fn from_raw(raw: u32) -> Self {
+        VkApiVersion { raw: raw }
+    }
+
+    pub pure fn raw_bits(self) -> u32 = self.raw;
+    pub pure fn variant(self) -> u32 = (0u32'bitvec[0..29] ++ self.raw'bitvec[29..32]).as(u32);
+    pub pure fn major(self) -> u32 = (0u32'bitvec[0..25] ++ self.raw'bitvec[22..29]).as(u32);
+    pub pure fn minor(self) -> u32 = (0u32'bitvec[0..22] ++ self.raw'bitvec[12..22]).as(u32);
+    pub pure fn patch(self) -> u32 = (0u32'bitvec[0..20] ++ self.raw'bitvec[0..12]).as(u32);
+}
 
 -- ── Structured Vulkan Error Enum ─────────────────────────────────────────────
 pub enum VkErr {
@@ -59,247 +102,405 @@ pub enum VkErr {
 derive Clone, Copy, Eq, Debug for VkErr;
 
 pub pure fn vk_check(raw: VkResultRaw) -> !VkErr void {
-    when {
-        raw == 0i32 => return,
-        raw == 1i32 => error VkErr.NotReady,
-        raw == 2i32 => error VkErr.Timeout,
-        raw == 1000001003i32 => error VkErr.SuboptimalKhr,
-        raw == -1i32 => error VkErr.OutOfHostMemory,
-        raw == -2i32 => error VkErr.OutOfDeviceMemory,
-        raw == -3i32 => error VkErr.InitializationFailed,
-        raw == -4i32 => error VkErr.DeviceLost,
-        raw == -5i32 => error VkErr.MemoryMapFailed,
-        raw == -6i32 => error VkErr.LayerNotPresent,
-        raw == -7i32 => error VkErr.ExtensionNotPresent,
-        raw == -8i32 => error VkErr.FeatureNotPresent,
-        raw == -9i32 => error VkErr.IncompatibleDriver,
-        raw == -10i32 => error VkErr.TooManyObjects,
-        raw == -11i32 => error VkErr.FormatNotSupported,
-        raw == -1000000000i32 => error VkErr.SurfaceLostKhr,
-        raw == -1000001004i32 => error VkErr.OutOfDateKhr,
-        else => error VkErr.Unknown(raw),
+    raw match {
+        0i32 => return,
+        1i32 => error VkErr.NotReady,
+        2i32 => error VkErr.Timeout,
+        1000001003i32 => error VkErr.SuboptimalKhr,
+        -1i32 => error VkErr.OutOfHostMemory,
+        -2i32 => error VkErr.OutOfDeviceMemory,
+        -3i32 => error VkErr.InitializationFailed,
+        -4i32 => error VkErr.DeviceLost,
+        -5i32 => error VkErr.MemoryMapFailed,
+        -6i32 => error VkErr.LayerNotPresent,
+        -7i32 => error VkErr.ExtensionNotPresent,
+        -8i32 => error VkErr.FeatureNotPresent,
+        -9i32 => error VkErr.IncompatibleDriver,
+        -10i32 => error VkErr.TooManyObjects,
+        -11i32 => error VkErr.FormatNotSupported,
+        -1000000000i32 => error VkErr.SurfaceLostKhr,
+        -1000001004i32 => error VkErr.OutOfDateKhr,
+        _ => error VkErr.Unknown(raw),
     }
 }
 
--- ── Zero-Niche Opaque Vulkan Handles ─────────────────────────────────────────
-pub struct VkInstance {
+-- ── Zero-Niche Opaque Vulkan Handles (`VkHandle<Tag>`) ────────────────────────
+pub struct InstanceTag {}
+
+pub struct PhysicalDeviceTag {}
+
+pub struct DeviceTag {}
+
+pub struct QueueTag {}
+
+pub struct CommandPoolTag {}
+
+pub struct CommandBufferTag {}
+
+pub struct BufferTag {}
+
+pub struct ImageTag {}
+
+pub struct ImageViewTag {}
+
+pub struct SamplerTag {}
+
+pub struct ShaderModuleTag {}
+
+pub struct PipelineLayoutTag {}
+
+pub struct PipelineTag {}
+
+pub struct FenceTag {}
+
+pub struct SemaphoreTag {}
+
+pub struct SurfaceKhrTag {}
+
+pub struct SwapchainKhrTag {}
+
+pub struct VkHandle where Tag: Type {
     raw: u64,
 }
 
-pub struct VkPhysicalDevice {
-    raw: u64,
+impl Clone for VkHandle<Tag> where Tag: Type {
+    fn clone(*self) -> Self {
+        VkHandle<Tag> { raw: self.raw.* }
+    }
 }
 
-pub struct VkDevice {
-    raw: u64,
+impl Copy for VkHandle<Tag> where Tag: Type {}
+
+impl Eq for VkHandle<Tag> where Tag: Type {
+    fn eq(*self, other: *Self) -> bool {
+        self.raw.* == other.raw.*
+    }
 }
 
-pub struct VkQueue {
-    raw: u64,
+impl Debug for VkHandle<Tag> where Tag: Type {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("VkHandle(")!;
+        self.raw.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
 }
 
-pub struct VkCommandPool {
-    raw: u64,
+impl OptionCase for VkHandle<Tag> where Tag: Type {
+    fn option_case_is_some(*self) -> bool = self.raw.* != 0u64;
+
+    unsafe fn option_case_null() -> Self {
+        VkHandle<Tag> { raw: 0u64 }
+    }
 }
 
-pub struct VkCommandBuffer {
-    raw: u64,
-}
+impl VkHandle<Tag> where Tag: Type {
+    pub pure fn null_handle() -> Self {
+        VkHandle<Tag> { raw: 0u64 }
+    }
 
-pub struct VkBuffer {
-    raw: u64,
-}
-
-pub struct VkImage {
-    raw: u64,
-}
-
-pub struct VkImageView {
-    raw: u64,
-}
-
-pub struct VkSampler {
-    raw: u64,
-}
-
-pub struct VkShaderModule {
-    raw: u64,
-}
-
-pub struct VkPipelineLayout {
-    raw: u64,
-}
-
-pub struct VkPipeline {
-    raw: u64,
-}
-
-pub struct VkFence {
-    raw: u64,
-}
-
-pub struct VkSemaphore {
-    raw: u64,
-}
-
-pub struct VkSurfaceKHR {
-    raw: u64,
-}
-
-pub struct VkSwapchainKHR {
-    raw: u64,
-}
-
-derive Clone, Copy, Eq, Debug, OptionCase for VkInstance;
-derive Clone, Copy, Eq, Debug, OptionCase for VkPhysicalDevice;
-derive Clone, Copy, Eq, Debug, OptionCase for VkDevice;
-derive Clone, Copy, Eq, Debug, OptionCase for VkQueue;
-derive Clone, Copy, Eq, Debug for VkCommandPool;
-derive Clone, Copy, Eq, Debug for VkCommandBuffer;
-derive Clone, Copy, Eq, Debug, OptionCase for VkBuffer;
-derive Clone, Copy, Eq, Debug, OptionCase for VkImage;
-derive Clone, Copy, Eq, Debug for VkImageView;
-derive Clone, Copy, Eq, Debug for VkSampler;
-derive Clone, Copy, Eq, Debug for VkShaderModule;
-derive Clone, Copy, Eq, Debug for VkPipelineLayout;
-derive Clone, Copy, Eq, Debug, OptionCase for VkPipeline;
-derive Clone, Copy, Eq, Debug for VkFence;
-derive Clone, Copy, Eq, Debug for VkSemaphore;
-derive Clone, Copy, Eq, Debug for VkSurfaceKHR;
-derive Clone, Copy, Eq, Debug for VkSwapchainKHR;
-
-impl VkInstance {
     pub pure fn from_raw(raw: u64) -> Self {
-        VkInstance { raw: raw }
+        VkHandle<Tag> { raw: raw }
     }
 
-    pub pure fn raw_handle(self) -> u64 {
-        self.raw
+    pub pure fn raw_handle(self) -> u64 = self.raw;
+    pub pure fn is_null(self) -> bool = self.raw == 0u64;
+}
+
+pub typealias VkInstance = VkHandle<InstanceTag>;
+pub typealias VkPhysicalDevice = VkHandle<PhysicalDeviceTag>;
+pub typealias VkDevice = VkHandle<DeviceTag>;
+pub typealias VkQueue = VkHandle<QueueTag>;
+pub typealias VkCommandPool = VkHandle<CommandPoolTag>;
+pub typealias VkCommandBuffer = VkHandle<CommandBufferTag>;
+pub typealias VkBuffer = VkHandle<BufferTag>;
+pub typealias VkImage = VkHandle<ImageTag>;
+pub typealias VkImageView = VkHandle<ImageViewTag>;
+pub typealias VkSampler = VkHandle<SamplerTag>;
+pub typealias VkShaderModule = VkHandle<ShaderModuleTag>;
+pub typealias VkPipelineLayout = VkHandle<PipelineLayoutTag>;
+pub typealias VkPipeline = VkHandle<PipelineTag>;
+pub typealias VkFence = VkHandle<FenceTag>;
+pub typealias VkSemaphore = VkHandle<SemaphoreTag>;
+pub typealias VkSurfaceKHR = VkHandle<SurfaceKhrTag>;
+pub typealias VkSwapchainKHR = VkHandle<SwapchainKhrTag>;
+
+-- ── C-ABI Structure Types, Formats, Image Layouts & Pass Ops ─────────────────
+^attrs.layout.base_type(u32)
+pub enum VkStructureType {
+    application_info = 0,
+    instance_create_info = 1,
+    device_queue_create_info = 2,
+    device_create_info = 3,
+    buffer_create_info = 12,
+    image_create_info = 14,
+    shader_module_create_info = 16,
+    compute_pipeline_create_info = 29,
+    command_pool_create_info = 39,
+    command_buffer_allocate_info = 40,
+    command_buffer_begin_info = 42,
+    physical_device_vulkan_1_3_features = 53,
+    rendering_info = 1000044000,
+    rendering_attachment_info = 1000044001,
+    memory_barrier_2 = 1000314000,
+    buffer_memory_barrier_2 = 1000314001,
+    image_memory_barrier_2 = 1000314002,
+    dependency_info = 1000314003,
+    submit_info_2 = 1000314004,
+}
+
+derive Clone, Copy, Eq, Debug for VkStructureType;
+
+^attrs.layout.base_type(u32)
+pub enum VkFormat {
+    undefined_fmt = 0,
+    r8_unorm = 9,
+    r8g8b8a8_unorm = 37,
+    r8g8b8a8_srgb = 43,
+    b8g8r8a8_unorm = 44,
+    b8g8r8a8_srgb = 50,
+    r16g16b16a16_sfloat = 97,
+    d32_sfloat = 126,
+}
+
+derive Clone, Copy, Eq, Debug for VkFormat;
+
+^attrs.layout.base_type(u32)
+pub enum VkImageLayout {
+    undefined_layout = 0,
+    general = 1,
+    color_attachment_optimal = 2,
+    shader_read_only_optimal = 5,
+    transfer_src_optimal = 6,
+    transfer_dst_optimal = 7,
+    present_src_khr = 1000001002,
+}
+
+derive Clone, Copy, Eq, Debug for VkImageLayout;
+
+^attrs.layout.base_type(u32)
+pub enum VkSharingMode {
+    exclusive = 0,
+    concurrent = 1,
+}
+
+derive Clone, Copy, Eq, Debug for VkSharingMode;
+
+^attrs.layout.base_type(u32)
+pub enum VkResolveMode {
+    none = 0,
+}
+
+derive Clone, Copy, Eq, Debug for VkResolveMode;
+
+^attrs.layout.base_type(u32)
+pub enum VkAttachmentLoadOp {
+    load = 0,
+    clear = 1,
+    dont_care = 2,
+}
+
+derive Clone, Copy, Eq, Debug for VkAttachmentLoadOp;
+
+^attrs.layout.base_type(u32)
+pub enum VkAttachmentStoreOp {
+    store = 0,
+    dont_care = 1,
+}
+
+derive Clone, Copy, Eq, Debug for VkAttachmentStoreOp;
+
+-- ── Type-Safe Bitflags (`VkFlags32<Tag>` & `VkFlags64<Tag>`) ─────────────────
+pure comptime fn ct_bit32(shift: u32) -> u32 {
+    var val = 1u32;
+    var i = 0u32;
+    while i < shift {
+        val = val * 2u32;
+        i += 1u32;
+    }
+    val
+}
+
+pure comptime fn ct_bit64(shift: u32) -> u64 {
+    var val = 1u64;
+    var i = 0u32;
+    while i < shift {
+        val = val * 2u64;
+        i += 1u32;
+    }
+    val
+}
+
+pub pure fn bit32(shift: u32) -> u32 = wrapping_shl(1u32, shift);
+pub pure fn bit64(shift: u32) -> u64 = wrapping_shl(1u64, shift);
+
+pub struct QueueFlagsTag {}
+
+pub struct BufferUsageFlagsTag {}
+
+pub struct ImageUsageFlagsTag {}
+
+pub struct ImageAspectFlagsTag {}
+
+pub struct InstanceCreateFlagsTag {}
+
+pub struct BufferCreateFlagsTag {}
+
+pub struct RenderingFlagsTag {}
+
+pub struct PipelineStageFlags2Tag {}
+
+pub struct AccessFlags2Tag {}
+
+pub struct VkFlags32 where Tag: Type {
+    bits: u32,
+}
+
+impl Clone for VkFlags32<Tag> where Tag: Type {
+    fn clone(*self) -> Self {
+        VkFlags32<Tag> { bits: self.bits.* }
     }
 }
 
-impl VkPhysicalDevice {
-    pub pure fn from_raw(raw: u64) -> Self {
-        VkPhysicalDevice { raw: raw }
-    }
+impl Copy for VkFlags32<Tag> where Tag: Type {}
 
-    pub pure fn raw_handle(self) -> u64 {
-        self.raw
+impl Eq for VkFlags32<Tag> where Tag: Type {
+    fn eq(*self, other: *Self) -> bool {
+        self.bits.* == other.bits.*
     }
 }
 
-impl VkDevice {
-    pub pure fn from_raw(raw: u64) -> Self {
-        VkDevice { raw: raw }
-    }
-
-    pub pure fn raw_handle(self) -> u64 {
-        self.raw
+impl Debug for VkFlags32<Tag> where Tag: Type {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("VkFlags32(")!;
+        self.bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
     }
 }
 
-impl VkBuffer {
-    pub pure fn from_raw(raw: u64) -> Self {
-        VkBuffer { raw: raw }
+impl VkFlags32<Tag> where Tag: Type {
+    pub pure fn empty() -> Self {
+        VkFlags32<Tag> { bits: 0u32 }
     }
 
-    pub pure fn raw_handle(self) -> u64 {
-        self.raw
+    pub pure fn from_raw(bits: u32) -> Self {
+        VkFlags32<Tag> { bits: bits }
+    }
+
+    pub pure fn from_bit(shift: u32) -> Self {
+        VkFlags32<Tag> { bits: bit32(shift) }
+    }
+
+    pub pure fn raw_bits(self) -> u32 = self.bits;
+    pub pure fn is_empty(self) -> bool = self.bits == 0u32;
+    pub pure fn with(self, other: Self) -> Self = VkFlags32<Tag> { bits: bit_or(self.bits, other.bits) }
+    pub pure fn intersect(self, other: Self) -> Self = VkFlags32<Tag> { bits: bit_and(self.bits, other.bits) }
+    pub pure fn contains(self, other: Self) -> bool = bit_and(self.bits, other.bits) == other.bits;
+}
+
+pub struct VkFlags64 where Tag: Type {
+    bits: u64,
+}
+
+impl Clone for VkFlags64<Tag> where Tag: Type {
+    fn clone(*self) -> Self {
+        VkFlags64<Tag> { bits: self.bits.* }
     }
 }
 
-impl VkImage {
-    pub pure fn from_raw(raw: u64) -> Self {
-        VkImage { raw: raw }
-    }
+impl Copy for VkFlags64<Tag> where Tag: Type {}
 
-    pub pure fn raw_handle(self) -> u64 {
-        self.raw
+impl Eq for VkFlags64<Tag> where Tag: Type {
+    fn eq(*self, other: *Self) -> bool {
+        self.bits.* == other.bits.*
     }
 }
 
--- ── Structure Types (`VkStructureType`) ──────────────────────────────────────
-pub const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0u32;
-pub const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1u32;
-pub const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2u32;
-pub const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3u32;
-pub const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12u32;
-pub const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14u32;
-pub const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16u32;
-pub const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29u32;
-pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39u32;
-pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40u32;
-pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42u32;
-pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: u32 = 53u32;
-pub const VK_STRUCTURE_TYPE_RENDERING_INFO: u32 = 1000044000u32;
-pub const VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO: u32 = 1000044001u32;
-pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER_2: u32 = 1000314000u32;
-pub const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2: u32 = 1000314001u32;
-pub const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2: u32 = 1000314002u32;
-pub const VK_STRUCTURE_TYPE_DEPENDENCY_INFO: u32 = 1000314003u32;
-pub const VK_STRUCTURE_TYPE_SUBMIT_INFO_2: u32 = 1000314004u32;
+impl Debug for VkFlags64<Tag> where Tag: Type {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("VkFlags64(")!;
+        self.bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
 
--- ── Formats & Image Layouts ──────────────────────────────────────────────────
-pub const VK_FORMAT_UNDEFINED: u32 = 0u32;
-pub const VK_FORMAT_R8_UNORM: u32 = 9u32;
-pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37u32;
-pub const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43u32;
-pub const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44u32;
-pub const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50u32;
-pub const VK_FORMAT_R16G16B16A16_SFLOAT: u32 = 97u32;
-pub const VK_FORMAT_D32_SFLOAT: u32 = 126u32;
+impl VkFlags64<Tag> where Tag: Type {
+    pub pure fn empty() -> Self {
+        VkFlags64<Tag> { bits: 0u64 }
+    }
 
-pub const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0u32;
-pub const VK_IMAGE_LAYOUT_GENERAL: u32 = 1u32;
-pub const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2u32;
-pub const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5u32;
-pub const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6u32;
-pub const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7u32;
-pub const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1000001002u32;
+    pub pure fn from_raw(bits: u64) -> Self {
+        VkFlags64<Tag> { bits: bits }
+    }
 
--- ── Synchronization2 Stage & Access Flags (`VkPipelineStageFlags2`) ──────────
-pub const VK_PIPELINE_STAGE_2_NONE: VkFlags64 = 0u64;
-pub const VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT: VkFlags64 = 0x00000008u64;
-pub const VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT: VkFlags64 = 0x00000080u64;
-pub const VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT: VkFlags64 = 0x00000400u64;
-pub const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: VkFlags64 = 0x00000800u64;
-pub const VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT: VkFlags64 = 0x00001000u64;
-pub const VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT: VkFlags64 = 0x00010000u64;
-pub const VK_PIPELINE_STAGE_2_COPY_BIT: VkFlags64 = 0x0000000100000000u64;
+    pub pure fn from_bit(shift: u32) -> Self {
+        VkFlags64<Tag> { bits: bit64(shift) }
+    }
 
-pub const VK_ACCESS_2_NONE: VkFlags64 = 0u64;
-pub const VK_ACCESS_2_SHADER_READ_BIT: VkFlags64 = 0x00000020u64;
-pub const VK_ACCESS_2_SHADER_WRITE_BIT: VkFlags64 = 0x00000040u64;
-pub const VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT: VkFlags64 = 0x00000080u64;
-pub const VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT: VkFlags64 = 0x00000100u64;
-pub const VK_ACCESS_2_TRANSFER_READ_BIT: VkFlags64 = 0x00000800u64;
-pub const VK_ACCESS_2_TRANSFER_WRITE_BIT: VkFlags64 = 0x00001000u64;
-pub const VK_ACCESS_2_SHADER_STORAGE_READ_BIT: VkFlags64 = 0x0000000200000000u64;
-pub const VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT: VkFlags64 = 0x0000000400000000u64;
+    pub pure fn raw_bits(self) -> u64 = self.bits;
+    pub pure fn is_empty(self) -> bool = self.bits == 0u64;
+    pub pure fn with(self, other: Self) -> Self = VkFlags64<Tag> { bits: bit_or(self.bits, other.bits) }
+    pub pure fn intersect(self, other: Self) -> Self = VkFlags64<Tag> { bits: bit_and(self.bits, other.bits) }
+    pub pure fn contains(self, other: Self) -> bool = bit_and(self.bits, other.bits) == other.bits;
+}
 
--- ── Usage & Queue Flags ──────────────────────────────────────────────────────
-pub const VK_QUEUE_GRAPHICS_BIT: VkFlags = 1u32;
-pub const VK_QUEUE_COMPUTE_BIT: VkFlags = 2u32;
-pub const VK_QUEUE_TRANSFER_BIT: VkFlags = 4u32;
+pub typealias VkQueueFlags = VkFlags32<QueueFlagsTag>;
+pub typealias VkBufferUsageFlags = VkFlags32<BufferUsageFlagsTag>;
+pub typealias VkImageUsageFlags = VkFlags32<ImageUsageFlagsTag>;
+pub typealias VkImageAspectFlags = VkFlags32<ImageAspectFlagsTag>;
+pub typealias VkInstanceCreateFlags = VkFlags32<InstanceCreateFlagsTag>;
+pub typealias VkBufferCreateFlags = VkFlags32<BufferCreateFlagsTag>;
+pub typealias VkRenderingFlags = VkFlags32<RenderingFlagsTag>;
+pub typealias VkPipelineStageFlags2 = VkFlags64<PipelineStageFlags2Tag>;
+pub typealias VkAccessFlags2 = VkFlags64<AccessFlags2Tag>;
 
-pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 1u32;
-pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 2u32;
-pub const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: VkFlags = 16u32;
-pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 32u32;
-pub const VK_BUFFER_USAGE_INDEX_BUFFER_BIT: VkFlags = 64u32;
-pub const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: VkFlags = 128u32;
-pub const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 256u32;
-pub const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: VkFlags = 131072u32;
+impl VkPipelineStageFlags2 {
+    pub const VERTEX_SHADER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(3u32) };
+    pub const FRAGMENT_SHADER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(7u32) };
+    pub const COLOR_ATTACHMENT_OUTPUT: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(10u32) };
+    pub const COMPUTE_SHADER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(11u32) };
+    pub const ALL_TRANSFER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(12u32) };
+    pub const ALL_COMMANDS: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(16u32) };
+    pub const COPY: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(32u32) };
+}
 
-pub const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: VkFlags = 1u32;
-pub const VK_IMAGE_USAGE_TRANSFER_DST_BIT: VkFlags = 2u32;
-pub const VK_IMAGE_USAGE_SAMPLED_BIT: VkFlags = 4u32;
-pub const VK_IMAGE_USAGE_STORAGE_BIT: VkFlags = 8u32;
-pub const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: VkFlags = 16u32;
+impl VkAccessFlags2 {
+    pub const SHADER_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(5u32) };
+    pub const SHADER_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(6u32) };
+    pub const COLOR_ATTACHMENT_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(7u32) };
+    pub const COLOR_ATTACHMENT_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(8u32) };
+    pub const TRANSFER_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(11u32) };
+    pub const TRANSFER_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(12u32) };
+    pub const SHADER_STORAGE_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(33u32) };
+    pub const SHADER_STORAGE_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(34u32) };
+}
 
-pub const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0u32;
-pub const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1u32;
-pub const VK_ATTACHMENT_LOAD_OP_DONT_CARE: u32 = 2u32;
+impl VkQueueFlags {
+    pub const GRAPHICS: Self = VkFlags32<QueueFlagsTag> { bits: ct_bit32(0u32) };
+    pub const COMPUTE: Self = VkFlags32<QueueFlagsTag> { bits: ct_bit32(1u32) };
+    pub const TRANSFER: Self = VkFlags32<QueueFlagsTag> { bits: ct_bit32(2u32) };
+}
 
-pub const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0u32;
-pub const VK_ATTACHMENT_STORE_OP_DONT_CARE: u32 = 1u32;
+impl VkBufferUsageFlags {
+    pub const TRANSFER_SRC: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(0u32) };
+    pub const TRANSFER_DST: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(1u32) };
+    pub const UNIFORM_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(4u32) };
+    pub const STORAGE_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(5u32) };
+    pub const INDEX_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(6u32) };
+    pub const VERTEX_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(7u32) };
+    pub const INDIRECT_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(8u32) };
+    pub const SHADER_DEVICE_ADDRESS: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(17u32) };
+}
+
+impl VkImageUsageFlags {
+    pub const TRANSFER_SRC: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(0u32) };
+    pub const TRANSFER_DST: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(1u32) };
+    pub const SAMPLED: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(2u32) };
+    pub const STORAGE: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(3u32) };
+    pub const COLOR_ATTACHMENT: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(4u32) };
+}
+
+impl VkImageAspectFlags {
+    pub const COLOR: Self = VkFlags32<ImageAspectFlagsTag> { bits: ct_bit32(0u32) };
+    pub const DEPTH: Self = VkFlags32<ImageAspectFlagsTag> { bits: ct_bit32(1u32) };
+    pub const STENCIL: Self = VkFlags32<ImageAspectFlagsTag> { bits: ct_bit32(2u32) };
+}

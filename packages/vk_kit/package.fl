@@ -11,9 +11,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Modern Vulkan 1.3+ C-ABI bindings, Dynamic Rendering & Synchronization2 structs, and dynamic libvulkan loader",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" } },
 }

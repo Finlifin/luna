@@ -16,17 +16,8 @@ pub use backend.{
     RenderErr,
     WaylandAccelCaps,
     WaylandAccelFlags,
-};
-pub use primitives.{
-    BezierPrimitive,
-    DrawCmd,
-    LayerFlags,
-    PresentationState,
-    PrimitiveStream,
-    QuadPrimitive,
-    ShadowPrimitive,
-    SpringTrack,
-};
+}
+pub use primitives.{BezierPrimitive, DrawCmd, LayerFlags, PresentationState, PrimitiveStream, QuadPrimitive, ShadowPrimitive, SpringTrack}
 pub use sdf_pipeline.{
     SDF_FLAG_COLOR_GLYPH,
     SDF_FLAG_HAS_BORDER,
@@ -42,4 +33,4 @@ pub use sdf_pipeline.{
     SdfInstance,
     SdfInstanceBatch,
     SdfPassPlan,
-};
+}

@@ -7,8 +7,134 @@ use builtin.math.{floor, sqrt};
 use sfnt.{FontErr, GlyphId};
 use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min};
 use std.collections.Vec;
+use std.ffi.c.DynamicLink;
+use std.ffi.with_cstr;
 use std.mem.{Allocator, DefaultAllocator};
 use std.prelude.*;
+
+const FT_LOAD_FLAGS: i32 = 0x10004i32;
+
+const FtLib: Type = DynamicLink(
+    .FT_Init_FreeType = fn(usize) -> i32,
+    .FT_Done_FreeType = fn(usize) -> i32,
+    .FT_New_Face = fn(usize, usize, i64, usize) -> i32,
+    .FT_Done_Face = fn(usize) -> i32,
+    .FT_Set_Pixel_Sizes = fn(usize, u32, u32) -> i32,
+    .FT_Get_Char_Index = fn(usize, u64) -> u32,
+    .FT_Load_Glyph = fn(usize, u32, i32) -> i32,
+)!;
+
+^attrs.packed.byte
+struct FtFaceHead {
+    _pad: Array<u8, 152>,
+    glyph: usize,
+    size: usize,
+}
+
+^attrs.packed.byte
+struct FtBitmap {
+    rows: u32,
+    width: u32,
+    pitch: i32,
+    _pad: u32,
+    buffer: usize,
+}
+
+^attrs.packed.byte
+struct FtGlyphSlot {
+    _pad0: Array<u8, 128>,
+    advance_x: i64,
+    _pad1: Array<u8, 16>,
+    bitmap: FtBitmap,
+    _pad2: Array<u8, 16>,
+    left: i32,
+    top: i32,
+}
+
+fn ft_open_face(ft: *FtLib, ft_lib: usize, path: str, idx: i64) -> usize {
+    var out: usize = 0usize;
+    let out_addr = unsafe { builtin.mem.ptr_addr(out.ref) };
+    let rc = with_cstr(path, |cp| unsafe { ft.FT_New_Face(ft_lib, cp.addr(), idx, out_addr) })! {
+        _ => -1i32,
+    };
+    (rc == 0i32).select(out, 0usize)
+}
+
+struct FtBackend {
+    ft: ?FtLib,
+    ft_lib: usize,
+    face_main: usize,
+    face_cjk: usize,
+    cjk_attempted: bool,
+    cur_px: u16,
+}
+
+impl FtBackend {
+    fn try_load() -> Self {
+        let lib = FtLib.instantiate("libfreetype.so.6")! {
+            _ => return FtBackend {
+                ft: null, ft_lib: 0usize, face_main: 0usize, face_cjk: 0usize,
+                cjk_attempted: false, cur_px: 0u16,
+            },
+        };
+        var b = FtBackend {
+            ft: lib, ft_lib: 0usize, face_main: 0usize, face_cjk: 0usize,
+            cjk_attempted: false, cur_px: 0u16,
+        };
+        b.init_faces();
+        b
+    }
+
+    fn init_faces(*self) {
+        let ft_opt = self.ft.take();
+        ft_opt match {
+            ft? => {
+                var f = ft;
+                var ft_lib: usize = 0usize;
+                if unsafe { f.FT_Init_FreeType(builtin.mem.ptr_addr(ft_lib.ref)) } == 0i32 and ft_lib != 0usize {
+                    var paths: Array<str, 6> = [
+                        "/usr/share/fonts/TTF/FiraCodeNerdFontMono-Retina.ttf",
+                        "/usr/share/fonts/TTF/FiraCodeNerdFontMono-Regular.ttf",
+                        "/usr/share/fonts/TTF/FiraCode-Regular.ttf",
+                        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    ];
+                    var main_face: usize = 0usize;
+                    for i in 0usize..6usize {
+                        main_face = ft_open_face(f.ref, ft_lib, paths[i].*, 0i64);
+                        if main_face != 0usize { break; }
+                    }
+                    if main_face != 0usize {
+                        self.ft_lib.* = ft_lib;
+                        self.face_main.* = main_face;
+                    } else {
+                        let _ = unsafe { f.FT_Done_FreeType(ft_lib) };
+                    }
+                }
+                self.ft.* = f;
+            },
+            null => {},
+        }
+    }
+
+    fn is_ready(*self) -> bool = self.face_main.* != 0usize;
+}
+
+impl Drop for FtBackend {
+    fn drop(*self) {
+        let ft_opt = self.ft.take();
+        ft_opt match {
+            ft? => {
+                var f = ft;
+                if self.face_cjk.* != 0usize { let _ = unsafe { f.FT_Done_Face(self.face_cjk.*) }; }
+                if self.face_main.* != 0usize { let _ = unsafe { f.FT_Done_Face(self.face_main.*) }; }
+                if self.ft_lib.* != 0usize { let _ = unsafe { f.FT_Done_FreeType(self.ft_lib.*) }; }
+            },
+            null => {},
+        }
+    }
+}
 
 pub enum GlyphChannel {
     alpha_r8,
@@ -162,6 +288,7 @@ where
     rgba_packer: ShelfPacker,
     rgba_pixels: Vec<u8, .A = A, .allocator = allocator>,
     entries: Vec<GlyphEntry, .A = A, .allocator = allocator>,
+    ft: FtBackend,
 }
 
 -- Analytic distance to a line segment `ab` for crisp vector glyph strokes
@@ -282,6 +409,7 @@ where
             rgba_packer: ShelfPacker.new(rgba_w, rgba_h),
             rgba_pixels: rgba_pixels,
             entries: Vec<GlyphEntry, .A = A, .allocator = alloc>.new(),
+            ft: FtBackend.try_load(),
         }
     }
 
@@ -400,6 +528,112 @@ where
             };
             self.entries.push(entry)! { _ => return error FontErr.OutOfMemory };
             return entry;
+        }
+
+        -- Real FreeType2 rasterization path (crisp TrueType/OpenType + CJK fallback)
+        if self.ft.is_ready() {
+            let ft_opt = self.ft.ft.take();
+            let ft_res = ft_opt match {
+                ft? => {
+                    var f = ft;
+                    var out_entry: ?GlyphEntry = null;
+                    let req_px = (font_px < 6u16).select(6u16, font_px);
+                    if self.ft.cur_px.* != req_px {
+                        let _ = unsafe { f.FT_Set_Pixel_Sizes(self.ft.face_main.*, 0u32, req_px.as(u32)) };
+                        if self.ft.face_cjk.* != 0usize {
+                            let _ = unsafe { f.FT_Set_Pixel_Sizes(self.ft.face_cjk.*, 0u32, req_px.as(u32)) };
+                        }
+                        self.ft.cur_px.* = req_px;
+                    }
+                    var face = self.ft.face_main.*;
+                    var gid = unsafe { f.FT_Get_Char_Index(face, codepoint.as(u64)) };
+                    if gid == 0u32 {
+                        if not self.ft.cjk_attempted.* {
+                            self.ft.cjk_attempted.* = true;
+                            var cjk = ft_open_face(f.ref, self.ft.ft_lib.*, "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2i64);
+                            if cjk == 0usize {
+                                cjk = ft_open_face(f.ref, self.ft.ft_lib.*, "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0i64);
+                            }
+                            if cjk != 0usize {
+                                let _ = unsafe { f.FT_Set_Pixel_Sizes(cjk, 0u32, req_px.as(u32)) };
+                                self.ft.face_cjk.* = cjk;
+                            }
+                        }
+                        if self.ft.face_cjk.* != 0usize {
+                            face = self.ft.face_cjk.*;
+                            gid = unsafe { f.FT_Get_Char_Index(face, codepoint.as(u64)) };
+                        }
+                    }
+                    if gid != 0u32 and unsafe { f.FT_Load_Glyph(face, gid, FT_LOAD_FLAGS) } == 0i32 {
+                        let head = unsafe { builtin.mem.raw_read(FtFaceHead, face) };
+                        let slot = unsafe { builtin.mem.raw_read(FtGlyphSlot, head.glyph) };
+                        let bmp = slot.bitmap;
+                        let adv_px = ((slot.advance_x + 32i64) / 64i64).as(u32);
+                        let baseline = ((req_px.as(u32) * 82u32) / 100u32).as(i32);
+                        let left_pos = (slot.left > 0i32).select(slot.left, 0i32).as(u32);
+                        let cell_w = (adv_px > bmp.width + left_pos).select(adv_px, bmp.width + left_pos);
+                        let gw_ft = (cell_w < 2u32).select(2u32, cell_w);
+                        let gh_ft = req_px.as(u32) + 4u32;
+                        self.r8_packer.allocate(gw_ft, gh_ft) match {
+                            pos? => {
+                                let (ax, ay) = pos;
+                                let aw = self.r8_packer.*.width;
+                                for py in 0u32..gh_ft {
+                                    let dst_row = (ay + py).as(usize) * aw.as(usize) + ax.as(usize);
+                                    for px in 0u32..gw_ft { self.r8_pixels[dst_row + px.as(usize)].* = 0u8; }
+                                }
+                                if bmp.rows > 0u32 and bmp.width > 0u32 and bmp.buffer != 0usize {
+                                    let abs_pitch = (bmp.pitch < 0i32).select(0i32 - bmp.pitch, bmp.pitch).as(usize);
+                                    let ox = (slot.left > 0i32).select(slot.left, 0i32);
+                                    let oy = baseline - slot.top;
+                                    for r in 0u32..bmp.rows {
+                                        let dy = oy + r.as(i32);
+                                        if dy >= 0i32 and dy.as(u32) < gh_ft {
+                                            let src_row = bmp.buffer + r.as(usize) * abs_pitch;
+                                            let dst_row = (ay + dy.as(u32)).as(usize) * aw.as(usize) + ax.as(usize);
+                                            for c in 0u32..bmp.width {
+                                                let dx = ox + c.as(i32);
+                                                if dx >= 0i32 and dx.as(u32) < gw_ft {
+                                                    let cov = unsafe { builtin.mem.raw_read(u8, src_row + c.as(usize)) }.as(u32);
+                                                    let eff = (cov > 0u32).select(
+                                                        ((cov + (cov * (255u32 - cov)) / 360u32) > 255u32).select(255u32, cov + (cov * (255u32 - cov)) / 360u32),
+                                                        0u32,
+                                                    );
+                                                    self.r8_pixels[dst_row + dx.as(usize)].* = eff.as(u8);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                out_entry = GlyphEntry {
+                                    codepoint: codepoint,
+                                    glyph_id: GlyphId.from_index(gid),
+                                    font_px: font_px,
+                                    atlas_x: ax,
+                                    atlas_y: ay,
+                                    width: gw_ft,
+                                    height: gh_ft,
+                                    bearing_x: slot.left.as(f32),
+                                    bearing_y: baseline.as(f32),
+                                    advance: (adv_px > 0u32).select(adv_px.as(f32), gw_ft.as(f32)),
+                                    flags: GlyphEntryFlags.new(false, req_px < 24u16, eff_phase),
+                                };
+                            },
+                            null => {},
+                        }
+                    }
+                    self.ft.ft.* = f;
+                    out_entry
+                },
+                null => null,
+            };
+            ft_res match {
+                e? => {
+                    self.entries.push(e)! { _ => return error FontErr.OutOfMemory };
+                    return e;
+                },
+                null => {},
+            }
         }
 
         let pos = self.r8_packer.allocate(gw, gh) match {
