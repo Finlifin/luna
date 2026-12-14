@@ -505,6 +505,14 @@ impl PtcQueryWorld for FcuPtcWorld<'_> {
         if !args.is_empty() {
             return None;
         }
+        if self.fcu.protocols.linear_trait == Some(interface) {
+            return Some(true);
+        }
+        if self.fcu.protocols.once_trait == Some(interface)
+            && self.fcu.requires_exact_use(subject, &[])
+        {
+            return Some(false);
+        }
         let head = type_head_key(&self.fcu.pool, subject);
         let is_closure_subject = head.kind == fcu::TypeHeadKind::Closure;
         let trait_is_pure_comptime = self

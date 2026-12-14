@@ -2800,6 +2800,8 @@ fn forward_linear(x: T) -> T where T :- Linear {
     x
 }
 
+fn discard_affine(x: T) where T :- Once {}
+
 fn observe_any_ptr(p: *T) -> bool where T {
     let _ = p;
     true
@@ -2815,6 +2817,8 @@ fn consume_branched(flag: bool, tok: Token) -> u32 {
 }
 
 pub fn main() -> i32 {
+    if forward_linear(42i32) != 42i32 { return 3i32; }
+    discard_affine(13i32);
     let t1 = Token.open(5u32);
     if t1.ref.peek() != 5u32 or not observe_any_ptr(t1.ref) {
         let _ = t1.finish();
@@ -2823,7 +2827,7 @@ pub fn main() -> i32 {
     let v1 = consume_branched(true, t1);
 
     let env = Envelope { tok: Token.open(7u32), tag: 2u32 };
-    let Envelope { tok, tag } = env;
+    let Envelope { tok, tag } = forward_linear(env);
     let v2 = consume_branched(false, tok) + tag;
 
     -- Linear closure capturing a Linear value MUST be invoked exactly once
@@ -3019,6 +3023,66 @@ fn bad() { take_once(Token { id: 1u32 }); }
 pub fn main() -> i32 { 0i32 }
 "#,
             &["Linear", "Once"],
+        );
+
+        assert_rejects_semantic(
+            "p10_abstract_linear_into_affine_generic",
+            r#"
+fn discard(x: T) where T {}
+fn loses(x: T) where T :- Linear { discard(x); }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E2237", "Linear", "affine"],
+        );
+
+        assert_rejects_semantic(
+            "p10_abstract_linear_into_any",
+            r#"
+fn discard(x: Any) {}
+fn loses(x: T) where T :- Linear { discard(x); }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E2237", "Linear", "Any"],
+        );
+
+        assert_rejects_semantic(
+            "p10_abstract_linear_live_at_request",
+            r#"
+effect ping() -> i32;
+fn bad(x: T) -> #[ping] T where T :- Linear {
+    let _ = ping()#;
+    x
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear"],
+        );
+
+        assert_rejects_semantic(
+            "p10_abstract_linear_live_at_call",
+            r#"
+effect ping() -> i32;
+fn indirect() -> #[ping] i32 { ping()# }
+fn bad(x: T) -> #[ping] T where T :- Linear {
+    let _ = indirect()#;
+    x
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "effect call"],
+        );
+
+        assert_rejects_semantic(
+            "p10_abstract_linear_live_at_callback",
+            r#"
+effect ping() -> i32;
+fn bad(x: T, f: fn() -> #[ping] i32) -> #[ping] T where T :- Linear {
+    let _ = f()#;
+    x
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "effect call"],
         );
 
         // 11. Generic `where T :- Linear` function MUST consume its parameter.

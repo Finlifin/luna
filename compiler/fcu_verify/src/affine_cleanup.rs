@@ -694,12 +694,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         )
                     {
                         let stmt_ty = self.body.ty(stmt).core;
-                        if is_linear_with_proven_rigids(
-                            self.pt.fcu,
-                            stmt_ty,
-                            &self.proven_linear_rigids,
-                            0,
-                        ) {
+                        if self
+                            .pt
+                            .fcu
+                            .requires_exact_use(stmt_ty, &self.proven_linear_rigids)
+                        {
                             self.emit_error(
                                 stmt,
                                 diag_code::LINEAR_NOT_CONSUMED,
@@ -901,7 +900,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 let mut otherwise_state = state.clone();
                 let vty = self.body.ty(value).core;
                 if matches!(self.body.pat_view(pattern), PatView::Wild) {
-                    if is_linear_with_proven_rigids(self.pt.fcu, vty, &self.proven_linear_rigids, 0)
+                    if self
+                        .pt
+                        .fcu
+                        .requires_exact_use(vty, &self.proven_linear_rigids)
                     {
                         self.emit_error(
                             expr,
@@ -1120,12 +1122,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     .unwrap_or(0u8);
                 if field_status > 0 && place.field_count() >= 1 {
                     let field_ty = self.body.ty(value).core;
-                    if is_linear_with_proven_rigids(
-                        self.pt.fcu,
-                        field_ty,
-                        &self.proven_linear_rigids,
-                        0,
-                    ) {
+                    if self
+                        .pt
+                        .fcu
+                        .requires_exact_use(field_ty, &self.proven_linear_rigids)
+                    {
                         self.emit_error(
                             expr,
                             diag_code::LINEAR_NOT_CONSUMED,
@@ -1298,12 +1299,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                     } else if value.is_some() && value.index() < self.body.node_count() {
                         let scrut_ty = self.body.ty(value).core;
-                        if is_linear_with_proven_rigids(
-                            self.pt.fcu,
-                            scrut_ty,
-                            &self.proven_linear_rigids,
-                            0,
-                        ) && self.pattern_drops_linear_payload(arm.pattern, scrut_ty)
+                        if self
+                            .pt
+                            .fcu
+                            .requires_exact_use(scrut_ty, &self.proven_linear_rigids)
+                            && self.pattern_drops_linear_payload(arm.pattern, scrut_ty)
                         {
                             self.emit_error(
                                 expr,
@@ -1457,12 +1457,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 // Linear values cannot be silently discarded by an expression statement.
                 if inner.is_some() && inner.index() < self.body.node_count() {
                     let inner_ty = self.body.ty(inner).core;
-                    if is_linear_with_proven_rigids(
-                        self.pt.fcu,
-                        inner_ty,
-                        &self.proven_linear_rigids,
-                        0,
-                    ) {
+                    if self
+                        .pt
+                        .fcu
+                        .requires_exact_use(inner_ty, &self.proven_linear_rigids)
+                    {
                         self.emit_error(
                             expr,
                             diag_code::LINEAR_NOT_CONSUMED,
@@ -1617,17 +1616,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         } else {
                             TermId::VOID
                         };
-                    if is_linear_with_proven_rigids(
-                        self.pt.fcu,
-                        val_ty,
-                        &self.proven_linear_rigids,
-                        0,
-                    ) || is_linear_with_proven_rigids(
-                        self.pt.fcu,
-                        pointee_ty,
-                        &self.proven_linear_rigids,
-                        0,
-                    ) {
+                    if self
+                        .pt
+                        .fcu
+                        .requires_exact_use(val_ty, &self.proven_linear_rigids)
+                        || self
+                            .pt
+                            .fcu
+                            .requires_exact_use(pointee_ty, &self.proven_linear_rigids)
+                    {
                         self.emit_error(
                             expr,
                             diag_code::LINEAR_NOT_CONSUMED,
@@ -1701,12 +1698,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             inter_fields.iter().enumerate().any(|(i, &(_, ft))| {
                                 second_field != Some(i as u32)
                                     && (self.provider.needs_drop_type(self.pt, ft)
-                                        || is_linear_with_proven_rigids(
-                                            self.pt.fcu,
-                                            ft,
-                                            &self.proven_linear_rigids,
-                                            0,
-                                        ))
+                                        || self
+                                            .pt
+                                            .fcu
+                                            .requires_exact_use(ft, &self.proven_linear_rigids))
                             });
                         if top_has_drop || inter_has_drop || sibling_needs_cleanup {
                             self.emit_error(
@@ -1735,12 +1730,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     let root_ty = self.body.ty(root_expr).core;
                     if !type_is_pointer(self.pt.fcu, root_ty) {
                         if leaf_is_copy {
-                            if is_linear_with_proven_rigids(
-                                self.pt.fcu,
-                                root_ty,
-                                &self.proven_linear_rigids,
-                                0,
-                            ) {
+                            if self
+                                .pt
+                                .fcu
+                                .requires_exact_use(root_ty, &self.proven_linear_rigids)
+                            {
                                 self.emit_error(
                                     expr,
                                     diag_code::LINEAR_NOT_CONSUMED,
@@ -1756,12 +1750,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 Some(fidx) if steps.len() == 1 => {
                                     self.has_unmoved_linear_field(root_ty, &[fidx])
                                 }
-                                _ => is_linear_with_proven_rigids(
-                                    self.pt.fcu,
-                                    root_ty,
-                                    &self.proven_linear_rigids,
-                                    0,
-                                ),
+                                _ => self
+                                    .pt
+                                    .fcu
+                                    .requires_exact_use(root_ty, &self.proven_linear_rigids),
                             };
                             if unmoved_linear {
                                 self.emit_error(
@@ -1927,11 +1919,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         temp_borrows.push(bt);
                     }
                 }
-                if let Some(ref contract) = callee_contract
-                    && contract.effect_row != TermId::EMPTY_ROW
-                {
-                    self.consume_callee_direct_passing_ops(state, contract.effect_row, expr);
-                }
+                self.check_call_effects(
+                    state,
+                    expr,
+                    callee,
+                    callee_contract.as_ref().map(|c| c.effect_row),
+                );
                 let call_may_unwind = callee_contract.as_ref().is_none_or(|c| {
                     !c.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
                         || c.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)
@@ -2076,11 +2069,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                     }
                 }
-                if let Some(ref contract) = callee_contract
-                    && contract.effect_row != TermId::EMPTY_ROW
-                {
-                    self.consume_callee_direct_passing_ops(state, contract.effect_row, expr);
-                }
+                self.check_call_effects(
+                    state,
+                    expr,
+                    callee,
+                    callee_contract.as_ref().map(|c| c.effect_row),
+                );
                 let call_may_unwind = callee_contract.as_ref().is_none_or(|c| {
                     !c.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
                         || c.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)
@@ -2163,7 +2157,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 if conversion == ErrorConversion::Failure {
                     // Failure conversion unwinds current scope chain on error exit.
-                    self.record_exit_cleanup_roots(state, expr);
+                    self.record_exit_cleanup_roots(
+                        state,
+                        expr,
+                        "before early error/optional propagation",
+                    );
                 }
                 None
             }
@@ -2337,7 +2335,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     // Effect request may suspend or abort to handler: ensure live locals have drop roots
                     // and mark them as live across an unwind/suspend point for OSDCU.
                     self.mark_live_drops_across_unwind(state);
-                    self.record_exit_cleanup_roots(state, expr);
+                    self.record_exit_cleanup_roots(
+                        state,
+                        expr,
+                        "before a potentially aborting effect request",
+                    );
                 }
                 None
             }
@@ -2381,12 +2383,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     let ret_ty = self
                         .direct_passing_op_return_ty(h.operation.declaration, &op_args_slice)
                         .unwrap_or(arm_ret_ty);
-                    let is_lin = is_linear_with_proven_rigids(
-                        self.pt.fcu,
-                        ret_ty,
-                        &self.proven_linear_rigids,
-                        0,
-                    );
+                    let is_lin = self
+                        .pt
+                        .fcu
+                        .requires_exact_use(ret_ty, &self.proven_linear_rigids);
                     let is_cp = !is_lin
                         && is_copy_with_proven_rigids(
                             self.pt,
@@ -3016,9 +3016,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
         let fcu = self.pt.fcu;
         match self.body.pat_view(pat) {
-            PatView::Wild => {
-                is_linear_with_proven_rigids(fcu, scrut_ty, &self.proven_linear_rigids, 0)
-            }
+            PatView::Wild => fcu.requires_exact_use(scrut_ty, &self.proven_linear_rigids),
             PatView::Binding { .. } => false,
             PatView::Observe { inner, .. }
             | PatView::Guard { pattern: inner, .. }
@@ -3116,9 +3114,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         let fcu = self.pt.fcu;
         match self.body.pat_view(pat) {
             PatView::Binding { .. } => true,
-            PatView::Wild => {
-                !is_linear_with_proven_rigids(fcu, scrut_ty, &self.proven_linear_rigids, 0)
-            }
+            PatView::Wild => !fcu.requires_exact_use(scrut_ty, &self.proven_linear_rigids),
             PatView::OptionalAbsent => {
                 matches!(
                     fcu.pool.view(scrut_ty),
@@ -3140,12 +3136,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .all(|&e| self.pattern_discharges_linear_scrutinee(inner, e)),
                             _ => false,
                         }
-                    } else if !is_linear_with_proven_rigids(
-                        fcu,
-                        err_ty,
-                        &self.proven_linear_rigids,
-                        0,
-                    ) {
+                    } else if !fcu.requires_exact_use(err_ty, &self.proven_linear_rigids) {
                         true
                     } else {
                         self.pattern_discharges_linear_scrutinee(inner, err_ty)
@@ -3199,8 +3190,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                     &arg_vec,
                                 )
                             };
-                            if is_linear_with_proven_rigids(fcu, ft, &self.proven_linear_rigids, 0)
-                            {
+                            if fcu.requires_exact_use(ft, &self.proven_linear_rigids) {
                                 return false;
                             }
                         }
@@ -3259,12 +3249,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 if !self.pattern_discharges_linear_scrutinee(fp, ft) {
                                     return false;
                                 }
-                            } else if is_linear_with_proven_rigids(
-                                fcu,
-                                ft,
-                                &self.proven_linear_rigids,
-                                0,
-                            ) {
+                            } else if fcu.requires_exact_use(ft, &self.proven_linear_rigids) {
                                 return false;
                             }
                         }
@@ -3279,7 +3264,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     let pats: SmallVec<[PatId; 4]> = elems.iter().collect();
                     tys.iter().enumerate().all(|(i, &t)| {
                         pats.get(i).map_or(
-                            !is_linear_with_proven_rigids(fcu, t, &self.proven_linear_rigids, 0),
+                            !fcu.requires_exact_use(t, &self.proven_linear_rigids),
                             |&p| self.pattern_discharges_linear_scrutinee(p, t),
                         )
                     })
@@ -3292,7 +3277,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 !ftys.is_empty()
                     && ftys.iter().enumerate().all(|(i, &(_, ft))| {
                         pats.get(i).map_or(
-                            !is_linear_with_proven_rigids(fcu, ft, &self.proven_linear_rigids, 0),
+                            !fcu.requires_exact_use(ft, &self.proven_linear_rigids),
                             |&p| self.pattern_discharges_linear_scrutinee(p, ft),
                         )
                     })
@@ -3310,7 +3295,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             PatView::Guard { pattern: inner, .. } | PatView::Remap { pattern: inner, .. } => {
                 self.pattern_discharges_linear_scrutinee(inner, scrut_ty)
             }
-            _ => !is_linear_with_proven_rigids(fcu, scrut_ty, &self.proven_linear_rigids, 0),
+            _ => !fcu.requires_exact_use(scrut_ty, &self.proven_linear_rigids),
         }
     }
 
@@ -3371,34 +3356,60 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         state.set_dp_slot(op_decl, InitState::Moved { move_expr: expr });
     }
 
-    fn consume_callee_direct_passing_ops(
+    fn check_call_effects(
         &mut self,
         state: &mut FlowState,
-        effect_row: TermId,
         expr: ExprId,
+        callee: ExprId,
+        contract_row: Option<TermId>,
     ) {
-        let ops: SmallVec<[(fcu::DeclId, SmallVec<[TermId; 2]>); 4]> =
-            match self.pt.fcu.pool.view(effect_row) {
-                semantic_pool::TermData::Computation { effects, .. } => effects
-                    .iter()
-                    .map(|op| (op.decl, op.args.iter().copied().collect()))
-                    .collect(),
-                _ => return,
-            };
-        for (op_decl, op_args) in ops {
-            if let Some(ret_ty) = self.direct_passing_op_return_ty(op_decl, &op_args)
-                && ret_ty != TermId::VOID
-                && ret_ty != TermId::UNIT
-                && !is_copy_with_proven_rigids(
-                    self.pt,
-                    ret_ty,
-                    self.provider,
-                    &self.proven_copy_rigids,
-                    0,
-                )
+        use semantic_pool::TermData;
+        let mut row = contract_row.unwrap_or_else(|| {
+            let mut sig = self.body.ty(callee).core;
+            if let TermData::Closure { signature, .. }
+            | TermData::ContextualClosure { signature, .. } = self.pt.fcu.pool.view(sig)
             {
-                self.consume_direct_passing_slot(state, op_decl, expr);
+                sig = signature;
             }
+            crate::provider::inspect_fn_signature(self.pt.fcu, sig).2
+        });
+        let mut may_abort = false;
+        while row != TermId::EMPTY_ROW {
+            let TermData::Computation { effects, result } = self.pt.fcu.pool.view(row) else {
+                may_abort = true;
+                break;
+            };
+            for op in effects {
+                if !self
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(op.decl)
+                    .is_some_and(|meta| meta.flags.contains(fcu::DeclFlags::IS_DIRECT_PASSING))
+                {
+                    may_abort = true;
+                } else if let Some(ret_ty) = self.direct_passing_op_return_ty(op.decl, &op.args)
+                    && ret_ty != TermId::VOID
+                    && ret_ty != TermId::UNIT
+                    && !is_copy_with_proven_rigids(
+                        self.pt,
+                        ret_ty,
+                        self.provider,
+                        &self.proven_copy_rigids,
+                        0,
+                    )
+                {
+                    self.consume_direct_passing_slot(state, op.decl, expr);
+                }
+            }
+            row = crate::provider::extract_result_rows(self.pt.fcu, result).1;
+        }
+        if may_abort {
+            self.record_exit_cleanup_roots(
+                state,
+                expr,
+                "before a potentially aborting effect call",
+            );
         }
     }
 
@@ -4379,7 +4390,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
-    fn record_exit_cleanup_roots(&mut self, state: &FlowState, exit_expr: ExprId) {
+    fn record_exit_cleanup_roots(&mut self, state: &FlowState, exit_expr: ExprId, reason: &str) {
         let active_lin_dp = self.active_linear_dp_ops.clone();
         for (op_decl, _site, _is_fn) in active_lin_dp {
             if !matches!(state.dp_slot_state(op_decl), Some(InitState::Moved { .. })) {
@@ -4388,7 +4399,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     exit_expr,
                     diag_code::LINEAR_NOT_CONSUMED,
                     format!(
-                        "`Linear` direct_passing effect `{op_name}` must be consumed exactly once (before early error/optional propagation)"
+                        "`Linear` direct_passing effect `{op_name}` must be consumed exactly once ({reason})"
                     ),
                 );
             }
@@ -4401,13 +4412,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     let is_lin = self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
                     if is_lin {
                         let st_clone = state.locals[idx].state.clone();
-                        self.check_linear_local_consumed(
-                            local,
-                            ty,
-                            &st_clone,
-                            exit_expr,
-                            "before early error/optional propagation",
-                        );
+                        self.check_linear_local_consumed(local, ty, &st_clone, exit_expr, reason);
                     }
                     if self.local_needs_drop[idx]
                         && !matches!(
@@ -4473,12 +4478,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         match fcu.pool.view(ty) {
             semantic_pool::TermData::Tuple(elems) => elems.iter().enumerate().any(|(i, &et)| {
                 !moved_fields.contains(&(i as u32))
-                    && is_linear_with_proven_rigids(fcu, et, &self.proven_linear_rigids, 0)
+                    && fcu.requires_exact_use(et, &self.proven_linear_rigids)
             }),
             semantic_pool::TermData::Record(fields) => {
                 fields.iter().enumerate().any(|(i, &(_, ft))| {
                     !moved_fields.contains(&(i as u32))
-                        && is_linear_with_proven_rigids(fcu, ft, &self.proven_linear_rigids, 0)
+                        && fcu.requires_exact_use(ft, &self.proven_linear_rigids)
                 })
             }
             semantic_pool::TermData::Nominal { decl, args } => {
@@ -4514,7 +4519,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                         _ => raw_ft,
                     };
-                    if is_linear_with_proven_rigids(fcu, ft, &self.proven_linear_rigids, 0) {
+                    if fcu.requires_exact_use(ft, &self.proven_linear_rigids) {
                         return true;
                     }
                 }
@@ -4536,7 +4541,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         let fcu = self.pt.fcu;
         match self.body.pat_view(pat) {
             PatView::Wild => {
-                if is_linear_with_proven_rigids(fcu, scrut_ty, &self.proven_linear_rigids, 0) {
+                if fcu.requires_exact_use(scrut_ty, &self.proven_linear_rigids) {
                     self.emit_error(
                         site_expr,
                         diag_code::LINEAR_NOT_CONSUMED,
@@ -4640,18 +4645,25 @@ pub fn verify_affine_and_cleanup(
     }
     if let Some(sig) = provider.resolve_decl_sig(pt, body.header.decl) {
         collect_bound_subst_from_sig_and_body(&pt.fcu.pool, sig.sig, body, &mut bound_subst);
-        collect_copy_rigids_from_capabilities(
-            pt.fcu,
-            sig.capabilities,
-            &bound_subst,
-            &mut proven_copy_rigids,
-        );
-        collect_linear_rigids_from_capabilities(
-            pt.fcu,
-            sig.capabilities,
-            &bound_subst,
-            &mut proven_linear_rigids,
-        );
+        let env = fcu_tyres::CapabilityEnv::from_signature(pt, sig.capabilities);
+        let resolve = |subject| match pt.fcu.pool.view(subject) {
+            semantic_pool::TermData::Bound {
+                depth: 0, index, ..
+            } => bound_subst
+                .iter()
+                .find(|(idx, _)| *idx == index)
+                .map(|&(_, ty)| ty),
+            semantic_pool::TermData::Rigid { .. } => Some(subject),
+            _ => None,
+        };
+        for (_, goal, _) in env.expand_super_traits(pt) {
+            if pt.fcu.protocols.copy_trait == Some(goal.trait_id)
+                && let Some(ty) = resolve(goal.subject.core)
+            {
+                proven_copy_rigids.push(ty);
+            }
+        }
+        proven_linear_rigids.extend(env.exact_use_inputs(pt).into_iter().filter_map(resolve));
     }
     let pre_range = body.contracts.preconditions;
     let pre_start = pre_range.start as usize;
@@ -4666,7 +4678,7 @@ pub fn verify_affine_and_cleanup(
     let mut local_needs_drop = Vec::with_capacity(local_count);
     for meta in body.locals {
         let ty = meta.ty.core;
-        let is_lin = is_linear_with_proven_rigids(pt.fcu, ty, &proven_linear_rigids, 0);
+        let is_lin = pt.fcu.requires_exact_use(ty, &proven_linear_rigids);
         let is_cp = !is_lin && is_copy_with_proven_rigids(pt, ty, provider, &proven_copy_rigids, 0);
         local_is_copy.push(is_cp);
         local_is_linear.push(is_lin);
@@ -4717,8 +4729,7 @@ pub fn verify_affine_and_cleanup(
                     semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_ret, 0, &op_args)
                 };
                 if ret_ty != TermId::VOID && ret_ty != TermId::UNIT {
-                    let is_lin =
-                        is_linear_with_proven_rigids(pt.fcu, ret_ty, &proven_linear_rigids, 0);
+                    let is_lin = pt.fcu.requires_exact_use(ret_ty, &proven_linear_rigids);
                     let is_cp = !is_lin
                         && is_copy_with_proven_rigids(pt, ret_ty, provider, &proven_copy_rigids, 0);
                     if !is_cp {
@@ -5018,40 +5029,6 @@ fn pattern_consumes_scrutinee(body: BodyIrRef<'_>, pat: PatId) -> bool {
     }
 }
 
-fn trait_implies_copy(fcu: &fcu::Fcu, trait_id: fcu::DeclId, depth: u32) -> bool {
-    if depth > 12 {
-        return false;
-    }
-    if fcu.protocols.copy_trait == Some(trait_id) {
-        return true;
-    }
-    if let Some(meta) = fcu.decls.meta(trait_id) {
-        if fcu.pool.sym_str(meta.name) == "Copy" {
-            return true;
-        }
-    }
-    if let Some(hdr) = fcu.decls.traits.get(trait_id.0) {
-        let words = fcu.pool.extra_slice(hdr.super_capabilities);
-        let mut i = 0;
-        while i < words.len() {
-            match words[i] {
-                1 if i + 1 < words.len() => i += 2,
-                2 if i + 3 < words.len() => {
-                    let sup_trait = fcu::DeclId(words[i + 2]);
-                    let arg_len = words[i + 3] as usize;
-                    if trait_implies_copy(fcu, sup_trait, depth + 1) {
-                        return true;
-                    }
-                    i += 4 + arg_len;
-                }
-                3 | 4 | 5 if i + 2 < words.len() => i += 3,
-                _ => break,
-            }
-        }
-    }
-    false
-}
-
 fn record_bound_subst(out: &mut SmallVec<[(u32, TermId); 8]>, index: u32, ty: TermId) {
     if ty == TermId::ANY_TYPE {
         return;
@@ -5249,222 +5226,6 @@ fn collect_bound_subst_from_pair(
             collect_bound_subst_from_pair(pool, ss, bs, target_depth, out, depth + 1);
         }
         _ => {}
-    }
-}
-
-fn collect_copy_rigids_from_capabilities(
-    fcu: &fcu::Fcu,
-    caps: fcu::ExtraSlice,
-    bound_subst: &[(u32, TermId)],
-    out: &mut SmallVec<[TermId; 4]>,
-) {
-    if caps.is_empty() {
-        return;
-    }
-    let words = fcu.pool.extra_slice(caps);
-    let mut i = 0;
-    while i < words.len() {
-        match words[i] {
-            1 if i + 1 < words.len() => i += 2,
-            2 if i + 3 < words.len() => {
-                let subject = TermId(words[i + 1]);
-                let trait_id = fcu::DeclId(words[i + 2]);
-                let arg_len = words[i + 3] as usize;
-                if trait_implies_copy(fcu, trait_id, 0) {
-                    if let semantic_pool::TermData::Bound { index, .. } = fcu.pool.view(subject) {
-                        if let Some(&(_, resolved)) =
-                            bound_subst.iter().find(|(idx, _)| *idx == index)
-                            && !out.contains(&resolved)
-                        {
-                            out.push(resolved);
-                        }
-                    } else if matches!(
-                        fcu.pool.view(subject),
-                        semantic_pool::TermData::Rigid { .. }
-                    ) && !out.contains(&subject)
-                    {
-                        out.push(subject);
-                    }
-                }
-                i += 4 + arg_len;
-            }
-            3 | 4 | 5 if i + 2 < words.len() => i += 3,
-            _ => break,
-        }
-    }
-}
-
-fn trait_implies_linear(fcu: &fcu::Fcu, trait_id: fcu::DeclId, depth: u32) -> bool {
-    if depth > 12 {
-        return false;
-    }
-    if fcu.protocols.linear_trait == Some(trait_id) {
-        return true;
-    }
-    if let Some(meta) = fcu.decls.meta(trait_id) {
-        if fcu.pool.sym_str(meta.name) == "Linear" {
-            return true;
-        }
-    }
-    if let Some(hdr) = fcu.decls.traits.get(trait_id.0) {
-        let words = fcu.pool.extra_slice(hdr.super_capabilities);
-        let mut i = 0;
-        while i < words.len() {
-            match words[i] {
-                1 if i + 1 < words.len() => i += 2,
-                2 if i + 3 < words.len() => {
-                    let sup_trait = fcu::DeclId(words[i + 2]);
-                    let arg_len = words[i + 3] as usize;
-                    if trait_implies_linear(fcu, sup_trait, depth + 1) {
-                        return true;
-                    }
-                    i += 4 + arg_len;
-                }
-                3 | 4 | 5 if i + 2 < words.len() => i += 3,
-                _ => break,
-            }
-        }
-    }
-    false
-}
-
-fn collect_linear_rigids_from_capabilities(
-    fcu: &fcu::Fcu,
-    caps: fcu::ExtraSlice,
-    bound_subst: &[(u32, TermId)],
-    out: &mut SmallVec<[TermId; 4]>,
-) {
-    if caps.is_empty() {
-        return;
-    }
-    let words = fcu.pool.extra_slice(caps);
-    let mut i = 0;
-    while i < words.len() {
-        match words[i] {
-            1 if i + 1 < words.len() => i += 2,
-            2 if i + 3 < words.len() => {
-                let subject = TermId(words[i + 1]);
-                let trait_id = fcu::DeclId(words[i + 2]);
-                let arg_len = words[i + 3] as usize;
-                if trait_implies_linear(fcu, trait_id, 0) {
-                    if let semantic_pool::TermData::Bound { index, .. } = fcu.pool.view(subject) {
-                        if let Some(&(_, resolved)) =
-                            bound_subst.iter().find(|(idx, _)| *idx == index)
-                            && !out.contains(&resolved)
-                        {
-                            out.push(resolved);
-                        }
-                    } else if matches!(
-                        fcu.pool.view(subject),
-                        semantic_pool::TermData::Rigid { .. }
-                    ) && !out.contains(&subject)
-                    {
-                        out.push(subject);
-                    }
-                }
-                i += 4 + arg_len;
-            }
-            3 | 4 | 5 if i + 2 < words.len() => i += 3,
-            _ => break,
-        }
-    }
-}
-
-fn is_linear_with_proven_rigids(fcu: &fcu::Fcu, ty: TermId, proven: &[TermId], depth: u32) -> bool {
-    if depth > 12 {
-        return false;
-    }
-    if proven.contains(&ty) {
-        return true;
-    }
-    if crate::provider::default_is_linear_type(fcu, ty) {
-        return true;
-    }
-    match fcu.pool.view(ty) {
-        semantic_pool::TermData::Optional(inner) => {
-            is_linear_with_proven_rigids(fcu, inner, proven, depth + 1)
-        }
-        semantic_pool::TermData::Tuple(elems) => elems
-            .iter()
-            .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1)),
-        semantic_pool::TermData::Record(fields) => fields
-            .iter()
-            .any(|&(_, ft)| is_linear_with_proven_rigids(fcu, ft, proven, depth + 1)),
-        semantic_pool::TermData::ErrorResult { errors, result } => {
-            is_linear_with_proven_rigids(fcu, result, proven, depth + 1)
-                || errors
-                    .iter()
-                    .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1))
-        }
-        semantic_pool::TermData::Nominal { decl, args } => {
-            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
-                let resolve_field_ty = |fty: TermId| -> TermId {
-                    match fcu.pool.view(fty) {
-                        semantic_pool::TermData::Bound { index, .. } => {
-                            args.get(index as usize).copied().unwrap_or(fty)
-                        }
-                        _ => fty,
-                    }
-                };
-                match nh.kind {
-                    fcu::DeclKind::Struct
-                    | fcu::DeclKind::SyntheticStruct
-                    | fcu::DeclKind::Newtype => {
-                        let fw = fcu.pool.extra_slice(nh.fields);
-                        let mut i = 0;
-                        while i + 1 < fw.len() {
-                            if is_linear_with_proven_rigids(
-                                fcu,
-                                resolve_field_ty(TermId(fw[i + 1])),
-                                proven,
-                                depth + 1,
-                            ) {
-                                return true;
-                            }
-                            i += 2;
-                        }
-                    }
-                    fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum => {
-                        let words = fcu.pool.extra_slice(nh.variants);
-                        if !words.is_empty() {
-                            let count = words[0] as usize;
-                            let mut cursor = 1usize;
-                            for _ in 0..count {
-                                if cursor + 3 > words.len() {
-                                    break;
-                                }
-                                let field_count = words[cursor + 2] as usize;
-                                cursor += 3;
-                                for _ in 0..field_count {
-                                    if cursor + 2 > words.len() {
-                                        break;
-                                    }
-                                    let fty = resolve_field_ty(TermId(words[cursor + 1]));
-                                    cursor += 2;
-                                    if is_linear_with_proven_rigids(fcu, fty, proven, depth + 1) {
-                                        return true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            false
-        }
-        semantic_pool::TermData::NormalForm { args, .. } => {
-            if args.len() == 1 {
-                if let semantic_pool::TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
-                    return elems
-                        .iter()
-                        .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1));
-                }
-            }
-            args.iter()
-                .any(|&a| is_linear_with_proven_rigids(fcu, a, proven, depth + 1))
-        }
-        _ => false,
     }
 }
 

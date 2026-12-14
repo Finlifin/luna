@@ -636,9 +636,12 @@ fn elaborate_expr_guarded(
                 return Err(ElabError::Failed(diag));
             }
             let ty = expected.unwrap_or(TypeRef::from_closed(TermId::VOID));
-            if !elab.undo.in_speculative_probe()
-                && crate::sigs::is_type_linear(elab.pt.fcu, ty.core, 0)
-            {
+            if !elab.undo.in_speculative_probe() && {
+                let env = build_lexical_capability_env(exec, elab, QueryPhase::Runtime);
+                elab.pt
+                    .fcu
+                    .requires_exact_use(ty.core, &env.exact_use_inputs(elab.pt))
+            } {
                 let ty_str = elab.format_type_ref(ty);
                 let diag = elab.emit_error(
                     span,
@@ -3180,7 +3183,7 @@ fn elaborate_expr_guarded(
                                 .lookup_bucket(dt, fcu::TypeHeadKey::nominal(decl))
                                 .is_empty()
                         });
-                        if has_drop || crate::sigs::is_type_linear(elab.pt.fcu, ty, 0) {
+                        if has_drop || elab.pt.fcu.requires_exact_use(ty, &[]) {
                             return None;
                         }
                         let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
@@ -4176,7 +4179,7 @@ fn type_needs_drop_or_is_linear(
         return true;
     }
     let ty = unwrap_lift_term(elab.pool(), ty);
-    if crate::sigs::is_type_linear(elab.pt.fcu, ty, 0) {
+    if elab.pt.fcu.requires_exact_use(ty, &[]) {
         return true;
     }
     match elab.pool().view(ty) {
@@ -7392,7 +7395,7 @@ fn elaborate_effect_handle_expr(
                     return Err(e);
                 }
             };
-            if crate::sigs::is_type_linear(elab.pt.fcu, op_ret_ty.core, 0) {
+            if elab.pt.fcu.requires_exact_use(op_ret_ty.core, &[]) {
                 elab.locals.pop_scope();
                 let rt_str = elab.format_type_ref(op_ret_ty);
                 let diag = elab.emit_error(
@@ -12794,10 +12797,12 @@ fn elaborate_call_expr(
                 return Err(ElabError::Failed(diag));
             }
             if let Some(exp_tr) = p_exp {
-                if exp_tr.core == TermId::ANY_TYPE
-                    && !callee_is_abi_variadic
-                    && crate::sigs::is_type_linear(elab.pt.fcu, ir_a_ty.core, 0)
-                {
+                if exp_tr.core == TermId::ANY_TYPE && !callee_is_abi_variadic && {
+                    let env = build_lexical_capability_env(exec, elab, QueryPhase::Runtime);
+                    elab.pt
+                        .fcu
+                        .requires_exact_use(ir_a_ty.core, &env.exact_use_inputs(elab.pt))
+                } {
                     let arg_str = elab.format_term(ir_a_ty.core);
                     let diag = elab.emit_error(
                         file.expr(ae).span,
@@ -15778,24 +15783,18 @@ fn finish_decl_call_with_positionals(
                 )
         })
     {
-        let linear_tr = elab.pt.fcu.protocols.linear_trait;
-        let caps = fcu_tyres::decode_clauses(elab.pool(), sig_data.capabilities);
-        let param_has_linear_bound = |idx: u32| -> bool {
-            linear_tr.is_some_and(|lt| {
-                caps.iter().any(|c| {
-                    matches!(
-                        c,
-                        fcu_tyres::ClauseItem::TraitBound {
-                            subject,
-                            trait_id,
-                            ..
-                        } if *trait_id == lt
-                            && matches!(
-                                elab.pool().view(*subject),
-                                TermData::Bound { index, .. } if index == idx
-                            )
-                    )
-                })
+        // Body checking must also protect callers whose linear input is
+        // still abstract. A successful move to an affine sink loses it.
+        let caller = build_lexical_capability_env(exec, elab, QueryPhase::Runtime);
+        let exact = caller.exact_use_inputs(elab.pt);
+        let callee = fcu_tyres::CapabilityEnv::from_signature(elab.pt, sig_data.capabilities);
+        let transfer_inputs = callee.exact_use_inputs(elab.pt);
+        let param_has_linear_bound = |idx: u32| {
+            transfer_inputs.iter().any(|&subject| {
+                matches!(
+                    elab.pool().view(subject),
+                    TermData::Bound { depth: 0, index, .. } if index == idx
+                )
             })
         };
         fn term_uses_bound_by_value(
@@ -15862,7 +15861,7 @@ fn finish_decl_call_with_positionals(
             }
         }
         for (idx, &arg_ty) in frozen_core_inputs.iter().enumerate() {
-            if crate::sigs::is_type_linear(elab.pt.fcu, arg_ty, 0)
+            if elab.pt.fcu.requires_exact_use(arg_ty, &exact)
                 && !param_has_linear_bound(idx as u32)
                 && param_tys
                     .iter()
@@ -15882,10 +15881,15 @@ fn finish_decl_call_with_positionals(
     }
     // Issue 0040 Defect B: passing a `Linear` value to a parameter of gradual type `Any`
     // erases its linear obligation and must be rejected (`E2237`).
-    if !elab.undo.in_speculative_probe() && !callee_is_comptime_fn {
+    if !elab.undo.in_speculative_probe()
+        && !callee_is_comptime_fn
+        && param_tys.contains(&TermId::ANY_TYPE)
+    {
+        let caller = build_lexical_capability_env(exec, elab, QueryPhase::Runtime);
+        let exact = caller.exact_use_inputs(elab.pt);
         for (arg_idx, &(_, arg_ty)) in pre_args.iter().enumerate() {
             if param_tys.get(arg_idx).copied() == Some(TermId::ANY_TYPE)
-                && crate::sigs::is_type_linear(elab.pt.fcu, arg_ty.core, 0)
+                && elab.pt.fcu.requires_exact_use(arg_ty.core, &exact)
             {
                 let arg_str = elab.format_term(arg_ty.core);
                 let diag = elab.emit_error(
@@ -16389,7 +16393,7 @@ fn finish_decl_call_with_positionals(
         };
         let op_abi = effect_op_abi(exec, elab, decl, inst_sig);
         let (req_sig, req_ret) = if op_abi == body_ir::EffectAbi::Async {
-            if crate::sigs::is_type_linear(elab.pt.fcu, eff_ret.core, 0) {
+            if elab.pt.fcu.requires_exact_use(eff_ret.core, &[]) {
                 let rt_str = elab.format_type_ref(eff_ret);
                 let diag = elab.emit_error(
                     span,
@@ -20240,7 +20244,6 @@ fn enforce_instantiated_capabilities(
     let copy_trait = elab.pt.fcu.protocols.copy_trait;
     let clone_trait = elab.pt.fcu.protocols.clone_trait;
     let once_trait = elab.pt.fcu.protocols.once_trait;
-    let linear_trait = elab.pt.fcu.protocols.linear_trait;
     let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME)
         || matches!(
             elab.body.header.phase(),
@@ -20251,6 +20254,7 @@ fn enforce_instantiated_capabilities(
         QueryPhase::Runtime
     };
     let lex_caps = build_lexical_capability_env(exec, elab, phase);
+    let exact = lex_caps.exact_use_inputs(elab.pt);
     let caps = fcu_tyres::decode_clauses(elab.pool(), capabilities);
     let subst = |elab: &mut UnitElab<'_, '_, '_>, t: TermId| -> TermId {
         if frozen_core_inputs.is_empty() {
@@ -20399,7 +20403,7 @@ fn enforce_instantiated_capabilities(
                     || clone_trait == Some(trait_id)
                     || copy_trait == Some(trait_id)
                 {
-                    if crate::sigs::is_type_linear(elab.pt.fcu, inst_subj, 0) {
+                    if elab.pt.fcu.requires_exact_use(inst_subj, &exact) {
                         let subj_str = elab.format_term(inst_subj);
                         let req_name = if copy_trait == Some(trait_id) {
                             "Copy"
@@ -20417,22 +20421,6 @@ fn enforce_instantiated_capabilities(
                         );
                         return Err(ElabError::Failed(diag));
                     }
-                }
-                if linear_trait == Some(trait_id) {
-                    if is_checkable_subj(elab.pool(), inst_subj)
-                        && !crate::sigs::is_type_linear(elab.pt.fcu, inst_subj, 0)
-                    {
-                        let subj_str = elab.format_term(inst_subj);
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2237),
-                            format!(
-                                "trait bound not satisfied: `{subj_str}` does not implement `Linear`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
-                    continue;
                 }
                 if copy_trait == Some(trait_id) {
                     if is_type_provably_non_copy(exec, elab, inst_subj) {

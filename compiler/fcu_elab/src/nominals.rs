@@ -1134,7 +1134,7 @@ pub fn elaborate_nominal_layout(
         }
         for &ft in &field_tys {
             ensure_linear_buckets_for_term(&mut world, ft, 0);
-            let is_lin = crate::sigs::is_type_linear(world.pt.fcu, ft, 0);
+            let is_lin = world.pt.fcu.requires_exact_use(ft, &[]);
             let is_drop = matches!(
                 semantic_pool::compute_needs_drop(&mut world, ft, &mut fuel),
                 Ok(true)

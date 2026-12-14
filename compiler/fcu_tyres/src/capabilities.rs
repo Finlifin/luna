@@ -77,6 +77,49 @@ impl CapabilityEnv {
         self.assumptions.truncate(len);
     }
 
+    /// Keep the bound subjects in signature coordinates. Both callers and
+    /// body verification need the same closure before substituting a type.
+    pub fn from_signature(pt: &PerThread<'_>, caps: fcu::ExtraSlice) -> Self {
+        let mut env = Self::new();
+        for clause in decode_clauses(&pt.fcu.pool, caps) {
+            if let ClauseItem::TraitBound {
+                subject,
+                trait_id,
+                trait_args,
+            } = clause
+            {
+                env.push(TraitGoal::new(
+                    TypeRef::from_closed(subject),
+                    trait_id,
+                    trait_args.into_iter().collect(),
+                    QueryPhase::Runtime,
+                ));
+            }
+        }
+        env
+    }
+
+    pub fn exact_use_inputs(&self, pt: &PerThread<'_>) -> SmallVec<[TermId; 4]> {
+        Self::exact_inputs(pt, &self.expand_super_traits(pt))
+    }
+
+    fn exact_inputs(
+        pt: &PerThread<'_>,
+        expanded: &[(usize, TraitGoal, Option<DeclId>)],
+    ) -> SmallVec<[TermId; 4]> {
+        expanded
+            .iter()
+            .filter(|(_, g, _)| {
+                pt.fcu.protocols.linear_trait == Some(g.trait_id)
+                    && !expanded.iter().any(|(_, other, _)| {
+                        other.subject == g.subject
+                            && pt.fcu.protocols.once_trait == Some(other.trait_id)
+                    })
+            })
+            .map(|(_, g, _)| g.subject.core)
+            .collect()
+    }
+
     /// Expand all lexical assumptions through declared `TraitHeaderData::super_capabilities`
     /// with cycle detection (so cyclic super-traits never infinite-loop).
     pub fn expand_super_traits(
@@ -160,6 +203,8 @@ impl CapabilityEnv {
 /// Replayable witness proving a [`TraitGoal`] was satisfied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CapabilityWitness {
+    /// Every value can be transferred exactly once, including affine values.
+    LinearTransfer,
     /// Satisfied by lexical `requires` assumption `index` (possibly via a super-trait edge).
     Given {
         assumption_index: usize,
@@ -261,6 +306,18 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
                         via_super: *via_super,
                     });
                 }
+            }
+        }
+    }
+
+    if goal.trait_args.is_empty() {
+        if pt.fcu.protocols.linear_trait == Some(goal.trait_id) {
+            return CapabilityOutcome::Satisfied(CapabilityWitness::LinearTransfer);
+        }
+        if pt.fcu.protocols.once_trait == Some(goal.trait_id) {
+            let exact = CapabilityEnv::exact_inputs(pt, &expanded);
+            if pt.fcu.requires_exact_use(goal.subject.core, &exact) {
+                return CapabilityOutcome::Unsatisfied;
             }
         }
     }
