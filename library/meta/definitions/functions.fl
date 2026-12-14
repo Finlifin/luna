@@ -9,9 +9,11 @@ use definitions.common.{
     ParamSpec,
     has_duplicate_symbols,
     is_reserved_name,
+    visibility_prefix,
 }
 use reflection.items.FunctionStage;
 use reflection.structure.Visibility;
+use text.bindings.concat as str_concat;
 
 {-
     Transactional draft builder for function items and trait method signatures (`WL-05-19`).
@@ -197,9 +199,140 @@ impl FunctionBuilder {
         }
     }
 
+    pub pure comptime fn visibility(self) -> Visibility {
+        self.visibility
+    }
+
+    pub pure comptime fn stage(self) -> FunctionStage {
+        self.stage
+    }
+
+    pub pure comptime fn is_inline(self) -> bool {
+        self.is_inline
+    }
+
+    pub pure comptime fn is_unsafe(self) -> bool {
+        self.is_unsafe
+    }
+
+    pub pure comptime fn abi(self) -> ?Symbol {
+        self.abi
+    }
+
+    pub pure comptime fn params(self) -> List<ParamSpec> {
+        self.params
+    }
+
+    pub pure comptime fn body_source(self) -> ?str {
+        self.body_source
+    }
+
+    {- Synthesize the real compiler function type for this validated function draft via `abi_fn_type`. -}
+    pub pure comptime fn FnType(self) -> !BuildErr Type {
+        self.validate()!;
+        var arg_tys: List<Type> = [];
+        let count = self.params.len();
+        var i: Integer = 0;
+        while i < count {
+            arg_tys.append(self.params[i].param_type);
+            i += 1;
+        }
+        let callconv = self.abi match {
+            sym? => sym,
+            null => .flurry,
+        };
+        bindings.abi_fn_type(self.return_type, arg_tys, callconv, self.is_unsafe, self.is_variadic)
+    }
+
+    {- Render a validated function signature or body as canonical Flurry source. -}
+    pub pure comptime fn to_source(self) -> !BuildErr str {
+        self.validate()!;
+        var out = self.abi match {
+            sym? =>
+                str_concat(
+                    str_concat("^attrs.abi(.", bindings.symbol_to_str(sym)),
+                    ")\n",
+                ),
+            null => "",
+        };
+        out = str_concat(out, visibility_prefix(self.visibility));
+        if self.is_inline {
+            out = str_concat(out, "inline ");
+        }
+        if self.is_unsafe {
+            out = str_concat(out, "unsafe ");
+        }
+        out = self.stage match {
+            .runtime_fn => str_concat(out, "fn "),
+            .comptime_fn => str_concat(out, "comptime fn "),
+            .pure_comptime_fn => str_concat(out, "pure comptime fn "),
+            _ => return error BuildErr.InvalidStage,
+        };
+        out = str_concat(out, bindings.symbol_to_str(self.name));
+        out = str_concat(out, "(");
+        let pcount = self.params.len();
+        var i: Integer = 0;
+        while i < pcount {
+            if i > 0 {
+                out = str_concat(out, ", ");
+            }
+            let p = self.params[i];
+            if p.is_named_optional {
+                out = str_concat(out, ".");
+            }
+            out = str_concat(out, bindings.symbol_to_str(p.name));
+            out = str_concat(out, ": ");
+            out = str_concat(out, bindings.type_name(p.param_type));
+            p.default_source match {
+                def_src? => {
+                    out = str_concat(out, " = ");
+                    out = str_concat(out, def_src);
+                },
+                null => {},
+            }
+            i += 1;
+        }
+        out = str_concat(out, ") -> ");
+        let rcount = self.return_reach_params.len();
+        if rcount == 1 {
+            out = str_concat(out, "&");
+            out = str_concat(out, bindings.symbol_to_str(self.return_reach_params[0]));
+            out = str_concat(out, " ");
+        } else if rcount > 1 {
+            out = str_concat(out, "&(");
+            var ri: Integer = 0;
+            while ri < rcount {
+                if ri > 0 {
+                    out = str_concat(out, ", ");
+                }
+                out = str_concat(out, bindings.symbol_to_str(self.return_reach_params[ri]));
+                ri += 1;
+            }
+            out = str_concat(out, ") ");
+        }
+        self.error_row match {
+            err_ty? => {
+                out = str_concat(out, "!");
+                out = str_concat(out, bindings.type_name(err_ty));
+                out = str_concat(out, " ");
+            },
+            null => {},
+        }
+        out = str_concat(out, bindings.type_name(self.return_type));
+        self.body_source match {
+            body? => {
+                out = str_concat(out, " {\n    ");
+                out = str_concat(out, body);
+                str_concat(out, "\n}")
+            },
+            null => str_concat(out, ";"),
+        }
+    }
+
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
         self.validate()!;
-        -- Compiler item-level function publication hook is not yet wired.
-        error BuildErr.InvalidStage
+        -- Standalone item-level function publication hook is not yet wired;
+        -- attach `FunctionBuilder` methods to `ImplBuilder.add_method` to publish via `build_impl`.
+        error BuildErr.UnsupportedDeclaration
     }
 }

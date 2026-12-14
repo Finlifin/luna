@@ -1,9 +1,16 @@
 {- Build inputs are observed through source-owned contextual bindings. -}
+pub mod generated;
+pub mod package;
+pub mod targets;
+pub mod tasks;
+pub mod util;
+
 pub use info.mode.mode;
 pub use info.package.{MetadataFeatures, PackageMetadata, package_metadata}
-pub use info.target.{Target, TargetFeatures, target}
+pub use info.target.{Endianness, Target, TargetFeatures, target}
 
 pub mod prelude {
+    pub use .Endianness;
     pub use .mode;
     pub use .MetadataFeatures;
     pub use .PackageMetadata;

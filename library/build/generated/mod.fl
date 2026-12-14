@@ -1,0 +1,244 @@
+use builtin.{Integer, Symbol, bool, str, u8}
+use meta.{ComptimeEq, List, SourceSpan, str_concat, symbol_to_str};
+use package.PackageId;
+use tasks.{BuildTaskErr, InvalidationDep};
+use util.validate_relative_path;
+
+{- Category of a generated artifact registered during build execution. -}
+pub enum GeneratedKind {
+    flurry_source,
+    config_module,
+    binary_asset,
+    linker_script,
+}
+
+comptime impl ComptimeEq for GeneratedKind {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            GeneratedKind.flurry_source => other matches GeneratedKind.flurry_source,
+            GeneratedKind.config_module => other matches GeneratedKind.config_module,
+            GeneratedKind.binary_asset => other matches GeneratedKind.binary_asset,
+            GeneratedKind.linker_script => other matches GeneratedKind.linker_script,
+        }
+    }
+}
+
+{- Validated descriptor of a single generated source or asset artifact. -}
+pub struct GeneratedEntry {
+    logical_module_path: List<Symbol>,
+    relative_out_path: str,
+    kind: GeneratedKind,
+    owner_package: PackageId,
+    content_text: ?str,
+    content_bytes: List<u8>,
+    origin_span: SourceSpan,
+    deps: List<InvalidationDep>,
+}
+
+impl GeneratedEntry {
+    pub pure comptime fn module_path(self) -> List<Symbol> {
+        self.logical_module_path
+    }
+
+    pub pure comptime fn output_path(self) -> str {
+        self.relative_out_path
+    }
+
+    pub pure comptime fn artifact_kind(self) -> GeneratedKind {
+        self.kind
+    }
+
+    pub pure comptime fn owner(self) -> PackageId {
+        self.owner_package
+    }
+
+    pub pure comptime fn source_text(self) -> ?str {
+        self.content_text
+    }
+
+    pub pure comptime fn raw_bytes(self) -> List<u8> {
+        self.content_bytes
+    }
+
+    pub pure comptime fn origin(self) -> SourceSpan {
+        self.origin_span
+    }
+
+    pub pure comptime fn invalidation_deps(self) -> List<InvalidationDep> {
+        self.deps
+    }
+}
+
+{- Construct a validated generated Flurry source entry confined to the package output sandbox. -}
+pub pure comptime fn register_generated_source(
+    owner: PackageId,
+    logical_module: List<Symbol>,
+    relative_path: str,
+    content: str,
+    .origin: SourceSpan = SourceSpan.synthetic(),
+    .deps: List<InvalidationDep> = [],
+) -> !BuildTaskErr GeneratedEntry {
+    if logical_module.len() == 0 {
+        return error BuildTaskErr.EmptyModulePath;
+    }
+    let checked_path = validate_relative_path(relative_path)!;
+    GeneratedEntry {
+        logical_module_path: logical_module,
+        relative_out_path: checked_path,
+        kind: GeneratedKind.flurry_source,
+        owner_package: owner,
+        content_text: content,
+        content_bytes: [],
+        origin_span: origin,
+        deps: deps,
+    }
+}
+
+{- Construct a validated generated binary or script artifact entry inside the output sandbox. -}
+pub pure comptime fn register_generated_bytes(
+    owner: PackageId,
+    relative_path: str,
+    bytes: List<u8>,
+    kind: GeneratedKind,
+    .origin: SourceSpan = SourceSpan.synthetic(),
+    .deps: List<InvalidationDep> = [],
+) -> !BuildTaskErr GeneratedEntry {
+    let checked_path = validate_relative_path(relative_path)!;
+    GeneratedEntry {
+        logical_module_path: [],
+        relative_out_path: checked_path,
+        kind: kind,
+        owner_package: owner,
+        content_text: null,
+        content_bytes: bytes,
+        origin_span: origin,
+        deps: deps,
+    }
+}
+
+{- Construct a generated configuration module under `generated/<module_name>.fl`. -}
+pub pure comptime fn emit_config_module(
+    owner: PackageId,
+    module_name: Symbol,
+    flurry_source: str,
+    .origin: SourceSpan = SourceSpan.synthetic(),
+    .deps: List<InvalidationDep> = [],
+) -> !BuildTaskErr GeneratedEntry {
+    let rel_path = str_concat(
+        str_concat("generated/", symbol_to_str(module_name)),
+        ".fl",
+    );
+    let checked_path = validate_relative_path(rel_path)!;
+    GeneratedEntry {
+        logical_module_path: [.generated, module_name],
+        relative_out_path: checked_path,
+        kind: GeneratedKind.config_module,
+        owner_package: owner,
+        content_text: flurry_source,
+        content_bytes: [],
+        origin_span: origin,
+        deps: deps,
+    }
+}
+
+{- Per-package registry collecting generated sources and assets without duplicate output paths. -}
+pub struct GeneratedRegistry {
+    owner_package: PackageId,
+    entries: List<GeneratedEntry>,
+}
+
+impl GeneratedRegistry {
+    pub pure comptime fn new(owner_package: PackageId) -> GeneratedRegistry {
+        GeneratedRegistry {
+            owner_package: owner_package,
+            entries: [],
+        }
+    }
+
+    pub pure comptime fn len(self) -> Integer {
+        self.entries.len()
+    }
+
+    pub pure comptime fn is_empty(self) -> bool {
+        self.entries.len() == 0
+    }
+
+    pub pure comptime fn all_entries(self) -> List<GeneratedEntry> {
+        self.entries
+    }
+
+    pub pure comptime fn find_by_path(self, relative_path: str) -> ?GeneratedEntry {
+        var i: Integer = 0;
+        while i < self.entries.len() {
+            if self.entries[i].relative_out_path == relative_path {
+                return self.entries[i];
+            }
+            i += 1;
+        }
+        null
+    }
+
+    comptime fn push_unique(self, entry: GeneratedEntry) -> !BuildTaskErr GeneratedEntry {
+        self.find_by_path(entry.relative_out_path) match {
+            _? => return error BuildTaskErr.DuplicateGeneratedPath,
+            null => {},
+        }
+        self.entries.append(entry);
+        entry
+    }
+
+    pub comptime fn register_source(
+        self,
+        logical_module: List<Symbol>,
+        relative_path: str,
+        content: str,
+        .origin: SourceSpan = SourceSpan.synthetic(),
+        .deps: List<InvalidationDep> = [],
+    ) -> !BuildTaskErr GeneratedEntry {
+        let entry = register_generated_source(
+            self.owner_package,
+            logical_module,
+            relative_path,
+            content,
+            .origin = origin,
+            .deps = deps,
+        )!;
+        self.push_unique(entry)
+    }
+
+    pub comptime fn register_bytes(
+        self,
+        relative_path: str,
+        bytes: List<u8>,
+        kind: GeneratedKind,
+        .origin: SourceSpan = SourceSpan.synthetic(),
+        .deps: List<InvalidationDep> = [],
+    ) -> !BuildTaskErr GeneratedEntry {
+        let entry = register_generated_bytes(
+            self.owner_package,
+            relative_path,
+            bytes,
+            kind,
+            .origin = origin,
+            .deps = deps,
+        )!;
+        self.push_unique(entry)
+    }
+
+    pub comptime fn emit_config(
+        self,
+        module_name: Symbol,
+        flurry_source: str,
+        .origin: SourceSpan = SourceSpan.synthetic(),
+        .deps: List<InvalidationDep> = [],
+    ) -> !BuildTaskErr GeneratedEntry {
+        let entry = emit_config_module(
+            self.owner_package,
+            module_name,
+            flurry_source,
+            .origin = origin,
+            .deps = deps,
+        )!;
+        self.push_unique(entry)
+    }
+}

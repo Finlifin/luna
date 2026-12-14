@@ -5,7 +5,7 @@ use mem.raw.{
 use primitives.{Type, usize}
 use protocols.resources.{Clone, Copy}
 
-pub const MaybeUninitStorage: pure comptime fn<T: Type> -> Type = .MaybeUninitStorage'builtin;
+pub use primitives.MaybeUninitStorage;
 
 {-
     Wrapper around compiler-recognized uninitialized storage (`MaybeUninitStorage<T>`).

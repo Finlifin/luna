@@ -277,3 +277,14 @@ pub typealias f16 = .f16'builtin;
 pub typealias bf16 = .bf16'builtin;
 pub typealias f32 = .f32'builtin;
 pub typealias f64 = .f64'builtin;
+
+{-
+    Centralized normal-form type constructor bindings for `builtin`.
+    Implementation modules (`mem.array`, `mem.maybe_uninit`, `mem.manually_drop`,
+    `types.tuple`) re-export these bindings instead of binding raw `.symbol'builtin`
+    directly.
+-}
+pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin;
+pub const MaybeUninitStorage: pure comptime fn<T: Type> -> Type = .MaybeUninitStorage'builtin;
+pub const ManuallyDropStorage: pure comptime fn<T: Type> -> Type = .ManuallyDropStorage'builtin;
+pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin;

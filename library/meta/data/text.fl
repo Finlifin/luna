@@ -35,8 +35,9 @@ use ..text.bindings as str_bindings;
 {-
     Comptime UTF-8 text operations and `ComptimeFromStr` parsing protocol.
     Uses the same method names as `builtin.TextBytes` and `builtin.FromStr`
-    with comptime value-reference `self` semantics (zero pointers) and
-    `Integer` length/repetition helpers.
+    with comptime value-reference `self` semantics (zero pointers) and a
+    consistent target-independent `u64` byte-length / offset / count domain
+    aligned with `builtin.TextBytes` across all methods.
 -}
 
 pub pure comptime trait ComptimeFromStr {
@@ -47,7 +48,7 @@ pub pure comptime trait ComptimeFromStr {
 
 pub pure comptime trait ComptimeTextBytes {
     pure comptime fn byte_length(self) -> u64;
-    pure comptime fn len(self) -> Integer;
+    pure comptime fn len(self) -> u64;
     pure comptime fn byte(self, index: u64) -> ?u8;
     pure comptime fn is_empty(self) -> bool;
     pure comptime fn is_ascii(self) -> bool;
@@ -88,10 +89,10 @@ pub pure comptime trait ComptimeTextBytes {
         pred: %c comptime fn(char) -> bool,
     ) -> str where c: Type.vars.Closure;
     pure comptime fn replace(self, from: str, to: str) -> str;
-    pure comptime fn replacen(self, from: str, to: str, count: Integer) -> str;
+    pure comptime fn replacen(self, from: str, to: str, count: u64) -> str;
     pure comptime fn to_ascii_lowercase(self) -> str;
     pure comptime fn to_ascii_uppercase(self) -> str;
-    pure comptime fn repeat(self, count: Integer) -> str;
+    pure comptime fn repeat(self, count: u64) -> str;
     comptime fn bytes(self) -> List<u8>;
     comptime fn chars(self) -> List<char>;
     comptime fn char_indices(self) -> List<Tuple<u64, char>>;
@@ -294,8 +295,8 @@ comptime impl ComptimeTextBytes for str {
         str_bindings.byte_length(self)
     }
 
-    pure comptime fn len(self) -> Integer {
-        str_bindings.byte_length(self).as(Integer)
+    pure comptime fn len(self) -> u64 {
+        str_bindings.byte_length(self)
     }
 
     pure comptime fn byte(self, index: u64) -> ?u8 {
@@ -681,18 +682,18 @@ comptime impl ComptimeTextBytes for str {
         ct_slice_or_empty(self, start, end)
     }
 
-    pure comptime fn replacen(self, from: str, to: str, count: Integer) -> str {
-        if count <= 0 {
+    pure comptime fn replacen(self, from: str, to: str, count: u64) -> str {
+        if count == 0u64 {
             return self;
         }
         let len = str_bindings.byte_length(self);
         let flen = str_bindings.byte_length(from);
         var out = "";
-        var pos: u64 = 0;
-        var replaced: Integer = 0;
-        if flen == 0 {
+        var pos: u64 = 0u64;
+        var replaced: u64 = 0u64;
+        if flen == 0u64 {
             out = str_bindings.concat(out, to);
-            replaced = replaced + 1;
+            replaced = replaced + 1u64;
             while pos < len and replaced < count {
                 let pair = decode_utf8_char(self, pos) match {
                     v? => v,
@@ -702,7 +703,7 @@ comptime impl ComptimeTextBytes for str {
                 out = str_bindings.concat(out, ct_slice_or_empty(self, pos, next_pos));
                 out = str_bindings.concat(out, to);
                 pos = next_pos;
-                replaced = replaced + 1;
+                replaced = replaced + 1u64;
             }
             return str_bindings.concat(out, ct_slice_or_empty(self, pos, len));
         }
@@ -712,7 +713,7 @@ comptime impl ComptimeTextBytes for str {
                     out = str_bindings.concat(out, ct_slice_or_empty(self, pos, found));
                     out = str_bindings.concat(out, to);
                     pos = found + flen;
-                    replaced = replaced + 1;
+                    replaced = replaced + 1u64;
                 },
                 null => break,
             }
@@ -722,7 +723,7 @@ comptime impl ComptimeTextBytes for str {
 
     pure comptime fn replace(self, from: str, to: str) -> str {
         let len = str_bindings.byte_length(self);
-        let max_replacements = len.as(Integer) + 2;
+        let max_replacements = len + 2u64;
         self.replacen(from, to, max_replacements)
     }
 
@@ -776,19 +777,19 @@ comptime impl ComptimeTextBytes for str {
         out
     }
 
-    pure comptime fn repeat(self, count: Integer) -> str {
-        if count <= 0 {
+    pure comptime fn repeat(self, count: u64) -> str {
+        if count == 0u64 {
             return "";
         }
-        var rem = count;
+        var rem: u64 = count;
         var chunk = self;
         var out = "";
-        while rem > 0 {
-            if bindings.rem_trunc(rem, 2) == 1 {
+        while rem > 0u64 {
+            if (rem % 2u64) == 1u64 {
                 out = str_bindings.concat(out, chunk);
             }
-            rem = bindings.div_trunc(rem, 2);
-            if rem > 0 {
+            rem = rem / 2u64;
+            if rem > 0u64 {
                 chunk = str_bindings.concat(chunk, chunk);
             }
         }

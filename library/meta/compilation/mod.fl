@@ -95,13 +95,18 @@ impl FuelCounter {
 }
 
 {- Checked IIR pipeline inspection module (`meta.compilation.IIR`).
-   Only completed, frozen IIR handles may mint an `AccessToken`; unfrozen inference
-   state is rejected with `CompileErr.UnfrozenIrObserved`. -}
+   Only compiler-issued, frozen IIR handles may mint an `AccessToken`; unfrozen
+   inference state is rejected with `CompileErr.UnfrozenIrObserved`, and both
+   `Func` and `AccessToken` are sealed against user construction via a private
+   `Seal` field with no public constructor. -}
 pub mod IIR {
     use .CompileErr;
     use ..bindings;
     use ..numeric.equality.ComptimeEq;
     use builtin.{bool, str, usize}
+
+    {- Private capability witness: unnameable and unconstructible outside `IIR`. -}
+    private struct Seal {}
 
     {- Frozen function IIR descriptor delivered to `^attrs.compilation.pipeline` callbacks
        and GPU/backend projection traits (e.g. `GpuProjection.compile_entry`). -}
@@ -110,10 +115,11 @@ pub mod IIR {
         raw_name: str,
         raw_param_count: usize,
         raw_is_frozen: bool,
+        seal: Seal,
     }
 
     impl Func {
-        pub pure comptime fn handle(
+        private pure comptime fn compiler_handle(
             id: usize,
             name: str,
             .param_count: usize = 0usize,
@@ -124,6 +130,7 @@ pub mod IIR {
                 raw_name: name,
                 raw_param_count: param_count,
                 raw_is_frozen: is_frozen,
+                seal: Seal {},
             }
         }
 
@@ -153,11 +160,13 @@ pub mod IIR {
         }
     }
 
-    {- Proof token authorizing read-only IIR inspection or `meta.runtime.invoke` handoff. -}
+    {- Unforgeable proof token authorizing read-only IIR inspection or `meta.runtime.invoke`
+       handoff. Only `IIR.access` can construct a token from a compiler-issued frozen `Func`. -}
     pub struct AccessToken {
         raw_func_id: usize,
         raw_func_name: str,
         raw_is_verified: bool,
+        seal: Seal,
     }
 
     impl AccessToken {
@@ -182,7 +191,7 @@ pub mod IIR {
         }
     }
 
-    {- Request a verified read-only IIR access token for a frozen function IR handle. -}
+    {- Request a verified read-only IIR access token for a compiler-issued frozen function IR handle. -}
     pub pure comptime fn access(ir: Func) -> !CompileErr AccessToken {
         if not ir.raw_is_frozen {
             return error CompileErr.UnfrozenIrObserved;
@@ -191,6 +200,7 @@ pub mod IIR {
             raw_func_id: ir.raw_id,
             raw_func_name: ir.raw_name,
             raw_is_verified: true,
+            seal: Seal {},
         }
     }
 }

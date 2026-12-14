@@ -1,0 +1,454 @@
+use builtin.{Integer, Symbol, bool, str, void}
+use meta.{ComptimeEq, ComptimeTextBytes, List};
+use package.PackageId;
+use targets.{ArtifactKind, TargetSpec};
+
+{- Structured build task, DAG scheduling, and sandbox failure reasons. -}
+pub enum BuildTaskErr {
+    EmptyTaskId,
+    DuplicateTaskId,
+    UnknownTaskId,
+    SelfDependency,
+    CyclicDependency,
+    MissingInput,
+    TaskFailed(str),
+    InvalidArtifactPath,
+    DuplicateGeneratedPath,
+    EmptyModulePath,
+    CacheKeyMismatch,
+    SandboxViolation,
+    UnknownPackageId,
+}
+
+comptime impl ComptimeEq for BuildTaskErr {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            BuildTaskErr.EmptyTaskId => other matches BuildTaskErr.EmptyTaskId,
+            BuildTaskErr.DuplicateTaskId => other matches BuildTaskErr.DuplicateTaskId,
+            BuildTaskErr.UnknownTaskId => other matches BuildTaskErr.UnknownTaskId,
+            BuildTaskErr.SelfDependency => other matches BuildTaskErr.SelfDependency,
+            BuildTaskErr.CyclicDependency => other matches BuildTaskErr.CyclicDependency,
+            BuildTaskErr.MissingInput => other matches BuildTaskErr.MissingInput,
+            BuildTaskErr.TaskFailed(a) =>
+                other match {
+                    BuildTaskErr.TaskFailed(b) => a == b,
+                    _ => false,
+                },
+            BuildTaskErr.InvalidArtifactPath => other matches BuildTaskErr.InvalidArtifactPath,
+            BuildTaskErr.DuplicateGeneratedPath => other matches BuildTaskErr.DuplicateGeneratedPath,
+            BuildTaskErr.EmptyModulePath => other matches BuildTaskErr.EmptyModulePath,
+            BuildTaskErr.CacheKeyMismatch => other matches BuildTaskErr.CacheKeyMismatch,
+            BuildTaskErr.SandboxViolation => other matches BuildTaskErr.SandboxViolation,
+            BuildTaskErr.UnknownPackageId => other matches BuildTaskErr.UnknownPackageId,
+        }
+    }
+}
+
+{- Stable identifier for a build task node inside a `BuildDag`. -}
+pub struct TaskId {
+    raw: str,
+}
+
+impl TaskId {
+    pub pure comptime fn new(raw: str) -> !BuildTaskErr TaskId {
+        if raw.as(ComptimeTextBytes).is_empty() {
+            return error BuildTaskErr.EmptyTaskId;
+        }
+        TaskId { raw: raw }
+    }
+
+    pub pure comptime fn as_str(self) -> str {
+        self.raw
+    }
+}
+
+comptime impl ComptimeEq for TaskId {
+    comptime fn eq(self, other: Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+{- Phase/kind of work performed by a build task node. -}
+pub enum TaskKind {
+    prepare_macro,
+    generate_source,
+    compile_package,
+    link_artifact,
+    custom_script(Symbol),
+}
+
+{- Execution outcome status for a scheduled build task. -}
+pub enum TaskStatus {
+    pending,
+    cache_hit,
+    executed_ok,
+    failed,
+    blocked_by_upstream,
+}
+
+{- Explicit invalidation dependency edge tracked for deterministic cache keys. -}
+pub enum InvalidationDep {
+    file_content_hash {
+        path: str,
+        sha256_hex: str,
+    },
+    env_var_value {
+        name: str,
+        observed: ?str,
+    },
+    target_feature_flag {
+        package_id: PackageId,
+        feature: Symbol,
+        observed: ?bool,
+    },
+    package_mode_flag {
+        package_id: PackageId,
+        mode: Symbol,
+    },
+    tool_version_stamp {
+        tool_name: str,
+        stamp: str,
+    },
+}
+
+{- Content-addressed build cache key together with its observed invalidation deps. -}
+pub struct CacheKey {
+    digest_hex: str,
+    request_fingerprint: str,
+    deps: List<InvalidationDep>,
+}
+
+impl CacheKey {
+    pub pure comptime fn new(
+        digest_hex: str,
+        request_fingerprint: str,
+        .deps: List<InvalidationDep> = [],
+    ) -> CacheKey {
+        CacheKey {
+            digest_hex: digest_hex,
+            request_fingerprint: request_fingerprint,
+            deps: deps,
+        }
+    }
+
+    pub comptime fn add_dep(self, dep: InvalidationDep) {
+        self.deps.append(dep);
+    }
+
+    pub pure comptime fn dep_count(self) -> Integer {
+        self.deps.len()
+    }
+}
+
+{- Declared or emitted output artifact of a build task. -}
+pub struct Artifact {
+    name: str,
+    kind: ArtifactKind,
+    output_path: str,
+    content_hash_hex: str,
+    size_bytes: Integer,
+}
+
+impl Artifact {
+    pub pure comptime fn new(
+        name: str,
+        kind: ArtifactKind,
+        output_path: str,
+        content_hash_hex: str,
+        size_bytes: Integer,
+    ) -> Artifact {
+        Artifact {
+            name: name,
+            kind: kind,
+            output_path: output_path,
+            content_hash_hex: content_hash_hex,
+            size_bytes: size_bytes,
+        }
+    }
+}
+
+{- Declarative build task node describing inputs, upstream dependencies, and outputs. -}
+pub struct TaskSpec {
+    id: TaskId,
+    kind: TaskKind,
+    owner_package: PackageId,
+    target: TargetSpec,
+    depends_on: List<TaskId>,
+    declared_inputs: List<str>,
+    expected_outputs: List<ArtifactKind>,
+}
+
+impl TaskSpec {
+    pub pure comptime fn new(
+        id: TaskId,
+        kind: TaskKind,
+        owner_package: PackageId,
+        target: TargetSpec,
+        .depends_on: List<TaskId> = [],
+        .declared_inputs: List<str> = [],
+        .expected_outputs: List<ArtifactKind> = [],
+    ) -> TaskSpec {
+        TaskSpec {
+            id: id,
+            kind: kind,
+            owner_package: owner_package,
+            target: target,
+            depends_on: depends_on,
+            declared_inputs: declared_inputs,
+            expected_outputs: expected_outputs,
+        }
+    }
+
+    pub pure comptime fn task_id(self) -> TaskId {
+        self.id
+    }
+
+    pub pure comptime fn task_kind(self) -> TaskKind {
+        self.kind
+    }
+
+    pub pure comptime fn upstream_ids(self) -> List<TaskId> {
+        self.depends_on
+    }
+
+    pub comptime fn add_input(self, path: str) {
+        self.declared_inputs.append(path);
+    }
+
+    pub comptime fn add_expected_output(self, kind: ArtifactKind) {
+        self.expected_outputs.append(kind);
+    }
+}
+
+{- Structured execution record for one task in a `BuildDag`. -}
+pub struct TaskResult {
+    id: TaskId,
+    status: TaskStatus,
+    cache_key: CacheKey,
+    artifacts: List<Artifact>,
+    diagnostics: List<str>,
+}
+
+impl TaskResult {
+    pub pure comptime fn new(
+        id: TaskId,
+        status: TaskStatus,
+        cache_key: CacheKey,
+        .artifacts: List<Artifact> = [],
+        .diagnostics: List<str> = [],
+    ) -> TaskResult {
+        TaskResult {
+            id: id,
+            status: status,
+            cache_key: cache_key,
+            artifacts: artifacts,
+            diagnostics: diagnostics,
+        }
+    }
+
+    pub pure comptime fn is_ok(self) -> bool {
+        self.status matches TaskStatus.cache_hit or TaskStatus.executed_ok
+    }
+}
+
+{-
+    Declarative acyclic task graph for single-binary `luna` build orchestration.
+    Every mutation uses comptime value-reference `self` semantics; topological
+    scheduling and target-closure selection detect cycles and dangling edges
+    deterministically at compile time.
+-}
+pub struct BuildDag {
+    tasks: List<TaskSpec>,
+}
+
+impl BuildDag {
+    pub pure comptime fn empty() -> BuildDag {
+        BuildDag { tasks: [] }
+    }
+
+    pub pure comptime fn len(self) -> Integer {
+        self.tasks.len()
+    }
+
+    pub pure comptime fn is_empty(self) -> bool {
+        self.tasks.len() == 0
+    }
+
+    pub pure comptime fn index_of(self, id: TaskId) -> ?Integer {
+        let count = self.tasks.len();
+        var i: Integer = 0;
+        while i < count {
+            if self.tasks[i].id == id {
+                return i;
+            }
+            i += 1;
+        }
+        null
+    }
+
+    pub pure comptime fn find_task(self, id: TaskId) -> ?TaskSpec {
+        let idx? = self.index_of(id) else { return null; }
+        self.tasks[idx]
+    }
+
+    pub comptime fn add_task(self, task_spec: TaskSpec) -> !BuildTaskErr void {
+        if task_spec.id.raw.as(ComptimeTextBytes).is_empty() {
+            return error BuildTaskErr.EmptyTaskId;
+        }
+        self.index_of(task_spec.id) match {
+            _? => return error BuildTaskErr.DuplicateTaskId,
+            null => {},
+        }
+        let dcount = task_spec.depends_on.len();
+        var i: Integer = 0;
+        while i < dcount {
+            if task_spec.depends_on[i] == task_spec.id {
+                return error BuildTaskErr.SelfDependency;
+            }
+            i += 1;
+        }
+        self.tasks.append(task_spec);
+    }
+
+    {- Record that `downstream` requires `upstream` to complete first. -}
+    pub comptime fn add_edge(self, downstream: TaskId, upstream: TaskId) -> !BuildTaskErr void {
+        if downstream == upstream {
+            return error BuildTaskErr.SelfDependency;
+        }
+        let down_idx? = self.index_of(downstream) else {
+            return error BuildTaskErr.UnknownTaskId;
+        }
+        let _? = self.index_of(upstream) else {
+            return error BuildTaskErr.UnknownTaskId;
+        }
+        var task_spec = self.tasks[down_idx];
+        if not task_spec.depends_on.contains(upstream) {
+            task_spec.depends_on.append(upstream);
+            let _ = self.tasks.replace(down_idx, task_spec);
+        }
+    }
+
+    {- Validate all task edges and compute a deterministic upstream-first topological order. -}
+    pub pure comptime fn topological_order(self) -> !BuildTaskErr List<TaskId> {
+        let n = self.tasks.len();
+        var indegree: List<Integer> = [];
+        var emitted: List<bool> = [];
+        var i: Integer = 0;
+        while i < n {
+            let task = self.tasks[i];
+            let dcount = task.depends_on.len();
+            var unique_deps: List<TaskId> = [];
+            var j: Integer = 0;
+            while j < dcount {
+                let dep = task.depends_on[j];
+                if dep == task.id {
+                    return error BuildTaskErr.SelfDependency;
+                }
+                let _? = self.index_of(dep) else {
+                    return error BuildTaskErr.UnknownTaskId;
+                }
+                if not unique_deps.contains(dep) {
+                    unique_deps.append(dep);
+                }
+                j += 1;
+            }
+            indegree.append(unique_deps.len());
+            emitted.append(false);
+            i += 1;
+        }
+
+        var order: List<TaskId> = [];
+        var step: Integer = 0;
+        while step < n {
+            var picked: ?Integer = null;
+            var cand: Integer = 0;
+            while cand < n {
+                if not emitted[cand] and indegree[cand] == 0 {
+                    picked = cand;
+                    break;
+                }
+                cand += 1;
+            }
+            let next_idx? = picked else {
+                return error BuildTaskErr.CyclicDependency;
+            }
+            let _ = emitted.replace(next_idx, true);
+            let ready_id = self.tasks[next_idx].id;
+            order.append(ready_id);
+
+            var k: Integer = 0;
+            while k < n {
+                if not emitted[k] and self.tasks[k].depends_on.contains(ready_id) {
+                    let _ = indegree.replace(k, indegree[k] - 1);
+                }
+                k += 1;
+            }
+            step += 1;
+        }
+        order
+    }
+
+    pub pure comptime fn validate(self) -> !BuildTaskErr void {
+        let _ = self.topological_order()!;
+    }
+
+    {-
+        Compute the minimal required task subset for `selected` targets in valid
+        upstream-first topological execution order (`schedule(selected_targets)`).
+    -}
+    pub pure comptime fn required_closure(self, selected: List<TaskId>) -> !BuildTaskErr List<TaskId> {
+        let full_order = self.topological_order()!;
+        let n = self.tasks.len();
+        var needed: List<bool> = [];
+        var i: Integer = 0;
+        while i < n {
+            needed.append(false);
+            i += 1;
+        }
+
+        var worklist: List<Integer> = [];
+        var s: Integer = 0;
+        while s < selected.len() {
+            let idx? = self.index_of(selected[s]) else {
+                return error BuildTaskErr.UnknownTaskId;
+            }
+            if not needed[idx] {
+                let _ = needed.replace(idx, true);
+                worklist.append(idx);
+            }
+            s += 1;
+        }
+
+        var head: Integer = 0;
+        while head < worklist.len() {
+            let cur = worklist[head];
+            head += 1;
+            let deps = self.tasks[cur].depends_on;
+            var d: Integer = 0;
+            while d < deps.len() {
+                let dep_idx? = self.index_of(deps[d]) else {
+                    return error BuildTaskErr.UnknownTaskId;
+                }
+                if not needed[dep_idx] {
+                    let _ = needed.replace(dep_idx, true);
+                    worklist.append(dep_idx);
+                }
+                d += 1;
+            }
+        }
+
+        var filtered: List<TaskId> = [];
+        var k: Integer = 0;
+        while k < full_order.len() {
+            let tid = full_order[k];
+            let idx? = self.index_of(tid) else {
+                return error BuildTaskErr.UnknownTaskId;
+            }
+            if needed[idx] {
+                filtered.append(tid);
+            }
+            k += 1;
+        }
+        filtered
+    }
+}

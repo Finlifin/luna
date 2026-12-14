@@ -1,12 +1,22 @@
 use List;
-use builtin.{Integer, Symbol, Type, bool, void}
-use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, is_reserved_name, validate_symbol_names}
+use bindings;
+use builtin.{Integer, Symbol, Type, bool, str, void}
+use definitions.common.{
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    is_reserved_name,
+    validate_symbol_names,
+    visibility_prefix,
+}
 use reflection.structure.Visibility;
+use text.bindings.concat as str_concat;
 
 {-
     Transactional draft builder for C-ABI unions (`WL-05-18`).
     Validates non-emptiness, reserved names, and duplicate fields before
-    attempting publication. Drafts are ordinary values until Build succeeds.
+    rendering source or attempting publication. Drafts are ordinary values
+    until Build succeeds.
 -}
 pub struct UnionBuilder {
     name: Symbol,
@@ -31,8 +41,36 @@ impl UnionBuilder {
         }
     }
 
+    pub pure comptime fn name(self) -> Symbol {
+        self.name
+    }
+
+    pub pure comptime fn visibility(self) -> Visibility {
+        self.visibility
+    }
+
+    pub pure comptime fn is_c_abi(self) -> bool {
+        self.is_c_abi
+    }
+
+    pub pure comptime fn field_count(self) -> Integer {
+        self.field_names.len()
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeSpec> {
+        self.attributes
+    }
+
+    pub pure comptime fn clauses(self) -> List<ClauseSpec> {
+        self.clauses
+    }
+
     pub comptime fn set_visibility(self, vis: Visibility) {
         self.visibility = vis;
+    }
+
+    pub comptime fn set_c_abi(self, c_abi: bool) {
+        self.is_c_abi = c_abi;
     }
 
     pub comptime fn add_attribute(self, attr: AttributeSpec) {
@@ -86,9 +124,30 @@ impl UnionBuilder {
         validate_symbol_names(self.field_names)!;
     }
 
+    {- Render a validated `union` declaration as canonical Flurry source. -}
+    pub pure comptime fn to_source(self) -> !BuildErr str {
+        self.validate()!;
+        var out = if self.is_c_abi { "^attrs.abi(.c)\n" } else { "" };
+        out = str_concat(out, visibility_prefix(self.visibility));
+        out = str_concat(out, "union ");
+        out = str_concat(out, bindings.symbol_to_str(self.name));
+        out = str_concat(out, " {\n");
+        let count = self.field_names.len();
+        var i: Integer = 0;
+        while i < count {
+            out = str_concat(out, "    ");
+            out = str_concat(out, bindings.symbol_to_str(self.field_names[i]));
+            out = str_concat(out, ": ");
+            out = str_concat(out, bindings.type_name(self.field_types[i]));
+            out = str_concat(out, ",\n");
+            i += 1;
+        }
+        str_concat(out, "}")
+    }
+
     pub comptime fn Build(self) -> !BuildErr Type {
         self.validate()!;
         -- Compiler `build_union` publication intrinsic is not yet wired in the VM.
-        error BuildErr.InvalidLayout
+        error BuildErr.UnsupportedDeclaration
     }
 }

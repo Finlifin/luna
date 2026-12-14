@@ -1,0 +1,338 @@
+use builtin.{Integer, Symbol, bool, str, void}
+use meta.{ComptimeEq, ComptimeTextBytes, List};
+
+{- Errors produced while validating or topologically ordering declarative package graphs. -}
+pub enum PackageErr {
+    EmptyPackageId,
+    EmptyDependencyAlias,
+    DuplicatePackageId,
+    DuplicateDependencyAlias,
+    UnknownPackageId,
+    SelfDependency,
+    CyclicPackageDependency,
+}
+
+comptime impl ComptimeEq for PackageErr {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            PackageErr.EmptyPackageId => other matches PackageErr.EmptyPackageId,
+            PackageErr.EmptyDependencyAlias => other matches PackageErr.EmptyDependencyAlias,
+            PackageErr.DuplicatePackageId => other matches PackageErr.DuplicatePackageId,
+            PackageErr.DuplicateDependencyAlias => other matches PackageErr.DuplicateDependencyAlias,
+            PackageErr.UnknownPackageId => other matches PackageErr.UnknownPackageId,
+            PackageErr.SelfDependency => other matches PackageErr.SelfDependency,
+            PackageErr.CyclicPackageDependency => other matches PackageErr.CyclicPackageDependency,
+        }
+    }
+}
+
+{- Semantic identity of a package, distinct from per-session resolver IDs. -}
+pub struct PackageId {
+    raw: str,
+}
+
+impl PackageId {
+    pub pure comptime fn new(raw: str) -> !PackageErr PackageId {
+        if raw.as(ComptimeTextBytes).is_empty() {
+            return error PackageErr.EmptyPackageId;
+        }
+        PackageId { raw: raw }
+    }
+
+    pub pure comptime fn as_str(self) -> str {
+        self.raw
+    }
+}
+
+comptime impl ComptimeEq for PackageId {
+    comptime fn eq(self, other: Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+{- Role classification of a package within a Flurry workspace or sysroot. -}
+pub enum PackageKind {
+    binary_app,
+    library_pkg,
+    macro_pkg,
+    pipeline_backend_pkg,
+    builtin_sysroot_pkg,
+}
+
+{- Origin of a package's sources. -}
+pub enum PackageSource {
+    workspace_member(str),
+    local_path(str),
+    sysroot_builtin(Symbol),
+    locked_dependency {
+        locator: str,
+        content_digest: str,
+    },
+}
+
+{- Direct dependency edge from one package to another under a local import alias. -}
+pub struct DependencySpec {
+    alias: str,
+    package_id: PackageId,
+    required_features: List<Symbol>,
+    target_override_mode: ?Symbol,
+}
+
+impl DependencySpec {
+    pub pure comptime fn new(
+        alias: str,
+        package_id: PackageId,
+        .required_features: List<Symbol> = [],
+        .target_override_mode: ?Symbol = null,
+    ) -> !PackageErr DependencySpec {
+        if alias.as(ComptimeTextBytes).is_empty() {
+            return error PackageErr.EmptyDependencyAlias;
+        }
+        DependencySpec {
+            alias: alias,
+            package_id: package_id,
+            required_features: required_features,
+            target_override_mode: target_override_mode,
+        }
+    }
+
+    pub pure comptime fn alias_name(self) -> str {
+        self.alias
+    }
+
+    pub pure comptime fn target_id(self) -> PackageId {
+        self.package_id
+    }
+
+    pub pure comptime fn features(self) -> List<Symbol> {
+        self.required_features
+    }
+
+    pub pure comptime fn override_mode(self) -> ?Symbol {
+        self.target_override_mode
+    }
+}
+
+{- Declarative manifest descriptor for a single package in a build graph. -}
+pub struct PackageManifest {
+    id: PackageId,
+    name: Symbol,
+    version: str,
+    kind: PackageKind,
+    source: PackageSource,
+    root_dir: str,
+    entry_file: str,
+    dependencies: List<DependencySpec>,
+}
+
+impl PackageManifest {
+    pub pure comptime fn new(
+        id: PackageId,
+        name: Symbol,
+        version: str,
+        kind: PackageKind,
+        source: PackageSource,
+        .root_dir: str = ".",
+        .entry_file: str = "src/lib.fl",
+        .dependencies: List<DependencySpec> = [],
+    ) -> PackageManifest {
+        PackageManifest {
+            id: id,
+            name: name,
+            version: version,
+            kind: kind,
+            source: source,
+            root_dir: root_dir,
+            entry_file: entry_file,
+            dependencies: dependencies,
+        }
+    }
+
+    pub comptime fn add_dependency(self, dep: DependencySpec) -> !PackageErr void {
+        if dep.package_id == self.id {
+            return error PackageErr.SelfDependency;
+        }
+        let count = self.dependencies.len();
+        var i: Integer = 0;
+        while i < count {
+            if self.dependencies[i].alias == dep.alias {
+                return error PackageErr.DuplicateDependencyAlias;
+            }
+            i += 1;
+        }
+        self.dependencies.append(dep);
+    }
+
+    pub pure comptime fn validate(self) -> !PackageErr void {
+        if self.id.raw.as(ComptimeTextBytes).is_empty() {
+            return error PackageErr.EmptyPackageId;
+        }
+        let count = self.dependencies.len();
+        var i: Integer = 0;
+        while i < count {
+            let dep = self.dependencies[i];
+            if dep.alias.as(ComptimeTextBytes).is_empty() {
+                return error PackageErr.EmptyDependencyAlias;
+            }
+            if dep.package_id == self.id {
+                return error PackageErr.SelfDependency;
+            }
+            var j: Integer = i + 1;
+            while j < count {
+                if self.dependencies[j].alias == dep.alias {
+                    return error PackageErr.DuplicateDependencyAlias;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    pub pure comptime fn package_id(self) -> PackageId {
+        self.id
+    }
+
+    pub pure comptime fn package_name(self) -> Symbol {
+        self.name
+    }
+
+    pub pure comptime fn package_version(self) -> str {
+        self.version
+    }
+
+    pub pure comptime fn package_kind(self) -> PackageKind {
+        self.kind
+    }
+
+    pub pure comptime fn package_source(self) -> PackageSource {
+        self.source
+    }
+
+    pub pure comptime fn deps(self) -> List<DependencySpec> {
+        self.dependencies
+    }
+}
+
+{- Acyclic declarative package graph rooted at a primary package. -}
+pub struct PackageGraph {
+    root_package: PackageId,
+    packages: List<PackageManifest>,
+}
+
+impl PackageGraph {
+    pub pure comptime fn new(root_package: PackageId) -> PackageGraph {
+        PackageGraph {
+            root_package: root_package,
+            packages: [],
+        }
+    }
+
+    pub pure comptime fn root(self) -> PackageId {
+        self.root_package
+    }
+
+    pub pure comptime fn len(self) -> Integer {
+        self.packages.len()
+    }
+
+    pub pure comptime fn is_empty(self) -> bool {
+        self.packages.len() == 0
+    }
+
+    pub pure comptime fn index_of(self, id: PackageId) -> ?Integer {
+        let count = self.packages.len();
+        var i: Integer = 0;
+        while i < count {
+            if self.packages[i].id == id {
+                return i;
+            }
+            i += 1;
+        }
+        null
+    }
+
+    pub pure comptime fn find_package(self, id: PackageId) -> ?PackageManifest {
+        let idx? = self.index_of(id) else { return null; }
+        self.packages[idx]
+    }
+
+    pub pure comptime fn direct_dependencies(self, id: PackageId) -> List<DependencySpec> {
+        let pkg? = self.find_package(id) else { return []; }
+        pkg.dependencies
+    }
+
+    pub comptime fn add_package(self, manifest: PackageManifest) -> !PackageErr void {
+        manifest.validate()!;
+        self.index_of(manifest.id) match {
+            _? => return error PackageErr.DuplicatePackageId,
+            null => {},
+        }
+        self.packages.append(manifest);
+    }
+
+    {- Compute a deterministic provider-before-requester topological order (Kahn's algorithm). -}
+    pub pure comptime fn topological_order(self) -> !PackageErr List<PackageId> {
+        let n = self.packages.len();
+        var indegree: List<Integer> = [];
+        var emitted: List<bool> = [];
+        var i: Integer = 0;
+        while i < n {
+            let pkg = self.packages[i];
+            pkg.validate()!;
+            let dcount = pkg.dependencies.len();
+            var j: Integer = 0;
+            while j < dcount {
+                let dep_id = pkg.dependencies[j].package_id;
+                let _? = self.index_of(dep_id) else {
+                    return error PackageErr.UnknownPackageId;
+                }
+                j += 1;
+            }
+            indegree.append(dcount);
+            emitted.append(false);
+            i += 1;
+        }
+
+        var order: List<PackageId> = [];
+        var step: Integer = 0;
+        while step < n {
+            var picked: ?Integer = null;
+            var cand: Integer = 0;
+            while cand < n {
+                if not emitted[cand] and indegree[cand] == 0 {
+                    picked = cand;
+                    break;
+                }
+                cand += 1;
+            }
+            let next_idx? = picked else {
+                return error PackageErr.CyclicPackageDependency;
+            }
+            let _ = emitted.replace(next_idx, true);
+            let ready_id = self.packages[next_idx].id;
+            order.append(ready_id);
+
+            -- Decrement indegree of every package that depends on `ready_id`.
+            var k: Integer = 0;
+            while k < n {
+                if not emitted[k] {
+                    let deps = self.packages[k].dependencies;
+                    var d: Integer = 0;
+                    var dec: Integer = 0;
+                    while d < deps.len() {
+                        if deps[d].package_id == ready_id {
+                            dec += 1;
+                        }
+                        d += 1;
+                    }
+                    if dec > 0 {
+                        let _ = indegree.replace(k, indegree[k] - dec);
+                    }
+                }
+                k += 1;
+            }
+            step += 1;
+        }
+        order
+    }
+}

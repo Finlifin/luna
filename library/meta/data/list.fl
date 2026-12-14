@@ -1,15 +1,11 @@
 use builtin.{Integer, Type, bool, void}
 
 use List;
+use bindings.{compiler_list_concat, compiler_list_length}
 use integer.div_trunc;
 use numeric.equality.ComptimeEq;
 use numeric.ordering.ComptimeOrd;
 use ops.ComptimeIndex;
-
-const compiler_list_length: comptime fn(comptime T: Type, List<T>) -> Integer =
-    .list_length'builtin;
-const compiler_list_concat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> =
-    .list_concat'builtin;
 
 
 comptime impl ComptimeIndex<Integer> for List<T> where T {

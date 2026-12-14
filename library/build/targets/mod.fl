@@ -1,0 +1,315 @@
+use builtin.{Integer, Symbol, bool, str}
+use info.target.{Endianness, Target}
+use meta.{ComptimeEq, List, str_concat, symbol_to_str};
+
+{- Execution pipeline class: strictly separates host binaries from device projections. -}
+pub enum PipelineKind {
+    host_native,
+    cuda_device,
+    spirv_shader,
+    wgsl_shader,
+    custom_pipeline(Symbol),
+}
+
+comptime impl ComptimeEq for PipelineKind {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            PipelineKind.host_native => other matches PipelineKind.host_native,
+            PipelineKind.cuda_device => other matches PipelineKind.cuda_device,
+            PipelineKind.spirv_shader => other matches PipelineKind.spirv_shader,
+            PipelineKind.wgsl_shader => other matches PipelineKind.wgsl_shader,
+            PipelineKind.custom_pipeline(a) =>
+                other match {
+                    PipelineKind.custom_pipeline(b) => a == b,
+                    _ => false,
+                },
+        }
+    }
+}
+
+{- Output artifact kind emitted by a target compilation or generation step. -}
+pub enum ArtifactKind {
+    executable,
+    static_lib,
+    shared_lib,
+    object_file,
+    ir_bitcode,
+    ptx_kernel,
+    spirv_module,
+    wgsl_source,
+    generated_source,
+    metadata_bundle,
+}
+
+comptime impl ComptimeEq for ArtifactKind {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            ArtifactKind.executable => other matches ArtifactKind.executable,
+            ArtifactKind.static_lib => other matches ArtifactKind.static_lib,
+            ArtifactKind.shared_lib => other matches ArtifactKind.shared_lib,
+            ArtifactKind.object_file => other matches ArtifactKind.object_file,
+            ArtifactKind.ir_bitcode => other matches ArtifactKind.ir_bitcode,
+            ArtifactKind.ptx_kernel => other matches ArtifactKind.ptx_kernel,
+            ArtifactKind.spirv_module => other matches ArtifactKind.spirv_module,
+            ArtifactKind.wgsl_source => other matches ArtifactKind.wgsl_source,
+            ArtifactKind.generated_source => other matches ArtifactKind.generated_source,
+            ArtifactKind.metadata_bundle => other matches ArtifactKind.metadata_bundle,
+        }
+    }
+}
+
+{- Linking strategy for native host artifacts. -}
+pub enum LinkMode {
+    static_link,
+    dynamic_link,
+}
+
+{- Explicit link inputs and exported symbol configuration for a target. -}
+pub struct LinkConfig {
+    mode: LinkMode,
+    search_paths: List<str>,
+    libraries: List<str>,
+    exported_symbols: List<Symbol>,
+}
+
+impl LinkConfig {
+    pub pure comptime fn default_dynamic() -> LinkConfig {
+        LinkConfig {
+            mode: LinkMode.dynamic_link,
+            search_paths: [],
+            libraries: [],
+            exported_symbols: [],
+        }
+    }
+
+    pub pure comptime fn default_static() -> LinkConfig {
+        LinkConfig {
+            mode: LinkMode.static_link,
+            search_paths: [],
+            libraries: [],
+            exported_symbols: [],
+        }
+    }
+
+    pub comptime fn add_search_path(self, path: str) {
+        self.search_paths.append(path);
+    }
+
+    pub comptime fn add_library(self, library: str) {
+        self.libraries.append(library);
+    }
+
+    pub comptime fn export_symbol(self, sym: Symbol) {
+        self.exported_symbols.append(sym);
+    }
+}
+
+{- Complete normalized target triple and data-layout summary independent of build host. -}
+pub struct TargetTriple {
+    arch: Symbol,
+    vendor: Symbol,
+    os: Symbol,
+    abi: Symbol,
+    endianness: Endianness,
+    pointer_bits: Integer,
+}
+
+impl TargetTriple {
+    pub pure comptime fn new(
+        arch: Symbol,
+        vendor: Symbol,
+        os: Symbol,
+        abi: Symbol,
+        .endianness: Endianness = Endianness.little_endian,
+        .pointer_bits: Integer = 64,
+    ) -> TargetTriple {
+        TargetTriple {
+            arch: arch,
+            vendor: vendor,
+            os: os,
+            abi: abi,
+            endianness: endianness,
+            pointer_bits: pointer_bits,
+        }
+    }
+
+    pub pure comptime fn from_target(t: Target) -> TargetTriple {
+        TargetTriple {
+            arch: t.arch,
+            vendor: t.vendor(),
+            os: t.os,
+            abi: t.abi(),
+            endianness: t.endianness(),
+            pointer_bits: t.pointer_bits,
+        }
+    }
+
+    pub pure comptime fn is_64_bit(self) -> bool {
+        self.pointer_bits == 64
+    }
+
+    pub pure comptime fn is_32_bit(self) -> bool {
+        self.pointer_bits == 32
+    }
+
+    pub pure comptime fn pointer_bytes(self) -> Integer {
+        self.pointer_bits.div_euclid(8)
+    }
+
+    pub pure comptime fn canonical(self) -> str {
+        let base = str_concat(
+            str_concat(symbol_to_str(self.arch), "-"),
+            str_concat(
+                str_concat(symbol_to_str(self.vendor), "-"),
+                symbol_to_str(self.os),
+            ),
+        );
+        if self.abi == .none or self.abi == .darwin or self.abi == .wasi {
+            base
+        } else {
+            str_concat(str_concat(base, "-"), symbol_to_str(self.abi))
+        }
+    }
+}
+
+comptime impl ComptimeEq for TargetTriple {
+    comptime fn eq(self, other: Self) -> bool {
+        self.arch == other.arch
+            and self.vendor == other.vendor
+            and self.os == other.os
+            and self.abi == other.abi
+            and self.endianness == other.endianness
+            and self.pointer_bits == other.pointer_bits
+    }
+}
+
+{- Declarative build target combining pipeline class, triple, features, and link inputs. -}
+pub struct TargetSpec {
+    id: Symbol,
+    pipeline: PipelineKind,
+    triple: TargetTriple,
+    enabled_features: List<Symbol>,
+    disabled_features: List<Symbol>,
+    artifact_kind: ArtifactKind,
+    link_config: LinkConfig,
+    is_default_host: bool,
+}
+
+impl TargetSpec {
+    pub pure comptime fn native_host(
+        id: Symbol,
+        target_info: Target,
+        artifact_kind: ArtifactKind,
+        .link_config: LinkConfig = LinkConfig.default_dynamic(),
+    ) -> TargetSpec {
+        let keys = target_info.features.keys();
+        var enabled: List<Symbol> = [];
+        var disabled: List<Symbol> = [];
+        var i: Integer = 0;
+        while i < keys.len() {
+            let k = keys[i];
+            if target_info.features.is_enabled(k) {
+                enabled.append(k);
+            } else if target_info.features.is_disabled(k) {
+                disabled.append(k);
+            }
+            i += 1;
+        }
+        TargetSpec {
+            id: id,
+            pipeline: PipelineKind.host_native,
+            triple: TargetTriple.from_target(target_info),
+            enabled_features: enabled,
+            disabled_features: disabled,
+            artifact_kind: artifact_kind,
+            link_config: link_config,
+            is_default_host: true,
+        }
+    }
+
+    pub pure comptime fn from_triple(
+        id: Symbol,
+        triple: TargetTriple,
+        artifact_kind: ArtifactKind,
+        .pipeline: PipelineKind = PipelineKind.host_native,
+        .link_config: LinkConfig = LinkConfig.default_dynamic(),
+        .is_default_host: bool = false,
+    ) -> TargetSpec {
+        TargetSpec {
+            id: id,
+            pipeline: pipeline,
+            triple: triple,
+            enabled_features: [],
+            disabled_features: [],
+            artifact_kind: artifact_kind,
+            link_config: link_config,
+            is_default_host: is_default_host,
+        }
+    }
+
+    pub pure comptime fn device_projection(
+        id: Symbol,
+        pipeline: PipelineKind,
+        triple: TargetTriple,
+        artifact_kind: ArtifactKind,
+    ) -> TargetSpec {
+        TargetSpec {
+            id: id,
+            pipeline: pipeline,
+            triple: triple,
+            enabled_features: [],
+            disabled_features: [],
+            artifact_kind: artifact_kind,
+            link_config: LinkConfig.default_static(),
+            is_default_host: false,
+        }
+    }
+
+    pub comptime fn enable_feature(self, feature: Symbol) {
+        if not self.enabled_features.contains(feature) {
+            self.enabled_features.append(feature);
+        }
+        self.disabled_features.index_of(feature) match {
+            idx? => {
+                let _ = self.disabled_features.remove(idx);
+            },
+            null => {},
+        }
+    }
+
+    pub comptime fn disable_feature(self, feature: Symbol) {
+        if not self.disabled_features.contains(feature) {
+            self.disabled_features.append(feature);
+        }
+        self.enabled_features.index_of(feature) match {
+            idx? => {
+                let _ = self.enabled_features.remove(idx);
+            },
+            null => {},
+        }
+    }
+
+    pub pure comptime fn has_feature(self, feature: Symbol) -> bool {
+        self.enabled_features.contains(feature)
+    }
+
+    pub pure comptime fn is_feature_disabled(self, feature: Symbol) -> bool {
+        self.disabled_features.contains(feature)
+    }
+
+    pub pure comptime fn is_device(self) -> bool {
+        not (self.pipeline matches PipelineKind.host_native)
+    }
+
+    pub pure comptime fn target_id(self) -> Symbol {
+        self.id
+    }
+
+    pub pure comptime fn target_triple(self) -> TargetTriple {
+        self.triple
+    }
+
+    pub pure comptime fn output_kind(self) -> ArtifactKind {
+        self.artifact_kind
+    }
+}

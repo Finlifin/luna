@@ -14,7 +14,7 @@ use protocols.resources.{Clone, Copy, Drop}
 use protocols.traits.Default;
 use types.tuple.Tuple;
 
-pub const Array: pure comptime fn<T: Type, N: usize> -> Type = .Array'builtin;
+pub use primitives.Array;
 
 pub comptime fn check_array_split_lengths(total: usize, left: usize, right: usize) -> bool {
     if left > total or (total - left) != right {

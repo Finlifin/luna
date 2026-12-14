@@ -1,6 +1,6 @@
-use meta;
-use primitives.{Any, Symbol, Type};
-use protocols.traits.Default;
+use builtin.{Any, Default, Symbol, Type};
+use reflection.structure.struct_field_names;
+use structs as structs;
 
 ^attrs.derivation.default
 pub derive fn by_fields for Default
@@ -9,15 +9,15 @@ where
 {
     fn default() -> Self {
         const code: < |- Any > = do {
-            const names = meta.reflection.struct_field_names(Self);
+            const names = struct_field_names(Self);
             var acc: < |- Any > = '( () );
             inline for i in 0..names.len() {
                 const sym: Symbol = names[i];
                 inline if Type.predicates.has_field(Self, sym) {
-                    const fty = meta.structs.FieldType(Self, sym);
+                    const fty = structs.FieldType(Self, sym);
                     let prev: < |- Any > = acc;
                     acc = '(
-                        meta.structs.tuple_append(
+                        structs.tuple_append(
                             ~<prev>,
                             fty.as(Default).default(),
                         )
@@ -25,7 +25,7 @@ where
                 }
             }
             let final_acc: < |- Any > = acc;
-            '( meta.structs.construct_struct(Self, ~<final_acc>) )
+            '( structs.construct_struct(Self, ~<final_acc>) )
         };
         ~<code>
     }

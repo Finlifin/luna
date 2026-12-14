@@ -1,2 +1,5 @@
 {- Compiler data domains; independent of collection operations and their protocols. -}
+use builtin.Type;
+
 pub typealias Object = .Object'builtin;
+pub const List: pure comptime fn<T: Type> -> Type = .List'builtin;

@@ -1,6 +1,21 @@
 use bindings.Object;
-use builtin.{Integer, Symbol, bool}
-use meta.List;
+use builtin.{Integer, Symbol, bool, str}
+use meta.{ComptimeEq, List, str_concat, symbol_to_str};
+
+{- Byte order reported for a compilation target. -}
+pub enum Endianness {
+    little_endian,
+    big_endian,
+}
+
+comptime impl ComptimeEq for Endianness {
+    comptime fn eq(self, other: Self) -> bool {
+        self match {
+            Endianness.little_endian => other matches Endianness.little_endian,
+            Endianness.big_endian => other matches Endianness.big_endian,
+        }
+    }
+}
 
 {-
     An immutable snapshot of the source package's host pipeline target. These
@@ -65,6 +80,89 @@ impl Target {
 
     pub pure comptime fn has_feature(self, name: Symbol) -> bool {
         self.features.is_enabled(name)
+    }
+
+    {- Derive target byte order from the target architecture and explicit endianness features. -}
+    pub pure comptime fn endianness(self) -> Endianness {
+        if self.features.is_enabled(.big_endian) {
+            return Endianness.big_endian;
+        }
+        if self.features.is_enabled(.little_endian) {
+            return Endianness.little_endian;
+        }
+        if self.arch == .mips
+            or self.arch == .mips64
+            or self.arch == .powerpc
+            or self.arch == .powerpc64
+            or self.arch == .s390x
+            or self.arch == .sparc
+            or self.arch == .sparc64
+            or self.arch == .m68k
+        {
+            Endianness.big_endian
+        } else {
+            Endianness.little_endian
+        }
+    }
+
+    pub pure comptime fn is_little_endian(self) -> bool {
+        self.endianness() matches Endianness.little_endian
+    }
+
+    pub pure comptime fn is_big_endian(self) -> bool {
+        self.endianness() matches Endianness.big_endian
+    }
+
+    {- Derive the canonical vendor component for this target snapshot. -}
+    pub pure comptime fn vendor(self) -> Symbol {
+        if self.os == .macos or self.os == .ios or self.os == .tvos or self.os == .watchos {
+            .apple
+        } else if self.os == .windows {
+            .pc
+        } else {
+            .unknown
+        }
+    }
+
+    {- Derive the canonical ABI component for this target snapshot. -}
+    pub pure comptime fn abi(self) -> Symbol {
+        if self.features.is_enabled(.musl) {
+            return .musl;
+        }
+        if self.features.is_enabled(.gnu) {
+            return .gnu;
+        }
+        if self.features.is_enabled(.msvc) {
+            return .msvc;
+        }
+        if self.os == .linux {
+            .gnu
+        } else if self.os == .windows {
+            .msvc
+        } else if self.os == .macos or self.os == .ios {
+            .darwin
+        } else if self.os == .wasi {
+            .wasi
+        } else {
+            .none
+        }
+    }
+
+    {- Format the normalized `<arch>-<vendor>-<os>(-<abi>)` target triple. -}
+    pub pure comptime fn triple(self) -> str {
+        let base = str_concat(
+            str_concat(symbol_to_str(self.arch), "-"),
+            str_concat(
+                str_concat(symbol_to_str(self.vendor()), "-"),
+                symbol_to_str(self.os),
+            ),
+        );
+        let env = self.abi();
+        if env == .none or env == .darwin or env == .wasi {
+            base
+        } else {
+            str_concat(str_concat(base, "-"), symbol_to_str(env))
+        }
     }
 }
 

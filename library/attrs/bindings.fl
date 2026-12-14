@@ -1,3 +1,11 @@
-{- Compiler-facing attribute domains; constructors use these named bindings. -}
-pub use builtin.{Symbol, Type, bool, str, usize}
-pub use meta.Object;
+{-
+    Compiler-facing attribute domains; constructors use these named bindings.
+    Bound directly in `attrs`'s centralized binding layer so `attrs` forms the
+    zero-dependency root of the strictly acyclic sysroot DAG.
+-}
+pub typealias Object = .Object'builtin;
+pub typealias Symbol = .Symbol'builtin;
+pub typealias Type = .Type'builtin;
+pub typealias bool = .bool'builtin;
+pub typealias str = .str'builtin;
+pub typealias usize = .usize'builtin;

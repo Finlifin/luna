@@ -104,3 +104,12 @@ impl ItemHandle {
         self.raw_span
     }
 }
+
+{- Format a `Visibility` modifier as a Flurry declaration prefix (`"pub "`, `"private "`, or `""`). -}
+pub pure comptime fn visibility_prefix(vis: Visibility) -> str {
+    vis match {
+        .public => "pub ",
+        .package => "",
+        .module_private => "private ",
+    }
+}

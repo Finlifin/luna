@@ -1,7 +1,7 @@
 use builtin.{Type, bool}
 
 {- Keep the compiler-bound normal-form head at the public meta.List path. -}
-pub const List: pure comptime fn<T: Type> -> Type = .List'builtin;
+pub use types.bindings.List;
 
 {- Comptime data, arithmetic, reflection, AST tokens, and checked definition builders. -}
 use code.{combinators as code_combinators, types as code_types};

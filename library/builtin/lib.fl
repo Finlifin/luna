@@ -248,30 +248,11 @@ pub mod deriving {
     pub mod bitvec_util {
         pub use ..deriving_impl.bitvec_util.by_bitvec;
     }
-    pub mod clone {
-        pub use ..deriving_impl.clone.by_fields;
-    }
     pub mod copy {
         pub use ..deriving_impl.copy.by_fields;
     }
-    pub mod debug {
-        pub use ..deriving_impl.debug.by_fields;
-    }
-    pub mod defaults {
-        pub use ..deriving_impl.defaults.by_fields;
-    }
-    pub mod eq {
-        pub use ..deriving_impl.eq.by_fields;
-    }
-    pub mod hash {
-        pub use ..deriving_impl.hash.by_fields;
-    }
     pub mod option_case {
         pub use ..deriving_impl.option_case.all_zero_null;
-    }
-
-    pub mod ord {
-        pub use ..deriving_impl.ord.by_fields;
     }
 }
 pub use error_result_ops.{ErrorResultOps, ErrorResultUnwrap};

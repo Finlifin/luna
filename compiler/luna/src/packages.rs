@@ -61,21 +61,25 @@ pub(crate) fn discover_sources_excluding(
     Ok((files, directories))
 }
 
-/// Enforce the layered sysroot dependency DAG instead of an all-to-all $K_6$ graph:
-/// `{builtin, meta, attrs}` core SCC <- `build` <- `std` <- `verification`.
+/// Enforce the strictly acyclic layered sysroot dependency DAG:
+/// `attrs` <- `builtin` <- `meta` <- `build` <- `std` <- `verification`.
 ///
-/// Non-sysroot (user/ecosystem) packages may depend on any sysroot package.
+/// Each sysroot package may only depend on strictly lower layers, eliminating
+/// the historical `{builtin, meta, attrs}` circular SCC. Non-sysroot
+/// (user/ecosystem) packages may depend on any sysroot package.
 pub(crate) fn sysroot_package_may_depend_on(requester_name: &str, provider_name: &str) -> bool {
     if requester_name == provider_name {
         return false;
     }
     match requester_name {
-        "builtin" | "meta" | "attrs" => matches!(provider_name, "builtin" | "meta" | "attrs"),
-        "build" => matches!(provider_name, "builtin" | "meta" | "attrs"),
-        "std" => matches!(provider_name, "builtin" | "meta" | "attrs" | "build"),
+        "attrs" => false,
+        "builtin" => matches!(provider_name, "attrs"),
+        "meta" => matches!(provider_name, "attrs" | "builtin"),
+        "build" => matches!(provider_name, "attrs" | "builtin" | "meta"),
+        "std" => matches!(provider_name, "attrs" | "builtin" | "meta" | "build"),
         "verification" => matches!(
             provider_name,
-            "builtin" | "meta" | "attrs" | "build" | "std"
+            "attrs" | "builtin" | "meta" | "build" | "std"
         ),
         _ => true,
     }
@@ -86,17 +90,28 @@ mod tests {
     use super::sysroot_package_may_depend_on;
 
     #[test]
-    fn sysroot_dag_restricts_k6_to_layered_topology() {
-        for req in ["builtin", "meta", "attrs"] {
-            for prov in ["builtin", "meta", "attrs"] {
-                assert_eq!(sysroot_package_may_depend_on(req, prov), req != prov);
-            }
-            for disallowed in ["build", "std", "verification"] {
-                assert!(!sysroot_package_may_depend_on(req, disallowed));
+    fn sysroot_dag_is_strictly_acyclic_layered_topology() {
+        let layers = ["attrs", "builtin", "meta", "build", "std", "verification"];
+        for (req_idx, req) in layers.iter().enumerate() {
+            for (prov_idx, prov) in layers.iter().enumerate() {
+                assert_eq!(
+                    sysroot_package_may_depend_on(req, prov),
+                    prov_idx < req_idx,
+                    "expected {req} -> {prov} allowed={}",
+                    prov_idx < req_idx
+                );
+                // Strictly antisymmetric: no 2-cycle is ever permitted.
+                if sysroot_package_may_depend_on(req, prov) {
+                    assert!(
+                        !sysroot_package_may_depend_on(prov, req),
+                        "cycle detected between {req} and {prov}"
+                    );
+                }
             }
         }
-        assert!(sysroot_package_may_depend_on("std", "builtin"));
-        assert!(sysroot_package_may_depend_on("std", "build"));
-        assert!(!sysroot_package_may_depend_on("std", "verification"));
+        // Non-sysroot packages may depend on any sysroot package.
+        for prov in layers {
+            assert!(sysroot_package_may_depend_on("app", prov));
+        }
     }
 }

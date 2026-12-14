@@ -1,13 +1,23 @@
 use List;
-use builtin.{Symbol, Type, void}
-use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, ItemHandle, is_reserved_name}
+use bindings;
+use builtin.{Symbol, Type, str, void}
+use definitions.common.{
+    AttributeSpec,
+    BuildErr,
+    ClauseSpec,
+    ItemHandle,
+    is_reserved_name,
+    visibility_prefix,
+}
 use reflection.structure.Visibility;
+use text.bindings.concat as str_concat;
 
 {-
     Transactional draft builder for transparent type aliases (`WL-05-18`).
     `EvalType()` resolves concrete non-generic alias targets directly without
-    unfolding opaque normal-form heads; `publish()` validates and reserves
-    item-level publication once compiler item-publisher hooks are wired.
+    unfolding opaque normal-form heads; `to_source()` renders the declaration
+    source; `publish()` validates and reports `UnsupportedDeclaration` while
+    standalone item-level alias publication hooks remain unwired in the VM.
 -}
 pub struct TypeAliasBuilder {
     name: Symbol,
@@ -26,6 +36,26 @@ impl TypeAliasBuilder {
             attributes: [],
             target: null,
         }
+    }
+
+    pub pure comptime fn name(self) -> Symbol {
+        self.name
+    }
+
+    pub pure comptime fn visibility(self) -> Visibility {
+        self.visibility
+    }
+
+    pub pure comptime fn TargetType(self) -> ?Type {
+        self.target
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeSpec> {
+        self.attributes
+    }
+
+    pub pure comptime fn clauses(self) -> List<ClauseSpec> {
+        self.clauses
     }
 
     pub comptime fn set_visibility(self, vis: Visibility) {
@@ -67,9 +97,20 @@ impl TypeAliasBuilder {
         }
     }
 
+    {- Render a validated `typealias` declaration as canonical Flurry source. -}
+    pub pure comptime fn to_source(self) -> !BuildErr str {
+        let target_ty = self.EvalType()!;
+        var out = visibility_prefix(self.visibility);
+        out = str_concat(out, "typealias ");
+        out = str_concat(out, bindings.symbol_to_str(self.name));
+        out = str_concat(out, " = ");
+        out = str_concat(out, bindings.type_name(target_ty));
+        str_concat(out, ";")
+    }
+
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
         self.validate()!;
-        -- Compiler item-level typealias publication hook is not yet wired.
-        error BuildErr.UnresolvedClause
+        -- Compiler item-level typealias publication hook is not yet wired in the VM.
+        error BuildErr.UnsupportedDeclaration
     }
 }

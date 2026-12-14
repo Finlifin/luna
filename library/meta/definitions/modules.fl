@@ -1,7 +1,16 @@
 use List;
-use builtin.{Symbol, void}
-use definitions.common.{AttributeSpec, BuildErr, ItemHandle, is_reserved_name}
+use bindings;
+use builtin.{Integer, Symbol, str, void}
+use definitions.common.{
+    AttributeSpec,
+    BuildErr,
+    ItemHandle,
+    has_duplicate_paths,
+    is_reserved_name,
+    visibility_prefix,
+}
 use reflection.structure.Visibility;
+use text.bindings.concat as str_concat;
 
 {-
     Transactional draft builder for module declarations (`WL-05-19`).
@@ -29,6 +38,30 @@ impl ModuleBuilder {
         self.name
     }
 
+    pub pure comptime fn visibility(self) -> Visibility {
+        self.visibility
+    }
+
+    pub pure comptime fn attributes(self) -> List<AttributeSpec> {
+        self.attributes
+    }
+
+    pub pure comptime fn items(self) -> List<ItemHandle> {
+        self.items
+    }
+
+    pub pure comptime fn submodules(self) -> List<ItemHandle> {
+        self.submodules
+    }
+
+    pub pure comptime fn item_count(self) -> Integer {
+        self.items.len()
+    }
+
+    pub pure comptime fn submodule_count(self) -> Integer {
+        self.submodules.len()
+    }
+
     pub comptime fn set_visibility(self, vis: Visibility) {
         self.visibility = vis;
     }
@@ -49,11 +82,59 @@ impl ModuleBuilder {
         if is_reserved_name(self.name) {
             return error BuildErr.ReservedName;
         }
+        var item_paths: List<List<Symbol>> = [];
+        var i: Integer = 0;
+        while i < self.items.len() {
+            let p = self.items[i].full_path();
+            if p.len() == 0 {
+                return error BuildErr.ReservedName;
+            }
+            item_paths.append(p);
+            i += 1;
+        }
+        if has_duplicate_paths(item_paths) {
+            return error BuildErr.DuplicateField;
+        }
+        var sub_paths: List<List<Symbol>> = [];
+        var j: Integer = 0;
+        while j < self.submodules.len() {
+            let p = self.submodules[j].full_path();
+            if p.len() == 0 {
+                return error BuildErr.ReservedName;
+            }
+            sub_paths.append(p);
+            j += 1;
+        }
+        if has_duplicate_paths(sub_paths) {
+            return error BuildErr.DuplicateField;
+        }
+    }
+
+    {- Render a validated `mod` declaration with submodule declarations as Flurry source. -}
+    pub pure comptime fn to_source(self) -> !BuildErr str {
+        self.validate()!;
+        var out = visibility_prefix(self.visibility);
+        out = str_concat(out, "mod ");
+        out = str_concat(out, bindings.symbol_to_str(self.name));
+        out = str_concat(out, " {\n");
+        var j: Integer = 0;
+        while j < self.submodules.len() {
+            let sub = self.submodules[j];
+            let path = sub.full_path();
+            let last_name = path[path.len() - 1];
+            out = str_concat(out, "    ");
+            out = str_concat(out, visibility_prefix(sub.visibility()));
+            out = str_concat(out, "mod ");
+            out = str_concat(out, bindings.symbol_to_str(last_name));
+            out = str_concat(out, ";\n");
+            j += 1;
+        }
+        str_concat(out, "}")
     }
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
         self.validate()!;
-        -- Compiler item-level module publication hook is not yet wired.
-        error BuildErr.InvalidVisibility
+        -- Compiler item-level module publication hook is not yet wired in the VM.
+        error BuildErr.UnsupportedDeclaration
     }
 }

@@ -5,7 +5,7 @@ use primitives.{MemoryView, Type};
 use protocols.memory.spec_ptr_cast;
 use protocols.resources.{Clone, Copy}
 
-pub const ManuallyDropStorage: pure comptime fn<T: Type> -> Type = .ManuallyDropStorage'builtin;
+pub use primitives.ManuallyDropStorage;
 
 {-
     Wrapper inhibiting automatic compiler `Drop` for a valid initialized `T`.
