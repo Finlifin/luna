@@ -3193,7 +3193,17 @@ impl EvidenceSlot {
 
 /// Extract the canonically sorted, deduplicated list of `Direct` / `DirectPassing`
 /// evidence slots required by `effect_row` for the Evidence Passing ABI.
+///
+/// When `effect_row` contains any `Capturing` or `Async` operation, the callable
+/// receives the Zero-TLS `exec_ctx` parameter and resolves all evidence dynamically
+/// through `exec_ctx->ev_head` (so handlers re-installed across continuation
+/// suspend/resume are always observed). Passing static hidden evidence slots
+/// alongside `exec_ctx` would be unused on the callee side and force redundant
+/// `flurry_ev_lookup` traversals at every call site.
 pub fn collect_evidence_slots(fcu: &Fcu, effect_row: TermId) -> Vec<EvidenceSlot> {
+    if effect_row_needs_exec_ctx(fcu, effect_row) {
+        return Vec::new();
+    }
     let mut slots = Vec::new();
     for op in effect_operations(fcu, effect_row) {
         let abi = effect_decl_abi(fcu, op.decl);
