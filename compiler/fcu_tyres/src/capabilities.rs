@@ -196,6 +196,42 @@ pub enum CapabilityOutcome {
     BudgetExhausted,
 }
 
+/// A signature may spell a projection as Self.'member before resolution.
+/// Match it to the declaring trait's own associated type, preserving the
+/// runtime environment and never equating projections from other traits.
+fn same_self_projection(pt: &PerThread<'_>, left: TypeRef, right: TypeRef) -> bool {
+    if left.env != right.env {
+        return false;
+    }
+    let pool = &pt.fcu.pool;
+    let (assoc, field_ty) = match (pool.view(left.core), pool.view(right.core)) {
+        (a @ TermData::AssociatedType { .. }, f @ TermData::FieldType { .. })
+        | (f @ TermData::FieldType { .. }, a @ TermData::AssociatedType { .. }) => (a, f),
+        _ => return false,
+    };
+    let TermData::AssociatedType {
+        interface,
+        member,
+        subject,
+        args,
+    } = assoc
+    else {
+        return false;
+    };
+    let TermData::FieldType {
+        subject: base,
+        field,
+    } = field_ty
+    else {
+        return false;
+    };
+    args.is_empty()
+        && subject == base
+        && matches!(pool.view(base), TermData::Rigid { decl, .. } if decl == interface)
+        && matches!(pool.view(field), TermData::ValSymbol(name)
+            if pt.fcu.decls.meta(member).is_some_and(|m| m.parent.get() == Some(interface) && m.name == name))
+}
+
 /// Discharge a [`TraitGoal`] using lexical assumptions, `dyn Trait` reflexivity, PTC premises,
 /// and `Fcu::impl_index` selection (recursively discharging the selected impl's `requires` clauses).
 pub fn discharge_trait_goal<E: UnitExecutor>(
@@ -239,6 +275,7 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
             && assumed.phase == goal.phase
         {
             let subj_eq = assumed.subject == goal.subject
+                || same_self_projection(pt, assumed.subject, goal.subject)
                 || matches!(
                     ptc.prove_type_eq(assumed.subject, goal.subject, budget),
                     PtcDecision::Valid

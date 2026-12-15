@@ -913,3 +913,48 @@ pub fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn issue_0346_qualified_calls_require_receiver_evidence() {
+    let defs = r#"
+struct Record { n: i32, }
+trait Read { fn read(self) -> i32 { 42i32 } }
+trait Number { fn number() -> i32 { 42i32 } }
+trait Label where T: Type { fn label(self) -> i32 { 1i32 } }
+impl Label<i32> for Record {}
+"#;
+    for (tag, body) in [
+        ("nominal", "x.as(Read).read()"),
+        ("different_args", "x.as(Label<bool>).label()"),
+        ("primitive", "1i32.as(Read).read()"),
+        ("tuple", "(1i32, true).as(Read).read()"),
+        ("associated", "Record.as(Number).number()"),
+        ("primitive_associated", "i32.as(Number).number()"),
+    ] {
+        let src = format!("{defs} pub fn bad(x: Record) -> i32 {{ {body} }}");
+        assert_check_rejects(tag, &src, &["E2237"]);
+    }
+}
+
+#[test]
+fn issue_0346_qualified_calls_accept_defaults_and_lexical_bounds() {
+    build_and_run_zero(
+        "qualified_evidence",
+        r#"
+struct Record { n: i32, }
+trait Read { fn read(self) -> i32 { 20i32 } }
+trait Number { fn number() -> i32 { 22i32 } }
+impl Read for Record {}
+impl Number for Record {}
+fn total(x: T) -> i32
+where T, requires T :- Read, requires T :- Number
+{
+    x.as(Read).read() + T.as(Number).number()
+}
+pub fn main() -> i32 {
+    let x = Record { n: 1i32 };
+    if total(x) == 42i32 { 0i32 } else { 1i32 }
+}
+"#,
+    );
+}

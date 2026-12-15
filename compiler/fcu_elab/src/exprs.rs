@@ -10982,11 +10982,11 @@ fn elaborate_call_expr(
                         } else {
                             QueryPhase::Runtime
                         };
+                        let caps = build_lexical_capability_env(exec, elab, phase);
                         let qctx = ImplQueryContext::new(
                             &elab.local_impl_overlay,
                             &elab.mounted_named_impls,
                         );
-                        let caps = CapabilityEnv::new();
                         let mut world = FcuPtcWorld::new(elab.pt.fcu);
                         let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
                         let mut budget = TyBudget::default();
@@ -11090,28 +11090,16 @@ fn elaborate_call_expr(
                             );
                             return Err(ElabError::Failed(diag));
                         }
-                        if matches!(sel, ImplSelection::NotFound)
-                            && matches!(
-                                elab.pool().view(subj_ty),
-                                TermData::Closure { .. } | TermData::ContextualClosure { .. }
-                            )
-                        {
-                            let tr_name = elab
-                                .pt
-                                .fcu
-                                .decls
-                                .meta(trait_decl)
-                                .map(|m| elab.pool().sym_str(m.name).to_string())
-                                .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
-                            let subj_str = elab.format_term(subj_ty);
-                            let diag = elab.emit_error(
+                        if !matches!(sel, ImplSelection::Selected(_)) {
+                            require_qualified_trait(
+                                exec,
+                                elab,
+                                TypeRef::from_closed(subj_ty),
+                                trait_decl,
+                                &trait_args_vec,
+                                phase,
                                 span,
-                                Some(2237),
-                                format!(
-                                    "closure type `{subj_str}` does not implement trait `{tr_name}` (user implementations cannot target closure subjects)"
-                                ),
-                            );
-                            return Err(ElabError::Failed(diag));
+                            )?;
                         }
                         let mut selected_subst_args: Option<SmallVec<[TermId; 8]>> = None;
                         if let ImplSelection::Selected(ref s) = sel
@@ -12488,7 +12476,7 @@ fn elaborate_call_expr(
                             }
                             _ => {}
                         }
-                        if target_method.is_some() {
+                        if selected_any_impl {
                             break;
                         }
                         match elab.pool().view(search_ty) {
@@ -12499,73 +12487,27 @@ fn elaborate_call_expr(
                         }
                     }
                     if target_method.is_none() {
-                        // Verify the receiver actually satisfies `trait_decl` (via lexical `where`
-                        // capability, `dyn Trait`, or global impl) before falling back to trait def!
-                        let subj_for_check = search_ty;
-                        let is_self_dyn = matches!(
-                            elab.pool().view(subj_for_check),
-                            TermData::TraitObject { interface, .. } if interface == trait_decl
-                        ) || matches!(
-                            elab.pool().view(subj_for_check),
-                            TermData::Rigid { decl, .. } if decl == trait_decl
-                        );
-                        if !elab.undo.in_speculative_probe()
-                            && !selected_any_impl
-                            && !is_self_dyn
-                            && subj_for_check != TermId::ANY_TYPE
-                            && matches!(
-                                elab.pool().view(subj_for_check),
-                                TermData::Rigid { .. }
-                                    | TermData::Bound { .. }
-                                    | TermData::Closure { .. }
-                                    | TermData::ContextualClosure { .. }
-                            )
-                        {
+                        if !selected_any_impl {
                             let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
                                 QueryPhase::Comptime
                             } else {
                                 QueryPhase::Runtime
                             };
-                            let qctx = ImplQueryContext::new(
-                                &elab.local_impl_overlay,
-                                &elab.mounted_named_impls,
+                            let subject = compact_projected_type_ref(
+                                elab.pool(),
+                                elab.tid(),
+                                search_ty,
+                                inner_ty.env,
                             );
-                            let mut world = FcuPtcWorld::new(elab.pt.fcu);
-                            let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
-                            let mut budget = TyBudget::default();
-                            let goal = fcu_tyres::TraitGoal::new(
-                                TypeRef::from_closed(subj_for_check),
+                            require_qualified_trait(
+                                exec,
+                                elab,
+                                subject,
                                 trait_decl,
-                                trait_args_vec.clone(),
+                                &trait_args_vec,
                                 phase,
-                            );
-                            let outcome = fcu_tyres::discharge_trait_goal(
-                                elab.pt,
-                                Some(exec),
-                                &qctx,
-                                &elab.capabilities,
-                                &goal,
-                                &mut adapter,
-                                &mut budget,
-                            );
-                            if matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
-                                let subj_str = elab.format_term(subj_for_check);
-                                let trait_name = elab
-                                    .pt
-                                    .fcu
-                                    .decls
-                                    .meta(trait_decl)
-                                    .map(|m| elab.pool().sym_str(m.name).to_string())
-                                    .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
-                                let diag = elab.emit_error(
-                                    span,
-                                    Some(2237),
-                                    format!(
-                                        "trait bound not satisfied: `{subj_str}` does not implement `{trait_name}`"
-                                    ),
-                                );
-                                return Err(ElabError::Failed(diag));
-                            }
+                                span,
+                            )?;
                         }
                         target_method = find_member_in_trait_hierarchy(
                             exec, elab.pt, trait_decl, method_sym, 0,
@@ -29887,6 +29829,68 @@ pub(crate) fn find_trait_method_for_receiver(
         }
     }
     None
+}
+
+/// Qualification fixes the interface but does not supply an implementation.
+/// A trait declaration may stand in for a method only with receiver evidence.
+fn require_qualified_trait(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    args: &[TermId],
+    phase: QueryPhase,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    if elab.undo.in_speculative_probe() || subject.core == TermId::ANY_TYPE {
+        return Ok(());
+    }
+    // A symbolic inline body is re-elaborated when its comptime inputs
+    // become available. Its computed receiver has no concrete subject yet.
+    if elab.in_symbolic_inline_fallback
+        && matches!(
+            elab.pool().view(subject.core),
+            TermData::ComptimeCall { .. }
+        )
+    {
+        return Ok(());
+    }
+    let caps = build_lexical_capability_env(exec, elab, phase);
+    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let mut world = FcuPtcWorld::new(elab.pt.fcu);
+    let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+    let goal = fcu_tyres::TraitGoal::new(subject, trait_decl, SmallVec::from_slice(args), phase);
+    let outcome = fcu_tyres::discharge_trait_goal(
+        elab.pt,
+        Some(exec),
+        &qctx,
+        &caps,
+        &goal,
+        &mut adapter,
+        &mut TyBudget::default(),
+    );
+    use fcu_tyres::CapabilityOutcome;
+    let reason = match outcome {
+        CapabilityOutcome::Satisfied(_) => return Ok(()),
+        CapabilityOutcome::Unsatisfied => "trait bound not satisfied",
+        CapabilityOutcome::Ambiguous { .. } => "ambiguous trait implementation",
+        CapabilityOutcome::Pending(_) => "unresolved trait obligation",
+        CapabilityOutcome::Cycle => "cyclic trait obligation",
+        CapabilityOutcome::BudgetExhausted => "trait resolution budget exhausted",
+    };
+    let receiver = elab.format_term(subject.core);
+    let name = elab
+        .pt
+        .fcu
+        .decls
+        .meta(trait_decl)
+        .map(|m| elab.pool().sym_str(m.name).to_string())
+        .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
+    Err(ElabError::Failed(elab.emit_error(
+        span,
+        Some(2237),
+        format!("{reason}: cannot establish `{receiver} :- {name}`"),
+    )))
 }
 
 /// Resolve a method `method_sym` exclusively through implementations (or lexical capability
