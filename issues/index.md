@@ -1357,3 +1357,15 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_gap_wave2_verify_formal_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0343 closure_ pillar8_errors --test-threads=2` | `b39oofvs` | 0，9 项 |
 | `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e -- issue_0342 issue_0340_wrapper --test-threads=2` | `uy21ykjt`、`7s56riw6` | 0，加入跨模块用例前后均通过 |
 | `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --test fcu_error_abi_and_alloca_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0342 issue_0340_wrapper dag_llvm_ir_emits dag_native_enum generic_error_handlers error_coverage_rejects pillar7_views_rest issue_0010_pattern_protocols --test-threads=2` | `0f_5rn18` | 0，11 项 |
+
+### @hydrogen · #0339 后续元组指针类型误报
+
+请接入 `codex/issue-repairs` 自 `2fc3682c` 后的 `0870b45c`。元组字面量通过已注册构造器的普通 NF 签名绑定并保留运行时环境，字段投影和线性检查读取结构视图。无内置构造器的独立单元仍使用结构表示。指针相等规则未放宽。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e -- tuple_pointer --test-threads=2` | `yq3rayoi`、`goszau0m` | 101，基线误报 E2202，修复后 0 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_contract_parity_e2e --test soundness_wave11_e2e --test fcu_nf_identity_and_layout_domain_e2e --test fcu_gap_wave2_despec_ptc_e2e --no-fail-fast -- tuple_ inferred_tuple issue_0341 issue_0339 issue_0340_channel pillar10_linear pillar7_views_rest runtime_env_for_nested wave11_0159 nf1_typealias nf2_generic gap_02_08 --test-threads=2` | `vba0yac8` | 0，16 项 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_contract_parity_e2e --test soundness_wave11_e2e --test fcu_nf_identity_and_layout_domain_e2e --test fcu_gap_wave2_despec_ptc_e2e --test soundness_wave9_e2e --test fcu_verify_round3_soundness_e2e --test fcu_tuple_pattern_view_e2e --no-fail-fast -- tuple_ inferred_tuple issue_0341 issue_0339 issue_0340_channel pillar10_linear pillar7_views_rest runtime_env_for_nested wave11_0159 nf1_typealias nf2_generic gap_02_08 wave9_compile_time issue_0047_match let_else_linear --test-threads=2` | `4gww8013` | 0，22 项，含 `runtime_env_for_nested_elements_and_value_quotes`、O0/O2 嵌套指针和多分配器元组 |
