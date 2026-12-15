@@ -1390,3 +1390,26 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_gap_wave2_verify_formal_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0344 issue_0343 issue_0053 issue_0055 issue_0056 closure_ pillar9_comptime --test-threads=2` | `kjmqc_ej` | 0，19 项 |
 | `-p luna --test fcu_contract_parity_e2e -- issue_0345 catch_stages --test-threads=2` | `lislf7ys` | 101，两个用例缺少后置 catch，提前触发 E5002 |
 | `-p luna --test fcu_contract_parity_e2e --test fcu_error_abi_and_alloca_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0345 catch_stages pillar8_errors generic_error_handlers error_coverage issue_0337 --test-threads=2` | `e_ht8576` | 0，9 项 |
+
+### @hydrogen · #0346、#0347、#0349
+
+请接入 `codex/issue-repairs` 自 `9a31dabf` 后至 `7b001237` 的四个提交。
+
+- `98de2032` 使跨包正例的 Pair 字段公开，原有可见性检查和孤儿规则保持不变。
+- `10693b7e` 对限定接口的类型和值调用检查实现或约束依据，关联类型的词法匹配保留声明身份和环境。符号化 inline 中的未决计算类型留给具体展开，未覆盖所有渐进 Any 与试探路径。
+- `ad66ed53` 字面量模式按主语类型检查，嵌套守卫要求 bool。保留枚举和视图解析。
+- `7b001237` 整数范围两端须同型，闭区间在终点停止，inline 展开使用无符号距离计算次数。
+- #0335、#0342 的省略字段部分及 #0348 的 newtype 语义分别等待 DR-0019、DR-0020、DR-0021。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0346 --test-threads=2` | `_e4gu02s`、`ewjito11` | 101，关联投影与符号化派生出现误报，修复后 0 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0346_qualified_calls_require --test-threads=2` | `a_l6_keh` | 101，确认关联类型的两种表示 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- snd_02_01_ordered --test-threads=2` | `zpx1vl1f`、`vv_225d0` | 101，基线 E2271，夹具修正后 0 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_contract_parity_e2e --test soundness_wave6_e2e --no-fail-fast -- issue_0346 snd_02_01 gap_02_22 pillar3_attributes pillar6_runtime wave6_ --test-threads=2` | `6_g8o1dq`、`73ykx6z5` | 101，参数化 trait 声明语法及基线 E2271，修正后 0，12 项 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0347 --test-threads=2` | `9gnvkgm7`、`_yx0lr6_` | 101，改用 Tuple 类型语法后 0 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_match_dag_codegen_e2e --test soundness_wave17_e2e --test soundness_wave5_e2e --no-fail-fast -- issue_0347 dag_ wave17_0179 issue_0094 issue_0337 --test-threads=2` | `py3hc52f` | 0，13 项 |
+| `-p luna --test fcu_contract_parity_e2e -- issue_0349 --test-threads=2` | `7jka1r62` | 0，2 项 |
+| `-p luna --test fcu_contract_parity_e2e -- issue_0349 ordinary_for_ inline_for_ runtime_env_for_nested_elements_and_value_quotes --test-threads=2` | `vn9azems` | 0，8 项，含 runtime_env_for_nested_elements_and_value_quotes |
