@@ -1369,3 +1369,24 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e -- tuple_pointer --test-threads=2` | `yq3rayoi`、`goszau0m` | 101，基线误报 E2202，修复后 0 |
 | `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_contract_parity_e2e --test soundness_wave11_e2e --test fcu_nf_identity_and_layout_domain_e2e --test fcu_gap_wave2_despec_ptc_e2e --no-fail-fast -- tuple_ inferred_tuple issue_0341 issue_0339 issue_0340_channel pillar10_linear pillar7_views_rest runtime_env_for_nested wave11_0159 nf1_typealias nf2_generic gap_02_08 --test-threads=2` | `vba0yac8` | 0，16 项 |
 | `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_contract_parity_e2e --test soundness_wave11_e2e --test fcu_nf_identity_and_layout_domain_e2e --test fcu_gap_wave2_despec_ptc_e2e --test soundness_wave9_e2e --test fcu_verify_round3_soundness_e2e --test fcu_tuple_pattern_view_e2e --no-fail-fast -- tuple_ inferred_tuple issue_0341 issue_0339 issue_0340_channel pillar10_linear pillar7_views_rest runtime_env_for_nested wave11_0159 nf1_typealias nf2_generic gap_02_08 wave9_compile_time issue_0047_match let_else_linear --test-threads=2` | `4gww8013` | 0，22 项，含 `runtime_env_for_nested_elements_and_value_quotes`、O0/O2 嵌套指针和多分配器元组 |
+
+### @hydrogen · 视图计划与 #0344、#0345
+
+请接入 `codex/issue-repairs` 自 `98091dab` 后至 `51e061a5` 的三个提交。
+
+- `8a6fd80c` 保留字面量域上精确的视图计划。按值接收者正例显式提供 Copy，另测非 Copy 时的 E7401。字面量代理与枚举分派混合时仍保守使用顺序匹配。
+- `c0704fca` 取消表达式兜底合成任意类型的 unit，保留类型表达式及尾随闭包的合法语义，按最内层回调绑定占位符。
+- `51e061a5` 统一检查恢复分支的交付类型与各阶段守卫，保留中间值丢弃和独立输出错误行。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_match_dag_codegen_e2e -- dag_custom_views --test-threads=2` | `fuyqa9wq`、`xxhhk7qj` | 101，基线 E7401，修正接收者后暴露字符串拼接视图回退 |
+| `-p luna --test fcu_match_dag_codegen_e2e -- dag_custom_views_ir --test-threads=2` | `q9wosfzm` | 101，确认视图回退 |
+| `-p luna --test fcu_match_dag_codegen_e2e -- --test-threads=2` | `xr06ous4` | 0，13 项 |
+| `-p luna --test soundness_wave5_e2e -- issue_0094 --test-threads=2` | `rhd235v_` | 0，1 项 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0344 --test-threads=2` | `laqk9pft`、`qa7yitml`、`yc7fhgiw` | 0，增加闭包后 101，保留参数编号后 0 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_gap_wave2_verify_formal_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0344 issue_0343 issue_0053 issue_0055 issue_0056 closure_ pillar9_comptime --test-threads=2` | `kjmqc_ej` | 0，19 项 |
+| `-p luna --test fcu_contract_parity_e2e -- issue_0345 catch_stages --test-threads=2` | `lislf7ys` | 101，两个用例缺少后置 catch，提前触发 E5002 |
+| `-p luna --test fcu_contract_parity_e2e --test fcu_error_abi_and_alloca_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0345 catch_stages pillar8_errors generic_error_handlers error_coverage issue_0337 --test-threads=2` | `e_ht8576` | 0，9 项 |
