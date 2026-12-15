@@ -1252,7 +1252,7 @@ pub fn elaborate_pattern(
                     TermData::NormalForm { head, .. }
                         if elab.pt.fcu.protocols.tuple_nf_decl == Some(head)
                 );
-            if !is_native_tuple && scrutinee_ty.core != TermId::ANY_TYPE {
+            if !is_native_tuple && scrutinee_ty.core != TermId::VOID {
                 if let Some(tpv_res) = try_elaborate_tuple_pattern_view(
                     exec,
                     elab,
@@ -1266,24 +1266,36 @@ pub fn elaborate_pattern(
                 )? {
                     return Ok(tpv_res);
                 }
+                let diag = elab.emit_error(
+                    pat.span,
+                    Some(2236),
+                    "tuple pattern requires a tuple or a TuplePatternView implementation",
+                );
+                return Err(ElabError::Failed(diag));
             }
             let elem_tys = extract_tuple_elem_tys(elab.pool(), scrutinee_ty.core);
+            if elem_tys.len() != elems.len() {
+                let diag = elab.emit_error(
+                    pat.span,
+                    Some(2236),
+                    format!(
+                        "tuple pattern has {} elements, but the scrutinee has {}",
+                        elems.len(),
+                        elem_tys.len()
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let mut body_pats = SmallVec::<[PatId; 8]>::with_capacity(elems.len());
             let mut pa_pats = Vec::with_capacity(elems.len());
-            let mut all_exact = elem_tys.len() == elems.len();
-            for (i, &ep) in elems.iter().enumerate() {
-                let ety = elem_tys
-                    .get(i)
-                    .copied()
-                    .map(|c| {
-                        crate::exprs::compact_projected_type_ref(
-                            elab.pool(),
-                            elab.tid(),
-                            c,
-                            scrutinee_ty.env,
-                        )
-                    })
-                    .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+            let mut all_exact = true;
+            for (i, (&ep, &core)) in elems.iter().zip(&elem_tys).enumerate() {
+                let ety = crate::exprs::compact_projected_type_ref(
+                    elab.pool(),
+                    elab.tid(),
+                    core,
+                    scrutinee_ty.env,
+                );
                 let el = with_place_step(elab, PaPlaceStep::TupleField(i), |elab| {
                     elaborate_pattern(exec, elab, file, ep, ety, mutable)
                 })?;
@@ -2068,34 +2080,12 @@ pub fn elaborate_pattern(
             )? {
                 return Ok(res);
             }
-            let mut body_elems = SmallVec::<[PatId; 4]>::with_capacity(elems.len());
-            let mut pa_elems = Vec::with_capacity(elems.len());
-            for &ep in elems {
-                let el = elaborate_pattern(
-                    exec,
-                    elab,
-                    file,
-                    ep,
-                    TypeRef::from_closed(TermId::ANY_TYPE),
-                    mutable,
-                )?;
-                body_elems.push(el.pat_id);
-                pa_elems.push(el.pa_pat);
-            }
-            let pa_rest = match rest {
-                Some(rp) => {
-                    let el = elaborate_pattern(exec, elab, file, *rp, scrutinee_ty, mutable)?;
-                    Some(Box::new(el.pa_pat))
-                }
-                None => None,
-            };
-            Ok(ElabPattern::approx(
-                elab.body.pat_tuple(&body_elems, span),
-                PaPattern::List {
-                    prefix: pa_elems,
-                    rest: pa_rest,
-                },
-            ))
+            let diag = elab.emit_error(
+                pat.span,
+                Some(2236),
+                "list pattern requires a list pattern view",
+            );
+            Err(ElabError::Failed(diag))
         }
         OwnedPatternKind::Concat(lhs_id, rhs_id) => elaborate_concat_pattern_view(
             exec,
@@ -4579,6 +4569,7 @@ fn extract_tuple_elem_tys(pool: &semantic_pool::SemanticPool, ty: TermId) -> Sma
         TermData::NormalForm { args, .. } => {
             if args.len() == 1 {
                 match pool.view(args[0]) {
+                    TermData::ValUnit => return SmallVec::new(),
                     TermData::ValTuple(elems) => return elems,
                     TermData::ValListConcat { .. } | TermData::ValNominal { .. } => {
                         let flat = crate::sigs::extract_subject_clause_args(pool, ty);

@@ -26571,7 +26571,9 @@ fn elaborate_inline_for_impl(
 
                 elab.locals.push_scope();
                 let mut bind_stmts: SmallVec<[ExprId; 2]> = SmallVec::new();
-                if let OwnedPatternKind::Tuple(sub_pats) = &file.pat(pat_id).kind {
+                if matches!(file.expr(iter_id).kind, OwnedExprKind::TakeTupleIndexed(_))
+                    && let OwnedPatternKind::Tuple(sub_pats) = &file.pat(pat_id).kind
+                {
                     if sub_pats.len() == 2 {
                         let p0 = file.pat(sub_pats[0]);
                         if let OwnedPatternKind::Binding { name, .. } = &p0.kind {
@@ -26886,8 +26888,14 @@ fn elaborate_inline_for_impl(
             elaborate_expr(exec, elab, file, *start, Some(ty))?;
             ty
         }
-        OwnedExprKind::TakeTupleIndexed(_) | OwnedExprKind::TakeTupleEnumerate(_) => {
-            TypeRef::from_closed(TermId::ANY_TYPE)
+        OwnedExprKind::TakeTupleEnumerate(_) => TypeRef::from_closed(TermId::ANY_TYPE),
+        OwnedExprKind::TakeTupleIndexed(_) => {
+            // Expansion determines the element type, but each indexed item
+            // already has a fixed pair shape and a comptime integer index.
+            TypeRef::from_closed(elab.pool().intern_term(
+                elab.tid(),
+                &TermKey::Tuple(&[TermId::INTEGER, TermId::ANY_TYPE]),
+            ))
         }
         _ => {
             if expr_uses_runtime_local(elab, file, iter_id) {

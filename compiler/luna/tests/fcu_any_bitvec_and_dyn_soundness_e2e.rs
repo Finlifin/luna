@@ -835,3 +835,47 @@ pub fn main() -> i32 {
         assert_eq!(build_and_run_opt("channel_direct_guard", src, opt), 42);
     }
 }
+
+#[test]
+fn issue_0341_destructuring_requires_matching_shape() {
+    for (name, input, pattern, message) in [
+        ("scalar_tuple", "true", "(a, b)", "tuple pattern requires"),
+        ("scalar_list", "true", "[a, b]", "list pattern requires"),
+        ("empty_list", "1i32", "[]", "list pattern requires"),
+        (
+            "short_tuple",
+            "(1i32, 2i32, 3i32)",
+            "(a, b)",
+            "scrutinee has 3",
+        ),
+        ("long_tuple", "(1i32, 2i32)", "(a, b, c)", "scrutinee has 2"),
+    ] {
+        assert_check_rejects(
+            name,
+            &format!("pub fn bad() -> i32 {{ let {pattern} = {input}; 1i32 }}"),
+            &["E2236", message],
+        );
+    }
+    assert_check_ok(
+        "nested_pair",
+        "pub fn good() -> i32 { let ((a, b), c) = ((1i32, 2i32), 3i32); a + b + c }",
+    );
+}
+
+#[test]
+fn issue_0341_enumerate_destructures_each_element() {
+    let src = r#"
+pub fn main() -> i32 {
+    let pairs = ((10i32, 11i32), (12i32, 9i32));
+    var total = 0i32;
+    inline for (a, b) in pairs'tuple_enumerate {
+        total = total + a + b;
+    }
+    total
+}
+"#;
+    assert_eq!(
+        build_and_run_opt("enumerated_pairs", src, OptimizationLevel::O0),
+        42
+    );
+}
