@@ -2485,6 +2485,76 @@ mod capturing_tests {
     }
 
     #[test]
+    fn error_wrapped_evidence_substitutes_nested_arguments_and_stops_at_functions() {
+        use crate::unit::{
+            callable_effect_row, collect_evidence_slots, collect_evidence_slots_with_args,
+        };
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let op = reg_decl(&fcu, "offset", DeclKind::EffectOp);
+        let bound = fcu.pool.intern_term(
+            tid,
+            &TermKey::Bound {
+                depth: 0,
+                index: 0,
+                sort: semantic_pool::Sort::Type,
+            },
+        );
+        let wrapped = |ty| {
+            let pair = fcu
+                .pool
+                .intern_term(tid, &TermKey::Tuple(&[ty, TermId::U32]));
+            let row = fcu.pool.intern_term(
+                tid,
+                &TermKey::Computation {
+                    effects: &[EffectOpRef {
+                        decl: op,
+                        args: &[pair],
+                    }],
+                    result: TermId::I32,
+                },
+            );
+            fcu.pool.intern_term(
+                tid,
+                &TermKey::ErrorResult {
+                    errors: &[TermId::U8],
+                    result: row,
+                },
+            )
+        };
+        let generic = wrapped(bound);
+        let concrete = wrapped(TermId::I64);
+        let expected = collect_evidence_slots(&fcu, concrete);
+        assert_eq!(expected.len(), 1);
+        assert_eq!(
+            collect_evidence_slots_with_args(&fcu, generic, &[TermId::I64]),
+            expected
+        );
+        assert_ne!(
+            collect_evidence_slots_with_args(&fcu, generic, &[TermId::F64]),
+            expected
+        );
+        let function = |result| {
+            fcu.pool.intern_term(
+                tid,
+                &TermKey::Function {
+                    params: &[],
+                    result,
+                },
+            )
+        };
+        let inner = function(concrete);
+        assert_eq!(
+            collect_evidence_slots(&fcu, callable_effect_row(&fcu, inner)),
+            expected
+        );
+        assert_eq!(
+            callable_effect_row(&fcu, function(inner)),
+            TermId::EMPTY_ROW
+        );
+    }
+
+    #[test]
     fn capturing_handle_accepts_with_non_direct_flag_and_rejects_without() {
         let fcu = Fcu::new(1);
         let op_decl = reg_decl(&fcu, "ask_cap", DeclKind::EffectOp);

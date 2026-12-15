@@ -4867,29 +4867,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(self.sink.build_load(dst_ty, dst_slot, "emb_ok_val"))
     }
 
-    fn callable_result(&self, mut ty: TermId) -> Option<TermId> {
-        loop {
-            match self.fcu.pool.view(ty) {
-                TermData::Function { result, .. } => return Some(result),
-                TermData::PureFunction(inner)
-                | TermData::UnsafeFunction(inner)
-                | TermData::ComptimeFunction(inner)
-                | TermData::NormalFormFunction { inner, .. }
-                | TermData::Lift(inner)
-                | TermData::AbiFunction { inner, .. } => ty = inner,
-                TermData::Closure { signature, .. }
-                | TermData::ContextualClosure { signature, .. } => ty = signature,
-                _ => return None,
-            }
-        }
-    }
-
-    fn callable_effect_row(&self, ty: TermId) -> TermId {
-        self.callable_result(ty)
-            .filter(|&t| matches!(self.fcu.pool.view(t), TermData::Computation { .. }))
-            .unwrap_or(TermId::EMPTY_ROW)
-    }
-
     fn is_void_term(&self, term: TermId) -> bool {
         match self.fcu.pool.view(term) {
             TermData::Primitive(Primitive::Void | Primitive::Unit | Primitive::Never) => true,
@@ -6569,7 +6546,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 // Thread Evidence Passing ABI hidden `ptr` arguments for effectful indirect calls
                 // (function pointers `fn(T) -> #[eff] U` and effectful closures `%c fn(T) -> #[eff] U`).
-                let indirect_eff_row = self.callable_effect_row(callee_ty);
+                let indirect_eff_row = crate::unit::callable_effect_row(self.fcu, callee_ty);
                 let indirect_ev_slots =
                     crate::unit::collect_evidence_slots(self.fcu, indirect_eff_row);
                 let indirect_takes_ctx = crate::unit::callable_type_takes_exec_ctx(
@@ -7622,7 +7599,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .map_or(TermId::U64, |l| l.ty.core);
                     cl_param_tys.push(self.lower_type(p_term));
                 }
-                let cl_eff_row = self.callable_effect_row(inst_ty_term);
+                let cl_eff_row = crate::unit::callable_effect_row(self.fcu, inst_ty_term);
                 let cl_ev_slots = crate::unit::collect_evidence_slots(self.fcu, cl_eff_row);
                 let cl_takes_ctx =
                     crate::unit::callable_type_takes_exec_ctx(self.fcu, inst_ty_term, cl_eff_row);
@@ -7636,9 +7613,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 // A body ending in an explicit return diverges locally. The
                 // lifted function still delivers the signature's result.
-                let mut ret_term = self.callable_result(inst_ty_term).ok_or_else(|| {
-                    EmitError::MalformedUnit("closure has no callable signature".into())
-                })?;
+                let mut ret_term = crate::unit::callable_result(self.fcu, inst_ty_term)
+                    .ok_or_else(|| {
+                        EmitError::MalformedUnit("closure has no callable signature".into())
+                    })?;
                 while let TermData::Computation { result, .. } = self.fcu.pool.view(ret_term) {
                     ret_term = result;
                 }

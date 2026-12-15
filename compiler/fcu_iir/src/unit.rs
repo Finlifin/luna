@@ -1682,6 +1682,19 @@ impl IirUnit {
                         }
                     }
                 }
+                IirOp::CallIndirect => {
+                    if let Some(IirInstView::CallIndirect { callee, .. }) =
+                        self.inst_view(IirId(i as u32))
+                        && let Some(ty) = self.tys.get(callee.index())
+                        && callable_type_takes_exec_ctx(
+                            fcu,
+                            ty.core,
+                            callable_effect_row(fcu, ty.core),
+                        )
+                    {
+                        return true;
+                    }
+                }
                 IirOp::DynCall => {
                     if let Some(IirInstView::DynCall {
                         receiver, member, ..
@@ -3309,8 +3322,57 @@ pub fn trait_vtable_methods(fcu: &Fcu, interface: DeclId) -> SmallVec<[DeclId; 8
     out
 }
 
-// Computation.result is a strict subterm in the interned type DAG. Walk
-// every layer, stopping before any nested function's own effect row.
+/// Peel only the callable's qualifiers. A returned function owns a separate ABI.
+fn callable_signature(fcu: &Fcu, mut ty: TermId) -> Option<TermId> {
+    use semantic_pool::TermData;
+    loop {
+        ty = match fcu.pool.view(ty) {
+            TermData::Function { .. } => return Some(ty),
+            TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::NormalFormFunction { inner, .. }
+            | TermData::Lift(inner)
+            | TermData::AbiFunction { inner, .. }
+            | TermData::Closure {
+                signature: inner, ..
+            }
+            | TermData::ContextualClosure {
+                signature: inner, ..
+            } => inner,
+            _ => return None,
+        };
+    }
+}
+
+pub(crate) fn callable_result(fcu: &Fcu, ty: TermId) -> Option<TermId> {
+    let semantic_pool::TermData::Function { result, .. } =
+        fcu.pool.view(callable_signature(fcu, ty)?)
+    else {
+        return None;
+    };
+    Some(result)
+}
+
+/// Follow success results only. Error variants, payload fields and nested
+/// function signatures do not contribute evidence to the current call.
+fn result_effect_row(fcu: &Fcu, mut ty: TermId) -> TermId {
+    use semantic_pool::TermData;
+    loop {
+        match fcu.pool.view(ty) {
+            TermData::ErrorResult { result, .. } | TermData::DeferredErrorResult { result, .. } => {
+                ty = result
+            }
+            TermData::Computation { .. } => return ty,
+            _ => return TermId::EMPTY_ROW,
+        }
+    }
+}
+
+pub(crate) fn callable_effect_row(fcu: &Fcu, ty: TermId) -> TermId {
+    callable_result(fcu, ty).map_or(TermId::EMPTY_ROW, |result| result_effect_row(fcu, result))
+}
+
 pub(crate) fn effect_operations(
     fcu: &Fcu,
     mut row: TermId,
@@ -3319,6 +3381,7 @@ pub(crate) fn effect_operations(
         if row == TermId::EMPTY_ROW {
             return None;
         }
+        row = result_effect_row(fcu, row);
         let semantic_pool::TermData::Computation { effects, result } = fcu.pool.view(row) else {
             return None;
         };
@@ -3369,14 +3432,23 @@ pub fn collect_evidence_slots(fcu: &Fcu, effect_row: TermId) -> Vec<EvidenceSlot
     collect_evidence_slots_with_args(fcu, effect_row, &[])
 }
 
+fn instantiate_interface_term(fcu: &Fcu, term: TermId, args: &[TermId]) -> TermId {
+    if args.is_empty() {
+        term
+    } else {
+        semantic_pool::subst_term(&fcu.pool, fcu::ThreadId::MAIN, term, 0, args)
+    }
+}
+
 /// Extract the canonically sorted, deduplicated list of `Direct` / `DirectPassing`
-/// evidence slots required by `effect_row`, substituting top-level `Bound(index)`
+/// evidence slots required by `effect_row`, substituting nested interface
 /// arguments against `iface_args` (used for generic trait method signatures).
 pub fn collect_evidence_slots_with_args(
     fcu: &Fcu,
     effect_row: TermId,
     iface_args: &[TermId],
 ) -> Vec<EvidenceSlot> {
+    let effect_row = instantiate_interface_term(fcu, effect_row, iface_args);
     if effect_row_needs_exec_ctx(fcu, effect_row) {
         return Vec::new();
     }
@@ -3386,21 +3458,7 @@ pub fn collect_evidence_slots_with_args(
         if !matches!(abi, EffectAbi::Direct | EffectAbi::DirectPassing) {
             continue;
         }
-        let op_args_hash = if iface_args.is_empty() || op.args.is_empty() {
-            hash_effect_arguments(fcu, &op.args)
-        } else {
-            let resolved: SmallVec<[TermId; 4]> = op
-                .args
-                .iter()
-                .map(|&a| match fcu.pool.view(a) {
-                    semantic_pool::TermData::Bound { index, .. } => {
-                        iface_args.get(index as usize).copied().unwrap_or(a)
-                    }
-                    _ => a,
-                })
-                .collect();
-            hash_effect_arguments(fcu, &resolved)
-        };
+        let op_args_hash = hash_effect_arguments(fcu, &op.args);
         let slot = EvidenceSlot {
             op_decl: op.decl,
             op_args_hash,
@@ -3464,37 +3522,21 @@ pub fn trait_method_effect_abi(
     let Some(sig_data) = fcu.decls.sigs.get(member_decl.0) else {
         return (Vec::new(), false);
     };
-    let mut fn_ty = sig_data.sig;
-    for _ in 0..4 {
-        match fcu.pool.view(fn_ty) {
-            semantic_pool::TermData::PureFunction(inner)
-            | semantic_pool::TermData::UnsafeFunction(inner)
-            | semantic_pool::TermData::AbiFunction { inner, .. } => fn_ty = inner,
-            _ => break,
-        }
-    }
+    let Some(fn_ty) = callable_signature(fcu, sig_data.sig) else {
+        return (Vec::new(), false);
+    };
     let semantic_pool::TermData::Function { params, result, .. } = fcu.pool.view(fn_ty) else {
         return (Vec::new(), false);
     };
-    let method_eff_row = match fcu.pool.view(result) {
-        semantic_pool::TermData::Computation { .. } => result,
-        _ => TermId::EMPTY_ROW,
-    };
-    let ev_slots = collect_evidence_slots_with_args(fcu, method_eff_row, iface_args);
+    let instantiate = |term| instantiate_interface_term(fcu, term, iface_args);
+    let method_eff_row = result_effect_row(fcu, instantiate(result));
+    let ev_slots = collect_evidence_slots(fcu, method_eff_row);
     let takes_ctx = effect_row_needs_exec_ctx(fcu, method_eff_row)
         || params
             .into_iter()
             .skip(1)
             .filter(|p| p.sort == semantic_pool::Sort::Runtime)
-            .any(|p| {
-                let pty = match fcu.pool.view(p.ty) {
-                    semantic_pool::TermData::Bound { index, .. } => {
-                        iface_args.get(index as usize).copied().unwrap_or(p.ty)
-                    }
-                    _ => p.ty,
-                };
-                type_carries_continuation(fcu, pty)
-            });
+            .any(|p| type_carries_continuation(fcu, instantiate(p.ty)));
     (ev_slots, takes_ctx)
 }
 
@@ -3593,28 +3635,14 @@ pub fn callable_type_takes_exec_ctx(fcu: &Fcu, callee_ty: TermId, eff_row: TermI
     if effect_row_needs_exec_ctx(fcu, eff_row) {
         return true;
     }
-    let mut cur = callee_ty;
-    loop {
-        match fcu.pool.view(cur) {
-            semantic_pool::TermData::Function { params, .. } => {
-                return params
-                    .into_iter()
-                    .filter(|p| p.sort == semantic_pool::Sort::Runtime)
-                    .any(|p| type_carries_continuation(fcu, p.ty));
-            }
-            semantic_pool::TermData::Closure {
-                signature: inner, ..
-            }
-            | semantic_pool::TermData::ContextualClosure {
-                signature: inner, ..
-            }
-            | semantic_pool::TermData::PureFunction(inner)
-            | semantic_pool::TermData::UnsafeFunction(inner)
-            | semantic_pool::TermData::ComptimeFunction(inner)
-            | semantic_pool::TermData::AbiFunction { inner, .. }
-            | semantic_pool::TermData::NormalFormFunction { inner, .. } => cur = inner,
-            _ => break,
-        }
-    }
-    false
+    let Some(signature) = callable_signature(fcu, callee_ty) else {
+        return false;
+    };
+    let semantic_pool::TermData::Function { params, .. } = fcu.pool.view(signature) else {
+        return false;
+    };
+    params
+        .into_iter()
+        .filter(|p| p.sort == semantic_pool::Sort::Runtime)
+        .any(|p| type_carries_continuation(fcu, p.ty))
 }
