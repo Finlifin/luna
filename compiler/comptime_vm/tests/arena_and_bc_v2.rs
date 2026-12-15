@@ -891,3 +891,88 @@ fn native_bytecode_match_with_break_continue_return_zero_eval_expr_node() {
     // Hotness incremented on entry (+16) + 5 back-edges (continue at i=3 + 4 loop tails at i=1,2,4,5) = 21!
     assert_eq!(bc.hotness.load(Ordering::Relaxed), 21);
 }
+
+#[test]
+fn issue_0314_aggregate_equality_across_freeze_boundaries() {
+    use comptime_vm::val_ops::{eval_bit_eq_val, eval_scalar_eq_val};
+    let fcu = Fcu::new(1);
+    let pool = &fcu.pool;
+    let mut arena = ComptimeArena::default();
+    let ty = TermId::ANY_TYPE;
+    let name = pool.intern_sym(ThreadId::MAIN, "value");
+    let nan64 = arena.from_f64_bits(0x7ff8_0000_0000_1234).unwrap();
+    assert_eq!(
+        eval_bit_eq_val(&arena, pool, nan64, nan64).unwrap(),
+        ComptimeVal::TRUE
+    );
+    for (leaf, expected) in [
+        (nan64, false),
+        (ComptimeVal::from_f32_bits(f32::NAN.to_bits()), false),
+        (ComptimeVal::from_f16_bits(0x7e00), false),
+        (ComptimeVal::from_bf16_bits(0x7fc0), false),
+        (ComptimeVal::from_f32_bits(f32::INFINITY.to_bits()), true),
+    ] {
+        let opt = arena.alloc_optional(ty, Some(leaf)).unwrap();
+        let pair = arena.alloc_tuple(vec![ComptimeVal::TRUE, opt]).unwrap();
+        let list = arena.alloc_list(ty, vec![pair]).unwrap();
+        let record = arena
+            .alloc_anon_record([name].into_iter().collect(), vec![list])
+            .unwrap();
+        let obj = arena
+            .alloc_object(vec![None, Some(name)], vec![ComptimeVal::TRUE, record])
+            .unwrap();
+        let structure = arena.alloc_struct(ty, OptDeclId::NONE, vec![obj]).unwrap();
+        let variant = arena
+            .alloc_enum(ty, OptDeclId::NONE, 2, vec![structure])
+            .unwrap();
+        let value = arena.alloc_error_result(ty, None, variant).unwrap();
+        let frozen = ComptimeVal::term(
+            arena
+                .freeze_val_to_term(pool, ThreadId::MAIN, value, false)
+                .unwrap(),
+        );
+        for (a, b) in [
+            (value, value),
+            (frozen, frozen),
+            (value, frozen),
+            (frozen, value),
+        ] {
+            assert_eq!(
+                eval_scalar_eq_val(&arena, pool, &mut VmBudget::with_steps(32), a, b).unwrap(),
+                ComptimeVal::bool(expected)
+            );
+        }
+    }
+    let wide = arena.alloc_list(ty, vec![nan64; 8192]).unwrap();
+    assert_eq!(
+        eval_scalar_eq_val(&arena, pool, &mut VmBudget::with_steps(2), wide, wide).unwrap(),
+        ComptimeVal::FALSE
+    );
+    let mut deep = ComptimeVal::TRUE;
+    for _ in 0..4096 {
+        deep = arena.alloc_optional(ty, Some(deep)).unwrap();
+    }
+    assert_eq!(
+        eval_scalar_eq_val(&arena, pool, &mut VmBudget::with_steps(4097), deep, deep).unwrap(),
+        ComptimeVal::TRUE
+    );
+    let pos = arena
+        .alloc_tuple(vec![ComptimeVal::from_f32_bits(0)])
+        .unwrap();
+    let neg = arena
+        .alloc_tuple(vec![ComptimeVal::from_f32_bits(1 << 31)])
+        .unwrap();
+    let neg = ComptimeVal::term(
+        arena
+            .freeze_val_to_term(pool, ThreadId::MAIN, neg, false)
+            .unwrap(),
+    );
+    assert_eq!(
+        eval_scalar_eq_val(&arena, pool, &mut VmBudget::with_steps(2), pos, neg).unwrap(),
+        ComptimeVal::TRUE
+    );
+    assert!(matches!(
+        eval_scalar_eq_val(&arena, pool, &mut VmBudget::with_steps(1), pos, pos),
+        Err(VmError::BudgetExhausted)
+    ));
+}

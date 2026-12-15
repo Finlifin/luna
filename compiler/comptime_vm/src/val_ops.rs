@@ -8,7 +8,10 @@
 //! inside any arithmetic, comparison, conversion, string, list, tuple, struct, enum, bitvec,
 //! optional, or error-result operation!
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
+
+use smallvec::SmallVec;
 
 use body_ir::{ErrorConversion, FloatOp, IntegerOp, UnaryConvOp};
 use comptime_runtime::{
@@ -775,7 +778,154 @@ pub fn eval_scalar_eq_val(
     left: ComptimeVal,
     right: ComptimeVal,
 ) -> VmResult<ComptimeVal> {
-    budget.charge(1)?;
+    // Equal handles can still contain NaN. Keep one cursor per nesting
+    // level so short-circuiting a list doesn't queue every remaining pair.
+    let mut pending = SmallVec::<[(Fields<'_>, Fields<'_>, usize); 2]>::new();
+    let (mut l, mut r) = (left, right);
+    loop {
+        budget.charge(1)?;
+        match (
+            aggregate_parts(arena, pool, l),
+            aggregate_parts(arena, pool, r),
+        ) {
+            (Some((lk, ls)), Some((rk, rs))) if lk == rk && ls.len() == rs.len() => {
+                if !ls.is_empty() {
+                    (l, r) = (ls[0], rs[0]);
+                    if ls.len() > 1 {
+                        pending.push((ls, rs, 1));
+                    }
+                    continue;
+                }
+            }
+            (None, None) => {
+                if scalar_leaf_eq(arena, pool, budget, l, r)? != ComptimeVal::TRUE {
+                    return Ok(ComptimeVal::FALSE);
+                }
+            }
+            _ => return Ok(ComptimeVal::FALSE),
+        }
+        let Some((ls, rs, i)) = pending.pop() else {
+            return Ok(ComptimeVal::TRUE);
+        };
+        (l, r) = (ls[i], rs[i]);
+        if i + 1 < ls.len() {
+            pending.push((ls, rs, i + 1));
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum AggregateKind {
+    Optional,
+    Tuple,
+    List(TermId),
+    Nominal(TermId, Option<u32>),
+    Error(TermId, Option<TermId>),
+    Record(SmallVec<[Option<SymId>; 4]>),
+}
+
+type Fields<'a> = Cow<'a, [ComptimeVal]>;
+
+// Object freezing spells positional keys as `_0`, `_1`, ... . Compare
+// those keys without interning symbols in the evaluation path.
+fn record_key(pool: &SemanticPool, index: usize, name: SymId) -> Option<SymId> {
+    let text = pool.sym_str(name);
+    if text.starts_with('_') && text == format!("_{index}") {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn aggregate_parts<'a>(
+    arena: &'a ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+) -> Option<(AggregateKind, Fields<'a>)> {
+    use AggregateKind::*;
+    if val.is_null() {
+        return Some((Optional, Cow::Borrowed(&[])));
+    }
+    if let Some(t) = val.as_term() {
+        let terms = |values: SmallVec<[TermId; 4]>| {
+            Cow::Owned(values.into_iter().map(ComptimeVal::term).collect())
+        };
+        return Some(match pool.view(t) {
+            TermData::ValTuple(items) => (Tuple, terms(items)),
+            TermData::ValListConcat { ty, parts } => (List(ty), terms(parts)),
+            TermData::ValNominal {
+                ty,
+                variant,
+                fields,
+            } => (Nominal(ty, variant), terms(fields)),
+            TermData::ValOptional { value, .. } => (
+                Optional,
+                Cow::Owned(value.into_iter().map(ComptimeVal::term).collect()),
+            ),
+            TermData::ValError { ty, label, value } => {
+                (Error(ty, label), Cow::Owned(vec![ComptimeVal::term(value)]))
+            }
+            TermData::ValRecord(items) => {
+                let (names, fields) = items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, v))| (record_key(pool, i, name), ComptimeVal::term(v)))
+                    .unzip();
+                (Record(names), Cow::Owned(fields))
+            }
+            _ => return None,
+        });
+    }
+    Some(match arena.get(val)? {
+        ArenaObj::Tuple { elems } => (Tuple, Cow::Borrowed(elems)),
+        ArenaObj::List { ty, elems } => (List(*ty), Cow::Borrowed(elems)),
+        ArenaObj::Struct { ty, fields, .. } => (Nominal(*ty, None), Cow::Borrowed(fields)),
+        ArenaObj::Enum {
+            ty,
+            variant,
+            fields,
+            ..
+        } => (Nominal(*ty, Some(*variant)), Cow::Borrowed(fields)),
+        ArenaObj::Optional { inner, .. } => (Optional, Cow::Borrowed(inner.as_slice())),
+        ArenaObj::ErrorResult { ty, label, payload } => (
+            Error(*ty, *label),
+            Cow::Borrowed(std::slice::from_ref(payload)),
+        ),
+        ArenaObj::AnonRecord { names, fields } => (
+            Record(
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &name)| record_key(pool, i, name))
+                    .collect(),
+            ),
+            Cow::Borrowed(fields),
+        ),
+        ArenaObj::Object { names, fields } => (
+            Record(
+                (0..fields.len())
+                    .map(|i| {
+                        names
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .and_then(|name| record_key(pool, i, name))
+                    })
+                    .collect(),
+            ),
+            Cow::Borrowed(fields),
+        ),
+        _ => return None,
+    })
+}
+
+fn scalar_leaf_eq(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    left: ComptimeVal,
+    right: ComptimeVal,
+) -> VmResult<ComptimeVal> {
     if let (Some(lb), Some(rb)) = (
         arena.read_f64_bits(pool, left),
         arena.read_f64_bits(pool, right),
@@ -857,116 +1007,7 @@ pub fn eval_scalar_eq_val(
     ) {
         return Ok(ComptimeVal::bool(l_bv == r_bv));
     }
-    // Structural equality for arena aggregates vs Term aggregates
-    val_structural_eq(arena, pool, budget, left, right)
-}
-
-fn extract_optional_payload(
-    arena: &ComptimeArena,
-    pool: &SemanticPool,
-    v: ComptimeVal,
-) -> Option<Option<ComptimeVal>> {
-    if v.is_null() {
-        return Some(None);
-    }
-    if let Some(ArenaObj::Optional { inner, .. }) = arena.get(v) {
-        return Some(*inner);
-    }
-    if let Some(t) = v.as_term() {
-        if let TermData::ValOptional { value, .. } = pool.view(t) {
-            return Some(value.map(ComptimeVal::term));
-        }
-    }
-    None
-}
-
-fn val_structural_eq(
-    arena: &ComptimeArena,
-    pool: &SemanticPool,
-    budget: &mut VmBudget,
-    left: ComptimeVal,
-    right: ComptimeVal,
-) -> VmResult<ComptimeVal> {
-    if left == right {
-        return Ok(ComptimeVal::TRUE);
-    }
-    if let (Some(lo), Some(ro)) = (
-        extract_optional_payload(arena, pool, left),
-        extract_optional_payload(arena, pool, right),
-    ) {
-        return match (lo, ro) {
-            (None, None) => Ok(ComptimeVal::TRUE),
-            (Some(lv), Some(rv)) => eval_scalar_eq_val(arena, pool, budget, lv, rv),
-            _ => Ok(ComptimeVal::FALSE),
-        };
-    }
-    if let (Some(lt), Some(rt)) = (left.as_term(), right.as_term()) {
-        return Ok(ComptimeVal::bool(lt == rt));
-    }
-    match (arena.get(left), arena.get(right)) {
-        (Some(ArenaObj::Tuple { elems: a }), Some(ArenaObj::Tuple { elems: b }))
-        | (Some(ArenaObj::List { elems: a, .. }), Some(ArenaObj::List { elems: b, .. })) => {
-            if a.len() != b.len() {
-                return Ok(ComptimeVal::FALSE);
-            }
-            for (&x, &y) in a.iter().zip(b.iter()) {
-                if eval_scalar_eq_val(arena, pool, budget, x, y)? != ComptimeVal::TRUE {
-                    return Ok(ComptimeVal::FALSE);
-                }
-            }
-            Ok(ComptimeVal::TRUE)
-        }
-        (
-            Some(ArenaObj::Struct {
-                ty: ta, fields: fa, ..
-            }),
-            Some(ArenaObj::Struct {
-                ty: tb, fields: fb, ..
-            }),
-        ) => {
-            if ta != tb || fa.len() != fb.len() {
-                return Ok(ComptimeVal::FALSE);
-            }
-            for (&x, &y) in fa.iter().zip(fb.iter()) {
-                if eval_scalar_eq_val(arena, pool, budget, x, y)? != ComptimeVal::TRUE {
-                    return Ok(ComptimeVal::FALSE);
-                }
-            }
-            Ok(ComptimeVal::TRUE)
-        }
-        (
-            Some(ArenaObj::Enum {
-                ty: ta,
-                variant: va,
-                fields: fa,
-                ..
-            }),
-            Some(ArenaObj::Enum {
-                ty: tb,
-                variant: vb,
-                fields: fb,
-                ..
-            }),
-        ) => {
-            if ta != tb || va != vb || fa.len() != fb.len() {
-                return Ok(ComptimeVal::FALSE);
-            }
-            for (&x, &y) in fa.iter().zip(fb.iter()) {
-                if eval_scalar_eq_val(arena, pool, budget, x, y)? != ComptimeVal::TRUE {
-                    return Ok(ComptimeVal::FALSE);
-                }
-            }
-            Ok(ComptimeVal::TRUE)
-        }
-        (Some(ArenaObj::Optional { inner: a, .. }), Some(ArenaObj::Optional { inner: b, .. })) => {
-            match (a, b) {
-                (None, None) => Ok(ComptimeVal::TRUE),
-                (Some(x), Some(y)) => eval_scalar_eq_val(arena, pool, budget, *x, *y),
-                _ => Ok(ComptimeVal::FALSE),
-            }
-        }
-        _ => Ok(ComptimeVal::FALSE),
-    }
+    Ok(ComptimeVal::FALSE)
 }
 
 #[inline]

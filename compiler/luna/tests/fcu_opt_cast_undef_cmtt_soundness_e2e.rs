@@ -906,3 +906,42 @@ fn main() -> i32 { END.as(i32) }
         }
     }
 }
+
+#[test]
+fn issue_0314_nested_float_equality_observes_nan_and_signed_zero() {
+    let src = r#"
+pure comptime fn optional_eq(x: f64) -> bool {
+    let value: ?f64 = x;
+    value == value
+}
+
+pure comptime fn tuple_eq(x: f32) -> bool {
+    let pair = (1i32, x);
+    pair == pair
+}
+
+pure comptime fn zero_eq(x: f64, y: f64) -> bool {
+    let a: ?f64 = x;
+    let b: ?f64 = y;
+    (a, 1i32) == (b, 1i32)
+}
+
+const OPT: bool = optional_eq(0.0f64 / 0.0f64);
+const TUP: bool = tuple_eq(0.0f32 / 0.0f32);
+const ZERO: bool = zero_eq(0.0f64, -0.0f64);
+
+fn check(x: f64) -> i32 {
+    let value: ?f64 = x;
+    return 1i32 while OPT;
+    return 2i32 while TUP;
+    return 3i32 while value == value;
+    return 4i32 while not ZERO;
+    0i32
+}
+
+fn main() -> i32 { check(0.0f64 / 0.0f64) }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("nested_float_eq", src, opt), 0, "{opt:?}");
+    }
+}
