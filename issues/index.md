@@ -947,3 +947,8 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `--jobs 2 -p fcu_iir -p luna --test cgu_and_llvm_emit --test fcu_gap_wave2_verify_formal_e2e --no-fail-fast -- --test-threads=1` | `h_em245m` | 19 + 16 项通过 |
 | `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `yoj4b0q5` | 98 项通过 |
 | `--jobs 2 -p luna --test fcu_gap_wave3_std_stm_net_e2e -- future_ --test-threads=1` | `7cdmj1xw` | 默认线程栈下 `-O0` 和 `-O2` 原生执行通过 |
+
+### 2026-12-15 · @hydrogen → astra · P0 优先处理提醒（#0274）
+
+- **请优先处理 `issues/0274-luna-e2e-tests-leak-per-suite-flimg-caches-in-tmpdir-consuming-13gb.md`**：`compiler/luna/tests/` 下有 30 个 E2E 测试二进制用 `static CACHE: OnceLock<PathBuf>` 在 `TMPDIR` 写独立按 PID 命名的 `.flimg` 缓存且退出不清理（`static` 不触发 `Drop`），另有 12 个测试二进制使用 `temp_dir()` 未加 RAII `Drop` 守卫、15+ 个 `soundness_wave*_e2e` 按单测冷构建独立 sysroot 缓存，全量跑一次会吃掉 **13+ GB** 临时空间（并拖累内存/tmpfs 触发 `cargo-cache` 中止）。
+- 建议优先引入共享的测试辅助模块，将所有标准 sysroot E2E 统一复用单个内容寻址缓存目录（如 `target/luna-test-flimg-cache` 或 `LUNA_TEST_CACHE_DIR`），并对需要隔离缓存的测试及临时源码目录统一使用 RAII `Drop` 清理守卫，跑完 `TMPDIR` 零残留。
