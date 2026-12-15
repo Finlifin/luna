@@ -3391,10 +3391,14 @@ impl FcuElabExecutor {
         for c in &fn_sig.clause_constraints {
             match &c.kind {
                 OwnedClauseConstraintKind::Requires(e) => {
-                    match elaborate_predicate(self, elab, file, *e) {
-                        Ok(ir) => pre_exprs.push(ir),
-                        Err(err) => {
-                            first_error.get_or_insert(err);
+                    let mut runtime = Vec::new();
+                    crate::sigs::runtime_preconditions(file, *e, &mut runtime);
+                    for atom in runtime {
+                        match elaborate_predicate(self, elab, file, atom) {
+                            Ok(ir) => pre_exprs.push(ir),
+                            Err(err) => {
+                                first_error.get_or_insert(err);
+                            }
                         }
                     }
                 }

@@ -531,6 +531,9 @@ pub struct DeclSigData {
 /// field indices cannot be mistaken for the tags of unrelated guarantees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureGuarantee<'a> {
+    GhostWritable(u32),
+    GhostReadOnly(u32),
+    GhostAlignment(u32, u32),
     ReachStatic(u32),
     ReachSubset(u32, u32),
     Separated(u32, u32),
@@ -556,6 +559,9 @@ impl<'a> SignatureGuarantee<'a> {
             Self::KillInterior(slot) => out.extend([6, slot]),
             Self::ReachDeref(slot, []) => out.extend([7, slot]),
             Self::Connect(src, dst) => out.extend([12, src, dst]),
+            Self::GhostWritable(a) => out.extend([15, a]),
+            Self::GhostReadOnly(a) => out.extend([16, a]),
+            Self::GhostAlignment(a, n) => out.extend([17, a, n]),
             Self::ReachStatic(a) => out.extend([13, a]),
             Self::ReachSubset(a, b) => out.extend([14, a, b]),
             Self::Reach(slot, path)
@@ -591,6 +597,9 @@ impl<'a> SignatureGuarantee<'a> {
                         6 => Self::KillInterior(slot),
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
+                        15 => Self::GhostWritable(slot),
+                        16 => Self::GhostReadOnly(slot),
+                        17 => Self::GhostAlignment(slot, *words.split_off_first()?),
                         13 => Self::ReachStatic(slot),
                         14 => Self::ReachSubset(slot, *words.split_off_first()?),
                         8..=11 => {

@@ -5986,3 +5986,103 @@ pub fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn dr_0009_pointer_ghost_facts_follow_the_storage() {
+    let contract = r#"
+fn write_value(p: *i32)
+where requires:permission p.ghost.mutability == .writable and p.ghost.alignment >= 4
+{
+    p.* = 42;
+}
+"#;
+    for (tag, src) in [
+        (
+            "immutable",
+            "pub fn main() -> i32 { let x = 0i32; write_value(x.ref); x }",
+        ),
+        ("unknown", "pub fn caller(p: *i32) { write_value(p); }"),
+        (
+            "alignment",
+            "pub fn caller(p: *i32)\nwhere requires:permission p.ghost.mutability == .writable and p.ghost.alignment >= 2\n{ write_value(p); }",
+        ),
+        (
+            "readonly",
+            "pub fn caller(p: *i32)\nwhere requires:permission p.ghost.mutability == .read_only\n{ p.* = 42; }",
+        ),
+    ] {
+        assert_rejects_semantic(tag, &format!("{contract} {src}"), &["E7305"]);
+    }
+    let src = format!(
+        r#"{contract}
+fn forward(p: *i32)
+where requires:permission p.ghost.mutability == .writable and p.ghost.alignment >= 4
+{{
+    write_value(p);
+}}
+pub fn main() -> i32 {{
+    var x = 0i32;
+    let alias = x.ref;
+    forward(alias);
+    x - 42
+}}
+"#
+    );
+    build_and_run_ok("ghost_forward", &src);
+}
+
+#[test]
+fn dr_0009_slice_permissions_and_ghost_domain_checks() {
+    let contract = r#"
+fn length(s: Slice<i32>) -> usize
+where requires:permission s.ghost.mutability == .writable
+{
+    s.len()
+}
+"#;
+    assert_rejects_semantic(
+        "readonly_slice",
+        &format!(
+            r#"{contract}
+pub fn main() -> i32 {{
+    let xs: Array<i32, 2> = [4, 5];
+    let _ = length(xs.as_slice());
+    0
+}}
+"#
+        ),
+        &["E7305"],
+    );
+    build_and_run_ok(
+        "writable_slice",
+        &format!(
+            r#"{contract}
+pub fn main() -> i32 {{
+    var xs: Array<i32, 2> = [4, 5];
+    if length(xs.as_slice()) == 2 {{ 0 }} else {{ 1 }}
+}}
+"#
+        ),
+    );
+    for (ty, atom) in [
+        ("i32", "p.ghost.mutability == .writable"),
+        ("Slice<i32>", "p.ghost.alignment >= 4"),
+        ("*i32", "p.ghost.alignment >= 3"),
+        ("*i32", "p.ghost.mutability == .other"),
+    ] {
+        assert_rejects_semantic(
+            "bad_ghost_domain",
+            &format!("pub fn invalid(p: {ty})\nwhere requires:permission {atom}\n{{}}"),
+            &["invalid resource predicate"],
+        );
+    }
+    assert_rejects_semantic(
+        "mixed_predicate",
+        r#"
+pub fn mixed(p: *i32, n: i32)
+where requires:permission p.ghost.mutability == .writable and n
+{}
+"#,
+        &["E2202"],
+    );
+}

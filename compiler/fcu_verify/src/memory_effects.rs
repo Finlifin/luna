@@ -644,7 +644,7 @@ struct ViewDep {
     /// or reallocating the container's interior buffer never kills element-connected views' own
     /// backing allocations (Issue 0163).
     from_connect: bool,
-    /// `true` iff this dependency came from reading a pointer/view value stored inside a by-value
+    /// `true` for a loaded or opaque target, including a pointer/view stored inside a by-value
     /// struct/tuple field (e.g. `pr.a` on `pr: Pair { a: *i32, b: *i32 }`), rather than taking a
     /// direct sub-field address (`pt.x.ref` or `p.x` on `p: *Point`). Disjoint container fields
     /// do NOT imply disjoint target pointees in `verify_separated` (Issue 0178).
@@ -1318,6 +1318,9 @@ struct SeparatedCallContext {
 
 #[derive(Default)]
 struct ReachFacts {
+    writable: FxHashSet<u32>,
+    read_only: FxHashSet<u32>,
+    alignment: FxHashMap<u32, u32>,
     static_params: FxHashSet<u32>,
     subset: FxHashSet<(u32, u32)>,
 }
@@ -1457,6 +1460,7 @@ struct LoopFixpointSnapshot {
             bool,
             bool,
             bool,
+            bool,
         )>,
     >,
     local_slot_layout_deps: Vec<
@@ -1464,6 +1468,7 @@ struct LoopFixpointSnapshot {
             ResourceOrigin,
             Projection,
             DepStrength,
+            bool,
             bool,
             bool,
             bool,
@@ -1515,6 +1520,7 @@ impl LoopFixpointSnapshot {
                                 int_stale,
                                 lay_stale,
                                 d.indirect_deref,
+                                d.loaded_ptr,
                             ))
                         })
                         .collect();
@@ -3008,6 +3014,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let Some(node) = state.nodes.get(dep.node.0 as usize) else {
             return;
         };
+        if matches!(
+            kind,
+            FootprintKind::Write | FootprintKind::Kill | FootprintKind::Move
+        ) && let ResourceOrigin::Param(slot) = node.origin
+            && self.reach_facts.read_only.contains(&slot)
+            && self.try_mark_reported(diag_code::LOCAL_REACHABILITY_VIOLATION, site_expr, slot)
+        {
+            self.emit_error_with_notes(
+                site_expr,
+                None,
+                diag_code::LOCAL_REACHABILITY_VIOLATION,
+                "cannot mutate a read-only view (`ghost.mutability`)",
+                Vec::new(),
+            );
+        }
         let site = FootprintSite {
             expr: site_expr,
             callee,
@@ -4503,6 +4524,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         } else {
                             let mut propagated = dep.clone();
                             propagated.indirect_deref = true;
+                            propagated.loaded_ptr = true;
                             insert_dep(&mut loaded_deps, propagated);
                         }
                     }
@@ -5359,6 +5381,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             dep.layout_epoch = node.layout_epoch;
                         }
                         dep.indirect_deref = true;
+                        dep.loaded_ptr = true;
                     }
                     ret_deps
                 } else {
@@ -7785,6 +7808,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         dep.layout_epoch = node.layout_epoch;
                     }
                     dep.indirect_deref = true;
+                    dep.loaded_ptr = true;
                 }
                 return ret_deps;
             }
@@ -9115,6 +9139,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if edge.strength == DepStrength::LayoutStable {
                                 propagated.strength = DepStrength::LayoutStable;
                             }
+                            // A whole-slot reborrow inherits the source permission.
+                            // LLVM argmem classification below also accounts for the
+                            // callee's effects and cannot serve as a permission bit.
+                            propagated.loaded_ptr |= is_parametric
+                                || edge.field_index != ReachabilityEdge::WHOLE_SLOT
+                                || !arg_is_ptr;
                             if contract.memory_effect != MemoryEffect::None
                                 || edge.field_index.is_deref_value()
                                 || is_parametric
@@ -9194,6 +9224,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if contract.memory_effect != MemoryEffect::None
                                 || edge.field_index.is_deref_value()
                             {
+                                propagated.loaded_ptr = true;
                                 propagated.indirect_deref = true;
                             }
                             insert_dep(&mut ret_deps, propagated);
@@ -9231,6 +9262,63 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         ret_deps
     }
 
+    // An observation is valid at a join only when every possible origin
+    // proves it. Loading an unrelated pointer loses the base's permissions.
+    fn proves_ghost_fact(
+        &mut self,
+        state: &TwoGraphState,
+        d: &ViewDep,
+        fact: SignatureGuarantee<'_>,
+    ) -> bool {
+        if d.loaded_ptr || d.from_connect {
+            return false;
+        }
+        let Some(node) = state.nodes.get(d.node.0 as usize) else {
+            return false;
+        };
+        match fact {
+            SignatureGuarantee::GhostWritable(_) => match node.origin {
+                ResourceOrigin::Param(a) => self.reach_facts.writable.contains(&a),
+                ResourceOrigin::Local(l) => self
+                    .body
+                    .locals
+                    .get(l.index())
+                    .is_some_and(|m| m.flags.contains(body_ir::LocalFlags::MUTABLE)),
+                ResourceOrigin::GlobalStatic(_) => true,
+                _ => false,
+            },
+            SignatureGuarantee::GhostReadOnly(_) => match node.origin {
+                ResourceOrigin::Param(a) => self.reach_facts.read_only.contains(&a),
+                ResourceOrigin::Constant => true,
+                ResourceOrigin::Local(l) => self
+                    .body
+                    .locals
+                    .get(l.index())
+                    .is_some_and(|m| !m.flags.contains(body_ir::LocalFlags::MUTABLE)),
+                _ => false,
+            },
+            SignatureGuarantee::GhostAlignment(_, n)
+                if !d.indirect_deref
+                    && d.interior_generation.is_none()
+                    && d.field == FootprintEntry::WHOLE_SLOT =>
+            {
+                match node.origin {
+                    ResourceOrigin::Param(a) => {
+                        self.reach_facts.alignment.get(&a).is_some_and(|&v| v >= n)
+                    }
+                    ResourceOrigin::Local(l) => self
+                        .body
+                        .locals
+                        .get(l.index())
+                        .and_then(|m| self.provider.stack_layout(self.pt, m.ty.core))
+                        .is_some_and(|layout| layout.align >= u64::from(n)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn verify_reach_requirements(
         &mut self,
         state: &TwoGraphState,
@@ -9255,6 +9343,35 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         };
         let pool = &self.pt.fcu.pool;
         for g in SignatureGuarantee::decode(pool.extra_slice(sig.result_guarantees)) {
+            if let SignatureGuarantee::GhostWritable(slot)
+            | SignatureGuarantee::GhostReadOnly(slot)
+            | SignatureGuarantee::GhostAlignment(slot, _) = g
+            {
+                let proved = get(slot).is_some_and(|(deps, _)| {
+                    !deps.is_empty() && deps.iter().all(|d| self.proves_ghost_fact(state, d, g))
+                });
+                if !proved
+                    && self.try_mark_reported(diag_code::LOCAL_REACHABILITY_VIOLATION, call, slot)
+                {
+                    let field = if matches!(g, SignatureGuarantee::GhostAlignment(..)) {
+                        "alignment"
+                    } else {
+                        "mutability"
+                    };
+                    self.emit_error_with_notes(
+                        call,
+                        None,
+                        diag_code::LOCAL_REACHABILITY_VIOLATION,
+                        format!(
+                            "cannot prove `ghost.{field}` for argument {} of `{}`",
+                            slot + 1,
+                            self.decl_short_name(decl)
+                        ),
+                        Vec::new(),
+                    );
+                }
+                continue;
+            }
             let (slot, bound, name) = match g {
                 SignatureGuarantee::ReachStatic(a) => (a, None, "reach_static"),
                 SignatureGuarantee::ReachSubset(a, b) => (a, Some(b), "reach_subset"),
@@ -11330,6 +11447,16 @@ pub fn verify_memory_effects(
     let param_count = body.header.param_count as usize;
     for g in SignatureGuarantee::decode(words) {
         match g {
+            SignatureGuarantee::GhostWritable(a) => {
+                verifier.reach_facts.writable.insert(a);
+            }
+            SignatureGuarantee::GhostReadOnly(a) => {
+                verifier.reach_facts.read_only.insert(a);
+            }
+            SignatureGuarantee::GhostAlignment(a, n) => {
+                let align = verifier.reach_facts.alignment.entry(a).or_default();
+                *align = (*align).max(n);
+            }
             SignatureGuarantee::ReachStatic(a) => {
                 verifier.reach_facts.static_params.insert(a);
             }

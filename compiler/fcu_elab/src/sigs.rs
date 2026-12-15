@@ -1126,15 +1126,20 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::Requires(e) => {
                 pre_words.push(ci as u32);
                 collect_sig_separated_pairs(file, *e, &param_names, &mut guarantee_words);
-                if let Err(bad) =
-                    collect_reach_requirements(pt, file, *e, &param_names, &mut guarantee_words)
-                {
+                if let Err(bad) = collect_reach_requirements(
+                    pt,
+                    file,
+                    *e,
+                    &param_names,
+                    &param_domains,
+                    &mut guarantee_words,
+                ) {
                     return Err(sig_error(
                         pt.fcu,
                         sig_unit,
                         item_file,
                         file.expr(bad).span,
-                        "reachability predicates require positional whole parameters",
+                        "invalid resource predicate on a parameter. Use whole arguments for reachability, pointer or Slice ghost.mutability == .read_only or .writable, or pointer ghost.alignment >= a power of two",
                     ));
                 }
             }
@@ -1413,6 +1418,7 @@ fn extract_type_clauses(
         return Ok(());
     }
     match &file.expr(expr_id).kind {
+        OwnedExprKind::Binary(_, l, _) if ghost_projection(file, *l).is_some() => {}
         OwnedExprKind::TraitBound(subj_expr, trait_expr) => {
             let subject = eval_type_expr(exec, pt, file, *subj_expr, scope)?;
             collect_super_traits(exec, pt, file, *trait_expr, subject, scope, out)?;
@@ -8399,6 +8405,43 @@ fn sig_expr_root_param(file: &OwnedFileHir, mut expr: OwnedExprId, params: &[&st
     }
 }
 
+fn ghost_projection(file: &OwnedFileHir, expr: OwnedExprId) -> Option<(OwnedExprId, &str)> {
+    let OwnedExprKind::Projection(base, field) = &file.expr(expr).kind else {
+        return None;
+    };
+    let OwnedExprKind::Projection(owner, ghost) = &file.expr(*base).kind else {
+        return None;
+    };
+    (ghost == "ghost").then_some((*owner, field.as_str()))
+}
+
+/// The signature collector validates and encodes every ghost conjunct.
+/// Preserve ordinary predicate subtrees intact for body elaboration.
+pub(crate) fn runtime_preconditions(
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    out: &mut Vec<OwnedExprId>,
+) {
+    fn split(file: &OwnedFileHir, id: OwnedExprId, out: &mut Vec<OwnedExprId>) -> bool {
+        match file.expr(id).kind {
+            OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+                let start = out.len();
+                let left = split(file, l, out);
+                let right = split(file, r, out);
+                if left || right {
+                    return true;
+                }
+                out.truncate(start);
+            }
+            OwnedExprKind::Binary(_, l, _) if ghost_projection(file, l).is_some() => return true,
+            _ => {}
+        }
+        out.push(id);
+        false
+    }
+    split(file, expr, out);
+}
+
 // Keep these obligations in the signature so a caller does not need
 // the callee body. Never turn a projected field into its entire owner.
 fn collect_reach_requirements(
@@ -8406,6 +8449,7 @@ fn collect_reach_requirements(
     file: &OwnedFileHir,
     expr: OwnedExprId,
     params: &[&str],
+    domains: &[TermId],
     out: &mut Vec<u32>,
 ) -> Result<(), OwnedExprId> {
     if expr.is_none() {
@@ -8413,8 +8457,63 @@ fn collect_reach_requirements(
     }
     match &file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_reach_requirements(pt, file, *l, params, out)?;
-            collect_reach_requirements(pt, file, *r, params, out)?;
+            collect_reach_requirements(pt, file, *l, params, domains, out)?;
+            collect_reach_requirements(pt, file, *r, params, domains, out)?;
+        }
+        OwnedExprKind::Binary(op, left, right) => {
+            use crate::hir_repr::OwnedBinOp;
+            let Some((owner, field)) = ghost_projection(file, *left) else {
+                return Ok(());
+            };
+            let slot = sig_expr_root_param(file, owner, params).ok_or(owner)?;
+            if !matches!(
+                file.expr(owner).kind,
+                OwnedExprKind::SelfValue
+                    | OwnedExprKind::ResolvedFnParam(..)
+                    | OwnedExprKind::ResolvedLocal(..)
+                    | OwnedExprKind::UnresolvedIdent(_)
+                    | OwnedExprKind::ResolvedDef { .. }
+            ) {
+                return Err(owner);
+            }
+            let is_pointer = match pt.fcu.pool.view(*domains.get(slot as usize).ok_or(owner)?) {
+                TermData::Pointer(_) => true,
+                TermData::Nominal { decl, .. }
+                    if pt
+                        .fcu
+                        .packages
+                        .find_by_name(pt.fcu.pool.intern_sym(pt.tid, "builtin"))
+                        .and_then(|(_, root)| {
+                            pt.fcu
+                                .modules
+                                .lookup_export(root, pt.fcu.pool.intern_sym(pt.tid, "Slice"))
+                        })
+                        == Some(decl) =>
+                {
+                    false
+                }
+                _ => return Err(owner),
+            };
+            let fact = match (field, op, &file.expr(*right).kind) {
+                ("mutability", OwnedBinOp::Eq, OwnedExprKind::Lit(OwnedLit::Symbol(mode))) => {
+                    match mode.as_str() {
+                        "writable" => SignatureGuarantee::GhostWritable(slot),
+                        "read_only" => SignatureGuarantee::GhostReadOnly(slot),
+                        _ => return Err(*right),
+                    }
+                }
+                ("alignment", OwnedBinOp::Ge, OwnedExprKind::Lit(OwnedLit::Integer(n)))
+                    if is_pointer =>
+                {
+                    let alignment = n.replace('_', "").parse::<u32>().map_err(|_| *right)?;
+                    if !alignment.is_power_of_two() {
+                        return Err(*right);
+                    }
+                    SignatureGuarantee::GhostAlignment(slot, alignment)
+                }
+                _ => return Err(expr),
+            };
+            fact.encode(out);
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
             let Some(decl) = resolve_expr_to_decl(pt, file, *head) else {
