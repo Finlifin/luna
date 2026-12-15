@@ -12,19 +12,8 @@ pub mod wayland;
 pub mod window;
 mod tests;
 
-pub use input.{
-    InputResampler,
-    KeyCode,
-    KeyModifiers,
-    PointerButton,
-    PointerSample,
-    WindowEvent,
-};
-pub use wayland.{
-    WaylandClient,
-    WaylandExtensionRegistry,
-    WlDisplay,
-};
+pub use input.{InputResampler, KeyCode, KeyModifiers, PointerButton, PointerSample, WindowEvent}
+pub use wayland.{WaylandClient, WaylandExtensionRegistry, WlDisplay}
 pub use window.{
     FramePacer,
     PlatformKind,
@@ -37,4 +26,7 @@ pub use window.{
     WindowState,
     window_config,
     window_metrics,
-};
+}
+
+pub mod native;
+mod software;

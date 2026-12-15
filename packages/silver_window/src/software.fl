@@ -1,0 +1,133 @@
+-- Compatibility drawing API. Direct framebuffer presentation skips this storage.
+use std.collections.Vec;
+use std.prelude.*;
+
+pub const GPU_ATLAS_DIM: u32 = 1024u32;
+
+pub struct Rgb8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+derive Clone, Copy, Eq, Debug, Default for Rgb8;
+
+impl Rgb8 {
+    pub pure fn new(r: u8, g: u8, b: u8) -> Self = Rgb8 { r, g, b }
+
+    pub pure fn hex(v: u32) -> Self = Rgb8 { r: v'bitvec[16..24].as(u8), g: v'bitvec[8..16].as(u8), b: v'bitvec[0..8].as(u8) }
+}
+
+^attrs.packed.byte
+pub struct GpuVertex {
+    pub x: f32,
+    pub y: f32,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+    pub u: f32,
+    pub v: f32,
+}
+
+derive Clone, Copy for GpuVertex;
+
+^attrs.packed.byte
+pub struct GpuRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+derive Clone, Copy for GpuRect;
+
+impl GpuRect {
+    fn fits_atlas(self) -> bool =
+        self.w > 0
+            and self.h > 0
+            and self.x >= 0
+            and self.y >= 0
+            and self.x <= GPU_ATLAS_DIM.as(i32) - self.w
+            and self.y <= GPU_ATLAS_DIM.as(i32) - self.h;
+}
+
+impl Rgb8 {
+    pure fn packed(self) -> u32 = (0u8'bitvec ++ self.r'bitvec ++ self.g'bitvec ++ self.b'bitvec).as(u32);
+}
+
+struct SoftwareFrame {
+    width: u32,
+    height: u32,
+    pixels: Vec<u32>,
+    atlas: Vec<u32>,
+}
+
+pure fn blend(src: u8, tint: u8, dst: u8, alpha: u32) -> u8 =
+    ((src.as(u32) * tint.as(u32) / 255u32 * alpha + dst.as(u32) * (255u32 - alpha) + 127u32) / 255u32).as(u8);
+
+impl SoftwareFrame {
+    fn new() -> Self = SoftwareFrame { width: 0u32, height: 0u32, pixels: Vec<u32>.new(), atlas: Vec<u32>.new() }
+
+    fn begin(*self, w: u32, h: u32, bg: Rgb8) {
+        self.width.* = w;
+        self.height.* = h;
+        self.pixels.clear();
+        for _ in 0usize..(w.as(usize) * h.as(usize)) {
+            self.pixels.push(bg.packed());
+        }
+    }
+
+    fn upload(*self, r: GpuRect, data: Slice<u32>) {
+        return while not r.fits_atlas() or data.len() < r.w.as(usize) * r.h.as(usize);
+        let stride = GPU_ATLAS_DIM.as(usize);
+        if self.atlas.len() == 0usize {
+            for _ in 0usize..(stride * stride) {
+                self.atlas.push(0u32);
+            }
+        }
+        for y in 0usize..r.h.as(usize) {
+            let row = (y + r.y.as(usize)) * stride + r.x.as(usize);
+            for x in 0usize..r.w.as(usize) {
+                self.atlas[row + x].* = data[y * r.w.as(usize) + x].*;
+            }
+        }
+    }
+
+    fn blit(*self, source: ?GpuRect, dst: GpuRect, color: Rgb8, opacity: u8) {
+        return while dst.w <= 0 or dst.h <= 0;
+        let right = (dst.x.as(i64) + dst.w.as(i64)).min(self.width.*.as(i64));
+        let bottom = (dst.y.as(i64) + dst.h.as(i64)).min(self.height.*.as(i64));
+        for y in dst.y.max(0i32).as(i64)..bottom {
+            for x in dst.x.max(0i32).as(i64)..right {
+                let i = y.as(usize) * self.width.*.as(usize) + x.as(usize);
+                let src? = source else {
+                    self.pixels[i].* = color.packed();
+                    continue;
+                }
+                return while not src.fits_atlas() or self.atlas.len() == 0usize;
+                let u = src.x.as(i64) + (x - dst.x.as(i64)) * src.w.as(i64) / dst.w.as(i64);
+                let v = src.y.as(i64) + (y - dst.y.as(i64)) * src.h.as(i64) / dst.h.as(i64);
+                let texel = self.atlas[v.as(usize) * GPU_ATLAS_DIM.as(usize) + u.as(usize)].*;
+                let a = texel'bitvec[24..32].as(u32) * opacity.as(u32) / 255u32;
+                let bg = Rgb8.hex(self.pixels[i].*);
+                self.pixels[i].* =
+                    Rgb8
+                        .new(
+                            blend(texel'bitvec[0..8].as(u8), color.r, bg.r, a),
+                            blend(texel'bitvec[8..16].as(u8), color.g, bg.g, a),
+                            blend(texel'bitvec[16..24].as(u8), color.b, bg.b, a),
+                        )
+                        .packed();
+            }
+        }
+    }
+}
+
+test clipped_software_frame {
+    var frame = SoftwareFrame.new();
+    frame.begin(2u32, 1u32, Rgb8.hex(0u32));
+    frame.blit(null, GpuRect { x: -1, y: 0, w: 2, h: 1 }, Rgb8.hex(0x76edc6u32), 255u8);
+    assert_eq(frame.pixels[0usize].*, 0x76edc6u32);
+    assert_eq(frame.pixels[1usize].*, 0u32);
+}
