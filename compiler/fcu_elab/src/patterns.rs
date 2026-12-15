@@ -599,46 +599,56 @@ pub fn elaborate_pattern(
                 structural_exact: !*by_ref && inner.structural_exact,
             })
         }
-        OwnedPatternKind::OptionNull => Ok(ElabPattern {
-            pat_id: elab.body.pat_optional_absent(span),
-            pa_pat: PaPattern::OptionalNull,
-            structural_exact: matches!(elab.pool().view(scrutinee_ty.core), TermData::Optional(_)),
-        }),
-        OwnedPatternKind::OptionSome(inner_id) => {
-            let is_direct_opt =
-                matches!(elab.pool().view(scrutinee_ty.core), TermData::Optional(_));
-            let inner_ty = match elab.pool().view(scrutinee_ty.core) {
-                TermData::Optional(inner) => TypeRef::new(inner, scrutinee_ty.env),
-                TermData::Pointer(pointee) => match elab.pool().view(pointee) {
-                    TermData::Optional(inner) => TypeRef::new(
-                        elab.pool()
-                            .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(inner)),
-                        scrutinee_ty.env,
-                    ),
-                    _ => scrutinee_ty,
-                },
-                _ => scrutinee_ty,
+        OwnedPatternKind::OptionNull | OwnedPatternKind::OptionSome(_) => {
+            let (core, indirect) = match elab.pool().view(scrutinee_ty.core) {
+                TermData::Pointer(inner) => (inner, true),
+                _ => (scrutinee_ty.core, false),
             };
+            let TermData::Optional(payload) = elab.pool().view(core) else {
+                let diag = elab.emit_error(
+                    pat.span,
+                    Some(2236),
+                    "optional pattern requires an optional scrutinee",
+                );
+                return Err(ElabError::Failed(diag));
+            };
+            let OwnedPatternKind::OptionSome(inner_id) = &pat.kind else {
+                return Ok(ElabPattern {
+                    pat_id: elab.body.pat_optional_absent(span),
+                    pa_pat: PaPattern::OptionalNull,
+                    structural_exact: !indirect,
+                });
+            };
+            let inner_core = if indirect {
+                elab.pool()
+                    .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(payload))
+            } else {
+                payload
+            };
+            let inner_ty = TypeRef::new(inner_core, scrutinee_ty.env);
             let inner = with_place_step(elab, PaPlaceStep::OptionalInner, |elab| {
                 elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)
             })?;
             Ok(ElabPattern {
                 pat_id: elab.body.pat_optional_present(inner.pat_id, span),
                 pa_pat: PaPattern::OptionalPresent(Box::new(inner.pa_pat)),
-                structural_exact: is_direct_opt && inner.structural_exact,
+                structural_exact: !indirect && inner.structural_exact,
             })
         }
         OwnedPatternKind::ErrorOk(inner_id) => {
-            let is_direct_err = matches!(
-                elab.pool().view(scrutinee_ty.core),
-                TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
-            );
             let ok_ty = match elab.pool().view(scrutinee_ty.core) {
                 TermData::ErrorResult { result, .. }
                 | TermData::DeferredErrorResult { result, .. } => {
                     TypeRef::new(result, scrutinee_ty.env)
                 }
-                _ => scrutinee_ty,
+                _ => {
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2236),
+                        "success pattern requires an error result",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
             };
             let inner = with_place_step(elab, PaPlaceStep::ErrorOkInner, |elab| {
                 elaborate_pattern(exec, elab, file, *inner_id, ok_ty, mutable)
@@ -648,7 +658,7 @@ pub fn elaborate_pattern(
                     .body
                     .pat_error_result(OptTermId::NONE, inner.pat_id, span),
                 pa_pat: PaPattern::ErrorOk(Box::new(inner.pa_pat)),
-                structural_exact: is_direct_err && inner.structural_exact,
+                structural_exact: inner.structural_exact,
             })
         }
         OwnedPatternKind::ErrorErr(inner_id) => {
@@ -658,128 +668,29 @@ pub fn elaborate_pattern(
             );
             let err_list: SmallVec<[TermId; 4]> = match elab.pool().view(scrutinee_ty.core) {
                 TermData::ErrorResult { errors, .. } => errors.into_iter().collect(),
-                _ => SmallVec::new(),
+                TermData::DeferredErrorResult { .. } if is_catch_all_err => SmallVec::new(),
+                _ => {
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2236),
+                        "error pattern requires an error result with a matching error row",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
             };
-            // For a specific error pattern (`error InnerErr.Bad`) against a multi-error row,
-            // match the variant/constructor's owner type against `err_list` instead of blindly
-            // picking `errors[0]`.
-            let matched_err = if !is_catch_all_err && err_list.len() > 1 {
-                fn extract_err_owner_expr<'f>(
-                    fcu: &fcu::Fcu,
-                    file: &'f OwnedFileHir,
-                    expr_id: crate::hir_repr::OwnedExprId,
-                ) -> (Option<DeclId>, Option<&'f str>) {
-                    match &file.expr(expr_id).kind {
-                        OwnedExprKind::NFApplication(head, _) => {
-                            extract_err_owner_expr(fcu, file, *head)
-                        }
-                        OwnedExprKind::ResolvedDef { def_id, .. } => {
-                            if let Some(d) = file.resolve_def(def_id.0, def_id.1) {
-                                let owner = fcu
-                                    .decls
-                                    .meta(d)
-                                    .and_then(|m| {
-                                        if matches!(
-                                            m.kind,
-                                            DeclKind::Enum
-                                                | DeclKind::SyntheticEnum
-                                                | DeclKind::Struct
-                                                | DeclKind::SyntheticStruct
-                                        ) {
-                                            Some(d)
-                                        } else {
-                                            m.parent.get()
-                                        }
-                                    })
-                                    .or(Some(d));
-                                (owner, None)
-                            } else {
-                                (None, None)
-                            }
-                        }
-                        OwnedExprKind::Path { segments, res } => {
-                            if let Some(def_id) = res {
-                                if let Some(d) = file.resolve_def(def_id.0, def_id.1) {
-                                    let owner = fcu
-                                        .decls
-                                        .meta(d)
-                                        .and_then(|m| {
-                                            if matches!(
-                                                m.kind,
-                                                DeclKind::Enum
-                                                    | DeclKind::SyntheticEnum
-                                                    | DeclKind::Struct
-                                                    | DeclKind::SyntheticStruct
-                                            ) {
-                                                Some(d)
-                                            } else {
-                                                m.parent.get()
-                                            }
-                                        })
-                                        .or(Some(d));
-                                    return (owner, None);
-                                }
-                            }
-                            if segments.len() >= 2 {
-                                (None, Some(segments[segments.len() - 2].name.as_str()))
-                            } else {
-                                (None, segments.last().map(|s| s.name.as_str()))
-                            }
-                        }
-                        OwnedExprKind::Projection(base, _) => {
-                            extract_err_owner_expr(fcu, file, *base)
-                        }
-                        OwnedExprKind::UnresolvedIdent(name) => (None, Some(name.as_str())),
-                        _ => (None, None),
-                    }
+            // A qualified constructor must belong to the row even for a single error.
+            let matched_err = if !is_catch_all_err {
+                let selected =
+                    crate::exprs::resolve_error_arm_type(exec, elab, file, *inner_id, &err_list)?;
+                if !selected.is_some_and(|ty| err_list.contains(&ty)) {
+                    let diag = elab.emit_error(
+                        file.pat(*inner_id).span,
+                        Some(2243),
+                        "error pattern must identify a member of the error row",
+                    );
+                    return Err(ElabError::Failed(diag));
                 }
-                fn extract_err_owner<'f>(
-                    fcu: &fcu::Fcu,
-                    file: &'f OwnedFileHir,
-                    pat_id: OwnedPatId,
-                ) -> (Option<DeclId>, Option<&'f str>) {
-                    match &file.pat(pat_id).kind {
-                        OwnedPatternKind::Projection(base, _) => {
-                            extract_err_owner(fcu, file, *base)
-                        }
-                        OwnedPatternKind::AppTuple(head, _)
-                        | OwnedPatternKind::AppStruct(head, _)
-                        | OwnedPatternKind::Struct { head, .. } => {
-                            extract_err_owner(fcu, file, *head)
-                        }
-                        OwnedPatternKind::NormalForm { head, .. } => {
-                            extract_err_owner_expr(fcu, file, *head)
-                        }
-                        OwnedPatternKind::Binding { name, .. } => (None, Some(name.as_str())),
-                        OwnedPatternKind::Const(expr_id) | OwnedPatternKind::Comptime(expr_id) => {
-                            extract_err_owner_expr(fcu, file, *expr_id)
-                        }
-                        _ => (None, None),
-                    }
-                }
-                let (owner_decl, pat_head_name) = extract_err_owner(elab.pt.fcu, file, *inner_id);
-                owner_decl
-                    .and_then(|od| {
-                        err_list.iter().copied().find(|&et| {
-                            matches!(elab.pool().view(et), TermData::Nominal { decl, .. } if decl == od)
-                        })
-                    })
-                    .or_else(|| {
-                        pat_head_name.and_then(|head| {
-                            err_list.iter().copied().find(|&et| {
-                                if let TermData::Nominal { decl, .. } = elab.pool().view(et) {
-                                    elab.pt
-                                        .fcu
-                                        .decls
-                                        .meta(decl)
-                                        .is_some_and(|m| elab.pool().sym_str(m.name) == head)
-                                } else {
-                                    false
-                                }
-                            })
-                        })
-                    })
-                    .or_else(|| err_list.first().copied())
+                selected
             } else {
                 err_list.first().copied()
             };

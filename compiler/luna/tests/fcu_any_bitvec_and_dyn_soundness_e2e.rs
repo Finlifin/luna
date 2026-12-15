@@ -752,3 +752,86 @@ pub fn bad(p: *Ticket) -> Ticket { p match { ref v => v } }
         &["E2301"],
     );
 }
+
+#[test]
+fn issue_0340_wrapper_patterns_validate_the_scrutinee_and_row() {
+    for (name, pat, message) in [
+        ("some", "v?", "optional scrutinee"),
+        ("null", "null", "optional scrutinee"),
+        ("ok", "v!", "error result"),
+        ("err", "error _", "error result"),
+    ] {
+        assert_check_rejects(
+            name,
+            &format!("pub fn bad(x: bool) -> i32 {{ x match {{ {pat} => 1i32, _ => 0i32 }} }}"),
+            &["E2236", message],
+        );
+    }
+    for row in ["FirstErr", "[FirstErr, SecondErr]"] {
+        assert_check_rejects(
+            "wrong_owner",
+            &format!(
+                r#"
+enum FirstErr {{ Bad(i32) }}
+enum SecondErr {{ Bad(i32) }}
+enum OtherErr {{ Bad(i32) }}
+pub fn bad(x: !{row} i32) -> i32 {{
+    x match {{
+        v! => v,
+        error OtherErr.Bad(v) => v,
+        error _ => 0i32,
+    }}
+}}
+"#
+            ),
+            &["E2243", "error row"],
+        );
+    }
+    assert_check_rejects(
+        "foreign_instance",
+        r#"
+enum RouteErr where T: Type { Bad(T) }
+pub fn bad(x: !RouteErr<u8> i32) -> i32 {
+    x match {
+        v! => v,
+        error RouteErr<u32>.Bad(_) => 1i32,
+        error _ => 0i32,
+    }
+}
+"#,
+        &["E2243", "error row"],
+    );
+    assert_check_ok(
+        "matching_owner",
+        r#"
+enum FirstErr { Bad(i32) }
+enum SecondErr { Bad(i32) }
+pub fn good(x: ![FirstErr, SecondErr] i32) -> i32 {
+    x match {
+        v! => v,
+        error SecondErr.Bad(v) => v,
+        error FirstErr.Bad(v) => v,
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn issue_0340_channel_uses_direct_mutex_guard() {
+    let src = r#"
+use std.sync.mpsc;
+pub fn main() -> i32 {
+    let (tx, rx) = mpsc.channel<i32>();
+    tx.send(42i32) match {
+        _! => {},
+        error _ => return 1i32,
+    }
+    rx.recv() match { v! => v, error _ => 2i32 }
+}
+"#;
+    assert_check_ok("channel_direct_guard", src);
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("channel_direct_guard", src, opt), 42);
+    }
+}

@@ -10312,7 +10312,7 @@ fn eval_error_projection_head(
     (t != TermId::ANY_TYPE).then_some(t)
 }
 
-fn resolve_error_arm_type(
+pub(crate) fn resolve_error_arm_type(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
