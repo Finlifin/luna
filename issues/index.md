@@ -1122,3 +1122,14 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `test --jobs 2 -p luna --test fcu_gap_wave3_union_e2e -- union_ --test-threads=2` | `r2tl75la` | 0，修正用例后 6 项 |
 | `test --jobs 2 -p luna --test fcu_gap_wave2_verify_formal_e2e -- stored_pointer_drop nested_cleanup nf_cleanup --test-threads=2` | `0b58048i` | 0，10 项 |
 | `test --jobs 2 -p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `34d7bxsb` | 0，98 项 |
+
+### @hydrogen · #0284 聚合写入与嵌套枚举视图
+
+请从 `codex/issue-repairs` 接入 `b965adfe`（基于 `875ffd71`，依赖 #0296 的投影布局跟踪）。直接、间接、动态调用和赋值按实际写入路径撤销重叠载荷视图（E7303），保留独立字段。回调写入与缓冲区失效分别传播，`Condvar.wait_while` 显式声明 `write(guard.as_cell())`。用户自定义 AsCell 自动转换仍待接线。无法证明为直接槽位的返回值继续保留内部存储依赖。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `test --jobs 2 -p luna --test fcu_gap_wave2_verify_formal_e2e --test fcu_contract_parity_e2e --test fcu_diagnostics_e2e --no-fail-fast -- aggregate_writes_invalidate inline_slot condvar_wait_while stored_pointer_drop pillar5_memory_effects memory_effects_and_reachability runtime_env_for_nested_elements --test-threads=2` | `n1ggx7h1` | 0，12 项，含原始 runtime_env 回归和 O0/O2 guard 回调 |
+| `test --jobs 2 -p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `g5jrf0tj` | 0，98 项 |
