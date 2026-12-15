@@ -2281,118 +2281,17 @@ pub fn elaborate_pattern(
                     return Ok(res);
                 }
             }
-            if is_float_scrut {
-                // Per `docs/control-flow/pattern-matching/index.md:83-96` (Issue 0119):
-                // Float range patterns (`f16`/`bf16`/`f32`/`f64`) use ordered comparisons
-                // (`lower <= value` and `value < upper` / `value <= upper`) so `NaN` NEVER
-                // matches any range, and range arms alone NEVER cover `NaN`.
-                let parse_float_term = |elab: &mut UnitElab<'_, '_, '_>,
-                                        opt_e: Option<crate::hir_repr::OwnedExprId>|
-                 -> Option<TermId> {
-                    let eid = opt_e?;
-                    let eff = match &file.expr(eid).kind {
-                        OwnedExprKind::LiteralConversion { literal, .. } => *literal,
-                        _ => eid,
-                    };
-                    match &file.expr(eff).kind {
-                        OwnedExprKind::Lit(OwnedLit::Float(s)) => {
-                            let (digits, _) = crate::exprs::split_float_suffix(s);
-                            crate::exprs::intern_float_term_for_ty(
-                                elab.pool(),
-                                elab.tid(),
-                                digits,
-                                false,
-                                scrutinee_ty.core,
-                            )
-                        }
-                        OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
-                            crate::exprs::intern_float_term_for_ty(
-                                elab.pool(),
-                                elab.tid(),
-                                s,
-                                false,
-                                scrutinee_ty.core,
-                            )
-                        }
-                        OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => {
-                            let inner_eff = match &file.expr(*inner).kind {
-                                OwnedExprKind::LiteralConversion { literal, .. } => *literal,
-                                _ => *inner,
-                            };
-                            match &file.expr(inner_eff).kind {
-                                OwnedExprKind::Lit(OwnedLit::Float(s)) => {
-                                    let (digits, _) = crate::exprs::split_float_suffix(s);
-                                    crate::exprs::intern_float_term_for_ty(
-                                        elab.pool(),
-                                        elab.tid(),
-                                        digits,
-                                        true,
-                                        scrutinee_ty.core,
-                                    )
-                                }
-                                OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
-                                    crate::exprs::intern_float_term_for_ty(
-                                        elab.pool(),
-                                        elab.tid(),
-                                        s,
-                                        true,
-                                        scrutinee_ty.core,
-                                    )
-                                }
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    }
+            // Check both endpoints before coverage analysis. Keep the typed
+            // expressions for execution so signed minima, literal suffixes
+            // and computed bounds follow the ordinary conversion rules.
+            let pat_ir = if is_builtin_scalar_range && (start.is_some() || end.is_some()) {
+                let mut bound = |id| -> ElabResult<body_ir::ExprId> {
+                    let (expr, ty) = elaborate_expr(exec, elab, file, id, Some(scrutinee_ty))?;
+                    crate::exprs::unify_expected(elab, ty, scrutinee_ty, file.expr(id).span)?;
+                    Ok(expr)
                 };
-                let lo_val = parse_float_term(elab, *start);
-                let hi_val = parse_float_term(elab, *end);
-                let lo_expr = match (*start, lo_val) {
-                    (Some(_), Some(term)) => {
-                        Some(elab.body.emit_lit_term(term, scrutinee_ty, span))
-                    }
-                    (Some(eid), None) => {
-                        let (e, ety) = crate::exprs::elaborate_expr(
-                            exec,
-                            elab,
-                            file,
-                            eid,
-                            Some(scrutinee_ty),
-                        )?;
-                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
-                            elab,
-                            e,
-                            ety,
-                            Some(scrutinee_ty),
-                            span,
-                        );
-                        Some(ce)
-                    }
-                    (None, _) => None,
-                };
-                let hi_expr = match (*end, hi_val) {
-                    (Some(_), Some(term)) => {
-                        Some(elab.body.emit_lit_term(term, scrutinee_ty, span))
-                    }
-                    (Some(eid), None) => {
-                        let (e, ety) = crate::exprs::elaborate_expr(
-                            exec,
-                            elab,
-                            file,
-                            eid,
-                            Some(scrutinee_ty),
-                        )?;
-                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
-                            elab,
-                            e,
-                            ety,
-                            Some(scrutinee_ty),
-                            span,
-                        );
-                        Some(ce)
-                    }
-                    (None, _) => None,
-                };
+                let lo_expr = start.map(&mut bound).transpose()?;
+                let hi_expr = end.map(bound).transpose()?;
                 let tmp_loc = elab.alloc_local(
                     scrutinee_ty,
                     LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
@@ -2430,13 +2329,84 @@ pub fn elaborate_pattern(
                 }
                 let wild = elab.body.pat_wild(span);
                 let bind = elab.body.pat_binding(tmp_loc, wild, span);
-                let pat_ir = if let Some(cond) = cond_opt {
+                if let Some(cond) = cond_opt {
                     elab.body.pat_guard(bind, cond, span)
                 } else {
-                    // Unbounded `..` on float still excludes nothing (no endpoints written),
-                    // matching `..` wildcard semantics.
                     bind
+                }
+            } else if start.is_none() && end.is_none() {
+                elab.body.pat_wild(span)
+            } else {
+                // Never silently degrade an unsupported range pattern to `PatView::Wild`
+                // (Issue 0119): if the scrutinee is neither a built-in scalar range type
+                // nor implements `RangePatternView`, reject it cleanly.
+                if !elab.undo.in_speculative_probe()
+                    && scrutinee_ty.core != TermId::ANY_TYPE
+                    && !fcu_tyres::contains_symbolic_param(elab.pool(), scrutinee_ty.core)
+                {
+                    let got_s = elab.format_type_ref(scrutinee_ty);
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2237),
+                        format!(
+                            "range pattern is not supported for type `{got_s}` (must be a numeric/char primitive or implement `RangePatternView`)"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                elab.body.pat_wild(span)
+            };
+            // Only built-in numeric suffixes preserve the literal magnitude.
+            // A user-defined conversion is a computed bound for coverage.
+            let literal_bound = |id: Option<crate::hir_repr::OwnedExprId>| {
+                let id = id?;
+                let (negative, inner) = match file.expr(id).kind {
+                    OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => (true, inner),
+                    _ => (false, id),
                 };
+                let raw = match &file.expr(inner).kind {
+                    OwnedExprKind::LiteralConversion { literal, suffix } => {
+                        let prim = crate::ingest::builtin_name_to_primitive(suffix)?;
+                        if !matches!(
+                            prim,
+                            Primitive::F16
+                                | Primitive::Bf16
+                                | Primitive::F32
+                                | Primitive::F64
+                                | Primitive::Usize
+                                | Primitive::Isize
+                        ) && prim.fixed_integer_layout().is_none()
+                        {
+                            return None;
+                        }
+                        *literal
+                    }
+                    _ => inner,
+                };
+                match &file.expr(raw).kind {
+                    OwnedExprKind::Lit(lit) => Some((negative, lit)),
+                    _ => None,
+                }
+            };
+            if is_float_scrut {
+                // Ordered comparisons leave NaN uncovered.
+                let parse_float_term = |elab: &mut UnitElab<'_, '_, '_>, id| {
+                    let (negative, lit) = literal_bound(id)?;
+                    let digits = match lit {
+                        OwnedLit::Float(s) => crate::exprs::split_float_suffix(s).0,
+                        OwnedLit::Integer(s) => s.as_str(),
+                        _ => return None,
+                    };
+                    crate::exprs::intern_float_term_for_ty(
+                        elab.pool(),
+                        elab.tid(),
+                        digits,
+                        negative,
+                        scrutinee_ty.core,
+                    )
+                };
+                let lo_val = parse_float_term(elab, *start);
+                let hi_val = parse_float_term(elab, *end);
                 // Compute a canonical predicate ID (top bit 0) from literal endpoints so
                 // complementary `P` and `not P` pairs can be detected cleanly while
                 // keeping float ranges non-exhaustive on their own (`NaN` uncovered).
@@ -2475,37 +2445,15 @@ pub fn elaborate_pattern(
                     },
                 ));
             }
-            let parse_int = |opt_e: Option<crate::hir_repr::OwnedExprId>| -> Option<i128> {
-                let eid = opt_e?;
-                let eff = match &file.expr(eid).kind {
-                    OwnedExprKind::LiteralConversion { literal, .. } => *literal,
-                    _ => eid,
-                };
-                match &file.expr(eff).kind {
-                    OwnedExprKind::Lit(OwnedLit::Integer(s)) => parse_int_pattern_literal(s),
-                    OwnedExprKind::Lit(OwnedLit::Char(c)) => Some(*c as i128),
-                    OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => {
-                        let inner_eff = match &file.expr(*inner).kind {
-                            OwnedExprKind::LiteralConversion { literal, .. } => *literal,
-                            _ => *inner,
-                        };
-                        if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(inner_eff).kind
-                        {
-                            parse_uint_pattern_literal(s).and_then(|mag| {
-                                if mag == 0 {
-                                    Some(0)
-                                } else if mag <= (i128::MAX as u128) + 1 {
-                                    Some(mag.wrapping_neg() as i128)
-                                } else {
-                                    None
-                                }
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
+            let parse_int = |id| match literal_bound(id)? {
+                (false, OwnedLit::Integer(s)) => parse_int_pattern_literal(s),
+                (false, OwnedLit::Char(c)) => Some(*c as i128),
+                (true, OwnedLit::Integer(s)) => {
+                    let magnitude = parse_uint_pattern_literal(s)?;
+                    (magnitude <= i128::MIN.unsigned_abs())
+                        .then(|| magnitude.wrapping_neg() as i128)
                 }
+                _ => None,
             };
             let lo = parse_int(*start);
             let hi = parse_int(*end);
@@ -2580,143 +2528,6 @@ pub fn elaborate_pattern(
                     payload_ty: None,
                     payload: Box::new(PaPattern::Wild),
                 }
-            };
-            let pat_ir = if is_builtin_int_or_char_range && (start.is_some() || end.is_some()) {
-                let tmp_loc = elab.alloc_local(
-                    scrutinee_ty,
-                    LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-                    crate::locals::NO_HIR_LOCAL,
-                    OptSymId::NONE,
-                );
-                let bool_ty = TypeRef::from_closed(TermId::BOOL);
-                let make_bound_lit = |elab: &mut UnitElab<'_, '_, '_>, val: i128| {
-                    let term = if matches!(
-                        elab.pool().view(scrutinee_ty.core),
-                        TermData::Primitive(Primitive::Char)
-                    ) {
-                        elab.pool().intern_term(
-                            elab.tid(),
-                            &semantic_pool::TermKey::ValChar(
-                                char::from_u32(val as u32).unwrap_or('\0'),
-                            ),
-                        )
-                    } else {
-                        let neg = val < 0;
-                        let mag = val.unsigned_abs();
-                        let mut limbs = SmallVec::<[u32; 4]>::new();
-                        let mut rem = mag;
-                        while rem != 0 {
-                            limbs.push((rem & 0xFFFF_FFFF) as u32);
-                            rem >>= 32;
-                        }
-                        elab.pool().intern_term(
-                            elab.tid(),
-                            &semantic_pool::TermKey::ValIntBig {
-                                negative: neg,
-                                limbs: &limbs,
-                            },
-                        )
-                    };
-                    elab.body.emit_lit_term(term, scrutinee_ty, span)
-                };
-                let lo_expr = match (*start, lo) {
-                    (Some(_), Some(lv)) => Some(make_bound_lit(elab, lv)),
-                    (Some(eid), None) => {
-                        let (e, ety) = crate::exprs::elaborate_expr(
-                            exec,
-                            elab,
-                            file,
-                            eid,
-                            Some(scrutinee_ty),
-                        )?;
-                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
-                            elab,
-                            e,
-                            ety,
-                            Some(scrutinee_ty),
-                            span,
-                        );
-                        Some(ce)
-                    }
-                    (None, _) => None,
-                };
-                let hi_expr = match (*end, hi) {
-                    (Some(_), Some(hv)) => Some(make_bound_lit(elab, hv)),
-                    (Some(eid), None) => {
-                        let (e, ety) = crate::exprs::elaborate_expr(
-                            exec,
-                            elab,
-                            file,
-                            eid,
-                            Some(scrutinee_ty),
-                        )?;
-                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
-                            elab,
-                            e,
-                            ety,
-                            Some(scrutinee_ty),
-                            span,
-                        );
-                        Some(ce)
-                    }
-                    (None, _) => None,
-                };
-                let mut cond_opt: Option<body_ir::ExprId> = None;
-                if let Some(rhs) = lo_expr {
-                    let lhs = elab.body.emit_local(tmp_loc, scrutinee_ty, span);
-                    let cmp = elab.body.emit_int_binary(
-                        body_ir::IntegerOp::GreaterEqual,
-                        lhs,
-                        rhs,
-                        bool_ty,
-                        span,
-                    );
-                    cond_opt = Some(cmp);
-                }
-                if let Some(rhs) = hi_expr {
-                    let lhs = elab.body.emit_local(tmp_loc, scrutinee_ty, span);
-                    let op = if *inclusive {
-                        body_ir::IntegerOp::LessEqual
-                    } else {
-                        body_ir::IntegerOp::Less
-                    };
-                    let cmp = elab.body.emit_int_binary(op, lhs, rhs, bool_ty, span);
-                    cond_opt = Some(match cond_opt {
-                        Some(prev) => {
-                            elab.body
-                                .emit_binary(body_ir::RawOp::AND, prev, cmp, bool_ty, span)
-                        }
-                        None => cmp,
-                    });
-                }
-                let wild = elab.body.pat_wild(span);
-                let bind = elab.body.pat_binding(tmp_loc, wild, span);
-                if let Some(cond) = cond_opt {
-                    elab.body.pat_guard(bind, cond, span)
-                } else {
-                    bind
-                }
-            } else if start.is_none() && end.is_none() {
-                elab.body.pat_wild(span)
-            } else {
-                // Never silently degrade an unsupported range pattern to `PatView::Wild`
-                // (Issue 0119): if the scrutinee is neither a built-in scalar range type
-                // nor implements `RangePatternView`, reject it cleanly.
-                if !elab.undo.in_speculative_probe()
-                    && scrutinee_ty.core != TermId::ANY_TYPE
-                    && !fcu_tyres::contains_symbolic_param(elab.pool(), scrutinee_ty.core)
-                {
-                    let got_s = elab.format_type_ref(scrutinee_ty);
-                    let diag = elab.emit_error(
-                        pat.span,
-                        Some(2237),
-                        format!(
-                            "range pattern is not supported for type `{got_s}` (must be a numeric/char primitive or implement `RangePatternView`)"
-                        ),
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
-                elab.body.pat_wild(span)
             };
             let range_exact = is_builtin_int_or_char_range
                 && literal_bounds_complete

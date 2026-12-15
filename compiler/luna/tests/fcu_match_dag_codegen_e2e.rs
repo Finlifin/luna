@@ -1767,3 +1767,58 @@ fn main() -> i32 { value() }
         assert_eq!(build_and_run_exit_code("loop_returns", src, opt), 42);
     }
 }
+
+#[test]
+fn issue_0306_range_endpoints_are_checked_before_coverage() {
+    for (label, ty, range, code) in [
+        ("u8_upper", "u8", "1..=256", "E2238"),
+        ("u8_lower", "u8", "-1..", "E2238"),
+        ("i8_upper", "i8", "..128", "E2238"),
+        ("i8_lower", "i8", "-129..=0", "E2238"),
+        ("narrow", "u4", "..=16", "E2238"),
+        ("suffix", "u8", "0..=10u16", "E2202"),
+        ("char", "char", "1..=2", "E2202"),
+        ("computed", "i32", "0..=limit", "E2202"),
+        ("float", "f32", "0.0..=2.0f64", "E2202"),
+    ] {
+        let src = format!(
+            "pub fn classify(x: {ty}, limit: bool) -> bool {{ x match {{ {range} => true, _ => false }} }}"
+        );
+        let report = check_source(label, &src);
+        assert!(
+            report.error_count > 0 && report.diagnostics.iter().any(|d| d.contains(code)),
+            "{label} expected {code}: {:?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn issue_0306_range_boundaries_agree_with_scalar_comparisons() {
+    let src = r#"
+fn signed(x: i8) -> i32 {
+    x match { -128..= -1 => 1i32, 0..=127 => 2i32 }
+}
+fn unsigned(x: u8) -> i32 {
+    x match { 0..128 => 3i32, 128..=255 => 4i32 }
+}
+fn within(x: i32, limit: i32) -> bool {
+    x match { 0..=limit => true, _ => false }
+}
+pub fn main() -> i32 {
+    return 1i32 while signed(-128i8) != 1i32 or signed(-1i8) != 1i32;
+    return 2i32 while signed(0i8) != 2i32 or signed(127i8) != 2i32;
+    return 3i32 while unsigned(0u8) != 3i32 or unsigned(127u8) != 3i32;
+    return 4i32 while unsigned(128u8) != 4i32 or unsigned(255u8) != 4i32;
+    return 5i32 while not within(7i32, 7i32) or within(8i32, 7i32);
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("range_boundaries", src, opt),
+            0,
+            "{opt:?}"
+        );
+    }
+}
