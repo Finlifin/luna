@@ -575,3 +575,112 @@ pub fn main() -> i32 { rounded_loop() }
     let ir = emit_llvm_ir("rounding_loop", divergence, OptimizationLevel::O0);
     assert!(!fn_has_llvm_attr(&ir, "rounded_loop", "willreturn"), "{ir}");
 }
+
+#[test]
+fn nested_continue_must_establish_the_target_loops_decrease() {
+    let src = r#"
+^attrs.purity.p5
+pub verified fn skip_decrement(start: i64) -> i64
+where requires start >= 0i64
+{
+    var n = start;
+    while:outer n > 0i64 {
+        decreases n;
+        var k = 1i64;
+        while k > 0i64 {
+            decreases k;
+            k = k - 1i64;
+            continue outer;
+        }
+        n = n - 1i64;
+    }
+    n
+}
+
+pub fn main() -> i32 { skip_decrement(5i64).as(i32) }
+"#;
+    let rep = check_source("continue_outer", src);
+    assert_has_error_code(
+        &rep,
+        7504,
+        "outer measure is unchanged on a nested continue",
+    );
+    // Purity diagnostics are suppressed after a failed proof. Exercise
+    // the P5 check independently of the verified-function requirement.
+    let p5 = src.replace("pub verified fn", "pub fn");
+    let rep = check_source("continue_outer_p5", &p5);
+    assert_has_error_code(&rep, 7501, "a possible infinite loop cannot be P5");
+    // Inspect attributes only. Running this program would not terminate.
+    let ordinary = p5.replace("^attrs.purity.p5", "");
+    let ir = emit_llvm_ir("continue_outer_ir", &ordinary, OptimizationLevel::O0);
+    assert!(
+        !fn_has_llvm_attr(&ir, "skip_decrement", "willreturn"),
+        "{ir}"
+    );
+}
+
+#[test]
+fn nested_continue_checks_invariants_even_when_the_measure_decreases() {
+    let src = r#"
+pub verified fn invalidate(start: i64) -> i64
+where requires start >= 2i64
+{
+    var n = start;
+    var divisor = 1i64;
+    while:outer n > 0i64 {
+        invariant divisor != 0i64;
+        decreases n;
+        let _ = 100i64 / divisor;
+        n = n - 1i64;
+        var k = 1i64;
+        while k > 0i64 {
+            decreases k;
+            k = k - 1i64;
+            divisor = 0i64;
+            continue outer;
+        }
+        divisor = 1i64;
+    }
+    n
+}
+
+pub fn main() -> i32 { invalidate(2i64).as(i32) }
+"#;
+    let rep = check_source("continue_invariant", src);
+    assert_has_error_code(&rep, 7504, "the nested continue invalidates the invariant");
+    assert_has_error_code(&rep, 7503, "the divisor may be zero on the next iteration");
+}
+
+#[test]
+fn nested_continue_and_break_keep_valid_outer_proofs() {
+    let src = r#"
+^attrs.purity.p5
+pub verified fn countdown(start: i64, stop: bool) -> i64
+where requires start >= 0i64
+{
+    var n = start;
+    while:outer n > 0i64 {
+        decreases n;
+        n = n - 1i64;
+        var k = 1i64;
+        while k > 0i64 {
+            decreases k;
+            k = k - 1i64;
+            if stop { break outer; }
+            continue outer;
+        }
+    }
+    n
+}
+
+pub fn main() -> i32 {
+    if countdown(4i64, true) != 3i64 { return 1; }
+    if countdown(4i64, false) != 0i64 { return 2; }
+    0
+}
+"#;
+    let ir = emit_llvm_ir("continue_ok", src, OptimizationLevel::O0);
+    assert!(fn_has_llvm_attr(&ir, "countdown", "willreturn"), "{ir}");
+    let out = build_and_run("continue_ok_run", src, OptimizationLevel::O2);
+    assert_eq!(out.status.code(), Some(0));
+}

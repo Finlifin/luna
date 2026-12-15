@@ -248,6 +248,18 @@ struct LoopFlowFrame {
     continue_text_origins: Vec<Vec<TextOriginSet>>,
 }
 
+impl LoopFlowFrame {
+    fn new(identity: LocalIdx) -> Self {
+        Self {
+            identity,
+            break_envs: Vec::new(),
+            continue_envs: Vec::new(),
+            break_text_origins: Vec::new(),
+            continue_text_origins: Vec::new(),
+        }
+    }
+}
+
 struct WalkResult {
     text: TextOriginSet,
     arith: ArithVal,
@@ -1704,13 +1716,10 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         self.in_probe = true;
         self.text_active = false;
 
-        self.loop_stack.push(LoopFlowFrame {
-            identity,
-            break_envs: Vec::new(),
-            continue_envs: Vec::new(),
-            break_text_origins: Vec::new(),
-            continue_text_origins: Vec::new(),
-        });
+        // Candidate invariants and synthetic snapshot locals are private to
+        // this probe. Only a real walk may write to enclosing real loop frames.
+        let real_loops = std::mem::take(&mut self.loop_stack);
+        self.loop_stack.push(LoopFlowFrame::new(identity));
 
         let mut env = start_env;
         for &s in stmts {
@@ -1728,6 +1737,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             back_edges.push(env);
         }
 
+        self.loop_stack = real_loops;
         self.in_probe = saved_probe;
         self.text_active = saved_text_active;
         back_edges
@@ -1787,28 +1797,6 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         identity: LocalIdx,
         loop_body: ExprId,
     ) -> WalkResult {
-        if self.in_probe {
-            // Inside an enclosing loop's probe pass: conservatively havoc locals modified by
-            // this inner loop so outer loop variants mutated inside an inner loop are never trusted.
-            let mut inner_mod = FxHashSet::default();
-            let mut inner_addr = FxHashSet::default();
-            let mut inner_def = FxHashSet::default();
-            scan_expr_locals(
-                self.body,
-                loop_body,
-                &mut inner_mod,
-                &mut inner_addr,
-                &mut inner_def,
-            );
-            for loc in inner_mod {
-                env.havoc_local(loc);
-            }
-            for loc in inner_addr {
-                env.havoc_local(loc);
-            }
-            return WalkResult::empty();
-        }
-
         // 1. Pre-scan locals modified inside this loop body.
         let mut modified_locals = FxHashSet::default();
         let mut loop_addr_taken = FxHashSet::default();
@@ -1826,6 +1814,13 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         }
         for &loc in &self.address_taken_locals {
             havoc_env.havoc_local(loc);
+        }
+
+        if self.in_probe {
+            // One arbitrary iteration covers exits from any visit. Walk it
+            // without trying to prove the inner loop recursively, retaining
+            // labelled exits to outer frames and only joining local breaks.
+            return self.walk_loop_iteration(env, identity, loop_body, havoc_env);
         }
 
         let header = inspect_loop_header(self.body, identity, loop_body);
@@ -2008,24 +2003,28 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         }
 
         // 4. Real single-pass walk of `loop_body` with proven header invariants active.
-        let entry_text = if self.text_active {
-            self.text_origins.clone()
-        } else {
-            Vec::new()
-        };
         let mut body_env = havoc_env;
         for &(_, cond) in &active_header_invs {
             refine_env_with_expr(self.pt.fcu, self.body, &mut body_env, cond, true);
         }
 
+        self.walk_loop_iteration(env, identity, loop_body, body_env)
+    }
+
+    fn walk_loop_iteration(
+        &mut self,
+        env: &mut ArithEnv,
+        identity: LocalIdx,
+        loop_body: ExprId,
+        mut body_env: ArithEnv,
+    ) -> WalkResult {
+        let entry_text = if self.text_active {
+            self.text_origins.clone()
+        } else {
+            Vec::new()
+        };
         self.loop_depth = self.loop_depth.saturating_add(1);
-        self.loop_stack.push(LoopFlowFrame {
-            identity,
-            break_envs: Vec::new(),
-            continue_envs: Vec::new(),
-            break_text_origins: Vec::new(),
-            continue_text_origins: Vec::new(),
-        });
+        self.loop_stack.push(LoopFlowFrame::new(identity));
 
         self.walk_expr(&mut body_env, loop_body);
 
