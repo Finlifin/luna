@@ -717,3 +717,45 @@ fn main() -> i32 {
         assert_eq!(build_and_run_exit_code("dyn_error_context", src, opt), 42);
     }
 }
+
+#[test]
+fn issue_0310_nested_continuation_retains_outer_handler() {
+    let src = r#"
+use builtin.Continuation;
+
+struct Inner where U { value: U, }
+struct Outer where T { nested: Inner<T>, }
+
+effect enum Pause { pause(catch k: Continuation) -> i32, }
+effect enum Bonus { amount() -> i32, }
+
+fn compute() -> #[Pause, Bonus] i32 {
+    let resumed = Pause.pause();
+    return resumed + Bonus.amount();
+}
+
+^attrs.compilation.inline_never
+fn continue_with(w: Outer<Continuation>) -> i32 {
+    let k = w.nested.value;
+    var input: i32 = 17;
+    var output: i32 = 0;
+    let _ = unsafe {
+        k.resume_raw(builtin.mem.ptr_addr(input.ref), builtin.mem.ptr_addr(output.ref))
+    };
+    output
+}
+
+fn main() -> i32 {
+    (compute()# {
+        Pause.pause(k) => continue_with(Outer<Continuation> {
+            nested: Inner<Continuation> { value: k },
+        }),
+    })# {
+        Bonus.amount() => 25,
+    }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("nested_continuation", src, opt), 42);
+    }
+}

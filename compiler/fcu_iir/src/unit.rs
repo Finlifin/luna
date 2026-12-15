@@ -3432,7 +3432,7 @@ pub fn collect_evidence_slots(fcu: &Fcu, effect_row: TermId) -> Vec<EvidenceSlot
     collect_evidence_slots_with_args(fcu, effect_row, &[])
 }
 
-fn instantiate_interface_term(fcu: &Fcu, term: TermId, args: &[TermId]) -> TermId {
+fn instantiate_abi_term(fcu: &Fcu, term: TermId, args: &[TermId]) -> TermId {
     if args.is_empty() {
         term
     } else {
@@ -3448,7 +3448,7 @@ pub fn collect_evidence_slots_with_args(
     effect_row: TermId,
     iface_args: &[TermId],
 ) -> Vec<EvidenceSlot> {
-    let effect_row = instantiate_interface_term(fcu, effect_row, iface_args);
+    let effect_row = instantiate_abi_term(fcu, effect_row, iface_args);
     if effect_row_needs_exec_ctx(fcu, effect_row) {
         return Vec::new();
     }
@@ -3528,7 +3528,7 @@ pub fn trait_method_effect_abi(
     let semantic_pool::TermData::Function { params, result, .. } = fcu.pool.view(fn_ty) else {
         return (Vec::new(), false);
     };
-    let instantiate = |term| instantiate_interface_term(fcu, term, iface_args);
+    let instantiate = |term| instantiate_abi_term(fcu, term, iface_args);
     let method_eff_row = result_effect_row(fcu, instantiate(result));
     let ev_slots = collect_evidence_slots(fcu, method_eff_row);
     let takes_ctx = effect_row_needs_exec_ctx(fcu, method_eff_row)
@@ -3557,8 +3557,35 @@ pub fn type_carries_continuation(fcu: &Fcu, ty: TermId) -> bool {
         }
         match fcu.pool.view(term) {
             TermData::Primitive(semantic_pool::Primitive::Continuation) => return true,
-            TermData::Optional(v) => pending.push(v),
-            TermData::Tuple(elems) => pending.extend(elems),
+            TermData::Optional(v)
+            | TermData::Lift(v)
+            | TermData::Computation { result: v, .. }
+            | TermData::DeferredErrorResult { result: v, .. } => pending.push(v),
+            TermData::Tuple(elems) | TermData::ValTuple(elems) => pending.extend(elems),
+            // Type lists in Tuple applications are ordinary comptime values.
+            TermData::ValListConcat { parts, .. } => pending.extend(parts),
+            TermData::ValNominal { fields, .. } => pending.extend(fields),
+            TermData::NormalForm { head, args, .. } => {
+                use crate::lower::{BuiltinNfLayoutKind, classify_builtin_nf_head};
+                match classify_builtin_nf_head(fcu, head) {
+                    Some(BuiltinNfLayoutKind::Tuple) => pending.extend(args),
+                    Some(BuiltinNfLayoutKind::Array) => {
+                        if let [elem, len, ..] = args.as_slice()
+                            && let TermData::ValInt(n) = fcu.pool.view(*len)
+                            && n.to_u64().is_some_and(|count| count > 0)
+                        {
+                            pending.push(*elem);
+                        }
+                    }
+                    Some(
+                        BuiltinNfLayoutKind::MaybeUninitStorage
+                        | BuiltinNfLayoutKind::ManuallyDropStorage,
+                    ) => {
+                        pending.extend(args.first().copied());
+                    }
+                    _ => {}
+                }
+            }
             TermData::Record(fields) => pending.extend(fields.into_iter().map(|(_, t)| t)),
             TermData::ErrorResult { errors, result } => {
                 pending.push(result);
@@ -3568,12 +3595,9 @@ pub fn type_carries_continuation(fcu: &Fcu, ty: TermId) -> bool {
                 let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
                     continue;
                 };
-                let subst = |ft: TermId| match fcu.pool.view(ft) {
-                    TermData::Bound { index, .. } => {
-                        args.get(index as usize).copied().unwrap_or(ft)
-                    }
-                    _ => ft,
-                };
+                // Instantiate the complete field type before visiting it. A nested
+                // nominal starts a new binder, with its actual arguments resolved.
+                let subst = |ft: TermId| instantiate_abi_term(fcu, ft, &args);
                 for pair in fcu.pool.extra_slice(hdr.fields).chunks_exact(2) {
                     pending.push(subst(TermId(pair[1])));
                 }
