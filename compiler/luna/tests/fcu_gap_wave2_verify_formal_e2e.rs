@@ -523,3 +523,55 @@ pub fn main() -> i32 { 0i32 }
     let rep = check_source("w2_bad_ensures_inc", bad_ensures);
     assert_has_error_code(&rep, 7504, "false ensures postcondition");
 }
+
+#[test]
+fn float_rounding_cannot_discharge_integer_obligations() {
+    let bad_assert = r#"
+pub verified fn rounded() -> i32 {
+    let x = 16777216i32;
+    let y = 16777217i32;
+    if x.as(f32) == y.as(f32) {
+        asserts false;
+    }
+    0
+}
+
+pub fn main() -> i32 { rounded() }
+"#;
+    let rep = check_source("rounding_assert", bad_assert);
+    assert_has_error_code(&rep, 7504, "f32 equality can hold for distinct i32 inputs");
+
+    let bad_div = r#"
+^attrs.purity.p5
+pub verified fn rounded_divisor() -> i64 {
+    let x = 9007199254740992u64;
+    let y = 9007199254740993u64;
+    let divisor = 0i64;
+    if x.as(f64) == y.as(f64) {
+        return 100i64 / divisor;
+    }
+    42i64
+}
+
+pub fn main() -> i32 { rounded_divisor().as(i32) }
+"#;
+    let rep = check_source("rounding_div", bad_div);
+    assert_has_error_code(&rep, 7503, "f64 equality cannot eliminate a zero divisor");
+
+    let divergence = r#"
+pub fn rounded_loop() -> i32 {
+    let x = 9007199254740992u64;
+    let y = 9007199254740993u64;
+    if x.as(f64) == y.as(f64) {
+        while true {
+            decreases 0i64;
+        }
+    }
+    42
+}
+
+pub fn main() -> i32 { rounded_loop() }
+"#;
+    let ir = emit_llvm_ir("rounding_loop", divergence, OptimizationLevel::O0);
+    assert!(!fn_has_llvm_attr(&ir, "rounded_loop", "willreturn"), "{ir}");
+}

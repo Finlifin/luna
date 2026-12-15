@@ -1651,7 +1651,13 @@ fn eval_expr_arith_mapped(
         return ArithVal::unknown_with_domain(Interval::TOP);
     }
     let expr_ty = body.ty(expr).core;
-    let ty_dom = primitive_int_domain(fcu, expr_ty).unwrap_or(Interval::TOP);
+    // TOP also represents an unbounded mathematical integer. It cannot tell us
+    // whether integer arithmetic applies to this expression in the first place.
+    let int_domain = primitive_int_domain(fcu, expr_ty);
+    if int_domain.is_none() && expr_ty != TermId::BOOL {
+        return ArithVal::unknown_with_domain(Interval::TOP);
+    }
+    let ty_dom = int_domain.unwrap_or(Interval::TOP);
     let safe_dom = primitive_safe_arith_domain(fcu, expr_ty).unwrap_or(ty_dom);
 
     match body.expr_view(expr) {
@@ -1660,22 +1666,17 @@ fn eval_expr_arith_mapped(
         ExprView::LitU64(v) => ArithVal::constant_int(v as i128),
         ExprView::Local(l) => {
             let mapped = LocalIdx(l.0.wrapping_add(local_offset));
+            if expr_ty == TermId::BOOL {
+                return ArithVal {
+                    bool_val: env.bool_of(mapped),
+                    ..ArithVal::unknown_with_domain(Interval::TOP)
+                };
+            }
             let iv = env.interval_of(mapped).intersect(ty_dom);
-            let lin = if primitive_int_domain(fcu, expr_ty).is_some()
-                || body
-                    .locals
-                    .get(l.index())
-                    .and_then(|m| primitive_int_domain(fcu, m.ty.core))
-                    .is_some()
-            {
-                Some(LinExpr::var(mapped))
-            } else {
-                None
-            };
             ArithVal {
                 interval: iv,
-                lin,
-                bool_val: env.bool_of(mapped),
+                lin: Some(LinExpr::var(mapped)),
+                bool_val: None,
                 is_nonzero: env.is_local_nonzero(mapped) || iv.is_proven_nonzero(),
                 is_not_neg_one: env.is_local_not_neg_one(mapped) || iv.is_proven_not_neg_one(),
                 strict_less_than: None,
@@ -1900,11 +1901,24 @@ fn eval_expr_arith_mapped(
             }
         }
         ExprView::UnaryConv { op, operand } => match op {
+            UnaryConvOp::Snapshot
+                if expr_ty == TermId::BOOL && body.ty(operand).core == TermId::BOOL =>
+            {
+                eval_expr_arith_mapped(fcu, body, env, operand, mode, local_offset)
+            }
             UnaryConvOp::PrimitiveConvert
             | UnaryConvOp::ComptimeIntegerConvert
             | UnaryConvOp::IntegerRepresentation
             | UnaryConvOp::NewtypeConvert
             | UnaryConvOp::Snapshot => {
+                // Preserve a linear identity only for a value-preserving integer
+                // conversion. In particular a float round trip can merge distinct
+                // integers even when the final result fits the original type.
+                if int_domain.is_none()
+                    || primitive_int_domain(fcu, body.ty(operand).core).is_none()
+                {
+                    return ArithVal::unknown_with_domain(ty_dom);
+                }
                 let inner = eval_expr_arith_mapped(fcu, body, env, operand, mode, local_offset);
                 if inner.interval.is_subset_of(safe_dom) {
                     ArithVal {
@@ -1958,11 +1972,11 @@ impl CmpOp {
     }
 }
 
-fn extract_cmp(body: BodyIrRef<'_>, expr: ExprId) -> Option<(CmpOp, ExprId, ExprId)> {
+fn extract_cmp(fcu: &Fcu, body: BodyIrRef<'_>, expr: ExprId) -> Option<(CmpOp, ExprId, ExprId)> {
     if expr.is_none() || expr.index() >= body.node_count() {
         return None;
     }
-    match body.expr_view(expr) {
+    let (cmp, left, right) = match body.expr_view(expr) {
         ExprView::IntBinary { op, left, right } => {
             let cmp = match op {
                 IntegerOp::Equal => CmpOp::Eq,
@@ -1989,7 +2003,16 @@ fn extract_cmp(body: BodyIrRef<'_>, expr: ExprId) -> Option<(CmpOp, ExprId, Expr
         ExprView::ScalarGt(l, r) => Some((CmpOp::Gt, l, r)),
         ExprView::ScalarGe(l, r) => Some((CmpOp::Ge, l, r)),
         _ => None,
-    }
+    }?;
+    // Gate both evaluation and path refinement before applying reflexivity
+    // or negating a relation. IEEE unordered comparisons obey neither rule.
+    let lhs = body.ty(left).core;
+    let rhs = body.ty(right).core;
+    let bool_equality =
+        matches!(cmp, CmpOp::Eq | CmpOp::Ne) && lhs == TermId::BOOL && rhs == TermId::BOOL;
+    (bool_equality
+        || (primitive_int_domain(fcu, lhs).is_some() && primitive_int_domain(fcu, rhs).is_some()))
+    .then_some((cmp, left, right))
 }
 
 /// Evaluate a boolean predicate expression under `env` using interval + DBM + linear reasoning.
@@ -2059,7 +2082,7 @@ pub fn eval_bool_predicate_mapped(
             eval_bool_predicate_mapped(fcu, body, env, result, local_offset)
         }
         _ => {
-            let (cmp, left, right) = extract_cmp(body, cond)?;
+            let (cmp, left, right) = extract_cmp(fcu, body, cond)?;
             eval_cmp_predicate_mapped(fcu, body, env, cmp, left, right, local_offset)
         }
     }
@@ -2088,12 +2111,9 @@ fn eval_cmp_predicate_mapped(
         EvalMode::RuntimeChecked,
         local_offset,
     );
-    if let (Some(a), Some(b)) = (lv.bool_val, rv.bool_val) {
-        return match cmp {
-            CmpOp::Eq => Some(a == b),
-            CmpOp::Ne => Some(a != b),
-            CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => None,
-        };
+    if body.ty(left).core == TermId::BOOL {
+        let equal = lv.bool_val? == rv.bool_val?;
+        return Some(if cmp == CmpOp::Eq { equal } else { !equal });
     }
 
     // Exact linear difference reasoning when both operands are overflow-free linear expressions.
@@ -2268,7 +2288,7 @@ fn refine_env_with_expr_mapped(
             refine_env_with_expr_mapped(fcu, body, env, result, truth, local_offset);
         }
         _ => {
-            let Some((raw_cmp, left, right)) = extract_cmp(body, cond) else {
+            let Some((raw_cmp, left, right)) = extract_cmp(fcu, body, cond) else {
                 return;
             };
             let cmp = if truth { raw_cmp } else { raw_cmp.negate() };
@@ -2276,6 +2296,9 @@ fn refine_env_with_expr_mapped(
                 == Some(false)
             {
                 env.mark_unreachable();
+                return;
+            }
+            if body.ty(left).core == TermId::BOOL {
                 return;
             }
             let lv = eval_expr_arith_mapped(

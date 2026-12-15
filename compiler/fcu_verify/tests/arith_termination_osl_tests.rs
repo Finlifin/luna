@@ -243,6 +243,56 @@ fn primitive_int_domains_unsigned_nonneg_and_signed_bounds() {
 }
 
 #[test]
+fn integer_relations_stop_at_other_domains_including_float_round_trips() {
+    use body_ir::{RawOp, UnaryConvOp};
+    use fcu_verify::{EvalMode, eval_bool_predicate, eval_expr_arith, refine_env_with_expr};
+
+    let fcu = Fcu::new(1);
+    let mut b = new_builder(DeclId(1), BodySafety::Verified, BodyBoundary::Private);
+    let input = b.push_param(tr(TermId::I32), OptSymId::NONE, false);
+    let x = b.emit_local(input, tr(TermId::I32), SPAN);
+    let cast = UnaryConvOp::PrimitiveConvert;
+    let wide = b.emit_unary_conv(cast, x, tr(TermId::I64), SPAN);
+    let float = b.emit_unary_conv(cast, x, tr(TermId::F32), SPAN);
+    let integer = b.emit_unary_conv(cast, float, tr(TermId::I32), SPAN);
+    let other = b.emit_lit_i64(16777216, tr(TermId::I32), SPAN);
+    let rounded = b.emit_unary_conv(cast, other, tr(TermId::F32), SPAN);
+    let eq = b.emit_binary(RawOp::SCALAR_EQ, float, rounded, tr(TermId::BOOL), SPAN);
+    let nan = b.emit_lit_f32(f32::NAN.to_bits(), tr(TermId::F32), SPAN);
+    let unordered = [
+        RawOp::SCALAR_EQ,
+        RawOp::SCALAR_LE,
+        RawOp::SCALAR_GE,
+        RawOp::SCALAR_LT,
+        RawOp::SCALAR_GT,
+    ]
+    .map(|op| b.emit_binary(op, nan, nan, tr(TermId::BOOL), SPAN));
+    let body = b.finish(eq);
+    let body = body.as_ref();
+    let mut env = ArithEnv::new();
+    env.tighten_interval(input, Interval::exact(16777217));
+    for mode in [EvalMode::RuntimeChecked, EvalMode::GhostMath] {
+        let widening = eval_expr_arith(&fcu, body, &env, wide, mode);
+        assert_eq!(widening.lin, Some(LinExpr::var(input)));
+        let f = eval_expr_arith(&fcu, body, &env, float, mode);
+        assert_eq!(f.interval, Interval::TOP);
+        assert!(f.lin.is_none() && !f.is_nonzero);
+        let i = eval_expr_arith(&fcu, body, &env, integer, mode);
+        assert_eq!(i.interval, primitive_int_domain(&fcu, TermId::I32).unwrap());
+        assert!(i.lin.is_none());
+    }
+    for cmp in [eq].into_iter().chain(unordered) {
+        assert_eq!(eval_bool_predicate(&fcu, body, &env, cmp), None);
+        for truth in [true, false] {
+            let mut branch = env.clone();
+            refine_env_with_expr(&fcu, body, &mut branch, cmp, truth);
+            assert!(!branch.is_unreachable());
+            assert_eq!(branch.interval_of(input), Interval::exact(16777217));
+        }
+    }
+}
+
+#[test]
 fn loop_provable_count_up_and_halving_certify_terminates_and_p5() {
     let fcu = Fcu::new(1);
     let provider = FcuVerifyProvider::new();
