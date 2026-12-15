@@ -3401,17 +3401,58 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             | ExprView::LitSym(_)
             | ExprView::LitTerm(_)
             | ExprView::LitPendingNum { .. }
-            | ExprView::Function(_)
             | ExprView::TypeValue(_)
             | ExprView::ComptimeValue(_)
             | ExprView::StagedValue(_)
             | ExprView::OptionalAbsent
             | ExprView::VariantUnit { .. }
-            | ExprView::FunctionInstance { .. }
-            | ExprView::TraitMethod { .. }
             | ExprView::AssociatedValue { .. }
             | ExprView::MemoryViewEmpty
             | ExprView::Unknown(_, _) => DepSet::new(),
+
+            // Issue 0180: first-class function values (`fn(...)` pointers) cannot carry
+            // `requires separated(...)` preconditions. Direct calls (`Call`/`CallSimple`) extract
+            // the callee via `extract_direct_callee_decl` without evaluating the callee expression
+            // here; reaching this arm means the function is being used as a first-class value, so
+            // reject erasing a function with `requires separated(...)` into an unannotated `fn`
+            // pointer (`E7307`).
+            ExprView::Function(decl)
+            | ExprView::FunctionInstance {
+                declaration: decl, ..
+            }
+            | ExprView::TraitMethod { member: decl, .. } => {
+                let mut has_sep =
+                    self.provider
+                        .resolve_decl_sig(self.pt, decl)
+                        .is_some_and(|sig| {
+                            !sig.result_guarantees.is_empty()
+                                && SignatureGuarantee::decode(
+                                    self.pt.fcu.pool.extra_slice(sig.result_guarantees),
+                                )
+                                .any(|g| matches!(g, SignatureGuarantee::Separated(..)))
+                        });
+                if !has_sep
+                    && decl != self.body.header.decl
+                    && let Ok(contract) =
+                        self.oracle
+                            .resolve_callee(self.pt, self.caller_module, decl)
+                {
+                    has_sep = !contract.separated_pairs.is_empty();
+                }
+                if has_sep && self.try_mark_reported(diag_code::SEPARATED_UNPROVEN, expr, decl.0) {
+                    let cname = self.decl_short_name(decl);
+                    self.emit_error_with_notes(
+                        expr,
+                        None,
+                        diag_code::SEPARATED_UNPROVEN,
+                        format!(
+                            "cannot use `{cname}` as a first-class function value: `{cname}` has `requires separated(...)` preconditions that function pointer types cannot enforce"
+                        ),
+                        Vec::new(),
+                    );
+                }
+                DepSet::new()
+            }
 
             ExprView::MemoryViewRoot(root) => {
                 let mut deps = DepSet::new();
@@ -4784,6 +4825,75 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.mark_comp_may_suspend();
                 let member_meta = self.provider.resolve_meta(self.pt.fcu, member);
                 let member_sig = self.provider.resolve_decl_sig(self.pt, member);
+
+                // Issue 0180: enforce the trait method's `requires separated(...)` preconditions
+                // (`E7307`) on `ExprView::DynCall` across BOTH `(arg_i, arg_j)` AND `(self, arg_j)`
+                // (slot 0 = receiver `self`/`*self`, slots 1.. = explicit arguments) for both
+                // `dyn Trait` and `%c dyn Trait`.
+                let mut member_sep_pairs: SmallVec<[SeparatedPair; 4]> = SmallVec::new();
+                if let Some(sig) = member_sig
+                    && !sig.result_guarantees.is_empty()
+                {
+                    let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
+                    for g in SignatureGuarantee::decode(words) {
+                        if let SignatureGuarantee::Separated(a, b) = g
+                            && let Some(pair) = SeparatedPair::canonical(a as u16, b as u16)
+                            && !member_sep_pairs.contains(&pair)
+                        {
+                            member_sep_pairs.push(pair);
+                        }
+                    }
+                }
+                if member == self.body.header.decl {
+                    for &pair in &self.assumed_separated {
+                        if !member_sep_pairs.contains(&pair) {
+                            member_sep_pairs.push(pair);
+                        }
+                    }
+                } else if let Ok(member_contract) =
+                    self.oracle
+                        .resolve_callee(self.pt, self.caller_module, member)
+                {
+                    for pair in member_contract.separated_pairs {
+                        if !member_sep_pairs.contains(&pair) {
+                            member_sep_pairs.push(pair);
+                        }
+                    }
+                }
+                if !member_sep_pairs.is_empty() {
+                    let mut full_arg_deps: SmallVec<[&DepSet; 8]> = SmallVec::new();
+                    full_arg_deps.push(&recv_all_deps);
+                    for deps in &arg_deps {
+                        full_arg_deps.push(deps);
+                    }
+                    let mut full_arg_exprs: SmallVec<[ExprId; 8]> = SmallVec::new();
+                    full_arg_exprs.push(receiver);
+                    for &ae in &arg_exprs {
+                        full_arg_exprs.push(ae);
+                    }
+                    for pair in member_sep_pairs {
+                        if let (Some(&la), Some(&rb)) = (
+                            full_arg_deps.get(pair.param_a as usize),
+                            full_arg_deps.get(pair.param_b as usize),
+                        ) {
+                            let ctx = SeparatedCallContext {
+                                callee: member,
+                                param_a: pair.param_a,
+                                param_b: pair.param_b,
+                                arg_a_expr: full_arg_exprs
+                                    .get(pair.param_a as usize)
+                                    .copied()
+                                    .unwrap_or(ExprId::NONE),
+                                arg_b_expr: full_arg_exprs
+                                    .get(pair.param_b as usize)
+                                    .copied()
+                                    .unwrap_or(ExprId::NONE),
+                            };
+                            self.verify_separated(state, la, rb, expr, Some(ctx), None);
+                        }
+                    }
+                }
+
                 let member_is_pure = member_meta
                     .is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_PURE))
                     || member_sig.is_some_and(|s| {
@@ -4852,7 +4962,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 if member_is_pure {
                     self.output.memory_effect =
-                        join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemRead);
+                        join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
                     self.output.purity_tier =
                         join_purity_tier(self.output.purity_tier, PurityTier::P4);
                 } else {
@@ -8966,6 +9076,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     {
                         // Distinct local stack slots with direct addresses are provably disjoint.
                     }
+                    (Some(ResourceOrigin::Temporary(a)), Some(ResourceOrigin::Temporary(b)))
+                        if a != b && both_direct =>
+                    {
+                        // Distinct stack temporaries / by-value `dyn_box` slots with direct
+                        // addresses are provably disjoint.
+                    }
+                    (Some(ResourceOrigin::Local(_)), Some(ResourceOrigin::Temporary(_)))
+                    | (Some(ResourceOrigin::Temporary(_)), Some(ResourceOrigin::Local(_)))
+                        if both_direct =>
+                    {
+                        // Direct stack locals and fresh stack temporaries occupy disjoint slots.
+                    }
                     (
                         Some(ResourceOrigin::GlobalStatic(a)),
                         Some(ResourceOrigin::GlobalStatic(b)),
@@ -8973,7 +9095,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         // Distinct static globals with direct addresses are provably disjoint.
                     }
                     (
-                        Some(ResourceOrigin::Local(_)),
+                        Some(ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)),
                         Some(
                             ResourceOrigin::Param(_)
                             | ResourceOrigin::EnvParam(_)
@@ -8986,10 +9108,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             | ResourceOrigin::EnvParam(_)
                             | ResourceOrigin::GlobalStatic(_),
                         ),
-                        Some(ResourceOrigin::Local(_)),
+                        Some(ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)),
                     ) if both_direct => {
-                        // Direct stack-local storage is always disjoint from direct caller params,
-                        // quote env params, and static globals.
+                        // Direct stack-local / stack-temporary storage is always disjoint from
+                        // direct caller params, quote env params, and static globals.
                     }
                     (Some(ResourceOrigin::Param(a)), Some(ResourceOrigin::Param(b))) => {
                         if a == b {
@@ -10916,6 +11038,55 @@ pub fn verify_memory_effects(
         }
     }
 
+    // Issue 0180: a trait `impl` method MUST NOT strengthen its precondition by adding
+    // `requires separated(a, b)` not declared on the trait method (callers via `dyn Trait` or
+    // generic `<T: Trait>` only enforce the trait's declared `separated` pairs, so certifying
+    // `NOALIAS` from an impl-only `separated` pair would cause sound-code `-O2` miscompilation).
+    if let Some(trait_member) =
+        crate::flow_behavior::resolve_impl_trait_member(verifier.pt.fcu, body.header.decl)
+        && !verifier.assumed_separated.is_empty()
+    {
+        let mut trait_sep: FxHashSet<SeparatedPair> = FxHashSet::default();
+        if let Some(tsig) = verifier
+            .provider
+            .resolve_decl_sig(verifier.pt, trait_member)
+            && !tsig.result_guarantees.is_empty()
+        {
+            for g in
+                SignatureGuarantee::decode(verifier.pt.fcu.pool.extra_slice(tsig.result_guarantees))
+            {
+                if let SignatureGuarantee::Separated(a, b) = g
+                    && let Some(pair) = SeparatedPair::canonical(a as u16, b as u16)
+                {
+                    trait_sep.insert(pair);
+                }
+            }
+        }
+        let illegal: SmallVec<[SeparatedPair; 4]> = verifier
+            .assumed_separated
+            .iter()
+            .copied()
+            .filter(|p| !trait_sep.contains(p))
+            .collect();
+        for pair in illegal {
+            verifier.assumed_separated.remove(&pair);
+            verifier.output.separated_pairs.retain(|p| *p != pair);
+            let impl_name = verifier.decl_short_name(body.header.decl);
+            let trait_name = verifier.decl_short_name(trait_member);
+            let pa = verifier.param_name(pair.param_a as u32);
+            let pb = verifier.param_name(pair.param_b as u32);
+            verifier.emit_error_with_notes(
+                body.root,
+                None,
+                diag_code::SEPARATED_UNPROVEN,
+                format!(
+                    "trait implementation `{impl_name}` cannot add `requires separated({pa}, {pb})` not declared by trait method `{trait_name}`"
+                ),
+                Vec::new(),
+            );
+        }
+    }
+
     // 3. Forward flow-sensitive two-graph evaluation over `body.root`.
     if body.root.is_some() {
         let tail_deps = verifier.eval_expr(&mut state, body.root);
@@ -10962,6 +11133,7 @@ pub fn verify_memory_effects(
         if verifier.boundary != ContractBoundary::Private {
             if let SignatureGuarantee::Separated(a, b) = g
                 && let Some(pair) = SeparatedPair::canonical(a as u16, b as u16)
+                && verifier.assumed_separated.contains(&pair)
                 && !verifier.output.separated_pairs.contains(&pair)
             {
                 verifier.output.separated_pairs.push(pair);

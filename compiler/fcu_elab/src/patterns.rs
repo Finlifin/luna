@@ -652,10 +652,29 @@ pub fn elaborate_pattern(
                     ));
                 }
             }
-            let effective_expr = match &file.expr(*expr_id).kind {
-                OwnedExprKind::LiteralConversion { literal, .. } => *literal,
-                _ => *expr_id,
+            let (effective_expr, pat_float_suffix_ty) = match &file.expr(*expr_id).kind {
+                OwnedExprKind::LiteralConversion { literal, suffix } => {
+                    let s_ty = crate::ingest::builtin_name_to_primitive(suffix)
+                        .filter(|p| {
+                            matches!(
+                                p,
+                                Primitive::F16 | Primitive::Bf16 | Primitive::F32 | Primitive::F64
+                            )
+                        })
+                        .map(|p| {
+                            elab.pool()
+                                .intern_term(elab.tid(), &semantic_pool::TermKey::Primitive(p))
+                        });
+                    (*literal, s_ty)
+                }
+                _ => (*expr_id, None),
             };
+            let is_float_pat_scrut = matches!(
+                elab.pool().view(scrutinee_ty.core),
+                TermData::Primitive(
+                    Primitive::F16 | Primitive::Bf16 | Primitive::F32 | Primitive::F64
+                )
+            );
             match &file.expr(effective_expr).kind {
                 OwnedExprKind::Lit(OwnedLit::Bool(b)) => Ok(ElabPattern::exact(
                     elab.body.pat_lit_inline(PatInlineLit::Bool(*b), span),
@@ -665,6 +684,29 @@ pub fn elaborate_pattern(
                     elab.body.pat_lit_inline(PatInlineLit::Char(*c), span),
                     PaPattern::Char(*c),
                 )),
+                OwnedExprKind::Lit(OwnedLit::Integer(s))
+                    if is_float_pat_scrut || pat_float_suffix_ty.is_some() =>
+                {
+                    let target_ty = pat_float_suffix_ty.unwrap_or(scrutinee_ty.core);
+                    let term = crate::exprs::intern_float_term_for_ty(
+                        elab.pool(),
+                        elab.tid(),
+                        s,
+                        false,
+                        target_ty,
+                    )
+                    .unwrap_or_else(|| {
+                        elab.pool()
+                            .intern_term(elab.tid(), &semantic_pool::TermKey::ValFloat64(0))
+                    });
+                    Ok(ElabPattern::approx(
+                        elab.body.pat_lit_term(term, span),
+                        PaPattern::EnumVariant {
+                            tag: VariantTag::named(format!("float:term:{}", term.0)),
+                            payload: VariantPayloadPattern::Unit,
+                        },
+                    ))
+                }
                 OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
                     let mag = parse_uint_pattern_literal(s).unwrap_or(0);
                     let pat_ir = if let Ok(v32) = i32::try_from(mag) {
@@ -721,21 +763,28 @@ pub fn elaborate_pattern(
                     })
                 }
                 OwnedExprKind::Lit(OwnedLit::Float(s)) => {
-                    let v = parse_float_pattern_literal(s).unwrap_or(0.0);
-                    let term = match elab.pool().view(scrutinee_ty.core) {
-                        TermData::Primitive(Primitive::F32) => elab.pool().intern_term(
-                            elab.tid(),
-                            &semantic_pool::TermKey::ValFloat32((v as f32).to_bits()),
-                        ),
-                        _ => elab.pool().intern_term(
+                    let (digits, inline_suffix_ty) = crate::exprs::split_float_suffix(s);
+                    let target_ty = pat_float_suffix_ty
+                        .or(inline_suffix_ty)
+                        .unwrap_or(scrutinee_ty.core);
+                    let term = crate::exprs::intern_float_term_for_ty(
+                        elab.pool(),
+                        elab.tid(),
+                        digits,
+                        false,
+                        target_ty,
+                    )
+                    .unwrap_or_else(|| {
+                        let v = parse_float_pattern_literal(digits).unwrap_or(0.0);
+                        elab.pool().intern_term(
                             elab.tid(),
                             &semantic_pool::TermKey::ValFloat64(v.to_bits()),
-                        ),
-                    };
+                        )
+                    });
                     Ok(ElabPattern::approx(
                         elab.body.pat_lit_term(term, span),
                         PaPattern::EnumVariant {
-                            tag: VariantTag::named(format!("float:{v}")),
+                            tag: VariantTag::named(format!("float:term:{}", term.0)),
                             payload: VariantPayloadPattern::Unit,
                         },
                     ))
@@ -754,11 +803,52 @@ pub fn elaborate_pattern(
                     ))
                 }
                 OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner_e) => {
-                    let neg_inner = match &file.expr(*inner_e).kind {
-                        OwnedExprKind::LiteralConversion { literal, .. } => *literal,
-                        _ => *inner_e,
+                    let (neg_inner, neg_float_suffix_ty) = match &file.expr(*inner_e).kind {
+                        OwnedExprKind::LiteralConversion { literal, suffix } => {
+                            let s_ty = crate::ingest::builtin_name_to_primitive(suffix)
+                                .filter(|p| {
+                                    matches!(
+                                        p,
+                                        Primitive::F16
+                                            | Primitive::Bf16
+                                            | Primitive::F32
+                                            | Primitive::F64
+                                    )
+                                })
+                                .map(|p| {
+                                    elab.pool().intern_term(
+                                        elab.tid(),
+                                        &semantic_pool::TermKey::Primitive(p),
+                                    )
+                                });
+                            (*literal, s_ty)
+                        }
+                        _ => (*inner_e, None),
                     };
                     if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(neg_inner).kind {
+                        if is_float_pat_scrut || neg_float_suffix_ty.is_some() {
+                            let target_ty = neg_float_suffix_ty.unwrap_or(scrutinee_ty.core);
+                            let term = crate::exprs::intern_float_term_for_ty(
+                                elab.pool(),
+                                elab.tid(),
+                                s,
+                                true,
+                                target_ty,
+                            )
+                            .unwrap_or_else(|| {
+                                elab.pool().intern_term(
+                                    elab.tid(),
+                                    &semantic_pool::TermKey::ValFloat64((-0.0f64).to_bits()),
+                                )
+                            });
+                            return Ok(ElabPattern::approx(
+                                elab.body.pat_lit_term(term, span),
+                                PaPattern::EnumVariant {
+                                    tag: VariantTag::named(format!("float:term:{}", term.0)),
+                                    payload: VariantPayloadPattern::Unit,
+                                },
+                            ));
+                        }
                         let mag = parse_uint_pattern_literal(s).unwrap_or(0);
                         let pat_ir = if mag == 0 {
                             elab.body.pat_lit_inline(PatInlineLit::I32(0), span)
@@ -787,21 +877,28 @@ pub fn elaborate_pattern(
                         });
                     }
                     if let OwnedExprKind::Lit(OwnedLit::Float(s)) = &file.expr(neg_inner).kind {
-                        let v = -parse_float_pattern_literal(s).unwrap_or(0.0);
-                        let term = match elab.pool().view(scrutinee_ty.core) {
-                            TermData::Primitive(Primitive::F32) => elab.pool().intern_term(
-                                elab.tid(),
-                                &semantic_pool::TermKey::ValFloat32((v as f32).to_bits()),
-                            ),
-                            _ => elab.pool().intern_term(
+                        let (digits, inline_suffix_ty) = crate::exprs::split_float_suffix(s);
+                        let target_ty = neg_float_suffix_ty
+                            .or(inline_suffix_ty)
+                            .unwrap_or(scrutinee_ty.core);
+                        let term = crate::exprs::intern_float_term_for_ty(
+                            elab.pool(),
+                            elab.tid(),
+                            digits,
+                            true,
+                            target_ty,
+                        )
+                        .unwrap_or_else(|| {
+                            let v = -parse_float_pattern_literal(digits).unwrap_or(0.0);
+                            elab.pool().intern_term(
                                 elab.tid(),
                                 &semantic_pool::TermKey::ValFloat64(v.to_bits()),
-                            ),
-                        };
+                            )
+                        });
                         return Ok(ElabPattern::approx(
                             elab.body.pat_lit_term(term, span),
                             PaPattern::EnumVariant {
-                                tag: VariantTag::named(format!("float:{v}")),
+                                tag: VariantTag::named(format!("float:term:{}", term.0)),
                                 payload: VariantPayloadPattern::Unit,
                             },
                         ));
@@ -1968,16 +2065,33 @@ pub fn elaborate_pattern(
                 // Float range patterns (`f16`/`bf16`/`f32`/`f64`) use ordered comparisons
                 // (`lower <= value` and `value < upper` / `value <= upper`) so `NaN` NEVER
                 // matches any range, and range arms alone NEVER cover `NaN`.
-                let parse_float = |opt_e: Option<crate::hir_repr::OwnedExprId>| -> Option<f64> {
+                let parse_float_term = |elab: &mut UnitElab<'_, '_, '_>,
+                                        opt_e: Option<crate::hir_repr::OwnedExprId>|
+                 -> Option<TermId> {
                     let eid = opt_e?;
                     let eff = match &file.expr(eid).kind {
                         OwnedExprKind::LiteralConversion { literal, .. } => *literal,
                         _ => eid,
                     };
                     match &file.expr(eff).kind {
-                        OwnedExprKind::Lit(OwnedLit::Float(s)) => parse_float_pattern_literal(s),
+                        OwnedExprKind::Lit(OwnedLit::Float(s)) => {
+                            let (digits, _) = crate::exprs::split_float_suffix(s);
+                            crate::exprs::intern_float_term_for_ty(
+                                elab.pool(),
+                                elab.tid(),
+                                digits,
+                                false,
+                                scrutinee_ty.core,
+                            )
+                        }
                         OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
-                            parse_int_pattern_literal(s).map(|v| v as f64)
+                            crate::exprs::intern_float_term_for_ty(
+                                elab.pool(),
+                                elab.tid(),
+                                s,
+                                false,
+                                scrutinee_ty.core,
+                            )
                         }
                         OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => {
                             let inner_eff = match &file.expr(*inner).kind {
@@ -1986,10 +2100,23 @@ pub fn elaborate_pattern(
                             };
                             match &file.expr(inner_eff).kind {
                                 OwnedExprKind::Lit(OwnedLit::Float(s)) => {
-                                    parse_float_pattern_literal(s).map(|v| -v)
+                                    let (digits, _) = crate::exprs::split_float_suffix(s);
+                                    crate::exprs::intern_float_term_for_ty(
+                                        elab.pool(),
+                                        elab.tid(),
+                                        digits,
+                                        true,
+                                        scrutinee_ty.core,
+                                    )
                                 }
                                 OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
-                                    parse_int_pattern_literal(s).map(|v| -(v as f64))
+                                    crate::exprs::intern_float_term_for_ty(
+                                        elab.pool(),
+                                        elab.tid(),
+                                        s,
+                                        true,
+                                        scrutinee_ty.core,
+                                    )
                                 }
                                 _ => None,
                             }
@@ -1997,23 +2124,12 @@ pub fn elaborate_pattern(
                         _ => None,
                     }
                 };
-                let make_float_lit = |elab: &mut UnitElab<'_, '_, '_>, v: f64| {
-                    let term = match elab.pool().view(scrutinee_ty.core) {
-                        TermData::Primitive(Primitive::F32) => elab.pool().intern_term(
-                            elab.tid(),
-                            &semantic_pool::TermKey::ValFloat32((v as f32).to_bits()),
-                        ),
-                        _ => elab.pool().intern_term(
-                            elab.tid(),
-                            &semantic_pool::TermKey::ValFloat64(v.to_bits()),
-                        ),
-                    };
-                    elab.body.emit_lit_term(term, scrutinee_ty, span)
-                };
-                let lo_val = parse_float(*start);
-                let hi_val = parse_float(*end);
+                let lo_val = parse_float_term(elab, *start);
+                let hi_val = parse_float_term(elab, *end);
                 let lo_expr = match (*start, lo_val) {
-                    (Some(_), Some(v)) => Some(make_float_lit(elab, v)),
+                    (Some(_), Some(term)) => {
+                        Some(elab.body.emit_lit_term(term, scrutinee_ty, span))
+                    }
                     (Some(eid), None) => {
                         let (e, ety) = crate::exprs::elaborate_expr(
                             exec,
@@ -2034,7 +2150,9 @@ pub fn elaborate_pattern(
                     (None, _) => None,
                 };
                 let hi_expr = match (*end, hi_val) {
-                    (Some(_), Some(v)) => Some(make_float_lit(elab, v)),
+                    (Some(_), Some(term)) => {
+                        Some(elab.body.emit_lit_term(term, scrutinee_ty, span))
+                    }
                     (Some(eid), None) => {
                         let (e, ety) = crate::exprs::elaborate_expr(
                             exec,
@@ -2111,16 +2229,16 @@ pub fn elaborate_pattern(
                     };
                     mix(&mut h, u64::from(*inclusive));
                     match lo_val {
-                        Some(v) => {
+                        Some(t) => {
                             mix(&mut h, 1);
-                            mix(&mut h, v.to_bits());
+                            mix(&mut h, t.0 as u64);
                         }
                         None => mix(&mut h, start.map_or(0, |e| (e.0 as u64) | 0x1000)),
                     }
                     match hi_val {
-                        Some(v) => {
+                        Some(t) => {
                             mix(&mut h, 2);
-                            mix(&mut h, v.to_bits());
+                            mix(&mut h, t.0 as u64);
                         }
                         None => mix(&mut h, end.map_or(0, |e| (e.0 as u64) | 0x2000)),
                     }

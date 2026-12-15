@@ -572,6 +572,98 @@ pub fn eval_bit_eq(pool: &SemanticPool, left: TermId, right: TermId) -> VmResult
 // Pending Literals & Unary Conversions (`0x0C`, `0x5B`)
 // ============================================================================
 
+/// Convert an IEEE-754 binary16 (`f16`) bit pattern losslessly to `f64`.
+#[inline]
+pub(crate) fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = u64::from(bits >> 15) << 63;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = u64::from(bits & 0x03FF);
+    if exp == 0 {
+        if frac == 0 {
+            return f64::from_bits(sign);
+        }
+        let msb = 31 - (frac as u32).leading_zeros();
+        let exp64 = (1023 + msb as i32 - 24) as u64;
+        let frac64 = ((frac << (10 - msb)) & 0x03FF) << 42;
+        return f64::from_bits(sign | (exp64 << 52) | frac64);
+    }
+    if exp == 31 {
+        if frac == 0 {
+            return f64::from_bits(sign | (0x7FFu64 << 52));
+        }
+        return f64::from_bits(sign | (0x7FFu64 << 52) | (1u64 << 51) | (frac << 42));
+    }
+    let exp64 = u64::from(exp) + (1023 - 15);
+    f64::from_bits(sign | (exp64 << 52) | (frac << 42))
+}
+
+/// Convert an IEEE-754 `bf16` bit pattern losslessly to `f64`.
+#[inline]
+pub(crate) fn bf16_bits_to_f64(bits: u16) -> f64 {
+    f32::from_bits(u32::from(bits) << 16) as f64
+}
+
+fn f64_to_narrow_ieee16(v: f64, exp_bits: u32, frac_bits: u32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 63) as u16) << 15;
+    let exp64 = ((bits >> 52) & 0x7FF) as i32;
+    let frac64 = bits & 0x000F_FFFF_FFFF_FFFF;
+    let max_exp = (1i32 << exp_bits) - 1;
+    let bias = (1i32 << (exp_bits - 1)) - 1;
+    if exp64 == 0x7FF {
+        if frac64 != 0 {
+            return sign | ((max_exp as u16) << frac_bits) | (1u16 << (frac_bits - 1));
+        }
+        return sign | ((max_exp as u16) << frac_bits);
+    }
+    if exp64 == 0 {
+        return sign;
+    }
+    let target_exp = (exp64 - 1023) + bias;
+    if target_exp >= max_exp {
+        return sign | ((max_exp as u16) << frac_bits);
+    }
+    if target_exp > 0 {
+        let shift = 52 - frac_bits;
+        let trunc = frac64 >> shift;
+        let rem = frac64 & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        let round_up = rem > half || (rem == half && (trunc & 1) == 1);
+        let mut out = ((target_exp as u16) << frac_bits) | (trunc as u16);
+        if round_up {
+            out = out.wrapping_add(1);
+        }
+        return sign | out;
+    }
+    let shift_sub = (1 - target_exp) as u32;
+    let total_shift = (52 - frac_bits) + shift_sub;
+    if total_shift > 53 {
+        return sign;
+    }
+    let sig = (1u64 << 52) | frac64;
+    let trunc = sig >> total_shift;
+    let rem = sig & ((1u64 << total_shift) - 1);
+    let half = 1u64 << (total_shift - 1);
+    let round_up = rem > half || (rem == half && (trunc & 1) == 1);
+    let mut out = trunc as u16;
+    if round_up {
+        out = out.wrapping_add(1);
+    }
+    sign | out
+}
+
+/// Round an `f64` directly to IEEE-754 binary16 (`f16`) bits with round-to-nearest-even.
+#[inline]
+pub(crate) fn f64_to_f16_bits(v: f64) -> u16 {
+    f64_to_narrow_ieee16(v, 5, 10)
+}
+
+/// Round an `f64` directly to `bf16` bits with round-to-nearest-even.
+#[inline]
+pub(crate) fn f64_to_bf16_bits(v: f64) -> u16 {
+    f64_to_narrow_ieee16(v, 8, 7)
+}
+
 /// Materialize `0x0C LIT_PENDING_NUM` using exact `comptime_runtime` parsing.
 pub fn eval_pending_num(
     pool: &SemanticPool,

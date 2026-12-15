@@ -198,7 +198,7 @@ fn verify_decl_claimed(
             footprint: view.footprint,
             reachability: view.reachability,
             param_contracts: view.param_contracts,
-            separated_pairs: Vec::new(),
+            separated_pairs: view.separated_pairs,
             cleanup_sites: Vec::new(),
             drop_glue_roots: Vec::new(),
             flow_elisions: Default::default(),
@@ -272,7 +272,7 @@ fn verify_instance_claimed(
             footprint: view.footprint,
             reachability: view.reachability,
             param_contracts: view.param_contracts,
-            separated_pairs: Vec::new(),
+            separated_pairs: view.separated_pairs,
             cleanup_sites: Vec::new(),
             drop_glue_roots: Vec::new(),
             flow_elisions: Default::default(),
@@ -653,6 +653,11 @@ impl CalleeOracle for SingleFlightOracle<'_> {
                     view.stack_bound_kind,
                     iface_view.stack_bound_kind,
                 );
+                for pair in iface_view.separated_pairs {
+                    if !view.separated_pairs.contains(&pair) {
+                        view.separated_pairs.push(pair);
+                    }
+                }
             }
             return Ok(view);
         }

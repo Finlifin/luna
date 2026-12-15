@@ -194,6 +194,10 @@ const TTAG_ABI_FN: u8 = 51;
 
 const TTAG_SIZED_INT: u8 = 52;
 
+const TTAG_VAL_FLOAT16: u8 = 53;
+
+const TTAG_VAL_BFLOAT16: u8 = 54;
+
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
     pkg_id: PackageId,
@@ -608,6 +612,8 @@ impl<'a> TermFlimgEncoder<'a> {
                     self.push_node(TTAG_VAL_NOMINAL, off)
                 }
                 TermData::ValChar(c) => self.push_node(TTAG_VAL_CHAR, c as u32),
+                TermData::ValFloat16(bits) => self.push_node(TTAG_VAL_FLOAT16, u32::from(bits)),
+                TermData::ValBFloat16(bits) => self.push_node(TTAG_VAL_BFLOAT16, u32::from(bits)),
                 TermData::ValFloat32(bits) => self.push_node(TTAG_VAL_FLOAT32, bits),
                 TermData::ValFloat64(bits) => {
                     let off = self.builder.term_extra.len() as u32;
@@ -1335,6 +1341,8 @@ fn decode_flimg_term_table(
                 let c = char::from_u32(d).unwrap_or('\0');
                 pool.intern_term(ThreadId::MAIN, &TermKey::ValChar(c))
             }
+            TTAG_VAL_FLOAT16 => pool.intern_term(ThreadId::MAIN, &TermKey::ValFloat16(d as u16)),
+            TTAG_VAL_BFLOAT16 => pool.intern_term(ThreadId::MAIN, &TermKey::ValBFloat16(d as u16)),
             TTAG_VAL_FLOAT32 => pool.intern_term(ThreadId::MAIN, &TermKey::ValFloat32(d)),
             TTAG_VAL_FLOAT64 => {
                 let off = d as usize;

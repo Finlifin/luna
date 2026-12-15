@@ -4272,6 +4272,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             TermData::ValString(_) => Some(TermId::STR),
             TermData::ValSymbol(_) => Some(TermId::SYMBOL),
             TermData::ValInt(_) => Some(TermId::INTEGER),
+            TermData::ValFloat16(_) => Some(TermId::F16),
+            TermData::ValBFloat16(_) => Some(TermId::BF16),
             TermData::ValFloat32(_) => Some(TermId::F32),
             TermData::ValFloat64(_) => Some(TermId::F64),
             TermData::ValUnit => Some(TermId::VOID),
@@ -4840,6 +4842,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             match vm.pool().view(term) {
                 TermData::ValFloat64(b) => Ok(f64::from_bits(b)),
                 TermData::ValFloat32(b) => Ok(f32::from_bits(b) as f64),
+                TermData::ValFloat16(b) => Ok(crate::ops_kernel::f16_bits_to_f64(b)),
+                TermData::ValBFloat16(b) => Ok(crate::ops_kernel::bf16_bits_to_f64(b)),
                 TermData::ValInt(bi) => {
                     let l0 = bi.limbs.first().copied().unwrap_or(0) as u64;
                     let l1 = bi.limbs.get(1).copied().unwrap_or(0) as u64;
@@ -4854,6 +4858,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let make_float = |vm: &mut Self, val: f64| -> VmResult<ComptimeVal> {
             let tid = vm.host.tid();
             match prim {
+                Some(Primitive::F16) => Ok(ComptimeVal::from_f16_bits(
+                    crate::ops_kernel::f64_to_f16_bits(val),
+                )),
+                Some(Primitive::Bf16) => Ok(ComptimeVal::from_bf16_bits(
+                    crate::ops_kernel::f64_to_bf16_bits(val),
+                )),
                 Some(Primitive::F32) => {
                     let t = vm
                         .pool()
@@ -7640,6 +7650,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::ValSymbol(_) => TermId::SYMBOL,
                     TermData::ValInt(_) => TermId::INTEGER,
                     TermData::ValDecimal(_) => TermId::FLOAT,
+                    TermData::ValFloat16(_) => TermId::F16,
+                    TermData::ValBFloat16(_) => TermId::BF16,
                     TermData::ValFloat32(_) => TermId::F32,
                     TermData::ValFloat64(_) => TermId::F64,
                     TermData::ValUnit => TermId::VOID,
@@ -8193,6 +8205,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         match pool.view(term) {
             TermData::ValBool(b) => Ok(Some((1, u128::from(b)))),
             TermData::ValChar(c) => Ok(Some((32, u128::from(c as u32)))),
+            TermData::ValFloat16(bits) => Ok(Some((16, u128::from(bits)))),
+            TermData::ValBFloat16(bits) => Ok(Some((16, u128::from(bits)))),
             TermData::ValFloat32(bits) => Ok(Some((32, u128::from(bits)))),
             TermData::ValFloat64(bits) => Ok(Some((64, u128::from(bits)))),
             TermData::ValBitVec(bv) => {
@@ -8858,8 +8872,20 @@ fn emit_term_into_builder(
         TermData::ValChar(c) => builder.emit_lit_char(c, ty, span),
         TermData::ValString(s) => builder.emit_lit_str(s, ty, span),
         TermData::ValSymbol(s) => builder.emit_lit_sym(s, ty, span),
+        TermData::ValFloat16(bits) => builder.emit_lit_f16(bits, ty, span),
+        TermData::ValBFloat16(bits) => builder.emit_lit_bf16(bits, ty, span),
         TermData::ValFloat32(bits) => builder.emit_lit_f32(bits, ty, span),
         TermData::ValFloat64(bits) => match pool.view(ty.core) {
+            TermData::Primitive(Primitive::F16) => builder.emit_lit_f16(
+                crate::ops_kernel::f64_to_f16_bits(f64::from_bits(bits)),
+                ty,
+                span,
+            ),
+            TermData::Primitive(Primitive::Bf16) => builder.emit_lit_bf16(
+                crate::ops_kernel::f64_to_bf16_bits(f64::from_bits(bits)),
+                ty,
+                span,
+            ),
             TermData::Primitive(Primitive::F32) => {
                 builder.emit_lit_f32((f64::from_bits(bits) as f32).to_bits(), ty, span)
             }

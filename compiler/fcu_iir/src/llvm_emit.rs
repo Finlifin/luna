@@ -1986,6 +1986,234 @@ fn enum_physical_repr(fcu: &Fcu, decl: DeclId, args: &[TermId]) -> EnumPhysicalR
     enum_physical_layout_info(fcu, hdr.variants, &s_args, 0).repr
 }
 
+// ── Exact IEEE-754 Float Bit Conversion Helpers (Issue 0179) ──────────────────
+
+/// Round an IEEE-754 `f64` directly to a 16-bit IEEE binary float (`Binary16` or `BFloat16`)
+/// using round-to-nearest ties-to-even, preserving signed zeros, subnormals, overflow to `±Inf`,
+/// and quiet `NaN` without any intermediate double-rounding.
+fn f64_to_ieee16(f: f64, exp_bits: u32, frac_bits: u32, bias: i32) -> u16 {
+    let bits = f.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp64 = ((bits >> 52) & 0x7FF) as i32;
+    let frac64 = bits & ((1u64 << 52) - 1);
+    let max_exp = (1i32 << exp_bits) - 1;
+    let inf = (max_exp as u16) << frac_bits;
+    if exp64 == 0x7FF {
+        if frac64 != 0 {
+            return sign | inf | (1u16 << (frac_bits - 1));
+        }
+        return sign | inf;
+    }
+    if exp64 == 0 {
+        // Signed zero or f64 subnormal (< 2^-1022), always underflows to ±0.0 in f16/bf16.
+        return sign;
+    }
+    let unbiased = exp64 - 1023;
+    let biased = unbiased + bias;
+    if biased >= max_exp {
+        return sign | inf;
+    }
+    let sig53 = (1u64 << 52) | frac64;
+    if biased > 0 {
+        let shift = 52 - frac_bits;
+        let mant = (sig53 >> shift) as u16;
+        let rem = sig53 & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        let round_up = rem > half || (rem == half && (mant & 1) != 0);
+        let frac_mask = (1u16 << frac_bits) - 1;
+        let mut res_exp = biased as u16;
+        let mut res_frac = mant & frac_mask;
+        if round_up {
+            res_frac += 1;
+            if res_frac > frac_mask {
+                res_frac = 0;
+                res_exp += 1;
+                if res_exp >= max_exp as u16 {
+                    return sign | inf;
+                }
+            }
+        }
+        sign | (res_exp << frac_bits) | res_frac
+    } else {
+        // Subnormal or underflow to ±0.0.
+        let shift = (52 - frac_bits) + (1 - biased) as u32;
+        if shift > 53 {
+            return sign;
+        }
+        let mant = (sig53 >> shift) as u16;
+        let rem = sig53 & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        let round_up = rem > half || (rem == half && (mant & 1) != 0);
+        // If rounding overflows max subnormal, bit `frac_bits` turns on -> exp=1, frac=0 (min normal).
+        let res = mant + (round_up as u16);
+        sign | res
+    }
+}
+
+pub(crate) fn f64_to_f16_bits(f: f64) -> u16 {
+    f64_to_ieee16(f, 5, 10, 15)
+}
+
+pub(crate) fn f64_to_bf16_bits(f: f64) -> u16 {
+    f64_to_ieee16(f, 8, 7, 127)
+}
+
+pub(crate) fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = ((bits & 0x8000) as u64) << 48;
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let frac = (bits & 0x03FF) as u64;
+    if exp == 0x1F {
+        if frac != 0 {
+            return f64::from_bits(sign | 0x7FF8_0000_0000_0000 | (frac << 42));
+        }
+        return f64::from_bits(sign | 0x7FF0_0000_0000_0000);
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return f64::from_bits(sign);
+        }
+        let shift = (frac as u16).leading_zeros() - 5;
+        let unbiased = -14 - (shift as i32);
+        let norm_frac = (frac << shift) & 0x03FF;
+        let exp64 = (unbiased + 1023) as u64;
+        return f64::from_bits(sign | (exp64 << 52) | (norm_frac << 42));
+    }
+    let exp64 = (exp - 15 + 1023) as u64;
+    f64::from_bits(sign | (exp64 << 52) | (frac << 42))
+}
+
+pub(crate) fn bf16_bits_to_f64(bits: u16) -> f64 {
+    f32::from_bits((bits as u32) << 16) as f64
+}
+
+pub(crate) fn f64_to_float_prim_bits(prim: Primitive, f: f64) -> u64 {
+    match prim {
+        Primitive::F16 => f64_to_f16_bits(f) as u64,
+        Primitive::Bf16 => f64_to_bf16_bits(f) as u64,
+        Primitive::F32 => (f as f32).to_bits() as u64,
+        Primitive::F64 => f.to_bits(),
+        _ => f.to_bits(),
+    }
+}
+
+pub(crate) fn phys_float_prim(phys: &PhysicalLlvmType) -> Option<Primitive> {
+    match phys {
+        PhysicalLlvmType::Float16 => Some(Primitive::F16),
+        PhysicalLlvmType::BFloat16 => Some(Primitive::Bf16),
+        PhysicalLlvmType::Float32 => Some(Primitive::F32),
+        PhysicalLlvmType::Float64 => Some(Primitive::F64),
+        _ => None,
+    }
+}
+
+/// Parse an ASCII decimal (integer or float) literal and round directly to the target IEEE
+/// floating-point format with single rounding (avoiding `f64` double-rounding).
+pub(crate) fn decimal_text_to_float_bits(
+    raw: &str,
+    negative: bool,
+    prim: Primitive,
+) -> Option<u64> {
+    let clean: String = raw.chars().filter(|c| *c != '_').collect();
+    let (raw_neg, body) = if let Some(rest) = clean.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = clean.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, clean.as_str())
+    };
+    let eff_neg = negative ^ raw_neg;
+    let normalized = {
+        let (mant, exp) = body
+            .split_once(['e', 'E'])
+            .map_or((body, None), |(m, e)| (m, Some(e)));
+        let mut s = String::with_capacity(body.len() + 3);
+        if eff_neg {
+            s.push('-');
+        }
+        s.push_str(mant);
+        if !mant.contains('.') {
+            s.push_str(".0");
+        }
+        if let Some(e) = exp {
+            s.push('e');
+            s.push_str(e);
+        }
+        s
+    };
+    let mut budget = comptime_runtime::Budget::default();
+    if let Ok(dec) =
+        comptime_runtime::decimal::DecimalValue::parse_literal(&normalized, &mut budget)
+    {
+        let res = match prim {
+            Primitive::F16 => dec.to_f16_bits(&mut budget).map(u64::from),
+            Primitive::Bf16 => dec.to_bf16_bits(&mut budget).map(u64::from),
+            Primitive::F32 => dec.to_f32_bits(&mut budget).map(u64::from),
+            Primitive::F64 => dec.to_f64_bits(&mut budget),
+            _ => dec.to_f64_bits(&mut budget),
+        };
+        match res {
+            Ok(bits) => return Some(bits),
+            Err(comptime_runtime::Error::OutOfRange) => {
+                let inf = if eff_neg {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                };
+                return Some(f64_to_float_prim_bits(prim, inf));
+            }
+            Err(_) => {}
+        }
+    }
+    let mut v = body.parse::<f64>().ok()?;
+    if eff_neg {
+        v = -v;
+    }
+    Some(f64_to_float_prim_bits(prim, v))
+}
+
+pub(crate) fn bigint_to_float_bits(bi: &semantic_pool::BigIntData, prim: Primitive) -> u64 {
+    if bi.limbs.len() <= 4 {
+        let mag = bi
+            .limbs
+            .iter()
+            .rev()
+            .fold(0u128, |acc, &limb| (acc << 32) | u128::from(limb));
+        let text = mag.to_string();
+        if let Some(bits) = decimal_text_to_float_bits(&text, bi.negative, prim) {
+            return bits;
+        }
+    }
+    let mut acc = 0.0f64;
+    for &limb in bi.limbs.iter().rev() {
+        acc = acc * 4294967296.0 + f64::from(limb);
+    }
+    if bi.negative {
+        acc = -acc;
+    }
+    f64_to_float_prim_bits(prim, acc)
+}
+
+pub(crate) fn decimal_data_to_float_bits(
+    fcu: &Fcu,
+    dec: &semantic_pool::DecimalData,
+    prim: Primitive,
+) -> u64 {
+    let digits = fcu.pool.sym_str(dec.digits);
+    let exp_mag = dec
+        .exp_limbs
+        .iter()
+        .rev()
+        .fold(0u128, |acc, &limb| (acc << 32) | u128::from(limb));
+    let spelling = if exp_mag == 0 {
+        format!("{digits}.0")
+    } else if dec.exp_negative {
+        format!("{digits}.0e-{exp_mag}")
+    } else {
+        format!("{digits}.0e{exp_mag}")
+    };
+    decimal_text_to_float_bits(&spelling, dec.negative, prim).unwrap_or(0)
+}
+
 // ── Direct IIR -> LLVM-C Emitter ─────────────────────────────────────────────
 
 /// Drives any [`LlvmBuilderSink`] directly instruction-by-instruction from verified
@@ -4092,6 +4320,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             TermData::ValBool(b) => Some(self.sink.const_int(target_ty, b as u64, false)),
             TermData::ValChar(c) => Some(self.sink.const_int(target_ty, c as u64, false)),
             TermData::ValInt(bi) => {
+                if let Some(fp) = phys_float_prim(phys) {
+                    return Some(
+                        self.sink
+                            .const_float(target_ty, bigint_to_float_bits(&bi, fp)),
+                    );
+                }
                 let mag = bi
                     .limbs
                     .iter()
@@ -4099,24 +4333,42 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .fold(0u128, |acc, &limb| (acc << 32) | u128::from(limb));
                 let bits = if bi.negative { mag.wrapping_neg() } else { mag };
                 match phys {
-                    PhysicalLlvmType::Float16
-                    | PhysicalLlvmType::BFloat16
-                    | PhysicalLlvmType::Float32
-                    | PhysicalLlvmType::Float64 => {
-                        let f = if bi.negative {
-                            -(mag as f64)
-                        } else {
-                            mag as f64
-                        };
-                        Some(self.sink.const_float(target_ty, f.to_bits()))
-                    }
                     PhysicalLlvmType::Int(w) => Some(self.const_int_u128(target_ty, *w, bits)),
                     _ => Some(self.sink.const_int(target_ty, bits as u64, bi.negative)),
                 }
             }
-            TermData::ValFloat16(bits) => Some(self.sink.const_float(target_ty, bits as u64)),
-            TermData::ValFloat32(bits) => Some(self.sink.const_float(target_ty, bits as u64)),
-            TermData::ValFloat64(bits) => Some(self.sink.const_float(target_ty, bits)),
+            TermData::ValDecimal(dec) => phys_float_prim(phys).map(|fp| {
+                self.sink
+                    .const_float(target_ty, decimal_data_to_float_bits(self.fcu, &dec, fp))
+            }),
+            TermData::ValFloat16(bits) => {
+                if matches!(phys, PhysicalLlvmType::Float16) {
+                    Some(self.sink.const_float(target_ty, bits as u64))
+                } else {
+                    Some(self.const_float_from_f64(phys, target_ty, f16_bits_to_f64(bits)))
+                }
+            }
+            TermData::ValBFloat16(bits) => {
+                if matches!(phys, PhysicalLlvmType::BFloat16) {
+                    Some(self.sink.const_float(target_ty, bits as u64))
+                } else {
+                    Some(self.const_float_from_f64(phys, target_ty, bf16_bits_to_f64(bits)))
+                }
+            }
+            TermData::ValFloat32(bits) => {
+                if matches!(phys, PhysicalLlvmType::Float32) {
+                    Some(self.sink.const_float(target_ty, bits as u64))
+                } else {
+                    Some(self.const_float_from_f64(phys, target_ty, f32::from_bits(bits) as f64))
+                }
+            }
+            TermData::ValFloat64(bits) => {
+                if matches!(phys, PhysicalLlvmType::Float64) {
+                    Some(self.sink.const_float(target_ty, bits))
+                } else {
+                    Some(self.const_float_from_f64(phys, target_ty, f64::from_bits(bits)))
+                }
+            }
             TermData::ValString(sym) => {
                 let bytes = self.fcu.pool.sym_str(sym).as_bytes();
                 let gname = self.fresh_label("str");
@@ -4876,13 +5128,58 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::LitBool(b) => Ok(self.sink.const_int(inst_ty, b as u64, false)),
             IirInstView::LitChar(c) => Ok(self.sink.const_int(inst_ty, c as u64, false)),
-            IirInstView::LitF16(bits) | IirInstView::LitBf16(bits) => {
-                Ok(self.sink.const_float(inst_ty, bits as u64))
+            IirInstView::LitF16(bits) => {
+                let phys = lower_term_to_physical_type(self.fcu, inst_ty_term);
+                if matches!(phys, PhysicalLlvmType::Float16) {
+                    Ok(self.sink.const_float(inst_ty, bits as u64))
+                } else {
+                    Ok(self.const_float_from_f64(&phys, inst_ty, f16_bits_to_f64(bits)))
+                }
             }
-            IirInstView::LitF32(bits) => Ok(self.sink.const_float(inst_ty, bits as u64)),
-            IirInstView::LitF64(bits) => Ok(self.sink.const_float(inst_ty, bits)),
-            IirInstView::LitI64(v) => Ok(self.sink.const_int(inst_ty, v as u64, true)),
-            IirInstView::LitU64(v) => Ok(self.sink.const_int(inst_ty, v, false)),
+            IirInstView::LitBf16(bits) => {
+                let phys = lower_term_to_physical_type(self.fcu, inst_ty_term);
+                if matches!(phys, PhysicalLlvmType::BFloat16) {
+                    Ok(self.sink.const_float(inst_ty, bits as u64))
+                } else {
+                    Ok(self.const_float_from_f64(&phys, inst_ty, bf16_bits_to_f64(bits)))
+                }
+            }
+            IirInstView::LitF32(bits) => {
+                let phys = lower_term_to_physical_type(self.fcu, inst_ty_term);
+                if matches!(phys, PhysicalLlvmType::Float32) {
+                    Ok(self.sink.const_float(inst_ty, bits as u64))
+                } else {
+                    Ok(self.const_float_from_f64(&phys, inst_ty, f32::from_bits(bits) as f64))
+                }
+            }
+            IirInstView::LitF64(bits) => {
+                let phys = lower_term_to_physical_type(self.fcu, inst_ty_term);
+                if matches!(phys, PhysicalLlvmType::Float64) {
+                    Ok(self.sink.const_float(inst_ty, bits))
+                } else {
+                    Ok(self.const_float_from_f64(&phys, inst_ty, f64::from_bits(bits)))
+                }
+            }
+            IirInstView::LitI64(v) => {
+                let phys = lower_term_to_physical_type(self.fcu, inst_ty_term);
+                if let Some(fp) = phys_float_prim(&phys) {
+                    let s = v.to_string();
+                    let bits = decimal_text_to_float_bits(&s, false, fp)
+                        .unwrap_or_else(|| f64_to_float_prim_bits(fp, v as f64));
+                    return Ok(self.sink.const_float(inst_ty, bits));
+                }
+                Ok(self.sink.const_int(inst_ty, v as u64, true))
+            }
+            IirInstView::LitU64(v) => {
+                let phys = lower_term_to_physical_type(self.fcu, inst_ty_term);
+                if let Some(fp) = phys_float_prim(&phys) {
+                    let s = v.to_string();
+                    let bits = decimal_text_to_float_bits(&s, false, fp)
+                        .unwrap_or_else(|| f64_to_float_prim_bits(fp, v as f64));
+                    return Ok(self.sink.const_float(inst_ty, bits));
+                }
+                Ok(self.sink.const_int(inst_ty, v, false))
+            }
             IirInstView::LitStr(sym) => {
                 let bytes = self.fcu.pool.sym_str(sym).as_bytes();
                 let gname = self.fresh_label("str");
@@ -4903,7 +5200,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let h = fnv1a_sym_hash(self.fcu.pool.sym_str(sym));
                 Ok(self.sink.const_int(inst_ty, h, false))
             }
-            IirInstView::LitConstTerm(term) => self.emit_const_term_val(term, inst_ty),
+            IirInstView::LitConstTerm(term) => {
+                let phys = lower_term_to_physical_type(self.fcu, inst_ty_term);
+                self.emit_const_term_val(term, inst_ty, Some(&phys))
+            }
             IirInstView::Local(l) => {
                 if let Some(cr) = &ctx.capturing_resume
                     && cr.k_local == Some(l)
@@ -9615,16 +9915,38 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
+    fn const_float_from_f64(
+        &mut self,
+        phys: &PhysicalLlvmType,
+        target_ty: LlvmTypeId,
+        f: f64,
+    ) -> LlvmValId {
+        let bits = match phys {
+            PhysicalLlvmType::Float16 => f64_to_f16_bits(f) as u64,
+            PhysicalLlvmType::BFloat16 => f64_to_bf16_bits(f) as u64,
+            PhysicalLlvmType::Float32 => (f as f32).to_bits() as u64,
+            PhysicalLlvmType::Float64 => f.to_bits(),
+            _ => f.to_bits(),
+        };
+        self.sink.const_float(target_ty, bits)
+    }
+
     fn emit_const_term_val(
         &mut self,
         term: TermId,
         expected_ty: LlvmTypeId,
+        expected_phys: Option<&PhysicalLlvmType>,
     ) -> Result<LlvmValId, EmitError> {
         match self.fcu.pool.view(term) {
             TermData::ValUnit => Ok(self.sink.const_null(expected_ty)),
             TermData::ValBool(b) => Ok(self.sink.const_int(expected_ty, b as u64, false)),
             TermData::ValChar(c) => Ok(self.sink.const_int(expected_ty, c as u64, false)),
             TermData::ValInt(bi) => {
+                if let Some(fp) = expected_phys.and_then(phys_float_prim) {
+                    return Ok(self
+                        .sink
+                        .const_float(expected_ty, bigint_to_float_bits(&bi, fp)));
+                }
                 let l0 = bi.limbs.first().copied().unwrap_or(0) as u64;
                 let l1 = bi.limbs.get(1).copied().unwrap_or(0) as u64;
                 let lo64 = l0 | (l1 << 32);
@@ -9660,8 +9982,50 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     ))
                 }
             }
-            TermData::ValFloat32(bits) => Ok(self.sink.const_float(expected_ty, bits as u64)),
-            TermData::ValFloat64(bits) => Ok(self.sink.const_float(expected_ty, bits)),
+            TermData::ValDecimal(dec) => {
+                let fp = expected_phys
+                    .and_then(phys_float_prim)
+                    .unwrap_or(Primitive::F64);
+                Ok(self
+                    .sink
+                    .const_float(expected_ty, decimal_data_to_float_bits(self.fcu, &dec, fp)))
+            }
+            TermData::ValFloat16(bits) => {
+                if let Some(p) = expected_phys
+                    && !matches!(p, PhysicalLlvmType::Float16)
+                {
+                    Ok(self.const_float_from_f64(p, expected_ty, f16_bits_to_f64(bits)))
+                } else {
+                    Ok(self.sink.const_float(expected_ty, bits as u64))
+                }
+            }
+            TermData::ValBFloat16(bits) => {
+                if let Some(p) = expected_phys
+                    && !matches!(p, PhysicalLlvmType::BFloat16)
+                {
+                    Ok(self.const_float_from_f64(p, expected_ty, bf16_bits_to_f64(bits)))
+                } else {
+                    Ok(self.sink.const_float(expected_ty, bits as u64))
+                }
+            }
+            TermData::ValFloat32(bits) => {
+                if let Some(p) = expected_phys
+                    && !matches!(p, PhysicalLlvmType::Float32)
+                {
+                    Ok(self.const_float_from_f64(p, expected_ty, f32::from_bits(bits) as f64))
+                } else {
+                    Ok(self.sink.const_float(expected_ty, bits as u64))
+                }
+            }
+            TermData::ValFloat64(bits) => {
+                if let Some(p) = expected_phys
+                    && !matches!(p, PhysicalLlvmType::Float64)
+                {
+                    Ok(self.const_float_from_f64(p, expected_ty, f64::from_bits(bits)))
+                } else {
+                    Ok(self.sink.const_float(expected_ty, bits))
+                }
+            }
             TermData::ValBitVec(bv) => {
                 let l0 = bv.words.first().copied().unwrap_or(0) as u64;
                 let l1 = bv.words.get(1).copied().unwrap_or(0) as u64;
@@ -9713,11 +10077,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let mut agg = self.sink.const_undef(expected_ty);
                 for (fi, fval) in fields.into_iter().enumerate() {
                     let ft_opt = self.project_field_term(nom_ty, fi as u32);
-                    let f_llvm_ty = match ft_opt {
-                        Some(ft) => self.lower_type(ft),
-                        None => self.infer_const_val_type(fval),
+                    let (f_llvm_ty, f_phys) = match ft_opt {
+                        Some(ft) => (
+                            self.lower_type(ft),
+                            Some(lower_term_to_physical_type(self.fcu, ft)),
+                        ),
+                        None => (self.infer_const_val_type(fval), None),
                     };
-                    let fv = self.emit_const_term_val(fval, f_llvm_ty)?;
+                    let fv = self.emit_const_term_val(fval, f_llvm_ty, f_phys.as_ref())?;
                     agg = self.sink.build_insert_value(agg, fv, fi as u32, "cnom");
                 }
                 Ok(agg)
@@ -9747,9 +10114,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             TermData::ValTuple(elems) => {
                 let mut agg = self.sink.const_undef(expected_ty);
+                let field_physes = match expected_phys {
+                    Some(PhysicalLlvmType::Struct { fields, .. }) => Some(fields.as_slice()),
+                    _ => None,
+                };
                 for (fi, elem) in elems.into_iter().enumerate() {
-                    let f_llvm_ty = self.infer_const_val_type(elem);
-                    let fv = self.emit_const_term_val(elem, f_llvm_ty)?;
+                    let elem_phys = field_physes.and_then(|fs| fs.get(fi));
+                    let f_llvm_ty = match elem_phys {
+                        Some(ep) => self.intern_physical_type(ep),
+                        None => self.infer_const_val_type(elem),
+                    };
+                    let fv = self.emit_const_term_val(elem, f_llvm_ty, elem_phys)?;
                     agg = self.sink.build_insert_value(agg, fv, fi as u32, "ctup");
                 }
                 Ok(agg)
@@ -9761,15 +10136,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         TermData::Optional(it) => Some(it),
                         _ => None,
                     };
+                    let inner_phys = inner_term.map(|it| lower_term_to_physical_type(self.fcu, it));
                     if inner_term.is_some_and(|it| self.fcu.has_option_case_impl(it)) {
-                        return self.emit_const_term_val(inner_v, expected_ty);
+                        return self.emit_const_term_val(inner_v, expected_ty, inner_phys.as_ref());
                     }
                     let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
                     let inner_ty = match inner_term {
                         Some(it) => self.lower_type(it),
                         None => self.infer_const_val_type(inner_v),
                     };
-                    let iv = self.emit_const_term_val(inner_v, inner_ty)?;
+                    let iv = self.emit_const_term_val(inner_v, inner_ty, inner_phys.as_ref())?;
                     let agg = self.sink.const_undef(expected_ty);
                     let one = self.sink.const_int(i1_ty, 1, false);
                     let a1 = self.sink.build_insert_value(agg, one, 0, "copt0");
@@ -9784,6 +10160,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         match self.fcu.pool.view(term) {
             TermData::ValBool(_) => self.sink.define_type(LlvmTypeDesc::Int(1)),
             TermData::ValChar(_) => self.sink.define_type(LlvmTypeDesc::Int(32)),
+            TermData::ValFloat16(_) => self.sink.define_type(LlvmTypeDesc::Float16),
+            TermData::ValBFloat16(_) => self.sink.define_type(LlvmTypeDesc::BFloat16),
             TermData::ValFloat32(_) => self.sink.define_type(LlvmTypeDesc::Float32),
             TermData::ValFloat64(_) => self.sink.define_type(LlvmTypeDesc::Float64),
             TermData::ValString(_) => self.lower_type(TermId::STR),
@@ -10301,15 +10679,49 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } else {
                     scrut_val
                 };
+                let scrut_phys = lower_term_to_physical_type(self.fcu, eff_ty_term);
                 let lit_val = match lit {
                     PatInlineLit::Bool(b) => self.sink.const_int(scrut_ty, b as u64, false),
                     PatInlineLit::Char(c) => self.sink.const_int(scrut_ty, c as u64, false),
-                    PatInlineLit::I32(v) => self.sink.const_int(scrut_ty, v as i64 as u64, true),
-                    PatInlineLit::U32(v) => self.sink.const_int(scrut_ty, v as u64, false),
-                    PatInlineLit::Float16(bits) | PatInlineLit::BFloat16(bits) => {
-                        self.sink.const_float(scrut_ty, bits as u64)
+                    PatInlineLit::I32(v) => {
+                        if phys_float_prim(&scrut_phys).is_some() {
+                            self.const_float_from_f64(&scrut_phys, scrut_ty, f64::from(v))
+                        } else {
+                            self.sink.const_int(scrut_ty, v as i64 as u64, true)
+                        }
                     }
-                    PatInlineLit::Float32(bits) => self.sink.const_float(scrut_ty, bits as u64),
+                    PatInlineLit::U32(v) => {
+                        if phys_float_prim(&scrut_phys).is_some() {
+                            self.const_float_from_f64(&scrut_phys, scrut_ty, f64::from(v))
+                        } else {
+                            self.sink.const_int(scrut_ty, v as u64, false)
+                        }
+                    }
+                    PatInlineLit::Float16(bits) => {
+                        if matches!(scrut_phys, PhysicalLlvmType::Float16) {
+                            self.sink.const_float(scrut_ty, bits as u64)
+                        } else {
+                            self.const_float_from_f64(&scrut_phys, scrut_ty, f16_bits_to_f64(bits))
+                        }
+                    }
+                    PatInlineLit::BFloat16(bits) => {
+                        if matches!(scrut_phys, PhysicalLlvmType::BFloat16) {
+                            self.sink.const_float(scrut_ty, bits as u64)
+                        } else {
+                            self.const_float_from_f64(&scrut_phys, scrut_ty, bf16_bits_to_f64(bits))
+                        }
+                    }
+                    PatInlineLit::Float32(bits) => {
+                        if matches!(scrut_phys, PhysicalLlvmType::Float32) {
+                            self.sink.const_float(scrut_ty, bits as u64)
+                        } else {
+                            self.const_float_from_f64(
+                                &scrut_phys,
+                                scrut_ty,
+                                f32::from_bits(bits) as f64,
+                            )
+                        }
+                    }
                 };
                 let pred = if is_float_term(self.fcu, eff_ty_term) {
                     LlvmCmpPred::Oeq
@@ -10428,13 +10840,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } else {
                     scrut_val
                 };
-                let lit_val = match (self.fcu.pool.view(eff_ty_term), self.fcu.pool.view(term)) {
-                    (TermData::Primitive(Primitive::F32), TermData::ValFloat64(bits)) => {
-                        let f32_bits = (f64::from_bits(bits) as f32).to_bits() as u64;
-                        self.sink.const_float(scrut_ty, f32_bits)
-                    }
-                    _ => self.emit_const_term_val(term, scrut_ty)?,
-                };
+                let scrut_phys = lower_term_to_physical_type(self.fcu, eff_ty_term);
+                let lit_val = self.emit_const_term_val(term, scrut_ty, Some(&scrut_phys))?;
                 let eq = if matches!(
                     self.fcu.pool.view(eff_ty_term),
                     TermData::Primitive(Primitive::Str)
@@ -10460,26 +10867,31 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let (eff_ty_term, is_ptr) = unwrap_ptr(scrut_ty_term, by_ptr);
                 let s = self.fcu.pool.sym_str(spelling);
-                let mag: u128 = s
-                    .parse::<u128>()
-                    .unwrap_or_else(|_| s.parse::<i128>().map_or(0, |v| v.unsigned_abs()));
-                let val_u128 = if negative { mag.wrapping_neg() } else { mag };
                 let scrut_ty = self.lower_type(eff_ty_term);
                 let cmp_val = if is_ptr {
                     self.sink.build_load(scrut_ty, scrut_val, "pat_pld")
                 } else {
                     scrut_val
                 };
-                let lit_val = if let TermData::Primitive(p) = self.fcu.pool.view(eff_ty_term)
-                    && let Some((_, width)) = p.fixed_integer_layout()
-                {
-                    self.const_int_u128(scrut_ty, width, val_u128)
+                let scrut_phys = lower_term_to_physical_type(self.fcu, eff_ty_term);
+                let (lit_val, pred) = if let Some(fp) = phys_float_prim(&scrut_phys) {
+                    let bits = decimal_text_to_float_bits(s, negative, fp).unwrap_or(0);
+                    (self.sink.const_float(scrut_ty, bits), LlvmCmpPred::Oeq)
                 } else {
-                    self.sink.const_int(scrut_ty, val_u128 as u64, negative)
+                    let mag: u128 = s
+                        .parse::<u128>()
+                        .unwrap_or_else(|_| s.parse::<i128>().map_or(0, |v| v.unsigned_abs()));
+                    let val_u128 = if negative { mag.wrapping_neg() } else { mag };
+                    let lit_v = if let TermData::Primitive(p) = self.fcu.pool.view(eff_ty_term)
+                        && let Some((_, width)) = p.fixed_integer_layout()
+                    {
+                        self.const_int_u128(scrut_ty, width, val_u128)
+                    } else {
+                        self.sink.const_int(scrut_ty, val_u128 as u64, negative)
+                    };
+                    (lit_v, LlvmCmpPred::Eq)
                 };
-                let eq = self
-                    .sink
-                    .build_icmp(LlvmCmpPred::Eq, cmp_val, lit_val, "pat_peq");
+                let eq = self.sink.build_icmp(pred, cmp_val, lit_val, "pat_peq");
                 let ok_lbl = self.fresh_label("pat_ok");
                 let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
                 *used_fail = true;
@@ -14929,6 +15341,7 @@ pub struct RecordingLlvmSink {
     pub types: Vec<LlvmTypeDesc>,
     pub functions: Vec<RecordedFn>,
     pub module_inline_asm: Vec<String>,
+    pub const_floats: Vec<(LlvmTypeDesc, u64)>,
     direct_effect_dispatch: bool,
     next_val: u32,
     next_block: u32,
@@ -15095,7 +15508,10 @@ impl LlvmBuilderSink for RecordingLlvmSink {
         self.fresh_val()
     }
 
-    fn const_float(&mut self, _ty: LlvmTypeId, _bits: u64) -> LlvmValId {
+    fn const_float(&mut self, ty: LlvmTypeId, bits: u64) -> LlvmValId {
+        if let Some(desc) = self.types.get(ty.0 as usize).cloned() {
+            self.const_floats.push((desc, bits));
+        }
         self.fresh_val()
     }
 
@@ -15863,5 +16279,153 @@ mod capturing_emit_tests {
             }
         );
         assert_eq!(physical_type_size_align(&phys_open, 64), (24, 8));
+    }
+
+    #[test]
+    fn issue_0179_ieee_float_bits_and_narrow_const_emission() {
+        // Exact IEEE-754 f64 -> f16 / bf16 conversions
+        assert_eq!(f64_to_f16_bits(1.5), 0x3E00);
+        assert_eq!(f64_to_bf16_bits(1.5), 0x3FC0);
+        assert_eq!(f64_to_f16_bits(-1.5), 0xBE00);
+        assert_eq!(f64_to_bf16_bits(-1.5), 0xBFC0);
+        assert_eq!(f64_to_f16_bits(3.0), 0x4200);
+        assert_eq!(f64_to_bf16_bits(3.0), 0x4040);
+        assert_eq!(f64_to_bf16_bits(2.0 / 3.0), 0x3F2B);
+        assert_eq!(f64_to_f16_bits(2.0 / 3.0), 0x3955);
+        assert_eq!(f64_to_f16_bits(0.0), 0x0000);
+        assert_eq!(f64_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f64_to_bf16_bits(0.0), 0x0000);
+        assert_eq!(f64_to_bf16_bits(-0.0), 0x8000);
+        // Subnormal & ties-to-even boundaries for f16
+        assert_eq!(f64_to_f16_bits(2.0f64.powi(-24)), 0x0001);
+        assert_eq!(f64_to_f16_bits(2.0f64.powi(-25)), 0x0000);
+        assert_eq!(
+            f64_to_f16_bits(f64::from_bits(2.0f64.powi(-25).to_bits() + 1)),
+            0x0001
+        );
+        // Overflow & special values
+        assert_eq!(f64_to_f16_bits(1e10), 0x7C00);
+        assert_eq!(f64_to_f16_bits(-1e10), 0xFC00);
+        assert_eq!(f64_to_bf16_bits(f64::INFINITY), 0x7F80);
+        assert_eq!(f64_to_bf16_bits(f64::NEG_INFINITY), 0xFF80);
+        assert_eq!(f64_to_f16_bits(f64::NAN) & 0x7FFF, 0x7E00);
+        assert_eq!(f64_to_bf16_bits(f64::NAN) & 0x7FFF, 0x7FC0);
+        // Round-trip widening
+        assert_eq!(f16_bits_to_f64(0x3E00), 1.5);
+        assert_eq!(f16_bits_to_f64(0x0001), 2.0f64.powi(-24));
+        assert_eq!(f16_bits_to_f64(0x03FF), 1023.0 * 2.0f64.powi(-24));
+        assert_eq!(bf16_bits_to_f64(0x3FC0), 1.5);
+        assert_eq!(bf16_bits_to_f64(0x3F2B), f32::from_bits(0x3F2B_0000) as f64);
+
+        // Exact decimal & BigInt -> float bits
+        assert_eq!(
+            decimal_text_to_float_bits("1.5", false, Primitive::F16),
+            Some(0x3E00)
+        );
+        assert_eq!(
+            decimal_text_to_float_bits("1.5", false, Primitive::Bf16),
+            Some(0x3FC0)
+        );
+        assert_eq!(
+            decimal_text_to_float_bits("3", false, Primitive::F32),
+            Some(0x4040_0000)
+        );
+        assert_eq!(
+            decimal_text_to_float_bits("3", true, Primitive::F16),
+            Some(0xC200)
+        );
+        let bi3 = semantic_pool::BigIntData::from_u128(3);
+        assert_eq!(bigint_to_float_bits(&bi3, Primitive::F32), 0x4040_0000);
+        assert_eq!(bigint_to_float_bits(&bi3, Primitive::F16), 0x4200);
+        assert_eq!(bigint_to_float_bits(&bi3, Primitive::Bf16), 0x4040);
+
+        // End-to-end emitter const_term_for_phys & emit_const_term_val bit checks
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let t_int3 = fcu.pool.intern_term(
+            tid,
+            &TermKey::ValIntBig {
+                negative: false,
+                limbs: &[3],
+            },
+        );
+        let t_f16 = fcu.pool.intern_term(tid, &TermKey::ValFloat16(0x3E00));
+        let t_bf16 = fcu.pool.intern_term(tid, &TermKey::ValBFloat16(0x3FC0));
+        let t_f64_1p5 = fcu
+            .pool
+            .intern_term(tid, &TermKey::ValFloat64(1.5f64.to_bits()));
+        let t_f64_2div3 = fcu
+            .pool
+            .intern_term(tid, &TermKey::ValFloat64((2.0f64 / 3.0f64).to_bits()));
+
+        let mut sink = RecordingLlvmSink::new();
+        let mut emitter = IirToLlvmEmitter::new(&fcu, &mut sink);
+        assert!(
+            emitter
+                .emit_const_term_for_phys(t_int3, &PhysicalLlvmType::Float32, 0)
+                .is_some()
+        );
+        assert!(
+            emitter
+                .emit_const_term_for_phys(t_int3, &PhysicalLlvmType::Float16, 0)
+                .is_some()
+        );
+        assert!(
+            emitter
+                .emit_const_term_for_phys(t_int3, &PhysicalLlvmType::BFloat16, 0)
+                .is_some()
+        );
+        assert!(
+            emitter
+                .emit_const_term_for_phys(t_f16, &PhysicalLlvmType::Float16, 0)
+                .is_some()
+        );
+        assert!(
+            emitter
+                .emit_const_term_for_phys(t_bf16, &PhysicalLlvmType::BFloat16, 0)
+                .is_some()
+        );
+        assert!(
+            emitter
+                .emit_const_term_for_phys(t_f64_1p5, &PhysicalLlvmType::Float16, 0)
+                .is_some()
+        );
+        assert!(
+            emitter
+                .emit_const_term_for_phys(t_f64_2div3, &PhysicalLlvmType::BFloat16, 0)
+                .is_some()
+        );
+
+        let ty_f16 = emitter.sink.define_type(LlvmTypeDesc::Float16);
+        let ty_bf16 = emitter.sink.define_type(LlvmTypeDesc::BFloat16);
+        emitter
+            .emit_const_term_val(t_f16, ty_f16, Some(&PhysicalLlvmType::Float16))
+            .expect("ValFloat16");
+        emitter
+            .emit_const_term_val(t_bf16, ty_bf16, Some(&PhysicalLlvmType::BFloat16))
+            .expect("ValBFloat16");
+        emitter
+            .emit_const_term_val(t_f64_1p5, ty_f16, Some(&PhysicalLlvmType::Float16))
+            .expect("ValFloat64 -> Float16");
+        emitter
+            .emit_const_term_val(t_f64_2div3, ty_bf16, Some(&PhysicalLlvmType::BFloat16))
+            .expect("ValFloat64 -> BFloat16");
+
+        assert_eq!(
+            sink.const_floats,
+            vec![
+                (LlvmTypeDesc::Float32, 0x4040_0000),
+                (LlvmTypeDesc::Float16, 0x4200),
+                (LlvmTypeDesc::BFloat16, 0x4040),
+                (LlvmTypeDesc::Float16, 0x3E00),
+                (LlvmTypeDesc::BFloat16, 0x3FC0),
+                (LlvmTypeDesc::Float16, 0x3E00),
+                (LlvmTypeDesc::BFloat16, 0x3F2B),
+                (LlvmTypeDesc::Float16, 0x3E00),
+                (LlvmTypeDesc::BFloat16, 0x3FC0),
+                (LlvmTypeDesc::Float16, 0x3E00),
+                (LlvmTypeDesc::BFloat16, 0x3F2B),
+            ]
+        );
     }
 }

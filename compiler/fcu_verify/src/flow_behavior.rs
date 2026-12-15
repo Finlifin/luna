@@ -4169,7 +4169,7 @@ fn pattern_is_irrefutable(body: BodyIrRef<'_>, pat: PatId) -> bool {
 /// If `impl_method` is a method inside a trait `impl`, resolve the corresponding trait member
 /// `DeclId` (matching by member name) so trait-declared `ensures` postconditions are verified
 /// against the `impl` body (Issue 0161).
-fn resolve_impl_trait_member(fcu: &fcu::Fcu, impl_method: DeclId) -> Option<DeclId> {
+pub(crate) fn resolve_impl_trait_member(fcu: &fcu::Fcu, impl_method: DeclId) -> Option<DeclId> {
     let meta = fcu.decls.meta(impl_method)?;
     let parent_decl = meta.parent.get()?;
     let impl_hdr = fcu.decls.impls.get(parent_decl.0)?;

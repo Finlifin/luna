@@ -945,25 +945,9 @@ fn elaborate_expr_guarded(
                         if let OwnedExprKind::Lit(OwnedLit::Integer(raw)) =
                             &file.expr(*literal).kind
                         {
-                            let clean = raw.replace('_', "");
-                            if let Ok(v) = clean.parse::<f64>() {
-                                let e = if prim == Primitive::F32 {
-                                    elab.body
-                                        .emit_lit_f32((v as f32).to_bits(), suffix_ty, range)
-                                } else {
-                                    elab.body.emit_lit_f64(v.to_bits(), suffix_ty, range)
-                                };
-                                return Ok((e, suffix_ty));
-                            }
-                            let sym = elab.intern_sym(&clean);
-                            let e = elab.body.emit_lit_pending_num(
-                                true,
-                                clean.starts_with('-'),
-                                sym,
-                                suffix_ty,
-                                range,
+                            return elaborate_float_literal_from_text(
+                                elab, raw, false, suffix_ty, range,
                             );
-                            return Ok((e, suffix_ty));
                         }
                     }
                     return elaborate_expr(exec, elab, file, *literal, Some(suffix_ty));
@@ -1895,7 +1879,20 @@ fn elaborate_expr_guarded(
                         if let OwnedExprKind::Lit(OwnedLit::Integer(raw)) =
                             &file.expr(*literal).kind
                             && let Some(prim) = crate::ingest::builtin_name_to_primitive(suffix)
-                            && matches!(
+                        {
+                            if matches!(
+                                prim,
+                                Primitive::F16 | Primitive::Bf16 | Primitive::F32 | Primitive::F64
+                            ) {
+                                let t = elab
+                                    .pool()
+                                    .intern_term(elab.tid(), &TermKey::Primitive(prim));
+                                let prim_ty = TypeRef::from_closed(t);
+                                return elaborate_float_literal_from_text(
+                                    elab, raw, true, prim_ty, range,
+                                );
+                            }
+                            if matches!(
                                 prim,
                                 Primitive::I8
                                     | Primitive::I16
@@ -1910,13 +1907,19 @@ fn elaborate_expr_guarded(
                                     | Primitive::U128
                                     | Primitive::SizedInt { .. }
                                     | Primitive::Usize
-                            )
-                        {
-                            let t = elab
-                                .pool()
-                                .intern_term(elab.tid(), &TermKey::Primitive(prim));
-                            let prim_ty = TypeRef::from_closed(t);
-                            return elaborate_int_literal(elab, raw, true, Some(prim_ty), range);
+                            ) {
+                                let t = elab
+                                    .pool()
+                                    .intern_term(elab.tid(), &TermKey::Primitive(prim));
+                                let prim_ty = TypeRef::from_closed(t);
+                                return elaborate_int_literal(
+                                    elab,
+                                    raw,
+                                    true,
+                                    Some(prim_ty),
+                                    range,
+                                );
+                            }
                         }
                     }
                     _ => {}
@@ -3976,23 +3979,163 @@ fn elaborate_literal(
             let (digits, suffix_ty) = split_float_suffix(raw);
             let ty = suffix_ty
                 .map(TypeRef::from_closed)
-                .or_else(|| expected.filter(|e| is_float_type(elab.pool(), e.core)))
+                .or_else(|| {
+                    expected.and_then(|mut e| {
+                        for _ in 0..4 {
+                            if is_float_type(elab.pool(), e.core) {
+                                return Some(e);
+                            }
+                            match elab.pool().view(e.core) {
+                                TermData::Optional(inner)
+                                | TermData::ErrorResult { result: inner, .. }
+                                | TermData::DeferredErrorResult { result: inner, .. }
+                                | TermData::Computation { result: inner, .. } => {
+                                    e = TypeRef::new(inner, e.env);
+                                }
+                                _ => break,
+                            }
+                        }
+                        None
+                    })
+                })
                 .unwrap_or(TypeRef::from_closed(TermId::F64));
-            let clean = digits.replace('_', "");
-            if let Ok(v) = clean.parse::<f64>() {
-                if ty.core == TermId::F32 {
-                    return Ok((elab.body.emit_lit_f32((v as f32).to_bits(), ty, range), ty));
-                }
-                return Ok((elab.body.emit_lit_f64(v.to_bits(), ty, range), ty));
-            }
-            let sym = elab.intern_sym(&clean);
-            Ok((
-                elab.body
-                    .emit_lit_pending_num(true, clean.starts_with('-'), sym, ty, range),
-                ty,
-            ))
+            elaborate_float_literal_from_text(elab, digits, false, ty, range)
         }
     }
+}
+
+/// Parse a decimal/integer literal spelling (with optional `_`, optional leading sign,
+/// optional fractional part, optional `e`/`E` exponent, or `0x`/`0b`/`0o` integer prefix)
+/// into an exact `comptime_runtime::DecimalValue` without routing through host `f64`
+/// (avoiding double-rounding on `f16`/`bf16`/`f32`).
+pub(crate) fn parse_exact_decimal_literal(
+    raw: &str,
+    neg_prefix: bool,
+) -> Option<comptime_runtime::decimal::DecimalValue> {
+    let clean = raw.replace('_', "");
+    let (raw_neg, body) = match clean.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, clean.strip_prefix('+').unwrap_or(clean.as_str())),
+    };
+    let neg = neg_prefix ^ raw_neg;
+    let mut budget = comptime_runtime::Budget {
+        steps: 1_000_000,
+        max_limbs: 4096,
+    };
+    if body.starts_with("0x")
+        || body.starts_with("0X")
+        || body.starts_with("0b")
+        || body.starts_with("0B")
+        || body.starts_with("0o")
+        || body.starts_with("0O")
+    {
+        let mut int = comptime_runtime::Integer::parse_literal(body, &mut budget).ok()?;
+        if neg {
+            int = int.negated();
+        }
+        return comptime_runtime::decimal::DecimalValue::from_integer(&int, &mut budget).ok();
+    }
+    let normalized = if body.contains('.') {
+        body.to_string()
+    } else if let Some((m, e)) = body.split_once(['e', 'E']) {
+        format!("{m}.0e{e}")
+    } else {
+        format!("{body}.0")
+    };
+    let lit = comptime_runtime::decimal::DecimalLiteral::parse(&normalized, &mut budget).ok()?;
+    let lit = if neg { lit.negated() } else { lit };
+    lit.exact_value(&mut budget).ok()
+}
+
+/// Intern an exact float value term (`ValFloat16`, `ValBFloat16`, `ValFloat32`, `ValFloat64`)
+/// directly from decimal/integer text for `target_ty` (Issue 0179).
+pub(crate) fn intern_float_term_for_ty(
+    pool: &semantic_pool::SemanticPool,
+    tid: fcu::ThreadId,
+    raw: &str,
+    neg_prefix: bool,
+    target_ty: TermId,
+) -> Option<TermId> {
+    let dec = parse_exact_decimal_literal(raw, neg_prefix)?;
+    let mut budget = comptime_runtime::Budget {
+        steps: 1_000_000,
+        max_limbs: 4096,
+    };
+    match pool.view(target_ty) {
+        TermData::Primitive(Primitive::F16) => {
+            let bits = dec.to_f16_bits(&mut budget).ok()?;
+            Some(pool.intern_term(tid, &TermKey::ValFloat16(bits)))
+        }
+        TermData::Primitive(Primitive::Bf16) => {
+            let bits = dec.to_bf16_bits(&mut budget).ok()?;
+            Some(pool.intern_term(tid, &TermKey::ValBFloat16(bits)))
+        }
+        TermData::Primitive(Primitive::F32) => {
+            let bits = dec.to_f32_bits(&mut budget).ok()?;
+            Some(pool.intern_term(tid, &TermKey::ValFloat32(bits)))
+        }
+        _ => {
+            let bits = dec.to_f64_bits(&mut budget).ok()?;
+            Some(pool.intern_term(tid, &TermKey::ValFloat64(bits)))
+        }
+    }
+}
+
+fn elaborate_float_literal_from_text(
+    elab: &mut UnitElab<'_, '_, '_>,
+    raw: &str,
+    neg_prefix: bool,
+    ty: TypeRef,
+    range: SourceRange,
+) -> ElabResult<(ExprId, TypeRef)> {
+    let clean = raw.replace('_', "");
+    let (raw_neg, body) = match clean.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, clean.strip_prefix('+').unwrap_or(clean.as_str())),
+    };
+    let neg = neg_prefix ^ raw_neg;
+    if ty.core != TermId::FLOAT
+        && let Some(dec) = parse_exact_decimal_literal(raw, neg_prefix)
+    {
+        let mut budget = comptime_runtime::Budget {
+            steps: 1_000_000,
+            max_limbs: 4096,
+        };
+        match elab.pool().view(ty.core) {
+            TermData::Primitive(Primitive::F16) => {
+                if let Ok(bits) = dec.to_f16_bits(&mut budget) {
+                    return Ok((elab.body.emit_lit_f16(bits, ty, range), ty));
+                }
+            }
+            TermData::Primitive(Primitive::Bf16) => {
+                if let Ok(bits) = dec.to_bf16_bits(&mut budget) {
+                    return Ok((elab.body.emit_lit_bf16(bits, ty, range), ty));
+                }
+            }
+            TermData::Primitive(Primitive::F32) => {
+                if let Ok(bits) = dec.to_f32_bits(&mut budget) {
+                    return Ok((elab.body.emit_lit_f32(bits, ty, range), ty));
+                }
+            }
+            _ => {
+                if let Ok(bits) = dec.to_f64_bits(&mut budget) {
+                    return Ok((elab.body.emit_lit_f64(bits, ty, range), ty));
+                }
+            }
+        }
+    }
+    let normalized = if body.contains('.') {
+        body.to_string()
+    } else if let Some((m, e)) = body.split_once(['e', 'E']) {
+        format!("{m}.0e{e}")
+    } else {
+        format!("{body}.0")
+    };
+    let sym = elab.intern_sym(&normalized);
+    Ok((
+        elab.body.emit_lit_pending_num(true, neg, sym, ty, range),
+        ty,
+    ))
 }
 
 fn elaborate_int_literal(
@@ -4004,6 +4147,35 @@ fn elaborate_int_literal(
 ) -> ElabResult<(ExprId, TypeRef)> {
     let (digits, suffix_ty) = split_numeric_suffix(raw);
     let suffix_ty = suffix_ty.map(|p| elab.pool().intern_term(elab.tid(), &TermKey::Primitive(p)));
+    // An unsuffixed integer literal in a concrete floating-point position (e.g.
+    // `static S: f32 = 3;`, `let x: f16 = 3;`, `comptime const C: bf16 = -3;`)
+    // materializes directly as an exact float literal of that width (Issue 0179).
+    if suffix_ty.is_none()
+        && let Some(float_ty) = expected.and_then(|mut e| {
+            for _ in 0..4 {
+                if matches!(
+                    elab.pool().view(e.core),
+                    TermData::Primitive(
+                        Primitive::F16 | Primitive::Bf16 | Primitive::F32 | Primitive::F64
+                    )
+                ) {
+                    return Some(e);
+                }
+                match elab.pool().view(e.core) {
+                    TermData::Optional(inner)
+                    | TermData::ErrorResult { result: inner, .. }
+                    | TermData::DeferredErrorResult { result: inner, .. }
+                    | TermData::Computation { result: inner, .. } => {
+                        e = TypeRef::new(inner, e.env);
+                    }
+                    _ => break,
+                }
+            }
+            None
+        })
+    {
+        return elaborate_float_literal_from_text(elab, digits, neg_prefix, float_ty, range);
+    }
     let ty = suffix_ty
         .map(TypeRef::from_closed)
         .or_else(|| {
@@ -30369,6 +30541,8 @@ pub(crate) fn is_closed_concrete_term_rec(
         | TermData::ValBool(_)
         | TermData::ValChar(_)
         | TermData::ValInt(_)
+        | TermData::ValFloat16(_)
+        | TermData::ValBFloat16(_)
         | TermData::ValFloat32(_)
         | TermData::ValFloat64(_)
         | TermData::ValString(_)
@@ -30970,7 +31144,7 @@ pub(crate) fn split_numeric_suffix(s: &str) -> (&str, Option<Primitive>) {
     (s, None)
 }
 
-fn split_float_suffix(s: &str) -> (&str, Option<TermId>) {
+pub(crate) fn split_float_suffix(s: &str) -> (&str, Option<TermId>) {
     for (suf, tid) in [
         ("bf16", TermId::BF16),
         ("f64", TermId::F64),

@@ -117,6 +117,12 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
                     Err("integer exceeds 128-bit FLV1 range".into())
                 }
             }
+            TermData::ValFloat16(bits) => Ok(FlatValue::F64Bits(
+                crate::ops_kernel::f16_bits_to_f64(bits).to_bits(),
+            )),
+            TermData::ValBFloat16(bits) => Ok(FlatValue::F64Bits(
+                crate::ops_kernel::bf16_bits_to_f64(bits).to_bits(),
+            )),
             TermData::ValFloat32(bits) => {
                 Ok(FlatValue::F64Bits((f32::from_bits(bits) as f64).to_bits()))
             }
@@ -358,7 +364,25 @@ impl<H: ?Sized + ComptimeHost> ComptimeVm<'_, H> {
                 | Primitive::Usize
                 | Primitive::Integer
                 | Primitive::BitVec(_) => decode_int_for_prim(prim, val),
-                Primitive::F16 | Primitive::Bf16 | Primitive::F32 => match val {
+                Primitive::F16 => match val {
+                    FlatValue::F64Bits(bits) => Ok(self.pool().intern_term(
+                        tid,
+                        &TermKey::ValFloat16(crate::ops_kernel::f64_to_f16_bits(f64::from_bits(
+                            *bits,
+                        ))),
+                    )),
+                    _ => Err("FLV1 wire tag mismatch: expected float".into()),
+                },
+                Primitive::Bf16 => match val {
+                    FlatValue::F64Bits(bits) => Ok(self.pool().intern_term(
+                        tid,
+                        &TermKey::ValBFloat16(crate::ops_kernel::f64_to_bf16_bits(f64::from_bits(
+                            *bits,
+                        ))),
+                    )),
+                    _ => Err("FLV1 wire tag mismatch: expected float".into()),
+                },
+                Primitive::F32 => match val {
                     FlatValue::F64Bits(bits) => {
                         let f = f64::from_bits(*bits) as f32;
                         Ok(self

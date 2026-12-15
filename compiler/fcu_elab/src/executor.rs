@@ -678,6 +678,8 @@ impl FcuElabExecutor {
                 TermData::ValString(_) => TermId::STR,
                 TermData::ValSymbol(_) => TermId::SYMBOL,
                 TermData::ValUnit => TermId::VOID,
+                TermData::ValFloat16(_) => TermId::F16,
+                TermData::ValBFloat16(_) => TermId::BF16,
                 TermData::ValFloat32(_) => TermId::F32,
                 TermData::ValFloat64(_) => TermId::F64,
                 TermData::ValInt(_) => TermId::INTEGER,

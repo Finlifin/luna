@@ -2742,7 +2742,26 @@ pub fn eval_type_expr(
                 Ok(pool.intern_term(tid, &TermKey::ValTuple(&fields)))
             }
         }
-        OwnedExprKind::LiteralConversion { literal, .. } => {
+        OwnedExprKind::LiteralConversion { literal, suffix } => {
+            if let Some(prim) = crate::ingest::builtin_name_to_primitive(suffix)
+                && matches!(
+                    prim,
+                    Primitive::F16 | Primitive::Bf16 | Primitive::F32 | Primitive::F64
+                )
+            {
+                match &file.expr(*literal).kind {
+                    OwnedExprKind::Lit(OwnedLit::Float(s))
+                    | OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
+                        let target_ty = pool.intern_term(tid, &TermKey::Primitive(prim));
+                        if let Some(t) =
+                            crate::exprs::intern_float_term_for_ty(pool, tid, s, false, target_ty)
+                        {
+                            return Ok(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             eval_type_expr(exec, pt, file, *literal, scope)
         }
         OwnedExprKind::TakeBitVec(inner) => {
@@ -5908,11 +5927,15 @@ fn eval_type_level_lit(
             }
         }
         OwnedLit::Float(s) => {
-            if let Ok(v) = s.replace('_', "").parse::<f64>() {
-                pool.intern_term(tid, &TermKey::ValFloat64(v.to_bits()))
-            } else {
-                TermId::VAL_INT_0
-            }
+            let (digits, suffix_ty) = crate::exprs::split_float_suffix(s);
+            crate::exprs::intern_float_term_for_ty(
+                pool,
+                tid,
+                digits,
+                false,
+                suffix_ty.unwrap_or(TermId::F64),
+            )
+            .unwrap_or(TermId::VAL_INT_0)
         }
     })
 }

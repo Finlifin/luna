@@ -4320,12 +4320,52 @@ impl<'a> UnitLowerer<'a> {
             ExprView::Unit => Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span)),
             ExprView::LitBool(b) => Ok(self.unit.push_inst(IirOp::LitBool, b as u64, ty, span)),
             ExprView::LitChar(c) => Ok(self.unit.push_inst(IirOp::LitChar, c as u64, ty, span)),
-            ExprView::LitF16(b) => Ok(self.unit.push_inst(IirOp::LitF16, b as u64, ty, span)),
-            ExprView::LitBf16(b) => Ok(self.unit.push_inst(IirOp::LitBf16, b as u64, ty, span)),
-            ExprView::LitF32(b) => Ok(self.unit.push_inst(IirOp::LitF32, b as u64, ty, span)),
-            ExprView::LitF64(b) => Ok(self.unit.push_inst(IirOp::LitF64, b, ty, span)),
-            ExprView::LitI64(v) => Ok(self.unit.push_inst(IirOp::LitI64, v as u64, ty, span)),
-            ExprView::LitU64(v) => Ok(self.unit.push_inst(IirOp::LitU64, v, ty, span)),
+            ExprView::LitF16(b) => self.push_float_lit_from_f64_or_direct(
+                semantic_pool::Primitive::F16,
+                b as u64,
+                crate::llvm_emit::f16_bits_to_f64(b),
+                ty,
+                span,
+            ),
+            ExprView::LitBf16(b) => self.push_float_lit_from_f64_or_direct(
+                semantic_pool::Primitive::Bf16,
+                b as u64,
+                crate::llvm_emit::bf16_bits_to_f64(b),
+                ty,
+                span,
+            ),
+            ExprView::LitF32(b) => self.push_float_lit_from_f64_or_direct(
+                semantic_pool::Primitive::F32,
+                b as u64,
+                f32::from_bits(b) as f64,
+                ty,
+                span,
+            ),
+            ExprView::LitF64(b) => self.push_float_lit_from_f64_or_direct(
+                semantic_pool::Primitive::F64,
+                b,
+                f64::from_bits(b),
+                ty,
+                span,
+            ),
+            ExprView::LitI64(v) => {
+                if let Some(fp) = Self::float_prim_of_term(&self.fcu.pool, ty.core) {
+                    let s = v.to_string();
+                    let bits = crate::llvm_emit::decimal_text_to_float_bits(&s, false, fp)
+                        .unwrap_or_else(|| crate::llvm_emit::f64_to_float_prim_bits(fp, v as f64));
+                    return Ok(self.push_float_lit_bits(fp, bits, ty, span));
+                }
+                Ok(self.unit.push_inst(IirOp::LitI64, v as u64, ty, span))
+            }
+            ExprView::LitU64(v) => {
+                if let Some(fp) = Self::float_prim_of_term(&self.fcu.pool, ty.core) {
+                    let s = v.to_string();
+                    let bits = crate::llvm_emit::decimal_text_to_float_bits(&s, false, fp)
+                        .unwrap_or_else(|| crate::llvm_emit::f64_to_float_prim_bits(fp, v as f64));
+                    return Ok(self.push_float_lit_bits(fp, bits, ty, span));
+                }
+                Ok(self.unit.push_inst(IirOp::LitU64, v, ty, span))
+            }
             ExprView::LitStr(s) => Ok(self.unit.push_inst(IirOp::LitStr, s.0 as u64, ty, span)),
             ExprView::LitSym(s) => Ok(self.unit.push_inst(IirOp::LitSym, s.0 as u64, ty, span)),
             ExprView::LitTerm(t) => {
@@ -4338,25 +4378,13 @@ impl<'a> UnitLowerer<'a> {
                 negative,
             } => {
                 let raw = self.fcu.pool.sym_str(spelling).replace('_', "");
-                if is_float {
-                    if let Ok(mut v) = raw.parse::<f64>() {
-                        if negative {
-                            v = -v;
-                        }
-                        return match self.fcu.pool.view(ty.core) {
-                            TermData::Primitive(semantic_pool::Primitive::F32) => {
-                                Ok(self.unit.push_inst(
-                                    IirOp::LitF32,
-                                    (v as f32).to_bits() as u64,
-                                    ty,
-                                    span,
-                                ))
-                            }
-                            TermData::Primitive(semantic_pool::Primitive::F64) => {
-                                Ok(self.unit.push_inst(IirOp::LitF64, v.to_bits(), ty, span))
-                            }
-                            _ => Ok(self.unit.push_inst(IirOp::LitF64, v.to_bits(), ty, span)),
-                        };
+                let float_prim = Self::float_prim_of_term(&self.fcu.pool, ty.core);
+                if is_float || float_prim.is_some() {
+                    let target_fp = float_prim.unwrap_or(semantic_pool::Primitive::F64);
+                    if let Some(bits) =
+                        crate::llvm_emit::decimal_text_to_float_bits(&raw, negative, target_fp)
+                    {
+                        return Ok(self.push_float_lit_bits(target_fp, bits, ty, span));
                     }
                 } else {
                     let (raw_neg, body) = match raw.strip_prefix('-') {
@@ -8694,6 +8722,57 @@ impl<'a> UnitLowerer<'a> {
             .push_inst(IirOp::ScalarCmp, pack_sub(cmp as u8, extra_idx), ty, span))
     }
 
+    fn float_prim_of_term(pool: &SemanticPool, term: TermId) -> Option<semantic_pool::Primitive> {
+        match pool.view(term) {
+            TermData::Primitive(
+                p @ (semantic_pool::Primitive::F16
+                | semantic_pool::Primitive::Bf16
+                | semantic_pool::Primitive::F32
+                | semantic_pool::Primitive::F64),
+            ) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn push_float_lit_bits(
+        &mut self,
+        prim: semantic_pool::Primitive,
+        bits: u64,
+        ty: TypeRef,
+        span: SourceRange,
+    ) -> IirId {
+        match prim {
+            semantic_pool::Primitive::F16 => {
+                self.unit.push_inst(IirOp::LitF16, bits & 0xFFFF, ty, span)
+            }
+            semantic_pool::Primitive::Bf16 => {
+                self.unit.push_inst(IirOp::LitBf16, bits & 0xFFFF, ty, span)
+            }
+            semantic_pool::Primitive::F32 => {
+                self.unit
+                    .push_inst(IirOp::LitF32, bits & 0xFFFF_FFFF, ty, span)
+            }
+            _ => self.unit.push_inst(IirOp::LitF64, bits, ty, span),
+        }
+    }
+
+    fn push_float_lit_from_f64_or_direct(
+        &mut self,
+        src_prim: semantic_pool::Primitive,
+        raw_bits: u64,
+        as_f64: f64,
+        ty: TypeRef,
+        span: SourceRange,
+    ) -> Result<IirId, DiagId> {
+        let target_prim = Self::float_prim_of_term(&self.fcu.pool, ty.core).unwrap_or(src_prim);
+        let bits = if target_prim == src_prim {
+            raw_bits
+        } else {
+            crate::llvm_emit::f64_to_float_prim_bits(target_prim, as_f64)
+        };
+        Ok(self.push_float_lit_bits(target_prim, bits, ty, span))
+    }
+
     fn lower_const_term_value(
         &mut self,
         concrete: TermId,
@@ -8705,6 +8784,10 @@ impl<'a> UnitLowerer<'a> {
             TermData::ValBool(b) => Ok(self.unit.push_inst(IirOp::LitBool, b as u64, ty, span)),
             TermData::ValChar(c) => Ok(self.unit.push_inst(IirOp::LitChar, c as u64, ty, span)),
             TermData::ValInt(bi) => {
+                if let Some(fp) = Self::float_prim_of_term(&self.fcu.pool, ty.core) {
+                    let bits = crate::llvm_emit::bigint_to_float_bits(&bi, fp);
+                    return Ok(self.push_float_lit_bits(fp, bits, ty, span));
+                }
                 let is_wide = bi.limbs.len() > 2
                     || matches!(
                         self.fcu.pool.view(ty.core),
@@ -8731,10 +8814,40 @@ impl<'a> UnitLowerer<'a> {
                     Ok(self.unit.push_inst(IirOp::LitU64, mag, ty, span))
                 }
             }
-            TermData::ValFloat32(bits) => {
-                Ok(self.unit.push_inst(IirOp::LitF32, bits as u64, ty, span))
+            TermData::ValDecimal(dec) => {
+                let fp = Self::float_prim_of_term(&self.fcu.pool, ty.core)
+                    .unwrap_or(semantic_pool::Primitive::F64);
+                let bits = crate::llvm_emit::decimal_data_to_float_bits(self.fcu, &dec, fp);
+                Ok(self.push_float_lit_bits(fp, bits, ty, span))
             }
-            TermData::ValFloat64(bits) => Ok(self.unit.push_inst(IirOp::LitF64, bits, ty, span)),
+            TermData::ValFloat16(bits) => self.push_float_lit_from_f64_or_direct(
+                semantic_pool::Primitive::F16,
+                bits as u64,
+                crate::llvm_emit::f16_bits_to_f64(bits),
+                ty,
+                span,
+            ),
+            TermData::ValBFloat16(bits) => self.push_float_lit_from_f64_or_direct(
+                semantic_pool::Primitive::Bf16,
+                bits as u64,
+                crate::llvm_emit::bf16_bits_to_f64(bits),
+                ty,
+                span,
+            ),
+            TermData::ValFloat32(bits) => self.push_float_lit_from_f64_or_direct(
+                semantic_pool::Primitive::F32,
+                bits as u64,
+                f32::from_bits(bits) as f64,
+                ty,
+                span,
+            ),
+            TermData::ValFloat64(bits) => self.push_float_lit_from_f64_or_direct(
+                semantic_pool::Primitive::F64,
+                bits,
+                f64::from_bits(bits),
+                ty,
+                span,
+            ),
             TermData::ValString(s) => Ok(self.unit.push_inst(IirOp::LitStr, s.0 as u64, ty, span)),
             TermData::ValSymbol(s) => Ok(self.unit.push_inst(IirOp::LitSym, s.0 as u64, ty, span)),
             TermData::ValOptional { value: None, .. } => {
