@@ -348,6 +348,48 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn issue_0307_aapcs64_float_union_call_and_return() {
+    let src = r#"
+^attrs.abi(.c)
+pub union Aliases {
+    first: f32,
+    second: f32,
+}
+
+impl Clone for Aliases {
+    fn clone(*self) -> Self {
+        Aliases { first: unsafe { self.*.first } }
+    }
+}
+impl Copy for Aliases {}
+
+^attrs.abi(.c)
+pub fn float_identity(v: Aliases) -> Aliases { v }
+
+pub fn main() -> i32 {
+    let value = float_identity(Aliases { first: 2.0f32 });
+    unsafe { value.first.as(i32) } - 2i32
+}
+"#;
+    let ir = emit_llvm_ir_for_target(
+        "aapcs64_float_union",
+        src,
+        OptimizationLevel::O0,
+        Some("aarch64-unknown-linux-gnu"),
+        None,
+    );
+    let body = extract_fn_ir(&ir, "@float_identity(");
+    assert!(
+        body.contains("define [1 x float] @float_identity([1 x float]"),
+        "{body}"
+    );
+    assert!(
+        ir.contains("call [1 x float] @float_identity([1 x float]"),
+        "{ir}"
+    );
+}
+
+#[test]
 fn snd_06_02_c_abi_multi_target_ir_dispatch_e2e() {
     let src = r#"
 ^attrs.abi(.c)
