@@ -1413,3 +1413,25 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_match_dag_codegen_e2e --test soundness_wave17_e2e --test soundness_wave5_e2e --no-fail-fast -- issue_0347 dag_ wave17_0179 issue_0094 issue_0337 --test-threads=2` | `py3hc52f` | 0，13 项 |
 | `-p luna --test fcu_contract_parity_e2e -- issue_0349 --test-threads=2` | `7jka1r62` | 0，2 项 |
 | `-p luna --test fcu_contract_parity_e2e -- issue_0349 ordinary_for_ inline_for_ runtime_env_for_nested_elements_and_value_quotes --test-threads=2` | `vn9azems` | 0，8 项，含 runtime_env_for_nested_elements_and_value_quotes |
+
+### @hydrogen · #0350、#0351、#0348 位紧凑结构体、#0306
+
+请接入 `codex/issue-repairs` 自 `ac26ea54` 后至 `7eab7718` 的四个提交。
+
+- `3d9553f8` 即使存储地址相同，Vec 和 VecDeque 也按元素 Eq 比较。覆盖 NaN、正负零和空容器。
+- `4379f109` 检查 asserts、assumes、invariant、requires、ensures 的布尔类型，并传播函数契约错误。保留 asserts 的程序点证明义务。
+- `26f0acf0` 位紧凑结构体与整数、BitVec 转换和整体位视图检查嵌套字段权限与资源。全局 Drop 按实例检查，局部 Drop 候选仍保守处理。#0348 的直接 newtype 转换仍待 DR-0021。
+- `7eab7718` 标量范围模式使用经检查的端点构造比较，越界报 E2238，类型不匹配报 E2202。自定义后缀不按原始数值计算覆盖。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0350 --test-threads=2` | `6n0fzo0k` | 101，基线在 O0 下 Vec 含 NaN 自比较返回真 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0350 issue_0314 --test-threads=2` | `erfbha95` | 0，2 项 |
+| `-p luna --test fcu_gap_wave2_verify_formal_e2e -- issue_0351 --test-threads=2` | `dzxk15i7` | 101，测试重复统计诊断标题和源码标注 |
+| `-p luna --test fcu_gap_wave2_verify_formal_e2e --test fcu_gap_wave1_verify_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0351 issue_0329 snd_05_05 w2_provable_decreases nested_continue_ pillar5_memory pillar1_clause runtime_env_for_nested_elements_and_value_quotes --test-threads=2` | `bqedd3ko` | 0，18 项，含 runtime_env_for_nested_elements_and_value_quotes |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e -- issue_0348 --test-threads=2` | `ebgup_64`、`uwxtm46y` | 0，增加泛型实例检查前 2 项，后 3 项 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_verify_round4_soundness_e2e --test fcu_variance_coercion_and_as_cast_e2e --test fcu_gap_wave1_coherence_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- issue_0348 issue_0039 issue_0040_bc issue_0036 snd_02_03 dag_bitvec issue_0338 --test-threads=2` | `2tq52dq_` | 0，14 项 |
+| `-p luna --test fcu_match_dag_codegen_e2e -- issue_0306 --test-threads=2` | `484hhxod` | 0，2 项 |
+| `-p luna --test fcu_match_dag_codegen_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --test soundness_wave6_e2e --test soundness_wave17_e2e --no-fail-fast -- issue_0306 dag_ issue_0347 wave6_runtime wave17_0179 --test-threads=2` | `o5gkdise` | 0，14 项 |
