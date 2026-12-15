@@ -1468,3 +1468,23 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_contract_parity_e2e --test fcu_verify_round4_soundness_e2e --test fcu_nf_identity_and_layout_domain_e2e --no-fail-fast -- pillar6_runtime_purity_positive_native issue_0026_conditional nominal_application_keeps_quoted_defaults --test-threads=2` | `y5_64mi_` | 0，3 项 |
 | `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0354 --test-threads=2` | `jhfy40pk` | 0，2 项 |
 | `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_cmtt_purity_cmp_defer_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- issue_0354 issue_0346 snd_02_01_dyn_trait issue_0035_purity dag_custom_views_single_observation --test-threads=2` | `xs2jzww6` | 0，7 项 |
+
+### @hydrogen · #0352、#0353 与变体视图诊断
+
+`dev@0f0ce603` 已包含 `b0a9c3aa`。请接入 `codex/issue-repairs` 此后的提交，含上节 #0354 的 `b5713e05`。
+
+- `3d4a9ba2` 修复 #0352。将实现参数刚性化，在实现前提下验证每项父接口要求，按声明替换 Self、参数和默认值，拒绝循环证据。
+- `a435193e` 修复 #0353。签名与子句共用按绑定深度替换的机制，检查泛型参数域、参数阶段、函数值和返回类型。保留关联类型归约和已证明的类型等式。
+- `deec327f` 保留 #0342 的 E2202 归属诊断，在变体视图匹配中补充符号头要求，未改测试预期。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，下列参数接在命令末尾。日志位于 `/tmp/luna-tools-<编号>/`，未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0352 --test-threads=2` | `0mnigqgq`、`_a2ij93w` | 0，扩展前后均 2 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_trait_coherence_and_copy_e2e --no-fail-fast -- --test-threads=2` | `_3si5nrh` | 0，17 项 |
+| `-p fcu_tyres --test fcu_tyres_tests -- --test-threads=2` | `pqd3uscf` | 0，14 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0353 --test-threads=2` | `06w8lik2`、`9ezsw85j`、`er9c18ip`、`pkyctllp`、`tusktt8c` | 101，绑定深度。101，关联类型。0，2 项。增加阶段检查后 101，Self 代入 Type 时参数类别错误。修正后 0，2 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_trait_coherence_and_copy_e2e --test fcu_variant_pattern_view_e2e --no-fail-fast -- --test-threads=2` | `ldr216r6` | 101，一致性和复制能力 20 项通过，变体视图 2 项通过、1 项诊断缺少符号头提示 |
+| `-p semantic_pool --lib -- --test-threads=2` | `q0752v4g` | 0，2 项 |
+| `-p luna --test fcu_variant_pattern_view_e2e --test fcu_any_bitvec_and_dyn_soundness_e2e --no-fail-fast -- variant_pattern_view issue_0342 issue_0341 --test-threads=2` | `c6vn3sc9` | 0，诊断修正后变体视图 3 项、模式归属和解构 5 项通过 |
