@@ -5301,3 +5301,49 @@ fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn inline_for_requires_static_structure() {
+    for (tag, source) in [
+        (
+            "runtime_range",
+            "fn bad(n: usize) { inline for _ in 0..n {} }",
+        ),
+        (
+            "generic_runtime_range",
+            "fn bad(n: usize, v: T) where T { inline for _ in 0..n {} }",
+        ),
+        (
+            "runtime_container",
+            "use std.collections.Vec; fn bad(xs: Vec<i32>) { inline for x in xs { let _ = x; } }",
+        ),
+        ("ordinary_scalar", "fn bad(x: u64) { inline for _ in x {} }"),
+        (
+            "runtime_record",
+            "struct Wrap where T { value: T } fn bad(x: Wrap<i32>) { inline for _ in x {} }",
+        ),
+    ] {
+        assert_rejects_semantic(
+            tag,
+            source,
+            &["inline for` requires a compile-time expansion"],
+        );
+    }
+}
+
+#[test]
+fn inline_for_specializes_comptime_bounds() {
+    build_and_run_ok(
+        "static_iterations",
+        r#"
+fn count(comptime n: usize) -> i32 {
+    var total: i32 = 0;
+    inline for _ in 0..n { total = total + 1; }
+    total
+}
+fn main() -> i32 {
+    count(0usize) + count(4usize) - 4i32
+}
+"#,
+    );
+}

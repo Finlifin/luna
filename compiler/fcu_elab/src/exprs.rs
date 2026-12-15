@@ -26007,7 +26007,9 @@ fn elaborate_inline_for_impl(
             } else {
                 match elab.pool().view(tup_ty.core) {
                     TermData::Tuple(ts) => (true, ts.iter().copied().collect()),
-                    TermData::NormalForm { args, .. } => {
+                    TermData::NormalForm { head, args, .. }
+                        if Some(head) == elab.pt.fcu.protocols.tuple_nf_decl =>
+                    {
                         if args.len() == 1 {
                             match elab.pool().view(args[0]) {
                                 TermData::Tuple(items) | TermData::ValTuple(items) => {
@@ -26020,7 +26022,10 @@ fn elaborate_inline_for_impl(
                                     (true, fields.iter().copied().collect())
                                 }
                                 TermData::ValUnit => (true, SmallVec::new()),
-                                _ => (false, args.iter().copied().collect()),
+                                _ if elab.pool().sort(args[0]) == Sort::Type => {
+                                    (true, args.iter().copied().collect())
+                                }
+                                _ => (false, SmallVec::new()),
                             }
                         } else {
                             (true, args.iter().copied().collect())
@@ -26268,15 +26273,12 @@ fn elaborate_inline_for_impl(
             try_eval_const_local_init(exec, elab, file, iter_id, None, span)
         {
             let mut elems = SmallVec::<[TermId; 8]>::new();
-            if collect_comptime_list_elements(elab.pool(), ct_val, &mut elems, 0)
+            if let TermData::NormalForm { head, args, .. } = elab.pool().view(ct_ty.core)
+                && elab.pt.fcu.protocols.list_nf_decl == Some(head)
+                && let Some(&list_elem_ty) = args.first()
+                && collect_comptime_list_elements(elab.pool(), ct_val, &mut elems, 0)
                 && elems.len() <= 1024
             {
-                let list_elem_ty = match elab.pool().view(ct_ty.core) {
-                    TermData::NormalForm { args, .. } | TermData::Nominal { args, .. } => {
-                        args.first().copied().unwrap_or(TermId::ANY_TYPE)
-                    }
-                    _ => TermId::ANY_TYPE,
-                };
                 let mut stmts = SmallVec::<[ExprId; 8]>::new();
                 for elem_val in elems {
                     let elem_ty = if list_elem_ty != TermId::ANY_TYPE {
@@ -26342,29 +26344,63 @@ fn elaborate_inline_for_impl(
         );
     }
 
-    // Fallback (open/parametric `inline for` in unspecialized check mode): elaborate iter & body once.
-    let prev_sym_fb = elab.in_symbolic_inline_fallback;
-    elab.in_symbolic_inline_fallback = true;
-    let (iter_e, iter_ty) = match elaborate_expr(exec, elab, file, iter_id, None) {
-        Ok(v) => v,
-        Err(e) => {
-            elab.in_symbolic_inline_fallback = prev_sym_fb;
-            return Err(e);
+    // A definition may depend on a pending comptime input. Runtime locals
+    // cannot supply the expansion structure, even inside a generic definition.
+    let pending = elab
+        .clause_scope
+        .iter()
+        .any(|&(_, _, t, _)| crate::sigs::term_contains_symbolic(elab.pool(), t, 0))
+        || elab.modal.contains(UnitModalFlags::ALLOW_OPEN_DEFER);
+    let reject = |elab: &mut UnitElab<'_, '_, '_>| {
+        if elab.undo.in_speculative_probe() {
+            return ElabError::TransitiveFail;
+        }
+        ElabError::Failed(elab.emit_error(
+            file.expr(iter_id).span, Some(2501),
+            "`inline for` requires a compile-time expansion sequence or a tuple view with statically known structure",
+        ))
+    };
+    if !pending {
+        return Err(reject(elab));
+    }
+    let elem_ty = match &file.expr(iter_id).kind {
+        OwnedExprKind::Range {
+            start: Some(start),
+            end: Some(end),
+            ..
+        } => {
+            if expr_uses_runtime_local(elab, file, *start)
+                || expr_uses_runtime_local(elab, file, *end)
+            {
+                return Err(reject(elab));
+            }
+            let (_, ty) = elaborate_expr(exec, elab, file, *end, None)?;
+            elaborate_expr(exec, elab, file, *start, Some(ty))?;
+            ty
+        }
+        OwnedExprKind::TakeTupleIndexed(_) | OwnedExprKind::TakeTupleEnumerate(_) => {
+            TypeRef::from_closed(TermId::ANY_TYPE)
+        }
+        _ => {
+            if expr_uses_runtime_local(elab, file, iter_id) {
+                return Err(reject(elab));
+            }
+            let (_, ty) = elaborate_expr(exec, elab, file, iter_id, None)?;
+            match elab.pool().view(ty.core) {
+                TermData::NormalForm { head, args, .. }
+                    if Some(head) == elab.pt.fcu.protocols.list_nf_decl && args.len() == 1 =>
+                {
+                    TypeRef::new(args[0], ty.env)
+                }
+                _ => return Err(reject(elab)),
+            }
         }
     };
-    let elem_ty = match elab.pool().view(iter_ty.core) {
-        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
-            .first()
-            .copied()
-            .map(TypeRef::from_closed)
-            .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE)),
-        TermData::Tuple(ts) => ts
-            .first()
-            .copied()
-            .map(TypeRef::from_closed)
-            .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE)),
-        _ => TypeRef::from_closed(TermId::ANY_TYPE),
-    };
+    // Check the pattern against an abstract item, never the whole source.
+    // The item is scoped to this definition and is not a runtime initializer.
+    elab.body.header.flags |= BodyFlags::DEFERRED_INLINE_FOR;
+    let prev_sym_fb = elab.in_symbolic_inline_fallback;
+    elab.in_symbolic_inline_fallback = true;
     elab.locals.push_scope();
     let before_pat_locals = elab.locals.slots.len();
     let el_pat = match elaborate_pattern(exec, elab, file, pat_id, elem_ty, false) {
@@ -26378,9 +26414,28 @@ fn elaborate_inline_for_impl(
     for slot in &mut elab.locals.slots[before_pat_locals..] {
         slot.flags |= LocalSlotFlags::COMPTIME;
     }
+    let item = elab.pool().intern_term(
+        elab.tid(),
+        &TermKey::Rigid {
+            decl: DeclId(
+                elab.owner_decl
+                    .0
+                    .wrapping_mul(1024)
+                    .wrapping_add(512 + before_pat_locals as u32),
+            ),
+            sort: if elem_ty.core == TermId::TYPE {
+                Sort::Type
+            } else {
+                Sort::ComptimeValue
+            },
+        },
+    );
+    let staged_item = elab
+        .body
+        .emit_staged_value(TypeRef::from_closed(item), elem_ty, range);
     let bind_e = elab.body.emit_let_pattern(
         el_pat.pat_id,
-        iter_e,
+        staged_item,
         ExprId::NONE,
         ExprId::NONE,
         void_ty,

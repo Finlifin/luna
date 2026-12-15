@@ -658,6 +658,8 @@ bitflags! {
         const MENTIONS_STR     = 1 << 7;
         const HAS_UNSAFE       = 1 << 8;
         const TRANSPARENT_BODY = 1 << 9;
+        /// Contains definition-side inline iteration awaiting re-elaboration.
+        const DEFERRED_INLINE_FOR = 1 << 10;
     }
 }
 
