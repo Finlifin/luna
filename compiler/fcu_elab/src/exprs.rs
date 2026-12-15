@@ -8690,12 +8690,8 @@ fn elaborate_error_handle_expr(
     let range = UnitElab::to_range(span);
     let (scrut_e, scrut_ty) = elaborate_expr(exec, elab, file, value_id, None)?;
 
-    // Determine unwrapped success type from `scrut_ty`.
-    // `expr! { arms }` ALWAYS evaluates to the unwrapped success type `res_tr` (unhandled errors
-    // propagate via early return into the enclosing function's error row; if the surrounding
-    // context expects an `ErrorResult`, `coerce_to_expected_wrapper` wraps `res_tr` via
-    // `ErrorConversion::Success`). Never assign `expected` (which may be an outer `ErrorResult`)
-    // directly to `ok_loc` — doing so would misread the unwrapped payload bits as `{ tag, payload }`!
+    // Bind the input success payload at its actual type. The output row
+    // is determined separately by the terminal recovery arms.
     let mut scrut_errors: SmallVec<[TermId; 4]> = SmallVec::new();
     let scrut_unwrapped = unwrap_computation(elab.pool(), scrut_ty);
     let scrut_is_comp = scrut_unwrapped.core != scrut_ty.core;
@@ -8817,316 +8813,6 @@ fn elaborate_error_handle_expr(
             }
         };
 
-    let uninit_before_err_arms = elab.uninit_locals.clone();
-    if before.is_some() || after.is_some() {
-        let void_ty = TypeRef::from_closed(TermId::VOID);
-        let scrut_loc = elab.alloc_local(
-            scrut_ty,
-            LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-            u32::MAX,
-            OptSymId::NONE,
-        );
-        let let_scrut = elab.body.emit_let(scrut_loc, scrut_e, void_ty, range);
-
-        // Arm 0: Success pass-through (`ok_val! => ok_val`) skips both `before` and `after`.
-        let ok_loc = elab.alloc_local(
-            ok_ty,
-            LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-            u32::MAX,
-            OptSymId::NONE,
-        );
-        let ok_wild = elab.body.pat_wild(range);
-        let ok_bind = elab.body.pat_binding(ok_loc, ok_wild, range);
-        let ok_pat = elab.body.pat_error_result(OptTermId::NONE, ok_bind, range);
-        let ok_body = elab.body.emit_local(ok_loc, ok_ty, range);
-
-        // Error path: optional `before` catch -> ordinary `arms` -> optional `after` catch.
-        let mut err_stmts: SmallVec<[ExprId; 4]> = SmallVec::new();
-        // Keep the real arms in source order, excluding synthesized
-        // fallthrough and propagation. Only the final stage supplies a
-        // value. Earlier stages discharge an error only by exiting.
-        let mut checked = SmallVec::<[MatchArmRef; 8]>::new();
-        let sources: SmallVec<[&OwnedPatternArm; 8]> =
-            before.into_iter().chain(arms).chain(after).collect();
-        if let Some(pre) = before {
-            elab.uninit_locals = uninit_before_err_arms.clone();
-            elab.locals.push_scope();
-            let pre_pat = elaborate_pattern(exec, elab, file, pre.pat, scrut_ty, false)?;
-            let pre_guard = match pre.guard {
-                Some(g) => {
-                    elaborate_expr(
-                        exec,
-                        elab,
-                        file,
-                        g,
-                        Some(TypeRef::from_closed(TermId::BOOL)),
-                    )?
-                    .0
-                }
-                None => ExprId::NONE,
-            };
-            let (pre_body_e, pre_body_ty) = elaborate_expr(exec, elab, file, pre.body, None)?;
-            elab.locals.pop_scope();
-            let pre_arm_body =
-                if pre_body_ty.core == TermId::NEVER || pre_body_ty.core == TermId::VOID {
-                    pre_body_e
-                } else {
-                    let u = elab.body.emit_unit(void_ty, range);
-                    elab.body.emit_block(&[pre_body_e], u, void_ty, range)
-                };
-            let pre_arm = MatchArmRef {
-                pattern: pre_pat.pat_id,
-                guard: pre_guard,
-                body: pre_arm_body,
-            };
-            checked.push(pre_arm);
-            let skip_pat = elab.body.pat_wild(range);
-            let skip_body = elab.body.emit_unit(void_ty, range);
-            let pre_scrut = elab.body.emit_local(scrut_loc, scrut_ty, range);
-            let pre_match = elab.body.emit_match(
-                pre_scrut,
-                body_ir::MatchPlanIdx::NONE,
-                &[
-                    pre_arm,
-                    MatchArmRef {
-                        pattern: skip_pat,
-                        guard: ExprId::NONE,
-                        body: skip_body,
-                    },
-                ],
-                void_ty,
-                range,
-            );
-            err_stmts.push(pre_match);
-        }
-
-        let err_tail = if let Some(post) = after {
-            if !arms.is_empty() {
-                let mut mid_arms = SmallVec::<[MatchArmRef; 8]>::with_capacity(arms.len() + 1);
-                for arm in arms {
-                    elab.uninit_locals = uninit_before_err_arms.clone();
-                    elab.locals.push_scope();
-                    let el_pat = elaborate_error_arm_pattern(
-                        exec,
-                        elab,
-                        file,
-                        arm.pat,
-                        &scrut_errors,
-                        default_err_pat_ty,
-                    )?;
-                    let guard_e = match arm.guard {
-                        Some(g) => {
-                            elaborate_expr(
-                                exec,
-                                elab,
-                                file,
-                                g,
-                                Some(TypeRef::from_closed(TermId::BOOL)),
-                            )?
-                            .0
-                        }
-                        None => ExprId::NONE,
-                    };
-                    let (raw_body_e, raw_body_ty) =
-                        elaborate_expr(exec, elab, file, arm.body, None)?;
-                    elab.locals.pop_scope();
-                    let arm_body =
-                        if raw_body_ty.core == TermId::NEVER || raw_body_ty.core == TermId::VOID {
-                            raw_body_e
-                        } else {
-                            let u = elab.body.emit_unit(void_ty, range);
-                            elab.body.emit_block(&[raw_body_e], u, void_ty, range)
-                        };
-                    let wrapped_pat = el_pat.pat_id;
-                    mid_arms.push(MatchArmRef {
-                        pattern: wrapped_pat,
-                        guard: guard_e,
-                        body: arm_body,
-                    });
-                }
-                checked.extend_from_slice(&mid_arms);
-                let fallthrough_pat = elab.body.pat_wild(range);
-                let fallthrough_body = elab.body.emit_unit(void_ty, range);
-                mid_arms.push(MatchArmRef {
-                    pattern: fallthrough_pat,
-                    guard: ExprId::NONE,
-                    body: fallthrough_body,
-                });
-                let mid_scrut = elab.body.emit_local(scrut_loc, scrut_ty, range);
-                let mid_match = elab.body.emit_match(
-                    mid_scrut,
-                    body_ir::MatchPlanIdx::NONE,
-                    &mid_arms,
-                    void_ty,
-                    range,
-                );
-                err_stmts.push(mid_match);
-            }
-
-            elab.uninit_locals = uninit_before_err_arms.clone();
-            elab.locals.push_scope();
-            let post_pat = elaborate_pattern(exec, elab, file, post.pat, scrut_ty, false)?;
-            let post_guard = match post.guard {
-                Some(g) => {
-                    elaborate_expr(
-                        exec,
-                        elab,
-                        file,
-                        g,
-                        Some(TypeRef::from_closed(TermId::BOOL)),
-                    )?
-                    .0
-                }
-                None => ExprId::NONE,
-            };
-            let (raw_post_e, raw_post_ty) =
-                elaborate_expr(exec, elab, file, post.body, Some(ok_ty))?;
-            elab.locals.pop_scope();
-            let (post_body_e, _) =
-                coerce_to_expected_wrapper(elab, raw_post_e, raw_post_ty, Some(ok_ty), range);
-            let mut post_arms = SmallVec::<[MatchArmRef; 8]>::with_capacity(1 + scrut_errors.len());
-            post_arms.push(MatchArmRef {
-                pattern: post_pat.pat_id,
-                guard: post_guard,
-                body: post_body_e,
-            });
-            let final_start = checked.len();
-            checked.extend_from_slice(&post_arms);
-            validate_error_handle_arms(
-                exec,
-                elab,
-                file,
-                &scrut_errors,
-                &checked,
-                &sources,
-                final_start,
-                span,
-            )?;
-            push_propagate_arms(elab, &mut post_arms);
-            let post_scrut = elab.body.emit_local(scrut_loc, scrut_ty, range);
-            elab.body.emit_match(
-                post_scrut,
-                body_ir::MatchPlanIdx::NONE,
-                &post_arms,
-                ok_ty,
-                range,
-            )
-        } else {
-            let mut ord_arms =
-                SmallVec::<[MatchArmRef; 8]>::with_capacity(arms.len() + scrut_errors.len());
-            for arm in arms {
-                elab.uninit_locals = uninit_before_err_arms.clone();
-                elab.locals.push_scope();
-                let el_pat = elaborate_error_arm_pattern(
-                    exec,
-                    elab,
-                    file,
-                    arm.pat,
-                    &scrut_errors,
-                    default_err_pat_ty,
-                )?;
-                let guard_e = match arm.guard {
-                    Some(g) => {
-                        elaborate_expr(
-                            exec,
-                            elab,
-                            file,
-                            g,
-                            Some(TypeRef::from_closed(TermId::BOOL)),
-                        )?
-                        .0
-                    }
-                    None => ExprId::NONE,
-                };
-                let (raw_body_e, raw_body_ty) =
-                    elaborate_expr(exec, elab, file, arm.body, Some(ok_ty))?;
-                elab.locals.pop_scope();
-                let (body_e, _) =
-                    coerce_to_expected_wrapper(elab, raw_body_e, raw_body_ty, Some(ok_ty), range);
-                let wrapped_pat = el_pat.pat_id;
-                ord_arms.push(MatchArmRef {
-                    pattern: wrapped_pat,
-                    guard: guard_e,
-                    body: body_e,
-                });
-            }
-            let final_start = checked.len();
-            checked.extend_from_slice(&ord_arms);
-            validate_error_handle_arms(
-                exec,
-                elab,
-                file,
-                &scrut_errors,
-                &checked,
-                &sources,
-                final_start,
-                span,
-            )?;
-            push_propagate_arms(elab, &mut ord_arms);
-            let ord_scrut = elab.body.emit_local(scrut_loc, scrut_ty, range);
-            elab.body.emit_match(
-                ord_scrut,
-                body_ir::MatchPlanIdx::NONE,
-                &ord_arms,
-                ok_ty,
-                range,
-            )
-        };
-
-        let err_path_body = if err_stmts.is_empty() {
-            err_tail
-        } else {
-            elab.body.emit_block(&err_stmts, err_tail, ok_ty, range)
-        };
-        let err_wild = elab.body.pat_wild(range);
-        let outer_scrut = elab.body.emit_local(scrut_loc, scrut_ty, range);
-        let outer_match = elab.body.emit_match(
-            outer_scrut,
-            body_ir::MatchPlanIdx::NONE,
-            &[
-                MatchArmRef {
-                    pattern: ok_pat,
-                    guard: ExprId::NONE,
-                    body: ok_body,
-                },
-                MatchArmRef {
-                    pattern: err_wild,
-                    guard: ExprId::NONE,
-                    body: err_path_body,
-                },
-            ],
-            ok_ty,
-            range,
-        );
-        elab.uninit_locals = uninit_before_err_arms;
-        return Ok((
-            elab.body
-                .emit_block(&[let_scrut], outer_match, ok_ty, range),
-            ok_ty,
-        ));
-    }
-
-    let mut ir_arms =
-        SmallVec::<[MatchArmRef; 8]>::with_capacity(arms.len() + 1 + scrut_errors.len());
-    let mut pa_arms = Vec::with_capacity(arms.len() + 1);
-
-    // Arm 0: Success pass-through (`ok_val! => ok_val`)!
-    let ok_loc = elab.alloc_local(
-        ok_ty,
-        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-        u32::MAX,
-        OptSymId::NONE,
-    );
-    let ok_wild = elab.body.pat_wild(range);
-    let ok_bind = elab.body.pat_binding(ok_loc, ok_wild, range);
-    let ok_pat = elab.body.pat_error_result(OptTermId::NONE, ok_bind, range);
-    let ok_body = elab.body.emit_local(ok_loc, ok_ty, range);
-    ir_arms.push(MatchArmRef {
-        pattern: ok_pat,
-        guard: ExprId::NONE,
-        body: ok_body,
-    });
-
     // Per `docs/algebraic-effect-and-delimited-continuation/error-handling.md`, handler arms
     // may produce new `error E` values (independent output error row). Detect arms that may
     // construct an error so they are elaborated against an error-compatible expected type
@@ -9164,48 +8850,174 @@ fn elaborate_error_handle_expr(
         }
     });
 
-    let mut raw_user_arms: SmallVec<[(body_ir::PatId, ExprId, ExprId, TypeRef); 8]> =
+    let check_guard =
+        |elab: &mut UnitElab<'_, '_, '_>, guard: Option<OwnedExprId>| -> ElabResult<ExprId> {
+            let Some(g) = guard else {
+                return Ok(ExprId::NONE);
+            };
+            let boolean = TypeRef::from_closed(TermId::BOOL);
+            let (expr, ty) = elaborate_expr(exec, elab, file, g, Some(boolean))?;
+            let value_ty = unwrap_computation(elab.pool(), ty);
+            unify_expected(elab, value_ty, boolean, file.expr(g).span)?;
+            Ok(expr)
+        };
+    let uninit_before_err_arms = elab.uninit_locals.clone();
+    let sources: SmallVec<[&OwnedPatternArm; 8]> =
+        before.into_iter().chain(arms).chain(after).collect();
+    let mut checked = SmallVec::<[MatchArmRef; 8]>::new();
+    let mut err_stmts = SmallVec::<[ExprId; 4]>::new();
+    let staged = if before.is_some() || after.is_some() {
+        let void_ty = TypeRef::from_closed(TermId::VOID);
+        let scrut_loc = elab.alloc_local(
+            scrut_ty,
+            LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+            u32::MAX,
+            OptSymId::NONE,
+        );
+        let let_scrut = elab.body.emit_let(scrut_loc, scrut_e, void_ty, range);
+
+        if let Some(pre) = before {
+            elab.uninit_locals = uninit_before_err_arms.clone();
+            elab.locals.push_scope();
+            let pre_pat = elaborate_pattern(exec, elab, file, pre.pat, scrut_ty, false)?;
+            let pre_guard = check_guard(elab, pre.guard)?;
+            let (pre_body_e, pre_body_ty) = elaborate_expr(exec, elab, file, pre.body, None)?;
+            elab.locals.pop_scope();
+            let pre_arm_body =
+                if pre_body_ty.core == TermId::NEVER || pre_body_ty.core == TermId::VOID {
+                    pre_body_e
+                } else {
+                    let u = elab.body.emit_unit(void_ty, range);
+                    elab.body.emit_block(&[pre_body_e], u, void_ty, range)
+                };
+            let pre_arm = MatchArmRef {
+                pattern: pre_pat.pat_id,
+                guard: pre_guard,
+                body: pre_arm_body,
+            };
+            checked.push(pre_arm);
+            let skip_pat = elab.body.pat_wild(range);
+            let skip_body = elab.body.emit_unit(void_ty, range);
+            let pre_scrut = elab.body.emit_local(scrut_loc, scrut_ty, range);
+            let pre_match = elab.body.emit_match(
+                pre_scrut,
+                body_ir::MatchPlanIdx::NONE,
+                &[
+                    pre_arm,
+                    MatchArmRef {
+                        pattern: skip_pat,
+                        guard: ExprId::NONE,
+                        body: skip_body,
+                    },
+                ],
+                void_ty,
+                range,
+            );
+            err_stmts.push(pre_match);
+        }
+
+        if after.is_some() && !arms.is_empty() {
+            let mut mid_arms = SmallVec::<[MatchArmRef; 8]>::with_capacity(arms.len() + 1);
+            for arm in arms {
+                elab.uninit_locals = uninit_before_err_arms.clone();
+                elab.locals.push_scope();
+                let el_pat = elaborate_error_arm_pattern(
+                    exec,
+                    elab,
+                    file,
+                    arm.pat,
+                    &scrut_errors,
+                    default_err_pat_ty,
+                )?;
+                let guard_e = check_guard(elab, arm.guard)?;
+                let (raw_body_e, raw_body_ty) = elaborate_expr(exec, elab, file, arm.body, None)?;
+                elab.locals.pop_scope();
+                let arm_body =
+                    if raw_body_ty.core == TermId::NEVER || raw_body_ty.core == TermId::VOID {
+                        raw_body_e
+                    } else {
+                        let u = elab.body.emit_unit(void_ty, range);
+                        elab.body.emit_block(&[raw_body_e], u, void_ty, range)
+                    };
+                let wrapped_pat = el_pat.pat_id;
+                mid_arms.push(MatchArmRef {
+                    pattern: wrapped_pat,
+                    guard: guard_e,
+                    body: arm_body,
+                });
+            }
+            checked.extend_from_slice(&mid_arms);
+            let fallthrough_pat = elab.body.pat_wild(range);
+            let fallthrough_body = elab.body.emit_unit(void_ty, range);
+            mid_arms.push(MatchArmRef {
+                pattern: fallthrough_pat,
+                guard: ExprId::NONE,
+                body: fallthrough_body,
+            });
+            let mid_scrut = elab.body.emit_local(scrut_loc, scrut_ty, range);
+            let mid_match = elab.body.emit_match(
+                mid_scrut,
+                body_ir::MatchPlanIdx::NONE,
+                &mid_arms,
+                void_ty,
+                range,
+            );
+            err_stmts.push(mid_match);
+        }
+
+        Some((scrut_loc, let_scrut))
+    } else {
+        None
+    };
+    // Only the last stage supplies recovery values. All terminal arms
+    // share output-row inference, conversion and type checking.
+    let final_start = checked.len();
+    let mut ir_arms =
+        SmallVec::<[MatchArmRef; 8]>::with_capacity(arms.len() + 1 + scrut_errors.len());
+    let mut pa_arms = Vec::with_capacity(arms.len() + 1);
+
+    // Arm 0: Success pass-through (`ok_val! => ok_val`)!
+    let ok_loc = elab.alloc_local(
+        ok_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        u32::MAX,
+        OptSymId::NONE,
+    );
+    let ok_wild = elab.body.pat_wild(range);
+    let ok_bind = elab.body.pat_binding(ok_loc, ok_wild, range);
+    let ok_pat = elab.body.pat_error_result(OptTermId::NONE, ok_bind, range);
+    let ok_body = elab.body.emit_local(ok_loc, ok_ty, range);
+    ir_arms.push(MatchArmRef {
+        pattern: ok_pat,
+        guard: ExprId::NONE,
+        body: ok_body,
+    });
+
+    let mut raw_user_arms: SmallVec<[(body_ir::PatId, ExprId, ExprId, TypeRef, SourceSpan); 8]> =
         SmallVec::with_capacity(arms.len());
     let mut produced_err_types: SmallVec<[TermId; 4]> = SmallVec::new();
     let mut any_arm_produced_error = false;
 
-    for (idx, arm) in arms.iter().enumerate() {
+    for (idx, &arm) in sources[final_start..].iter().enumerate() {
         // Error catch arms run ONLY on the error path (not on the `Ok` pass-through path), so
         // isolate each arm from sibling arms and restore `uninit_before_err_arms` afterwards.
         elab.uninit_locals = uninit_before_err_arms.clone();
         // Resolve the concrete error type targeted by this arm when the scrutinee has a multi-error row
         // (e.g. `AllocErr.OutOfMemory` inside `![SerializeErr, AllocErr] void` -> `AllocErr`).
         elab.locals.push_scope();
-        let el_pat = elaborate_error_arm_pattern(
-            exec,
-            elab,
-            file,
-            arm.pat,
-            &scrut_errors,
-            default_err_pat_ty,
-        )?;
-        let guard_e = match arm.guard {
-            Some(g) => {
-                let (ge, gty) = elaborate_expr(
-                    exec,
-                    elab,
-                    file,
-                    g,
-                    Some(TypeRef::from_closed(TermId::BOOL)),
-                )?;
-                if !elab.undo.in_speculative_probe() {
-                    let gval_ty = unwrap_computation(elab.pool(), gty);
-                    unify_expected(
-                        elab,
-                        gval_ty,
-                        TypeRef::from_closed(TermId::BOOL),
-                        file.expr(g).span,
-                    )?;
-                }
-                ge
-            }
-            None => ExprId::NONE,
+        let el_pat = if after.is_some() {
+            elaborate_pattern(exec, elab, file, arm.pat, scrut_ty, false)?
+        } else {
+            elaborate_error_arm_pattern(
+                exec,
+                elab,
+                file,
+                arm.pat,
+                &scrut_errors,
+                default_err_pat_ty,
+            )?
         };
+        let guard_e = check_guard(elab, arm.guard)?;
         let arm_expected = if expr_may_produce_error(file, arm.body, 0) {
             expected_err_tr
         } else {
@@ -9230,7 +9042,13 @@ fn elaborate_error_handle_expr(
         }
 
         let wrapped_pat = el_pat.pat_id;
-        raw_user_arms.push((wrapped_pat, guard_e, raw_body_e, raw_body_ty));
+        raw_user_arms.push((
+            wrapped_pat,
+            guard_e,
+            raw_body_e,
+            raw_body_ty,
+            file.expr(arm.body).span,
+        ));
         if let Ok(pa_arm) = PaMatchArm::new(idx, el_pat.pa_pat, arm.guard.is_some()) {
             pa_arms.push(pa_arm);
         }
@@ -9257,14 +9075,17 @@ fn elaborate_error_handle_expr(
     };
 
     if result_ty != ok_ty {
-        let (wrapped_ok_body, _) =
+        let (wrapped_ok_body, wrapped_ty) =
             coerce_to_expected_wrapper(elab, ir_arms[0].body, ok_ty, Some(result_ty), range);
+        unify_expected(elab, wrapped_ty, result_ty, span)?;
         ir_arms[0].body = wrapped_ok_body;
     }
 
-    for (wrapped_pat, guard_e, raw_body_e, raw_body_ty) in raw_user_arms {
-        let (body_e, _body_ty) =
+    for (wrapped_pat, guard_e, raw_body_e, raw_body_ty, arm_span) in raw_user_arms {
+        let (body_e, body_ty) =
             coerce_to_expected_wrapper(elab, raw_body_e, raw_body_ty, Some(result_ty), range);
+        let value_ty = unwrap_computation(elab.pool(), body_ty);
+        unify_expected(elab, value_ty, result_ty, arm_span)?;
         ir_arms.push(MatchArmRef {
             pattern: wrapped_pat,
             guard: guard_e,
@@ -9272,15 +9093,15 @@ fn elaborate_error_handle_expr(
         });
     }
 
-    let sources: SmallVec<[&OwnedPatternArm; 8]> = arms.iter().collect();
+    checked.extend_from_slice(&ir_arms[1..]);
     validate_error_handle_arms(
         exec,
         elab,
         file,
         &scrut_errors,
-        &ir_arms[1..],
+        &checked,
         &sources,
-        0,
+        final_start,
         span,
     )?;
 
@@ -9288,6 +9109,39 @@ fn elaborate_error_handle_expr(
     // `scrut_errors` that belong to the enclosing function's return error row so unhandled errors
     // propagate cleanly rather than trapping.
     push_propagate_arms(elab, &mut ir_arms);
+
+    if let Some((scrut_loc, let_scrut)) = staged {
+        let tail_input = elab.body.emit_local(scrut_loc, scrut_ty, range);
+        let tail = elab.body.emit_match(
+            tail_input,
+            body_ir::MatchPlanIdx::NONE,
+            &ir_arms[1..],
+            result_ty,
+            range,
+        );
+        let error_body = if err_stmts.is_empty() {
+            tail
+        } else {
+            elab.body.emit_block(&err_stmts, tail, result_ty, range)
+        };
+        let error_arm = MatchArmRef {
+            pattern: elab.body.pat_wild(range),
+            guard: ExprId::NONE,
+            body: error_body,
+        };
+        let outer_input = elab.body.emit_local(scrut_loc, scrut_ty, range);
+        let outer = elab.body.emit_match(
+            outer_input,
+            body_ir::MatchPlanIdx::NONE,
+            &[ir_arms[0], error_arm],
+            result_ty,
+            range,
+        );
+        return Ok((
+            elab.body.emit_block(&[let_scrut], outer, result_ty, range),
+            result_ty,
+        ));
+    }
 
     // Error-handling (`catch`, `expr! { arms }`) is a partial handler: any unhandled error
     // variants propagate into the surrounding error row, so skip exhaustiveness E2301 without

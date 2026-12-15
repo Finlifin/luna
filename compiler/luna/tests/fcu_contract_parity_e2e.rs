@@ -5706,3 +5706,58 @@ fn main() -> i32 {{
         ),
     );
 }
+
+#[test]
+fn issue_0345_terminal_recovery_values_and_guards_are_checked() {
+    let defs = r#"
+enum ReadErr { Missing, }
+fn read() -> !ReadErr i32 { error ReadErr.Missing }
+"#;
+    with_reject_batch("recovery_types", || {
+        for (tag, arms) in [
+            ("ordinary", "ReadErr.Missing => true,"),
+            ("post", "catch _ => true,"),
+            (
+                "pre_mid_post",
+                "catch _ => {}, ReadErr.Missing => 1i32, catch _ => true,",
+            ),
+            ("mid_post", "ReadErr.Missing => 1i32, catch _ => true,"),
+            (
+                "pre_guard",
+                "catch _ if 2i32 => {}, _ => {}, catch _ => 1i32,",
+            ),
+            ("mid_guard", "_ if 2i32 => {}, catch _ => 1i32,"),
+            ("post_guard", "catch _ if 2i32 => 1i32,"),
+        ] {
+            let src = format!("{defs} fn main() -> i32 {{ read()! {{ {arms} }} }}");
+            assert_rejects_semantic(tag, &src, &["E2202"]);
+        }
+    });
+}
+
+#[test]
+fn issue_0345_staged_recovery_preserves_output_row_and_success_payload() {
+    let src = r#"
+enum ReadErr { Missing, }
+enum RetryErr { Later, }
+fn read(ok: bool) -> !ReadErr i32 {
+    if ok { 42i32 } else { error ReadErr.Missing }
+}
+fn recover(ok: bool) -> !RetryErr i32 {
+    read(ok)! {
+        catch _ => false,
+        ReadErr.Missing => true,
+        catch _ => error RetryErr.Later,
+    }
+}
+fn main() -> i32 {
+    let a = recover(true)! { RetryErr.Later => 0i32, };
+    let b = recover(false)! { RetryErr.Later => 7i32, };
+    return 1i32 while a != 42i32;
+    return 2i32 while b != 7i32;
+    0i32
+}
+"#;
+    build_and_run_ok("recovery_row_o0", src);
+    build_and_run_at("recovery_row_o2", src, OptimizationLevel::O2);
+}
