@@ -593,6 +593,17 @@ pub fn main() -> i32 { verify_input() }
 "#;
     for (name, body) in [
         ("assume_call", "assumes change(x.ref);"),
+        ("assert_call", "asserts change(x.ref);"),
+        (
+            "assert_write",
+            "asserts (x == 0i32) and do { x = x + 1i32; true };",
+        ),
+        ("assert_mutate_first", "asserts do { x = 1i32; x == 1i32 };"),
+        ("before_update", "asserts x == 1i32; x = 1i32;"),
+        (
+            "after_update",
+            "asserts x == 0i32; x = 1i32; asserts x == 0i32;",
+        ),
         ("false_or", "asserts (x == 1i32) or do { x = 1i32; false };"),
         (
             "stale_and",
@@ -613,7 +624,7 @@ pub fn main() -> i32 { verify_input() }
     ] {
         let report = check_source(name, &template.replace("BODY", body));
         assert_has_error_code(&report, 7504, name);
-        if name.starts_with("assume") {
+        if name.starts_with("assume") || name.starts_with("assert_") {
             assert!(
                 report
                     .diagnostics
@@ -633,7 +644,8 @@ fn one_byte(sl: Slice<u8>) -> i32 {
 pure fn positive(x: i32) -> bool { x > 0i32 }
 verified fn observe() -> i32 {
     var x = 0i32;
-    asserts (x == 0i32) and do { x = x + 1i32; true };
+    asserts x == 0i32;
+    x = x + 1i32;
     asserts x == 1i32;
     assumes positive(x);
     x
@@ -645,7 +657,7 @@ pub fn main() -> i32 {
 }
 "#;
     for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
-        let output = build_and_run("predicate_once", positive, opt);
+        let output = build_and_run("predicate_program_point", positive, opt);
         assert_eq!(output.status.code(), Some(0), "{opt:?}");
     }
 }

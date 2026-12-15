@@ -344,9 +344,9 @@ fn scan_expr_locals(
     });
 }
 
-/// An assumption can disappear in release builds. Its evaluation must not
-/// write surrounding state, even if its resulting boolean is known.
-fn assumption_write(
+/// A predicate observes the state at its program point. It cannot
+/// establish its own preconditions by writing surrounding state.
+fn predicate_write(
     fcu: &fcu::Fcu,
     body: BodyIrRef<'_>,
     root: ExprId,
@@ -2578,23 +2578,37 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 role,
                 condition,
             } => {
-                // Only replay a condition in the post-state when evaluation
-                // cannot have changed the meaning of an earlier operand.
                 let replayable = expr_is_pure_arith(self.body, condition);
-                let result = self.walk_expr(env, condition);
                 let assume = role == Some(PredicateRole::Assume);
+                let assertion = role == Some(PredicateRole::Assert);
                 let requires = matches!(kind, PredicateKind::Require) || assume;
+                // Prove an assertion from the incoming facts. Walking the
+                // condition still checks its subexpressions, but facts local
+                // to that computation cannot leak into the continuation.
+                let entry_proof = if assertion && replayable && !self.in_probe {
+                    eval_bool_predicate(self.pt.fcu, self.body, env, condition)
+                } else {
+                    None
+                };
+                let result = if assertion && !replayable {
+                    self.walk_expr(&mut env.clone(), condition)
+                } else {
+                    self.walk_expr(env, condition)
+                };
                 if !self.in_probe
-                    && assume
+                    && (assume || assertion)
                     && !replayable
                     && let Some(write) =
-                        assumption_write(self.pt.fcu, self.body, condition, self.calls)
+                        predicate_write(self.pt.fcu, self.body, condition, self.calls)
                 {
+                    let keyword = if assertion { "asserts" } else { "assumes" };
                     self.emit_error(
                         write,
                         diag_code::UNPROVEN_PREDICATE,
-                        "`assumes` must be side-effect free and cannot modify surrounding state",
+                        format!("`{keyword}` must be side-effect free and cannot modify surrounding state"),
                     );
+                    self.clears_no_trap = true;
+                    return WalkResult::empty();
                 }
                 if self.in_probe {
                     // During probe passes, do not emit errors or mutate `flow_elisions`;
@@ -2621,7 +2635,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     return WalkResult::empty();
                 }
 
-                let eval = if replayable {
+                let eval = if assertion && replayable {
+                    entry_proof
+                } else if replayable {
                     eval_bool_predicate(self.pt.fcu, self.body, env, condition)
                 } else {
                     result.arith.bool_val
