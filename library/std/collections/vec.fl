@@ -946,7 +946,7 @@ where
         return true while len == 0usize;
         let addr_a = self.raw_addr.*;
         let addr_b = other.raw_addr.*;
-        return true while addr_a != 0usize and addr_a == addr_b;
+        -- Element equality can be non-reflexive even for shared storage.
         for i in 0usize..len {
             let ptr_a = unsafe { builtin.mem.raw_ptr(T, slot_address(T, addr_a, i)) }
             let ptr_b = unsafe { builtin.mem.raw_ptr(T, slot_address(T, addr_b, i)) }

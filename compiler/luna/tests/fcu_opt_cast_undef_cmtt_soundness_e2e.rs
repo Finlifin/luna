@@ -1404,3 +1404,49 @@ pub fn main() -> i32 {
         assert_eq!(build_and_run_opt("typed_literals", src, opt), 42);
     }
 }
+
+#[test]
+fn issue_0350_collection_equality_observes_elements_even_on_self_comparison() {
+    let src = r#"
+use std.collections.{Vec, VecDeque};
+
+struct Sample { value: f64, }
+derive Clone, Copy for Sample;
+impl Eq for Sample {
+    fn eq(*self, other: *Self) -> bool { self.value.* == other.value.* }
+}
+
+pub fn main() -> i32 {
+    let zero = Sample { value: 0.0f64 };
+    let neg_zero = Sample { value: -0.0f64 };
+    let nan = Sample { value: 0.0f64 / 0.0f64 };
+    var a = Vec<Sample>.new();
+    var b = Vec<Sample>.new();
+    return 1i32 while not a.as(Eq).eq(a.ref);
+    a.push(zero);
+    return 2i32 while a.as(Eq).eq(b.ref);
+    b.push(neg_zero);
+    return 3i32 while not a.as(Eq).eq(b.ref);
+    return 4i32 while not a.as(Eq).eq(a.ref);
+    a.push(nan);
+    b.push(nan);
+    return 5i32 while a.as(Eq).eq(b.ref);
+    return 6i32 while a.as(Eq).eq(a.ref);
+
+    var q = VecDeque<Sample>.new();
+    var r = VecDeque<Sample>.new();
+    return 7i32 while not q.as(Eq).eq(q.ref);
+    q.push_back(zero);
+    r.push_back(neg_zero);
+    return 8i32 while not q.as(Eq).eq(r.ref);
+    q.push_front(nan);
+    r.push_front(nan);
+    return 9i32 while q.as(Eq).eq(r.ref);
+    return 10i32 while q.as(Eq).eq(q.ref);
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("collection_eq", src, opt), 0, "{opt:?}");
+    }
+}
