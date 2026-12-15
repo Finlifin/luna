@@ -549,18 +549,7 @@ impl<'a> ModuleBuilder<'a> {
                     suggestion,
                 }
             })?;
-            if !binding.accessible(&self.scope_tree, owner) {
-                return Err(ResolveError::Inaccessible {
-                    message: format!(
-                        "import `{name}` is not accessible from this module"
-                    ),
-                    span,
-                    help: Some(
-                        "consider marking the declaration `pub` if it should be imported from other modules"
-                            .into(),
-                    ),
-                });
-            }
+            binding.check_access(&self.scope_tree, owner, name, span)?;
             if visibility == crate::binding::Visibility::Public
                 && binding.vis != crate::binding::Visibility::Public
             {
@@ -893,18 +882,9 @@ impl<'a> ModuleBuilder<'a> {
             })
             .ok_or(ImportAttemptError::Pending)?;
 
-            if !binding.accessible(&self.scope_tree, starting_requester) {
-                return Err(ImportAttemptError::Fatal(ResolveError::Inaccessible {
-                    message: format!(
-                        "module path entry `{name}` is not accessible from this scope"
-                    ),
-                    span,
-                    help: Some(
-                        "consider marking the module or item `pub` if it should be accessible here"
-                            .into(),
-                    ),
-                }));
-            }
+            binding
+                .check_access(&self.scope_tree, starting_requester, name, span)
+                .map_err(ImportAttemptError::Fatal)?;
             match binding.kind {
                 BindingKind::Definition(def_id, _) => {
                     // Follow the DefId to its owning scope.

@@ -62,6 +62,14 @@ impl Binding {
 
     #[inline]
     pub fn accessible(&self, tree: &crate::scope::ScopeTree, requester: ScopeId) -> bool {
+        self.denied_access(tree, requester).is_none()
+    }
+
+    fn denied_access(
+        &self,
+        tree: &crate::scope::ScopeTree,
+        requester: ScopeId,
+    ) -> Option<(Visibility, ScopeId)> {
         #[inline]
         fn permits(
             tree: &crate::scope::ScopeTree,
@@ -90,14 +98,53 @@ impl Binding {
                 }
             }
         }
-        let origin = match self.kind {
-            BindingKind::Definition(_, owner) => permits(tree, self.vis, owner, requester),
-            _ => true,
+        if let BindingKind::Definition(_, owner) = self.kind
+            && !permits(tree, self.vis, owner, requester)
+        {
+            return Some((self.vis, owner));
+        }
+        self.entry
+            .filter(|&(vis, owner)| !permits(tree, vis, owner, requester))
+    }
+
+    pub(crate) fn check_access(
+        &self,
+        tree: &crate::scope::ScopeTree,
+        requester: ScopeId,
+        name: symbol::Symbol,
+        span: rustc_span::Span,
+    ) -> crate::error::ResolveResult<()> {
+        let Some((visibility, owner)) = self.denied_access(tree, requester) else {
+            return Ok(());
         };
-        origin
-            && self
-                .entry
-                .is_none_or(|(vis, owner)| permits(tree, vis, owner, requester))
+        let mut path = tree
+            .ancestors(owner)
+            .filter(|scope| scope.is_module())
+            .filter_map(|scope| scope.name)
+            .map(|sym| sym.to_string())
+            .collect::<Vec<_>>();
+        path.reverse();
+        let location = if path.is_empty() {
+            String::new()
+        } else {
+            format!(" in `{}`", path.join("."))
+        };
+        let restriction = match visibility {
+            Visibility::Package => tree
+                .enclosing_package(owner)
+                .and_then(|id| tree.get(id)?.name)
+                .map_or_else(
+                    || "package-private".to_owned(),
+                    |pkg| format!("package-private to package `{pkg}`"),
+                ),
+            Visibility::Private => "private to its declaring module and its submodules".to_owned(),
+            Visibility::Public => unreachable!("public access is unrestricted"),
+        };
+        Err(crate::error::ResolveError::Inaccessible {
+            message: format!("`{name}`{location} is {restriction} and is not accessible here"),
+            span,
+            help: Some("use a public API or make both the declaration and its import path public with `pub`".into()),
+        })
     }
 
     pub fn imported(&self, owner: ScopeId, visibility: Visibility) -> Self {

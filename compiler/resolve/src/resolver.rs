@@ -245,7 +245,7 @@ impl<'a> Resolver<'a> {
                                 missed_globs.push(scope.id, source);
                             }
                         }
-                        self.check_access(binding, scope_id, span)?;
+                        binding.check_access(self.scope_tree(), scope_id, name, span)?;
                         self.record_negative_export_deps(&missed_globs, name);
                         return Ok(Resolution::from_binding(binding));
                     }
@@ -254,7 +254,7 @@ impl<'a> Resolver<'a> {
                             return Err(self.ambiguous_trait_glob(name, scope.id, span));
                         }
                         if let Some(binding) = candidates.first() {
-                            self.check_access(binding, scope_id, span)?;
+                            binding.check_access(self.scope_tree(), scope_id, name, span)?;
                             self.record_negative_export_deps(&missed_globs, name);
                             return Ok(Resolution::from_binding(binding));
                         }
@@ -275,7 +275,7 @@ impl<'a> Resolver<'a> {
                             missed_globs.push(scope.id, source);
                         }
                     }
-                    self.check_access(binding, scope_id, span)?;
+                    binding.check_access(self.scope_tree(), scope_id, name, span)?;
                     self.record_negative_export_deps(&missed_globs, name);
                     return Ok(Resolution::from_binding(binding));
                 }
@@ -284,7 +284,7 @@ impl<'a> Resolver<'a> {
                         return Err(self.ambiguous_trait_glob(name, scope.id, span));
                     }
                     if let Some(binding) = candidates.first() {
-                        self.check_access(binding, scope_id, span)?;
+                        binding.check_access(self.scope_tree(), scope_id, name, span)?;
                         self.record_negative_export_deps(&missed_globs, name);
                         return Ok(Resolution::from_binding(binding));
                     }
@@ -303,6 +303,7 @@ impl<'a> Resolver<'a> {
                 }
             }
 
+            self.check_missed_globs(&missed_globs, name, span)?;
             let suggestion = self.suggest_in_lexical_scope(name.as_str(), scope_id);
             Err(ResolveError::UnresolvedIdentifier {
                 name: name.to_string(),
@@ -334,7 +335,7 @@ impl<'a> Resolver<'a> {
                             missed_globs.push(scope.id, source);
                         }
                     }
-                    self.check_access(binding, scope_id, span)?;
+                    binding.check_access(self.scope_tree(), scope_id, name, span)?;
                     self.record_negative_export_deps(&missed_globs, name);
                     return Ok(Resolution::from_binding(binding));
                 }
@@ -343,7 +344,7 @@ impl<'a> Resolver<'a> {
                         return Err(self.ambiguous_trait_glob(name, scope.id, span));
                     }
                     if let Some(binding) = candidates.first() {
-                        self.check_access(binding, scope_id, span)?;
+                        binding.check_access(self.scope_tree(), scope_id, name, span)?;
                         self.record_negative_export_deps(&missed_globs, name);
                         return Ok(Resolution::from_binding(binding));
                     }
@@ -362,6 +363,7 @@ impl<'a> Resolver<'a> {
                 }
             }
 
+            self.check_missed_globs(&missed_globs, name, span)?;
             let suggestion = self.suggest_in_lexical_scope(name.as_str(), scope_id);
             Err(ResolveError::UnresolvedIdentifier {
                 name: name.to_string(),
@@ -528,7 +530,7 @@ impl<'a> Resolver<'a> {
                         suggestion: self.suggest_in_single_scope(first.as_str(), sid, requester),
                     }
                 })?;
-                self.check_access(&binding, requester, span)?;
+                binding.check_access(self.scope_tree(), requester, first, span)?;
                 Resolution::from_binding(&binding)
             }
             PathAnchor::Package => {
@@ -559,7 +561,7 @@ impl<'a> Resolver<'a> {
                         ),
                     }
                 })?;
-                self.check_access(&binding, requester, span)?;
+                binding.check_access(self.scope_tree(), requester, first, span)?;
                 Resolution::from_binding(&binding)
             }
         };
@@ -623,7 +625,7 @@ impl<'a> Resolver<'a> {
                 suggestion,
             }
         })?;
-        self.check_access(&binding, requester, span)?;
+        binding.check_access(self.scope_tree(), requester, name, span)?;
         Ok(Resolution::from_binding(&binding))
     }
 
@@ -890,22 +892,25 @@ impl<'a> Resolver<'a> {
         Arc::clone(stored)
     }
 
-    fn check_access(
+    // Hidden glob entries never participate in selection or ambiguity.
+    // Consult them only after exhausting all visible lexical candidates.
+    fn check_missed_globs(
         &self,
-        binding: &Binding,
-        requester: ScopeId,
+        missed: &MissedGlobs,
+        name: Symbol,
         span: rustc_span::Span,
     ) -> ResolveResult<()> {
-        if !binding.accessible(self.scope_tree(), requester) {
-            return Err(ResolveError::Inaccessible {
-                message: "name entry or original declaration is not accessible from this module"
-                    .into(),
-                span,
-                help: Some(
-                    "consider marking the declaration `pub` if it should be accessible outside its module"
-                        .into(),
-                ),
-            });
+        for &(consumer, source) in missed.inline[..missed.inline_len]
+            .iter()
+            .chain(&missed.overflow)
+        {
+            if let Some(binding) = self
+                .scope_tree()
+                .get(source)
+                .and_then(|s| s.items.get_direct(name))
+            {
+                binding.check_access(self.scope_tree(), consumer, name, span)?;
+            }
         }
         Ok(())
     }
@@ -999,7 +1004,7 @@ impl<'a> Resolver<'a> {
                 suggestion,
             }
         })?;
-        self.check_access(&binding, requester, span)?;
+        binding.check_access(self.scope_tree(), requester, first, span)?;
         let mut resolution = Resolution::from_binding(&binding);
         for &segment in rest {
             let crate::binding::BindingKind::Definition(container, _) = resolution.kind else {
