@@ -816,6 +816,14 @@ fn issue_0126_indirect_write_ptr_helper_and_generic_replace_invalidate_views() {
     assert!(
         gen_fps
             .iter()
+            .any(|fp| fp.kind == fcu_verify::codec::FootprintKind::Read
+                && fp.root_kind == fcu_verify::codec::FootprintRootKind::Param
+                && fp.slot == 0),
+        "0243: a generic overwrite may need to read the old value during drop: {gen_fps:?}"
+    );
+    assert!(
+        gen_fps
+            .iter()
             .any(|fp| fp.kind == fcu_verify::codec::FootprintKind::Kill
                 && fp.root_kind == fcu_verify::codec::FootprintRootKind::Param
                 && fp.slot == 0),

@@ -4348,6 +4348,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let write_span = self.expr_span(expr);
                 for dep in &ptr_deps {
                     self.check_dep_valid(state, dep, expr);
+                    // Safe overwrite lowers to DropCallPtr on the old pointee before
+                    // the store. Its read belongs to the same projected destination,
+                    // including when cleanup is only known after specialization.
+                    if self.unsafe_depth == 0 && write_owns_drop {
+                        self.record_access_for_dep(state, dep, FootprintKind::Read, expr);
+                    }
                     self.record_access_for_dep(state, dep, FootprintKind::Write, expr);
                     // Issue 0087: reject unsynchronized pointer writes to captured outer storage
                     // inside an `async effect` handler arm (`async-algebraic-effect.md:45`).
