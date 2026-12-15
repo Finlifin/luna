@@ -545,3 +545,74 @@ fn pub_mod_statement_rejects_missing_or_duplicate_modules() {
         conflict_res.tree.errors
     );
 }
+
+#[test]
+fn hidden_glob_names_explain_the_denied_boundary_only_after_lookup_fails() {
+    use resolve::error::ResolveError;
+    use rustc_span::DUMMY_SP;
+    let map = SourceMap::new(FilePathMapping::empty());
+    let diagnostics = diagnostic::DiagnosticContext::new(&map);
+    let mut app = package(&map, "app", "use lib.api.*; use lib.other.*;");
+    let mut lib = package(
+        &map,
+        "provider",
+        "
+        pub mod api {
+            fn internal() {}
+            private fn hidden() {}
+            pub fn visible() {}
+            private use visible as restricted;
+            fn shared() {}
+        }
+        pub mod other { pub fn shared() {} }
+    ",
+    );
+    let result = build_package_set(
+        &map,
+        &diagnostics,
+        &mut [(1, &mut app), (2, &mut lib)],
+        &[edge(1, "lib", 2)],
+    )
+    .unwrap();
+    assert!(result.tree.errors.is_empty(), "{:?}", result.tree.errors);
+    let resolver = resolve::resolver::Resolver::new(&result.tree);
+    let app = result.package_scopes[&1];
+    let lookup = |name| resolver.resolve_name(Symbol::intern(name), app, DUMMY_SP);
+    let BindingKind::Definition(api, _) = resolver
+        .resolve_name(Symbol::intern("api"), result.package_scopes[&2], DUMMY_SP)
+        .unwrap()
+        .kind
+    else {
+        panic!()
+    };
+    for (name, boundary) in [
+        ("internal", "package-private to package `provider`"),
+        ("hidden", "private to its declaring module"),
+        ("restricted", "private to its declaring module"),
+    ] {
+        for err in [
+            lookup(name).unwrap_err(),
+            resolver
+                .resolve_member(api, Symbol::intern(name), app, DUMMY_SP)
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, ResolveError::Inaccessible { help: Some(_), .. }),
+                "{err:?}"
+            );
+            let message = err.message();
+            assert!(
+                message.contains(name)
+                    && message.contains("provider.api")
+                    && message.contains(boundary),
+                "{message}"
+            );
+        }
+    }
+    assert!(lookup("shared").is_ok());
+    assert!(lookup("visible").is_ok());
+    assert!(matches!(
+        lookup("absent"),
+        Err(ResolveError::UnresolvedIdentifier { .. })
+    ));
+}

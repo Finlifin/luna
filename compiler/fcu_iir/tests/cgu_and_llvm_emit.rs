@@ -3805,3 +3805,30 @@ fn concrete_call_cycles_cancel_optimistic_termination_across_cgus() {
         assert_eq!(unit.content_hash == units[idx].content_hash, idx >= 4);
     }
 }
+
+#[test]
+fn deferred_inline_for_requires_a_specialized_body_before_lowering() {
+    let fcu = Fcu::new(1);
+    let decl = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "count",
+        "app.count",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let summary = publish_pure_summary(&fcu);
+    let key = MonoKey::monomorphic(decl);
+    let mut body = make_add_const_body(decl, 4, None);
+    lower_mono_unit(&mut pt, key, body.as_ref(), &summary).expect("expanded body");
+    body.header.flags |= body_ir::BodyFlags::DEFERRED_INLINE_FOR;
+    assert!(lower_mono_unit(&mut pt, key, body.as_ref(), &summary).is_err());
+    assert!(
+        fcu.diags
+            .sorted_diagnostics()
+            .iter()
+            .any(|d| { d.code == Some(8200) && d.message.contains("inline for") })
+    );
+}

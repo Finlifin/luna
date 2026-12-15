@@ -17,6 +17,26 @@ rust_fmt = cargo.load_rust_fmt()
 
 
 class CargoCacheTests(unittest.TestCase):
+    def test_test_cache_lifetime_and_explicit_override(self):
+        with tempfile.TemporaryDirectory() as root:
+            runner = cargo.Runner(Path(root), Path(root) / "target")
+            runner.env.pop("LUNA_TEST_CACHE_DIR", None)
+            caches = []
+
+            def fail(command, env):
+                cache = Path(env["LUNA_TEST_CACHE_DIR"])
+                caches.append(cache)
+                (cache / "image.flimg").touch()
+                return 101, False
+
+            with patch.object(runner, "_execute", side_effect=fail):
+                self.assertEqual(runner.execute(["cargo", "test"]), (101, False))
+                self.assertFalse(caches[0].exists())
+                self.assertNotIn("LUNA_TEST_CACHE_DIR", runner.env)
+                runner.env["LUNA_TEST_CACHE_DIR"] = root
+                runner.execute(["cargo", "test"])
+                self.assertTrue((Path(root) / "image.flimg").exists())
+
     def test_quota_cleanup_learns_limit_after_freeing_storage(self):
         with tempfile.TemporaryDirectory() as temporary:
             runner = cargo.Runner(Path(temporary), Path(temporary) / 'target')

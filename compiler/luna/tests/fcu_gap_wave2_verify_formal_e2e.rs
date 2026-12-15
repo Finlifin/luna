@@ -11,10 +11,12 @@
 //!    transitive difference constraints, `ensures` return-value binding, and pointer-alias
 //!    soundness in `verified fn`.
 
+mod common;
+
+use common::native_cache_dir as shared_cache_dir;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
@@ -34,52 +36,6 @@ fn repo_root() -> PathBuf {
 
 fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
-}
-
-fn shared_cache_dir() -> &'static PathBuf {
-    static CACHE: OnceLock<PathBuf> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let cache = std::env::temp_dir().join(format!(
-            "luna_fcu_gap_w2_verify_cache_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&cache);
-        fs::create_dir_all(&cache).expect("create shared cache dir");
-
-        let warm = std::env::temp_dir().join(format!(
-            "luna_fcu_gap_w2_verify_warm_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&warm);
-        fs::create_dir_all(&warm).expect("create warm dir");
-        let warm_src = warm.join("main.fl");
-        let warm_exe = warm.join("warm_bin");
-        fs::write(&warm_src, "pub fn main() -> i32 { 0i32 }\n").expect("write warm main.fl");
-
-        let sysroot = sysroot_dir();
-        let rep = check_path_fcu(&warm_src, &sysroot, &cache, 2).expect("warm check");
-        assert_eq!(
-            rep.error_count, 0,
-            "warm check errors: {:?}",
-            rep.diagnostics
-        );
-        build_path_fcu(
-            &warm_src,
-            &sysroot,
-            &cache,
-            &warm_exe,
-            FcuBuildOptions {
-                opt_level: OptimizationLevel::O0,
-                lto_mode: LtoMode::None,
-                jobs: 2,
-                verify_modules: true,
-                ..FcuBuildOptions::default()
-            },
-        )
-        .expect("warm build");
-        let _ = fs::remove_dir_all(&warm);
-        cache
-    })
 }
 
 struct TempCase {
@@ -794,6 +750,22 @@ pub fn main() -> i32 {
         "{:?}",
         rep.diagnostics
     );
+    let nested = src
+        .replace(
+            "pub struct Guard {}",
+            "pub struct Guard {}\nstruct Owner { guard: Guard }",
+        )
+        .replace(
+            "let guard = Guard {};",
+            "let owner = Owner { guard: Guard {} };",
+        );
+    let rep = check_source("nested_cleanup_cycle", &nested);
+    assert_has_error_code(&rep, 7501, "nested cleanup closes a public call cycle");
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.contains("E9001")),
+        "{:?}",
+        rep.diagnostics
+    );
     let acyclic = src.replacen("let _ = through_guard();", "let _ = 1i64;", 1);
     let rep = check_source("drop_acyclic", &acyclic);
     assert_eq!(rep.error_count, 0, "{:?}", rep.diagnostics);
@@ -962,4 +934,252 @@ pub fn main() -> i32 {
 }
 "#;
     assert_cyclic_p5_fails_to_lower("field_cycle", src);
+}
+
+#[test]
+fn nested_field_addresses_write_through_to_the_original_slot() {
+    let src = r#"
+struct Item { guard: i64, count: i64 }
+struct Wrap { tag: i64, item: Item }
+struct Root { wrap: Wrap }
+
+^attrs.compilation.inline_never
+fn set(p: *i64, v: i64) { p.* = v; }
+
+pub fn main() -> i32 {
+    var r = Root { wrap: Wrap { tag: 5i64, item: Item { guard: 6i64, count: 7i64 } } };
+    set(r.wrap.item.count.ref, 23i64);
+    if r.wrap.item.count != 23i64 { return 1; }
+    let p = r.ref;
+    set(p.*.wrap.item.count.ref, 29i64);
+    if r.wrap.item.count != 29i64 { return 2; }
+    if r.wrap.tag != 5i64 or r.wrap.item.guard != 6i64 { return 3; }
+    0
+}
+"#;
+    let moved = src.replace(
+        "set(p.*.wrap.item.count.ref, 29i64);",
+        "let moved = p.*.wrap;",
+    );
+    assert_has_error_code(
+        &check_source("nested_field_move", &moved),
+        2225,
+        "reading the non-Copy field by value still requires Copy",
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("nested_field_address", src, opt);
+        assert_eq!(out.status.code(), Some(0), "{opt:?}");
+    }
+}
+
+const DROPPING_GUARD: &str = r#"
+struct Guard { target: *i64, value: i64 }
+impl Drop for Guard {
+    fn drop(*self) { self.target.*.* = self.value.*; }
+}
+
+^attrs.compilation.inline_never
+fn mutate_via_drop(p: *i64) -> i64
+{
+    do {
+        let guard = Guard { target: p, value: 77i64 };
+    };
+    p.*
+}
+
+pub fn main() -> i32 {
+    var x = 10i64;
+    let result = mutate_via_drop(x.ref);
+    if result != 77i64 { return 1; }
+    if x != 77i64 { return 2; }
+    0
+}
+"#;
+
+#[test]
+fn stored_pointer_drop_writes_reach_caller_and_llvm() {
+    let ir = emit_llvm_ir("drop_writes", DROPPING_GUARD, OptimizationLevel::O0);
+    let header = extract_fn_define_line(&ir, "mutate_via_drop").unwrap();
+    assert!(!header.contains("readonly"), "{header}");
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("drop_writes", DROPPING_GUARD, opt);
+        assert_eq!(out.status.code(), Some(0), "{opt:?}");
+    }
+}
+
+#[test]
+fn stored_pointer_drop_checks_read_only_contracts() {
+    let restricted = DROPPING_GUARD.replace("-> i64\n{", "-> i64\nwhere outcomes read(p)\n{");
+    assert_has_error_code(
+        &check_source("drop_read", &restricted),
+        7301,
+        "destructor writes p",
+    );
+}
+
+#[test]
+fn stored_pointer_drop_invalidates_old_element_views() {
+    let source = r#"
+use std.collections.Vec;
+struct Guard { target: *Vec<u64> }
+impl Drop for Guard {
+    fn drop(*self) { self.target.*.push(42u64); }
+}
+fn consume(guard: Guard) {}
+
+pub fn main() -> i32 {
+    var v = Vec<u64>.new();
+    v.push(73u64);
+    let old? = v.get_ref(0usize) else { return 1; };
+    RETIRE
+    old.*.as(i32)
+}
+"#;
+    for (tag, retire) in [
+        ("scope", "do { let guard = Guard { target: v.ref }; };"),
+        ("parameter", "consume(Guard { target: v.ref });"),
+        (
+            "overwrite",
+            "var guard = Guard { target: v.ref }; guard = Guard { target: v.ref };",
+        ),
+        ("discard", "let _ = Guard { target: v.ref };"),
+    ] {
+        let report = check_source(tag, &source.replace("RETIRE", retire));
+        assert_has_error_code(&report, 7302, tag);
+    }
+}
+
+#[test]
+fn stored_pointer_drop_distinguishes_private_writes_from_pointee_writes() {
+    let source = DROPPING_GUARD
+        .replace("-> i64\n{", "-> i64\nwhere outcomes read(p)\n{")
+        .replace(
+            "self.target.*.* = self.value.*;",
+            "self.value.* = self.target.*.*;",
+        );
+    let report = check_source("drop_private_write", &source);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+}
+
+#[test]
+fn nested_cleanup_checks_specialized_fields_after_outer_drop() {
+    let source = DROPPING_GUARD
+        .replace(
+            "struct Guard",
+            "struct Wrap where T { item: T }
+struct Outer { wrap: Wrap<Guard> }
+impl Drop for Outer { fn drop(*self) {} }
+struct Guard",
+        )
+        .replace("-> i64\n{", "-> i64\nwhere outcomes read(p)\n{")
+        .replace(
+            "let guard = Guard { target: p, value: 77i64 };",
+            "let outer = Outer { wrap: Wrap<Guard> { item: Guard { target: p, value: 77i64 } } };",
+        );
+    let control = source.replace(
+        "self.target.*.* = self.value.*;",
+        "self.value.* = self.target.*.*;",
+    );
+    let report = check_source("nested_read", &control);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    assert_has_error_code(
+        &check_source("nested_write", &source),
+        7301,
+        "nested drop writes p",
+    );
+}
+
+#[test]
+fn nested_cleanup_checks_remaining_field_after_partial_move() {
+    let source = DROPPING_GUARD
+        .replace("struct Guard", "struct Token {}\nimpl Drop for Token { fn drop(*self) {} }\nstruct Pair { token: Token, guard: Guard }\nstruct Guard")
+        .replace("-> i64\n{", "-> i64\nwhere outcomes read(p)\n{")
+        .replace("let guard = Guard { target: p, value: 77i64 };",
+            "let pair = Pair { token: Token {}, guard: Guard { target: p, value: 77i64 } };\n        let moved = pair.token;");
+    let control = source.replace(
+        "self.target.*.* = self.value.*;",
+        "self.value.* = self.target.*.*;",
+    );
+    let report = check_source("partial_read", &control);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    assert_has_error_code(
+        &check_source("partial_write", &source),
+        7301,
+        "remaining field writes p",
+    );
+}
+
+#[test]
+fn nf_cleanup_checks_owned_elements() {
+    let template = DROPPING_GUARD.replace("-> i64\n{", "-> i64\nwhere outcomes read(p)\n{");
+    for (tag, binding) in [
+        ("array", "let owned: Array<Guard, 1> = [ITEM];"),
+        ("tuple", "let owned: Tuple<u32, Guard> = (1u32, ITEM);"),
+        (
+            "nested",
+            "let owned: Tuple<Array<Guard, 1>, u32> = ([ITEM], 1u32);",
+        ),
+    ] {
+        let item = "Guard { target: p, value: 77i64 }";
+        let source = template.replace(
+            "let guard = Guard { target: p, value: 77i64 };",
+            &binding.replace("ITEM", item),
+        );
+        let control = source.replace(
+            "self.target.*.* = self.value.*;",
+            "self.value.* = self.target.*.*;",
+        );
+        let report = check_source(tag, &control);
+        assert_eq!(report.error_count, 0, "{tag}: {:?}", report.diagnostics);
+        assert_has_error_code(&check_source(tag, &source), 7301, tag);
+    }
+}
+
+#[test]
+fn nf_cleanup_distinguishes_storage_from_initialized_elements() {
+    let template = r#"
+struct Guard { target: *i64 }
+impl Drop for Guard {
+    fn drop(*self) { self.target.*.* = 1i64; }
+}
+struct Token {}
+impl Drop for Token { fn drop(*self) {} }
+
+pub fn retire(owned: Tuple<Token, ITEM>)
+where outcomes empty_effect()
+{}
+
+pub fn main() -> i32 { 0 }
+"#;
+    for item in [
+        "Array<Guard, 0>",
+        "builtin.mem.ManuallyDrop<Guard>",
+        "builtin.mem.MaybeUninit<Guard>",
+    ] {
+        let report = check_source("inactive_storage", &template.replace("ITEM", item));
+        assert_eq!(report.error_count, 0, "{item}: {:?}", report.diagnostics);
+    }
+    assert_has_error_code(
+        &check_source(
+            "active_storage",
+            &template.replace("ITEM", "Array<Guard, 1>"),
+        ),
+        7301,
+        "initialized element",
+    );
+}
+
+#[test]
+fn nf_cleanup_preserves_native_writes() {
+    let src = DROPPING_GUARD.replace(
+        "let guard = Guard { target: p, value: 77i64 };",
+        "let owned: Tuple<Array<Guard, 1>, u32> = ([Guard { target: p, value: 77i64 }], 1u32);",
+    );
+    let ir = emit_llvm_ir("nested_writes", &src, OptimizationLevel::O0);
+    let header = extract_fn_define_line(&ir, "mutate_via_drop").unwrap();
+    assert!(!header.contains("readonly"), "{header}");
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("nested_writes", &src, opt);
+        assert_eq!(out.status.code(), Some(0), "{opt:?}");
+    }
 }

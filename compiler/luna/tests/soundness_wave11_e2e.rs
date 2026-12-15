@@ -5,6 +5,8 @@
 //!   allocator bindings `[a1.ref, a2.ref]` on `DropGlueRoot.env_shape` and free each `Box` into
 //!   its exact allocator at both `-O0` and `-O2` (zero `unresolved-hole` IIR ICE).
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -39,12 +41,12 @@ impl TempCase {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("cache")).expect("create temp case dir");
+        fs::create_dir_all(&root).expect("create temp case dir");
         Self { root }
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.root.join("cache")
+        common::shared_cache_dir().clone()
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {

@@ -7,6 +7,9 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
 use fcu_iir::{
     CallConv, CguArtifactKind, CguDiskCache, LlvmBuilderSink, LlvmTypeDesc, LtoMode,
     OptimizationLevel,
@@ -14,6 +17,7 @@ use fcu_iir::{
 use luna::host::fcu_codegen::{FcuCodegenConfig, LinkOutputKind, link_cgu_artifacts};
 use luna::host::fcu_continuations::compile_continuation_runtime_cgu;
 use luna::host::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBuilderSink};
+use scratch::TempDir;
 use std::{fs, process::Command};
 
 const DRIVER: &str = r#"
@@ -122,8 +126,7 @@ int main(void) {
 
 #[test]
 fn synchronous_drops_reach_the_driver_stack_and_return_to_the_exact_frame() {
-    let dir = std::env::temp_dir().join(format!("luna-sync-drop-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("sync-drop");
     let cache = dir.join("cache");
     let disk = CguDiskCache::new(&cache);
     let cfg = FcuCodegenConfig::fast_debug(1);
@@ -200,5 +203,4 @@ fn synchronous_drops_reach_the_driver_stack_and_return_to_the_exact_frame() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    fs::remove_dir_all(dir).unwrap();
 }

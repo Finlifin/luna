@@ -10,11 +10,12 @@
 //!    missing `_` wildcard arm (`E2301`), forged `CodeBinding`, non-optional `try_bind`, and
 //!    non-`bool` `test`.
 
+mod common;
+
+use common::{TempDir, shared_cache_dir};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
 use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
@@ -32,29 +33,8 @@ fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
 }
 
-fn shared_cache_dir() -> &'static PathBuf {
-    static CACHE: OnceLock<PathBuf> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let cache = std::env::temp_dir().join(format!(
-            "luna_fcu_tuple_pattern_view_cache_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&cache);
-        fs::create_dir_all(&cache).expect("create shared cache dir");
-        cache
-    })
-}
-
-fn stage_case(label: &str, with_regex: bool, main_src: &str) -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "luna_fcu_tpv_case_{}_{}_{}",
-        std::process::id(),
-        n,
-        label
-    ));
-    let _ = fs::remove_dir_all(&dir);
+fn stage_case(label: &str, with_regex: bool, main_src: &str) -> TempDir {
+    let dir = TempDir::new(label);
     let src_dir = dir.join("src");
     fs::create_dir_all(&src_dir).expect("create case src dir");
 

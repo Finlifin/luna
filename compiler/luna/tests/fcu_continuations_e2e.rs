@@ -3,6 +3,9 @@
 //! and cached `flurry_cont_rt.flobj` runtime CGU) — ZERO `nir::Package`, ZERO `iir::Package`,
 //! ZERO textual `.ll`!
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -530,9 +533,7 @@ pub fn main() -> i32 {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn runtime_cgu_guard_page_and_custom_pool_oom_native() {
-    let dir = std::env::temp_dir().join(format!("luna-fcu-rt-lowlevel-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch::TempDir::new("rt-lowlevel");
     let cache_dir = dir.join("cache");
     let disk_cache = CguDiskCache::new(&cache_dir);
 
@@ -727,8 +728,6 @@ fn runtime_cgu_guard_page_and_custom_pool_oom_native() {
         });
         assert_exit_code(&oom_out, 0, name);
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// (g) Closed `inline effect` joint inlining & handler elimination + Evidence Passing ABI:
@@ -1406,9 +1405,7 @@ pub fn main() -> i32 {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 fn osdc_c_barrier_and_double_abort_deterministic_traps_native() {
-    let dir = std::env::temp_dir().join(format!("luna-fcu-osdc-traps-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch::TempDir::new("osdc-traps");
     let cache_dir = dir.join("cache");
     let disk_cache = CguDiskCache::new(&cache_dir);
 
@@ -1662,8 +1659,6 @@ fn osdc_c_barrier_and_double_abort_deterministic_traps_native() {
         "Double-Abort inside Drop thunk MUST trap immediately, got status={:?}",
         dbl_out.status
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// (k) Proposal 0004 Phase C: end-to-end `bounded_stack_bytes` reflection & compile-time

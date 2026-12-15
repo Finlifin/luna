@@ -611,6 +611,17 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn lower(&mut self) -> Result<IirUnit, DiagId> {
+        if self
+            .body
+            .header
+            .flags
+            .contains(body_ir::BodyFlags::DEFERRED_INLINE_FOR)
+        {
+            return Err(self.emit_lower_error(
+                self.body.header.body_span,
+                "`inline for` must be expanded in the specialized body before lowering",
+            ));
+        }
         let param_contracts =
             decode_param_contracts(self.fcu.summaries.extra_slice(self.summary.param_contracts));
 

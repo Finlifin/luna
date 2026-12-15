@@ -8321,54 +8321,49 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.sink.build_store(cur, ptr);
                 Ok(self.sink.const_undef(inst_ty))
             }
-            IirInstView::AddressOf(e) => match ctx.unit.inst_view(e) {
-                Some(IirInstView::Local(l)) => {
-                    let inner_ty = ctx.unit.tys[e.index()].core;
-                    Ok(self
-                        .narrowed_optional_local_ptr(ctx, l, inner_ty)
-                        .unwrap_or(ctx.local_slots[l.index()]))
+            IirInstView::AddressOf(e) => {
+                // Project from the storage root, without materializing intermediate
+                // aggregates. Only an rvalue without a place needs a temporary.
+                let mut root = e;
+                let mut fields = smallvec::SmallVec::<[(TermId, u32); 4]>::new();
+                while let Some(
+                    IirInstView::Field { value, index, .. }
+                    | IirInstView::AnonField { value, index },
+                ) = ctx.unit.inst_view(root)
+                {
+                    fields.push((ctx.unit.tys[value.index()].core, index));
+                    root = value;
                 }
-                Some(IirInstView::StaticAddr(_)) => self.emit_inst(ctx, e),
-                Some(IirInstView::ReadPtr(ptr)) => self.emit_inst(ctx, ptr),
-                Some(IirInstView::Field { value, index, .. })
-                | Some(IirInstView::AnonField { value, index }) => {
-                    if let Some(IirInstView::Local(l)) = ctx.unit.inst_view(value) {
-                        let val_ty_term = ctx.unit.tys[value.index()].core;
-                        let (base_slot, st_ty) = if let Some(narrow_slot) =
-                            self.narrowed_optional_local_ptr(ctx, l, val_ty_term)
-                        {
-                            (narrow_slot, self.lower_type(val_ty_term))
-                        } else {
-                            (
-                                ctx.local_slots[l.index()],
-                                self.lower_type(ctx.unit.locals[l.index()].ty.core),
-                            )
-                        };
-                        return Ok(self
-                            .sink
-                            .build_struct_gep(st_ty, base_slot, index, "addr_fld"));
+                let mut addr = match ctx.unit.inst_view(root) {
+                    Some(IirInstView::Local(l)) => self
+                        .narrowed_optional_local_ptr(ctx, l, ctx.unit.tys[root.index()].core)
+                        .unwrap_or(ctx.local_slots[l.index()]),
+                    Some(IirInstView::StaticAddr(_)) => self.emit_inst(ctx, root)?,
+                    Some(IirInstView::ReadPtr(ptr)) => self.emit_inst(ctx, ptr)?,
+                    _ => {
+                        let v = self.emit_inst(ctx, e)?;
+                        let tmp_ty = self.lower_type(ctx.unit.tys[e.index()].core);
+                        let slot = self.sink.build_alloca(tmp_ty, "addr_tmp");
+                        self.sink.build_store(v, slot);
+                        return Ok(slot);
                     }
-                    if let Some(IirInstView::ReadPtr(ptr)) = ctx.unit.inst_view(value) {
-                        let ptr_val = self.emit_inst(ctx, ptr)?;
-                        let st_ty = self.lower_type(ctx.unit.tys[value.index()].core);
-                        return Ok(self
-                            .sink
-                            .build_struct_gep(st_ty, ptr_val, index, "addr_fld"));
+                };
+                for (ty, index) in fields.into_iter().rev() {
+                    if let TermData::Nominal { decl, .. } = self.fcu.pool.view(ty)
+                        && self
+                            .fcu
+                            .decls
+                            .nominals
+                            .get(decl.0)
+                            .is_some_and(|h| matches!(h.kind, DeclKind::Newtype | DeclKind::Union))
+                    {
+                        continue;
                     }
-                    let v = self.emit_inst(ctx, e)?;
-                    let tmp_ty = self.lower_type(ctx.unit.tys[e.index()].core);
-                    let slot = self.sink.build_alloca(tmp_ty, "addr_tmp");
-                    self.sink.build_store(v, slot);
-                    Ok(slot)
+                    let st_ty = self.lower_type(ty);
+                    addr = self.sink.build_struct_gep(st_ty, addr, index, "addr_fld");
                 }
-                _ => {
-                    let v = self.emit_inst(ctx, e)?;
-                    let tmp_ty = self.lower_type(ctx.unit.tys[e.index()].core);
-                    let slot = self.sink.build_alloca(tmp_ty, "addr_tmp");
-                    self.sink.build_store(v, slot);
-                    Ok(slot)
-                }
-            },
+                Ok(addr)
+            }
             IirInstView::ReadPtr(e) => {
                 let ptr = self.emit_inst(ctx, e)?;
                 if self.is_volatile_ptr(ctx.unit, e) {

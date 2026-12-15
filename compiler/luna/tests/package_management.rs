@@ -4,36 +4,27 @@
 //! `--workspace`, `-p`, `--locked`, `--release`, `--bin`, `--example`,
 //! `--no-sysroot`, SemVer constraints, cycle detection, and sibling isolation).
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
+use scratch::TempDir;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-fn scratch_dir(prefix: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "luna-pkg-mgmt-{prefix}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn shared_cache_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("luna-pkg-mgmt-cache-{}", std::process::id()));
-    let _ = fs::create_dir_all(&dir);
-    dir
-}
-
-fn luna(args: &[&str], cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_luna"))
-        .current_dir(cwd)
-        .env("LUNA_CACHE_DIR", shared_cache_dir())
-        .args(args)
-        .output()
-        .expect("failed to spawn luna binary")
+fn scratch_dir(prefix: &str) -> (TempDir, impl Fn(&[&str], &Path) -> Output) {
+    // Keep one private cache per scenario, even when a command switches cwd
+    // between workspace members or initializes an empty package directory.
+    let cache = TempDir::new("package_cache");
+    let luna = move |args: &[&str], cwd: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_luna"))
+            .current_dir(cwd)
+            .env("LUNA_CACHE_DIR", &cache)
+            .args(args)
+            .output()
+            .expect("failed to spawn luna binary")
+    };
+    (TempDir::new(prefix), luna)
 }
 
 fn assert_ok(out: &Output, ctx: &str) {
@@ -48,7 +39,7 @@ fn assert_ok(out: &Output, ctx: &str) {
 
 #[test]
 fn help_lists_and_describes_all_package_management_commands() {
-    let dir = scratch_dir("help");
+    let (dir, luna) = scratch_dir("help");
     let root_help = luna(&["--help"], &dir);
     assert_ok(&root_help, "luna --help");
     let root_text = String::from_utf8_lossy(&root_help.stdout);
@@ -68,12 +59,11 @@ fn help_lists_and_describes_all_package_management_commands() {
             "unexpected help for {cmd}:\n{text}"
         );
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn new_and_init_lib_and_bin_build_test_and_run_with_auto_sysroot() {
-    let dir = scratch_dir("new-init");
+    let (dir, luna) = scratch_dir("new-init");
 
     // 1. `luna new <dir> --lib`: scaffolded library passes check + native test with NO --sysroot!
     let lib_dir = dir.join("my_lib");
@@ -153,13 +143,11 @@ fn new_and_init_lib_and_bin_build_test_and_run_with_auto_sysroot() {
         !no_sys.status.success(),
         "package using std must fail when --no-sysroot disables auto-discovery"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn add_tree_lock_tamper_detection_and_metadata_workflow() {
-    let dir = scratch_dir("add-tree-lock-meta");
+    let (dir, luna) = scratch_dir("add-tree-lock-meta");
     let core_dir = dir.join("core");
     let left_dir = dir.join("left");
     let right_dir = dir.join("right");
@@ -381,13 +369,11 @@ test diamond_sum {
         String::from_utf8_lossy(&meta_text.stdout).contains("package app v0.1.0"),
         "unexpected text metadata"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn umbrella_workspace_check_test_build_dev_deps_and_sibling_isolation() {
-    let dir = scratch_dir("umbrella-e2e");
+    let (dir, luna) = scratch_dir("umbrella-e2e");
     fs::create_dir_all(dir.join("crates/core/src")).unwrap();
     fs::create_dir_all(dir.join("crates/test_kit/src")).unwrap();
     fs::create_dir_all(dir.join("crates/math_ext/src")).unwrap();
@@ -695,13 +681,11 @@ pub const PACKAGE = {
         !leak_test.status.success(),
         "transitive dev_dependencies of `core` must not leak into `math_ext`"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn run_forwards_program_arguments_and_propagates_exit_codes() {
-    let dir = scratch_dir("run-args-exit");
+    let (dir, luna) = scratch_dir("run-args-exit");
     let app_dir = dir.join("arg_echo");
     assert_ok(
         &luna(&["new", app_dir.to_str().unwrap(), "--bin"], &dir),
@@ -785,13 +769,11 @@ pub fn main() -> i32 {
         "child process failure should propagate exit status without compiler error prefix:\n{}",
         String::from_utf8_lossy(&fail_run.stderr)
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn semver_mismatch_and_dependency_cycle_are_rejected_with_clear_diagnostics() {
-    let dir = scratch_dir("errors");
+    let (dir, luna) = scratch_dir("errors");
 
     // 1. SemVer mismatch: consumer demands ^2.0.0, provider has 1.2.0.
     fs::create_dir_all(dir.join("prov/src")).unwrap();
@@ -870,13 +852,11 @@ pub const PACKAGE = {{
         cycle_err.contains("a -> b -> c -> a"),
         "expected full cycle path in error, got:\n{cycle_err}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn workspace_test_returns_nonzero_when_any_member_test_fails() {
-    let dir = scratch_dir("ws-test-fail");
+    let (dir, luna) = scratch_dir("ws-test-fail");
     fs::create_dir_all(dir.join("ok_pkg/src")).unwrap();
     fs::create_dir_all(dir.join("bad_pkg/src")).unwrap();
     fs::write(
@@ -926,6 +906,4 @@ pub const UMBRELLA = {
         stdout.contains("workspace test result: FAILED. 1/2 packages passed; 1 passed; 1 failed; 0 filtered out;"),
         "{stdout}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }

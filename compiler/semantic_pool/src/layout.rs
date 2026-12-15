@@ -458,7 +458,7 @@ fn is_type_list_ty(world: &mut impl LayoutWorld, ty: TermId) -> bool {
 
 /// Flatten a `meta.List<Type>` comptime value (`ValListConcat` or `ValNominal`
 /// with `NormalFormRole::List`) into concrete element `TermId`s. Returns `false`
-/// when `term` is not a concrete list value or contains unresolved binders/holes.
+/// when `term` is not a list value. Elements may still be symbolic.
 fn flatten_tuple_list_value(
     world: &mut impl LayoutWorld,
     term: TermId,
@@ -481,12 +481,7 @@ fn flatten_tuple_list_value(
                             return false;
                         }
                     }
-                    _ => {
-                        if is_unresolved_layout_term(world.pool(), p) {
-                            return false;
-                        }
-                        out.push(p);
-                    }
+                    _ => out.push(p),
                 }
             }
             true
@@ -511,9 +506,6 @@ fn flatten_tuple_list_value(
                 return false;
             }
             for f in fields {
-                if is_unresolved_layout_term(world.pool(), f) {
-                    return false;
-                }
                 out.push(f);
             }
             true
@@ -532,24 +524,21 @@ pub(crate) fn extract_tuple_nf_elements(
     world: &mut impl LayoutWorld,
     args: &[TermId],
 ) -> Option<SmallVec<[TermId; 8]>> {
-    let mut out = SmallVec::<[TermId; 8]>::new();
-    if args.is_empty() {
-        return Some(out);
-    }
-    if args.len() == 1 {
-        let arg0 = args[0];
-        if matches!(
-            world.pool().view(arg0),
-            TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. }
-        ) {
-            return flatten_tuple_list_value(world, arg0, &mut out, 0).then_some(out);
-        }
-        if is_unresolved_layout_term(world.pool(), arg0) {
-            return None;
-        }
-        out.push(arg0);
-        return Some(out);
-    }
+    let fields = tuple_storage_fields(world, args)?;
+    fields
+        .iter()
+        .all(|&field| !is_unresolved_layout_term(world.pool(), field))
+        .then_some(fields)
+}
+
+/// Project storage fields from the registered tuple representation without
+/// requiring closed element layouts. Cleanup analysis also needs fields
+/// containing generic parameters. This does not normalize the type head.
+pub fn tuple_storage_fields(
+    world: &mut impl LayoutWorld,
+    args: &[TermId],
+) -> Option<SmallVec<[TermId; 8]>> {
+    let mut out = SmallVec::new();
     for &arg in args {
         if matches!(
             world.pool().view(arg),
@@ -558,8 +547,6 @@ pub(crate) fn extract_tuple_nf_elements(
             if !flatten_tuple_list_value(world, arg, &mut out, 0) {
                 return None;
             }
-        } else if is_unresolved_layout_term(world.pool(), arg) {
-            return None;
         } else {
             out.push(arg);
         }
@@ -568,7 +555,7 @@ pub(crate) fn extract_tuple_nf_elements(
 }
 
 /// Extract `(elem_ty, len)` from `Array<T, N>` via `NormalFormRole::Array`.
-pub(crate) fn extract_array_nf(pool: &SemanticPool, args: &[TermId]) -> Option<(TermId, u64)> {
+pub fn extract_array_nf(pool: &SemanticPool, args: &[TermId]) -> Option<(TermId, u64)> {
     if args.len() != 2 {
         return None;
     }

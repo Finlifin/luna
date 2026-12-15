@@ -4,10 +4,13 @@
 //! - `meta.runtime.invoke_host_command` Tier 2 default-deny capability policy, stdout capture,
 //!   and `OutputTooLarge` enforcement.
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
+use scratch::TempDir;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use luna::fcu_driver::check_path_fcu;
 
@@ -20,16 +23,8 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn fresh_temp_dir(label: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "luna-meta-invoke-{label}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn fresh_temp_dir(label: &str) -> TempDir {
+    TempDir::new(label)
 }
 
 #[test]
@@ -208,7 +203,6 @@ pub fn main() -> i32 {
         ])
         .output()
         .expect("run luna");
-    let _ = fs::remove_dir_all(&dir);
     assert_eq!(
         run_out.status.code(),
         Some(0),

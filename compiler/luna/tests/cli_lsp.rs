@@ -1,6 +1,10 @@
 //! The LSP service runs in the single luna executable, without stdout banners.
+#[path = "common/scratch.rs"]
+mod scratch;
+
 use anar::json::JsonValue;
 use anar::rpc::{RpcMessage, read_rpc_message, write_rpc_payload};
+use scratch::TempDir;
 use std::ffi::OsString;
 use std::io::{BufReader, Cursor, Read, Write};
 use std::process::{Command, Output, Stdio};
@@ -132,8 +136,7 @@ fn stdio_preserves_framing_shutdown_and_abnormal_exit_status() {
 
 #[test]
 fn batch_hir_check_reports_errors_and_keeps_sources_unchanged() {
-    let root = std::env::temp_dir().join(format!("luna-lsp-check-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = TempDir::new("lsp-check");
     let file = root.join("main.fl");
     let sysroot = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
     for (source, expected) in [("fn run() {}", 0), ("fn broken( {", 1)] {
@@ -165,5 +168,4 @@ fn batch_hir_check_reports_errors_and_keeps_sources_unchanged() {
     );
     assert_eq!(missing.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot read"));
-    std::fs::remove_dir_all(root).unwrap();
 }

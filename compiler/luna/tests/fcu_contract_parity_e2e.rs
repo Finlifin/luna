@@ -18,10 +18,12 @@
 //! 9. Comptime value-reference semantics (no comptime pointers) & non-unfolding
 //!    `NormalForm` identity (`Identity<T> != T`)
 
+mod common;
+
+use common::native_cache_dir as shared_cache_dir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
@@ -38,62 +40,6 @@ fn repo_root() -> PathBuf {
 
 fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
-}
-
-/// Shared process-local `.flimg` + `.flimg_build` + `.flobj` cache directory,
-/// pre-warmed ONCE single-threaded so every test in this suite mounts all 6 real
-/// sysroot packages via zero-copy `.flimg` without redundant cold sysroot builds.
-fn shared_cache_dir() -> &'static PathBuf {
-    static CACHE: OnceLock<PathBuf> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let cache = std::env::temp_dir().join(format!(
-            "luna_fcu_contract_parity_cache_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&cache);
-        fs::create_dir_all(&cache).expect("create shared FCU parity cache dir");
-
-        let warm = std::env::temp_dir().join(format!(
-            "luna_fcu_contract_parity_warm_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&warm);
-        fs::create_dir_all(&warm).expect("create warmup dir");
-        let warm_src = warm.join("main.fl");
-        let warm_exe = warm.join("warm_bin");
-        fs::write(
-            &warm_src,
-            "use std.prelude.*;\npub fn main() -> i32 { 0i32 }\n",
-        )
-        .expect("write warmup main.fl");
-
-        let sysroot = sysroot_dir();
-        let check_rep = check_path_fcu(&warm_src, &sysroot, &cache, 4)
-            .expect("warmup check_path_fcu must succeed");
-        assert_eq!(
-            check_rep.error_count, 0,
-            "warmup check_path_fcu produced errors: {:?}",
-            check_rep.diagnostics
-        );
-
-        let _build_rep = build_path_fcu(
-            &warm_src,
-            &sysroot,
-            &cache,
-            &warm_exe,
-            FcuBuildOptions {
-                opt_level: OptimizationLevel::O0,
-                lto_mode: LtoMode::None,
-                jobs: 4,
-                verify_modules: true,
-                ..FcuBuildOptions::default()
-            },
-        )
-        .expect("warmup build_path_fcu must succeed");
-
-        let _ = fs::remove_dir_all(&warm);
-        cache
-    })
 }
 
 struct TempCase {
@@ -5280,5 +5226,124 @@ pub fn main() -> i32 {
     assert!(
         ir.contains("{ i8, [1 x i64] }"),
         "expected PayU64 to use `{{ i8, [1 x i64] }}` in LLVM IR"
+    );
+}
+
+#[test]
+fn ordinary_for_requires_protocol_evidence() {
+    for (tag, source) in [
+        (
+            "missing_result_bound",
+            "fn bad(xs: I) where I :- IntoIterator { for _ in xs {} }",
+        ),
+        (
+            "unrelated_projection",
+            "trait Other { assoc Iter: Type; } fn bad(xs: I)\nwhere I :- IntoIterator, requires I :- Other, requires I.as(Other).Iter :- Iterator\n{ for _ in xs {} }",
+        ),
+        ("scalar", "fn bad() { for _ in 42u64 {} }"),
+        (
+            "record",
+            "struct Value { n: u64 } fn bad(v: Value) { for _ in v {} }",
+        ),
+        ("unbounded", "fn bad(v: T) where T { for _ in v {} }"),
+        (
+            "pull",
+            "struct Cursor {} impl Cursor { fn next(*self) -> ?u64 { null } } fn bad(v: Cursor) { for _ in v {} }",
+        ),
+        (
+            "fake_conversion",
+            "struct Bag {} impl Bag { fn into_iter(self) -> ?u64 { null } } fn bad(v: Bag) { for _ in v {} }",
+        ),
+        (
+            "wrong_trait",
+            "struct Bag {} trait Other { fn iterate(self); } impl Other for Bag { fn iterate(self) {} } fn bad(v: Bag) { for _ in v {} }",
+        ),
+        (
+            "non_iterator_result",
+            "struct Bag {} impl IntoIterator for Bag { assoc Iter: Type = u64; fn into_iter(self) -> u64 { 2u64 } } fn bad(v: Bag) { for _ in v {} }",
+        ),
+    ] {
+        assert_rejects_semantic(tag, source, &["E2237"]);
+    }
+}
+
+#[test]
+fn ordinary_for_preserves_declared_evidence() {
+    assert_check_ok(
+        "bounded_iteration",
+        r#"
+fn consume(it: I) where I :- Iterator {
+    for _ in it {}
+}
+fn convert(xs: I)
+where I :- IntoIterator, requires I.as(IntoIterator).Iter :- Iterator
+{
+    for _ in xs {}
+}
+"#,
+    );
+}
+
+#[test]
+fn ordinary_for_delivers_direct_and_converted_items() {
+    build_and_run_ok(
+        "for_protocols",
+        r#"
+fn main() -> i32 {
+    var total: i32 = 0;
+    for n in builtin.once(7i32) { total = total + n; }
+    let value: ?i32 = 5i32;
+    for n in value { total = total + n; }
+    let absent: ?i32 = null;
+    for n in absent { total = total + n; }
+    total - 12i32
+}
+"#,
+    );
+}
+
+#[test]
+fn inline_for_requires_static_structure() {
+    for (tag, source) in [
+        (
+            "runtime_range",
+            "fn bad(n: usize) { inline for _ in 0..n {} }",
+        ),
+        (
+            "generic_runtime_range",
+            "fn bad(n: usize, v: T) where T { inline for _ in 0..n {} }",
+        ),
+        (
+            "runtime_container",
+            "use std.collections.Vec; fn bad(xs: Vec<i32>) { inline for x in xs { let _ = x; } }",
+        ),
+        ("ordinary_scalar", "fn bad(x: u64) { inline for _ in x {} }"),
+        (
+            "runtime_record",
+            "struct Wrap where T { value: T } fn bad(x: Wrap<i32>) { inline for _ in x {} }",
+        ),
+    ] {
+        assert_rejects_semantic(
+            tag,
+            source,
+            &["inline for` requires a compile-time expansion"],
+        );
+    }
+}
+
+#[test]
+fn inline_for_specializes_comptime_bounds() {
+    build_and_run_ok(
+        "static_iterations",
+        r#"
+fn count(comptime n: usize) -> i32 {
+    var total: i32 = 0;
+    inline for _ in 0..n { total = total + 1; }
+    total
+}
+fn main() -> i32 {
+    count(0usize) + count(4usize) - 4i32
+}
+"#,
     );
 }

@@ -578,6 +578,34 @@ fn layout_and_type_id_kernels_without_nir_package() {
         Err(LayoutError::Unresolved(tuple_nf_unresolved))
     );
 
+    // A symbolic field does not hide known siblings from cleanup analysis.
+    // Physical layout still needs the complete instantiated tuple.
+    let symbolic = pool.intern_term(
+        tid,
+        &TermKey::ValListConcat {
+            ty: list_of_type,
+            parts: &[list_val, TermId::ANY_TYPE, node_ty],
+        },
+    );
+    assert_eq!(
+        layout::tuple_storage_fields(&mut world, &[symbolic])
+            .unwrap()
+            .as_slice(),
+        &[TermId::U8, TermId::U64, TermId::ANY_TYPE, node_ty]
+    );
+    let open_tuple = pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: tuple_decl,
+            sort: Sort::Type,
+            args: &[symbolic],
+        },
+    );
+    assert_eq!(
+        compute_layout(&mut world, open_tuple, &mut fuel),
+        Err(LayoutError::Unresolved(open_tuple))
+    );
+
     // Array NF (`Array<u16, 5>`) -> 10 bytes, align 2.
     let arr_ty = pool.intern_term(
         tid,

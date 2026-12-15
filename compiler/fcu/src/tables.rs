@@ -1361,6 +1361,10 @@ impl Default for RefinementPool {
 /// Immutable language-item and protocol bindings resolved during `Fcu` initialization.
 #[derive(Clone, Debug, Default)]
 pub struct Protocols {
+    pub iterator_trait: Option<DeclId>,
+    pub into_iterator_trait: Option<DeclId>,
+    pub comptime_iterator_trait: Option<DeclId>,
+    pub comptime_into_iterator_trait: Option<DeclId>,
     pub copy_trait: Option<DeclId>,
     pub clone_trait: Option<DeclId>,
     pub drop_trait: Option<DeclId>,
@@ -1410,6 +1414,7 @@ pub struct Protocols {
     pub stack_pool_trait: Option<DeclId>,
     pub stack_pool_vtable_acquire_fn: Option<DeclId>,
     pub stack_pool_vtable_release_fn: Option<DeclId>,
+    pub array_nf_decl: Option<DeclId>,
     pub tuple_nf_decl: Option<DeclId>,
     pub list_nf_decl: Option<DeclId>,
     pub add_trait: Option<DeclId>,

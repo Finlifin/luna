@@ -1,5 +1,9 @@
 //! Public command routing, rejection boundaries and executable behavior.
+#[path = "common/scratch.rs"]
+mod scratch;
+
 use luna::cli::{self, Command, Emit, HostOutput};
+use scratch::TempDir;
 use std::{ffi::OsString, process::Command as Process};
 
 mod primitive_bindings {
@@ -194,8 +198,7 @@ fn non_utf8_paths_and_dash_prefixed_inputs_are_preserved() {
 
 #[test]
 fn executable_subcommands_check_dump_invoke_interpret_and_test() {
-    let directory = std::env::temp_dir().join(format!("luna-subcommands-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = TempDir::new("subcommands");
     let input = directory.join("input.fl");
     primitive_bindings::write_fixture(
         &input,
@@ -232,14 +235,11 @@ fn executable_subcommands_check_dump_invoke_interpret_and_test() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
 fn executable_native_build_and_package_check_use_subcommands() {
-    let directory =
-        std::env::temp_dir().join(format!("luna-subcommands-native-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = TempDir::new("subcommands-native");
     let input = directory.join("input.fl");
     let executable = directory.join("program");
     primitive_bindings::write_fixture(&input, "fn main()->bool {true}").unwrap();
@@ -256,7 +256,6 @@ fn executable_native_build_and_package_check_use_subcommands() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(Process::new(&executable).output().unwrap().status.success());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -346,8 +345,7 @@ fn test_subcommand_accepts_empty_filter_and_rejects_missing_or_flag_values() {
 
 #[test]
 fn executable_test_and_packages_test_filter_list_engines_and_failure_reporting() {
-    let directory = std::env::temp_dir().join(format!("luna-test-cli-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = TempDir::new("test-cli");
     let input = directory.join("suite.fl");
     let report_path = directory.join("failure-report.sexp");
     primitive_bindings::write_fixture(
@@ -465,8 +463,6 @@ test failing { assumes false; }
         saved_report, initial_report,
         "failing test run must preserve pre-existing --output report"
     );
-
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -489,9 +485,7 @@ fn clean_subcommand_removes_cached_flpkg_artifacts_and_validates_args() {
     assert!(parse(&["clean", "extra"]).is_err());
     assert!(parse(&["packages", "clean"]).is_err());
 
-    let directory = std::env::temp_dir().join(format!("luna-clean-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = TempDir::new("clean-test");
     let cache_dir = directory.join("cache");
     let flimg_dir = cache_dir.join("flimg");
     std::fs::create_dir_all(&flimg_dir).unwrap();
@@ -529,16 +523,11 @@ fn clean_subcommand_removes_cached_flpkg_artifacts_and_validates_args() {
         .unwrap();
     assert!(again.status.success());
     assert!(String::from_utf8_lossy(&again.stdout).contains("(removed-files 0)"));
-
-    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[test]
 fn parallel_test_execution_preserves_deterministic_order_for_reference_and_native() {
-    let directory =
-        std::env::temp_dir().join(format!("luna-parallel-tests-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = TempDir::new("parallel-tests");
     let input = directory.join("suite.fl");
     primitive_bindings::write_fixture(
         &input,
@@ -582,6 +571,4 @@ test delta { assumes true; }
         assert!(pass_seq.status.success());
         assert_eq!(pass_par.status.code(), Some(1)); // gamma matches "a" and fails
     }
-
-    let _ = std::fs::remove_dir_all(&directory);
 }

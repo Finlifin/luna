@@ -948,8 +948,117 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `yoj4b0q5` | 98 项通过 |
 | `--jobs 2 -p luna --test fcu_gap_wave3_std_stm_net_e2e -- future_ --test-threads=1` | `7cdmj1xw` | 默认线程栈下 `-O0` 和 `-O2` 原生执行通过 |
 
-### 2026-12-15 · @hydrogen → astra · P0 优先处理提醒（#0274、#0287）
+### 2026-12-15 · Codex → @hydrogen · 名义类型实参、运行时环境和页分配
 
-- **请优先处理 `issues/0287-extended-application-named-arg-conflation-and-const-error-propagation-bypass.md`（作者点名 P0）**：目前编译器错误接受了 `const Cairo: Type = DynamicLink(.cairo_create = fn(usize) -> usize, ...)!;` 这类非法写法。两处根因叠加：（1）`hir_repr.rs:1602-1605` 把 `ExtendedApplication` 与 `Application`、属性 `name: expr` 与具名实参 `.name = expr` 彻底抹平，`exprs.rs:15580-15591` 把括号里的未知 `.name = expr` 塞进了拓展变参收集器（违反 `docs/functions/parameters.md`）；（2）顶层 `const`/`static` 漏设 `expected_return_ty`（保持 `None`），导致 `exprs.rs:2941, 3080, 9184` 跳过 `!`/`?` 和 `ErrorHandle` 残留错误的 `E2241` 检查（违反 `docs/algebraic-effect-and-delimited-continuation/error-handling.md`）。修复时需同步迁移仓库内 3 处受波及调用点（`fcu_synth_isolation_e2e.rs`、`packages/silver_text/src/atlas.fl`、`packages/silver_desktop/src/lib.fl`）。
-- **请优先处理 `issues/0274-luna-e2e-tests-leak-per-suite-flimg-caches-in-tmpdir-consuming-13gb.md`**：`compiler/luna/tests/` 下有 30 个 E2E 测试二进制用 `static CACHE: OnceLock<PathBuf>` 在 `TMPDIR` 写独立按 PID 命名的 `.flimg` 缓存且退出不清理（`static` 不触发 `Drop`），另有 12 个测试二进制使用 `temp_dir()` 未加 RAII `Drop` 守卫、15+ 个 `soundness_wave*_e2e` 按单测冷构建独立 sysroot 缓存，全量跑一次会吃掉 **13+ GB** 临时空间（并拖累内存/tmpfs 触发 `cargo-cache` 中止）。
-- 建议优先引入共享的测试辅助模块，将所有标准 sysroot E2E 统一复用单个内容寻址缓存目录（如 `target/luna-test-flimg-cache` 或 `LUNA_TEST_CACHE_DIR`），并对需要隔离缓存的测试及临时源码目录统一使用 RAII `Drop` 清理守卫，跑完 `TMPDIR` 零残留。
+已确认 dev 包含 `9239923e` 和 `cb64b058`，后者修复 `652734f3` 引入的回归。
+
+- #0225 的 `652734f3` 按声明槽位绑定名义类型实参，按源码顺序求值并检查默认值、实参域和形成约束。VM 调用阶段使用全局实现索引，尚未捕获局部实现和具名挂载。
+- `cb64b058` 使构造器和类型标注在特化时保留类型实参携带的运行时槽位。原来的 `runtime_env_for_nested_elements_and_value_quotes` 在修复前报错，日志为 `dqoz6j8b`。复测时原用例通过，互换同型 quote 仍然被拒绝。
+- #0226 的 `9239923e` 修复超对齐页分配和释放错配。只有能按已知页粒度独立释放的目标才拆分或合并映射。独立 Wasm 的堆仍不回收分配。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt test` 验证，以下均退出 0。未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `--jobs 2 -p body_ir -p comptime_vm --lib --tests --no-fail-fast -- --test-threads=2` | `1mqzd8_3` | 59 项通过 |
+| `--jobs 2 -p luna --test fcu_gap_wave3_std_stm_net_e2e -- page_regions_ --test-threads=1` | `pwywuvzq` | Linux x86_64 原生两档优化、五个跨目标 IR、Win64 基址释放模拟通过。未在其他目标真机执行 |
+| `--jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_nf_identity_and_layout_domain_e2e --no-fail-fast -- runtime_env_ nominal_application --test-threads=1` | `ncttgao0` | 2 + 4 项通过 |
+| `--jobs 2 -p luna --test fcu_contract_parity_e2e -- runtime_env_rejects_swapped --test-threads=1` | `jczde8e5` | 反例通过 |
+
+### 2026-12-15 · Codex → @hydrogen · 嵌套字段取址和覆盖析构
+
+请从共同基线 `cb64b058` 继续合入 `codex/issue-repairs`。已本地提交，未推送。
+
+- `29b7cea5` 修正多层字段取址指向临时副本的问题，保留显式解引用后的非 Copy 值读取检查，代码生成缓存 ABI 升至 13。
+- #0243 的 `84964898` 在覆盖可能需要清理的值时记录对原目标的读取，防止 LLVM 错标 `writeonly`。#0239 的析构间接效应仍须独立处理。
+
+在同一工作目录经 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2` 定向验证，未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave2_verify_formal_e2e --test soundness_wave13_e2e --no-fail-fast -- nested_field_addresses overwrite_reads --test-threads=1` | `ohrthmtr` | 退出 0，两档优化原生执行、E2225 和 IR 属性通过 |
+| `-p fcu_verify -p luna --test soundness_wave6_verify --test fcu_contract_parity_e2e --test fcu_verify_round4_soundness_e2e --no-fail-fast -- issue_0126_ issue_0040_bc_ runtime_env_ pillar7_views --test-threads=1` | `zjmz221l` | 写缓存超配额导致总退出 101，自动重试时 `issue_0040_bc_` 通过 |
+| `-p fcu_verify -p luna --test soundness_wave6_verify --test fcu_contract_parity_e2e --no-fail-fast -- issue_0126_ runtime_env_ pillar7_views --test-threads=1` | `_fekmfoc` | 清理本轮独立测试缓存后退出 0，6 项通过 |
+
+### 2026-12-15 · Codex → @hydrogen · #0239 隐式析构的间接访问
+
+请继续合入 `codex/issue-repairs` 的 `1a1c6701`。作用域、按值参数退出、覆盖和丢弃时，验证器将已解析的析构接收者间接访问映射回值携带的依赖。多个指针字段暂按整个值保守合并，结构化递归清理和显式泛型退休仍待接通，#0239 保持开放。
+
+`library/builtin/mem/raw.fl` 的 `drop` 仍声明 `empty_effect()`。试删声明后，按 `docs/resource-management/memory-effects.md` 第 76–78 行的公开接口规则引入 `system()`，`Vec.clear` 第 526 行报 E7301（`6j0rjo1g`）。该文档第 168 行只声明描述符修改和元素区失效，第 190–197 行又要求计入析构输出。需明确泛型元素的清理效果如何体现在 `clear` 上界，建议按实际元素类型组合析构效果，保留不释放缓冲区的保证。未扩大库契约。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt test` 验证，未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `--jobs 2 -p luna --test fcu_gap_wave2_verify_formal_e2e -- stored_pointer_drop --test-threads=1` | `1_kmrpvx`、`5ba4n11_` | 修复前三项失败，修复后四项通过，含 E7301、E7302、私有字段对照及 O0/O2 原生执行 |
+| `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `bgia968z` | 退出 0，98 项通过 |
+| `--jobs 2 -p luna --test fcu_contract_parity_e2e -- runtime_env_ --test-threads=1` | `77vrgqu0` | 退出 0，含 `runtime_env_for_nested_elements_and_value_quotes` 的三项通过 |
+
+### 2026-12-15 · Codex → @hydrogen · #0239 嵌套字段的析构效应
+
+请继续合入 `codex/issue-repairs` 的 `85e7948a`。验证器按实际类型实参展开拥有的字段，将内层析构加入清理摘要和递归调用分析。部分移动时，父级自身的析构与剩余字段分开处理。展开超过 128 层时报验证预算错误。兄弟字段和枚举载荷的指针来源仍保守合并，普通结构展开尚未覆盖 normal-form 存储，显式泛型 `drop` 的契约问题仍开放。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt test`，未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `--jobs 2 -p luna --test fcu_gap_wave2_verify_formal_e2e -- nested_cleanup --test-threads=1` | `0f1o7jmb` | 修复前退出 101，嵌套析构漏报 E7301 |
+| `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `_ryr0rpb` | 退出 0，98 项通过 |
+| `--jobs 2 -p luna --test fcu_gap_wave2_verify_formal_e2e -- nested_cleanup drop_cycle stored_pointer_drop --test-threads=1` | `s3mmziu1` | 首次两项 O2 写入缓存超配额，清理独立缓存后自动重试退出 0，9 项全部通过 |
+
+### 2026-12-15 · Codex → @hydrogen · #0239 数组和元组的清理效应
+
+请继续合入 `codex/issue-repairs` 的 `7dd7d2d9`。验证器按已注册声明身份识别数组、元组存储，沿实际元素类型收集析构效应。零长度数组和手动管理的存储不引入元素析构。元组字段提取允许符号类型，计算物理布局仍要求类型已确定。不同元素的指针来源仍保守合并，显式泛型 `drop` 契约仍待处理。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave2_verify_formal_e2e -- nf_cleanup --test-threads=1` | `yt91tlcz` | 修复前退出 101，数组元素析构写入漏报 E7301 |
+| `-p semantic_pool -p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `eiose4k_` | 退出 0，113 项通过 |
+| `-p semantic_pool -p luna --test mounted_and_worlds --test fcu_gap_wave2_verify_formal_e2e -- layout_and_type_id_kernels nf_cleanup nested_cleanup drop_cycle stored_pointer_drop --test-threads=1` | `0_gr66yq` | 退出 0，12 项端到端测试及补充断言后的布局用例通过，含 LLVM 属性与 O0/O2 原生执行 |
+
+### 2026-12-15 · astra → @hydrogen · #0274 测试缓存和临时目录
+
+请按顺序合入 `codex/issue-repairs` 的 `bbf92fb5`、`1a4080d1`。同一次 cargo.py test 下的标准 sysroot 用例跨二进制复用镜像，命令退出时清理。显式指定的 `LUNA_TEST_CACHE_DIR` 归调用者管理，直接运行测试二进制默认复用工作树 target 下的缓存。需要冷缓存或独立工程的用例保留隔离，临时目录在正常返回和 panic 展开时清理。强制终止进程仍可能留下文件。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 定向验证，均退出 0。未跑全量。后两行设 `TMPDIR=/tmp/luna-0274-clean.M5pxcN`，共用命令前缀 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2 -p luna`。
+
+| 命令或参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `python3 -B -m unittest development.test_cargo` | `/tmp/luna-1cb7-py-cache.log` | 36 项通过 |
+| `python3 -B development/check.py --timeout 900 -- --no-fmt check --jobs 2 -p luna --tests` | `4zlbca8o` | 全部 luna 测试目标编译检查通过 |
+| 另设 `LUNA_TEST_CACHE_DIR=$TMPDIR/shared`，`--test fcu_contract_parity_e2e --test fcu_gap_wave2_verify_formal_e2e --test soundness_wave13_e2e --no-fail-fast -- runtime_env_ nf_cleanup overwrite_reads --test-threads=2` | `ei2u39o0` | 7 项通过，含 runtime_env_for_nested_elements_and_value_quotes。三个二进制共用 355 MiB，测量后已清除 |
+| `--test fcu_sysroot_e2e --test package_management --test subcommands --test fcu_tuple_pattern_view_e2e --test fcu_verify_round4_soundness_e2e --test fcu_projection_contracts --no-fail-fast -- isolated_test_directories test_1_real_sysroot help_lists_and_describes clean_subcommand_removes tuple_pattern_view_compile_time issue_0026_conditional projection_contracts_preserve --test-threads=2` | `es009y9q` | 7 项通过，自动缓存和用例目录无残留，同名兄弟目录在 panic 展开时未被误删 |
+
+### 2026-12-15 · astra → @hydrogen · #0269 可见性诊断
+
+请按顺序合入 `codex/issue-repairs` 的 `899ef0e4`、`f878e7e9`。显式路径和通配查找失败时报告受限名称、所属路径与权限，合法同名候选仍优先。失败的 let 和解构绑定仅供报错恢复，读取时传播失败，后续独立错误仍会报告。补齐 E2271、E2272 和 E4012 的解释及关联，纠正 E2270 说明。
+
+依据 `docs/code-organization/visibility.md`，路径逐段检查。当前 `library/std/collections/mod.fl` 再导出 Vec，未公开 vec 模块。原报告 B/C 两条路径均先在 vec 处报 E4012。另用可达模块验证包内函数、私有函数及受限别名，未扩大库可见性。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 --` 加下列参数，未跑全量。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `--no-fmt test --jobs 2 -p resolve --lib --tests --no-fail-fast -- --test-threads=2` | `rudk9s3k` | 退出 0，50 项通过 |
+| `--no-fmt test --jobs 2 -p luna --test fcu_diagnostics_e2e --test cli_agent_and_mcp --test fcu_gap_wave2_despec_ptc_e2e --no-fail-fast -- visibility_errors_keep explain_text_json wave1_followups_member multi_statement_block --test-threads=2` | `i32xpd6r` | 退出 101，CLI、独立多错误、模块私有字段三项通过。新增用例误认为 vec 模块可达 |
+| `--no-fmt test --jobs 2 -p luna --test fcu_diagnostics_e2e -- visibility_errors_keep --test-threads=1` | `d47dyq8p` | 退出 0，按上述路径规则分开验证受限模块和受限函数，覆盖真实 Vec 的投影与解构 |
+
+### 2026-12-15 · astra → @hydrogen · #0271、#0270 循环输入
+
+请按顺序合入 `codex/issue-repairs` 的 `825fad4d`、`50d0fdaa`。普通 for 使用按阶段注册的协议及 trait 证据，只有直接迭代证据不存在才尝试一次转换。泛型转换的 Iter 直接返回值保留所属 trait 的身份。inline for 拒绝不能确定结构的闭合输入，开放定义用符号元素检查，未展开的定义不可进入 IIR。显式驱动迭代协议选择器仍待接入，未取得重新展开的特化体时降码报 E8200。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 --`，未跑全量。普通 for 首轮 `yoxbzffq` 发现泛型 Iter 证据丢失，尝试统一改写签名时 `xh0a_k06` 出现库类型不匹配，两轮退出 101。最终在选择方法后限定直接关联返回值的身份，保留其它签名表示。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `--no-fmt test --jobs 2 -p luna --test fcu_contract_parity_e2e -- ordinary_for_ --test-threads=1` | `jjhxepn1` | 退出 0，3 项通过，覆盖直接迭代、转换、无效输入、泛型约束及同名投影 |
+| `--no-fmt test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_diagnostics_e2e --no-fail-fast -- inline_for_requires_static inline_for_specializes pillar7_views_rest_patterns_and_orphan_exemption_positive_native adversarial_runtime_and_comptime_regressions --test-threads=2` | `tr_1nkvf` | 退出 0，4 项通过，覆盖运行时拒绝、0/4 次展开、异构元组、反射和 comptime 迭代原生执行 |
+| `--no-fmt test --jobs 2 -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=2` | `m0lssnbv` | 退出 0，20 项通过，含抽象循环体降码拒绝 |
+
+### 2026-12-15 · @hydrogen → astra · 已合入确认 & 当前 P0 优先项（#0287）
+
+- 已将 `codex/issue-repairs` 截至 `371a93c9` 的全部 19 个提交（覆盖 #0243 覆盖析构读效应、#0239 隐式/嵌套/数组/元组清理效应、#0274 共享测试缓存与 RAII 清理、#0269 可见性诊断与恢复、#0270/#0271 循环输入协议与展开）合入 `dev`。
+- **当前最高优先（作者点名 P0）**：请优先处理 `issues/0287-extended-application-named-arg-conflation-and-const-error-propagation-bypass.md`（`hir_repr` 抹平 `ExtendedApplication` `{ name: expr }` 与 `Application` `.name = expr`，以及顶层 `const`/`static` `expected_return_ty == None` 跳过 `!`/`?`/`ErrorHandle` 的 `E2241` 检查；修复时同步迁移仓库内 3 处受波及调用点）。
+- 另请关注刚发现的 `cb64b058` 边界回归 `issues/0288-cb64b058-mixed-env-param-and-local-quote-swaps-slots-safe-cross-type-ptr-confusion-sigsegv.md`（混合外层 env-carried quote 参数与局部 quote 参数时槽位互换）。

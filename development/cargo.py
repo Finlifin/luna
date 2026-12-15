@@ -39,6 +39,7 @@ import signal
 import subprocess
 import sys
 import threading
+import tempfile
 import tomllib
 
 def shared_cache_root(root: Path) -> Path:
@@ -470,10 +471,18 @@ class Runner:
             pass
 
     def execute(self, command: list[str]) -> tuple[int, bool]:
+        # Share upstream images across test binaries, but never let stale
+        # compiler output cross builds. An explicit cache is caller-owned.
+        if command[:2] == ["cargo", "test"] and not self.env.get("LUNA_TEST_CACHE_DIR"):
+            with tempfile.TemporaryDirectory(prefix="luna-test-", dir=self.target.parent) as cache:
+                return self._execute(command, dict(self.env, LUNA_TEST_CACHE_DIR=cache))
+        return self._execute(command, self.env)
+
+    def _execute(self, command: list[str], env: dict[str, str]) -> tuple[int, bool]:
         process = subprocess.Popen(
             command,
             cwd=self.root,
-            env=self.env,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,

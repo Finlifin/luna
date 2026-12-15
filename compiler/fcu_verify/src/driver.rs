@@ -405,7 +405,7 @@ fn verify_drop_glue_claimed(
             effect_row: TermId::EMPTY_ROW,
             footprint: drop_view.footprint,
             reachability: Vec::new(),
-            param_contracts: Vec::new(),
+            param_contracts: drop_view.param_contracts,
             separated_pairs: Vec::new(),
             cleanup_sites: Vec::new(),
             drop_glue_roots: Vec::new(),

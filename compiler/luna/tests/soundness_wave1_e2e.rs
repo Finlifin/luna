@@ -7,6 +7,8 @@
 //!   gets a null vtable drop slot (0 drops inside `DropTraitObject`, 1 drop at owner exit),
 //!   with distinct vtables when the same concrete type is used both owned and borrowed.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -41,12 +43,12 @@ impl TempCase {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("cache")).expect("create temp case dir");
+        fs::create_dir_all(&root).expect("create temp case dir");
         Self { root }
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.root.join("cache")
+        common::shared_cache_dir().clone()
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {

@@ -9,11 +9,12 @@
 //!   `case` pattern functions, non-Copy `Drop` moves, and sequential fallback parity (`str`,
 //!   `f64`, `not`, partial-move wild drops, pointer auto-deref).
 
+mod common;
+
+use common::{TempDir, shared_cache_dir};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
 use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu, emit_artifact_path_fcu};
@@ -32,29 +33,8 @@ fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
 }
 
-fn shared_cache_dir() -> &'static PathBuf {
-    static CACHE: OnceLock<PathBuf> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let cache =
-            std::env::temp_dir().join(format!("luna_fcu_match_dag_cache_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&cache);
-        fs::create_dir_all(&cache).expect("create shared cache dir");
-        cache
-    })
-}
-
-fn temp_case_dir(name: &str) -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "luna_fcu_match_dag_case_{}_{}_{}",
-        std::process::id(),
-        n,
-        name
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create case dir");
-    dir
+fn temp_case_dir(name: &str) -> TempDir {
+    TempDir::new(name)
 }
 
 fn emit_llvm_ir_o0(label: &str, src: &str) -> String {

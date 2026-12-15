@@ -5,11 +5,12 @@
 //! - Issue 0029: `impl Copy`, `derive Copy`, and `derive Clone` recursively verify struct fields,
 //!   enum variant payloads, nested compounds, transitive `Drop`, and generic `where T :- Copy`.
 
+mod common;
+
+use common::{TempDir, shared_cache_dir};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
 use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
@@ -27,29 +28,8 @@ fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
 }
 
-fn shared_cache_dir() -> &'static PathBuf {
-    static CACHE: OnceLock<PathBuf> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let cache =
-            std::env::temp_dir().join(format!("luna_fcu_trait_copy_cache_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&cache);
-        fs::create_dir_all(&cache).expect("create shared cache dir");
-        cache
-    })
-}
-
-fn temp_case_dir(name: &str) -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "luna_fcu_trait_copy_case_{}_{}_{}",
-        std::process::id(),
-        n,
-        name
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create case dir");
-    dir
+fn temp_case_dir(name: &str) -> TempDir {
+    TempDir::new(name)
 }
 
 fn check_source(label: &str, src: &str) -> luna::fcu_driver::FcuCheckReport {

@@ -10,6 +10,8 @@
 //!   with `E7302`, while keeping the container itself usable (`arr.fill(9); arr[0]`,
 //!   `b.set(2); b.as_ptr().*`, `v.as_slice().fill(9); v.get(0)`).
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -45,12 +47,12 @@ impl TempCase {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("cache")).expect("create temp case dir");
+        fs::create_dir_all(&root).expect("create temp case dir");
         Self { root }
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.root.join("cache")
+        common::shared_cache_dir().clone()
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {
@@ -641,4 +643,124 @@ pub fn main() -> i32 {
         missed.is_empty(),
         "expected E7302 rejections in main.fl for all Wave 13 0163 cases, but these failed:\n{missed:#?}"
     );
+}
+
+// Issue 0243. A store to an owning slot first consumes the previous value.
+#[test]
+fn overwrite_reads_the_dropped_pointee_before_installing_its_replacement() {
+    let case = TempCase::new("overwrite_drop");
+    let cache = case.cache_dir();
+    let src = r#"
+use std.collections.Vec;
+
+struct Trace { amount: i64, total: *i64 }
+
+impl Drop for Trace {
+    fn drop(*self) {
+        self.total.*.* = self.total.*.* + self.amount.*;
+    }
+}
+
+struct Wrapper { item: Trace }
+enum State { ready(Trace), empty }
+
+^attrs.compilation.inline_never
+fn store_trace(dst: *Trace, next: Trace) {
+    dst.* = next;
+}
+
+^attrs.compilation.inline_never
+fn store_field(dst: *Wrapper, next: Trace) {
+    dst.item = next;
+}
+
+^attrs.compilation.inline_never
+fn store_state(dst: *State) {
+    dst.* = State.empty;
+}
+
+^attrs.compilation.inline_never
+fn store_vec(dst: *Vec<i64>) {
+    dst.* = Vec<i64>.new();
+}
+
+^attrs.compilation.inline_never
+fn store_value(dst: *T, value: T)
+where T
+{
+    dst.* = value;
+}
+
+^attrs.compilation.inline_never
+fn store_scalar(dst: *i64, value: i64) {
+    dst.* = value;
+}
+
+pub fn main() -> i32 {
+    var sum = 0i64;
+    var first = Trace { amount: 1i64, total: sum.ref };
+    store_scalar(first.amount.ref, 17i64);
+    store_trace(first.ref, Trace { amount: 2i64, total: sum.ref });
+    first.amount = 0i64;
+    if sum != 17i64 { return 1; }
+    var w = Wrapper { item: Trace { amount: 3i64, total: sum.ref } };
+    store_scalar(w.item.amount.ref, 23i64);
+    store_field(w.ref, Trace { amount: 4i64, total: sum.ref });
+    w.item.amount = 0i64;
+    if sum != 40i64 { return 2; }
+    var state = State.ready(Trace { amount: 11i64, total: sum.ref });
+    store_state(state.ref);
+    if sum != 51i64 { return 3; }
+    var v = Vec<i64>.new();
+    v.push(99i64);
+    store_vec(v.ref);
+    if v.len() != 0usize { return 4; }
+    var last = Trace { amount: 7i64, total: sum.ref };
+    store_value(last.ref, Trace { amount: 0i64, total: sum.ref });
+    if sum != 58i64 { return 5; }
+    0
+}
+"#;
+    let entry = case.write("main.fl", src);
+    let ir = emit_artifact_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &cache,
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+        SingleModuleArtifact::LlvmIr,
+    )
+    .expect("emit pointer overwrite IR");
+    let ir = String::from_utf8(ir).unwrap();
+    for name in [
+        "store_trace",
+        "store_field",
+        "store_state",
+        "store_vec",
+        "store_value",
+        "store_scalar",
+    ] {
+        let needle = format!("_{name}G");
+        let header = ir
+            .lines()
+            .find(|line| line.starts_with("define ") && line.contains(&needle))
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let dst = header.split_once('(').unwrap().1.split(',').next().unwrap();
+        assert_eq!(
+            dst.contains("writeonly"),
+            name == "store_scalar",
+            "{header}"
+        );
+    }
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("overwrite_drop", src, opt, &cache),
+            0,
+            "{opt:?}"
+        );
+    }
 }

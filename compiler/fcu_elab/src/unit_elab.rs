@@ -391,6 +391,15 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
 
     /// Reject reads/borrows/moves of locals declared with `undefined` before definite assignment.
     pub fn check_local_initialized(&mut self, local: LocalIdx, span: SourceSpan) -> ElabResult<()> {
+        // An earlier statement failed. Never treat a recovery binding as an
+        // initialized value, even while probing an overload.
+        if self
+            .locals
+            .get(local)
+            .is_some_and(|s| s.flags.contains(LocalSlotFlags::RECOVERY_ONLY))
+        {
+            return Err(ElabError::TransitiveFail);
+        }
         if self.undo.in_speculative_probe() || !self.uninit_locals.contains(&local) {
             return Ok(());
         }

@@ -6,10 +6,12 @@
 //! - `SND-08-02`: `ByteWriter.write_raw_bytes` overflow aborts cleanly (no silent `null => src` fallback)
 //! - `GAP-09-07`: `std.fmt.comptime_format` `{format: .debug}` (`ComptimeDebug`) and `!DecideAllocErr` zero-`AllocErr` paradigm
 
+mod common;
+
+use common::shared_cache_dir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
@@ -26,19 +28,6 @@ fn repo_root() -> PathBuf {
 
 fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
-}
-
-fn shared_cache_dir() -> &'static PathBuf {
-    static CACHE: OnceLock<PathBuf> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!(
-            "luna-fcu-gap-w1-lib-soundness-cache-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    })
 }
 
 struct TempCaseDir {

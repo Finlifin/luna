@@ -121,7 +121,7 @@ impl CycleEdges {
         if let Some(&sid) = pt.fcu.decls.verify_summaries.get(decl.0)
             && let Some(summary) = pt.fcu.summaries.get(sid)
         {
-            edges.cleanup = Self::published_cleanup(pt.fcu, summary);
+            edges.cleanup = Self::published_cleanup(pt, summary);
             return edges;
         }
         // Scalar-only code cannot schedule nominal cleanup. Keep effectful
@@ -154,11 +154,13 @@ impl CycleEdges {
         edges
     }
 
-    fn published_cleanup(fcu: &fcu::Fcu, summary: &fcu::FnVerificationSummary) -> Vec<DeclId> {
-        crate::codec::decode_cleanup_plan(fcu.summaries.extra_slice(summary.cleanup_sites))
+    fn published_cleanup(pt: &PerThread<'_>, summary: &fcu::FnVerificationSummary) -> Vec<DeclId> {
+        crate::codec::decode_cleanup_plan(pt.fcu.summaries.extra_slice(summary.cleanup_sites))
             .drop_glue_roots
             .into_iter()
-            .filter_map(|ty| nominal_drop_method(fcu, ty, &[], &[]))
+            .filter_map(|ty| crate::provider::cleanup_summary_types(pt, ty))
+            .flatten()
+            .filter_map(|ty| nominal_drop_method(pt.fcu, ty, &[], &[]))
             .collect()
     }
 
@@ -339,7 +341,7 @@ fn callees_for_cycle_check(
         .collect();
         return CycleEdges {
             direct,
-            cleanup: CycleEdges::published_cleanup(pt.fcu, sum),
+            cleanup: CycleEdges::published_cleanup(pt, sum),
         };
     }
     CycleEdges::default()

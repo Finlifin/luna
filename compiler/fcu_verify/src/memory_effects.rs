@@ -1253,9 +1253,11 @@ struct MemoryVerifier<'a, 'fcu> {
     assumed_separated: FxHashSet<SeparatedPair>,
     param_read: Vec<bool>,
     param_written: Vec<bool>,
+    param_indirect: Vec<PointerParamAttrs>,
+    drop_receivers: &'a FxHashMap<TermId, PointerParamAttrs>,
     param_captured: Vec<bool>,
     /// Set of `(exit_expr, local)` pairs where Sub-Verifier 1 scheduled a drop cleanup.
-    scheduled_drops: FxHashSet<(ExprId, LocalIdx)>,
+    scheduled_drops: FxHashMap<(ExprId, LocalIdx), SmallVec<[PointerParamAttrs; 2]>>,
     scheduled_drops_by_expr: FxHashMap<ExprId, SmallVec<[LocalIdx; 4]>>,
     /// Canonical memory-view protocol traits (`AsCell`, `MemoryView`, `AsRange`) cached for this pass.
     view_protocol_traits: SmallVec<[DeclId; 4]>,
@@ -1962,13 +1964,66 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // The destructor receives a pointer to private storage. Only accesses via
+    // pointers loaded from that storage reach the value's carried dependencies.
+    fn apply_drop_effects(
+        &mut self,
+        state: &mut TwoGraphState,
+        ty: TermId,
+        deps: &DepSet,
+        site: ExprId,
+    ) {
+        let Some(&attrs) = self.drop_receivers.get(&ty) else {
+            return;
+        };
+        self.apply_receiver_effects(state, attrs, deps, site);
+    }
+
+    fn apply_receiver_effects(
+        &mut self,
+        state: &mut TwoGraphState,
+        attrs: PointerParamAttrs,
+        deps: &DepSet,
+        site: ExprId,
+    ) {
+        for dep in deps {
+            if dep.from_connect {
+                continue;
+            }
+            if !attrs.contains(PointerParamAttrs::NOCAPTURE)
+                && let Some(ResourceOrigin::Param(i)) =
+                    state.nodes.get(dep.node.0 as usize).map(|n| n.origin)
+                && let Some(cap) = self.param_captured.get_mut(i as usize)
+            {
+                *cap = true;
+            }
+            if attrs.contains(PointerParamAttrs::INDIRECT_READ) {
+                self.record_access_for_dep(state, dep, FootprintKind::Read, site);
+            }
+            if attrs.contains(PointerParamAttrs::INDIRECT_WRITE) {
+                self.record_access_for_dep(state, dep, FootprintKind::Write, site);
+            }
+            if attrs.contains(PointerParamAttrs::INDIRECT_KILL) {
+                self.record_access_for_dep_with_field(
+                    state,
+                    dep,
+                    FootprintKind::Kill,
+                    INTERIOR_SUBVIEW_FIELD,
+                    site,
+                    None,
+                );
+                state.bump_interior_generation(dep.node, site);
+            }
+        }
+    }
+
     /// Run dropck (`docs/resource-management/drop-elaboration.md`, Issue 0023, Issue 0125 Part 2)
     /// for a single local being dropped at `site_expr`, verifying that stored pointers dereferenced
     /// by `Drop.drop(*self)` AND every local `RuntimeAtom` referenced in `local`'s `TypeRef.env`
     /// still target live storage (`E7302`).
     fn check_dropck_for_local(
         &mut self,
-        state: &TwoGraphState,
+        state: &mut TwoGraphState,
         local: LocalIdx,
         site_expr: ExprId,
     ) {
@@ -1988,8 +2043,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .contains(semantic_pool::RuntimeEnvFlags::HAS_LOCAL);
         if is_cont || has_local_env || self.type_drop_derefs_stored_pointer(ty, 0) {
             let own_node = state.local_nodes.get(idx).copied();
-            if let Some(deps) = state.local_deps.get(idx).cloned() {
-                for dep in &deps {
+            if let Some(deps) = state.local_deps.get(idx) {
+                for dep in deps {
                     if Some(dep.node) != own_node {
                         self.check_dep_valid(state, dep, site_expr);
                     }
@@ -2005,12 +2060,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
         }
+        if let Some(receivers) = self.scheduled_drops.get(&(site_expr, local)).cloned() {
+            let deps = state.local_deps[idx].clone();
+            for attrs in receivers {
+                self.apply_receiver_effects(state, attrs, &deps, site_expr);
+            }
+        } else if self.drop_receivers.contains_key(&ty) {
+            let deps = state.local_deps[idx].clone();
+            self.apply_drop_effects(state, ty, &deps, site_expr);
+        }
     }
 
     /// Issue 0125 Part 2: validate all locals scheduled to drop at `site_expr` (e.g. `let _ = b1;`,
     /// `b1 = b2;`, early `return`, `break`, `continue`), catching dangling runtime-env allocators
     /// or pointers dereferenced by hidden `Drop` calls (`E7302`).
-    fn check_scheduled_drops_at_expr(&mut self, state: &TwoGraphState, site_expr: ExprId) {
+    fn check_scheduled_drops_at_expr(&mut self, state: &mut TwoGraphState, site_expr: ExprId) {
         let Some(locals) = self.scheduled_drops_by_expr.get(&site_expr).cloned() else {
             return;
         };
@@ -2031,7 +2095,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let scoped_frame = state.scoped_nodes.pop().unwrap_or_default();
         for &local in frame.iter().rev() {
             let idx = local.index();
-            if self.scheduled_drops.contains(&(exit_expr, local)) {
+            if self.scheduled_drops.contains_key(&(exit_expr, local)) {
                 self.check_dropck_for_local(state, local, exit_expr);
             }
             if let Some(&nid) = state.local_nodes.get(idx) {
@@ -2163,9 +2227,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     TermData::TraitObject { .. }
                 ) || self.type_drop_derefs_stored_pointer_rec(context, depth + 1, visited)
             }
-            TermData::NormalForm { args, .. } => args
-                .iter()
-                .any(|&a| self.type_drop_derefs_stored_pointer_rec(a, depth + 1, visited)),
+            TermData::NormalForm { head, args, .. } => {
+                crate::provider::owned_nf_elements(self.pt.fcu, head, &args, None)
+                    .0
+                    .into_iter()
+                    .any(|a| self.type_drop_derefs_stored_pointer_rec(a, depth + 1, visited))
+            }
             TermData::Nominal { decl, args } => {
                 let mut found = false;
                 if let Some(drop_trait) = self.pt.fcu.protocols.drop_trait
@@ -2861,6 +2928,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
         match node.origin {
             ResourceOrigin::Param(idx) => {
+                if dep.indirect_deref
+                    && let Some(flags) = self.param_indirect.get_mut(idx as usize)
+                {
+                    *flags |= match kind {
+                        FootprintKind::Read => PointerParamAttrs::INDIRECT_READ,
+                        FootprintKind::Write => PointerParamAttrs::INDIRECT_WRITE,
+                        FootprintKind::Kill => PointerParamAttrs::INDIRECT_KILL,
+                        _ => PointerParamAttrs::empty(),
+                    };
+                }
                 self.record_footprint_guarded(
                     FootprintEntry {
                         kind,
@@ -3555,8 +3632,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && value.index() < self.body.node_count()
                 {
                     if let ExprView::Local(src_loc) = self.body.expr_view(value) {
-                        self.check_dropck_for_local(state, src_loc, expr);
+                        if !self.scheduled_drops.contains_key(&(expr, src_loc)) {
+                            self.check_dropck_for_local(state, src_loc, expr);
+                        }
                     } else {
+                        self.apply_drop_effects(state, scrutinee_ty, &scrutinee_deps, expr);
                         let val_env = self
                             .body
                             .tys
@@ -4040,13 +4120,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::Discard(inner) => {
-                self.eval_expr(state, inner);
+                let discarded = self.eval_expr(state, inner);
                 self.check_scheduled_drops_at_expr(state, expr);
                 if inner.is_some()
                     && inner.index() < self.body.node_count()
                     && let ExprView::Local(src_loc) = self.body.expr_view(inner)
                 {
-                    self.check_dropck_for_local(state, src_loc, expr);
+                    if !self.scheduled_drops.contains_key(&(expr, src_loc)) {
+                        self.check_dropck_for_local(state, src_loc, expr);
+                    }
+                } else if inner.is_some() {
+                    self.apply_drop_effects(state, self.body.ty(inner).core, &discarded, expr);
                 }
                 DepSet::new()
             }
@@ -4348,6 +4432,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let write_span = self.expr_span(expr);
                 for dep in &ptr_deps {
                     self.check_dep_valid(state, dep, expr);
+                    // Safe overwrite lowers to DropCallPtr on the old pointee before
+                    // the store. Its read belongs to the same projected destination,
+                    // including when cleanup is only known after specialization.
+                    if self.unsafe_depth == 0 && write_owns_drop {
+                        self.record_access_for_dep(state, dep, FootprintKind::Read, expr);
+                    }
                     self.record_access_for_dep(state, dep, FootprintKind::Write, expr);
                     // Issue 0087: reject unsynchronized pointer writes to captured outer storage
                     // inside an `async effect` handler arm (`async-algebraic-effect.md:45`).
@@ -10812,6 +10902,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .get(i)
                 .map(|p| p.ptr_attrs & PointerParamAttrs::CALLABLE_MULTI)
                 .unwrap_or_default();
+            attrs |= self.param_indirect[i];
             let is_ptr = type_is_pointer(self.pt.fcu, self.body.locals[i].ty.core);
             if is_ptr {
                 let rd = self.param_read.get(i).copied().unwrap_or(false);
@@ -10880,7 +10971,7 @@ pub fn verify_memory_effects(
     let sync_trait = find_std_sync_trait(pt.fcu);
     let mut state = TwoGraphState::new(pt.fcu, body, &view_protocol_traits);
 
-    let mut scheduled_drops = FxHashSet::default();
+    let mut scheduled_drops: FxHashMap<_, SmallVec<[PointerParamAttrs; 2]>> = FxHashMap::default();
     let mut scheduled_drops_by_expr: FxHashMap<ExprId, SmallVec<[LocalIdx; 4]>> =
         FxHashMap::default();
     for site in &affine.cleanup_sites {
@@ -10892,7 +10983,16 @@ pub fn verify_memory_effects(
                 | CleanupAction::DropPartialField
         ) {
             let site_expr = ExprId(site.expr_id);
-            scheduled_drops.insert((site_expr, site.local));
+            let receivers = scheduled_drops.entry((site_expr, site.local)).or_default();
+            let summaries =
+                if site.action == CleanupAction::DropPartialField && site.field_index.is_none() {
+                    &affine.direct_receivers
+                } else {
+                    &affine.drop_receivers
+                };
+            if let Some(&attrs) = summaries.get(&site.drop_ty) {
+                receivers.push(attrs);
+            }
             let entry = scheduled_drops_by_expr.entry(site_expr).or_default();
             if !entry.contains(&site.local) {
                 entry.push(site.local);
@@ -10913,6 +11013,8 @@ pub fn verify_memory_effects(
         assumed_separated: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
+        drop_receivers: &affine.drop_receivers,
+        param_indirect: vec![PointerParamAttrs::empty(); param_count],
         param_captured: vec![false; param_count],
         scheduled_drops,
         scheduled_drops_by_expr,
@@ -11077,6 +11179,14 @@ pub fn verify_memory_effects(
     if body.root.is_some() {
         let tail_deps = verifier.eval_expr(&mut state, body.root);
         if !state.diverged {
+            // Parameters live outside the root block. Process their normal
+            // return cleanups before checking the returned views.
+            for i in (0..param_count).rev() {
+                let local = LocalIdx::new(i as u32);
+                if verifier.scheduled_drops.contains_key(&(body.root, local)) {
+                    verifier.check_dropck_for_local(&mut state, local, body.root);
+                }
+            }
             verifier.verify_return_deps(&state, &tail_deps, body.root);
         }
         // A `NoReturn` (`TermId::NEVER`) function never returns normally and MUST NOT receive

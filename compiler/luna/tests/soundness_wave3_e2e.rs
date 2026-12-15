@@ -7,6 +7,8 @@
 //! - `0073`, `0079`, `0081`, `0082`: Library memory-view / `AsCell` / `outcomes kill(self.buffer())`
 //!   and `unsafe` FFI/raw-parts enforcement (`CStr`, `HashMap.entry`, `IoSliceMut`, `VecDeque`, `String`).
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -41,12 +43,12 @@ impl TempCase {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("cache")).expect("create temp case dir");
+        fs::create_dir_all(&root).expect("create temp case dir");
         Self { root }
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.root.join("cache")
+        common::shared_cache_dir().clone()
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {
