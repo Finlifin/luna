@@ -4627,30 +4627,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         self.drop_env_sources_with_env(unit, idx, local, fcu::RuntimeEnvId::EMPTY)
     }
 
-    fn drop_env_sources_with_env(
+    fn drop_env_sources_with_atoms(
         &self,
         unit: &IirUnit,
         idx: u32,
-        local: Option<LocalIdx>,
-        fallback_env: fcu::RuntimeEnvId,
+        atoms: &[semantic_pool::RuntimeAtom],
     ) -> Result<Vec<DropEnvSource>, EmitError> {
         let root = unit
             .drop_glues
             .get(idx as usize)
             .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
         let shape = crate::mono::resolve_runtime_env_shape(root.env_shape);
-        let local_env = local
-            .and_then(|l| unit.locals.get(l.index()))
-            .map_or(fcu::RuntimeEnvId::EMPTY, |l| l.ty.env);
-        // Issue 0144: Prefer the sliced/compacted `fallback_env` on `DropCallPtr` pointers
-        // (e.g. field 1 of a multi-allocator tuple/closure/struct) over the aggregate local's
-        // unsliced `local_env`, falling back to `local_env` when `fallback_env` is empty.
-        let env = if !fallback_env.is_empty() {
-            fallback_env
-        } else {
-            local_env
-        };
-        let atoms = self.fcu.pool.env_atoms(env);
         shape
             .physical_slots()
             .map(|slot| {
@@ -4691,6 +4678,28 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             .collect()
     }
 
+    fn drop_env_sources_with_env(
+        &self,
+        unit: &IirUnit,
+        idx: u32,
+        local: Option<LocalIdx>,
+        fallback_env: fcu::RuntimeEnvId,
+    ) -> Result<Vec<DropEnvSource>, EmitError> {
+        let local_env = local
+            .and_then(|l| unit.locals.get(l.index()))
+            .map_or(fcu::RuntimeEnvId::EMPTY, |l| l.ty.env);
+        // Issue 0144: Prefer the sliced/compacted `fallback_env` on `DropCallPtr` pointers
+        // (e.g. field 1 of a multi-allocator tuple/closure/struct) over the aggregate local's
+        // unsliced `local_env`, falling back to `local_env` when `fallback_env` is empty.
+        let env = if !fallback_env.is_empty() {
+            fallback_env
+        } else {
+            local_env
+        };
+        let atoms = self.fcu.pool.env_atoms(env);
+        self.drop_env_sources_with_atoms(unit, idx, &atoms)
+    }
+
     fn load_drop_env_arg(&mut self, slot: LlvmValId, source: DropEnvSource) -> LlvmValId {
         if let Some(term) = source.load_ty {
             let ty = self.lower_type(term);
@@ -4708,6 +4717,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         ptr: LlvmValId,
     ) -> Result<Vec<LlvmValId>, EmitError> {
         self.drop_call_args_with_env(ctx, idx, local, fcu::RuntimeEnvId::EMPTY, ptr)
+    }
+
+    fn drop_call_args_with_atoms(
+        &mut self,
+        ctx: &FnEmitCtx<'_>,
+        idx: u32,
+        atoms: &[semantic_pool::RuntimeAtom],
+        ptr: LlvmValId,
+    ) -> Result<Vec<LlvmValId>, EmitError> {
+        let sources = self.drop_env_sources_with_atoms(ctx.unit, idx, atoms)?;
+        let mut args = Vec::with_capacity(1 + sources.len());
+        args.push(ptr);
+        for source in sources {
+            let slot = ctx.local_slots[source.index as usize];
+            args.push(self.load_drop_env_arg(slot, source));
+        }
+        Ok(args)
     }
 
     fn drop_call_args_with_env(
@@ -5398,27 +5424,44 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             scrut_val
                         };
                         let prev_wild_drops = std::mem::take(&mut ctx.active_wild_drops);
-                        let mut arm_wild_list: Vec<(LlvmValId, LlvmValId, u32)> = Vec::new();
+                        let mut arm_wild_list: Vec<(
+                            LlvmValId,
+                            LlvmValId,
+                            u32,
+                            smallvec::SmallVec<[semantic_pool::RuntimeAtom; 4]>,
+                        )> = Vec::new();
                         if self.pat_moves_non_copy_emit(ctx.unit, arm.pattern) {
+                            let scrut_env_id = {
+                                let inst_env = ctx.unit.tys[value.index()].env;
+                                if !inst_env.is_empty() {
+                                    inst_env
+                                } else if let Some(loc) = scrut_reload_local {
+                                    ctx.unit.locals[loc.index()].ty.env
+                                } else {
+                                    fcu::RuntimeEnvId::EMPTY
+                                }
+                            };
+                            let scrut_env_atoms = self.fcu.pool.env_atoms(scrut_env_id);
                             let mut targets = Vec::new();
                             self.collect_wild_drop_targets(
                                 ctx.unit,
                                 arm.pattern,
                                 scrut_ty_term,
+                                &scrut_env_atoms,
                                 false,
                                 &mut targets,
                             );
                             if !targets.is_empty() {
                                 let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
                                 let zero_i8 = self.sink.const_int(i8_ty, 0, false);
-                                for (wpat, ft, glue_idx) in targets {
+                                for (wpat, ft, glue_idx, env_atoms) in targets {
                                     let flag_slot = self.sink.build_alloca(i8_ty, "wild_drop_flg");
                                     self.sink.build_store(zero_i8, flag_slot);
                                     let f_ty = self.lower_type(ft);
                                     let val_slot = self.sink.build_alloca(f_ty, "wild_drop_val");
                                     ctx.active_wild_drops
                                         .insert(wpat, (flag_slot, val_slot, glue_idx));
-                                    arm_wild_list.push((flag_slot, val_slot, glue_idx));
+                                    arm_wild_list.push((flag_slot, val_slot, glue_idx, env_atoms));
                                 }
                             }
                         }
@@ -9283,25 +9326,174 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
+    fn terms_equal_with_hole_remap(
+        pool: &semantic_pool::SemanticPool,
+        compacted: TermId,
+        raw: TermId,
+        holes: &[u16],
+        depth: u32,
+    ) -> bool {
+        if compacted == raw {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        match (pool.view(compacted), pool.view(raw)) {
+            (
+                TermData::Hole {
+                    index: ci,
+                    sort: fcu::Sort::Runtime,
+                },
+                TermData::Hole {
+                    index: ri,
+                    sort: fcu::Sort::Runtime,
+                },
+            ) => holes.get(ci as usize).copied() == Some(ri),
+            (TermData::Pointer(a), TermData::Pointer(b))
+            | (TermData::Optional(a), TermData::Optional(b))
+            | (TermData::Lift(a), TermData::Lift(b)) => {
+                Self::terms_equal_with_hole_remap(pool, a, b, holes, depth + 1)
+            }
+            (
+                TermData::Nominal { decl: d1, args: a1 },
+                TermData::Nominal { decl: d2, args: a2 },
+            ) => {
+                d1 == d2
+                    && a1.len() == a2.len()
+                    && a1.into_iter().zip(a2).all(|(x, y)| {
+                        Self::terms_equal_with_hole_remap(pool, x, y, holes, depth + 1)
+                    })
+            }
+            (
+                TermData::NormalForm {
+                    head: h1,
+                    sort: s1,
+                    args: a1,
+                },
+                TermData::NormalForm {
+                    head: h2,
+                    sort: s2,
+                    args: a2,
+                },
+            ) => {
+                h1 == h2
+                    && s1 == s2
+                    && a1.len() == a2.len()
+                    && a1.into_iter().zip(a2).all(|(x, y)| {
+                        Self::terms_equal_with_hole_remap(pool, x, y, holes, depth + 1)
+                    })
+            }
+            (TermData::Tuple(a1), TermData::Tuple(a2))
+            | (TermData::ValTuple(a1), TermData::ValTuple(a2)) => {
+                a1.len() == a2.len()
+                    && a1.into_iter().zip(a2).all(|(x, y)| {
+                        Self::terms_equal_with_hole_remap(pool, x, y, holes, depth + 1)
+                    })
+            }
+            (TermData::Record(f1), TermData::Record(f2))
+            | (TermData::ValRecord(f1), TermData::ValRecord(f2)) => {
+                f1.len() == f2.len()
+                    && f1.into_iter().zip(f2).all(|((n1, t1), (n2, t2))| {
+                        n1 == n2
+                            && Self::terms_equal_with_hole_remap(pool, t1, t2, holes, depth + 1)
+                    })
+            }
+            (
+                TermData::ValNominal {
+                    ty: t1,
+                    variant: v1,
+                    fields: f1,
+                },
+                TermData::ValNominal {
+                    ty: t2,
+                    variant: v2,
+                    fields: f2,
+                },
+            ) => {
+                v1 == v2
+                    && Self::terms_equal_with_hole_remap(pool, t1, t2, holes, depth + 1)
+                    && f1.len() == f2.len()
+                    && f1.into_iter().zip(f2).all(|(x, y)| {
+                        Self::terms_equal_with_hole_remap(pool, x, y, holes, depth + 1)
+                    })
+            }
+            (
+                TermData::ErrorResult {
+                    errors: e1,
+                    result: r1,
+                },
+                TermData::ErrorResult {
+                    errors: e2,
+                    result: r2,
+                },
+            ) => {
+                Self::terms_equal_with_hole_remap(pool, r1, r2, holes, depth + 1)
+                    && e1.len() == e2.len()
+                    && e1.into_iter().zip(e2).all(|(x, y)| {
+                        Self::terms_equal_with_hole_remap(pool, x, y, holes, depth + 1)
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn collect_wild_drop_targets(
         &self,
         unit: &IirUnit,
         pat: PatId,
         scrut_ty: TermId,
+        scrut_env: &[semantic_pool::RuntimeAtom],
         in_aggregate: bool,
-        out: &mut Vec<(PatId, TermId, u32)>,
+        out: &mut Vec<(
+            PatId,
+            TermId,
+            u32,
+            smallvec::SmallVec<[semantic_pool::RuntimeAtom; 4]>,
+        )>,
     ) {
         if pat.is_none() || pat.index() >= unit.patterns.len() {
             return;
         }
         match unit.patterns.view(pat) {
             PatView::Wild => {
-                if in_aggregate
-                    && let Some(glue_idx) = unit.drop_glues.iter().position(|r| {
-                        r.ty == scrut_ty && r.env_shape == crate::mono::RuntimeEnvShapeId::EMPTY
-                    })
-                {
-                    out.push((pat, scrut_ty, glue_idx as u32));
+                if in_aggregate {
+                    let mut holes: smallvec::SmallVec<[u16; 4]> = smallvec::SmallVec::new();
+                    crate::lower::collect_runtime_hole_indices(
+                        &self.fcu.pool,
+                        scrut_ty,
+                        &mut holes,
+                        0,
+                    );
+                    holes.sort_unstable();
+                    if holes.is_empty() {
+                        if let Some(glue_idx) = unit.drop_glues.iter().position(|r| {
+                            r.ty == scrut_ty && r.env_shape == crate::mono::RuntimeEnvShapeId::EMPTY
+                        }) {
+                            out.push((pat, scrut_ty, glue_idx as u32, smallvec::SmallVec::new()));
+                        }
+                    } else {
+                        let mut sliced: smallvec::SmallVec<[semantic_pool::RuntimeAtom; 4]> =
+                            smallvec::SmallVec::with_capacity(holes.len());
+                        for &h in &holes {
+                            if let Some(&atom) = scrut_env.get(h as usize) {
+                                sliced.push(atom);
+                            }
+                        }
+                        if let Some(glue_idx) = unit.drop_glues.iter().position(|r| {
+                            let shape = crate::mono::resolve_runtime_env_shape(r.env_shape);
+                            shape.slots.len() == holes.len()
+                                && Self::terms_equal_with_hole_remap(
+                                    &self.fcu.pool,
+                                    r.ty,
+                                    scrut_ty,
+                                    &holes,
+                                    0,
+                                )
+                        }) {
+                            out.push((pat, scrut_ty, glue_idx as u32, sliced));
+                        }
+                    }
                 }
             }
             PatView::Binding { .. } => {
@@ -9310,11 +9502,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             PatView::Observe { inner, .. }
             | PatView::Guard { pattern: inner, .. }
             | PatView::Remap { pattern: inner, .. } => {
-                self.collect_wild_drop_targets(unit, inner, scrut_ty, in_aggregate, out);
+                self.collect_wild_drop_targets(unit, inner, scrut_ty, scrut_env, in_aggregate, out);
             }
             PatView::Or(alts) => {
                 for a in alts.iter() {
-                    self.collect_wild_drop_targets(unit, a, scrut_ty, in_aggregate, out);
+                    self.collect_wild_drop_targets(unit, a, scrut_ty, scrut_env, in_aggregate, out);
                 }
             }
             PatView::Variant {
@@ -9332,7 +9524,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let field_terms = enum_variant_field_terms(self.fcu, declaration, index, &args);
                 for (fi, sp) in fields.iter().enumerate() {
                     if let Some(&ft) = field_terms.get(fi) {
-                        self.collect_wild_drop_targets(unit, sp, ft, true, out);
+                        self.collect_wild_drop_targets(unit, sp, ft, scrut_env, true, out);
                     }
                 }
             }
@@ -9345,7 +9537,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 for (fi, sp) in fields.iter().enumerate() {
                     if let Some(ft) = self.project_field_term(scrut_ty, fi as u32) {
-                        self.collect_wild_drop_targets(unit, sp, ft, true, out);
+                        self.collect_wild_drop_targets(unit, sp, ft, scrut_env, true, out);
                     }
                 }
             }
@@ -9353,7 +9545,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if let TermData::Optional(it) =
                     self.fcu.pool.view(unwrap_value_term(self.fcu, scrut_ty))
                 {
-                    self.collect_wild_drop_targets(unit, inner, it, true, out);
+                    self.collect_wild_drop_targets(unit, inner, it, scrut_env, true, out);
                 }
             }
             PatView::ErrorResult { label, inner } => {
@@ -9372,14 +9564,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         Some(err_t) => Some(err_t),
                     };
                     if let Some(pt) = payload_ty {
-                        self.collect_wild_drop_targets(unit, inner, pt, true, out);
+                        self.collect_wild_drop_targets(unit, inner, pt, scrut_env, true, out);
                     }
                 }
             }
             PatView::AnonRecord(fields) => {
                 for (fi, (_, sp)) in fields.iter().enumerate() {
                     if let Some(ft) = self.project_field_term(scrut_ty, fi as u32) {
-                        self.collect_wild_drop_targets(unit, sp, ft, true, out);
+                        self.collect_wild_drop_targets(unit, sp, ft, scrut_env, true, out);
                     }
                 }
             }
@@ -9390,14 +9582,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     fn emit_wild_drop_cleanups(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
-        wild_list: &[(LlvmValId, LlvmValId, u32)],
+        wild_list: &[(
+            LlvmValId,
+            LlvmValId,
+            u32,
+            smallvec::SmallVec<[semantic_pool::RuntimeAtom; 4]>,
+        )],
     ) -> Result<(), EmitError> {
         let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
         let zero_i8 = self.sink.const_int(i8_ty, 0, false);
-        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
         let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
-        for &(flag_slot, val_slot, glue_idx) in wild_list {
-            let flg = self.sink.build_load(i8_ty, flag_slot, "wd_flg");
+        for (flag_slot, val_slot, glue_idx, env_atoms) in wild_list {
+            let flg = self.sink.build_load(i8_ty, *flag_slot, "wd_flg");
             let is_live = self
                 .sink
                 .build_icmp(LlvmCmpPred::Ne, flg, zero_i8, "wd_live");
@@ -9408,21 +9604,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             self.sink.build_cond_br(is_live, drop_bb, cont_bb);
 
             self.sink.position_at_end(drop_bb);
-            let root_opt = ctx.unit.drop_glues.get(glue_idx as usize).copied();
-            let sym = root_opt
-                .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
-                .ok_or_else(|| EmitError::MalformedUnit("missing drop glue root".into()))?;
-            let fid = if let Some(&f) = self.fn_cache.get(&sym) {
-                f
-            } else {
-                let f =
-                    self.sink
-                        .declare_external_fn(&sym, CallConv::FlurryFast, &[ptr_ty], void_ty);
-                self.fn_cache.insert(sym, f);
-                f
-            };
+            let fid = self.drop_callee(ctx.unit, *glue_idx)?;
+            let call_args = self.drop_call_args_with_atoms(ctx, *glue_idx, env_atoms, *val_slot)?;
             self.sink
-                .build_call(fid, &[val_slot], void_ty, "wild_drop_call");
+                .build_call(fid, &call_args, void_ty, "wild_drop_call");
             self.sink.build_br(cont_bb);
 
             self.sink.position_at_end(cont_bb);

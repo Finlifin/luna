@@ -3483,19 +3483,27 @@ impl<'a> UnitLowerer<'a> {
     fn register_pat_wild_drop_glues(
         &mut self,
         pat: body_ir::PatId,
-        scrut_ty: TermId,
+        scrut_tr: TypeRef,
         in_aggregate: bool,
     ) {
         if pat.is_none() || pat.index() >= self.unit.patterns.len() {
             return;
         }
+        let scrut_ty = scrut_tr.core;
         match self.unit.patterns.view(pat) {
             PatView::Wild => {
                 if in_aggregate
                     && !self.is_comptime_erased_type(scrut_ty)
                     && self.term_needs_drop_lower(scrut_ty)
                 {
-                    self.register_drop_glue(DropGlueRoot::new(scrut_ty, RuntimeEnvShapeId::EMPTY));
+                    let compact = self.compact_projected_type_ref(scrut_ty, scrut_tr.env);
+                    let drop_env_shape =
+                        if max_runtime_hole_index(&self.fcu.pool, compact.core, 0).is_some() {
+                            self.infer_env_shape_for_type(compact)
+                        } else {
+                            RuntimeEnvShapeId::EMPTY
+                        };
+                    self.register_drop_glue(DropGlueRoot::new(compact.core, drop_env_shape));
                 }
             }
             PatView::Binding { .. } => {
@@ -3504,12 +3512,12 @@ impl<'a> UnitLowerer<'a> {
             PatView::Observe { inner, .. }
             | PatView::Guard { pattern: inner, .. }
             | PatView::Remap { pattern: inner, .. } => {
-                self.register_pat_wild_drop_glues(inner, scrut_ty, in_aggregate);
+                self.register_pat_wild_drop_glues(inner, scrut_tr, in_aggregate);
             }
             PatView::Or(alts) => {
                 let alt_vec: SmallVec<[body_ir::PatId; 4]> = alts.iter().collect();
                 for a in alt_vec {
-                    self.register_pat_wild_drop_glues(a, scrut_ty, in_aggregate);
+                    self.register_pat_wild_drop_glues(a, scrut_tr, in_aggregate);
                 }
             }
             PatView::Variant {
@@ -3529,7 +3537,8 @@ impl<'a> UnitLowerer<'a> {
                 let sub_pats: SmallVec<[body_ir::PatId; 8]> = fields.iter().collect();
                 for (fi, sp) in sub_pats.into_iter().enumerate() {
                     if let Some(&ft) = field_terms.get(fi) {
-                        self.register_pat_wild_drop_glues(sp, ft, true);
+                        let ftr = self.compact_projected_type_ref(ft, scrut_tr.env);
+                        self.register_pat_wild_drop_glues(sp, ftr, true);
                     }
                 }
             }
@@ -3545,13 +3554,15 @@ impl<'a> UnitLowerer<'a> {
                     if let Some(ft) =
                         crate::llvm_emit::project_field_term_fcu(self.fcu, scrut_ty, fi as u32)
                     {
-                        self.register_pat_wild_drop_glues(sp, ft, true);
+                        let ftr = self.compact_projected_type_ref(ft, scrut_tr.env);
+                        self.register_pat_wild_drop_glues(sp, ftr, true);
                     }
                 }
             }
             PatView::OptionalPresent(inner) => {
                 if let TermData::Optional(it) = self.fcu.pool.view(scrut_ty) {
-                    self.register_pat_wild_drop_glues(inner, it, true);
+                    let itr = self.compact_projected_type_ref(it, scrut_tr.env);
+                    self.register_pat_wild_drop_glues(inner, itr, true);
                 }
             }
             PatView::ErrorResult { label, inner } => {
@@ -3567,7 +3578,8 @@ impl<'a> UnitLowerer<'a> {
                         Some(err_t) => Some(err_t),
                     };
                     if let Some(pt) = payload_ty {
-                        self.register_pat_wild_drop_glues(inner, pt, true);
+                        let ptr = self.compact_projected_type_ref(pt, scrut_tr.env);
+                        self.register_pat_wild_drop_glues(inner, ptr, true);
                     }
                 }
             }
@@ -3578,7 +3590,8 @@ impl<'a> UnitLowerer<'a> {
                     if let Some(ft) =
                         crate::llvm_emit::project_field_term_fcu(self.fcu, scrut_ty, fi as u32)
                     {
-                        self.register_pat_wild_drop_glues(sp, ft, true);
+                        let ftr = self.compact_projected_type_ref(ft, scrut_tr.env);
+                        self.register_pat_wild_drop_glues(sp, ftr, true);
                     }
                 }
             }
@@ -4862,6 +4875,7 @@ impl<'a> UnitLowerer<'a> {
                                 self.fcu.pool.view(v_ty.core)
                             ),
                             (TermData::Tuple(_), TermData::Tuple(_))
+                                | (TermData::NormalForm { .. }, TermData::NormalForm { .. })
                                 | (TermData::Closure { .. }, TermData::Closure { .. })
                                 | (TermData::Record(_), TermData::Record(_))
                         )
@@ -5069,7 +5083,7 @@ impl<'a> UnitLowerer<'a> {
                     let arm_moves = self.pat_moves_non_copy(arm.pattern);
                     if arm_moves {
                         any_arm_moves_non_copy = true;
-                        self.register_pat_wild_drop_glues(arm.pattern, scrutinee_core, false);
+                        self.register_pat_wild_drop_glues(arm.pattern, v_ty, false);
                     }
                     let g = self.lower_combined_guard(arm.pattern, arm.guard, span)?;
                     let b = self.lower_expr(arm.body)?;
@@ -7731,6 +7745,33 @@ impl<'a> UnitLowerer<'a> {
             } else {
                 ty
             };
+            // Issue 0159: If a `quote`-parameterized call returns a type carrying runtime holes
+            // (e.g. `Tuple<Box<..., a1>, Box<..., a2>>` or `!AllocErr Tuple<...>`) and `call_ty.env`
+            // is empty, derive the call-return `RuntimeEnvId` directly from `effective_env_args`.
+            let call_ty = if call_ty.env.is_empty()
+                && !effective_env_args.is_empty()
+                && max_runtime_hole_index(&self.fcu.pool, call_ty.core, 0).is_some()
+            {
+                let mut ret_atoms: SmallVec<[RuntimeAtom; 4]> =
+                    SmallVec::with_capacity(effective_env_args.len());
+                for &ea in &effective_env_args {
+                    let atom = match self.body.expr_view(ea) {
+                        ExprView::Local(loc) => RuntimeAtom::local(self.body.header.decl.0, loc.0),
+                        ExprView::AddressOf(inner) => match self.body.expr_view(inner) {
+                            ExprView::Local(loc) => {
+                                RuntimeAtom::local(self.body.header.decl.0, loc.0)
+                            }
+                            _ => RuntimeAtom::global(GlobalRuntimeId(0)),
+                        },
+                        _ => RuntimeAtom::global(GlobalRuntimeId(0)),
+                    };
+                    ret_atoms.push(atom);
+                }
+                let env_id = self.fcu.pool.intern_env(self.tid, &ret_atoms);
+                TypeRef::new(call_ty.core, env_id)
+            } else {
+                call_ty
+            };
             let callee_idx = self.register_callee(callee_key);
             let mut guard_prep: SmallVec<[IirId; 8]> = SmallVec::new();
             let mut final_args = args;
@@ -9026,7 +9067,7 @@ fn match_impl_subject_pattern(
     }
 }
 
-fn collect_runtime_hole_indices(
+pub(crate) fn collect_runtime_hole_indices(
     pool: &semantic_pool::SemanticPool,
     term: TermId,
     out: &mut SmallVec<[u16; 4]>,
@@ -9117,92 +9158,40 @@ fn collect_runtime_hole_indices(
             collect_runtime_hole_indices(pool, context, out, depth + 1);
             collect_runtime_hole_indices(pool, signature, out, depth + 1);
         }
+        TermData::RefinedTrait { base, args, .. } => {
+            collect_runtime_hole_indices(pool, base, out, depth + 1);
+            for a in args {
+                collect_runtime_hole_indices(pool, a, out, depth + 1);
+            }
+        }
+        TermData::ValOptional { ty, value } => {
+            collect_runtime_hole_indices(pool, ty, out, depth + 1);
+            if let Some(v) = value {
+                collect_runtime_hole_indices(pool, v, out, depth + 1);
+            }
+        }
+        TermData::ValError { ty, label, value } => {
+            collect_runtime_hole_indices(pool, ty, out, depth + 1);
+            if let Some(l) = label {
+                collect_runtime_hole_indices(pool, l, out, depth + 1);
+            }
+            collect_runtime_hole_indices(pool, value, out, depth + 1);
+        }
         _ => {}
     }
 }
 
+/// Issue 0159: Share the complete `collect_runtime_hole_indices` traversal (including
+/// `ValNominal`/`ValListConcat` inside `Tuple<...>` normal-form types and `Record`/`ValOptional`/
+/// `ValError`) so `DropGlueRoot.env_shape` and `subst_type_ref_concrete` never miss runtime holes.
 fn max_runtime_hole_index(
     pool: &semantic_pool::SemanticPool,
     term: TermId,
     depth: u32,
 ) -> Option<u16> {
-    if depth > 16 || term.is_preinterned() {
-        return None;
-    }
-    let mut best: Option<u16> = None;
-    let mut bump = |cand: Option<u16>| {
-        if let Some(c) = cand {
-            best = Some(best.map_or(c, |b| b.max(c)));
-        }
-    };
-    match pool.view(term) {
-        TermData::Hole {
-            index,
-            sort: Sort::Runtime,
-        } => Some(index),
-        TermData::Pointer(t)
-        | TermData::Optional(t)
-        | TermData::Lift(t)
-        | TermData::PureFunction(t)
-        | TermData::UnsafeFunction(t)
-        | TermData::ComptimeFunction(t)
-        | TermData::AbiFunction { inner: t, .. }
-        | TermData::NormalFormFunction { inner: t, .. } => {
-            max_runtime_hole_index(pool, t, depth + 1)
-        }
-        TermData::Nominal { args, .. }
-        | TermData::NormalForm { args, .. }
-        | TermData::TraitObject { args, .. }
-        | TermData::AssociatedType { args, .. }
-        | TermData::ComptimeCall { args, .. } => {
-            for a in args {
-                bump(max_runtime_hole_index(pool, a, depth + 1));
-            }
-            best
-        }
-        TermData::Tuple(ts) | TermData::ValTuple(ts) => {
-            for t in ts {
-                bump(max_runtime_hole_index(pool, t, depth + 1));
-            }
-            best
-        }
-        TermData::ErrorResult { errors, result } => {
-            for e in errors {
-                bump(max_runtime_hole_index(pool, e, depth + 1));
-            }
-            bump(max_runtime_hole_index(pool, result, depth + 1));
-            best
-        }
-        TermData::DeferredErrorResult { errors, result } => {
-            bump(max_runtime_hole_index(pool, errors, depth + 1));
-            bump(max_runtime_hole_index(pool, result, depth + 1));
-            best
-        }
-        TermData::Computation { result, .. } => max_runtime_hole_index(pool, result, depth + 1),
-        TermData::Function { params, result } => {
-            for p in params {
-                bump(max_runtime_hole_index(pool, p.ty, depth + 1));
-            }
-            bump(max_runtime_hole_index(pool, result, depth + 1));
-            best
-        }
-        TermData::Closure {
-            environment,
-            signature,
-        } => {
-            for c in environment {
-                bump(max_runtime_hole_index(pool, c, depth + 1));
-            }
-            bump(max_runtime_hole_index(pool, signature, depth + 1));
-            best
-        }
-        TermData::ContextualClosure { context, signature } => {
-            bump(max_runtime_hole_index(pool, context, depth + 1));
-            bump(max_runtime_hole_index(pool, signature, depth + 1));
-            best
-        }
-        _ => None,
-    }
+    let mut holes: SmallVec<[u16; 4]> = SmallVec::new();
+    collect_runtime_hole_indices(pool, term, &mut holes, depth);
+    holes.into_iter().max()
 }
 
 fn is_rvalue_temp_body_expr(body: BodyIrRef<'_>, expr: ExprId) -> bool {

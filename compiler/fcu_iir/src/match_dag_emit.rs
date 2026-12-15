@@ -508,6 +508,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     ctx.unit,
                     arm.pattern,
                     root_eff,
+                    &[],
                     false,
                     &mut targets,
                 );
