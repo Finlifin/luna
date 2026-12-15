@@ -303,12 +303,17 @@ fn finish_closure_result(
     Ok((body, result))
 }
 
-/// A symbolic type is usable as an optional only if the current type
-/// context proves its equality to an actual optional constructor. Keep
-/// the runtime substitution attached to the proven payload.
-fn optional_shape(elab: &UnitElab<'_, '_, '_>, ty: TypeRef) -> Option<(TypeRef, TypeRef)> {
+/// Resolve a structural view only through a proven equality, retaining
+/// the runtime substitution of the type that supplies the shape.
+fn proven_shape(
+    elab: &UnitElab<'_, '_, '_>,
+    ty: TypeRef,
+    accepts: impl Fn(TermId) -> bool,
+) -> Option<TypeRef> {
+    if accepts(ty.core) {
+        return Some(ty);
+    }
     match elab.pool().view(ty.core) {
-        TermData::Optional(inner) => return Some((ty, TypeRef::new(inner, ty.env))),
         TermData::Bound { .. }
         | TermData::Rigid { .. }
         | TermData::AssociatedType { .. }
@@ -322,17 +327,27 @@ fn optional_shape(elab: &UnitElab<'_, '_, '_>, ty: TypeRef) -> Option<(TypeRef, 
             continue;
         };
         for candidate in [*left, *right] {
-            if let TermData::Optional(inner) = elab.pool().view(candidate.core)
+            if accepts(candidate.core)
                 && elab
                     .ptc
                     .prove_type_eq(&mut world, ty, candidate, PtcBudget::default())
                     == QueryOutcome::Valid
             {
-                return Some((candidate, TypeRef::new(inner, candidate.env)));
+                return Some(candidate);
             }
         }
     }
     None
+}
+
+fn optional_shape(elab: &UnitElab<'_, '_, '_>, ty: TypeRef) -> Option<(TypeRef, TypeRef)> {
+    let shape = proven_shape(elab, ty, |core| {
+        matches!(elab.pool().view(core), TermData::Optional(_))
+    })?;
+    let TermData::Optional(inner) = elab.pool().view(shape.core) else {
+        return None;
+    };
+    Some((shape, TypeRef::new(inner, shape.env)))
 }
 
 fn finish_inferred_exits(
@@ -3562,30 +3577,48 @@ fn elaborate_expr_guarded(
         OwnedExprKind::TakeTagName(inner) => {
             let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
             let str_ty = TypeRef::from_closed(TermId::STR);
-            if let body_ir::ExprView::LitSym(sym) = elab.body.expr_view(v_e) {
-                return Ok((elab.body.emit_lit_str(sym, str_ty, range), str_ty));
+            if v_ty.core == TermId::NEVER {
+                return Ok((v_e, v_ty));
             }
-            if let body_ir::ExprView::Variant {
-                declaration, index, ..
-            } = elab.body.expr_view(v_e)
-                && let Ok(hdr) = elab.pt.ensure_nominal_header(declaration, exec).copied()
-            {
-                let variants = decode_nominal_variants(elab.pool(), hdr.variants);
-                if let Some(v) = variants.get(index as usize) {
-                    // Evaluate and discard the variant payload expression so side effects,
-                    // `Linear` consumption checks (E7409), and `Drop` glue execute (Issue 0045).
-                    let disc =
-                        elab.body
-                            .emit_discard(v_e, TypeRef::from_closed(TermId::VOID), range);
-                    let lit = elab.body.emit_lit_str(v.name, str_ty, range);
-                    return Ok((elab.body.emit_block(&[disc], lit, str_ty, range), str_ty));
+            let shape = proven_shape(elab, v_ty, |core| {
+                core == TermId::SYMBOL
+                    || matches!(elab.pool().view(core),
+                    TermData::Nominal { decl, .. } if elab.pt.fcu.decls.meta(decl)
+                        .is_some_and(|m| matches!(m.kind, DeclKind::Enum | DeclKind::SyntheticEnum)))
+            });
+            if shape.is_some_and(|ty| ty.core == TermId::SYMBOL) {
+                if let body_ir::ExprView::LitSym(sym) = elab.body.expr_view(v_e) {
+                    return Ok((elab.body.emit_lit_str(sym, str_ty, range), str_ty));
                 }
+                let e = elab.body.emit_unary_conv(
+                    body_ir::UnaryConvOp::PrimitiveConvert,
+                    v_e,
+                    str_ty,
+                    range,
+                );
+                return Ok((e, str_ty));
             }
-            if let TermData::Nominal { decl, .. } = elab.pool().view(v_ty.core)
+            if let Some(shape) = shape
+                && let TermData::Nominal { decl, .. } = elab.pool().view(shape.core)
                 && let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied()
-                && matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
             {
                 let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+                if let body_ir::ExprView::Variant {
+                    declaration, index, ..
+                } = elab.body.expr_view(v_e)
+                    && declaration == decl
+                {
+                    if let Some(v) = variants.get(index as usize) {
+                        // Evaluate and discard the variant payload expression so side effects,
+                        // `Linear` consumption checks (E7409), and `Drop` glue execute (Issue 0045).
+                        let disc =
+                            elab.body
+                                .emit_discard(v_e, TypeRef::from_closed(TermId::VOID), range);
+                        let lit = elab.body.emit_lit_str(v.name, str_ty, range);
+                        return Ok((elab.body.emit_block(&[disc], lit, str_ty, range), str_ty));
+                    }
+                }
+
                 if !variants.is_empty() {
                     let mut arms = SmallVec::<[body_ir::MatchArmRef; 8]>::new();
                     for (idx, v) in variants.iter().enumerate() {
@@ -3610,13 +3643,12 @@ fn elaborate_expr_guarded(
                     return Ok((e, str_ty));
                 }
             }
-            let e = elab.body.emit_unary_conv(
-                body_ir::UnaryConvOp::PrimitiveConvert,
-                v_e,
-                str_ty,
-                range,
-            );
-            Ok((e, str_ty))
+            let actual = elab.format_term(v_ty.core);
+            Err(ElabError::Failed(elab.emit_error(
+                span,
+                Some(2273),
+                format!("`'tag_name` requires an enum variant or Symbol, got `{actual}`"),
+            )))
         }
         OwnedExprKind::TakeAttribute(inner) => {
             let (v_e, _) = elaborate_expr(exec, elab, file, *inner, None)?;

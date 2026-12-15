@@ -1450,3 +1450,52 @@ pub fn main() -> i32 {
         assert_eq!(build_and_run_opt("collection_eq", src, opt), 0, "{opt:?}");
     }
 }
+
+#[test]
+fn issue_0326_tag_name_requires_a_proven_source_type() {
+    for (name, src) in [
+        ("integer", "fn name(x: i32) -> str { x'tag_name }"),
+        ("string", "fn name(x: str) -> str { x'tag_name }"),
+        (
+            "struct",
+            "struct Boxed { tag: Symbol, } fn name(x: Boxed) -> str { x'tag_name }",
+        ),
+        ("generic", "fn name(x: T) -> str where T { x'tag_name }"),
+    ] {
+        assert_check_rejects(&format!("tag_name_{name}"), src, &["E2273", "tag_name"]);
+    }
+}
+
+#[test]
+fn issue_0326_tag_name_preserves_names_and_evaluates_once() {
+    let src = r#"
+enum Status {
+    ready(i32),
+    closed,
+}
+const expected: str = .ready'tag_name;
+fn describe(x: Status) -> str { x'tag_name }
+fn classify(tag: Symbol) -> i32 {
+    tag match { .ready => 1, .closed => 2, .other => 3, _ => 4, }
+}
+fn next(count: *i32) -> Symbol {
+    count.* = count.* + 1;
+    .closed
+}
+fn main() -> i32 {
+    var count: i32 = 0;
+    let name = next(count.ref)'tag_name;
+    let sym: Symbol = .closed;
+    if sym != .closed or sym == .ready { return 15; };
+    if classify(sym) != 2 or classify(.other) != 3 or classify(.third) != 4 { return 16; };
+    if name != "closed" { return 11; };
+    if expected != "ready" { return 12; };
+    if describe(Status.ready(7)) != expected { return 13; };
+    if describe(Status.closed) != "closed" { return 14; };
+    count
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("tag_name", src, opt), 1);
+    }
+}
