@@ -503,6 +503,65 @@ pub unsafe fn validate_custom_framed(base: *u8, len: usize) -> ?usize {
     null
 }
 
+^attrs.compilation.inline_never
+fn count_chunk(times: *usize) {
+    times.* = times.* + 1usize;
+}
+
+^attrs.compilation.inline_never
+pub unsafe fn framed_with_counter(base: *u8, len: usize, times: *usize) -> ?usize
+where outcomes modify(times) and read(base'refcell(0usize..len))
+{
+    let mask = 0x8080808080808080u64'bitvec;
+    var i: usize = 0usize;
+    while i < len {
+        while len.wrapping_sub(i) >= 8usize {
+            count_chunk(times);
+            let word = base.read_padding(i, u64, .aligned = false);
+            break while (word'bitvec and mask) != 0u64'bitvec;
+            i = i.wrapping_add(8usize);
+        }
+        break while i >= len;
+        let b = base.read_padding(i, u8);
+        if b <= 0x7Fu8 {
+            i = i.wrapping_add(1usize);
+        } else {
+            if len.wrapping_sub(i) < 2usize { return i; }
+            let next = base.read_padding(i.wrapping_add(1usize), u8);
+            if next < 1u8 or next > 127u8 { return i; }
+            i = i.wrapping_add(2usize);
+        }
+    }
+    null
+}
+
+-- A full ASCII mask in the expression cannot justify skipping a lane
+-- whose bit is later cleared.
+^attrs.compilation.inline_never
+pub unsafe fn framed_with_partial_mask(base: *u8, len: usize) -> ?usize {
+    let mask = 0x8080808080808080u64'bitvec;
+    var i: usize = 0usize;
+    while i < len {
+        while len.wrapping_sub(i) >= 8usize {
+            let word = base.read_padding(i, u64, .aligned = false);
+            let high = word'bitvec and mask;
+            break while (high and 0x00FFFFFFFFFFFF00u64'bitvec) != 0u64'bitvec;
+            i = i.wrapping_add(8usize);
+        }
+        break while i >= len;
+        let b = base.read_padding(i, u8);
+        if b <= 0x7Fu8 {
+            i = i.wrapping_add(1usize);
+        } else {
+            if len.wrapping_sub(i) < 2usize { return i; }
+            let next = base.read_padding(i.wrapping_add(1usize), u8);
+            if next < 1u8 or next > 127u8 { return i; }
+            i = i.wrapping_add(2usize);
+        }
+    }
+    null
+}
+
 pub fn check_std_utf8(sl: Slice<u8>) -> !Utf8Err void {
     unsafe { validate_utf8_raw(sl.as_ptr(), sl.len()) }
 }
@@ -520,6 +579,14 @@ pub fn main() -> i32 {
 
     -- 2. Pure ASCII > 32 bytes (hits self-loop fast-skip across multiple 16-byte blocks)
     let ascii = "0123456789abcdef0123456789abcdef_tail_ok";
+    var times: usize = 0usize;
+    if (unsafe { framed_with_counter(ascii.ptr(), 32usize, times.ref) } match { null => false, _ => true }) {
+        return 50i32;
+    }
+    if times != 4usize { return 51i32; }
+    if (unsafe { framed_with_partial_mask(ascii.ptr(), 32usize) } match { null => false, _ => true }) {
+        return 52i32;
+    }
     let ascii_sl = unsafe { Slice<u8>.from_raw_parts(ascii.ptr().addr(), ascii.len()) };
     check_std_utf8(ascii_sl) match { _! => {}, error _ => return 3i32 };
     check_builtin_utf8(ascii_sl) match { _! => {}, error _ => return 4i32 };
@@ -689,6 +756,18 @@ fn mode2_bounded_history_utf8_and_custom_simd_ir_asm_native_and_fallback() {
             && custom_ir.contains("shufflevector")
             && custom_ir.contains("bha_simd_rewind"),
         "expected Mode 2 bounded-history SIMD validator in `validate_custom_framed`:\n{custom_ir}"
+    );
+
+    let with_counter = extract_fn_ir(&ir_o0, "framed_with_counter");
+    assert!(
+        !with_counter.contains("bha_simd_hdr") && !with_counter.contains("tt_hdr"),
+        "a skipped chunk would hide the counter update"
+    );
+
+    let partial = extract_fn_ir(&ir_o0, "framed_with_partial_mask");
+    assert!(
+        !partial.contains("bha_simd_hdr") && !partial.contains("tt_hdr"),
+        "the effective mask must constrain every skipped byte"
     );
 
     // 2. Real sysroot `builtin.text.validate_utf8` MUST lift to Proposal 0008 §3 3-table SIMD

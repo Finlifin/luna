@@ -261,7 +261,7 @@ pub unsafe fn validate_utf8_raw(base: *u8, len: usize) -> !Utf8Err void {
     let ascii_mask: BitVec<64> = 0x8080808080808080u64'bitvec;
     while i < len {
         -- Fast path: 8-byte ASCII chunk check via BitVec<64>
-        while i.wrapping_add(8usize) <= len {
+        while len.wrapping_sub(i) >= 8usize {
             let word = base.read_padding(i, u64, .aligned = false);
             break while (word'bitvec and ascii_mask) != 0u64'bitvec;
             i = i.wrapping_add(8usize);

@@ -135,6 +135,8 @@ enum EvalVal {
     },
     /// Symbolic remaining length `rem - delta`.
     RemMinus(i64),
+    /// Current unaligned word, intersected with a constant bit mask.
+    MaskedWord(u64),
     /// Symbolic byte read from buffer at `cursor + offset` (used in Mode 2 interval splitting).
     SymByte {
         offset: u8,
@@ -228,6 +230,13 @@ enum ByteFeed {
     SingleByte { b0: u8 },
     /// Mode 2: symbolic bytes `b_0..b_3` constrained by `constraints: [ByteSet; 4]`.
     Symbolic,
+    /// One inner-loop iteration, partitioned by word availability and
+    /// by the result of a single masked test against zero.
+    SkipWord {
+        full: bool,
+        zero: bool,
+        tested: Option<u64>,
+    },
 }
 
 /// Bounded pure `IirUnit` evaluator supporting both concrete 256-byte Mode 1 probes and
@@ -396,6 +405,7 @@ impl<'a> ScanIirEval<'a> {
                     EvalFlow::ReadAhead
                 }
             }
+            ByteFeed::SkipWord { .. } => EvalFlow::Bail,
             ByteFeed::Symbolic => {
                 if off >= 4 {
                     return EvalFlow::Bail;
@@ -611,6 +621,10 @@ impl<'a> ScanIirEval<'a> {
                     EvalFlow::Normal(EvalVal::Unit)
                 }
             }
+            IirInstView::CleanupScope { drops, .. } if !drops.is_empty() => {
+                self.had_side_effect = true;
+                EvalFlow::Event
+            }
             IirInstView::CleanupScope { body, .. } | IirInstView::UnsafeScope(body) => {
                 self.eval_inst(unit, body, locals, depth, is_root_unit)
             }
@@ -707,6 +721,18 @@ impl<'a> ScanIirEval<'a> {
                     other => return other,
                 };
                 match (lv, rv) {
+                    (
+                        EvalVal::MaskedWord(mask),
+                        EvalVal::Int {
+                            bits, width: 64, ..
+                        },
+                    )
+                    | (
+                        EvalVal::Int {
+                            bits, width: 64, ..
+                        },
+                        EvalVal::MaskedWord(mask),
+                    ) => EvalFlow::Normal(EvalVal::MaskedWord(mask & bits as u64)),
                     (
                         EvalVal::Int {
                             bits: a,
@@ -1066,8 +1092,15 @@ impl<'a> ScanIirEval<'a> {
                 self.eval_intrinsic(op_short, &args, ty)
             }
             IirInstView::CallDirect {
-                callee_idx, args, ..
+                callee_idx,
+                args,
+                env_args,
+                ..
             } => {
+                if !env_args.is_empty() {
+                    self.had_side_effect = true;
+                    return EvalFlow::Event;
+                }
                 if depth >= MAX_CALL_DEPTH {
                     return EvalFlow::Bail;
                 }
@@ -1144,6 +1177,20 @@ impl<'a> ScanIirEval<'a> {
                 }
                 _ => EvalFlow::Event,
             },
+            "read_unaligned" if matches!(self.feed, ByteFeed::SkipWord { .. }) => {
+                let [EvalVal::Addr { base_id, offset: 0 }] = args else {
+                    return EvalFlow::Bail;
+                };
+                if !matches!(self.feed, ByteFeed::SkipWord { full: true, .. })
+                    || *base_id != self.primary_base_id
+                    || self.int_width_signed(ret_ty) != Some((64, false))
+                    || self.observed_base_id.is_some()
+                {
+                    return EvalFlow::Bail;
+                }
+                self.observed_base_id = Some(*base_id);
+                EvalFlow::Normal(EvalVal::MaskedWord(u64::MAX))
+            }
             "raw_read" | "ptr_read" | "read_unaligned" => {
                 if !matches!(
                     self.fcu.pool.view(ret_ty),
@@ -1319,7 +1366,11 @@ impl<'a> ScanIirEval<'a> {
                 IntegerOp::Subtract | IntegerOp::WrappingSubtract,
                 EvalVal::RemMinus(d),
                 EvalVal::Int { bits, .. },
-            ) if bits <= 64 => EvalFlow::Normal(EvalVal::RemMinus(d.saturating_add(bits as i64))),
+            ) if bits <= 64 && d + bits as i64 <= 64 => {
+                let delta = d + bits as i64;
+                self.required_rem = self.required_rem.max(delta as u128);
+                EvalFlow::Normal(EvalVal::RemMinus(delta))
+            }
             (
                 _,
                 EvalVal::Int {
@@ -1385,6 +1436,7 @@ impl<'a> ScanIirEval<'a> {
                     {
                         EvalFlow::Normal(v)
                     }
+                    EvalVal::MaskedWord(_) if dst_w == 64 && !dst_s => EvalFlow::Normal(v),
                     // SymBits represents an unsigned concatenation. A symbolic signed
                     // cast needs a sign-bit split, so keep that path scalar.
                     EvalVal::SymByte { offset } if !dst_s && dst_w >= 8 => {
@@ -1474,6 +1526,22 @@ impl<'a> ScanIirEval<'a> {
     /// Prove a comparison for every remaining length at or above a threshold.
     /// The caller must discharge this threshold against the consumed prefix.
     fn compare_remaining(&mut self, op: ScalarCmpOp, delta: i64, rhs: u128) -> EvalFlow {
+        if let ByteFeed::SkipWord { full, .. } = self.feed {
+            let (lo, hi) = if full {
+                (8, mask_width(u128::MAX, self.fcu.target_pointer_bits))
+            } else {
+                (0, 7)
+            };
+            return if delta != 0 {
+                EvalFlow::Bail
+            } else if cmp_definitely_true(op, lo, hi, rhs) {
+                bool_flow(true)
+            } else if cmp_definitely_false(op, lo, hi, rhs) {
+                bool_flow(false)
+            } else {
+                EvalFlow::Bail
+            };
+        }
         let strict = !matches!(op, ScalarCmpOp::Ge | ScalarCmpOp::Lt);
         let Some(bound) = rhs
             .checked_add(delta as u128)
@@ -1517,6 +1585,30 @@ impl<'a> ScanIirEval<'a> {
 
     fn eval_scalar_cmp(&mut self, op: ScalarCmpOp, lv: EvalVal, rv: EvalVal) -> EvalFlow {
         match (lv, rv) {
+            (
+                EvalVal::MaskedWord(mask),
+                EvalVal::Int {
+                    bits: 0, width: 64, ..
+                },
+            )
+            | (
+                EvalVal::Int {
+                    bits: 0, width: 64, ..
+                },
+                EvalVal::MaskedWord(mask),
+            ) => {
+                let ByteFeed::SkipWord { zero, tested, .. } = &mut self.feed else {
+                    return EvalFlow::Bail;
+                };
+                if tested.replace(mask).is_some() {
+                    return EvalFlow::Bail;
+                }
+                match op {
+                    ScalarCmpOp::Eq => bool_flow(*zero),
+                    ScalarCmpOp::Ne => bool_flow(!*zero),
+                    _ => EvalFlow::Bail,
+                }
+            }
             (EvalVal::RemMinus(d), EvalVal::Int { bits, .. }) => {
                 self.compare_remaining(op, d, bits)
             }
@@ -2680,116 +2772,89 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             Some(IirInstView::Discard(e)) => e,
             _ => stmt_id,
         };
-        let Some(IirInstView::Loop { body, .. }) = unit.inst_view(inner) else {
+        let Some(IirInstView::Loop { label, body }) = unit.inst_view(inner) else {
             return false;
         };
-        let CursorKind::Index {
-            cursor: cursor_local,
-            ..
-        } = cursor
-        else {
-            return false;
-        };
-        // Only allow pure ASCII (`00..7F`) skip verification via the exact bit-7 mask pattern
-        // or pure inner byte loop without writes/calls.
-        if self_loop_set != ByteSet::range(0x00, 0x7F) {
+        if !matches!(
+            cursor,
+            CursorKind::Index {
+                base: BufferBase::PtrLocal(_),
+                ..
+            }
+        ) {
             return false;
         }
-        // Scan every instruction inside the inner loop body:
-        // - Must NOT write memory or call impure/external functions
-        // - Must ONLY assign `cursor_local`
-        // - Must contain a `BitEq` / `And` with the exact 64-bit high-bit mask `0x8080808080808080`
-        let mut stack = vec![body];
-        let mut seen_high_bit_mask = false;
-        let mut visited = 0usize;
-        while let Some(nid) = stack.pop() {
-            visited += 1;
-            if visited > 128 {
+        let (cursor_local, primary_base_id, mut init, _) = self.build_probe_env(unit, cursor);
+        // Partition all inputs into a short tail and the two possible outcomes
+        // of testing the current word. No concrete word or length is sampled.
+        for (full, zero) in [(false, false), (true, false), (true, true)] {
+            let mut eval = ScanIirEval {
+                fcu: self.fcu,
+                all_units: ctx.all_units,
+                unit_by_key: ctx.unit_by_key,
+                loop_label: label,
+                cursor_local,
+                primary_base_id,
+                feed: ByteFeed::SkipWord {
+                    full,
+                    zero,
+                    tested: None,
+                },
+                steps_left: MAX_PROBE_STEPS,
+                cursor_offset: 0,
+                cursor_assigned: false,
+                mutated_other_local: false,
+                had_side_effect: false,
+                required_rem: 1,
+                index_is_zero: false,
+                tested_zero: false,
+                observed_base_id: None,
+                max_read_offset: None,
+                sym_domains: [ByteSet::full(); 4],
+                pending_splits: None,
+            };
+            if !full {
+                // Recover invariant literal masks from immutable lets without
+                // treating prior pointer loads or calls as constants.
+                let mut opaque = vec![EvalVal::Opaque; unit.locals.len()];
+                for (&local, &def) in &ctx.immutable_locals.pure_defs {
+                    if matches!(init[local.index()], EvalVal::Opaque)
+                        && let EvalFlow::Normal(v @ EvalVal::Int { width: 64, .. }) =
+                            eval.eval_inst(unit, def, &mut opaque, 0, false)
+                    {
+                        init[local.index()] = v;
+                    }
+                }
+            }
+            let flow = eval.eval_inst(unit, body, &mut init.clone(), 0, true);
+            if eval.had_side_effect
+                || eval.mutated_other_local
+                || eval.tested_zero
+                || eval.required_rem > if full { 8 } else { 1 }
+            {
                 return false;
             }
-            let Some(v) = unit.inst_view(nid) else {
-                return false;
-            };
-            match v {
-                IirInstView::WritePtr { .. }
-                | IirInstView::BitWritePtr { .. }
-                | IirInstView::AssignPlace { .. }
-                | IirInstView::BitAssign { .. }
-                | IirInstView::BitUpdate { .. }
-                | IirInstView::CallIndirect { .. }
-                | IirInstView::EffectRequest { .. }
-                | IirInstView::Return(_) => return false,
-                IirInstView::AssignLocal { root, value } => {
-                    if root != cursor_local {
-                        return false;
-                    }
-                    stack.push(value);
-                }
-                IirInstView::LitU64(0x8080_8080_8080_8080) => {
-                    seen_high_bit_mask = true;
-                }
-                IirInstView::LitConstTerm(t) => {
-                    if let TermData::ValBitVec(bv) = self.fcu.pool.view(t)
-                        && bv.width == 64
-                        && bv.words.first().copied() == Some(0x8080_8080)
-                        && bv.words.get(1).copied() == Some(0x8080_8080)
-                    {
-                        seen_high_bit_mask = true;
-                    }
-                }
-                IirInstView::Local(loc) => {
-                    if let Some(&def_id) = ctx.immutable_locals.pure_defs.get(&loc) {
-                        stack.push(def_id);
-                    }
-                }
-                IirInstView::Block { stmts, result } => {
-                    stack.extend(stmts);
-                    if result.is_some() {
-                        stack.push(result);
-                    }
-                }
-                IirInstView::CleanupScope { body: b, .. } | IirInstView::UnsafeScope(b) => {
-                    stack.push(b);
-                }
-                IirInstView::Discard(e)
-                | IirInstView::Not(e)
-                | IirInstView::UnaryConv { operand: e, .. }
-                | IirInstView::Let { value: e, .. } => stack.push(e),
-                IirInstView::If {
-                    cond,
-                    then_br,
-                    else_br,
-                } => {
-                    stack.push(cond);
-                    stack.push(then_br);
-                    if else_br.is_some() {
-                        stack.push(else_br);
-                    }
-                }
-                IirInstView::And(l, r)
-                | IirInstView::Or(l, r)
-                | IirInstView::BitEq(l, r)
-                | IirInstView::ScalarCmp {
-                    left: l, right: r, ..
-                }
-                | IirInstView::IntBinary {
-                    left: l, right: r, ..
-                } => {
-                    stack.push(l);
-                    stack.push(r);
-                }
-                IirInstView::CallDirect { args, .. } => {
-                    stack.extend(args);
-                }
-                IirInstView::Unit
-                | IirInstView::Break(_)
-                | IirInstView::LitU64(_)
-                | IirInstView::LitI64(_)
-                | IirInstView::LitBool(_) => {}
+            match flow {
+                EvalFlow::BreakLoop if !eval.cursor_assigned => continue,
+                EvalFlow::Normal(_) | EvalFlow::ContinueLoop
+                    if full && zero && eval.cursor_assigned && eval.cursor_offset == 8 => {}
                 _ => return false,
             }
+            let ByteFeed::SkipWord {
+                tested: Some(mask), ..
+            } = eval.feed
+            else {
+                return false;
+            };
+            // Every lane admitted by the actual mask must be a DFA self-loop.
+            // This implication is independent of the byte order of the word.
+            for lane in mask.to_ne_bytes() {
+                if (0..=u8::MAX).any(|b| b & lane == 0 && !self_loop_set.contains(b)) {
+                    return false;
+                }
+            }
         }
-        seen_high_bit_mask
+        true
     }
 
     fn build_probe_env(
@@ -2938,7 +3003,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     ) -> Option<ParsedByteLoop> {
         let unit = ctx.unit;
         let unwrapped = match unit.inst_view(body)? {
-            IirInstView::CleanupScope { body: b, .. } | IirInstView::UnsafeScope(b) => b,
+            IirInstView::CleanupScope { body: b, drops, .. } if drops.is_empty() => b,
+            IirInstView::UnsafeScope(b) => b,
             _ => body,
         };
         let (guard_cond, mut body_stmts, body_tail) = match unit.inst_view(unwrapped)? {
@@ -3071,9 +3137,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     false
                 }
             }
-            Some(IirInstView::CleanupScope { body, .. }) | Some(IirInstView::UnsafeScope(body)) => {
+            Some(IirInstView::CleanupScope { body, drops, .. }) if drops.is_empty() => {
                 self.is_direct_break(unit, body, label)
             }
+            Some(IirInstView::UnsafeScope(body)) => self.is_direct_break(unit, body, label),
             _ => false,
         }
     }
