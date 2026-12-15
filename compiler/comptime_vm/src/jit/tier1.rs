@@ -4,7 +4,7 @@
 //! Compiles an entire fixed-32-bit `ComptimeBc` function into native `x86_64` code with:
 //! - Direct native relative jumps (`jmp` / `jcc`) for all intra-function control flow.
 //! - Per-PC `pc_offsets` table enabling instant loop back-edge OSR and post-fallback re-entry.
-//! - Inline 57-bit signed (`IMM_I64_SMALL`) & unsigned (`IMM_U64_SMALL`/`IMM_USIZE_SMALL`)
+//! - Inline 57-bit signed (`IMM_I64_SMALL`/`IMM_ISIZE_SMALL`) & unsigned (`IMM_U64_SMALL`/`IMM_USIZE_SMALL`)
 //!   integer fast paths with hardware `JO`/`JC` overflow exits to Tier 1.
 //! - Inline `RotatedF64` + `IMM_F64` SSE2 scalar `f64` arithmetic & comparisons.
 //! - Exact inline `VmBudget` step countdown and hotness profiling on every `JMP_BACK`/`SAFEPOINT`.
@@ -159,8 +159,24 @@ pub(crate) fn decode_slot_index(bc: &ComptimeBc, word: u32) -> usize {
 }
 
 #[inline]
-pub(crate) fn is_signed_small_domain(dom: IntDomain) -> bool {
-    matches!(dom, IntDomain::I64 | IntDomain::Isize | IntDomain::BigInt)
+pub(crate) fn signed_small_tag(dom: IntDomain) -> Option<u64> {
+    match dom {
+        IntDomain::I64 | IntDomain::BigInt => Some(layout::IMM_I64_SMALL_TAG),
+        IntDomain::Isize => Some(layout::IMM_ISIZE_SMALL_TAG),
+        _ => None,
+    }
+}
+
+/// The tagged 57-bit result fits a 64-bit target. On narrower targets
+/// resume at the same instruction for checked target-width arithmetic.
+/// Only executed pointer-sized operations create a target dependency.
+fn guard_pointer_width(asm: &mut Assembler, dom: Option<IntDomain>, slow: Label) {
+    if matches!(dom, Some(IntDomain::Usize | IntDomain::Isize)) {
+        asm.movzx_rm8(GpReg::Rax, GpReg::R12, JitRuntimeCtx::OFF_POINTER_BITS);
+        asm.cmp_ri32(GpReg::Rax, 64);
+        asm.jcc(Cond::Ne, slow);
+        asm.mov_mi32(GpReg::R12, JitRuntimeCtx::OFF_USED_POINTER_WIDTH, 1);
+    }
 }
 
 #[inline]
@@ -413,24 +429,25 @@ pub(crate) fn emit_baseline_inst(
         // ── Integer Arithmetic (57-bit signed & unsigned fast paths) ────────
         bc_op::INT_ADD | bc_op::INT_SUB | bc_op::INT_MUL | bc_op::INT_DIV | bc_op::INT_REM => {
             let dom = IntDomain::inline_domain(decode_sub(word));
-            if dom.is_some_and(is_signed_small_domain) {
+            if let Some(tag) = dom.and_then(signed_small_tag) {
                 let slow_lbl = asm.new_label();
                 let done_lbl = asm.new_label();
+                guard_pointer_width(asm, dom, slow_lbl);
                 asm.mov_rm64(GpReg::Rax, GpReg::R13, reg_disp(src1));
                 asm.mov_rm64(GpReg::Rcx, GpReg::R13, reg_disp(src2));
 
-                // Guard both operands are `IMM_I64_SMALL` (`low7 == 0x01`).
+                // Guard both operands against the domain tag.
                 asm.mov_rr(GpReg::Rdx, GpReg::Rax);
-                asm.xor_ri32(GpReg::Rdx, layout::IMM_I64_SMALL_TAG as i32);
+                asm.xor_ri32(GpReg::Rdx, tag as i32);
                 asm.mov_rr(GpReg::Rsi, GpReg::Rcx);
-                asm.xor_ri32(GpReg::Rsi, layout::IMM_I64_SMALL_TAG as i32);
+                asm.xor_ri32(GpReg::Rsi, tag as i32);
                 asm.or_rr(GpReg::Rdx, GpReg::Rsi);
                 asm.test_ri32(GpReg::Rdx, layout::IMM_LOW7_MASK as i32);
                 asm.jcc(Cond::Ne, slow_lbl);
 
                 match op {
                     bc_op::INT_ADD => {
-                        asm.sub_ri32(GpReg::Rax, 1);
+                        asm.sub_ri32(GpReg::Rax, tag as i32);
                         asm.add_rr(GpReg::Rax, GpReg::Rcx);
                         asm.jcc(Cond::O, slow_lbl);
                         asm.mov_mr64(GpReg::R13, reg_disp(dst), GpReg::Rax);
@@ -438,15 +455,15 @@ pub(crate) fn emit_baseline_inst(
                     bc_op::INT_SUB => {
                         asm.sub_rr(GpReg::Rax, GpReg::Rcx);
                         asm.jcc(Cond::O, slow_lbl);
-                        asm.or_ri32(GpReg::Rax, 1);
+                        asm.or_ri32(GpReg::Rax, tag as i32);
                         asm.mov_mr64(GpReg::R13, reg_disp(dst), GpReg::Rax);
                     }
                     bc_op::INT_MUL => {
                         asm.sar_ri8(GpReg::Rax, 7);
-                        asm.sub_ri32(GpReg::Rcx, 1);
+                        asm.sub_ri32(GpReg::Rcx, tag as i32);
                         asm.imul_rr(GpReg::Rax, GpReg::Rcx);
                         asm.jcc(Cond::O, slow_lbl);
-                        asm.or_ri32(GpReg::Rax, 1);
+                        asm.or_ri32(GpReg::Rax, tag as i32);
                         asm.mov_mr64(GpReg::R13, reg_disp(dst), GpReg::Rax);
                     }
                     bc_op::INT_DIV => {
@@ -459,7 +476,7 @@ pub(crate) fn emit_baseline_inst(
                         asm.cqo();
                         asm.idiv_r(GpReg::Rcx);
                         asm.shl_ri8(GpReg::Rax, 7);
-                        asm.or_ri32(GpReg::Rax, 1);
+                        asm.or_ri32(GpReg::Rax, tag as i32);
                         asm.mov_mr64(GpReg::R13, reg_disp(dst), GpReg::Rax);
                     }
                     bc_op::INT_REM => {
@@ -471,13 +488,13 @@ pub(crate) fn emit_baseline_inst(
                         let rem_done = asm.new_label();
                         asm.cmp_ri32(GpReg::Rcx, -1);
                         asm.jcc(Cond::Ne, not_neg1);
-                        asm.mov_ri64(GpReg::Rdx, layout::IMM_I64_SMALL_TAG);
+                        asm.mov_ri64(GpReg::Rdx, tag);
                         asm.jmp(rem_done);
                         asm.bind(not_neg1);
                         asm.cqo();
                         asm.idiv_r(GpReg::Rcx);
                         asm.shl_ri8(GpReg::Rdx, 7);
-                        asm.or_ri32(GpReg::Rdx, 1);
+                        asm.or_ri32(GpReg::Rdx, tag as i32);
                         asm.bind(rem_done);
                         asm.mov_mr64(GpReg::R13, reg_disp(dst), GpReg::Rdx);
                     }
@@ -493,6 +510,7 @@ pub(crate) fn emit_baseline_inst(
             {
                 let slow_lbl = asm.new_label();
                 let done_lbl = asm.new_label();
+                guard_pointer_width(asm, dom, slow_lbl);
                 asm.mov_rm64(GpReg::Rax, GpReg::R13, reg_disp(src1));
                 asm.mov_rm64(GpReg::Rcx, GpReg::R13, reg_disp(src2));
 
@@ -537,18 +555,19 @@ pub(crate) fn emit_baseline_inst(
 
         bc_op::INT_NEG => {
             let dom = IntDomain::inline_domain(decode_sub(word));
-            if dom.is_some_and(is_signed_small_domain) {
+            if let Some(tag) = dom.and_then(signed_small_tag) {
                 let slow_lbl = asm.new_label();
                 let done_lbl = asm.new_label();
+                guard_pointer_width(asm, dom, slow_lbl);
                 asm.mov_rm64(GpReg::Rax, GpReg::R13, reg_disp(src1));
                 asm.mov_rr(GpReg::Rcx, GpReg::Rax);
                 asm.and_ri32(GpReg::Rcx, layout::IMM_LOW7_MASK as i32);
-                asm.cmp_ri32(GpReg::Rcx, layout::IMM_I64_SMALL_TAG as i32);
+                asm.cmp_ri32(GpReg::Rcx, tag as i32);
                 asm.jcc(Cond::Ne, slow_lbl);
-                asm.sub_ri32(GpReg::Rax, 1);
+                asm.sub_ri32(GpReg::Rax, tag as i32);
                 asm.neg_r(GpReg::Rax);
                 asm.jcc(Cond::O, slow_lbl);
-                asm.or_ri32(GpReg::Rax, 1);
+                asm.or_ri32(GpReg::Rax, tag as i32);
                 asm.mov_mr64(GpReg::R13, reg_disp(dst), GpReg::Rax);
                 asm.jmp(done_lbl);
 

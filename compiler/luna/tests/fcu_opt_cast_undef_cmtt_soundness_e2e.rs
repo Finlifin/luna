@@ -858,3 +858,51 @@ fn main() -> i32 {
         0
     );
 }
+
+#[test]
+fn hot_pointer_arithmetic_checks_the_compilation_target() {
+    let dir = temp_case_dir("hot_pointer_arithmetic");
+    let path = dir.join("main.fl");
+    fs::write(
+        &path,
+        r#"
+pure comptime fn advance() -> usize {
+    var n = 4294967000usize;
+    var i = 0i64;
+    while i < 512i64 {
+        n = n + 1usize;
+        i = i + 1i64;
+    }
+    n
+}
+const END: usize = advance();
+fn main() -> i32 { END.as(i32) }
+"#,
+    )
+    .unwrap();
+    for (triple, overflow) in [
+        ("x86_64-unknown-linux-gnu", false),
+        ("wasm32-unknown-unknown", true),
+    ] {
+        let target = fcu::FcuTargetSpec::from_triple(triple);
+        let report = luna::fcu_driver::check_path_fcu_for_target(
+            &path,
+            &sysroot_dir(),
+            shared_cache_dir(),
+            2,
+            Some(&target),
+        )
+        .unwrap();
+        let diagnostics = report.diagnostics.join("\n");
+        if overflow {
+            assert!(
+                report.error_count > 0
+                    && diagnostics.contains("E2503")
+                    && diagnostics.contains("integer overflow"),
+                "{diagnostics}"
+            );
+        } else {
+            assert_eq!(report.error_count, 0, "{diagnostics}");
+        }
+    }
+}

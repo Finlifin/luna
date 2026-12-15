@@ -173,10 +173,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             box_f64_fn: helper_box_f64_arena,
             allow_tier_up: u8::from(allow_tier_up),
             allow_osr_loops: u8::from(allow_osr_loops),
-            _pad: [0; 6],
+            pointer_bits: self.host.target_data().pointer_bits() as u8,
+            _pad: 0,
+            used_pointer_width: 0,
         };
 
         let exit = native.invoke(&mut ctx, regs, pc);
+        self.target_sensitive |= ctx.used_pointer_width != 0;
 
         // Synchronize exact spent steps and local slot mutations back to VM state.
         let after_steps = ctx.steps_remaining.max(0) as u64;

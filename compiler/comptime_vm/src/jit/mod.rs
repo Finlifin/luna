@@ -171,7 +171,10 @@ pub struct JitRuntimeCtx {
     pub box_f64_fn: unsafe extern "sysv64" fn(*mut c_void, u64) -> u64,
     pub allow_tier_up: u8,
     pub allow_osr_loops: u8,
-    pub _pad: [u8; 6],
+    // Native artifacts are shared across invocations, including target changes.
+    pub pointer_bits: u8,
+    pub _pad: u8,
+    pub used_pointer_width: u32,
 }
 
 impl JitRuntimeCtx {
@@ -196,6 +199,9 @@ impl JitRuntimeCtx {
     pub const OFF_ALLOW_TIER_UP: i32 = std::mem::offset_of!(Self, allow_tier_up) as i32;
 
     pub const OFF_ALLOW_OSR_LOOPS: i32 = std::mem::offset_of!(Self, allow_osr_loops) as i32;
+
+    pub const OFF_POINTER_BITS: i32 = std::mem::offset_of!(Self, pointer_bits) as i32;
+    pub const OFF_USED_POINTER_WIDTH: i32 = std::mem::offset_of!(Self, used_pointer_width) as i32;
 }
 
 /// SysV64 entry signature for both Baseline (Stage 2A) and Loop-OSR (Stage 2B) native functions.
