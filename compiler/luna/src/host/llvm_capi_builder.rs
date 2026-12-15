@@ -2053,6 +2053,32 @@ mod imp {
         },
     }
 
+    /// Storage layout shared by the scalar IEEE operations. The positive
+    /// infinity bit pattern is also the exponent mask.
+    #[derive(Clone, Copy)]
+    struct IeeeLayout {
+        width: u32,
+        infinity: u64,
+        fraction: u64,
+    }
+
+    impl IeeeLayout {
+        fn from_kind(kind: c_int) -> Option<Self> {
+            let (width, infinity, fraction) = match kind {
+                LLVM_HALF_TYPE_KIND => (16, 0x7C00, 0x03FF),
+                LLVM_BFLOAT_TYPE_KIND => (16, 0x7F80, 0x007F),
+                LLVM_FLOAT_TYPE_KIND => (32, 0x7F80_0000, 0x007F_FFFF),
+                LLVM_DOUBLE_TYPE_KIND => (64, 0x7FF0_0000_0000_0000, 0x000F_FFFF_FFFF_FFFF),
+                _ => return None,
+            };
+            Some(Self {
+                width,
+                infinity,
+                fraction,
+            })
+        }
+    }
+
     struct ActiveModule {
         little_endian: Option<bool>,
         debug: Option<dwarf::Session>,
@@ -2068,6 +2094,70 @@ mod imp {
     }
 
     impl ActiveModule {
+        /// Avoid the incorrect masked select produced by some x86 LLVM backends
+        /// for `llvm.minimumnum` and `llvm.maximumnum` at -O0. Signed integer
+        /// order on the transformed bits orders -0 below +0 even without FP flags.
+        fn number_extremum(
+            &self,
+            a: LLVMValueRef,
+            b: LLVMValueRef,
+            minimum: bool,
+            name: *const c_char,
+        ) -> Option<LLVMValueRef> {
+            let sym = &self.engine.sym;
+            let builder = self.builder;
+            unsafe {
+                let ft = (sym.type_of)(a);
+                let fmt = IeeeLayout::from_kind((sym.get_type_kind)(ft))?;
+                if ft != (sym.type_of)(b) {
+                    return None;
+                }
+                let it = (sym.int_type_in_context)(self.context, fmt.width);
+                let constant = |n| (sym.const_int)(it, n, 0);
+                let magnitude = constant(fmt.infinity | fmt.fraction);
+                let decode = |v| {
+                    let raw = (sym.build_bit_cast)(builder, v, it, c"fp.bits".as_ptr());
+                    let abs = (sym.build_and)(builder, raw, magnitude, c"fp.abs".as_ptr());
+                    let nan = (sym.build_icmp)(
+                        builder,
+                        LLVM_INT_UGT,
+                        abs,
+                        constant(fmt.infinity),
+                        c"fp.nan".as_ptr(),
+                    );
+                    // Reverse magnitude order for negatives while retaining their sign.
+                    let neg = (sym.build_icmp)(
+                        builder,
+                        LLVM_INT_SLT,
+                        raw,
+                        constant(0),
+                        c"fp.neg".as_ptr(),
+                    );
+                    let flip = (sym.build_select)(
+                        builder,
+                        neg,
+                        magnitude,
+                        constant(0),
+                        c"fp.flip".as_ptr(),
+                    );
+                    let key = (sym.build_xor)(builder, raw, flip, c"fp.key".as_ptr());
+                    (raw, key, nan)
+                };
+                let (x, kx, nx) = decode(a);
+                let (y, ky, ny) = decode(b);
+                let pred = if minimum { LLVM_INT_SLT } else { LLVM_INT_SGT };
+                let first = (sym.build_icmp)(builder, pred, kx, ky, c"fp.first".as_ptr());
+                let ordered = (sym.build_select)(builder, first, x, y, c"fp.ordered".as_ptr());
+                let quiet_nan = constant(fmt.infinity | ((fmt.fraction + 1) >> 1));
+                let when_nan = (sym.build_select)(builder, ny, quiet_nan, y, c"fp.xnan".as_ptr());
+                let when_number =
+                    (sym.build_select)(builder, ny, x, ordered, c"fp.number".as_ptr());
+                let bits =
+                    (sym.build_select)(builder, nx, when_nan, when_number, c"fp.extremum".as_ptr());
+                Some((sym.build_bit_cast)(builder, bits, ft, name))
+            }
+        }
+
         /// Always hoist fixed-size `alloca` instructions to the start of the active
         /// function's entry basic block using `entry_builder` so loops never execute
         /// dynamic stack allocations (`sub %rsp`) and LLVM `mem2reg`/`SROA` can promote
@@ -6512,7 +6602,24 @@ mod imp {
                     let r = call_llvm_intr("llvm.fma", &mut ov, &mut ca, false);
                     return self.push_val(r);
                 }
-                "copysign" | "pow" | "minimum" | "maximum" | "minimumnum" | "maximumnum" => {
+                "minimumnum" | "maximumnum" => {
+                    if let [a, b] = vals.as_slice()
+                        && let Some(active) = self.active.as_ref()
+                        && let Some(r) = active.number_extremum(
+                            *a,
+                            *b,
+                            op_short == "minimumnum",
+                            c_name.as_ptr(),
+                        )
+                    {
+                        return self.push_val(r);
+                    }
+                    self.record_error(format!(
+                        "{op_short} requires two matching floating operands"
+                    ));
+                    return self.const_undef(ret_ty);
+                }
+                "copysign" | "pow" | "minimum" | "maximum" => {
                     let ft = unsafe { (sym.type_of)(vals[0]) };
                     let intr = format!("llvm.{op_short}");
                     let mut ov = [ft];
@@ -6568,13 +6675,12 @@ mod imp {
                 "isnormal" | "issubnormal" => {
                     let ft = unsafe { (sym.type_of)(vals[0]) };
                     let fk = unsafe { (sym.get_type_kind)(ft) };
-                    let i16_ty = unsafe { (sym.int_type_in_context)(ctx, 16) };
-                    let (ity, exp_mask, mant_mask): (LLVMTypeRef, u64, u64) = match fk {
-                        LLVM_HALF_TYPE_KIND => (i16_ty, 0x7C00, 0x03FF),
-                        LLVM_BFLOAT_TYPE_KIND => (i16_ty, 0x7F80, 0x007F),
-                        LLVM_FLOAT_TYPE_KIND => (i32_ty, 0x7F80_0000, 0x007F_FFFF),
-                        _ => (i64_ty, 0x7FF0_0000_0000_0000, 0x000F_FFFF_FFFF_FFFF),
+                    let Some(fmt) = IeeeLayout::from_kind(fk) else {
+                        self.record_error(format!("{op_short} requires a floating operand"));
+                        return self.const_undef(ret_ty);
                     };
+                    let ity = unsafe { (sym.int_type_in_context)(ctx, fmt.width) };
+                    let (exp_mask, mant_mask) = (fmt.infinity, fmt.fraction);
                     let bits =
                         unsafe { (sym.build_bit_cast)(builder, vals[0], ity, c"fp_bits".as_ptr()) };
                     let zero = unsafe { (sym.const_int)(ity, 0, 0) };

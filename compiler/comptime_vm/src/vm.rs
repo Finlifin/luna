@@ -5290,15 +5290,23 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 };
                 make_float(self, r)
             }
-            "minimumnum" => {
+            "minimumnum" | "maximumnum" => {
                 let a = read_f64(self, 0)?;
                 let b = read_f64(self, 1)?;
-                make_float(self, a.min(b))
-            }
-            "maximumnum" => {
-                let a = read_f64(self, 0)?;
-                let b = read_f64(self, 1)?;
-                make_float(self, a.max(b))
+                let value = match (a.is_nan(), b.is_nan()) {
+                    (true, true) => f64::NAN,
+                    (true, false) => b,
+                    (false, true) => a,
+                    (false, false) => {
+                        // IEEE number extrema order -0 below +0 in either operand order.
+                        if a.total_cmp(&b).is_lt() == (op == "minimumnum") {
+                            a
+                        } else {
+                            b
+                        }
+                    }
+                };
+                make_float(self, value)
             }
             "isnan" => {
                 let x = read_f64(self, 0)?;

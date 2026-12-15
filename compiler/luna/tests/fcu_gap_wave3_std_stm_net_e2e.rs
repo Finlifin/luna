@@ -551,6 +551,54 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn builtin_math_number_extrema_preserve_order_zeros_and_nans() {
+    let tmp = TempCaseDir::new("math_extrema");
+    let src = r#"
+use std.sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64};
+
+static A: AtomicU64 = static_atomic_u64(0x4014000000000000u64);
+static B: AtomicU64 = static_atomic_u64(0x3FF0000000000000u64);
+
+const MIN_ZERO: f64 = meta.math.minimumnum(0.0f64, -0.0f64);
+const MAX_ZERO: f32 = meta.math.maximumnum(-0.0f32, 0.0f32);
+
+^attrs.compilation.inline_never
+fn check_pair(a: f64, b: f64, lo: f64, hi: f64) -> i32 {
+    if math.f64_to_bits(math.minimumnum(a, b)) != math.f64_to_bits(lo) { return 1; }
+    if math.f64_to_bits(math.maximumnum(a, b)) != math.f64_to_bits(hi) { return 2; }
+    if math.f32_to_bits(math.minimumnum(a.as(f32), b.as(f32))) != math.f32_to_bits(lo.as(f32)) { return 3; }
+    if math.f32_to_bits(math.maximumnum(a.as(f32), b.as(f32))) != math.f32_to_bits(hi.as(f32)) { return 4; }
+    if math.f16_to_bits(math.minimumnum(a.as(f16), b.as(f16))) != math.f16_to_bits(lo.as(f16)) { return 5; }
+    if math.f16_to_bits(math.maximumnum(a.as(f16), b.as(f16))) != math.f16_to_bits(hi.as(f16)) { return 6; }
+    if math.bf16_to_bits(math.minimumnum(a.as(bf16), b.as(bf16))) != math.bf16_to_bits(lo.as(bf16)) { return 7; }
+    if math.bf16_to_bits(math.maximumnum(a.as(bf16), b.as(bf16))) != math.bf16_to_bits(hi.as(bf16)) { return 8; }
+    0
+}
+
+pub fn main() -> i32 {
+    let a = math.f64_from_bits(A.load(AtomicOrdering.relaxed));
+    let b = math.f64_from_bits(B.load(AtomicOrdering.relaxed));
+    let nan = math.f64_from_bits(0x7FF0000000000001u64);
+    let inf = math.f64_from_bits(0x7FF0000000000000u64);
+    if check_pair(a, b, b, a) != 0 { return 1; }
+    if check_pair(b, a, b, a) != 0 { return 2; }
+    if check_pair(-a, -b, -a, -b) != 0 { return 3; }
+    if check_pair(0.0f64, -0.0f64, -0.0f64, 0.0f64) != 0 { return 4; }
+    if check_pair(-0.0f64, 0.0f64, -0.0f64, 0.0f64) != 0 { return 5; }
+    if check_pair(nan, a, a, a) != 0 or check_pair(a, nan, a, a) != 0 { return 6; }
+    if check_pair(inf, -inf, -inf, inf) != 0 { return 7; }
+    if not math.isnan(math.minimumnum(nan, nan)) or not math.isnan(math.maximumnum(nan, nan)) { return 8; }
+    if not math.signbit(MIN_ZERO) or math.signbit(MAX_ZERO) { return 9; }
+    0
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run_output(tmp.path(), "number_extrema", src, opt);
+        assert_exit_zero(&out, &format!("number extrema {opt:?}"));
+    }
+}
+
+#[test]
 fn builtin_math_f16_and_bf16_transcendentals_e2e() {
     let tmp = TempCaseDir::new("half_math");
     let src = r#"
