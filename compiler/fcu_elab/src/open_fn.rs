@@ -266,20 +266,15 @@ pub fn elaborate_open_instance(
         elab.body.header.flags |= BodyFlags::TRANSPARENT_BODY;
     }
 
-    // Collect parent `impl` / `trait` / `derive fn` clause parameters first (matching
+    // Collect enclosing declaration parameters first (matching
     // `elaborate_decl_sig` order: `[parent_clauses..., fn_clauses...]`), then bind from `decl_inputs`.
     let parent_item = meta
         .and_then(|m| m.parent.get())
         .and_then(|p| file.decl_to_item.get(&p))
         .map(|&pidx| &file.items[pidx as usize]);
-    let parent_clauses: &[crate::hir_repr::OwnedClauseParam] = parent_item
-        .map(|pi| match &pi.kind {
-            OwnedItemKind::Impl(imp) => imp.clause_params.as_slice(),
-            OwnedItemKind::Trait(tr) => tr.clause_params.as_slice(),
-            OwnedItemKind::Deriver { clause_params, .. } => clause_params.as_slice(),
-            _ => &[],
-        })
-        .unwrap_or(&[]);
+    let parent_clauses = parent_item
+        .map(|pi| pi.member_clause_params())
+        .unwrap_or_default();
 
     let parent_is_deriver = parent_item
         .is_some_and(|pi| matches!(pi.kind, OwnedItemKind::Deriver { .. }))

@@ -284,6 +284,22 @@ pub struct OwnedItem {
     pub kind: OwnedItemKind,
 }
 
+impl OwnedItem {
+    /// Member signatures place the enclosing declaration's parameters before
+    /// the member's own clauses. Derivers bind their implicit Self separately.
+    pub(crate) fn member_clause_params(&self) -> &[OwnedClauseParam] {
+        match &self.kind {
+            OwnedItemKind::Impl(imp) => &imp.clause_params,
+            OwnedItemKind::Trait(tr) => &tr.clause_params,
+            OwnedItemKind::Deriver { clause_params, .. }
+            | OwnedItemKind::Newtype { clause_params, .. } => clause_params,
+            OwnedItemKind::Struct(st) | OwnedItemKind::Union(st) => &st.clause_params,
+            OwnedItemKind::Enum(en) => &en.clause_params,
+            _ => &[],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum OwnedItemKind {
     Fn(OwnedFnSig, OwnedBodyId),
