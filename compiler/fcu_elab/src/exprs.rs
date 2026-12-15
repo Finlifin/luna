@@ -3695,18 +3695,10 @@ fn elaborate_expr_guarded(
                     TermData::Primitive(Primitive::SizedInt { width, .. }) => Some(width.into()),
                     TermData::Primitive(Primitive::BitVec(w)) => Some(w),
                     TermData::Nominal { decl, args } => {
-                        let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
-                            !elab
-                                .pt
-                                .fcu
-                                .impl_index
-                                .lookup_bucket(dt, fcu::TypeHeadKey::nominal(decl))
-                                .is_empty()
-                        });
-                        if has_drop || crate::sigs::is_type_linear(elab.pt.fcu, ty, 0) {
+                        let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                        if bit_value_has_resources(exec, elab, ty, decl) {
                             return None;
                         }
-                        let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
                         let hdr = elab.pt.ensure_nominal_header(decl, exec).ok().copied()?;
                         match hdr.kind {
                             DeclKind::Newtype => {
@@ -3749,6 +3741,7 @@ fn elaborate_expr_guarded(
                     _ => None,
                 }
             }
+            check_packed_bit_access(exec, elab, unwrap_lift_term(elab.pool(), v_ty.core), span)?;
             let width = match bit_width_of_term(exec, elab, v_ty.core, 0) {
                 Some(w) => w,
                 None if is_symbolic_bitvec_operand(elab.pool(), v_ty.core) => 64u32,
@@ -23334,6 +23327,66 @@ fn is_direct_newtype_cast(fcu: &fcu::Fcu, tid: fcu::ThreadId, src: TermId, dst: 
     false
 }
 
+fn bit_value_has_resources(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    ty: TermId,
+    decl: DeclId,
+) -> bool {
+    elab.pt.ensure_protocol_impl_headers_for_term(ty, exec);
+    let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
+        elab.pt.fcu.type_satisfies_trait_impl(dt, ty)
+            || !elab
+                .local_impl_overlay
+                .candidates(dt, fcu::TypeHeadKey::nominal(decl))
+                .is_empty()
+    });
+    has_drop || crate::sigs::is_type_linear(elab.pt.fcu, ty, 0)
+}
+
+/// Whole-value bit access observes or constructs every packed field.
+/// Encoding validity is separate from field access and resource ownership.
+fn check_packed_bit_access(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    root: TermId,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    let mut pending: SmallVec<[TermId; 8]> = smallvec::smallvec![root];
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let Some(ty) = pending.pop() {
+        let TermData::Nominal { decl, args } = elab.pool().view(ty) else {
+            continue;
+        };
+        let args: SmallVec<[TermId; 4]> = args.into_iter().collect();
+        let header = *elab.pt.ensure_nominal_header(decl, exec)?;
+        if header.packed_mode != semantic_pool::PackedMode::Bit as u8 || !seen.insert(ty) {
+            continue;
+        }
+        if bit_value_has_resources(exec, elab, ty, decl) {
+            let name = elab.format_term(ty);
+            let msg = format!(
+                "packed bit conversion of `{name}` requires a plain value without `Linear` or `Drop` obligations"
+            );
+            return Err(ElabError::Failed(elab.emit_error(span, Some(2269), msg)));
+        }
+        for (index, field) in decode_nominal_fields(elab.pool(), header.fields)
+            .into_iter()
+            .enumerate()
+        {
+            let name = elab.pool().sym_str(field.name).to_string();
+            check_struct_field_visibility(exec, elab, decl, index, &name, span)?;
+            let field_ty = if args.is_empty() {
+                field.ty
+            } else {
+                subst_term(elab.pool(), elab.tid(), field.ty, 0, &args)
+            };
+            pending.push(field_ty);
+        }
+    }
+    Ok(())
+}
+
 fn validate_as_cast(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -23397,35 +23450,47 @@ fn validate_as_cast(
             elab.body.header.phase(),
             Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
         );
-    if !matches!(elab.pool().view(dst_ty.core), TermData::TraitObject { .. })
-        && !is_valid_as_cast(
-            elab.pt.fcu,
-            elab.tid(),
-            &elab.ptc,
-            src_ty.core,
-            dst_ty.core,
-            in_unsafe,
-            allow_symbolic_deferred,
-            had_body_error,
-        )
-    {
-        let src_str = elab.format_type_ref(src_ty);
-        let dst_str = elab.format_type_ref(dst_ty);
-        let msg = if is_non_exhaustive_pattern_enum(elab.pt.fcu, dst_ty.core) {
-            format!(
-                "invalid conversion: cannot cast `{src_str}` to non-exhaustive pattern enum `{dst_str}` with `.as(...)`; use `{dst_str}.try_from(...)`"
-            )
-        } else {
-            format!("invalid conversion: cannot cast `{src_str}` to `{dst_str}` with `.as(...)`")
-        };
-        let diag = elab.emit_error(span, Some(2269), msg);
-        return Err(ElabError::Failed(diag));
+    if matches!(elab.pool().view(dst_ty.core), TermData::TraitObject { .. }) {
+        return Ok(());
     }
-    Ok(())
+    match classify_as_cast(
+        elab.pt.fcu,
+        elab.tid(),
+        &elab.ptc,
+        base_src,
+        base_dst,
+        in_unsafe,
+        allow_symbolic_deferred,
+        had_body_error,
+    ) {
+        CastAdmission::Allowed => Ok(()),
+        CastAdmission::Packed(ty) => check_packed_bit_access(exec, elab, ty, span),
+        CastAdmission::Invalid => {
+            let src_str = elab.format_type_ref(src_ty);
+            let dst_str = elab.format_type_ref(dst_ty);
+            let msg = if is_non_exhaustive_pattern_enum(elab.pt.fcu, dst_ty.core) {
+                format!(
+                    "invalid conversion: cannot cast `{src_str}` to non-exhaustive pattern enum `{dst_str}` with `.as(...)`; use `{dst_str}.try_from(...)`"
+                )
+            } else {
+                format!(
+                    "invalid conversion: cannot cast `{src_str}` to `{dst_str}` with `.as(...)`"
+                )
+            };
+            let diag = elab.emit_error(span, Some(2269), msg);
+            Err(ElabError::Failed(diag))
+        }
+    }
+}
+
+enum CastAdmission {
+    Allowed,
+    Packed(TermId),
+    Invalid,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn is_valid_as_cast(
+fn classify_as_cast(
     fcu: &fcu::Fcu,
     tid: fcu::ThreadId,
     ptc: &fcu_ptc::LocalPtcStack,
@@ -23434,15 +23499,16 @@ fn is_valid_as_cast(
     in_unsafe: bool,
     allow_symbolic_deferred: bool,
     had_body_error: bool,
-) -> bool {
+) -> CastAdmission {
+    use CastAdmission::{Allowed, Invalid, Packed};
     let pool = &fcu.pool;
     let src = unwrap_lift_term(pool, src);
     let dst = unwrap_lift_term(pool, dst);
     if src == dst || src == TermId::NEVER {
-        return true;
+        return Allowed;
     }
     if had_body_error && (src == TermId::ANY_TYPE || dst == TermId::ANY_TYPE) {
-        return true;
+        return Allowed;
     }
     let is_trait_or_impl = |t: TermId| {
         matches!(
@@ -23455,7 +23521,7 @@ fn is_valid_as_cast(
         )
     };
     if is_trait_or_impl(dst) {
-        return true;
+        return Allowed;
     }
     let is_open_symbolic = |t: TermId| match pool.view(t) {
         TermData::Bound { .. }
@@ -23473,10 +23539,10 @@ fn is_valid_as_cast(
     // casts involving an uninstantiated symbolic type are deferred until concrete monomorphization;
     // concrete-to-concrete casts are still strictly checked below.
     if allow_symbolic_deferred && (is_open_symbolic(src) || is_open_symbolic(dst)) {
-        return true;
+        return Allowed;
     }
     if allow_symbolic_deferred && (src == TermId::ANY_TYPE || dst == TermId::ANY_TYPE) {
-        return true;
+        return Allowed;
     }
     let ptc_entails = |goal: fcu_ptc::Formula| -> bool {
         let mut world = FcuPtcWorld::new(fcu);
@@ -23491,7 +23557,7 @@ fn is_valid_as_cast(
             TypeRef::from_closed(dst),
         ))
     {
-        return true;
+        return Allowed;
     }
     let is_int = |t: TermId| {
         is_integer_type(pool, t)
@@ -23535,16 +23601,16 @@ fn is_valid_as_cast(
         !variants.is_empty() && variants.iter().all(|v| v.fields.is_empty())
     };
     if is_num(src) && is_num(dst) {
-        return true;
+        return Allowed;
     }
     if src == TermId::BOOL && is_int(dst) {
-        return true;
+        return Allowed;
     }
     // `char -> int` is always total; `int -> char` is total in safe code only for `u8`
     // (0x00..=0xFF are all valid Unicode scalar values). Wider / signed integers may produce
     // UTF-16 surrogates (0xD800..=0xDFFF) or out-of-range values (> 0x10FFFF) and require `unsafe`.
     if src == TermId::CHAR && is_int(dst) {
-        return true;
+        return Allowed;
     }
     if dst == TermId::CHAR
         && (src == TermId::U8
@@ -23555,7 +23621,7 @@ fn is_valid_as_cast(
                 )))
             || (in_unsafe && is_int(src)))
     {
-        return true;
+        return Allowed;
     }
     // BitVec `.as(...)` rules per `docs/program-synthesis/bitvec-algebra.md`:
     // - `BitVec<n> -> BitVec<m>`: valid iff `m >= n` (zero-extending widening; narrowing rejected)
@@ -23603,15 +23669,15 @@ fn is_valid_as_cast(
             _ => false,
         };
         if bitvec_cast_ok {
-            return true;
+            return Allowed;
         }
         if (is_num(src) && is_bv(dst)) || (is_bv(src) && is_num(dst)) || (is_bv(src) && is_bv(dst))
         {
-            return false;
+            return Invalid;
         }
     }
     if (is_ptr(src) && (is_ptr(dst) || is_int(dst))) || (is_int(src) && is_ptr(dst)) {
-        return in_unsafe;
+        return if in_unsafe { Allowed } else { Invalid };
     }
     let fixed_width_of = |t: TermId| -> Option<u32> {
         match pool.view(t) {
@@ -23623,14 +23689,23 @@ fn is_valid_as_cast(
     if let TermData::Nominal { decl, .. } = pool.view(dst)
         && let Some(pe) = fcu.pattern_enums.read().get(&decl)
     {
-        return (is_int(src) || is_bv(src))
+        return if (is_int(src) || is_bv(src))
             && pe.is_exhaustive()
-            && fixed_width_of(src).is_none_or(|w| w == pe.bit_width);
+            && fixed_width_of(src).is_none_or(|w| w == pe.bit_width)
+        {
+            Allowed
+        } else {
+            Invalid
+        };
     }
     if let TermData::Nominal { decl, .. } = pool.view(src)
         && fcu.pattern_enums.read().contains_key(&decl)
     {
-        return is_int(dst) || is_bv(dst);
+        return if is_int(dst) || is_bv(dst) {
+            Allowed
+        } else {
+            Invalid
+        };
     }
     let is_bit_packed_struct = |t: TermId| -> bool {
         matches!(
@@ -23640,36 +23715,28 @@ fn is_valid_as_cast(
         )
     };
     if is_bit_packed_struct(src) && (is_int(dst) || is_bv(dst)) {
-        return true;
+        return Packed(src);
     }
     if (is_int(src) || is_bv(src)) && is_bit_packed_struct(dst) {
-        return in_unsafe || !bit_packed_struct_has_restricted_domain(fcu, dst, 0);
+        return if in_unsafe || !bit_packed_struct_has_restricted_domain(fcu, dst, 0) {
+            Packed(dst)
+        } else {
+            Invalid
+        };
     }
     // Unit enum -> int/bitvec discriminant extraction is always safe; int/bitvec -> non-pattern
     // unit enum can forge invalid discriminants so it requires `unsafe`, and int/bitvec ->
     // payload-bearing enum is never a valid `.as(...)` conversion.
     if is_unit_enum(src) && (is_int(dst) || is_bv(dst)) {
-        return true;
+        return Allowed;
     }
     if in_unsafe && (is_int(src) || is_bv(src)) && is_unit_enum(dst) {
-        return true;
+        return Allowed;
     }
     if is_direct_newtype_cast(fcu, tid, src, dst) {
-        return true;
+        return Allowed;
     }
-    if let (TermData::Optional(s), TermData::Optional(d)) = (pool.view(src), pool.view(dst)) {
-        return is_valid_as_cast(
-            fcu,
-            tid,
-            ptc,
-            s,
-            d,
-            in_unsafe,
-            allow_symbolic_deferred,
-            had_body_error,
-        );
-    }
-    false
+    Invalid
 }
 
 /// Returns `true` if casting arbitrary bits into a `^attrs.packed.bit` struct `ty`

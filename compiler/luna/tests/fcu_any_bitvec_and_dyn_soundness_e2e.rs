@@ -1033,3 +1033,90 @@ pub fn main() -> i32 {
         &["E7409"],
     );
 }
+
+#[test]
+fn issue_0348_packed_conversions_respect_resource_contracts() {
+    for (name, protocol) in [
+        ("linear", "impl Linear for Packet {}"),
+        ("drop", "impl Drop for Packet { fn drop(*self) {} }"),
+    ] {
+        for (direction, conversion) in [
+            ("encode", "pub fn encode(x: Packet) -> u8 { x.as(u8) }"),
+            (
+                "decode",
+                "pub fn decode(x: BitVec<8>) -> Packet { x.as(Packet) }",
+            ),
+            (
+                "optional",
+                "pub fn decode(x: ?u8) -> ?Packet { x.as(?Packet) }",
+            ),
+        ] {
+            let src = format!(
+                "^attrs.packed.bit struct Packet {{ value: u8 }}\n{protocol}\n{conversion}"
+            );
+            assert_check_rejects(
+                &format!("{name}_{direction}"),
+                &src,
+                &["E2269", "packed bit conversion"],
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_0348_packed_conversions_respect_nested_field_access() {
+    let defs = r#"
+mod wire {
+    ^attrs.packed.bit
+    pub struct Byte { private value: u8, }
+    pub fn decode(x: u8) -> Byte { x.as(Byte) }
+    pub fn encode(x: Byte) -> u8 { x.as(u8) }
+}
+^attrs.packed.bit
+struct Packet { byte: wire.Byte, }
+"#;
+    for (name, conversion) in [
+        (
+            "private_decode",
+            "pub fn f(x: u8) -> wire.Byte { x.as(wire.Byte) }",
+        ),
+        (
+            "private_encode",
+            "pub fn f(x: wire.Byte) -> u8 { x.as(u8) }",
+        ),
+        (
+            "private_bits",
+            "pub fn f(x: wire.Byte) -> BitVec<8> { x'bitvec }",
+        ),
+        (
+            "nested_decode",
+            "pub fn f(x: u8) -> Packet { x.as(Packet) }",
+        ),
+    ] {
+        assert_check_rejects(name, &format!("{defs}\n{conversion}"), &["E2271", "value"]);
+    }
+    let src = format!("{defs}\npub fn main() -> i32 {{ wire.encode(wire.decode(42u8)).as(i32) }}");
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("packed_owner", &src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0348_packed_resource_checks_use_the_selected_instance() {
+    let defs = r#"
+struct Managed {}
+struct Plain {}
+^attrs.packed.bit
+struct Packet where Marker { value: u8, }
+impl Drop for Packet<Managed> { fn drop(*self) {} }
+"#;
+    assert_check_rejects(
+        "managed_packet",
+        &format!("{defs} pub fn f(x: Packet<Managed>) -> u8 {{ x.as(u8) }}"),
+        &["E2269"],
+    );
+    assert_check_ok(
+        "plain_packet",
+        &format!("{defs} pub fn f(x: u8) -> u8 {{ let p = x.as(Packet<Plain>); p'bitvec.as(u8) }}"),
+    );
+}
