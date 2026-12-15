@@ -113,6 +113,6 @@ pub spec fn ptr_from_addr(addr: usize) -> *T where T {
     mem_addr_ptr(addr)
 }
 
-pub spec fn spec_ptr_cast(ptr: *From) -> *To where From, To {
+pub spec fn spec_ptr_cast(ptr: *From) -> &ptr *To where From, To {
     mem_addr_ptr(ptr)
 }

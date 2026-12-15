@@ -889,6 +889,13 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(s, .heap)
+            and write(.heap)
+            and kill(out.buffer())
+            and kill(.heap)
+            and system(),
 {
     let len = s.len();
     let base = s.ptr();

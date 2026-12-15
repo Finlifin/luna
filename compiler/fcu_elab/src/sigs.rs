@@ -8271,6 +8271,64 @@ fn sig_param_path(
     Some((slot, path))
 }
 
+/// A pointer-valued specification may expose a subrange of its input through
+/// a different pointee type. Attribute the access to the entire declared
+/// origin, without inspecting a specification body or guessing from its name.
+/// Ambiguous origins and abstract views keep the conservative bound.
+fn sig_access_path(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    params: &[&str],
+    domains: &[TermId],
+) -> Option<(u32, SmallVec<[u32; 4]>)> {
+    if expr.is_none() {
+        return None;
+    }
+    let OwnedExprKind::TakeRefCell { target, .. } = &file.expr(expr).kind else {
+        return sig_param_path(exec, pt, file, expr, params, domains);
+    };
+    if target.is_none() {
+        return None;
+    }
+    let OwnedExprKind::Application(head, args) = &file.expr(*target).kind else {
+        return sig_param_path(exec, pt, file, expr, params, domains);
+    };
+    // The verifier conservatively covers all inputs of a view call. Only
+    // project through a single pointer so the published bound agrees.
+    let [OwnedArg::Positional(actual)] = args.as_slice() else {
+        return None;
+    };
+    let decl = resolve_expr_to_decl(pt, file, *head)?;
+    if !pt.fcu.decls.meta(decl)?.flags.contains(DeclFlags::IS_SPEC) {
+        return None;
+    }
+    let sig = *pt.ensure_decl_sig(decl, exec).ok()?;
+    let pool = &pt.fcu.pool;
+    let formal = pool.term_slice(sig.param_domains);
+    if formal.len() != 1
+        || !matches!(pool.view(formal[0]), TermData::Pointer(_))
+        || !matches!(
+            pool.view(extract_fn_ret_ty(pool, sig.sig)),
+            TermData::Pointer(_)
+        )
+    {
+        return None;
+    }
+    let mut origins =
+        SignatureGuarantee::decode(pool.extra_slice(sig.result_guarantees)).filter(|g| {
+            matches!(
+                g,
+                SignatureGuarantee::Reach(..) | SignatureGuarantee::ReachDeref(..)
+            )
+        });
+    if origins.next() != Some(SignatureGuarantee::Reach(0, &[])) || origins.next().is_some() {
+        return None;
+    }
+    sig_param_path(exec, pt, file, *actual, params, domains)
+}
+
 fn collect_sig_accesses(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -8313,7 +8371,8 @@ fn collect_sig_accesses(
                     OwnedArg::Positional(e) | OwnedArg::Named(_, e) => *e,
                     _ => return false,
                 };
-                let Some((slot, path)) = sig_param_path(exec, pt, file, ae, params, domains) else {
+                let Some((slot, path)) = sig_access_path(exec, pt, file, ae, params, domains)
+                else {
                     return false;
                 };
                 if read {

@@ -1437,6 +1437,51 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn byte_offset_reads_preserve_the_declared_pointer_origin() {
+    build_and_run_ok(
+        "read_offset",
+        r#"
+pub spec fn origin(p: *u8) -> &p *u8 { p }
+
+pub fn first(p: *u8) -> u8
+where outcomes read(origin(p)'refcell(0usize))
+{
+    p.*
+}
+
+pub unsafe fn fetch(p: *u8) -> u8
+where outcomes read(p'refcell(0usize..3usize))
+{
+    let q = builtin.mem.padding_add(p, 1usize);
+    let a = builtin.mem.read_padding(q, 0usize, u8);
+    if first(q) != a { return 0u8; }
+    let b = p.read_padding(2usize, u8, .aligned = false);
+    a + b
+}
+
+pub fn main() -> i32 {
+    let bytes = "ABC";
+    if unsafe { fetch(bytes.ptr()) } != 133u8 { return 1; }
+    0
+}
+"#,
+    );
+    assert_rejects_semantic(
+        "missing_read_offset",
+        r#"
+pub unsafe fn omitted(p: *u8) -> u8
+where outcomes empty_effect()
+{
+    p.read_padding(0usize, u8)
+}
+
+pub fn main() -> i32 { unsafe { omitted("a".ptr()) }.as(i32) }
+"#,
+        &["E7301"],
+    );
+}
+
+#[test]
 fn pillar5_memory_effects_reachability_and_escaping_ref_rejections() {
     with_reject_batch("pillar5", || {
         // 1. E7301: write under read-only outcomes.
