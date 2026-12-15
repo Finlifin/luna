@@ -22,7 +22,8 @@ pub trait ListPatternView {
     }
 
     fn list_pattern_view_get_len(*self) -> usize;
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> Element;
+    -- Requires index < the current length of this view.
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> Element;
 
     fn list_pattern_view_rest(*self, comptime start: usize) -> &Self.as(ListPatternView).rest_view(self) Rest;
 

@@ -6022,7 +6022,14 @@ fn try_elaborate_list_pattern_view(
     for (i, &ep) in elems.iter().enumerate() {
         let recv = build_pattern_recv(elab, s_loc, scrutinee_ty, is_value_self, span);
         let idx_e = elab.body.emit_lit_u64(i as u64, usize_ty, span);
-        let (elem_e, elem_ret_ty) = crate::exprs::finish_decl_call_full(
+        // pat_then runs only after the length guard established
+        // i < elems.len() <= len. Scope that proof to this generated
+        // finite runtime accessor, never to a user subpattern or guard.
+        let prev = elab.modal;
+        if len_e_opt.is_some() && !in_ct {
+            elab.modal |= crate::undo::UnitModalFlags::IN_UNSAFE;
+        }
+        let access = crate::exprs::finish_decl_call_full(
             exec,
             elab,
             file,
@@ -6037,7 +6044,9 @@ fn try_elaborate_list_pattern_view(
                 .then_some(TypeRef::new(elem_ty_core, scrutinee_ty.env)),
             None,
             pat_span,
-        )?;
+        );
+        elab.modal = prev;
+        let (elem_e, elem_ret_ty) = access?;
         if obs_mode.is_some()
             && let Some(coll) = elab.match_view_collector.as_mut()
         {

@@ -1234,7 +1234,7 @@ impl ListPatternView for Slice<T> where T :- Copy {
         self.raw_len.*
     }
 
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
         if index >= self.raw_len.* {
             control.runtime_panic("ListPatternView.list_pattern_view_get_element index out of bounds");
         }

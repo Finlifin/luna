@@ -11,7 +11,7 @@ impl ListPatternView for Repeated {
         self.length.*
     }
 
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> bool {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> bool {
         self.value.*
     }
 }
@@ -105,7 +105,7 @@ impl ListPatternView for Tracked {
         2
     }
 
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> bool {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> bool {
         false
     }
 }

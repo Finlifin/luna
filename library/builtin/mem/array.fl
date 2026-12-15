@@ -421,7 +421,7 @@ impl ListPatternView for Array<T, N> where T :- Copy, N: usize {
         N
     }
 
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
         inline if index >= N {
             control.runtime_panic("Array ListPatternView.list_pattern_view_get_element index out of bounds")
         } else {

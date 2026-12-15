@@ -1056,7 +1056,7 @@ where
 
     fn list_pattern_view_get_len(*self) -> usize = self.raw_len.*;
 
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
         if index >= self.raw_len.* {
             builtin.control.runtime_panic("ListPatternView.list_pattern_view_get_element index out of bounds");
         }
