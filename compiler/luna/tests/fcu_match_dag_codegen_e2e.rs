@@ -569,6 +569,35 @@ fn check_source(label: &str, src: &str) -> luna::fcu_driver::FcuCheckReport {
 }
 
 #[test]
+fn dag_custom_views_purity_does_not_grant_copy_to_a_value_receiver() {
+    let src = r#"
+struct Box2 { x: i32, y: i32 }
+
+impl Box2 {
+    pub pure case pair(self) -> ?Tuple<i32, i32> {
+        if self.x >= 0i32 { (self.x, self.y) } else { null }
+    }
+}
+
+fn classify(b: Box2) -> i32 {
+    b match {
+        Box2.pair(1i32, y) => y,
+        Box2.pair(_, y) => y + 1i32,
+        _ => 0i32,
+    }
+}
+
+pub fn main() -> i32 { classify(Box2 { x: 2i32, y: 5i32 }) }
+"#;
+    let report = check_source("non_copy_case_receiver", src);
+    let diagnostics = report.diagnostics.join("\n");
+    assert!(
+        report.error_count > 0 && diagnostics.contains("E7401"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
 fn dag_custom_views_ir_switches_caching_and_impure_fallback() {
     let src = r#"
 struct PurePairList {
@@ -635,6 +664,7 @@ struct Box2 {
     x: i32,
     y: i32,
 }
+derive Copy, Clone for Box2;
 
 impl Box2 {
     pub pure case pair(self) -> ?Tuple<i32, i32> {
@@ -965,6 +995,7 @@ struct Box2 {
     x: i32,
     y: i32,
 }
+derive Copy, Clone for Box2;
 
 impl Box2 {
     pub pure case pair(self) -> ?Tuple<i32, i32> {

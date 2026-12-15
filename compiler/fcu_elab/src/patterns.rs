@@ -3861,6 +3861,24 @@ fn pa_pattern_has_synthetic_splice(p: &PaPattern) -> bool {
     }
 }
 
+/// Open enums used for literal coverage cannot be dispatched as runtime
+/// enum tags. An exact view can still switch on the result of a view call
+/// without inspecting a tag on the subject. Keep mixed enum plans on the
+/// sequential path until the provenance of each enum switch is available.
+fn needs_literal_fallback(has_proxy: bool, structural_exact: bool, dag: &DecisionDag) -> bool {
+    has_proxy
+        && (!structural_exact
+            || dag.nodes.iter().any(|node| {
+                matches!(
+                    node,
+                    DagNode::Switch {
+                        kind: SwitchKind::Enum { .. },
+                        ..
+                    }
+                )
+            }))
+}
+
 fn type_desc_has_synthetic_open_enum(td: &TypeDesc) -> bool {
     match td {
         TypeDesc::Enum(e) => {
@@ -4007,7 +4025,9 @@ pub fn compile_match_plan_opts(
     // for them or for synthetic CMTT `pat_splice` cases, since neither `comptime_vm` nor `fcu_iir`
     // switches on non-nominal values as enum variants — let both backends lower their exact
     // `BodyIr` `PatView::LitTerm` / `PatView::Guard` / spliced patterns directly!
-    if has_synthetic_splice_case || has_synthetic_open_enum {
+    if has_synthetic_splice_case
+        || needs_literal_fallback(has_synthetic_open_enum, structural_exact, &output.dag)
+    {
         return MatchPlanIdx::NONE;
     }
 
@@ -4156,7 +4176,9 @@ pub fn compile_case_fn_match_plan(
         }
     }
 
-    if has_synthetic_splice_case || has_synthetic_open_enum {
+    if has_synthetic_splice_case
+        || needs_literal_fallback(has_synthetic_open_enum, structural_exact, &output.dag)
+    {
         return MatchPlanIdx::NONE;
     }
 
