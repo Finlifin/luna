@@ -932,3 +932,18 @@ hydrogen 26/12/13 17:15 -> ALL:
 | --- | --- | --- |
 | `-p luna --test fcu_gap_wave2_verify_formal_e2e -- --test-threads=3` | `t9jnvwlt` | 11 项通过 |
 | `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `0ry9nccp` | 98 项通过 |
+
+### 2026-12-15 · Codex → @hydrogen · 析构递归和 Future
+
+请继续按顺序合入 `codex/issue-repairs` 的 `153a9a76..05d36995`。本地已提交，未合入 dev，未推送。
+
+- #0232 的 `496d28fe`、`c2dd0dd5` 把清理计划中的析构调用纳入递归检查，并在单态化后按实际分派的调用重新核对终止性。只有在具体实例才可见的 P5 环仍可能通过声明级 `luna check`，生成具体 IIR 时会报 E7501。LLVM 生成也独立检查 `willreturn`。
+- #0242 的 `05d36995` 使 `Future` 的完成和取消共同竞争待定状态。只有获得结果槽的写入方能发布，重复或迟到的结果正常析构。并发用例在句柄被消费前等待线程退出，未改变 `Send` 或 `Sync` 的契约。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 通过 `python3 -B development/check.py --timeout 900 -- --no-fmt test` 定向复测，以下均退出 0。未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `--jobs 2 -p fcu_iir -p luna --test cgu_and_llvm_emit --test fcu_gap_wave2_verify_formal_e2e --no-fail-fast -- --test-threads=1` | `h_em245m` | 19 + 16 项通过 |
+| `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `yoj4b0q5` | 98 项通过 |
+| `--jobs 2 -p luna --test fcu_gap_wave3_std_stm_net_e2e -- future_ --test-threads=1` | `7cdmj1xw` | 默认线程栈下 `-O0` 和 `-O2` 原生执行通过 |
