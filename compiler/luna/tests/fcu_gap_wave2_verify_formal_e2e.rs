@@ -999,3 +999,92 @@ pub fn main() -> i32 {
         assert_eq!(out.status.code(), Some(0), "{opt:?}");
     }
 }
+
+const DROPPING_GUARD: &str = r#"
+struct Guard { target: *i64, value: i64 }
+impl Drop for Guard {
+    fn drop(*self) { self.target.*.* = self.value.*; }
+}
+
+^attrs.compilation.inline_never
+fn mutate_via_drop(p: *i64) -> i64
+{
+    do {
+        let guard = Guard { target: p, value: 77i64 };
+    };
+    p.*
+}
+
+pub fn main() -> i32 {
+    var x = 10i64;
+    let result = mutate_via_drop(x.ref);
+    if result != 77i64 { return 1; }
+    if x != 77i64 { return 2; }
+    0
+}
+"#;
+
+#[test]
+fn stored_pointer_drop_writes_reach_caller_and_llvm() {
+    let ir = emit_llvm_ir("drop_writes", DROPPING_GUARD, OptimizationLevel::O0);
+    let header = extract_fn_define_line(&ir, "mutate_via_drop").unwrap();
+    assert!(!header.contains("readonly"), "{header}");
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("drop_writes", DROPPING_GUARD, opt);
+        assert_eq!(out.status.code(), Some(0), "{opt:?}");
+    }
+}
+
+#[test]
+fn stored_pointer_drop_checks_read_only_contracts() {
+    let restricted = DROPPING_GUARD.replace("-> i64\n{", "-> i64\nwhere outcomes read(p)\n{");
+    assert_has_error_code(
+        &check_source("drop_read", &restricted),
+        7301,
+        "destructor writes p",
+    );
+}
+
+#[test]
+fn stored_pointer_drop_invalidates_old_element_views() {
+    let source = r#"
+use std.collections.Vec;
+struct Guard { target: *Vec<u64> }
+impl Drop for Guard {
+    fn drop(*self) { self.target.*.push(42u64); }
+}
+fn consume(guard: Guard) {}
+
+pub fn main() -> i32 {
+    var v = Vec<u64>.new();
+    v.push(73u64);
+    let old? = v.get_ref(0usize) else { return 1; };
+    RETIRE
+    old.*.as(i32)
+}
+"#;
+    for (tag, retire) in [
+        ("scope", "do { let guard = Guard { target: v.ref }; };"),
+        ("parameter", "consume(Guard { target: v.ref });"),
+        (
+            "overwrite",
+            "var guard = Guard { target: v.ref }; guard = Guard { target: v.ref };",
+        ),
+        ("discard", "let _ = Guard { target: v.ref };"),
+    ] {
+        let report = check_source(tag, &source.replace("RETIRE", retire));
+        assert_has_error_code(&report, 7302, tag);
+    }
+}
+
+#[test]
+fn stored_pointer_drop_distinguishes_private_writes_from_pointee_writes() {
+    let source = DROPPING_GUARD
+        .replace("-> i64\n{", "-> i64\nwhere outcomes read(p)\n{")
+        .replace(
+            "self.target.*.* = self.value.*;",
+            "self.value.* = self.target.*.*;",
+        );
+    let report = check_source("drop_private_write", &source);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+}

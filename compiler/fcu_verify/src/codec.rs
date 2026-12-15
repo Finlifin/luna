@@ -612,6 +612,13 @@ bitflags! {
         /// Callable parameter (`%c fn(...)` / `fn(...)`) that may be invoked more than once
         /// or escaped by the callee (rejects passing a one-shot closure consuming an affine capture).
         const CALLABLE_MULTI  = 1 << 6;
+        // May-effects through pointers loaded from this parameter's storage.
+        // These facts are for verifier substitution only, never LLVM guarantees.
+        const INDIRECT_READ = 1 << 7;
+        const INDIRECT_WRITE = 1 << 8;
+        const INDIRECT_KILL = 1 << 9;
+        const INDIRECT = Self::INDIRECT_READ.bits() | Self::INDIRECT_WRITE.bits()
+            | Self::INDIRECT_KILL.bits();
     }
 }
 
@@ -1446,7 +1453,8 @@ impl SummaryDraft {
                 .find(|p| p.param_index == other_p.param_index)
             {
                 let next_disp = existing.disposition.join(other_p.disposition);
-                let next_attrs = existing.ptr_attrs & other_p.ptr_attrs;
+                let next_attrs = (existing.ptr_attrs & other_p.ptr_attrs)
+                    | ((existing.ptr_attrs | other_p.ptr_attrs) & PointerParamAttrs::INDIRECT);
                 if next_disp != existing.disposition || next_attrs != existing.ptr_attrs {
                     existing.disposition = next_disp;
                     existing.ptr_attrs = next_attrs;

@@ -23,6 +23,8 @@ use crate::provider::{CalleeOracle, VerifyBodyProvider, type_is_pointer};
 pub struct AffineCleanupOutput {
     pub cleanup_sites: Vec<CleanupSite>,
     pub drop_glue_roots: Vec<TermId>,
+    /// Retain receiver effects from this iteration of the cleanup graph.
+    pub drop_receivers: rustc_hash::FxHashMap<TermId, PointerParamAttrs>,
     /// Ordinary scope exit, early return and overwrite cleanup run on the
     /// caller's stack. Only abandoned continuations unwind on the outer stack.
     pub drop_stack_bound: fcu::StackBoundKind,
@@ -59,6 +61,7 @@ impl Default for AffineCleanupOutput {
         Self {
             cleanup_sites: Vec::new(),
             drop_glue_roots: Vec::new(),
+            drop_receivers: Default::default(),
             drop_stack_bound: fcu::StackBoundKind::ExactBounded,
             drop_max_stack_bytes: 0,
             param_contracts: Vec::new(),
@@ -5867,6 +5870,9 @@ pub fn verify_affine_and_cleanup(
             });
         match checker.oracle.resolve_drop_glue(checker.pt, ty) {
             Ok(drop_summary) => {
+                if let Some(receiver) = drop_summary.param_contracts.first() {
+                    out.drop_receivers.insert(ty, receiver.ptr_attrs);
+                }
                 out.drop_stack_bound = crate::codec::join_stack_bound_kind(
                     out.drop_stack_bound,
                     drop_summary.stack_bound_kind,
