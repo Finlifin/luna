@@ -1150,3 +1150,21 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `test --jobs 2 -p luna --test fcu_num_and_key_dispatch_e2e -- decimal_chunk_signed --test-threads=2` | `od7pa4mz` | 0，改用依赖当前字节的溢出条件，核对 IR、O0、O2 与标量回退 |
 | `test --jobs 2 -p comptime_vm -p luna --test tier_parity --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_build_test_e2e --no-fail-fast -- signed_comptime_div_rem parity_comptime_integer_div_rem wrapping_arithmetic_operators --test-threads=2` | `7g0dqp6w` | 0，3 项 |
 | `test --jobs 2 -p luna --test fcu_num_and_key_dispatch_e2e --test soundness_wave15_e2e --no-fail-fast -- byte_scan_saturation wave15_0169 --test-threads=2` | `qhosbo6v` | 0，2 项 |
+
+### @hydrogen · #0304、#0302 目标位宽与谓词求值
+
+请接入 `codex/issue-repairs` 在 `ffa6f2eb` 之后至 `c66a3f0e` 的提交。
+
+- #0304 `e075ed52` 缓存的 JIT 代码按当前目标检查指针位宽并传播目标依赖。较窄目标在相关指令交回定宽解释器，指针类型的循环使用带正确值标签的基线路径。
+- #0058 `c7c914d0` 修正原有验证测试。只排除零的除法仍可能出现有符号溢出，保留该情况作为拒绝例，并补全正例的前提。
+- #0302 `c66a3f0e` 校验器按求值顺序处理条件，禁止用写入后的状态重放早先的比较。`assumes` 检查显式写入、效应请求和调用只读依据，尚未覆盖所有 intrinsic 和隐式清理。`Slice.len` 声明只读效果。调用没有只读保证的接口时，应先完成调用，再检查结果。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `test --jobs 2 -p comptime_vm -p luna --test jit_parity_and_perf --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- pointer_arithmetic four_tier_parity jit_budget_exhausted --test-threads=2` | `msusikrx` | 0，4 项，含 wasm32 和 x86_64 编译检查 |
+| `test --jobs 2 -p luna --test fcu_gap_wave1_verify_e2e --test fcu_gap_wave2_verify_formal_e2e --no-fail-fast -- predicate_facts snd_05_05 w2_provable_decreases nested_continue --test-threads=2` | `6u84azib`、`c_3j5dh4`、`di97jju8` | 101（#0058 旧用例）、101（Slice.len 未声明只读）、0（6 项） |
+| `test --jobs 2 -p luna --test fcu_gap_wave1_verify_e2e -- snd_05_05 --test-threads=2` | `no8mg465`、`xnrc5qtl` | 101（e075ed52 原校验器同样报 E7503）、0（补全正反例） |
+| `test --jobs 2 -p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `8xd3c5au` | 0，98 项 |
+| `test --jobs 2 -p luna --test package_management -- add_tree_lock_tamper umbrella_workspace_check --test-threads=2` | `8bv2kio2`、`l4vt0eu7` | 101（CLI 自动发现 /home/fin/luna/library，且假设内直接调用 main）、0（先执行 main，并在命令前设 `LUNA_SYSROOT=/home/fin/.codex/worktrees/1cb7/luna/library`，2 项） |
