@@ -407,6 +407,14 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         if self.undo.in_speculative_probe() || !self.uninit_locals.contains(&local) {
             return Ok(());
         }
+        // A captured read is executed at the splice site. Track its input
+        // requirement through the same branch joins as ordinary locals.
+        if let Some(slot) = self.locals.get_mut(local) {
+            if slot.flags.contains(LocalSlotFlags::QUOTE_CAPTURE) {
+                slot.flags.insert(LocalSlotFlags::NEEDS_INPUT);
+                return Ok(());
+            }
+        }
         let name = self
             .locals
             .get(local)

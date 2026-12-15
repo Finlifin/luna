@@ -1168,3 +1168,94 @@ fn main() -> i32 { ~<generate(0i32)> + ~<generate(1i32)> }
         assert_eq!(build_and_run_opt("generator_reachable", src, opt), 42);
     }
 }
+
+#[test]
+fn issue_0332_splice_requires_typed_context_bindings() {
+    assert_check_rejects(
+        "splice_unrelated_name",
+        r#"
+comptime fn identity() -> < value: i32 |- i32 > { '(value) }
+pub fn main() -> i32 {
+    let value = 42i32;
+    ~<identity()>
+}
+"#,
+        &["E2402", "value"],
+    );
+    assert_check_rejects(
+        "splice_wrong_type",
+        r#"
+comptime fn identity() -> < value: i32 |- i32 > { '(value) }
+pub fn main() -> i32 {
+    let input = true;
+    ~[value = input]<identity()>
+}
+"#,
+        &["E2202", "expected `i32`", "found `bool`"],
+    );
+    assert_check_rejects(
+        "splice_implicit_wrong_type",
+        r#"
+comptime fn identity() -> < value: i32 |- i32 > { '(value) }
+comptime fn outer() -> < value: bool |- i32 > {
+    const inner = identity();
+    '(~<inner>)
+}
+pub fn main() -> i32 {
+    let input = true;
+    ~[value = input]<outer()>
+}
+"#,
+        &["E2202", "expected `i32`", "found `bool`"],
+    );
+}
+
+#[test]
+fn issue_0333_capture_requires_initialization_at_splice() {
+    assert_check_rejects(
+        "splice_partial",
+        r#"
+pub fn read(flag: bool) -> i32 {
+    var value: i32 = undefined;
+    const code = '(value);
+    if flag { value = 42i32; }
+    ~<code>
+}
+"#,
+        &["E2269", "uninitialized variable `value`"],
+    );
+    assert_check_rejects(
+        "splice_read_before_write",
+        r#"
+pub fn read(flag: bool) -> i32 {
+    var value: i32 = undefined;
+    const code = '(do {
+        if flag { value = 42i32; }
+        value
+    });
+    ~<code>
+}
+"#,
+        &["E2269", "uninitialized variable `value`"],
+    );
+}
+
+#[test]
+fn issue_0333_delayed_reads_and_definite_writes() {
+    let src = r#"
+comptime fn identity() -> < value: i32 |- i32 > { '(value) }
+fn main() -> i32 {
+    var first: i32 = undefined;
+    const read = '(first);
+    first = 20i32;
+    let x = ~<read>;
+    var second: i32 = undefined;
+    const init = '(do { second = 11i32; second });
+    let y = ~<init>;
+    ~[value = x]<identity()> + y + second
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("splice_init", src, opt), 42);
+    }
+}

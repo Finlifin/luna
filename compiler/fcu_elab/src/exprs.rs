@@ -28092,6 +28092,16 @@ pub(crate) fn unify_expected(
     unify_expected_inner(elab, found, expected, span, true)
 }
 
+/// A port aliases existing storage and cannot insert a value conversion.
+pub(crate) fn unify_splice_binding(
+    elab: &mut UnitElab<'_, '_, '_>,
+    found: TypeRef,
+    expected: TypeRef,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    unify_expected_inner(elab, found, expected, span, false)
+}
+
 fn unify_expected_inner(
     elab: &mut UnitElab<'_, '_, '_>,
     found: TypeRef,
