@@ -1513,3 +1513,25 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_gap_wave1_coherence_e2e --test soundness_wave5_e2e --test fcu_match_dag_codegen_e2e --test fcu_variant_pattern_view_e2e --no-fail-fast -- unsafe_trait_contract issue_0093 issue_0094 dag_custom_views variant_pattern_view --test-threads=2` | `zkv46g7m` | 0，9 项 |
 | `-p hir -p parse -p ast_lowering --tests --no-fail-fast -- --test-threads=2` | `d59zy9bo` | 0，246 项 |
 | `-p luna --test fcu_contract_parity_e2e -- issue_0010_pattern_protocols_e2e runtime_env_for_nested_elements_and_value_quotes --test-threads=2` | `kfhny4pi` | 0，2 项 |
+
+### @hydrogen · DR-0008 与 DR-0009
+
+请接入 `codex/issue-repairs` 自 `c6c4bdfb` 后至 `fa674624` 的提交。
+
+- `d735dc8c` 在资源验证器中接入 `reach_static` 与 `reach_subset`。以参数槽传递前提，在调用处验证来源，支持包含关系的传递证明。
+- `78e75d78` 为非作用域线程的四个安全入口声明独立存活前提。独立传入的 allocator 环境仍需另行证明。
+- `8b0dc7ed` 线程记录与栈池缓存改用 `Vec.try_push`，保留错误清理路径。
+- `fa674624` 首批 ghost 命题覆盖完整指针与切片参数的可变性，以及指针保证对齐下界。它们暂限于 `requires` 的正向合取项。用户声明 ghost 字段、一般表达式投影和共享容器接口尚未完成。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，下列参数接在命令末尾。日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_contract_parity_e2e -- dr_0008 --test-threads=2` | `nf6g2ktk`、`g09mhh5h`、`yque2i6r`、`gdo6t01k` | 前 3 轮 101，分别为 Rust 类型推断、借用冲突与函数指针既有前置检查 E2268。修复后 0，1 项 |
+| `-p luna --test fcu_contract_parity_e2e -- dr_0008 pillar5_memory_effects runtime_env_for_nested_elements_and_value_quotes --test-threads=2` | `w4my3e9_` | 0，4 项 |
+| `-p luna --test fcu_contract_parity_e2e -- dr_0008_detached --test-threads=2` | `nt4ozzmx` | 101，无捕获闭包被拒绝 |
+| `-p luna --test fcu_contract_parity_e2e --test soundness_wave9_e2e --test fcu_tier1_concurrency_e2e --no-fail-fast -- dr_0008 wave9_ real_os_threads tcp_reuseport --test-threads=2` | `kii7mzs0` | 101，DR-0008 与 wave9 共 5 项通过，并发 2 项触发 E2236 |
+| `-p luna --test fcu_tier1_concurrency_e2e --test fcu_contract_parity_e2e --no-fail-fast -- real_os_threads tcp_reuseport dr_0008 --test-threads=2` | `fx9uzf_f` | 0，5 项，含并发 2 项 |
+| `-p luna --test fcu_contract_parity_e2e -- dr_0009 --test-threads=2` | `qyk7gsj1`、`ni7w8zxq`、`e3sf7uai`、`pm9r2uqm` | 101，ghost 被当作存储字段。0，指针。101，切片借用权限。0，2 项 |
+| `-p luna --test fcu_contract_parity_e2e --test fcu_gap_wave2_verify_formal_e2e --test soundness_wave9_e2e --no-fail-fast -- dr_0009 dr_0008 pillar5_memory_effects runtime_env_for_nested_elements_and_value_quotes issue_0351 wave9_ --test-threads=2` | `zfufa447` | 0，12 项，含程序点义务和运行时环境回归 |
+| `-p fcu_verify --tests --no-fail-fast -- --test-threads=2` | `3e6rn13a` | 0，98 项 |
