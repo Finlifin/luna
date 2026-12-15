@@ -879,3 +879,94 @@ pub fn main() -> i32 {
         42
     );
 }
+
+#[test]
+fn issue_0342_explicit_pattern_owners_must_match() {
+    assert_check_rejects(
+        "wrong_struct",
+        r#"
+struct Meters { val: i32 }
+struct Seconds { val: i32 }
+pub fn bad(m: Meters) -> i32 { let Seconds { val } = m; val }
+"#,
+        &["E2202", "Seconds", "Meters"],
+    );
+    assert_check_rejects(
+        "wrong_variant",
+        r#"
+enum Color { red(i32), blue(i32) }
+enum Signal { blue(i32), red(i32) }
+pub fn bad(c: Color) -> i32 { c match { Signal.red(v) => v, _ => 0i32 } }
+"#,
+        &["E2202", "Signal", "Color"],
+    );
+    assert_check_rejects(
+        "wrong_unit",
+        r#"
+enum Color { red, blue }
+enum Signal { blue, red }
+pub fn bad(c: Color) -> i32 { c match { Signal.red => 1i32, _ => 0i32 } }
+"#,
+        &["E2202", "Signal", "Color"],
+    );
+    assert_check_ok(
+        "matching_struct",
+        r#"
+struct Meters { val: i32 }
+typealias Distance = Meters;
+pub fn good(m: Meters) -> i32 { let Distance { val } = m; val }
+"#,
+    );
+}
+
+#[test]
+fn issue_0342_qualified_pattern_owners_preserve_module_identity() {
+    let source = r#"
+mod left {
+    pub struct Point { pub x: i32 }
+    pub enum Color { red(i32), blue }
+}
+mod right {
+    pub struct Point { pub x: i32 }
+    pub enum Color { red(i32), blue }
+}
+pub fn point(p: left.Point) -> i32 { let left.Point { x } = p; x }
+pub fn color(c: left.Color) -> i32 {
+    c match { left.Color.red(x) => x, _ => 0i32 }
+}
+"#;
+    assert_check_ok("qualified_owner", source);
+    assert_check_rejects(
+        "foreign_point",
+        &source.replace("let left.Point", "let right.Point"),
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "foreign_color",
+        &source.replace("left.Color.red", "right.Color.red"),
+        &["E2202"],
+    );
+}
+
+#[test]
+fn issue_0342_applied_owner_checks_type_arguments() {
+    let source = r#"
+struct Value where T: Type { x: T }
+enum Choice where T: Type { one(T), empty }
+pub fn take(v: Value<i32>) -> i32 { let Value<i32> { x } = v; x }
+pub fn pick(c: Choice<i32>) -> i32 {
+    c match { Choice<i32>.one(x) => x, _ => 0i32 }
+}
+"#;
+    assert_check_ok("applied_owner", source);
+    assert_check_rejects(
+        "foreign_value",
+        &source.replace("let Value<i32>", "let Value<u32>"),
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "foreign_choice",
+        &source.replace("Choice<i32>.one", "Choice<u32>.one"),
+        &["E2202"],
+    );
+}

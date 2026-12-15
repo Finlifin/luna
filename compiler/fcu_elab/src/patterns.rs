@@ -555,6 +555,113 @@ pub(crate) fn ref_pattern_pointee(
     Ok(pointee)
 }
 
+/// Check an explicit nominal owner before resolving a field or variant by
+/// name. Unqualified variant symbols and structural views use the input type.
+fn check_pattern_owner(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    input: TypeRef,
+) -> ElabResult<()> {
+    let pat = file.pat(pat_id);
+    let head = match &pat.kind {
+        OwnedPatternKind::Struct { head, .. }
+        | OwnedPatternKind::AppTuple(head, _)
+        | OwnedPatternKind::AppStruct(head, _) => *head,
+        OwnedPatternKind::Projection(..) => pat_id,
+        OwnedPatternKind::Const(e)
+            if matches!(
+                &file.expr(*e).kind,
+                OwnedExprKind::Projection(..) | OwnedExprKind::Path { .. }
+            ) =>
+        {
+            pat_id
+        }
+        _ => return Ok(()),
+    };
+    if head.is_none()
+        || matches!(file.pat(head).kind, OwnedPatternKind::Wild)
+        || extract_symbol_pat_head(file, head).is_some()
+    {
+        return Ok(());
+    }
+    let Some((decl, args, _)) = unwrap_enum_scrutinee(elab.pool(), input.core) else {
+        return Ok(());
+    };
+    let actual = elab.pool().intern_term(
+        elab.tid(),
+        &semantic_pool::TermKey::Nominal { decl, args: &args },
+    );
+    let is_enum = elab
+        .pt
+        .fcu
+        .decls
+        .meta(decl)
+        .is_some_and(|m| matches!(m.kind, DeclKind::Enum | DeclKind::SyntheticEnum));
+    let owner = if is_enum {
+        crate::exprs::resolve_variant_owner_type(exec, elab, file, head, &[actual])?
+    } else if matches!(pat.kind, OwnedPatternKind::Struct { .. }) {
+        if let Some(applied) = crate::exprs::eval_pattern_head_type(exec, elab, file, head) {
+            Some(applied)
+        } else {
+            let resolved = match &file.pat(head).kind {
+                OwnedPatternKind::Binding { name, .. } => {
+                    let sym = elab.intern_sym(name);
+                    crate::sigs::lookup_module_or_prelude_export(
+                        elab.pt,
+                        file.module,
+                        file.pkg,
+                        sym,
+                    )
+                }
+                OwnedPatternKind::Const(e) => crate::sigs::resolve_expr_to_decl(elab.pt, file, *e),
+                _ => None,
+            };
+            match resolved {
+                Some(d) if d == decl => Some(actual),
+                Some(d)
+                    if elab
+                        .pt
+                        .fcu
+                        .decls
+                        .meta(d)
+                        .is_some_and(|m| m.kind == DeclKind::TypeAlias) =>
+                {
+                    let scope = crate::exprs::current_type_scope(elab);
+                    Some(crate::sigs::resolve_decl_as_type_in_scope(
+                        exec,
+                        elab.pt,
+                        d,
+                        &[],
+                        scope.self_ty,
+                    )?)
+                }
+                Some(d) => Some(elab.pool().intern_term(
+                    elab.tid(),
+                    &semantic_pool::TermKey::Nominal { decl: d, args: &[] },
+                )),
+                None => None,
+            }
+        }
+    } else {
+        return Ok(());
+    };
+    if let Some(owner) = owner
+        && owner != actual
+    {
+        let found = elab.format_type_ref(TypeRef::from_closed(owner));
+        let expected = elab.format_type_ref(TypeRef::new(actual, input.env));
+        let diag = elab.emit_error(
+            file.pat(head).span,
+            Some(2202),
+            format!("pattern owner `{found}` does not match scrutinee type `{expected}`"),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok(())
+}
+
 /// Elaborate a single pattern against `scrutinee_ty`, binding pattern variables in `elab.locals`.
 pub fn elaborate_pattern(
     exec: &FcuElabExecutor,
@@ -571,6 +678,7 @@ pub fn elaborate_pattern(
     let pat = file.pat(pat_id);
     let span = UnitElab::to_range(pat.span);
 
+    check_pattern_owner(exec, elab, file, pat_id, scrutinee_ty)?;
     match &pat.kind {
         OwnedPatternKind::Wild => Ok(ElabPattern::exact(
             elab.body.pat_wild(span),
@@ -680,8 +788,9 @@ pub fn elaborate_pattern(
             };
             // A qualified constructor must belong to the row even for a single error.
             let matched_err = if !is_catch_all_err {
-                let selected =
-                    crate::exprs::resolve_error_arm_type(exec, elab, file, *inner_id, &err_list)?;
+                let selected = crate::exprs::resolve_variant_owner_type(
+                    exec, elab, file, *inner_id, &err_list,
+                )?;
                 if !selected.is_some_and(|ty| err_list.contains(&ty)) {
                     let diag = elab.emit_error(
                         file.pat(*inner_id).span,

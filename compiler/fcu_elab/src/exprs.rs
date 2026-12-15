@@ -9426,7 +9426,7 @@ fn validate_error_handle_arms(
                             }
                         }
                         OwnedPatternKind::Projection(base, _) => {
-                            if let Some(t) = eval_hir_pat_error_head_type(exec, elab, file, *base) {
+                            if let Some(t) = eval_pattern_head_type(exec, elab, file, *base) {
                                 out.push(t);
                                 return;
                             }
@@ -9464,7 +9464,7 @@ fn validate_error_handle_arms(
                         OwnedPatternKind::Const(e) => {
                             if let OwnedExprKind::Projection(base_e, _) = &file.expr(*e).kind {
                                 if let Some(t) =
-                                    eval_error_projection_head(exec, elab, file, *base_e)
+                                    eval_pattern_projection_head(exec, elab, file, *base_e)
                                 {
                                     out.push(t);
                                     return;
@@ -10214,7 +10214,7 @@ fn elaborate_error_arm_pattern(
             elaborate_error_arm_pattern(exec, elab, file, alt, errors, default_ty)
         });
     }
-    let label = resolve_error_arm_type(exec, elab, file, pat_id, errors)?
+    let label = resolve_variant_owner_type(exec, elab, file, pat_id, errors)?
         .map(TypeRef::from_closed)
         .unwrap_or(default_ty);
     let mut result = elaborate_pattern(exec, elab, file, pat_id, label, false)?;
@@ -10229,7 +10229,7 @@ fn elaborate_error_arm_pattern(
     Ok(result)
 }
 
-fn eval_hir_pat_error_head_type(
+pub(crate) fn eval_pattern_head_type(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
@@ -10268,7 +10268,7 @@ fn eval_hir_pat_error_head_type(
                             .ok()?
                         }
                     }
-                    _ => eval_hir_pat_error_head_type(exec, elab, file, *ap)?,
+                    _ => eval_pattern_head_type(exec, elab, file, *ap)?,
                 };
                 if let Some(name) = param {
                     named.push((elab.intern_sym(name), t));
@@ -10287,7 +10287,7 @@ fn eval_hir_pat_error_head_type(
             .ok()
         }
         OwnedPatternKind::Const(e) | OwnedPatternKind::Comptime(e) => {
-            eval_error_projection_head(exec, elab, file, *e)
+            eval_pattern_projection_head(exec, elab, file, *e)
         }
         _ => None,
     }
@@ -10295,7 +10295,7 @@ fn eval_hir_pat_error_head_type(
 
 /// A unit variant may be stored as a constant expression projection rather than
 /// a projection pattern. Evaluate its applied head with the normal type resolver.
-fn eval_error_projection_head(
+fn eval_pattern_projection_head(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
@@ -10312,7 +10312,7 @@ fn eval_error_projection_head(
     (t != TermId::ANY_TYPE).then_some(t)
 }
 
-pub(crate) fn resolve_error_arm_type(
+pub(crate) fn resolve_variant_owner_type(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
@@ -10334,7 +10334,7 @@ pub(crate) fn resolve_error_arm_type(
         | OwnedPatternKind::AppTuple(inner, _)
         | OwnedPatternKind::AppStruct(inner, _)
         | OwnedPatternKind::Struct { head: inner, .. } => {
-            return resolve_error_arm_type(exec, elab, file, *inner, scrut_errors);
+            return resolve_variant_owner_type(exec, elab, file, *inner, scrut_errors);
         }
         OwnedPatternKind::Typed(_, ty_expr) => {
             let scope = current_type_scope(elab);
@@ -10344,7 +10344,7 @@ pub(crate) fn resolve_error_arm_type(
                 .or_else(fallback_single));
         }
         OwnedPatternKind::Projection(base, vname) => {
-            if let Some(exact) = eval_hir_pat_error_head_type(exec, elab, file, *base) {
+            if let Some(exact) = eval_pattern_head_type(exec, elab, file, *base) {
                 return Ok(Some(exact));
             }
             let decl = match &file.pat(*base).kind {
@@ -10356,7 +10356,7 @@ pub(crate) fn resolve_error_arm_type(
         }
         OwnedPatternKind::Const(expr_id) => match &file.expr(*expr_id).kind {
             OwnedExprKind::Projection(base_e, vname) => {
-                if let Some(exact) = eval_error_projection_head(exec, elab, file, *base_e) {
+                if let Some(exact) = eval_pattern_projection_head(exec, elab, file, *base_e) {
                     return Ok(Some(exact));
                 }
                 (resolve_expr_to_decl(elab.pt, file, *base_e), vname.as_str())
