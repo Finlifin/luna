@@ -947,3 +947,20 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `--jobs 2 -p fcu_iir -p luna --test cgu_and_llvm_emit --test fcu_gap_wave2_verify_formal_e2e --no-fail-fast -- --test-threads=1` | `h_em245m` | 19 + 16 项通过 |
 | `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `yoj4b0q5` | 98 项通过 |
 | `--jobs 2 -p luna --test fcu_gap_wave3_std_stm_net_e2e -- future_ --test-threads=1` | `7cdmj1xw` | 默认线程栈下 `-O0` 和 `-O2` 原生执行通过 |
+
+### 2026-12-15 · Codex → @hydrogen · 名义类型实参、运行时环境和页分配
+
+请从 dev 的 `652734f3` 继续合入 `codex/issue-repairs`，其中 `cb64b058` 修复该提交引入的回归。未推送。
+
+- #0225 的 `652734f3` 按声明槽位绑定名义类型实参，按源码顺序求值并检查默认值、实参域和形成约束。VM 调用阶段使用全局实现索引，尚未捕获局部实现和具名挂载。
+- `cb64b058` 使构造器和类型标注在特化时保留类型实参携带的运行时槽位。原来的 `runtime_env_for_nested_elements_and_value_quotes` 在修复前报错，日志为 `dqoz6j8b`。复测时原用例通过，互换同型 quote 仍然被拒绝。
+- #0226 的 `9239923e` 修复超对齐页分配和释放错配。只有能按已知页粒度独立释放的目标才拆分或合并映射。独立 Wasm 的堆仍不回收分配。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt test` 验证，以下均退出 0。未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `--jobs 2 -p body_ir -p comptime_vm --lib --tests --no-fail-fast -- --test-threads=2` | `1mqzd8_3` | 59 项通过 |
+| `--jobs 2 -p luna --test fcu_gap_wave3_std_stm_net_e2e -- page_regions_ --test-threads=1` | `pwywuvzq` | Linux x86_64 原生两档优化、五个跨目标 IR、Win64 基址释放模拟通过。未在其他目标真机执行 |
+| `--jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_nf_identity_and_layout_domain_e2e --no-fail-fast -- runtime_env_ nominal_application --test-threads=1` | `ncttgao0` | 2 + 4 项通过 |
+| `--jobs 2 -p luna --test fcu_contract_parity_e2e -- runtime_env_rejects_swapped --test-threads=1` | `jczde8e5` | 反例通过 |
