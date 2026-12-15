@@ -4205,6 +4205,14 @@ pub fn verify_flow_and_certify_summary(
         text_regions: checker.text_regions,
         callsite_behaviors: mem.callsite_behaviors,
     };
+    if first_err.is_none() && checker.has_self_recursion && self_dec_proven && terminates {
+        for site in &mut draft.callsite_behaviors {
+            if site.target_id == body.header.decl.0 {
+                site.flags
+                    .insert(crate::codec::CallsiteBehaviorFlags::PROVEN_SELF_DECREASE);
+            }
+        }
+    }
     draft.canonicalize();
 
     (draft, first_err)

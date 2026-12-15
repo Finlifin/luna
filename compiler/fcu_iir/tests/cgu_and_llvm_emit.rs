@@ -3708,3 +3708,100 @@ fn issue_0072_generic_struct_contextual_closure_context_subst() {
         other => panic!("expected Holder struct, got {other:?}"),
     }
 }
+
+#[test]
+fn concrete_call_cycles_cancel_optimistic_termination_across_cgus() {
+    let fcu = Fcu::new(1);
+    let optimistic = fcu.summaries.publish(&SummaryInput {
+        flags: VerifyFlags::EMPTY
+            .with(VerifyFlags::IS_PURE)
+            .with(VerifyFlags::TERMINATES)
+            .with(VerifyFlags::NO_TRAP_OR_UNWIND),
+        purity_tier: PurityTier::P5,
+        memory_effect: MemoryEffect::None,
+        ..SummaryInput::default()
+    });
+    let decls = [
+        "left",
+        "right",
+        "caller",
+        "recursive",
+        "leaf",
+        "independent",
+    ]
+    .map(|name| {
+        let module = if name == "right" {
+            ModuleId(1)
+        } else {
+            ModuleId(0)
+        };
+        let decl = reg_decl(
+            &fcu,
+            PackageId(0),
+            module,
+            name,
+            &format!("app.{name}"),
+            DeclKind::Function,
+            DeclAttrBits::empty(),
+        );
+        fcu.decls.verify_summaries.publish(decl.0, optimistic);
+        decl
+    });
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let units: Vec<_> = [Some(1), Some(0), Some(1), Some(3), None, Some(4)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, target)| {
+            let body = make_add_const_body(decls[i], 1, target.map(|j| decls[j]));
+            lower_mono_unit(
+                &mut pt,
+                MonoKey::monomorphic(decls[i]),
+                body.as_ref(),
+                fcu.summaries.get(optimistic).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let cfg = CguPlannerConfig::default();
+    let plan = plan_cgus(&fcu, &units, &cfg);
+    for cgu in &plan.cgus {
+        let mut sink = RecordingLlvmSink::new();
+        IirToLlvmEmitter::new(&fcu, &mut sink)
+            .emit_cgu(cgu, &units, &cfg.target.triple)
+            .expect("emit cgu");
+        for &idx in &cgu.unit_indices {
+            let attrs = &sink.find_fn(&units[idx].symbol).unwrap().fn_attrs;
+            assert_eq!(
+                attrs.contains(&LlvmFnAttr::WillReturn),
+                idx >= 4,
+                "unit {idx}: {attrs:?}"
+            );
+            if idx < 4 {
+                assert!(!attrs.contains(&LlvmFnAttr::Memory(LlvmMemoryAttr::None)));
+            }
+        }
+    }
+
+    let mut sink = RecordingLlvmSink::new();
+    IirToLlvmEmitter::new(&fcu, &mut sink)
+        .emit_unit(&units[3], &cfg.target.triple)
+        .expect("emit standalone self-call");
+    assert!(
+        !sink
+            .find_fn(&units[3].symbol)
+            .unwrap()
+            .fn_attrs
+            .contains(&LlvmFnAttr::WillReturn)
+    );
+
+    let mut reconciled = units.clone();
+    assert!(fcu_iir::reconcile_concrete_termination(&fcu, &mut reconciled).is_empty());
+    for (idx, unit) in reconciled.iter().enumerate() {
+        assert_eq!(unit.behavior.terminates(), idx >= 4);
+        assert_eq!(
+            unit.abi_signature_hash == units[idx].abi_signature_hash,
+            idx >= 4
+        );
+        assert_eq!(unit.content_hash == units[idx].content_hash, idx >= 4);
+    }
+}

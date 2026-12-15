@@ -13,6 +13,11 @@ use crate::fcu::Fcu;
 use crate::handles::{ExtraSlice, FnSummaryId, TermId};
 use crate::hash::FingerprintBuilder;
 
+/// Callsite behavior word shared by the verifier and concrete call graph.
+/// A verifier proof for this direct self edge cannot be inferred from the
+/// final target alone, since resolving a trait method may introduce a cycle.
+pub const CALLSITE_PROVEN_SELF_DECREASE: u32 = 1 << 8;
+
 /// Bitflags packed into a single `u32` inside `FnVerificationSummary`.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

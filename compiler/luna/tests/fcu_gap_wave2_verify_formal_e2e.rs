@@ -868,3 +868,98 @@ pub fn main() -> i32 { 0 }
     let rep = check_source("drop_moved", src);
     assert_eq!(rep.error_count, 0, "{:?}", rep.diagnostics);
 }
+
+fn assert_cyclic_p5_fails_to_lower(tag: &str, src: &str) {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", src);
+    for opt_level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let result = emit_artifact_path_fcu(
+            &entry,
+            &sysroot_dir(),
+            shared_cache_dir(),
+            FcuBuildOptions {
+                opt_level,
+                lto_mode: LtoMode::None,
+                jobs: 2,
+                verify_modules: true,
+                ..FcuBuildOptions::default()
+            },
+            SingleModuleArtifact::LlvmIr,
+        );
+        let Err(message) = result else {
+            panic!("cyclic P5 instance should not produce LLVM IR at {opt_level:?}");
+        };
+        assert!(message.contains("E7501"), "{message}");
+    }
+}
+
+#[test]
+fn concrete_trait_recursion_cannot_claim_p5() {
+    let src = r#"
+pub trait Ping {
+    ^attrs.purity.p5
+    fn ping(self) -> i64;
+}
+
+pub struct S {}
+pub struct Other {}
+
+impl Ping for Other {
+    ^attrs.purity.p5
+    fn ping(self) -> i64 { 7i64 }
+}
+
+impl Ping for S {
+    ^attrs.purity.p5
+    fn ping(self) -> i64 { pong(S {}) }
+}
+
+^attrs.purity.p5
+pub verified fn pong(x: T) -> i64
+where T, requires T :- Ping
+{
+    x.ping()
+}
+
+pub fn main() -> i32 {
+    let _ = pong(S {});
+    7
+}
+"#;
+    assert_cyclic_p5_fails_to_lower("trait_cycle", src);
+
+    // The same generic function is acyclic when dispatch selects Other.
+    let acyclic = src.replacen("pong(S {})", "pong(Other {})", 1);
+    let out = build_and_run("trait_chain", &acyclic, OptimizationLevel::O2);
+    assert_eq!(out.status.code(), Some(7));
+}
+
+#[test]
+fn concrete_cleanup_follows_field_glue_after_the_outer_destructor() {
+    let src = r#"
+pub struct Inner {}
+pub struct Outer { inner: Inner }
+
+impl Drop for Outer {
+    ^attrs.purity.p5
+    fn drop(*self) {}
+}
+
+impl Drop for Inner {
+    ^attrs.purity.p5
+    fn drop(*self) { let _ = construct(); }
+}
+
+^attrs.purity.p5
+pub verified fn construct() -> i64 {
+    let value = Outer { inner: Inner {} };
+    1i64
+}
+
+pub fn main() -> i32 {
+    let _ = construct();
+    7
+}
+"#;
+    assert_cyclic_p5_fails_to_lower("field_cycle", src);
+}

@@ -2292,25 +2292,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             verify_iir_unit(self.fcu, &all_units[idx]).map_err(EmitError::VerificationFailed)?;
         }
 
-        let mut unit_by_key: FxHashMap<
-            (DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId),
-            usize,
-        > = FxHashMap::with_capacity_and_hasher(all_units.len(), Default::default());
-        for (ui, u) in all_units.iter().enumerate() {
-            unit_by_key.insert(
-                (
-                    u.key.decl,
-                    self.fcu.pool.term_slice(u.key.type_args).to_vec(),
-                    u.key.env_shape,
-                ),
-                ui,
-            );
-        }
+        let calls = crate::concrete_calls::ConcreteCalls::new(
+            self.fcu,
+            all_units,
+            cgu.unit_indices.iter().copied(),
+        );
 
         // 2. Resolve external declarations at their typed uses. A CGU dependency
         // contains an ABI hash, not enough information to declare a prototype.
         for &idx in &cgu.unit_indices {
-            self.emit_unit_body_unchecked(&all_units[idx], all_units, &unit_by_key)?;
+            self.emit_unit_body_unchecked(
+                &all_units[idx],
+                all_units,
+                &calls.by_key,
+                calls.reaches_cycle[idx],
+            )?;
         }
 
         self.sink.end_module();
@@ -2328,8 +2324,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         verify_iir_unit(self.fcu, unit).map_err(EmitError::VerificationFailed)?;
         self.target_triple = target_triple.to_string();
         self.sink.begin_module(&unit.symbol, target_triple);
-        let empty_map = FxHashMap::default();
-        let fid = self.emit_unit_body_unchecked(unit, &[], &empty_map)?;
+        let units = std::slice::from_ref(unit);
+        let calls = crate::concrete_calls::ConcreteCalls::new(self.fcu, units, [0]);
+        let fid =
+            self.emit_unit_body_unchecked(unit, units, &calls.by_key, calls.reaches_cycle[0])?;
         self.sink.end_module();
         Ok(fid)
     }
@@ -2339,6 +2337,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         unit: &IirUnit,
         all_units: &[IirUnit],
         unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
+        reaches_cycle: bool,
     ) -> Result<LlvmFnId, EmitError> {
         let ev_slots = if unit.link_attrs.abi == CallConv::FlurryFast {
             crate::unit::collect_evidence_slots(self.fcu, unit.effect_row)
@@ -2456,6 +2455,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             unit,
             all_units,
             unit_by_key,
+            reaches_cycle,
             has_sret,
             has_indirect_param,
         );
@@ -3964,6 +3964,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         unit: &IirUnit,
         all_units: &[IirUnit],
         unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
+        reaches_cycle: bool,
         has_sret: bool,
         has_indirect_param: bool,
     ) {
@@ -3972,7 +3973,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let returns_never = unwrap_value_term(self.fcu, unit.return_ty.core) == TermId::NEVER;
         let (scan_may_trap, has_opaque_call, callee_no_free, callee_no_sync, callee_mem) =
             self.scan_emit_safety(unit, all_units, unit_by_key);
-        let may_trap = returns_never || !b.no_trap_or_unwind() || scan_may_trap || has_opaque_call;
+        let may_trap = reaches_cycle
+            || returns_never
+            || !b.no_trap_or_unwind()
+            || scan_may_trap
+            || has_opaque_call;
         let has_volatile = self.unit_accesses_volatile(unit);
         // Under OSDCU (Proposal 0004 §3.3), Flurry never uses Itanium/DWARF `invoke`/`landingpad`;
         // every Flurry function is LLVM `nounwind` while capturing functions still omit `willreturn`.

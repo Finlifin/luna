@@ -3391,7 +3391,7 @@ fn collect_bound_locals_and_loops(
     });
 }
 
-fn visit_inst_children(view: &IirInstView, f: &mut impl FnMut(IirId)) {
+pub(crate) fn visit_inst_children(view: &IirInstView, f: &mut impl FnMut(IirId)) {
     match view {
         IirInstView::Unit
         | IirInstView::LitBool(_)

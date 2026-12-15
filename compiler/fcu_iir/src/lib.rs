@@ -10,6 +10,7 @@
 
 pub mod c_abi;
 pub mod cgu;
+mod concrete_calls;
 pub mod display;
 pub mod fl3;
 pub mod inline_effects;
@@ -28,6 +29,7 @@ pub use cgu::{
     CguKind, CguPlan, CguPlannerConfig, ExternalSymbolAbi, LtoMode, OptimizationLevel,
     TargetConfig, compute_cgu_cache_key, plan_cgus,
 };
+pub use concrete_calls::reconcile_concrete_termination;
 pub use display::{CguPlanDisplay, IirUnitDisplay, MonoKeyDisplay, PhysicalCodegenKeyDisplay};
 pub use inline_effects::{
     InlineEffectsStats, optimize_inline_effects, populate_callee_effect_rows,

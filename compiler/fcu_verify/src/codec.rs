@@ -1083,6 +1083,7 @@ bitflags! {
         const DIRECT_EFFECT    = 1 << 5;
         const NON_DIRECT_EFFECT = 1 << 6;
         const INDIRECT_OR_DYN  = 1 << 7;
+        const PROVEN_SELF_DECREASE = fcu::summary::CALLSITE_PROVEN_SELF_DECREASE;
     }
 }
 

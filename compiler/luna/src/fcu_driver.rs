@@ -3556,6 +3556,26 @@ fn lower_reachable_mono_units(
         }
     }
 
+    // Check concrete dispatch and implicit cleanup before inlining obscures
+    // call boundaries or any CGU caches a stale termination guarantee.
+    let failed = fcu_iir::reconcile_concrete_termination(fcu, &mut units);
+    if !failed.is_empty() {
+        let mut names: Vec<_> = failed
+            .into_iter()
+            .map(|decl| {
+                fcu.cold_meta
+                    .decl_path(decl)
+                    .unwrap_or_else(|| format!("decl#{}", decl.0))
+            })
+            .collect();
+        names.sort();
+        return Err(format!(
+            "[E{}] Error: P5 total purity requires proven termination. Recursive call cycle after monomorphization affects {}",
+            fcu_verify::diag_code::PURE_VIOLATION,
+            names.join(", "),
+        ));
+    }
+
     // Run closed `inline effect` joint inlining & handler elimination before CGU planning,
     // then populate callee effect rows for Evidence Passing ABI.
     {
