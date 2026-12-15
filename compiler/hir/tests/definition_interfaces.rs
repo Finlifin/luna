@@ -83,6 +83,7 @@ fn trait_assembly_preserves_composite_super_traits_and_member_order() {
             }]);
             nodes.register(Node::ClauseConstraint(&constraints[0]), fuel)?;
             Ok(TraitDef {
+                is_unsafe: false,
                 comptime_only: false,
                 super_traits: Some(supers),
                 clause_params: parameters,
@@ -135,6 +136,7 @@ fn assembly_budget_and_unfinished_nodes_reject_without_publishing_a_descriptor()
         |_, _| {
             called = true;
             Ok(TraitDef {
+                is_unsafe: false,
                 comptime_only: false,
                 super_traits: None,
                 clause_params: &[],
@@ -154,6 +156,7 @@ fn assembly_budget_and_unfinished_nodes_reject_without_publishing_a_descriptor()
         |nodes, fuel| {
             nodes.reserve(nodes.root(), fuel)?;
             Ok(TraitDef {
+                is_unsafe: false,
                 comptime_only: false,
                 super_traits: None,
                 clause_params: &[],
@@ -172,6 +175,7 @@ fn assembly_budget_and_unfinished_nodes_reject_without_publishing_a_descriptor()
             &mut { fuel },
             |_, _| {
                 Ok(TraitDef {
+                    is_unsafe: false,
                     comptime_only: false,
                     super_traits: None,
                     clause_params: &[],
@@ -220,6 +224,7 @@ fn implementation_assembly_preserves_receiver_and_optional_trait_reference() {
                     None
                 };
                 Ok(ImplDef {
+                    is_unsafe: false,
                     generation_trait: None,
                     phase,
                     self_ty,
@@ -334,6 +339,7 @@ fn trait_assembly_preserves_comptime_only_identity_and_dump() {
             &mut 100,
             |_, _| {
                 Ok(TraitDef {
+                    is_unsafe: false,
                     comptime_only,
                     super_traits: None,
                     clause_params: &[],

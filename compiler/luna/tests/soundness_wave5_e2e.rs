@@ -134,7 +134,7 @@ impl ListPatternView for VecHandle {
     }
 }
 
-impl StableListPatternView for VecHandle {}
+unsafe impl StableListPatternView for VecHandle {}
 
 pub fn main() -> i32 {
     var v = Vec<i32>.new();
@@ -183,7 +183,7 @@ impl VariantPatternView for NodeHandle {
         inline if tag is do { .a => self.ir.*.x.*, _ => self.ir.*.x.* + 100 }
     }
 }
-impl StableVariantPatternView for NodeHandle {}
+unsafe impl StableVariantPatternView for NodeHandle {}
 
 pub fn main() -> i32 {
     var ir = IR { t: MyTag.a, x: 5 };

@@ -1342,3 +1342,30 @@ fn main() -> i32 { if S.CAP == 42 and Other.CAP == 40 { 0 } else { 1 } }
 "#,
     );
 }
+
+#[test]
+fn unsafe_trait_contract_is_checked_at_the_impl() {
+    for header in ["impl", "impl:plain", "comptime impl"] {
+        assert_check_rejects(
+            "missing_unsafe",
+            &format!("unsafe trait Stable {{}} struct S {{}} {header} Stable for S {{}}"),
+            &["requires an explicit `unsafe impl`"],
+        );
+    }
+    assert_check_rejects(
+        "extra_unsafe",
+        "trait Ordinary {} struct S {} unsafe impl Ordinary for S {}",
+        &["requires an unsafe trait"],
+    );
+    assert_check_ok(
+        "marked_impl",
+        r#"
+unsafe trait Stable { fn value(*self) -> i32; }
+struct S {}
+unsafe impl Stable for S { fn value(*self) -> i32 { 42 } }
+unsafe trait Marker {}
+comptime unsafe impl Marker for S {}
+pub fn main() -> i32 { let s = S {}; s.value() - 42 }
+"#,
+    );
+}

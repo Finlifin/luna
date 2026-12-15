@@ -202,7 +202,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::StructDef => self.lower_struct_def(node),
             NodeKind::EnumDef => self.lower_enum_def(node),
             NodeKind::UnionDef => self.lower_union_def(node),
-            NodeKind::TraitDef => self.lower_trait_def(node, false),
+            NodeKind::TraitDef => self.lower_trait_def(node, false, false),
             NodeKind::DeriverDef => self.lower_callable(node, FnModifiers::default(), None),
             NodeKind::DeriveDef | NodeKind::NamedDeriveDef => {
                 self.lower_derive_request(node, ImplementationPhase::Runtime)
@@ -211,7 +211,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 self.lower_impl_def(node, ImplementationPhase::Runtime)
             }
             NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef => {
-                self.lower_impl_trait_def(node, ImplementationPhase::Runtime)
+                self.lower_impl_trait_def(node, ImplementationPhase::Runtime, false)
             }
             NodeKind::TypealiasDef | NodeKind::NewtypeDef => self.lower_named_type(node),
             NodeKind::ModuleDef => self.lower_module_def(node),
@@ -247,7 +247,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                         == "__flurry_kw_comptime_only_trait"
                     && self.ast.get_node_kind(children[1]) == Some(NodeKind::TraitDef)
                 {
-                    return self.lower_trait_def(children[1], true);
+                    return self.lower_trait_def(children[1], true, false);
                 }
                 // Keyword modifiers are syntax. Attribute expressions retain
                 // their lexical owner and go through ordinary evaluation below.
@@ -272,6 +272,29 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     }
                     cursor = parts[1];
                 }
+                if modifiers.is_unsafe
+                    && !modifiers.is_quote
+                    && !modifiers.is_pure
+                    && !modifiers.is_spec
+                    && !modifiers.is_verified
+                    && !effect_modifiers.is_async
+                    && !effect_modifiers.is_inline
+                {
+                    match self.ast.get_node_kind(cursor) {
+                        Some(NodeKind::TraitDef) if !modifiers.is_comptime => {
+                            return self.lower_trait_def(cursor, false, true);
+                        }
+                        Some(NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef) => {
+                            let phase = if modifiers.is_comptime {
+                                ImplementationPhase::Comptime
+                            } else {
+                                ImplementationPhase::Runtime
+                            };
+                            return self.lower_impl_trait_def(cursor, phase, true);
+                        }
+                        _ => {}
+                    }
+                }
                 if modifiers.is_comptime
                     && !modifiers.is_quote
                     && !modifiers.is_pure
@@ -290,8 +313,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                             return self.lower_impl_def(cursor, ImplementationPhase::Comptime);
                         }
                         Some(NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef) => {
-                            return self
-                                .lower_impl_trait_def(cursor, ImplementationPhase::Comptime);
+                            return self.lower_impl_trait_def(
+                                cursor,
+                                ImplementationPhase::Comptime,
+                                false,
+                            );
                         }
                         Some(NodeKind::ImplUse) => {
                             self.emit_malformed(
@@ -2357,7 +2383,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     /// Lower `TraitDef`: a, b, N, c  (id, super_trait, clauses, body)
-    fn lower_trait_def(&mut self, node: NodeIndex, comptime_only: bool) -> OwnerId {
+    fn lower_trait_def(
+        &mut self,
+        node: NodeIndex,
+        comptime_only: bool,
+        is_unsafe: bool,
+    ) -> OwnerId {
         let Some((NodeKind::TraitDef, span, children)) = self.ast.get_node(node) else {
             let fallback_span = self.ast.get_span(node).unwrap_or_default();
             self.emit_malformed(
@@ -2403,6 +2434,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             Some(self.arena.alloc_expr(expr) as &_)
         };
         let trait_def = TraitDef {
+            is_unsafe,
             comptime_only,
             super_traits,
             clause_params,
@@ -2576,6 +2608,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let body_items = self.lower_impl_body(body_node);
 
         let impl_def = ImplDef {
+            is_unsafe: false,
             generation_trait: None,
             phase,
             self_ty: self_ty_ref,
@@ -2607,7 +2640,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
     /// Lower `ImplTraitDef` (`[trait, type, clauses, body]`) or
     /// `NamedImplTraitDef` (`[name, trait, type, clauses, body]`).
-    fn lower_impl_trait_def(&mut self, node: NodeIndex, phase: ImplementationPhase) -> OwnerId {
+    fn lower_impl_trait_def(
+        &mut self,
+        node: NodeIndex,
+        phase: ImplementationPhase,
+        is_unsafe: bool,
+    ) -> OwnerId {
         let Some((kind @ (NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef), span, children)) =
             self.ast.get_node(node)
         else {
@@ -2664,6 +2702,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let body_items = self.lower_impl_body(body_node);
 
         let impl_def = ImplDef {
+            is_unsafe,
             generation_trait: None,
             phase,
             self_ty: self_ty_ref,

@@ -950,7 +950,7 @@ impl ListPatternView for CountingList {
     }
 }
 
-impl StableListPatternView for CountingList {}
+unsafe impl StableListPatternView for CountingList {}
 
 struct ImpureList {
     n: usize,

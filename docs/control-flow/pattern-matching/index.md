@@ -841,6 +841,8 @@ fn same_pair(value: Repeated) -> bool {
 
 有限列表的运行时 `list_pattern_view_get_element` 为 `unsafe fn`。调用者必须保证 `index < self.list_pattern_view_get_len()` 在取值时成立。列表模式仅在长度测试成功的分支内提取元素。直接调用必须显式承担该前提。无限序列没有长度前提。
 
+七个稳定视图标记接口统一采用 `unsafe trait`。通过 `unsafe impl` 声明稳定性时，实现者保证在相关状态不变时，重复观察结果一致且无可观察副作用。必需方法纯度均达到 P3 时也可使用单次观察。
+
 `CompactViewCall` 的单次观察缓存只可跨越无守卫或已证明纯度至少为 P3 的守卫。可能写入的守卫失败后，后续候选必须重新观察长度和元素。编译器可将整个匹配退回按候选顺序求值。
 
 这些方法仍是普通受检调用。资源检查要求候选中的指针输入具有已知来源，调用的内存摘要不能写入调用者内存，也不能包含尚未验证的清理；规格拒绝不能被吞成“模式不匹配”。主体在候选失败后保持可用，成功或退出后按正常规则清理。对一般不纯（impure）的 `ListPatternView` 实现，覆盖检查不会假设跨候选观察幂等，仍保留每候选重新观察语义，并继续要求 `_` 后备臂。
@@ -849,7 +851,7 @@ fn same_pair(value: Repeated) -> bool {
 
 - `builtin.ListPatternView` 定义了带默认值的 `assoc Rest: Type = Self;` 与未实现时发散的默认 `fn list_pattern_view_rest(*self, comptime start: usize) -> Rest`；需要具名 `...rest` 的实现通过覆盖该方法返回尾部视图（仅使用通配符 `..._` 时无需覆盖）。
 - `std.collections.Slice<T>`（同时经 `std.prelude` 导出）与 `std.collections.Vec<T, .A, .allocator>`（包括默认和自定义 allocator 实例）在 `T :- Copy` 下实现 `ListPatternView`，并将 `assoc Rest = Slice<T>`，`list_pattern_view_rest(*self, start)` 返回从 `start` 起的不可变切片。
-- `builtin.StableListPatternView`（`pub trait StableListPatternView :- ListPatternView {}`，sysroot 配置键为 `stable-list-pattern-protocol`，CLI 选项为 `--stable-list-pattern-protocol`）声明该视图的长度观测与元素/尾部提取跨候选臂稳定且无副作用；`Slice<T>` 与 `Vec<T, .A, .allocator>` 默认实现该协议。
+- `builtin.StableListPatternView`（`pub unsafe trait StableListPatternView :- ListPatternView {}`，sysroot 配置键为 `stable-list-pattern-protocol`，CLI 选项为 `--stable-list-pattern-protocol`）声明该视图的长度观测与元素/尾部提取跨候选臂稳定且无副作用；`Slice<T>` 与 `Vec<T, .A, .allocator>` 默认实现该协议。
 
 使用默认协议的完整示例见 [sysroot-list-patterns.fl](../../../development/examples/sysroot-list-patterns.fl)，
 通过 `python3 -B development/library_check.py --release --stage sysroot-patterns` 执行。

@@ -6568,6 +6568,27 @@ pub fn elaborate_impl_header(
                     format!("expected a trait in `impl`, found non-trait `{target_name}`"),
                 ));
             }
+            // An unsafe trait places an obligation on the implementation.
+            // Its individual methods retain their own call-site safety.
+            if let Some(tr) = pt.fcu.decls.meta(tid_decl)
+                && let Some(imp) = pt.fcu.decls.meta(decl)
+                && tr.flags.contains(DeclFlags::IS_UNSAFE)
+                    != imp.flags.contains(DeclFlags::IS_UNSAFE)
+            {
+                let name = pt.fcu.pool.sym_str(tr.name);
+                let msg = if tr.flags.contains(DeclFlags::IS_UNSAFE) {
+                    format!("unsafe trait `{name}` requires an explicit `unsafe impl`")
+                } else {
+                    format!("`unsafe impl` requires an unsafe trait, but `{name}` is safe")
+                };
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    imp.file,
+                    item.span,
+                    msg,
+                ));
+            }
             // `pure comptime trait` has only a comptime phase; ordinary `impl` / `derive`
             // cannot implement it (`docs/comptime/the-comptime-phases-of-traits.md`).
             let trait_is_pure_comptime = fcu_tyres::is_pure_comptime_trait(pt, tid_decl)

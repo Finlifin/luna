@@ -1253,7 +1253,7 @@ impl ListPatternView for Slice<T> where T :- Copy {
     }
 }
 
-impl StableListPatternView for Slice<T> where T :- Copy {}
+unsafe impl StableListPatternView for Slice<T> where T :- Copy {}
 
 impl ConcatPatternView for Slice<T> where T :- Copy + Eq {
     assoc Part: Type = Slice<T>;
@@ -1315,7 +1315,7 @@ impl ConcatPatternView for Slice<T> where T :- Copy + Eq {
     }
 }
 
-impl StableConcatPatternView for Slice<T> where T :- Copy + Eq {}
+unsafe impl StableConcatPatternView for Slice<T> where T :- Copy + Eq {}
 
 impl Eq for Slice<T> where T :- Copy + Eq {
     fn eq(*self, other: *Self) -> bool {

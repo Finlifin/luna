@@ -204,6 +204,7 @@ fn forward_containers_and_different_definition_kinds_publish_together() {
             nested_items: vec![],
         }),
         ItemKind::Trait(TraitDef {
+            is_unsafe: false,
             comptime_only: false,
             super_traits: None,
             clause_params: &[],
@@ -212,6 +213,7 @@ fn forward_containers_and_different_definition_kinds_publish_together() {
         }),
         ItemKind::FnDeclaration(signature()),
         ItemKind::Impl(ImplDef {
+            is_unsafe: false,
             generation_trait: None,
             phase: hir::ImplementationPhase::Runtime,
             self_ty: ty,

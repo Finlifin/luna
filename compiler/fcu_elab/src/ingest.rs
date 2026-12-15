@@ -1429,6 +1429,9 @@ fn classify_hir_item(
             DeclKind::TypeAlias
         }
         hir::ItemKind::Trait(t) => {
+            if t.is_unsafe {
+                flags.insert(DeclFlags::IS_UNSAFE);
+            }
             if t.comptime_only {
                 flags |= DeclFlags::IS_COMPTIME;
             }
@@ -1438,6 +1441,9 @@ fn classify_hir_item(
             DeclKind::Trait
         }
         hir::ItemKind::Impl(i) => {
+            if i.is_unsafe {
+                flags.insert(DeclFlags::IS_UNSAFE);
+            }
             if matches!(i.phase, hir::ImplementationPhase::Comptime) {
                 flags |= DeclFlags::IS_COMPTIME;
             }

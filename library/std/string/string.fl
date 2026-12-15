@@ -670,7 +670,7 @@ where
     }
 }
 
-impl StableConcatPatternView for String<.A = A, .allocator = a>
+unsafe impl StableConcatPatternView for String<.A = A, .allocator = a>
 where
     A: Type,
     requires A :- Allocator,

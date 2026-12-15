@@ -1506,7 +1506,7 @@ where
     }
 }
 
-impl StableMapPatternView for HashMap<Symbol, V, .S = S, .A = A, .allocator = alloc>
+unsafe impl StableMapPatternView for HashMap<Symbol, V, .S = S, .A = A, .allocator = alloc>
 where
     V :- Copy,
     S: Type,
@@ -1534,7 +1534,7 @@ where
     }
 }
 
-impl StableMapPatternView for HashMap<str, V, .S = S, .A = A, .allocator = alloc>
+unsafe impl StableMapPatternView for HashMap<str, V, .S = S, .A = A, .allocator = alloc>
 where
     V :- Copy,
     S: Type,
@@ -1593,7 +1593,7 @@ where
     }
 }
 
-impl StableMapPatternView for HashMap<String<.A = SA, .allocator = sa>, V, .S = S, .A = A, .allocator = alloc>
+unsafe impl StableMapPatternView for HashMap<String<.A = SA, .allocator = sa>, V, .S = S, .A = A, .allocator = alloc>
 where
     V :- Copy,
     SA: Type,

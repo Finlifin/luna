@@ -1416,6 +1416,7 @@ fn item_definitions_include_fields_variants_nested_owners_and_import_styles() {
         ),
         (
             ItemKind::Impl(ImplDef {
+                is_unsafe: false,
                 generation_trait: None,
                 phase: hir::ImplementationPhase::Runtime,
                 self_ty: &ty,
@@ -1428,6 +1429,7 @@ fn item_definitions_include_fields_variants_nested_owners_and_import_styles() {
         ),
         (
             ItemKind::Trait(TraitDef {
+                is_unsafe: false,
                 comptime_only: false,
                 super_traits: None,
                 clause_params: &clauses,

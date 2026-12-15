@@ -216,6 +216,7 @@ fn end_to_end_hir_generic_struct_trait_and_streaming_check_mode() {
         owner_id: trait_owner,
         ident: id("Measure"),
         kind: ItemKind::Trait(TraitDef {
+            is_unsafe: false,
             comptime_only: false,
             super_traits: None,
             clause_params: &[],
@@ -314,6 +315,7 @@ fn end_to_end_hir_generic_struct_trait_and_streaming_check_mode() {
         owner_id: impl_owner,
         ident: id("impl_measure_point"),
         kind: ItemKind::Impl(ImplDef {
+            is_unsafe: false,
             generation_trait: None,
             phase: ImplementationPhase::Runtime,
             self_ty,

@@ -438,7 +438,7 @@ impl ListPatternView for Array<T, N> where T :- Copy, N: usize {
     }
 }
 
-impl StableListPatternView for Array<T, N> where T :- Copy, N: usize {}
+unsafe impl StableListPatternView for Array<T, N> where T :- Copy, N: usize {}
 
 impl Index<usize> for Array<T, N> where T, N: usize {
     assoc Output: Type = T;

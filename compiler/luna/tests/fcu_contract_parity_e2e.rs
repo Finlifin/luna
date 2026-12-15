@@ -4233,7 +4233,7 @@ impl ListPatternViewEndless for CounterStream {
     }
 }
 
-impl StableListPatternViewEndless for CounterStream {}
+unsafe impl StableListPatternViewEndless for CounterStream {}
 
 -- 2. `RangePatternView` + `StableRangePatternView`
 struct Score {
@@ -4261,7 +4261,7 @@ impl RangePatternView for Score {
     }
 }
 
-impl StableRangePatternView for Score {}
+unsafe impl StableRangePatternView for Score {}
 
 fn classify_score(s: Score) -> i32 {
     s match {
@@ -4304,7 +4304,7 @@ impl StructPatternView for PackedPair {
     }
 }
 
-impl StableStructPatternView for PackedPair {}
+unsafe impl StableStructPatternView for PackedPair {}
 
 -- 4. Comptime `ConcatPatternView` on `str`, `ComptimeListPatternView` on `meta.List`,
 --    `MapPatternView` on `meta.Map<Symbol, Integer>`, and `TypePatternView`

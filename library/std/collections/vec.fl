@@ -1071,7 +1071,7 @@ where
     }
 }
 
-impl StableListPatternView for Vec<T, .A = A, .allocator = alloc>
+unsafe impl StableListPatternView for Vec<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
     A: Type,

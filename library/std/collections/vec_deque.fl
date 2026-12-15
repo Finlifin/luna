@@ -636,7 +636,7 @@ impl ListPatternView for VecDequeSlice<T> where T :- Copy {
     }
 }
 
-impl StableListPatternView for VecDequeSlice<T> where T :- Copy {}
+unsafe impl StableListPatternView for VecDequeSlice<T> where T :- Copy {}
 
 impl VecDeque<T, .A = A, .allocator = alloc>
 where
@@ -697,7 +697,7 @@ where
     }
 }
 
-impl StableListPatternView for VecDeque<T, .A = A, .allocator = alloc>
+unsafe impl StableListPatternView for VecDeque<T, .A = A, .allocator = alloc>
 where
     T :- Copy,
     A: Type,
