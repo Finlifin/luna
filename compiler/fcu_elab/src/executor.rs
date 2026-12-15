@@ -628,6 +628,9 @@ impl FcuElabExecutor {
                 (declared_ty != TermId::ANY_TYPE).then(|| TypeRef::from_closed(declared_ty));
             let (root_e, init_ty) = elaborate_expr(self, &mut elab, &file, *init, exp_ty)?;
             let _ = elab.drive_comptime_continuations(self);
+            if let Some(diag) = elab.had_body_error {
+                return Err(ElabError::Failed(diag));
+            }
             elab.validate_and_emit_freeze_boundary()?;
             elab.flush_warnings();
             let staged = std::mem::replace(
@@ -764,6 +767,9 @@ impl FcuElabExecutor {
                     Some(TypeRef::from_closed(static_ty)),
                 )?;
                 let _ = elab.drive_comptime_continuations(self);
+                if let Some(diag) = elab.had_body_error {
+                    return Err(ElabError::Failed(diag));
+                }
                 elab.validate_and_emit_freeze_boundary()?;
                 let staged = std::mem::replace(
                     &mut elab.staged_synth,

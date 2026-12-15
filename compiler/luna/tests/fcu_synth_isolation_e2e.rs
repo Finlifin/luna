@@ -2,7 +2,7 @@
 //! across distinct call sites (`FcuSynthDeclKey::ImplMethod` + provenance-salted
 //! `StableDefHash128`):
 //!
-//! When two modules each invoke `std.ffi.c.DynamicLink(...)` with identical
+//! When two modules each invoke `std.ffi.c.DynamicLink { ... }` with identical
 //! symbol descriptors (both synthesizing a struct named `DynamicCLibrary`),
 //! their `instantiate` and bound C methods must NOT collide on the same
 //! `DeclId` in `DenseDeclTable::synth_map` or `stable_hash_map`.
@@ -60,9 +60,12 @@ fn two_modules_with_identical_dynamic_link_do_not_collide() {
         src_dir.join("mod_a.fl"),
         r#"use std.ffi.c.DynamicLink;
 
-const LibA: Type = DynamicLink(
-    .strlen = fn(usize) -> usize,
-)!;
+const LibA: Type = DynamicLink {
+    strlen: fn(usize) -> usize,
+} match {
+    t! => t,
+    error _ => builtin.compiler.compile_error("invalid dynamic library descriptor"),
+};
 
 pub fn probe_a() -> i32 {
     let lib = LibA.instantiate("libc.so.6")! {
@@ -75,14 +78,17 @@ pub fn probe_a() -> i32 {
     )
     .unwrap();
 
-    // Module B: Identical DynamicLink with the exact same `.strlen = fn(usize) -> usize`
+    // Module B: Identical DynamicLink with the exact same `strlen: fn(usize) -> usize`
     fs::write(
         src_dir.join("mod_b.fl"),
         r#"use std.ffi.c.DynamicLink;
 
-const LibB: Type = DynamicLink(
-    .strlen = fn(usize) -> usize,
-)!;
+const LibB: Type = DynamicLink {
+    strlen: fn(usize) -> usize,
+} match {
+    t! => t,
+    error _ => builtin.compiler.compile_error("invalid dynamic library descriptor"),
+};
 
 pub fn probe_b() -> i32 {
     let lib = LibB.instantiate("libc.so.6")! {

@@ -64,6 +64,8 @@ pub struct EffectFrame {
 pub struct CaptureFrame {
     pub outer_local_cutoff: usize,
     pub captured_locals: Vec<(LocalIdx, LocalIdx, TypeRef)>,
+    /// Synthesized early exits whose destination is inferred from the closure body.
+    pub pending_propagations: Vec<(body_ir::ExprId, SourceSpan)>,
 }
 
 /// Occurrence-typing refinement fact attached to a local at a specific `write_version`.

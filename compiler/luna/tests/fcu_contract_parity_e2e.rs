@@ -5347,3 +5347,50 @@ fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn initializers_require_local_error_and_null_handling() {
+    let definitions = r#"
+enum DemoErr { Bad, Other, }
+pure comptime fn fallible(ok: bool) -> !DemoErr i32 {
+    if ok { return 42; }
+    error DemoErr.Bad
+}
+pure comptime fn maybe(ok: bool) -> ?i32 {
+    if ok { return 42; }
+    null
+}
+"#;
+    for kind in ["const", "static"] {
+        for (tag, expr) in [
+            ("error", "fallible(true)!"),
+            ("optional", "maybe(true)?"),
+            ("residual", "fallible(true)! { DemoErr.Bad => 0i32, }"),
+            ("nested", "1i32 + fallible(true)!"),
+        ] {
+            let src =
+                format!("{definitions}\n{kind} VALUE: i32 = {expr};\nfn main() -> i32 {{ VALUE }}");
+            assert_rejects_semantic(tag, &src, &["E2241"]);
+        }
+    }
+    assert_check_ok(
+        "handled_initializers",
+        &format!(
+            r#"{definitions}
+const VALUE: i32 = fallible(true)! {{ DemoErr.Bad => 0i32, DemoErr.Other => 1i32, }};
+static OTHER: i32 = maybe(false) match {{ n? => n, null => 0i32, }};
+pure comptime fn forward() -> !DemoErr i32 {{ fallible(true)! }}
+fn main() -> i32 {{ VALUE + OTHER }}
+"#
+        ),
+    );
+    assert_rejects_semantic(
+        "dynamic_link_unhandled",
+        r#"
+use std.ffi.c;
+const Cairo: Type = c.DynamicLink { cairo_create: fn(usize) -> usize, }!;
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2241"],
+    );
+}

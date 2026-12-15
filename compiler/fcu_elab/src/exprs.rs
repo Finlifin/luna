@@ -201,6 +201,85 @@ fn optional_nesting_depth(pool: &semantic_pool::SemanticPool, mut term: TermId) 
     d
 }
 
+/// Propagation needs an enclosing result, independently of whether the
+/// particular operand will succeed during constant evaluation.
+fn propagation_target(
+    elab: &mut UnitElab<'_, '_, '_>,
+    span: SourceSpan,
+    op: &str,
+) -> ElabResult<TypeRef> {
+    if let Some(ret) = elab.expected_return_ty {
+        return Ok(unwrap_computation(elab.pool(), ret));
+    }
+    if elab.undo.in_speculative_probe() {
+        return Err(ElabError::TransitiveFail);
+    }
+    Err(ElabError::Failed(elab.emit_error(
+        span,
+        Some(2241),
+        format!(
+            "cannot propagate `{op}` without an enclosing return type; handle all outcomes locally"
+        ),
+    )))
+}
+
+fn inferred_propagation_target(
+    elab: &mut UnitElab<'_, '_, '_>,
+    span: SourceSpan,
+    op: &str,
+    operand: TypeRef,
+) -> ElabResult<TypeRef> {
+    if elab.expected_return_ty.is_none() && !elab.captures.is_empty() {
+        // Use the operand row provisionally. The success type belongs to
+        // the operand, not necessarily to the surrounding closure.
+        return Ok(operand);
+    }
+    propagation_target(elab, span, op)
+}
+
+fn remember_inferred_exit(elab: &mut UnitElab<'_, '_, '_>, value: ExprId, span: SourceSpan) {
+    if elab.expected_return_ty.is_none()
+        && !elab.undo.in_speculative_probe()
+        && let Some(frame) = elab.captures.last_mut()
+    {
+        frame.pending_propagations.push((value, span));
+    }
+}
+
+fn finish_inferred_exits(
+    elab: &mut UnitElab<'_, '_, '_>,
+    frame: &CaptureFrame,
+    result: TypeRef,
+) -> ElabResult<()> {
+    let target = unwrap_computation(elab.pool(), result);
+    for &(value, span) in &frame.pending_propagations {
+        let src = elab.body.expr_ty(value);
+        let allowed = match elab.pool().view(src.core) {
+            TermData::Optional(_) => matches!(elab.pool().view(target.core), TermData::Optional(_)),
+            _ => {
+                let (required, open) = collect_enclosing_ret_error_row(elab.pool(), src.core);
+                let (provided, deferred) =
+                    collect_enclosing_ret_error_row(elab.pool(), target.core);
+                deferred
+                    || (!open
+                        && required
+                            .iter()
+                            .all(|&t| error_elem_in_row(elab, t, &provided)))
+            }
+        };
+        if !allowed {
+            let ty = elab.format_type_ref(target);
+            return Err(ElabError::Failed(elab.emit_error(
+                span,
+                Some(2241),
+                format!("cannot propagate into inferred closure return type `{ty}`"),
+            )));
+        }
+        elab.body.set_ty(value, target);
+    }
+    Ok(())
+}
+
 /// Speculatively check whether a concrete expression of type `src` can be implicitly coerced
 /// to `dst` via outer wrapper conversions (`?`, `!E`) without hiding an unsound inner mismatch
 /// (such as mutable pointer covariance `*T -> *?T`, incompatible function signatures,
@@ -2948,28 +3027,22 @@ fn elaborate_expr_guarded(
                         }
                     }
                     let ok_ty = TypeRef::new(inner_ok, v_ty.env);
-                    let ret_ty = elab
-                        .expected_return_ty
-                        .map(|e| unwrap_computation(elab.pool(), e))
-                        .unwrap_or(v_ty);
-                    if let Some(raw_ret) = elab.expected_return_ty {
-                        let enc_ret = unwrap_computation(elab.pool(), raw_ret);
-                        let (ret_errors, ret_has_deferred) =
-                            collect_enclosing_ret_error_row(elab.pool(), enc_ret.core);
-                        if !ret_has_deferred {
-                            for &err_t in &all_errors {
-                                if !error_elem_in_row(elab, err_t, &ret_errors) {
-                                    let err_s = elab.format_type_ref(TypeRef::from_closed(err_t));
-                                    let ret_s = elab.format_type_ref(enc_ret);
-                                    let diag = elab.emit_error(
+                    let ret_ty = inferred_propagation_target(elab, span, "!", v_ty)?;
+                    let (ret_errors, ret_has_deferred) =
+                        collect_enclosing_ret_error_row(elab.pool(), ret_ty.core);
+                    if !ret_has_deferred {
+                        for &err_t in &all_errors {
+                            if !error_elem_in_row(elab, err_t, &ret_errors) {
+                                let err_s = elab.format_type_ref(TypeRef::from_closed(err_t));
+                                let ret_s = elab.format_type_ref(ret_ty);
+                                let diag = elab.emit_error(
                                         span,
                                         Some(2241),
                                         format!(
                                             "cannot propagate error `{err_s}` into enclosing return type `{ret_s}`"
                                         ),
                                     );
-                                    return Err(ElabError::Failed(diag));
-                                }
+                                return Err(ElabError::Failed(diag));
                             }
                         }
                     }
@@ -3012,6 +3085,7 @@ fn elaborate_expr_guarded(
                             ret_ty,
                             range,
                         );
+                        remember_inferred_exit(elab, wrapped, span);
                         let ret_e = elab.body.emit_return(
                             wrapped,
                             TypeRef::from_closed(TermId::NEVER),
@@ -3036,6 +3110,7 @@ fn elaborate_expr_guarded(
                         let embedded =
                             elab.body
                                 .emit_error_convert(ErrorConversion::Embed, rv, ret_ty, range);
+                        remember_inferred_exit(elab, embedded, span);
                         let ret_e = elab.body.emit_return(
                             embedded,
                             TypeRef::from_closed(TermId::NEVER),
@@ -3057,6 +3132,7 @@ fn elaborate_expr_guarded(
                     Ok((e, ok_ty))
                 }
                 TermData::DeferredErrorResult { result, .. } => {
+                    inferred_propagation_target(elab, span, "!", v_ty)?;
                     let ok_ty = TypeRef::new(result, v_ty.env);
                     let e =
                         elab.body
@@ -3087,34 +3163,28 @@ fn elaborate_expr_guarded(
             match elab.pool().view(v_ty.core) {
                 TermData::Optional(t) => {
                     let inner_ty = TypeRef::new(t, v_ty.env);
-                    let ret_ty = elab
-                        .expected_return_ty
-                        .map(|e| unwrap_computation(elab.pool(), e))
-                        .unwrap_or(v_ty);
-                    if let Some(raw_ret) = elab.expected_return_ty {
-                        let enc_ret = unwrap_computation(elab.pool(), raw_ret);
-                        let enc_allows_opt = enc_ret.core == TermId::ANY_TYPE
-                            || matches!(
-                                elab.pool().view(enc_ret.core),
-                                TermData::Optional(_)
-                                    | TermData::Bound { .. }
-                                    | TermData::Rigid { .. }
-                                    | TermData::NormalForm { .. }
-                                    | TermData::AssociatedType { .. }
-                                    | TermData::FieldType { .. }
-                                    | TermData::ComptimeCall { .. }
-                            );
-                        if !enc_allows_opt {
-                            let ret_s = elab.format_type_ref(enc_ret);
-                            let diag = elab.emit_error(
+                    let ret_ty = inferred_propagation_target(elab, span, "?", v_ty)?;
+                    let enc_allows_opt = ret_ty.core == TermId::ANY_TYPE
+                        || matches!(
+                            elab.pool().view(ret_ty.core),
+                            TermData::Optional(_)
+                                | TermData::Bound { .. }
+                                | TermData::Rigid { .. }
+                                | TermData::NormalForm { .. }
+                                | TermData::AssociatedType { .. }
+                                | TermData::FieldType { .. }
+                                | TermData::ComptimeCall { .. }
+                        );
+                    if !enc_allows_opt {
+                        let ret_s = elab.format_type_ref(ret_ty);
+                        let diag = elab.emit_error(
                                 span,
                                 Some(2241),
                                 format!(
                                     "cannot use `?` optional propagation in function returning non-optional type `{ret_s}`"
                                 ),
                             );
-                            return Err(ElabError::Failed(diag));
-                        }
+                        return Err(ElabError::Failed(diag));
                     }
                     let ok_loc = elab.alloc_local(
                         inner_ty,
@@ -3128,6 +3198,7 @@ fn elaborate_expr_guarded(
                     let ok_body = elab.body.emit_local(ok_loc, inner_ty, range);
                     let null_pat = elab.body.pat_optional_absent(range);
                     let null_val = elab.body.emit_optional_absent(ret_ty, range);
+                    remember_inferred_exit(elab, null_val, span);
                     let null_ret =
                         elab.body
                             .emit_return(null_val, TypeRef::from_closed(TermId::NEVER), range);
@@ -6604,6 +6675,7 @@ fn elaborate_as_async_thunk(
     elab.captures.push(CaptureFrame {
         outer_local_cutoff: outer_cutoff,
         captured_locals: Vec::new(),
+        pending_propagations: Vec::new(),
     });
     elab.locals.push_scope();
     if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
@@ -6641,8 +6713,10 @@ fn elaborate_as_async_thunk(
     let frame = elab.captures.pop().unwrap_or(CaptureFrame {
         outer_local_cutoff: outer_cutoff,
         captured_locals: Vec::new(),
+        pending_propagations: Vec::new(),
     });
     let (raw_body_e, raw_body_ty) = body_res?;
+    finish_inferred_exits(elab, &frame, raw_body_ty)?;
     let (body_e, coerced_ty) = if let Some(exp) = inner_expected {
         let (ce, ct) = coerce_to_expected_wrapper(elab, raw_body_e, raw_body_ty, Some(exp), range);
         if ct.core != TermId::NEVER && (ct.core != TermId::VOID || exp.core == TermId::VOID) {
@@ -9204,11 +9278,12 @@ fn validate_error_handle_arms(
     // 2. Collect ALL error types allowed to propagate into the enclosing return type,
     //    unwrapping nested `ErrorResult` / `DeferredErrorResult` layers (e.g.
     //    `!IoErr !DecideAllocErr(allocator) T`).
-    let Some(raw_ret) = elab.expected_return_ty else {
-        return Ok(());
-    };
-    let enc_ret = unwrap_computation(elab.pool(), raw_ret);
-    let (ret_errors, ret_has_deferred) = collect_enclosing_ret_error_row(elab.pool(), enc_ret.core);
+    let enc_ret = elab
+        .expected_return_ty
+        .map(|ty| unwrap_computation(elab.pool(), ty));
+    let (ret_errors, ret_has_deferred) = enc_ret
+        .map(|ty| collect_enclosing_ret_error_row(elab.pool(), ty.core))
+        .unwrap_or_default();
     if ret_has_deferred {
         return Ok(());
     }
@@ -9365,7 +9440,8 @@ fn validate_error_handle_arms(
                 };
                 let vname = elab.pool().sym_str(variants[mi as usize].name).to_owned();
                 let err_s = elab.format_type_ref(TypeRef::from_closed(err_t));
-                let ret_s = elab.format_type_ref(enc_ret);
+                let ret_ty = propagation_target(elab, span, "!")?;
+                let ret_s = elab.format_type_ref(ret_ty);
                 let diag = elab.emit_error(
                     span,
                     Some(2244),
@@ -9377,7 +9453,8 @@ fn validate_error_handle_arms(
             }
         }
         let err_s = elab.format_type_ref(TypeRef::from_closed(err_t));
-        let ret_s = elab.format_type_ref(enc_ret);
+        let ret_ty = propagation_target(elab, span, "!")?;
+        let ret_s = elab.format_type_ref(ret_ty);
         let diag = elab.emit_error(
             span,
             Some(2244),
@@ -19774,6 +19851,7 @@ fn elaborate_closure_expr(
     elab.captures.push(CaptureFrame {
         outer_local_cutoff: outer_cutoff,
         captured_locals: Vec::new(),
+        pending_propagations: Vec::new(),
     });
     elab.locals.push_scope();
 
@@ -19875,14 +19953,16 @@ fn elaborate_closure_expr(
     };
     elab.expected_return_ty = saved_expected_return;
     elab.uninit_locals = uninit_before_closure;
-    let (body_e, body_ty) = body_res?;
 
     elab.locals.pop_scope();
     let frame = elab.captures.pop().unwrap_or(CaptureFrame {
         outer_local_cutoff: outer_cutoff,
         captured_locals: Vec::new(),
+        pending_propagations: Vec::new(),
     });
 
+    let (body_e, body_ty) = body_res?;
+    finish_inferred_exits(elab, &frame, body_ty)?;
     let mut cap_specs = SmallVec::<[CaptureSpec; 4]>::with_capacity(frame.captured_locals.len());
     let mut cap_type_refs = SmallVec::<[TypeRef; 4]>::with_capacity(frame.captured_locals.len());
     for &(outer_local, cap_local, cap_ty) in &frame.captured_locals {
