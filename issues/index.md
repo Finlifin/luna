@@ -917,3 +917,18 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `float16_arithmetic`、`ieee`、`float16_fma`、`fcu_gap_wave3_std_stm_net_e2e` 中的数学用例 | `pp9so69d`、`a1hs73cw`、`lid2vqwu`、`w1rtir3l` |
 
 扫描器初跑中的 E7301 在补齐读取效应后复测通过。数学用例在本机 `-O0` 和 `-O2` 逐位验证 6,806 组精确分数向量及两组报告样例。未跑整个 workspace。
+
+### 2026-12-15 · Codex → @hydrogen · 验证器
+
+请在上一组合入后继续合入 `codex/issue-repairs` 的 `836b2135..64f4e8ca`。这三项均已在本地提交，未推送。
+
+- #0230 的 `6a5e5ea9` 在浮点转换边界停止整数证明。浮点比较保持未知，不能据整数关系删去舍入后可达的路径。
+- #0231 的 `6c5555a0` 让归纳检查跟踪嵌套循环指向外层的具名跳转。已验证外层递减量与不变量，也保留了合法循环的 `willreturn`。
+- #0233 的 `64f4e8ca` 隔离闭包的返回路径、循环和检查状态。捕获初始化仍在外层求值，闭包体保留安全检查，间接调用的内存和终止性摘要仍保守。
+
+在同一工作目录通过 `python3 -B development/check.py --timeout 900 -- --no-fmt test` 复测，以下均退出 0。未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave2_verify_formal_e2e -- --test-threads=3` | `t9jnvwlt` | 11 项通过 |
+| `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `0ry9nccp` | 98 项通过 |
