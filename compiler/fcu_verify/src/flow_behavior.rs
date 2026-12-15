@@ -438,13 +438,11 @@ fn scan_expr_locals(
                     }
                 }
             }
-            ExprView::Closure {
-                body: cb, captures, ..
-            } => {
+            ExprView::Closure { captures, .. } => {
+                // Only capture initializers execute in the enclosing flow.
                 for cap in captures.iter() {
                     stack.push(cap.initializer);
                 }
-                stack.push(cb);
             }
             ExprView::Return(a)
             | ExprView::Discard(a)
@@ -1187,6 +1185,149 @@ struct FlowBehaviorChecker<'a, 'fcu> {
 }
 
 impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
+    /// A declaration and its lifted closures share BodyIr indices, but each
+    /// callable has its own entry facts, control transfers and proof obligations.
+    #[allow(clippy::too_many_arguments)]
+    fn for_callable(
+        pt: &'a mut PerThread<'fcu>,
+        unit: AnalUnit,
+        file: FileId,
+        safety_level: SafetyLevel,
+        body: BodyIrRef<'a>,
+        provider: &'a dyn VerifyBodyProvider,
+        oracle: &'a dyn CalleeOracle,
+        root: ExprId,
+        text_active: bool,
+        params: impl IntoIterator<Item = LocalIdx>,
+    ) -> (Self, ArithEnv, FxHashSet<LocalIdx>) {
+        let mut text_origins = vec![TextOriginSet::default(); body.locals.len()];
+        if text_active {
+            for (i, loc) in params.into_iter().enumerate() {
+                if let Some(meta) = body.locals.get(loc.index())
+                    && type_contains_str(pt.fcu, meta.ty.core)
+                {
+                    text_origins[loc.index()] = TextOriginSet::param(i as u32);
+                }
+            }
+        }
+
+        // Pre-scan body for address-taken locals and locally defined locals.
+        let mut body_modified = FxHashSet::default();
+        let mut address_taken_locals = FxHashSet::default();
+        let mut body_defined_locals = FxHashSet::default();
+        if root.is_some() {
+            scan_expr_locals(
+                body,
+                root,
+                &mut body_modified,
+                &mut address_taken_locals,
+                &mut body_defined_locals,
+            );
+        }
+
+        // Seed `ArithEnv` from primitive integer type domains (giving `u8..u128`/`usize >= 0`
+        //    and exact machine bounds for overflow-free proofs).
+        let mut env = ArithEnv::new();
+        for (idx, meta) in body.locals.iter().enumerate() {
+            if let Some(dom) = primitive_int_domain(pt.fcu, meta.ty.core) {
+                env.seed_local_type(LocalIdx::new(idx as u32), dom);
+            }
+        }
+
+        let checker = Self {
+            pt,
+            unit,
+            file,
+            safety_level,
+            body,
+            provider,
+            oracle,
+            flow_elisions: FlowElisionBitset::new(),
+            has_unbounded_loop: false,
+            has_self_recursion: false,
+            has_unproven_self_recursion: false,
+            has_volatile_access: false,
+            saw_unsafe_scope: false,
+            clears_no_trap: false,
+            has_unproven_assume: None,
+            first_error: None,
+            text_active,
+            text_origins,
+            text_regions: Vec::new(),
+            address_taken_locals,
+            active_handler_modified: Vec::new(),
+            loop_stack: Vec::new(),
+            return_paths: Vec::new(),
+            proven_predicates: FxHashSet::default(),
+            in_probe: false,
+            loop_depth: 0,
+            self_dec_param_measures: None,
+            self_dec_entry_measures: None,
+        };
+
+        (checker, env, body_defined_locals)
+    }
+
+    fn walk_closure(
+        &mut self,
+        env: &mut ArithEnv,
+        expr: ExprId,
+        body: ExprId,
+        parameters: body_ir::LocalSlice<'_>,
+        captures: body_ir::CapturesSlice<'_>,
+    ) {
+        let mut origins = SmallVec::<[(LocalIdx, TextOriginSet); 2]>::new();
+        for cap in captures.iter() {
+            let init = self.walk_expr(env, cap.initializer);
+            if self.text_active && !self.in_probe {
+                origins.push((cap.binding, init.text));
+            }
+        }
+        if self.in_probe {
+            return;
+        }
+
+        let (mut closure, mut entry, _) = FlowBehaviorChecker::for_callable(
+            self.pt,
+            self.unit,
+            self.file,
+            self.safety_level,
+            self.body,
+            self.provider,
+            self.oracle,
+            body,
+            self.text_active,
+            parameters.iter(),
+        );
+        for (loc, origin) in origins {
+            if let Some(slot) = closure.text_origins.get_mut(loc.index()) {
+                *slot = origin;
+            }
+        }
+        let tail = closure.walk_expr(&mut entry, body);
+        if !entry.is_unreachable() {
+            closure.check_text_return(&tail.text, body);
+        }
+        if let Some(assume) = closure.has_unproven_assume
+            && crate::memory_effects::is_pure_callable_type(
+                closure.pt.fcu,
+                closure.body.ty(expr).core,
+            )
+        {
+            closure.emit_error(
+                assume,
+                diag_code::PURE_VIOLATION,
+                "pure closure cannot contain unproven `assumes` predicate (P4)",
+            );
+        }
+
+        // Keep lexical safety obligations and per-expression lowering proofs.
+        // No return, loop edge or invocation behavior escapes into construction.
+        self.first_error = self.first_error.or(closure.first_error);
+        self.saw_unsafe_scope |= closure.saw_unsafe_scope;
+        self.flow_elisions.union_with(&closure.flow_elisions);
+    }
+
     fn emit_error_with_notes(
         &mut self,
         expr: ExprId,
@@ -3264,17 +3405,12 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 }
             }
 
-            ExprView::Closure { body, captures, .. } => {
-                for cap in captures.iter() {
-                    self.walk_expr(env, cap.initializer);
-                }
-                let mut closure_env = ArithEnv::new();
-                for (i, meta) in self.body.locals.iter().enumerate() {
-                    if let Some(dom) = primitive_int_domain(self.pt.fcu, meta.ty.core) {
-                        closure_env.seed_local_type(LocalIdx::new(i as u32), dom);
-                    }
-                }
-                self.walk_expr(&mut closure_env, body);
+            ExprView::Closure {
+                body,
+                captures,
+                parameters,
+            } => {
+                self.walk_closure(env, expr, body, parameters, captures);
                 WalkResult::empty()
             }
 
@@ -3488,44 +3624,7 @@ pub fn verify_flow_and_certify_summary(
             && type_contains_str(pt.fcu, body.ty(body.root).core));
 
     let param_count = (body.header.param_count as usize).min(body.locals.len());
-    let mut text_origins = vec![TextOriginSet::default(); body.locals.len()];
-    if text_active {
-        for i in 0..param_count {
-            if type_contains_str(pt.fcu, body.locals[i].ty.core) {
-                text_origins[i] = TextOriginSet::param(i as u32);
-            }
-        }
-    }
-
-    // Pre-scan body for address-taken locals and locally defined locals.
-    let mut body_modified = FxHashSet::default();
-    let mut address_taken_locals = FxHashSet::default();
-    let mut body_defined_locals = FxHashSet::default();
-    if body.root.is_some() {
-        scan_expr_locals(
-            body,
-            body.root,
-            &mut body_modified,
-            &mut address_taken_locals,
-            &mut body_defined_locals,
-        );
-    }
-
-    // 2. Seed `ArithEnv` from primitive integer type domains (giving `u8..u128`/`usize >= 0`
-    //    and exact machine bounds for overflow-free proofs) and `requires` preconditions.
-    let mut env = ArithEnv::new();
-    for (idx, meta) in body.locals.iter().enumerate() {
-        if let Some(dom) = primitive_int_domain(pt.fcu, meta.ty.core) {
-            env.seed_local_type(LocalIdx::new(idx as u32), dom);
-        }
-    }
-
-    // Parse function-level `decreases` measures (for direct self-recursion termination).
-    let dec_clauses: Vec<ExprId> = body.contracts.decreases_slice(body.extra).iter().collect();
-    let mut self_dec_param_measures: Option<Vec<LinExpr>> = None;
-    let mut self_dec_entry_measures: Option<Vec<LinExpr>> = None;
-
-    let mut checker = FlowBehaviorChecker {
+    let (mut checker, mut env, body_defined_locals) = FlowBehaviorChecker::for_callable(
         pt,
         unit,
         file,
@@ -3533,28 +3632,16 @@ pub fn verify_flow_and_certify_summary(
         body,
         provider,
         oracle,
-        flow_elisions: FlowElisionBitset::new(),
-        has_unbounded_loop: false,
-        has_self_recursion: false,
-        has_unproven_self_recursion: false,
-        has_volatile_access: false,
-        saw_unsafe_scope: false,
-        clears_no_trap: false,
-        has_unproven_assume: None,
-        first_error: None,
+        body.root,
         text_active,
-        text_origins,
-        text_regions: mem.callee_text_regions.clone(),
-        address_taken_locals,
-        active_handler_modified: Vec::new(),
-        loop_stack: Vec::new(),
-        return_paths: Vec::new(),
-        proven_predicates: FxHashSet::default(),
-        in_probe: false,
-        loop_depth: 0,
-        self_dec_param_measures: None,
-        self_dec_entry_measures: None,
-    };
+        (0..param_count).map(|i| LocalIdx::new(i as u32)),
+    );
+    checker.text_regions = mem.callee_text_regions.clone();
+
+    // Parse function-level `decreases` measures (for direct self-recursion termination).
+    let dec_clauses: Vec<ExprId> = body.contracts.decreases_slice(body.extra).iter().collect();
+    let mut self_dec_param_measures: Option<Vec<LinExpr>> = None;
+    let mut self_dec_entry_measures: Option<Vec<LinExpr>> = None;
 
     let preconds: Vec<ExprId> = body
         .contracts

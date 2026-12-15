@@ -684,3 +684,82 @@ pub fn main() -> i32 {
     let out = build_and_run("continue_ok_run", src, OptimizationLevel::O2);
     assert_eq!(out.status.code(), Some(0));
 }
+
+#[test]
+fn closure_returns_belong_to_the_inner_callable() {
+    let src = r#"
+pub verified fn construct() -> r: i64
+where ensures r > 0i64
+{
+    let g = |x: i64| -> i64 {
+        if x < 0i64 { return -5i64; }
+        1i64
+    };
+    let _ = g;
+    42i64
+}
+
+pub fn main() -> i32 {
+    if construct() == 42i64 { 0 } else { 1 }
+}
+"#;
+    let rep = check_source("closure_return", src);
+    assert_eq!(rep.error_count, 0, "{:?}", rep.diagnostics);
+    let out = build_and_run("closure_return_run", src, OptimizationLevel::O2);
+    assert_eq!(out.status.code(), Some(0));
+
+    let bad = src.replace("42i64", "-42i64");
+    let rep = check_source("closure_outer_return", &bad);
+    assert_has_error_code(&rep, 7504, "the outer tail must still satisfy ensures");
+}
+
+#[test]
+fn closure_construction_does_not_execute_the_loop() {
+    let src = r#"
+^attrs.purity.p5
+pub verified fn make_only() -> i64 {
+    let g = |n: i64| -> i64 {
+        while n > 0i64 { let _ = n; }
+        0i64
+    };
+    let _ = g;
+    42i64
+}
+
+pub fn main() -> i32 {
+    if make_only() == 42i64 { 0 } else { 1 }
+}
+"#;
+    let rep = check_source("closure_make", src);
+    assert_eq!(rep.error_count, 0, "{:?}", rep.diagnostics);
+    let ir = emit_llvm_ir("closure_make_ir", src, OptimizationLevel::O0);
+    assert!(fn_has_llvm_attr(&ir, "make_only", "willreturn"), "{ir}");
+    let out = build_and_run("closure_make_run", src, OptimizationLevel::O2);
+    assert_eq!(out.status.code(), Some(0));
+
+    let call = src.replace("let _ = g;", "let _ = g(1i64);");
+    let rep = check_source("closure_call", &call);
+    assert_has_error_code(&rep, 7501, "calling the divergent closure is not P5");
+}
+
+#[test]
+fn closure_body_still_requires_local_safety_proofs() {
+    let src = r#"
+pub verified fn construct() -> i64 {
+    let g = |x: i64| -> i64 {
+        let h = |y: i64| -> i64 { 100i64 / y };
+        let _ = h;
+        x
+    };
+    let _ = g;
+    42i64
+}
+
+pub fn main() -> i32 { construct().as(i32) }
+"#;
+    let rep = check_source("closure_div", src);
+    assert_has_error_code(&rep, 7503, "nested closure divisor can be zero");
+    let bad = src.replace("100i64 / y", "asserts false; y");
+    let rep = check_source("closure_assert", &bad);
+    assert_has_error_code(&rep, 7504, "nested closure assertion cannot hold");
+}

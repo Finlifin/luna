@@ -13645,7 +13645,7 @@ fn type_may_contain_closure_inner(
 }
 
 /// Returns `true` iff `ty` is statically typed as a `pure fn(...)` or `comptime fn(...)`.
-fn is_pure_callable_type(fcu: &fcu::Fcu, mut ty: TermId) -> bool {
+pub(crate) fn is_pure_callable_type(fcu: &fcu::Fcu, mut ty: TermId) -> bool {
     use semantic_pool::TermData;
     for _ in 0..4 {
         match fcu.pool.view(ty) {
