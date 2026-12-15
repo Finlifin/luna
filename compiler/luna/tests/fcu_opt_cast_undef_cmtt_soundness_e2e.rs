@@ -821,3 +821,40 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("primitive_casts", src, opt), 0, "{opt:?}");
     }
 }
+
+#[test]
+fn signed_comptime_div_rem_require_representable_quotient() {
+    for (ty, max) in [
+        ("i8", i8::MAX as i128),
+        ("i16", i16::MAX as i128),
+        ("i32", i32::MAX as i128),
+        ("i64", i64::MAX as i128),
+        ("i128", i128::MAX),
+        ("isize", isize::MAX as i128),
+    ] {
+        let src = format!(
+            "const BAD: {ty} = (-{max}{ty} - 1{ty}) % -1{ty};\nfn main() -> i32 {{ BAD.as(i32) }}"
+        );
+        assert_check_rejects(ty, &src, &["E2503", "integer overflow"]);
+    }
+    assert_check_rejects(
+        "narrow_div_overflow",
+        "const BAD: i8 = (-127i8 - 1i8) / -1i8; fn main() -> i32 { BAD.as(i32) }",
+        &["E2503", "integer overflow"],
+    );
+    let source = r#"
+const MINIMUM: i8 = -127i8 - 1i8;
+const NEAR: i8 = -127i8 % -1i8;
+const EDGE: i8 = MINIMUM % 3i8;
+const QUOT: i8 = MINIMUM / 3i8;
+const WRAPPED: i8 = MINIMUM /% -1i8;
+fn main() -> i32 {
+    if NEAR != 0i8 or EDGE != -2i8 or QUOT != -42i8 or WRAPPED != MINIMUM { return 1i32; }
+    0i32
+}
+"#;
+    assert_eq!(
+        build_and_run_opt("signed_div_rem_controls", source, OptimizationLevel::O0),
+        0
+    );
+}

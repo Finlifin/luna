@@ -342,8 +342,11 @@ pub fn eval_int_binary_val(
                 return arena.from_machine_int(false, width, is_ptr, 0, res_u);
             }
         }
-        // Ultra-fast native path for <=64-bit signed & unsigned machine integers!
-        if width <= 64 {
+        // Signed division and remainder must both validate the quotient at
+        // the source width. Widened checked_rem alone accepts MIN % -1.
+        let signed_div_rem =
+            signed && matches!(op, IntegerOp::DivideTrunc | IntegerOp::RemainderTrunc);
+        if width <= 64 && !signed_div_rem {
             if let (Some(li), Some(ri)) =
                 (arena.read_i128(pool, left), arena.read_i128(pool, right))
             {
@@ -361,18 +364,6 @@ pub fn eval_int_binary_val(
                         }
                         IntegerOp::Multiply => {
                             li.checked_mul(ri).ok_or(VmError::IntegerOverflow)?
-                        }
-                        IntegerOp::DivideTrunc => {
-                            if ri == 0 {
-                                return Err(VmError::DivisionByZero);
-                            }
-                            li.checked_div(ri).ok_or(VmError::IntegerOverflow)?
-                        }
-                        IntegerOp::RemainderTrunc => {
-                            if ri == 0 {
-                                return Err(VmError::DivisionByZero);
-                            }
-                            li.checked_rem(ri).ok_or(VmError::IntegerOverflow)?
                         }
                         _ => unreachable!(),
                     };
@@ -424,7 +415,7 @@ pub fn eval_int_binary_val(
             }
         }
 
-        // General 128-bit or BigInt-operand machine integer path
+        // Shared checked machine arithmetic for all operand representations.
         let lm = to_machine_int_val(arena, pool, left, signed, width)?;
         let rm = to_machine_int_val(arena, pool, right, signed, width)?;
         let res = budget.with_runtime_budget(|b| match op {
@@ -493,6 +484,9 @@ fn to_machine_int_val(
     signed: bool,
     width: u32,
 ) -> VmResult<MachineInteger> {
+    if signed && let Some(value) = arena.read_i128(pool, val) {
+        return Ok(MachineInteger::from_signed(value, width as u16)?);
+    }
     let int = arena.read_integer(pool, val)?;
     if signed {
         let v = int.to_signed(width)?;
