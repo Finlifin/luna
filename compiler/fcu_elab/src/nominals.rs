@@ -24,6 +24,40 @@ use crate::executor::FcuElabExecutor;
 use crate::hir_repr::{OwnedItemKind, OwnedVariantKind};
 use crate::sigs::{TypeEvalScope, elaborate_clauses, eval_type_expr};
 
+/// Width of a segment that can be decoded from *every* input bit string
+/// using the scalar bit conversion. Storage size alone is insufficient
+/// for restricted encodings (such as Unicode scalars) or owned values.
+pub(crate) fn bit_segment_width(fcu: &fcu::Fcu, ty: TermId) -> Option<u32> {
+    let TermData::Primitive(p) = fcu.pool.view(ty) else {
+        return None;
+    };
+    match p {
+        Primitive::BitVec(w) => Some(w),
+        Primitive::Bool => Some(1),
+        Primitive::F16 | Primitive::Bf16 => Some(16),
+        Primitive::F32 => Some(32),
+        Primitive::F64 => Some(64),
+        Primitive::Isize | Primitive::Usize => Some(fcu.target_pointer_bits as u32),
+        _ => p.fixed_integer_layout().map(|(_, w)| w),
+    }
+}
+
+/// Decode a closed computed segment, retaining its width including high zeros.
+pub(crate) fn computed_bit_segment(
+    pool: &SemanticPool,
+    value: TermId,
+) -> Option<pattern_automata::BitValue> {
+    let TermData::ValBitVec(bits) = pool.view(value) else {
+        return None;
+    };
+    let words = bits
+        .words
+        .chunks(2)
+        .map(|pair| u64::from(pair[0]) | (u64::from(pair.get(1).copied().unwrap_or(0)) << 32))
+        .collect();
+    pattern_automata::BitValue::from_words(bits.width, words).ok()
+}
+
 /// Elaborate `AnalUnit::NominalHeader(decl)` and publish [`NominalHeaderData`] into `Fcu`.
 pub fn elaborate_nominal_header(
     exec: &FcuElabExecutor,
@@ -628,19 +662,25 @@ pub fn elaborate_nominal_header(
                             }
                             let mut seg_infos = Vec::with_capacity(segments.len());
                             let mut total_bits = 0u32;
+                            let pattern_error = |span, message: String| {
+                                ElabError::Failed(pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    span,
+                                    Severity::Error,
+                                    Some(2105),
+                                    message,
+                                ))
+                            };
+                            let overflow =
+                                || pattern_error(v.span, "pattern enum width overflow".into());
                             for seg in segments {
                                 match seg {
                                     crate::hir_repr::OwnedBitSegment::Literal {
                                         spelling, ..
                                     } => {
-                                        let stripped = spelling
-                                            .strip_prefix("0b")
-                                            .or_else(|| spelling.strip_prefix("0B"))
-                                            .or_else(|| spelling.strip_prefix("0o"))
-                                            .or_else(|| spelling.strip_prefix("0O"))
-                                            .or_else(|| spelling.strip_prefix("0x"))
-                                            .or_else(|| spelling.strip_prefix("0X"))
-                                            .unwrap_or(spelling.as_str());
+                                        // AST lowering has already removed the radix prefix.
+                                        let stripped = spelling.as_str();
                                         let mut sw = 0u32;
                                         let mut sm = 0u128;
                                         let mut sv = 0u128;
@@ -652,14 +692,26 @@ pub fn elaborate_nominal_header(
                                             if matches!(ch, 'x' | 'X' | '?') {
                                                 sm <<= bits_per_digit;
                                                 sv <<= bits_per_digit;
-                                                sw += bits_per_digit;
+                                                sw = sw
+                                                    .checked_add(bits_per_digit)
+                                                    .ok_or_else(overflow)?;
                                             } else if let Some(d) = ch.to_digit(*radix) {
                                                 sm = (sm << bits_per_digit) | dmask;
                                                 sv = (sv << bits_per_digit) | (d as u128);
-                                                sw += bits_per_digit;
+                                                sw = sw
+                                                    .checked_add(bits_per_digit)
+                                                    .ok_or_else(overflow)?;
+                                            } else {
+                                                return Err(pattern_error(
+                                                    v.span,
+                                                    format!(
+                                                        "invalid base-{radix} bit pattern digit `{ch}`"
+                                                    ),
+                                                ));
                                             }
                                         }
-                                        total_bits += sw;
+                                        total_bits =
+                                            total_bits.checked_add(sw).ok_or_else(overflow)?;
                                         seg_infos.push(SegInfo::Lit(sw, sm, sv));
                                     }
                                     crate::hir_repr::OwnedBitSegment::Typed {
@@ -667,24 +719,15 @@ pub fn elaborate_nominal_header(
                                         ty: ty_e,
                                     } => {
                                         let fty = eval_type_expr(exec, pt, &file, *ty_e, &scope)?;
-                                        let fw = match pt.fcu.pool.view(fty) {
-                                            TermData::Primitive(Primitive::BitVec(w)) => w,
-                                            TermData::Primitive(Primitive::SizedInt {
-                                                width,
-                                                ..
-                                            }) => width.into(),
-                                            TermData::Primitive(Primitive::Bool) => 1,
-                                            TermData::Primitive(Primitive::U8 | Primitive::I8) => 8,
-                                            TermData::Primitive(
-                                                Primitive::U16 | Primitive::I16,
-                                            ) => 16,
-                                            TermData::Primitive(
-                                                Primitive::U32 | Primitive::I32,
-                                            ) => 32,
-                                            TermData::Primitive(
-                                                Primitive::U64 | Primitive::I64,
-                                            ) => 64,
-                                            _ => 0,
+                                        let Some(fw) = bit_segment_width(pt.fcu, fty) else {
+                                            let name =
+                                                crate::type_display::format_term(pt.fcu, fty);
+                                            return Err(pattern_error(
+                                                file.expr(*ty_e).span,
+                                                format!(
+                                                    "cannot decode a bit segment as `{name}`: expected a fixed-width type accepting every bit pattern"
+                                                ),
+                                            ));
                                         };
                                         let fname = match &file.pat(*sub_p).kind {
                                             crate::hir_repr::OwnedPatternKind::Binding {
@@ -693,10 +736,31 @@ pub fn elaborate_nominal_header(
                                             } => name.clone(),
                                             _ => format!("_{}", seg_infos.len()),
                                         };
-                                        total_bits += fw;
+                                        total_bits =
+                                            total_bits.checked_add(fw).ok_or_else(overflow)?;
                                         seg_infos.push(SegInfo::Field(fname, fty, fw));
                                     }
-                                    crate::hir_repr::OwnedBitSegment::Computed(_) => {}
+                                    crate::hir_repr::OwnedBitSegment::Computed(expr) => {
+                                        let value = eval_type_expr(exec, pt, &file, *expr, &scope)?;
+                                        let bits = computed_bit_segment(&pt.fcu.pool,value)
+                                            .ok_or_else(|| pattern_error(file.expr(*expr).span,"computed bit segment requires a comptime BitVec value of known width".into()))?;
+                                        let raw = bits.to_u128().ok_or_else(|| {
+                                            pattern_error(
+                                                file.expr(*expr).span,
+                                                "computed enum segment exceeds the 128-bit mask"
+                                                    .into(),
+                                            )
+                                        })?;
+                                        let width = bits.width();
+                                        let mask = if width == 128 {
+                                            u128::MAX
+                                        } else {
+                                            (1u128 << width) - 1
+                                        };
+                                        total_bits =
+                                            total_bits.checked_add(width).ok_or_else(overflow)?;
+                                        seg_infos.push(SegInfo::Lit(width, mask, raw));
+                                    }
                                 }
                             }
                             if let Some(exp_w) = enum_bit_width {

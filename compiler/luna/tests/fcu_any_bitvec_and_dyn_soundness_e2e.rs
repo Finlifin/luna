@@ -611,3 +611,69 @@ pub fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn issue_0338_bit_segments_require_a_total_representation_and_exact_width() {
+    for (name, ty) in [
+        ("character", "char"),
+        ("record", "Record"),
+        ("optional", "?u32"),
+    ] {
+        let src = format!(
+            r#"
+struct Record {{ value: u32 }}
+pub fn decode(bits: BitVec<32>) -> bool {{
+    bits match {{ 0b(_: {ty}) => true, _ => false }}
+}}
+"#
+        );
+        assert_check_rejects(name, &src, &["E2202", "bit segment", ty]);
+    }
+    for (name, pattern) in [
+        ("wide", "0b(_: u16)"),
+        ("short", "0b(_: u4)"),
+        ("wide_suffix", "0b(_: u8) 1"),
+        ("wide_prefix", "0b1 (_: u8)"),
+        ("empty_input", "0b(_: u1)"),
+    ] {
+        let width = if name == "empty_input" { 0 } else { 8 };
+        let src = format!(
+            "pub fn f(bits: BitVec<{width}>) -> bool {{ bits match {{ {pattern} => true, _ => false }} }}"
+        );
+        assert_check_rejects(name, &src, &["E2202", "width"]);
+    }
+    assert_check_rejects(
+        "enum_segment",
+        r#"
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+enum Packet { data: 0b10101010 (value: char) }
+pub fn main() -> i32 { 0i32 }
+"#,
+        &["E2105", "bit segment", "char"],
+    );
+}
+
+#[test]
+fn issue_0338_alias_and_signed_segments_use_declared_widths() {
+    let src = r#"
+typealias High = i8;
+fn decode(bits: BitVec<16>) -> i32 {
+    bits match {
+        0b(hi: High) (lo: u8) => hi.as(i32) + lo.as(i32),
+    }
+}
+fn has_prefix(bits: BitVec<8>) -> bool {
+    bits match {
+        0b<0b0010'bitvec> (_: u4) => true,
+        _ => false,
+    }
+}
+fn main() -> i32 {
+    if has_prefix(0x2b) and not has_prefix(0x3b) { decode(0xff2b) } else { 0i32 }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("signed_segments", src, opt), 42);
+    }
+}

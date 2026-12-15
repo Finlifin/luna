@@ -2744,32 +2744,37 @@ pub fn elaborate_pattern(
         OwnedPatternKind::BitVec { radix, segments } => {
             let total_w = match elab.pool().view(scrutinee_ty.core) {
                 TermData::Primitive(Primitive::BitVec(w)) => w,
-                TermData::Bound { .. } | TermData::Rigid { .. } | TermData::Hole { .. } => 0,
-                _ if scrutinee_ty.core == TermId::ANY_TYPE => 0,
+                TermData::Bound { .. }
+                | TermData::Rigid { .. }
+                | TermData::Hole { .. }
+                | TermData::DomainMarker(semantic_pool::DomainMarker::Any) => {
+                    return Ok(ElabPattern::approx(
+                        elab.body.pat_wild(span),
+                        PaPattern::EnumVariant {
+                            tag: VariantTag::named(format!("bitvec:{}", pat_id.0)),
+                            payload: VariantPayloadPattern::Unit,
+                        },
+                    ));
+                }
                 _ => {
-                    if !elab.undo.in_speculative_probe() {
-                        let got_s = elab.format_type_ref(scrutinee_ty);
-                        let diag = elab.emit_error(
-                            pat.span,
-                            Some(2202),
-                            format!(
-                                "BitVec pattern requires a `BitVec<N>` scrutinee, found `{got_s}`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
+                    if elab.undo.in_speculative_probe() {
+                        return Err(ElabError::TransitiveFail);
                     }
-                    0
+                    let got_s = elab.format_type_ref(scrutinee_ty);
+                    return Err(ElabError::Failed(elab.emit_error(
+                        pat.span,
+                        Some(2202),
+                        format!("BitVec pattern requires a `BitVec<N>` scrutinee, found `{got_s}`"),
+                    )));
                 }
             };
-            if total_w == 0 {
-                return Ok(ElabPattern::approx(
-                    elab.body.pat_wild(span),
-                    PaPattern::EnumVariant {
-                        tag: VariantTag::named(format!("bitvec:{}", pat_id.0)),
-                        payload: VariantPayloadPattern::Unit,
-                    },
-                ));
-            }
+            let width_error = |elab: &mut UnitElab<'_, '_, '_>| {
+                ElabError::Failed(elab.emit_error(
+                    pat.span,
+                    Some(2202),
+                    format!("bit pattern width must equal the input width of {total_w} bits"),
+                ))
+            };
             let bv_loc = elab.alloc_local(
                 scrutinee_ty,
                 LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
@@ -2785,26 +2790,20 @@ pub fn elaborate_pattern(
                 16 => 4,
                 _ => 1,
             };
-            let mut scope = crate::sigs::TypeEvalScope::new();
-            for &(sym, def_id, term, dom) in &elab.clause_scope {
-                let name = elab.pool().sym_str(sym).to_string();
-                let sort = elab.pool().sort(term);
-                scope.params.push((name, def_id, term, dom, sort));
-            }
+            let scope = crate::exprs::current_type_scope(elab);
             let mut pa_segments: Vec<BitSegmentPattern> = Vec::with_capacity(segments.len());
             let mut pa_exact = total_w <= 128;
             let mut pa_bit_sum: u32 = 0;
             for seg in segments {
                 match seg {
                     crate::hir_repr::OwnedBitSegment::Literal { spelling, .. } => {
-                        let stripped = spelling
-                            .strip_prefix("0b")
-                            .or_else(|| spelling.strip_prefix("0B"))
-                            .or_else(|| spelling.strip_prefix("0o"))
-                            .or_else(|| spelling.strip_prefix("0O"))
-                            .or_else(|| spelling.strip_prefix("0x"))
-                            .or_else(|| spelling.strip_prefix("0X"))
-                            .unwrap_or(spelling.as_str());
+                        // HIR already excludes the radix prefix. A second `0x`
+                        // can be a digit followed by a wildcard.
+                        let stripped = spelling.as_str();
+                        let digits = stripped.chars().filter(|&c| c != '_').count();
+                        if digits > (bit_pos / bits_per_digit) as usize {
+                            return Err(width_error(elab));
+                        }
                         // Flush contiguous non-wildcard digit runs MSB-to-LSB.
                         let mut run_bits: u32 = 0;
                         let mut run_val: u128 = 0;
@@ -2821,7 +2820,7 @@ pub fn elaborate_pattern(
                                 }
                                 let w = *run_bits;
                                 let end = *bit_pos;
-                                let start = end.saturating_sub(w);
+                                let start = end - w;
                                 *bit_pos = start;
                                 let slice_ty = TypeRef::from_closed(elab.pool().intern_term(
                                     elab.tid(),
@@ -2901,7 +2900,7 @@ pub fn elaborate_pattern(
                                     &mut pa_exact,
                                 );
                                 pa_wild_bits = pa_wild_bits.saturating_add(bits_per_digit);
-                                bit_pos = bit_pos.saturating_sub(bits_per_digit);
+                                bit_pos -= bits_per_digit;
                             } else if let Some(d) = ch.to_digit(*radix) {
                                 flush_pa_wild(&mut pa_wild_bits, &mut pa_segments, &mut pa_bit_sum);
                                 if run_bits + bits_per_digit > 128 {
@@ -2917,7 +2916,13 @@ pub fn elaborate_pattern(
                                 run_bits += bits_per_digit;
                                 pa_digits.push(ch);
                             } else {
-                                pa_exact = false;
+                                let message =
+                                    format!("invalid base-{radix} bit pattern digit `{ch}`");
+                                return Err(ElabError::Failed(elab.emit_error(
+                                    pat.span,
+                                    Some(2202),
+                                    message,
+                                )));
                             }
                         }
                         flush_run(
@@ -2939,51 +2944,54 @@ pub fn elaborate_pattern(
                         pat: sub_p,
                         ty: ty_e,
                     } => {
-                        let seg_ty_core =
-                            crate::sigs::eval_type_expr(exec, elab.pt, file, *ty_e, &scope)
-                                .unwrap_or(TermId::ANY_TYPE);
-                        let seg_w: u32 = match elab.pool().view(seg_ty_core) {
-                            TermData::Primitive(Primitive::BitVec(w)) => w,
-                            TermData::Primitive(Primitive::Bool) => 1,
-                            TermData::Primitive(Primitive::U8 | Primitive::I8) => 8,
-                            TermData::Primitive(
-                                Primitive::U16 | Primitive::I16 | Primitive::F16 | Primitive::Bf16,
-                            ) => 16,
-                            TermData::Primitive(
-                                Primitive::U32 | Primitive::I32 | Primitive::F32 | Primitive::Char,
-                            ) => 32,
-                            TermData::Primitive(
-                                Primitive::U64 | Primitive::I64 | Primitive::F64,
-                            ) => 64,
-                            TermData::Primitive(Primitive::U128 | Primitive::I128) => 128,
-                            TermData::Primitive(Primitive::SizedInt { width, .. }) => width.into(),
-                            _ => {
-                                pa_exact = false;
-                                bit_pos
-                            }
+                        let seg_ty = crate::exprs::eval_type_expr_to_type_ref(
+                            exec, elab, file, *ty_e, &scope,
+                        )?;
+                        let seg_ty_core = seg_ty.core;
+                        let Some(seg_w) =
+                            crate::nominals::bit_segment_width(elab.pt.fcu, seg_ty_core)
+                        else {
+                            let name = elab.format_type_ref(seg_ty);
+                            let message = format!(
+                                "cannot decode a bit segment as `{name}`: expected a fixed-width type accepting every bit pattern"
+                            );
+                            return Err(ElabError::Failed(elab.emit_error(
+                                file.expr(*ty_e).span,
+                                Some(2202),
+                                message,
+                            )));
                         };
                         let end = bit_pos;
-                        let start = end.saturating_sub(seg_w);
-                        bit_pos = start;
+                        bit_pos = end.checked_sub(seg_w).ok_or_else(|| width_error(elab))?;
                         let slice_ty_core = elab.pool().intern_term(
                             elab.tid(),
-                            &semantic_pool::TermKey::Primitive(Primitive::BitVec(seg_w.max(1))),
+                            &semantic_pool::TermKey::Primitive(Primitive::BitVec(seg_w)),
                         );
                         let slice_ty = TypeRef::from_closed(slice_ty_core);
-                        let bv_ref = elab.body.emit_local(bv_loc, scrutinee_ty, span);
-                        let slice_e = elab.body.emit_bit_slice(bv_ref, start, end, slice_ty, span);
-                        let seg_ty = TypeRef::from_closed(seg_ty_core);
-                        let val_e =
-                            if seg_ty_core != slice_ty_core && seg_ty_core != TermId::ANY_TYPE {
-                                elab.body.emit_unary_conv(
-                                    body_ir::UnaryConvOp::BitConvert,
-                                    slice_e,
-                                    seg_ty,
-                                    span,
-                                )
-                            } else {
-                                slice_e
-                            };
+                        let slice_e = if seg_w == 0 {
+                            let empty = elab.pool().intern_term(
+                                elab.tid(),
+                                &semantic_pool::TermKey::ValBitVec {
+                                    width: 0,
+                                    words: &[],
+                                },
+                            );
+                            elab.body.emit_lit_term(empty, slice_ty, span)
+                        } else {
+                            let bv_ref = elab.body.emit_local(bv_loc, scrutinee_ty, span);
+                            elab.body
+                                .emit_bit_slice(bv_ref, bit_pos, end, slice_ty, span)
+                        };
+                        let val_e = if seg_ty_core == slice_ty_core {
+                            slice_e
+                        } else {
+                            elab.body.emit_unary_conv(
+                                body_ir::UnaryConvOp::BitConvert,
+                                slice_e,
+                                seg_ty,
+                                span,
+                            )
+                        };
                         let sub_el = elaborate_pattern(exec, elab, file, *sub_p, seg_ty, mutable)?;
                         cur_pat = elab.body.pat_then(cur_pat, val_e, sub_el.pat_id, span);
                         let seg_desc = term_to_type_desc(exec, elab, seg_ty_core);
@@ -2995,7 +3003,7 @@ pub fn elaborate_pattern(
                             }
                             _ => false,
                         };
-                        if desc_valid && sub_el.structural_exact && seg_w > 0 {
+                        if desc_valid && sub_el.structural_exact {
                             pa_bit_sum = pa_bit_sum.saturating_add(seg_w);
                             pa_segments.push(BitSegmentPattern::Typed {
                                 width: seg_w,
@@ -3006,10 +3014,39 @@ pub fn elaborate_pattern(
                             pa_exact = false;
                         }
                     }
-                    crate::hir_repr::OwnedBitSegment::Computed(_) => {
-                        pa_exact = false;
+                    crate::hir_repr::OwnedBitSegment::Computed(expr) => {
+                        let value =
+                            crate::sigs::eval_type_expr(exec, elab.pt, file, *expr, &scope)?;
+                        let Some(fixed) = crate::nominals::computed_bit_segment(elab.pool(), value)
+                        else {
+                            let message = "computed bit segment requires a comptime BitVec value of known width";
+                            return Err(ElabError::Failed(elab.emit_error(
+                                file.expr(*expr).span,
+                                Some(2202),
+                                message,
+                            )));
+                        };
+                        let w = fixed.width();
+                        let end = bit_pos;
+                        bit_pos = end.checked_sub(w).ok_or_else(|| width_error(elab))?;
+                        if w == 0 {
+                            continue;
+                        }
+                        pa_segments.push(BitSegmentPattern::fixed(fixed));
+                        pa_bit_sum += w;
+                        let ty = TypeRef::from_closed(elab.pool().intern_term(
+                            elab.tid(),
+                            &semantic_pool::TermKey::Primitive(Primitive::BitVec(w)),
+                        ));
+                        let base = elab.body.emit_local(bv_loc, scrutinee_ty, span);
+                        let slice = elab.body.emit_bit_slice(base, bit_pos, end, ty, span);
+                        let lit = elab.body.pat_lit_term(value, span);
+                        cur_pat = elab.body.pat_then(cur_pat, slice, lit, span);
                     }
                 }
+            }
+            if bit_pos != 0 {
+                return Err(width_error(elab));
             }
             if pa_exact && pa_bit_sum == total_w {
                 Ok(ElabPattern::exact(
