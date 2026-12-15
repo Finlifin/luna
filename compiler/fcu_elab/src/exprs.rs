@@ -13048,15 +13048,6 @@ fn elaborate_call_expr(
                             .meta(nom_decl)
                             .map(|m| elab.pool().sym_str(m.name).to_string())
                             .unwrap_or_else(|| format!("struct#{}", nom_decl.0));
-                        let struct_hir_defaults: SmallVec<[bool; 8]> = exec
-                            .load_decl_hir(elab.pt.fcu, nom_decl)
-                            .and_then(|(_, item)| match &item.kind {
-                                crate::hir_repr::OwnedItemKind::Struct(s) => {
-                                    Some(s.fields.iter().map(|f| f.default.is_some()).collect())
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_default();
                         let mut eff_args: SmallVec<[TermId; 4]> = nom_args;
                         if hdr.kind == DeclKind::Struct {
                             for (fi, f) in fields.iter().enumerate() {
@@ -13265,6 +13256,19 @@ fn elaborate_call_expr(
                                 .map(|(_, e)| TypeRef::new(res_core, e))
                                 .or(expected),
                         );
+                        // The declaration may be in a different file or a mounted image.
+                        // Load it once and only if construction needs an initializer.
+                        let defaults = if ordered_exprs.iter().any(Option::is_none) {
+                            exec.load_decl_hir(elab.pt.fcu, nom_decl)
+                                .and_then(|(file, item)| match item.kind {
+                                    crate::hir_repr::OwnedItemKind::Struct(def) => {
+                                        Some((file, def))
+                                    }
+                                    _ => None,
+                                })
+                        } else {
+                            None
+                        };
                         let mut ir_fields = SmallVec::<[ExprId; 8]>::new();
                         for (fi, f) in fields.iter().enumerate() {
                             let fty_core = if eff_args.is_empty() {
@@ -13280,86 +13284,61 @@ fn elaborate_call_expr(
                                 fcu::RuntimeEnvId::EMPTY
                             };
                             let f_exp = TypeRef::new(fty_core, f_env);
-                            if let Some(ve) = ordered_exprs[fi] {
-                                let exp_for_field = if f_exp.core == TermId::ANY_TYPE {
-                                    None
-                                } else {
-                                    Some(f_exp)
-                                };
+                            let exp_for_field = (f_exp.core != TermId::ANY_TYPE).then_some(f_exp);
+                            let (fe, fty, input_span) = if let Some(ve) = ordered_exprs[fi] {
                                 let (fe, fty) =
                                     elaborate_expr(exec, elab, file, ve, exp_for_field)?;
-                                // Infer omitted generic struct type & closure-context parameters
-                                // from concrete field values (e.g. `Box { value: 70 }`,
-                                // `Holder { f: |x| x + base }` — Issue 0110, `Wrap { inner: b }` — Issue 0088).
-                                let had_any_before = eff_args.contains(&TermId::ANY_TYPE);
-                                infer_struct_eff_args(elab, f.ty, fty.core, &mut eff_args, 0);
-                                if had_any_before
-                                    && res_env.is_empty()
-                                    && !fty.env.is_empty()
-                                    && term_contains_hole(elab.pool(), fty.core, 0)
-                                {
-                                    res_env = fty.env;
+                                (fe, fty, file.expr(ve).span)
+                            } else if let Some((decl_file, def)) = &defaults
+                                && let Some(default) =
+                                    def.fields.get(fi).and_then(|field| field.default)
+                            {
+                                let default_span = decl_file.expr(default).span;
+                                let key = (nom_decl, fi, eff_args.clone());
+                                if elab.active_field_defaults.contains(&key) {
+                                    return Err(ElabError::Failed(elab.emit_error(
+                                        default_span,
+                                        Some(2270),
+                                        "recursive struct field default",
+                                    )));
                                 }
-                                let eff_f_exp = if !eff_args.is_empty()
-                                    && (f_exp.core == TermId::ANY_TYPE
-                                        || crate::sigs::term_contains_any_marker(
-                                            elab.pool(),
-                                            f_exp.core,
-                                            0,
-                                        )) {
-                                    let eff_fc =
-                                        subst_term(elab.pool(), elab.tid(), f.ty, 0, &eff_args);
-                                    let eff_fe = if !res_env.is_empty()
-                                        && term_contains_hole(elab.pool(), eff_fc, 0)
+                                let mut scope = Vec::new();
+                                for (pd, &term) in nom_tparams.iter().zip(&eff_args) {
+                                    if let Some(sym) = pd.name.get()
+                                        && term != TermId::ANY_TYPE
                                     {
-                                        res_env
-                                    } else {
-                                        fcu::RuntimeEnvId::EMPTY
-                                    };
-                                    TypeRef::new(eff_fc, eff_fe)
-                                } else {
-                                    f_exp
-                                };
-                                let (fe, coerced_fty) = coerce_to_expected_wrapper(
-                                    elab,
-                                    fe,
-                                    fty,
-                                    Some(eff_f_exp),
-                                    range,
-                                );
-                                if !elab.undo.in_speculative_probe()
-                                    && eff_f_exp.core != TermId::ANY_TYPE
-                                    && coerced_fty.core != TermId::ANY_TYPE
-                                    && coerced_fty.core != TermId::NEVER
-                                    && (has_optional_any_mismatch(
-                                        elab.pt.fcu,
-                                        coerced_fty.core,
-                                        eff_f_exp.core,
-                                        0,
-                                    ) || !crate::sigs::term_contains_any_marker(
-                                        elab.pool(),
-                                        eff_f_exp.core,
-                                        0,
-                                    ))
-                                    && !matches!(
-                                        elab.pool().view(coerced_fty.core),
-                                        TermData::Primitive(Primitive::Integer | Primitive::Float)
-                                    )
-                                {
-                                    unify_expected(
-                                        elab,
-                                        coerced_fty,
-                                        eff_f_exp,
-                                        file.expr(ve).span,
-                                    )?;
+                                        let name = elab.pool().sym_str(sym);
+                                        let did = def
+                                            .clause_params
+                                            .iter()
+                                            .find(|cp| cp.name == name)
+                                            .and_then(|cp| cp.def_id);
+                                        let domain = subst_term(
+                                            elab.pool(),
+                                            elab.tid(),
+                                            pd.domain,
+                                            0,
+                                            &eff_args,
+                                        );
+                                        scope.push((sym, did, term, domain));
+                                    }
                                 }
-                                ir_fields.push(fe);
+                                elab.active_field_defaults.push(key);
+                                let result = elaborate_decl_default(
+                                    exec,
+                                    elab,
+                                    nom_decl,
+                                    decl_file,
+                                    scope,
+                                    &[],
+                                    default,
+                                    exp_for_field,
+                                );
+                                elab.active_field_defaults.pop();
+                                let (fe, fty) = result?;
+                                (fe, fty, default_span)
                             } else {
-                                let has_default =
-                                    struct_hir_defaults.get(fi).copied().unwrap_or(false);
-                                if !has_default
-                                    && hdr.kind == DeclKind::Struct
-                                    && !elab.undo.in_speculative_probe()
+                                if hdr.kind == DeclKind::Struct && !elab.undo.in_speculative_probe()
                                 {
                                     let fname = elab.pool().sym_str(f.name).to_string();
                                     let diag = elab.emit_error(
@@ -13372,7 +13351,64 @@ fn elaborate_call_expr(
                                     return Err(ElabError::Failed(diag));
                                 }
                                 ir_fields.push(elab.body.emit_unit(f_exp, range));
+                                continue;
+                            };
+                            // Infer omitted generic struct type & closure-context parameters
+                            // from concrete field values (e.g. `Box { value: 70 }`,
+                            // `Holder { f: |x| x + base }` — Issue 0110, `Wrap { inner: b }` — Issue 0088).
+                            let had_any_before = eff_args.contains(&TermId::ANY_TYPE);
+                            infer_struct_eff_args(elab, f.ty, fty.core, &mut eff_args, 0);
+                            if had_any_before
+                                && res_env.is_empty()
+                                && !fty.env.is_empty()
+                                && term_contains_hole(elab.pool(), fty.core, 0)
+                            {
+                                res_env = fty.env;
                             }
+                            let eff_f_exp = if !eff_args.is_empty()
+                                && (f_exp.core == TermId::ANY_TYPE
+                                    || crate::sigs::term_contains_any_marker(
+                                        elab.pool(),
+                                        f_exp.core,
+                                        0,
+                                    )) {
+                                let eff_fc =
+                                    subst_term(elab.pool(), elab.tid(), f.ty, 0, &eff_args);
+                                let eff_fe = if !res_env.is_empty()
+                                    && term_contains_hole(elab.pool(), eff_fc, 0)
+                                {
+                                    res_env
+                                } else {
+                                    fcu::RuntimeEnvId::EMPTY
+                                };
+                                TypeRef::new(eff_fc, eff_fe)
+                            } else {
+                                f_exp
+                            };
+                            let (fe, coerced_fty) =
+                                coerce_to_expected_wrapper(elab, fe, fty, Some(eff_f_exp), range);
+                            if !elab.undo.in_speculative_probe()
+                                && eff_f_exp.core != TermId::ANY_TYPE
+                                && coerced_fty.core != TermId::ANY_TYPE
+                                && coerced_fty.core != TermId::NEVER
+                                && (has_optional_any_mismatch(
+                                    elab.pt.fcu,
+                                    coerced_fty.core,
+                                    eff_f_exp.core,
+                                    0,
+                                ) || !crate::sigs::term_contains_any_marker(
+                                    elab.pool(),
+                                    eff_f_exp.core,
+                                    0,
+                                ))
+                                && !matches!(
+                                    elab.pool().view(coerced_fty.core),
+                                    TermData::Primitive(Primitive::Integer | Primitive::Float)
+                                )
+                            {
+                                unify_expected(elab, coerced_fty, eff_f_exp, input_span)?;
+                            }
+                            ir_fields.push(fe);
                         }
                         for ve in fallback_pos {
                             let (fe, _) = elaborate_expr(exec, elab, file, ve, None)?;
@@ -20607,7 +20643,31 @@ fn elaborate_callee_default_arg(
         }
     }
 
-    // 3. Isolate caller lexical scope and switch to callee's declaring module/file/package.
+    elaborate_decl_default(
+        exec,
+        elab,
+        callee_decl,
+        callee_file,
+        callee_clause_scope,
+        &runtime_param_bindings,
+        def_e,
+        p_exp,
+    )
+}
+
+/// Defaults resolve names in the declaring module, but emit instructions in
+/// the constructing or calling body. Only explicitly bound locals are visible.
+#[allow(clippy::too_many_arguments)]
+fn elaborate_decl_default(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    callee_decl: DeclId,
+    callee_file: &OwnedFileHir,
+    callee_clause_scope: Vec<(fcu::SymId, Option<(u32, u32)>, TermId, TermId)>,
+    runtime_param_bindings: &[(u32, fcu::SymId, LocalIdx)],
+    def_e: OwnedExprId,
+    p_exp: Option<TypeRef>,
+) -> ElabResult<(ExprId, TypeRef)> {
     let saved_pkg = elab.pkg;
     let saved_file = elab.file;
     let saved_module = elab.module;
@@ -20616,17 +20676,13 @@ fn elaborate_callee_default_arg(
     let saved_name_scopes = std::mem::take(&mut elab.locals.name_scopes);
     let saved_scope_depth = elab.locals.scope_depth;
 
-    if let Some(cm) = callee_meta {
-        elab.pkg = cm.pkg;
-        elab.file = cm.file;
-        elab.module = cm.module;
-    } else if let Some(cm) = elab.pt.fcu.decls.meta(callee_decl) {
+    if let Some(cm) = elab.pt.fcu.decls.meta(callee_decl) {
         elab.pkg = cm.pkg;
         elab.file = cm.file;
         elab.module = cm.module;
     }
     elab.locals.scope_depth = 0;
-    for &(hir_lid, sym, loc) in &runtime_param_bindings {
+    for &(hir_lid, sym, loc) in runtime_param_bindings {
         if hir_lid != crate::locals::NO_HIR_LOCAL {
             elab.locals.hir_to_local.insert(hir_lid, loc);
         }
@@ -20637,7 +20693,7 @@ fn elaborate_callee_default_arg(
 
     let res = elaborate_expr(exec, elab, callee_file, def_e, p_exp);
 
-    // 4. Unconditionally restore caller lexical scope.
+    // Restore the caller even when the default fails to elaborate.
     elab.pkg = saved_pkg;
     elab.file = saved_file;
     elab.module = saved_module;

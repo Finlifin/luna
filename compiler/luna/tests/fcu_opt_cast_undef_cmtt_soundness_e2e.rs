@@ -1541,3 +1541,130 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("record_field", src, opt), 42);
     }
 }
+
+#[test]
+fn issue_0325_selected_defaults_run_in_declaration_order() {
+    let src = r#"
+static LOG: i32 = 0;
+fn mark(n: i32) -> i32 {
+    LOG = LOG * 10 + n;
+    n
+}
+struct Item {
+    first: i32 = mark(1),
+    second: i32 = mark(2),
+    last: i32 = mark(3),
+}
+fn main() -> i32 {
+    let a = Item { last: mark(5), first: mark(4) };
+    let b = Item {};
+    if LOG != 425123 { return 0; };
+    a.first + a.second + a.last + b.first + b.second + b.last
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("default_order", src, opt), 17);
+    }
+}
+
+#[test]
+fn issue_0325_defaults_bind_declaration_names_and_clause_arguments() {
+    let src = r#"
+const BASE: i32 = 10;
+struct Value where N: i32 {
+    value: i32 = BASE + N,
+}
+fn main() -> i32 {
+    let BASE: i32 = 1;
+    let a = Value<20i32> {};
+    let b = Value<30i32> { value: BASE };
+    a.value + b.value
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("default_scope", src, opt), 31);
+    }
+}
+
+#[test]
+fn issue_0325_checked_defaults_reject_wrong_types_and_cycles() {
+    assert_check_rejects(
+        "default_wrong_type",
+        "struct Item { x: i32 = true, } fn make() -> Item { Item {} }",
+        &["E2202", "bool", "i32"],
+    );
+    assert_check_rejects(
+        "default_cycle",
+        "struct Item { x: i32 = Item {}.x, } fn make() -> Item { Item {} }",
+        &["E2270", "recursive struct field default"],
+    );
+}
+
+#[test]
+fn issue_0325_cross_module_linear_default_constructs_each_resource_once() {
+    let dir = temp_case_dir("default_resource");
+    fs::write(
+        dir.join("package.fl"),
+        r#"
+pub const PACKAGE = {
+    namespace: "test.defaults",
+    name: "default_resource",
+    version: "0.1.0",
+    entry: "main.fl",
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tickets.fl"),
+        r#"
+static CREATED: i32 = 0;
+pub struct Ticket { pub id: i32, }
+impl Linear for Ticket {}
+fn create() -> Ticket {
+    CREATED = CREATED + 1;
+    Ticket { id: CREATED }
+}
+pub struct Holder { pub ticket: Ticket = create(), }
+pub fn consume(holder: Holder) -> i32 {
+    let Holder { ticket } = holder;
+    let Ticket { id } = ticket;
+    id
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.fl"),
+        r#"
+mod tickets;
+use tickets.{Holder, Ticket, consume};
+fn create() -> Ticket { Ticket { id: 9 } }
+pub fn main() -> i32 {
+    let a = Holder {};
+    let b = Holder { ticket: create() };
+    let c = Holder {};
+    consume(a) * 100 + consume(b) * 10 + consume(c)
+}
+"#,
+    )
+    .unwrap();
+    for opt_level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let bin = dir.join(format!("app_{opt_level:?}"));
+        let opts = FcuBuildOptions {
+            opt_level,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            ..Default::default()
+        };
+        build_path_fcu(
+            dir.as_path(),
+            &sysroot_dir(),
+            shared_cache_dir(),
+            &bin,
+            opts,
+        )
+        .unwrap();
+        assert_eq!(Command::new(bin).output().unwrap().status.code(), Some(192));
+    }
+}
