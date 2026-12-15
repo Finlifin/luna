@@ -1278,12 +1278,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         let (key_local, lit_bytes) = self.extract_local_str_eq_lit(ctx, rhs, Some(local_consts))?;
 
-        // Ensure none of the prelude statements overwrite or take address of `matched_local` or `key_local`.
+        // Issue 0170: Reject lifting whenever `matched_local` escapes by address or is captured
+        // anywhere in the unit (prior `matched.ref`, composite `RefBox { p: matched.ref }`,
+        // closure capture, or effect handler mutation), and when `key_local` escapes with non-empty
+        // prelude statements.
+        if self.unit_local_may_escape_or_be_captured(unit, matched_local) {
+            return None;
+        }
+        if !prelude_stmts.is_empty() && self.unit_local_may_escape_or_be_captured(unit, key_local) {
+            return None;
+        }
         for &ps in prelude_stmts.iter() {
             if self.subtree_assigns_local(unit, ps, matched_local)
                 || self.subtree_assigns_local(unit, ps, key_local)
-                || self.subtree_takes_address_of(unit, ps, matched_local)
-                || self.subtree_takes_address_of(unit, ps, key_local)
             {
                 return None;
             }
@@ -1292,10 +1299,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         // Verify `then_br` unconditionally sets `matched = true` first and never reassigns
         // `matched` (so skipping subsequent `if not matched` items is 100% semantically exact).
         if !self.then_branch_sets_matched_true_once(unit, then_br, matched_local) {
-            return None;
-        }
-        // Also ensure `matched_local` is never address-taken inside `then_br`.
-        if self.subtree_takes_address_of(unit, then_br, matched_local) {
             return None;
         }
 
@@ -1362,75 +1365,64 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         mutated.contains(&target)
     }
 
-    pub(super) fn subtree_takes_address_of(
+    /// Exhaustive whole-unit escape & capture check (Issue 0170): scans EVERY instruction in
+    /// `unit.ops` flatly (impossible to miss any wrapper variant!) and returns `true` if `target`
+    /// has its address taken through any projection chain, is captured by any `Closure`, or is
+    /// mutated inside any `EffectHandle` handler arm.
+    pub(super) fn unit_local_may_escape_or_be_captured(
         &self,
         unit: &IirUnit,
-        root: IirId,
         target: LocalIdx,
     ) -> bool {
-        let mut stack = vec![root];
-        let mut visited = FxHashSet::default();
-        while let Some(id) = stack.pop() {
-            if !id.is_some() || !visited.insert(id) {
-                continue;
-            }
-            let Some(v) = unit.inst_view(id) else {
+        for idx in 0..unit.ops.len() {
+            let Some(view) = unit.inst_view(IirId::from_usize(idx)) else {
                 continue;
             };
-            match v {
-                IirInstView::AddressOf(inner) => {
-                    if matches!(unit.inst_view(inner), Some(IirInstView::Local(l)) if l == target) {
+            match view {
+                IirInstView::AddressOf(mut inner) => {
+                    for _ in 0..16 {
+                        match unit.inst_view(inner) {
+                            Some(IirInstView::Local(l)) => {
+                                if l == target {
+                                    return true;
+                                }
+                                break;
+                            }
+                            Some(
+                                IirInstView::Field { value: next, .. }
+                                | IirInstView::AnonField { value: next, .. }
+                                | IirInstView::PtrField { pointer: next, .. }
+                                | IirInstView::PtrAnonField { pointer: next, .. }
+                                | IirInstView::PtrElem { pointer: next, .. }
+                                | IirInstView::UnsafeScope(next)
+                                | IirInstView::CleanupScope { body: next, .. }
+                                | IirInstView::Block { result: next, .. },
+                            ) => {
+                                inner = next;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                IirInstView::Closure { body, captures, .. } => {
+                    if captures.iter().any(|c| {
+                        c.binding == target
+                            || matches!(unit.inst_view(c.initializer), Some(IirInstView::Local(l)) if l == target)
+                    }) || self.subtree_assigns_local(unit, body, target)
+                    {
                         return true;
                     }
-                    stack.push(inner);
                 }
-                IirInstView::Block { stmts, result } => {
-                    stack.extend(stmts);
-                    stack.push(result);
-                }
-                IirInstView::If {
-                    cond,
-                    then_br,
-                    else_br,
-                } => {
-                    stack.push(cond);
-                    stack.push(then_br);
-                    stack.push(else_br);
-                }
-                IirInstView::Loop { body, .. }
-                | IirInstView::CleanupScope { body, .. }
-                | IirInstView::UnsafeScope(body)
-                | IirInstView::Discard(body)
-                | IirInstView::Not(body)
-                | IirInstView::Return(body)
-                | IirInstView::Let { value: body, .. }
-                | IirInstView::AssignLocal { value: body, .. }
-                | IirInstView::AssignPlace { value: body, .. } => stack.push(body),
-                IirInstView::Match { value, arms, .. }
-                | IirInstView::ErrorElim { value, arms, .. } => {
-                    stack.push(value);
-                    for a in arms {
-                        stack.push(a.guard);
-                        stack.push(a.body);
+                IirInstView::EffectHandle { handlers, .. } => {
+                    for h in &handlers {
+                        for arm in &h.arms {
+                            if self.subtree_assigns_local(unit, arm.body, target)
+                                || self.subtree_assigns_local(unit, arm.guard, target)
+                            {
+                                return true;
+                            }
+                        }
                     }
-                }
-                IirInstView::CallDirect { args, env_args, .. } => {
-                    stack.extend(args);
-                    stack.extend(env_args);
-                }
-                IirInstView::CallIndirect {
-                    callee,
-                    args,
-                    env_args,
-                    ..
-                } => {
-                    stack.push(callee);
-                    stack.extend(args);
-                    stack.extend(env_args);
-                }
-                IirInstView::And(l, r) | IirInstView::Or(l, r) => {
-                    stack.push(l);
-                    stack.push(r);
                 }
                 _ => {}
             }

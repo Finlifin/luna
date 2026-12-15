@@ -138,23 +138,6 @@ pub struct ResolvedCalleeSpec {
     pub is_weak: bool,
 }
 
-fn is_void_term_for_c_abi(fcu: &Fcu, term: TermId) -> bool {
-    match fcu.pool.view(term) {
-        TermData::Primitive(
-            semantic_pool::Primitive::Void
-            | semantic_pool::Primitive::Unit
-            | semantic_pool::Primitive::Never,
-        ) => true,
-        TermData::ErrorResult { errors, result } if errors.is_empty() => {
-            is_void_term_for_c_abi(fcu, result)
-        }
-        TermData::DeferredErrorResult { result, .. } | TermData::Computation { result, .. } => {
-            is_void_term_for_c_abi(fcu, result)
-        }
-        _ => false,
-    }
-}
-
 fn lower_c_abi_signature(
     fcu: &Fcu,
     call_conv: fcu_iir::CallConv,
@@ -167,11 +150,8 @@ fn lower_c_abi_signature(
 ) {
     let mut param_tys = Vec::with_capacity(raw_params.len() + 2);
     let mut param_type_attrs = Vec::new();
-    let ret_class = if is_void_term_for_c_abi(fcu, raw_ret) {
-        fcu_iir::c_abi::CAbiClass::Direct
-    } else {
-        fcu_iir::c_abi::classify_c_abi_type_for_target(fcu, "", call_conv, raw_ret)
-    };
+    let (ret_class, param_classes) =
+        fcu_iir::c_abi::classify_c_abi_signature(fcu, "", call_conv, raw_params, raw_ret);
     let ret_ty = match &ret_class {
         fcu_iir::c_abi::CAbiClass::Indirect { .. } => {
             param_tys.push(ResolvedLlvmType::Ptr);
@@ -188,8 +168,8 @@ fn lower_c_abi_signature(
         }
         fcu_iir::c_abi::CAbiClass::Direct => ResolvedLlvmType::from_term(fcu, raw_ret),
     };
-    for &p_term in raw_params {
-        match fcu_iir::c_abi::classify_c_abi_type_for_target(fcu, "", call_conv, p_term) {
+    for (&p_term, p_class) in raw_params.iter().zip(param_classes.into_iter()) {
+        match p_class {
             fcu_iir::c_abi::CAbiClass::Direct => {
                 param_tys.push(ResolvedLlvmType::from_term(fcu, p_term));
             }

@@ -299,6 +299,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             self.sink.position_at_end(abb);
             ctx.current_bb = abb;
             ctx.terminated = false;
+            // Issue 0173: When a winning arm moves a non-Copy payload out of a local/temporary
+            // scrutinee, clear the scrutinee's whole-local OSDCU live bit BEFORE emitting the arm
+            // body so a subsequent continuation abort never double-drops both scrutinee and binding!
+            if let Some(src_loc) = scrut_reload_local
+                && self.pat_moves_non_copy_emit(ctx.unit, arms[ai].pattern)
+            {
+                self.emit_osdc_clear_drop_live(ctx, src_loc, None);
+            }
             for &local in &spec.arm_locals[ai] {
                 if local.index() < ctx.local_slots.len() {
                     self.emit_osdc_set_local_live(ctx, local);

@@ -533,6 +533,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let tid = self.host.tid();
         let bc = Arc::new(compile_body_ir(Arc::clone(body), self.host.pool(), tid)?);
         self.push_frame(body, args)?;
+        if let Err(e) = self.check_body_preconditions(body) {
+            self.pop_frame();
+            return Err(e);
+        }
         let local_slots = self.init_bc_local_slots(&bc);
         let activation = BytecodeActivation {
             regs: [ComptimeVal::UNINIT; 32],
@@ -646,6 +650,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             Arc::new(compile_body_ir(Arc::clone(&body), self.host.pool(), tid)?)
         };
         self.push_frame(&body, args)?;
+        if let Err(e) = self.check_body_preconditions(&body) {
+            self.pop_frame();
+            return Err(e);
+        }
         let local_slots = self.init_bc_local_slots(&bc);
         let activation = BytecodeActivation {
             regs: [ComptimeVal::UNINIT; 32],
@@ -1473,6 +1481,53 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         self.eval_body_tier0_val_with_captures(body, args, &[])
     }
 
+    fn eval_body_contract_cond(
+        &mut self,
+        body: &Arc<BodyIr>,
+        cond_e: ExprId,
+        violation_msg: &'static str,
+    ) -> VmResult<()> {
+        let val = match self.eval_expr_tier0(body, cond_e) {
+            Ok(EvalFlow::Value(v) | EvalFlow::Return(v)) => v,
+            Ok(EvalFlow::Break(_)) => return Err(VmError::InvalidControlFlow("uncaught break")),
+            Ok(EvalFlow::Continue(_)) => {
+                return Err(VmError::InvalidControlFlow("uncaught continue"));
+            }
+            // Genuine open/symbolic parameter probes cannot decide concrete contracts yet;
+            // every concrete evaluation fault (`DivisionByZero`, `IntegerOverflow`,
+            // `BudgetExhausted`, `CompileError`, etc.) MUST propagate (Issue 0172).
+            Err(VmError::AbstractParameterNotClosed(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let term = match self.freeze_to_term(val, FreezeMode::MaterializeClosed) {
+            Ok(t) => t,
+            Err(VmError::AbstractParameterNotClosed(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if term == TermId::VAL_TRUE || term == TermId::VAL_UNIT {
+            return Ok(());
+        }
+        if term == TermId::VAL_FALSE {
+            return Err(VmError::CompileError(violation_msg.into()));
+        }
+        // Tolerate genuinely symbolic/open contract terms during speculative probing,
+        // but reject any concrete non-`true` result.
+        let is_symbolic = matches!(
+            self.pool().view(term),
+            TermData::Rigid { .. }
+                | TermData::Bound { .. }
+                | TermData::ComptimeCall { .. }
+                | TermData::NormalForm { .. }
+                | TermData::AssociatedType { .. }
+                | TermData::FieldType { .. }
+        );
+        if is_symbolic {
+            Ok(())
+        } else {
+            Err(VmError::CompileError(violation_msg.into()))
+        }
+    }
+
     pub(crate) fn check_body_preconditions(&mut self, body: &Arc<BodyIr>) -> VmResult<()> {
         if !matches!(
             body.header.phase(),
@@ -1489,15 +1544,58 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             .map(|&raw| ExprId(raw))
             .collect();
         for pre_e in pre_ids {
-            if let Ok(EvalFlow::Value(v)) = self.eval_expr_tier0(body, pre_e) {
-                if let Ok(term) = self.freeze_to_term(v, FreezeMode::MaterializeClosed) {
-                    if term == TermId::VAL_FALSE {
-                        return Err(VmError::CompileError(
-                            "comptime `requires` precondition violated".into(),
-                        ));
-                    }
+            self.eval_body_contract_cond(body, pre_e, "comptime `requires` precondition violated")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_body_postconditions(
+        &mut self,
+        body: &Arc<BodyIr>,
+        ret_val: VmVal,
+    ) -> VmResult<()> {
+        if !matches!(
+            body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        ) || body.contracts.postconditions.is_empty()
+        {
+            return Ok(());
+        }
+        let post_ids: SmallVec<[ExprId; 4]> = body
+            .contracts
+            .postconditions
+            .slice(&body.extra)
+            .iter()
+            .map(|&raw| ExprId(raw))
+            .collect();
+        if body.header.result_local.is_some() {
+            self.init_local(body, body.header.result_local, ret_val)?;
+        } else {
+            // Defense-in-depth fallback for hand-built `BodyIr`s where `result_local` was not set:
+            // bind any uninitialized non-param immutable local referenced directly in `post_ids`.
+            let param_count = body.header.param_count as usize;
+            let mut fallback_locals: SmallVec<[LocalIdx; 4]> = SmallVec::new();
+            for &post_e in &post_ids {
+                collect_uninit_postcond_locals(body, post_e, param_count, &mut fallback_locals);
+            }
+            for loc in fallback_locals {
+                let is_uninit = self.frames.last().is_some_and(|f| {
+                    matches!(
+                        f.locals.get(loc.index()),
+                        Some(LocalBinding::Val(v)) if v.is_uninit()
+                    )
+                });
+                if is_uninit {
+                    self.init_local(body, loc, ret_val)?;
                 }
             }
+        }
+        for post_e in post_ids {
+            self.eval_body_contract_cond(
+                body,
+                post_e,
+                "comptime `ensures` postcondition violated",
+            )?;
         }
         Ok(())
     }
@@ -1519,11 +1617,19 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let res = if body.root.is_none() {
             Ok(VmVal::UNIT)
         } else {
-            match self.eval_expr_tier0(body, body.root)? {
-                EvalFlow::Value(v) | EvalFlow::Return(v) => Ok(v),
-                EvalFlow::Break(_) => Err(VmError::InvalidControlFlow("uncaught break")),
-                EvalFlow::Continue(_) => Err(VmError::InvalidControlFlow("uncaught continue")),
+            match self.eval_expr_tier0(body, body.root) {
+                Ok(EvalFlow::Value(v) | EvalFlow::Return(v)) => Ok(v),
+                Ok(EvalFlow::Break(_)) => Err(VmError::InvalidControlFlow("uncaught break")),
+                Ok(EvalFlow::Continue(_)) => Err(VmError::InvalidControlFlow("uncaught continue")),
+                Err(e) => Err(e),
             }
+        };
+        let res = match res {
+            Ok(ret_val) => match self.check_body_postconditions(body, ret_val) {
+                Ok(()) => Ok(ret_val),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
         };
         self.pop_frame();
         res
@@ -8879,6 +8985,100 @@ fn pat_contains_guard_or_then(body: &BodyIr, pat: body_ir::PatId) -> bool {
             fs.iter().any(|(_, p)| pat_contains_guard_or_then(body, p))
         }
         _ => false,
+    }
+}
+
+fn collect_uninit_postcond_locals(
+    body: &BodyIr,
+    root: ExprId,
+    param_count: usize,
+    out: &mut SmallVec<[LocalIdx; 4]>,
+) {
+    let mut stack: SmallVec<[ExprId; 16]> = SmallVec::new();
+    let mut seen: SmallVec<[ExprId; 32]> = SmallVec::new();
+    stack.push(root);
+    while let Some(eid) = stack.pop() {
+        if eid.is_none() || seen.contains(&eid) {
+            continue;
+        }
+        seen.push(eid);
+        match body.expr_view(eid) {
+            ExprView::Local(loc) => {
+                if loc.index() >= param_count
+                    && loc.index() < body.locals.len()
+                    && !body.locals[loc.index()]
+                        .flags
+                        .contains(body_ir::LocalFlags::MUTABLE)
+                    && !out.contains(&loc)
+                {
+                    out.push(loc);
+                }
+            }
+            ExprView::IntBinary { left, right, .. } | ExprView::FloatBinary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            ExprView::ScalarEq(lhs, rhs)
+            | ExprView::TemplateEq(lhs, rhs)
+            | ExprView::TypeEqual(lhs, rhs)
+            | ExprView::ScalarLe(lhs, rhs)
+            | ExprView::ScalarLt(lhs, rhs)
+            | ExprView::ScalarGt(lhs, rhs)
+            | ExprView::ScalarGe(lhs, rhs)
+            | ExprView::BitEq(lhs, rhs)
+            | ExprView::And(lhs, rhs)
+            | ExprView::Or(lhs, rhs)
+            | ExprView::BitConcat(lhs, rhs) => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            ExprView::IntNeg(operand)
+            | ExprView::FloatNeg(operand)
+            | ExprView::Not(operand)
+            | ExprView::UnaryConv { operand, .. }
+            | ExprView::Field { value: operand, .. }
+            | ExprView::AnonField { value: operand, .. }
+            | ExprView::NamedField { value: operand, .. }
+            | ExprView::OptionalPresent(operand)
+            | ExprView::ErrorConvert { value: operand, .. }
+            | ExprView::TypeUnary { operand, .. } => {
+                stack.push(operand);
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } => {
+                stack.push(callee);
+                for arg in arguments.iter() {
+                    stack.push(arg.value);
+                }
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                stack.push(callee);
+                for arg in arguments.iter() {
+                    stack.push(arg);
+                }
+            }
+            ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                stack.push(condition);
+                stack.push(then_branch);
+                if else_branch.is_some() {
+                    stack.push(else_branch);
+                }
+            }
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                for s in statements.iter() {
+                    stack.push(s);
+                }
+                if result.is_some() {
+                    stack.push(result);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

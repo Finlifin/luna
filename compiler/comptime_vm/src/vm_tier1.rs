@@ -82,7 +82,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             self.pop_frame();
             return Err(e);
         }
-        let res = self.exec_bytecode_loop(bc, &body);
+        let res = match self.exec_bytecode_loop(bc, &body) {
+            Ok(ret_val) => match self.check_body_postconditions(&body, ret_val) {
+                Ok(()) => Ok(ret_val),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
         self.pop_frame();
         res
     }
@@ -510,6 +516,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     match exit.exit_kind() {
                         JitExitKind::Return => {
                             let ret_val = ComptimeVal::from_raw(exit.value);
+                            if let Err(err) = self.check_body_postconditions(&body, ret_val) {
+                                while activations.pop().is_some() {
+                                    self.pop_frame();
+                                }
+                                return Err(err);
+                            }
                             let finished = activations.pop().expect("top activation");
                             self.pop_frame();
                             if let Some(caller) = activations.last_mut() {
@@ -521,6 +533,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             }
                         }
                         JitExitKind::ReturnUnit | JitExitKind::Finished => {
+                            if let Err(err) =
+                                self.check_body_postconditions(&body, ComptimeVal::UNIT)
+                            {
+                                while activations.pop().is_some() {
+                                    self.pop_frame();
+                                }
+                                return Err(err);
+                            }
                             let finished = activations.pop().expect("top activation");
                             self.pop_frame();
                             if let Some(caller) = activations.last_mut() {
@@ -551,6 +571,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
 
             if pc >= bc.code.len() {
+                if let Err(err) = self.check_body_postconditions(&body, ComptimeVal::UNIT) {
+                    while activations.pop().is_some() {
+                        self.pop_frame();
+                    }
+                    return Err(err);
+                }
                 let finished = activations.pop().expect("top activation");
                 self.pop_frame();
                 if let Some(caller) = activations.last_mut() {
@@ -641,6 +667,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 bc_op::RETURN => {
                     let src = decode_dst(word) as usize;
                     let ret_val = activations[top_idx].regs[src];
+                    if let Err(err) = self.check_body_postconditions(&body, ret_val) {
+                        while activations.pop().is_some() {
+                            self.pop_frame();
+                        }
+                        return Err(err);
+                    }
                     let finished = activations.pop().expect("top activation");
                     self.pop_frame();
                     if let Some(caller) = activations.last_mut() {
@@ -650,6 +682,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     }
                 }
                 bc_op::RETURN_UNIT => {
+                    if let Err(err) = self.check_body_postconditions(&body, ComptimeVal::UNIT) {
+                        while activations.pop().is_some() {
+                            self.pop_frame();
+                        }
+                        return Err(err);
+                    }
                     let finished = activations.pop().expect("top activation");
                     self.pop_frame();
                     if let Some(caller) = activations.last_mut() {
@@ -739,6 +777,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                     )?)
                                 };
                                 self.push_frame(&callee_body, &call_args)?;
+                                if let Err(err) = self.check_body_preconditions(&callee_body) {
+                                    self.pop_frame();
+                                    while activations.pop().is_some() {
+                                        self.pop_frame();
+                                    }
+                                    return Err(err);
+                                }
                                 let local_slots = self.init_bc_local_slots(&callee_bc);
                                 activations.push(BytecodeActivation {
                                     regs: [ComptimeVal::UNINIT; 32],

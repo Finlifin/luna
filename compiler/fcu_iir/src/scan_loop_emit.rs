@@ -3330,19 +3330,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let l_slot = ctx.local_slots[l_loc.index()];
                 let i_val = self.sink.build_load(usize_ty, i_slot, "sc_i");
                 let l_val = self.sink.build_load(usize_ty, l_slot, "sc_len");
-                let in_order = self
-                    .sink
-                    .build_icmp(LlvmCmpPred::Ule, i_val, l_val, "sc_ord");
-                let rem =
-                    self.sink
-                        .build_int_binop(IntegerOp::WrappingSubtract, l_val, i_val, "sc_rem");
-                let ge16 = self.sink.build_icmp(LlvmCmpPred::Uge, rem, c16, "sc_ge16");
-                let ok = self.sink.build_and(in_order, ge16, "sc_ok");
-                let base_ptr = match base {
-                    BufferBase::PtrLocal(b_loc) => {
+                let (base_ptr, eff_len) = match base {
+                    BufferBase::PtrLocal(b_loc) => (
                         self.sink
-                            .build_load(ptr_ty, ctx.local_slots[b_loc.index()], "sc_base")
-                    }
+                            .build_load(ptr_ty, ctx.local_slots[b_loc.index()], "sc_base"),
+                        l_val,
+                    ),
                     BufferBase::SliceLocal(s_loc) => {
                         let s_ty = self.lower_type(ctx.unit.locals[s_loc.index()].ty.core);
                         let p_field = self.sink.build_struct_gep(
@@ -3351,11 +3344,38 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             0,
                             "sc_sp",
                         );
+                        let len_field = self.sink.build_struct_gep(
+                            s_ty,
+                            ctx.local_slots[s_loc.index()],
+                            1,
+                            "sc_slen_p",
+                        );
                         // `Slice<u8>` stores `(raw_addr: usize, raw_len: usize)`.
+                        // Issue 0169: Clamp effective upper bound to `umin(l_val, raw_len)` so
+                        // SIMD loads NEVER read past the slice's actual length!
                         let raw_addr = self.sink.build_load(usize_ty, p_field, "sc_saddr");
-                        self.sink.build_int_to_ptr(raw_addr, ptr_ty, "sc_base")
+                        let raw_len = self.sink.build_load(usize_ty, len_field, "sc_slen");
+                        let use_l =
+                            self.sink
+                                .build_icmp(LlvmCmpPred::Ule, l_val, raw_len, "sc_use_l");
+                        let clamped = self.sink.build_select(use_l, l_val, raw_len, "sc_eff_len");
+                        (
+                            self.sink.build_int_to_ptr(raw_addr, ptr_ty, "sc_base"),
+                            clamped,
+                        )
                     }
                 };
+                let in_order = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ule, i_val, eff_len, "sc_ord");
+                let rem = self.sink.build_int_binop(
+                    IntegerOp::WrappingSubtract,
+                    eff_len,
+                    i_val,
+                    "sc_rem",
+                );
+                let ge16 = self.sink.build_icmp(LlvmCmpPred::Uge, rem, c16, "sc_ge16");
+                let ok = self.sink.build_and(in_order, ge16, "sc_ok");
                 let blk_ptr = self.sink.build_gep(i8_ty, base_ptr, &[i_val], "sc_bptr");
                 (blk_ptr, ok)
             }
@@ -3456,14 +3476,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let l_val =
                     self.sink
                         .build_load(usize_ty, ctx.local_slots[l_loc.index()], "sc1_len");
-                let has_1 = self
-                    .sink
-                    .build_icmp(LlvmCmpPred::Ult, i_val, l_val, "sc1_lt");
-                let base_ptr = match base {
-                    BufferBase::PtrLocal(b_loc) => {
+                let (base_ptr, eff_len) = match base {
+                    BufferBase::PtrLocal(b_loc) => (
                         self.sink
-                            .build_load(ptr_ty, ctx.local_slots[b_loc.index()], "sc1_base")
-                    }
+                            .build_load(ptr_ty, ctx.local_slots[b_loc.index()], "sc1_base"),
+                        l_val,
+                    ),
                     BufferBase::SliceLocal(s_loc) => {
                         let s_ty = self.lower_type(ctx.unit.locals[s_loc.index()].ty.core);
                         let p_field = self.sink.build_struct_gep(
@@ -3472,10 +3490,27 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             0,
                             "sc1_sp",
                         );
+                        let len_field = self.sink.build_struct_gep(
+                            s_ty,
+                            ctx.local_slots[s_loc.index()],
+                            1,
+                            "sc1_slen_p",
+                        );
                         let raw_addr = self.sink.build_load(usize_ty, p_field, "sc1_saddr");
-                        self.sink.build_int_to_ptr(raw_addr, ptr_ty, "sc1_base")
+                        let raw_len = self.sink.build_load(usize_ty, len_field, "sc1_slen");
+                        let use_l =
+                            self.sink
+                                .build_icmp(LlvmCmpPred::Ule, l_val, raw_len, "sc1_use_l");
+                        let clamped = self.sink.build_select(use_l, l_val, raw_len, "sc1_eff_len");
+                        (
+                            self.sink.build_int_to_ptr(raw_addr, ptr_ty, "sc1_base"),
+                            clamped,
+                        )
                     }
                 };
+                let has_1 = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ult, i_val, eff_len, "sc1_lt");
                 let cur_ptr = self.sink.build_gep(i8_ty, base_ptr, &[i_val], "sc1_ptr");
                 (cur_ptr, has_1)
             }
@@ -3520,6 +3555,26 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let scalar_bb = self.sink.append_block(ctx.func, &scalar_lbl);
         let exit_bb = self.sink.append_block(ctx.func, &exit_lbl);
 
+        // Issue 0169: When `PureBreakFastPath` operates on a `SliceLocal`, stopping at `eff_len`
+        // while `i < l_loc` (i.e. `s.raw_len < l_loc`) must run the original scalar loop body
+        // so `s.get(i) => null` side effects or `s[i]` bounds traps preserve exact scalar semantics!
+        let slice_oob_fallback = if pure_break.is_some()
+            && let CursorKind::Index {
+                cursor: c_loc,
+                len: l_loc,
+                base: BufferBase::SliceLocal(_),
+            } = cursor
+        {
+            let chk_lbl = self.fresh_label("simd_oob_chk");
+            let fb_lbl = self.fresh_label("simd_oob_scalar");
+            let chk_bb = self.sink.append_block(ctx.func, &chk_lbl);
+            let fb_bb = self.sink.append_block(ctx.func, &fb_lbl);
+            Some((c_loc, l_loc, chk_bb, fb_bb))
+        } else {
+            None
+        };
+        let no_byte_exit_bb = slice_oob_fallback.map_or(exit_bb, |(_, _, chk_bb, _)| chk_bb);
+
         // Optional 1-byte scalar peel for sparse-continue pure-break loops (e.g. `skip_ws` on
         // compact JSON): exits in 2 scalar instructions when byte 0 is already a stop byte!
         if let Some(pb) = pure_break
@@ -3531,7 +3586,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let peel_adv_bb = self.sink.append_block(ctx.func, &peel_adv_lbl);
 
             let (cur_ptr, has_1) = self.emit_cursor_has_byte(ctx, cursor);
-            self.sink.build_cond_br(has_1, peel_load_bb, exit_bb);
+            self.sink
+                .build_cond_br(has_1, peel_load_bb, no_byte_exit_bb);
 
             self.sink.position_at_end(peel_load_bb);
             ctx.current_bb = peel_load_bb;
@@ -3621,7 +3677,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let tail_adv_bb = self.sink.append_block(ctx.func, &tail_adv_lbl);
 
             let (cur_ptr, has_1) = self.emit_cursor_has_byte(ctx, cursor);
-            self.sink.build_cond_br(has_1, tail_ld_bb, exit_bb);
+            self.sink.build_cond_br(has_1, tail_ld_bb, no_byte_exit_bb);
 
             self.sink.position_at_end(tail_ld_bb);
             ctx.current_bb = tail_ld_bb;
@@ -3634,6 +3690,36 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let c1 = self.sink.const_int(usize_ty, 1, false);
             self.emit_cursor_advance(ctx, cursor, c1);
             self.sink.build_br(scalar_bb);
+
+            if let Some((c_loc, l_loc, chk_bb, fb_bb)) = slice_oob_fallback {
+                self.sink.position_at_end(chk_bb);
+                ctx.current_bb = chk_bb;
+                ctx.terminated = false;
+                let i_val =
+                    self.sink
+                        .build_load(usize_ty, ctx.local_slots[c_loc.index()], "sc_oob_i");
+                let l_val =
+                    self.sink
+                        .build_load(usize_ty, ctx.local_slots[l_loc.index()], "sc_oob_l");
+                let still_in_loop =
+                    self.sink
+                        .build_icmp(LlvmCmpPred::Ult, i_val, l_val, "sc_oob_lt");
+                self.sink.build_cond_br(still_in_loop, fb_bb, exit_bb);
+
+                self.sink.position_at_end(fb_bb);
+                ctx.current_bb = fb_bb;
+                ctx.terminated = false;
+                let this_loop_depth = ctx.loop_depth;
+                ctx.loop_depth += 1;
+                ctx.loop_targets
+                    .insert(label, (chk_bb, exit_bb, this_loop_depth));
+                let _ = self.emit_inst(ctx, body)?;
+                ctx.loop_targets.remove(&label);
+                ctx.loop_depth = this_loop_depth;
+                if !ctx.terminated {
+                    self.sink.build_br(chk_bb);
+                }
+            }
         } else {
             ctx.loop_depth += 1;
             let this_loop_depth = ctx.loop_depth;

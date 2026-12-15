@@ -510,12 +510,18 @@ pub fn classify_physical_aggregate(
             // Classify into 1 or 2 eightbytes (`[0..8)` and `[8..16)`).
             let num_eb = if total_size > 8 { 2usize } else { 1usize };
             let mut eb_classes = [EightbyteClass::NoClass; 2];
+            let mut eb_end = [0u64; 2];
             for leaf in &leaves {
                 let start_eb = (leaf.offset / 8) as usize;
                 let end_eb = ((leaf.offset + leaf.size.saturating_sub(1)) / 8) as usize;
                 let eb_class = leaf.kind.eightbyte_class();
                 for eb in start_eb..=end_eb.min(1) {
                     eb_classes[eb] = eb_classes[eb].merge(eb_class);
+                    let eb_base = (eb as u64) * 8;
+                    let leaf_end_in_eb = (leaf.offset + leaf.size)
+                        .min(eb_base + 8)
+                        .saturating_sub(eb_base);
+                    eb_end[eb] = eb_end[eb].max(leaf_end_in_eb);
                 }
             }
 
@@ -524,7 +530,8 @@ pub fn classify_physical_aggregate(
                 let rem = (total_size - (eb as u64) * 8).min(8);
                 let part_ty = match eb_classes[eb] {
                     EightbyteClass::Sse => {
-                        if rem <= 4 {
+                        let live_bytes = if eb_end[eb] > 0 { eb_end[eb] } else { rem };
+                        if live_bytes <= 4 {
                             PhysicalLlvmType::Float32
                         } else {
                             PhysicalLlvmType::Float64
@@ -694,6 +701,225 @@ pub fn classify_c_abi_type_for_target(
 /// Classify a Flurry type specifically for System V AMD64 C ABI parameter/return passing.
 pub fn classify_sysv_amd64_type(fcu: &Fcu, raw_ty: TermId) -> CAbiClass {
     classify_c_abi_type(fcu, raw_ty, CAbiTarget::SysVAmd64)
+}
+
+fn phys_scalar_reg_cost(phys: &PhysicalLlvmType, target: CAbiTarget) -> (usize, usize) {
+    match phys {
+        PhysicalLlvmType::Void | PhysicalLlvmType::Alignment(_) => (0, 0),
+        PhysicalLlvmType::Float16
+        | PhysicalLlvmType::BFloat16
+        | PhysicalLlvmType::Float32
+        | PhysicalLlvmType::Float64
+        | PhysicalLlvmType::Vector { .. } => (0, 1),
+        PhysicalLlvmType::Int(bits) => {
+            if *bits > 64 {
+                (2, 0)
+            } else {
+                (1, 0)
+            }
+        }
+        PhysicalLlvmType::Ptr | PhysicalLlvmType::FnPtr => (1, 0),
+        PhysicalLlvmType::Array { elem, len } => {
+            let (g, s) = phys_scalar_reg_cost(elem, target);
+            (g * (*len as usize), s * (*len as usize))
+        }
+        PhysicalLlvmType::Struct { .. } => {
+            let mut leaves = Vec::new();
+            let info = flatten_physical_type(phys, 0, target.pointer_bits(), &mut leaves);
+            if info.size == 0 {
+                return (0, 0);
+            }
+            if leaves.len() == 1 {
+                let leaf = leaves[0];
+                return match leaf.kind.eightbyte_class() {
+                    EightbyteClass::Sse => (0, 1),
+                    EightbyteClass::Integer | EightbyteClass::NoClass => {
+                        if leaf.size > 8 {
+                            (2, 0)
+                        } else {
+                            (1, 0)
+                        }
+                    }
+                };
+            }
+            (info.size.div_ceil(8) as usize, 0)
+        }
+    }
+}
+
+fn coerced_parts_reg_cost(parts: &[PhysicalLlvmType], target: CAbiTarget) -> (usize, usize) {
+    let mut gp = 0usize;
+    let mut fp = 0usize;
+    for part in parts {
+        let (pg, pf) = phys_scalar_reg_cost(part, target);
+        gp += pg;
+        fp += pf;
+    }
+    (gp, fp)
+}
+
+/// Apply stateful target register-budget spilling across a full C ABI parameter list
+/// (Issue 0168: System V AMD64 §3.2.3 & AAPCS64 §5.4.2 all-or-nothing aggregate spilling).
+pub fn classify_physical_signature(
+    target: CAbiTarget,
+    ret_class: CAbiClass,
+    param_inputs: &[(PhysicalLlvmType, CAbiClass)],
+) -> (CAbiClass, Vec<CAbiClass>) {
+    let mut out = Vec::with_capacity(param_inputs.len());
+    match target {
+        CAbiTarget::SysVAmd64 => {
+            let mut gp_rem: usize = if matches!(ret_class, CAbiClass::Indirect { .. }) {
+                5
+            } else {
+                6
+            };
+            let mut sse_rem: usize = 8;
+            for (phys, base_cls) in param_inputs {
+                match base_cls {
+                    CAbiClass::Direct => {
+                        let (need_gp, need_sse) = phys_scalar_reg_cost(phys, target);
+                        if need_gp <= gp_rem && need_sse <= sse_rem {
+                            gp_rem -= need_gp;
+                            sse_rem -= need_sse;
+                        }
+                        out.push(CAbiClass::Direct);
+                    }
+                    CAbiClass::Coerced { parts, size, align } => {
+                        let (need_gp, need_sse) = coerced_parts_reg_cost(parts, target);
+                        if need_gp <= gp_rem && need_sse <= sse_rem {
+                            gp_rem -= need_gp;
+                            sse_rem -= need_sse;
+                            out.push(base_cls.clone());
+                        } else {
+                            // System V AMD64 §3.2.3: insufficient registers for any eightbyte ->
+                            // spill the ENTIRE aggregate to stack (`byval`) without consuming any
+                            // remaining GP or SSE registers.
+                            out.push(CAbiClass::Indirect {
+                                size: *size,
+                                align: *align,
+                                byval: true,
+                            });
+                        }
+                    }
+                    CAbiClass::Indirect { byval, .. } => {
+                        if !byval {
+                            gp_rem = gp_rem.saturating_sub(1);
+                        }
+                        out.push(base_cls.clone());
+                    }
+                }
+            }
+        }
+        CAbiTarget::Aapcs64 => {
+            // AAPCS64: `x0..x7` (8 GP regs; `sret` uses `x8`), `v0..v7` (8 FP/SIMD regs).
+            let mut gp_rem: usize = 8;
+            let mut fp_rem: usize = 8;
+            for (phys, base_cls) in param_inputs {
+                match base_cls {
+                    CAbiClass::Direct => {
+                        let (need_gp, need_fp) = phys_scalar_reg_cost(phys, target);
+                        if need_gp == 2 {
+                            // 16-byte aligned scalar (`i128`/`u128`): round NGRN up to even.
+                            if (8 - gp_rem) % 2 == 1 {
+                                gp_rem = gp_rem.saturating_sub(1);
+                            }
+                            if gp_rem >= 2 {
+                                gp_rem -= 2;
+                            } else {
+                                gp_rem = 0;
+                            }
+                        } else if need_gp > 0 {
+                            gp_rem = gp_rem.saturating_sub(need_gp);
+                        }
+                        if need_fp > 0 {
+                            if need_fp <= fp_rem {
+                                fp_rem -= need_fp;
+                            } else {
+                                fp_rem = 0;
+                            }
+                        }
+                        out.push(CAbiClass::Direct);
+                    }
+                    CAbiClass::Coerced { parts, size, align } => {
+                        let (need_gp, need_fp) = coerced_parts_reg_cost(parts, target);
+                        if need_fp > 0 {
+                            if need_fp <= fp_rem {
+                                fp_rem -= need_fp;
+                            } else {
+                                fp_rem = 0;
+                            }
+                            // HFA is a single `[N x F]` LLVM parameter, handled atomically by AArch64.
+                            out.push(base_cls.clone());
+                        } else if need_gp <= gp_rem {
+                            gp_rem -= need_gp;
+                            out.push(base_cls.clone());
+                        } else {
+                            // AAPCS64 §5.4.2 C.12/C.14: non-HFA composite doesn't fit in remaining
+                            // GP regs -> set NGRN=8 (`gp_rem = 0`) and pass whole composite on stack.
+                            gp_rem = 0;
+                            out.push(CAbiClass::Indirect {
+                                size: *size,
+                                align: *align,
+                                byval: true,
+                            });
+                        }
+                    }
+                    CAbiClass::Indirect { byval, .. } => {
+                        if !byval {
+                            gp_rem = gp_rem.saturating_sub(1);
+                        }
+                        out.push(base_cls.clone());
+                    }
+                }
+            }
+        }
+        CAbiTarget::Win64 | CAbiTarget::Generic32 => {
+            for (_, base_cls) in param_inputs {
+                out.push(base_cls.clone());
+            }
+        }
+    }
+    (ret_class, out)
+}
+
+fn is_void_c_abi_term(fcu: &Fcu, raw_ty: TermId) -> bool {
+    match fcu.pool.view(raw_ty) {
+        TermData::Primitive(Primitive::Void | Primitive::Unit | Primitive::Never) => true,
+        TermData::ErrorResult { errors, result } if errors.is_empty() => {
+            is_void_c_abi_term(fcu, result)
+        }
+        TermData::DeferredErrorResult { result, .. } | TermData::Computation { result, .. } => {
+            is_void_c_abi_term(fcu, result)
+        }
+        _ => false,
+    }
+}
+
+/// Statefully classify an entire C ABI function signature `(ret_class, param_classes)` under
+/// `(target_triple, call_conv)`, enforcing target GP/SSE/FP register-exhaustion spilling rules
+/// (Issue 0168).
+pub fn classify_c_abi_signature(
+    fcu: &Fcu,
+    target_triple: &str,
+    call_conv: CallConv,
+    param_terms: &[TermId],
+    ret_term: TermId,
+) -> (CAbiClass, Vec<CAbiClass>) {
+    let target = resolve_c_abi_target(target_triple, call_conv, fcu);
+    let ret_class = if is_void_c_abi_term(fcu, ret_term) {
+        CAbiClass::Direct
+    } else {
+        classify_c_abi_type(fcu, ret_term, target)
+    };
+    let param_inputs: Vec<(PhysicalLlvmType, CAbiClass)> = param_terms
+        .iter()
+        .map(|&pt| {
+            let phys = lower_term_to_physical_type(fcu, pt);
+            let cls = classify_c_abi_type(fcu, pt, target);
+            (phys, cls)
+        })
+        .collect();
+    classify_physical_signature(target, ret_class, &param_inputs)
 }
 
 /// Returns `true` if `ty` is a primitive scalar compatible with C ABI.
@@ -1196,6 +1422,179 @@ mod tests {
                 size: 16,
                 align: 4,
                 byval: false,
+            }
+        );
+    }
+
+    #[test]
+    fn issue_0168_stateful_register_exhaustion_spilling_and_f32f64_width() {
+        let i64_ty = PhysicalLlvmType::Int(64);
+        let f64_ty = PhysicalLlvmType::Float64;
+        let two_i64 = PhysicalLlvmType::Struct {
+            fields: vec![i64_ty.clone(), i64_ty.clone()],
+            packed: false,
+        };
+        let two_f64 = PhysicalLlvmType::Struct {
+            fields: vec![f64_ty.clone(), f64_ty.clone()],
+            packed: false,
+        };
+        let mixed_i64_f64 = PhysicalLlvmType::Struct {
+            fields: vec![i64_ty.clone(), f64_ty.clone()],
+            packed: false,
+        };
+        let f32_f64 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Float32, f64_ty.clone()],
+            packed: false,
+        };
+        let big24 = PhysicalLlvmType::Struct {
+            fields: vec![i64_ty.clone(), i64_ty.clone(), i64_ty.clone()],
+            packed: false,
+        };
+
+        // 0. Secondary fix: `{ f32, f64 }` eightbyte 0 has only 4 live bytes -> `Float32`, `Float64`.
+        assert_eq!(
+            classify_physical_aggregate(&f32_f64, CAbiTarget::SysVAmd64, false),
+            CAbiClass::Coerced {
+                parts: smallvec![PhysicalLlvmType::Float32, PhysicalLlvmType::Float64],
+                size: 16,
+                align: 8,
+            }
+        );
+
+        let two_i64_cls = classify_physical_aggregate(&two_i64, CAbiTarget::SysVAmd64, false);
+        let two_f64_cls = classify_physical_aggregate(&two_f64, CAbiTarget::SysVAmd64, false);
+        let mixed_cls = classify_physical_aggregate(&mixed_i64_f64, CAbiTarget::SysVAmd64, false);
+        let big24_cls = classify_physical_aggregate(&big24, CAbiTarget::SysVAmd64, false);
+
+        // 1. GP exhaustion (`fl_gp_split`): 5 GP scalars leave 1 GP reg (`%r9`) -> `TwoI64` (2 GP)
+        //    MUST spill to `byval`, leaving `%r9` free for trailing `p6: i64` (and a 1-GP struct)!
+        let one_i64_struct = PhysicalLlvmType::Struct {
+            fields: vec![i64_ty.clone(), PhysicalLlvmType::Int(32)],
+            packed: false,
+        };
+        // Actually use `{ i32, i32 }` (8B, 1 GP reg) after spilled `TwoI64`:
+        let pair_i32 = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Int(32), PhysicalLlvmType::Int(32)],
+            packed: false,
+        };
+        let pair_i32_cls = classify_physical_aggregate(&pair_i32, CAbiTarget::SysVAmd64, false);
+        let _ = one_i64_struct;
+        let (_, gp_params) = classify_physical_signature(
+            CAbiTarget::SysVAmd64,
+            CAbiClass::Direct,
+            &[
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (two_i64.clone(), two_i64_cls.clone()),
+                (pair_i32.clone(), pair_i32_cls.clone()),
+            ],
+        );
+        assert_eq!(
+            gp_params[5],
+            CAbiClass::Indirect {
+                size: 16,
+                align: 8,
+                byval: true,
+            }
+        );
+        // `%r9` was NOT consumed by the spilled `TwoI64`, so the 1-GP `{ i32, i32 }` fits!
+        assert_eq!(gp_params[6], pair_i32_cls);
+
+        // 2. SSE exhaustion (`fl_sse_split`): 7 `f64`s leave 1 SSE reg (`%xmm7`) -> `TwoF64` spills!
+        let (_, sse_params) = classify_physical_signature(
+            CAbiTarget::SysVAmd64,
+            CAbiClass::Direct,
+            &[
+                (f64_ty.clone(), CAbiClass::Direct),
+                (f64_ty.clone(), CAbiClass::Direct),
+                (f64_ty.clone(), CAbiClass::Direct),
+                (f64_ty.clone(), CAbiClass::Direct),
+                (f64_ty.clone(), CAbiClass::Direct),
+                (f64_ty.clone(), CAbiClass::Direct),
+                (f64_ty.clone(), CAbiClass::Direct),
+                (two_f64.clone(), two_f64_cls.clone()),
+            ],
+        );
+        assert_eq!(
+            sse_params[7],
+            CAbiClass::Indirect {
+                size: 16,
+                align: 8,
+                byval: true,
+            }
+        );
+
+        // 3. Hidden `sret` GP exhaustion (`fl_sret_gp_split`): `sret` takes `%rdi` (gp_rem = 5),
+        //    4 `i64` params leave 1 GP reg -> `TwoI64` MUST spill to `byval`!
+        let (ret_cls, sret_params) = classify_physical_signature(
+            CAbiTarget::SysVAmd64,
+            big24_cls.clone(),
+            &[
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (two_i64.clone(), two_i64_cls.clone()),
+            ],
+        );
+        assert_eq!(ret_cls, big24_cls);
+        assert_eq!(
+            sret_params[4],
+            CAbiClass::Indirect {
+                size: 16,
+                align: 8,
+                byval: true,
+            }
+        );
+
+        // 4. Mixed `{ i64, f64 }`: 6 GP regs exhausted (gp_rem = 0, sse_rem = 8) -> MUST spill!
+        let (_, mixed_params) = classify_physical_signature(
+            CAbiTarget::SysVAmd64,
+            CAbiClass::Direct,
+            &[
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (mixed_i64_f64.clone(), mixed_cls.clone()),
+            ],
+        );
+        assert_eq!(
+            mixed_params[6],
+            CAbiClass::Indirect {
+                size: 16,
+                align: 8,
+                byval: true,
+            }
+        );
+
+        // 5. AAPCS64 GP exhaustion: 7 GP regs used -> 2-GP `{ i64, i64 }` spills all-or-nothing.
+        let aapcs_two_i64 = classify_physical_aggregate(&two_i64, CAbiTarget::Aapcs64, false);
+        let (_, aapcs_params) = classify_physical_signature(
+            CAbiTarget::Aapcs64,
+            CAbiClass::Direct,
+            &[
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (i64_ty.clone(), CAbiClass::Direct),
+                (two_i64.clone(), aapcs_two_i64),
+            ],
+        );
+        assert_eq!(
+            aapcs_params[7],
+            CAbiClass::Indirect {
+                size: 16,
+                align: 8,
+                byval: true,
             }
         );
     }

@@ -2100,15 +2100,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
         let is_c_abi = unit.link_attrs.abi != CallConv::FlurryFast;
         let orig_ret_ty = self.lower_type(unit.return_ty.core);
-        let ret_class = if is_c_abi && !self.is_void_term(unit.return_ty.core) {
-            crate::c_abi::classify_c_abi_type_for_target(
+        let (ret_class, param_classes) = if is_c_abi {
+            let p_terms: Vec<TermId> = unit.params.iter().map(|p| p.ty.core).collect();
+            crate::c_abi::classify_c_abi_signature(
                 self.fcu,
                 &self.target_triple,
                 unit.link_attrs.abi,
+                &p_terms,
                 unit.return_ty.core,
             )
         } else {
-            crate::c_abi::CAbiClass::Direct
+            (
+                crate::c_abi::CAbiClass::Direct,
+                vec![crate::c_abi::CAbiClass::Direct; unit.params.len()],
+            )
         };
 
         let mut param_tys: Vec<LlvmTypeId> = Vec::with_capacity(
@@ -2144,18 +2149,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
         let mut param_incomings: Vec<ParamIncoming> = Vec::with_capacity(unit.params.len());
         let mut param_phys_indices: Vec<Option<u32>> = Vec::with_capacity(unit.params.len());
-        for p in &unit.params {
+        for (p, p_class) in unit.params.iter().zip(param_classes.into_iter()) {
             let orig_p_ty = self.lower_type(p.ty.core);
-            let p_class = if is_c_abi {
-                crate::c_abi::classify_c_abi_type_for_target(
-                    self.fcu,
-                    &self.target_triple,
-                    unit.link_attrs.abi,
-                    p.ty.core,
-                )
-            } else {
-                crate::c_abi::CAbiClass::Direct
-            };
             let phys_idx = param_tys.len() as u32;
             match p_class {
                 crate::c_abi::CAbiClass::Direct => {
@@ -3987,16 +3982,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         raw_args: &[LlvmValId],
         fixed_logical_count: Option<usize>,
     ) -> CAbiCallPlan {
-        let ret_class = if self.is_void_term(ret_term) {
-            crate::c_abi::CAbiClass::Direct
-        } else {
-            crate::c_abi::classify_c_abi_type_for_target(
-                self.fcu,
-                &self.target_triple,
-                call_conv,
-                ret_term,
-            )
-        };
+        let (ret_class, arg_classes) = crate::c_abi::classify_c_abi_signature(
+            self.fcu,
+            &self.target_triple,
+            call_conv,
+            arg_terms,
+            ret_term,
+        );
         let mut phys_args = Vec::with_capacity(raw_args.len() + 2);
         let mut call_site_attrs = Vec::new();
         let (call_ret_ty, sret_slot, coerced_ret) = match &ret_class {
@@ -4022,13 +4014,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         };
 
         let mut phys_fixed_count = phys_args.len();
-        for (idx, (&arg_term, &arg_val)) in arg_terms.iter().zip(raw_args.iter()).enumerate() {
-            let arg_class = crate::c_abi::classify_c_abi_type_for_target(
-                self.fcu,
-                &self.target_triple,
-                call_conv,
-                arg_term,
-            );
+        for (idx, ((&arg_term, &arg_val), arg_class)) in arg_terms
+            .iter()
+            .zip(raw_args.iter())
+            .zip(arg_classes.into_iter())
+            .enumerate()
+        {
             match arg_class {
                 crate::c_abi::CAbiClass::Direct => {
                     phys_args.push(arg_val);
@@ -5191,10 +5182,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &mut used_fail,
                 )?;
                 ctx.active_wild_drops = prev_wild_drops;
+                let letpat_scrut_local = match ctx.unit.inst_view(value) {
+                    Some(IirInstView::Local(loc)) if loc.index() < ctx.local_slots.len() => {
+                        Some(loc)
+                    }
+                    _ => None,
+                };
+                let letpat_moves = self.pat_moves_non_copy_emit(ctx.unit, pattern);
                 if guard.is_some() && !ctx.terminated {
                     let gv = self.emit_inst(ctx, guard)?;
                     used_fail = true;
-                    if wild_list.is_empty() {
+                    let need_pass_bb =
+                        !wild_list.is_empty() || (letpat_moves && letpat_scrut_local.is_some());
+                    if !need_pass_bb {
                         self.sink.build_cond_br(gv, ok_bb, fail_bb);
                     } else {
                         let wd_lbl = self.fresh_label("letpat_wild_drop");
@@ -5202,10 +5202,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.build_cond_br(gv, wd_bb, fail_bb);
                         self.sink.position_at_end(wd_bb);
                         ctx.current_bb = wd_bb;
-                        self.emit_wild_drop_cleanups(ctx, &wild_list)?;
+                        if letpat_moves && let Some(src_loc) = letpat_scrut_local {
+                            self.emit_osdc_clear_drop_live(ctx, src_loc, None);
+                        }
+                        if !wild_list.is_empty() {
+                            self.emit_wild_drop_cleanups(ctx, &wild_list)?;
+                        }
                         self.sink.build_br(ok_bb);
                     }
                 } else if !ctx.terminated {
+                    if letpat_moves && let Some(src_loc) = letpat_scrut_local {
+                        self.emit_osdc_clear_drop_live(ctx, src_loc, None);
+                    }
                     if !wild_list.is_empty() {
                         self.emit_wild_drop_cleanups(ctx, &wild_list)?;
                     }
@@ -5816,7 +5824,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             u32,
                             smallvec::SmallVec<[semantic_pool::RuntimeAtom; 4]>,
                         )> = Vec::new();
-                        if self.pat_moves_non_copy_emit(ctx.unit, arm.pattern) {
+                        let arm_moves = self.pat_moves_non_copy_emit(ctx.unit, arm.pattern);
+                        if arm_moves {
                             let scrut_env_id = {
                                 let inst_env = ctx.unit.tys[value.index()].env;
                                 if !inst_env.is_empty() {
@@ -5880,6 +5889,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 ctx.current_bb = body_bb;
                                 ctx.terminated = false;
                             }
+                        }
+                        if !ctx.terminated
+                            && arm_moves
+                            && let Some(src_loc) = scrut_reload_local
+                        {
+                            // Issue 0173: Clear the scrutinee's whole-local OSDCU live bit once
+                            // a moving arm's pattern & guard succeed so continuation abort never
+                            // double-drops both the scrutinee and the moved-to binding.
+                            self.emit_osdc_clear_drop_live(ctx, src_loc, None);
                         }
                         if !ctx.terminated && !arm_wild_list.is_empty() {
                             self.emit_wild_drop_cleanups(ctx, &arm_wild_list)?;

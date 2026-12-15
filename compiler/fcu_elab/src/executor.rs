@@ -3212,6 +3212,7 @@ impl FcuElabExecutor {
         let mut pre_exprs = Vec::new();
         let mut post_exprs = Vec::new();
         let mut dec_exprs = Vec::new();
+        let mut raw_ensures_exprs = Vec::new();
         for c in &fn_sig.clause_constraints {
             match &c.kind {
                 OwnedClauseConstraintKind::Requires(e) => {
@@ -3220,21 +3221,7 @@ impl FcuElabExecutor {
                     }
                 }
                 OwnedClauseConstraintKind::Ensures(e) => {
-                    // Bind named return value (`-> result: T`) into scope while elaborating `ensures`.
-                    elab.locals.push_scope();
-                    if let Some(ref ret_name) = fn_sig.return_bind {
-                        let rsym = elab.intern_sym(ret_name);
-                        let _ = elab.alloc_local(
-                            ret_ty,
-                            crate::locals::LocalSlotFlags::IMMUTABLE,
-                            fn_sig.return_binding_local.unwrap_or(u32::MAX),
-                            OptSymId::some(rsym),
-                        );
-                    }
-                    if let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None) {
-                        post_exprs.push(ir);
-                    }
-                    elab.locals.pop_scope();
+                    raw_ensures_exprs.push(*e);
                 }
                 OwnedClauseConstraintKind::Decreases(e) => {
                     if let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None) {
@@ -3280,6 +3267,28 @@ impl FcuElabExecutor {
                     }
                 }
             }
+        }
+        if !raw_ensures_exprs.is_empty() {
+            // Bind the named return value (`-> result: T`) once for all `ensures` clauses and
+            // persist its `LocalIdx` in `BodyHeader::result_local` so `comptime_vm` and `fcu_verify`
+            // bind the concrete return value directly without name-matching heuristics (Issue 0172).
+            elab.locals.push_scope();
+            if let Some(ref ret_name) = fn_sig.return_bind {
+                let rsym = elab.intern_sym(ret_name);
+                let ret_loc = elab.alloc_local(
+                    ret_ty,
+                    crate::locals::LocalSlotFlags::IMMUTABLE,
+                    fn_sig.return_binding_local.unwrap_or(u32::MAX),
+                    OptSymId::some(rsym),
+                );
+                elab.body.header.result_local = ret_loc;
+            }
+            for e in raw_ensures_exprs {
+                if let Ok((ir, _)) = elaborate_expr(self, elab, file, e, None) {
+                    post_exprs.push(ir);
+                }
+            }
+            elab.locals.pop_scope();
         }
         elab.modal = prev_spec_modal;
         if !pre_exprs.is_empty() {

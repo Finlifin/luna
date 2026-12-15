@@ -1319,13 +1319,23 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                 signed: false,
             }),
             TermData::ValInt(bi) => {
-                let mut val = 0u128;
-                for (i, &limb) in bi.limbs.iter().take(2).enumerate() {
-                    val |= (limb as u128) << (i * 64);
+                // Issue 0169: `BigIntData.limbs` stores 32-bit `u32` limbs; decode up to 4 limbs
+                // (128 bits) with `<< (i * 32)` and reject out-of-range constants cleanly.
+                if bi.limbs.len() > 4 {
+                    return None;
                 }
-                if bi.negative {
-                    val = (-(val as i128)) as u128;
+                let mut mag = 0u128;
+                for (i, &limb) in bi.limbs.iter().enumerate() {
+                    mag |= (limb as u128) << (i * 32);
                 }
+                let val = if bi.negative {
+                    if mag > (i128::MAX as u128) + 1 {
+                        return None;
+                    }
+                    0u128.wrapping_sub(mag)
+                } else {
+                    mag
+                };
                 Some(DVal::Int {
                     bits: mask_bits_u128(val, w),
                     width: w,
@@ -1525,8 +1535,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if acc_signed || !matches!(acc_bits, 32 | 64 | 128) {
             return None;
         }
-        if self.subtree_takes_address_of(unit, body, cursor_local)
-            || self.subtree_takes_address_of(unit, body, acc_local)
+        if self.unit_local_may_escape_or_be_captured(unit, cursor_local)
+            || self.unit_local_may_escape_or_be_captured(unit, acc_local)
         {
             return None;
         }
@@ -2134,27 +2144,45 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 idx_bits,
             } => {
                 let idx_ty = self.sink.define_type(LlvmTypeDesc::Int(idx_bits));
+                let cmp_bits = idx_bits.max(ptr_bits);
+                let cmp_ty = self.sink.define_type(LlvmTypeDesc::Int(cmp_bits));
                 let i_val = self
                     .sink
                     .build_load(idx_ty, ctx.local_slots[i_loc.index()], "dc_i");
                 let l_val = self
                     .sink
                     .build_load(idx_ty, ctx.local_slots[l_loc.index()], "dc_len");
-                let in_ord = self
-                    .sink
-                    .build_icmp(LlvmCmpPred::Ule, i_val, l_val, "dc_ord");
-                let rem =
-                    self.sink
-                        .build_int_binop(IntegerOp::WrappingSubtract, l_val, i_val, "dc_rem");
-                let c8 = self.sink.const_int(idx_ty, 8, false);
-                let ge8 = self.sink.build_icmp(LlvmCmpPred::Uge, rem, c8, "dc_ge8");
-                let ok = self.sink.build_and(in_ord, ge8, "dc_ok");
+                let i_cmp = if idx_bits == cmp_bits {
+                    i_val
+                } else {
+                    self.sink.build_conv_signedness(
+                        UnaryConvOp::PrimitiveConvert,
+                        i_val,
+                        true,
+                        cmp_ty,
+                        true,
+                        "dc_icmp",
+                    )
+                };
+                let l_cmp = if idx_bits == cmp_bits {
+                    l_val
+                } else {
+                    self.sink.build_conv_signedness(
+                        UnaryConvOp::PrimitiveConvert,
+                        l_val,
+                        true,
+                        cmp_ty,
+                        true,
+                        "dc_lcmp",
+                    )
+                };
 
-                let base_ptr = match base {
-                    DigitBufferBase::PtrLocal(loc) => {
+                let (base_ptr, buf_len_opt) = match base {
+                    DigitBufferBase::PtrLocal(loc) => (
                         self.sink
-                            .build_load(ptr_ty, ctx.local_slots[loc.index()], "dc_bp")
-                    }
+                            .build_load(ptr_ty, ctx.local_slots[loc.index()], "dc_bp"),
+                        None,
+                    ),
                     DigitBufferBase::SliceLocal(loc) => {
                         let sl_ty = self.lower_type(ctx.unit.locals[loc.index()].ty.core);
                         let f0 = self.sink.build_struct_gep(
@@ -2163,17 +2191,63 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             0,
                             "dc_sp",
                         );
+                        let f1 = self.sink.build_struct_gep(
+                            sl_ty,
+                            ctx.local_slots[loc.index()],
+                            1,
+                            "dc_slen_p",
+                        );
                         let addr = self.sink.build_load(usize_ty, f0, "dc_saddr");
-                        self.sink.build_int_to_ptr(addr, ptr_ty, "dc_sptr")
+                        let raw_len = self.sink.build_load(usize_ty, f1, "dc_slen");
+                        (
+                            self.sink.build_int_to_ptr(addr, ptr_ty, "dc_sptr"),
+                            Some(raw_len),
+                        )
                     }
                     DigitBufferBase::StrLocal(loc) => {
                         let str_ty = self.lower_type(TermId::STR);
                         let sv =
                             self.sink
                                 .build_load(str_ty, ctx.local_slots[loc.index()], "dc_sv");
-                        self.sink.build_extract_value(sv, 0, "dc_strp")
+                        let ptr = self.sink.build_extract_value(sv, 0, "dc_strp");
+                        let slen = self.sink.build_extract_value(sv, 1, "dc_strlen");
+                        (ptr, Some(slen))
                     }
                 };
+                // Issue 0169: Clamp effective upper bound to `umin(l_val, buf_len)` so the
+                // 8-byte SWAR load NEVER reads past the actual `Slice<u8>` or `str` length!
+                let eff_len = if let Some(buf_len) = buf_len_opt {
+                    let bl_cmp = if ptr_bits == cmp_bits {
+                        buf_len
+                    } else {
+                        self.sink.build_conv_signedness(
+                            UnaryConvOp::PrimitiveConvert,
+                            buf_len,
+                            true,
+                            cmp_ty,
+                            true,
+                            "dc_blcmp",
+                        )
+                    };
+                    let use_l = self
+                        .sink
+                        .build_icmp(LlvmCmpPred::Ule, l_cmp, bl_cmp, "dc_use_l");
+                    self.sink.build_select(use_l, l_cmp, bl_cmp, "dc_eff_len")
+                } else {
+                    l_cmp
+                };
+                let in_ord = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ule, i_cmp, eff_len, "dc_ord");
+                let rem = self.sink.build_int_binop(
+                    IntegerOp::WrappingSubtract,
+                    eff_len,
+                    i_cmp,
+                    "dc_rem",
+                );
+                let c8 = self.sink.const_int(cmp_ty, 8, false);
+                let ge8 = self.sink.build_icmp(LlvmCmpPred::Uge, rem, c8, "dc_ge8");
+                let ok = self.sink.build_and(in_ord, ge8, "dc_ok");
                 let i_usize = if idx_bits == ptr_bits {
                     i_val
                 } else {

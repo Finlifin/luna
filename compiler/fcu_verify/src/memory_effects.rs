@@ -10527,9 +10527,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     /// Certify per-parameter LLVM pointer attributes (`NOALIAS`, `READONLY`, `WRITEONLY`, `NOCAPTURE`).
     fn finalize_param_contracts(&mut self, affine_params: &[ParamContractEntry]) {
         let param_count = (self.body.header.param_count as usize).min(self.body.locals.len());
-        let ptr_params: Vec<u16> = (0..param_count)
-            .filter(|&i| type_is_pointer(self.pt.fcu, self.body.locals[i].ty.core))
-            .map(|i| i as u16)
+        let total_param_count =
+            (param_count + self.body.header.env_param_count as usize).min(self.body.locals.len());
+        // Issue 0171: collect ALL pointer- or view-bearing parameters across BOTH regular params
+        // (`0..param_count`) AND `quote` runtime-dependent `env_params`
+        // (`param_count..total_param_count`), including `lift *T` and non-pointer aggregates that
+        // may transitively carry a pointer/view (`Slice<T>`, `str`, structs/tuples/enums/optionals
+        // containing `*T`, `%c fn`, `dyn Trait`, opaque generic `T`).
+        let alias_capable_params: Vec<u16> = (0..total_param_count)
+            .filter(|&idx| {
+                let ty = self.body.locals[idx].ty.core;
+                type_is_pointer(self.pt.fcu, ty)
+                    || type_may_carry_view(self.pt.fcu, ty, &self.view_protocol_traits)
+                    || type_may_contain_closure(self.pt.fcu, ty, 0)
+            })
+            .map(|idx| idx as u16)
             .collect();
 
         let mut contracts = Vec::with_capacity(param_count);
@@ -10560,17 +10572,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if !cap && !self.output.has_dynamic_call {
                     attrs |= PointerParamAttrs::NOCAPTURE;
                 }
-                // Certify LLVM `noalias` iff this pointer param is proven separated from every
-                // other pointer parameter (via `separated(i, j)` preconditions) AND no global
-                // aliasing write/read occurred!
+                // Issue 0171: certify LLVM `noalias` iff this pointer param is uncaptured, no
+                // global/dynamic/effect aliasing access occurred, AND this param is proven
+                // separated from EVERY other pointer- or view-bearing parameter (including `quote`
+                // runtime-dependent `env_params` and pointer-carrying aggregates)!
                 let no_global_alias = !matches!(
                     self.output.memory_effect,
                     MemoryEffect::ReadOnly | MemoryEffect::Unknown
-                );
-                let separated_from_all_others = ptr_params.iter().all(|&other| {
+                ) && !cap
+                    && !self.output.has_dynamic_call
+                    && self.output.observed_effects.is_empty();
+                let separated_from_all_others = alias_capable_params.iter().all(|&other| {
                     other == i as u16
-                        || SeparatedPair::canonical(i as u16, other)
-                            .is_some_and(|pair| self.output.separated_pairs.contains(&pair))
+                        || (other < param_count as u16
+                            && SeparatedPair::canonical(i as u16, other)
+                                .is_some_and(|pair| self.output.separated_pairs.contains(&pair)))
                 });
                 if separated_from_all_others && no_global_alias {
                     attrs |= PointerParamAttrs::NOALIAS;
