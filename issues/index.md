@@ -1251,3 +1251,22 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p fcu_elab -p luna --test soundness_wave3_elab --test fcu_match_dag_codegen_e2e --test fcu_gap_wave2_verify_formal_e2e --no-fail-fast -- issue_0320 issue_0066 issue_0075 nested_continue_must_establish w2_provable_decreases_loops --test-threads=2` | `rfyazsf3` | 0，12 项，含真实 sysroot、O0/O2 匹配返回、嵌套跳转及终止性 |
 | `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0323 --test-threads=2` | `_3nzeew8` | 101，原版误接受四个反例 |
 | `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0323 closure_result_ --test-threads=2` | `xnfqwxdy` | 0，4 项，含闭包推断、E2241 拒绝和 O0/O2 泛型可选元组 |
+
+### @hydrogen · #0329 入口快照、#0331 赋值前初始化检查与 #0334 生成器错误传播
+
+请将 `codex/issue-repairs` 自 `e3348da7` 后至 `64b724c1` 的修复接入 dev。
+
+- #0329 的 `4b6164cd` 与 `fb4485da` 限定 `'old` 仅用于后置条件，保存形参及接收者的入口值。形参投影上的解引用在执行函数体前读取，要求 Copy。方法调用结果快照、无体声明上的入口解引用及默认 trait 方法解引用向重写方法的传递仍不支持。
+- #0331 的 `f68f20ac` 在复合赋值、下标写入和指针投影读取前检查初始化，保留整值首次赋值。
+- #0334 的 `64b724c1` 在编译期代码生成失败时阻止拼接末尾引文。测试覆盖已到达的断言失败、除零、提前返回和正常路径。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave2_verify_formal_e2e -- issue_0329 --test-threads=2` | `muc5nt_a` | 101，原版误接受四处非法用法，且无法保留编译期接收者入口值 |
+| `-p luna -p comptime_vm -p body_ir --test fcu_gap_wave2_verify_formal_e2e --test tier_parity --test plans_contracts_pod_display --test soundness_wave15_vm --test soundness_wave18_e2e --no-fail-fast -- issue_0329 cmtt_hygienic_splice w2_verified_fn_linear issue_0172_ wave18_0184_ --test-threads=2` | `sj5_hi2s` | 0，12 项，含双层 VM、验证器、trait 和 O0/O2 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0331 --test-threads=2` | `a7e1k7uq` | 101，原版接受七个未初始化读取，正例另有数组下标漏解引用，已修正 |
+| `-p luna -p fcu_elab --test soundness_wave3_elab --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0331 issue_0053 issue_0075 issue_0066 --test-threads=2` | `9r8q_5kk` | 0，11 项，含 E2269 与 O0/O2 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_contract_parity_e2e --test fcu_cmtt_purity_cmp_defer_e2e --no-fail-fast -- issue_0334 pillar2_cmtt cmtt_loop_chain issue_0035 runtime_env_for_nested_elements_and_value_quotes --test-threads=2` | `suuxfovz` | 101，7 项通过，含 #0334 两项和 runtime_env_for_nested_elements_and_value_quotes，组合测试的 ?Self 子例报 E2202 |
+| `-p luna --test fcu_cmtt_purity_cmp_defer_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- cmtt_loop_chain issue_0334_generator_errors --test-threads=2` | `2ymhx40e` | 101，在 `f68f20ac` 对照复测，生成器误接受假断言，?Self 同样在 `Self { index: child }` 报 E2202，单独跟进 |
