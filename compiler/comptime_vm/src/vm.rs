@@ -5249,10 +5249,30 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 make_float(self, a.hypot(b))
             }
             "fma" => {
-                let a = read_f64(self, 0)?;
-                let b = read_f64(self, 1)?;
-                let c = read_f64(self, 2)?;
-                make_float(self, a.mul_add(b, c))
+                use comptime_runtime::{float16::Float16Format, ieee::IeeeFormat};
+                let (format, a) = read_ieee(self, 0)?;
+                let b = matching_float(self, 1, format)?;
+                let c = matching_float(self, 2, format)?;
+                let bits = match format {
+                    IeeeFormat::F16 | IeeeFormat::Bf16 => {
+                        let half = if format == IeeeFormat::F16 {
+                            Float16Format::Binary16
+                        } else {
+                            Float16Format::BFloat16
+                        };
+                        u64::from(self.budget.with_runtime_budget(|budget| {
+                            half.fused_multiply_add(a as u16, b as u16, c as u16, budget)
+                        })?)
+                    }
+                    IeeeFormat::F32 => {
+                        let decode = |x| f32::from_bits(x as u32);
+                        u64::from(decode(a).mul_add(decode(b), decode(c)).to_bits())
+                    }
+                    IeeeFormat::F64 => f64::from_bits(a)
+                        .mul_add(f64::from_bits(b), f64::from_bits(c))
+                        .to_bits(),
+                };
+                crate::val_ops::machine_float_value(&mut self.arena, format, bits)
             }
             "copysign" => {
                 let a = read_f64(self, 0)?;

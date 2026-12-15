@@ -457,6 +457,7 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
 #[cfg(any(unix, windows))]
 mod imp {
     mod dwarf;
+    mod float;
 
     use comptime_runtime::ieee::IeeeFormat;
 
@@ -6590,7 +6591,26 @@ mod imp {
                     return self.push_val(r);
                 }
                 "fma" => {
-                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let [a, b, c] = vals.as_slice() else {
+                        self.record_error("fma requires three floating operands");
+                        return self.const_undef(ret_ty);
+                    };
+                    let ft = unsafe { (sym.type_of)(*a) };
+                    let format = ieee_format(unsafe { (sym.get_type_kind)(ft) });
+                    if format.is_none()
+                        || ft != unsafe { (sym.type_of)(*b) }
+                        || ft != unsafe { (sym.type_of)(*c) }
+                        || ft != ret_llvm
+                    {
+                        self.record_error("fma requires matching floating operands and result");
+                        return self.const_undef(ret_ty);
+                    }
+                    if let Some(format @ (IeeeFormat::F16 | IeeeFormat::Bf16)) = format
+                        && let Some(active) = self.active.as_ref()
+                    {
+                        let r = active.half_fma(format, [*a, *b, *c], c_name.as_ptr());
+                        return self.push_val(r);
+                    }
                     let mut ov = [ft];
                     let mut ca = [vals[0], vals[1], vals[2]];
                     let r = call_llvm_intr("llvm.fma", &mut ov, &mut ca, false);

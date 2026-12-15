@@ -644,6 +644,85 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn builtin_math_fma_rounds_once_against_exact_fraction_vectors() {
+    let tmp = TempCaseDir::new("math_fma");
+    // Reuse the exact rational oracle. Feed the executable raw words so
+    // optimized code must perform the arithmetic on runtime operands.
+    let mut vectors = Vec::new();
+    for line in include_str!("../../comptime_runtime/tests/data/float16_fma.tsv")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+    {
+        let mut fields = line.split_whitespace();
+        let tag = match fields.next().unwrap() {
+            "f16" => 0u16,
+            "bf16" => 1u16,
+            _ => panic!("unexpected vector {line}"),
+        };
+        vectors.extend(tag.to_le_bytes());
+        for field in fields {
+            vectors.extend(u16::from_str_radix(field, 16).unwrap().to_le_bytes());
+        }
+    }
+    for row in [
+        [0u16, 0x1838, 0x83cb, 0x1000, 0x0fff],
+        [1, 0xd9d6, 0x000c, 0x8080, 0x9921],
+    ] {
+        for word in row {
+            vectors.extend(word.to_le_bytes());
+        }
+    }
+    fs::write(tmp.path().join("fma.bin"), &vectors).unwrap();
+    let src = r#"
+use std.prelude.*;
+use std.fs.read;
+
+const CT16: f16 = meta.math.fma(1.0009765625f16, 1.5f16, -5.9604644775390625e-8f16);
+const CTB: bf16 = meta.math.fma(1.0078125bf16, 1.5bf16, -1.0e-40bf16);
+const CT32: f32 = meta.math.fma(1.00000011920928955078125f32, 1.5f32, -1.0e-30f32);
+
+fn word(bytes: *Vec<u8>, i: usize) -> u16 {
+    let lo = bytes.get(i) match { v? => v, null => 0u8, };
+    let hi = bytes.get(i + 1usize) match { v? => v, null => 0u8, };
+    hi.as(u16) * 256u16 + lo.as(u16)
+}
+
+pub fn main() -> i32 {
+    let data = read("fma.bin") match {
+        bytes! => bytes,
+        error _ => return 1,
+    };
+    if data.len() != BYTE_COUNT { return 2; }
+    var i = 0usize;
+    while i < data.len() {
+        let tag = word(data.ref, i);
+        let a = word(data.ref, i + 2usize);
+        let b = word(data.ref, i + 4usize);
+        let c = word(data.ref, i + 6usize);
+        let expected = word(data.ref, i + 8usize);
+        if tag == 0u16 {
+            let r = math.fma(math.f16_from_bits(a), math.f16_from_bits(b), math.f16_from_bits(c));
+            if math.f16_to_bits(r) != expected { return 3; }
+        } else {
+            let r = math.fma(math.bf16_from_bits(a), math.bf16_from_bits(b), math.bf16_from_bits(c));
+            if math.bf16_to_bits(r) != expected { return 4; }
+        }
+        i += 10usize;
+    }
+    if math.f16_to_bits(CT16) != 0x3E01u16 { return 5; }
+    if math.bf16_to_bits(CTB) != 0x3FC1u16 { return 6; }
+    if math.f32_to_bits(CT32) != 0x3FC00001u32 { return 7; }
+    if math.fma(1.00000011920928955078125f32, 1.5f32, -1.0e-30f32) != CT32 { return 8; }
+    0
+}
+"#.replace("BYTE_COUNT", &format!("{}usize", vectors.len()));
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run_output(tmp.path(), "math_fma", &src, opt);
+        assert_exit_zero(&out, &format!("fused rounding {opt:?}"));
+    }
+}
+
+#[test]
 fn builtin_math_f16_and_bf16_transcendentals_e2e() {
     let tmp = TempCaseDir::new("half_math");
     let src = r#"
