@@ -5868,3 +5868,63 @@ fn main() -> i32 {
         build_and_run_at("range_values", source, opt);
     }
 }
+
+#[test]
+fn dr_0008_reach_requirements_follow_argument_roots() {
+    let contracts = r#"
+fn keep(p: *i32) -> i32
+where requires:lasting reach_static(p)
+{
+    p.*
+}
+fn covered(p: *i32, q: *i32) -> i32
+where requires:roots reach_subset(p, q)
+{
+    p.*
+}
+"#;
+    for (tag, body) in [
+        ("local", "var x = 42i32; keep(x.ref)"),
+        (
+            "distinct",
+            "var x = 42i32; var y = 0i32; covered(x.ref, y.ref)",
+        ),
+    ] {
+        let source = format!("{contracts} pub fn main() -> i32 {{ {body} }}");
+        assert_rejects_semantic(tag, &source, &["E7306"]);
+    }
+    // Plain function-pointer coercion is rejected during elaboration,
+    // before the memory verifier sees any argument roots.
+    assert_rejects_semantic(
+        "erase",
+        &format!("{contracts} pub fn main() -> i32 {{ let f: fn(*i32) -> i32 = keep; 0 }}"),
+        &["E2268"],
+    );
+    assert_rejects_semantic(
+        "cycle",
+        &format!(
+            r#"{contracts}
+pub fn cycle(p: *i32, q: *i32) -> i32
+where requires:roots reach_subset(p, q) and reach_subset(q, p)
+{{
+    keep(p)
+}}
+"#
+        ),
+        &["E7306"],
+    );
+    let src = format!(
+        r#"{contracts}
+static G: i32 = 42;
+fn pass(p: *i32, q: *i32, r: *i32) -> i32
+where requires:roots reach_subset(p, q) and reach_subset(q, r) and reach_static(r)
+{{
+    keep(p) + covered(p, r)
+}}
+pub fn main() -> i32 {{
+    pass(G.ref, G.ref, G.ref) - 84
+}}
+"#
+    );
+    build_and_run_ok("reach_transitive", &src);
+}

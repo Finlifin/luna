@@ -531,6 +531,8 @@ pub struct DeclSigData {
 /// field indices cannot be mistaken for the tags of unrelated guarantees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureGuarantee<'a> {
+    ReachStatic(u32),
+    ReachSubset(u32, u32),
     Separated(u32, u32),
     System,
     Kill(u32),
@@ -554,6 +556,8 @@ impl<'a> SignatureGuarantee<'a> {
             Self::KillInterior(slot) => out.extend([6, slot]),
             Self::ReachDeref(slot, []) => out.extend([7, slot]),
             Self::Connect(src, dst) => out.extend([12, src, dst]),
+            Self::ReachStatic(a) => out.extend([13, a]),
+            Self::ReachSubset(a, b) => out.extend([14, a, b]),
             Self::Reach(slot, path)
             | Self::Read(slot, path)
             | Self::Write(slot, path)
@@ -587,6 +591,8 @@ impl<'a> SignatureGuarantee<'a> {
                         6 => Self::KillInterior(slot),
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
+                        13 => Self::ReachStatic(slot),
+                        14 => Self::ReachSubset(slot, *words.split_off_first()?),
                         8..=11 => {
                             let n = *words.split_off_first()? as usize;
                             let path = words.split_off(..n)?;

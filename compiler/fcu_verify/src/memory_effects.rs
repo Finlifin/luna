@@ -1316,6 +1316,35 @@ struct SeparatedCallContext {
     arg_b_expr: ExprId,
 }
 
+#[derive(Default)]
+struct ReachFacts {
+    static_params: FxHashSet<u32>,
+    subset: FxHashSet<(u32, u32)>,
+}
+
+impl ReachFacts {
+    // Reflexive transitive closure on parameter roots. A cycle by itself
+    // never proves independence from the calling frame.
+    fn entails(&self, from: u32, bound: Option<u32>) -> bool {
+        let mut todo = vec![from];
+        let mut seen = FxHashSet::default();
+        while let Some(x) = todo.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if bound.map_or_else(|| self.static_params.contains(&x), |b| x == b) {
+                return true;
+            }
+            todo.extend(
+                self.subset
+                    .iter()
+                    .filter_map(|&(a, b)| (a == x).then_some(b)),
+            );
+        }
+        false
+    }
+}
+
 struct MemoryVerifier<'a, 'fcu> {
     pt: &'a mut PerThread<'fcu>,
     unit: AnalUnit,
@@ -1326,6 +1355,7 @@ struct MemoryVerifier<'a, 'fcu> {
     provider: &'a dyn VerifyBodyProvider,
     oracle: &'a mut dyn CalleeOracle,
     output: MemoryEffectOutput,
+    reach_facts: ReachFacts,
     assumed_separated: FxHashSet<SeparatedPair>,
     param_read: Vec<bool>,
     param_written: Vec<bool>,
@@ -4998,6 +5028,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     arg_deps.push(adeps);
                 }
                 self.mark_comp_may_suspend();
+                self.verify_reach_requirements(
+                    state,
+                    expr,
+                    member,
+                    &arg_deps,
+                    &arg_exprs,
+                    Some((&recv_all_deps, receiver)),
+                );
                 let member_meta = self.provider.resolve_meta(self.pt.fcu, member);
                 let member_sig = self.provider.resolve_decl_sig(self.pt, member);
 
@@ -7968,6 +8006,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
+        self.verify_reach_requirements(state, call_expr, callee_decl, arg_deps, arg_exprs, None);
+
         // Enforce callee `requires separated(a, b)` disjointness obligations at the call site (`E7307`).
         for pair in &contract.separated_pairs {
             if let (Some(la), Some(rb)) = (
@@ -9189,6 +9229,105 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
         ret_deps
+    }
+
+    fn verify_reach_requirements(
+        &mut self,
+        state: &TwoGraphState,
+        call: ExprId,
+        decl: DeclId,
+        args: &[DepSet],
+        expressions: &[ExprId],
+        receiver: Option<(&DepSet, ExprId)>,
+    ) {
+        let Some(sig) = self.provider.resolve_decl_sig(self.pt, decl) else {
+            return;
+        };
+        if sig.result_guarantees.is_empty() {
+            return;
+        }
+        let get = |slot: u32| {
+            if slot == 0 && receiver.is_some() {
+                return receiver;
+            }
+            let index = slot as usize - usize::from(receiver.is_some());
+            Some((args.get(index)?, *expressions.get(index)?))
+        };
+        let pool = &self.pt.fcu.pool;
+        for g in SignatureGuarantee::decode(pool.extra_slice(sig.result_guarantees)) {
+            let (slot, bound, name) = match g {
+                SignatureGuarantee::ReachStatic(a) => (a, None, "reach_static"),
+                SignatureGuarantee::ReachSubset(a, b) => (a, Some(b), "reach_subset"),
+                _ => continue,
+            };
+            let proved = get(slot).is_some_and(|(deps, expr)| {
+                if bound == Some(slot) {
+                    return true;
+                }
+                if deps.is_empty() {
+                    // Missing provenance for a carrier is unknown, not the empty set.
+                    return self.body.tys.cores.get(expr.index()).is_some_and(|&ty| {
+                        !type_may_carry_view(self.pt.fcu, ty, &self.view_protocol_traits)
+                            && !type_may_contain_closure(self.pt.fcu, ty, 0)
+                            && !is_opaque_type_param(self.pt.fcu, ty)
+                            && self
+                                .body
+                                .tys
+                                .envs
+                                .get(expr.index())
+                                .is_none_or(|env| *env == semantic_pool::RuntimeEnvId::EMPTY)
+                    });
+                }
+                // A may-union on the right does not prove that every alternative
+                // is present. Only a single definite root can witness containment.
+                let rhs = bound.and_then(get).and_then(|(ds, _)| match ds.as_slice() {
+                    [d] if !d.loaded_ptr && !d.indirect_deref => Some(d.node),
+                    _ => None,
+                });
+                deps.iter().all(|d| {
+                    if d.loaded_ptr || d.indirect_deref {
+                        return false;
+                    }
+                    let Some(node) = state.nodes.get(d.node.0 as usize) else {
+                        return false;
+                    };
+                    match bound {
+                        None => match node.origin {
+                            ResourceOrigin::Constant | ResourceOrigin::GlobalStatic(_) => true,
+                            ResourceOrigin::Param(a) => self.reach_facts.entails(a, None),
+                            _ => false,
+                        },
+                        Some(_) => rhs.is_some_and(|root| {
+                            if d.node == root {
+                                return true;
+                            }
+                            match (
+                                node.origin,
+                                state.nodes.get(root.0 as usize).map(|n| n.origin),
+                            ) {
+                                (ResourceOrigin::Param(a), Some(ResourceOrigin::Param(b))) => {
+                                    self.reach_facts.entails(a, Some(b))
+                                }
+                                _ => false,
+                            }
+                        }),
+                    }
+                })
+            });
+            if !proved && self.try_mark_reported(diag_code::LOCAL_ADDRESS_ESCAPE, call, slot) {
+                self.emit_error_with_notes(
+                    call,
+                    None,
+                    diag_code::LOCAL_ADDRESS_ESCAPE,
+                    format!(
+                        "cannot prove `{name}` for argument {} of `{}`",
+                        slot + 1,
+                        self.decl_short_name(decl)
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
     }
 
     fn verify_separated(
@@ -11095,6 +11234,7 @@ pub fn verify_memory_effects(
         provider,
         oracle,
         output: MemoryEffectOutput::default(),
+        reach_facts: ReachFacts::default(),
         assumed_separated: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
@@ -11189,6 +11329,12 @@ pub fn verify_memory_effects(
     let param_count = body.header.param_count as usize;
     for g in SignatureGuarantee::decode(words) {
         match g {
+            SignatureGuarantee::ReachStatic(a) => {
+                verifier.reach_facts.static_params.insert(a);
+            }
+            SignatureGuarantee::ReachSubset(a, b) => {
+                verifier.reach_facts.subset.insert((a, b));
+            }
             SignatureGuarantee::System => {
                 verifier.record_footprint(FootprintEntry {
                     kind: FootprintKind::System,

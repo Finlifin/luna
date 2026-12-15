@@ -1110,7 +1110,7 @@ fn elaborate_fn_sig_data(
     let mut outcome_words = Vec::new();
     let mut guarantee_words: Vec<u32> = Vec::new();
     let param_names: SmallVec<[&str; 8]> = fn_sig.params.iter().map(|p| p.name.as_str()).collect();
-    let mut collect_accesses = |expr| {
+    let mut collect_accesses = |pt: &mut PerThread<'_>, expr| {
         if let Some(words) = &mut accesses
             && !collect_sig_accesses(exec, pt, file, expr, &param_names, &param_domains, words)
         {
@@ -1126,12 +1126,23 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::Requires(e) => {
                 pre_words.push(ci as u32);
                 collect_sig_separated_pairs(file, *e, &param_names, &mut guarantee_words);
+                if let Err(bad) =
+                    collect_reach_requirements(pt, file, *e, &param_names, &mut guarantee_words)
+                {
+                    return Err(sig_error(
+                        pt.fcu,
+                        sig_unit,
+                        item_file,
+                        file.expr(bad).span,
+                        "reachability predicates require positional whole parameters",
+                    ));
+                }
             }
             OwnedClauseConstraintKind::Ensures(_) => post_words.push(ci as u32),
             OwnedClauseConstraintKind::Decreases(_) => dec_words.push(ci as u32),
             OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
                 outcome_words.push(ci as u32);
-                collect_accesses(*e);
+                collect_accesses(pt, *e);
                 collect_sig_outcome_guarantees(
                     file,
                     *e,
@@ -1146,7 +1157,7 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::OutcomeCases(cases) => {
                 outcome_words.push(ci as u32);
                 for oc in cases {
-                    collect_accesses(oc.effect);
+                    collect_accesses(pt, oc.effect);
                     collect_sig_outcome_guarantees(
                         file,
                         oc.effect,
@@ -8386,6 +8397,64 @@ fn sig_expr_root_param(file: &OwnedFileHir, mut expr: OwnedExprId, params: &[&st
             _ => return None,
         }
     }
+}
+
+// Keep these obligations in the signature so a caller does not need
+// the callee body. Never turn a projected field into its entire owner.
+fn collect_reach_requirements(
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    params: &[&str],
+    out: &mut Vec<u32>,
+) -> Result<(), OwnedExprId> {
+    if expr.is_none() {
+        return Ok(());
+    }
+    match &file.expr(expr).kind {
+        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+            collect_reach_requirements(pt, file, *l, params, out)?;
+            collect_reach_requirements(pt, file, *r, params, out)?;
+        }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
+            let Some(decl) = resolve_expr_to_decl(pt, file, *head) else {
+                return Ok(());
+            };
+            if !crate::ptc_bridge::is_builtin_package_decl(pt.fcu, decl) {
+                return Ok(());
+            }
+            let Some(meta) = pt.fcu.decls.meta(decl) else {
+                return Ok(());
+            };
+            let name = pt.fcu.pool.sym_str(meta.name);
+            let slot = |arg: &OwnedArg| {
+                let OwnedArg::Positional(id) = arg else {
+                    return Err(expr);
+                };
+                match &file.expr(*id).kind {
+                    OwnedExprKind::ResolvedFnParam(..)
+                    | OwnedExprKind::SelfValue
+                    | OwnedExprKind::UnresolvedIdent(_)
+                    | OwnedExprKind::ResolvedLocal(..)
+                    | OwnedExprKind::ResolvedDef { .. }
+                    | OwnedExprKind::Path { .. } => {
+                        sig_expr_root_param(file, *id, params).ok_or(*id)
+                    }
+                    _ => Err(*id),
+                }
+            };
+            match (name, args.as_slice()) {
+                ("reach_static", [a]) => SignatureGuarantee::ReachStatic(slot(a)?).encode(out),
+                ("reach_subset", [a, b]) => {
+                    SignatureGuarantee::ReachSubset(slot(a)?, slot(b)?).encode(out)
+                }
+                ("reach_static" | "reach_subset", _) => return Err(expr),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn collect_sig_separated_pairs(
