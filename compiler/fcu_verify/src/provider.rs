@@ -1033,9 +1033,10 @@ pub fn default_is_copy_type_with_tid(pt: &mut PerThread<'_>, ty: TermId) -> bool
     {
         return cached;
     }
+    let pre_epoch = pt.fcu.type_props_epoch();
     let res = default_is_copy_tid_rec(pt, ty, 0);
     pt.fcu
-        .cache_type_prop(ty, TYPE_PROP_COPY_KNOWN, TYPE_PROP_COPY_VAL, res);
+        .cache_type_prop(pre_epoch, ty, TYPE_PROP_COPY_KNOWN, TYPE_PROP_COPY_VAL, res);
     res
 }
 
@@ -1286,9 +1287,15 @@ pub fn default_is_linear_type_with_tid(
         {
             return cached;
         }
+        let pre_epoch = pt.fcu.type_props_epoch();
         let res = default_is_linear_tid_rec(pt, ty, proven_linear_rigids, 0);
-        pt.fcu
-            .cache_type_prop(ty, TYPE_PROP_LINEAR_KNOWN, TYPE_PROP_LINEAR_VAL, res);
+        pt.fcu.cache_type_prop(
+            pre_epoch,
+            ty,
+            TYPE_PROP_LINEAR_KNOWN,
+            TYPE_PROP_LINEAR_VAL,
+            res,
+        );
         return res;
     }
     default_is_linear_tid_rec(pt, ty, proven_linear_rigids, 0)
@@ -1640,8 +1647,10 @@ pub fn default_needs_drop_type_with_tid(pt: &mut PerThread<'_>, ty: TermId) -> b
     {
         return cached;
     }
+    let pre_epoch = pt.fcu.type_props_epoch();
     let res = default_needs_drop_tid_rec(pt, ty, 0);
     pt.fcu.cache_type_prop(
+        pre_epoch,
         ty,
         TYPE_PROP_NEEDS_DROP_KNOWN,
         TYPE_PROP_NEEDS_DROP_VAL,

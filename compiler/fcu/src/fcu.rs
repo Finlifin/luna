@@ -281,6 +281,20 @@ impl PatternEnumLayout {
     }
 }
 
+/// Epoch key invalidating structural type-property and ensured-protocol caches whenever any
+/// trait impl, nominal header, comptime predicate, or protocol trait binding changes.
+pub type TypePropsEpoch = (
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    Option<DeclId>,
+    Option<DeclId>,
+    Option<DeclId>,
+    Option<DeclId>,
+);
+
 /// The Flurry Compilation Unit (`Fcu`) — Layer 1 shared compilation database.
 ///
 /// Strictly `Send + Sync` with zero `unsafe impl Sync` hacks and zero global cloning
@@ -327,7 +341,7 @@ pub struct Fcu {
         rustc_hash::FxHashMap<(DeclId, TermId), Option<DeclId>>,
     )>,
     ensured_protocol_cache: parking_lot::RwLock<(
-        (u64, u64, u64, u64),
+        TypePropsEpoch,
         rustc_hash::FxHashMap<TermId, smallvec::SmallVec<[Dependee; 4]>>,
     )>,
     ensured_trait_cache: parking_lot::RwLock<(
@@ -339,19 +353,7 @@ pub struct Fcu {
     /// - bit 0/1: `Copy` known/value
     /// - bit 2/3: `Linear` known/value (when `proven_linear_rigids` is empty)
     /// - bit 4/5: `NeedsDrop` known/value
-    type_props_cache: parking_lot::RwLock<(
-        (
-            u64,
-            u64,
-            u64,
-            u64,
-            u64,
-            Option<DeclId>,
-            Option<DeclId>,
-            Option<DeclId>,
-        ),
-        rustc_hash::FxHashMap<TermId, u8>,
-    )>,
+    type_props_cache: parking_lot::RwLock<(TypePropsEpoch, rustc_hash::FxHashMap<TermId, u8>)>,
     pub runtime_origins: GlobalRuntimeOrigins,
     pub refinements: RefinementPool,
     pub pattern_enums:
@@ -419,7 +421,7 @@ impl Fcu {
                 rustc_hash::FxHashMap::default(),
             )),
             ensured_protocol_cache: parking_lot::RwLock::new((
-                (0, 0, 0, 0),
+                (0, 0, 0, 0, 0, None, None, None, None),
                 rustc_hash::FxHashMap::default(),
             )),
             ensured_trait_cache: parking_lot::RwLock::new((
@@ -427,7 +429,7 @@ impl Fcu {
                 rustc_hash::FxHashMap::default(),
             )),
             type_props_cache: parking_lot::RwLock::new((
-                (0, 0, 0, 0, 0, None, None, None),
+                (0, 0, 0, 0, 0, None, None, None, None),
                 rustc_hash::FxHashMap::default(),
             )),
             runtime_origins: GlobalRuntimeOrigins::new(),
@@ -474,18 +476,7 @@ impl Fcu {
     }
 
     #[inline]
-    fn type_props_epoch(
-        &self,
-    ) -> (
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        Option<DeclId>,
-        Option<DeclId>,
-        Option<DeclId>,
-    ) {
+    pub fn type_props_epoch(&self) -> TypePropsEpoch {
         let (a, b, c, d) = self.trait_resolution_epoch();
         (
             a,
@@ -496,6 +487,7 @@ impl Fcu {
             self.protocols.copy_trait,
             self.protocols.linear_trait,
             self.protocols.drop_trait,
+            self.protocols.option_case_trait,
         )
     }
 
@@ -512,12 +504,27 @@ impl Fcu {
         None
     }
 
+    /// Record a structural type property computed under `pre_epoch`, rejecting the write if any
+    /// impl, nominal, comptime predicate, or protocol binding changed concurrently while the
+    /// query ran (prevents parallel TOCTOU stale-cache poisoning).
     #[inline]
-    pub fn cache_type_prop(&self, ty: TermId, known_mask: u8, val_mask: u8, val: bool) {
-        let epoch = self.type_props_epoch();
+    pub fn cache_type_prop(
+        &self,
+        pre_epoch: TypePropsEpoch,
+        ty: TermId,
+        known_mask: u8,
+        val_mask: u8,
+        val: bool,
+    ) {
+        if self.type_props_epoch() != pre_epoch {
+            return;
+        }
         let mut guard = self.type_props_cache.write();
-        if guard.0 != epoch {
-            guard.0 = epoch;
+        if self.type_props_epoch() != pre_epoch {
+            return;
+        }
+        if guard.0 != pre_epoch {
+            guard.0 = pre_epoch;
             guard.1.clear();
         }
         let entry = guard.1.entry(ty).or_insert(0);
@@ -533,7 +540,7 @@ impl Fcu {
         &self,
         ty: TermId,
     ) -> Option<smallvec::SmallVec<[Dependee; 4]>> {
-        let epoch = self.trait_resolution_epoch();
+        let epoch = self.type_props_epoch();
         let guard = self.ensured_protocol_cache.read();
         if guard.0 == epoch {
             guard.1.get(&ty).cloned()
@@ -547,7 +554,7 @@ impl Fcu {
         ty: TermId,
         deps: smallvec::SmallVec<[Dependee; 4]>,
     ) {
-        let epoch = self.trait_resolution_epoch();
+        let epoch = self.type_props_epoch();
         let mut guard = self.ensured_protocol_cache.write();
         if guard.0 != epoch {
             guard.0 = epoch;
