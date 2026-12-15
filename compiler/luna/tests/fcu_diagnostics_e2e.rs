@@ -2007,3 +2007,79 @@ pub fn main() {
     assert!(out.contains("[E7403]") && out.contains("`my_s`"), "{out}");
     assert!(!out.contains("%") && !out.contains("(borrow at e"), "{out}");
 }
+
+#[test]
+fn visibility_errors_keep_failed_bindings_in_scope_and_explain_the_boundary() {
+    let dir = fresh_temp_dir("visibility");
+    let src = dir.join("visibility.fl");
+    let cache = dir.join("cache");
+    let sysroot = repo_root().join("library");
+    fs::write(
+        &src,
+        r#"
+use std.collections.Vec;
+
+fn projection() -> usize {
+    let v = Vec<u32>.new();
+    let x = v.raw_len;
+    let y = x;
+    let independent: bool = 1usize;
+    return y;
+}
+
+fn destructure() -> usize {
+    let v = Vec<u32>.new();
+    let Vec { raw_len, ... } = v;
+    return raw_len;
+}
+"#,
+    )
+    .unwrap();
+    let report = check_path_fcu(&src, &sysroot, &cache, 2).unwrap();
+    let diag = report.diagnostics.join("\n");
+    assert_eq!(report.error_count, 3, "{diag}");
+    assert_eq!(diag.matches("E2271").count(), 2, "{diag}");
+    assert!(
+        diag.contains("public accessor") && diag.contains("package-private"),
+        "{diag}"
+    );
+    assert!(
+        diag.contains("independent") && !diag.contains("E2201"),
+        "{diag}"
+    );
+
+    // Vec is re-exported, but the path through its defining module is
+    // package-private. Report the first inaccessible segment.
+    for (source, name, boundary) in [
+        (
+            "use std.collections.vec.*; fn main() { let _ = slot_address(u32, 0usize, 0usize); }",
+            "`vec`",
+            "package-private",
+        ),
+        (
+            "fn main() { let _ = std.collections.vec.slot_address(u32, 0usize, 0usize); }",
+            "`vec`",
+            "package-private",
+        ),
+        (
+            "mod api { private fn hidden() {} } use api.*; fn main() { hidden(); }",
+            "`hidden`",
+            "private to its declaring module",
+        ),
+        (
+            "mod api { private fn hidden() {} } fn main() { api.hidden(); }",
+            "`hidden`",
+            "private to its declaring module",
+        ),
+    ] {
+        fs::write(&src, source).unwrap();
+        let diag = match check_path_fcu(&src, &sysroot, &cache, 2) {
+            Ok(r) => r.diagnostics.join("\n"),
+            Err(e) => e,
+        };
+        assert!(
+            diag.contains("E4012") && diag.contains(name) && diag.contains(boundary),
+            "{source}: {diag}"
+        );
+    }
+}

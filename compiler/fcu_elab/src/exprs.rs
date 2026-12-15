@@ -4389,6 +4389,15 @@ fn elaborate_block_contents(
                 if !elab.undo.in_speculative_probe() =>
             {
                 elab.record_recovered_error(e);
+                if elab.had_body_error.is_some() {
+                    let stmt = match file.expr(s).kind {
+                        OwnedExprKind::Semi(inner) => inner,
+                        _ => s,
+                    };
+                    if let OwnedExprKind::Let(decl) = &file.expr(stmt).kind {
+                        crate::patterns::recover_let_bindings(elab, file, decl.pat);
+                    }
+                }
             }
             Err(e) => {
                 elab.locals.pop_scope();
@@ -20669,7 +20678,7 @@ pub(crate) fn check_struct_field_visibility(
             }
             _ => None,
         });
-    match field_vis {
+    let message = match field_vis {
         Some(0) => {
             // Package visibility (default): accessible only inside the declaring package.
             if elab.pkg == meta.pkg {
@@ -20683,16 +20692,14 @@ pub(crate) fn check_struct_field_visibility(
                 .package_name(meta.pkg)
                 .and_then(|s| elab.pool().try_sym_str(s))
                 .map(str::to_string);
-            let msg = match pkg_name {
+            match pkg_name {
                 Some(pkg) => format!(
                     "field `{field_name}` of struct `{struct_name}` is package-private to package `{pkg}`"
                 ),
                 None => {
                     format!("field `{field_name}` of struct `{struct_name}` is package-private")
                 }
-            };
-            let diag = elab.emit_error(span, Some(2271), msg);
-            Err(ElabError::Failed(diag))
+            }
         }
         Some(2) => {
             // Private visibility: accessible only inside the declaring module and its submodules.
@@ -20702,16 +20709,18 @@ pub(crate) fn check_struct_field_visibility(
                 return Ok(());
             }
             let struct_name = elab.pool().sym_str(meta.name).to_string();
-            let diag = elab.emit_error(
-                span,
-                Some(2271),
-                format!("field `{field_name}` of struct `{struct_name}` is private"),
-            );
-            Err(ElabError::Failed(diag))
+            format!("field `{field_name}` of struct `{struct_name}` is private")
         }
         // `Some(1)` (`Public`) or `None` (synthetic / non-struct) is accessible.
-        _ => Ok(()),
-    }
+        _ => return Ok(()),
+    };
+    let note = fcu::DiagNote {
+        file: elab.file,
+        span,
+        message: "use a public accessor or constructor, or mark the field `pub` if it belongs to the public API".into(),
+    };
+    let diag = elab.emit_error_with_notes(span, Some(2271), message, vec![note]);
+    Err(ElabError::Failed(diag))
 }
 
 /// Resolve a field projection step `(index, owner, field_core, anon_sym)` on a value type.

@@ -36,6 +36,7 @@ bitflags! {
         const PATTERN_OBSERVE  = 1 << 11;
         const STACK_POOL_GUARD = 1 << 12;
         const ADDRESS_TAKEN    = 1 << 13;
+        const RECOVERY_ONLY    = 1 << 14;
     }
 }
 

@@ -32,6 +32,74 @@ use crate::hir_repr::{
 use crate::locals::LocalSlotFlags;
 use crate::unit_elab::UnitElab;
 
+/// Recover only lexical outputs. Constructor heads, negated patterns and
+/// embedded expressions do not introduce names into the following statements.
+pub(crate) fn recover_let_bindings(
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    root: OwnedPatId,
+) {
+    use OwnedPatternKind::*;
+    let mut bind = |name: &str, id| {
+        let sym = elab.intern_sym(name);
+        elab.alloc_local(
+            TypeRef::from_closed(TermId::ANY_TYPE),
+            LocalSlotFlags::RECOVERY_ONLY,
+            id,
+            OptSymId::some(sym),
+        );
+    };
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        let pat = file.pat(id);
+        match &pat.kind {
+            Binding { name, sub, .. } => {
+                bind(name, pat.local_id);
+                pending.extend(sub.iter().copied());
+            }
+            Struct { fields, .. } | AppStruct(_, fields) => {
+                pending.extend(fields.iter().map(|f| f.pat))
+            }
+            Tuple(items) | AppTuple(_, items) => pending.extend_from_slice(items),
+            List { elems, rest } => {
+                pending.extend_from_slice(elems);
+                pending.extend(rest.iter().copied());
+            }
+            Or(alternatives) => pending.extend(alternatives.first().copied()),
+            Guard(inner, _)
+            | Typed(inner, _)
+            | HandlerBind(inner, _)
+            | OptionSome(inner)
+            | ErrorOk(inner)
+            | ErrorErr(inner)
+            | Ref(inner)
+            | Async(inner) => pending.push(*inner),
+            Then(lhs, _, rhs) | Concat(lhs, rhs) => pending.extend([*rhs, *lhs]),
+            NormalForm { args, .. } => pending.extend(args.iter().map(|(_, p)| *p)),
+            BitVec { segments, .. } => {
+                for segment in segments {
+                    if let crate::hir_repr::OwnedBitSegment::Typed { pat, .. } = segment {
+                        pending.push(*pat);
+                    }
+                }
+            }
+            CodeSplice { outputs, .. } => {
+                for (_, name, id) in outputs {
+                    bind(name, *id);
+                }
+            }
+            Wild
+            | Invalid
+            | Const(_)
+            | Comptime(_)
+            | Projection(..)
+            | OptionNull
+            | Range { .. }
+            | Not(_) => {}
+        }
+    }
+}
+
 /// Elaborated pattern output: both the `BodyIr` `PatId` and its lowered `pattern_automata::Pattern`.
 pub struct ElabPattern {
     pub pat_id: PatId,

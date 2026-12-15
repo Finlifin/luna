@@ -73,6 +73,18 @@ fn explain_text_json_and_list_work_end_to_end() {
     assert_eq!(parsed.get_str("code"), Some("E6001"));
     assert_eq!(parsed.get_str("stage"), Some("elab"));
 
+    for (code, related) in [("E2271", "E4012"), ("E4012", "E2271"), ("E2272", "E2271")] {
+        let out = Command::new(luna_bin())
+            .args(["explain", code])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains(related),
+            "{code}: {text}"
+        );
+    }
+
     let list_out = Command::new(luna_bin())
         .args(["explain", "--list", "--stage", "verify", "--format", "json"])
         .output()
