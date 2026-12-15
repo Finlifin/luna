@@ -18,10 +18,12 @@
 //! 9. Comptime value-reference semantics (no comptime pointers) & non-unfolding
 //!    `NormalForm` identity (`Identity<T> != T`)
 
+mod common;
+
+use common::native_cache_dir as shared_cache_dir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
@@ -38,62 +40,6 @@ fn repo_root() -> PathBuf {
 
 fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
-}
-
-/// Shared process-local `.flimg` + `.flimg_build` + `.flobj` cache directory,
-/// pre-warmed ONCE single-threaded so every test in this suite mounts all 6 real
-/// sysroot packages via zero-copy `.flimg` without redundant cold sysroot builds.
-fn shared_cache_dir() -> &'static PathBuf {
-    static CACHE: OnceLock<PathBuf> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let cache = std::env::temp_dir().join(format!(
-            "luna_fcu_contract_parity_cache_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&cache);
-        fs::create_dir_all(&cache).expect("create shared FCU parity cache dir");
-
-        let warm = std::env::temp_dir().join(format!(
-            "luna_fcu_contract_parity_warm_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&warm);
-        fs::create_dir_all(&warm).expect("create warmup dir");
-        let warm_src = warm.join("main.fl");
-        let warm_exe = warm.join("warm_bin");
-        fs::write(
-            &warm_src,
-            "use std.prelude.*;\npub fn main() -> i32 { 0i32 }\n",
-        )
-        .expect("write warmup main.fl");
-
-        let sysroot = sysroot_dir();
-        let check_rep = check_path_fcu(&warm_src, &sysroot, &cache, 4)
-            .expect("warmup check_path_fcu must succeed");
-        assert_eq!(
-            check_rep.error_count, 0,
-            "warmup check_path_fcu produced errors: {:?}",
-            check_rep.diagnostics
-        );
-
-        let _build_rep = build_path_fcu(
-            &warm_src,
-            &sysroot,
-            &cache,
-            &warm_exe,
-            FcuBuildOptions {
-                opt_level: OptimizationLevel::O0,
-                lto_mode: LtoMode::None,
-                jobs: 4,
-                verify_modules: true,
-                ..FcuBuildOptions::default()
-            },
-        )
-        .expect("warmup build_path_fcu must succeed");
-
-        let _ = fs::remove_dir_all(&warm);
-        cache
-    })
 }
 
 struct TempCase {

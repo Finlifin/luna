@@ -11,6 +11,8 @@
 //! 4. `meta.definitions` 5 VM builder intrinsics (`build_union`, `build_trait`, `build_function`,
 //!    `build_type_alias`, `build_module`) with layout verification and duplicate rejection.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -51,12 +53,12 @@ impl TempCaseDir {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("cache")).expect("create temp case dir");
+        fs::create_dir_all(&root).expect("create temp case dir");
         Self { root }
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.root.join("cache")
+        common::shared_cache_dir().clone()
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {

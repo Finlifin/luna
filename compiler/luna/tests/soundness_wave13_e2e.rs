@@ -10,6 +10,8 @@
 //!   with `E7302`, while keeping the container itself usable (`arr.fill(9); arr[0]`,
 //!   `b.set(2); b.as_ptr().*`, `v.as_slice().fill(9); v.get(0)`).
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -45,12 +47,12 @@ impl TempCase {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("cache")).expect("create temp case dir");
+        fs::create_dir_all(&root).expect("create temp case dir");
         Self { root }
     }
 
     fn cache_dir(&self) -> PathBuf {
-        self.root.join("cache")
+        common::shared_cache_dir().clone()
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {

@@ -10,10 +10,12 @@
 //!    missing `_` wildcard arm (`E2301`), forged `CodeBinding`, non-optional `try_bind`, and
 //!    non-`bool` `test`.
 
+mod common;
+
+use common::shared_cache_dir;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
@@ -30,19 +32,6 @@ fn repo_root() -> PathBuf {
 
 fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
-}
-
-fn shared_cache_dir() -> &'static PathBuf {
-    static CACHE: OnceLock<PathBuf> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let cache = std::env::temp_dir().join(format!(
-            "luna_fcu_tuple_pattern_view_cache_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&cache);
-        fs::create_dir_all(&cache).expect("create shared cache dir");
-        cache
-    })
 }
 
 fn stage_case(label: &str, with_regex: bool, main_src: &str) -> PathBuf {

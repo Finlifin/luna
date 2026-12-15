@@ -7,10 +7,12 @@
 //! - Issue 0031: `BitVec<W>` static OOB index/slice/literal rejection, dynamic OOB trap guards at
 //!   O0 & O2, and comptime `BitVec<W>` literal + `BitIndex`/`BitSlice`/`BitConcat`/`not` parity.
 
+mod common;
+
+use common::native_cache_dir as shared_cache_dir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
@@ -30,48 +32,6 @@ fn repo_root() -> PathBuf {
 
 fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
-}
-
-fn shared_cache_dir() -> &'static PathBuf {
-    static CACHE: OnceLock<PathBuf> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let cache =
-            std::env::temp_dir().join(format!("luna_fcu_abi_traps_cache_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&cache);
-        fs::create_dir_all(&cache).expect("create shared cache dir");
-
-        let warm =
-            std::env::temp_dir().join(format!("luna_fcu_abi_traps_warm_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&warm);
-        fs::create_dir_all(&warm).expect("create warm dir");
-        let warm_src = warm.join("main.fl");
-        let warm_exe = warm.join("warm_bin");
-        fs::write(&warm_src, "pub fn main() -> i32 { 0i32 }\n").expect("write warm main.fl");
-
-        let sysroot = sysroot_dir();
-        let rep = check_path_fcu(&warm_src, &sysroot, &cache, 2).expect("warm check");
-        assert_eq!(
-            rep.error_count, 0,
-            "warm check errors: {:?}",
-            rep.diagnostics
-        );
-        build_path_fcu(
-            &warm_src,
-            &sysroot,
-            &cache,
-            &warm_exe,
-            FcuBuildOptions {
-                opt_level: OptimizationLevel::O0,
-                lto_mode: LtoMode::None,
-                jobs: 2,
-                verify_modules: true,
-                ..FcuBuildOptions::default()
-            },
-        )
-        .expect("warm build");
-        let _ = fs::remove_dir_all(&warm);
-        cache
-    })
 }
 
 struct TempCase {

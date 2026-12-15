@@ -9,10 +9,12 @@
 //!    (`if`/`else`, `match`) share the enclosing quote's single-hole limit (dual-hole
 //!    branches rejected with E2401 + first-hole note, single-hole branch accepted).
 
+mod common;
+
+use common::shared_cache_dir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
@@ -29,19 +31,6 @@ fn repo_root() -> PathBuf {
 
 fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
-}
-
-fn shared_cache_dir() -> &'static PathBuf {
-    static CACHE: OnceLock<PathBuf> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let cache = std::env::temp_dir().join(format!(
-            "luna_fcu_w1_reflection_cache_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&cache);
-        fs::create_dir_all(&cache).expect("create shared cache dir");
-        cache
-    })
 }
 
 fn temp_case_dir(name: &str) -> PathBuf {

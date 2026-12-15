@@ -23,6 +23,8 @@ Cargo 经 `development/cargo.py` 固定复用 `/tmp/luna-dev-002/target`，自�
 列的片段文件，不会主动重排未改动源码）。需要跳过自动格式化时可传 `--no-fmt` 或设置
 `LUNA_SKIP_AUTO_FMT=1`；手动格式化可用 `cargo.py fmt [--check] [--all | paths...]`。
 
+使用 `development/cargo.py test` 或 `development/check.py` 跑多个 Luna 集成测试时，标准 sysroot 用例在同一次 Cargo 调用内共享内容寻址缓存。入口在共享构建目录旁分配独立目录，测试结束或失败后清理，重试会使用新目录。指定 `LUNA_TEST_CACHE_DIR` 可以保留缓存供多次调用复用，目录由调用者管理，切换编译器版本时应使用新目录。直接执行测试二进制时，默认目录是当前工作区的 `target/luna-test-flimg-cache`。验证冷启动、损坏恢复、清理等行为的用例使用独立临时目录。
+
 ## 单二进制 CLI
 
 ```sh
