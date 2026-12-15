@@ -184,7 +184,7 @@ fn command_help(name: &str) -> Result<String, String> {
             "packages <check|build|test|dump|comptime|interpret|analyze> [command options]\n  --package <id> <identity> <name> <entry> (repeatable)\n  --primary <id> [--dependency <requester> <alias> <provider>]\n  [--builtin <id>] [--builtin-impl-package <id>] [--with-inputs]\n  [--package-metadata-v1 <hex>]\n  No positional source path; actions and options match source commands."
         }
         "serve" => {
-            "serve packages-v1 [--cache-entries <count>]\n  Read versioned package requests from stdin; write protocol responses to\n  stdout. The request wire format remains unchanged. Default cache size: 8."
+            "serve packages-v1 [--cache-entries <count>]\n       luna serve rpc [--workspace <dir>] [--sysroot <dir>] [--cache-dir <dir>] [--cache-entries <count>] [--jobs <n>]\n  Run a resident pure-FCU compiler server over stdio.\n  - packages-v1: bounded 1 MiB hex-encoded LF-framed requests with S-expression replies (default cache size: 8).\n  - rpc:         JSON-RPC 2.0 daemon (NDJSON or Content-Length) with warm WorkspaceAnalyzer and LRU cache (default: 16)."
         }
         "clean" => {
             "clean [--cache-dir <path>]\n  Remove cached .flpkg package snapshots from the cache directory\n  (defaults to LUNA_CACHE_DIR or the system cache directory)."
@@ -251,6 +251,10 @@ pub fn help(path: &[&str]) -> Result<String, String> {
         ["bindings"] => Ok(BINDINGS.into()),
         [name] => command_help(name),
         ["serve", "packages-v1"] => command_help("serve"),
+        ["serve", "rpc"] => Ok(
+            "Usage: luna serve rpc [--workspace <dir>] [--sysroot <dir>] [--cache-dir <dir>] [--cache-entries <count>] [--jobs <n>]\n  Serve resident pure-FCU compiler JSON-RPC 2.0 requests over stdio (NDJSON or Content-Length).\n  Methods: initialize, ping, stats, cache/clear, workspace/notifyChanged, shutdown,\n           compiler/check, compiler/build, compiler/test, compiler/dump, compiler/outline,\n           compiler/query, compiler/inspect, compiler/eval, compiler/format, compiler/explain.\n"
+                .into(),
+        ),
         ["query", _] => command_help("query"),
         ["inspect", _] => command_help("inspect"),
         ["refactor", "rename"] => command_help("refactor"),

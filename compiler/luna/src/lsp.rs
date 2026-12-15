@@ -6,7 +6,7 @@
 //! unsaved editor buffers) and provide real elaborated signatures, error/effect rows, purity/safety
 //! metadata, and impl methods for hover, go-to-definition, and dot completion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,11 +14,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anar::analysis::{
-    FcuPackageSemantics, FcuSymbolSemantics, LspDiagnostic, RelatedDiagInfo, SemanticProvider,
-    normalize_path,
+    FcuImplLocation, FcuPackageSemantics, FcuSymbolSemantics, LspDiagnostic, RelatedDiagInfo,
+    SemanticProvider, normalize_path,
 };
 use anar::position::{LineIndex, LspPosition, LspRange};
-use fcu::{DeclId, DeclKind, Fcu, PackageId, TermId};
+use body_ir::handles::{LocalFlags, RawOp};
+use body_ir::ops::ExprView;
+use fcu::{DeclId, DeclKind, Fcu, ImplPhase, PackageId, TermId};
 use fcu_elab::type_display::{format_decl_name, format_term};
 use fcu_tyres::decode_decl_slice;
 use fcu_verify::provider::{extract_result_rows, inspect_fn_signature, is_comptime_fn_signature};
@@ -57,7 +59,16 @@ impl LunaFcuSemanticProvider {
 
 /// Entry point for `luna lsp ...` wired with the real FCU semantic provider.
 pub fn run_lsp_cli(args: Vec<OsString>) -> ExitCode {
-    anar::cli::run_with_provider(args, Some(Arc::new(LunaFcuSemanticProvider::new())))
+    anar::cli::run_with_provider_factory(args, |cfg| {
+        let mut provider = LunaFcuSemanticProvider::new();
+        if let Some(ref dir) = cfg.cache_dir {
+            provider = provider.with_cache_dir(dir.clone());
+        }
+        if let Some(jobs) = cfg.jobs {
+            provider = provider.with_jobs(jobs);
+        }
+        Some(Arc::new(provider))
+    })
 }
 
 impl SemanticProvider for LunaFcuSemanticProvider {
@@ -120,8 +131,10 @@ impl SemanticProvider for LunaFcuSemanticProvider {
             ..Default::default()
         };
 
+        let mut line_cache: HashMap<PathBuf, Option<(String, LineIndex)>> = HashMap::new();
         for raw_diag in &analysis.diagnostics {
-            let (file, diag) = convert_fcu_lsp_diag(raw_diag, &mat, &anchor_file, open_docs);
+            let (file, diag) =
+                convert_fcu_lsp_diag(raw_diag, &mat, &anchor_file, open_docs, &mut line_cache);
             let list = out.diagnostics.entry(file).or_default();
             if !list.iter().any(|existing| {
                 existing.range == diag.range
@@ -190,10 +203,17 @@ fn offsets_to_range(
     lo: usize,
     hi: usize,
     open_docs: &BTreeMap<PathBuf, String>,
+    line_cache: &mut HashMap<PathBuf, Option<(String, LineIndex)>>,
 ) -> LspRange {
-    if let Some(text) = read_text_for_range(path, open_docs) {
-        let line_idx = LineIndex::new(&text);
-        line_idx.span_to_range(&text, lo, hi)
+    let norm = normalize_path(path);
+    let entry = line_cache.entry(norm.clone()).or_insert_with(|| {
+        read_text_for_range(&norm, open_docs).map(|text| {
+            let idx = LineIndex::new(&text);
+            (text, idx)
+        })
+    });
+    if let Some((text, line_idx)) = entry.as_ref() {
+        line_idx.span_to_range(text, lo, hi)
     } else {
         LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0))
     }
@@ -204,17 +224,18 @@ fn convert_fcu_lsp_diag(
     mat: &MaterializedOverlay,
     anchor_file: &Path,
     open_docs: &BTreeMap<PathBuf, String>,
+    line_cache: &mut HashMap<PathBuf, Option<(String, LineIndex)>>,
 ) -> (PathBuf, LspDiagnostic) {
     let target_file = raw
         .file
         .as_ref()
         .map(|p| normalize_path(&mat.map_back_path(p)))
         .unwrap_or_else(|| anchor_file.to_path_buf());
-    let range = offsets_to_range(&target_file, raw.lo, raw.hi, open_docs);
+    let range = offsets_to_range(&target_file, raw.lo, raw.hi, open_docs, line_cache);
     let mut related = Vec::with_capacity(raw.related.len());
     for rel in &raw.related {
         let rel_file = normalize_path(&mat.map_back_path(&rel.file));
-        let rel_range = offsets_to_range(&rel_file, rel.lo, rel.hi, open_docs);
+        let rel_range = offsets_to_range(&rel_file, rel.lo, rel.hi, open_docs, line_cache);
         related.push(RelatedDiagInfo {
             file: rel_file,
             range: rel_range,
@@ -231,6 +252,26 @@ fn convert_fcu_lsp_diag(
             related,
         },
     )
+}
+
+fn decl_file_and_line(
+    fcu: &Fcu,
+    decl: DeclId,
+    mat: &MaterializedOverlay,
+) -> Option<(PathBuf, u32)> {
+    fcu.cold_meta
+        .reflection_span(decl)
+        .and_then(|(_, sp)| fcu.cold_meta.lookup_file_and_line(sp.start))
+        .or_else(|| {
+            fcu.decls
+                .cold_diag
+                .get(decl.0)
+                .and_then(|cd| fcu.cold_meta.lookup_file_and_line(cd.span.start))
+        })
+        .map(|(f, line_1based)| {
+            let mapped = normalize_path(&mat.map_back_path(Path::new(&f)));
+            (mapped, line_1based.saturating_sub(1))
+        })
 }
 
 fn populate_fcu_symbol_semantics(
@@ -258,8 +299,54 @@ fn populate_fcu_symbol_semantics(
         if subject_simple.is_empty() {
             continue;
         }
-        for m in decode_decl_slice(&fcu.pool, imp.methods) {
+        let methods = decode_decl_slice(&fcu.pool, imp.methods);
+        for &m in &methods {
             impl_owner_for_method.insert(m, subject_simple.clone());
+        }
+
+        // Index `impl` / `comptime impl` locations for `textDocument/implementation`.
+        if let Some((imp_file, imp_line)) = decl_file_and_line(fcu, decl, mat) {
+            let trait_name = if imp.trait_decl != DeclId(u32::MAX) {
+                fcu.decls
+                    .meta(imp.trait_decl)
+                    .map(|tm| fcu.pool.sym_str(tm.name).to_owned())
+            } else {
+                None
+            };
+            let phase = match imp.phase {
+                ImplPhase::Comptime => "comptime".to_owned(),
+                ImplPhase::Both => "both".to_owned(),
+                ImplPhase::Runtime => "runtime".to_owned(),
+            };
+            let method_locs: Vec<(String, u32)> = methods
+                .iter()
+                .filter_map(|&m| {
+                    let mname = fcu
+                        .decls
+                        .meta(m)
+                        .map(|mm| fcu.pool.sym_str(mm.name).to_owned())?;
+                    let (_, mline) = decl_file_and_line(fcu, m, mat)?;
+                    Some((mname, mline))
+                })
+                .collect();
+            let loc = FcuImplLocation {
+                file: imp_file,
+                line: imp_line,
+                trait_name: trait_name.clone(),
+                subject_name: subject_simple.clone(),
+                phase,
+                methods: method_locs,
+            };
+            if let Some(tname) = trait_name {
+                out.impl_locations_by_trait
+                    .entry(tname)
+                    .or_default()
+                    .push(loc.clone());
+            }
+            out.impl_locations_by_type
+                .entry(subject_simple)
+                .or_default()
+                .push(loc);
         }
     }
 
@@ -268,13 +355,17 @@ fn populate_fcu_symbol_semantics(
         let Some(meta) = fcu.decls.meta(decl).copied() else {
             continue;
         };
-        if meta.pkg != primary_pkg {
-            continue;
-        }
+        let is_primary = meta.pkg == primary_pkg;
         if matches!(
             meta.kind,
             DeclKind::Impl | DeclKind::Module | DeclKind::Test
         ) {
+            continue;
+        }
+        // Always index full semantics for the primary package; for upstream/sysroot packages,
+        // also index methods and top-level public functions/types so hover, signatureHelp,
+        // and dot completion reflect authoritative FCU signatures and error/effect rows.
+        if !is_primary && !impl_owner_for_method.contains_key(&decl) && meta.parent.is_some() {
             continue;
         }
         let name = fcu.pool.sym_str(meta.name).to_owned();
@@ -337,21 +428,13 @@ fn populate_fcu_symbol_semantics(
             }
         }
 
-        let (file, line) = fcu
-            .cold_meta
-            .reflection_span(decl)
-            .and_then(|(_, sp)| fcu.cold_meta.lookup_file_and_line(sp.start))
-            .or_else(|| {
-                fcu.decls
-                    .cold_diag
-                    .get(decl.0)
-                    .and_then(|cd| fcu.cold_meta.lookup_file_and_line(cd.span.start))
-            })
-            .map(|(f, line_1based)| {
-                let mapped = normalize_path(&mat.map_back_path(Path::new(&f)));
-                (Some(mapped), Some(line_1based.saturating_sub(1)))
-            })
-            .unwrap_or((None, None));
+        let (file, line) = if is_primary {
+            decl_file_and_line(fcu, decl, mat)
+                .map(|(f, l)| (Some(f), Some(l)))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
 
         let info = FcuSymbolSemantics {
             qualified_name: qname.clone(),
@@ -368,18 +451,79 @@ fn populate_fcu_symbol_semantics(
         };
 
         out.symbols_by_qname.insert(qname, info.clone());
-        out.symbols_by_name
-            .entry(name)
-            .or_default()
-            .push(info.clone());
-        if let (Some(f), Some(l)) = (file, line) {
-            out.symbols_by_def_loc.insert((f, l), info.clone());
+        if is_primary {
+            out.symbols_by_name
+                .entry(name)
+                .or_default()
+                .push(info.clone());
+            if let (Some(f), Some(l)) = (file, line) {
+                out.symbols_by_def_loc.insert((f, l), info.clone());
+            }
         }
         if let Some(owner_nominal) = impl_owner_for_method.get(&decl) {
             out.nominal_members
                 .entry(owner_nominal.clone())
                 .or_default()
                 .push(info);
+        }
+
+        // Extract FCU-inferred local variable types for primary package bodies
+        // to power `textDocument/inlayHint`, `textDocument/hover`, and `textDocument/typeDefinition`.
+        if is_primary {
+            let body_handle = fcu.decls.bodies.get(decl.0);
+            if body_handle.is_live()
+                && let Some(body) = fcu.body_store.get(body_handle)
+            {
+                let bref = body.as_ref();
+                for idx in 0..bref.ops.len() {
+                    if bref.ops[idx] != RawOp::LET {
+                        continue;
+                    }
+                    let ExprView::Let { binding, .. } = bref.expr_view(body_ir::ExprId(idx as u32))
+                    else {
+                        continue;
+                    };
+                    let Some(loc_meta) = bref.locals.get(binding.0 as usize) else {
+                        continue;
+                    };
+                    if loc_meta.flags.contains(LocalFlags::PARAM)
+                        || loc_meta.flags.contains(LocalFlags::ENV_PARAM)
+                        || loc_meta.flags.contains(LocalFlags::LOOP_LABEL)
+                    {
+                        continue;
+                    }
+                    let Some(sym_id) = loc_meta.name.get() else {
+                        continue;
+                    };
+                    let loc_name = fcu.pool.sym_str(sym_id);
+                    if loc_name.is_empty() || loc_name.starts_with('_') {
+                        continue;
+                    }
+                    let Some(sp) = bref.spans.get(idx) else {
+                        continue;
+                    };
+                    if sp.start == 0 && sp.end == 0 {
+                        continue;
+                    }
+                    let Some((raw_file, line_1based)) =
+                        fcu.cold_meta.lookup_file_and_line(sp.start)
+                    else {
+                        continue;
+                    };
+                    let mapped_file = normalize_path(&mat.map_back_path(Path::new(&raw_file)));
+                    let ty_str = format_term(fcu, loc_meta.ty.core);
+                    if !ty_str.is_empty() && ty_str != "Any" && ty_str != "<error>" {
+                        out.inferred_locals.insert(
+                            (
+                                mapped_file,
+                                line_1based.saturating_sub(1),
+                                loc_name.to_owned(),
+                            ),
+                            ty_str,
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -571,8 +571,7 @@ pub fn analyze_path_fcu_for_lsp(
     let build_ctx = FlimgBuildContext::default();
     let target = FcuTargetSpec::host();
     match prepare_fcu_session_once(
-        entry, sysroot, cache_dir, jobs, false, false, None, &target, &build_ctx, false, false,
-        true,
+        entry, sysroot, cache_dir, jobs, true, false, None, &target, &build_ctx, false, false, true,
     ) {
         Ok(sess) => {
             let structured = sess.structured_diagnostics;
@@ -591,7 +590,7 @@ pub fn analyze_path_fcu_for_lsp(
         }
         Err(SessionPrepError::CorruptFlimgCache) => {
             match prepare_fcu_session_once(
-                entry, sysroot, cache_dir, jobs, false, false, None, &target, &build_ctx, false,
+                entry, sysroot, cache_dir, jobs, true, false, None, &target, &build_ctx, false,
                 true, true,
             ) {
                 Ok(sess) => {

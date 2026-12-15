@@ -175,6 +175,13 @@ pub enum Command {
     PackageStream {
         capacity: usize,
     },
+    ServeRpc {
+        workspace: Option<PathBuf>,
+        sysroot: Option<PathBuf>,
+        cache_dir: Option<PathBuf>,
+        cache_entries: usize,
+        jobs: Option<usize>,
+    },
     Help,
     HelpTopic(String),
     Fmt(Vec<OsString>),

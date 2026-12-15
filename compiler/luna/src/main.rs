@@ -84,6 +84,7 @@ fn main() -> ExitCode {
         | Command::Eval { .. }
         | Command::RefactorRename { .. }
         | Command::PackageStream { .. }
+        | Command::ServeRpc { .. }
         | Command::Help
         | Command::HelpTopic(_)
         | Command::Clean { .. }
@@ -268,10 +269,38 @@ fn main() -> ExitCode {
             })
         }
         Command::Instantiate { options, entry, .. } => run_fcu_dump_iir(&options, &entry),
-        Command::PackageStream { .. } => Err(
-            "`--packages-stream-v1` was retired in the pure-FCU architecture; use `luna check|build|test|run` directly"
-                .into(),
+        Command::PackageStream { capacity } => luna::package_stream::serve(
+            &mut io::stdin().lock(),
+            &mut io::stdout().lock(),
+            capacity,
         ),
+        Command::ServeRpc {
+            workspace,
+            sysroot,
+            cache_dir,
+            cache_entries,
+            jobs,
+        } => {
+            let root_res = match workspace {
+                Some(dir) => Ok(dir),
+                None => std::env::current_dir()
+                    .map_err(|e| format!("failed to determine current directory: {e}")),
+            };
+            root_res.and_then(|workspace_root| {
+                let mut server = luna::serve_rpc::ServeRpcServer::new(
+                    workspace_root,
+                    sysroot,
+                    cache_dir,
+                    cache_entries,
+                    jobs,
+                );
+                match server.run_stdio() {
+                    Ok(0) => Ok(()),
+                    Ok(_) => Err("serve rpc exited without shutdown".into()),
+                    Err(e) => Err(format!("serve rpc I/O error: {e}")),
+                }
+            })
+        }
         Command::Invoke { options, entry, .. } => resolve_bare_sysroot(&options)
             .and_then(|sysroot| {
                 let cache_dir = options.incremental.effective_cache_dir();

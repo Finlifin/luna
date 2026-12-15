@@ -61,7 +61,9 @@ fn help_version_and_invalid_options_do_not_enter_the_protocol() {
         assert!(output.status.success(), "{output:?}");
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("Usage: luna lsp"));
-        assert!(text.contains("For full type checking, use luna check"));
+        assert!(text.contains("full FCU semantic diagnostics"));
+        assert!(text.contains("--cache-dir"));
+        assert!(text.contains("--jobs"));
     }
     let version = run(args(&["lsp", "--version"]), &[]);
     assert!(version.status.success());

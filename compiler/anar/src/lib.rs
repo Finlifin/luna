@@ -15,8 +15,8 @@ pub mod rpc;
 pub mod server;
 
 pub use analysis::{
-    FcuPackageSemantics, FcuSymbolSemantics, LspDiagnostic, PackageSnapshot, SemanticProvider,
-    WorkspaceAnalyzer,
+    FcuImplLocation, FcuPackageSemantics, FcuSymbolSemantics, LspDiagnostic, PackageSnapshot,
+    SemanticProvider, WorkspaceAnalyzer,
 };
 pub use index::{Occurrence, SymbolIndex, SymbolInfo, SymbolKey};
 pub use json::{JsonParseError, JsonValue};

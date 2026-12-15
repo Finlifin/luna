@@ -128,15 +128,83 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
         return Ok(Command::HelpTopic(help(&[first])?));
     }
     if first == "serve" {
-        if args.get(1).is_none_or(|s| s != "packages-v1") {
-            return Err("usage: luna serve packages-v1 [--cache-entries <count>]".into());
+        let Some(mode) = args.get(1).and_then(|s| s.to_str()) else {
+            return Err(
+                "usage: luna serve <packages-v1|rpc> [options] (try `luna help serve`)".into(),
+            );
+        };
+        if mode == "packages-v1" {
+            if args.len() == 3 && (args[2] == "--help" || args[2] == "-h") {
+                return Ok(Command::HelpTopic(help(&["serve", "packages-v1"])?));
+            }
+            return super::parse_options(
+                std::iter::once(OsString::from("--packages-stream-v1"))
+                    .chain(args.into_iter().skip(2)),
+            );
         }
-        if args.len() == 3 && args[2] == "--help" {
-            return Ok(Command::HelpTopic(help(&["serve"])?));
+        if mode == "rpc" {
+            if args.len() == 3 && (args[2] == "--help" || args[2] == "-h") {
+                return Ok(Command::HelpTopic(help(&["serve", "rpc"])?));
+            }
+            let mut workspace: Option<PathBuf> = None;
+            let mut sysroot: Option<PathBuf> = None;
+            let mut cache_dir: Option<PathBuf> = None;
+            let mut cache_entries = crate::serve_rpc::DEFAULT_RPC_CACHE_ENTRIES;
+            let mut jobs: Option<usize> = None;
+            let mut i = 2;
+            while i < args.len() {
+                let flag = args[i].to_str().ok_or("expected UTF-8 serve rpc option")?;
+                match flag {
+                    "-h" | "--help" => return Ok(Command::HelpTopic(help(&["serve", "rpc"])?)),
+                    "--workspace" => {
+                        let v = value(&args, &mut i, flag)?;
+                        if workspace.replace(PathBuf::from(v)).is_some() {
+                            return Err(format!("{flag} may only be specified once"));
+                        }
+                    }
+                    "--sysroot" => {
+                        let v = value(&args, &mut i, flag)?;
+                        if sysroot.replace(PathBuf::from(v)).is_some() {
+                            return Err(format!("{flag} may only be specified once"));
+                        }
+                    }
+                    "--cache-dir" => {
+                        let v = value(&args, &mut i, flag)?;
+                        if cache_dir.replace(PathBuf::from(v)).is_some() {
+                            return Err(format!("{flag} may only be specified once"));
+                        }
+                    }
+                    "--cache-entries" => {
+                        let v = value_utf8(&args, &mut i, flag)?;
+                        cache_entries = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --cache-entries value `{v}`"))?;
+                    }
+                    "--jobs" | "-j" => {
+                        let v = value_utf8(&args, &mut i, flag)?;
+                        let n = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --jobs value `{v}`"))?;
+                        if n == 0 {
+                            return Err("--jobs must be >= 1".into());
+                        }
+                        if jobs.replace(n).is_some() {
+                            return Err(format!("{flag} may only be specified once"));
+                        }
+                    }
+                    other => return Err(format!("unknown serve rpc option `{other}`")),
+                }
+                i += 1;
+            }
+            return Ok(Command::ServeRpc {
+                workspace,
+                sysroot,
+                cache_dir,
+                cache_entries,
+                jobs,
+            });
         }
-        return super::parse_options(
-            std::iter::once(OsString::from("--packages-stream-v1")).chain(args.into_iter().skip(2)),
-        );
+        return Err("usage: luna serve <packages-v1|rpc> [options] (try `luna help serve`)".into());
     }
     if first == "symbolize" {
         use crate::symbolize::{Query, Selection};

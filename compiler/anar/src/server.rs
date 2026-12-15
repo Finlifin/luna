@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::analysis::{
     LspDiagnostic, SemanticProvider, WorkspaceAnalyzer, folding_ranges_for_text, format_text,
-    normalize_path,
+    normalize_path, selection_ranges_for_text,
 };
 use crate::index::{semantic_token_modifier, semantic_token_type};
 use crate::json::JsonValue;
@@ -327,6 +327,66 @@ impl LanguageServer {
                                                     id.clone(),
                                                     ERR_INVALID_PARAMS,
                                                     "invalid textDocument",
+                                                )
+                                            })
+                                        };
+                                        if let Err(err) = write_res {
+                                            let _ = tx.send(Err(err));
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    "textDocument/selectionRange" => {
+                                        let is_cancelled = r_cancelled
+                                            .lock()
+                                            .map(|mut set| set.remove(id))
+                                            .unwrap_or(false);
+                                        let write_res = if is_cancelled {
+                                            with_locked_writer(&r_writer, |w| {
+                                                send_error(
+                                                    w,
+                                                    id.clone(),
+                                                    REQUEST_CANCELLED,
+                                                    "request cancelled",
+                                                )
+                                            })
+                                        } else if r_shutdown.load(Ordering::SeqCst) {
+                                            with_locked_writer(&r_writer, |w| {
+                                                send_error(
+                                                    w,
+                                                    id.clone(),
+                                                    ERR_INVALID_REQUEST,
+                                                    "server is shutting down",
+                                                )
+                                            })
+                                        } else if let Some((path, positions)) =
+                                            extract_doc_positions(params)
+                                        {
+                                            let norm = normalize_path(&path);
+                                            let text = r_live_docs
+                                                .read()
+                                                .ok()
+                                                .and_then(|g| g.get(&norm).cloned())
+                                                .or_else(|| fs::read_to_string(&norm).ok());
+                                            let ranges = text
+                                                .map(|src| {
+                                                    selection_ranges_for_text(&src, &positions)
+                                                })
+                                                .unwrap_or_default();
+                                            with_locked_writer(&r_writer, |w| {
+                                                send_response(
+                                                    w,
+                                                    id.clone(),
+                                                    JsonValue::Array(ranges),
+                                                )
+                                            })
+                                        } else {
+                                            with_locked_writer(&r_writer, |w| {
+                                                send_error(
+                                                    w,
+                                                    id.clone(),
+                                                    ERR_INVALID_PARAMS,
+                                                    "invalid textDocument or positions",
                                                 )
                                             })
                                         };
@@ -860,6 +920,40 @@ impl LanguageServer {
                 };
                 send_response(writer, id, resp)?;
             }
+            "textDocument/typeDefinition" => {
+                let Some((path, pos)) = extract_doc_pos(params) else {
+                    return send_error(
+                        writer,
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "invalid textDocumentPosition",
+                    );
+                };
+                let locs = self.analyzer.type_definition(&path, pos);
+                let resp = if locs.is_empty() {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Array(locs)
+                };
+                send_response(writer, id, resp)?;
+            }
+            "textDocument/implementation" => {
+                let Some((path, pos)) = extract_doc_pos(params) else {
+                    return send_error(
+                        writer,
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "invalid textDocumentPosition",
+                    );
+                };
+                let locs = self.analyzer.implementations(&path, pos);
+                let resp = if locs.is_empty() {
+                    JsonValue::Null
+                } else {
+                    JsonValue::Array(locs)
+                };
+                send_response(writer, id, resp)?;
+            }
             "textDocument/references" => {
                 let Some((path, pos)) = extract_doc_pos(params) else {
                     return send_error(
@@ -981,6 +1075,67 @@ impl LanguageServer {
                 };
                 let folds = self.analyzer.folding_ranges(&path);
                 send_response(writer, id, JsonValue::Array(folds))?;
+            }
+            "textDocument/selectionRange" => {
+                let Some((path, positions)) = extract_doc_positions(params) else {
+                    return send_error(
+                        writer,
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "invalid textDocument or positions",
+                    );
+                };
+                let ranges = self.analyzer.selection_ranges(&path, &positions);
+                send_response(writer, id, JsonValue::Array(ranges))?;
+            }
+            "textDocument/inlayHint" => {
+                let Some(path) = extract_doc_path(params) else {
+                    return send_error(writer, id, ERR_INVALID_PARAMS, "invalid textDocument");
+                };
+                let range = params
+                    .get("range")
+                    .and_then(crate::position::LspRange::from_json);
+                let hints = self.analyzer.inlay_hints(&path, range);
+                send_response(writer, id, JsonValue::Array(hints))?;
+            }
+            "textDocument/codeAction" => {
+                let Some(path) = extract_doc_path(params) else {
+                    return send_error(writer, id, ERR_INVALID_PARAMS, "invalid textDocument");
+                };
+                let Some(range) = params
+                    .get("range")
+                    .and_then(crate::position::LspRange::from_json)
+                else {
+                    return send_error(writer, id, ERR_INVALID_PARAMS, "invalid range");
+                };
+                let ctx_diags = params
+                    .get("context")
+                    .and_then(|c| c.get_array("diagnostics"))
+                    .unwrap_or(&[]);
+                let only_kinds: Vec<String> = params
+                    .get("context")
+                    .and_then(|c| c.get_array("only"))
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let actions = self.analyzer.code_actions(
+                    &path,
+                    range,
+                    ctx_diags,
+                    &only_kinds,
+                    self.format_enabled,
+                );
+                send_response(writer, id, JsonValue::Array(actions))?;
+            }
+            "textDocument/diagnostic" => {
+                let Some(path) = extract_doc_path(params) else {
+                    return send_error(writer, id, ERR_INVALID_PARAMS, "invalid textDocument");
+                };
+                let report = self.analyzer.pull_diagnostics(&path);
+                send_response(writer, id, report)?;
             }
             "textDocument/semanticTokens/full" => {
                 let Some(path) = extract_doc_path(params) else {
@@ -1204,6 +1359,16 @@ fn extract_doc_pos(params: &JsonValue) -> Option<(PathBuf, LspPosition)> {
     Some((path, pos))
 }
 
+fn extract_doc_positions(params: &JsonValue) -> Option<(PathBuf, Vec<LspPosition>)> {
+    let path = extract_doc_path(params)?;
+    let raw = params.get_array("positions")?;
+    let mut positions = Vec::with_capacity(raw.len());
+    for item in raw {
+        positions.push(LspPosition::from_json(item)?);
+    }
+    Some((path, positions))
+}
+
 fn build_initialize_result() -> JsonValue {
     let token_types: Vec<JsonValue> = semantic_token_type::LEGEND
         .iter()
@@ -1229,9 +1394,30 @@ fn build_initialize_result() -> JsonValue {
         ),
         ("definitionProvider", JsonValue::Bool(true)),
         ("declarationProvider", JsonValue::Bool(true)),
+        ("typeDefinitionProvider", JsonValue::Bool(true)),
+        ("implementationProvider", JsonValue::Bool(true)),
         ("referencesProvider", JsonValue::Bool(true)),
         ("documentHighlightProvider", JsonValue::Bool(true)),
         ("hoverProvider", JsonValue::Bool(true)),
+        (
+            "codeActionProvider",
+            JsonValue::object([(
+                "codeActionKinds",
+                JsonValue::Array(vec![
+                    JsonValue::from("quickfix"),
+                    JsonValue::from("source.formatDocument"),
+                ]),
+            )]),
+        ),
+        ("inlayHintProvider", JsonValue::Bool(true)),
+        ("selectionRangeProvider", JsonValue::Bool(true)),
+        (
+            "diagnosticProvider",
+            JsonValue::object([
+                ("interFileDependencies", JsonValue::Bool(true)),
+                ("workspaceDiagnostics", JsonValue::Bool(false)),
+            ]),
+        ),
         (
             "completionProvider",
             JsonValue::object([

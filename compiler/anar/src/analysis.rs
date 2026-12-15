@@ -122,6 +122,18 @@ pub struct FcuSymbolSemantics {
     pub line: Option<u32>,
 }
 
+/// Elaborated `impl` / `comptime impl` location extracted from FCU for `textDocument/implementation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FcuImplLocation {
+    pub file: PathBuf,
+    pub line: u32,
+    pub trait_name: Option<String>,
+    pub subject_name: String,
+    pub phase: String,
+    /// Optional method locations inside this impl: `(method_name, 0-based line)`.
+    pub methods: Vec<(String, u32)>,
+}
+
 /// Authoritative FCU semantic analysis result (`fcu_elab` + `fcu_verify`) for a package.
 #[derive(Debug, Clone, Default)]
 pub struct FcuPackageSemantics {
@@ -135,6 +147,12 @@ pub struct FcuPackageSemantics {
     pub symbols_by_def_loc: BTreeMap<(PathBuf, u32), FcuSymbolSemantics>,
     /// Elaborated impl methods grouped by receiver nominal type name.
     pub nominal_members: BTreeMap<String, Vec<FcuSymbolSemantics>>,
+    /// Elaborated `impl Trait for Type` locations grouped by simple trait name.
+    pub impl_locations_by_trait: BTreeMap<String, Vec<FcuImplLocation>>,
+    /// Elaborated inherent and trait `impl` locations grouped by simple subject type name.
+    pub impl_locations_by_type: BTreeMap<String, Vec<FcuImplLocation>>,
+    /// Elaborated local binding types keyed by `(normalized_file, 0-based line, local_name)`.
+    pub inferred_locals: BTreeMap<(PathBuf, u32, String), String>,
     /// True when the full `fcu_elab` + `fcu_verify` pipeline ran (not stopped at an earlier stage).
     pub ran_full_fcu: bool,
 }
@@ -1937,6 +1955,15 @@ impl WorkspaceAnalyzer {
         {
             let range = line_idx.span_to_range(&text, occ.span.0, occ.span.1);
             let fcu_sym = self.lookup_fcu_semantics_for_symbol(&snap, sym);
+            if matches!(sym.key, SymbolKey::Local { .. })
+                && fcu_sym.is_none()
+                && let Some(inferred_ty) = self.lookup_fcu_inferred_local(&snap, sym)
+            {
+                let mut enriched = sym.clone();
+                let kw = if sym.is_mutable { "var" } else { "let" };
+                enriched.detail = format!("{kw} {}: {inferred_ty}", sym.name);
+                return Some(build_hover_json(&enriched, None, Some(range)));
+            }
             return Some(build_hover_json(sym, fcu_sym, Some(range)));
         }
 
@@ -1950,8 +1977,8 @@ impl WorkspaceAnalyzer {
                 }
             }
             if let Some(ref fcu_sem) = snap.fcu_semantics {
-                for members in fcu_sem.nominal_members.values() {
-                    if let Some(m) = members.iter().find(|m| m.name == member) {
+                for m in self.lookup_fcu_dot_members(&snap, fcu_sem, &norm, &text, offset, &recv) {
+                    if m.name == member {
                         let range = word_at(&text, offset)
                             .map(|(_, (lo, hi))| line_idx.span_to_range(&text, lo, hi));
                         return Some(build_fcu_only_hover_json(m, range));
@@ -2416,6 +2443,7 @@ impl WorkspaceAnalyzer {
         }
 
         let sym = target_sym?;
+        let fcu_sym = self.lookup_fcu_semantics_for_symbol(&snap, &sym);
         // For method calls `recv.method(arg0, ...)`, strip leading `self` / `*self` parameter!
         let is_method_call = callee_text.contains('.');
         let skip_self = usize::from(
@@ -2432,16 +2460,28 @@ impl WorkspaceAnalyzer {
             .map(|p| JsonValue::object([("label", JsonValue::from(p.label.as_str()))]))
             .collect();
 
+        let label = fcu_sym
+            .filter(|f| !f.signature.is_empty())
+            .map(|f| f.signature.as_str())
+            .unwrap_or(sym.detail.as_str());
         let mut sig_obj = vec![
-            ("label", JsonValue::from(sym.detail.as_str())),
+            ("label", JsonValue::from(label)),
             ("parameters", JsonValue::Array(visible_params)),
         ];
+        let mut doc_md = String::new();
         if let Some(ref doc) = sym.doc {
+            doc_md.push_str(doc);
+        }
+        if let Some(fcu) = fcu_sym {
+            append_fcu_metadata_md(&mut doc_md, fcu);
+        }
+        let doc_trimmed = doc_md.trim();
+        if !doc_trimmed.is_empty() {
             sig_obj.push((
                 "documentation",
                 JsonValue::object([
                     ("kind", JsonValue::from("markdown")),
-                    ("value", JsonValue::from(doc.as_str())),
+                    ("value", JsonValue::from(doc_trimmed)),
                 ]),
             ));
         }
@@ -2629,6 +2669,400 @@ impl WorkspaceAnalyzer {
             return Ok(Vec::new());
         };
         format_text(&norm, &text)
+    }
+
+    /// LSP 3.17 `textDocument/typeDefinition`: jump from any variable, parameter,
+    /// field, or callable to the definition of its type.
+    pub fn type_definition(&mut self, file: &Path, pos: LspPosition) -> Vec<JsonValue> {
+        let norm = normalize_path(file);
+        let Some((text, line_idx)) = self.file_text(&norm) else {
+            return Vec::new();
+        };
+        let offset = line_idx.position_to_offset(&text, pos);
+        let snap = self.ensure_snapshot(&norm).clone();
+
+        let mut target_defs: Vec<DefId> = Vec::new();
+        if let Some(occ) = snap.index.occurrence_at(&norm, offset) {
+            if let Some(&ty_def) = snap.index.local_type_hints.get(&occ.target) {
+                target_defs.push(ty_def);
+            } else if let Some(ty_def) = snap.index.type_hint(occ.target) {
+                target_defs.push(ty_def);
+            } else if let Some(sym) = snap.index.symbol(occ.target) {
+                // Fallback to FCU-elaborated local type or declared type name in `sym.detail`.
+                let ty_str = self
+                    .lookup_fcu_inferred_local(&snap, sym)
+                    .map(str::to_owned)
+                    .or_else(|| extract_type_head_from_detail(&sym.detail));
+                if let Some(raw_ty) = ty_str {
+                    let head = extract_nominal_head(&raw_ty);
+                    if !head.is_empty() {
+                        target_defs.extend(snap.index.defs_named(head));
+                    }
+                }
+            }
+        } else if let Some((word, _)) = word_at(&text, offset) {
+            if let Some(ty_name) = lexical_local_types_before(&text, offset).get(&word) {
+                target_defs.extend(snap.index.defs_named(extract_nominal_head(ty_name)));
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for def_id in target_defs {
+            if let Some(sym) = snap.index.symbol(SymbolKey::Def(def_id))
+                && seen.insert((sym.file.clone(), sym.selection_span))
+                && let Some(loc) = self.symbol_location_json(sym)
+            {
+                out.push(loc);
+            }
+        }
+        out
+    }
+
+    /// LSP 3.17 `textDocument/implementation`: jump from a trait, nominal type,
+    /// or trait method to all implementing `impl` / `comptime impl` blocks or methods.
+    pub fn implementations(&mut self, file: &Path, pos: LspPosition) -> Vec<JsonValue> {
+        let norm = normalize_path(file);
+        let Some((text, line_idx)) = self.file_text(&norm) else {
+            return Vec::new();
+        };
+        let offset = line_idx.position_to_offset(&text, pos);
+        let snap = self.ensure_snapshot(&norm).clone();
+
+        let target_sym = snap
+            .index
+            .occurrence_at(&norm, offset)
+            .and_then(|occ| snap.index.symbol(occ.target))
+            .cloned()
+            .or_else(|| {
+                let (word, _) = word_at(&text, offset)?;
+                snap.index
+                    .defs_named(&word)
+                    .into_iter()
+                    .find_map(|d| snap.index.symbol(SymbolKey::Def(d)).cloned())
+            });
+        let Some(sym) = target_sym else {
+            return Vec::new();
+        };
+
+        let mut out: Vec<JsonValue> = Vec::new();
+        let mut seen: BTreeSet<(PathBuf, u32)> = BTreeSet::new();
+
+        let push_loc = |out: &mut Vec<JsonValue>,
+                        seen: &mut BTreeSet<(PathBuf, u32)>,
+                        loc_file: &Path,
+                        line: u32| {
+            let norm_loc = normalize_path(loc_file);
+            if seen.insert((norm_loc.clone(), line)) {
+                let range = LspRange::new(LspPosition::new(line, 0), LspPosition::new(line, 0));
+                out.push(JsonValue::object([
+                    ("uri", JsonValue::from(path_to_uri(&norm_loc))),
+                    ("range", range.to_json()),
+                ]));
+            }
+        };
+
+        // Case 1: Trait method -> jump to matching method in every `impl <Trait> for ...`!
+        let is_trait_method = sym.kind == crate::index::lsp_symbol_kind::METHOD
+            || sym.kind == crate::index::lsp_symbol_kind::FUNCTION;
+        if is_trait_method
+            && let Some(ref trait_container) = sym.container_name
+            && !trait_container.is_empty()
+        {
+            if let Some(ref fcu_sem) = snap.fcu_semantics
+                && let Some(impls) = fcu_sem.impl_locations_by_trait.get(trait_container)
+            {
+                for imp in impls {
+                    if let Some((_, mline)) = imp.methods.iter().find(|(mn, _)| mn == &sym.name) {
+                        push_loc(&mut out, &mut seen, &imp.file, *mline);
+                    } else {
+                        push_loc(&mut out, &mut seen, &imp.file, imp.line);
+                    }
+                }
+            }
+            for cand in snap.index.all_symbols() {
+                if is_impl_symbol_for_trait(cand, trait_container) {
+                    let mut matched_method = false;
+                    for &child_key in &cand.children {
+                        if let Some(child) = snap.index.symbol(child_key)
+                            && child.name == sym.name
+                            && let Some((ctext, clines)) = self.file_text(&child.file)
+                        {
+                            let line = clines
+                                .offset_to_position(&ctext, child.selection_span.0)
+                                .line;
+                            push_loc(&mut out, &mut seen, &child.file, line);
+                            matched_method = true;
+                        }
+                    }
+                    if !matched_method && let Some((ctext, clines)) = self.file_text(&cand.file) {
+                        let line = clines
+                            .offset_to_position(&ctext, cand.selection_span.0)
+                            .line;
+                        push_loc(&mut out, &mut seen, &cand.file, line);
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+
+        // Case 2: Trait or nominal type (`struct`, `enum`, `union`, `trait`).
+        if let Some(ref fcu_sem) = snap.fcu_semantics {
+            if let Some(impls) = fcu_sem.impl_locations_by_trait.get(&sym.name) {
+                for imp in impls {
+                    push_loc(&mut out, &mut seen, &imp.file, imp.line);
+                }
+            }
+            if let Some(impls) = fcu_sem.impl_locations_by_type.get(&sym.name) {
+                for imp in impls {
+                    push_loc(&mut out, &mut seen, &imp.file, imp.line);
+                }
+            }
+        }
+        for cand in snap.index.all_symbols() {
+            if is_impl_symbol_for_trait(cand, &sym.name) || is_impl_symbol_for_type(cand, &sym.name)
+            {
+                if let Some((ctext, clines)) = self.file_text(&cand.file) {
+                    let line = clines
+                        .offset_to_position(&ctext, cand.selection_span.0)
+                        .line;
+                    push_loc(&mut out, &mut seen, &cand.file, line);
+                }
+            }
+        }
+        out
+    }
+
+    /// LSP 3.17 `textDocument/inlayHint`: inferred type hints for unannotated `let`/`var`
+    /// bindings (prioritizing authoritative FCU types, falling back to HIR type hints).
+    pub fn inlay_hints(&mut self, file: &Path, range: Option<LspRange>) -> Vec<JsonValue> {
+        let norm = normalize_path(file);
+        let Some((text, line_idx)) = self.file_text(&norm) else {
+            return Vec::new();
+        };
+        let snap = self.ensure_snapshot(&norm).clone();
+        let mut hints = Vec::new();
+        let mut seen_positions: BTreeSet<(u32, u32)> = BTreeSet::new();
+
+        for sym in snap.index.symbols.values() {
+            if !matches!(sym.key, SymbolKey::Local { .. }) || sym.file != norm {
+                continue;
+            }
+            if sym.name.is_empty() || sym.name.starts_with('_') || sym.name == "self" {
+                continue;
+            }
+            let (lo, hi) = sym.selection_span;
+            if hi == 0 || hi > text.len() || lo >= hi {
+                continue;
+            }
+            // Only annotate `let` / `var` bindings (not function parameters) that lack explicit `: Type`.
+            let before = text[..lo].trim_end();
+            let is_let_or_var = before.ends_with("let") || before.ends_with("var");
+            if !is_let_or_var {
+                continue;
+            }
+            let after = text[hi..].trim_start();
+            if after.starts_with(':') {
+                continue;
+            }
+
+            let end_pos = line_idx.offset_to_position(&text, hi);
+            if let Some(r) = range {
+                if end_pos.line < r.start.line || end_pos.line > r.end.line {
+                    continue;
+                }
+            }
+
+            let inferred_ty = self
+                .lookup_fcu_inferred_local(&snap, sym)
+                .map(str::to_owned)
+                .or_else(|| {
+                    snap.index
+                        .local_type_hints
+                        .get(&sym.key)
+                        .and_then(|&d| snap.index.symbol(SymbolKey::Def(d)))
+                        .map(|s| s.name.clone())
+                });
+            let Some(ty_label) = inferred_ty else {
+                continue;
+            };
+            if ty_label.is_empty() || ty_label == "Any" || ty_label == "<error>" {
+                continue;
+            }
+            if !seen_positions.insert((end_pos.line, end_pos.character)) {
+                continue;
+            }
+            // LSP InlayHintKind: Type = 1, Parameter = 2
+            hints.push(JsonValue::object([
+                ("position", end_pos.to_json()),
+                ("label", JsonValue::from(format!(": {ty_label}"))),
+                ("kind", JsonValue::from(1u32)),
+                ("paddingLeft", JsonValue::Bool(false)),
+                ("paddingRight", JsonValue::Bool(false)),
+            ]));
+        }
+        hints
+    }
+
+    /// LSP 3.17 `textDocument/codeAction`: quick-fix auto-imports for unresolved names
+    /// and document formatting actions.
+    pub fn code_actions(
+        &mut self,
+        file: &Path,
+        range: LspRange,
+        context_diagnostics: &[JsonValue],
+        only_kinds: &[String],
+        format_enabled: bool,
+    ) -> Vec<JsonValue> {
+        let norm = normalize_path(file);
+        let Some((text, line_idx)) = self.file_text(&norm) else {
+            return Vec::new();
+        };
+        let snap = self.ensure_snapshot(&norm).clone();
+        let uri = path_to_uri(&norm);
+
+        let wants_quickfix = only_kinds.is_empty()
+            || only_kinds
+                .iter()
+                .any(|k| k == "quickfix" || k.starts_with("quickfix."));
+        let wants_source_fmt = only_kinds.is_empty()
+            || only_kinds
+                .iter()
+                .any(|k| k == "source" || k == "source.formatDocument");
+
+        let mut actions = Vec::new();
+
+        if wants_quickfix {
+            let mut missing_names: Vec<(String, Option<JsonValue>)> = Vec::new();
+            let mut seen_names: BTreeSet<String> = BTreeSet::new();
+
+            for d in context_diagnostics {
+                if let Some(msg) = d.get_str("message")
+                    && let Some(ident) = extract_unresolved_ident(msg)
+                    && seen_names.insert(ident.clone())
+                {
+                    missing_names.push((ident, Some(d.clone())));
+                }
+            }
+            if let Some(file_diags) = snap.diagnostics.get(&norm) {
+                for d in file_diags {
+                    if ranges_overlap(d.range, range)
+                        && let Some(ident) = extract_unresolved_ident(&d.message)
+                        && seen_names.insert(ident.clone())
+                    {
+                        missing_names.push((ident, Some(d.to_json())));
+                    }
+                }
+            }
+
+            let insert_pos = find_use_insert_position(&text);
+            let insert_range = LspRange::new(insert_pos, insert_pos);
+
+            for (ident, diag_json) in missing_names {
+                let mut candidates: Vec<String> = Vec::new();
+                for def_id in snap.index.defs_named(&ident) {
+                    if let Some(sym) = snap.index.symbol(SymbolKey::Def(def_id))
+                        && let Some(import_path) = build_import_path_for_symbol(sym)
+                        && !candidates.contains(&import_path)
+                    {
+                        candidates.push(import_path);
+                    }
+                }
+                if let Some(ref fcu_sem) = snap.fcu_semantics
+                    && let Some(list) = fcu_sem.symbols_by_name.get(&ident)
+                {
+                    for fcu_sym in list {
+                        if fcu_sym.qualified_name.contains('.')
+                            && !candidates.contains(&fcu_sym.qualified_name)
+                        {
+                            candidates.push(fcu_sym.qualified_name.clone());
+                        }
+                    }
+                }
+                candidates.sort();
+                for import_path in candidates.into_iter().take(5) {
+                    let edit = JsonValue::object([(
+                        "changes",
+                        JsonValue::object([(
+                            uri.as_str(),
+                            JsonValue::Array(vec![JsonValue::object([
+                                ("range", insert_range.to_json()),
+                                ("newText", JsonValue::from(format!("use {import_path};\n"))),
+                            ])]),
+                        )]),
+                    )]);
+                    let mut fields = vec![
+                        ("title", JsonValue::from(format!("Import `{import_path}`"))),
+                        ("kind", JsonValue::from("quickfix")),
+                        ("edit", edit),
+                    ];
+                    if let Some(ref dj) = diag_json {
+                        fields.push(("diagnostics", JsonValue::Array(vec![dj.clone()])));
+                    }
+                    actions.push(JsonValue::object(fields));
+                }
+            }
+        }
+
+        if wants_source_fmt && format_enabled {
+            if let Ok(edits) = format_text(&norm, &text)
+                && !edits.is_empty()
+            {
+                let edit = JsonValue::object([(
+                    "changes",
+                    JsonValue::object([(uri.as_str(), JsonValue::Array(edits))]),
+                )]);
+                actions.push(JsonValue::object([
+                    ("title", JsonValue::from("Format Flurry document")),
+                    ("kind", JsonValue::from("source.formatDocument")),
+                    ("edit", edit),
+                ]));
+            }
+        }
+
+        let _ = line_idx;
+        actions
+    }
+
+    /// LSP 3.17 `textDocument/selectionRange`.
+    pub fn selection_ranges(&self, file: &Path, positions: &[LspPosition]) -> Vec<JsonValue> {
+        let Some((text, _)) = self.file_text(file) else {
+            return Vec::new();
+        };
+        selection_ranges_for_text(&text, positions)
+    }
+
+    /// LSP 3.17 `textDocument/diagnostic` (pull diagnostics).
+    pub fn pull_diagnostics(&mut self, file: &Path) -> JsonValue {
+        let norm = normalize_path(file);
+        let snap = self.ensure_snapshot(&norm).clone();
+        let raw = snap
+            .diagnostics
+            .get(&norm)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let filtered = self.filter_diagnostics(raw);
+        let items: Vec<JsonValue> = filtered.iter().map(LspDiagnostic::to_json).collect();
+        JsonValue::object([
+            ("kind", JsonValue::from("full")),
+            ("items", JsonValue::Array(items)),
+        ])
+    }
+
+    fn lookup_fcu_inferred_local<'a>(
+        &self,
+        snap: &'a PackageSnapshot,
+        sym: &SymbolInfo,
+    ) -> Option<&'a str> {
+        let fcu_sem = snap.fcu_semantics.as_ref()?;
+        let (ftext, flines) = self.file_text(&sym.file)?;
+        let line = flines.offset_to_position(&ftext, sym.selection_span.0).line;
+        fcu_sem
+            .inferred_locals
+            .get(&(sym.file.clone(), line, sym.name.clone()))
+            .map(String::as_str)
     }
 
     fn symbol_location_json(&self, sym: &SymbolInfo) -> Option<JsonValue> {
@@ -3309,3 +3743,285 @@ pub const FLURRY_KEYWORDS: &[&str] = &[
     "where",
     "while",
 ];
+
+fn extract_nominal_head(ty: &str) -> &str {
+    let mut s = ty.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('*') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix('?') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("lift ") {
+            s = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    let before_generic = s.split('<').next().unwrap_or(s).trim();
+    before_generic
+        .rsplit('.')
+        .next()
+        .unwrap_or(before_generic)
+        .trim()
+}
+
+fn extract_type_head_from_detail(detail: &str) -> Option<String> {
+    if let Some((_, ret)) = detail.rsplit_once("->") {
+        let r = ret.trim();
+        if !r.is_empty() {
+            return Some(r.to_owned());
+        }
+    }
+    if let Some((_, ty)) = detail.split_once(':') {
+        let t = ty.trim();
+        if !t.is_empty() {
+            return Some(t.to_owned());
+        }
+    }
+    None
+}
+
+fn is_impl_symbol_for_trait(sym: &SymbolInfo, trait_name: &str) -> bool {
+    let text = if !sym.detail.is_empty() {
+        sym.detail.as_str()
+    } else {
+        sym.name.as_str()
+    };
+    let Some(after_impl) = text
+        .strip_prefix("comptime impl ")
+        .or_else(|| text.strip_prefix("impl "))
+    else {
+        return false;
+    };
+    let Some((lhs, _)) = after_impl.split_once(" for ") else {
+        return false;
+    };
+    extract_nominal_head(lhs) == trait_name
+}
+
+fn is_impl_symbol_for_type(sym: &SymbolInfo, type_name: &str) -> bool {
+    let text = if !sym.detail.is_empty() {
+        sym.detail.as_str()
+    } else {
+        sym.name.as_str()
+    };
+    let Some(after_impl) = text
+        .strip_prefix("comptime impl ")
+        .or_else(|| text.strip_prefix("impl "))
+    else {
+        return false;
+    };
+    let subject = match after_impl.split_once(" for ") {
+        Some((_, rhs)) => rhs,
+        None => after_impl,
+    };
+    let before_where = subject.split(" where ").next().unwrap_or(subject).trim();
+    extract_nominal_head(before_where) == type_name
+}
+
+fn ranges_overlap(a: LspRange, b: LspRange) -> bool {
+    let before = a.end.line < b.start.line
+        || (a.end.line == b.start.line && a.end.character < b.start.character);
+    let after = b.end.line < a.start.line
+        || (b.end.line == a.start.line && b.end.character < a.start.character);
+    !before && !after
+}
+
+fn extract_unresolved_ident(message: &str) -> Option<String> {
+    let lower = message.to_ascii_lowercase();
+    let is_unresolved = lower.contains("unresolved")
+        || lower.contains("undefined")
+        || lower.contains("cannot find")
+        || lower.contains("not found")
+        || lower.contains("unknown type")
+        || lower.contains("unknown identifier")
+        || lower.contains("unknown name");
+    if !is_unresolved {
+        return None;
+    }
+    // Extract the first backtick-quoted or single-quoted identifier.
+    for quote in ['`', '\''] {
+        if let Some(start) = message.find(quote) {
+            let rest = &message[start + 1..];
+            if let Some(end) = rest.find(quote) {
+                let candidate = rest[..end].trim();
+                let tail = candidate.rsplit('.').next().unwrap_or(candidate);
+                if is_valid_flurry_ident(tail) {
+                    return Some(tail.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_use_insert_position(text: &str) -> LspPosition {
+    let mut insert_line: u32 = 0;
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") {
+            insert_line = (idx + 1) as u32;
+        } else if !trimmed.is_empty() && !trimmed.starts_with("--") && insert_line == 0 {
+            break;
+        }
+    }
+    LspPosition::new(insert_line, 0)
+}
+
+fn build_import_path_for_symbol(sym: &SymbolInfo) -> Option<String> {
+    if sym.name.is_empty()
+        || sym.name.starts_with("impl ")
+        || sym.name.starts_with("derive ")
+        || sym.name.starts_with("test")
+    {
+        return None;
+    }
+    if let Some(ref container) = sym.container_name
+        && !container.is_empty()
+    {
+        return Some(format!("{container}.{}", sym.name));
+    }
+    None
+}
+
+/// Pure-text nested selection range computation for `textDocument/selectionRange`
+/// (safe to run directly on the LSP reader fast-path thread without blocking on HIR).
+pub fn selection_ranges_for_text(text: &str, positions: &[LspPosition]) -> Vec<JsonValue> {
+    let line_idx = LineIndex::new(text);
+    // Precompute balanced delimiter pairs `(open_offset, close_offset_exclusive)`.
+    let bytes = text.as_bytes();
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut in_line_comment = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => stack.push((b, i)),
+            b')' | b']' | b'}' => {
+                let want = match b {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                if let Some((open, open_pos)) = stack.pop()
+                    && open == want
+                {
+                    pairs.push((open_pos, i + 1));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let doc_span = (0usize, text.len());
+    positions
+        .iter()
+        .map(|&pos| {
+            let offset = line_idx.position_to_offset(text, pos);
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+
+            if let Some((_, (wlo, whi))) = word_at(text, offset) {
+                spans.push((wlo, whi));
+            }
+
+            // Enclosing trimmed line content and full line.
+            let line_start = text[..offset].rfind('\n').map(|p| p + 1).unwrap_or(0);
+            let line_end = text[offset..]
+                .find('\n')
+                .map(|p| offset + p)
+                .unwrap_or(text.len());
+            let trimmed_start = line_start
+                + text[line_start..line_end]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_whitespace())
+                    .count();
+            let trimmed_end = line_end
+                - text[trimmed_start..line_end]
+                    .bytes()
+                    .rev()
+                    .take_while(|b| b.is_ascii_whitespace())
+                    .count();
+            if trimmed_start < trimmed_end {
+                spans.push((trimmed_start, trimmed_end));
+            }
+            if line_start < line_end {
+                spans.push((line_start, line_end));
+            }
+
+            // Enclosing balanced delimiter pairs from innermost to outermost.
+            let mut enclosing: Vec<(usize, usize)> = pairs
+                .iter()
+                .copied()
+                .filter(|&(lo, hi)| lo <= offset && offset <= hi)
+                .collect();
+            enclosing.sort_by_key(|&(lo, hi)| hi.saturating_sub(lo));
+            for (lo, hi) in enclosing {
+                if lo + 1 < hi - 1 {
+                    spans.push((lo + 1, hi - 1));
+                }
+                spans.push((lo, hi));
+            }
+            spans.push(doc_span);
+
+            // Keep strictly nested, deduplicated ranges from innermost to outermost.
+            let mut chain: Vec<(usize, usize)> = Vec::new();
+            for sp in spans {
+                if let Some(&prev) = chain.last() {
+                    if sp == prev {
+                        continue;
+                    }
+                    if sp.0 > prev.0 || sp.1 < prev.1 {
+                        continue;
+                    }
+                }
+                chain.push(sp);
+            }
+            if chain.is_empty() {
+                chain.push((offset, offset));
+            }
+
+            // Fold outermost -> innermost into LSP SelectionRange linked list.
+            let mut acc: Option<JsonValue> = None;
+            for (lo, hi) in chain.into_iter().rev() {
+                let r = line_idx.span_to_range(text, lo, hi).to_json();
+                let mut fields = vec![("range", r)];
+                if let Some(parent) = acc {
+                    fields.push(("parent", parent));
+                }
+                acc = Some(JsonValue::object(fields));
+            }
+            acc.unwrap_or_else(|| JsonValue::object([("range", LspRange::new(pos, pos).to_json())]))
+        })
+        .collect()
+}
