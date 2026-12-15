@@ -597,20 +597,21 @@ fn classify_leaves_aggregate(
                 };
             }
 
-            // AAPCS64 §5.4.2 B.4 / C.11: Non-HFA composite <= 16 bytes (including packed/unaligned)
-            // passes/returns in 1 or 2 GP integer registers (`x0`, `x1`).
-            let mut parts: SmallVec<[PhysicalLlvmType; 2]> = SmallVec::new();
-            if total_size <= 8 {
-                let bits = (total_size.next_power_of_two().min(8) * 8) as u32;
-                parts.push(PhysicalLlvmType::Int(bits));
+            // AAPCS64 C.11–C.14: keep both words in one LLVM operand.
+            // Splitting them permits x7 and the stack to share an argument.
+            // i128 also conveys the even-register constraint for 16-byte alignment.
+            let carrier = if total_size <= 8 {
+                PhysicalLlvmType::Int((total_size.next_power_of_two() * 8) as u32)
+            } else if total_align >= 16 {
+                PhysicalLlvmType::Int(128)
             } else {
-                parts.push(PhysicalLlvmType::Int(64));
-                let rem = total_size - 8;
-                let hi_bits = (rem.next_power_of_two().min(8) * 8) as u32;
-                parts.push(PhysicalLlvmType::Int(hi_bits));
-            }
+                PhysicalLlvmType::Array {
+                    elem: Box::new(PhysicalLlvmType::Int(64)),
+                    len: 2,
+                }
+            };
             CAbiClass::Coerced {
-                parts,
+                parts: smallvec![carrier],
                 size: total_size,
                 align: total_align.max(1),
             }
@@ -808,7 +809,7 @@ fn coerced_parts_reg_cost(parts: &[PhysicalLlvmType], target: CAbiTarget) -> (us
 }
 
 /// Apply stateful target register-budget spilling across a full C ABI parameter list
-/// (Issue 0168: System V AMD64 §3.2.3 & AAPCS64 §5.4.2 all-or-nothing aggregate spilling).
+/// SysV splits aggregates into scalar operands and needs explicit spill decisions.
 pub fn classify_physical_signature(
     target: CAbiTarget,
     ret_class: CAbiClass,
@@ -859,70 +860,11 @@ pub fn classify_physical_signature(
                 }
             }
         }
-        CAbiTarget::Aapcs64 => {
-            // AAPCS64: `x0..x7` (8 GP regs; `sret` uses `x8`), `v0..v7` (8 FP/SIMD regs).
-            let mut gp_rem: usize = 8;
-            let mut fp_rem: usize = 8;
-            for (phys, base_cls) in param_inputs {
-                match base_cls {
-                    CAbiClass::Direct => {
-                        let (need_gp, need_fp) = phys_scalar_reg_cost(phys, target);
-                        if need_gp == 2 {
-                            // 16-byte aligned scalar (`i128`/`u128`): round NGRN up to even.
-                            if (8 - gp_rem) % 2 == 1 {
-                                gp_rem = gp_rem.saturating_sub(1);
-                            }
-                            if gp_rem >= 2 {
-                                gp_rem -= 2;
-                            } else {
-                                gp_rem = 0;
-                            }
-                        } else if need_gp > 0 {
-                            gp_rem = gp_rem.saturating_sub(need_gp);
-                        }
-                        if need_fp > 0 {
-                            if need_fp <= fp_rem {
-                                fp_rem -= need_fp;
-                            } else {
-                                fp_rem = 0;
-                            }
-                        }
-                        out.push(CAbiClass::Direct);
-                    }
-                    CAbiClass::Coerced { parts, size, align } => {
-                        let (need_gp, need_fp) = coerced_parts_reg_cost(parts, target);
-                        if need_fp > 0 {
-                            if need_fp <= fp_rem {
-                                fp_rem -= need_fp;
-                            } else {
-                                fp_rem = 0;
-                            }
-                            // HFA is a single `[N x F]` LLVM parameter, handled atomically by AArch64.
-                            out.push(base_cls.clone());
-                        } else if need_gp <= gp_rem {
-                            gp_rem -= need_gp;
-                            out.push(base_cls.clone());
-                        } else {
-                            // AAPCS64 §5.4.2 C.12/C.14: non-HFA composite doesn't fit in remaining
-                            // GP regs -> set NGRN=8 (`gp_rem = 0`) and pass whole composite on stack.
-                            gp_rem = 0;
-                            out.push(CAbiClass::Indirect {
-                                size: *size,
-                                align: *align,
-                                byval: true,
-                            });
-                        }
-                    }
-                    CAbiClass::Indirect { byval, .. } => {
-                        if !byval {
-                            gp_rem = gp_rem.saturating_sub(1);
-                        }
-                        out.push(base_cls.clone());
-                    }
-                }
-            }
-        }
-        CAbiTarget::Win64 | CAbiTarget::Generic32 => {
+        // AAPCS64 carriers are single operands, including HFAs. LLVM
+        // allocates or spills each one atomically and advances the correct
+        // register bank. A byval rewrite would leave x7 available after a
+        // two-word argument failed to fit in the last GP register.
+        CAbiTarget::Aapcs64 | CAbiTarget::Win64 | CAbiTarget::Generic32 => {
             for (_, base_cls) in param_inputs {
                 out.push(base_cls.clone());
             }
@@ -1192,7 +1134,7 @@ mod tests {
 
         // 4. 16-byte integer pair { i64, i64 }:
         //    - SysV AMD64: Coerced([Int(64), Int(64)])
-        //    - AAPCS64: Coerced([Int(64), Int(64)])
+        //    - AAPCS64: one [2 x i64] operand
         //    - Win64: Indirect (byval=false) because > 8B
         let pair_i64 = PhysicalLlvmType::Struct {
             fields: vec![PhysicalLlvmType::Int(64), PhysicalLlvmType::Int(64)],
@@ -1209,7 +1151,10 @@ mod tests {
         assert_eq!(
             classify_physical_aggregate(&pair_i64, CAbiTarget::Aapcs64, false),
             CAbiClass::Coerced {
-                parts: smallvec![PhysicalLlvmType::Int(64), PhysicalLlvmType::Int(64)],
+                parts: smallvec![PhysicalLlvmType::Array {
+                    elem: Box::new(PhysicalLlvmType::Int(64)),
+                    len: 2
+                }],
                 size: 16,
                 align: 8,
             }
@@ -1225,7 +1170,7 @@ mod tests {
 
         // 5. Packed 9-byte struct { i8, i64 }:
         //    - SysV AMD64: Indirect (byval=true) because unaligned field!
-        //    - AAPCS64: Coerced([Int(64), Int(8)]) in GP regs (<= 16B even when packed!)
+        //    - AAPCS64: one [2 x i64] operand even when packed
         //    - Win64: Indirect (byval=false) because > 8B
         let packed_9 = PhysicalLlvmType::Struct {
             fields: vec![PhysicalLlvmType::Int(8), PhysicalLlvmType::Int(64)],
@@ -1242,7 +1187,10 @@ mod tests {
         assert_eq!(
             classify_physical_aggregate(&packed_9, CAbiTarget::Aapcs64, false),
             CAbiClass::Coerced {
-                parts: smallvec![PhysicalLlvmType::Int(64), PhysicalLlvmType::Int(8)],
+                parts: smallvec![PhysicalLlvmType::Array {
+                    elem: Box::new(PhysicalLlvmType::Int(64)),
+                    len: 2
+                }],
                 size: 9,
                 align: 1,
             }
@@ -1622,29 +1570,36 @@ mod tests {
             }
         );
 
-        // 5. AAPCS64 GP exhaustion: 7 GP regs used -> 2-GP `{ i64, i64 }` spills all-or-nothing.
-        let aapcs_two_i64 = classify_physical_aggregate(&two_i64, CAbiTarget::Aapcs64, false);
-        let (_, aapcs_params) = classify_physical_signature(
-            CAbiTarget::Aapcs64,
-            CAbiClass::Direct,
-            &[
-                (i64_ty.clone(), CAbiClass::Direct),
-                (i64_ty.clone(), CAbiClass::Direct),
-                (i64_ty.clone(), CAbiClass::Direct),
-                (i64_ty.clone(), CAbiClass::Direct),
-                (i64_ty.clone(), CAbiClass::Direct),
-                (i64_ty.clone(), CAbiClass::Direct),
-                (i64_ty.clone(), CAbiClass::Direct),
-                (two_i64.clone(), aapcs_two_i64),
-            ],
-        );
-        assert_eq!(
-            aapcs_params[7],
-            CAbiClass::Indirect {
-                size: 16,
-                align: 8,
-                byval: true,
+        // 5. The same indivisible operand must reach LLVM before, at
+        // and beyond the register boundary, including a following scalar.
+        let aapcs = CAbiTarget::Aapcs64;
+        for (aggregate, carrier) in [
+            (
+                two_i64,
+                PhysicalLlvmType::Array {
+                    elem: Box::new(i64_ty.clone()),
+                    len: 2,
+                },
+            ),
+            (
+                PhysicalLlvmType::Struct {
+                    fields: vec![PhysicalLlvmType::Int(128)],
+                    packed: false,
+                },
+                PhysicalLlvmType::Int(128),
+            ),
+        ] {
+            let class = classify_physical_aggregate(&aggregate, aapcs, false);
+            assert_eq!(class.coerced_ret_type(), Some(carrier));
+            for preceding in 5..=8 {
+                let mut params = vec![(i64_ty.clone(), CAbiClass::Direct); preceding];
+                params.push((aggregate.clone(), class.clone()));
+                params.push((i64_ty.clone(), CAbiClass::Direct));
+                let (_, classified) =
+                    classify_physical_signature(aapcs, CAbiClass::Direct, &params);
+                assert_eq!(classified[preceding], class);
+                assert_eq!(classified[preceding + 1], CAbiClass::Direct);
             }
-        );
+        }
     }
 }
