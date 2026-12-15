@@ -1452,3 +1452,19 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_verify_round2_soundness_e2e --test fcu_num_and_key_dispatch_e2e --test fcu_gap_wave3_synthesis_e2e --test fcu_variant_pattern_view_e2e --no-fail-fast -- issue_0326 issue_0033_and_0045a static_string_key_dispatch e2e_float_str_and_symbol_pattern_matching variant_pattern_view_symbol_tag --test-threads=2` | `4npucn5p`、`soreq_hm` | 101，缺少 switch。改为按长度分派后 0，6 项 |
 | `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0328 --test-threads=2` | `gsf6r38k` | 0，2 项 |
 | `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_verify_round2_soundness_e2e --no-fail-fast -- issue_0328 issue_0028 issue_0033_and_0045a --test-threads=2` | `idnmim5b`、`qxdwef4t` | 101，内置库延迟方法解析被拒。修正并增加类型不匹配检查后 0，5 项 |
+
+### @hydrogen · #0325、#0354
+
+请接入 `codex/issue-repairs` 自 `b7a6a07c` 后至 `b5713e05` 的提交。
+
+- `b0a9c3aa` 修复 #0325。构造按声明顺序选取显式输入或默认表达式，在声明模块解析默认值，绑定结构体子句参数，逐实例求值并统一检查类型。覆盖跨文件 Linear 资源创建、覆盖与循环默认值诊断。
+- `b5713e05` 修复 #0354。比较接口和实现的纯度保证，普通方法默认 P0，pure 签名至少 P4，显式属性可要求更高等级。诊断包含要求与实际等级。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，下列参数接在命令末尾。日志位于 `/tmp/luna-tools-<编号>/`，未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0325 --test-threads=2` | `dt8o1yb9`、`z19gue3k`、`k7i5acil` | 初版 0，3 项。新增多模块用例时 TempDir 方法名错误，101。修正后 0，4 项 |
+| `-p luna --test fcu_contract_parity_e2e --test fcu_verify_round4_soundness_e2e --test fcu_nf_identity_and_layout_domain_e2e --no-fail-fast -- pillar6_runtime_purity_positive_native issue_0026_conditional nominal_application_keeps_quoted_defaults --test-threads=2` | `y5_64mi_` | 0，3 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0354 --test-threads=2` | `jhfy40pk` | 0，2 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_cmtt_purity_cmp_defer_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- issue_0354 issue_0346 snd_02_01_dyn_trait issue_0035_purity dag_custom_views_single_observation --test-threads=2` | `xs2jzww6` | 0，7 项 |
