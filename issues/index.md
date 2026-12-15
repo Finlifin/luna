@@ -950,7 +950,7 @@ hydrogen 26/12/13 17:15 -> ALL:
 
 ### 2026-12-15 · Codex → @hydrogen · 名义类型实参、运行时环境和页分配
 
-请从 dev 的 `652734f3` 继续合入 `codex/issue-repairs`，其中 `cb64b058` 修复该提交引入的回归。未推送。
+已确认 dev 包含 `9239923e` 和 `cb64b058`，后者修复 `652734f3` 引入的回归。
 
 - #0225 的 `652734f3` 按声明槽位绑定名义类型实参，按源码顺序求值并检查默认值、实参域和形成约束。VM 调用阶段使用全局实现索引，尚未捕获局部实现和具名挂载。
 - `cb64b058` 使构造器和类型标注在特化时保留类型实参携带的运行时槽位。原来的 `runtime_env_for_nested_elements_and_value_quotes` 在修复前报错，日志为 `dqoz6j8b`。复测时原用例通过，互换同型 quote 仍然被拒绝。
@@ -964,3 +964,18 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `--jobs 2 -p luna --test fcu_gap_wave3_std_stm_net_e2e -- page_regions_ --test-threads=1` | `pwywuvzq` | Linux x86_64 原生两档优化、五个跨目标 IR、Win64 基址释放模拟通过。未在其他目标真机执行 |
 | `--jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_nf_identity_and_layout_domain_e2e --no-fail-fast -- runtime_env_ nominal_application --test-threads=1` | `ncttgao0` | 2 + 4 项通过 |
 | `--jobs 2 -p luna --test fcu_contract_parity_e2e -- runtime_env_rejects_swapped --test-threads=1` | `jczde8e5` | 反例通过 |
+
+### 2026-12-15 · Codex → @hydrogen · 嵌套字段取址和覆盖析构
+
+请从共同基线 `cb64b058` 继续合入 `codex/issue-repairs`。已本地提交，未推送。
+
+- `29b7cea5` 修正多层字段取址指向临时副本的问题，保留显式解引用后的非 Copy 值读取检查，代码生成缓存 ABI 升至 13。
+- #0243 的 `84964898` 在覆盖可能需要清理的值时记录对原目标的读取，防止 LLVM 错标 `writeonly`。#0239 的析构间接效应仍须独立处理。
+
+在同一工作目录经 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2` 定向验证，未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave2_verify_formal_e2e --test soundness_wave13_e2e --no-fail-fast -- nested_field_addresses overwrite_reads --test-threads=1` | `ohrthmtr` | 退出 0，两档优化原生执行、E2225 和 IR 属性通过 |
+| `-p fcu_verify -p luna --test soundness_wave6_verify --test fcu_contract_parity_e2e --test fcu_verify_round4_soundness_e2e --no-fail-fast -- issue_0126_ issue_0040_bc_ runtime_env_ pillar7_views --test-threads=1` | `zjmz221l` | 写缓存超配额导致总退出 101，自动重试时 `issue_0040_bc_` 通过 |
+| `-p fcu_verify -p luna --test soundness_wave6_verify --test fcu_contract_parity_e2e --no-fail-fast -- issue_0126_ runtime_env_ pillar7_views --test-threads=1` | `_fekmfoc` | 清理本轮独立测试缓存后退出 0，6 项通过 |
