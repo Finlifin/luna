@@ -91,6 +91,20 @@ const CompilerNewtypeRepresentation: comptime fn(Type) -> Type = .newtype_repres
 const CompilerBuildNewtype: comptime fn(Symbol, Type) -> Type = .build_newtype'builtin;
 const CompilerBuildStruct: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type =
     .build_struct'builtin;
+const CompilerBuildUnion: comptime fn(Symbol, List<Symbol>, List<Type>, bool) -> Type =
+    .build_union'builtin;
+const CompilerBuildTrait: comptime fn(Symbol, bool, List<Type>, Any, Any) -> Type =
+    .build_trait'builtin;
+const compiler_build_function: comptime fn(Any) -> ?List<Symbol> = .build_function'builtin;
+const compiler_build_type_alias: comptime fn(Symbol, Type, bool) -> ?List<Symbol> =
+    .build_type_alias'builtin;
+const compiler_build_module: comptime fn(
+    Symbol,
+    bool,
+    List<List<Symbol>>,
+    List<List<Symbol>>,
+) -> ?List<Symbol> =
+    .build_module'builtin;
 const compiler_link_library: comptime fn(str) -> void = .link_library'builtin;
 const compiler_symbol_to_str: comptime fn(Symbol) -> str = .symbol_to_str'builtin;
 const compiler_str_to_symbol: comptime fn(str) -> Symbol = .str_to_symbol'builtin;
@@ -217,6 +231,28 @@ pub comptime fn BuildStruct(name: Symbol, fields: List<Symbol>, types: List<Type
 
 pub const BuildStructWithLayout: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type =
     CompilerBuildStruct;
+
+pub const BuildUnion: comptime fn(Symbol, List<Symbol>, List<Type>, bool) -> Type =
+    CompilerBuildUnion;
+
+pub const BuildTrait: comptime fn(Symbol, bool, List<Type>, Any, Any) -> Type =
+    CompilerBuildTrait;
+
+-- null indicates a duplicate/conflicting or invalid standalone function draft.
+pub const TryBuildFunction: comptime fn(Any) -> ?List<Symbol> = compiler_build_function;
+
+-- null indicates a duplicate/conflicting type alias draft.
+pub const TryBuildTypeAlias: comptime fn(Symbol, Type, bool) -> ?List<Symbol> =
+    compiler_build_type_alias;
+
+-- null indicates a duplicate/conflicting module draft.
+pub const TryBuildModule: comptime fn(
+    Symbol,
+    bool,
+    List<List<Symbol>>,
+    List<List<Symbol>>,
+) -> ?List<Symbol> =
+    compiler_build_module;
 
 -- null indicates that the target is owned by another package.
 pub const TryBuildImpl: comptime fn(Type, Any) -> ?bool = compiler_build_impl;
@@ -491,6 +527,79 @@ where
     In: Type,
 {
     .meta_runtime_invoke_fn'builtin(target_fn, input, max_fuel, In, Out)
+}
+
+pub comptime fn runtime_invoke_pipeline(
+    target_fn: F,
+    handle_id: usize,
+    max_fuel: Integer,
+) -> builtin.Tuple<i32, isize, str, str>
+where
+    F: Type,
+{
+    .meta_runtime_invoke_pipeline'builtin(target_fn, handle_id, max_fuel)
+}
+
+pub comptime fn runtime_invoke_pipeline_tool(
+    handle_id: usize,
+    program: str,
+    args: List<str>,
+    allow_process: bool,
+    allow_env: bool,
+    max_output_bytes: Integer,
+    timeout_ms: Integer,
+) -> builtin.Tuple<i32, isize, str, str>
+{
+    .meta_runtime_invoke_pipeline_tool'builtin(
+        handle_id,
+        program,
+        args,
+        allow_process,
+        allow_env,
+        max_output_bytes,
+        timeout_ms,
+    )
+}
+
+pub pure comptime fn iir_verify_handle(handle_id: usize) -> bool {
+    .iir_verify_handle'builtin(handle_id)
+}
+
+pub pure comptime fn iir_func_symbol(handle_id: usize) -> ?str {
+    .iir_func_symbol'builtin(handle_id)
+}
+
+pub pure comptime fn iir_func_param_names(handle_id: usize) -> ?List<str> {
+    .iir_func_param_names'builtin(handle_id)
+}
+
+pub pure comptime fn iir_func_param_types(handle_id: usize) -> ?List<str> {
+    .iir_func_param_types'builtin(handle_id)
+}
+
+pub pure comptime fn iir_func_return_type(handle_id: usize) -> ?str {
+    .iir_func_return_type'builtin(handle_id)
+}
+
+pub pure comptime fn iir_func_op_count(handle_id: usize) -> ?usize {
+    .iir_func_op_count'builtin(handle_id)
+}
+
+pub pure comptime fn iir_func_block_count(handle_id: usize) -> ?usize {
+    .iir_func_block_count'builtin(handle_id)
+}
+
+pub pure comptime fn iir_func_body_sexpr(handle_id: usize) -> ?str {
+    .iir_func_body_sexpr'builtin(handle_id)
+}
+
+pub comptime fn iir_emit_artifact(
+    handle_id: usize,
+    kind: str,
+    name: str,
+    content: str,
+) -> bool {
+    .iir_emit_artifact'builtin(handle_id, kind, name, content)
 }
 
 pub pure comptime fn comptime_construct_struct(comptime S: Type, fields: F) -> S

@@ -193,19 +193,83 @@ where
     decode_flat(Out, out_bytes)
 }
 
-{- Validate a frozen IIR function handle and its verified `IIR.AccessToken` before handing off
-   to the host pipeline execution bridge. Rejects unfrozen IR or mismatched tokens with a
-   structured `HostInvokeErr`, and reports `Unavailable` while the host JIT bridge is unwired. -}
-pub comptime fn invoke(ir: IIR.Func, access: IIR.AccessToken) -> !HostInvokeErr HostOutput {
-    if not ir.is_frozen() {
+{- Invoke a Flurry runtime backend function with a compiler-issued verified `IIR.AccessToken`
+   across the Proposal 0002 Tier-1 deterministic fuel-bounded sandbox and SHA-256 Early Cutoff cache.
+   The target function accepts either `str` (the frozen IIR S-expr) or `meta.compilation.IIR.FuncSnapshot`
+   and returns `str`, `void`, or `HostOutput`. -}
+pub comptime fn invoke(
+    target_fn: F,
+    access: IIR.AccessToken,
+    .max_fuel: Integer = 1000000,
+) -> !HostInvokeErr HostOutput
+where
+    F: Type,
+{
+    if not access.is_verified() or not bindings.iir_verify_handle(access.func_id()) {
+        return error HostInvokeErr.PermissionDenied;
+    }
+    let (status, exit_code, stdout, stderr) =
+        bindings.runtime_invoke_pipeline(target_fn, access.func_id(), max_fuel);
+    if status == 0i32 {
+        return HostOutput.new(exit_code, stdout, stderr);
+    }
+    if status == 1i32 {
+        return error HostInvokeErr.PermissionDenied;
+    }
+    if status == 2i32 {
         return error HostInvokeErr.InvalidArtifact;
     }
-    if not access.is_verified() or access.func_id() != ir.id() or access.func_name() != ir.name() {
-        return error HostInvokeErr.Diagnostic(
-            Diagnostic.err("meta.runtime.invoke requires a verified IIR.AccessToken matching the target IIR.Func"),
-        );
+    if status == 5i32 {
+        return error HostInvokeErr.TimeoutExceeded;
     }
-    error HostInvokeErr.Unavailable
+    error HostInvokeErr.Diagnostic(Diagnostic.err(stderr))
+}
+
+{- Invoke an external host compilation tool for a verified `IIR.AccessToken` under an explicit
+   default-deny `HostInvocationPolicy`. Delivers the frozen function IIR S-expr on stdin. -}
+pub comptime fn invoke_pipeline_tool(
+    access: IIR.AccessToken,
+    program: str,
+    args: List<str>,
+    policy: HostInvocationPolicy,
+) -> !HostInvokeErr HostOutput {
+    if not access.is_verified() or not bindings.iir_verify_handle(access.func_id()) {
+        return error HostInvokeErr.PermissionDenied;
+    }
+    if not policy.permits(HostCapability.process) {
+        return error HostInvokeErr.CapabilityDenied;
+    }
+    if program == "" {
+        return error HostInvokeErr.InvalidArtifact;
+    }
+    let (status, exit_code, stdout, stderr) = bindings.runtime_invoke_pipeline_tool(
+        access.func_id(),
+        program,
+        args,
+        policy.permits(HostCapability.process),
+        policy.permits(HostCapability.environment),
+        policy.max_output_bytes(),
+        policy.timeout_ms(),
+    );
+    if status == 0i32 {
+        return HostOutput.new(exit_code, stdout, stderr);
+    }
+    if status == 1i32 {
+        return error HostInvokeErr.CapabilityDenied;
+    }
+    if status == 2i32 {
+        return error HostInvokeErr.InvalidArtifact;
+    }
+    if status == 3i32 {
+        return error HostInvokeErr.ProcessSpawnFailed;
+    }
+    if status == 4i32 {
+        return error HostInvokeErr.OutputTooLarge;
+    }
+    if status == 5i32 {
+        return error HostInvokeErr.TimeoutExceeded;
+    }
+    error HostInvokeErr.IoError
 }
 
 {- Invoke an external host command under an explicit default-deny `HostInvocationPolicy`

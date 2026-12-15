@@ -331,8 +331,10 @@ impl FunctionBuilder {
 
     pub comptime fn publish(self) -> !BuildErr ItemHandle {
         self.validate()!;
-        -- Standalone item-level function publication hook is not yet wired;
-        -- attach `FunctionBuilder` methods to `ImplBuilder.add_method` to publish via `build_impl`.
-        error BuildErr.UnsupportedDeclaration
+        let path = bindings.TryBuildFunction(self) match {
+            p? => p,
+            null => return error BuildErr.AlreadyPublished,
+        };
+        ItemHandle.new(path, .visibility = self.visibility)
     }
 }

@@ -147,7 +147,6 @@ impl UnionBuilder {
 
     pub comptime fn Build(self) -> !BuildErr Type {
         self.validate()!;
-        -- Compiler `build_union` publication intrinsic is not yet wired in the VM.
-        error BuildErr.UnsupportedDeclaration
+        bindings.BuildUnion(self.name, self.field_names, self.field_types, self.is_c_abi)
     }
 }

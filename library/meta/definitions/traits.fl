@@ -193,7 +193,12 @@ impl TraitBuilder {
 
     pub comptime fn Build(self) -> !BuildErr Type {
         self.validate()!;
-        -- Compiler trait publication intrinsic is not yet wired in the VM.
-        error BuildErr.UnsupportedDeclaration
+        bindings.BuildTrait(
+            self.name,
+            self.is_pure_comptime,
+            self.supertraits,
+            self.assoc_items,
+            self.method_sigs,
+        )
     }
 }

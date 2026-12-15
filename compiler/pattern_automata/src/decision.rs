@@ -2,7 +2,8 @@
 
 use crate::bitvec::{BitInterval, BitValue};
 use crate::pattern::{
-    CharInterval, CompileBudget, CompileError, ErrorTag, IntInterval, TypeDesc, VariantTag,
+    CharInterval, CompileBudget, CompileError, ErrorTag, FloatInterval, IntInterval, TypeDesc,
+    VariantTag,
 };
 use crate::sexpr;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -252,6 +253,18 @@ pub enum SwitchKind {
         cases: Vec<(CharInterval, NodeId)>,
         default: Option<NodeId>,
     },
+    Float {
+        cases: Vec<(FloatInterval, NodeId)>,
+        default: Option<NodeId>,
+    },
+    Str {
+        cases: BTreeMap<String, NodeId>,
+        default: Option<NodeId>,
+    },
+    Symbol {
+        cases: BTreeMap<String, NodeId>,
+        default: Option<NodeId>,
+    },
     ListLen {
         cases: Vec<(LenInterval, NodeId)>,
         default: Option<NodeId>,
@@ -324,6 +337,22 @@ impl SwitchKind {
                     out.push(*def);
                 }
             }
+            Self::Float { cases, default } => {
+                for &(_, child) in cases {
+                    out.push(child);
+                }
+                if let Some(def) = default {
+                    out.push(*def);
+                }
+            }
+            Self::Str { cases, default } | Self::Symbol { cases, default } => {
+                for &child in cases.values() {
+                    out.push(child);
+                }
+                if let Some(def) = default {
+                    out.push(*def);
+                }
+            }
             Self::ListLen { cases, default } => {
                 for &(_, child) in cases {
                     out.push(child);
@@ -382,6 +411,18 @@ impl SwitchKind {
             },
             Self::Char { cases, default } => Self::Char {
                 cases: cases.iter().map(|(k, v)| (*k, map[v.0])).collect(),
+                default: default.map(|d| map[d.0]),
+            },
+            Self::Float { cases, default } => Self::Float {
+                cases: cases.iter().map(|(k, v)| (*k, map[v.0])).collect(),
+                default: default.map(|d| map[d.0]),
+            },
+            Self::Str { cases, default } => Self::Str {
+                cases: cases.iter().map(|(k, v)| (k.clone(), map[v.0])).collect(),
+                default: default.map(|d| map[d.0]),
+            },
+            Self::Symbol { cases, default } => Self::Symbol {
+                cases: cases.iter().map(|(k, v)| (k.clone(), map[v.0])).collect(),
                 default: default.map(|d| map[d.0]),
             },
             Self::ListLen { cases, default } => Self::ListLen {
@@ -467,6 +508,43 @@ impl fmt::Display for SwitchKind {
                 f.write_str("(char (cases")?;
                 for (iv, child) in cases {
                     write!(f, " ({iv} {child})")?;
+                }
+                f.write_str(")")?;
+                if let Some(def) = default {
+                    write!(f, " (default {def})")?;
+                }
+                f.write_str(")")
+            }
+            Self::Float { cases, default } => {
+                f.write_str("(float (cases")?;
+                for (iv, child) in cases {
+                    write!(f, " ({iv} {child})")?;
+                }
+                f.write_str(")")?;
+                if let Some(def) = default {
+                    write!(f, " (default {def})")?;
+                }
+                f.write_str(")")
+            }
+            Self::Str { cases, default } => {
+                f.write_str("(str (cases")?;
+                for (lit, child) in cases {
+                    f.write_str(" (")?;
+                    sexpr::write_quoted_str(f, lit)?;
+                    write!(f, " {child})")?;
+                }
+                f.write_str(")")?;
+                if let Some(def) = default {
+                    write!(f, " (default {def})")?;
+                }
+                f.write_str(")")
+            }
+            Self::Symbol { cases, default } => {
+                f.write_str("(symbol (cases")?;
+                for (sym, child) in cases {
+                    f.write_str(" (")?;
+                    sexpr::write_quoted_str(f, sym)?;
+                    write!(f, " {child})")?;
                 }
                 f.write_str(")")?;
                 if let Some(def) = default {
@@ -892,6 +970,51 @@ impl DagBuilder {
                 }
                 SwitchKind::Char { cases, default }
             }
+            SwitchKind::Float { cases, default } => {
+                let (cases, default) =
+                    simplify_interval_switch(cases, default, |a, b| a.touches_adjacent(*b));
+                if cases.is_empty()
+                    && let Some(def) = default
+                {
+                    return Ok(def);
+                }
+                if let Some(def) = default
+                    && cases.iter().all(|&(_, target)| target == def)
+                {
+                    return Ok(def);
+                }
+                SwitchKind::Float { cases, default }
+            }
+            SwitchKind::Str { cases, default } => {
+                let filtered: BTreeMap<String, NodeId> = cases
+                    .into_iter()
+                    .filter(|(_, target)| default != Some(*target))
+                    .collect();
+                if filtered.is_empty()
+                    && let Some(def) = default
+                {
+                    return Ok(def);
+                }
+                SwitchKind::Str {
+                    cases: filtered,
+                    default,
+                }
+            }
+            SwitchKind::Symbol { cases, default } => {
+                let filtered: BTreeMap<String, NodeId> = cases
+                    .into_iter()
+                    .filter(|(_, target)| default != Some(*target))
+                    .collect();
+                if filtered.is_empty()
+                    && let Some(def) = default
+                {
+                    return Ok(def);
+                }
+                SwitchKind::Symbol {
+                    cases: filtered,
+                    default,
+                }
+            }
             SwitchKind::ListLen { cases, default } => {
                 let (cases, default) =
                     simplify_interval_switch(cases, default, |a, b| match a.max_inclusive {
@@ -1061,6 +1184,24 @@ pub(crate) fn coalesce_char_cases(
         if let Some((last_iv, last_target)) = out.last_mut()
             && *last_target == target
             && (last_iv.hi as u32) + 1 == (iv.lo as u32)
+        {
+            last_iv.hi = iv.hi;
+            continue;
+        }
+        out.push((iv, target));
+    }
+    out
+}
+
+/// Coalesce adjacent float intervals sharing a target `NodeId`.
+pub(crate) fn coalesce_float_cases(
+    cases: Vec<(FloatInterval, NodeId)>,
+) -> Vec<(FloatInterval, NodeId)> {
+    let mut out: Vec<(FloatInterval, NodeId)> = Vec::with_capacity(cases.len());
+    for (iv, target) in cases {
+        if let Some((last_iv, last_target)) = out.last_mut()
+            && *last_target == target
+            && last_iv.touches_adjacent(iv)
         {
             last_iv.hi = iv.hi;
             continue;

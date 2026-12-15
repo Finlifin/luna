@@ -1,5 +1,12 @@
+use bindings.{Object, str};
+
 pub const intrinsic_enum = { __flurry_intrinsic_enum: true }
 pub const pipeline = { __flurry_pipeline: true }
 pub const inline_always = { __flurry_inline_always: true }
 pub const inline_never = { __flurry_inline_never: true }
 pub const cold = { __flurry_cold: true }
+
+pub pure comptime fn target_feature(features: str) -> Object {
+    let attr = { __flurry_target_feature: features }
+    attr
+}

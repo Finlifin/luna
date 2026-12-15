@@ -586,7 +586,10 @@ fn type_contains_volatile_env(
             if let Some(hdr) = fcu.decls.nominals.get(decl.0)
                 && matches!(
                     hdr.kind,
-                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype
+                    DeclKind::Struct
+                        | DeclKind::SyntheticStruct
+                        | DeclKind::Union
+                        | DeclKind::Newtype
                 )
             {
                 let child_env = if args.is_empty() {
@@ -1300,6 +1303,7 @@ fn default_is_linear_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, dept
                     })
                 };
                 match nh.kind {
+                    DeclKind::Union => return false,
                     DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
                         let fw = fcu.pool.extra_slice(nh.fields);
                         let mut i = 0;
@@ -1633,6 +1637,7 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, dep
                     })
                 };
                 match nh.kind {
+                    DeclKind::Union => return false,
                     DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
                         let words = fcu.pool.extra_slice(nh.fields);
                         for pair in words.chunks_exact(2) {

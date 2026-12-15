@@ -611,6 +611,418 @@ impl<T: fmt::Display> fmt::Display for RangeBound<T> {
     }
 }
 
+/// Canonical IEEE-754 floating-point literal for pattern matrices and decision DAGs.
+///
+/// Signed zero (`-0.0`) is canonicalized to `+0.0` so IEEE-754 numeric equality (`-0.0 == +0.0`)
+/// is preserved. All NaN bit patterns are canonicalized to quiet NaN (`FloatLit::NAN`), which
+/// NEVER matches any float literal or float range pattern (only `_` / bare bindings).
+#[derive(Clone, Copy, Debug)]
+pub struct FloatLit {
+    bits: u64,
+}
+
+impl FloatLit {
+    /// Canonical quiet NaN.
+    pub const NAN: Self = Self {
+        bits: f64::NAN.to_bits(),
+    };
+
+    /// Negative infinity (`-inf`).
+    pub const NEG_INFINITY: Self = Self {
+        bits: f64::NEG_INFINITY.to_bits(),
+    };
+
+    /// Positive infinity (`+inf`).
+    pub const INFINITY: Self = Self {
+        bits: f64::INFINITY.to_bits(),
+    };
+
+    /// Canonical zero (`+0.0`).
+    pub const ZERO: Self = Self {
+        bits: 0.0f64.to_bits(),
+    };
+
+    /// Construct from an `f64`, canonicalizing `-0.0` to `+0.0` and any NaN to [`Self::NAN`].
+    pub fn from_f64(value: f64) -> Self {
+        if value.is_nan() {
+            Self::NAN
+        } else if value == 0.0 {
+            Self::ZERO
+        } else {
+            Self {
+                bits: value.to_bits(),
+            }
+        }
+    }
+
+    /// Return the underlying `f64` value.
+    pub fn to_f64(self) -> f64 {
+        f64::from_bits(self.bits)
+    }
+
+    /// Return canonical IEEE-754 `u64` bits.
+    pub const fn to_bits(self) -> u64 {
+        self.bits
+    }
+
+    /// Return `true` when this value is NaN.
+    pub fn is_nan(self) -> bool {
+        self.to_f64().is_nan()
+    }
+}
+
+impl PartialEq for FloatLit {
+    fn eq(&self, other: &Self) -> bool {
+        self.bits == other.bits
+    }
+}
+
+impl Eq for FloatLit {}
+
+impl PartialOrd for FloatLit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FloatLit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.to_f64().total_cmp(&other.to_f64())
+    }
+}
+
+impl std::hash::Hash for FloatLit {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.bits.hash(state);
+    }
+}
+
+impl fmt::Display for FloatLit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let v = self.to_f64();
+        if v.is_nan() {
+            f.write_str("(float nan)")
+        } else if v == f64::INFINITY {
+            f.write_str("(float +inf)")
+        } else if v == f64::NEG_INFINITY {
+            f.write_str("(float -inf)")
+        } else {
+            write!(f, "(float {v})")
+        }
+    }
+}
+
+/// Endpoint of a [`FloatInterval`] (always non-NaN).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FloatBound {
+    pub value: FloatLit,
+    pub inclusive: bool,
+}
+
+/// Non-empty ordered interval over non-NaN IEEE-754 floating-point values (`[-inf, +inf]`).
+///
+/// `NaN` is never contained in any [`FloatInterval`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FloatInterval {
+    /// `None` represents `-inf` (inclusive).
+    pub lo: Option<FloatBound>,
+    /// `None` represents `+inf` (inclusive).
+    pub hi: Option<FloatBound>,
+}
+
+impl FloatInterval {
+    /// Exact singleton interval `[v, v]`, returning `None` if `v.is_nan()`.
+    pub fn point(v: FloatLit) -> Option<Self> {
+        if v.is_nan() {
+            return None;
+        }
+        let b = FloatBound {
+            value: v,
+            inclusive: true,
+        };
+        Some(Self {
+            lo: Some(b),
+            hi: Some(b),
+        })
+    }
+
+    /// Normalize `(start, end)` bounds into a non-empty [`FloatInterval`], returning `None`
+    /// if either bound is `NaN` or the resulting interval is empty.
+    pub fn from_bounds(start: RangeBound<FloatLit>, end: RangeBound<FloatLit>) -> Option<Self> {
+        let lo = match start {
+            RangeBound::Unbounded => None,
+            RangeBound::Inclusive(v) => {
+                if v.is_nan() {
+                    return None;
+                }
+                Some(FloatBound {
+                    value: v,
+                    inclusive: true,
+                })
+            }
+            RangeBound::Exclusive(v) => {
+                if v.is_nan() || v == FloatLit::INFINITY {
+                    return None;
+                }
+                Some(FloatBound {
+                    value: v,
+                    inclusive: false,
+                })
+            }
+        };
+        let hi = match end {
+            RangeBound::Unbounded => None,
+            RangeBound::Inclusive(v) => {
+                if v.is_nan() {
+                    return None;
+                }
+                Some(FloatBound {
+                    value: v,
+                    inclusive: true,
+                })
+            }
+            RangeBound::Exclusive(v) => {
+                if v.is_nan() || v == FloatLit::NEG_INFINITY {
+                    return None;
+                }
+                Some(FloatBound {
+                    value: v,
+                    inclusive: false,
+                })
+            }
+        };
+        let iv = Self { lo, hi };
+        let eff_lo = iv.lo_eff();
+        let eff_hi = iv.hi_eff();
+        if eff_lo.value > eff_hi.value {
+            return None;
+        }
+        if eff_lo.value == eff_hi.value && (!eff_lo.inclusive || !eff_hi.inclusive) {
+            return None;
+        }
+        Some(iv)
+    }
+
+    /// Effective lower bound (defaulting `None` to inclusive `-inf`).
+    pub const fn lo_eff(self) -> FloatBound {
+        match self.lo {
+            Some(b) => b,
+            None => FloatBound {
+                value: FloatLit::NEG_INFINITY,
+                inclusive: true,
+            },
+        }
+    }
+
+    /// Effective upper bound (defaulting `None` to inclusive `+inf`).
+    pub const fn hi_eff(self) -> FloatBound {
+        match self.hi {
+            Some(b) => b,
+            None => FloatBound {
+                value: FloatLit::INFINITY,
+                inclusive: true,
+            },
+        }
+    }
+
+    /// Return `true` iff non-NaN `v` lies inside this interval.
+    pub fn contains(self, v: FloatLit) -> bool {
+        if v.is_nan() {
+            return false;
+        }
+        let lo = self.lo_eff();
+        let hi = self.hi_eff();
+        let ge_lo = if lo.inclusive {
+            v >= lo.value
+        } else {
+            v > lo.value
+        };
+        let le_hi = if hi.inclusive {
+            v <= hi.value
+        } else {
+            v < hi.value
+        };
+        ge_lo && le_hi
+    }
+
+    /// Return `true` iff `self` completely contains every value in `sub`.
+    pub fn contains_interval(self, sub: Self) -> bool {
+        let o_lo = self.lo_eff();
+        let s_lo = sub.lo_eff();
+        let lo_ok = o_lo.value < s_lo.value
+            || (o_lo.value == s_lo.value && (o_lo.inclusive || !s_lo.inclusive));
+        let o_hi = self.hi_eff();
+        let s_hi = sub.hi_eff();
+        let hi_ok = o_hi.value > s_hi.value
+            || (o_hi.value == s_hi.value && (o_hi.inclusive || !s_hi.inclusive));
+        lo_ok && hi_ok
+    }
+
+    /// Return `true` iff `self` and `other` share at least one non-NaN value.
+    pub fn overlaps(self, other: Self) -> bool {
+        let a_lo = self.lo_eff();
+        let a_hi = self.hi_eff();
+        let b_lo = other.lo_eff();
+        let b_hi = other.hi_eff();
+        if a_hi.value < b_lo.value
+            || (a_hi.value == b_lo.value && (!a_hi.inclusive || !b_lo.inclusive))
+        {
+            return false;
+        }
+        if b_hi.value < a_lo.value
+            || (b_hi.value == a_lo.value && (!b_hi.inclusive || !a_lo.inclusive))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Return `true` iff `self` and `next` are adjacent with no gap and no overlap.
+    pub fn touches_adjacent(self, next: Self) -> bool {
+        let l_hi = self.hi_eff();
+        let r_lo = next.lo_eff();
+        l_hi.value == r_lo.value && (l_hi.inclusive != r_lo.inclusive)
+    }
+
+    /// Partition the full ordered line `[-inf, +inf]` into disjoint, sorted elementary
+    /// point and open intervals along every endpoint occurring in `intervals`.
+    pub fn partition_all(intervals: &[Self]) -> Vec<Self> {
+        let mut pts = BTreeSet::new();
+        pts.insert(FloatLit::NEG_INFINITY);
+        pts.insert(FloatLit::INFINITY);
+        for iv in intervals {
+            pts.insert(iv.lo_eff().value);
+            pts.insert(iv.hi_eff().value);
+        }
+        let ordered: Vec<FloatLit> = pts.into_iter().collect();
+        let mut out = Vec::with_capacity(ordered.len() * 2);
+        for (idx, &p) in ordered.iter().enumerate() {
+            out.push(Self {
+                lo: Some(FloatBound {
+                    value: p,
+                    inclusive: true,
+                }),
+                hi: Some(FloatBound {
+                    value: p,
+                    inclusive: true,
+                }),
+            });
+            if idx + 1 < ordered.len() {
+                out.push(Self {
+                    lo: Some(FloatBound {
+                        value: p,
+                        inclusive: false,
+                    }),
+                    hi: Some(FloatBound {
+                        value: ordered[idx + 1],
+                        inclusive: false,
+                    }),
+                });
+            }
+        }
+        out
+    }
+
+    /// Choose a concrete representative float inside `self` if one exists in `f64`.
+    pub fn representative(self) -> Option<FloatLit> {
+        if self.contains(FloatLit::ZERO) {
+            return Some(FloatLit::ZERO);
+        }
+        let lo = self.lo_eff();
+        let hi = self.hi_eff();
+        if lo.inclusive {
+            return Some(lo.value);
+        }
+        if hi.inclusive {
+            return Some(hi.value);
+        }
+        let a = lo.value.to_f64();
+        let b = hi.value.to_f64();
+        if a == f64::NEG_INFINITY && b == f64::INFINITY {
+            return Some(FloatLit::ZERO);
+        }
+        if a == f64::NEG_INFINITY {
+            return Some(FloatLit::from_f64(b - 1.0));
+        }
+        if b == f64::INFINITY {
+            return Some(FloatLit::from_f64(a + 1.0));
+        }
+        let mid = a + (b - a) * 0.5;
+        if mid > a && mid < b {
+            Some(FloatLit::from_f64(mid))
+        } else {
+            None
+        }
+    }
+
+    /// Find an uncovered non-NaN representative in `[-inf, +inf]` not covered by `covered`,
+    /// preferring canonical finite values (`0.0`, `1.0`, `-1.0`, `0.5`) before infinities,
+    /// or `FloatLit::NAN` if every ordered float is covered (`NaN` is never covered by intervals).
+    pub fn first_uncovered_or_nan(covered: &[Self]) -> FloatLit {
+        for cand in [0.0f64, 1.0, -1.0, 0.5, -0.5] {
+            let lit = FloatLit::from_f64(cand);
+            if !covered.iter().any(|c| c.contains(lit)) {
+                return lit;
+            }
+        }
+        let partition = Self::partition_all(covered);
+        let mut fallback_inf: Option<FloatLit> = None;
+        for piece in partition {
+            if !covered.iter().any(|c| c.contains_interval(piece))
+                && let Some(rep) = piece.representative()
+            {
+                if rep.to_f64().is_finite() {
+                    return rep;
+                }
+                if fallback_inf.is_none() {
+                    fallback_inf = Some(rep);
+                }
+            }
+        }
+        fallback_inf.unwrap_or(FloatLit::NAN)
+    }
+}
+
+impl fmt::Display for FloatInterval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let lo = self.lo_eff();
+        let hi = self.hi_eff();
+        if lo.value == hi.value && lo.inclusive && hi.inclusive {
+            write!(f, "(float-point {})", lo.value)
+        } else {
+            let lo_kind = if lo.inclusive { "inc" } else { "exc" };
+            let hi_kind = if hi.inclusive { "inc" } else { "exc" };
+            write!(
+                f,
+                "(float-range ({lo_kind} {}) ({hi_kind} {}))",
+                lo.value, hi.value
+            )
+        }
+    }
+}
+
+/// Floating-point type domain metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FloatType {
+    F16,
+    Bf16,
+    F32,
+    F64,
+    Exact,
+}
+
+impl fmt::Display for FloatType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::F16 => f.write_str("f16"),
+            Self::Bf16 => f.write_str("bf16"),
+            Self::F32 => f.write_str("f32"),
+            Self::F64 => f.write_str("f64"),
+            Self::Exact => f.write_str("exact-float"),
+        }
+    }
+}
+
 /// Integer type domain metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntType {
@@ -804,6 +1216,9 @@ pub enum TypeDesc {
     Bool,
     Char,
     Int(IntType),
+    Float(FloatType),
+    Str,
+    Symbol,
     Optional(Box<TypeDesc>),
     ErrorRow(ErrorRowType),
     Enum(EnumType),
@@ -821,6 +1236,9 @@ impl fmt::Display for TypeDesc {
             Self::Bool => f.write_str("bool"),
             Self::Char => f.write_str("char"),
             Self::Int(it) => write!(f, "{it}"),
+            Self::Float(ft) => write!(f, "(float-type {ft})"),
+            Self::Str => f.write_str("str"),
+            Self::Symbol => f.write_str("symbol"),
             Self::Optional(inner) => write!(f, "(optional {inner})"),
             Self::ErrorRow(row) => write!(f, "{row}"),
             Self::Enum(en) => write!(f, "{en}"),
@@ -1032,6 +1450,17 @@ pub enum Pattern {
         start: RangeBound<IntLit>,
         end: RangeBound<IntLit>,
     },
+    /// Floating-point literal (`-0.0 == +0.0`; `NaN` never matches).
+    Float(FloatLit),
+    /// Closed/half-open floating-point range (`NaN` never matches).
+    FloatRange {
+        start: RangeBound<FloatLit>,
+        end: RangeBound<FloatLit>,
+    },
+    /// UTF-8 string literal (infinite domain).
+    Str(String),
+    /// Interned symbol literal (infinite domain).
+    Symbol(String),
     /// Native optional `?T` absent branch (`null`).
     OptionalNull,
     /// Native optional `?T` present branch (`inner?`).
@@ -1095,6 +1524,21 @@ impl Pattern {
     /// Construct an unsigned integer literal pattern.
     pub fn unsigned(value: u128) -> Self {
         Self::Int(IntLit::Unsigned(value))
+    }
+
+    /// Construct a floating-point literal pattern.
+    pub fn float(value: f64) -> Self {
+        Self::Float(FloatLit::from_f64(value))
+    }
+
+    /// Construct a string literal pattern.
+    pub fn str_lit(value: impl Into<String>) -> Self {
+        Self::Str(value.into())
+    }
+
+    /// Construct a symbol literal pattern.
+    pub fn symbol(name: impl Into<String>) -> Self {
+        Self::Symbol(name.into())
     }
 
     /// Construct `?inner`.
@@ -1163,6 +1607,10 @@ impl Pattern {
             | Self::CharRange { .. }
             | Self::Int(_)
             | Self::IntRange { .. }
+            | Self::Float(_)
+            | Self::FloatRange { .. }
+            | Self::Str(_)
+            | Self::Symbol(_)
             | Self::OptionalNull => Ok(()),
             Self::Bind { name, subpattern } => {
                 subpattern.collect_binders(out)?;
@@ -1280,6 +1728,9 @@ impl Pattern {
             (Self::Bool(_), TypeDesc::Bool) => Ok(()),
             (Self::Char(_) | Self::CharRange { .. }, TypeDesc::Char) => Ok(()),
             (Self::Int(_) | Self::IntRange { .. }, TypeDesc::Int(_)) => Ok(()),
+            (Self::Float(_) | Self::FloatRange { .. }, TypeDesc::Float(_)) => Ok(()),
+            (Self::Str(_), TypeDesc::Str) => Ok(()),
+            (Self::Symbol(_), TypeDesc::Symbol) => Ok(()),
             (Self::OptionalNull, TypeDesc::Optional(_)) => Ok(()),
             (Self::OptionalPresent(inner), TypeDesc::Optional(inner_ty)) => {
                 inner.validate_against_type(inner_ty)
@@ -1509,6 +1960,18 @@ impl fmt::Display for Pattern {
             }
             Self::Int(lit) => write!(f, "{lit}"),
             Self::IntRange { start, end } => write!(f, "(int-range {start} {end})"),
+            Self::Float(lit) => write!(f, "{lit}"),
+            Self::FloatRange { start, end } => write!(f, "(float-range {start} {end})"),
+            Self::Str(s) => {
+                f.write_str("(str ")?;
+                sexpr::write_quoted_str(f, s)?;
+                f.write_str(")")
+            }
+            Self::Symbol(s) => {
+                f.write_str("(symbol ")?;
+                sexpr::write_quoted_str(f, s)?;
+                f.write_str(")")
+            }
             Self::OptionalNull => f.write_str("(null)"),
             Self::OptionalPresent(inner) => write!(f, "(present {inner})"),
             Self::ErrorOk(inner) => write!(f, "(ok {inner})"),

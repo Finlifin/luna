@@ -472,18 +472,34 @@ pub fn classify_physical_aggregate(
     let ptr_bits = target.pointer_bits();
     let mut leaves = Vec::new();
     let info = flatten_physical_type(phys, 0, ptr_bits, &mut leaves);
-    let total_size = info.size;
-    let total_align = info.align;
-    let unaligned = info.unaligned;
+    classify_leaves_aggregate(
+        &leaves,
+        info.size,
+        info.align,
+        info.unaligned,
+        info.truncated,
+        target,
+        single_field_nominal,
+    )
+}
 
-    if total_size == 0 {
+fn classify_leaves_aggregate(
+    leaves: &[LeafAtom],
+    total_size: u64,
+    total_align: u64,
+    unaligned: bool,
+    truncated: bool,
+    target: CAbiTarget,
+    single_field_nominal: bool,
+) -> CAbiClass {
+    if total_size == 0 || (leaves.is_empty() && !truncated) {
         return CAbiClass::Direct;
     }
 
     // Oversized arrays (`len > 32` non-empty elements) and oversized SIMD vectors (`> 16B`)
     // truncate leaf flattening; they always exceed register-passing limits across all C ABI
     // targets and MUST pass/return indirectly rather than falling into `Direct`.
-    if info.truncated {
+    if truncated {
         return CAbiClass::Indirect {
             size: total_size,
             align: total_align.max(1),
@@ -511,7 +527,7 @@ pub fn classify_physical_aggregate(
             let num_eb = if total_size > 8 { 2usize } else { 1usize };
             let mut eb_classes = [EightbyteClass::NoClass; 2];
             let mut eb_end = [0u64; 2];
-            for leaf in &leaves {
+            for leaf in leaves {
                 let start_eb = (leaf.offset / 8) as usize;
                 let end_eb = ((leaf.offset + leaf.size.saturating_sub(1)) / 8) as usize;
                 let eb_class = leaf.kind.eightbyte_class();
@@ -552,7 +568,7 @@ pub fn classify_physical_aggregate(
         }
         CAbiTarget::Aapcs64 => {
             // AAPCS64 §5.4.2 B.2: Homogeneous Floating-point Aggregate (1..=4 floats, up to 32B).
-            if let Some((elem_phys, count)) = detect_aapcs64_hfa(&leaves, total_size, unaligned) {
+            if let Some((elem_phys, count)) = detect_aapcs64_hfa(leaves, total_size, unaligned) {
                 if count == 1 && single_field_nominal {
                     return CAbiClass::Direct;
                 }
@@ -655,7 +671,7 @@ pub fn is_c_abi_nominal_struct(fcu: &Fcu, decl: DeclId) -> bool {
     hdr.packed_mode != PackedMode::Bit as u8
         && matches!(
             hdr.kind,
-            DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype
+            DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Union | DeclKind::Newtype
         )
 }
 
@@ -667,14 +683,47 @@ pub fn classify_c_abi_type(fcu: &Fcu, raw_ty: TermId, target: CAbiTarget) -> CAb
         _ => raw_ty,
     };
 
-    // Only nominal struct/newtype aggregates require C ABI aggregate classification;
+    // Only nominal struct/union/newtype aggregates require C ABI aggregate classification;
     // primitives, pointers, C fn pointers, and nullable-pointer optionals pass directly.
-    let TermData::Nominal { decl, .. } = fcu.pool.view(ty) else {
+    let TermData::Nominal { decl, args } = fcu.pool.view(ty) else {
         return CAbiClass::Direct;
     };
     let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
         return CAbiClass::Direct;
     };
+    if hdr.kind == DeclKind::Union {
+        let ptr_bits = target.pointer_bits();
+        let phys = lower_term_to_physical_type(fcu, ty);
+        let (total_size, total_align) = physical_type_size_align(&phys, ptr_bits);
+        let words = fcu.pool.extra_slice(hdr.fields);
+        let arg_vec: Vec<TermId> = args.into_iter().collect();
+        let mut leaves = Vec::new();
+        let mut unaligned = false;
+        let mut truncated = false;
+        for w in words.chunks_exact(2) {
+            let mut fty = TermId(w[1]);
+            if !arg_vec.is_empty() {
+                if let TermData::Bound { index, .. } = fcu.pool.view(fty)
+                    && let Some(&concrete) = arg_vec.get(index as usize)
+                {
+                    fty = concrete;
+                }
+            }
+            let fphys = lower_term_to_physical_type(fcu, fty);
+            let info = flatten_physical_type(&fphys, 0, ptr_bits, &mut leaves);
+            unaligned |= info.unaligned;
+            truncated |= info.truncated;
+        }
+        return classify_leaves_aggregate(
+            &leaves,
+            total_size,
+            total_align,
+            unaligned,
+            truncated,
+            target,
+            false,
+        );
+    }
     if !matches!(
         hdr.kind,
         DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype

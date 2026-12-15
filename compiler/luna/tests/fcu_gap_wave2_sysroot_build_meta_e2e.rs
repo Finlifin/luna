@@ -589,11 +589,8 @@ comptime fn verify_five_builders() -> bool {
     if ub.field_count() != 2 or not union_src.as(ComptimeTextBytes).contains("union ValueUnion") {
         return false;
     }
-    let ub_unsup = ub.Build() match {
-        _! => false,
-        error e => e matches BuildErr.UnsupportedDeclaration,
-    };
-    if not ub_unsup {
+    let BuiltUnion = ub.Build()! { _ => return false, };
+    if Type.size_of(BuiltUnion) != 4usize or Type.align_of(BuiltUnion) != 4usize {
         return false;
     }
 
@@ -608,11 +605,8 @@ comptime fn verify_five_builders() -> bool {
     if fn_ty == u32 or not fn_src.as(ComptimeTextBytes).contains("pub fn add_pair(") {
         return false;
     }
-    let fb_unsup = fb.publish() match {
-        _! => false,
-        error e => e matches BuildErr.UnsupportedDeclaration,
-    };
-    if not fb_unsup {
+    let fn_handle = fb.publish()! { _ => return false, };
+    if fn_handle.full_path().len() != 1 {
         return false;
     }
 
@@ -626,11 +620,8 @@ comptime fn verify_five_builders() -> bool {
     if not trait_src.as(ComptimeTextBytes).contains("pure comptime trait Measurable") {
         return false;
     }
-    let tb_unsup = tb.Build() match {
-        _! => false,
-        error e => e matches BuildErr.UnsupportedDeclaration,
-    };
-    if not tb_unsup {
+    let BuiltTrait = tb.Build()! { _ => return false, };
+    if BuiltTrait == u64 {
         return false;
     }
 
@@ -643,11 +634,8 @@ comptime fn verify_five_builders() -> bool {
     if resolved != u64 or not alias_src.as(ComptimeTextBytes).contains("pub typealias Word =") {
         return false;
     }
-    let ab_unsup = ab.publish() match {
-        _! => false,
-        error e => e matches BuildErr.UnsupportedDeclaration,
-    };
-    if not ab_unsup {
+    let alias_handle = ab.publish()! { _ => return false, };
+    if alias_handle.full_path().len() != 1 {
         return false;
     }
 
@@ -659,11 +647,8 @@ comptime fn verify_five_builders() -> bool {
     if mb.submodule_count() != 1 or not mod_src.as(ComptimeTextBytes).contains("pub mod wire;") {
         return false;
     }
-    let mb_unsup = mb.publish() match {
-        _! => false,
-        error e => e matches BuildErr.UnsupportedDeclaration,
-    };
-    mb_unsup
+    let mod_handle = mb.publish()! { _ => return false, };
+    mod_handle.full_path().len() == 1
 }
 
 comptime fn verify_comptime_text_bytes_u64() -> bool {

@@ -158,6 +158,7 @@ pub enum NominalLayoutIds {
     Struct(SmallVec<[TermId; 8]>),
     PackedStruct(SmallVec<[TermId; 8]>),
     BitPackedStruct(SmallVec<[TermId; 8]>),
+    Union(SmallVec<[TermId; 8]>),
     Newtype(TermId),
     EnumUnit(usize),
     EnumSymbol,
@@ -693,6 +694,14 @@ pub fn compute_field_offset(
                     }
                     Err(LayoutError::UnknownField { ty, field })
                 }
+                NominalLayoutIds::Union(fields) => {
+                    if index < fields.len() {
+                        // All fields of a union begin at byte offset 0.
+                        Ok(0)
+                    } else {
+                        Err(LayoutError::UnknownField { ty, field })
+                    }
+                }
                 NominalLayoutIds::BitPackedStruct(fields) => {
                     let bp =
                         bit_packed_struct_layout(world, &fields, fuel).map_err(|e| match e {
@@ -1161,6 +1170,29 @@ fn layout_with_niche_at(
                     let layout = integer_layout(bp.total_bits)?;
                     Ok(no_niche(layout))
                 }
+                NominalLayoutIds::Union(fields) => {
+                    let mut max_size = 0u64;
+                    let mut max_align = 1u64;
+                    for (i, &f) in fields.iter().enumerate() {
+                        let fl = layout_with_niche_at(world, f, depth + 1, visiting, fuel)?.layout;
+                        let field_align = fl
+                            .align
+                            .max(world.field_alignment(decl, i as u32).unwrap_or(1));
+                        max_size = max_size.max(fl.size);
+                        max_align = max_align.max(field_align);
+                    }
+                    if let Some(explicit) = decl_align
+                        && explicit > max_align
+                    {
+                        max_align = explicit;
+                    }
+                    let size = align_up(max_size, max_align)?;
+                    // Untagged unions have unknown active fields and never expose a niche.
+                    Ok(no_niche(TypeLayout {
+                        size,
+                        align: max_align,
+                    }))
+                }
                 NominalLayoutIds::Newtype(repr) => {
                     let mut out = layout_with_niche_at(world, repr, depth + 1, visiting, fuel)?;
                     if let Some(explicit) = decl_align
@@ -1589,6 +1621,7 @@ fn needs_drop_at(
                     }
                     Ok(needs)
                 }
+                NominalLayoutIds::Union(_) => Ok(false),
                 NominalLayoutIds::Newtype(repr) => {
                     needs_drop_at(world, repr, depth + 1, visiting, fuel)
                 }

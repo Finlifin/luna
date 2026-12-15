@@ -326,6 +326,7 @@ pub enum DeclKind {
     Module = 21,
     SyntheticEnum = 22,
     SyntheticStruct = 23,
+    Union = 24,
 }
 
 impl DeclKind {
@@ -356,6 +357,7 @@ impl DeclKind {
             21 => Some(Self::Module),
             22 => Some(Self::SyntheticEnum),
             23 => Some(Self::SyntheticStruct),
+            24 => Some(Self::Union),
             _ => None,
         }
     }
@@ -420,6 +422,7 @@ bitflags! {
         const PURITY_P3       = 1 << 16;
         const PURITY_P4       = 1 << 17;
         const PURITY_P5       = 1 << 18;
+        const PIPELINE        = 1 << 19;
     }
 }
 
@@ -748,6 +751,11 @@ pub struct DenseDeclTable {
     pub synth_methods: RwLock<FxHashMap<DeclId, SynthMethodData>>,
     /// Explicit physical C link symbol names overriding `DeclMeta.name` (e.g. `.link_name`).
     pub external_link_names: RwLock<FxHashMap<DeclId, String>>,
+    /// Per-function LLVM target features evaluated from `^attrs.compilation.target_feature`
+    /// (`__flurry_target_feature`), normalized as comma-separated feature flags (e.g. `"+avx2,+fma"`).
+    pub target_features: RwLock<FxHashMap<DeclId, String>>,
+    /// Optional pipeline projection callback `DeclId` evaluated from `__flurry_pipeline_projection`.
+    pub pipeline_projections: RwLock<FxHashMap<DeclId, DeclId>>,
 }
 
 impl DenseDeclTable {
@@ -776,7 +784,29 @@ impl DenseDeclTable {
             cold_diag: ChunkedOnceSlab::new(),
             synth_methods: RwLock::new(FxHashMap::default()),
             external_link_names: RwLock::new(FxHashMap::default()),
+            target_features: RwLock::new(FxHashMap::default()),
+            pipeline_projections: RwLock::new(FxHashMap::default()),
         }
+    }
+
+    /// Record normalized comma-separated LLVM target features (`__flurry_target_feature`) for `decl`.
+    pub fn set_target_features(&self, decl: DeclId, features: String) {
+        self.target_features.write().insert(decl, features);
+    }
+
+    /// Look up normalized comma-separated LLVM target features (`__flurry_target_feature`) for `decl`.
+    pub fn target_features(&self, decl: DeclId) -> Option<String> {
+        self.target_features.read().get(&decl).cloned()
+    }
+
+    /// Record a pipeline projection callback declaration (`__flurry_pipeline_projection`) for `decl`.
+    pub fn set_pipeline_projection(&self, decl: DeclId, callback: DeclId) {
+        self.pipeline_projections.write().insert(decl, callback);
+    }
+
+    /// Look up a pipeline projection callback declaration (`__flurry_pipeline_projection`) for `decl`.
+    pub fn pipeline_projection(&self, decl: DeclId) -> Option<DeclId> {
+        self.pipeline_projections.read().get(&decl).copied()
     }
 
     #[inline]

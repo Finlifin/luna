@@ -251,6 +251,7 @@ pub fn ingest_packages_into(
                                         hir::ItemKind::Impl(i) => &i.items,
                                         hir::ItemKind::Struct(s) => &s.nested_items,
                                         hir::ItemKind::Enum(e) => &e.nested_items,
+                                        hir::ItemKind::Union(u) => &u.nested_items,
                                         hir::ItemKind::EffectGroup(eg) => &eg.operations,
                                         _ => &[],
                                     };
@@ -822,7 +823,7 @@ pub fn ingest_packages_into(
                         }
                     }
                 }
-            } else if let OwnedItemKind::Struct(ref s) = item.kind {
+            } else if let OwnedItemKind::Struct(ref s) | OwnedItemKind::Union(ref s) = item.kind {
                 let head = TypeHeadKey::nominal(decl);
                 for &member_decl in &s.nested_items {
                     if let Some(member_meta) = fcu.decls.meta(member_decl) {
@@ -1373,6 +1374,12 @@ fn classify_hir_item(
                 flags |= DeclFlags::IS_GENERIC;
             }
             DeclKind::Enum
+        }
+        hir::ItemKind::Union(u) => {
+            if !u.clause_params.is_empty() {
+                flags |= DeclFlags::IS_GENERIC;
+            }
+            DeclKind::Union
         }
         hir::ItemKind::Newtype(_, cp, _) => {
             if !cp.is_empty() {

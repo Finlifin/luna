@@ -13,6 +13,7 @@ pub fn clauses<'hir>(item: &Item<'hir>) -> &'hir [ClauseParam<'hir>] {
         | ItemKind::Effect(sig, _) => sig.clause_params,
         ItemKind::Struct(def) => def.clause_params,
         ItemKind::Enum(def) => def.clause_params,
+        ItemKind::Union(def) => def.clause_params,
         ItemKind::Associated(def) => def.clause_params,
         ItemKind::Impl(def) => def.clause_params,
         ItemKind::Trait(def) => def.clause_params,
@@ -49,6 +50,10 @@ pub(super) fn validate(item: &Item<'_>, fuel: &mut usize) -> Result<(), Error> {
             (sig.clause_params, sig.clause_constraints)
         }
         ItemKind::Struct(def) => {
+            members.fields(def.fields)?;
+            (def.clause_params, def.clause_constraints)
+        }
+        ItemKind::Union(def) => {
             members.fields(def.fields)?;
             (def.clause_params, def.clause_constraints)
         }

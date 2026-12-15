@@ -47,8 +47,8 @@ pub use hir_id::{BodyId, HirId, ItemLocalId, LocalDefId, OwnerId};
 pub use idx::{Idx, IndexVec};
 pub use item::{
     Configuration, DefKind, DeriveRequest, DeriveTarget, EnumDef, FieldDef, FnSig, ImplDef,
-    ImplementationPhase, Item, ItemKind, ModDef, NFSig, StructDef, TraitDef, Variant, VariantKind,
-    Visibility,
+    ImplementationPhase, Item, ItemKind, ModDef, NFSig, StructDef, TraitDef, UnionDef, Variant,
+    VariantKind, Visibility,
 };
 pub use node::Node;
 pub use owner::{OwnerInfo, OwnerNode, OwnerNodes, ParentedNode};

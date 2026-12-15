@@ -875,6 +875,18 @@ impl<'a> ScanIirEval<'a> {
                     fields: vals,
                 })
             }
+            IirInstView::UnionInit {
+                decl,
+                field_index,
+                value,
+            } => match self.eval_inst(unit, value, locals, depth, is_root_unit) {
+                EvalFlow::Normal(v) => EvalFlow::Normal(EvalVal::EnumVariant {
+                    decl,
+                    variant: field_index,
+                    fields: vec![v],
+                }),
+                other => other,
+            },
             IirInstView::Field { value, index, .. } | IirInstView::AnonField { value, index } => {
                 let v = match self.eval_inst(unit, value, locals, depth, is_root_unit) {
                     EvalFlow::Normal(v) => v,
@@ -4315,6 +4327,7 @@ fn collect_mutated_locals_in_subtree(unit: &IirUnit, root: IirId, out: &mut FxHa
             | IirInstView::Record { fields: xs, .. }
             | IirInstView::AnonRecord(xs)
             | IirInstView::Variant { fields: xs, .. } => stack.extend(xs),
+            IirInstView::UnionInit { value, .. } => stack.push(value),
             _ => {}
         }
     }

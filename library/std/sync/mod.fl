@@ -96,4 +96,8 @@ pub mod broadcast {
     }
 }
 
+pub use stm.{StmErr, TVar, Transaction, Tx, atomically, atomically_bounded, or_else, retry}
+
+pub mod stm;
+
 pub mod thread;

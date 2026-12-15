@@ -35,8 +35,8 @@ use crate::item::{
     AssociatedDecl, Configuration, DefKind, DeriveRequest, DeriverDef, EffectGroupDef,
     EffectModifiers, EnumDef, FieldDef, FnModifiers, FnSig, FunctionTemplateClause,
     FunctionTemplateInput, FunctionTemplateInterface, ImplDef, ImplementationPhase, Item, ItemKind,
-    ModDef, StructDef, TestTemplateInterface, TestTemplatePort, TraitDef, UseKind, UsePath,
-    Variant, VariantKind,
+    ModDef, StructDef, TestTemplateInterface, TestTemplatePort, TraitDef, UnionDef, UseKind,
+    UsePath, Variant, VariantKind,
 };
 use crate::pattern::{
     BitSegment, BoundType, CodePatternOutput, FieldPat, Pattern, PatternArm, PatternKind,
@@ -295,6 +295,7 @@ fn classify_transparency_with_parents(
         | ItemKind::EffectGroup(_)
         | ItemKind::Struct(_)
         | ItemKind::Enum(_)
+        | ItemKind::Union(_)
         | ItemKind::Mod(_)
         | ItemKind::Impl(_)
         | ItemKind::Trait(_)
@@ -479,6 +480,19 @@ fn compute_owner_hash(
         ItemKind::Enum(def) => {
             header.tag(b"kind:enum");
             header.hash_enum_header(def);
+            hash_child_owner_summaries(
+                package,
+                impl_parents,
+                &def.nested_items,
+                &mut header,
+                &mut body,
+                memo,
+                visiting,
+            );
+        }
+        ItemKind::Union(def) => {
+            header.tag(b"kind:union");
+            header.hash_union_header(def);
             hash_child_owner_summaries(
                 package,
                 impl_parents,
@@ -713,6 +727,7 @@ fn def_kind_tag(kind: DefKind) -> u8 {
         DefKind::Static => 19,
         DefKind::Invalid => 20,
         DefKind::ImplUse => 21,
+        DefKind::Union => 22,
     }
 }
 
@@ -1069,6 +1084,12 @@ impl<'a> HashCtx<'a> {
     }
 
     fn hash_struct_header(&mut self, def: &StructDef<'_>) {
+        self.hash_clause_params(def.clause_params);
+        self.hash_clause_constraints(def.clause_constraints);
+        self.slice(def.fields, HashCtx::hash_field_def);
+    }
+
+    fn hash_union_header(&mut self, def: &UnionDef<'_>) {
         self.hash_clause_params(def.clause_params);
         self.hash_clause_constraints(def.clause_constraints);
         self.slice(def.fields, HashCtx::hash_field_def);

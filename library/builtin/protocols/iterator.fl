@@ -717,7 +717,8 @@ pub trait Iterator {
     {
         var left = self;
         var right = other;
-        while true {
+        var active = true;
+        while active {
             let l = left.as(StepIterator).next();
             let r = right.as(StepIterator).next();
             l match {
@@ -733,7 +734,9 @@ pub trait Iterator {
                 null =>
                     r match {
                         _? => return false,
-                        null => return true,
+                        null => {
+                            active = false;
+                        },
                     },
             }
         }
@@ -752,7 +755,8 @@ pub trait Iterator {
     {
         var left = self;
         var right = other;
-        while true {
+        var active = true;
+        while active {
             let l = left.as(StepIterator).next();
             let r = right.as(StepIterator).next();
             l match {
@@ -768,7 +772,9 @@ pub trait Iterator {
                 null =>
                     r match {
                         _? => return .less,
-                        null => return .equal,
+                        null => {
+                            active = false;
+                        },
                     },
             }
         }
@@ -784,7 +790,8 @@ pub trait Iterator {
     {
         var left = self;
         var right = other;
-        while true {
+        var active = true;
+        while active {
             let l = left.as(StepIterator).next();
             let r = right.as(StepIterator).next();
             l match {
@@ -801,7 +808,9 @@ pub trait Iterator {
                 null =>
                     r match {
                         _? => return false,
-                        null => return true,
+                        null => {
+                            active = false;
+                        },
                     },
             }
         }
@@ -827,7 +836,8 @@ pub trait Iterator {
     {
         var left = self;
         var right = other;
-        while true {
+        var active = true;
+        while active {
             let l = left.as(StepIterator).next();
             let r = right.as(StepIterator).next();
             l match {
@@ -845,7 +855,9 @@ pub trait Iterator {
                 null =>
                     r match {
                         _? => return .less,
-                        null => return .equal,
+                        null => {
+                            active = false;
+                        },
                     },
             }
         }
@@ -912,10 +924,13 @@ pub trait DoubleEndedIterator :- StepIterator {
 
     inline fn rev_iterate(self) -> #emit_item<Self.Item> IterationUnit {
         var iter = self;
-        while true {
+        var has_next = true;
+        while has_next {
             iter.next_back() match {
                 value? => emit_item(value)#,
-                null => break,
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -1457,7 +1472,8 @@ impl Iterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
     inline fn iterate(self) -> #emit_item<T> IterationUnit {
         var cur = self.next_item;
         let step = self.step;
-        while true {
+        var has_next = true;
+        while has_next {
             let item = cur;
             cur = null;
             item match {
@@ -1465,7 +1481,9 @@ impl Iterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
                     cur = step(val.ref);
                     emit_item(val)#;
                 },
-                null => break,
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -1509,10 +1527,13 @@ impl Iterator for FromFnIter<T, c> where T, c: IterationType.vars.Closure {
 
     inline fn iterate(self) -> #emit_item<T> IterationUnit {
         let f = self.make;
-        while true {
+        var has_next = true;
+        while has_next {
             f() match {
                 val? => emit_item(val)#,
-                null => break,
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -1770,7 +1791,8 @@ where
     }
 
     fn next(*self) -> ?I.Item {
-        while true {
+        var searching = true;
+        while searching {
             self.iter.as(StepIterator).next() match {
                 val? => {
                     let pred = unsafe { raw.read<%c pure fn(*I.Item) -> bool>(self.pred) };
@@ -1780,7 +1802,9 @@ where
                         return val;
                     }
                 },
-                null => return null,
+                null => {
+                    searching = false;
+                },
             }
         }
         null
@@ -1793,7 +1817,8 @@ where
     c: IterationType.vars.Closure,
 {
     fn next_back(*self) -> ?I.Item {
-        while true {
+        var searching = true;
+        while searching {
             self.iter.as(DoubleEndedIterator).next_back() match {
                 val? => {
                     let pred = unsafe { raw.read<%c pure fn(*I.Item) -> bool>(self.pred) };
@@ -1803,7 +1828,9 @@ where
                         return val;
                     }
                 },
-                null => return null,
+                null => {
+                    searching = false;
+                },
             }
         }
         null
@@ -1843,7 +1870,8 @@ where
     c: IterationType.vars.Closure,
 {
     fn next(*self) -> ?U {
-        while true {
+        var searching = true;
+        while searching {
             self.iter.as(StepIterator).next() match {
                 val? => {
                     let f = unsafe { raw.read<%c fn(I.Item) -> ?U>(self.f) };
@@ -1854,7 +1882,9 @@ where
                         null => {},
                     }
                 },
-                null => return null,
+                null => {
+                    searching = false;
+                },
             }
         }
         null
@@ -2216,17 +2246,15 @@ where
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         let orig = self.iter;
-        while true {
-            var emitted = false;
+        var emitted = true;
+        while emitted {
+            emitted = false;
             let pass = I.as(Clone).clone(orig.ref);
             pass.as(Iterator).iterate()# {
                 emit_item(value) => {
                     emitted = true;
                     emit_item(value)#;
                 },
-            }
-            if not emitted {
-                return;
             }
         }
     }
@@ -2506,15 +2534,20 @@ where
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         var first = self.first;
         var second = self.second;
-        while true {
+        var active = true;
+        while active {
             let a_opt = first.as(StepIterator).next();
             a_opt match {
                 a? =>
                     second.as(StepIterator).next() match {
                         b? => emit_item((a, b))#,
-                        null => break,
+                        null => {
+                            active = false;
+                        },
                     },
-                null => break,
+                null => {
+                    active = false;
+                },
             }
         }
     }

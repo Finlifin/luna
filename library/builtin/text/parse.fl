@@ -767,7 +767,7 @@ impl DecBigUint {
         if self.len.* == 0 or shift == 0 {
             return;
         }
-        let word_shift: usize = (shift / 32)'bitvec.as(usize);
+        let word_shift: usize = (shift / 32).as(usize);
         let bit_shift: u32 = shift % 32;
 
         if bit_shift > 0 {

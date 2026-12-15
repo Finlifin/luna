@@ -144,10 +144,11 @@ impl Iterator for BytesIter {
 
     inline fn iterate(self) -> #emit_item<u8> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 b? => emit_item(b)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -231,10 +232,11 @@ impl Iterator for CharsIter {
 
     inline fn iterate(self) -> #emit_item<char> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 ch? => emit_item(ch)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -321,10 +323,11 @@ impl Iterator for CharIndicesIter {
 
     inline fn iterate(self) -> #emit_item<Tuple<u64, char>> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 pair? => emit_item(pair)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -408,10 +411,11 @@ impl Iterator for LinesIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 line? => emit_item(line)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -496,10 +500,11 @@ impl Iterator for SplitWhitespaceIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 word? => emit_item(word)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -585,10 +590,11 @@ impl Iterator for SplitAsciiWhitespaceIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 word? => emit_item(word)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -680,10 +686,11 @@ impl Iterator for SplitIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -788,10 +795,11 @@ impl Iterator for RSplitIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -882,10 +890,11 @@ impl Iterator for SplitInclusiveIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -979,10 +988,11 @@ impl Iterator for SplitNIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -1081,10 +1091,11 @@ impl Iterator for RSplitNIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -1181,10 +1192,11 @@ impl Iterator for SplitTerminatorIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -1278,10 +1290,11 @@ impl Iterator for RSplitTerminatorIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -1377,10 +1390,11 @@ impl Iterator for MatchIndicesIter {
 
     inline fn iterate(self) -> #emit_item<Tuple<u64, str>> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 item? => emit_item(item)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -1471,10 +1485,11 @@ impl Iterator for RMatchIndicesIter {
 
     inline fn iterate(self) -> #emit_item<Tuple<u64, str>> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 item? => emit_item(item)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -1551,10 +1566,11 @@ impl Iterator for MatchesIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 s? => emit_item(s)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }
@@ -1602,10 +1618,11 @@ impl Iterator for RMatchesIter {
 
     inline fn iterate(self) -> #emit_item<str> void {
         var it = self;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 s? => emit_item(s)#,
-                null => break,
+                null => { has_next = false; },
             }
         }
     }

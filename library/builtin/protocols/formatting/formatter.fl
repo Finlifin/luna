@@ -817,12 +817,15 @@ where
         requires I.Item :- Debug,
     {
         var it = entries;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 item? => {
                     self.entry(item.ref);
                 },
-                null => break,
+                null => {
+                    has_next = false;
+                },
             };
         }
         self
@@ -932,12 +935,15 @@ where
         requires I.Item :- Debug,
     {
         var it = entries;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 item? => {
                     self.entry(item.ref);
                 },
-                null => break,
+                null => {
+                    has_next = false;
+                },
             };
         }
         self
@@ -1050,14 +1056,17 @@ where
         requires I.Item == Tuple<K, V>,
     {
         var it = entries;
-        while true {
+        var has_next = true;
+        while has_next {
             it.as(StepIterator).next() match {
                 pair? => {
                     let kv: Tuple<K, V> = pair;
                     let (k, v) = kv;
                     self.entry(k.ref, v.ref);
                 },
-                null => break,
+                null => {
+                    has_next = false;
+                },
             };
         }
         self

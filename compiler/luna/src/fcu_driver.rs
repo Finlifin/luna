@@ -270,6 +270,15 @@ impl FcuBuildOptions {
     }
 }
 
+/// Result of dispatching compiler-side `^attrs.compilation.pipeline` callbacks discovered
+/// via `__flurry_pipeline_projection` attributes on functions in an FCU session.
+#[derive(Clone, Debug, Default)]
+pub struct PipelineDispatchReport {
+    pub invoked_callbacks: usize,
+    pub projected_functions: Vec<String>,
+    pub artifacts: Vec<comptime_vm::PipelineArtifact>,
+}
+
 /// Telemetry and native artifact report returned by [`build_path_fcu`].
 #[derive(Clone, Debug)]
 pub struct FcuBuildReport {
@@ -280,6 +289,7 @@ pub struct FcuBuildReport {
     pub drop_glue_units_count: usize,
     pub cgu_count: usize,
     pub codegen: CguCodegenReport,
+    pub pipeline_report: PipelineDispatchReport,
     pub frontend_ms: f64,
     pub mono_lower_ms: f64,
     pub codegen_and_link_ms: f64,
@@ -1819,6 +1829,7 @@ pub fn build_path_fcu(
     let main_decl = find_primary_entry_decl(&sess.fcu, sess.primary_fcu_id, entry_name);
     let exported_roots =
         collect_primary_exported_fn_decls(&sess.fcu, &sess.exec, sess.primary_fcu_id);
+    let pipeline_projections = collect_pipeline_projection_decls(&sess.fcu, sess.primary_fcu_id);
     let allow_reactor_without_main =
         target_spec.is_wasm() && !target_spec.is_wasi() && entry_name == "main";
 
@@ -1836,9 +1847,17 @@ pub fn build_path_fcu(
             mono_roots.push(MonoKey::monomorphic(ed));
         }
     }
+    for &(proj_decl, _) in &pipeline_projections {
+        let pk = MonoKey::monomorphic(proj_decl);
+        if !mono_roots.contains(&pk) {
+            mono_roots.push(pk);
+        }
+    }
 
     let t_mono = Instant::now();
     let mut lowered = lower_reachable_mono_units(&sess.fcu, &sess.exec, &mono_roots, false)?;
+    let pipeline_report =
+        dispatch_pipeline_projections_on_session(&sess, &lowered.units, &pipeline_projections)?;
 
     // Synthesize a C-ABI `extern "C" fn main() -> i32` (or `__main_void` on WASI) wrapper
     // if Flurry's `main` is mangled or uses FlurryFast calling convention or returns `void` / `!E T`.
@@ -1939,6 +1958,7 @@ pub fn build_path_fcu(
         drop_glue_units_count: lowered.drop_glue_count,
         cgu_count: cgu_plan.cgus.len(),
         codegen,
+        pipeline_report,
         frontend_ms,
         mono_lower_ms,
         codegen_and_link_ms,
@@ -2027,6 +2047,393 @@ fn lower_units_for_inspection(
         }
     }
     lower_reachable_mono_units(&sess.fcu, &sess.exec, &roots, false)
+}
+
+/// Discover and invoke all `^attrs.compilation.pipeline` callbacks attached to projected
+/// functions in `entry`, returning published custom external artifacts.
+pub fn dispatch_pipeline_projections_fcu(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+) -> Result<PipelineDispatchReport, String> {
+    dispatch_pipeline_projections_fcu_with_sandbox(
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        comptime_vm::HostSandboxConfig::default(),
+    )
+}
+
+/// Discover and invoke all `^attrs.compilation.pipeline` callbacks attached to projected
+/// functions in `entry` under an explicit compiler-enforced [`comptime_vm::HostSandboxConfig`].
+pub fn dispatch_pipeline_projections_fcu_with_sandbox(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    sandbox: comptime_vm::HostSandboxConfig,
+) -> Result<PipelineDispatchReport, String> {
+    let target_spec = FcuTargetSpec::host();
+    let build_ctx = FlimgBuildContext::default();
+    let sess = prepare_fcu_session(
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        true,
+        false,
+        None,
+        &target_spec,
+        &build_ctx,
+        false,
+    )?;
+    if sess.error_count > 0 {
+        return Err(sess.diagnostics.join(""));
+    }
+    sess.exec
+        .comptime_services
+        .set_runtime_invoke_sandbox_config(sandbox);
+    let projections = collect_pipeline_projection_decls(&sess.fcu, sess.primary_fcu_id);
+    if projections.is_empty() {
+        return Ok(PipelineDispatchReport::default());
+    }
+    let mono_roots: Vec<MonoKey> = projections
+        .iter()
+        .map(|&(proj_decl, _)| MonoKey::monomorphic(proj_decl))
+        .collect();
+    let lowered = lower_reachable_mono_units(&sess.fcu, &sess.exec, &mono_roots, false)?;
+    dispatch_pipeline_projections_on_session(&sess, &lowered.units, &projections)
+}
+
+fn collect_pipeline_projection_decls(fcu: &Fcu, primary_pkg: PackageId) -> Vec<(DeclId, DeclId)> {
+    let mut out = Vec::new();
+    for raw in 0..fcu.decls.decl_count() {
+        let decl = DeclId(raw);
+        let Some(meta) = fcu.decls.meta(decl) else {
+            continue;
+        };
+        if meta.pkg != primary_pkg {
+            continue;
+        }
+        if !matches!(meta.kind, DeclKind::Function | DeclKind::Method)
+            || meta.flags.contains(DeclFlags::IS_COMPTIME)
+        {
+            continue;
+        }
+        if let Some(callback_decl) = fcu.decls.pipeline_projection(decl) {
+            out.push((decl, callback_decl));
+        }
+    }
+    out
+}
+
+fn find_meta_iir_decls(pt: &mut PerThread<'_>, exec: &FcuElabExecutor) -> Option<(DeclId, DeclId)> {
+    let fcu = pt.fcu;
+    let mut candidates = Vec::new();
+    for raw in 0..fcu.decls.decl_count() {
+        let d = DeclId(raw);
+        let Some(meta) = fcu.decls.meta(d) else {
+            continue;
+        };
+        if meta.kind != DeclKind::Struct || fcu.pool.sym_str(meta.name) != "Func" {
+            continue;
+        }
+        let is_meta_pkg = fcu
+            .cold_meta
+            .decl_path(d)
+            .is_some_and(|p| p == "meta.Func" || (p.starts_with("meta.") && p.ends_with(".Func")));
+        if is_meta_pkg {
+            candidates.push(d);
+        }
+    }
+
+    for func_decl in candidates {
+        let Ok(hdr) = pt.ensure_nominal_header(func_decl, exec) else {
+            continue;
+        };
+        let fields = comptime_vm::decode_nominal_fields(&fcu.pool, hdr.fields);
+        let field_names: Vec<&str> = fields.iter().map(|f| fcu.pool.sym_str(f.name)).collect();
+        if field_names
+            != [
+                "raw_id",
+                "raw_name",
+                "raw_param_count",
+                "raw_is_frozen",
+                "seal",
+            ]
+        {
+            continue;
+        }
+        if let TermData::Nominal {
+            decl: seal_decl, ..
+        } = fcu.pool.view(fields[4].ty)
+        {
+            return Some((func_decl, seal_decl));
+        }
+    }
+    None
+}
+
+/// RAII handle guard guaranteeing compiler-minted IIR handles are revoked immediately
+/// when a pipeline callback returns or fails, preventing dangling handle reuse.
+struct IirHandleGuard<'a> {
+    services: &'a comptime_vm::ComptimeServices,
+    handle_id: u64,
+}
+
+impl Drop for IirHandleGuard<'_> {
+    fn drop(&mut self) {
+        self.services.revoke_iir_func_snapshot(self.handle_id);
+    }
+}
+
+fn dispatch_pipeline_projections_on_session(
+    sess: &PreparedFcuSession,
+    lowered_units: &[IirUnit],
+    projections: &[(DeclId, DeclId)],
+) -> Result<PipelineDispatchReport, String> {
+    if projections.is_empty() {
+        return Ok(PipelineDispatchReport::default());
+    }
+    let mut pt = PerThread::new(&sess.fcu, ThreadId(0));
+    let Some((iir_func_decl, iir_seal_decl)) = find_meta_iir_decls(&mut pt, &sess.exec) else {
+        return Err(
+            "pipeline projection requires sysroot `meta.compilation.IIR.{Func, Seal}` declarations"
+                .into(),
+        );
+    };
+    let tid = pt.tid;
+    let func_ty = sess.fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: iir_func_decl,
+            args: &[],
+        },
+    );
+    let seal_ty = sess.fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: iir_seal_decl,
+            args: &[],
+        },
+    );
+    let seal_val = sess.fcu.pool.intern_term(
+        tid,
+        &TermKey::ValNominal {
+            ty: seal_ty,
+            variant: None,
+            fields: &[],
+        },
+    );
+
+    let mut report = PipelineDispatchReport::default();
+
+    for &(proj_decl, callback_decl) in projections {
+        let cb_meta = sess.fcu.decls.meta(callback_decl).ok_or_else(|| {
+            format!(
+                "pipeline projection callback decl#{} is unresolved",
+                callback_decl.0
+            )
+        })?;
+        let cb_name = sess.fcu.pool.sym_str(cb_meta.name).to_owned();
+        let cb_attrs = pt
+            .ensure_decl_attrs(callback_decl, &sess.exec)
+            .unwrap_or_else(|_| fcu::DeclAttrBits::empty());
+        if !cb_meta.flags.contains(DeclFlags::IS_COMPTIME)
+            || !cb_attrs.contains(fcu::DeclAttrBits::PIPELINE)
+        {
+            return Err(format!(
+                "pipeline projection callback `{cb_name}` must be a `comptime fn` annotated with `^attrs.compilation.pipeline`"
+            ));
+        }
+
+        let Some(unit) = lowered_units
+            .iter()
+            .find(|u| u.key.decl == proj_decl && u.key.type_args.is_empty())
+        else {
+            let pname = sess
+                .fcu
+                .decls
+                .meta(proj_decl)
+                .map(|m| sess.fcu.pool.sym_str(m.name).to_owned())
+                .unwrap_or_else(|| format!("decl#{}", proj_decl.0));
+            return Err(format!(
+                "projected function `{pname}` has no lowered frozen IIR unit"
+            ));
+        };
+
+        let proj_name = sess
+            .fcu
+            .decls
+            .meta(proj_decl)
+            .map(|m| sess.fcu.pool.sym_str(m.name).to_owned())
+            .unwrap_or_else(|| unit.symbol.clone());
+        let params: Vec<comptime_vm::IirParamSnapshot> = unit
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let pname = p
+                    .name
+                    .get()
+                    .and_then(|s| sess.fcu.pool.try_sym_str(s))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("arg{i}"));
+                let type_name = fcu_elab::type_display::format_term(&sess.fcu, p.ty.core);
+                comptime_vm::IirParamSnapshot {
+                    name: pname,
+                    type_name,
+                }
+            })
+            .collect();
+        let return_type = fcu_elab::type_display::format_term(&sess.fcu, unit.return_ty.core);
+        let body_sexpr = format!("{}", fcu_iir::IirUnitDisplay(&sess.fcu, unit));
+        let param_count = params.len();
+
+        let snapshot = comptime_vm::IirFuncSnapshot {
+            handle_id: 0,
+            decl_id: proj_decl,
+            name: proj_name.clone(),
+            symbol: unit.symbol.clone(),
+            params,
+            return_type,
+            op_count: unit.ops.len(),
+            block_count: unit
+                .ops
+                .iter()
+                .filter(|op| op.0 == IirOp::Block as u8)
+                .count()
+                .max(1),
+            body_sexpr,
+            is_frozen: true,
+        };
+        let handle_id = sess
+            .exec
+            .comptime_services
+            .register_iir_func_snapshot(snapshot);
+        let _guard = IirHandleGuard {
+            services: &sess.exec.comptime_services,
+            handle_id,
+        };
+
+        // Construct genuine sealed `meta.compilation.IIR.Func` with compiler-minted `handle_id`.
+        let id_term = if handle_id <= i32::MAX as u64 {
+            sess.fcu
+                .pool
+                .intern_term(tid, &TermKey::ValIntI32(handle_id as i32))
+        } else {
+            let lo = handle_id as u32;
+            let hi = (handle_id >> 32) as u32;
+            let limbs = [lo, hi];
+            sess.fcu.pool.intern_term(
+                tid,
+                &TermKey::ValIntBig {
+                    negative: false,
+                    limbs: &limbs,
+                },
+            )
+        };
+        let name_sym = sess.fcu.pool.intern_sym(tid, &proj_name);
+        let name_term = sess
+            .fcu
+            .pool
+            .intern_term(tid, &TermKey::ValString(name_sym));
+        let pcount_term = sess
+            .fcu
+            .pool
+            .intern_term(tid, &TermKey::ValIntI32(param_count as i32));
+        let func_val = sess.fcu.pool.intern_term(
+            tid,
+            &TermKey::ValNominal {
+                ty: func_ty,
+                variant: None,
+                fields: &[id_term, name_term, pcount_term, TermId::VAL_TRUE, seal_val],
+            },
+        );
+
+        let cb_unit = fcu::AnalUnit::const_val(callback_decl);
+        let mut staged =
+            comptime_vm::StagedSynthDefs::new(cb_unit, cb_meta.pkg, cb_meta.file, cb_meta.module);
+        let mut vm_diags: Vec<comptime_vm::EmittedDiagnostic> = Vec::new();
+        let err_diags_before = sess.fcu.diags.error_count();
+        let call_res = {
+            let mut host = comptime_vm::FcuComptimeHost::with_services(
+                &mut pt,
+                &sess.exec,
+                &sess.exec.comptime_services,
+            );
+            let mut vm = comptime_vm::ComptimeVm::new(
+                &mut host,
+                cb_unit,
+                comptime_vm::VmBudget::default(),
+                &mut staged,
+                &mut vm_diags,
+            );
+            vm.call_decl(callback_decl, &[comptime_vm::VmVal::term(func_val)])
+        };
+        let err_diags_after = sess.fcu.diags.error_count();
+        let emitted_err_msgs: Vec<String> = vm_diags
+            .iter()
+            .filter(|d| d.severity == comptime_vm::DiagnosticSeverity::Error)
+            .map(|d| d.message.clone())
+            .collect();
+
+        let failed_msg: Option<String> = match call_res {
+            Err(err) => Some(format!(
+                "pipeline callback `{cb_name}` failed on `{proj_name}`: {}",
+                fcu_elab::type_display::format_vm_error(&sess.fcu, &err)
+            )),
+            Ok(term) => match sess.fcu.pool.view(term) {
+                TermData::ValError {
+                    label: Some(_),
+                    value,
+                    ..
+                } => Some(format!(
+                    "pipeline callback `{cb_name}` returned error on `{proj_name}`: {}",
+                    fcu_elab::type_display::format_term(&sess.fcu, value)
+                )),
+                _ if !emitted_err_msgs.is_empty() => Some(format!(
+                    "pipeline callback `{cb_name}` emitted error diagnostic on `{proj_name}`: {}",
+                    emitted_err_msgs.join("; ")
+                )),
+                _ if err_diags_after > err_diags_before => Some(format!(
+                    "pipeline callback `{cb_name}` emitted error diagnostic on `{proj_name}`"
+                )),
+                _ => None,
+            },
+        };
+
+        if let Some(msg) = failed_msg {
+            staged.discard();
+            sess.exec
+                .comptime_services
+                .discard_pipeline_artifacts_for_handle(handle_id);
+            let diags: Vec<String> = sess
+                .fcu
+                .diags
+                .sorted_diagnostics()
+                .into_iter()
+                .map(|d| d.message)
+                .collect();
+            if diags.is_empty() {
+                return Err(msg);
+            }
+            return Err(format!("{msg}\n{}", diags.join("\n")));
+        }
+
+        staged.commit_to_fcu(&sess.fcu, tid);
+        let published = sess
+            .exec
+            .comptime_services
+            .take_pipeline_artifacts_for_handle(handle_id);
+        report.invoked_callbacks += 1;
+        report.projected_functions.push(proj_name);
+        report.artifacts.extend(published);
+    }
+
+    Ok(report)
 }
 
 /// Emit LLVM IR text, assembly text, native object bytes, or LLVM bitcode bytes for `entry`

@@ -669,6 +669,7 @@ pub mod math {
         issubnormal,
         ldexp,
         leading_zeros,
+        ln,
         log,
         log10,
         log2,

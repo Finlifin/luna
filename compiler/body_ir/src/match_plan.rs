@@ -98,6 +98,12 @@ pub mod switch_tag {
     pub const BIT_SLICE: u8 = 7;
 
     pub const CASE: u8 = 8;
+
+    pub const FLOAT: u8 = 9;
+
+    pub const STR: u8 = 10;
+
+    pub const SYMBOL: u8 = 11;
 }
 
 /// Place projection step tag stored in `dag_extra`.
@@ -1329,6 +1335,64 @@ fn encode_switch_kind(
             }
             (
                 switch_tag::CHAR,
+                idx,
+                default.map_or(SENTINEL_U32, |d| d.0 as u32),
+            )
+        }
+        SwitchKind::Float { cases, default } => {
+            let idx = ExtraIdx::from_usize(extra.len());
+            extra.push(cases.len() as u32);
+            for (interval, target) in cases {
+                match interval.lo {
+                    None => extra.extend_from_slice(&[0, 0, 0]),
+                    Some(b) => {
+                        let bits = b.value.to_bits();
+                        extra.push(if b.inclusive { 2 } else { 1 });
+                        extra.push(bits as u32);
+                        extra.push((bits >> 32) as u32);
+                    }
+                }
+                match interval.hi {
+                    None => extra.extend_from_slice(&[0, 0, 0]),
+                    Some(b) => {
+                        let bits = b.value.to_bits();
+                        extra.push(if b.inclusive { 2 } else { 1 });
+                        extra.push(bits as u32);
+                        extra.push((bits >> 32) as u32);
+                    }
+                }
+                extra.push(target.0 as u32);
+            }
+            (
+                switch_tag::FLOAT,
+                idx,
+                default.map_or(SENTINEL_U32, |d| d.0 as u32),
+            )
+        }
+        SwitchKind::Str { cases, default } => {
+            let idx = ExtraIdx::from_usize(extra.len());
+            extra.push(cases.len() as u32);
+            for (s, target) in cases {
+                let sym = intern_sym(s);
+                extra.push(sym.0);
+                extra.push(target.0 as u32);
+            }
+            (
+                switch_tag::STR,
+                idx,
+                default.map_or(SENTINEL_U32, |d| d.0 as u32),
+            )
+        }
+        SwitchKind::Symbol { cases, default } => {
+            let idx = ExtraIdx::from_usize(extra.len());
+            extra.push(cases.len() as u32);
+            for (s, target) in cases {
+                let sym = intern_sym(s);
+                extra.push(sym.0);
+                extra.push(target.0 as u32);
+            }
+            (
+                switch_tag::SYMBOL,
                 idx,
                 default.map_or(SENTINEL_U32, |d| d.0 as u32),
             )

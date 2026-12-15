@@ -14,7 +14,7 @@ use hir::{
     Block, Body, BodyId, ClauseConstraint, ClauseConstraintKind, ClauseParam, ClauseParamKind,
     CondictionArm, DefKind, EnumDef, Expr, ExprKind, FieldDef, FieldPat, FnSig, HirId, Ident,
     ImplDef, ImplementationPhase, Item, ItemKind, LetDecl, OwnerId, Package, Pattern, PatternArm,
-    PatternKind, StructDef, TraitDef, Variant, VariantKind,
+    PatternKind, StructDef, TraitDef, UnionDef, Variant, VariantKind,
 };
 use lex::{Token, TokenKind};
 use rustc_span::{BytePos, FileName, RealFileName, SourceFile, SourceMap, Span};
@@ -437,6 +437,7 @@ fn item_clauses<'hir>(item: &Item<'hir>) -> &'hir [ClauseParam<'hir>] {
         } => sig.clause_params,
         ItemKind::Struct(d) => d.clause_params,
         ItemKind::Enum(d) => d.clause_params,
+        ItemKind::Union(d) => d.clause_params,
         ItemKind::Impl(d) => d.clause_params,
         ItemKind::Trait(d) => d.clause_params,
         ItemKind::Deriver(d) => d.clause_params,
@@ -936,6 +937,9 @@ impl<'a> IndexBuilder<'a> {
                 ItemKind::Struct(sdef) => {
                     self.index_struct_fields(pkg, def_id, &display_name, sdef.fields, key);
                 }
+                ItemKind::Union(udef) => {
+                    self.index_struct_fields(pkg, def_id, &display_name, udef.fields, key);
+                }
                 ItemKind::Enum(edef) => {
                     self.index_enum_variants(pkg, def_id, &display_name, edef.variants, key);
                 }
@@ -1189,7 +1193,8 @@ impl<'a> IndexBuilder<'a> {
                     }
                 }
                 ItemKind::Struct(StructDef { nested_items, .. })
-                | ItemKind::Enum(EnumDef { nested_items, .. }) => {
+                | ItemKind::Enum(EnumDef { nested_items, .. })
+                | ItemKind::Union(UnionDef { nested_items, .. }) => {
                     for &child_owner in nested_items {
                         child_owners.insert(child_owner);
                         self.attach_member_owner(
@@ -1347,7 +1352,8 @@ impl<'a> IndexBuilder<'a> {
                     }
                 }
                 ItemKind::Struct(StructDef { nested_items, .. })
-                | ItemKind::Enum(EnumDef { nested_items, .. }) => {
+                | ItemKind::Enum(EnumDef { nested_items, .. })
+                | ItemKind::Union(UnionDef { nested_items, .. }) => {
                     if let Some(def_id) = pkg.hir_pkg.owner_definition(owner_id) {
                         for &c in nested_items {
                             owner_enclosing_nominal.insert(c, def_id);
@@ -1456,6 +1462,17 @@ impl<'a> IndexBuilder<'a> {
                         }
                     }
                     for c in sdef.clause_constraints {
+                        self.walk_clause_constraint(&ctx, c);
+                    }
+                }
+                ItemKind::Union(udef) => {
+                    for f in udef.fields {
+                        self.walk_expr(&ctx, f.ty, false);
+                        if let Some(d) = f.default {
+                            self.walk_expr(&ctx, d, false);
+                        }
+                    }
+                    for c in udef.clause_constraints {
                         self.walk_clause_constraint(&ctx, c);
                     }
                 }
@@ -3177,7 +3194,7 @@ fn item_lsp_kinds(kind: &ItemKind<'_>) -> (u32, u32) {
         ),
         DefKind::Effect => (lsp_symbol_kind::EVENT, lsp_completion_kind::FUNCTION),
         DefKind::EffectGroup => (lsp_symbol_kind::INTERFACE, lsp_completion_kind::INTERFACE),
-        DefKind::Struct | DefKind::Newtype => {
+        DefKind::Struct | DefKind::Union | DefKind::Newtype => {
             (lsp_symbol_kind::STRUCT, lsp_completion_kind::STRUCT)
         }
         DefKind::Enum => (lsp_symbol_kind::ENUM, lsp_completion_kind::ENUM),
@@ -3228,6 +3245,10 @@ pub fn format_item_signature(
         ItemKind::Struct(sdef) => {
             let clauses = format_clause_list(sdef.clause_params, source_map);
             (format!("struct {name}{clauses}"), Vec::new())
+        }
+        ItemKind::Union(udef) => {
+            let clauses = format_clause_list(udef.clause_params, source_map);
+            (format!("union {name}{clauses}"), Vec::new())
         }
         ItemKind::Enum(edef) => {
             let clauses = format_clause_list(edef.clause_params, source_map);

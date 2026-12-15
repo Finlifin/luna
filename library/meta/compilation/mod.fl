@@ -101,12 +101,55 @@ impl FuelCounter {
    `Seal` field with no public constructor. -}
 pub mod IIR {
     use .CompileErr;
+    use ..List;
     use ..bindings;
     use ..numeric.equality.ComptimeEq;
-    use builtin.{bool, str, usize}
+    use builtin.{bool, str, usize, void}
 
     {- Private capability witness: unnameable and unconstructible outside `IIR`. -}
     private struct Seal {}
+
+    {- Plain runtime-compatible read-only snapshot of a lowered function's frozen IIR.
+       Delivered across the `meta.runtime.invoke` FLV1 boundary to external backend functions. -}
+    pub struct FuncSnapshot {
+        name: str,
+        symbol: str,
+        param_count: usize,
+        return_type: str,
+        op_count: usize,
+        block_count: usize,
+        body_sexpr: str,
+    }
+
+    impl FuncSnapshot {
+        pub pure comptime fn name(self) -> str {
+            self.name
+        }
+
+        pub pure comptime fn symbol(self) -> str {
+            self.symbol
+        }
+
+        pub pure comptime fn param_count(self) -> usize {
+            self.param_count
+        }
+
+        pub pure comptime fn return_type(self) -> str {
+            self.return_type
+        }
+
+        pub pure comptime fn op_count(self) -> usize {
+            self.op_count
+        }
+
+        pub pure comptime fn block_count(self) -> usize {
+            self.block_count
+        }
+
+        pub pure comptime fn body_sexpr(self) -> str {
+            self.body_sexpr
+        }
+    }
 
     {- Frozen function IIR descriptor delivered to `^attrs.compilation.pipeline` callbacks
        and GPU/backend projection traits (e.g. `GpuProjection.compile_entry`). -}
@@ -181,6 +224,117 @@ pub mod IIR {
         pub pure comptime fn is_verified(self) -> bool {
             self.raw_is_verified
         }
+
+        {- Read the lowered physical symbol name for the inspected function. -}
+        pub pure comptime fn symbol(self) -> !CompileErr str {
+            if not self.raw_is_verified {
+                return error CompileErr.InvalidAccessToken;
+            }
+            bindings.iir_func_symbol(self.raw_func_id) match {
+                s? => s,
+                null => error CompileErr.InvalidAccessToken,
+            }
+        }
+
+        {- Read the ordered parameter names of the lowered function. -}
+        pub pure comptime fn param_names(self) -> !CompileErr List<str> {
+            if not self.raw_is_verified {
+                return error CompileErr.InvalidAccessToken;
+            }
+            bindings.iir_func_param_names(self.raw_func_id) match {
+                names? => names,
+                null => error CompileErr.InvalidAccessToken,
+            }
+        }
+
+        {- Read the ordered parameter type names of the lowered function. -}
+        pub pure comptime fn param_types(self) -> !CompileErr List<str> {
+            if not self.raw_is_verified {
+                return error CompileErr.InvalidAccessToken;
+            }
+            bindings.iir_func_param_types(self.raw_func_id) match {
+                tys? => tys,
+                null => error CompileErr.InvalidAccessToken,
+            }
+        }
+
+        {- Read the formatted return type of the lowered function. -}
+        pub pure comptime fn return_type(self) -> !CompileErr str {
+            if not self.raw_is_verified {
+                return error CompileErr.InvalidAccessToken;
+            }
+            bindings.iir_func_return_type(self.raw_func_id) match {
+                ty? => ty,
+                null => error CompileErr.InvalidAccessToken,
+            }
+        }
+
+        {- Read the total number of lowered IIR operations in this function. -}
+        pub pure comptime fn op_count(self) -> !CompileErr usize {
+            if not self.raw_is_verified {
+                return error CompileErr.InvalidAccessToken;
+            }
+            bindings.iir_func_op_count(self.raw_func_id) match {
+                n? => n,
+                null => error CompileErr.InvalidAccessToken,
+            }
+        }
+
+        {- Read the number of lowered basic blocks in this function. -}
+        pub pure comptime fn block_count(self) -> !CompileErr usize {
+            if not self.raw_is_verified {
+                return error CompileErr.InvalidAccessToken;
+            }
+            bindings.iir_func_block_count(self.raw_func_id) match {
+                n? => n,
+                null => error CompileErr.InvalidAccessToken,
+            }
+        }
+
+        {- Read the canonical Lisp S-expression rendering of the frozen function IIR. -}
+        pub pure comptime fn body_sexpr(self) -> !CompileErr str {
+            if not self.raw_is_verified {
+                return error CompileErr.InvalidAccessToken;
+            }
+            bindings.iir_func_body_sexpr(self.raw_func_id) match {
+                s? => s,
+                null => error CompileErr.InvalidAccessToken,
+            }
+        }
+
+        {- Materialize a plain runtime-compatible `FuncSnapshot` from this verified token. -}
+        pub pure comptime fn snapshot(self) -> !CompileErr FuncSnapshot {
+            let sym = self.symbol()!;
+            let pnames = self.param_names()!;
+            let ret_ty = self.return_type()!;
+            let ops = self.op_count()!;
+            let blocks = self.block_count()!;
+            let sexpr = self.body_sexpr()!;
+            FuncSnapshot {
+                name: self.raw_func_name,
+                symbol: sym,
+                param_count: pnames.len().as(usize),
+                return_type: ret_ty,
+                op_count: ops,
+                block_count: blocks,
+                body_sexpr: sexpr,
+            }
+        }
+
+        {- Emit a custom external compilation artifact attributed to this active pipeline task. -}
+        pub comptime fn emit_artifact(
+            self,
+            kind: str,
+            name: str,
+            content: str,
+        ) -> !CompileErr void {
+            if not self.raw_is_verified {
+                return error CompileErr.InvalidAccessToken;
+            }
+            if not bindings.iir_emit_artifact(self.raw_func_id, kind, name, content) {
+                return error CompileErr.InvalidAccessToken;
+            }
+        }
     }
 
     comptime impl ComptimeEq for AccessToken {
@@ -195,6 +349,9 @@ pub mod IIR {
     pub pure comptime fn access(ir: Func) -> !CompileErr AccessToken {
         if not ir.raw_is_frozen {
             return error CompileErr.UnfrozenIrObserved;
+        }
+        if not bindings.iir_verify_handle(ir.raw_id) {
+            return error CompileErr.InvalidAccessToken;
         }
         AccessToken {
             raw_func_id: ir.raw_id,

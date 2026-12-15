@@ -984,19 +984,27 @@ fn no() -> bool { ~<choose(false)> }
 
 初始化器先构造一次代码值，随后在 comptime 求值 guard。guard 失败不会撤销初始化器或 guard 已经完成的外层修改，但候选绑定不进入 else；同名外层绑定在 else 中仍指向原值。初始化只构造 quote，不执行其 runtime 主体。成功的代码绑定保留上下文端口与默认对应，`var` 可重新赋值；`let` 仍不可重新赋值。定义期检查失败分支的接口、阶段和发散性，即使 guard 是常量 true。这里仍只绑定整个代码值，不提供对代码内部结构的模式解构。
 
-匹配对象及成功绑定可以包含 invocation 内的活动指针，不要求先冻结成常量。初始化表达式只求值一次；模式不匹配时跳过其 guard，guard 返回 false 后已经发生的外层数据修改仍对后续候选或 else 可见。成功绑定带着原来的指针目标进入后续作用域：
+生成器局部模式匹配与 `let ... else` 使用独立的 comptime 数据帧（`ComptimeSlots`）。初始化表达式只求值一次；模式不匹配时跳过其 guard，guard 返回 false 后已经发生的外层数据修改仍对后续候选或 else 可见。comptime 阶段不使用 `.ref` 或 `.*` 指针，需要修改生成器局部状态时直接更新 `var` 绑定、结构体字段或调用 comptime 方法的 `self` 值引用：
 
 ```flurry
-comptime fn build(enabled: bool) -> <|-bool> {
-    var flag = false;
-    let (pointer, true) = (flag.ref, enabled)
-        else { return '(false); };
-    pointer.* = true;
-    '(flag)
+struct FlagState { enabled: bool }
+
+impl FlagState {
+    comptime fn enable(self) {
+        self.enabled = true;
+    }
+}
+
+comptime fn build(enabled: bool) -> <|- bool> {
+    var state = FlagState { enabled: false };
+    let true = enabled else { return '(false); };
+    state.enable();
+    let result = state.enabled;
+    '(result)
 }
 ```
 
-普通生成器 match 使用同一活动数据帧。选中 arm 的指针绑定仍不能借 quote 逃逸成 runtime 指针；候选绑定也不会泄漏到其他 arm 或失败分支。
+普通生成器 `match` 使用同一活动数据帧；候选绑定不会泄漏到其他 arm 或失败分支，quote 捕获的是冻结后的数据值快照而非活动存储槽位。
 
 
 ~~~flurry
@@ -1010,24 +1018,28 @@ pure comptime fn configured(input: Input) -> < x: bool |- bool > {
 
 `.none` 生成原输入，`.some(false)` 生成与 false 的合取。即使从未调用，定义中的 else 也检查阶段与结果类型；不会执行其中的无限循环。实际调用若进入不终止的 else，仍按构造预算失败。此处只解构完成的数据，不把代码见证伪装成普通可匹配的数据对象。
 
-完成的数据支持 struct／匿名记录的嵌套字段赋值与复合赋值，以及 BitVec 字段视图的普通写回。更新复用普通位置检查，在独立 comptime 调用帧中执行，成功后再保存完成的数据；不会修改已创建 quote 保存的数据快照。`let` 的字段写入沿用[绑定规则](../resource-management/bindings.md)，不把绑定不可重赋值误解为对象只读。写入 runtime 上下文仍拒绝。显式指针可以在本次数据更新帧内临时形成并写入，包括条件选址、字段投影、整值替换和 BitVec 写回；目标先定位一次，再按普通赋值规则执行右侧。聚合值通过指针读取或替换时仍须满足 Copy/Drop 协议检查，不因处于生成器中而豁免。活动指针可以保存在生成器局部 `let`／`var` 中，通过 invocation 局部存储跨语句使用；它不是可冻结常量。BitVec 索引、切片及嵌套切片也支持复合赋值：位置与选择器按源码顺序准备一次，随后读取旧片段、执行右侧和所选运算协议，再写回原位置。右侧对同一对象其它位的修改予以保留。运算协议必须能在 comptime 执行；BitVec 不因支持写回就自动取得 Integer 算术。动态索引继续进行边界检查；局部指针不作为运行时代码或常量逃逸，所有者离开作用域后不能继续解引用。
+完成的数据支持 `var` 绑定赋值、struct／匿名记录的嵌套字段赋值与复合赋值，以及 `BitVec` 字段视图的普通与复合写回。更新复用普通位置检查，在独立 comptime 调用帧中执行，成功后再保存完成的数据；不会修改已创建 quote 保存的数据快照。`let` 的字段写入沿用[绑定规则](../resource-management/bindings.md)，不把绑定不可重赋值误解为对象只读。写入 runtime 上下文仍拒绝。comptime 生成器帧中不允许形成 `.ref` 或解引用 `.*`；跨语句或跨方法更新生成器数据时，统一通过 `var` 绑定、嵌套字段路径或 comptime 方法的 `self` 值引用完成。`BitVec` 索引、切片及嵌套切片也支持复合赋值：位置与选择器按源码顺序准备一次，随后读取旧片段、执行右侧和所选运算协议，再写回原位置。右侧对同一对象其它位的修改予以保留。运算协议必须能在 comptime 执行；`BitVec` 不因支持写回就自动取得 `Integer` 算术。动态索引继续进行边界检查；活动值引用不会作为运行时代码或常量逃逸。
 
-例如，临时指针可以在两个拥有的数据根之间选址，写回后两者都仍可用于构造代码：
+例如，按条件选择并更新两个局部数据根后，两者都仍可用于构造代码：
 
 ~~~flurry
 struct Flag { enabled: bool }
 
 pure comptime fn choose(select: bool) -> < |- bool> {
-    let first = Flag { enabled: false };
-    let second = Flag { enabled: false };
-    (if select { first.enabled.ref } else { second.enabled.ref }).* = true;
+    var first = Flag { enabled: false };
+    var second = Flag { enabled: false };
+    if select {
+        first.enabled = true;
+    } else {
+        second.enabled = true;
+    }
     '(first.enabled == select and second.enabled != select)
 }
 
 fn run() -> bool { ~<choose(true)> and ~<choose(false)> }
 ~~~
 
-这里的指针只在赋值帧内存在；若改成先用 `let pointer = first.enabled.ref` 保存到生成器环境，冻结阶段会拒绝。quote 捕获的是更新后完成的数据，不是活动存储地址。
+quote 捕获的是更新后完成的数据快照，不暴露或冻结活动存储身份。
 
 赋值更新帧也保存本次选择器和右侧引用的其它数据绑定。整个表达式按普通求值顺序执行，所有结果冻结成功后才一起写回生成器环境；失败时不发布部分状态。这个规则同时适用于直接 var 赋值、字段赋值与 BitVec 复合写回：
 
@@ -1558,7 +1570,7 @@ fn forward_flag(value: bool) -> bool {
 }
 ```
 
-该调用先选择适用的固有实现并检查访问权限，再走生成器共用的参数推导、默认参数、展开参数和属性调用流程。无类型标注的 `const` 也能识别这一代码结果。数据实参仍须在 comptime 求值，不能传入 runtime 数据，也不能把生成器成员取作普通函数值。父级 Type 参数会替换代码上下文、数据参数及正文；方法的默认 Type 参数也可引用父级参数。trait 与 impl 的父级值参数已经可捕获；引用接收者已接入固有方法与 trait 分派，按普通接收者规则先形成地址并求值一次，正文通过 `self.*` 访问对象；调用结束后刷新调用者的数据快照。
+该调用先选择适用的固有实现并检查访问权限，再走生成器共用的参数推导、默认参数、展开参数和属性调用流程。无类型标注的 `const` 也能识别这一代码结果。数据实参仍须在 comptime 求值，不能传入 runtime 数据，也不能把生成器成员取作普通函数值。父级 Type 参数会替换代码上下文、数据参数及正文；方法的默认 Type 参数也可引用父级参数。trait 与 impl 的父级值参数已经可捕获；值引用接收者 `self` 已接入固有方法与 trait 分派，接收者表达式按源码顺序先求值一次，正文直接读写 `self` 及其字段（不使用 `*self` 或 `self.*`），写回结果同步反映在调用方槽位中。
 
 ```flurry
 struct TypedBuilder where T {}
@@ -1594,7 +1606,7 @@ fn generated_value() -> bool {
 }
 ```
 
-值接收者先于其余显式实参求值一次。trait 方法可以同样声明 `self`，并通过 `builder.as(Build).build()` 选择实现；trait 默认正文中的 `self` 转调也使用同一接口检查。展开参数、属性调用和代码参数的上下文连接继续遵循既有规则。当前引用接收者 `*self` 尚未接入生成器的数据与别名模型。
+值接收者先于其余显式实参求值一次。trait 方法可以同样声明 `self`，并通过 `builder.as(Build).build()` 选择实现；trait 默认正文中的 `self` 转调也使用同一接口检查。展开参数、属性调用和代码参数的上下文连接继续遵循既有规则。comptime 生成器方法一律使用 `self` 值引用语义，拒绝 `*self` 指针接收者声明。
 
 方法自己的值子句也进入生成器实例化，trait 调用仍使用公开声明的默认值和名称：
 
@@ -1677,7 +1689,7 @@ comptime fn build_checked() -> <|- bool> {
 ~~~
 
 
-单边整数条件还可以随 comptime 局部副本、参数、返回值和元组解构传递。复制建立新值身份，后续写入原变量不会改变副本的既有条件；通过指针改写的局部值则不能沿用旧事实。缺少有限区间时，精确复制等式作为程序规格证据保留，不从等式虚构区间。`Integer` 仍是 comptime 值：比较也须在 comptime 完成，再把 bool 等可接入值交给 runtime。
+单边整数条件还可以随 comptime 局部副本、参数、返回值和元组解构传递。复制建立新值身份，后续写入原变量不会改变副本的既有条件；经 `self` 值引用方法改写的局部值则不能沿用旧事实。缺少有限区间时，精确复制等式作为程序规格证据保留，不从等式虚构区间。`Integer` 仍是 comptime 值：比较也须在 comptime 完成，再把 bool 等可接入值交给 runtime。
 
 次数不超过三次的 comptime 整数表达式也保留精确来源，例如 `n + 1`、`n * n` 和 `x * y * z + x`。局部绑定、返回值及元组字段可以携带这些表达式关系；缺少有限上下界只会限制区间推导，不会自动抹去仍然有效的精确表达式。关系引用的是计算当时的输入版本：输入被改写后不能把旧结果解释为新输入的函数，需要引用入口值时使用 `n'old`。比较两边可以先消去相同的多项式项，例如 `n + 1 > n`、`n * n + 1 > n * n` 不要求给 n 提供有限区间。消项之前仍检查每个输入的版本；即使旧变量会在数学式中相消，也不能用过期证据证明当前程序。不可满足的条件（例如 `n < n`）会标记该假设路径不可达。这里仍不承诺任意无界多项式的不等式求解，表达式证据也不替代溢出、除零等检查。
 

@@ -914,11 +914,9 @@ impl Slice<T> where T {
         while start > 0 {
             start = start - 1;
             var root = start;
-            while true {
+            let half_len = len / 2;
+            while root < half_len {
                 let left = (root * 2) + 1;
-                if left >= len {
-                    break;
-                }
                 var largest = root;
                 let p_largest = unsafe { raw_ptr(T, slot_address(T, base, largest)) };
                 let p_left = unsafe { raw_ptr(T, slot_address(T, base, left)) };
@@ -956,11 +954,9 @@ impl Slice<T> where T {
                 );
             }
             var root: usize = 0;
-            while true {
+            let half_end = end / 2;
+            while root < half_end {
                 let left = (root * 2) + 1;
-                if left >= end {
-                    break;
-                }
                 var largest = root;
                 let p_largest = unsafe { raw_ptr(T, slot_address(T, base, largest)) };
                 let p_left = unsafe { raw_ptr(T, slot_address(T, base, left)) };

@@ -7,10 +7,11 @@ use std::sync::Arc;
 use body_ir::{BodyIr, LocalIdx};
 use fcu::decl_table::SignatureGuarantee;
 use fcu::{
-    AnalUnit, AnalUnitKind, AssociatedRecipeData, BodyIrHandle, ContractBoundary, DeclAttrBits,
-    DeclFlags, DeclKind, DeclMeta, DeclSigData, Fcu, FileId, ImplHeaderData, ImplPhase, ModuleId,
-    NominalHeaderData, NominalLayoutData, PackageId, SafetyLevel, StableDefHash128,
-    SynthDeclKey as FcuSynthDeclKey, SynthMethodData, TypeHeadKey,
+    AliasDefData, AnalUnit, AnalUnitKind, AssociatedRecipeData, BodyIrHandle, ContractBoundary,
+    DeclAttrBits, DeclFlags, DeclKind, DeclMeta, DeclSigData, Fcu, FileId, ImplHeaderData,
+    ImplPhase, ModuleId, NominalHeaderData, NominalLayoutData, PackageId, SafetyLevel,
+    StableDefHash128, SynthDeclKey as FcuSynthDeclKey, SynthMethodData, TraitHeaderData,
+    TypeHeadKey,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{
@@ -42,6 +43,10 @@ pub enum SynthDeclKind {
     Enum = 2,
     LocalImpl = 3,
     LocalFn = 4,
+    Union = 5,
+    Trait = 6,
+    TypeAlias = 7,
+    Module = 8,
 }
 
 impl SynthDeclKind {
@@ -53,6 +58,10 @@ impl SynthDeclKind {
             Self::Enum => DeclKind::SyntheticEnum,
             Self::LocalImpl => DeclKind::Impl,
             Self::LocalFn => DeclKind::Function,
+            Self::Union => DeclKind::Union,
+            Self::Trait => DeclKind::Trait,
+            Self::TypeAlias => DeclKind::TypeAlias,
+            Self::Module => DeclKind::Module,
         }
     }
 }
@@ -84,7 +93,7 @@ pub struct SynthVariantSpec {
     pub fields: SmallVec<[SynthFieldSpec; 4]>,
 }
 
-/// Staged nominal type definition (`BuildStruct` / `BuildNewtype` / `BuildEnum`).
+/// Staged nominal type definition (`BuildStruct` / `BuildNewtype` / `BuildEnum` / `BuildUnion`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedNominalDef {
     pub staged_id: DeclId,
@@ -94,6 +103,7 @@ pub struct StagedNominalDef {
     pub align_override: u32,
     pub is_sized: bool,
     pub is_comptime_only: bool,
+    pub is_c_abi: bool,
     pub fields: Vec<SynthFieldSpec>,
     pub variants: Vec<SynthVariantSpec>,
     pub representation: OptTermId,
@@ -142,6 +152,55 @@ pub struct StagedImplDef {
     pub methods: Vec<StagedMethodDef>,
 }
 
+/// Associated type or constant specification inside a staged `TraitBuilder`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StagedTraitAssocSpec {
+    pub name: SymId,
+    pub is_type: bool,
+    pub item_type: OptTermId,
+}
+
+/// Staged trait definition published via `meta.TraitBuilder.Build`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedTraitDef {
+    pub staged_id: DeclId,
+    pub key: SynthDeclKey,
+    pub name: SymId,
+    pub is_pure_comptime: bool,
+    pub supertraits: Vec<TermId>,
+    pub assoc_items: Vec<StagedTraitAssocSpec>,
+    pub methods: Vec<StagedMethodDef>,
+}
+
+/// Staged standalone function definition published via `meta.FunctionBuilder.publish`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedFunctionDef {
+    pub staged_id: DeclId,
+    pub key: SynthDeclKey,
+    pub method: StagedMethodDef,
+}
+
+/// Staged type alias definition published via `meta.TypeAliasBuilder.publish`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedTypeAliasDef {
+    pub staged_id: DeclId,
+    pub key: SynthDeclKey,
+    pub name: SymId,
+    pub target_ty: TermId,
+    pub is_public: bool,
+}
+
+/// Staged module definition published via `meta.ModuleBuilder.publish`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedModuleDef {
+    pub staged_id: DeclId,
+    pub key: SynthDeclKey,
+    pub name: SymId,
+    pub is_public: bool,
+    pub item_paths: Vec<Vec<SymId>>,
+    pub submodule_paths: Vec<Vec<SymId>>,
+}
+
 /// O(1) rollback checkpoint for speculative elaboration (`LocalUndoLog`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SynthCheckpoint {
@@ -149,6 +208,10 @@ pub struct SynthCheckpoint {
     pub nominals_len: usize,
     pub locals_len: usize,
     pub impls_len: usize,
+    pub traits_len: usize,
+    pub functions_len: usize,
+    pub type_aliases_len: usize,
+    pub modules_len: usize,
     pub link_libs_len: usize,
 }
 
@@ -174,9 +237,14 @@ pub struct StagedSynthDefs {
     nominals: Vec<StagedNominalDef>,
     locals: Vec<StagedLocalDef>,
     impls: Vec<StagedImplDef>,
+    traits: Vec<StagedTraitDef>,
+    functions: Vec<StagedFunctionDef>,
+    type_aliases: Vec<StagedTypeAliasDef>,
+    modules: Vec<StagedModuleDef>,
     link_libs: Vec<String>,
     nominal_index: FxHashMap<DeclId, usize>,
     local_index: FxHashMap<DeclId, usize>,
+    trait_index: FxHashMap<DeclId, usize>,
 }
 
 impl StagedSynthDefs {
@@ -190,9 +258,14 @@ impl StagedSynthDefs {
             nominals: Vec::new(),
             locals: Vec::new(),
             impls: Vec::new(),
+            traits: Vec::new(),
+            functions: Vec::new(),
+            type_aliases: Vec::new(),
+            modules: Vec::new(),
             link_libs: Vec::new(),
             nominal_index: FxHashMap::default(),
             local_index: FxHashMap::default(),
+            trait_index: FxHashMap::default(),
         }
     }
 
@@ -208,7 +281,13 @@ impl StagedSynthDefs {
 
     #[inline]
     pub fn total_staged(&self) -> usize {
-        self.nominals.len() + self.locals.len() + self.impls.len()
+        self.nominals.len()
+            + self.locals.len()
+            + self.impls.len()
+            + self.traits.len()
+            + self.functions.len()
+            + self.type_aliases.len()
+            + self.modules.len()
     }
 
     #[inline]
@@ -216,6 +295,10 @@ impl StagedSynthDefs {
         self.nominals.is_empty()
             && self.locals.is_empty()
             && self.impls.is_empty()
+            && self.traits.is_empty()
+            && self.functions.is_empty()
+            && self.type_aliases.is_empty()
+            && self.modules.is_empty()
             && self.link_libs.is_empty()
     }
 
@@ -229,6 +312,26 @@ impl StagedSynthDefs {
         &self.locals
     }
 
+    #[inline]
+    pub fn traits(&self) -> &[StagedTraitDef] {
+        &self.traits
+    }
+
+    #[inline]
+    pub fn functions(&self) -> &[StagedFunctionDef] {
+        &self.functions
+    }
+
+    #[inline]
+    pub fn type_aliases(&self) -> &[StagedTypeAliasDef] {
+        &self.type_aliases
+    }
+
+    #[inline]
+    pub fn modules(&self) -> &[StagedModuleDef] {
+        &self.modules
+    }
+
     /// Capture an O(1) rollback checkpoint for speculative probes.
     #[inline]
     pub fn checkpoint(&self) -> SynthCheckpoint {
@@ -237,6 +340,10 @@ impl StagedSynthDefs {
             nominals_len: self.nominals.len(),
             locals_len: self.locals.len(),
             impls_len: self.impls.len(),
+            traits_len: self.traits.len(),
+            functions_len: self.functions.len(),
+            type_aliases_len: self.type_aliases.len(),
+            modules_len: self.modules.len(),
             link_libs_len: self.link_libs.len(),
         }
     }
@@ -254,7 +361,15 @@ impl StagedSynthDefs {
                 self.local_index.remove(&removed.staged_id);
             }
         }
+        while self.traits.len() > cp.traits_len {
+            if let Some(removed) = self.traits.pop() {
+                self.trait_index.remove(&removed.staged_id);
+            }
+        }
         self.impls.truncate(cp.impls_len);
+        self.functions.truncate(cp.functions_len);
+        self.type_aliases.truncate(cp.type_aliases_len);
+        self.modules.truncate(cp.modules_len);
         self.link_libs.truncate(cp.link_libs_len);
     }
 
@@ -264,9 +379,14 @@ impl StagedSynthDefs {
         self.nominals.clear();
         self.locals.clear();
         self.impls.clear();
+        self.traits.clear();
+        self.functions.clear();
+        self.type_aliases.clear();
+        self.modules.clear();
         self.link_libs.clear();
         self.nominal_index.clear();
         self.local_index.clear();
+        self.trait_index.clear();
     }
 
     /// Stage a native link library directive (e.g. `"m"`, `"z"`).
@@ -502,6 +622,12 @@ impl StagedSynthDefs {
         self.locals.get(idx)
     }
 
+    #[inline]
+    pub fn lookup_trait(&self, decl: DeclId) -> Option<&StagedTraitDef> {
+        let &idx = self.trait_index.get(&decl)?;
+        self.traits.get(idx)
+    }
+
     /// Stage a `BuildStruct` nominal definition after validating field uniqueness.
     pub fn stage_struct(
         &mut self,
@@ -552,6 +678,7 @@ impl StagedSynthDefs {
             align_override,
             is_sized: !is_comptime_only,
             is_comptime_only,
+            is_c_abi: false,
             fields,
             variants: Vec::new(),
             representation: OptTermId::NONE,
@@ -605,6 +732,7 @@ impl StagedSynthDefs {
             align_override,
             is_sized: !is_comptime_only,
             is_comptime_only,
+            is_c_abi: false,
             fields,
             variants: Vec::new(),
             representation: representation.some(),
@@ -670,12 +798,293 @@ impl StagedSynthDefs {
             align_override,
             is_sized: !is_comptime_only,
             is_comptime_only,
+            is_c_abi: false,
             fields: Vec::new(),
             variants,
             representation: OptTermId::NONE,
         });
         self.nominal_index.insert(staged_id, idx);
         Ok(staged_id)
+    }
+
+    /// Stage a `BuildUnion` nominal definition after validating non-emptiness and field uniqueness.
+    pub fn stage_union(
+        &mut self,
+        pool: &SemanticPool,
+        name: SymId,
+        fields: Vec<SynthFieldSpec>,
+        is_c_abi: bool,
+        max_synth_defs: usize,
+    ) -> VmResult<DeclId> {
+        self.check_limit(max_synth_defs)?;
+        if fields.is_empty() {
+            return Err(VmError::SynthError(
+                "union must declare at least one field".into(),
+            ));
+        }
+        validate_unique_field_names(pool, &fields)?;
+        let is_comptime_only = fields
+            .iter()
+            .any(|f| synth_term_is_comptime_only(pool, f.ty, 0));
+
+        let canonical_hash = hash_nominal_spec(
+            pool,
+            SynthDeclKind::Union,
+            name,
+            PackedMode::None,
+            u32::from(is_c_abi),
+            &fields,
+            &[],
+            OptTermId::NONE,
+        );
+        let site_seq = self.alloc_seq();
+        let staged_id = DeclId(STAGED_DECL_BIT | site_seq);
+        let key = SynthDeclKey {
+            owner_unit: self.owner_unit,
+            site_seq,
+            kind: SynthDeclKind::Union,
+            canonical_hash,
+        };
+        let idx = self.nominals.len();
+        self.nominals.push(StagedNominalDef {
+            staged_id,
+            key,
+            name,
+            packed_mode: PackedMode::None,
+            align_override: 0,
+            is_sized: !is_comptime_only,
+            is_comptime_only,
+            is_c_abi,
+            fields,
+            variants: Vec::new(),
+            representation: OptTermId::NONE,
+        });
+        self.nominal_index.insert(staged_id, idx);
+        Ok(staged_id)
+    }
+
+    /// Stage a `BuildTrait` definition after validating unique associated items and methods.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_trait(
+        &mut self,
+        pool: &SemanticPool,
+        name: SymId,
+        is_pure_comptime: bool,
+        supertraits: Vec<TermId>,
+        assoc_items: Vec<StagedTraitAssocSpec>,
+        methods: Vec<StagedMethodDef>,
+        max_synth_defs: usize,
+    ) -> VmResult<DeclId> {
+        self.check_limit(max_synth_defs)?;
+        if name == SymId::EMPTY {
+            return Err(VmError::SynthError("trait name cannot be empty".into()));
+        }
+        let mut seen_assoc = FxHashSet::default();
+        for a in &assoc_items {
+            if a.name == SymId::EMPTY || !seen_assoc.insert(a.name) {
+                return Err(VmError::SynthError(
+                    "duplicate or empty associated item in synthesized trait".into(),
+                ));
+            }
+        }
+        let mut seen_methods = FxHashSet::default();
+        for m in &methods {
+            if m.name == SymId::EMPTY || !seen_methods.insert(m.name) {
+                return Err(VmError::SynthError(
+                    "duplicate or empty method in synthesized trait".into(),
+                ));
+            }
+        }
+        let mut h1 = StableHasher::new(0x5359_4E54_4854_5231);
+        let mut h2 = StableHasher::new(0x5359_4E54_4854_5232);
+        h1.write_u64(pool.sym_hash(name));
+        h2.write_u8(is_pure_comptime as u8);
+        h1.write_u32(supertraits.len() as u32);
+        for &st in &supertraits {
+            h1.write_u64(pool.stable_hash(st));
+        }
+        h1.write_u32(assoc_items.len() as u32);
+        for a in &assoc_items {
+            h1.write_u64(pool.sym_hash(a.name));
+            h2.write_u8(a.is_type as u8);
+            if let Some(ty) = a.item_type.get() {
+                h2.write_u64(pool.stable_hash(ty));
+            }
+        }
+        h1.write_u32(methods.len() as u32);
+        for m in &methods {
+            h1.write_u64(pool.sym_hash(m.name));
+            h2.write_u64(pool.stable_hash(m.return_type));
+        }
+        let canonical_hash =
+            StableDefHash128::from_u128((h1.finish() as u128) | ((h2.finish() as u128) << 64));
+        let site_seq = self.alloc_seq();
+        let staged_id = DeclId(STAGED_DECL_BIT | site_seq);
+        let key = SynthDeclKey {
+            owner_unit: self.owner_unit,
+            site_seq,
+            kind: SynthDeclKind::Trait,
+            canonical_hash,
+        };
+        let idx = self.traits.len();
+        self.traits.push(StagedTraitDef {
+            staged_id,
+            key,
+            name,
+            is_pure_comptime,
+            supertraits,
+            assoc_items,
+            methods,
+        });
+        self.trait_index.insert(staged_id, idx);
+        Ok(staged_id)
+    }
+
+    /// Stage a standalone synthesized function (`meta.FunctionBuilder.publish`).
+    /// Returns `Ok(None)` if a function with the same name was already staged in this unit.
+    pub fn stage_function(
+        &mut self,
+        pool: &SemanticPool,
+        method: StagedMethodDef,
+        max_synth_defs: usize,
+    ) -> VmResult<Option<DeclId>> {
+        if method.name == SymId::EMPTY {
+            return Ok(None);
+        }
+        if self.functions.iter().any(|f| f.method.name == method.name) {
+            return Ok(None);
+        }
+        self.check_limit(max_synth_defs)?;
+        let mut h1 = StableHasher::new(0x5359_4E54_4846_4E31);
+        let mut h2 = StableHasher::new(0x5359_4E54_4846_4E32);
+        h1.write_u64(pool.sym_hash(method.name));
+        h2.write_u64(pool.stable_hash(method.return_type));
+        h1.write_u32(method.params.len() as u32);
+        for &(pn, pt) in &method.params {
+            h1.write_u64(pool.sym_hash(pn));
+            h2.write_u64(pool.stable_hash(pt));
+        }
+        if let Some(ref body) = method.body_source {
+            h2.write_u64(body.len() as u64);
+            for b in body.bytes() {
+                h2.write_u8(b);
+            }
+        }
+        let canonical_hash =
+            StableDefHash128::from_u128((h1.finish() as u128) | ((h2.finish() as u128) << 64));
+        let site_seq = self.alloc_seq();
+        let staged_id = DeclId(STAGED_DECL_BIT | site_seq);
+        let key = SynthDeclKey {
+            owner_unit: self.owner_unit,
+            site_seq,
+            kind: SynthDeclKind::LocalFn,
+            canonical_hash,
+        };
+        self.functions.push(StagedFunctionDef {
+            staged_id,
+            key,
+            method,
+        });
+        Ok(Some(staged_id))
+    }
+
+    /// Stage a standalone synthesized type alias (`meta.TypeAliasBuilder.publish`).
+    /// Returns `Ok(None)` if an alias with the same name was already staged in this unit.
+    pub fn stage_type_alias(
+        &mut self,
+        pool: &SemanticPool,
+        name: SymId,
+        target_ty: TermId,
+        is_public: bool,
+        max_synth_defs: usize,
+    ) -> VmResult<Option<DeclId>> {
+        if name == SymId::EMPTY {
+            return Ok(None);
+        }
+        if self.type_aliases.iter().any(|a| a.name == name) {
+            return Ok(None);
+        }
+        self.check_limit(max_synth_defs)?;
+        let mut h1 = StableHasher::new(0x5359_4E54_4841_4C31);
+        let mut h2 = StableHasher::new(0x5359_4E54_4841_4C32);
+        h1.write_u64(pool.sym_hash(name));
+        h2.write_u64(pool.stable_hash(target_ty));
+        h1.write_u8(is_public as u8);
+        let canonical_hash =
+            StableDefHash128::from_u128((h1.finish() as u128) | ((h2.finish() as u128) << 64));
+        let site_seq = self.alloc_seq();
+        let staged_id = DeclId(STAGED_DECL_BIT | site_seq);
+        let key = SynthDeclKey {
+            owner_unit: self.owner_unit,
+            site_seq,
+            kind: SynthDeclKind::TypeAlias,
+            canonical_hash,
+        };
+        self.type_aliases.push(StagedTypeAliasDef {
+            staged_id,
+            key,
+            name,
+            target_ty,
+            is_public,
+        });
+        Ok(Some(staged_id))
+    }
+
+    /// Stage a standalone synthesized module (`meta.ModuleBuilder.publish`).
+    /// Returns `Ok(None)` if a module with the same name was already staged in this unit.
+    pub fn stage_module(
+        &mut self,
+        pool: &SemanticPool,
+        name: SymId,
+        is_public: bool,
+        item_paths: Vec<Vec<SymId>>,
+        submodule_paths: Vec<Vec<SymId>>,
+        max_synth_defs: usize,
+    ) -> VmResult<Option<DeclId>> {
+        if name == SymId::EMPTY {
+            return Ok(None);
+        }
+        if self.modules.iter().any(|m| m.name == name) {
+            return Ok(None);
+        }
+        self.check_limit(max_synth_defs)?;
+        let mut h1 = StableHasher::new(0x5359_4E54_484D_4431);
+        let mut h2 = StableHasher::new(0x5359_4E54_484D_4432);
+        h1.write_u64(pool.sym_hash(name));
+        h2.write_u8(is_public as u8);
+        h1.write_u32(item_paths.len() as u32);
+        for p in &item_paths {
+            h1.write_u32(p.len() as u32);
+            for &s in p {
+                h2.write_u64(pool.sym_hash(s));
+            }
+        }
+        h1.write_u32(submodule_paths.len() as u32);
+        for p in &submodule_paths {
+            h1.write_u32(p.len() as u32);
+            for &s in p {
+                h2.write_u64(pool.sym_hash(s));
+            }
+        }
+        let canonical_hash =
+            StableDefHash128::from_u128((h1.finish() as u128) | ((h2.finish() as u128) << 64));
+        let site_seq = self.alloc_seq();
+        let staged_id = DeclId(STAGED_DECL_BIT | site_seq);
+        let key = SynthDeclKey {
+            owner_unit: self.owner_unit,
+            site_seq,
+            kind: SynthDeclKind::Module,
+            canonical_hash,
+        };
+        self.modules.push(StagedModuleDef {
+            staged_id,
+            key,
+            name,
+            is_public,
+            item_paths,
+            submodule_paths,
+        });
+        Ok(Some(staged_id))
     }
 
     /// Stage a `PublishLocalDef` definition capturing concrete closed `TermId` values.
@@ -754,6 +1163,11 @@ impl StagedSynthDefs {
                         DeclFlags::PACKED
                     } else {
                         DeclFlags::empty()
+                    }
+                    | if nom.is_c_abi {
+                        DeclFlags::C_ABI
+                    } else {
+                        DeclFlags::empty()
                     },
                 hir_item: 0,
                 name: nom.name,
@@ -830,6 +1244,427 @@ impl StagedSynthDefs {
 
         for lib in &self.link_libs {
             fcu.add_link_library(lib);
+        }
+
+        // Commit synthesized traits before impls so staged impls can reference newly built traits.
+        for tr in &self.traits {
+            let fcu_key = FcuSynthDeclKey::Provenance {
+                parent: tr.key.owner_unit,
+                site_seq: tr.key.site_seq,
+            };
+            let tr_hash = provenance_stable_hash(
+                fcu,
+                tr.key.owner_unit,
+                tr.key.site_seq,
+                tr.key.canonical_hash,
+            );
+            let mut tr_flags = DeclFlags::IS_SYNTHETIC | DeclFlags::IS_PUBLIC;
+            if tr.is_pure_comptime {
+                tr_flags |= DeclFlags::IS_COMPTIME | DeclFlags::IS_PURE;
+            }
+            let tr_meta = DeclMeta {
+                pkg: self.pkg,
+                kind: DeclKind::Trait,
+                boundary: ContractBoundary::Public,
+                file: self.file,
+                module: self.module,
+                flags: tr_flags,
+                hir_item: 0,
+                name: tr.name,
+                parent: OptDeclId::NONE,
+                stable_hash: tr_hash,
+            };
+            let trait_decl = fcu.decls.intern_synth_decl(fcu_key, tr_meta);
+            let base_hash = u128::from_le_bytes(tr_hash.0);
+            let mut member_ids: Vec<u32> =
+                Vec::with_capacity(tr.assoc_items.len() + tr.methods.len());
+            let mut member_phases: Vec<u32> =
+                Vec::with_capacity(tr.assoc_items.len() + tr.methods.len());
+
+            for (ai, assoc) in tr.assoc_items.iter().enumerate() {
+                let mut ah = StableHasher::new(0x5359_4E54_4854_4153);
+                ah.write_u64(base_hash as u64);
+                ah.write_u32(ai as u32);
+                ah.write_u64(fcu.pool.sym_hash(assoc.name));
+                let a_hash =
+                    StableDefHash128::from_u128((ah.finish() as u128) | ((base_hash >> 64) << 64));
+                let assoc_decl = fcu.decls.intern_synth_decl(
+                    FcuSynthDeclKey::ImplAssoc {
+                        impl_decl: trait_decl,
+                        assoc_idx: ai as u32,
+                    },
+                    DeclMeta {
+                        pkg: self.pkg,
+                        kind: if assoc.is_type {
+                            DeclKind::AssocType
+                        } else {
+                            DeclKind::AssocConst
+                        },
+                        boundary: ContractBoundary::Public,
+                        file: self.file,
+                        module: self.module,
+                        flags: DeclFlags::IS_SYNTHETIC | DeclFlags::IS_PUBLIC,
+                        hir_item: 0,
+                        name: assoc.name,
+                        parent: trait_decl.some(),
+                        stable_hash: a_hash,
+                    },
+                );
+                member_ids.push(assoc_decl.0);
+                member_phases.push(u32::from(tr.is_pure_comptime));
+            }
+            for (mi, m) in tr.methods.iter().enumerate() {
+                let mut mh = StableHasher::new(0x5359_4E54_4854_4D45);
+                mh.write_u64(base_hash as u64);
+                mh.write_u32(mi as u32);
+                mh.write_u64(fcu.pool.sym_hash(m.name));
+                let m_hash =
+                    StableDefHash128::from_u128((mh.finish() as u128) | ((base_hash >> 64) << 64));
+                let mut m_flags = DeclFlags::IS_SYNTHETIC | DeclFlags::IS_PUBLIC;
+                if m.is_comptime || tr.is_pure_comptime {
+                    m_flags |= DeclFlags::IS_COMPTIME;
+                }
+                if m.is_pure || tr.is_pure_comptime {
+                    m_flags |= DeclFlags::IS_PURE;
+                }
+                let method_decl = fcu.decls.intern_synth_decl(
+                    FcuSynthDeclKey::ImplMethod {
+                        impl_decl: trait_decl,
+                        method_idx: mi as u32,
+                    },
+                    DeclMeta {
+                        pkg: self.pkg,
+                        kind: DeclKind::Method,
+                        boundary: ContractBoundary::Public,
+                        file: self.file,
+                        module: self.module,
+                        flags: m_flags,
+                        hir_item: 0,
+                        name: m.name,
+                        parent: trait_decl.some(),
+                        stable_hash: m_hash,
+                    },
+                );
+                member_ids.push(method_decl.0);
+                member_phases.push(u32::from(m.is_comptime || tr.is_pure_comptime));
+            }
+            let remapped_supers: Vec<TermId> = tr
+                .supertraits
+                .iter()
+                .map(|&s| remap_staged_term(&fcu.pool, tid, s, &commit.staged_to_committed))
+                .collect();
+            let members_slice = if member_ids.is_empty() {
+                ExtraSlice::EMPTY
+            } else {
+                fcu.pool.alloc_extra(tid, &member_ids)
+            };
+            let phases_slice = if member_phases.is_empty() {
+                ExtraSlice::EMPTY
+            } else {
+                fcu.pool.alloc_extra(tid, &member_phases)
+            };
+            let supers_slice = if remapped_supers.is_empty() {
+                ExtraSlice::EMPTY
+            } else {
+                fcu.pool.alloc_term_slice(tid, &remapped_supers)
+            };
+            fcu.decls.traits.publish(
+                trait_decl.0,
+                TraitHeaderData {
+                    self_param: TermId::ANY_TYPE,
+                    type_params: ExtraSlice::EMPTY,
+                    members: members_slice,
+                    member_phases: phases_slice,
+                    super_capabilities: supers_slice,
+                },
+            );
+            commit.staged_to_committed.insert(tr.staged_id, trait_decl);
+            commit.committed.push((tr.key, trait_decl));
+        }
+
+        // Commit synthesized standalone functions (`meta.FunctionBuilder.publish`).
+        for func in &self.functions {
+            let m = &func.method;
+            let fcu_key = FcuSynthDeclKey::Provenance {
+                parent: func.key.owner_unit,
+                site_seq: func.key.site_seq,
+            };
+            let f_hash = provenance_stable_hash(
+                fcu,
+                func.key.owner_unit,
+                func.key.site_seq,
+                func.key.canonical_hash,
+            );
+            let remapped_params: Vec<(SymId, TermId)> = m
+                .params
+                .iter()
+                .map(|&(pn, pt)| {
+                    (
+                        pn,
+                        remap_staged_term(&fcu.pool, tid, pt, &commit.staged_to_committed),
+                    )
+                })
+                .collect();
+            let raw_ret =
+                remap_staged_term(&fcu.pool, tid, m.return_type, &commit.staged_to_committed);
+            let final_ret = if let Some(err_ty) = m.error_row {
+                let remapped_err =
+                    remap_staged_term(&fcu.pool, tid, err_ty, &commit.staged_to_committed);
+                if matches!(fcu.pool.view(raw_ret), TermData::ErrorResult { .. }) {
+                    raw_ret
+                } else {
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::ErrorResult {
+                            errors: &[remapped_err],
+                            result: raw_ret,
+                        },
+                    )
+                }
+            } else {
+                raw_ret
+            };
+            let param_sort = if m.is_comptime {
+                Sort::ComptimeValue
+            } else {
+                Sort::Runtime
+            };
+            let param_specs: Vec<ParamSpec> = remapped_params
+                .iter()
+                .map(|&(_, ty)| ParamSpec {
+                    ty,
+                    sort: param_sort,
+                })
+                .collect();
+            let param_domains: Vec<TermId> = remapped_params.iter().map(|&(_, ty)| ty).collect();
+            let mut sig_term = fcu.pool.intern_term(
+                tid,
+                &TermKey::Function {
+                    params: &param_specs,
+                    result: final_ret,
+                },
+            );
+            if m.is_comptime {
+                sig_term = fcu
+                    .pool
+                    .intern_term(tid, &TermKey::ComptimeFunction(sig_term));
+            }
+            if m.is_pure {
+                sig_term = fcu.pool.intern_term(tid, &TermKey::PureFunction(sig_term));
+            } else if m.is_unsafe {
+                sig_term = fcu
+                    .pool
+                    .intern_term(tid, &TermKey::UnsafeFunction(sig_term));
+            }
+            let mut f_flags = DeclFlags::IS_SYNTHETIC;
+            if m.is_public {
+                f_flags |= DeclFlags::IS_PUBLIC;
+            }
+            if m.is_comptime {
+                f_flags |= DeclFlags::IS_COMPTIME;
+            }
+            if m.is_pure {
+                f_flags |= DeclFlags::IS_PURE;
+            }
+            if m.is_unsafe {
+                f_flags |= DeclFlags::IS_UNSAFE;
+            }
+            if m.is_inline {
+                f_flags |= DeclFlags::IS_INLINE;
+            }
+            if m.is_variadic {
+                f_flags |= DeclFlags::C_VARIADIC;
+            }
+            if m.is_weak {
+                f_flags |= DeclFlags::WEAK_LINKAGE;
+            }
+            if let Some(abi) = m.abi {
+                f_flags |= DeclFlags::C_ABI;
+                match abi {
+                    AbiKind::C => {}
+                    AbiKind::System => f_flags |= DeclFlags::SYSTEM_ABI,
+                    AbiKind::Stdcall => f_flags |= DeclFlags::STDCALL_ABI,
+                    AbiKind::Win64 => f_flags |= DeclFlags::WIN64_ABI,
+                    AbiKind::Sysv64 => f_flags |= DeclFlags::SYSV64_ABI,
+                }
+            }
+            let mut f_attrs = DeclAttrBits::empty();
+            if m.is_inline {
+                f_attrs |= DeclAttrBits::INLINE_ALWAYS;
+            }
+            if m.is_comptime && m.is_pure {
+                f_attrs |= DeclAttrBits::PURE_COMPTIME;
+            }
+            if m.abi.is_some() && m.body_source.is_none() {
+                f_attrs |= DeclAttrBits::NO_MANGLE;
+            }
+            let fn_decl = fcu.decls.intern_synth_decl(
+                fcu_key,
+                DeclMeta {
+                    pkg: self.pkg,
+                    kind: DeclKind::Function,
+                    boundary: if m.is_public {
+                        ContractBoundary::Public
+                    } else {
+                        ContractBoundary::Private
+                    },
+                    file: self.file,
+                    module: self.module,
+                    flags: f_flags,
+                    hir_item: 0,
+                    name: m.name,
+                    parent: OptDeclId::NONE,
+                    stable_hash: f_hash,
+                },
+            );
+            let domains_slice = fcu.pool.alloc_term_slice(tid, &param_domains);
+            fcu.decls.sigs.publish(
+                fn_decl.0,
+                DeclSigData {
+                    sig: sig_term,
+                    type_params: ExtraSlice::EMPTY,
+                    normal_params: domains_slice,
+                    param_domains: domains_slice,
+                    capabilities: ExtraSlice::EMPTY,
+                    requirements: ExtraSlice::EMPTY,
+                    result_guarantees: ExtraSlice::EMPTY,
+                    defaults: ExtraSlice::EMPTY,
+                    lexical_plan_id: 0,
+                    safety_level: if m.is_unsafe {
+                        SafetyLevel::Unsafe
+                    } else {
+                        SafetyLevel::Safe
+                    },
+                    attrs: f_attrs,
+                },
+            );
+            if let Some(ref lname) = m.link_name {
+                fcu.decls
+                    .external_link_names
+                    .write()
+                    .insert(fn_decl, lname.clone());
+            }
+            if let Some(ref src) = m.body_source {
+                let remapped_bindings: Vec<(SymId, TermId)> = m
+                    .type_bindings
+                    .iter()
+                    .map(|&(bn, bt)| {
+                        (
+                            bn,
+                            remap_staged_term(&fcu.pool, tid, bt, &commit.staged_to_committed),
+                        )
+                    })
+                    .collect();
+                fcu.decls.synth_methods.write().insert(
+                    fn_decl,
+                    SynthMethodData {
+                        target_ty: TermId::VOID,
+                        params: remapped_params,
+                        param_defaults: m.param_defaults.clone(),
+                        return_type: final_ret,
+                        body_source: src.clone(),
+                        type_bindings: remapped_bindings,
+                        scope_pkg: self.pkg,
+                        scope_file: self.file,
+                        scope_module: self.module,
+                    },
+                );
+            }
+            commit.staged_to_committed.insert(func.staged_id, fn_decl);
+            commit.committed.push((func.key, fn_decl));
+        }
+
+        // Commit synthesized type aliases (`meta.TypeAliasBuilder.publish`).
+        for alias in &self.type_aliases {
+            let fcu_key = FcuSynthDeclKey::Provenance {
+                parent: alias.key.owner_unit,
+                site_seq: alias.key.site_seq,
+            };
+            let a_hash = provenance_stable_hash(
+                fcu,
+                alias.key.owner_unit,
+                alias.key.site_seq,
+                alias.key.canonical_hash,
+            );
+            let alias_decl = fcu.decls.intern_synth_decl(
+                fcu_key,
+                DeclMeta {
+                    pkg: self.pkg,
+                    kind: DeclKind::TypeAlias,
+                    boundary: if alias.is_public {
+                        ContractBoundary::Public
+                    } else {
+                        ContractBoundary::Private
+                    },
+                    file: self.file,
+                    module: self.module,
+                    flags: DeclFlags::IS_SYNTHETIC
+                        | if alias.is_public {
+                            DeclFlags::IS_PUBLIC
+                        } else {
+                            DeclFlags::empty()
+                        },
+                    hir_item: 0,
+                    name: alias.name,
+                    parent: OptDeclId::NONE,
+                    stable_hash: a_hash,
+                },
+            );
+            let target_ty =
+                remap_staged_term(&fcu.pool, tid, alias.target_ty, &commit.staged_to_committed);
+            fcu.decls.aliases.publish(
+                alias_decl.0,
+                AliasDefData {
+                    target_ty,
+                    scope: OptDeclId::NONE,
+                    type_views: ExtraSlice::EMPTY,
+                    is_abstract: false,
+                },
+            );
+            commit
+                .staged_to_committed
+                .insert(alias.staged_id, alias_decl);
+            commit.committed.push((alias.key, alias_decl));
+        }
+
+        // Commit synthesized modules (`meta.ModuleBuilder.publish`).
+        for mdef in &self.modules {
+            let fcu_key = FcuSynthDeclKey::Provenance {
+                parent: mdef.key.owner_unit,
+                site_seq: mdef.key.site_seq,
+            };
+            let m_hash = provenance_stable_hash(
+                fcu,
+                mdef.key.owner_unit,
+                mdef.key.site_seq,
+                mdef.key.canonical_hash,
+            );
+            let mod_decl = fcu.decls.intern_synth_decl(
+                fcu_key,
+                DeclMeta {
+                    pkg: self.pkg,
+                    kind: DeclKind::Module,
+                    boundary: if mdef.is_public {
+                        ContractBoundary::Public
+                    } else {
+                        ContractBoundary::Private
+                    },
+                    file: self.file,
+                    module: self.module,
+                    flags: DeclFlags::IS_SYNTHETIC
+                        | if mdef.is_public {
+                            DeclFlags::IS_PUBLIC
+                        } else {
+                            DeclFlags::empty()
+                        },
+                    hir_item: 0,
+                    name: mdef.name,
+                    parent: OptDeclId::NONE,
+                    stable_hash: m_hash,
+                },
+            );
+            commit.staged_to_committed.insert(mdef.staged_id, mod_decl);
+            commit.committed.push((mdef.key, mod_decl));
         }
 
         let owner_is_local_body = matches!(
@@ -1661,5 +2496,194 @@ fn type_head_of_committed_term(pool: &SemanticPool, ty: TermId) -> Option<TypeHe
         TermData::Pointer(_) => Some(TypeHeadKey::pointer()),
         TermData::Optional(_) => Some(TypeHeadKey::optional()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_and_commit_five_meta_definition_builders() {
+        let fcu = Fcu::new(1);
+        let tid = ThreadId(0);
+        let owner = AnalUnit::const_val(DeclId(1));
+        let mut staged = StagedSynthDefs::new(owner, PackageId(0), FileId(0), ModuleId(0));
+
+        // 1. Union
+        let u_name = fcu.pool.intern_sym(tid, "BitWord");
+        let f_u32 = fcu.pool.intern_sym(tid, "as_u32");
+        let f_f32 = fcu.pool.intern_sym(tid, "as_f32");
+        let u_decl = staged
+            .stage_union(
+                &fcu.pool,
+                u_name,
+                vec![
+                    SynthFieldSpec {
+                        name: f_u32,
+                        ty: TermId::U32,
+                    },
+                    SynthFieldSpec {
+                        name: f_f32,
+                        ty: TermId::F32,
+                    },
+                ],
+                true,
+                64,
+            )
+            .expect("stage_union should succeed");
+        assert!(is_staged_decl(u_decl));
+        // Empty union rejected
+        assert!(
+            staged
+                .stage_union(&fcu.pool, u_name, vec![], true, 64)
+                .is_err()
+        );
+
+        // 2. Trait
+        let tr_name = fcu.pool.intern_sym(tid, "Measurable");
+        let assoc_name = fcu.pool.intern_sym(tid, "Unit");
+        let m_name = fcu.pool.intern_sym(tid, "measure");
+        let tr_decl = staged
+            .stage_trait(
+                &fcu.pool,
+                tr_name,
+                true,
+                vec![],
+                vec![StagedTraitAssocSpec {
+                    name: assoc_name,
+                    is_type: true,
+                    item_type: OptTermId::NONE,
+                }],
+                vec![StagedMethodDef {
+                    name: m_name,
+                    is_public: true,
+                    is_comptime: true,
+                    is_pure: true,
+                    is_unsafe: false,
+                    is_inline: false,
+                    is_variadic: false,
+                    is_weak: false,
+                    abi: None,
+                    link_name: None,
+                    params: vec![],
+                    param_defaults: vec![],
+                    return_type: TermId::U64,
+                    return_reach_slots: vec![],
+                    error_row: None,
+                    body_source: None,
+                    type_bindings: vec![],
+                }],
+                64,
+            )
+            .expect("stage_trait should succeed");
+        assert!(staged.lookup_trait(tr_decl).is_some());
+
+        // 3. Function + duplicate rejection + rollback checkpoint
+        let cp = staged.checkpoint();
+        let fn_name = fcu.pool.intern_sym(tid, "gen_add");
+        let fn_def = StagedMethodDef {
+            name: fn_name,
+            is_public: true,
+            is_comptime: false,
+            is_pure: false,
+            is_unsafe: false,
+            is_inline: false,
+            is_variadic: false,
+            is_weak: false,
+            abi: None,
+            link_name: None,
+            params: vec![
+                (fcu.pool.intern_sym(tid, "a"), TermId::I32),
+                (fcu.pool.intern_sym(tid, "b"), TermId::I32),
+            ],
+            param_defaults: vec![(false, None), (false, None)],
+            return_type: TermId::I32,
+            return_reach_slots: vec![],
+            error_row: None,
+            body_source: Some("a + b".into()),
+            type_bindings: vec![],
+        };
+        assert!(
+            staged
+                .stage_function(&fcu.pool, fn_def.clone(), 64)
+                .expect("stage_function")
+                .is_some()
+        );
+        // Duplicate function name returns None
+        assert!(
+            staged
+                .stage_function(&fcu.pool, fn_def.clone(), 64)
+                .expect("dup stage_function")
+                .is_none()
+        );
+        staged.rollback(cp);
+        assert!(staged.functions().is_empty());
+        let fn_decl = staged
+            .stage_function(&fcu.pool, fn_def, 64)
+            .expect("re-stage after rollback")
+            .expect("should succeed after rollback");
+
+        // 4. TypeAlias
+        let alias_name = fcu.pool.intern_sym(tid, "Word");
+        let alias_decl = staged
+            .stage_type_alias(&fcu.pool, alias_name, TermId::U64, true, 64)
+            .expect("stage_type_alias")
+            .expect("first alias succeeds");
+        assert!(
+            staged
+                .stage_type_alias(&fcu.pool, alias_name, TermId::U64, true, 64)
+                .expect("dup alias")
+                .is_none()
+        );
+
+        // 5. Module
+        let mod_name = fcu.pool.intern_sym(tid, "generated_api");
+        let mod_decl = staged
+            .stage_module(&fcu.pool, mod_name, true, vec![], vec![vec![mod_name]], 64)
+            .expect("stage_module")
+            .expect("first module succeeds");
+        assert!(
+            staged
+                .stage_module(&fcu.pool, mod_name, true, vec![], vec![], 64)
+                .expect("dup module")
+                .is_none()
+        );
+
+        let commit = staged.commit_to_fcu(&fcu, tid);
+        let c_union = commit.staged_to_committed[&u_decl];
+        let c_trait = commit.staged_to_committed[&tr_decl];
+        let c_fn = commit.staged_to_committed[&fn_decl];
+        let c_alias = commit.staged_to_committed[&alias_decl];
+        let c_mod = commit.staged_to_committed[&mod_decl];
+
+        assert_eq!(fcu.decls.meta(c_union).unwrap().kind, DeclKind::Union);
+        assert!(
+            fcu.decls
+                .meta(c_union)
+                .unwrap()
+                .flags
+                .contains(DeclFlags::C_ABI)
+        );
+        assert_eq!(
+            fcu.decls.nominals.get(c_union.0).unwrap().kind,
+            DeclKind::Union
+        );
+
+        assert_eq!(fcu.decls.meta(c_trait).unwrap().kind, DeclKind::Trait);
+        let tr_hdr = fcu.decls.traits.get(c_trait.0).unwrap();
+        assert_eq!(fcu.pool.extra_slice(tr_hdr.members).len(), 2);
+
+        assert_eq!(fcu.decls.meta(c_fn).unwrap().kind, DeclKind::Function);
+        assert!(fcu.decls.sigs.get(c_fn.0).is_some());
+        assert!(fcu.decls.synth_methods.read().contains_key(&c_fn));
+
+        assert_eq!(fcu.decls.meta(c_alias).unwrap().kind, DeclKind::TypeAlias);
+        assert_eq!(
+            fcu.decls.aliases.get(c_alias.0).unwrap().target_ty,
+            TermId::U64
+        );
+
+        assert_eq!(fcu.decls.meta(c_mod).unwrap().kind, DeclKind::Module);
     }
 }

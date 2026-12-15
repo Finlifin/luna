@@ -8087,11 +8087,361 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     },
                 ))
             }
+            "build_union" => {
+                self.allow_memoize = false;
+                if !self.host.allows_item_synthesis() {
+                    return Err(VmError::PhaseMismatch {
+                        op: "build_union",
+                        detail: "meta.definitions item builders cannot be invoked outside comptime item-generation phase",
+                    });
+                }
+                let name = args
+                    .first()
+                    .and_then(|&t| match self.pool().view(t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or(SymId::EMPTY);
+                let mut fnames = Vec::new();
+                if let Some(&t) = args.get(1) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut fnames)?;
+                }
+                let mut ftypes = Vec::new();
+                if let Some(&t) = args.get(2) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut ftypes)?;
+                }
+                if fnames.len() != ftypes.len() || fnames.is_empty() {
+                    return Err(VmError::SynthError(
+                        "union requires at least one field with aligned names and types".into(),
+                    ));
+                }
+                let is_c_abi = args
+                    .get(3)
+                    .is_some_and(|&t| matches!(self.pool().view(t), TermData::ValBool(true)));
+                let mut fields = Vec::with_capacity(fnames.len());
+                for (&fn_t, &ft_t) in fnames.iter().zip(ftypes.iter()) {
+                    let fsym = match self.pool().view(fn_t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => s,
+                        _ => SymId::EMPTY,
+                    };
+                    fields.push(crate::synth::SynthFieldSpec {
+                        name: fsym,
+                        ty: ft_t,
+                    });
+                }
+                let max_synth = self.budget.max_synth_defs;
+                let staged_decl = self.staged_synth.stage_union(
+                    self.host.pool(),
+                    name,
+                    fields,
+                    is_c_abi,
+                    max_synth,
+                )?;
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::Nominal {
+                        decl: staged_decl,
+                        args: &[],
+                    },
+                ))
+            }
+            "build_trait" => {
+                self.allow_memoize = false;
+                if !self.host.allows_item_synthesis() {
+                    return Err(VmError::PhaseMismatch {
+                        op: "build_trait",
+                        detail: "meta.definitions item builders cannot be invoked outside comptime item-generation phase",
+                    });
+                }
+                let name = args
+                    .first()
+                    .and_then(|&t| match self.pool().view(t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or(SymId::EMPTY);
+                let is_pure_comptime = args
+                    .get(1)
+                    .is_some_and(|&t| matches!(self.pool().view(t), TermData::ValBool(true)));
+                let mut supertraits = Vec::new();
+                if let Some(&t) = args.get(2) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut supertraits)?;
+                }
+                let mut raw_assocs = Vec::new();
+                if let Some(&t) = args.get(3) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut raw_assocs)?;
+                }
+                let sym_name = self.pool().intern_sym(tid, "name");
+                let sym_is_type = self.pool().intern_sym(tid, "is_type");
+                let sym_item_type = self.pool().intern_sym(tid, "item_type");
+                let mut assoc_items = Vec::with_capacity(raw_assocs.len());
+                for av in raw_assocs {
+                    let aname = self
+                        .read_named_field_resolved(av, sym_name)
+                        .ok()
+                        .and_then(|t| match self.pool().view(t) {
+                            TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                            _ => None,
+                        })
+                        .unwrap_or(SymId::EMPTY);
+                    let is_type = self
+                        .read_named_field_resolved(av, sym_is_type)
+                        .is_ok_and(|t| matches!(self.pool().view(t), TermData::ValBool(true)));
+                    let item_type = self
+                        .read_named_field_resolved(av, sym_item_type)
+                        .ok()
+                        .and_then(|t| match self.pool().view(t) {
+                            TermData::ValOptional {
+                                value: Some(payload),
+                                ..
+                            } => Some(payload),
+                            TermData::ValOptional { value: None, .. } => None,
+                            _ if self.pool().sort(t) == semantic_pool::Sort::Type => Some(t),
+                            _ => None,
+                        });
+                    assoc_items.push(crate::synth::StagedTraitAssocSpec {
+                        name: aname,
+                        is_type,
+                        item_type: item_type.map_or(semantic_pool::OptTermId::NONE, |t| t.some()),
+                    });
+                }
+                let mut raw_methods = Vec::new();
+                if let Some(&t) = args.get(4) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut raw_methods)?;
+                }
+                let mut methods = Vec::with_capacity(raw_methods.len());
+                for mv in raw_methods {
+                    let Some(md) = self.parse_staged_method_def(mv)? else {
+                        return Err(VmError::SynthError(
+                            "malformed method specification in TraitBuilder.Build".into(),
+                        ));
+                    };
+                    methods.push(md);
+                }
+                let max_synth = self.budget.max_synth_defs;
+                let staged_decl = self.staged_synth.stage_trait(
+                    self.host.pool(),
+                    name,
+                    is_pure_comptime,
+                    supertraits,
+                    assoc_items,
+                    methods,
+                    max_synth,
+                )?;
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::Nominal {
+                        decl: staged_decl,
+                        args: &[],
+                    },
+                ))
+            }
+            "build_function" => {
+                self.allow_memoize = false;
+                if !self.host.allows_item_synthesis() {
+                    return Err(VmError::PhaseMismatch {
+                        op: "build_function",
+                        detail: "meta.definitions item builders cannot be invoked outside comptime item-generation phase",
+                    });
+                }
+                let mv = args.first().copied().unwrap_or(TermId::VAL_UNIT);
+                let Some(method) = self.parse_staged_method_def(mv)? else {
+                    return Ok(self.pool().intern_term(
+                        tid,
+                        &TermKey::ValOptional {
+                            ty: _result_ty,
+                            value: None,
+                        },
+                    ));
+                };
+                let fn_name = method.name;
+                let max_synth = self.budget.max_synth_defs;
+                let staged =
+                    self.staged_synth
+                        .stage_function(self.host.pool(), method, max_synth)?;
+                if staged.is_none() {
+                    return Ok(self.pool().intern_term(
+                        tid,
+                        &TermKey::ValOptional {
+                            ty: _result_ty,
+                            value: None,
+                        },
+                    ));
+                }
+                let path_sym = self.pool().intern_term(tid, &TermKey::ValSymbol(fn_name));
+                let inner_ty = match self.pool().view(_result_ty) {
+                    TermData::Optional(inner) => inner,
+                    _ => _result_ty,
+                };
+                let path_list = self.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: inner_ty,
+                        parts: &[path_sym],
+                    },
+                );
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValOptional {
+                        ty: _result_ty,
+                        value: Some(path_list),
+                    },
+                ))
+            }
+            "build_type_alias" => {
+                self.allow_memoize = false;
+                if !self.host.allows_item_synthesis() {
+                    return Err(VmError::PhaseMismatch {
+                        op: "build_type_alias",
+                        detail: "meta.definitions item builders cannot be invoked outside comptime item-generation phase",
+                    });
+                }
+                let name = args
+                    .first()
+                    .and_then(|&t| match self.pool().view(t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or(SymId::EMPTY);
+                let target_ty = args.get(1).copied().unwrap_or(TermId::VOID);
+                let is_public = args
+                    .get(2)
+                    .is_some_and(|&t| matches!(self.pool().view(t), TermData::ValBool(true)));
+                let max_synth = self.budget.max_synth_defs;
+                let staged = self.staged_synth.stage_type_alias(
+                    self.host.pool(),
+                    name,
+                    target_ty,
+                    is_public,
+                    max_synth,
+                )?;
+                if staged.is_none() {
+                    return Ok(self.pool().intern_term(
+                        tid,
+                        &TermKey::ValOptional {
+                            ty: _result_ty,
+                            value: None,
+                        },
+                    ));
+                }
+                let path_sym = self.pool().intern_term(tid, &TermKey::ValSymbol(name));
+                let inner_ty = match self.pool().view(_result_ty) {
+                    TermData::Optional(inner) => inner,
+                    _ => _result_ty,
+                };
+                let path_list = self.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: inner_ty,
+                        parts: &[path_sym],
+                    },
+                );
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValOptional {
+                        ty: _result_ty,
+                        value: Some(path_list),
+                    },
+                ))
+            }
+            "build_module" => {
+                self.allow_memoize = false;
+                if !self.host.allows_item_synthesis() {
+                    return Err(VmError::PhaseMismatch {
+                        op: "build_module",
+                        detail: "meta.definitions item builders cannot be invoked outside comptime item-generation phase",
+                    });
+                }
+                let name = args
+                    .first()
+                    .and_then(|&t| match self.pool().view(t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or(SymId::EMPTY);
+                let is_public = args
+                    .get(1)
+                    .is_some_and(|&t| matches!(self.pool().view(t), TermData::ValBool(true)));
+                let extract_paths = |pool: &semantic_pool::SemanticPool,
+                                     arg_opt: Option<&TermId>|
+                 -> VmResult<Vec<Vec<SymId>>> {
+                    let mut raw_lists = Vec::new();
+                    if let Some(&t) = arg_opt {
+                        crate::reflection::flatten_list_term(pool, t, &mut raw_lists)?;
+                    }
+                    let mut out = Vec::with_capacity(raw_lists.len());
+                    for pl in raw_lists {
+                        let mut seg_terms = Vec::new();
+                        crate::reflection::flatten_list_term(pool, pl, &mut seg_terms)?;
+                        let segs: Vec<SymId> = seg_terms
+                            .into_iter()
+                            .filter_map(|st| match pool.view(st) {
+                                TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                                _ => None,
+                            })
+                            .collect();
+                        out.push(segs);
+                    }
+                    Ok(out)
+                };
+                let item_paths = extract_paths(self.pool(), args.get(2))?;
+                let submodule_paths = extract_paths(self.pool(), args.get(3))?;
+                let max_synth = self.budget.max_synth_defs;
+                let staged = self.staged_synth.stage_module(
+                    self.host.pool(),
+                    name,
+                    is_public,
+                    item_paths,
+                    submodule_paths,
+                    max_synth,
+                )?;
+                if staged.is_none() {
+                    return Ok(self.pool().intern_term(
+                        tid,
+                        &TermKey::ValOptional {
+                            ty: _result_ty,
+                            value: None,
+                        },
+                    ));
+                }
+                let path_sym = self.pool().intern_term(tid, &TermKey::ValSymbol(name));
+                let inner_ty = match self.pool().view(_result_ty) {
+                    TermData::Optional(inner) => inner,
+                    _ => _result_ty,
+                };
+                let path_list = self.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: inner_ty,
+                        parts: &[path_sym],
+                    },
+                );
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValOptional {
+                        ty: _result_ty,
+                        value: Some(path_list),
+                    },
+                ))
+            }
+            "iir_verify_handle" => self.eval_iir_verify_handle(args),
+            "iir_func_symbol" => self.eval_iir_func_symbol(args, _result_ty),
+            "iir_func_param_names" => self.eval_iir_func_param_names(args, _result_ty),
+            "iir_func_param_types" => self.eval_iir_func_param_types(args, _result_ty),
+            "iir_func_return_type" => self.eval_iir_func_return_type(args, _result_ty),
+            "iir_func_op_count" => self.eval_iir_func_op_count(args, _result_ty),
+            "iir_func_block_count" => self.eval_iir_func_block_count(args, _result_ty),
+            "iir_func_body_sexpr" => self.eval_iir_func_body_sexpr(args, _result_ty),
+            "iir_emit_artifact" => self.eval_iir_emit_artifact(args),
             "meta_runtime_encode_flat" => self.eval_meta_runtime_encode_flat(args),
             "meta_runtime_decode_flat" => self.eval_meta_runtime_decode_flat(args),
             "meta_runtime_cache_key" => self.eval_meta_runtime_cache_key(args),
             "meta_runtime_invoke_command" => self.eval_meta_runtime_invoke_command(args),
             "meta_runtime_invoke_fn" => self.eval_meta_runtime_invoke_fn(args),
+            "meta_runtime_invoke_pipeline" => self.eval_meta_runtime_invoke_pipeline(args),
+            "meta_runtime_invoke_pipeline_tool" => {
+                self.eval_meta_runtime_invoke_pipeline_tool(args)
+            }
             "type_name" => {
                 let s = args
                     .first()
@@ -8104,6 +8454,238 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 "unknown named builtin intrinsic .{bname}'builtin"
             ))),
         }
+    }
+
+    /// Parse a `meta.definitions.FunctionBuilder` nominal value into a [`crate::synth::StagedMethodDef`].
+    fn parse_staged_method_def(
+        &mut self,
+        mv: TermId,
+    ) -> VmResult<Option<crate::synth::StagedMethodDef>> {
+        let tid = self.host.tid();
+        let sym_visibility = self.pool().intern_sym(tid, "visibility");
+        let sym_stage = self.pool().intern_sym(tid, "stage");
+        let sym_name = self.pool().intern_sym(tid, "name");
+        let sym_is_inline = self.pool().intern_sym(tid, "is_inline");
+        let sym_is_unsafe = self.pool().intern_sym(tid, "is_unsafe");
+        let sym_abi = self.pool().intern_sym(tid, "abi");
+        let sym_params = self.pool().intern_sym(tid, "params");
+        let sym_return_type = self.pool().intern_sym(tid, "return_type");
+        let sym_return_reach = self.pool().intern_sym(tid, "return_reach_params");
+        let sym_error_row = self.pool().intern_sym(tid, "error_row");
+        let sym_body_source = self.pool().intern_sym(tid, "body_source");
+        let sym_is_variadic = self.pool().intern_sym(tid, "is_variadic");
+        let sym_is_weak = self.pool().intern_sym(tid, "is_weak");
+        let sym_link_name = self.pool().intern_sym(tid, "link_name");
+        let sym_tb_names = self.pool().intern_sym(tid, "type_binding_names");
+        let sym_tb_vals = self.pool().intern_sym(tid, "type_binding_values");
+        let sym_param_type = self.pool().intern_sym(tid, "param_type");
+        let sym_is_named_opt = self.pool().intern_sym(tid, "is_named_optional");
+        let sym_default_src = self.pool().intern_sym(tid, "default_source");
+
+        let mut variant_field = |field| -> VmResult<SymId> {
+            let value = self.read_named_field_resolved(mv, field)?;
+            let TermData::ValNominal {
+                ty,
+                variant: Some(i),
+                ..
+            } = self.pool().view(value)
+            else {
+                return Err(VmError::InvalidOperation(
+                    "malformed method metadata".into(),
+                ));
+            };
+            let TermData::Nominal { decl, .. } = self.pool().view(ty) else {
+                return Err(VmError::InvalidOperation(
+                    "missing method metadata type".into(),
+                ));
+            };
+            self.resolve_variant_name(decl, i)
+                .ok_or_else(|| VmError::InvalidOperation("unknown method metadata variant".into()))
+        };
+        let visibility = variant_field(sym_visibility)?;
+        let stage = variant_field(sym_stage)?;
+        let is_public = match self.pool().sym_str(visibility) {
+            "public" => true,
+            "package" => false,
+            _ => return Ok(None),
+        };
+        let (is_comptime, is_pure) = match self.pool().sym_str(stage) {
+            "runtime_fn" => (false, false),
+            "comptime_fn" => (true, false),
+            "pure_comptime_fn" => (true, true),
+            _ => return Ok(None),
+        };
+        let m_name = self
+            .read_named_field_resolved(mv, sym_name)
+            .ok()
+            .and_then(|t| match self.pool().view(t) {
+                TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                _ => None,
+            })
+            .unwrap_or(SymId::EMPTY);
+        let is_inline = self
+            .read_named_field_resolved(mv, sym_is_inline)
+            .is_ok_and(|t| matches!(self.pool().view(t), TermData::ValBool(true)));
+        let is_unsafe = self
+            .read_named_field_resolved(mv, sym_is_unsafe)
+            .is_ok_and(|t| matches!(self.pool().view(t), TermData::ValBool(true)));
+        let is_variadic = self
+            .read_named_field_resolved(mv, sym_is_variadic)
+            .is_ok_and(|t| matches!(self.pool().view(t), TermData::ValBool(true)));
+        let is_weak = self
+            .read_named_field_resolved(mv, sym_is_weak)
+            .is_ok_and(|t| matches!(self.pool().view(t), TermData::ValBool(true)));
+        let abi = self
+            .read_named_field_resolved(mv, sym_abi)
+            .ok()
+            .and_then(|t| match self.pool().view(t) {
+                TermData::ValOptional {
+                    value: Some(payload),
+                    ..
+                } => match self.pool().view(payload) {
+                    TermData::ValSymbol(s) | TermData::ValString(s) => {
+                        semantic_pool::AbiKind::from_sym_str(self.pool().sym_str(s))
+                    }
+                    _ => None,
+                },
+                TermData::ValSymbol(s) | TermData::ValString(s) => {
+                    semantic_pool::AbiKind::from_sym_str(self.pool().sym_str(s))
+                }
+                _ => None,
+            });
+        let link_name = self
+            .read_named_field_resolved(mv, sym_link_name)
+            .ok()
+            .and_then(|t| match self.pool().view(t) {
+                TermData::ValOptional {
+                    value: Some(payload),
+                    ..
+                } => match self.pool().view(payload) {
+                    TermData::ValString(s) | TermData::ValSymbol(s) => {
+                        Some(self.pool().sym_str(s).to_string())
+                    }
+                    _ => None,
+                },
+                TermData::ValString(s) => Some(self.pool().sym_str(s).to_string()),
+                _ => None,
+            });
+        let return_type = self
+            .read_named_field_resolved(mv, sym_return_type)
+            .unwrap_or(TermId::VOID);
+        let error_row = self
+            .read_named_field_resolved(mv, sym_error_row)
+            .ok()
+            .and_then(|t| match self.pool().view(t) {
+                TermData::ValOptional {
+                    value: Some(payload),
+                    ..
+                } => Some(payload),
+                TermData::ValOptional { value: None, .. } => None,
+                _ if self.pool().sort(t) == semantic_pool::Sort::Type => Some(t),
+                _ => None,
+            });
+        let body_source = self
+            .read_named_field_resolved(mv, sym_body_source)
+            .ok()
+            .and_then(|t| match self.pool().view(t) {
+                TermData::ValOptional {
+                    value: Some(payload),
+                    ..
+                } => match self.pool().view(payload) {
+                    TermData::ValString(s) => Some(self.pool().sym_str(s).to_string()),
+                    _ => None,
+                },
+                TermData::ValString(s) => Some(self.pool().sym_str(s).to_string()),
+                _ => None,
+            });
+        let mut raw_params = Vec::new();
+        if let Ok(plist) = self.read_named_field_resolved(mv, sym_params) {
+            crate::reflection::flatten_list_term(self.pool(), plist, &mut raw_params)?;
+        }
+        let mut params = Vec::with_capacity(raw_params.len());
+        let mut param_defaults = Vec::with_capacity(raw_params.len());
+        for pv in raw_params {
+            let pn = self
+                .read_named_field_resolved(pv, sym_name)
+                .ok()
+                .and_then(|t| match self.pool().view(t) {
+                    TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                    _ => None,
+                })
+                .unwrap_or(SymId::EMPTY);
+            let pt = self
+                .read_named_field_resolved(pv, sym_param_type)
+                .unwrap_or(TermId::ANY_TYPE);
+            let is_named = self
+                .read_named_field_resolved(pv, sym_is_named_opt)
+                .is_ok_and(|t| matches!(self.pool().view(t), TermData::ValBool(true)));
+            let def_src = self
+                .read_named_field_resolved(pv, sym_default_src)
+                .ok()
+                .and_then(|t| match self.pool().view(t) {
+                    TermData::ValOptional {
+                        value: Some(payload),
+                        ..
+                    } => match self.pool().view(payload) {
+                        TermData::ValString(s) => Some(self.pool().sym_str(s).to_string()),
+                        _ => None,
+                    },
+                    TermData::ValString(s) => Some(self.pool().sym_str(s).to_string()),
+                    _ => None,
+                });
+            params.push((pn, pt));
+            param_defaults.push((is_named, def_src));
+        }
+        let mut raw_reach = Vec::new();
+        if let Ok(rlist) = self.read_named_field_resolved(mv, sym_return_reach) {
+            crate::reflection::flatten_list_term(self.pool(), rlist, &mut raw_reach)?;
+        }
+        let mut return_reach_slots = Vec::with_capacity(raw_reach.len());
+        for rv in raw_reach {
+            let Some(rsym) = (match self.pool().view(rv) {
+                TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                _ => None,
+            }) else {
+                return Ok(None);
+            };
+            let Some(slot) = params.iter().position(|&(pn, _)| pn == rsym) else {
+                return Ok(None);
+            };
+            return_reach_slots.push(slot as u32);
+        }
+        let mut tb_names = Vec::new();
+        if let Ok(nl) = self.read_named_field_resolved(mv, sym_tb_names) {
+            crate::reflection::flatten_list_term(self.pool(), nl, &mut tb_names)?;
+        }
+        let mut tb_vals = Vec::new();
+        if let Ok(vl) = self.read_named_field_resolved(mv, sym_tb_vals) {
+            crate::reflection::flatten_list_term(self.pool(), vl, &mut tb_vals)?;
+        }
+        let mut type_bindings = Vec::with_capacity(tb_names.len().min(tb_vals.len()));
+        for (&bn, &bv) in tb_names.iter().zip(tb_vals.iter()) {
+            if let TermData::ValSymbol(s) | TermData::ValString(s) = self.pool().view(bn) {
+                type_bindings.push((s, bv));
+            }
+        }
+        Ok(Some(crate::synth::StagedMethodDef {
+            name: m_name,
+            is_public,
+            is_comptime,
+            is_pure,
+            is_unsafe,
+            is_inline,
+            is_variadic,
+            is_weak,
+            abi,
+            link_name,
+            params,
+            param_defaults,
+            return_type,
+            return_reach_slots,
+            error_row,
+            body_source,
+            type_bindings,
+        }))
     }
 
     fn eval_match_arms_or_plan(

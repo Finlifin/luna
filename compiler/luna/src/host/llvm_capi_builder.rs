@@ -136,6 +136,44 @@ pub struct ResolvedCalleeSpec {
     pub param_type_attrs: Vec<(u32, LlvmTypeParamAttr, ResolvedLlvmType)>,
     pub is_variadic: bool,
     pub is_weak: bool,
+    /// Per-function LLVM `"target-features"` string lowered from `^attrs.compilation.target_feature(...)`.
+    pub target_features: Option<String>,
+}
+
+/// Normalize and merge optional global target features (`self.options.attrs`) with optional
+/// per-function `^attrs.compilation.target_feature(...)` strings into canonical LLVM syntax.
+///
+/// Bare feature names without a leading `+`/`-` are normalized to `+<feature>`, and per-function
+/// entries are appended after global features so LLVM's left-to-right parser honors overrides.
+pub(crate) fn merge_llvm_target_features(
+    global: Option<&str>,
+    per_fn: Option<&str>,
+) -> Option<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut push_raw = |raw: &str| {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('+') || trimmed.starts_with('-') {
+                tokens.push(trimmed.to_owned());
+            } else {
+                tokens.push(format!("+{trimmed}"));
+            }
+        }
+    };
+    if let Some(g) = global {
+        push_raw(g);
+    }
+    if let Some(f) = per_fn {
+        push_raw(f);
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(","))
+    }
 }
 
 fn lower_c_abi_signature(
@@ -256,6 +294,7 @@ impl CguSymbolResolver {
                     param_type_attrs,
                     is_variadic: u.link_attrs.is_variadic,
                     is_weak: u.link_attrs.is_weak,
+                    target_features: fcu.decls.target_features(u.key.decl),
                 });
         }
 
@@ -409,6 +448,7 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
         param_type_attrs,
         is_variadic: flags.contains(DeclFlags::C_VARIADIC),
         is_weak: flags.contains(DeclFlags::WEAK_LINKAGE),
+        target_features: fcu.decls.target_features(key.decl),
     }
 }
 
@@ -3093,11 +3133,16 @@ mod imp {
                         );
                     }
                 }
-                if let Some(ref attrs) = self.options.attrs
-                    && !attrs.is_empty()
+                let per_fn_features = self
+                    .resolver
+                    .as_ref()
+                    .and_then(|r| r.resolve_symbol(symbol))
+                    .and_then(|s| s.target_features.as_deref());
+                if let Some(merged_features) =
+                    merge_llvm_target_features(self.options.attrs.as_deref(), per_fn_features)
                 {
                     let k = b"target-features";
-                    let v = attrs.as_bytes();
+                    let v = merged_features.as_bytes();
                     unsafe {
                         let attr = (sym.create_string_attribute)(
                             active.context,
@@ -9444,3 +9489,22 @@ mod imp {
 }
 
 pub use imp::{LlvmBuilderEngine, LlvmCapiBuilderSink};
+
+#[cfg(test)]
+mod target_feature_tests {
+    use super::merge_llvm_target_features;
+
+    #[test]
+    fn merges_and_normalizes_global_and_per_function_target_features() {
+        assert_eq!(merge_llvm_target_features(None, None), None);
+        assert_eq!(
+            merge_llvm_target_features(None, Some("+avx2, fma, -sse3")),
+            Some("+avx2,+fma,-sse3".to_owned())
+        );
+        assert_eq!(
+            merge_llvm_target_features(Some("+sse2"), Some("+avx2,+fma")),
+            Some("+sse2,+avx2,+fma".to_owned())
+        );
+        assert_eq!(merge_llvm_target_features(Some("  "), Some(" , ")), None);
+    }
+}

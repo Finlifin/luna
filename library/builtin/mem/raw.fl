@@ -433,7 +433,7 @@ pub unsafe fn padding_sub(ptr: *T, byte_offset: usize) -> &ptr *T where T {
 
 ^attrs.compilation.inline_always
 pub unsafe fn padding_offset(ptr: *T, byte_offset: isize) -> &ptr *T where T {
-    raw_ptr(T, math_ext.wrapping_add(ptr_addr(ptr), byte_offset'bitvec.as(usize)))
+    raw_ptr(T, math_ext.wrapping_add(ptr_addr(ptr), byte_offset.as(usize)))
 }
 
 ^attrs.compilation.inline_always
@@ -509,7 +509,7 @@ impl *T where T: Type {
 
     ^attrs.compilation.inline_always
     pub unsafe fn padding_offset(self, byte_offset: isize) -> &self *T {
-        raw_ptr(T, math_ext.wrapping_add(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset'bitvec.as(usize)))
+        raw_ptr(T, math_ext.wrapping_add(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset.as(usize)))
     }
 
     ^attrs.compilation.inline_always
@@ -609,7 +609,7 @@ pub unsafe fn ptr_wrapping_sub(ptr: *T, count: usize) -> &ptr *T where T {
 }
 
 pub unsafe fn ptr_wrapping_offset(ptr: *T, count: isize) -> &ptr *T where T {
-    let count_u = count'bitvec.as(usize);
+    let count_u = count.as(usize);
     let byte_off = math_ext.wrapping_mul(count_u, Type.size_of(T));
     raw_ptr(T, math_ext.wrapping_add(ptr_addr(ptr), byte_off))
 }
@@ -635,12 +635,12 @@ pub unsafe fn ptr_wrapping_byte_offset(ptr: *T, count: isize) -> &ptr *T where T
 }
 
 pub unsafe fn ptr_byte_offset_from(ptr: *T, origin: *U) -> isize where T, U {
-    math_ext.wrapping_sub(ptr_addr(ptr), ptr_addr(origin))'bitvec.as(isize)
+    math_ext.wrapping_sub(ptr_addr(ptr), ptr_addr(origin)).as(isize)
 }
 
 pub unsafe fn ptr_offset_from(ptr: *T, origin: *T) -> isize where T {
     let elem = Type.size_of(T);
-    let step = elem'bitvec.as(isize);
+    let step = elem.as(isize);
     if step <= 0 {
         return 0;
     }

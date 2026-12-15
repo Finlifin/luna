@@ -1699,6 +1699,26 @@ impl<'a> RewriteCtx<'a> {
                     span,
                 )
             }
+            IirInstView::UnionInit {
+                decl,
+                field_index,
+                value,
+            } => {
+                let nv = f(self, value);
+                if nv == value {
+                    return orig_id;
+                }
+                push_inst_view(
+                    self.unit,
+                    IirInstView::UnionInit {
+                        decl,
+                        field_index,
+                        value: nv,
+                    },
+                    ty,
+                    span,
+                )
+            }
             IirInstView::Field { value, decl, index } => {
                 let nv = f(self, value);
                 if nv == value {
@@ -2909,6 +2929,15 @@ impl<'a> UnitCloner<'a> {
                 index,
                 fields: fields.into_iter().map(|a| self.clone_inst(a)).collect(),
             },
+            IirInstView::UnionInit {
+                decl,
+                field_index,
+                value,
+            } => IirInstView::UnionInit {
+                decl,
+                field_index,
+                value: self.clone_inst(value),
+            },
             IirInstView::Field { value, decl, index } => IirInstView::Field {
                 value: self.clone_inst(value),
                 decl,
@@ -3500,6 +3529,7 @@ fn visit_inst_children(view: &IirInstView, f: &mut impl FnMut(IirId)) {
                 f(i);
             }
         }
+        IirInstView::UnionInit { value, .. } => f(*value),
         IirInstView::Closure { body, captures, .. } => {
             for c in captures {
                 f(c.initializer);
@@ -3842,6 +3872,16 @@ pub(crate) fn push_inst_view(
                 unit.extra.push(f.0);
             }
             unit.push_inst(IirOp::Variant, pack2(decl.0, idx), ty, span)
+        }
+        IirInstView::UnionInit {
+            decl,
+            field_index,
+            value,
+        } => {
+            let idx = unit.extra.len() as u32;
+            unit.extra.push(field_index);
+            unit.extra.push(value.0);
+            unit.push_inst(IirOp::UnionInit, pack2(decl.0, idx), ty, span)
         }
         IirInstView::Field { value, decl, index } => {
             let idx = unit.extra.len() as u32;

@@ -2046,6 +2046,170 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             }
         }
     }
+
+    // 4. Native `union` field Copy / ManuallyDrop safety validation (`docs/type/user-defined-types/unions.md`):
+    //    Every field of a `union` must be `Copy` (no direct or transitive `Drop`, and not `Linear`)
+    //    unless explicitly wrapped in `ManuallyDrop` / `MaybeUninit`.
+    let copy_tr = fcu.protocols.copy_trait;
+    let total_decls = fcu.decls.decl_count();
+    for raw_d in 0..total_decls {
+        let udecl = DeclId(raw_d);
+        let Some(umeta) = fcu.decls.meta(udecl).copied() else {
+            continue;
+        };
+        if umeta.kind != DeclKind::Union {
+            continue;
+        }
+        let Ok(nh) = pt.ensure_nominal_header(udecl, exec).copied() else {
+            continue;
+        };
+        let Ok(usig) = pt.ensure_decl_sig(udecl, exec).copied() else {
+            continue;
+        };
+        let uparams = decode_param_decls(&fcu.pool, usig.type_params);
+        let mut urigids: smallvec::SmallVec<[TermId; 4]> =
+            smallvec::SmallVec::with_capacity(uparams.len());
+        for (idx, pd) in uparams.iter().enumerate() {
+            urigids.push(fcu.pool.intern_term(
+                pt.tid,
+                &TermKey::Rigid {
+                    decl: DeclId(0x7E00_0000 | (idx as u32)),
+                    sort: pd.sort,
+                },
+            ));
+        }
+        let mut u_caps = CapabilityEnv::new();
+        for clause in decode_clauses(&fcu.pool, usig.capabilities) {
+            if let ClauseItem::TraitBound {
+                subject: cs,
+                trait_id: ct,
+                trait_args: ca,
+            } = clause
+            {
+                let inst_cs = if urigids.is_empty() {
+                    cs
+                } else {
+                    semantic_pool::subst_term(&fcu.pool, pt.tid, cs, 0, &urigids)
+                };
+                let inst_ca: smallvec::SmallVec<[TermId; 4]> = ca
+                    .into_iter()
+                    .map(|a| {
+                        if urigids.is_empty() {
+                            a
+                        } else {
+                            semantic_pool::subst_term(&fcu.pool, pt.tid, a, 0, &urigids)
+                        }
+                    })
+                    .collect();
+                u_caps.push(TraitGoal::new(
+                    TypeRef::from_closed(inst_cs),
+                    ct,
+                    inst_ca,
+                    QueryPhase::Runtime,
+                ));
+            }
+        }
+        let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
+        let uname = fcu.pool.sym_str(umeta.name).to_string();
+        let uspan = fcu
+            .decls
+            .cold_diag
+            .get(udecl.0)
+            .map_or(fcu::SourceSpan::DUMMY, |c| c.span);
+        let unit = AnalUnit::nominal_layout(udecl);
+        let fields = collect_nominal_member_types(fcu, pt.tid, &nh, &urigids);
+        for (label, fty) in fields {
+            if is_manually_drop_or_maybe_uninit(fcu, exec, fty) {
+                continue;
+            }
+            if crate::sigs::is_type_linear(fcu, fty, 0) {
+                let fty_str = crate::type_display::format_term(fcu, fty);
+                fcu.diags.emit(
+                    unit,
+                    umeta.file,
+                    uspan,
+                    Severity::Error,
+                    Some(2104),
+                    format!(
+                        "union `{uname}` cannot contain {label} of `Linear` type `{fty_str}`; wrap it in `ManuallyDrop`"
+                    ),
+                );
+                continue;
+            }
+            let mut drop_vis = smallvec::SmallVec::new();
+            if type_has_transitive_drop(fcu, pt.tid, fty, &mut drop_vis, 0) {
+                let fty_str = crate::type_display::format_term(fcu, fty);
+                fcu.diags.emit(
+                    unit,
+                    umeta.file,
+                    uspan,
+                    Severity::Error,
+                    Some(2104),
+                    format!(
+                        "union `{uname}` cannot contain {label} of type `{fty_str}` which requires `Drop`; wrap it in `ManuallyDrop`"
+                    ),
+                );
+                continue;
+            }
+            if let Some(copy_trait) = copy_tr {
+                let mut copy_vis = smallvec::SmallVec::new();
+                if !type_satisfies_copy_or_clone(
+                    &mut pt,
+                    exec,
+                    &qctx,
+                    &u_caps,
+                    copy_trait,
+                    true,
+                    QueryPhase::Runtime,
+                    fty,
+                    &mut copy_vis,
+                    0,
+                ) {
+                    let fty_str = crate::type_display::format_term(fcu, fty);
+                    fcu.diags.emit(
+                        unit,
+                        umeta.file,
+                        uspan,
+                        Severity::Error,
+                        Some(2104),
+                        format!(
+                            "union `{uname}` cannot contain non-`Copy` {label} of type `{fty_str}`; wrap it in `ManuallyDrop`"
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn is_manually_drop_or_maybe_uninit(fcu: &Fcu, exec: &FcuElabExecutor, ty: fcu::TermId) -> bool {
+    use semantic_pool::{NormalFormRole, TermData};
+    match fcu.pool.view(ty) {
+        TermData::NormalForm { head, .. } => matches!(
+            exec.comptime_services.normal_form_role(head),
+            Some(NormalFormRole::ManuallyDropStorage | NormalFormRole::MaybeUninitStorage)
+        ),
+        TermData::Nominal { decl, .. } => {
+            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                let fw = fcu.pool.extra_slice(nh.fields);
+                if fw.len() == 2 {
+                    return matches!(
+                        fcu.pool.view(fcu::TermId(fw[1])),
+                        TermData::NormalForm { head, .. }
+                            if matches!(
+                                exec.comptime_services.normal_form_role(head),
+                                Some(
+                                    NormalFormRole::ManuallyDropStorage
+                                        | NormalFormRole::MaybeUninitStorage
+                                )
+                            )
+                    );
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn collect_nominal_member_types(
@@ -2064,7 +2228,7 @@ fn collect_nominal_member_types(
     };
     let mut out = Vec::new();
     match nh.kind {
-        DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+        DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Union | DeclKind::Newtype => {
             let fw = fcu.pool.extra_slice(nh.fields);
             let mut i = 0;
             while i + 1 < fw.len() {
@@ -2218,6 +2382,9 @@ fn type_has_transitive_drop(
                 return true;
             }
             if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                if nh.kind == fcu::DeclKind::Union {
+                    return false;
+                }
                 let members = collect_nominal_member_types(fcu, tid, nh, &args);
                 for (_, fty) in members {
                     if type_has_transitive_drop(fcu, tid, fty, visited, depth + 1) {

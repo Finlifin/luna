@@ -189,6 +189,7 @@ pub enum IirOp {
     AbortOom = 0x4E,
     DropCallPtr = 0x4F,
     PtrElem = 0x50,
+    UnionInit = 0x51,
 }
 
 impl IirOp {
@@ -281,6 +282,7 @@ impl IirOp {
             0x4E => Some(Self::AbortOom),
             0x4F => Some(Self::DropCallPtr),
             0x50 => Some(Self::PtrElem),
+            0x51 => Some(Self::UnionInit),
             _ => None,
         }
     }
@@ -369,6 +371,7 @@ impl IirOp {
             Self::AbortOom => "abort-oom",
             Self::DropCallPtr => "drop-call-ptr",
             Self::PtrElem => "ptr-elem",
+            Self::UnionInit => "union-init",
         }
     }
 
@@ -1331,6 +1334,11 @@ pub enum IirInstView {
         index: u32,
         fields: SmallVec<[IirId; 4]>,
     },
+    UnionInit {
+        decl: DeclId,
+        field_index: u32,
+        value: IirId,
+    },
     Field {
         value: IirId,
         decl: OptDeclId,
@@ -2055,6 +2063,17 @@ impl IirUnit {
                     decl: DeclId(decl),
                     index,
                     fields,
+                }
+            }
+            IirOp::UnionInit => {
+                let (decl, idx) = unpack2(data);
+                let b = idx as usize;
+                let field_index = *extra.get(b)?;
+                let value = IirId(*extra.get(b + 1)?);
+                IirInstView::UnionInit {
+                    decl: DeclId(decl),
+                    field_index,
+                    value,
                 }
             }
             IirOp::Field => {
@@ -2896,6 +2915,15 @@ fn hash_inst_view_structural(fcu: &Fcu, view: &IirInstView, h: &mut Sha256) {
             for f in fields {
                 h.update_u32(f.0);
             }
+        }
+        IirInstView::UnionInit {
+            decl,
+            field_index,
+            value,
+        } => {
+            hash_decl_stable(fcu, *decl, h);
+            h.update_u32(*field_index);
+            h.update_u32(value.0);
         }
         IirInstView::Field { value, decl, index }
         | IirInstView::PtrField {

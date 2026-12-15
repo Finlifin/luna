@@ -584,7 +584,7 @@ impl RangeIntegerStep for isize {
         if self < 0 {
             self + 1
         } else {
-            raw_mem.checked_add_usize(self'bitvec.as(usize), 1) match {
+            raw_mem.checked_add_usize(self.as(usize), 1) match {
                 n? => bindings.try_usize_to_isize(n),
                 null => null,
             }
@@ -635,11 +635,16 @@ impl Iterator for RangeFrom<I> where I :- RangeIntegerStep {
 
     inline fn iterate(self) -> #emit_item<I> void {
         var cur: I = self.start;
-        while true {
+        var has_next = true;
+        while has_next {
             emit_item(cur)#;
-            cur = cur.as(RangeIntegerStep).checked_next() match {
-                next? => next,
-                null => break,
+            cur.as(RangeIntegerStep).checked_next() match {
+                next? => {
+                    cur = next;
+                },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }

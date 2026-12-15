@@ -4,8 +4,8 @@
 use crate::bitvec::{BitValue, slice_to_value};
 use crate::decision::{Binding, DagNode, DecisionDag, Place, PlaceStep, SwitchKind};
 use crate::pattern::{
-    BitSegmentPattern, CharInterval, ErrorTag, IntLit, MatchArm, Pattern, RangeBound,
-    VariantPayloadPattern, VariantTag,
+    BitSegmentPattern, CharInterval, ErrorTag, FloatInterval, FloatLit, IntLit, MatchArm, Pattern,
+    RangeBound, VariantPayloadPattern, VariantTag,
 };
 use crate::sexpr;
 use std::collections::BTreeMap;
@@ -49,6 +49,9 @@ pub enum Value {
     Bool(bool),
     Char(char),
     Int(IntLit),
+    Float(FloatLit),
+    Str(String),
+    Symbol(String),
     OptionalNull,
     OptionalPresent(Box<Value>),
     ErrorOk(Box<Value>),
@@ -75,6 +78,21 @@ impl Value {
     /// Construct an unsigned integer value.
     pub fn unsigned(value: u128) -> Self {
         Self::Int(IntLit::Unsigned(value))
+    }
+
+    /// Construct a floating-point value (`-0.0` canonicalized to `+0.0`, NaNs canonicalized).
+    pub fn float(value: f64) -> Self {
+        Self::Float(FloatLit::from_f64(value))
+    }
+
+    /// Construct a UTF-8 string value.
+    pub fn str_lit(value: impl Into<String>) -> Self {
+        Self::Str(value.into())
+    }
+
+    /// Construct a symbol value.
+    pub fn symbol(name: impl Into<String>) -> Self {
+        Self::Symbol(name.into())
     }
 
     /// Construct `?inner`.
@@ -130,6 +148,17 @@ impl fmt::Display for Value {
                 f.write_str(")")
             }
             Self::Int(lit) => write!(f, "{lit}"),
+            Self::Float(lit) => write!(f, "{lit}"),
+            Self::Str(s) => {
+                f.write_str("(str ")?;
+                sexpr::write_quoted_str(f, s)?;
+                f.write_str(")")
+            }
+            Self::Symbol(s) => {
+                f.write_str("(symbol ")?;
+                sexpr::write_quoted_str(f, s)?;
+                f.write_str(")")
+            }
             Self::OptionalNull => f.write_str("(null)"),
             Self::OptionalPresent(inner) => write!(f, "(present {inner})"),
             Self::ErrorOk(inner) => write!(f, "(ok {inner})"),
@@ -343,6 +372,18 @@ fn match_into(pattern: &Pattern, value: &Value, out: &mut BTreeMap<String, Value
             };
             ge_start && le_end
         }
+        Pattern::Float(expected) => match value {
+            Value::Float(actual) => !expected.is_nan() && !actual.is_nan() && actual == expected,
+            _ => false,
+        },
+        Pattern::FloatRange { start, end } => {
+            let Value::Float(actual) = value else {
+                return false;
+            };
+            FloatInterval::from_bounds(*start, *end).is_some_and(|iv| iv.contains(*actual))
+        }
+        Pattern::Str(expected) => matches!(value, Value::Str(actual) if actual == expected),
+        Pattern::Symbol(expected) => matches!(value, Value::Symbol(actual) if actual == expected),
         Pattern::OptionalNull => matches!(value, Value::OptionalNull),
         Pattern::OptionalPresent(inner_pat) => match value {
             Value::OptionalPresent(inner_val) => match_into(inner_pat, inner_val, out),
@@ -728,6 +769,64 @@ fn select_switch_target(
             }
             other => Err(EvalError::UnexpectedSwitchValue {
                 expected: "char",
+                found: other.to_string(),
+            }),
+        },
+        SwitchKind::Float { cases, default } => match target {
+            Value::Float(lit) => {
+                if lit.is_nan() {
+                    return default.ok_or_else(|| EvalError::MissingSwitchCase {
+                        kind: "float",
+                        detail: "nan".to_string(),
+                    });
+                }
+                let idx = cases.partition_point(|(iv, _)| {
+                    let hi = iv.hi_eff();
+                    hi.value < *lit || (hi.value == *lit && !hi.inclusive)
+                });
+                if idx < cases.len() && cases[idx].0.contains(*lit) {
+                    Ok(cases[idx].1)
+                } else {
+                    default.ok_or_else(|| EvalError::MissingSwitchCase {
+                        kind: "float",
+                        detail: lit.to_string(),
+                    })
+                }
+            }
+            other => Err(EvalError::UnexpectedSwitchValue {
+                expected: "float",
+                found: other.to_string(),
+            }),
+        },
+        SwitchKind::Str { cases, default } => match target {
+            Value::Str(s) => {
+                cases
+                    .get(s)
+                    .copied()
+                    .or(*default)
+                    .ok_or_else(|| EvalError::MissingSwitchCase {
+                        kind: "str",
+                        detail: s.clone(),
+                    })
+            }
+            other => Err(EvalError::UnexpectedSwitchValue {
+                expected: "str",
+                found: other.to_string(),
+            }),
+        },
+        SwitchKind::Symbol { cases, default } => match target {
+            Value::Symbol(s) => {
+                cases
+                    .get(s)
+                    .copied()
+                    .or(*default)
+                    .ok_or_else(|| EvalError::MissingSwitchCase {
+                        kind: "symbol",
+                        detail: s.clone(),
+                    })
+            }
+            other => Err(EvalError::UnexpectedSwitchValue {
+                expected: "symbol",
                 found: other.to_string(),
             }),
         },

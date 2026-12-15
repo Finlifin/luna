@@ -220,6 +220,7 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
             return match hdr.kind {
                 DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
                 DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
+                DeclKind::Union => Some(NominalKind::Union),
                 DeclKind::Newtype => Some(NominalKind::Newtype),
                 _ => None,
             };
@@ -228,6 +229,7 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
         match meta.kind {
             DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
             DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
+            DeclKind::Union => Some(NominalKind::Union),
             DeclKind::Newtype => Some(NominalKind::Newtype),
             _ => None,
         }
@@ -270,6 +272,14 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
                     _ => NominalLayoutIds::Struct(field_tys),
                 };
                 Ok(Some(ids))
+            }
+            DeclKind::Union => {
+                let words = self.fcu.pool.extra_slice(hdr.fields);
+                let mut field_tys = SmallVec::<[TermId; 8]>::with_capacity(words.len() / 2);
+                for pair in words.chunks_exact(2) {
+                    field_tys.push(instantiate(TermId(pair[1])));
+                }
+                Ok(Some(NominalLayoutIds::Union(field_tys)))
             }
             DeclKind::Newtype => {
                 if let Some(r) = hdr.nf_result_ty.get() {
@@ -962,8 +972,18 @@ impl<'a> UnitLowerer<'a> {
         Ok(self.unit.clone())
     }
 
+    fn is_zero_size_static_env_expr(&self, expr: ExprId) -> bool {
+        if let ExprView::Local(l) = self.body.expr_view(expr)
+            && let Some(ep) = self.body.env_params.iter().find(|e| e.local == l)
+            && let Some(slot) = self.shape.slots.iter().find(|s| s.hole_id == ep.hole_id)
+        {
+            return slot.kind.is_zero_size_static();
+        }
+        false
+    }
+
     fn build_env_delivery_plan(&mut self) {
-        // Issue 0125 Part 3 & Issue 0088:
+        // Issue 0125 Part 3 & Issue 0088 (with `clause_arg_offset` from dev):
         // Map each declared `body.env_params[i]` via its formal `Sort::Runtime` type-parameter
         // argument in `self.type_args`:
         // - `RuntimeGlobal(gid)` -> zero-size `DefaultAllocatorZeroSize` / `GlobalSingleton(gid)`
@@ -973,7 +993,7 @@ impl<'a> UnitLowerer<'a> {
         // Physical `unit.env_params` are emitted in EXACT `self.shape.physical_slots()` order so
         // carried holes (e.g. `Span<#0, #1>`) and own `quote` params (`#2`) always align 1:1 with
         // the caller's physical env argument order!
-        let mut quote_tp_indices: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut quote_tp_indices: SmallVec<[(usize, u32); 4]> = SmallVec::new();
         if let Some(sig) = self.fcu.decls.sigs.get(self.key.decl.0) {
             for (tp_i, chunk) in self
                 .fcu
@@ -983,7 +1003,7 @@ impl<'a> UnitLowerer<'a> {
                 .enumerate()
             {
                 if chunk[0] == Sort::Runtime as u32 {
-                    quote_tp_indices.push(tp_i);
+                    quote_tp_indices.push((tp_i, chunk[2]));
                 }
             }
         }
@@ -1018,9 +1038,28 @@ impl<'a> UnitLowerer<'a> {
                     loc.ty = ty;
                 }
             }
-            let target = match quote_tp_indices
-                .get(i)
-                .and_then(|&tp_i| self.type_args.get(tp_i).copied())
+            let matched_tp_i = if self.body.env_params.len() == quote_tp_indices.len() {
+                quote_tp_indices.get(i).map(|&(tp_i, _)| tp_i)
+            } else {
+                let ep_name = self
+                    .body
+                    .locals
+                    .get(ep.local.0 as usize)
+                    .map(|l| l.name.0)
+                    .unwrap_or(u32::MAX);
+                quote_tp_indices
+                    .iter()
+                    .find(|&&(_, name)| ep_name != u32::MAX && name == ep_name)
+                    .map(|&(tp_i, _)| tp_i)
+                    .or_else(|| {
+                        let tail = quote_tp_indices
+                            .len()
+                            .saturating_sub(self.body.env_params.len());
+                        quote_tp_indices.get(tail + i).map(|&(tp_i, _)| tp_i)
+                    })
+            };
+            let target = match matched_tp_i
+                .and_then(|tp_i| self.type_args.get(self.clause_arg_offset + tp_i).copied())
                 .map(|arg| self.fcu.pool.view(arg))
             {
                 Some(TermData::RuntimeGlobal(gid)) => {
@@ -1075,10 +1114,24 @@ impl<'a> UnitLowerer<'a> {
                 }
                 EnvSlotDeliveryKind::RuntimePointer | EnvSlotDeliveryKind::RuntimeValue => {
                     let env_param_idx = self.unit.env_params.len() as u16;
-                    if let Some(p) = prepared
+                    let matched = prepared
                         .iter()
                         .find(|p| matches!(p.target, ParamTarget::Hole(h) if h == slot.hole_id))
-                    {
+                        .or_else(|| {
+                            // Cross-allocator methods whose outer `quote` params were elided to
+                            // zero-size `DefaultAllocator` may receive compacted 0-based
+                            // `self.shape.slots` while `prepared` still carries sparse uncompacted
+                            // `Hole(h)` ids (e.g. `Pool.absorb` with `alloc=DefaultAllocator`,
+                            // `ga=Hole(1)` vs `shape.slots=[Hole(0)]`). Match the next unmapped
+                            // sparse hole so we bind `ga` to `env_param_idx` instead of emitting
+                            // a duplicate physical parameter!
+                            prepared.iter().find(|p| {
+                                matches!(p.target, ParamTarget::Hole(h)
+                                    if !self.shape.slots.iter().any(|s| s.hole_id == h)
+                                        && !hole_sources.iter().any(|&(sh, _)| sh == h))
+                            })
+                        });
+                    if let Some(p) = matched {
                         self.unit.env_params.push(IirEnvParam {
                             decl: p.ep.decl,
                             hole_id: slot.hole_id,
@@ -1087,6 +1140,11 @@ impl<'a> UnitLowerer<'a> {
                             delivery_kind: slot.kind,
                             global_id: None,
                         });
+                        if let ParamTarget::Hole(h) = p.target
+                            && h != slot.hole_id
+                        {
+                            hole_sources.push((h, EnvDeliverySource::EnvParam(env_param_idx)));
+                        }
                     } else {
                         let local_idx = LocalIdx(self.unit.locals.len() as u32);
                         let carrier_ty = TypeRef::from_closed(slot.carrier_ty);
@@ -4445,27 +4503,38 @@ impl<'a> UnitLowerer<'a> {
         if env_args.is_empty() {
             return RuntimeEnvShapeId::EMPTY;
         }
-        // Only a pointer has the uniform env ABI. Aggregate and scalar quote
-        // arguments must retain their concrete carrier even for a single slot.
-        if env_args.len() == 1 {
-            if let ExprView::Local(l) = self.body.expr_view(env_args[0]) {
-                if let Some(ep) = self.body.env_params.iter().find(|e| e.local == l) {
-                    if let Some(slot) = self.shape.slots.iter().find(|s| s.hole_id == ep.hole_id) {
-                        if slot.kind == EnvSlotDeliveryKind::DefaultAllocator {
-                            return RuntimeEnvShapeId::DEFAULT_ALLOCATOR;
-                        }
-                    }
+        // Filter out any env_arg that resolves to a zero-size static slot
+        // (`DefaultAllocator` / `GlobalSingleton`) in the caller's specialization so
+        // cross-allocator calls pass only genuine physical env slots with dense hole IDs.
+        let mut slots = SmallVec::with_capacity(env_args.len());
+        let mut saw_default_alloc = false;
+        for &ea in env_args {
+            if let ExprView::Local(l) = self.body.expr_view(ea)
+                && let Some(ep) = self.body.env_params.iter().find(|e| e.local == l)
+                && let Some(slot) = self.shape.slots.iter().find(|s| s.hole_id == ep.hole_id)
+            {
+                if slot.kind == EnvSlotDeliveryKind::DefaultAllocator {
+                    saw_default_alloc = true;
+                    continue;
+                }
+                if slot.kind == EnvSlotDeliveryKind::GlobalSingleton {
+                    continue;
                 }
             }
-        }
-        let mut slots = SmallVec::with_capacity(env_args.len());
-        for (i, &ea) in env_args.iter().enumerate() {
             let carrier_ty = self.subst_term_concrete(self.body.ty(ea).core);
+            let hole_id = slots.len() as u32;
             slots.push(crate::mono::RuntimeEnvSlotSpec::physical(
                 &self.fcu.pool,
-                i as u32,
+                hole_id,
                 carrier_ty,
             ));
+        }
+        if slots.is_empty() {
+            return if saw_default_alloc {
+                RuntimeEnvShapeId::DEFAULT_ALLOCATOR
+            } else {
+                RuntimeEnvShapeId::EMPTY
+            };
         }
         intern_runtime_env_shape(RuntimeEnvShape {
             slots,
@@ -6307,6 +6376,28 @@ impl<'a> UnitLowerer<'a> {
                 fields,
             } => {
                 self.register_nominal(ty.core);
+                if self
+                    .fcu
+                    .decls
+                    .meta(declaration)
+                    .is_some_and(|m| m.kind == DeclKind::Union)
+                {
+                    let val = if let Some(f0) = fields.iter().next() {
+                        self.lower_expr(f0)?
+                    } else {
+                        self.unit
+                            .push_inst(IirOp::Unit, 0, TypeRef::from_closed(TermId::VOID), span)
+                    };
+                    let extra_idx = self.unit.extra.len() as u32;
+                    self.unit.extra.push(index);
+                    self.unit.extra.push(val.0);
+                    return Ok(self.unit.push_inst(
+                        IirOp::UnionInit,
+                        pack2(declaration.0, extra_idx),
+                        ty,
+                        span,
+                    ));
+                }
                 let mut lowered: SmallVec<[IirId; 4]> = SmallVec::with_capacity(fields.len());
                 for f in fields.iter() {
                     lowered.push(self.lower_expr(f)?);
@@ -7844,6 +7935,9 @@ impl<'a> UnitLowerer<'a> {
         };
         if callee_env_shape != RuntimeEnvShapeId::DEFAULT_ALLOCATOR && callee_takes_phys_env {
             for &ea in &effective_env_args {
+                if self.is_zero_size_static_env_expr(ea) {
+                    continue;
+                }
                 env_args.push(self.lower_expr(ea)?);
             }
         }

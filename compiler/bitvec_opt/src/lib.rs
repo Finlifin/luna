@@ -27,11 +27,13 @@
 
 pub mod automata;
 pub mod baseline;
+pub mod combinator_fusion;
 pub mod ir;
 pub mod rewrites;
 pub mod sexpr;
 pub mod smt;
 pub mod synth;
+pub mod tensor_fusion;
 pub mod zero_width;
 
 pub use automata::{
@@ -43,6 +45,13 @@ pub use automata::{
 pub use baseline::{
     BaselineOp, BaselineProgram, EvalError, EvalResult, TraceEvent, eval_region, eval_region_value,
     lower_to_baseline,
+};
+pub use combinator_fusion::{
+    CombinatorBudget, CombinatorEvalReport, CombinatorExpr, CombinatorFallbackReason,
+    CombinatorFusionError, CombinatorFusionOutcome, CombinatorFusionStep, CombinatorJustification,
+    CombinatorPurity, CombinatorValue, FoldOp, FusedPipeline, FusedSink, FusedStage, StreamElemOp,
+    StreamFilterMapOp, StreamFlatMapOp, StreamPred, eval_combinator, eval_fused_pipeline,
+    fuse_combinator_expr,
 };
 pub use ir::{
     BehaviorBoundary, BitValue, BoundaryCheck, BoundaryInput, CanonicalRegion, CleanupAction,
@@ -64,5 +73,12 @@ pub use synth::{
     SynthesisStats, TargetInst, TargetOp, TargetProfile, TargetProgram, TargetReg,
     VERIFIER_VERSION, synthesize, synthesize_mechanical_with_budget,
     synthesize_multi_output_mechanical, synthesize_with_budget,
+};
+pub use tensor_fusion::{
+    ArithmeticMode, BinaryElemOp, ContractionCost, ReduceOp, TensorData, TensorExpr,
+    TensorFallbackReason, TensorFusionBudget, TensorFusionError, TensorFusionOutcome,
+    TensorFusionStep, TensorJustification, TensorOp, TensorProofStatus, TensorPurity, TensorShape,
+    TensorValue, TileConfig, UnaryElemOp, compute_matmul_tiling, eval_tensor,
+    evaluate_matmul_chain_cost, fuse_tensor_expr,
 };
 pub use zero_width::{ZeroWidthAction, ZeroWidthResult, eliminate_zero_width};

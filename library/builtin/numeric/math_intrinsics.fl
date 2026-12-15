@@ -91,12 +91,17 @@ pub mod target {
 }
 
 -- The float domain is proved before the target operation is specialized.
+-- Half-precision (`f16` / `bf16`) widens cleanly via `f32` and converts back.
 pub pure fn fma(a: T, b: T, c: T) -> T
 where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.fma'intrinsic(a, b, c).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.fma'intrinsic(a.as(f32), b.as(f32), c.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.fma'intrinsic(a, b, c).as(T) }
+    }
 }
 
 -- Bind every Scalar operation when loading this package, including unused generic bodies.
@@ -105,7 +110,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.sqrt'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.sqrt'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.sqrt'intrinsic(value).as(T) }
+    }
 }
 
 -- Preserve magnitude bits from magnitude, taking only the sign bit from sign.
@@ -114,7 +123,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.copysign'intrinsic(magnitude, sign).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.copysign'intrinsic(magnitude.as(f32), sign.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.copysign'intrinsic(magnitude, sign).as(T) }
+    }
 }
 
 -- Round toward negative infinity, retaining the floating type.
@@ -123,7 +136,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.floor'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.floor'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.floor'intrinsic(value).as(T) }
+    }
 }
 
 -- Round toward positive infinity, retaining the floating type.
@@ -132,7 +149,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.ceil'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.ceil'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.ceil'intrinsic(value).as(T) }
+    }
 }
 
 -- Round toward zero; this is not a conversion to an integer type.
@@ -141,7 +162,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.trunc'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.trunc'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.trunc'intrinsic(value).as(T) }
+    }
 }
 
 -- Round to nearest, resolving halfway cases to the even integer.
@@ -150,7 +175,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.roundeven'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.roundeven'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.roundeven'intrinsic(value).as(T) }
+    }
 }
 
 -- LLVM sin semantics; no approximate fast-math flags are requested.
@@ -159,7 +188,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.sin'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.sin'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.sin'intrinsic(value).as(T) }
+    }
 }
 
 -- LLVM cos semantics; no approximate fast-math flags are requested.
@@ -168,7 +201,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.cos'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.cos'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.cos'intrinsic(value).as(T) }
+    }
 }
 
 -- LLVM exp semantics; no approximate fast-math flags are requested.
@@ -177,7 +214,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.exp'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.exp'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.exp'intrinsic(value).as(T) }
+    }
 }
 
 -- LLVM exp2 semantics; no approximate fast-math flags are requested.
@@ -186,16 +227,33 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.exp2'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.exp2'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.exp2'intrinsic(value).as(T) }
+    }
 }
 
--- LLVM log semantics; no approximate fast-math flags are requested.
+-- LLVM log (natural logarithm) semantics; no approximate fast-math flags are requested.
 pub pure fn log(value: T) -> T
 where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.log'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.log'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.log'intrinsic(value).as(T) }
+    }
+}
+
+-- Natural logarithm alias for `log`.
+pub pure fn ln(value: T) -> T
+where
+    T,
+    requires T == f16 or T == bf16 or T == f32 or T == f64,
+{
+    log(value)
 }
 
 -- LLVM log2 semantics; no approximate fast-math flags are requested.
@@ -204,7 +262,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.log2'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.log2'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.log2'intrinsic(value).as(T) }
+    }
 }
 
 -- LLVM log10 semantics; no approximate fast-math flags are requested.
@@ -213,7 +275,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.log10'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.log10'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.log10'intrinsic(value).as(T) }
+    }
 }
 
 -- LLVM pow semantics; no approximate fast-math flags are requested.
@@ -222,7 +288,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.pow'intrinsic(base, exponent).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.pow'intrinsic(base.as(f32), exponent.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.pow'intrinsic(base, exponent).as(T) }
+    }
 }
 
 -- Clear only the sign bit, including for negative zero, infinity and NaN.
@@ -231,7 +301,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.fabs'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.fabs'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.fabs'intrinsic(value).as(T) }
+    }
 }
 
 -- Round to nearest, resolving halfway cases away from zero; retain float type.
@@ -240,7 +314,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.round'intrinsic(value).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.round'intrinsic(value.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.round'intrinsic(value).as(T) }
+    }
 }
 
 {-
@@ -252,7 +330,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.minimum'intrinsic(a, b).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.minimum'intrinsic(a.as(f32), b.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.minimum'intrinsic(a, b).as(T) }
+    }
 }
 
 pub pure fn maximum(a: T, b: T) -> T
@@ -260,7 +342,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.maximum'intrinsic(a, b).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.maximum'intrinsic(a.as(f32), b.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.maximum'intrinsic(a, b).as(T) }
+    }
 }
 
 -- Reverse all bits within the selected unsigned width (not byte reversal).
@@ -362,7 +448,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.minimumnum'intrinsic(a, b).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.minimumnum'intrinsic(a.as(f32), b.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.minimumnum'intrinsic(a, b).as(T) }
+    }
 }
 
 pub pure fn maximumnum(a: T, b: T) -> T
@@ -370,7 +460,11 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    unsafe { target.Scalar.maximumnum'intrinsic(a, b).as(T) }
+    inline if T == f16 or T == bf16 {
+        unsafe { target.Scalar.maximumnum'intrinsic(a.as(f32), b.as(f32)).as(f32).as(T) }
+    } else {
+        unsafe { target.Scalar.maximumnum'intrinsic(a, b).as(T) }
+    }
 }
 
 -- IEEE classification; no fast-math assumptions, including signaling NaNs.
