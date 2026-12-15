@@ -91,6 +91,12 @@ where
     a +% b
 }
 
+fn generic_cross(a: T, b: T) -> T.as(Mul<.postfix = "^">).Output
+where T :- Mul<.postfix = "^">
+{
+    a *^ b
+}
+
 fn generic_shl(a: T, n: u32) -> T.as(Lt<.Rhs = u32, .postfix = "<">).Output
 where
     T :- Lt<.Rhs = u32, .postfix = "<">,
@@ -245,6 +251,9 @@ test generic_bounds_and_custom_postfixes {
 
     -- Cross product via *^
     assert(a *^ b == -2.0);
+    -- Mul<.Rhs = f64, .postfix = "."> yields Vec2, but this projection yields f64.
+    let cross: f64 = generic_cross(a, b);
+    assert(cross == -2.0);
     -- Dot product via <> (Lt<.postfix = ">">)
     assert(a <> b == 11.0);
 }
