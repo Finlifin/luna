@@ -780,7 +780,7 @@ fn fmt_inst(f: &mut fmt::Formatter<'_>, fcu: &Fcu, u: &IirUnit, id: IirId) -> fm
             f.write_str(")")
         }
         IirInstView::EffectResume(e) => fmt_unary(f, fcu, u, "effect-resume", e),
-        IirInstView::CleanupScope { body, drops } => {
+        IirInstView::CleanupScope { body, drops, .. } => {
             f.write_str("(cleanup-scope ")?;
             fmt_inst(f, fcu, u, body)?;
             f.write_str(" (drops")?;

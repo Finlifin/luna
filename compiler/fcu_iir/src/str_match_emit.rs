@@ -997,7 +997,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Some(IirInstView::Discard(inner)) | Some(IirInstView::UnsafeScope(inner)) => {
                     id = inner;
                 }
-                Some(IirInstView::CleanupScope { body, drops }) if drops.is_empty() => {
+                Some(IirInstView::CleanupScope { body, drops, .. }) if drops.is_empty() => {
                     id = body;
                 }
                 Some(IirInstView::Block { stmts, result }) => {

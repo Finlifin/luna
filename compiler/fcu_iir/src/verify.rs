@@ -1807,7 +1807,7 @@ impl<'a> VerifyCtx<'a> {
             IirInstView::EffectResume(val) => {
                 self.check_inst_ref(id, *val);
             }
-            IirInstView::CleanupScope { body, drops } => {
+            IirInstView::CleanupScope { body, drops, .. } => {
                 self.check_inst_ref(id, *body);
                 for &d in drops {
                     self.check_inst_ref(id, d);
@@ -2168,7 +2168,7 @@ impl<'a> VerifyCtx<'a> {
                     );
                 }
             }
-            IirInstView::CleanupScope { body, drops } => {
+            IirInstView::CleanupScope { body, drops, .. } => {
                 self.walk_scopes(
                     body,
                     active_loops,

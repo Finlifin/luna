@@ -1073,6 +1073,14 @@ pub fn decode_callsite_behaviors(words: &[u32]) -> Vec<CallsiteBehaviorEntry> {
     out
 }
 
+/// High bit of `IirOp::CleanupScope`'s extra length word marking a lowering-synthesized
+/// temporary cleanup scope (unseen by `fcu_verify::affine_cleanup`, so early exits
+/// `Return`/`Break`/`Continue` must flush it in LIFO order).
+pub const CLEANUP_SCOPE_SYNTHETIC_BIT: u32 = 0x8000_0000;
+
+/// Mask extracting the drop count from `IirOp::CleanupScope`'s extra length word.
+pub const CLEANUP_SCOPE_LEN_MASK: u32 = 0x7fff_ffff;
+
 /// Lowered cleanup site recorded on [`IirUnit`] (bound to concrete `IirId` and `DropGlueRoot`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LoweredCleanupSite {
@@ -1432,6 +1440,7 @@ pub enum IirInstView {
     CleanupScope {
         body: IirId,
         drops: SmallVec<[IirId; 4]>,
+        synthetic: bool,
     },
     DropCall {
         local: LocalIdx,
@@ -1595,6 +1604,16 @@ impl IirUnit {
                 {
                     return true;
                 }
+            }
+        }
+        for &row in &self.callee_effect_rows {
+            if effect_operations(fcu, row).any(|op| {
+                matches!(
+                    effect_decl_abi(fcu, op.decl),
+                    EffectAbi::Direct | EffectAbi::Async
+                )
+            }) {
+                return true;
             }
         }
         false
@@ -2361,7 +2380,9 @@ impl IirUnit {
             IirOp::CleanupScope => {
                 let (body, idx) = unpack2(data);
                 let b = idx as usize;
-                let len = *extra.get(b)? as usize;
+                let raw_len = *extra.get(b)?;
+                let synthetic = (raw_len & CLEANUP_SCOPE_SYNTHETIC_BIT) != 0;
+                let len = (raw_len & CLEANUP_SCOPE_LEN_MASK) as usize;
                 let drops = extra
                     .get(b + 1..b + 1 + len)?
                     .iter()
@@ -2371,6 +2392,7 @@ impl IirUnit {
                 IirInstView::CleanupScope {
                     body: IirId(body),
                     drops,
+                    synthetic,
                 }
             }
             IirOp::DropCall => {
@@ -3064,8 +3086,13 @@ fn hash_inst_view_structural(fcu: &Fcu, view: &IirInstView, h: &mut Sha256) {
                 hash_decl_stable(fcu, d, h);
             }
         }
-        IirInstView::CleanupScope { body, drops } => {
+        IirInstView::CleanupScope {
+            body,
+            drops,
+            synthetic,
+        } => {
             h.update_u32(body.0);
+            h.update_u8(*synthetic as u8);
             h.update_u32(drops.len() as u32);
             for d in drops {
                 h.update_u32(d.0);

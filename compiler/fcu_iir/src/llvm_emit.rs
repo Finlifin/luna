@@ -2342,7 +2342,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             active_evidence,
             direct_evidence_envs,
             early_return_target: None,
+            arm_bound: None,
             active_cleanup_scopes: Vec::new(),
+            active_guard_wild_drops: Vec::new(),
+            active_local_direct_aborts: Vec::new(),
             active_dp_drop_frames: Vec::new(),
             capturing_resume: None,
             direct_resume: None,
@@ -2357,7 +2360,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         if unit.root.is_some() {
             let entry_live: FxHashSet<LocalIdx> = unit.params.iter().map(|p| p.local).collect();
-            self.setup_osdc_frame(&mut fn_ctx, &[unit.root], &entry_live, &unit.symbol)?;
+            self.setup_osdc_frame(&mut fn_ctx, &[unit.root], &entry_live, &unit.symbol, None)?;
             let root_val = self.emit_inst(&mut fn_ctx, unit.root)?;
             if !fn_ctx.terminated {
                 let mut tail = unit.root;
@@ -2531,7 +2534,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_evidence: cl_active_evidence,
                     direct_evidence_envs: cl_direct_evidence_envs,
                     early_return_target: None,
+                    arm_bound: None,
                     active_cleanup_scopes: Vec::new(),
+                    active_guard_wild_drops: Vec::new(),
+                    active_local_direct_aborts: Vec::new(),
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
@@ -2549,7 +2555,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .copied()
                     .chain(cl.captures.iter().map(|&(l, _)| l))
                     .collect();
-                self.setup_osdc_frame(&mut cl_ctx, &[cl.body], &cl_entry_live, &cl.symbol)?;
+                self.setup_osdc_frame(&mut cl_ctx, &[cl.body], &cl_entry_live, &cl.symbol, None)?;
                 let body_val = self.emit_inst(&mut cl_ctx, cl.body)?;
                 if !cl_ctx.terminated {
                     self.emit_fn_epilogue_cleanup(&cl_ctx);
@@ -2683,33 +2689,34 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .map(|(i, &t)| (self.sink.fn_param(hdl_fn, (i + 1) as u32), t))
                     .collect();
 
-                let early_return_target = hdl.early_return_env_slots.map(
-                    |(flag_idx, val_idx_opt, enclosing_ret_term)| {
-                        let flag_gep = self.sink.build_struct_gep(
+                let early_return_target = hdl.nonlocal_exit_spec.as_ref().map(|spec| {
+                    let tag_gep = self.sink.build_struct_gep(
+                        hdl.env_frame_ty,
+                        env_ptr,
+                        spec.tag_idx,
+                        "eff_nl_tag_gep",
+                    );
+                    let tag_slot = self.sink.build_load(ptr_ty, tag_gep, "eff_nl_tag_slot");
+                    let val_slot = spec.val_idx.map(|vi| {
+                        let vgep = self.sink.build_struct_gep(
                             hdl.env_frame_ty,
                             env_ptr,
-                            flag_idx,
-                            "eff_er_flag_gep",
+                            vi,
+                            "eff_nl_val_gep",
                         );
-                        let flag_slot = self.sink.build_load(ptr_ty, flag_gep, "eff_er_flag_slot");
-                        let val_slot = val_idx_opt.map(|vi| {
-                            let vgep = self.sink.build_struct_gep(
-                                hdl.env_frame_ty,
-                                env_ptr,
-                                vi,
-                                "eff_er_val_gep",
-                            );
-                            self.sink.build_load(ptr_ty, vgep, "eff_er_val_slot")
-                        });
-                        DirectEarlyReturnTarget {
-                            flag_slot,
-                            aborted_slot,
-                            val_slot,
-                            enclosing_ret_term,
-                            use_ctx_abort: hdl_exec_ctx.is_some(),
-                        }
-                    },
-                );
+                        self.sink.build_load(ptr_ty, vgep, "eff_nl_val_slot")
+                    });
+                    NonLocalExitTarget {
+                        tag_slot,
+                        aborted_slot: Some(aborted_slot),
+                        val_slot,
+                        enclosing_ret_term: spec.enclosing_ret_term,
+                        use_ctx_abort: hdl_exec_ctx.is_some(),
+                        enclosing_loops: spec.enclosing_loops.clone(),
+                        covered_outer_locals_by_loop: spec.covered_outer_locals_by_loop.clone(),
+                        return_drops_outer_users: false,
+                    }
+                });
 
                 let is_void_ret = self.is_void_term(hdl.ret_term);
                 let mut hdl_ctx = FnEmitCtx {
@@ -2739,7 +2746,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_evidence: hdl_active_evidence,
                     direct_evidence_envs: hdl_direct_envs,
                     early_return_target,
+                    arm_bound: Some(arm_bound),
                     active_cleanup_scopes: Vec::new(),
+                    active_guard_wild_drops: Vec::new(),
+                    active_local_direct_aborts: Vec::new(),
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: Some(DirectResumeCtx {
@@ -2761,6 +2771,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &hdl_arm_roots,
                     &FxHashSet::default(),
                     &hdl.symbol,
+                    None,
                 )?;
 
                 if hdl.arms.is_empty() {
@@ -2820,13 +2831,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                         if arm.guard.is_some() && !hdl_ctx.terminated {
                             let gv = self.emit_inst(&mut hdl_ctx, arm.guard)?;
-                            let body_lbl = self.fresh_label("eff_body");
-                            let body_bb = self.sink.append_block(hdl_fn, &body_lbl);
-                            used_fail = true;
-                            self.sink.build_cond_br(gv, body_bb, next_fail_bb);
-                            self.sink.position_at_end(body_bb);
-                            hdl_ctx.current_bb = body_bb;
-                            hdl_ctx.terminated = false;
+                            if !hdl_ctx.terminated {
+                                let body_lbl = self.fresh_label("eff_body");
+                                let body_bb = self.sink.append_block(hdl_fn, &body_lbl);
+                                used_fail = true;
+                                self.sink.build_cond_br(gv, body_bb, next_fail_bb);
+                                self.sink.position_at_end(body_bb);
+                                hdl_ctx.current_bb = body_bb;
+                                hdl_ctx.terminated = false;
+                            }
                         }
                         if !hdl_ctx.terminated {
                             let arm_val = self.emit_inst(&mut hdl_ctx, arm.body)?;
@@ -2968,6 +2981,37 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
 
+                let body_nonlocal_target = cap_body.nonlocal_exit_spec.as_ref().map(|spec| {
+                    let tag_gep = self.sink.build_struct_gep(
+                        cap_body.env_frame_ty,
+                        env_ptr,
+                        spec.tag_idx,
+                        "cap_body_nl_tag_gep",
+                    );
+                    let tag_slot = self
+                        .sink
+                        .build_load(ptr_ty, tag_gep, "cap_body_nl_tag_slot");
+                    let val_slot = spec.val_idx.map(|vi| {
+                        let vgep = self.sink.build_struct_gep(
+                            cap_body.env_frame_ty,
+                            env_ptr,
+                            vi,
+                            "cap_body_nl_val_gep",
+                        );
+                        self.sink.build_load(ptr_ty, vgep, "cap_body_nl_val_slot")
+                    });
+                    NonLocalExitTarget {
+                        tag_slot,
+                        aborted_slot: None,
+                        val_slot,
+                        enclosing_ret_term: spec.enclosing_ret_term,
+                        use_ctx_abort: false,
+                        enclosing_loops: spec.enclosing_loops.clone(),
+                        covered_outer_locals_by_loop: spec.covered_outer_locals_by_loop.clone(),
+                        return_drops_outer_users: true,
+                    }
+                });
+
                 let mut body_ctx = FnEmitCtx {
                     func: body_fn,
                     unit,
@@ -2993,8 +3037,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     owned_root_ctx: None,
                     active_evidence: FxHashMap::default(),
                     direct_evidence_envs: Vec::new(),
-                    early_return_target: None,
+                    early_return_target: body_nonlocal_target,
+                    arm_bound: None,
                     active_cleanup_scopes: Vec::new(),
+                    active_guard_wild_drops: Vec::new(),
+                    active_local_direct_aborts: Vec::new(),
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
@@ -3012,6 +3059,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &[cap_body.computation],
                     &FxHashSet::default(),
                     &cap_body.symbol,
+                    None,
                 )?;
                 let val = self.emit_inst(&mut body_ctx, cap_body.computation)?;
                 if !body_ctx.terminated {
@@ -3146,6 +3194,35 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
                 let resume_exit_bb = self.sink.append_block(hdl_fn, "cap_resume_exit");
 
+                let cap_nonlocal_target = cap_hdl.nonlocal_exit_spec.as_ref().map(|spec| {
+                    let tag_gep = self.sink.build_struct_gep(
+                        cap_hdl.env_frame_ty,
+                        outer_env_frame,
+                        spec.tag_idx,
+                        "cap_nl_tag_gep",
+                    );
+                    let tag_slot = self.sink.build_load(ptr_ty, tag_gep, "cap_nl_tag_slot");
+                    let val_slot = spec.val_idx.map(|vi| {
+                        let vgep = self.sink.build_struct_gep(
+                            cap_hdl.env_frame_ty,
+                            outer_env_frame,
+                            vi,
+                            "cap_nl_val_gep",
+                        );
+                        self.sink.build_load(ptr_ty, vgep, "cap_nl_val_slot")
+                    });
+                    NonLocalExitTarget {
+                        tag_slot,
+                        aborted_slot: None,
+                        val_slot,
+                        enclosing_ret_term: spec.enclosing_ret_term,
+                        use_ctx_abort: false,
+                        enclosing_loops: spec.enclosing_loops.clone(),
+                        covered_outer_locals_by_loop: spec.covered_outer_locals_by_loop.clone(),
+                        return_drops_outer_users: true,
+                    }
+                });
+
                 let mut hdl_ctx = FnEmitCtx {
                     func: hdl_fn,
                     unit,
@@ -3171,8 +3248,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     owned_root_ctx: None,
                     active_evidence: FxHashMap::default(),
                     direct_evidence_envs: Vec::new(),
-                    early_return_target: None,
+                    early_return_target: cap_nonlocal_target,
+                    arm_bound: Some(arm_bound),
                     active_cleanup_scopes: Vec::new(),
+                    active_guard_wild_drops: Vec::new(),
+                    active_local_direct_aborts: Vec::new(),
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
@@ -3184,12 +3264,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     pending_capturing_bodies: Vec::new(),
                     pending_capturing_handlers: Vec::new(),
                 };
+                let mut arm_k_locals: FxHashSet<LocalIdx> = FxHashSet::default();
+                for arm in &cap_hdl.arms {
+                    if let Some(kl) =
+                        extract_k_local_from_pat(unit, arm.pattern, incoming_args.len())
+                    {
+                        arm_k_locals.insert(kl);
+                    }
+                }
                 let cap_arm_roots: Vec<IirId> = cap_hdl.arms.iter().map(|a| a.body).collect();
                 self.setup_osdc_frame(
                     &mut hdl_ctx,
                     &cap_arm_roots,
                     &FxHashSet::default(),
                     &cap_hdl.symbol,
+                    Some((unconsumed_k_slot, &arm_k_locals)),
                 )?;
 
                 let first_lbl = self.fresh_label("cap_arm");
@@ -3249,57 +3338,38 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         )?;
                     }
 
+                    hdl_ctx.capturing_resume = Some(CapturingResumeCtx {
+                        y_out_ptr,
+                        y_term: cap_hdl.y_term,
+                        resumed_out_ptr,
+                        resume_exit_bb,
+                        unconsumed_k_slot,
+                        k_local,
+                        ev_entry,
+                        old_disabled,
+                    });
                     if arm.guard.is_some() && !hdl_ctx.terminated {
                         let gv = self.emit_inst(&mut hdl_ctx, arm.guard)?;
-                        let body_lbl = self.fresh_label("cap_body");
-                        let body_bb = self.sink.append_block(hdl_fn, &body_lbl);
-                        used_fail = true;
-                        self.sink.build_cond_br(gv, body_bb, next_fail_bb);
-                        self.sink.position_at_end(body_bb);
-                        hdl_ctx.current_bb = body_bb;
-                        hdl_ctx.terminated = false;
+                        if !hdl_ctx.terminated {
+                            let body_lbl = self.fresh_label("cap_body");
+                            let body_bb = self.sink.append_block(hdl_fn, &body_lbl);
+                            used_fail = true;
+                            self.sink.build_cond_br(gv, body_bb, next_fail_bb);
+                            self.sink.position_at_end(body_bb);
+                            hdl_ctx.current_bb = body_bb;
+                            hdl_ctx.terminated = false;
+                        }
                     }
 
                     if !hdl_ctx.terminated {
-                        hdl_ctx.capturing_resume = Some(CapturingResumeCtx {
-                            y_out_ptr,
-                            y_term: cap_hdl.y_term,
-                            resumed_out_ptr,
-                            resume_exit_bb,
-                            unconsumed_k_slot,
-                            k_local,
-                            ev_entry,
-                            old_disabled,
-                        });
                         let arm_val = self.emit_inst(&mut hdl_ctx, arm.body)?;
                         hdl_ctx.capturing_resume = None;
                         if !hdl_ctx.terminated {
                             // Arm returned without tail-resuming: if `k` was NOT consumed/escaped,
                             // implicitly abort it along the hidden abort channel so suspended-stack
                             // drops run in LIFO order and the stack returns to its pool!
-                            let rem_k = self.sink.build_load(ptr_ty, unconsumed_k_slot, "rem_k");
+                            self.emit_abort_unconsumed_k(&mut hdl_ctx, unconsumed_k_slot);
                             let null_p = self.sink.const_null(ptr_ty);
-                            let need_abort =
-                                self.sink
-                                    .build_icmp(LlvmCmpPred::Ne, rem_k, null_p, "need_abort");
-                            let do_abort_bb = self.sink.append_block(hdl_fn, "cap_imp_abort");
-                            let finish_arm_bb = self.sink.append_block(hdl_fn, "cap_arm_done");
-                            self.sink
-                                .build_cond_br(need_abort, do_abort_bb, finish_arm_bb);
-                            self.sink.position_at_end(do_abort_bb);
-                            let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
-                            let abort_fn = self.declare_runtime_fn(
-                                "flurry_cont_abort",
-                                &[ptr_ty, ptr_ty],
-                                void_ty,
-                            );
-                            let _ =
-                                self.sink
-                                    .build_call(abort_fn, &[rem_k, caller_ctx], void_ty, "");
-                            self.sink.build_br(finish_arm_bb);
-
-                            self.sink.position_at_end(finish_arm_bb);
-                            hdl_ctx.current_bb = finish_arm_bb;
                             let _ = self.emit_ev_set_disabled(ev_entry, old_disabled);
                             if !self.is_void_term(cap_hdl.b_term) {
                                 self.sink.build_store(arm_val, out_b_ptr);
@@ -3308,6 +3378,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             self.sink.build_ret(null_p);
                             hdl_ctx.terminated = true;
                         }
+                    } else {
+                        hdl_ctx.capturing_resume = None;
                     }
 
                     if ai + 1 == cap_hdl.arms.len() {
@@ -4901,6 +4973,122 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(slot)
             }
             IirInstView::Block { stmts, result } => {
+                // Issue 0166: When `lower.rs` attaches verifier drops to a non-local `Break` /
+                // `Continue` inside an outlined effect handler thunk, it emits
+                // `Block { stmts: [..., CleanupScope(Unit, drops, synthetic: false)], result: Break|Continue }`.
+                // Partition arm-local vs outer drops so `PendingCapturingHandler` aborts `k` BEFORE
+                // outer drops run, and `PendingEffectHandler` defers caller-covered outer drops
+                // until AFTER the handled computation unwinds.
+                if let Some(target) = ctx.early_return_target.clone()
+                    && let Some(res_view) = ctx.unit.inst_view(result)
+                    && let Some((label, is_break)) = match res_view {
+                        IirInstView::Break(l) => Some((l, true)),
+                        IirInstView::Continue(l) => Some((l, false)),
+                        _ => None,
+                    }
+                    && !ctx.loop_targets.contains_key(&label)
+                    && let Some(&last_stmt) = stmts.last()
+                    && let Some(IirInstView::CleanupScope {
+                        body: cs_body,
+                        drops: cs_drops,
+                        synthetic: false,
+                    }) = ctx.unit.inst_view(last_stmt)
+                    && matches!(ctx.unit.inst_view(cs_body), Some(IirInstView::Unit))
+                {
+                    for &s in &stmts[..stmts.len() - 1] {
+                        if ctx.terminated {
+                            break;
+                        }
+                        let _ = self.emit_inst(ctx, s)?;
+                    }
+                    if !ctx.terminated {
+                        let Some(li) = target.enclosing_loops.iter().position(|&l| l == label)
+                        else {
+                            return Err(EmitError::MalformedUnit(format!(
+                                "non-local {} target loop {:?} missing from enclosing loops",
+                                if is_break { "break" } else { "continue" },
+                                label
+                            )));
+                        };
+                        let kind_tag = 2 + 2 * (li as u32) + if is_break { 0 } else { 1 };
+                        let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> =
+                            smallvec::SmallVec::new();
+                        let mut now_drops: smallvec::SmallVec<[IirId; 4]> =
+                            smallvec::SmallVec::new();
+                        let mut deferred_outer_drops: smallvec::SmallVec<[IirId; 4]> =
+                            smallvec::SmallVec::new();
+                        let tag_val = if ctx.capturing_resume.is_some() {
+                            for &d in &cs_drops {
+                                if let Some(loc) = drop_inst_any_local(ctx.unit, d) {
+                                    if !already_dropped.contains(&loc) {
+                                        already_dropped.push(loc);
+                                    }
+                                    if ctx.arm_bound.as_ref().is_none_or(|ab| ab.contains(&loc)) {
+                                        now_drops.push(d);
+                                    } else {
+                                        deferred_outer_drops.push(d);
+                                    }
+                                } else {
+                                    now_drops.push(d);
+                                }
+                            }
+                            kind_tag | NONLOCAL_OUTER_DROPS_DONE_BIT
+                        } else if ctx.in_capturing_body {
+                            for &d in &cs_drops {
+                                if let Some(loc) = drop_inst_any_local(ctx.unit, d)
+                                    && !already_dropped.contains(&loc)
+                                {
+                                    already_dropped.push(loc);
+                                }
+                                now_drops.push(d);
+                            }
+                            kind_tag | NONLOCAL_OUTER_DROPS_DONE_BIT
+                        } else {
+                            let covered = target.covered_outer_locals_by_loop.get(li);
+                            for &d in &cs_drops {
+                                if let Some(loc) = drop_inst_any_local(ctx.unit, d)
+                                    && !already_dropped.contains(&loc)
+                                {
+                                    already_dropped.push(loc);
+                                }
+                                let defer_to_caller = drop_inst_whole_local(ctx.unit, d)
+                                    .is_some_and(|loc| {
+                                        ctx.arm_bound.as_ref().is_some_and(|ab| !ab.contains(&loc))
+                                            && covered.is_some_and(|c| c.contains(&loc))
+                                    });
+                                if !defer_to_caller {
+                                    now_drops.push(d);
+                                }
+                            }
+                            kind_tag
+                        };
+                        let prev_ab = ctx.may_abort_unwind;
+                        let prev_dab = ctx.may_direct_abort_unwind;
+                        let prev_lda = std::mem::take(&mut ctx.active_local_direct_aborts);
+                        ctx.may_abort_unwind = false;
+                        ctx.may_direct_abort_unwind = false;
+                        for d in now_drops {
+                            if ctx.terminated {
+                                break;
+                            }
+                            let _ = self.emit_inst(ctx, d)?;
+                        }
+                        ctx.may_abort_unwind = prev_ab;
+                        ctx.may_direct_abort_unwind = prev_dab;
+                        ctx.active_local_direct_aborts = prev_lda;
+                        if !ctx.terminated {
+                            self.emit_nonlocal_exit_from_thunk(
+                                ctx,
+                                &target,
+                                tag_val,
+                                None,
+                                &deferred_outer_drops,
+                                &mut already_dropped,
+                            )?;
+                        }
+                    }
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
                 self.emit_block_with_str_dispatch_runs(ctx, &stmts, result, inst_ty)
             }
             IirInstView::Let { binding, value }
@@ -5285,80 +5473,192 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::Break(label) => {
                 if let Some(&(_, exit_bb, target_loop_depth)) = ctx.loop_targets.get(&label) {
+                    let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> =
+                        smallvec::SmallVec::new();
+                    self.emit_active_guard_wild_drops_lifo(ctx, Some(target_loop_depth))?;
+                    self.emit_active_cleanup_scopes_lifo(
+                        ctx,
+                        None,
+                        &mut already_dropped,
+                        Some(target_loop_depth),
+                        true,
+                    )?;
                     self.emit_active_dp_drop_frames(ctx, Some(target_loop_depth));
                     self.sink.build_br(exit_bb);
                     ctx.terminated = true;
+                    return Ok(self.sink.const_undef(inst_ty));
                 }
-                Ok(self.sink.const_undef(inst_ty))
+                if let Some(target) = ctx.early_return_target.clone() {
+                    let Some(li) = target.enclosing_loops.iter().position(|&l| l == label) else {
+                        return Err(EmitError::MalformedUnit(format!(
+                            "break target loop {:?} not found in enclosing loops",
+                            label
+                        )));
+                    };
+                    let kind_tag = 2 + 2 * (li as u32);
+                    let tag_val = if ctx.capturing_resume.is_some() || ctx.in_capturing_body {
+                        kind_tag | NONLOCAL_OUTER_DROPS_DONE_BIT
+                    } else {
+                        kind_tag
+                    };
+                    let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> =
+                        smallvec::SmallVec::new();
+                    self.emit_nonlocal_exit_from_thunk(
+                        ctx,
+                        &target,
+                        tag_val,
+                        None,
+                        &[],
+                        &mut already_dropped,
+                    )?;
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
+                return Err(EmitError::MalformedUnit(format!(
+                    "break target loop {:?} not found in enclosing scope",
+                    label
+                )));
             }
             IirInstView::Continue(label) => {
                 if let Some(&(hdr_bb, _, target_loop_depth)) = ctx.loop_targets.get(&label) {
+                    let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> =
+                        smallvec::SmallVec::new();
+                    self.emit_active_guard_wild_drops_lifo(ctx, Some(target_loop_depth))?;
+                    self.emit_active_cleanup_scopes_lifo(
+                        ctx,
+                        None,
+                        &mut already_dropped,
+                        Some(target_loop_depth),
+                        true,
+                    )?;
                     self.emit_active_dp_drop_frames(ctx, Some(target_loop_depth));
                     self.sink.build_br(hdr_bb);
                     ctx.terminated = true;
+                    return Ok(self.sink.const_undef(inst_ty));
                 }
-                Ok(self.sink.const_undef(inst_ty))
+                if let Some(target) = ctx.early_return_target.clone() {
+                    let Some(li) = target.enclosing_loops.iter().position(|&l| l == label) else {
+                        return Err(EmitError::MalformedUnit(format!(
+                            "continue target loop {:?} not found in enclosing loops",
+                            label
+                        )));
+                    };
+                    let kind_tag = 2 + 2 * (li as u32) + 1;
+                    let tag_val = if ctx.capturing_resume.is_some() || ctx.in_capturing_body {
+                        kind_tag | NONLOCAL_OUTER_DROPS_DONE_BIT
+                    } else {
+                        kind_tag
+                    };
+                    let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> =
+                        smallvec::SmallVec::new();
+                    self.emit_nonlocal_exit_from_thunk(
+                        ctx,
+                        &target,
+                        tag_val,
+                        None,
+                        &[],
+                        &mut already_dropped,
+                    )?;
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
+                return Err(EmitError::MalformedUnit(format!(
+                    "continue target loop {:?} not found in enclosing scope",
+                    label
+                )));
             }
             IirInstView::Return(val) => {
-                if let Some(target) = ctx.early_return_target {
+                if let Some(target) = ctx.early_return_target.clone() {
+                    let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> =
+                        smallvec::SmallVec::new();
+                    let mut deferred_outer_drops: smallvec::SmallVec<[IirId; 4]> =
+                        smallvec::SmallVec::new();
                     let ret_val_opt = if val.is_some() {
-                        Some(self.emit_inst(ctx, val)?)
+                        if ctx.capturing_resume.is_some()
+                            && let Some(IirInstView::CleanupScope {
+                                body: inner_val,
+                                drops: val_drops,
+                                synthetic: false,
+                            }) = ctx.unit.inst_view(val)
+                        {
+                            // Issue 0166 & 0167: Inside a capturing handler arm, `affine_cleanup`
+                            // attaches BOTH arm-local and outer-function drops to `Return(val)`.
+                            // Evaluate `inner_val`, run arm-local drops now, abort `k` while outer
+                            // locals are STILL ALIVE, and defer outer-function drops until AFTER
+                            // `k` has unwound!
+                            collect_already_dropped_locals(
+                                ctx.unit,
+                                inner_val,
+                                &mut already_dropped,
+                            );
+                            let v = self.emit_inst(ctx, inner_val)?;
+                            let val_term = ctx.unit.tys[inner_val.index()].core;
+                            if !ctx.terminated {
+                                let mut arm_drops: smallvec::SmallVec<[IirId; 4]> =
+                                    smallvec::SmallVec::new();
+                                for &d in &val_drops {
+                                    if let Some(loc) = drop_inst_any_local(ctx.unit, d) {
+                                        if !already_dropped.contains(&loc) {
+                                            already_dropped.push(loc);
+                                        }
+                                        if ctx.arm_bound.as_ref().is_none_or(|ab| ab.contains(&loc))
+                                        {
+                                            arm_drops.push(d);
+                                        } else {
+                                            deferred_outer_drops.push(d);
+                                        }
+                                    } else {
+                                        arm_drops.push(d);
+                                    }
+                                }
+                                let prev_ab = ctx.may_abort_unwind;
+                                let prev_dab = ctx.may_direct_abort_unwind;
+                                let prev_lda = std::mem::take(&mut ctx.active_local_direct_aborts);
+                                ctx.may_abort_unwind = false;
+                                ctx.may_direct_abort_unwind = false;
+                                for d in arm_drops {
+                                    if ctx.terminated {
+                                        break;
+                                    }
+                                    let _ = self.emit_inst(ctx, d)?;
+                                }
+                                ctx.may_abort_unwind = prev_ab;
+                                ctx.may_direct_abort_unwind = prev_dab;
+                                ctx.active_local_direct_aborts = prev_lda;
+                            }
+                            Some((v, val_term))
+                        } else {
+                            // Issue 0165: Record all locals already dropped by verifier
+                            // `CleanupScope`s wrapping `val` so flushing `active_cleanup_scopes`
+                            // NEVER double-drops arm locals while still dropping synthetic temps.
+                            collect_already_dropped_locals(ctx.unit, val, &mut already_dropped);
+                            let v = self.emit_inst(ctx, val)?;
+                            let val_term = ctx.unit.tys[val.index()].core;
+                            Some((v, val_term))
+                        }
                     } else {
                         None
                     };
                     if !ctx.terminated {
-                        if let Some(val_slot) = target.val_slot {
-                            if let Some(v) = ret_val_opt {
-                                let val_term = ctx.unit.tys[val.index()].core;
-                                let coerced =
-                                    self.emit_error_coerce(v, val_term, target.enclosing_ret_term)?;
-                                self.sink.build_store(coerced, val_slot);
-                            } else {
-                                let ret_ty = self.lower_type(target.enclosing_ret_term);
-                                let zero = self.sink.const_null(ret_ty);
-                                self.sink.build_store(zero, val_slot);
-                            }
-                        }
-                        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
-                        let one_i8 = self.sink.const_int(i8_ty, 1, false);
-                        self.sink.build_store(one_i8, target.flag_slot);
-                        self.sink.build_store(one_i8, target.aborted_slot);
-                        if target.use_ctx_abort
-                            && let Some(exec_ctx) = ctx.exec_ctx
-                        {
-                            self.emit_set_direct_abort(exec_ctx, 1);
-                        }
-                        if let Some(dr) = ctx.direct_resume
-                            && let Some((ev_entry, old_dis)) = dr.restore_ev
-                        {
-                            let _ = self.emit_ev_set_disabled(ev_entry, old_dis);
-                        }
-                        // Run any handler-arm-local cleanup scopes before unwinding to caller.
-                        let saved_scopes = std::mem::take(&mut ctx.active_cleanup_scopes);
-                        let prev_ab = ctx.may_abort_unwind;
-                        let prev_dab = ctx.may_direct_abort_unwind;
-                        ctx.may_abort_unwind = false;
-                        ctx.may_direct_abort_unwind = false;
-                        for scope_drops in saved_scopes.iter().rev() {
-                            for &drop_inst in scope_drops {
-                                let _ = self.emit_inst(ctx, drop_inst)?;
-                            }
-                        }
-                        ctx.active_cleanup_scopes = saved_scopes;
-                        ctx.may_abort_unwind = prev_ab;
-                        ctx.may_direct_abort_unwind = prev_dab;
-                        self.emit_active_dp_drop_frames(ctx, None);
-
-                        self.emit_fn_epilogue_cleanup(ctx);
-                        if ctx.fn_is_void || ctx.fn_sret_slot.is_some() {
-                            self.sink.build_ret_void();
+                        let tag_val = if target.return_drops_outer_users {
+                            1 | NONLOCAL_OUTER_DROPS_DONE_BIT
                         } else {
-                            let zero = self.sink.const_null(ctx.fn_ret_ty);
-                            self.sink.build_ret(zero);
-                        }
+                            1
+                        };
+                        self.emit_nonlocal_exit_from_thunk(
+                            ctx,
+                            &target,
+                            tag_val,
+                            ret_val_opt,
+                            &deferred_outer_drops,
+                            &mut already_dropped,
+                        )?;
                     }
                     ctx.terminated = true;
                     return Ok(self.sink.const_undef(inst_ty));
+                }
+                let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> =
+                    smallvec::SmallVec::new();
+                if val.is_some() {
+                    collect_already_dropped_locals(ctx.unit, val, &mut already_dropped);
                 }
                 if !ctx.fn_is_void {
                     if val.is_some() {
@@ -5366,12 +5666,30 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         if !ctx.terminated {
                             let val_term = ctx.unit.tys[val.index()].core;
                             let ret_val = self.emit_error_coerce(v, val_term, ctx.fn_ret_term)?;
+                            // Issue 0164: Flush enclosing lowering-synthesized temp scopes and
+                            // match-guard wild drops (unseen by `affine_cleanup`) in LIFO order.
+                            self.emit_active_guard_wild_drops_lifo(ctx, None)?;
+                            self.emit_active_cleanup_scopes_lifo(
+                                ctx,
+                                None,
+                                &mut already_dropped,
+                                None,
+                                true,
+                            )?;
                             self.emit_active_dp_drop_frames(ctx, None);
                             self.emit_fn_epilogue_cleanup(ctx);
                             self.emit_unit_return(ctx, ret_val);
                         }
                     } else {
                         // Bare `return;` inside a `-> !E void` function returns `Ok(())` (`tag = 0`).
+                        self.emit_active_guard_wild_drops_lifo(ctx, None)?;
+                        self.emit_active_cleanup_scopes_lifo(
+                            ctx,
+                            None,
+                            &mut already_dropped,
+                            None,
+                            true,
+                        )?;
                         self.emit_active_dp_drop_frames(ctx, None);
                         self.emit_fn_epilogue_cleanup(ctx);
                         if ctx.fn_sret_slot.is_some() {
@@ -5386,6 +5704,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         let _ = self.emit_inst(ctx, val)?;
                     }
                     if !ctx.terminated {
+                        self.emit_active_guard_wild_drops_lifo(ctx, None)?;
+                        self.emit_active_cleanup_scopes_lifo(
+                            ctx,
+                            None,
+                            &mut already_dropped,
+                            None,
+                            true,
+                        )?;
                         self.emit_active_dp_drop_frames(ctx, None);
                         self.emit_fn_epilogue_cleanup(ctx);
                         self.sink.build_ret_void();
@@ -5414,12 +5740,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if ctx.terminated {
                     return Ok(self.sink.const_undef(inst_ty));
                 }
+                let scrut_reload_local = match ctx.unit.inst_view(value) {
+                    Some(IirInstView::Local(loc))
+                        if loc.index() < ctx.local_slots.len()
+                            && !self.is_void_term(scrut_ty_term) =>
+                    {
+                        Some(loc)
+                    }
+                    _ => None,
+                };
                 if let Some(dag_val) = self.try_emit_match_dag(
                     ctx,
                     &arms,
                     match_plan,
                     scrut_val,
                     scrut_ty_term,
+                    scrut_reload_local,
                     inst_ty_term,
                     inst_ty,
                 )? {
@@ -5444,15 +5780,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let first_lbl = self.fresh_label("arm_test");
                     let mut cur_test_bb = self.sink.append_block(ctx.func, &first_lbl);
                     self.sink.build_br(cur_test_bb);
-                    let scrut_reload_local = match ctx.unit.inst_view(value) {
-                        Some(IirInstView::Local(loc))
-                            if loc.index() < ctx.local_slots.len()
-                                && !self.is_void_term(scrut_ty_term) =>
-                        {
-                            Some(loc)
-                        }
-                        _ => None,
-                    };
                     let scrut_ll_ty = self.lower_type(scrut_ty_term);
                     let mut prev_arm_had_guard = false;
                     for (ai, arm) in arms.iter().enumerate() {
@@ -5538,7 +5865,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             prev_arm_had_guard = true;
                         }
                         if arm.guard.is_some() && !ctx.terminated {
-                            let gv = self.emit_inst(ctx, arm.guard)?;
+                            let gv = self.emit_match_guard(
+                                ctx,
+                                arm,
+                                scrut_reload_local,
+                                &arm_wild_list,
+                            )?;
                             if !ctx.terminated {
                                 let body_lbl = self.fresh_label("arm_body");
                                 let body_bb = self.sink.append_block(ctx.func, &body_lbl);
@@ -5743,7 +6075,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if inst_ty_term == TermId::NEVER {
                     self.sink.build_unreachable();
                     ctx.terminated = true;
-                } else if ctx.may_direct_abort_unwind {
+                } else if ctx.may_direct_abort_unwind || !ctx.active_local_direct_aborts.is_empty()
+                {
                     self.emit_check_abort_after_call(ctx)?;
                 }
                 Ok(call_res)
@@ -6005,7 +6338,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if inst_ty_term == TermId::NEVER {
                     self.sink.build_unreachable();
                     ctx.terminated = true;
-                } else if ctx.may_direct_abort_unwind {
+                } else if ctx.may_direct_abort_unwind || !ctx.active_local_direct_aborts.is_empty()
+                {
                     self.emit_check_abort_after_call(ctx)?;
                 }
                 Ok(call_res)
@@ -6562,7 +6896,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if inst_ty_term == TermId::NEVER {
                     self.sink.build_unreachable();
                     ctx.terminated = true;
-                } else if ctx.may_direct_abort_unwind && !ctx.terminated {
+                } else if (ctx.may_direct_abort_unwind
+                    || !ctx.active_local_direct_aborts.is_empty())
+                    && !ctx.terminated
+                {
                     self.emit_check_abort_after_call(ctx)?;
                 }
                 if ret_is_void {
@@ -7895,7 +8232,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             call_ret_ty,
                             "eff_call",
                         );
-                        if ctx.may_direct_abort_unwind && !ctx.terminated {
+                        if (ctx.may_direct_abort_unwind
+                            || !ctx.active_local_direct_aborts.is_empty())
+                            && !ctx.terminated
+                        {
                             self.emit_check_abort_after_call(ctx)?;
                         }
                         Ok(res)
@@ -7925,37 +8265,108 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     || handlers
                         .iter()
                         .any(|h| !matches!(h.abi, EffectAbi::DirectPassing));
-                let direct_has_early_return = !has_capturing
-                    && handlers.iter().any(|h| {
-                        matches!(h.abi, EffectAbi::Direct | EffectAbi::Async)
-                            && h.arms
-                                .iter()
-                                .any(|arm| inst_contains_nonlocal_return(ctx.unit, arm.body))
-                    });
+
+                // Collect all enclosing loop labels visible across this outlined boundary
+                // (local loops sorted deterministically, plus any outer non-local loops).
+                let mut local_loops: Vec<(usize, LocalIdx)> = ctx
+                    .loop_targets
+                    .iter()
+                    .map(|(&lbl, &(_, _, depth))| (depth, lbl))
+                    .collect();
+                local_loops.sort_by_key(|&(d, l)| (d, l.0));
+                let mut enclosing_loops: Vec<LocalIdx> =
+                    local_loops.iter().map(|&(_, l)| l).collect();
+                if let Some(outer_nl) = &ctx.early_return_target {
+                    for &ol in &outer_nl.enclosing_loops {
+                        if !enclosing_loops.contains(&ol) {
+                            enclosing_loops.push(ol);
+                        }
+                    }
+                }
+                let has_nonlocal_exit = has_lifted
+                    && ((has_capturing
+                        && inst_contains_nonlocal_exit(ctx.unit, computation, &enclosing_loops))
+                        || handlers.iter().any(|h| {
+                            !matches!(h.abi, EffectAbi::DirectPassing)
+                                && h.arms.iter().any(|arm| {
+                                    inst_contains_nonlocal_exit(
+                                        ctx.unit,
+                                        arm.guard,
+                                        &enclosing_loops,
+                                    ) || inst_contains_nonlocal_exit(
+                                        ctx.unit,
+                                        arm.body,
+                                        &enclosing_loops,
+                                    )
+                                })
+                        }));
 
                 let outer_slot_count = ctx.local_slots.len();
                 let enclosing_ret_term = ctx
                     .early_return_target
+                    .as_ref()
                     .map_or(ctx.unit.return_ty.core, |t| t.enclosing_ret_term);
                 let enclosing_is_void = self.is_void_term(enclosing_ret_term);
                 let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
-                let (early_ret_flag_slot, early_ret_val_slot, early_return_env_slots) =
-                    if direct_has_early_return {
-                        let fslot = self.sink.build_alloca(i8_ty, "eff_er_flag");
-                        let zero_i8 = self.sink.const_int(i8_ty, 0, false);
-                        self.sink.build_store(zero_i8, fslot);
-                        let flag_idx = outer_slot_count as u32;
+                let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
+                let (nonlocal_tag_slot, nonlocal_val_slot, nonlocal_exit_spec) =
+                    if has_nonlocal_exit {
+                        let tslot = self.sink.build_alloca(i32_ty, "eff_nl_tag");
+                        let zero_i32 = self.sink.const_int(i32_ty, 0, false);
+                        self.sink.build_store(zero_i32, tslot);
+                        let tag_idx = outer_slot_count as u32;
                         let (vslot, val_idx) = if enclosing_is_void {
                             (None, None)
                         } else {
                             let vty = self.lower_type(enclosing_ret_term);
-                            let vs = self.sink.build_alloca(vty, "eff_er_val");
-                            (Some(vs), Some(flag_idx + 1))
+                            let vs = self.sink.build_alloca(vty, "eff_nl_val");
+                            (Some(vs), Some(tag_idx + 1))
                         };
+                        let mut covered_outer_locals_by_loop: Vec<FxHashSet<LocalIdx>> =
+                            Vec::with_capacity(enclosing_loops.len());
+                        for &lbl in &enclosing_loops {
+                            let mut set = FxHashSet::default();
+                            if let Some(&(_, _, target_depth)) = ctx.loop_targets.get(&lbl) {
+                                for scope in &ctx.active_cleanup_scopes {
+                                    if !scope.synthetic && scope.loop_depth > target_depth {
+                                        for &d in &scope.drops {
+                                            if let Some(loc) = drop_inst_whole_local(ctx.unit, d) {
+                                                set.insert(loc);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                for scope in &ctx.active_cleanup_scopes {
+                                    if !scope.synthetic {
+                                        for &d in &scope.drops {
+                                            if let Some(loc) = drop_inst_whole_local(ctx.unit, d) {
+                                                set.insert(loc);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(outer_nl) = &ctx.early_return_target
+                                    && let Some(oi) =
+                                        outer_nl.enclosing_loops.iter().position(|&l| l == lbl)
+                                    && let Some(oset) =
+                                        outer_nl.covered_outer_locals_by_loop.get(oi)
+                                {
+                                    set.extend(oset.iter().copied());
+                                }
+                            }
+                            covered_outer_locals_by_loop.push(set);
+                        }
                         (
-                            Some(fslot),
+                            Some(tslot),
                             vslot,
-                            Some((flag_idx, val_idx, enclosing_ret_term)),
+                            Some(NonLocalExitEnvSpec {
+                                tag_idx,
+                                val_idx,
+                                enclosing_ret_term,
+                                enclosing_loops: enclosing_loops.clone(),
+                                covered_outer_locals_by_loop,
+                            }),
                         )
                     } else {
                         (None, None, None)
@@ -7963,10 +8374,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
                 let (env_frame_ty, env_frame) = if has_lifted {
                     let mut frame_fields = vec![ptr_ty; outer_slot_count];
-                    if early_ret_flag_slot.is_some() {
+                    if nonlocal_tag_slot.is_some() {
                         frame_fields.push(ptr_ty);
                     }
-                    if early_ret_val_slot.is_some() {
+                    if nonlocal_val_slot.is_some() {
                         frame_fields.push(ptr_ty);
                     }
                     if frame_fields.is_empty() {
@@ -7983,13 +8394,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             .build_struct_gep(eft, ef, si as u32, "eff_env_set");
                         self.sink.build_store(slot, gep);
                     }
-                    if let (Some(fslot), Some((fidx, vidx_opt, _))) =
-                        (early_ret_flag_slot, early_return_env_slots)
-                    {
-                        let fgep = self.sink.build_struct_gep(eft, ef, fidx, "eff_env_er_flag");
-                        self.sink.build_store(fslot, fgep);
-                        if let (Some(vslot), Some(vidx)) = (early_ret_val_slot, vidx_opt) {
-                            let vgep = self.sink.build_struct_gep(eft, ef, vidx, "eff_env_er_val");
+                    if let (Some(tslot), Some(spec)) = (nonlocal_tag_slot, &nonlocal_exit_spec) {
+                        let tgep =
+                            self.sink
+                                .build_struct_gep(eft, ef, spec.tag_idx, "eff_env_nl_tag");
+                        self.sink.build_store(tslot, tgep);
+                        if let (Some(vslot), Some(vidx)) = (nonlocal_val_slot, spec.val_idx) {
+                            let vgep = self.sink.build_struct_gep(eft, ef, vidx, "eff_env_nl_val");
                             self.sink.build_store(vslot, vgep);
                         }
                     }
@@ -8179,6 +8590,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                     env_frame_ty,
                                     outer_slot_count,
                                     hdl_env_ty,
+                                    nonlocal_exit_spec: nonlocal_exit_spec.clone(),
                                     arms: hd.arms.clone(),
                                 });
                         }
@@ -8344,7 +8756,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 env_frame_ty,
                                 hdl_env_ty,
                                 outer_slot_count,
-                                early_return_env_slots,
+                                nonlocal_exit_spec: nonlocal_exit_spec.clone(),
                                 outer_ev_fields,
                                 ev_ctx_fields,
                                 arms: hd.arms.clone(),
@@ -8354,7 +8766,27 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
 
                 if !has_capturing {
+                    let pushed_local_abort = if let Some(tslot) = nonlocal_tag_slot {
+                        let ab_lbl = self.fresh_label("eff_local_abort");
+                        let abort_bb = self.sink.append_block(ctx.func, &ab_lbl);
+                        ctx.active_local_direct_aborts.push(LocalDirectAbortCtx {
+                            tag_slot: tslot,
+                            abort_bb,
+                            cleanup_scope_base: ctx.active_cleanup_scopes.len(),
+                            dp_frame_base: ctx.active_dp_drop_frames.len(),
+                            guard_wild_base: ctx.active_guard_wild_drops.len(),
+                            used: false,
+                        });
+                        true
+                    } else {
+                        false
+                    };
                     let res = self.emit_inst(ctx, computation)?;
+                    let local_abort = if pushed_local_abort {
+                        ctx.active_local_direct_aborts.pop()
+                    } else {
+                        None
+                    };
                     ctx.direct_evidence_envs.truncate(prev_direct_envs_len);
                     for (ev_key, prev_ev) in saved_ev.into_iter().rev() {
                         match prev_ev {
@@ -8367,7 +8799,42 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                     }
                     let dp_frame = ctx.active_dp_drop_frames.pop();
-                    if !ctx.terminated {
+                    let comp_terminated = ctx.terminated;
+                    let comp_end_bb = ctx.current_bb;
+                    let mut final_res = res;
+                    let mut reachable_after = !comp_terminated;
+
+                    if let Some(la) = local_abort {
+                        if la.used {
+                            let after_lbl = self.fresh_label("eff_after_comp");
+                            let after_bb = self.sink.append_block(ctx.func, &after_lbl);
+                            if !comp_terminated {
+                                self.sink.build_br(after_bb);
+                            }
+                            self.sink.position_at_end(la.abort_bb);
+                            ctx.current_bb = la.abort_bb;
+                            self.sink.build_br(after_bb);
+                            self.sink.position_at_end(after_bb);
+                            ctx.current_bb = after_bb;
+                            ctx.terminated = false;
+                            if !comp_terminated && !self.is_void_term(inst_ty_term) {
+                                let undef = self.sink.const_undef(inst_ty);
+                                final_res = self.sink.build_phi(
+                                    inst_ty,
+                                    &[(res, comp_end_bb), (undef, la.abort_bb)],
+                                    "eff_comp_res",
+                                );
+                            }
+                            reachable_after = true;
+                        } else {
+                            let saved_bb = ctx.current_bb;
+                            self.sink.position_at_end(la.abort_bb);
+                            self.sink.build_unreachable();
+                            self.sink.position_at_end(saved_bb);
+                        }
+                    }
+
+                    if reachable_after {
                         if let Some(exec_ctx) = active_exec_ctx {
                             for ev_entry in pushed_ev_entries.into_iter().rev() {
                                 self.emit_ev_pop(exec_ctx, ev_entry);
@@ -8376,90 +8843,32 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         if let Some(frame) = &dp_frame {
                             self.emit_dp_drop_slots(ctx, &frame.slots);
                         }
-                        if let Some(fslot) = early_ret_flag_slot {
-                            let flag = self.sink.build_load(i8_ty, fslot, "eff_er_flag_chk");
-                            let zero_i8 = self.sink.const_int(i8_ty, 0, false);
-                            let is_er =
-                                self.sink
-                                    .build_icmp(LlvmCmpPred::Ne, flag, zero_i8, "eff_is_er");
-                            let er_lbl = self.fresh_label("eff_early_ret");
-                            let cont_lbl = self.fresh_label("eff_cont");
-                            let er_bb = self.sink.append_block(ctx.func, &er_lbl);
-                            let cont_bb = self.sink.append_block(ctx.func, &cont_lbl);
-                            self.sink.build_cond_br(is_er, er_bb, cont_bb);
-
-                            self.sink.position_at_end(er_bb);
-                            ctx.current_bb = er_bb;
-                            if use_ctx_ev && let Some(exec_ctx) = active_exec_ctx {
-                                self.emit_set_direct_abort(exec_ctx, 0);
-                            }
-                            let saved_scopes = std::mem::take(&mut ctx.active_cleanup_scopes);
-                            let prev_ab = ctx.may_abort_unwind;
-                            let prev_dab = ctx.may_direct_abort_unwind;
-                            ctx.may_abort_unwind = false;
-                            ctx.may_direct_abort_unwind = false;
-                            for scope_drops in saved_scopes.iter().rev() {
-                                for &drop_inst in scope_drops {
-                                    let _ = self.emit_inst(ctx, drop_inst)?;
-                                }
-                            }
-                            ctx.active_cleanup_scopes = saved_scopes;
-                            ctx.may_abort_unwind = prev_ab;
-                            ctx.may_direct_abort_unwind = prev_dab;
-                            self.emit_active_dp_drop_frames(ctx, None);
-
-                            if let Some(outer_er) = ctx.early_return_target {
-                                if let (Some(dst_v), Some(src_v)) =
-                                    (outer_er.val_slot, early_ret_val_slot)
-                                {
-                                    let vty = self.lower_type(enclosing_ret_term);
-                                    let loaded = self.sink.build_load(vty, src_v, "eff_er_fwd");
-                                    self.sink.build_store(loaded, dst_v);
-                                }
-                                let one_i8 = self.sink.const_int(i8_ty, 1, false);
-                                self.sink.build_store(one_i8, outer_er.flag_slot);
-                                self.sink.build_store(one_i8, outer_er.aborted_slot);
-                                if outer_er.use_ctx_abort
-                                    && let Some(exec_ctx) = ctx.exec_ctx
-                                {
-                                    self.emit_set_direct_abort(exec_ctx, 1);
-                                }
-                                self.emit_fn_epilogue_cleanup(ctx);
-                                if ctx.fn_is_void {
-                                    self.sink.build_ret_void();
-                                } else {
-                                    let z = self.sink.const_null(ctx.fn_ret_ty);
-                                    self.sink.build_ret(z);
-                                }
-                            } else if enclosing_is_void {
-                                self.emit_fn_epilogue_cleanup(ctx);
-                                self.sink.build_ret_void();
-                            } else if let Some(vslot) = early_ret_val_slot {
-                                let vty = self.lower_type(enclosing_ret_term);
-                                let rv = self.sink.build_load(vty, vslot, "eff_er_load");
-                                self.emit_fn_epilogue_cleanup(ctx);
-                                self.sink.build_ret(rv);
-                            } else {
-                                self.emit_fn_epilogue_cleanup(ctx);
-                                let z = self.sink.const_null(ctx.fn_ret_ty);
-                                self.sink.build_ret(z);
-                            }
-
-                            self.sink.position_at_end(cont_bb);
-                            ctx.current_bb = cont_bb;
-                            ctx.terminated = false;
+                        if let Some(tslot) = nonlocal_tag_slot {
+                            self.emit_nonlocal_exit_dispatch(
+                                ctx,
+                                tslot,
+                                nonlocal_val_slot,
+                                enclosing_ret_term,
+                                &enclosing_loops,
+                                use_ctx_ev,
+                            )?;
                         }
-                        if ctx.may_direct_abort_unwind && !ctx.terminated {
+                        if comp_terminated {
+                            self.sink.build_unreachable();
+                            ctx.terminated = true;
+                        } else if (ctx.may_direct_abort_unwind
+                            || !ctx.active_local_direct_aborts.is_empty())
+                            && !ctx.terminated
+                        {
                             self.emit_check_abort_after_call(ctx)?;
                         }
                     }
-                    return Ok(res);
+                    return Ok(final_res);
                 }
 
                 // Capturing delimited continuation boundary: run `computation` on a pooled stack
                 // via `flurry_cap_run_with_handlers`.
                 let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-                let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
                 let body_sym = helper(self.fcu, ctx.unit, Helper::Computation(id));
                 let body_fn = self.sink.declare_external_fn(
                     &body_sym,
@@ -8473,6 +8882,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     b_term: inst_ty_term,
                     env_frame_ty,
                     outer_slot_count,
+                    nonlocal_exit_spec: nonlocal_exit_spec.clone(),
                     computation,
                 });
 
@@ -8592,7 +9002,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.sink.position_at_end(ok_bb);
                 ctx.current_bb = ok_bb;
                 ctx.terminated = false;
-                if inst_ty_term == TermId::NEVER {
+                if let Some(tslot) = nonlocal_tag_slot {
+                    self.emit_nonlocal_exit_dispatch(
+                        ctx,
+                        tslot,
+                        nonlocal_val_slot,
+                        enclosing_ret_term,
+                        &enclosing_loops,
+                        false,
+                    )?;
+                }
+                if (ctx.may_direct_abort_unwind || !ctx.active_local_direct_aborts.is_empty())
+                    && !ctx.terminated
+                {
+                    self.emit_check_abort_after_call(ctx)?;
+                }
+                if ctx.terminated {
+                    Ok(self.sink.const_undef(inst_ty))
+                } else if inst_ty_term == TermId::NEVER {
                     self.sink.build_trap();
                     self.sink.build_unreachable();
                     ctx.terminated = true;
@@ -8604,23 +9031,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
             IirInstView::EffectResume(val) => {
-                // Collect any locals already dropped by a verifier-attached `CleanupScope`
+                // Collect any locals already dropped by verifier-attached `CleanupScope`s
                 // directly wrapping `val` so we never double-drop when flushing enclosing scopes.
                 let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> =
                     smallvec::SmallVec::new();
-                if let Some(IirInstView::CleanupScope { drops, .. }) = ctx.unit.inst_view(val) {
-                    for d in drops {
-                        if let Some(
-                            IirInstView::DropCall { local, .. }
-                            | IirInstView::DropTraitObject { local, .. },
-                        ) = ctx.unit.inst_view(d)
-                        {
-                            if !already_dropped.contains(&local) {
-                                already_dropped.push(local);
-                            }
-                        }
-                    }
-                }
+                collect_already_dropped_locals(ctx.unit, val, &mut already_dropped);
                 if let Some(cr) = ctx.capturing_resume {
                     let yv = self.emit_inst(ctx, val)?;
                     if !ctx.terminated {
@@ -8630,10 +9045,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         // Execute enclosing handler-arm cleanup scopes in reverse LIFO order
                         // BEFORE transferring control back to the suspended body (skipping
                         // `cr.k_local` which `resume` is consuming and any already-dropped local).
+                        self.emit_active_guard_wild_drops_lifo(ctx, None)?;
                         self.emit_active_cleanup_scopes_lifo(
                             ctx,
                             cr.k_local,
                             &mut already_dropped,
+                            None,
+                            false,
                         )?;
                     }
                     if !ctx.terminated {
@@ -8653,7 +9071,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if let Some(dr) = ctx.direct_resume {
                     let yv = self.emit_inst(ctx, val)?;
                     if !ctx.terminated {
-                        self.emit_active_cleanup_scopes_lifo(ctx, None, &mut already_dropped)?;
+                        self.emit_active_guard_wild_drops_lifo(ctx, None)?;
+                        self.emit_active_cleanup_scopes_lifo(
+                            ctx,
+                            None,
+                            &mut already_dropped,
+                            None,
+                            false,
+                        )?;
                     }
                     if !ctx.terminated {
                         if let Some((ev_entry, old_dis)) = dr.restore_ev {
@@ -8671,8 +9096,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 self.emit_inst(ctx, val)
             }
-            IirInstView::CleanupScope { body, drops } => {
-                ctx.active_cleanup_scopes.push(drops.to_vec());
+            IirInstView::CleanupScope {
+                body,
+                drops,
+                synthetic,
+            } => {
+                ctx.active_cleanup_scopes.push(ActiveCleanupScope {
+                    drops: drops.to_vec(),
+                    loop_depth: ctx.loop_depth,
+                    synthetic,
+                });
                 let res = self.emit_inst(ctx, body)?;
                 ctx.active_cleanup_scopes.pop();
                 if !ctx.terminated {
@@ -11316,26 +11749,143 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         false
     }
 
+    /// Exact-once abort of an unconsumed inner `builtin.Continuation` stored in
+    /// `unconsumed_k_slot`. Clears the slot to `null` BEFORE invoking `flurry_cont_abort`
+    /// so no concurrent or outer unwind path can ever double-abort the continuation.
+    fn emit_abort_unconsumed_k(&mut self, ctx: &mut FnEmitCtx<'_>, unconsumed_k_slot: LlvmValId) {
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+        let null_p = self.sink.const_null(ptr_ty);
+        let rem_k = self.sink.build_load(ptr_ty, unconsumed_k_slot, "rem_k");
+        let need_abort = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, rem_k, null_p, "need_abort");
+        let ab_lbl = self.fresh_label("cap_imp_abort");
+        let done_lbl = self.fresh_label("cap_imp_done");
+        let do_abort_bb = self.sink.append_block(ctx.func, &ab_lbl);
+        let done_bb = self.sink.append_block(ctx.func, &done_lbl);
+        self.sink.build_cond_br(need_abort, do_abort_bb, done_bb);
+
+        self.sink.position_at_end(do_abort_bb);
+        ctx.current_bb = do_abort_bb;
+        self.sink.build_store(null_p, unconsumed_k_slot);
+        let exec_ctx = ctx.exec_ctx.unwrap_or(null_p);
+        let abort_fn = self.declare_runtime_fn("flurry_cont_abort", &[ptr_ty, ptr_ty], void_ty);
+        let _ = self
+            .sink
+            .build_call(abort_fn, &[rem_k, exec_ctx], void_ty, "");
+        self.sink.build_br(done_bb);
+
+        self.sink.position_at_end(done_bb);
+        ctx.current_bb = done_bb;
+    }
+
+    /// Emit `arm.guard` while protecting temporary scrutinee / unmoved wildcard `Drop` values
+    /// against early exits (`return`/`break`/`continue`/`!`/abort) inside the guard, WITHOUT
+    /// dropping them on normal `true`/`false` guard completion (Issue 0164).
+    fn emit_match_guard(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        arm: &crate::unit::IirMatchArm,
+        scrut_reload_local: Option<LocalIdx>,
+        arm_wild_list: &[(
+            LlvmValId,
+            LlvmValId,
+            u32,
+            smallvec::SmallVec<[semantic_pool::RuntimeAtom; 4]>,
+        )],
+    ) -> Result<LlvmValId, EmitError> {
+        // When `lower.rs` uses `per_arm_temp_drop`, non-moving arm bodies are wrapped in an
+        // outermost synthetic `CleanupScope` dropping `scrut_reload_local`. Push that drop onto
+        // `active_cleanup_scopes` for the duration of `arm.guard` ONLY so early exits inside the
+        // guard drop `tmp` exact once while normal guard completion pops it without dropping.
+        let mut pushed_temp_guard_scope = false;
+        if let Some(scrut_loc) = scrut_reload_local
+            && let Some(IirInstView::CleanupScope {
+                drops,
+                synthetic: true,
+                ..
+            }) = ctx.unit.inst_view(arm.body)
+            && !drops.is_empty()
+            && drops
+                .iter()
+                .all(|&d| drop_inst_whole_local(ctx.unit, d) == Some(scrut_loc))
+        {
+            ctx.active_cleanup_scopes.push(ActiveCleanupScope {
+                drops: drops.to_vec(),
+                loop_depth: ctx.loop_depth,
+                synthetic: true,
+            });
+            pushed_temp_guard_scope = true;
+        }
+        let pushed_wild_guard = !arm_wild_list.is_empty();
+        if pushed_wild_guard {
+            ctx.active_guard_wild_drops.push(ActiveGuardWildDrop {
+                loop_depth: ctx.loop_depth,
+                entries: arm_wild_list.to_vec(),
+            });
+        }
+        let gv = self.emit_inst(ctx, arm.guard)?;
+        if pushed_wild_guard {
+            ctx.active_guard_wild_drops.pop();
+        }
+        if pushed_temp_guard_scope {
+            ctx.active_cleanup_scopes.pop();
+        }
+        Ok(gv)
+    }
+
+    fn emit_active_guard_wild_drops_lifo(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        min_loop_depth_exclusive: Option<usize>,
+    ) -> Result<(), EmitError> {
+        let saved = std::mem::take(&mut ctx.active_guard_wild_drops);
+        for guard_drops in saved.iter().rev() {
+            if ctx.terminated {
+                break;
+            }
+            if let Some(d) = min_loop_depth_exclusive
+                && guard_drops.loop_depth <= d
+            {
+                continue;
+            }
+            self.emit_wild_drop_cleanups(ctx, &guard_drops.entries)?;
+        }
+        ctx.active_guard_wild_drops = saved;
+        Ok(())
+    }
+
     /// Execute active `CleanupScope` drops in reverse LIFO order (innermost scope first),
-    /// skipping `skip_local` (e.g. a continuation local being consumed by `resume`) and
-    /// deduplicating by `LocalIdx`.
+    /// skipping `skip_local` (e.g. a continuation local being consumed by `resume`),
+    /// deduplicating by `LocalIdx`, and optionally filtering by `min_loop_depth_exclusive`
+    /// and `synthetic_only`.
     fn emit_active_cleanup_scopes_lifo(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
         skip_local: Option<LocalIdx>,
         already_dropped: &mut smallvec::SmallVec<[LocalIdx; 8]>,
+        min_loop_depth_exclusive: Option<usize>,
+        synthetic_only: bool,
     ) -> Result<(), EmitError> {
         let saved_scopes = std::mem::take(&mut ctx.active_cleanup_scopes);
-        for scope_drops in saved_scopes.iter().rev() {
-            for &drop_inst in scope_drops {
+        for scope in saved_scopes.iter().rev() {
+            if ctx.terminated {
+                break;
+            }
+            if synthetic_only && !scope.synthetic {
+                continue;
+            }
+            if let Some(d) = min_loop_depth_exclusive
+                && scope.loop_depth <= d
+            {
+                continue;
+            }
+            for &drop_inst in &scope.drops {
                 if ctx.terminated {
                     break;
                 }
-                if let Some(
-                    IirInstView::DropCall { local, .. }
-                    | IirInstView::DropTraitObject { local, .. },
-                ) = ctx.unit.inst_view(drop_inst)
-                {
+                if let Some(local) = drop_inst_any_local(ctx.unit, drop_inst) {
                     if skip_local == Some(local) || already_dropped.contains(&local) {
                         continue;
                     }
@@ -11351,21 +11901,370 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(())
     }
 
-    fn emit_abort_unwind(&mut self, ctx: &mut FnEmitCtx<'_>) -> Result<(), EmitError> {
-        let saved_scopes = std::mem::take(&mut ctx.active_cleanup_scopes);
-        let prev_may_abort = ctx.may_abort_unwind;
-        let prev_may_direct_abort = ctx.may_direct_abort_unwind;
+    /// Unified non-local exit sequence (`return` / `break` / `continue`) from an outlined
+    /// `EffectHandle` thunk (`PendingEffectHandler`, `PendingCapturingHandler`, or
+    /// `PendingCapturingBody`).
+    fn emit_nonlocal_exit_from_thunk(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        target: &NonLocalExitTarget,
+        tag_val: u32,
+        ret_val_opt: Option<(LlvmValId, TermId)>,
+        outer_deferred_drops: &[IirId],
+        already_dropped: &mut smallvec::SmallVec<[LocalIdx; 8]>,
+    ) -> Result<(), EmitError> {
+        let prev_ab = ctx.may_abort_unwind;
+        let prev_dab = ctx.may_direct_abort_unwind;
+        let prev_lda = std::mem::take(&mut ctx.active_local_direct_aborts);
         ctx.may_abort_unwind = false;
         ctx.may_direct_abort_unwind = false;
-        for scope_drops in saved_scopes.iter().rev() {
-            for &drop_inst in scope_drops {
-                let _ = self.emit_inst(ctx, drop_inst)?;
+
+        // 1. Flush any remaining arm-local / synthetic cleanup scopes (skipping locals already
+        //    dropped by `Return`/`Break`/`Continue` and skipping `cr.k_local`, which we abort
+        //    below via `emit_abort_unconsumed_k`).
+        let skip_k = ctx.capturing_resume.and_then(|cr| cr.k_local);
+        self.emit_active_guard_wild_drops_lifo(ctx, None)?;
+        self.emit_active_cleanup_scopes_lifo(ctx, skip_k, already_dropped, None, false)?;
+        self.emit_active_dp_drop_frames(ctx, None);
+
+        // 2. If exiting a capturing handler arm, abort any unconsumed inner `k` BEFORE running
+        //    outer-function drops (`outer_deferred_drops`) so suspended-stack guards unlock
+        //    enclosing mutexes / drop borrows while outer locals are still alive!
+        if let Some(cr) = ctx.capturing_resume {
+            self.emit_abort_unconsumed_k(ctx, cr.unconsumed_k_slot);
+            let _ = self.emit_ev_set_disabled(cr.ev_entry, cr.old_disabled);
+        }
+
+        // 3. Run outer-function drops that were deferred past `emit_abort_unconsumed_k`.
+        for &d in outer_deferred_drops {
+            if ctx.terminated {
+                break;
+            }
+            let _ = self.emit_inst(ctx, d)?;
+        }
+
+        ctx.may_abort_unwind = prev_ab;
+        ctx.may_direct_abort_unwind = prev_dab;
+        ctx.active_local_direct_aborts = prev_lda;
+
+        // 4. Write return value (if any) and non-local exit tag into the enclosing `EffectHandle`'s
+        //    frame slots, signal direct abort if applicable, restore handler evidence, pop OSDCU
+        //    frame, and return cleanly to the handler/continuation runtime.
+        if let Some(val_slot) = target.val_slot
+            && (tag_val & NONLOCAL_TAG_KIND_MASK) == 1
+        {
+            if let Some((v, val_term)) = ret_val_opt {
+                let coerced = self.emit_error_coerce(v, val_term, target.enclosing_ret_term)?;
+                self.sink.build_store(coerced, val_slot);
+            } else {
+                let ret_ty = self.lower_type(target.enclosing_ret_term);
+                let zero = self.sink.const_null(ret_ty);
+                self.sink.build_store(zero, val_slot);
             }
         }
-        ctx.active_cleanup_scopes = saved_scopes;
+        let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
+        let tv = self.sink.const_int(i32_ty, tag_val as u64, false);
+        self.sink.build_store(tv, target.tag_slot);
+        if let Some(aborted_slot) = target.aborted_slot {
+            let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+            let one_i8 = self.sink.const_int(i8_ty, 1, false);
+            self.sink.build_store(one_i8, aborted_slot);
+        }
+        if target.use_ctx_abort
+            && let Some(exec_ctx) = ctx.exec_ctx
+        {
+            self.emit_set_direct_abort(exec_ctx, 1);
+        }
+        if let Some(dr) = ctx.direct_resume
+            && let Some((ev_entry, old_dis)) = dr.restore_ev
+        {
+            let _ = self.emit_ev_set_disabled(ev_entry, old_dis);
+        }
+        self.emit_fn_epilogue_cleanup(ctx);
+        if ctx.fn_is_void || ctx.fn_sret_slot.is_some() {
+            self.sink.build_ret_void();
+        } else {
+            let zero = self.sink.const_null(ctx.fn_ret_ty);
+            self.sink.build_ret(zero);
+        }
+        ctx.terminated = true;
+        Ok(())
+    }
+
+    /// Dispatch a non-local `return` / `break` / `continue` signaled via `tag_slot` by an
+    /// outlined `EffectHandle` handler or capturing computation body.
+    fn emit_nonlocal_exit_dispatch(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        tag_slot: LlvmValId,
+        val_slot: Option<LlvmValId>,
+        enclosing_ret_term: TermId,
+        enclosing_loops: &[LocalIdx],
+        clear_ctx_abort: bool,
+    ) -> Result<(), EmitError> {
+        let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
+        let raw_tag = self.sink.build_load(i32_ty, tag_slot, "eff_nl_tag_chk");
+        let zero_i32 = self.sink.const_int(i32_ty, 0, false);
+        let is_nl = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, raw_tag, zero_i32, "eff_is_nl");
+        let nl_lbl = self.fresh_label("eff_nl_exit");
+        let cont_lbl = self.fresh_label("eff_cont");
+        let nl_bb = self.sink.append_block(ctx.func, &nl_lbl);
+        let cont_bb = self.sink.append_block(ctx.func, &cont_lbl);
+        self.sink.build_cond_br(is_nl, nl_bb, cont_bb);
+
+        self.sink.position_at_end(nl_bb);
+        ctx.current_bb = nl_bb;
+        ctx.terminated = false;
+        if clear_ctx_abort && let Some(exec_ctx) = ctx.exec_ctx {
+            self.emit_set_direct_abort(exec_ctx, 0);
+        }
+        let mask_done = self
+            .sink
+            .const_int(i32_ty, NONLOCAL_OUTER_DROPS_DONE_BIT as u64, false);
+        let mask_kind = self
+            .sink
+            .const_int(i32_ty, NONLOCAL_TAG_KIND_MASK as u64, false);
+        let done_bits = self.sink.build_and(raw_tag, mask_done, "eff_nl_done_bits");
+        let outer_done =
+            self.sink
+                .build_icmp(LlvmCmpPred::Ne, done_bits, zero_i32, "eff_nl_outer_done");
+        let kind = self.sink.build_and(raw_tag, mask_kind, "eff_nl_kind");
+
+        // Helper closure-style block emitter for flushing caller cleanup scopes respecting
+        // `outer_done` (`false` -> all scopes; `true` -> synthetic temp scopes only).
+        let emit_caller_flush = |this: &mut Self,
+                                 ctx: &mut FnEmitCtx<'_>,
+                                 min_loop_depth_exclusive: Option<usize>|
+         -> Result<(), EmitError> {
+            let prev_ab = ctx.may_abort_unwind;
+            let prev_dab = ctx.may_direct_abort_unwind;
+            let prev_lda = std::mem::take(&mut ctx.active_local_direct_aborts);
+            ctx.may_abort_unwind = false;
+            ctx.may_direct_abort_unwind = false;
+            let skip_k = ctx.capturing_resume.and_then(|cr| cr.k_local);
+
+            this.emit_active_guard_wild_drops_lifo(ctx, min_loop_depth_exclusive)?;
+            let has_user_scopes = ctx
+                .active_cleanup_scopes
+                .iter()
+                .any(|s| !s.synthetic && min_loop_depth_exclusive.is_none_or(|d| s.loop_depth > d));
+            if has_user_scopes {
+                let all_lbl = this.fresh_label("nl_flush_all");
+                let syn_lbl = this.fresh_label("nl_flush_syn");
+                let join_lbl = this.fresh_label("nl_flush_join");
+                let all_bb = this.sink.append_block(ctx.func, &all_lbl);
+                let syn_bb = this.sink.append_block(ctx.func, &syn_lbl);
+                let join_bb = this.sink.append_block(ctx.func, &join_lbl);
+                this.sink.build_cond_br(outer_done, syn_bb, all_bb);
+
+                this.sink.position_at_end(all_bb);
+                ctx.current_bb = all_bb;
+                ctx.terminated = false;
+                let mut dropped_all: smallvec::SmallVec<[LocalIdx; 8]> = smallvec::SmallVec::new();
+                this.emit_active_cleanup_scopes_lifo(
+                    ctx,
+                    skip_k,
+                    &mut dropped_all,
+                    min_loop_depth_exclusive,
+                    false,
+                )?;
+                if !ctx.terminated {
+                    this.sink.build_br(join_bb);
+                }
+
+                this.sink.position_at_end(syn_bb);
+                ctx.current_bb = syn_bb;
+                ctx.terminated = false;
+                let mut dropped_syn: smallvec::SmallVec<[LocalIdx; 8]> = smallvec::SmallVec::new();
+                this.emit_active_cleanup_scopes_lifo(
+                    ctx,
+                    skip_k,
+                    &mut dropped_syn,
+                    min_loop_depth_exclusive,
+                    true,
+                )?;
+                if !ctx.terminated {
+                    this.sink.build_br(join_bb);
+                }
+
+                this.sink.position_at_end(join_bb);
+                ctx.current_bb = join_bb;
+                ctx.terminated = false;
+            } else {
+                let mut dropped_syn: smallvec::SmallVec<[LocalIdx; 8]> = smallvec::SmallVec::new();
+                this.emit_active_cleanup_scopes_lifo(
+                    ctx,
+                    skip_k,
+                    &mut dropped_syn,
+                    min_loop_depth_exclusive,
+                    true,
+                )?;
+            }
+            this.emit_active_dp_drop_frames(ctx, min_loop_depth_exclusive);
+
+            ctx.may_abort_unwind = prev_ab;
+            ctx.may_direct_abort_unwind = prev_dab;
+            ctx.active_local_direct_aborts = prev_lda;
+            Ok(())
+        };
+
+        let emit_forward_to_outer = |this: &mut Self,
+                                     ctx: &mut FnEmitCtx<'_>,
+                                     outer_er: &NonLocalExitTarget,
+                                     outer_kind_u32: u32|
+         -> Result<(), EmitError> {
+            // If we are forwarding out of an enclosing capturing handler arm (e.g. Issue 0167
+            // `w42_35c`: direct-passing `return` inside capturing handler arm), abort the
+            // enclosing capturing handler's unconsumed `k` and restore its `ev_entry`!
+            if let Some(cr) = ctx.capturing_resume {
+                this.emit_abort_unconsumed_k(ctx, cr.unconsumed_k_slot);
+                let _ = this.emit_ev_set_disabled(cr.ev_entry, cr.old_disabled);
+            }
+            if outer_kind_u32 == 1
+                && let (Some(dst_v), Some(src_v)) = (outer_er.val_slot, val_slot)
+            {
+                let vty = this.lower_type(enclosing_ret_term);
+                let loaded = this.sink.build_load(vty, src_v, "eff_nl_fwd_val");
+                this.sink.build_store(loaded, dst_v);
+            }
+            let okind = this.sink.const_int(i32_ty, outer_kind_u32 as u64, false);
+            let fwd_tag = this.sink.build_or(okind, done_bits, "eff_nl_fwd_tag");
+            this.sink.build_store(fwd_tag, outer_er.tag_slot);
+            if let Some(aborted_slot) = outer_er.aborted_slot {
+                let i8_ty = this.sink.define_type(LlvmTypeDesc::Int(8));
+                let one_i8 = this.sink.const_int(i8_ty, 1, false);
+                this.sink.build_store(one_i8, aborted_slot);
+            }
+            if outer_er.use_ctx_abort
+                && let Some(exec_ctx) = ctx.exec_ctx
+            {
+                this.emit_set_direct_abort(exec_ctx, 1);
+            }
+            if let Some(dr) = ctx.direct_resume
+                && let Some((ev_entry, old_dis)) = dr.restore_ev
+            {
+                let _ = this.emit_ev_set_disabled(ev_entry, old_dis);
+            }
+            this.emit_fn_epilogue_cleanup(ctx);
+            if ctx.fn_is_void || ctx.fn_sret_slot.is_some() {
+                this.sink.build_ret_void();
+            } else {
+                let z = this.sink.const_null(ctx.fn_ret_ty);
+                this.sink.build_ret(z);
+            }
+            ctx.terminated = true;
+            Ok(())
+        };
+
+        // Branch chain: kind == 1 (Return), then 2 + 2*i (Break(L_i)) and 2 + 2*i + 1 (Continue(L_i)).
+        let enclosing_is_void = self.is_void_term(enclosing_ret_term);
+        let one_i32 = self.sink.const_int(i32_ty, 1, false);
+        let is_ret = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, kind, one_i32, "eff_nl_is_ret");
+        let ret_lbl = self.fresh_label("eff_nl_ret");
+        let ret_bb = self.sink.append_block(ctx.func, &ret_lbl);
+        let next_lbl = self.fresh_label("eff_nl_loops");
+        let mut cur_chk_bb = self.sink.append_block(ctx.func, &next_lbl);
+        self.sink.build_cond_br(is_ret, ret_bb, cur_chk_bb);
+
+        // Case `kind == 1` (`Return`):
+        self.sink.position_at_end(ret_bb);
+        ctx.current_bb = ret_bb;
+        ctx.terminated = false;
+        emit_caller_flush(self, ctx, None)?;
+        if let Some(outer_er) = ctx.early_return_target.clone() {
+            emit_forward_to_outer(self, ctx, &outer_er, 1)?;
+        } else if enclosing_is_void {
+            self.emit_fn_epilogue_cleanup(ctx);
+            self.sink.build_ret_void();
+            ctx.terminated = true;
+        } else if let Some(vslot) = val_slot {
+            let vty = self.lower_type(enclosing_ret_term);
+            let rv = self.sink.build_load(vty, vslot, "eff_nl_ret_val");
+            self.emit_fn_epilogue_cleanup(ctx);
+            self.emit_unit_return(ctx, rv);
+            ctx.terminated = true;
+        } else {
+            self.emit_fn_epilogue_cleanup(ctx);
+            if ctx.fn_is_void || ctx.fn_sret_slot.is_some() {
+                self.sink.build_ret_void();
+            } else {
+                let z = self.sink.const_null(ctx.fn_ret_ty);
+                self.sink.build_ret(z);
+            }
+            ctx.terminated = true;
+        }
+
+        // Cases `Break(L_i)` (`2 + 2*i`) and `Continue(L_i)` (`2 + 2*i + 1`):
+        for (li, &lbl) in enclosing_loops.iter().enumerate() {
+            for is_break in [true, false] {
+                let target_kind = 2 + 2 * (li as u32) + if is_break { 0 } else { 1 };
+                self.sink.position_at_end(cur_chk_bb);
+                ctx.current_bb = cur_chk_bb;
+                ctx.terminated = false;
+                let tk_val = self.sink.const_int(i32_ty, target_kind as u64, false);
+                let matched = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Eq, kind, tk_val, "eff_nl_loop_eq");
+                let act_lbl = self.fresh_label(if is_break { "eff_nl_brk" } else { "eff_nl_cnt" });
+                let nxt_lbl = self.fresh_label("eff_nl_next");
+                let act_bb = self.sink.append_block(ctx.func, &act_lbl);
+                let nxt_bb = self.sink.append_block(ctx.func, &nxt_lbl);
+                self.sink.build_cond_br(matched, act_bb, nxt_bb);
+
+                self.sink.position_at_end(act_bb);
+                ctx.current_bb = act_bb;
+                ctx.terminated = false;
+                if let Some(&(hdr_bb, exit_bb, target_loop_depth)) = ctx.loop_targets.get(&lbl) {
+                    emit_caller_flush(self, ctx, Some(target_loop_depth))?;
+                    self.sink.build_br(if is_break { exit_bb } else { hdr_bb });
+                    ctx.terminated = true;
+                } else if let Some(outer_er) = ctx.early_return_target.clone()
+                    && let Some(oli) = outer_er.enclosing_loops.iter().position(|&ol| ol == lbl)
+                {
+                    emit_caller_flush(self, ctx, None)?;
+                    let outer_kind = 2 + 2 * (oli as u32) + if is_break { 0 } else { 1 };
+                    emit_forward_to_outer(self, ctx, &outer_er, outer_kind)?;
+                } else {
+                    self.sink.build_trap();
+                    self.sink.build_unreachable();
+                    ctx.terminated = true;
+                }
+                cur_chk_bb = nxt_bb;
+            }
+        }
+        self.sink.position_at_end(cur_chk_bb);
+        self.sink.build_trap();
+        self.sink.build_unreachable();
+
+        self.sink.position_at_end(cont_bb);
+        ctx.current_bb = cont_bb;
+        ctx.terminated = false;
+        Ok(())
+    }
+
+    fn emit_abort_unwind(&mut self, ctx: &mut FnEmitCtx<'_>) -> Result<(), EmitError> {
+        let prev_may_abort = ctx.may_abort_unwind;
+        let prev_may_direct_abort = ctx.may_direct_abort_unwind;
+        let prev_lda = std::mem::take(&mut ctx.active_local_direct_aborts);
+        ctx.may_abort_unwind = false;
+        ctx.may_direct_abort_unwind = false;
+        let mut already_dropped: smallvec::SmallVec<[LocalIdx; 8]> = smallvec::SmallVec::new();
+        self.emit_active_guard_wild_drops_lifo(ctx, None)?;
+        self.emit_active_cleanup_scopes_lifo(ctx, None, &mut already_dropped, None, false)?;
+        self.emit_active_dp_drop_frames(ctx, None);
+        if let Some(cr) = ctx.capturing_resume {
+            // Issue 0167: abort any unconsumed inner `k` when a direct abort unwinds through a
+            // capturing handler arm, and restore `ev_entry`.
+            self.emit_abort_unconsumed_k(ctx, cr.unconsumed_k_slot);
+            let _ = self.emit_ev_set_disabled(cr.ev_entry, cr.old_disabled);
+        }
         ctx.may_abort_unwind = prev_may_abort;
         ctx.may_direct_abort_unwind = prev_may_direct_abort;
-        self.emit_active_dp_drop_frames(ctx, None);
+        ctx.active_local_direct_aborts = prev_lda;
 
         if let Some(dr) = ctx.direct_resume {
             let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
@@ -11393,6 +12292,86 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     fn emit_check_abort_after_call(&mut self, ctx: &mut FnEmitCtx<'_>) -> Result<(), EmitError> {
+        // First check any enclosing same-function non-capturing `EffectHandle` whose direct
+        // handler arm may have triggered a non-local `return`/`break`/`continue`.
+        if !ctx.active_local_direct_aborts.is_empty() {
+            let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
+            let zero_i32 = self.sink.const_int(i32_ty, 0, false);
+            for idx in (0..ctx.active_local_direct_aborts.len()).rev() {
+                let la = ctx.active_local_direct_aborts[idx];
+                let tag = self.sink.build_load(i32_ty, la.tag_slot, "local_dab_tag");
+                let is_ab = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Ne, tag, zero_i32, "local_is_dab");
+                let ab_lbl = self.fresh_label("local_abort_unwind");
+                let cont_lbl = self.fresh_label("local_abort_cont");
+                let ab_bb = self.sink.append_block(ctx.func, &ab_lbl);
+                let cont_bb = self.sink.append_block(ctx.func, &cont_lbl);
+                self.sink.build_cond_br(is_ab, ab_bb, cont_bb);
+
+                self.sink.position_at_end(ab_bb);
+                ctx.current_bb = ab_bb;
+                ctx.terminated = false;
+                let prev_ab = ctx.may_abort_unwind;
+                let prev_dab = ctx.may_direct_abort_unwind;
+                let prev_lda = std::mem::take(&mut ctx.active_local_direct_aborts);
+                ctx.may_abort_unwind = false;
+                ctx.may_direct_abort_unwind = false;
+
+                // Flush ONLY scopes/frames opened inside this `EffectHandle`'s computation body!
+                let saved_wilds = std::mem::take(&mut ctx.active_guard_wild_drops);
+                for g in saved_wilds[la.guard_wild_base..].iter().rev() {
+                    if ctx.terminated {
+                        break;
+                    }
+                    self.emit_wild_drop_cleanups(ctx, &g.entries)?;
+                }
+                ctx.active_guard_wild_drops = saved_wilds;
+
+                let saved_scopes = std::mem::take(&mut ctx.active_cleanup_scopes);
+                let mut dropped: smallvec::SmallVec<[LocalIdx; 8]> = smallvec::SmallVec::new();
+                for scope in saved_scopes[la.cleanup_scope_base..].iter().rev() {
+                    if ctx.terminated {
+                        break;
+                    }
+                    for &d in &scope.drops {
+                        if ctx.terminated {
+                            break;
+                        }
+                        if let Some(loc) = drop_inst_any_local(ctx.unit, d) {
+                            if dropped.contains(&loc) {
+                                continue;
+                            }
+                            dropped.push(loc);
+                        }
+                        let _ = self.emit_inst(ctx, d)?;
+                    }
+                }
+                ctx.active_cleanup_scopes = saved_scopes;
+
+                let dp_slots: Vec<Vec<(LlvmValId, LlvmTypeId, TermId)>> = ctx.active_dp_drop_frames
+                    [la.dp_frame_base..]
+                    .iter()
+                    .rev()
+                    .map(|f| f.slots.clone())
+                    .collect();
+                for slots in dp_slots {
+                    self.emit_dp_drop_slots(ctx, &slots);
+                }
+
+                ctx.may_abort_unwind = prev_ab;
+                ctx.may_direct_abort_unwind = prev_dab;
+                ctx.active_local_direct_aborts = prev_lda;
+                ctx.active_local_direct_aborts[idx].used = true;
+                if !ctx.terminated {
+                    self.sink.build_br(la.abort_bb);
+                }
+
+                self.sink.position_at_end(cont_bb);
+                ctx.current_bb = cont_bb;
+                ctx.terminated = false;
+            }
+        }
         // Under OSDCU (Proposal 0004 §3.3), capturing/async cancellation NEVER polls
         // `flurry_cont_is_aborting` after calls; this check is ONLY for same-stack `Direct`
         // handler early-return (`return val;` without `continue`).
@@ -11910,7 +12889,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             return;
         };
         match view {
-            IirInstView::CleanupScope { body, drops } => {
+            IirInstView::CleanupScope { body, drops, .. } => {
                 if self.inst_may_unwind_or_suspend(unit, body) {
                     // `drops` is LIFO-sorted by `lower.rs`; iterate in reverse (creation order)
                     // so iterating `out` in reverse inside the cold thunk runs exact LIFO!
@@ -12113,6 +13092,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         roots: &[IirId],
         entry_live_locals: &FxHashSet<LocalIdx>,
         fn_symbol: &str,
+        unconsumed_k: Option<(LlvmValId, &FxHashSet<LocalIdx>)>,
     ) -> Result<(), EmitError> {
         if !self.sink.supports_direct_effect_dispatch() {
             return Ok(());
@@ -12132,18 +13112,41 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 &mut raw_entries,
             );
         }
-        if raw_entries.is_empty() {
+        if raw_entries.is_empty() && unconsumed_k.is_none() {
             return Ok(());
         }
 
-        // Build compact `DropFrame` holding ONLY pointers to drop locals, drop flags, and
-        // runtime-allocator env slots (ZERO non-Drop locals escape into `DropFrame`!).
+        // Build compact `DropFrame` holding ONLY pointers to drop locals, drop flags,
+        // unconsumed continuation slots, and runtime-allocator env slots (ZERO non-Drop locals
+        // escape into `DropFrame`!).
         let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
         let i32_ty = self.sink.define_type(LlvmTypeDesc::Int(32));
         let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
 
-        let mut frame_locals: Vec<LocalIdx> = Vec::new();
+        let mut frame_slot_ptrs: Vec<LlvmValId> = Vec::new();
         let mut local_to_frame_idx: FxHashMap<LocalIdx, u32> = FxHashMap::default();
+        let mut items: Vec<OsdcDropItem> =
+            Vec::with_capacity(raw_entries.len() + usize::from(unconsumed_k.is_some()));
+        let mut by_local: FxHashMap<LocalIdx, smallvec::SmallVec<[u32; 2]>> = FxHashMap::default();
+        let mut by_local_field: FxHashMap<(LocalIdx, Option<u32>), u32> = FxHashMap::default();
+
+        // Issue 0167: Register `unconsumed_k_slot` at index 0 (outermost in LIFO reverse order)
+        // so an outer capturing abort drops arm locals first and then aborts `rem_k` exact once!
+        let skip_k_locals = if let Some((k_slot, k_locals)) = unconsumed_k {
+            let k_frame_idx = frame_slot_ptrs.len() as u32;
+            frame_slot_ptrs.push(k_slot);
+            items.push(OsdcDropItem {
+                bit_idx: 0,
+                local_frame_idx: k_frame_idx,
+                cond_flag_frame_idx: None,
+                live_on_entry: true,
+                kind: OsdcDropKind::AbortUnconsumedCont,
+            });
+            Some(k_locals)
+        } else {
+            None
+        };
+
         let mut intern_frame_local = |loc: LocalIdx| -> Option<u32> {
             if loc.index() >= ctx.local_slots.len() {
                 return None;
@@ -12151,17 +13154,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             if let Some(&idx) = local_to_frame_idx.get(&loc) {
                 return Some(idx);
             }
-            let idx = frame_locals.len() as u32;
-            frame_locals.push(loc);
+            let idx = frame_slot_ptrs.len() as u32;
+            frame_slot_ptrs.push(ctx.local_slots[loc.index()]);
             local_to_frame_idx.insert(loc, idx);
             Some(idx)
         };
 
-        let mut items: Vec<OsdcDropItem> = Vec::with_capacity(raw_entries.len());
-        let mut by_local: FxHashMap<LocalIdx, smallvec::SmallVec<[u32; 2]>> = FxHashMap::default();
-        let mut by_local_field: FxHashMap<(LocalIdx, Option<u32>), u32> = FxHashMap::default();
-
         for raw in raw_entries {
+            if skip_k_locals.is_some_and(|ks| ks.contains(&raw.local)) {
+                continue;
+            }
             let Some(local_frame_idx) = intern_frame_local(raw.local) else {
                 continue;
             };
@@ -12228,8 +13230,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         } else {
             0
         };
-        let ext_words_base_field = use_ext_words.then_some(frame_locals.len() as u32);
-        let mut frame_fields: Vec<LlvmTypeId> = vec![ptr_ty; frame_locals.len()];
+        let ext_words_base_field = use_ext_words.then_some(frame_slot_ptrs.len() as u32);
+        let mut frame_fields: Vec<LlvmTypeId> = vec![ptr_ty; frame_slot_ptrs.len()];
         frame_fields.extend(std::iter::repeat_n(i32_ty, ext_words_count));
         let drop_frame_ty = self.sink.define_type(LlvmTypeDesc::Struct {
             fields: frame_fields,
@@ -12240,11 +13242,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let drop_frame = self.sink.build_alloca(drop_frame_ty, "osdc_drop_frame");
         let drop_node = self.sink.build_alloca(drop_node_ty, "osdc_drop_node");
 
-        for (fi, &loc) in frame_locals.iter().enumerate() {
+        for (fi, &slot_ptr) in frame_slot_ptrs.iter().enumerate() {
             let gep = self
                 .sink
                 .build_struct_gep(drop_frame_ty, drop_frame, fi as u32, "osdc_fp");
-            self.sink.build_store(ctx.local_slots[loc.index()], gep);
+            self.sink.build_store(slot_ptr, gep);
         }
 
         let mut initial_live_mask: u32 = 0;
@@ -12436,6 +13438,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.declare_runtime_fn("flurry_cont_swap_pool", &[ptr_ty, ptr_ty], ptr_ty);
                     self.sink
                         .build_call(swap, &[root_ctx, prev], ptr_ty, "osdc_restored_pool");
+                }
+                OsdcDropKind::AbortUnconsumedCont => {
+                    let null_p = self.sink.const_null(ptr_ty);
+                    let rem_k = self.sink.build_load(ptr_ty, slot_ptr, "osdc_rem_k");
+                    let need_abort =
+                        self.sink
+                            .build_icmp(LlvmCmpPred::Ne, rem_k, null_p, "osdc_need_ab_k");
+                    let do_ab_bb = self
+                        .sink
+                        .append_block(f, &format!("osdc_ab_k_{}", item.bit_idx));
+                    let done_ab_bb = self
+                        .sink
+                        .append_block(f, &format!("osdc_ab_done_{}", item.bit_idx));
+                    self.sink.build_cond_br(need_abort, do_ab_bb, done_ab_bb);
+                    self.sink.position_at_end(do_ab_bb);
+                    self.sink.build_store(null_p, slot_ptr);
+                    let abort_fn =
+                        self.declare_runtime_fn("flurry_cont_abort", &[ptr_ty, ptr_ty], void_ty);
+                    let _ = self
+                        .sink
+                        .build_call(abort_fn, &[rem_k, root_ctx], void_ty, "");
+                    self.sink.build_br(done_ab_bb);
+                    self.sink.position_at_end(done_ab_bb);
                 }
                 OsdcDropKind::DropCall {
                     drop_glue_idx,
@@ -13197,7 +14222,7 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
                     }
                 }
             }
-            IirInstView::CleanupScope { body, drops } => {
+            IirInstView::CleanupScope { body, drops, .. } => {
                 stack.push(body);
                 stack.extend(drops);
             }
@@ -13211,9 +14236,55 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
     }
 }
 
-/// Returns `true` if `root` contains a `Return` instruction that targets the enclosing
-/// function (skipping nested `Closure` bodies, whose `return` targets the closure itself).
-fn inst_contains_nonlocal_return(unit: &IirUnit, root: IirId) -> bool {
+/// Extract the dropped `LocalIdx` from a single drop instruction (`DropCall`, `DropTraitObject`,
+/// or a `ConditionalDrop` `If { then_br, .. }`), including `DropPartialField`.
+fn drop_inst_any_local(unit: &IirUnit, d: IirId) -> Option<LocalIdx> {
+    match unit.inst_view(d)? {
+        IirInstView::DropCall { local, .. } | IirInstView::DropTraitObject { local, .. } => {
+            Some(local)
+        }
+        IirInstView::If { then_br, .. } => drop_inst_any_local(unit, then_br),
+        _ => None,
+    }
+}
+
+/// Extract the dropped `LocalIdx` only when `d` drops the entire local (not `DropPartialField`).
+fn drop_inst_whole_local(unit: &IirUnit, d: IirId) -> Option<LocalIdx> {
+    match unit.inst_view(d)? {
+        IirInstView::DropCall { local, action, .. }
+            if action != crate::unit::CleanupActionKind::DropPartialField =>
+        {
+            Some(local)
+        }
+        IirInstView::DropTraitObject { local, .. } => Some(local),
+        IirInstView::If { then_br, .. } => drop_inst_whole_local(unit, then_br),
+        _ => None,
+    }
+}
+
+/// Collect all locals dropped by any `CleanupScope` directly wrapping `root` (peeling nested
+/// `CleanupScope`s without diving into conditional branches).
+fn collect_already_dropped_locals(
+    unit: &IirUnit,
+    mut cur: IirId,
+    out: &mut smallvec::SmallVec<[LocalIdx; 8]>,
+) {
+    while let Some(IirInstView::CleanupScope { body, drops, .. }) = unit.inst_view(cur) {
+        for d in drops {
+            if let Some(loc) = drop_inst_any_local(unit, d)
+                && !out.contains(&loc)
+            {
+                out.push(loc);
+            }
+        }
+        cur = body;
+    }
+}
+
+/// Returns `true` if `root` contains a `Return`, or a `Break`/`Continue` targeting one of
+/// `enclosing_loops`, that escapes the current outlined handler/computation thunk (skipping
+/// nested `Closure` bodies, whose `return` targets the closure itself).
+fn inst_contains_nonlocal_exit(unit: &IirUnit, root: IirId, enclosing_loops: &[LocalIdx]) -> bool {
     let mut stack = vec![root];
     let mut visited = FxHashSet::default();
     while let Some(id) = stack.pop() {
@@ -13225,6 +14296,11 @@ fn inst_contains_nonlocal_return(unit: &IirUnit, root: IirId) -> bool {
         };
         match view {
             IirInstView::Return(_) => return true,
+            IirInstView::Break(lbl) | IirInstView::Continue(lbl) => {
+                if enclosing_loops.contains(&lbl) {
+                    return true;
+                }
+            }
             IirInstView::Closure { captures, .. } => {
                 for c in captures {
                     stack.push(c.initializer);
@@ -13372,7 +14448,7 @@ fn inst_contains_nonlocal_return(unit: &IirUnit, root: IirId) -> bool {
                     }
                 }
             }
-            IirInstView::CleanupScope { body, drops } => {
+            IirInstView::CleanupScope { body, drops, .. } => {
                 stack.push(body);
                 stack.extend(drops);
             }
@@ -13407,6 +14483,23 @@ enum ActiveEvidence {
     },
 }
 
+/// High bit of a `NonLocalExitTarget` `i32` tag slot indicating that outer user-local drops
+/// up to the jump/return target were ALREADY executed inside the exiting thunk (so the
+/// enclosing `EffectHandle` dispatch block should only flush synthetic temp cleanups and
+/// active `DirectPassing` drop frames, never re-dropping outer user locals).
+const NONLOCAL_OUTER_DROPS_DONE_BIT: u32 = 0x8000_0000;
+
+const NONLOCAL_TAG_KIND_MASK: u32 = 0x7fff_ffff;
+
+#[derive(Clone)]
+struct NonLocalExitEnvSpec {
+    tag_idx: u32,
+    val_idx: Option<u32>,
+    enclosing_ret_term: TermId,
+    enclosing_loops: Vec<LocalIdx>,
+    covered_outer_locals_by_loop: Vec<FxHashSet<LocalIdx>>,
+}
+
 struct PendingEffectHandler {
     symbol: String,
     op_key: (DeclId, u64),
@@ -13418,7 +14511,7 @@ struct PendingEffectHandler {
     env_frame_ty: LlvmTypeId,
     hdl_env_ty: LlvmTypeId,
     outer_slot_count: usize,
-    early_return_env_slots: Option<(u32, Option<u32>, TermId)>,
+    nonlocal_exit_spec: Option<NonLocalExitEnvSpec>,
     /// Outer active evidence entries packed into `hdl_env` starting at field 2:
     /// `(op_key, is_direct_passing, first_field_idx)`.
     outer_ev_fields: Vec<((DeclId, u64), bool, u32)>,
@@ -13433,6 +14526,7 @@ struct PendingCapturingBody {
     b_term: TermId,
     env_frame_ty: LlvmTypeId,
     outer_slot_count: usize,
+    nonlocal_exit_spec: Option<NonLocalExitEnvSpec>,
     computation: IirId,
 }
 
@@ -13444,6 +14538,7 @@ struct PendingCapturingHandler {
     env_frame_ty: LlvmTypeId,
     outer_slot_count: usize,
     hdl_env_ty: LlvmTypeId,
+    nonlocal_exit_spec: Option<NonLocalExitEnvSpec>,
     arms: Vec<crate::unit::IirMatchArm>,
 }
 
@@ -13468,15 +14563,53 @@ struct DirectResumeCtx {
     restore_ev: Option<(LlvmValId, LlvmValId)>,
 }
 
-#[derive(Clone, Copy)]
-struct DirectEarlyReturnTarget {
-    flag_slot: LlvmValId,
-    /// Field 1 (`i8 aborted`) of the handler's `hdl_env` struct for zero-TLS abort propagation.
-    aborted_slot: LlvmValId,
+#[derive(Clone)]
+struct NonLocalExitTarget {
+    /// `i32` tag slot: `0` = normal; low 31 bits: `1` = return, `2 + 2*i` = break(loop i),
+    /// `2 + 2*i + 1` = continue(loop i); bit 31 = `NONLOCAL_OUTER_DROPS_DONE_BIT`.
+    tag_slot: LlvmValId,
+    /// Optional field 1 (`i8 aborted`) of a Direct/Async handler's `hdl_env` struct.
+    aborted_slot: Option<LlvmValId>,
     val_slot: Option<LlvmValId>,
     enclosing_ret_term: TermId,
     /// Whether to also set `ctx->root->direct_abort` for capturing-body unwinding (Zero TLS).
     use_ctx_abort: bool,
+    /// Enclosing loop labels visible across this outlined boundary, indexed `0..N`.
+    enclosing_loops: Vec<LocalIdx>,
+    /// Outer locals covered as whole-local drops by enclosing `active_cleanup_scopes` per loop.
+    covered_outer_locals_by_loop: Vec<FxHashSet<LocalIdx>>,
+    /// Whether `Return` inside this thunk drops outer user locals (`true` for Capturing
+    /// handler/body, `false` for Direct/Async handler where `effect_handler_min_scope_depth`
+    /// restricts `Return` drops to arm-local scopes).
+    return_drops_outer_users: bool,
+}
+
+#[derive(Clone)]
+struct ActiveCleanupScope {
+    drops: Vec<IirId>,
+    loop_depth: usize,
+    synthetic: bool,
+}
+
+#[derive(Clone)]
+struct ActiveGuardWildDrop {
+    loop_depth: usize,
+    entries: Vec<(
+        LlvmValId,
+        LlvmValId,
+        u32,
+        smallvec::SmallVec<[semantic_pool::RuntimeAtom; 4]>,
+    )>,
+}
+
+#[derive(Clone, Copy)]
+struct LocalDirectAbortCtx {
+    tag_slot: LlvmValId,
+    abort_bb: LlvmBlockId,
+    cleanup_scope_base: usize,
+    dp_frame_base: usize,
+    guard_wild_base: usize,
+    used: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -13513,6 +14646,9 @@ struct RawOsdcDropEntry {
 #[derive(Clone, Debug)]
 enum OsdcDropKind {
     RestoreStackPool,
+    /// Abort an unconsumed inner `builtin.Continuation` stored in a capturing handler's
+    /// `unconsumed_k_slot` when an outer capturing/async effect aborts across the handler frame.
+    AbortUnconsumedCont,
     DropCall {
         drop_glue_idx: u32,
         env_sources: Vec<DropEnvSource>,
@@ -13630,8 +14766,13 @@ struct FnEmitCtx<'a> {
     active_evidence: FxHashMap<(DeclId, u64), ActiveEvidence>,
     /// Ordered `env_ptr`s of active `Direct` evidence slots for zero-TLS abort checks.
     direct_evidence_envs: Vec<LlvmValId>,
-    early_return_target: Option<DirectEarlyReturnTarget>,
-    active_cleanup_scopes: Vec<Vec<IirId>>,
+    early_return_target: Option<NonLocalExitTarget>,
+    /// Set of locals allocated on the current outlined effect handler's own stack frame
+    /// (distinguishing arm-local drops from enclosing-function outer drops).
+    arm_bound: Option<FxHashSet<LocalIdx>>,
+    active_cleanup_scopes: Vec<ActiveCleanupScope>,
+    active_guard_wild_drops: Vec<ActiveGuardWildDrop>,
+    active_local_direct_aborts: Vec<LocalDirectAbortCtx>,
     active_dp_drop_frames: Vec<ActiveDpDropFrame>,
     capturing_resume: Option<CapturingResumeCtx>,
     direct_resume: Option<DirectResumeCtx>,

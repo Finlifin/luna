@@ -29,7 +29,9 @@ use super::*;
 use crate::mono::RuntimeEnvShapeId;
 
 const MAX_DIGIT_PROBE_STEPS: usize = 512;
+
 const MAX_DIGIT_CALL_DEPTH: usize = 8;
+
 const POW10_8: u64 = 100_000_000;
 
 #[derive(Clone, Copy, Debug)]
@@ -253,7 +255,7 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                 DFlow::Normal(v)
             }
             IirInstView::UnsafeScope(inner) => self.eval_inst(unit, inner, locals, depth),
-            IirInstView::CleanupScope { body, drops } if drops.is_empty() => {
+            IirInstView::CleanupScope { body, drops, .. } if drops.is_empty() => {
                 self.eval_inst(unit, body, locals, depth)
             }
             IirInstView::Discard(inner) => match self.eval_inst(unit, inner, locals, depth) {
@@ -1441,7 +1443,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     ) -> Option<DigitChunkPlan> {
         let unit = ctx.unit;
         let unwrapped_body = match unit.inst_view(body)? {
-            IirInstView::CleanupScope { body: b, drops } if drops.is_empty() => b,
+            IirInstView::CleanupScope { body: b, drops, .. } if drops.is_empty() => b,
             IirInstView::UnsafeScope(b) => b,
             _ => body,
         };

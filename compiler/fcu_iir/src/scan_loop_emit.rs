@@ -2910,7 +2910,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             Some(IirInstView::Block { stmts, result }) if stmts.is_empty() => {
                 self.is_empty_unit(unit, result)
             }
-            Some(IirInstView::CleanupScope { body, drops }) if drops.is_empty() => {
+            Some(IirInstView::CleanupScope { body, drops, .. }) if drops.is_empty() => {
                 self.is_empty_unit(unit, body)
             }
             Some(IirInstView::UnsafeScope(body)) => self.is_empty_unit(unit, body),
@@ -3001,7 +3001,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             for _ in 0..8 {
                 match unit.inst_view(id) {
                     Some(IirInstView::UnsafeScope(inner)) => id = inner,
-                    Some(IirInstView::CleanupScope { body, drops }) if drops.is_empty() => {
+                    Some(IirInstView::CleanupScope { body, drops, .. }) if drops.is_empty() => {
                         id = body;
                     }
                     Some(IirInstView::Block { stmts, result }) if stmts.is_empty() => id = result,
@@ -4133,7 +4133,7 @@ fn collect_mutated_locals_in_subtree(unit: &IirUnit, root: IirId, out: &mut FxHa
                 stack.extend(stmts);
                 stack.push(result);
             }
-            IirInstView::CleanupScope { body, drops } => {
+            IirInstView::CleanupScope { body, drops, .. } => {
                 stack.push(body);
                 stack.extend(drops);
             }

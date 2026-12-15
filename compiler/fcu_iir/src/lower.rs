@@ -44,11 +44,12 @@ use crate::mono::{
     compute_physical_codegen_key, intern_runtime_env_shape, resolve_runtime_env_shape,
 };
 use crate::unit::{
-    AffineParamDisposition, BehaviorAttributes, CleanupActionKind, EnvDeliverySource,
-    FunctionLinkAttrs, IirEnvParam, IirId, IirInstView, IirLocalMeta, IirOp, IirParam, IirUnit,
-    LoweredCleanupSite, PointerParamAttrs, RuntimeEnvDeliveryEntry, RuntimeEnvDeliveryPlan,
-    ScalarCmpOp, SummaryCleanupSite, convert_bit_selection, decode_callsite_behaviors,
-    decode_cleanup_plan, decode_param_contracts, encode_iir_bit_selections, is_flow_check_elided,
+    AffineParamDisposition, BehaviorAttributes, CLEANUP_SCOPE_SYNTHETIC_BIT, CleanupActionKind,
+    EnvDeliverySource, FunctionLinkAttrs, IirEnvParam, IirId, IirInstView, IirLocalMeta, IirOp,
+    IirParam, IirUnit, LoweredCleanupSite, PointerParamAttrs, RuntimeEnvDeliveryEntry,
+    RuntimeEnvDeliveryPlan, ScalarCmpOp, SummaryCleanupSite, convert_bit_selection,
+    decode_callsite_behaviors, decode_cleanup_plan, decode_param_contracts,
+    encode_iir_bit_selections, is_flow_check_elided,
 };
 use crate::verify::verify_iir_unit_and_emit;
 
@@ -3087,7 +3088,9 @@ impl<'a> UnitLowerer<'a> {
             proj_id
         } else {
             let scope_extra = self.unit.extra.len() as u32;
-            self.unit.extra.push(drops.len() as u32);
+            self.unit
+                .extra
+                .push((drops.len() as u32) | CLEANUP_SCOPE_SYNTHETIC_BIT);
             for d in drops {
                 self.unit.extra.push(d.0);
             }
@@ -4821,7 +4824,9 @@ impl<'a> UnitLowerer<'a> {
                         drop_insts.push(self.emit_temp_local_drop(tmp_loc, tmp_ty, span));
                     }
                     let scope_extra = self.unit.extra.len() as u32;
-                    self.unit.extra.push(drop_insts.len() as u32);
+                    self.unit
+                        .extra
+                        .push((drop_insts.len() as u32) | CLEANUP_SCOPE_SYNTHETIC_BIT);
                     for &d in &drop_insts {
                         self.unit.extra.push(d.0);
                     }
@@ -5080,7 +5085,7 @@ impl<'a> UnitLowerer<'a> {
                 let scrutinee_core = v_ty.core;
                 let mut is_error_elim =
                     matches!(self.fcu.pool.view(scrutinee_core), TermData::ErrorResult { .. });
-                let mut any_arm_binds_whole = false;
+                let mut all_arms_bind_whole = true;
                 let mut any_arm_moves_non_copy = false;
                 let mut lowered_arms: Vec<(body_ir::PatId, IirId, IirId, bool)> = Vec::new();
                 for arm in ExprView::match_arms(arms_raw) {
@@ -5091,10 +5096,10 @@ impl<'a> UnitLowerer<'a> {
                     if matches!(pv, PatView::ErrorResult { .. }) {
                         is_error_elim = true;
                     }
-                    if matches!(pv, PatView::Binding { .. }) {
-                        any_arm_binds_whole = true;
-                    }
                     let arm_moves = self.pat_moves_non_copy(arm.pattern);
+                    if !(matches!(pv, PatView::Binding { .. }) && arm_moves) {
+                        all_arms_bind_whole = false;
+                    }
                     if arm_moves {
                         any_arm_moves_non_copy = true;
                         self.register_pat_wild_drop_glues(arm.pattern, v_ty, false);
@@ -5103,9 +5108,11 @@ impl<'a> UnitLowerer<'a> {
                     let b = self.lower_expr(arm.body)?;
                     lowered_arms.push((arm.pattern, g, b, arm_moves));
                 }
-                // Issue 0113: include `ErrorResult` (`is_error_elim`) temporary scrutinees so
-                // wildcard arms (`error _ =>`, `_! =>`) drop discarded `Drop` payloads cleanly!
-                let drop_temp_scrutinee = !any_arm_binds_whole
+                let all_arms_bind_whole = !lowered_arms.is_empty() && all_arms_bind_whole;
+                // Issue 0113 & 0164: include `ErrorResult` (`is_error_elim`) and mixed
+                // whole-binding/wildcard temporary scrutinees so non-moving arms and early
+                // exits drop discarded `Drop` payloads cleanly.
+                let drop_temp_scrutinee = !all_arms_bind_whole
                     && !matches!(self.body.expr_view(value), ExprView::Local(_))
                     && !self.is_comptime_erased_type(scrutinee_core)
                     && self.term_needs_drop_lower(scrutinee_core);
@@ -5134,7 +5141,9 @@ impl<'a> UnitLowerer<'a> {
                         if !*arm_moves {
                             let drop_id = self.emit_temp_local_drop(tmp, v_ty, span);
                             let scope_extra = self.unit.extra.len() as u32;
-                            self.unit.extra.extend_from_slice(&[1, drop_id.0]);
+                            self.unit
+                                .extra
+                                .extend_from_slice(&[1 | CLEANUP_SCOPE_SYNTHETIC_BIT, drop_id.0]);
                             let b_ty = self.unit.tys[b.index()];
                             *b = self.unit.push_inst(
                                 IirOp::CleanupScope,
@@ -5176,7 +5185,9 @@ impl<'a> UnitLowerer<'a> {
                     } else {
                         let drop_id = self.emit_temp_local_drop(tmp, v_ty, span);
                         let scope_extra = self.unit.extra.len() as u32;
-                        self.unit.extra.extend_from_slice(&[1, drop_id.0]);
+                        self.unit
+                            .extra
+                            .extend_from_slice(&[1 | CLEANUP_SCOPE_SYNTHETIC_BIT, drop_id.0]);
                         self.unit.push_inst(
                             IirOp::CleanupScope,
                             pack2(match_id.0, scope_extra),
@@ -5897,7 +5908,9 @@ impl<'a> UnitLowerer<'a> {
                         span,
                     );
                     let scope_extra = self.unit.extra.len() as u32;
-                    self.unit.extra.extend_from_slice(&[1, drop_id.0]);
+                    self.unit
+                        .extra
+                        .extend_from_slice(&[1 | CLEANUP_SCOPE_SYNTHETIC_BIT, drop_id.0]);
                     let scoped_call = self.unit.push_inst(
                         IirOp::CleanupScope,
                         pack2(guarded_call.0, scope_extra),

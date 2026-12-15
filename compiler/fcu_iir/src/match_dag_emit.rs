@@ -78,6 +78,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         match_plan: MatchPlanIdx,
         scrut_val: LlvmValId,
         scrut_ty_term: TermId,
+        scrut_reload_local: Option<LocalIdx>,
         inst_ty_term: TermId,
         inst_ty: LlvmTypeId,
     ) -> Result<Option<LlvmValId>, EmitError> {
@@ -233,7 +234,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         scrut_ty_term,
                     )?;
                     if !ctx.terminated {
-                        let gv = self.emit_inst(ctx, arms[ai].guard)?;
+                        let gv = self.emit_match_guard(ctx, &arms[ai], scrut_reload_local, &[])?;
                         if !ctx.terminated {
                             self.sink
                                 .build_cond_br(gv, node_bbs[&on_pass], node_bbs[&on_fail]);

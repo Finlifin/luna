@@ -27,8 +27,8 @@ use smallvec::SmallVec;
 
 use crate::mono::MonoKey;
 use crate::unit::{
-    IirBitSelection, IirCapture, IirEffectHandler, IirId, IirInstView, IirLocalMeta, IirMatchArm,
-    IirOp, IirUnit, InlineHint, encode_iir_bit_selections,
+    CLEANUP_SCOPE_SYNTHETIC_BIT, IirBitSelection, IirCapture, IirEffectHandler, IirId, IirInstView,
+    IirLocalMeta, IirMatchArm, IirOp, IirUnit, InlineHint, encode_iir_bit_selections,
 };
 
 const MAX_INLINE_DEPTH: usize = 8;
@@ -299,7 +299,11 @@ impl<'a> RewriteCtx<'a> {
         let span = self.unit.spans[id.index()];
 
         match view {
-            IirInstView::CleanupScope { body, drops } => {
+            IirInstView::CleanupScope {
+                body,
+                drops,
+                synthetic,
+            } => {
                 self.active_outer_drops.push(drops.clone());
                 let new_body = self.rewrite_tree(body, active_inline_ops, inline_stack);
                 self.active_outer_drops.pop();
@@ -312,6 +316,7 @@ impl<'a> RewriteCtx<'a> {
                     IirInstView::CleanupScope {
                         body: new_body,
                         drops: new_drops,
+                        synthetic,
                     },
                     ty,
                     span,
@@ -766,7 +771,11 @@ impl<'a> RewriteCtx<'a> {
         let span = self.unit.spans[root.index()];
 
         match view {
-            IirInstView::CleanupScope { body, drops } => {
+            IirInstView::CleanupScope {
+                body,
+                drops,
+                synthetic,
+            } => {
                 self.active_callee_drops.push(drops.clone());
                 let new_body = self.eliminate_handler_requests(body, hd);
                 self.active_callee_drops.pop();
@@ -779,6 +788,7 @@ impl<'a> RewriteCtx<'a> {
                     IirInstView::CleanupScope {
                         body: new_body,
                         drops: new_drops,
+                        synthetic,
                     },
                     ty,
                     span,
@@ -2236,7 +2246,11 @@ impl<'a> RewriteCtx<'a> {
                 }
                 push_inst_view(self.unit, IirInstView::EffectResume(nv), ty, span)
             }
-            IirInstView::CleanupScope { body, drops } => {
+            IirInstView::CleanupScope {
+                body,
+                drops,
+                synthetic,
+            } => {
                 let nb = f(self, body);
                 let mut changed = nb != body;
                 let nd: SmallVec<[IirId; 4]> = drops
@@ -2257,6 +2271,7 @@ impl<'a> RewriteCtx<'a> {
                     IirInstView::CleanupScope {
                         body: nb,
                         drops: nd,
+                        synthetic,
                     },
                     ty,
                     span,
@@ -3109,7 +3124,11 @@ impl<'a> UnitCloner<'a> {
                     outer,
                 }
             }
-            IirInstView::CleanupScope { body, drops } => {
+            IirInstView::CleanupScope {
+                body,
+                drops,
+                synthetic,
+            } => {
                 if self.in_handler_arm {
                     self.arm_drops.push(drops.clone());
                 }
@@ -3120,6 +3139,7 @@ impl<'a> UnitCloner<'a> {
                 IirInstView::CleanupScope {
                     body: new_body,
                     drops: drops.into_iter().map(|d| self.clone_inst(d)).collect(),
+                    synthetic,
                 }
             }
             IirInstView::DropCall {
@@ -3556,7 +3576,7 @@ fn visit_inst_children(view: &IirInstView, f: &mut impl FnMut(IirId)) {
                 }
             }
         }
-        IirInstView::CleanupScope { body, drops } => {
+        IirInstView::CleanupScope { body, drops, .. } => {
             f(*body);
             for &d in drops {
                 f(d);
@@ -4055,9 +4075,19 @@ pub(crate) fn push_inst_view(
             unit.push_inst(IirOp::EffectHandle, pack2(computation.0, idx), ty, span)
         }
         IirInstView::EffectResume(v) => unit.push_inst(IirOp::EffectResume, v.0 as u64, ty, span),
-        IirInstView::CleanupScope { body, drops } => {
+        IirInstView::CleanupScope {
+            body,
+            drops,
+            synthetic,
+        } => {
             let idx = unit.extra.len() as u32;
-            unit.extra.push(drops.len() as u32);
+            let raw_len = (drops.len() as u32)
+                | if synthetic {
+                    CLEANUP_SCOPE_SYNTHETIC_BIT
+                } else {
+                    0
+                };
+            unit.extra.push(raw_len);
             for d in drops {
                 unit.extra.push(d.0);
             }
