@@ -5761,3 +5761,68 @@ fn main() -> i32 {
     build_and_run_ok("recovery_row_o0", src);
     build_and_run_at("recovery_row_o2", src, OptimizationLevel::O2);
 }
+
+#[test]
+fn issue_0349_range_bounds_require_one_integer_type() {
+    for (tag, bounds) in [
+        ("bool_bounds", "false..true"),
+        ("float_bounds", "1.0f32..=2.0f32"),
+        ("mixed_bounds", "1i32..=2u32"),
+        ("mixed_end", "1i32..true"),
+        ("mixed_start", "0..true"),
+    ] {
+        let src = format!("pub fn f() {{ for i in {bounds} {{ let _ = i; }} }}");
+        assert_rejects_semantic(tag, &src, &["E2202"]);
+    }
+    assert_rejects_semantic(
+        "range_guard_type",
+        "pub fn f() { for i if i in 0i32..2i32 {} }",
+        &["E2202"],
+    );
+    assert_rejects_semantic(
+        "large_inline_distance",
+        "pub fn f() { inline for _ in -2..=170141183460469231731687303715884105727 {} }",
+        &["exceeds comptime unroll budget"],
+    );
+}
+
+#[test]
+fn issue_0349_inclusive_range_stops_at_maximum() {
+    let src = r#"
+fn bound(log: *i32, v: u8) -> u8 {
+    log.* = log.* * 10i32 + (v - 253u8).as(i32);
+    v
+}
+pub fn main() -> i32 {
+    var log = 0i32;
+    var count = 0i32;
+    for i in bound(log.ref, 254u8)..=bound(log.ref, 255u8) {
+        count = count + 1i32;
+        return 1i32 while count > 2i32;
+        if i == 255u8 { continue; }
+        return 2i32 while i != 254u8;
+    }
+    return 3i32 while log != 12i32 or count != 2i32;
+    for i in 127i8..=127i8 {
+        count = count + 1i32;
+        return 4i32 while i != 127i8 or count > 3i32;
+    }
+    for i in 255u8..=254u8 { return 5i32; }
+    for i in 255u8..255u8 { return 6i32; }
+    for i in -1..=1i8 { count = count + 1i32; }
+    return 7i32 while count != 6i32;
+    for i if i != 255u8 in 254u8..=255u8 {
+        count = count + 1i32;
+        return 8i32 while count > 7i32;
+    }
+    return 9i32 while count != 7i32;
+    inline for _ in 170141183460469231731687303715884105727..=170141183460469231731687303715884105727 {
+        count = count + 1i32;
+    }
+    return 10i32 while count != 8i32;
+    0i32
+}
+"#;
+    build_and_run_ok("inclusive_max_o0", src);
+    build_and_run_at("inclusive_max_o2", src, OptimizationLevel::O2);
+}

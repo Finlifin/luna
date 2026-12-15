@@ -26527,11 +26527,12 @@ fn elaborate_inline_for_impl(
             try_eval_comptime_i128(exec, elab, file, *e),
         ) {
             const MAX_INLINE_FOR_UNROLL: u128 = 8192;
-            let end_excl = if *inclusive { ev.saturating_add(1) } else { ev };
-            let count = if end_excl <= sv {
-                0u128
+            // Neither the exclusive successor nor a signed distance need
+            // fit in i128. Saturation here only affects over-budget ranges.
+            let count = if ev < sv {
+                0
             } else {
-                (end_excl - sv) as u128
+                ev.abs_diff(sv).saturating_add(u128::from(*inclusive))
             };
             if count > MAX_INLINE_FOR_UNROLL {
                 let diag = elab.emit_error(
@@ -26567,7 +26568,8 @@ fn elaborate_inline_for_impl(
             } else {
                 TermId::INTEGER
             });
-            for idx in sv..end_excl {
+            for offset in 0..count {
+                let idx = sv + offset as i128;
                 elab.locals.push_scope();
                 let ct_idx = if let Ok(i32v) = i32::try_from(idx) {
                     elab.pool()
@@ -27058,19 +27060,33 @@ fn elaborate_for_impl(
         inclusive,
     } = &file.expr(iter_id).kind
     {
-        let start_is_plain_int = matches!(
-            &file.expr(*s_id).kind,
-            OwnedExprKind::Lit(OwnedLit::Integer(_))
-        );
-        let (start_e, end_e, idx_ty) = if start_is_plain_int {
+        let is_plain_int = |id| match &file.expr(id).kind {
+            OwnedExprKind::Lit(OwnedLit::Integer(_)) => true,
+            OwnedExprKind::Unary(OwnedUnOp::Neg, inner) => matches!(
+                file.expr(*inner).kind,
+                OwnedExprKind::Lit(OwnedLit::Integer(_))
+            ),
+            _ => false,
+        };
+        let (start_e, end_e, idx_ty) = if is_plain_int(*s_id) && !is_plain_int(*e_id) {
             let (ee, ty) = elaborate_expr(exec, elab, file, *e_id, None)?;
-            let (se, _) = elaborate_expr(exec, elab, file, *s_id, Some(ty))?;
+            let (se, start_ty) = elaborate_expr(exec, elab, file, *s_id, Some(ty))?;
+            unify_expected(elab, start_ty, ty, file.expr(*s_id).span)?;
             (se, ee, ty)
         } else {
             let (se, ty) = elaborate_expr(exec, elab, file, *s_id, None)?;
-            let (ee, _) = elaborate_expr(exec, elab, file, *e_id, Some(ty))?;
+            let (ee, end_ty) = elaborate_expr(exec, elab, file, *e_id, Some(ty))?;
+            unify_expected(elab, end_ty, ty, file.expr(*e_id).span)?;
             (se, ee, ty)
         };
+        if !is_integer_type(elab.pool(), idx_ty.core) {
+            let found = elab.format_type_ref(idx_ty);
+            return Err(ElabError::Failed(elab.emit_error(
+                file.expr(iter_id).span,
+                Some(2202),
+                format!("for range requires integer bounds, found `{found}`"),
+            )));
+        }
         let idx_loc = elab.alloc_local(idx_ty, LocalSlotFlags::SYNTHETIC, u32::MAX, OptSymId::NONE);
         let end_loc = elab.alloc_local(
             idx_ty,
@@ -27087,12 +27103,10 @@ fn elaborate_for_impl(
         let init_idx = elab.body.emit_let(idx_loc, start_e, void_ty, range);
         let init_end = elab.body.emit_let(end_loc, end_e, void_ty, range);
 
-        // Inside loop:
-        // if !(idx < end) { break; }
-        // let cur = idx;
-        // idx = idx + 1;
-        // let pat = cur;
-        // [if guard] { body }
+        // Save both bounds in source order. An inclusive range needs a
+        // separate exhausted state because its last item has no successor
+        // when the upper bound is the largest representable integer.
+        let mut init: SmallVec<[ExprId; 3]> = smallvec::smallvec![init_idx, init_end];
         let cur_idx_r = elab.body.emit_local(idx_loc, idx_ty, range);
         let end_r = elab.body.emit_local(end_loc, idx_ty, range);
         let cmp_op = if *inclusive {
@@ -27103,6 +27117,16 @@ fn elaborate_for_impl(
         let in_bounds = elab
             .body
             .emit_int_binary(cmp_op, cur_idx_r, end_r, bool_ty, range);
+        let available = if *inclusive {
+            let loc =
+                elab.alloc_local(bool_ty, LocalSlotFlags::SYNTHETIC, u32::MAX, OptSymId::NONE);
+            init.push(elab.body.emit_let(loc, in_bounds, void_ty, range));
+            Some(loc)
+        } else {
+            None
+        };
+        let in_bounds =
+            available.map_or(in_bounds, |loc| elab.body.emit_local(loc, bool_ty, range));
         let done_cond = elab.body.emit_not(in_bounds, bool_ty, range);
         let brk = elab
             .body
@@ -27124,6 +27148,24 @@ fn elaborate_for_impl(
         let step_idx = elab
             .body
             .emit_assign(idx_loc, &[], next_val, void_ty, range);
+
+        // Advance before entering user code so continue and failed guards
+        // use the same transition as ordinary fallthrough.
+        let step_idx = if let Some(loc) = available {
+            let idx = elab.body.emit_local(idx_loc, idx_ty, range);
+            let end = elab.body.emit_local(end_loc, idx_ty, range);
+            let more = elab
+                .body
+                .emit_int_binary(IntegerOp::Less, idx, end, bool_ty, range);
+            let update = elab.body.emit_assign(loc, &[], more, void_ty, range);
+            let advance = elab.body.emit_local(loc, bool_ty, range);
+            let step = elab
+                .body
+                .emit_if(advance, step_idx, ExprId::NONE, void_ty, range);
+            elab.body.emit_block(&[update], step, void_ty, range)
+        } else {
+            step_idx
+        };
 
         elab.locals.push_scope();
         let el_pat = elaborate_pattern(exec, elab, file, pat_id, idx_ty, false)?;
@@ -27147,7 +27189,12 @@ fn elaborate_for_impl(
         let uninit_before_for = elab.uninit_locals.clone();
         let body_res = elaborate_inline_for_body(exec, elab, file, body);
         let guard_res = match guard_opt {
-            Some(g) => Some(elaborate_expr(exec, elab, file, g, Some(bool_ty))?.0),
+            Some(g) => {
+                let (expr, ty) = elaborate_expr(exec, elab, file, g, Some(bool_ty))?;
+                let ty = unwrap_computation(elab.pool(), ty);
+                unify_expected(elab, ty, bool_ty, file.expr(g).span)?;
+                Some(expr)
+            }
             None => None,
         };
         elab.uninit_locals = uninit_before_for;
@@ -27165,11 +27212,7 @@ fn elaborate_for_impl(
             range,
         );
         let loop_e = elab.body.emit_loop(label_local, loop_body, void_ty, range);
-        return Ok((
-            elab.body
-                .emit_block(&[init_idx, init_end], loop_e, void_ty, range),
-            void_ty,
-        ));
+        return Ok((elab.body.emit_block(&init, loop_e, void_ty, range), void_ty));
     }
 
     // General iterator loop: `var it = iter; ...`
