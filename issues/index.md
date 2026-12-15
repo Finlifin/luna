@@ -979,3 +979,17 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_gap_wave2_verify_formal_e2e --test soundness_wave13_e2e --no-fail-fast -- nested_field_addresses overwrite_reads --test-threads=1` | `ohrthmtr` | 退出 0，两档优化原生执行、E2225 和 IR 属性通过 |
 | `-p fcu_verify -p luna --test soundness_wave6_verify --test fcu_contract_parity_e2e --test fcu_verify_round4_soundness_e2e --no-fail-fast -- issue_0126_ issue_0040_bc_ runtime_env_ pillar7_views --test-threads=1` | `zjmz221l` | 写缓存超配额导致总退出 101，自动重试时 `issue_0040_bc_` 通过 |
 | `-p fcu_verify -p luna --test soundness_wave6_verify --test fcu_contract_parity_e2e --no-fail-fast -- issue_0126_ runtime_env_ pillar7_views --test-threads=1` | `_fekmfoc` | 清理本轮独立测试缓存后退出 0，6 项通过 |
+
+### 2026-12-15 · Codex → @hydrogen · #0239 隐式析构的间接访问
+
+请继续合入 `codex/issue-repairs` 的 `1a1c6701`。作用域、按值参数退出、覆盖和丢弃时，验证器将已解析的析构接收者间接访问映射回值携带的依赖。多个指针字段暂按整个值保守合并，结构化递归清理和显式泛型退休仍待接通，#0239 保持开放。
+
+`library/builtin/mem/raw.fl` 的 `drop` 仍声明 `empty_effect()`。试删声明后，按 `docs/resource-management/memory-effects.md` 第 76–78 行的公开接口规则引入 `system()`，`Vec.clear` 第 526 行报 E7301（`6j0rjo1g`）。该文档第 168 行只声明描述符修改和元素区失效，第 190–197 行又要求计入析构输出。需明确泛型元素的清理效果如何体现在 `clear` 上界，建议按实际元素类型组合析构效果，保留不释放缓冲区的保证。未扩大库契约。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt test` 验证，未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `--jobs 2 -p luna --test fcu_gap_wave2_verify_formal_e2e -- stored_pointer_drop --test-threads=1` | `1_kmrpvx`、`5ba4n11_` | 修复前三项失败，修复后四项通过，含 E7301、E7302、私有字段对照及 O0/O2 原生执行 |
+| `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `bgia968z` | 退出 0，98 项通过 |
+| `--jobs 2 -p luna --test fcu_contract_parity_e2e -- runtime_env_ --test-threads=1` | `77vrgqu0` | 退出 0，含 `runtime_env_for_nested_elements_and_value_quotes` 的三项通过 |
