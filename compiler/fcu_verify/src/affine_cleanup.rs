@@ -132,6 +132,9 @@ struct LocalTrack {
     state: InitState,
     init_expr: Option<ExprId>,
     drop_flag_emitted: bool,
+    /// Moves merged before a live predecessor required a dynamic flag.
+    /// The diagnostic move_expr alone cannot describe every path.
+    pending_moves: SmallVec<[ExprId; 2]>,
     /// Per-field move expressions `(field_index, move_expr)` recorded for conditional partial
     /// move drop-flag emission (Issue 0026 D26-A).
     field_move_exprs: SmallVec<[(u32, ExprId); 4]>,
@@ -164,6 +167,7 @@ impl Default for LocalTrack {
             state: InitState::Uninitialized,
             init_expr: None,
             drop_flag_emitted: false,
+            pending_moves: SmallVec::new(),
             field_move_exprs: SmallVec::new(),
             field_drop_flags_emitted: SmallVec::new(),
             live_across_unwind: false,
@@ -791,6 +795,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if let Some(track) = state.locals.get_mut(binding.index()) {
                     track.state = InitState::Live;
                     track.init_expr = Some(expr);
+                    track.pending_moves.clear();
                     track.holds_borrow = borrow;
                     track.is_oneshot_closure = is_oneshot;
                     track.is_linear_closure = is_lin_closure;
@@ -1136,6 +1141,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if let Some(track) = state.locals.get_mut(root.index()) {
                     track.state = InitState::Live;
                     track.init_expr = Some(expr);
+                    track.pending_moves.clear();
                     track.holds_borrow = new_borrow;
                     track.is_oneshot_closure = is_oneshot;
                     track.is_linear_closure = is_lin_closure;
@@ -3442,6 +3448,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
 
         state.locals[idx].state = InitState::Moved { move_expr: expr };
+        state.locals[idx].pending_moves.clear();
         self.record_param_use(local, AffineParamDisposition::Move);
 
         if needs_drop
@@ -4247,9 +4254,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 | (InitState::Moved { move_expr }, InitState::MaybeMoved { .. })
                 | (InitState::MaybeMoved { move_expr }, InitState::Moved { .. })
                 | (InitState::MaybeMoved { move_expr }, InitState::MaybeMoved { .. }) => {
-                    // Emit dynamic drop-flag management sites when transitioning to MaybeMoved!
-                    if needs_drop && !acc.locals[i].drop_flag_emitted {
-                        if let Some(init_e) = acc.locals[i].init_expr {
+                    if needs_drop
+                        && !acc.locals[i].drop_flag_emitted
+                        && !other.locals[i].drop_flag_emitted
+                    {
+                        if let Some(init_e) = acc.locals[i].init_expr.or(other.locals[i].init_expr)
+                        {
                             self.emit_cleanup_site(
                                 init_e,
                                 CleanupAction::SetDropFlag,
@@ -4257,13 +4267,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 local_ty,
                             );
                         }
-                        self.emit_cleanup_site(
-                            move_expr,
-                            CleanupAction::ClearDropFlag,
-                            local,
-                            local_ty,
-                        );
-                        acc.locals[i].drop_flag_emitted = true;
                     }
                     InitState::MaybeMoved { move_expr }
                 }
@@ -4442,6 +4445,41 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     InitState::MaybeMoved { move_expr }
                 }
             };
+            // Keep each predecessor's move site until cleanup becomes conditional.
+            // A flag already used on one path says nothing about a sibling path.
+            if needs_drop
+                && matches!(
+                    joined,
+                    InitState::Moved { .. } | InitState::MaybeMoved { .. }
+                )
+            {
+                let mut sites = std::mem::take(&mut acc.locals[i].pending_moves);
+                for source in [&acc.locals[i], &other.locals[i]] {
+                    if source.drop_flag_emitted {
+                        continue;
+                    }
+                    if let InitState::Moved { move_expr } = source.state {
+                        for site in
+                            std::iter::once(move_expr).chain(source.pending_moves.iter().copied())
+                        {
+                            if !sites.contains(&site) {
+                                sites.push(site);
+                            }
+                        }
+                    }
+                }
+                if matches!(joined, InitState::MaybeMoved { .. })
+                    || acc.locals[i].drop_flag_emitted
+                    || other.locals[i].drop_flag_emitted
+                {
+                    for site in sites {
+                        self.emit_cleanup_site(site, CleanupAction::ClearDropFlag, local, local_ty);
+                    }
+                    acc.locals[i].drop_flag_emitted = true;
+                } else {
+                    acc.locals[i].pending_moves = sites;
+                }
+            }
             acc.locals[i].state = joined;
             acc.locals[i].shared_borrows = acc.locals[i]
                 .shared_borrows

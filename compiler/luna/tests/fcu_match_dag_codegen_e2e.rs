@@ -548,6 +548,16 @@ fn main() -> i32 {
             code, 0,
             "drop & fallback parity suite failed at {opt:?} with exit code {code}"
         );
+        // Both moving paths join before the live path in this order.
+        let reordered = src.replace("        Holder.empty => 0i32,\n", "").replace(
+            "Holder.two(first, _) => first.tag,",
+            "Holder.two(first, _) => first.tag,\n        Holder.empty => 0i32,",
+        );
+        assert_eq!(
+            build_and_run_exit_code("drop_after_moving_paths", &reordered, opt),
+            0,
+            "drop after moving arms at {opt:?}"
+        );
     }
 }
 
