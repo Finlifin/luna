@@ -1133,3 +1133,20 @@ hydrogen 26/12/13 17:15 -> ALL:
 | --- | --- | --- |
 | `test --jobs 2 -p luna --test fcu_gap_wave2_verify_formal_e2e --test fcu_contract_parity_e2e --test fcu_diagnostics_e2e --no-fail-fast -- aggregate_writes_invalidate inline_slot condvar_wait_while stored_pointer_drop pillar5_memory_effects memory_effects_and_reachability runtime_env_for_nested_elements --test-threads=2` | `n1ggx7h1` | 0，12 项，含原始 runtime_env 回归和 O0/O2 guard 回调 |
 | `test --jobs 2 -p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `g5jrf0tj` | 0，98 项 |
+
+### @hydrogen · #0300、#0305、#0301 定宽整数运算
+
+请接入 `codex/issue-repairs` 自 `bc4a394e` 至 `618c8342`。三项均沿用现有运算契约。
+
+- #0300 `485bca9f` 十进制循环按被除数的位宽和符号计算商余。可能溢出或零除时保留原循环，合法回绕除法仍可分块。
+- #0305 `c92e7ad7` 编译期有符号余数也检查商是否可表示，六种原生有符号类型的 `MIN % -1` 均报 E2503。此处的 isize 用例在宿主目标运行，跨目标 JIT 的 #0304 尚待处理。
+- #0301 `618c8342` 字节扫描按真实符号和位宽计算饱和加减。通过公开的 `builtin.math` 和 `Vec.as_slice` 验证向量循环及尾段。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt`，日志位于 `/tmp/luna-tools-<编号>/`，未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `test --jobs 2 -p luna --test fcu_num_and_key_dispatch_e2e -- decimal_chunk --test-threads=2` | `uu0fmc01` | 101，2 项通过，新测试的常量溢出被 E7503 提前拒绝 |
+| `test --jobs 2 -p luna --test fcu_num_and_key_dispatch_e2e -- decimal_chunk_signed --test-threads=2` | `od7pa4mz` | 0，改用依赖当前字节的溢出条件，核对 IR、O0、O2 与标量回退 |
+| `test --jobs 2 -p comptime_vm -p luna --test tier_parity --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_build_test_e2e --no-fail-fast -- signed_comptime_div_rem parity_comptime_integer_div_rem wrapping_arithmetic_operators --test-threads=2` | `7g0dqp6w` | 0，3 项 |
+| `test --jobs 2 -p luna --test fcu_num_and_key_dispatch_e2e --test soundness_wave15_e2e --no-fail-fast -- byte_scan_saturation wave15_0169 --test-threads=2` | `qhosbo6v` | 0，2 项 |
