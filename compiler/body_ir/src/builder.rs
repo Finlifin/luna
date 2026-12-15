@@ -39,6 +39,7 @@ pub struct BodyBuilderCheckpoint {
     pub pat_extra_len: usize,
     pub locals_len: usize,
     pub entry_snapshots_len: usize,
+    pub entry_reads_len: usize,
     pub env_params_len: usize,
     pub runtime_deliveries_len: usize,
     pub return_empty_replacements_len: usize,
@@ -63,6 +64,7 @@ pub struct BodyIrBuilder {
     return_empty_replacements: Vec<ReturnEmptyReplacement>,
     match_plans: Vec<CompactMatchPlan>,
     contracts: BodyContracts,
+    entry_reads: Vec<ExprId>,
     quote_fragments: Vec<BodyFragment>,
     spans: Vec<SourceRange>,
     pat_spans: Vec<SourceRange>,
@@ -91,6 +93,7 @@ impl BodyIrBuilder {
             return_empty_replacements: Vec::new(),
             match_plans: Vec::new(),
             contracts: BodyContracts::default(),
+            entry_reads: Vec::new(),
             quote_fragments: Vec::new(),
             spans: Vec::new(),
             pat_spans: Vec::new(),
@@ -120,6 +123,7 @@ impl BodyIrBuilder {
             return_empty_replacements: Vec::new(),
             match_plans: Vec::new(),
             contracts: BodyContracts::default(),
+            entry_reads: Vec::new(),
             quote_fragments: Vec::new(),
             spans: Vec::with_capacity(expr_cap),
             pat_spans: Vec::new(),
@@ -148,6 +152,7 @@ impl BodyIrBuilder {
             pat_extra_len: self.patterns.extra.len(),
             locals_len: self.locals.len(),
             entry_snapshots_len: self.contracts.entry_snapshots.len(),
+            entry_reads_len: self.entry_reads.len(),
             env_params_len: self.env_params.len(),
             runtime_deliveries_len: self.runtime_deliveries.len(),
             return_empty_replacements_len: self.return_empty_replacements.len(),
@@ -168,6 +173,7 @@ impl BodyIrBuilder {
         self.patterns.truncate(cp.pat_ops_len, cp.pat_extra_len);
         self.pat_spans.truncate(cp.pat_ops_len);
         self.locals.truncate(cp.locals_len);
+        self.entry_reads.truncate(cp.entry_reads_len);
         self.contracts
             .entry_snapshots
             .truncate(cp.entry_snapshots_len);
@@ -208,6 +214,12 @@ impl BodyIrBuilder {
 
     /// Finalize this builder into an immutable flat [`BodyIr`] with root expression `root`.
     pub fn finish(mut self, root: ExprId) -> BodyIr {
+        let root = if self.entry_reads.is_empty() {
+            root
+        } else {
+            let reads = std::mem::take(&mut self.entry_reads);
+            self.emit_block(&reads, root, self.expr_ty(root), self.expr_span(root))
+        };
         if self.tys.has_runtime_envs() {
             self.header.flags |= BodyFlags::HAS_RUNTIME_ENVS;
         }
@@ -342,6 +354,21 @@ impl BodyIrBuilder {
             self.extra.push(e.source.end);
         }
         self.contracts.result_reachability = SmallRange::new(start, (entries.len() * 3) as u32);
+    }
+
+    /// Keep entry loads in the executable tree so the ordinary memory,
+    /// ownership and effect checks visit them before the original body.
+    pub fn add_entry_read(&mut self, local: LocalIdx, value: ExprId) {
+        self.locals[local.index()]
+            .flags
+            .insert(LocalFlags::ENTRY_OBSERVATION);
+        let binding = self.emit_let(
+            local,
+            value,
+            TypeRef::from_closed(TermId::VOID),
+            self.expr_span(value),
+        );
+        self.entry_reads.push(binding);
     }
 
     pub fn entry_snapshot_for(&self, param: LocalIdx) -> Option<LocalIdx> {

@@ -982,13 +982,49 @@ pub fn elaborate_expr(
     res
 }
 
-/// Rebuild value projections on an immutable entry binding. Do not
-/// reinterpret a load through a copied pointer as an entry-time load.
+/// Validate the whole place before scheduling a load. Each intermediate
+/// dereference must be a legal value read, even in specification mode.
+fn entry_place(elab: &mut UnitElab<'_, '_, '_>, mut id: ExprId) -> bool {
+    use body_ir::ExprView;
+    loop {
+        match elab.body.expr_view(id) {
+            ExprView::Local(local) => return local.index() < elab.body.header.param_count as usize,
+            ExprView::Field { value, .. }
+            | ExprView::AnonField { value, .. }
+            | ExprView::PtrField { pointer: value, .. }
+            | ExprView::PtrAnonField { pointer: value, .. } => id = value,
+            ExprView::ReadPtr(pointer) => {
+                let ty = elab.body.expr_ty(id).core;
+                if !fcu_verify::default_is_copy_type_with_tid(elab.pt, ty) {
+                    return false;
+                }
+                id = pointer;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Rebuild value projections on an immutable entry binding. Capture
+/// dereferenced values before the body can modify the pointed-to storage.
 fn entry_value(elab: &mut UnitElab<'_, '_, '_>, value: ExprId) -> Option<ExprId> {
     use body_ir::ExprView;
     let ty = elab.body.expr_ty(value);
     let span = elab.body.expr_span(value);
     Some(match elab.body.expr_view(value) {
+        ExprView::ReadPtr(_) => {
+            if !elab.modal.contains(UnitModalFlags::HAS_ENTRY_BODY) || !entry_place(elab, value) {
+                return None;
+            }
+            let local = elab.alloc_local(
+                ty,
+                LocalSlotFlags::SYNTHETIC | LocalSlotFlags::IMMUTABLE,
+                crate::locals::NO_HIR_LOCAL,
+                OptSymId::NONE,
+            );
+            elab.body.add_entry_read(local, value);
+            elab.body.emit_local(local, ty, span)
+        }
         ExprView::Local(param) if param.index() < elab.body.header.param_count as usize => {
             let slot = elab.locals.get(param)?;
             if slot.ty != ty {
@@ -3659,7 +3695,7 @@ fn elaborate_expr_guarded(
                 return Err(ElabError::Failed(elab.emit_error(
                     span,
                     Some(2202),
-                    "`'old` requires an entry parameter or a value field of one",
+                    "`'old` requires an entry parameter, a value field, or a copyable entry load in a function with a body",
                 )));
             };
             Ok((snapshot, ty))

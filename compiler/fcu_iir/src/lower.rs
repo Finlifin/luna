@@ -8643,7 +8643,7 @@ impl<'a> UnitLowerer<'a> {
                             && loc.index() < self.body.locals.len()
                             && !self.body.locals[loc.index()]
                                 .flags
-                                .contains(LocalFlags::MUTABLE)
+                                .intersects(LocalFlags::MUTABLE | LocalFlags::ENTRY_OBSERVATION)
                         {
                             res_loc = Some(loc);
                             break;
@@ -8717,6 +8717,18 @@ impl<'a> UnitLowerer<'a> {
                 && !tm_posts.is_empty()
             {
                 let tm_body = (**arc).as_ref();
+                // A trait default body's entry loads belong to that body.
+                // Never rebind them to the overriding method's return value.
+                if tm_body
+                    .locals
+                    .iter()
+                    .any(|l| l.flags.contains(LocalFlags::ENTRY_OBSERVATION))
+                {
+                    return Err(self.emit_lower_error(
+                        span,
+                        "cannot yet import an entry load from a trait default body's postcondition",
+                    ));
+                }
                 let tm_param_count =
                     (tm_body.header.param_count as usize).min(tm_body.locals.len());
                 let mut arg_refs: SmallVec<[IirId; 8]> = SmallVec::new();

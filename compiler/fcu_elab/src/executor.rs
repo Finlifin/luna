@@ -1912,6 +1912,7 @@ impl FcuElabExecutor {
             &file,
             fn_sig,
             TypeRef::from_closed(inst_ret_ty),
+            body_id,
             !body_id.is_none(),
         );
 
@@ -3332,6 +3333,7 @@ impl FcuElabExecutor {
             &file,
             fn_sig,
             TypeRef::new(inst_ret_ty, ret_env),
+            body_id,
             true,
         );
 
@@ -3359,6 +3361,7 @@ impl FcuElabExecutor {
         file: &OwnedFileHir,
         fn_sig: &crate::hir_repr::OwnedFnSig,
         ret_ty: TypeRef,
+        body_id: crate::hir_repr::OwnedBodyId,
         include_outcomes: bool,
     ) {
         let prev_spec_modal = elab.modal;
@@ -3456,6 +3459,10 @@ impl FcuElabExecutor {
                 elab.body.header.result_local = ret_loc;
             }
             elab.modal.insert(crate::undo::UnitModalFlags::IN_ENSURES);
+            elab.modal.set(
+                crate::undo::UnitModalFlags::HAS_ENTRY_BODY,
+                !body_id.is_none(),
+            );
             for e in raw_ensures_exprs {
                 if let Ok((ir, _)) = elaborate_expr(self, elab, file, e, None) {
                     post_exprs.push(ir);

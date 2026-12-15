@@ -1526,3 +1526,53 @@ fn main() -> i32 { check_input(0i32) }
     let output = build_and_run("old_guard", source, OptimizationLevel::O0);
     assert!(output.status.code().is_none(), "{output:?}");
 }
+
+#[test]
+fn issue_0329_pointer_load_occurs_before_body_writes() {
+    let src = r#"
+struct State { value: i32 }
+^attrs.compilation.inline_never
+fn replace(p: *i32) -> result: i32
+where ensures result == p.*'old
+{
+    let previous = p.*;
+    p.* = 30i32;
+    return previous;
+}
+^attrs.compilation.inline_never
+fn bump(s: *State) -> i32
+where ensures s.value.* > s.value.*'old
+{
+    s.value.* = 12i32;
+    50i32
+}
+fn main() -> i32 {
+    var x = 7i32;
+    let was = replace(x.ref);
+    var state = State { value: 3i32 };
+    let n = bump(state.ref);
+    return 1i32 while x != 30i32 or state.value != 12i32;
+    was + n
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("old_pointer", src, opt);
+        assert_eq!(out.status.code(), Some(57), "{opt:?}: {out:?}");
+    }
+}
+
+#[test]
+fn issue_0329_entry_load_cannot_copy_a_linear_resource() {
+    let src = r#"
+struct Ticket { id: i32 }
+impl Linear for Ticket {}
+pub fn observe(p: *Ticket) -> i32
+where ensures p.*'old.id > 0i32
+{
+    1i32
+}
+"#;
+    let report = check_source("old_linear", src);
+    let diagnostics = report.diagnostics.join("\n");
+    assert!(diagnostics.contains("copyable entry load"), "{diagnostics}");
+}
