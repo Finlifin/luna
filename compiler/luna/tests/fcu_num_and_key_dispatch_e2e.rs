@@ -476,6 +476,41 @@ pub fn main() -> i32 {
 }
 "#;
 
+// Issue 0221. The normalized target arch loses the byte order of aarch64_be.
+#[test]
+fn decimal_chunks_use_the_llvm_module_byte_order() {
+    let triple = "aarch64_be-unknown-linux-gnu";
+    let dir = temp_case_dir("digit_chunk_be");
+    let path = dir.join("case.fl");
+    fs::write(&path, DIGIT_CHUNK_SRC).expect("write decimal parser");
+    let opts = FcuBuildOptions {
+        target_triple: Some(triple.to_owned()),
+        verify_modules: true,
+        ..FcuBuildOptions::default()
+    };
+    let bytes = emit_artifact_path_fcu(
+        &path,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        opts,
+        SingleModuleArtifact::LlvmIr,
+    )
+    .expect("emit big-endian IR");
+    let ir = String::from_utf8(bytes).expect("LLVM IR");
+    assert!(ir.contains(r#"target datalayout = "E"#));
+    for name in [
+        "parse_u64_wrap_ptr",
+        "parse_u64_checked_idx",
+        "parse_u128_checked_idx",
+    ] {
+        let body = extract_fn_ir(&ir, name);
+        assert!(
+            !body.contains("digit_chunk_hdr"),
+            "little-endian digit order in {name}"
+        );
+    }
+}
+
 #[test]
 fn decimal_chunked_multiply_add_ir_native_and_fallback() {
     let ir_o0 = emit_artifact(

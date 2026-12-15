@@ -2054,6 +2054,7 @@ mod imp {
     }
 
     struct ActiveModule {
+        little_endian: Option<bool>,
         debug: Option<dwarf::Session>,
         // Drop order is load-bearing: `entry_builder`/`builder` -> `module` -> `target_machine` -> `context`!
         _module_name: String,
@@ -2757,6 +2758,11 @@ mod imp {
             self.empty_struct_ty =
                 unsafe { (sym.struct_type_in_context)(context, null_mut(), 0, 0) };
             self.active = Some(ActiveModule {
+                little_endian: data_layout.split('-').find_map(|field| match field {
+                    "e" => Some(true),
+                    "E" => Some(false),
+                    _ => None,
+                }),
                 debug: None,
                 _module_name: name.to_string(),
                 effective_triple,
@@ -4473,6 +4479,10 @@ mod imp {
             let res =
                 unsafe { (sym.build_insert_element)(active.builder, v, e, idx_v, c_name.as_ptr()) };
             self.push_val(res)
+        }
+
+        fn target_is_little_endian(&self) -> Option<bool> {
+            self.active.as_ref()?.little_endian
         }
 
         fn supports_vec_u8_lut16(&self) -> bool {

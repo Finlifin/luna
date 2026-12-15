@@ -71,16 +71,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     #[inline]
     pub(super) fn str_dispatch_enabled(&self) -> bool {
         self.bitvec_opt_config.enabled
+            && self.sink.target_is_little_endian().is_some()
             && self.bitvec_opt_config.enable_scan_simd
             && self.bitvec_opt_config.profile_override != Some(bitvec_opt::TargetProfile::Generic)
-    }
-
-    #[inline]
-    pub(super) fn target_is_little_endian(&self) -> bool {
-        !matches!(
-            self.fcu.target_arch.as_str(),
-            "s390x" | "sparc" | "sparc64" | "powerpc" | "powerpc64" | "mips" | "mips64" | "m68k"
-        )
     }
 
     /// Hook 1: Attempt to emit `IirInstView::Match` on a `str` scrutinee via a length-bucketed
@@ -845,7 +838,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     fn pack_chunk_int(&self, chunk: &[u8]) -> u64 {
-        let le = self.target_is_little_endian();
+        let le = self.sink.target_is_little_endian() == Some(true);
         match chunk.len() {
             1 => chunk[0] as u64,
             2 => {

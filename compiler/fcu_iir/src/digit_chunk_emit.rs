@@ -11,7 +11,7 @@
 //!     `acc = acc * 10 + d`, either wrapping or guarded by a uniform unsigned upper-bound
 //!     overflow check (`acc <= (limit - d) / 10` or `acc < limit/10 || (acc == limit/10 && d <= limit%10)`).
 //! - Emits a `rem >= 8`-guarded 8-digit SWAR pre-loop (`digit_chunk_hdr`):
-//!   1. Unaligned `load i64, ptr p, align 1` (byte-swapped on big-endian targets).
+//!   1. Unaligned `load i64, ptr p, align 1` on little-endian targets only.
 //!   2. Mathematically exact carry-free 8-byte ASCII digit validation:
 //!      `(w & 0xF0F0_F0F0_F0F0_F0F0) == 0x3030_3030_3030_3030` AND
 //!      `(((w & 0x0F0F_0F0F_0F0F_0F0F) + 0x0606_0606_0606_0606) & 0x1010_1010_1010_1010) == 0`.
@@ -1450,7 +1450,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         inst_ty: LlvmTypeId,
     ) -> Result<Option<LlvmValId>, EmitError> {
         if !self.str_dispatch_enabled()
-            || !self.target_is_little_endian()
+            || self.sink.target_is_little_endian() != Some(true)
             || ctx.skip_scan_loop_id == Some(loop_id)
         {
             return Ok(None);

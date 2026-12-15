@@ -247,6 +247,11 @@ pub trait LlvmBuilderSink {
 
     fn end_module(&mut self);
 
+    /// Byte order of loads in the active module, if known by the backend.
+    fn target_is_little_endian(&self) -> Option<bool> {
+        None
+    }
+
     fn debug_function(
         &mut self,
         _fcu: &Fcu,
