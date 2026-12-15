@@ -1259,3 +1259,34 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("splice_init", src, opt), 42);
     }
 }
+
+#[test]
+fn issue_0337_shared_outputs_across_pattern_splices_and_error_arms() {
+    assert_check_rejects(
+        "or_errors",
+        r#"
+enum LeftErr { Bad(i32) }
+enum RightErr { Bad(bool) }
+pub fn classify(r: ![LeftErr, RightErr] i32) -> i32 {
+    r! { LeftErr.Bad(x) or RightErr.Bad(x) => 0i32 }
+}
+"#,
+        &["E2202", "type mismatch"],
+    );
+    let src = r#"
+comptime fn first() -> <Tuple<bool, i32> -| n: i32> { '<(true, n)> }
+comptime fn second() -> <Tuple<bool, i32> -| n: i32> { '<(false, n)> }
+fn select(flag: bool, value: i32) -> i32 {
+    const left = first();
+    const right = second();
+    (flag, value) match {
+        ~<left> or ~<right> => n,
+        _ => 0i32,
+    }
+}
+fn main() -> i32 { select(true, 17i32) + select(false, 25i32) }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("or_splices", src, opt), 42);
+    }
+}

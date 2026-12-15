@@ -251,17 +251,39 @@ pub fn splice_pattern_fragment(
     fragment: &PatternFragment,
     splice_site: SourceRange,
 ) -> VmResult<(PatId, Vec<(LocalIdx, LocalIdx)>)> {
+    let outputs: Vec<_> = fragment
+        .outputs
+        .iter()
+        .map(|out| {
+            target.push_local(body_ir::LocalMeta::new(
+                out.ty,
+                out.name.some(),
+                body_ir::LocalFlags::empty(),
+                0,
+            ))
+        })
+        .collect();
+    splice_pattern_into_bindings(target, fragment, splice_site, &outputs)
+}
+
+/// Rebase exported bindings and their guard references to the same caller
+/// slots as sibling alternatives. Internal pattern locals are always fresh.
+pub fn splice_pattern_into_bindings(
+    target: &mut BodyIrBuilder,
+    fragment: &PatternFragment,
+    splice_site: SourceRange,
+    outputs: &[LocalIdx],
+) -> VmResult<(PatId, Vec<(LocalIdx, LocalIdx)>)> {
+    if outputs.len() != fragment.outputs.len()
+        || outputs.iter().any(|l| l.index() >= target.local_count())
+    {
+        return Err(VmError::CmttError("invalid pattern output mapping".into()));
+    }
     let mut local_map: Vec<(LocalIdx, LocalIdx)> = Vec::with_capacity(fragment.outputs.len());
     let mut guard_ports: Vec<body_ir::FragmentPortEntry> =
         Vec::with_capacity(fragment.outputs.len());
     let mut guard_pairs: Vec<(SymId, LocalIdx)> = Vec::with_capacity(fragment.outputs.len());
-    for out in fragment.outputs.iter() {
-        let new_local = target.push_local(body_ir::LocalMeta::new(
-            out.ty,
-            out.name.some(),
-            body_ir::LocalFlags::empty(),
-            0,
-        ));
+    for (out, &new_local) in fragment.outputs.iter().zip(outputs) {
         local_map.push((out.local, new_local));
         guard_ports.push(body_ir::FragmentPortEntry {
             name: out.name,

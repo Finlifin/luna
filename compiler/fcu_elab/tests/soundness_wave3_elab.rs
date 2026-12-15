@@ -764,3 +764,27 @@ fn issue_0336_typed_patterns_constrain_the_input_without_converting_it() {
         assert_accepted(src, false);
     }
 }
+
+#[test]
+fn issue_0337_alternatives_share_only_compatible_bindings() {
+    for src in [
+        "enum E { a(i32), b(bool) } fn f(v: E) -> i32 { v match { .a(x) or .b(x) => 1i32 } }",
+        "enum E { a(i32), b(?i32) } fn f(v: E) -> i32 { v match { .b(x) or .a(x) => 1i32 } }",
+    ] {
+        assert_rejected(src, Some(2202), "type mismatch", false);
+    }
+    for src in [
+        "enum E { a(i32), b } fn f(v: E) -> i32 { v match { .a(x) or .b => x } }",
+        "enum E { a, b(i32) } fn f(v: E) -> i32 { v match { .a or .b(x) => 0i32 } }",
+        "enum E { a(i32), b(i32) } fn f(v: E) -> i32 { v match { .a(x) or .b(y) => 0i32 } }",
+        "enum E { a(i32), b(i32), c(i32) } fn f(v: E) -> i32 { v match { .a(x) or .b(_) or .c(x) => x } }",
+    ] {
+        assert_rejected(src, Some(2202), "same bindings", false);
+    }
+    for src in [
+        "enum E { a(i32), b(i32) } fn f(v: E) -> i32 { v match { .a(x) or .b(x) => x } }",
+        "enum E { a(i32), b(i32), c(i32) } fn f(v: E) -> i32 { v match { .a(x) or .b(x) or .c(x) => x } }",
+    ] {
+        assert_accepted(src, false);
+    }
+}

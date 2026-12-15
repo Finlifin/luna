@@ -977,7 +977,10 @@ pub fn elaborate_expr(
         return Err(ElabError::Failed(diag));
     }
     elab.expr_depth += 1;
+    // Patterns in a guard or embedded expression have their own bindings.
+    let enclosing_alternatives = elab.or_pat_bindings.take();
     let res = elaborate_expr_guarded(exec, elab, file, expr_id, expected);
+    elab.or_pat_bindings = enclosing_alternatives;
     elab.expr_depth -= 1;
     res
 }
@@ -10228,24 +10231,8 @@ fn elaborate_error_arm_pattern(
     let pat = file.pat(pat_id);
     let range = UnitElab::to_range(pat.span);
     if let OwnedPatternKind::Or(alts) = &pat.kind {
-        let outer = elab.or_pat_bindings.is_none();
-        if outer {
-            elab.or_pat_bindings = Some(Default::default());
-        }
-        let parts = alts
-            .iter()
-            .map(|&alt| elaborate_error_arm_pattern(exec, elab, file, alt, errors, default_ty))
-            .collect::<ElabResult<Vec<_>>>();
-        if outer {
-            elab.or_pat_bindings = None;
-        }
-        let parts = parts?;
-        let ids: SmallVec<[_; 4]> = parts.iter().map(|p| p.pat_id).collect();
-        let all_exact = parts.iter().all(|p| p.structural_exact);
-        return Ok(crate::patterns::ElabPattern {
-            pat_id: elab.body.pat_or(&ids, range),
-            pa_pat: pattern_automata::Pattern::Or(parts.into_iter().map(|p| p.pa_pat).collect()),
-            structural_exact: all_exact,
+        return crate::patterns::elaborate_alternatives(elab, alts, pat.span, |elab, alt| {
+            elaborate_error_arm_pattern(exec, elab, file, alt, errors, default_ty)
         });
     }
     let label = resolve_error_arm_type(exec, elab, file, pat_id, errors)?

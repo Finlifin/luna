@@ -218,7 +218,7 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub in_symbolic_inline_fallback: bool,
     /// Shared binding map active while elaborating an `OwnedPatternKind::Or` pattern so all
     /// alternatives write identically-named bindings into the same `LocalIdx`.
-    pub or_pat_bindings: Option<std::collections::BTreeMap<fcu::SymId, LocalIdx>>,
+    pub(crate) or_pat_bindings: Option<crate::patterns::AlternativeBindings>,
     /// Scoped collector active while elaborating the arm patterns of one `match` expression,
     /// recording pure/stable custom pattern views (`ListPatternView`, `case`, `RangePatternView`,
     /// `ConcatPatternView`, `StructPatternView`, `MapPatternView`) for Decision DAG lowering.
