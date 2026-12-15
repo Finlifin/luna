@@ -1017,3 +1017,84 @@ impl Query for Reader {
 "#,
     );
 }
+
+#[test]
+fn issue_0352_supertraits_require_evidence_for_every_instance() {
+    for (tag, src) in [
+        (
+            "blanket",
+            "trait Base {} trait Child :- Base {} impl Child for T where T {}",
+        ),
+        (
+            "absent",
+            "trait Base where U {} trait Child :- Base<U> where U {} struct A {} impl Child<i32> for A {}",
+        ),
+        (
+            "different",
+            "trait Base where U {} trait Child :- Base<U> where U {} struct A {} impl Base<bool> for A {} impl Child<i32> for A {}",
+        ),
+        (
+            "unbounded",
+            "trait Base {} trait Child :- Base {} struct Boxed where T { x: T } impl Base for Boxed<T> where T, requires T :- Base {} impl Child for Boxed<T> where T {}",
+        ),
+        (
+            "conjunction",
+            "trait First {} trait Base {} trait Child :- First + Base {} struct A {} impl First for A {} impl Child for A {}",
+        ),
+        (
+            "cycle",
+            "trait Base {} trait Child :- Base {} struct A {} impl Base for T where T, requires T :- Child {} impl Child for A {}",
+        ),
+        (
+            "wrong_order",
+            "trait Base where U, V {} trait Child :- Base<V, U> where U, V {} struct A {} impl Base<i32, bool> for A {} impl Child<i32, bool> for A {}",
+        ),
+    ] {
+        assert_check_rejects(tag, src, &["required supertrait `Base`"]);
+    }
+}
+
+#[test]
+fn issue_0352_supertraits_use_lexical_and_specialized_evidence() {
+    assert_check_ok(
+        "nested_super_arguments",
+        r#"
+trait Base where U, V {}
+trait Child :- Base<?V, U> where U, V {}
+struct A {}
+impl Base<?bool, i32> for A {}
+impl Child<i32, bool> for A {}
+"#,
+    );
+    assert_check_ok(
+        "default_super_argument",
+        r#"
+trait Base where U {}
+trait Child :- Base<U> where .U: Type = Self {}
+struct A {}
+impl Base<A> for A {}
+impl Child for A {}
+"#,
+    );
+    assert_check_ok(
+        "super_arguments",
+        r#"
+trait Base where U {}
+trait Child :- Base<U> where U {}
+struct A {}
+impl Base<i32> for A {}
+impl Child<i32> for A {}
+struct Boxed where T { x: T }
+impl Base<U> for Boxed<T> where T, U, requires T :- Base<U> {}
+impl Child<U> for Boxed<T> where T, U, requires T :- Child<U> {}
+"#,
+    );
+    assert_check_ok(
+        "super_blanket",
+        r#"
+trait Base {}
+trait Child :- Base {}
+impl Child for T where T, requires T :- Base {}
+"#,
+    );
+}

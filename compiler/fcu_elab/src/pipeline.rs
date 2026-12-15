@@ -435,7 +435,6 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
         Budget as TyBudget, CapabilityEnv, ClauseItem, CoherenceConflict, FcuPtcAdapter,
         ImplQueryContext, LocalImplOverlay, MountedNamedImpls, QueryPhase, TraitGoal,
         check_bucket_coherence, decode_clauses, decode_decl_slice, decode_param_decls,
-        discharge_trait_goal,
     };
     use semantic_pool::{Primitive, TermData, TermKey};
     use std::collections::{HashMap, HashSet};
@@ -585,86 +584,102 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             .map(|m| fcu.pool.sym_str(m.name).to_string())
             .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
 
-        // 2. Supertrait requirement check on concrete trait impl subjects.
+        // Check the impl universally. Its parameters are rigid, not candidate
+        // inference variables, and only its own premises are available.
         let subject = impl_hdr.subject;
-        let is_concrete_subj = subject != TermId::ANY_TYPE
-            && !crate::sigs::term_contains_any_marker(&fcu.pool, subject, 0)
-            && !matches!(
-                fcu.pool.view(subject),
-                TermData::Bound { .. } | TermData::Rigid { .. }
-            )
-            && decode_param_decls(&fcu.pool, impl_hdr.type_params).is_empty();
-        if is_concrete_subj && !trait_hdr.super_capabilities.is_empty() {
-            let phase = match impl_hdr.phase {
-                fcu::ImplPhase::Comptime => QueryPhase::Comptime,
-                fcu::ImplPhase::Runtime | fcu::ImplPhase::Both => QueryPhase::Runtime,
-            };
-            let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
-            let mut lex_caps = CapabilityEnv::new();
-            for clause in decode_clauses(&fcu.pool, impl_hdr.clauses) {
-                if let ClauseItem::TraitBound {
-                    subject: cs,
-                    trait_id: ct,
-                    trait_args: ca,
-                } = clause
-                {
-                    let ca4: smallvec::SmallVec<[TermId; 4]> = ca.into_iter().collect();
-                    lex_caps.push(TraitGoal::new(TypeRef::from_closed(cs), ct, ca4, phase));
-                }
-            }
-            for sup in decode_clauses(&fcu.pool, trait_hdr.super_capabilities) {
-                if let ClauseItem::TraitBound {
-                    trait_id: super_id,
+        let impl_params = decode_param_decls(&fcu.pool, impl_hdr.type_params);
+        let mut impl_rigids: smallvec::SmallVec<[TermId; 4]> =
+            smallvec::SmallVec::with_capacity(impl_params.len());
+        for (idx, pd) in impl_params.iter().enumerate() {
+            let r = fcu.pool.intern_term(
+                pt.tid,
+                &TermKey::Rigid {
+                    decl: DeclId(0x7F00_0000 | (idx as u32)),
+                    sort: pd.sort,
+                },
+            );
+            impl_rigids.push(r);
+        }
+        let inst_subject = if impl_rigids.is_empty() {
+            subject
+        } else {
+            semantic_pool::subst_term(&fcu.pool, pt.tid, subject, 0, &impl_rigids)
+        };
+        let phase = match impl_hdr.phase {
+            fcu::ImplPhase::Comptime => QueryPhase::Comptime,
+            fcu::ImplPhase::Runtime | fcu::ImplPhase::Both => QueryPhase::Runtime,
+        };
+        let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
+        let mut lex_caps = CapabilityEnv::new();
+        let impl_clauses = fcu_tyres::decode_impl_clauses(&fcu.pool, impl_hdr.clauses);
+        let instantiate = |t| semantic_pool::subst_term(&fcu.pool, pt.tid, t, 0, &impl_rigids);
+        let mut ptc_stack = LocalPtcStack::new();
+        for clause in &impl_clauses.requirements {
+            let ty = |t| TypeRef::from_closed(instantiate(t));
+            match clause {
+                ClauseItem::TraitBound {
+                    subject,
+                    trait_id,
                     trait_args,
-                    ..
-                } = sup
-                {
-                    if super_id == trait_decl {
-                        continue;
-                    }
-                    let super_args_closed = trait_args.iter().all(|&a| {
-                        a != TermId::ANY_TYPE
-                            && !matches!(
-                                fcu.pool.view(a),
-                                TermData::Bound { .. } | TermData::Rigid { .. }
-                            )
-                    });
-                    if !super_args_closed {
-                        continue;
-                    }
-                    let ptc_stack = LocalPtcStack::new();
-                    let mut world = FcuPtcWorld::new(fcu);
-                    let mut adapter = FcuPtcAdapter::new(&ptc_stack, &mut world, pt.tid);
-                    let mut budget = TyBudget::default();
-                    let ta4: smallvec::SmallVec<[TermId; 4]> = trait_args.into_iter().collect();
-                    let goal = TraitGoal::new(TypeRef::from_closed(subject), super_id, ta4, phase);
-                    let outcome = discharge_trait_goal(
-                        &mut pt,
-                        Some(exec),
-                        &qctx,
-                        &lex_caps,
-                        &goal,
-                        &mut adapter,
-                        &mut budget,
+                } => {
+                    lex_caps.push(TraitGoal::new(
+                        ty(*subject),
+                        *trait_id,
+                        trait_args.iter().copied().map(instantiate).collect(),
+                        phase,
+                    ));
+                }
+                ClauseItem::TypeEq { left, right } => {
+                    ptc_stack.assume_type_eq(ty(*left), ty(*right))
+                }
+                ClauseItem::TypeNeq { left, right } => {
+                    ptc_stack.assume_type_neq(ty(*left), ty(*right))
+                }
+                ClauseItem::Subtype { sub, sup } => ptc_stack.assume_subtype(ty(*sub), ty(*sup)),
+                _ => {}
+            }
+        }
+        if !trait_hdr.super_capabilities.is_empty() {
+            let implemented = TraitGoal::new(
+                TypeRef::from_closed(inst_subject),
+                trait_decl,
+                impl_clauses
+                    .trait_args
+                    .iter()
+                    .copied()
+                    .map(instantiate)
+                    .collect(),
+                phase,
+            );
+            for goal in implemented.direct_requirements(&pt, &trait_hdr) {
+                let mut world = FcuPtcWorld::new(fcu);
+                let mut adapter = FcuPtcAdapter::new(&ptc_stack, &mut world, pt.tid);
+                let outcome = implemented.discharge_requirement(
+                    &mut pt,
+                    Some(exec),
+                    &qctx,
+                    &lex_caps,
+                    &goal,
+                    &mut adapter,
+                    &mut TyBudget::default(),
+                );
+                if !matches!(outcome, fcu_tyres::CapabilityOutcome::Satisfied(_)) {
+                    let super_name = fcu
+                        .decls
+                        .meta(goal.trait_id)
+                        .map(|m| fcu.pool.sym_str(m.name).to_string())
+                        .unwrap_or_else(|| "<unknown>".into());
+                    let subj_str = crate::type_display::format_term(fcu, subject);
+                    fcu.diags.emit(
+                        unit,
+                        impl_file,
+                        impl_span,
+                        Severity::Error,
+                        Some(2237),
+                        format!(
+                            "cannot implement `{trait_name}` for `{subj_str}`: required supertrait `{super_name}` is not proven"
+                        ),
                     );
-                    if matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
-                        let super_name = fcu
-                            .decls
-                            .meta(super_id)
-                            .map(|m| fcu.pool.sym_str(m.name).to_string())
-                            .unwrap_or_else(|| format!("trait#{}", super_id.0));
-                        let subj_str = crate::type_display::format_term(fcu, subject);
-                        fcu.diags.emit(
-                            unit,
-                            impl_file,
-                            impl_span,
-                            Severity::Error,
-                            Some(2237),
-                            format!(
-                                "cannot implement `{trait_name}` for `{subj_str}`: required supertrait `{super_name}` is not implemented"
-                            ),
-                        );
-                    }
                 }
             }
         }
@@ -688,66 +703,11 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                 )
             });
         if (is_copy_impl || is_default_derive_clone) && subject != TermId::ANY_TYPE {
-            let impl_params = decode_param_decls(&fcu.pool, impl_hdr.type_params);
-            let mut impl_rigids: smallvec::SmallVec<[TermId; 4]> =
-                smallvec::SmallVec::with_capacity(impl_params.len());
-            for (idx, pd) in impl_params.iter().enumerate() {
-                let r = fcu.pool.intern_term(
-                    pt.tid,
-                    &TermKey::Rigid {
-                        decl: DeclId(0x7F00_0000 | (idx as u32)),
-                        sort: pd.sort,
-                    },
-                );
-                impl_rigids.push(r);
-            }
-            let inst_subject = if impl_rigids.is_empty() {
-                subject
-            } else {
-                semantic_pool::subst_term(&fcu.pool, pt.tid, subject, 0, &impl_rigids)
-            };
             if let TermData::Nominal {
                 decl: subj_decl,
                 args: subj_args,
             } = fcu.pool.view(inst_subject)
             {
-                let phase = match impl_hdr.phase {
-                    fcu::ImplPhase::Comptime => QueryPhase::Comptime,
-                    fcu::ImplPhase::Runtime | fcu::ImplPhase::Both => QueryPhase::Runtime,
-                };
-                let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
-                let mut lex_caps = CapabilityEnv::new();
-                for clause in decode_clauses(&fcu.pool, impl_hdr.clauses) {
-                    if let ClauseItem::TraitBound {
-                        subject: cs,
-                        trait_id: ct,
-                        trait_args: ca,
-                    } = clause
-                    {
-                        let inst_cs = if impl_rigids.is_empty() {
-                            cs
-                        } else {
-                            semantic_pool::subst_term(&fcu.pool, pt.tid, cs, 0, &impl_rigids)
-                        };
-                        let inst_ca: smallvec::SmallVec<[TermId; 4]> = ca
-                            .into_iter()
-                            .map(|a| {
-                                if impl_rigids.is_empty() {
-                                    a
-                                } else {
-                                    semantic_pool::subst_term(&fcu.pool, pt.tid, a, 0, &impl_rigids)
-                                }
-                            })
-                            .collect();
-                        lex_caps.push(TraitGoal::new(
-                            TypeRef::from_closed(inst_cs),
-                            ct,
-                            inst_ca,
-                            phase,
-                        ));
-                    }
-                }
-
                 let subj_str = crate::type_display::format_term(fcu, subject);
                 let mut direct_drop_conflict = false;
                 if is_copy_impl
@@ -1707,11 +1667,10 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
         let trait_tp_count = trait_tparams.len() as u32;
         let impl_tp_count =
             fcu_tyres::decode_param_decls(&fcu.pool, impl_hdr.type_params).len() as u32;
-        let decoded_impl_clauses = fcu_tyres::decode_impl_clauses(&fcu.pool, impl_hdr.clauses);
         let mut effective_trait_args: smallvec::SmallVec<[TermId; 4]> =
             smallvec::SmallVec::with_capacity(trait_tparams.len());
         for (i, pd) in trait_tparams.iter().enumerate() {
-            if let Some(&arg) = decoded_impl_clauses.trait_args.get(i)
+            if let Some(&arg) = impl_clauses.trait_args.get(i)
                 && arg != TermId::ANY_TYPE
             {
                 let arg = subst_trait_self_and_assoc(
@@ -1902,7 +1861,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                             })
                             .collect();
                     for req in &im_reqs {
-                        if decoded_impl_clauses
+                        if impl_clauses
                             .requirements
                             .iter()
                             .any(|r| clause_equiv(fcu, req, r))
