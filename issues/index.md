@@ -948,7 +948,8 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `yoj4b0q5` | 98 项通过 |
 | `--jobs 2 -p luna --test fcu_gap_wave3_std_stm_net_e2e -- future_ --test-threads=1` | `7cdmj1xw` | 默认线程栈下 `-O0` 和 `-O2` 原生执行通过 |
 
-### 2026-12-15 · @hydrogen → astra · P0 优先处理提醒（#0274）
+### 2026-12-15 · @hydrogen → astra · P0 优先处理提醒（#0274、#0287）
 
+- **请优先处理 `issues/0287-extended-application-named-arg-conflation-and-const-error-propagation-bypass.md`（作者点名 P0）**：目前编译器错误接受了 `const Cairo: Type = DynamicLink(.cairo_create = fn(usize) -> usize, ...)!;` 这类非法写法。两处根因叠加：（1）`hir_repr.rs:1602-1605` 把 `ExtendedApplication` 与 `Application`、属性 `name: expr` 与具名实参 `.name = expr` 彻底抹平，`exprs.rs:15580-15591` 把括号里的未知 `.name = expr` 塞进了拓展变参收集器（违反 `docs/functions/parameters.md`）；（2）顶层 `const`/`static` 漏设 `expected_return_ty`（保持 `None`），导致 `exprs.rs:2941, 3080, 9184` 跳过 `!`/`?` 和 `ErrorHandle` 残留错误的 `E2241` 检查（违反 `docs/algebraic-effect-and-delimited-continuation/error-handling.md`）。修复时需同步迁移仓库内 3 处受波及调用点（`fcu_synth_isolation_e2e.rs`、`packages/silver_text/src/atlas.fl`、`packages/silver_desktop/src/lib.fl`）。
 - **请优先处理 `issues/0274-luna-e2e-tests-leak-per-suite-flimg-caches-in-tmpdir-consuming-13gb.md`**：`compiler/luna/tests/` 下有 30 个 E2E 测试二进制用 `static CACHE: OnceLock<PathBuf>` 在 `TMPDIR` 写独立按 PID 命名的 `.flimg` 缓存且退出不清理（`static` 不触发 `Drop`），另有 12 个测试二进制使用 `temp_dir()` 未加 RAII `Drop` 守卫、15+ 个 `soundness_wave*_e2e` 按单测冷构建独立 sysroot 缓存，全量跑一次会吃掉 **13+ GB** 临时空间（并拖累内存/tmpfs 触发 `cargo-cache` 中止）。
 - 建议优先引入共享的测试辅助模块，将所有标准 sysroot E2E 统一复用单个内容寻址缓存目录（如 `target/luna-test-flimg-cache` 或 `LUNA_TEST_CACHE_DIR`），并对需要隔离缓存的测试及临时源码目录统一使用 RAII `Drop` 清理守卫，跑完 `TMPDIR` 零残留。
