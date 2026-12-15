@@ -869,3 +869,129 @@ pub fn main() -> i32 {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn future_publishes_one_outcome_and_drops_late_results() {
+    let tmp = TempCaseDir::new("future_publication");
+    let src = r#"
+use std.sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64};
+use std.task.{Future, FutureState, TaskErr};
+use std.sync.{Barrier, thread};
+
+static DROPS: AtomicU64 = static_atomic_u64(0u64);
+
+struct Tracked {
+    weight: u64,
+}
+
+impl Drop for Tracked {
+    fn drop(*self) {
+        let _ = DROPS.fetch_add(self.weight.*, AtomicOrdering.acq_rel);
+    }
+}
+
+fn publish(target: *Future<Tracked>, request_cancel: bool) {
+    var start = Barrier.new(3usize);
+    let gate = start.ref;
+    -- Both threads finish before the owner consumes the future or releases the barrier.
+    let a = unsafe {
+        thread.spawn_unchecked(|| -> i32 {
+            let first: !TaskErr Tracked = Tracked { weight: 1u64 };
+            let _ = gate.wait();
+            target.complete_with(first);
+            0
+        })
+    }! { _ => builtin.control.runtime_abort() };
+    let b = unsafe {
+        thread.spawn_unchecked(|| -> i32 {
+            let second: !TaskErr Tracked = Tracked { weight: 10u64 };
+            let _ = gate.wait();
+            target.complete_with(second);
+            0
+        })
+    }! { _ => builtin.control.runtime_abort() };
+    let _ = start.wait();
+    if request_cancel { target.cancel(); }
+    let _ = a.join()! { _ => builtin.control.runtime_abort() };
+    let _ = b.join()! { _ => builtin.control.runtime_abort() };
+}
+
+fn race(request_cancel: bool) -> i32 {
+    DROPS.store(0u64, AtomicOrdering.release);
+    var f = Future<Tracked>.new_pending();
+    publish(f.ref, request_cancel);
+    let outcome? = f.try_take() else { return 20; };
+    outcome match {
+        value! => {
+            if value.weight != 1u64 and value.weight != 10u64 { return 21; }
+            if DROPS.load(AtomicOrdering.acquire) + value.weight != 11u64 { return 22; }
+        },
+        error TaskErr.Cancelled => {
+            if not request_cancel { return 23; }
+        },
+        error _ => return 24,
+    };
+    0
+}
+
+pub fn main() -> i32 {
+    do {
+        var f = Future<Tracked>.new_pending();
+        if f.is_ready() or f.state() != FutureState.pending { return 1; }
+        let first: !TaskErr Tracked = Tracked { weight: 1u64 };
+        let second: !TaskErr Tracked = Tracked { weight: 10u64 };
+        f.complete_with(first);
+        f.complete_with(second);
+        f.cancel();
+        if DROPS.load(AtomicOrdering.acquire) != 10u64 { return 2; }
+        if not f.is_ready() or f.state() != FutureState.completed { return 3; }
+    };
+    if DROPS.load(AtomicOrdering.acquire) != 11u64 { return 4; }
+
+    var cancelled = Future<Tracked>.new_pending();
+    cancelled.cancel();
+    cancelled.cancel();
+    let late: !TaskErr Tracked = Tracked { weight: 100u64 };
+    cancelled.complete_with(late);
+    if DROPS.load(AtomicOrdering.acquire) != 111u64 { return 5; }
+    if not cancelled.is_ready() or cancelled.state() != FutureState.cancelled { return 6; }
+    let result? = cancelled.try_take() else { return 7; };
+    result match {
+        error TaskErr.Cancelled => {},
+        _ => return 8,
+    };
+
+    let initial: !TaskErr i64 = 42i64;
+    var ready = Future<i64>.from_ready(initial);
+    let replacement: !TaskErr i64 = 55i64;
+    ready.complete_with(replacement);
+    let outcome? = ready.try_take() else { return 9; };
+    let value = outcome! { _ => -1i64, };
+    if value != 42i64 { return 10; }
+
+    var failed = Future<i64>.new_pending();
+    let failure: !TaskErr i64 = error TaskErr.Panicked;
+    failed.complete_with(failure);
+    let other: !TaskErr i64 = 66i64;
+    failed.complete_with(other);
+    let taken? = failed.try_take() else { return 11; };
+    taken match {
+        error TaskErr.Panicked => {},
+        _ => return 12,
+    };
+    if DROPS.load(AtomicOrdering.acquire) != 111u64 { return 13; }
+    var i = 0usize;
+    while i < 16usize {
+        let rc = race(i >= 8usize);
+        if rc != 0 { return rc; }
+        if DROPS.load(AtomicOrdering.acquire) != 11u64 { return 25; }
+        i = i + 1usize;
+    }
+    0
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run_output(tmp.path(), "future_publication", src, opt);
+        assert_exit_zero(&out, &format!("single-assignment Future at {opt:?}"));
+    }
+}

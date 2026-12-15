@@ -13,6 +13,7 @@ use mem.allocator.{
 use mem.layout.Layout;
 use sync.thread.panic;
 use sync.atomics.{AtomicBool, AtomicOrdering, AtomicU64, AtomicUsize, static_atomic_u64}
+use sync.futex.cpu_spin_hint;
 use sync.marker.{Send, Sync}
 use time.duration.Duration;
 
@@ -262,7 +263,13 @@ where
     quote alloc: lift *A,
 {}
 
--- Future state tags: 0 = pending, 1 = completed, 2 = cancelled, 3 = taken.
+const FUTURE_PENDING: usize = 0;
+const FUTURE_COMPLETED: usize = 1;
+const FUTURE_CANCELLED: usize = 2;
+const FUTURE_TAKEN: usize = 3;
+-- Only the winning producer may touch the slot until it publishes the result.
+const FUTURE_WRITING: usize = 4;
+
 struct FutureBox
 where
     T: Type,
@@ -270,6 +277,42 @@ where
     state_tag: AtomicUsize,
     refs: AtomicUsize,
     result: MaybeUninit<!TaskErr T>,
+}
+
+impl FutureBox<T>
+where T
+{
+    fn transition(*self, expected: usize, next: usize) -> bool {
+        self.state_tag.compare_exchange(
+            expected,
+            next,
+            AtomicOrdering.acq_rel,
+            AtomicOrdering.acquire,
+        ) match {
+            _! => true,
+            error _ => false,
+        }
+    }
+
+    fn close(*self) {
+        -- A producer that reserved the slot must publish before reclamation.
+        while true {
+            let tag = self.state_tag.load(AtomicOrdering.acquire);
+            if tag == FUTURE_TAKEN {
+                return;
+            }
+            if tag == FUTURE_WRITING {
+                cpu_spin_hint();
+                continue;
+            }
+            if self.transition(tag, FUTURE_TAKEN) {
+                if tag == FUTURE_COMPLETED {
+                    unsafe { self.result.assume_init_drop(); }
+                }
+                return;
+            }
+        }
+    }
 }
 
 pub struct Future
@@ -293,7 +336,7 @@ where
         let layout? = Layout.of(FutureBox<T>) else { return error AllocErr.InvalidLayout; };
         let block = alloc.allocate(layout)!;
         let box_val = FutureBox<T> {
-            state_tag: AtomicUsize.new(0),
+            state_tag: AtomicUsize.new(FUTURE_PENDING),
             refs: AtomicUsize.new(1),
             result: unsafe { MaybeUninit<!TaskErr T>.uninit() },
         }
@@ -313,7 +356,7 @@ where
         let layout? = Layout.of(FutureBox<T>) else { return error AllocErr.InvalidLayout; };
         let block = alloc.allocate(layout)!;
         let box_val = FutureBox<T> {
-            state_tag: AtomicUsize.new(1),
+            state_tag: AtomicUsize.new(FUTURE_COMPLETED),
             refs: AtomicUsize.new(1),
             result: MaybeUninit<!TaskErr T>.new(outcome),
         }
@@ -340,9 +383,9 @@ where
         }
         let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
         let tag = box_ptr.state_tag.load(AtomicOrdering.acquire);
-        if tag == 0 {
+        if tag == FUTURE_PENDING or tag == FUTURE_WRITING {
             .pending
-        } else if tag == 1 or tag == 3 {
+        } else if tag == FUTURE_COMPLETED or tag == FUTURE_TAKEN {
             .completed
         } else {
             .cancelled
@@ -355,7 +398,8 @@ where
             return false;
         }
         let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
-        box_ptr.state_tag.load(AtomicOrdering.acquire) != 0
+        let tag = box_ptr.state_tag.load(AtomicOrdering.acquire);
+        tag != FUTURE_PENDING and tag != FUTURE_WRITING
     }
 
     pub fn complete_with(*self, outcome: !TaskErr T) {
@@ -364,10 +408,14 @@ where
             return;
         }
         let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
+        if not box_ptr.transition(FUTURE_PENDING, FUTURE_WRITING) {
+            -- Scope cleanup drops an outcome that lost the race.
+            return;
+        }
         unsafe {
             let _ = box_ptr.result.write(outcome);
         }
-        box_ptr.state_tag.store(1, AtomicOrdering.release);
+        box_ptr.state_tag.store(FUTURE_COMPLETED, AtomicOrdering.release);
     }
 
     pub fn cancel(*self) {
@@ -376,12 +424,7 @@ where
             return;
         }
         let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
-        let _ = box_ptr.state_tag.compare_exchange(
-            0,
-            2,
-            AtomicOrdering.acq_rel,
-            AtomicOrdering.acquire,
-        );
+        let _ = box_ptr.transition(FUTURE_PENDING, FUTURE_CANCELLED);
     }
 
     pub fn try_take(self) -> ?(!TaskErr T) {
@@ -391,23 +434,17 @@ where
         }
         let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
         let tag = box_ptr.state_tag.load(AtomicOrdering.acquire);
-        if tag == 0 or tag == 3 {
+        if tag != FUTURE_COMPLETED and tag != FUTURE_CANCELLED {
             return null;
         }
-        if tag == 2 {
-            box_ptr.state_tag.store(3, AtomicOrdering.release);
+        if not box_ptr.transition(tag, FUTURE_TAKEN) {
+            return null;
+        }
+        if tag == FUTURE_CANCELLED {
             let err: !TaskErr T = error TaskErr.Cancelled;
             return err;
         }
-        box_ptr.state_tag.compare_exchange(
-            1,
-            3,
-            AtomicOrdering.acq_rel,
-            AtomicOrdering.acquire,
-        ) match {
-            _! => unsafe { box_ptr.result.assume_init_read() },
-            error _ => null,
-        }
+        unsafe { box_ptr.result.assume_init_read() }
     }
 
     pub fn wait(self) -> #AsyncCore !TaskErr T {
@@ -441,11 +478,7 @@ where
         let prev = box_ptr.refs.fetch_sub(1, AtomicOrdering.acq_rel);
         if prev == 1 {
             let layout? = Layout.of(FutureBox<T>) else { return; };
-            if box_ptr.state_tag.swap(3, AtomicOrdering.acq_rel) == 1 {
-                unsafe {
-                    box_ptr.result.assume_init_drop();
-                }
-            }
+            box_ptr.close();
             let _ = unsafe { builtin.mem.raw_read(FutureBox<T>, addr) }
             unsafe {
                 alloc
