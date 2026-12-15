@@ -19924,38 +19924,57 @@ fn elaborate_projection_inner(
         }
     }
 
+    if matches!(elab.pool().view(inner_core), TermData::Record(_))
+        && let Some((idx, owner, field_core, sym)) =
+            resolve_projection_field_meta(exec, elab, inner_core, field_name)
+    {
+        if is_ptr {
+            let (ptr, _) = emit_ptr_projection_step(
+                elab,
+                base_e,
+                owner,
+                idx,
+                sym,
+                field_core,
+                base_ty.env,
+                range,
+            );
+            return Ok((ptr, elab.body.expr_ty(ptr)));
+        }
+        let ty = compact_projected_type_ref(elab.pool(), elab.tid(), field_core, base_ty.env);
+        let field = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+            elab.body.emit_named_field(base_e, field_sym, ty, range)
+        } else {
+            elab.body.emit_anon_field(base_e, sym, idx, ty, range)
+        };
+        return Ok((field, ty));
+    }
+
     if !elab.undo.in_speculative_probe() {
+        // Only unresolved shapes and reflection can defer lookup. A concrete
+        // receiver must supply the field type independently of its consumer.
         let missing_field_on_concrete = match elab.pool().view(inner_core) {
-            TermData::Nominal { decl, .. } => elab
+            TermData::Primitive(Primitive::Type | Primitive::Object | Primitive::Never)
+            | TermData::DomainMarker(_)
+            | TermData::RefinedTrait { .. }
+            | TermData::FieldType { .. }
+            | TermData::VariantFieldType { .. }
+            | TermData::AssociatedType { .. }
+            | TermData::AssociatedTypeCall { .. }
+            | TermData::ComptimeCall { .. }
+            | TermData::Hole { .. } => false,
+            TermData::Nominal { decl, .. } => !elab
                 .pt
-                .ensure_nominal_header(decl, exec)
-                .ok()
-                .is_some_and(|hdr| {
-                    matches!(
-                        hdr.kind,
-                        DeclKind::Struct
-                            | DeclKind::SyntheticStruct
-                            | DeclKind::Enum
-                            | DeclKind::SyntheticEnum
-                    )
-                }),
+                .fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.kind == DeclKind::AssocType),
             TermData::NormalForm { head, .. } => elab
                 .pt
                 .fcu
                 .decls
                 .meta(head)
                 .is_some_and(|m| matches!(m.kind, DeclKind::NormalFormHead | DeclKind::Const)),
-            TermData::Primitive(p) => {
-                !matches!(p, Primitive::Type | Primitive::Object | Primitive::Never)
-            }
-            TermData::Optional(_)
-            | TermData::ErrorResult { .. }
-            | TermData::Tuple(_)
-            | TermData::Function { .. }
-            | TermData::PureFunction(_)
-            | TermData::UnsafeFunction(_)
-            | TermData::Closure { .. }
-            | TermData::ContextualClosure { .. } => true,
             TermData::Bound { .. } | TermData::Rigid { .. } => {
                 let in_deriver = elab
                     .pt
@@ -19970,7 +19989,7 @@ fn elaborate_projection_inner(
                     && !elab.in_symbolic_inline_fallback
                     && !in_deriver
             }
-            _ => false,
+            _ => true,
         };
         if missing_field_on_concrete {
             let ty_str = elab.format_term(inner_core);

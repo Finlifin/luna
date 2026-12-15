@@ -1499,3 +1499,45 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("tag_name", src, opt), 1);
     }
 }
+
+#[test]
+fn issue_0328_missing_fields_rejected_before_contextual_typing() {
+    for (name, src) in [
+        (
+            "dyn",
+            "trait Worker { fn run(*self) -> i32; } fn read(x: dyn Worker) -> i32 { x.missing }",
+        ),
+        (
+            "newtype",
+            "newtype Wrap = i32; fn read(x: Wrap) -> i32 { x.missing }",
+        ),
+        ("nested_ptr", "fn read(x: **i32) -> i32 { x.missing }"),
+        (
+            "record",
+            "fn read() -> i32 { let x = { value: 1i32 }; x.missing }",
+        ),
+        ("inferred", "fn read(x: **i32) { let unused = x.missing; }"),
+    ] {
+        assert_check_rejects(&format!("field_{name}"), src, &["E2266", "missing"]);
+    }
+}
+
+#[test]
+fn issue_0328_record_fields_have_their_declared_types() {
+    assert_check_rejects(
+        "record_wrong_type",
+        "fn read() -> i32 { let x = { value: true }; x.value }",
+        &["E2202", "expected `i32`", "found `bool`"],
+    );
+    let src = r#"
+fn main() -> i32 {
+    let x = { flag: true, value: 21i32 };
+    let p = x.ref;
+    let value = x.value;
+    if x.flag { value + p.value.* } else { 0 }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("record_field", src, opt), 42);
+    }
+}
