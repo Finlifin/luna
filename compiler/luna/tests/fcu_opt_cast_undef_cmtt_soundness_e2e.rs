@@ -1290,3 +1290,381 @@ fn main() -> i32 { select(true, 17i32) + select(false, 25i32) }
         assert_eq!(build_and_run_opt("or_splices", src, opt), 42);
     }
 }
+
+#[test]
+fn issue_0344_type_expressions_do_not_supply_contextual_values() {
+    for (name, expression) in [
+        ("placeholder", "_"),
+        ("closure_type", "%{} fn() -> i32"),
+        ("code_type", "< x: i32 |- i32 >"),
+        ("pattern_type", "< i32 -| x: i32 >"),
+    ] {
+        assert_check_rejects(
+            name,
+            &format!("pub fn bad() -> i32 {{ let n: i32 = {expression}; n }}"),
+            &["E2202"],
+        );
+    }
+    assert_check_rejects(
+        "untyped_placeholder",
+        "pub fn bad() { let x = _; }",
+        &["E2202", "placeholder"],
+    );
+    assert_check_rejects(
+        "placeholder_argument",
+        "fn take(b: bool) -> bool { b } pub fn bad() -> bool { take(_) }",
+        &["E2202", "placeholder"],
+    );
+    let src = r#"
+pure comptime fn Callback() -> Type { %{} fn() -> i32 }
+pure comptime fn ExprCode() -> Type { < x: i32 |- i32 > }
+pure comptime fn PatCode() -> Type { < i32 -| x: i32 > }
+pub fn main() -> i32 {
+    let f: Callback() = || -> i32 { 42i32 };
+    f()
+}
+"#;
+    let (count, diagnostics) = check_source("contextual_types", src);
+    assert_eq!(count, 0, "{diagnostics}");
+}
+
+#[test]
+fn issue_0344_trailing_body_is_a_checked_closure() {
+    let src = r#"
+fn apply(lambda action: fn(i32) -> i32) -> i32 { action(40i32) }
+fn run(lambda action: fn() -> i32) -> i32 { action() }
+pub fn main() -> i32 {
+    let x = apply() do { _0 + 1i32 };
+    let y = run() do { 1i32 };
+    x + y
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("trailing_body", src, opt), 42);
+    }
+    for bad in ["_1", "run() do { _0 }"] {
+        assert_check_rejects(
+            "bad_trailing_parameter",
+            &src.replace("_0 + 1i32", bad),
+            &["E2202"],
+        );
+    }
+    assert_check_rejects(
+        "bad_trailing_result",
+        &src.replace("_0 + 1i32", "true"),
+        &["E2202"],
+    );
+}
+
+#[test]
+fn issue_0347_literal_patterns_and_nested_guards_require_matching_types() {
+    for (tag, ty, pat) in [
+        ("boolean", "i32", "true"),
+        ("integer", "bool", "1"),
+        ("negative", "bool", "-1"),
+        ("width", "i32", "1u8"),
+        ("float", "i32", "1.5"),
+        ("character", "bool", "'a'"),
+        ("string", "i32", "\"hello\""),
+        ("symbol", "i32", ".hello"),
+        ("wrapper", "?i32", "1"),
+        ("guard", "Tuple<i32, bool>", "((n if n), _)"),
+    ] {
+        let src =
+            format!("pub fn f(x: {ty}) -> i32 {{ let {pat} = x else {{ return 0i32; }}; 1i32 }}");
+        assert_check_rejects(tag, &src, &["E2202", "type mismatch"]);
+    }
+    assert_check_rejects(
+        "match_guard_type",
+        "pub fn f(x: Tuple<i32, bool>) -> i32 { x match { ((n if n), _) => 1i32, _ => 0i32 } }",
+        &["E2202", "expected `bool`, found `i32`"],
+    );
+    assert_check_rejects(
+        "match_literal_type",
+        "pub fn f(x: i32) -> i32 { x match { true => 1i32, _ => 0i32 } }",
+        &["E2202", "expected `i32`, found `bool`"],
+    );
+}
+
+#[test]
+fn issue_0347_contextual_literals_and_nested_boolean_guard_execute() {
+    let src = r#"
+fn check(x: Tuple<i8, f32, bool>) -> i32 {
+    let (-128i8, 2, (b if b)) = x else { return 0i32; };
+    42i32
+}
+pub fn main() -> i32 {
+    return 1i32 while check((-128i8, 2.0f32, false)) != 0i32;
+    return 2i32 while check((-127i8, 2.0f32, true)) != 0i32;
+    return 3i32 while check((-128i8, 3.0f32, true)) != 0i32;
+    check((-128i8, 2.0f32, true))
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("typed_literals", src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0350_collection_equality_observes_elements_even_on_self_comparison() {
+    let src = r#"
+use std.collections.{Vec, VecDeque};
+
+struct Sample { value: f64, }
+derive Clone, Copy for Sample;
+impl Eq for Sample {
+    fn eq(*self, other: *Self) -> bool { self.value.* == other.value.* }
+}
+
+pub fn main() -> i32 {
+    let zero = Sample { value: 0.0f64 };
+    let neg_zero = Sample { value: -0.0f64 };
+    let nan = Sample { value: 0.0f64 / 0.0f64 };
+    var a = Vec<Sample>.new();
+    var b = Vec<Sample>.new();
+    return 1i32 while not a.as(Eq).eq(a.ref);
+    a.push(zero);
+    return 2i32 while a.as(Eq).eq(b.ref);
+    b.push(neg_zero);
+    return 3i32 while not a.as(Eq).eq(b.ref);
+    return 4i32 while not a.as(Eq).eq(a.ref);
+    a.push(nan);
+    b.push(nan);
+    return 5i32 while a.as(Eq).eq(b.ref);
+    return 6i32 while a.as(Eq).eq(a.ref);
+
+    var q = VecDeque<Sample>.new();
+    var r = VecDeque<Sample>.new();
+    return 7i32 while not q.as(Eq).eq(q.ref);
+    q.push_back(zero);
+    r.push_back(neg_zero);
+    return 8i32 while not q.as(Eq).eq(r.ref);
+    q.push_front(nan);
+    r.push_front(nan);
+    return 9i32 while q.as(Eq).eq(r.ref);
+    return 10i32 while q.as(Eq).eq(q.ref);
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("collection_eq", src, opt), 0, "{opt:?}");
+    }
+}
+
+#[test]
+fn issue_0326_tag_name_requires_a_proven_source_type() {
+    for (name, src) in [
+        ("integer", "fn name(x: i32) -> str { x'tag_name }"),
+        ("string", "fn name(x: str) -> str { x'tag_name }"),
+        (
+            "struct",
+            "struct Boxed { tag: Symbol, } fn name(x: Boxed) -> str { x'tag_name }",
+        ),
+        ("generic", "fn name(x: T) -> str where T { x'tag_name }"),
+    ] {
+        assert_check_rejects(&format!("tag_name_{name}"), src, &["E2273", "tag_name"]);
+    }
+}
+
+#[test]
+fn issue_0326_tag_name_preserves_names_and_evaluates_once() {
+    let src = r#"
+enum Status {
+    ready(i32),
+    closed,
+}
+const expected: str = .ready'tag_name;
+fn describe(x: Status) -> str { x'tag_name }
+fn classify(tag: Symbol) -> i32 {
+    tag match { .ready => 1, .closed => 2, .other => 3, _ => 4, }
+}
+fn next(count: *i32) -> Symbol {
+    count.* = count.* + 1;
+    .closed
+}
+fn main() -> i32 {
+    var count: i32 = 0;
+    let name = next(count.ref)'tag_name;
+    let sym: Symbol = .closed;
+    if sym != .closed or sym == .ready { return 15; };
+    if classify(sym) != 2 or classify(.other) != 3 or classify(.third) != 4 { return 16; };
+    if name != "closed" { return 11; };
+    if expected != "ready" { return 12; };
+    if describe(Status.ready(7)) != expected { return 13; };
+    if describe(Status.closed) != "closed" { return 14; };
+    count
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("tag_name", src, opt), 1);
+    }
+}
+
+#[test]
+fn issue_0328_missing_fields_rejected_before_contextual_typing() {
+    for (name, src) in [
+        (
+            "dyn",
+            "trait Worker { fn run(*self) -> i32; } fn read(x: dyn Worker) -> i32 { x.missing }",
+        ),
+        (
+            "newtype",
+            "newtype Wrap = i32; fn read(x: Wrap) -> i32 { x.missing }",
+        ),
+        ("nested_ptr", "fn read(x: **i32) -> i32 { x.missing }"),
+        (
+            "record",
+            "fn read() -> i32 { let x = { value: 1i32 }; x.missing }",
+        ),
+        ("inferred", "fn read(x: **i32) { let unused = x.missing; }"),
+    ] {
+        assert_check_rejects(&format!("field_{name}"), src, &["E2266", "missing"]);
+    }
+}
+
+#[test]
+fn issue_0328_record_fields_have_their_declared_types() {
+    assert_check_rejects(
+        "record_wrong_type",
+        "fn read() -> i32 { let x = { value: true }; x.value }",
+        &["E2202", "expected `i32`", "found `bool`"],
+    );
+    let src = r#"
+fn main() -> i32 {
+    let x = { flag: true, value: 21i32 };
+    let p = x.ref;
+    let value = x.value;
+    if x.flag { value + p.value.* } else { 0 }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("record_field", src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0325_selected_defaults_run_in_declaration_order() {
+    let src = r#"
+static LOG: i32 = 0;
+fn mark(n: i32) -> i32 {
+    LOG = LOG * 10 + n;
+    n
+}
+struct Item {
+    first: i32 = mark(1),
+    second: i32 = mark(2),
+    last: i32 = mark(3),
+}
+fn main() -> i32 {
+    let a = Item { last: mark(5), first: mark(4) };
+    let b = Item {};
+    if LOG != 425123 { return 0; };
+    a.first + a.second + a.last + b.first + b.second + b.last
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("default_order", src, opt), 17);
+    }
+}
+
+#[test]
+fn issue_0325_defaults_bind_declaration_names_and_clause_arguments() {
+    let src = r#"
+const BASE: i32 = 10;
+struct Value where N: i32 {
+    value: i32 = BASE + N,
+}
+fn main() -> i32 {
+    let BASE: i32 = 1;
+    let a = Value<20i32> {};
+    let b = Value<30i32> { value: BASE };
+    a.value + b.value
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("default_scope", src, opt), 31);
+    }
+}
+
+#[test]
+fn issue_0325_checked_defaults_reject_wrong_types_and_cycles() {
+    assert_check_rejects(
+        "default_wrong_type",
+        "struct Item { x: i32 = true, } fn make() -> Item { Item {} }",
+        &["E2202", "bool", "i32"],
+    );
+    assert_check_rejects(
+        "default_cycle",
+        "struct Item { x: i32 = Item {}.x, } fn make() -> Item { Item {} }",
+        &["E2270", "recursive struct field default"],
+    );
+}
+
+#[test]
+fn issue_0325_cross_module_linear_default_constructs_each_resource_once() {
+    let dir = temp_case_dir("default_resource");
+    fs::write(
+        dir.join("package.fl"),
+        r#"
+pub const PACKAGE = {
+    namespace: "test.defaults",
+    name: "default_resource",
+    version: "0.1.0",
+    entry: "main.fl",
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tickets.fl"),
+        r#"
+static CREATED: i32 = 0;
+pub struct Ticket { pub id: i32, }
+impl Linear for Ticket {}
+fn create() -> Ticket {
+    CREATED = CREATED + 1;
+    Ticket { id: CREATED }
+}
+pub struct Holder { pub ticket: Ticket = create(), }
+pub fn consume(holder: Holder) -> i32 {
+    let Holder { ticket } = holder;
+    let Ticket { id } = ticket;
+    id
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.fl"),
+        r#"
+mod tickets;
+use tickets.{Holder, Ticket, consume};
+fn create() -> Ticket { Ticket { id: 9 } }
+pub fn main() -> i32 {
+    let a = Holder {};
+    let b = Holder { ticket: create() };
+    let c = Holder {};
+    consume(a) * 100 + consume(b) * 10 + consume(c)
+}
+"#,
+    )
+    .unwrap();
+    for opt_level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let bin = dir.join(format!("app_{opt_level:?}"));
+        let opts = FcuBuildOptions {
+            opt_level,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            ..Default::default()
+        };
+        build_path_fcu(
+            dir.as_path(),
+            &sysroot_dir(),
+            shared_cache_dir(),
+            &bin,
+            opts,
+        )
+        .unwrap();
+        assert_eq!(Command::new(bin).output().unwrap().status.code(), Some(192));
+    }
+}

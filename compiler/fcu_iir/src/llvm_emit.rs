@@ -1221,7 +1221,7 @@ fn lower_term_with_subst(
             Primitive::F32 => PhysicalLlvmType::Float32,
             Primitive::F64 => PhysicalLlvmType::Float64,
             Primitive::BitVec(w) => PhysicalLlvmType::Int(w.max(1)),
-            Primitive::Str => PhysicalLlvmType::Struct {
+            Primitive::Str | Primitive::Symbol => PhysicalLlvmType::Struct {
                 fields: vec![PhysicalLlvmType::Ptr, PhysicalLlvmType::Int(ptr_bits)],
                 packed: false,
             },
@@ -4401,7 +4401,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     Some(self.const_float_from_f64(phys, target_ty, f64::from_bits(bits)))
                 }
             }
-            TermData::ValString(sym) => {
+            TermData::ValString(sym) | TermData::ValSymbol(sym) => {
                 let bytes = self.fcu.pool.sym_str(sym).as_bytes();
                 let gname = self.fresh_label("str");
                 let gptr = self.sink.const_string_global(&gname, bytes);
@@ -5211,25 +5211,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 Ok(self.sink.const_int(inst_ty, v, false))
             }
-            IirInstView::LitStr(sym) => {
-                let bytes = self.fcu.pool.sym_str(sym).as_bytes();
-                let gname = self.fresh_label("str");
-                let gptr = self.sink.const_string_global(&gname, bytes);
-                if inst_ty_term == TermId::STR {
-                    let usize_ty = self
-                        .sink
-                        .define_type(LlvmTypeDesc::Int(self.fcu.target_pointer_bits));
-                    let len_v = self.sink.const_int(usize_ty, bytes.len() as u64, false);
-                    let s0 = self.sink.const_undef(inst_ty);
-                    let s1 = self.sink.build_insert_value(s0, gptr, 0, "str_p");
-                    Ok(self.sink.build_insert_value(s1, len_v, 1, "str_l"))
-                } else {
-                    Ok(gptr)
-                }
-            }
-            IirInstView::LitSym(sym) => {
-                let h = fnv1a_sym_hash(self.fcu.pool.sym_str(sym));
-                Ok(self.sink.const_int(inst_ty, h, false))
+            IirInstView::LitStr(sym) | IirInstView::LitSym(sym) => {
+                Ok(self.emit_text_literal(sym, inst_ty))
             }
             IirInstView::LitConstTerm(term) => {
                 let phys = lower_term_to_physical_type(self.fcu, inst_ty_term);
@@ -7718,7 +7701,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let lt = unwrap_value_term(self.fcu, ctx.unit.tys[left.index()].core);
                 if matches!(
                     self.fcu.pool.view(lt),
-                    TermData::Primitive(Primitive::Str)
+                    TermData::Primitive(Primitive::Str | Primitive::Symbol)
                         | TermData::Optional(_)
                         | TermData::Tuple(_)
                         | TermData::Record(_)
@@ -7870,7 +7853,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let lt = unwrap_value_term(self.fcu, ctx.unit.tys[left.index()].core);
                 if matches!(
                     self.fcu.pool.view(lt),
-                    TermData::Primitive(Primitive::Str)
+                    TermData::Primitive(Primitive::Str | Primitive::Symbol)
                         | TermData::Optional(_)
                         | TermData::Tuple(_)
                         | TermData::Record(_)
@@ -8021,6 +8004,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 let v = self.emit_inst(ctx, operand)?;
                 let src_core = ctx.unit.tys[operand.index()].core;
+                // The checked name view shares the read-only text descriptor.
+                if op == UnaryConvOp::PrimitiveConvert
+                    && inst_ty_term == TermId::STR
+                    && unwrap_value_term(self.fcu, src_core) == TermId::SYMBOL
+                {
+                    return Ok(v);
+                }
                 let is_float = |t: TermId| {
                     matches!(
                         self.fcu.pool.view(t),
@@ -9771,6 +9761,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(self.sink.const_int(i1_ty, 0, false))
     }
 
+    fn emit_text_literal(&mut self, sym: SymId, expected_ty: LlvmTypeId) -> LlvmValId {
+        let bytes = self.fcu.pool.sym_str(sym).as_bytes();
+        let gname = self.fresh_label("cstr");
+        let gptr = self.sink.const_string_global(&gname, bytes);
+        let str_ty = self.lower_type(TermId::STR);
+        if expected_ty == str_ty {
+            let usize_ty = self
+                .sink
+                .define_type(LlvmTypeDesc::Int(self.fcu.target_pointer_bits));
+            let len_v = self.sink.const_int(usize_ty, bytes.len() as u64, false);
+            let s0 = self.sink.const_undef(str_ty);
+            let s1 = self.sink.build_insert_value(s0, gptr, 0, "cstr_p");
+            self.sink.build_insert_value(s1, len_v, 1, "cstr_l")
+        } else {
+            gptr
+        }
+    }
+
     fn emit_str_eq(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
@@ -9838,7 +9846,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             return Ok(self.sink.const_int(i1_ty, 1, false));
         }
         match self.fcu.pool.view(ty_term) {
-            TermData::Primitive(Primitive::Str) => self.emit_str_eq(ctx, l, r, "streq"),
+            TermData::Primitive(Primitive::Str | Primitive::Symbol) => {
+                self.emit_str_eq(ctx, l, r, "streq")
+            }
             TermData::Optional(inner_t) => {
                 if inner_t == TermId::NEVER {
                     return Ok(self.sink.const_int(i1_ty, 1, false));
@@ -10163,27 +10173,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
             }
-            TermData::ValString(sym) => {
-                let bytes = self.fcu.pool.sym_str(sym).as_bytes();
-                let gname = self.fresh_label("cstr");
-                let gptr = self.sink.const_string_global(&gname, bytes);
-                let str_ty = self.lower_type(TermId::STR);
-                if expected_ty == str_ty {
-                    let usize_ty = self
-                        .sink
-                        .define_type(LlvmTypeDesc::Int(self.fcu.target_pointer_bits));
-                    let len_v = self.sink.const_int(usize_ty, bytes.len() as u64, false);
-                    let s0 = self.sink.const_undef(str_ty);
-                    let s1 = self.sink.build_insert_value(s0, gptr, 0, "cstr_p");
-                    Ok(self.sink.build_insert_value(s1, len_v, 1, "cstr_l"))
-                } else {
-                    Ok(gptr)
-                }
-            }
-            TermData::ValSymbol(sym) => {
-                let h = fnv1a_sym_hash(self.fcu.pool.sym_str(sym));
-                let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-                Ok(self.sink.const_int(i64_ty, h, false))
+            TermData::ValString(sym) | TermData::ValSymbol(sym) => {
+                Ok(self.emit_text_literal(sym, expected_ty))
             }
             TermData::ValNominal {
                 ty: nom_ty,
@@ -10281,7 +10272,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             TermData::ValFloat32(_) => self.sink.define_type(LlvmTypeDesc::Float32),
             TermData::ValFloat64(_) => self.sink.define_type(LlvmTypeDesc::Float64),
             TermData::ValString(_) => self.lower_type(TermId::STR),
-            TermData::ValSymbol(_) => self.sink.define_type(LlvmTypeDesc::Int(64)),
+            TermData::ValSymbol(_) => self.lower_type(TermId::SYMBOL),
             TermData::ValNominal { ty, .. } | TermData::ValOptional { ty, .. }
                 if ty != TermId::ANY_TYPE =>
             {
@@ -10965,7 +10956,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let lit_val = self.emit_const_term_val(term, scrut_ty, Some(&scrut_phys))?;
                 let eq = if matches!(
                     self.fcu.pool.view(eff_ty_term),
-                    TermData::Primitive(Primitive::Str)
+                    TermData::Primitive(Primitive::Str | Primitive::Symbol)
                 ) {
                     self.emit_str_eq(ctx, cmp_val, lit_val, "pat_streq")?
                 } else if is_float_term(self.fcu, eff_ty_term) {
@@ -16084,16 +16075,6 @@ impl LlvmBuilderSink for RecordingLlvmSink {
         out.extend_from_slice(&(self.functions.len() as u32).to_le_bytes());
         Ok(out)
     }
-}
-
-#[inline]
-pub(crate) fn fnv1a_sym_hash(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in s.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
 }
 
 #[cfg(test)]

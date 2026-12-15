@@ -5706,3 +5706,123 @@ fn main() -> i32 {{
         ),
     );
 }
+
+#[test]
+fn issue_0345_terminal_recovery_values_and_guards_are_checked() {
+    let defs = r#"
+enum ReadErr { Missing, }
+fn read() -> !ReadErr i32 { error ReadErr.Missing }
+"#;
+    with_reject_batch("recovery_types", || {
+        for (tag, arms) in [
+            ("ordinary", "ReadErr.Missing => true,"),
+            ("post", "catch _ => true,"),
+            (
+                "pre_mid_post",
+                "catch _ => {}, ReadErr.Missing => 1i32, catch _ => true,",
+            ),
+            ("mid_post", "ReadErr.Missing => 1i32, catch _ => true,"),
+            (
+                "pre_guard",
+                "catch _ if 2i32 => {}, _ => {}, catch _ => 1i32,",
+            ),
+            ("mid_guard", "_ if 2i32 => {}, catch _ => 1i32,"),
+            ("post_guard", "catch _ if 2i32 => 1i32,"),
+        ] {
+            let src = format!("{defs} fn main() -> i32 {{ read()! {{ {arms} }} }}");
+            assert_rejects_semantic(tag, &src, &["E2202"]);
+        }
+    });
+}
+
+#[test]
+fn issue_0345_staged_recovery_preserves_output_row_and_success_payload() {
+    let src = r#"
+enum ReadErr { Missing, }
+enum RetryErr { Later, }
+fn read(ok: bool) -> !ReadErr i32 {
+    if ok { 42i32 } else { error ReadErr.Missing }
+}
+fn recover(ok: bool) -> !RetryErr i32 {
+    read(ok)! {
+        catch _ => false,
+        ReadErr.Missing => true,
+        catch _ => error RetryErr.Later,
+    }
+}
+fn main() -> i32 {
+    let a = recover(true)! { RetryErr.Later => 0i32, };
+    let b = recover(false)! { RetryErr.Later => 7i32, };
+    return 1i32 while a != 42i32;
+    return 2i32 while b != 7i32;
+    0i32
+}
+"#;
+    build_and_run_ok("recovery_row_o0", src);
+    build_and_run_at("recovery_row_o2", src, OptimizationLevel::O2);
+}
+
+#[test]
+fn issue_0349_range_bounds_require_one_integer_type() {
+    for (tag, bounds) in [
+        ("bool_bounds", "false..true"),
+        ("float_bounds", "1.0f32..=2.0f32"),
+        ("mixed_bounds", "1i32..=2u32"),
+        ("mixed_end", "1i32..true"),
+        ("mixed_start", "0..true"),
+    ] {
+        let src = format!("pub fn f() {{ for i in {bounds} {{ let _ = i; }} }}");
+        assert_rejects_semantic(tag, &src, &["E2202"]);
+    }
+    assert_rejects_semantic(
+        "range_guard_type",
+        "pub fn f() { for i if i in 0i32..2i32 {} }",
+        &["E2202"],
+    );
+    assert_rejects_semantic(
+        "large_inline_distance",
+        "pub fn f() { inline for _ in -2..=170141183460469231731687303715884105727 {} }",
+        &["exceeds comptime unroll budget"],
+    );
+}
+
+#[test]
+fn issue_0349_inclusive_range_stops_at_maximum() {
+    let src = r#"
+fn bound(log: *i32, v: u8) -> u8 {
+    log.* = log.* * 10i32 + (v - 253u8).as(i32);
+    v
+}
+pub fn main() -> i32 {
+    var log = 0i32;
+    var count = 0i32;
+    for i in bound(log.ref, 254u8)..=bound(log.ref, 255u8) {
+        count = count + 1i32;
+        return 1i32 while count > 2i32;
+        if i == 255u8 { continue; }
+        return 2i32 while i != 254u8;
+    }
+    return 3i32 while log != 12i32 or count != 2i32;
+    for i in 127i8..=127i8 {
+        count = count + 1i32;
+        return 4i32 while i != 127i8 or count > 3i32;
+    }
+    for i in 255u8..=254u8 { return 5i32; }
+    for i in 255u8..255u8 { return 6i32; }
+    for i in -1..=1i8 { count = count + 1i32; }
+    return 7i32 while count != 6i32;
+    for i if i != 255u8 in 254u8..=255u8 {
+        count = count + 1i32;
+        return 8i32 while count > 7i32;
+    }
+    return 9i32 while count != 7i32;
+    inline for _ in 170141183460469231731687303715884105727..=170141183460469231731687303715884105727 {
+        count = count + 1i32;
+    }
+    return 10i32 while count != 8i32;
+    0i32
+}
+"#;
+    build_and_run_ok("inclusive_max_o0", src);
+    build_and_run_at("inclusive_max_o2", src, OptimizationLevel::O2);
+}

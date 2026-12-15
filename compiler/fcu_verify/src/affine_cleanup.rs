@@ -3549,14 +3549,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
             }
-            PatView::Tuple(elems) => match fcu.pool.view(scrut_ty) {
-                semantic_pool::TermData::Tuple(tys) => elems
-                    .iter()
-                    .zip(tys.iter())
-                    .any(|(p, &t)| self.pattern_drops_linear_payload(p, t)),
-                _ => false,
-            },
-            PatView::Record { fields, .. } => {
+            PatView::Tuple(fields) | PatView::Record { fields, .. } => {
                 let (ftys, _) = self.extract_aggregate_field_tys(scrut_ty);
                 fields
                     .iter()
@@ -3789,19 +3782,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 false
             }
-            PatView::Tuple(elems) => match fcu.pool.view(scrut_ty) {
-                semantic_pool::TermData::Tuple(tys) => {
-                    let pats: SmallVec<[PatId; 4]> = elems.iter().collect();
-                    tys.iter().enumerate().all(|(i, &t)| {
-                        pats.get(i).map_or(
-                            !is_linear_with_proven_rigids(fcu, t, &self.proven_linear_rigids, 0),
-                            |&p| self.pattern_discharges_linear_scrutinee(p, t),
-                        )
-                    })
-                }
-                _ => false,
-            },
-            PatView::Record { fields, .. } => {
+            PatView::Tuple(fields) | PatView::Record { fields, .. } => {
                 let (ftys, _) = self.extract_aggregate_field_tys(scrut_ty);
                 let pats: SmallVec<[PatId; 4]> = fields.iter().collect();
                 !ftys.is_empty()
@@ -5111,11 +5092,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     fn has_unmoved_linear_field(&self, ty: TermId, moved_fields: &[u32]) -> bool {
         let fcu = self.pt.fcu;
         match fcu.pool.view(ty) {
-            semantic_pool::TermData::Tuple(elems) => elems.iter().enumerate().any(|(i, &et)| {
-                !moved_fields.contains(&(i as u32))
-                    && is_linear_with_proven_rigids(fcu, et, &self.proven_linear_rigids, 0)
-            }),
-            semantic_pool::TermData::Record(fields) => {
+            semantic_pool::TermData::NormalForm { head, .. }
+                if fcu.protocols.tuple_nf_decl != Some(head) =>
+            {
+                true
+            }
+            semantic_pool::TermData::Tuple(_)
+            | semantic_pool::TermData::Record(_)
+            | semantic_pool::TermData::NormalForm { .. } => {
+                let (fields, _) = self.extract_aggregate_field_tys(ty);
                 fields.iter().enumerate().any(|(i, &(_, ft))| {
                     !moved_fields.contains(&(i as u32))
                         && is_linear_with_proven_rigids(fcu, ft, &self.proven_linear_rigids, 0)
@@ -5522,6 +5507,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         let fcu = self.pt.fcu;
         match fcu.pool.view(scrut_ty) {
             semantic_pool::TermData::Tuple(elems) => elems.get(idx).copied(),
+            semantic_pool::TermData::NormalForm { head, args, .. }
+                if fcu.protocols.tuple_nf_decl == Some(head) =>
+            {
+                let (fields, _) = crate::provider::owned_nf_elements(fcu, head, &args, None);
+                fields.get(idx).copied()
+            }
             semantic_pool::TermData::Record(fields) => fields.get(idx).map(|&(_, ft)| ft),
             semantic_pool::TermData::Nominal { decl, args } => {
                 let nh = fcu.decls.nominals.get(decl.0)?;

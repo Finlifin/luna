@@ -239,10 +239,7 @@ where
     let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
     if prev == 1 {
         let owned_shared = unsafe { builtin.mem.raw_read(MpscShared<T>, shared_addr) }
-        let st = owned_shared.queue.into_inner() match {
-            q! => q,
-            error poisoned => poisoned.into_inner(),
-        }
+        let st = owned_shared.queue.into_inner();
         var i: usize = 0;
         while i < st.len {
             let idx = chan_ring_index(st.head, i, st.cap);
@@ -439,10 +436,7 @@ where
     {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
-        let guard = shared.queue.lock() match {
-            g! => g,
-            error poisoned => poisoned.into_inner(),
-        }
+        let guard = shared.queue.lock();
         let st = guard.as_ptr();
         if not st.receiver_alive.* {
             return error TrySendErr<T>.Disconnected(value);
@@ -506,10 +500,7 @@ where
         if addr != 0 {
             let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
             let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
-            let guard = shared.queue.lock() match {
-                g! => g,
-                error p => p.into_inner(),
-            }
+            let guard = shared.queue.lock();
             let st = guard.as_ptr();
             st.sender_count.* = builtin.mem.checked_add_usize(st.sender_count.*, 1) match {
                 v? => v,
@@ -531,10 +522,7 @@ where
     pub fn try_recv(*self) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
-        let guard = shared.queue.lock() match {
-            g! => g,
-            error p => p.into_inner(),
-        }
+        let guard = shared.queue.lock();
         let st = guard.as_ptr();
         if st.len.* == 0 {
             if st.sender_count.* == 0 {
@@ -607,10 +595,7 @@ where
         self.shared_addr.* = 0;
         let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) };
         do {
-            let guard = shared.queue.lock() match {
-                g! => g,
-                error p => p.into_inner(),
-            };
+            let guard = shared.queue.lock();
             let st = guard.as_ptr();
             let cur_sc = st.sender_count.*;
             if cur_sc > 0 {
@@ -637,10 +622,7 @@ where
         self.shared_addr.* = 0;
         let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) };
         do {
-            let guard = shared.queue.lock() match {
-                g! => g,
-                error p => p.into_inner(),
-            };
+            let guard = shared.queue.lock();
             guard.as_ptr().receiver_alive.* = false;
         }
         mpsc_drop_shared<T, A>(alloc, addr);
@@ -712,10 +694,7 @@ where
     let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
     if prev == 1 {
         let owned_shared = unsafe { builtin.mem.raw_read(MpmcShared<T>, shared_addr) }
-        let st = owned_shared.queue.into_inner() match {
-            q! => q,
-            error p => p.into_inner(),
-        }
+        let st = owned_shared.queue.into_inner();
         var i: usize = 0;
         while i < st.len {
             let idx = chan_ring_index(st.head, i, st.cap);
@@ -824,10 +803,7 @@ where
     {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
-        let guard = shared.queue.lock() match {
-            g! => g,
-            error p => p.into_inner(),
-        }
+        let guard = shared.queue.lock();
         let st = guard.as_ptr();
         if st.receiver_count.* == 0 {
             return error TrySendErr<T>.Disconnected(value);
@@ -877,10 +853,7 @@ where
         if addr != 0 {
             let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
             let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
-            let guard = shared.queue.lock() match {
-                g! => g,
-                error p => p.into_inner(),
-            }
+            let guard = shared.queue.lock();
             let st = guard.as_ptr();
             st.sender_count.* = builtin.mem.checked_add_usize(st.sender_count.*, 1) match {
                 v? => v,
@@ -902,10 +875,7 @@ where
     pub fn try_recv(*self) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
-        let guard = shared.queue.lock() match {
-            g! => g,
-            error p => p.into_inner(),
-        }
+        let guard = shared.queue.lock();
         let st = guard.as_ptr();
         if st.len.* == 0 {
             if st.sender_count.* == 0 {
@@ -939,10 +909,7 @@ where
         if addr != 0 {
             let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
             let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
-            let guard = shared.queue.lock() match {
-                g! => g,
-                error p => p.into_inner(),
-            }
+            let guard = shared.queue.lock();
             let st = guard.as_ptr();
             st.receiver_count.* = builtin.mem.checked_add_usize(st.receiver_count.*, 1) match {
                 v? => v,
@@ -985,10 +952,7 @@ where
         self.shared_addr.* = 0;
         let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) };
         do {
-            let guard = shared.queue.lock() match {
-                g! => g,
-                error p => p.into_inner(),
-            };
+            let guard = shared.queue.lock();
             let st = guard.as_ptr();
             let cur_sc = st.sender_count.*;
             if cur_sc > 0 {
@@ -1015,10 +979,7 @@ where
         self.shared_addr.* = 0;
         let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) };
         do {
-            let guard = shared.queue.lock() match {
-                g! => g,
-                error p => p.into_inner(),
-            };
+            let guard = shared.queue.lock();
             let st = guard.as_ptr();
             let cur_rc = st.receiver_count.*;
             if cur_rc > 0 {
@@ -1366,10 +1327,7 @@ where
     let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
     if prev == 1 {
         let owned = unsafe { builtin.mem.raw_read(BroadcastShared<T>, shared_addr) }
-        let st = owned.state.into_inner() match {
-            q! => q,
-            error p => p.into_inner(),
-        }
+        let st = owned.state.into_inner();
         var i: usize = 0;
         while i < st.cap {
             let slot = unsafe {
@@ -1489,10 +1447,7 @@ where
     {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
-        let guard = shared.state.lock() match {
-            g! => g,
-            error p => p.into_inner(),
-        }
+        let guard = shared.state.lock();
         let st = guard.as_ptr();
         let receivers = st.receiver_count.*;
         if receivers == 0 {
@@ -1528,10 +1483,7 @@ where
         if addr != 0 {
             let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
             let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
-            let guard = shared.state.lock() match {
-                g! => g,
-                error p => p.into_inner(),
-            }
+            let guard = shared.state.lock();
             let st = guard.as_ptr();
             st.receiver_count.* = builtin.mem.checked_add_usize(st.receiver_count.*, 1) match {
                 v? => v,
@@ -1557,10 +1509,7 @@ where
     pub fn try_recv(*self) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
-        let guard = shared.state.lock() match {
-            g! => g,
-            error p => p.into_inner(),
-        }
+        let guard = shared.state.lock();
         let st = guard.as_ptr();
         let tail = st.tail_seq.*;
         let cap_u64 = builtin.compiler.try_usize_to_u64(st.cap.*) match {
@@ -1654,10 +1603,7 @@ where
         self.shared_addr.* = 0;
         let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) };
         do {
-            let guard = shared.state.lock() match {
-                g! => g,
-                error p => p.into_inner(),
-            };
+            let guard = shared.state.lock();
             let st = guard.as_ptr();
             let cur_sc = st.sender_count.*;
             if cur_sc > 0 {
@@ -1684,10 +1630,7 @@ where
         self.shared_addr.* = 0;
         let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) };
         do {
-            let guard = shared.state.lock() match {
-                g! => g,
-                error p => p.into_inner(),
-            };
+            let guard = shared.state.lock();
             let st = guard.as_ptr();
             let cur_rc = st.receiver_count.*;
             if cur_rc > 0 {

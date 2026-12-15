@@ -752,3 +752,371 @@ pub fn bad(p: *Ticket) -> Ticket { p match { ref v => v } }
         &["E2301"],
     );
 }
+
+#[test]
+fn issue_0340_wrapper_patterns_validate_the_scrutinee_and_row() {
+    for (name, pat, message) in [
+        ("some", "v?", "optional scrutinee"),
+        ("null", "null", "optional scrutinee"),
+        ("ok", "v!", "error result"),
+        ("err", "error _", "error result"),
+    ] {
+        assert_check_rejects(
+            name,
+            &format!("pub fn bad(x: bool) -> i32 {{ x match {{ {pat} => 1i32, _ => 0i32 }} }}"),
+            &["E2236", message],
+        );
+    }
+    for row in ["FirstErr", "[FirstErr, SecondErr]"] {
+        assert_check_rejects(
+            "wrong_owner",
+            &format!(
+                r#"
+enum FirstErr {{ Bad(i32) }}
+enum SecondErr {{ Bad(i32) }}
+enum OtherErr {{ Bad(i32) }}
+pub fn bad(x: !{row} i32) -> i32 {{
+    x match {{
+        v! => v,
+        error OtherErr.Bad(v) => v,
+        error _ => 0i32,
+    }}
+}}
+"#
+            ),
+            &["E2243", "error row"],
+        );
+    }
+    assert_check_rejects(
+        "foreign_instance",
+        r#"
+enum RouteErr where T: Type { Bad(T) }
+pub fn bad(x: !RouteErr<u8> i32) -> i32 {
+    x match {
+        v! => v,
+        error RouteErr<u32>.Bad(_) => 1i32,
+        error _ => 0i32,
+    }
+}
+"#,
+        &["E2243", "error row"],
+    );
+    assert_check_ok(
+        "matching_owner",
+        r#"
+enum FirstErr { Bad(i32) }
+enum SecondErr { Bad(i32) }
+pub fn good(x: ![FirstErr, SecondErr] i32) -> i32 {
+    x match {
+        v! => v,
+        error SecondErr.Bad(v) => v,
+        error FirstErr.Bad(v) => v,
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn issue_0340_channel_uses_direct_mutex_guard() {
+    let src = r#"
+use std.sync.mpsc;
+pub fn main() -> i32 {
+    let (tx, rx) = mpsc.channel<i32>();
+    tx.send(42i32) match {
+        _! => {},
+        error _ => return 1i32,
+    }
+    rx.recv() match { v! => v, error _ => 2i32 }
+}
+"#;
+    assert_check_ok("channel_direct_guard", src);
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("channel_direct_guard", src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0341_destructuring_requires_matching_shape() {
+    for (name, input, pattern, message) in [
+        ("scalar_tuple", "true", "(a, b)", "tuple pattern requires"),
+        ("scalar_list", "true", "[a, b]", "list pattern requires"),
+        ("empty_list", "1i32", "[]", "list pattern requires"),
+        (
+            "short_tuple",
+            "(1i32, 2i32, 3i32)",
+            "(a, b)",
+            "scrutinee has 3",
+        ),
+        ("long_tuple", "(1i32, 2i32)", "(a, b, c)", "scrutinee has 2"),
+    ] {
+        assert_check_rejects(
+            name,
+            &format!("pub fn bad() -> i32 {{ let {pattern} = {input}; 1i32 }}"),
+            &["E2236", message],
+        );
+    }
+    assert_check_ok(
+        "nested_pair",
+        "pub fn good() -> i32 { let ((a, b), c) = ((1i32, 2i32), 3i32); a + b + c }",
+    );
+}
+
+#[test]
+fn issue_0341_enumerate_destructures_each_element() {
+    let src = r#"
+pub fn main() -> i32 {
+    let pairs = ((10i32, 11i32), (12i32, 9i32));
+    var total = 0i32;
+    inline for (a, b) in pairs'tuple_enumerate {
+        total = total + a + b;
+    }
+    total
+}
+"#;
+    assert_eq!(
+        build_and_run_opt("enumerated_pairs", src, OptimizationLevel::O0),
+        42
+    );
+}
+
+#[test]
+fn issue_0342_explicit_pattern_owners_must_match() {
+    assert_check_rejects(
+        "wrong_struct",
+        r#"
+struct Meters { val: i32 }
+struct Seconds { val: i32 }
+pub fn bad(m: Meters) -> i32 { let Seconds { val } = m; val }
+"#,
+        &["E2202", "Seconds", "Meters"],
+    );
+    assert_check_rejects(
+        "wrong_variant",
+        r#"
+enum Color { red(i32), blue(i32) }
+enum Signal { blue(i32), red(i32) }
+pub fn bad(c: Color) -> i32 { c match { Signal.red(v) => v, _ => 0i32 } }
+"#,
+        &["E2202", "Signal", "Color"],
+    );
+    assert_check_rejects(
+        "wrong_unit",
+        r#"
+enum Color { red, blue }
+enum Signal { blue, red }
+pub fn bad(c: Color) -> i32 { c match { Signal.red => 1i32, _ => 0i32 } }
+"#,
+        &["E2202", "Signal", "Color"],
+    );
+    assert_check_ok(
+        "matching_struct",
+        r#"
+struct Meters { val: i32 }
+typealias Distance = Meters;
+pub fn good(m: Meters) -> i32 { let Distance { val } = m; val }
+"#,
+    );
+}
+
+#[test]
+fn issue_0342_qualified_pattern_owners_preserve_module_identity() {
+    let source = r#"
+mod left {
+    pub struct Point { pub x: i32 }
+    pub enum Color { red(i32), blue }
+}
+mod right {
+    pub struct Point { pub x: i32 }
+    pub enum Color { red(i32), blue }
+}
+pub fn point(p: left.Point) -> i32 { let left.Point { x } = p; x }
+pub fn color(c: left.Color) -> i32 {
+    c match { left.Color.red(x) => x, _ => 0i32 }
+}
+"#;
+    assert_check_ok("qualified_owner", source);
+    assert_check_rejects(
+        "foreign_point",
+        &source.replace("let left.Point", "let right.Point"),
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "foreign_color",
+        &source.replace("left.Color.red", "right.Color.red"),
+        &["E2202"],
+    );
+}
+
+#[test]
+fn issue_0342_applied_owner_checks_type_arguments() {
+    let source = r#"
+struct Value where T: Type { x: T }
+enum Choice where T: Type { one(T), empty }
+pub fn take(v: Value<i32>) -> i32 { let Value<i32> { x } = v; x }
+pub fn pick(c: Choice<i32>) -> i32 {
+    c match { Choice<i32>.one(x) => x, _ => 0i32 }
+}
+"#;
+    assert_check_ok("applied_owner", source);
+    assert_check_rejects(
+        "foreign_value",
+        &source.replace("let Value<i32>", "let Value<u32>"),
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "foreign_choice",
+        &source.replace("Choice<i32>.one", "Choice<u32>.one"),
+        &["E2202"],
+    );
+}
+
+#[test]
+fn tuple_pointer_preserves_inferred_nominal_identity() {
+    let src = r#"
+typealias Pair = Tuple<i32, i32>;
+fn sum(p: *Pair) -> i32 {
+    let ref (x, y) = p;
+    x + y
+}
+fn nested(p: *Tuple<Pair, i32>) -> i32 {
+    let ref ((x, y), z) = p;
+    x + y + z
+}
+pub fn main() -> i32 {
+    var pair = (9i32, 10i32);
+    var outer = ((10i32, 11i32), 2i32);
+    sum(pair.ref) + nested(outer.ref)
+}
+"#;
+    assert_check_ok("tuple_pointer", src);
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("tuple_pointer", src, opt), 42);
+    }
+    for (tag, ty) in [
+        ("signedness", "Tuple<i32, u32>"),
+        ("arity", "Tuple<i32, i32, i32>"),
+        ("optional", "Tuple<i32, ?i32>"),
+    ] {
+        assert_check_rejects(
+            tag,
+            &format!(
+                r#"
+fn consume(p: *{ty}) -> i32 {{ 0i32 }}
+pub fn main() -> i32 {{
+    var pair = (9i32, 10i32);
+    consume(pair.ref)
+}}
+"#
+            ),
+            &["E2202"],
+        );
+    }
+}
+
+#[test]
+fn inferred_tuple_keeps_linear_field_obligations() {
+    let src = r#"
+struct Token { id: i32 }
+impl Linear for Token {}
+pub fn main() -> i32 {
+    let pair = (Token { id: 40i32 }, 2i32);
+    let (Token { id }, n) = pair;
+    id + n
+}
+"#;
+    assert_check_ok("consume_tuple_fields", src);
+    assert_check_rejects(
+        "discard_tuple_field",
+        &src.replace("(Token { id }, n)", "(_, n)")
+            .replace("id + n", "n"),
+        &["E7409"],
+    );
+}
+
+#[test]
+fn issue_0348_packed_conversions_respect_resource_contracts() {
+    for (name, protocol) in [
+        ("linear", "impl Linear for Packet {}"),
+        ("drop", "impl Drop for Packet { fn drop(*self) {} }"),
+    ] {
+        for (direction, conversion) in [
+            ("encode", "pub fn encode(x: Packet) -> u8 { x.as(u8) }"),
+            (
+                "decode",
+                "pub fn decode(x: BitVec<8>) -> Packet { x.as(Packet) }",
+            ),
+            (
+                "optional",
+                "pub fn decode(x: ?u8) -> ?Packet { x.as(?Packet) }",
+            ),
+        ] {
+            let src = format!(
+                "^attrs.packed.bit struct Packet {{ value: u8 }}\n{protocol}\n{conversion}"
+            );
+            assert_check_rejects(
+                &format!("{name}_{direction}"),
+                &src,
+                &["E2269", "packed bit conversion"],
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_0348_packed_conversions_respect_nested_field_access() {
+    let defs = r#"
+mod wire {
+    ^attrs.packed.bit
+    pub struct Byte { private value: u8, }
+    pub fn decode(x: u8) -> Byte { x.as(Byte) }
+    pub fn encode(x: Byte) -> u8 { x.as(u8) }
+}
+^attrs.packed.bit
+struct Packet { byte: wire.Byte, }
+"#;
+    for (name, conversion) in [
+        (
+            "private_decode",
+            "pub fn f(x: u8) -> wire.Byte { x.as(wire.Byte) }",
+        ),
+        (
+            "private_encode",
+            "pub fn f(x: wire.Byte) -> u8 { x.as(u8) }",
+        ),
+        (
+            "private_bits",
+            "pub fn f(x: wire.Byte) -> BitVec<8> { x'bitvec }",
+        ),
+        (
+            "nested_decode",
+            "pub fn f(x: u8) -> Packet { x.as(Packet) }",
+        ),
+    ] {
+        assert_check_rejects(name, &format!("{defs}\n{conversion}"), &["E2271", "value"]);
+    }
+    let src = format!("{defs}\npub fn main() -> i32 {{ wire.encode(wire.decode(42u8)).as(i32) }}");
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("packed_owner", &src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0348_packed_resource_checks_use_the_selected_instance() {
+    let defs = r#"
+struct Managed {}
+struct Plain {}
+^attrs.packed.bit
+struct Packet where Marker { value: u8, }
+impl Drop for Packet<Managed> { fn drop(*self) {} }
+"#;
+    assert_check_rejects(
+        "managed_packet",
+        &format!("{defs} pub fn f(x: Packet<Managed>) -> u8 {{ x.as(u8) }}"),
+        &["E2269"],
+    );
+    assert_check_ok(
+        "plain_packet",
+        &format!("{defs} pub fn f(x: u8) -> u8 {{ let p = x.as(Packet<Plain>); p'bitvec.as(u8) }}"),
+    );
+}

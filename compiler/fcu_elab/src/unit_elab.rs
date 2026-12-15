@@ -63,6 +63,8 @@ pub struct EffectFrame {
 #[derive(Clone, Debug)]
 pub struct CaptureFrame {
     pub outer_local_cutoff: usize,
+    /// Positional parameters belong only to the innermost tactic lambda.
+    pub tactic_params: Vec<LocalIdx>,
     pub captured_locals: Vec<(LocalIdx, LocalIdx, TypeRef)>,
     /// Explicit returns belonging to this result inference boundary.
     pub pending_returns: Vec<(body_ir::ExprId, SourceSpan)>,
@@ -240,6 +242,8 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub active_call_context: Option<CallArgDiagContext>,
     /// First committed error recorded during multi-error recovery inside this unit body.
     pub had_body_error: Option<DiagId>,
+    /// Omitted fields currently being expanded, keyed by nominal instance.
+    pub active_field_defaults: Vec<(DeclId, usize, smallvec::SmallVec<[TermId; 4]>)>,
     pub expr_depth: u32,
     pub active_template_body: Option<ActiveTemplateBody>,
     pub modal: UnitModalFlags,
@@ -321,6 +325,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             exited_refinements: Vec::new(),
             active_call_context: None,
             had_body_error: None,
+            active_field_defaults: Vec::new(),
             expr_depth: 0,
             active_template_body: None,
             modal,

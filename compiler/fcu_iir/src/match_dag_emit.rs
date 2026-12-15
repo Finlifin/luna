@@ -789,15 +789,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             };
                             if eff_enum_ty == TermId::SYMBOL {
                                 let cases = kind.enum_cases()?;
-                                let mut seen_hashes = FxHashSet::default();
+                                let mut seen_names = FxHashSet::default();
                                 for (tag, target) in cases {
                                     let body_ir::CompactVariantTag::Named(sym) = tag else {
                                         return None;
                                     };
-                                    let h = crate::llvm_emit::fnv1a_sym_hash(
-                                        self.fcu.pool.sym_str(sym),
-                                    );
-                                    if !seen_hashes.insert(h) {
+                                    if !seen_names.insert(sym) {
                                         return None;
                                     }
                                     stack.push((target, err_env.clone(), effective_bound.clone()));
@@ -1956,20 +1953,60 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
                 let def_bb = resolve_default(default);
                 if sw_ty == TermId::SYMBOL {
-                    let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-                    let raw_enum_cases = kind.enum_cases().ok_or_else(|| {
+                    let text_ty = self.lower_type(TermId::SYMBOL);
+                    let cases = kind.enum_cases().ok_or_else(|| {
                         EmitError::MalformedUnit("DAG Symbol switch missing enum cases".into())
                     })?;
-                    let sw_cases: Vec<(LlvmValId, LlvmBlockId)> = raw_enum_cases
-                        .filter_map(|(tag, tgt)| {
-                            let body_ir::CompactVariantTag::Named(sym) = tag else {
-                                return None;
-                            };
-                            let h = crate::llvm_emit::fnv1a_sym_hash(self.fcu.pool.sym_str(sym));
-                            Some((self.sink.const_int(i64_ty, h, false), node_bbs[&tgt]))
+                    // Dispatch on byte length, then distinguish equal-length names
+                    // by content. No hash or global address defines Symbol identity.
+                    let mut groups = std::collections::BTreeMap::new();
+                    for (tag, tgt) in cases {
+                        let CompactVariantTag::Named(sym) = tag else {
+                            return Err(EmitError::MalformedUnit(
+                                "expected named Symbol case".into(),
+                            ));
+                        };
+                        let len = self.fcu.pool.sym_str(sym).len();
+                        groups
+                            .entry(len)
+                            .or_insert_with(Vec::new)
+                            .push((sym, node_bbs[&tgt]));
+                    }
+                    let len_ty = self
+                        .sink
+                        .define_type(LlvmTypeDesc::Int(self.fcu.target_pointer_bits));
+                    let len = self.sink.build_extract_value(sw_val, 1, "symbol_len");
+                    let branches: Vec<_> = groups
+                        .keys()
+                        .map(|&n| {
+                            let label = self.fresh_label("symbol_group");
+                            (
+                                self.sink.const_int(len_ty, n as u64, false),
+                                self.sink.append_block(ctx.func, &label),
+                            )
                         })
                         .collect();
-                    self.sink.build_switch(sw_val, def_bb, &sw_cases);
+                    self.sink.build_switch(len, def_bb, &branches);
+                    for ((n, group), (_, mut block)) in groups.into_iter().zip(branches) {
+                        let mut entries = group.into_iter().peekable();
+                        while let Some((sym, target)) = entries.next() {
+                            self.sink.position_at_end(block);
+                            ctx.current_bb = block;
+                            if n == 0 {
+                                self.sink.build_br(target);
+                                break;
+                            }
+                            let literal = self.emit_text_literal(sym, text_ty);
+                            let eq = self.sink.build_str_eq(sw_val, literal, "symbol_eq");
+                            block = if entries.peek().is_some() {
+                                let label = self.fresh_label("symbol_next");
+                                self.sink.append_block(ctx.func, &label)
+                            } else {
+                                def_bb
+                            };
+                            self.sink.build_cond_br(eq, target, block);
+                        }
+                    }
                     return Ok(());
                 }
                 let TermData::Nominal { decl, args } = self.fcu.pool.view(sw_ty) else {

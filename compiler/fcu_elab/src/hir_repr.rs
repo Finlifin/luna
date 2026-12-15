@@ -901,6 +901,7 @@ pub enum OwnedExprKind {
     TakeTupleEnumerate(OwnedExprId),
     TakeTupleIndexed(OwnedExprId),
     Defer(OwnedExprId),
+    TacticParameter(u32),
     PostLambdaBody(OwnedBodyId),
     MultiDeref(OwnedExprId),
     DstDeref(OwnedExprId),
@@ -1989,6 +1990,9 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 OwnedExprKind::TakeTupleIndexed(self.lower_expr(e))
             }
             hir::ExprKind::Defer(e) => OwnedExprKind::Defer(self.lower_expr(e)),
+            hir::ExprKind::TacticParameter(index) => {
+                OwnedExprKind::TacticParameter(u32::try_from(*index).unwrap_or(u32::MAX))
+            }
             hir::ExprKind::PostLambdaBody(bid) => {
                 OwnedExprKind::PostLambdaBody(self.lower_body(*bid))
             }
@@ -2757,6 +2761,16 @@ fn hash_expr(h: &mut Sha256, file: &OwnedFileHir, id: OwnedExprId) -> u32 {
         OwnedExprKind::TyAny => h.update(&[33]),
         OwnedExprKind::TyType => h.update(&[34]),
         OwnedExprKind::TySelf => h.update(&[35]),
+        OwnedExprKind::TacticParameter(index) => {
+            h.update(&[37]);
+            h.update(&index.to_le_bytes());
+        }
+        OwnedExprKind::PostLambdaBody(body) => {
+            h.update(&[38]);
+            if !body.is_none() {
+                w += hash_body(h, file, *body);
+            }
+        }
         _ => h.update(&[36]),
     }
     w
@@ -4812,6 +4826,10 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.u8(91);
             e.u32(x.0);
         }
+        OwnedExprKind::TacticParameter(index) => {
+            e.u8(102);
+            e.u32(*index);
+        }
         OwnedExprKind::PostLambdaBody(b) => {
             e.u8(92);
             e.u32(b.0);
@@ -4895,6 +4913,7 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         }
         12 => OwnedExprKind::SelfValue,
         13 => OwnedExprKind::Projection(OwnedExprId(d.u32()?), d.str()?),
+        102 => OwnedExprKind::TacticParameter(d.u32()?),
         101 => OwnedExprKind::ExtendedApplication(OwnedExprId(d.u32()?), dec_args(d)?),
         14 => OwnedExprKind::Application(OwnedExprId(d.u32()?), dec_args(d)?),
         15 => OwnedExprKind::NFApplication(OwnedExprId(d.u32()?), dec_args(d)?),

@@ -555,6 +555,113 @@ pub(crate) fn ref_pattern_pointee(
     Ok(pointee)
 }
 
+/// Check an explicit nominal owner before resolving a field or variant by
+/// name. Unqualified variant symbols and structural views use the input type.
+fn check_pattern_owner(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: OwnedPatId,
+    input: TypeRef,
+) -> ElabResult<()> {
+    let pat = file.pat(pat_id);
+    let head = match &pat.kind {
+        OwnedPatternKind::Struct { head, .. }
+        | OwnedPatternKind::AppTuple(head, _)
+        | OwnedPatternKind::AppStruct(head, _) => *head,
+        OwnedPatternKind::Projection(..) => pat_id,
+        OwnedPatternKind::Const(e)
+            if matches!(
+                &file.expr(*e).kind,
+                OwnedExprKind::Projection(..) | OwnedExprKind::Path { .. }
+            ) =>
+        {
+            pat_id
+        }
+        _ => return Ok(()),
+    };
+    if head.is_none()
+        || matches!(file.pat(head).kind, OwnedPatternKind::Wild)
+        || extract_symbol_pat_head(file, head).is_some()
+    {
+        return Ok(());
+    }
+    let Some((decl, args, _)) = unwrap_enum_scrutinee(elab.pool(), input.core) else {
+        return Ok(());
+    };
+    let actual = elab.pool().intern_term(
+        elab.tid(),
+        &semantic_pool::TermKey::Nominal { decl, args: &args },
+    );
+    let is_enum = elab
+        .pt
+        .fcu
+        .decls
+        .meta(decl)
+        .is_some_and(|m| matches!(m.kind, DeclKind::Enum | DeclKind::SyntheticEnum));
+    let owner = if is_enum {
+        crate::exprs::resolve_variant_owner_type(exec, elab, file, head, &[actual])?
+    } else if matches!(pat.kind, OwnedPatternKind::Struct { .. }) {
+        if let Some(applied) = crate::exprs::eval_pattern_head_type(exec, elab, file, head) {
+            Some(applied)
+        } else {
+            let resolved = match &file.pat(head).kind {
+                OwnedPatternKind::Binding { name, .. } => {
+                    let sym = elab.intern_sym(name);
+                    crate::sigs::lookup_module_or_prelude_export(
+                        elab.pt,
+                        file.module,
+                        file.pkg,
+                        sym,
+                    )
+                }
+                OwnedPatternKind::Const(e) => crate::sigs::resolve_expr_to_decl(elab.pt, file, *e),
+                _ => None,
+            };
+            match resolved {
+                Some(d) if d == decl => Some(actual),
+                Some(d)
+                    if elab
+                        .pt
+                        .fcu
+                        .decls
+                        .meta(d)
+                        .is_some_and(|m| m.kind == DeclKind::TypeAlias) =>
+                {
+                    let scope = crate::exprs::current_type_scope(elab);
+                    Some(crate::sigs::resolve_decl_as_type_in_scope(
+                        exec,
+                        elab.pt,
+                        d,
+                        &[],
+                        scope.self_ty,
+                    )?)
+                }
+                Some(d) => Some(elab.pool().intern_term(
+                    elab.tid(),
+                    &semantic_pool::TermKey::Nominal { decl: d, args: &[] },
+                )),
+                None => None,
+            }
+        }
+    } else {
+        return Ok(());
+    };
+    if let Some(owner) = owner
+        && owner != actual
+    {
+        let found = elab.format_type_ref(TypeRef::from_closed(owner));
+        let expected = elab.format_type_ref(TypeRef::new(actual, input.env));
+        let diag = elab.emit_error(
+            file.pat(head).span,
+            Some(2202),
+            format!("pattern owner `{found}` does not match scrutinee type `{expected}`"),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok(())
+}
+
 /// Elaborate a single pattern against `scrutinee_ty`, binding pattern variables in `elab.locals`.
 pub fn elaborate_pattern(
     exec: &FcuElabExecutor,
@@ -571,6 +678,7 @@ pub fn elaborate_pattern(
     let pat = file.pat(pat_id);
     let span = UnitElab::to_range(pat.span);
 
+    check_pattern_owner(exec, elab, file, pat_id, scrutinee_ty)?;
     match &pat.kind {
         OwnedPatternKind::Wild => Ok(ElabPattern::exact(
             elab.body.pat_wild(span),
@@ -599,46 +707,56 @@ pub fn elaborate_pattern(
                 structural_exact: !*by_ref && inner.structural_exact,
             })
         }
-        OwnedPatternKind::OptionNull => Ok(ElabPattern {
-            pat_id: elab.body.pat_optional_absent(span),
-            pa_pat: PaPattern::OptionalNull,
-            structural_exact: matches!(elab.pool().view(scrutinee_ty.core), TermData::Optional(_)),
-        }),
-        OwnedPatternKind::OptionSome(inner_id) => {
-            let is_direct_opt =
-                matches!(elab.pool().view(scrutinee_ty.core), TermData::Optional(_));
-            let inner_ty = match elab.pool().view(scrutinee_ty.core) {
-                TermData::Optional(inner) => TypeRef::new(inner, scrutinee_ty.env),
-                TermData::Pointer(pointee) => match elab.pool().view(pointee) {
-                    TermData::Optional(inner) => TypeRef::new(
-                        elab.pool()
-                            .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(inner)),
-                        scrutinee_ty.env,
-                    ),
-                    _ => scrutinee_ty,
-                },
-                _ => scrutinee_ty,
+        OwnedPatternKind::OptionNull | OwnedPatternKind::OptionSome(_) => {
+            let (core, indirect) = match elab.pool().view(scrutinee_ty.core) {
+                TermData::Pointer(inner) => (inner, true),
+                _ => (scrutinee_ty.core, false),
             };
+            let TermData::Optional(payload) = elab.pool().view(core) else {
+                let diag = elab.emit_error(
+                    pat.span,
+                    Some(2236),
+                    "optional pattern requires an optional scrutinee",
+                );
+                return Err(ElabError::Failed(diag));
+            };
+            let OwnedPatternKind::OptionSome(inner_id) = &pat.kind else {
+                return Ok(ElabPattern {
+                    pat_id: elab.body.pat_optional_absent(span),
+                    pa_pat: PaPattern::OptionalNull,
+                    structural_exact: !indirect,
+                });
+            };
+            let inner_core = if indirect {
+                elab.pool()
+                    .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(payload))
+            } else {
+                payload
+            };
+            let inner_ty = TypeRef::new(inner_core, scrutinee_ty.env);
             let inner = with_place_step(elab, PaPlaceStep::OptionalInner, |elab| {
                 elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)
             })?;
             Ok(ElabPattern {
                 pat_id: elab.body.pat_optional_present(inner.pat_id, span),
                 pa_pat: PaPattern::OptionalPresent(Box::new(inner.pa_pat)),
-                structural_exact: is_direct_opt && inner.structural_exact,
+                structural_exact: !indirect && inner.structural_exact,
             })
         }
         OwnedPatternKind::ErrorOk(inner_id) => {
-            let is_direct_err = matches!(
-                elab.pool().view(scrutinee_ty.core),
-                TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
-            );
             let ok_ty = match elab.pool().view(scrutinee_ty.core) {
                 TermData::ErrorResult { result, .. }
                 | TermData::DeferredErrorResult { result, .. } => {
                     TypeRef::new(result, scrutinee_ty.env)
                 }
-                _ => scrutinee_ty,
+                _ => {
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2236),
+                        "success pattern requires an error result",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
             };
             let inner = with_place_step(elab, PaPlaceStep::ErrorOkInner, |elab| {
                 elaborate_pattern(exec, elab, file, *inner_id, ok_ty, mutable)
@@ -648,7 +766,7 @@ pub fn elaborate_pattern(
                     .body
                     .pat_error_result(OptTermId::NONE, inner.pat_id, span),
                 pa_pat: PaPattern::ErrorOk(Box::new(inner.pa_pat)),
-                structural_exact: is_direct_err && inner.structural_exact,
+                structural_exact: inner.structural_exact,
             })
         }
         OwnedPatternKind::ErrorErr(inner_id) => {
@@ -658,128 +776,30 @@ pub fn elaborate_pattern(
             );
             let err_list: SmallVec<[TermId; 4]> = match elab.pool().view(scrutinee_ty.core) {
                 TermData::ErrorResult { errors, .. } => errors.into_iter().collect(),
-                _ => SmallVec::new(),
+                TermData::DeferredErrorResult { .. } if is_catch_all_err => SmallVec::new(),
+                _ => {
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2236),
+                        "error pattern requires an error result with a matching error row",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
             };
-            // For a specific error pattern (`error InnerErr.Bad`) against a multi-error row,
-            // match the variant/constructor's owner type against `err_list` instead of blindly
-            // picking `errors[0]`.
-            let matched_err = if !is_catch_all_err && err_list.len() > 1 {
-                fn extract_err_owner_expr<'f>(
-                    fcu: &fcu::Fcu,
-                    file: &'f OwnedFileHir,
-                    expr_id: crate::hir_repr::OwnedExprId,
-                ) -> (Option<DeclId>, Option<&'f str>) {
-                    match &file.expr(expr_id).kind {
-                        OwnedExprKind::NFApplication(head, _) => {
-                            extract_err_owner_expr(fcu, file, *head)
-                        }
-                        OwnedExprKind::ResolvedDef { def_id, .. } => {
-                            if let Some(d) = file.resolve_def(def_id.0, def_id.1) {
-                                let owner = fcu
-                                    .decls
-                                    .meta(d)
-                                    .and_then(|m| {
-                                        if matches!(
-                                            m.kind,
-                                            DeclKind::Enum
-                                                | DeclKind::SyntheticEnum
-                                                | DeclKind::Struct
-                                                | DeclKind::SyntheticStruct
-                                        ) {
-                                            Some(d)
-                                        } else {
-                                            m.parent.get()
-                                        }
-                                    })
-                                    .or(Some(d));
-                                (owner, None)
-                            } else {
-                                (None, None)
-                            }
-                        }
-                        OwnedExprKind::Path { segments, res } => {
-                            if let Some(def_id) = res {
-                                if let Some(d) = file.resolve_def(def_id.0, def_id.1) {
-                                    let owner = fcu
-                                        .decls
-                                        .meta(d)
-                                        .and_then(|m| {
-                                            if matches!(
-                                                m.kind,
-                                                DeclKind::Enum
-                                                    | DeclKind::SyntheticEnum
-                                                    | DeclKind::Struct
-                                                    | DeclKind::SyntheticStruct
-                                            ) {
-                                                Some(d)
-                                            } else {
-                                                m.parent.get()
-                                            }
-                                        })
-                                        .or(Some(d));
-                                    return (owner, None);
-                                }
-                            }
-                            if segments.len() >= 2 {
-                                (None, Some(segments[segments.len() - 2].name.as_str()))
-                            } else {
-                                (None, segments.last().map(|s| s.name.as_str()))
-                            }
-                        }
-                        OwnedExprKind::Projection(base, _) => {
-                            extract_err_owner_expr(fcu, file, *base)
-                        }
-                        OwnedExprKind::UnresolvedIdent(name) => (None, Some(name.as_str())),
-                        _ => (None, None),
-                    }
+            // A qualified constructor must belong to the row even for a single error.
+            let matched_err = if !is_catch_all_err {
+                let selected = crate::exprs::resolve_variant_owner_type(
+                    exec, elab, file, *inner_id, &err_list,
+                )?;
+                if !selected.is_some_and(|ty| err_list.contains(&ty)) {
+                    let diag = elab.emit_error(
+                        file.pat(*inner_id).span,
+                        Some(2243),
+                        "error pattern must identify a member of the error row",
+                    );
+                    return Err(ElabError::Failed(diag));
                 }
-                fn extract_err_owner<'f>(
-                    fcu: &fcu::Fcu,
-                    file: &'f OwnedFileHir,
-                    pat_id: OwnedPatId,
-                ) -> (Option<DeclId>, Option<&'f str>) {
-                    match &file.pat(pat_id).kind {
-                        OwnedPatternKind::Projection(base, _) => {
-                            extract_err_owner(fcu, file, *base)
-                        }
-                        OwnedPatternKind::AppTuple(head, _)
-                        | OwnedPatternKind::AppStruct(head, _)
-                        | OwnedPatternKind::Struct { head, .. } => {
-                            extract_err_owner(fcu, file, *head)
-                        }
-                        OwnedPatternKind::NormalForm { head, .. } => {
-                            extract_err_owner_expr(fcu, file, *head)
-                        }
-                        OwnedPatternKind::Binding { name, .. } => (None, Some(name.as_str())),
-                        OwnedPatternKind::Const(expr_id) | OwnedPatternKind::Comptime(expr_id) => {
-                            extract_err_owner_expr(fcu, file, *expr_id)
-                        }
-                        _ => (None, None),
-                    }
-                }
-                let (owner_decl, pat_head_name) = extract_err_owner(elab.pt.fcu, file, *inner_id);
-                owner_decl
-                    .and_then(|od| {
-                        err_list.iter().copied().find(|&et| {
-                            matches!(elab.pool().view(et), TermData::Nominal { decl, .. } if decl == od)
-                        })
-                    })
-                    .or_else(|| {
-                        pat_head_name.and_then(|head| {
-                            err_list.iter().copied().find(|&et| {
-                                if let TermData::Nominal { decl, .. } = elab.pool().view(et) {
-                                    elab.pt
-                                        .fcu
-                                        .decls
-                                        .meta(decl)
-                                        .is_some_and(|m| elab.pool().sym_str(m.name) == head)
-                                } else {
-                                    false
-                                }
-                            })
-                        })
-                    })
-                    .or_else(|| err_list.first().copied())
+                selected
             } else {
                 err_list.first().copied()
             };
@@ -841,6 +861,21 @@ pub fn elaborate_pattern(
                         },
                     ));
                 }
+            }
+            // Reuse expression literal inference (including signs, numeric
+            // widths and suffix protocols) before encoding the pattern.
+            // A match observes its input and cannot lift a payload into a
+            // wrapper. Dot names first need enum and view resolution below.
+            match &file.expr(*expr_id).kind {
+                OwnedExprKind::Lit(OwnedLit::Symbol(_)) => {}
+                OwnedExprKind::Lit(_)
+                | OwnedExprKind::LiteralConversion { .. }
+                | OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, _) => {
+                    let (_, literal_ty) =
+                        elaborate_expr(exec, elab, file, *expr_id, Some(scrutinee_ty))?;
+                    crate::exprs::unify_binding_type(elab, literal_ty, scrutinee_ty, pat.span)?;
+                }
+                _ => {}
             }
             let (effective_expr, pat_float_suffix_ty) = match &file.expr(*expr_id).kind {
                 OwnedExprKind::LiteralConversion { literal, suffix } => {
@@ -1166,6 +1201,12 @@ pub fn elaborate_pattern(
                             ));
                         }
                     } else {
+                        crate::exprs::unify_binding_type(
+                            elab,
+                            TypeRef::from_closed(TermId::SYMBOL),
+                            scrutinee_ty,
+                            pat.span,
+                        )?;
                         let sym = elab.intern_sym(s);
                         let term = elab
                             .pool()
@@ -1341,7 +1382,7 @@ pub fn elaborate_pattern(
                     TermData::NormalForm { head, .. }
                         if elab.pt.fcu.protocols.tuple_nf_decl == Some(head)
                 );
-            if !is_native_tuple && scrutinee_ty.core != TermId::ANY_TYPE {
+            if !is_native_tuple && scrutinee_ty.core != TermId::VOID {
                 if let Some(tpv_res) = try_elaborate_tuple_pattern_view(
                     exec,
                     elab,
@@ -1355,24 +1396,36 @@ pub fn elaborate_pattern(
                 )? {
                     return Ok(tpv_res);
                 }
+                let diag = elab.emit_error(
+                    pat.span,
+                    Some(2236),
+                    "tuple pattern requires a tuple or a TuplePatternView implementation",
+                );
+                return Err(ElabError::Failed(diag));
             }
             let elem_tys = extract_tuple_elem_tys(elab.pool(), scrutinee_ty.core);
+            if elem_tys.len() != elems.len() {
+                let diag = elab.emit_error(
+                    pat.span,
+                    Some(2236),
+                    format!(
+                        "tuple pattern has {} elements, but the scrutinee has {}",
+                        elems.len(),
+                        elem_tys.len()
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let mut body_pats = SmallVec::<[PatId; 8]>::with_capacity(elems.len());
             let mut pa_pats = Vec::with_capacity(elems.len());
-            let mut all_exact = elem_tys.len() == elems.len();
-            for (i, &ep) in elems.iter().enumerate() {
-                let ety = elem_tys
-                    .get(i)
-                    .copied()
-                    .map(|c| {
-                        crate::exprs::compact_projected_type_ref(
-                            elab.pool(),
-                            elab.tid(),
-                            c,
-                            scrutinee_ty.env,
-                        )
-                    })
-                    .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+            let mut all_exact = true;
+            for (i, (&ep, &core)) in elems.iter().zip(&elem_tys).enumerate() {
+                let ety = crate::exprs::compact_projected_type_ref(
+                    elab.pool(),
+                    elab.tid(),
+                    core,
+                    scrutinee_ty.env,
+                );
                 let el = with_place_step(elab, PaPlaceStep::TupleField(i), |elab| {
                     elaborate_pattern(exec, elab, file, ep, ety, mutable)
                 })?;
@@ -2157,34 +2210,12 @@ pub fn elaborate_pattern(
             )? {
                 return Ok(res);
             }
-            let mut body_elems = SmallVec::<[PatId; 4]>::with_capacity(elems.len());
-            let mut pa_elems = Vec::with_capacity(elems.len());
-            for &ep in elems {
-                let el = elaborate_pattern(
-                    exec,
-                    elab,
-                    file,
-                    ep,
-                    TypeRef::from_closed(TermId::ANY_TYPE),
-                    mutable,
-                )?;
-                body_elems.push(el.pat_id);
-                pa_elems.push(el.pa_pat);
-            }
-            let pa_rest = match rest {
-                Some(rp) => {
-                    let el = elaborate_pattern(exec, elab, file, *rp, scrutinee_ty, mutable)?;
-                    Some(Box::new(el.pa_pat))
-                }
-                None => None,
-            };
-            Ok(ElabPattern::approx(
-                elab.body.pat_tuple(&body_elems, span),
-                PaPattern::List {
-                    prefix: pa_elems,
-                    rest: pa_rest,
-                },
-            ))
+            let diag = elab.emit_error(
+                pat.span,
+                Some(2236),
+                "list pattern requires a list pattern view",
+            );
+            Err(ElabError::Failed(diag))
         }
         OwnedPatternKind::Concat(lhs_id, rhs_id) => elaborate_concat_pattern_view(
             exec,
@@ -2250,118 +2281,17 @@ pub fn elaborate_pattern(
                     return Ok(res);
                 }
             }
-            if is_float_scrut {
-                // Per `docs/control-flow/pattern-matching/index.md:83-96` (Issue 0119):
-                // Float range patterns (`f16`/`bf16`/`f32`/`f64`) use ordered comparisons
-                // (`lower <= value` and `value < upper` / `value <= upper`) so `NaN` NEVER
-                // matches any range, and range arms alone NEVER cover `NaN`.
-                let parse_float_term = |elab: &mut UnitElab<'_, '_, '_>,
-                                        opt_e: Option<crate::hir_repr::OwnedExprId>|
-                 -> Option<TermId> {
-                    let eid = opt_e?;
-                    let eff = match &file.expr(eid).kind {
-                        OwnedExprKind::LiteralConversion { literal, .. } => *literal,
-                        _ => eid,
-                    };
-                    match &file.expr(eff).kind {
-                        OwnedExprKind::Lit(OwnedLit::Float(s)) => {
-                            let (digits, _) = crate::exprs::split_float_suffix(s);
-                            crate::exprs::intern_float_term_for_ty(
-                                elab.pool(),
-                                elab.tid(),
-                                digits,
-                                false,
-                                scrutinee_ty.core,
-                            )
-                        }
-                        OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
-                            crate::exprs::intern_float_term_for_ty(
-                                elab.pool(),
-                                elab.tid(),
-                                s,
-                                false,
-                                scrutinee_ty.core,
-                            )
-                        }
-                        OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => {
-                            let inner_eff = match &file.expr(*inner).kind {
-                                OwnedExprKind::LiteralConversion { literal, .. } => *literal,
-                                _ => *inner,
-                            };
-                            match &file.expr(inner_eff).kind {
-                                OwnedExprKind::Lit(OwnedLit::Float(s)) => {
-                                    let (digits, _) = crate::exprs::split_float_suffix(s);
-                                    crate::exprs::intern_float_term_for_ty(
-                                        elab.pool(),
-                                        elab.tid(),
-                                        digits,
-                                        true,
-                                        scrutinee_ty.core,
-                                    )
-                                }
-                                OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
-                                    crate::exprs::intern_float_term_for_ty(
-                                        elab.pool(),
-                                        elab.tid(),
-                                        s,
-                                        true,
-                                        scrutinee_ty.core,
-                                    )
-                                }
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    }
+            // Check both endpoints before coverage analysis. Keep the typed
+            // expressions for execution so signed minima, literal suffixes
+            // and computed bounds follow the ordinary conversion rules.
+            let pat_ir = if is_builtin_scalar_range && (start.is_some() || end.is_some()) {
+                let mut bound = |id| -> ElabResult<body_ir::ExprId> {
+                    let (expr, ty) = elaborate_expr(exec, elab, file, id, Some(scrutinee_ty))?;
+                    crate::exprs::unify_expected(elab, ty, scrutinee_ty, file.expr(id).span)?;
+                    Ok(expr)
                 };
-                let lo_val = parse_float_term(elab, *start);
-                let hi_val = parse_float_term(elab, *end);
-                let lo_expr = match (*start, lo_val) {
-                    (Some(_), Some(term)) => {
-                        Some(elab.body.emit_lit_term(term, scrutinee_ty, span))
-                    }
-                    (Some(eid), None) => {
-                        let (e, ety) = crate::exprs::elaborate_expr(
-                            exec,
-                            elab,
-                            file,
-                            eid,
-                            Some(scrutinee_ty),
-                        )?;
-                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
-                            elab,
-                            e,
-                            ety,
-                            Some(scrutinee_ty),
-                            span,
-                        );
-                        Some(ce)
-                    }
-                    (None, _) => None,
-                };
-                let hi_expr = match (*end, hi_val) {
-                    (Some(_), Some(term)) => {
-                        Some(elab.body.emit_lit_term(term, scrutinee_ty, span))
-                    }
-                    (Some(eid), None) => {
-                        let (e, ety) = crate::exprs::elaborate_expr(
-                            exec,
-                            elab,
-                            file,
-                            eid,
-                            Some(scrutinee_ty),
-                        )?;
-                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
-                            elab,
-                            e,
-                            ety,
-                            Some(scrutinee_ty),
-                            span,
-                        );
-                        Some(ce)
-                    }
-                    (None, _) => None,
-                };
+                let lo_expr = start.map(&mut bound).transpose()?;
+                let hi_expr = end.map(bound).transpose()?;
                 let tmp_loc = elab.alloc_local(
                     scrutinee_ty,
                     LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
@@ -2399,13 +2329,84 @@ pub fn elaborate_pattern(
                 }
                 let wild = elab.body.pat_wild(span);
                 let bind = elab.body.pat_binding(tmp_loc, wild, span);
-                let pat_ir = if let Some(cond) = cond_opt {
+                if let Some(cond) = cond_opt {
                     elab.body.pat_guard(bind, cond, span)
                 } else {
-                    // Unbounded `..` on float still excludes nothing (no endpoints written),
-                    // matching `..` wildcard semantics.
                     bind
+                }
+            } else if start.is_none() && end.is_none() {
+                elab.body.pat_wild(span)
+            } else {
+                // Never silently degrade an unsupported range pattern to `PatView::Wild`
+                // (Issue 0119): if the scrutinee is neither a built-in scalar range type
+                // nor implements `RangePatternView`, reject it cleanly.
+                if !elab.undo.in_speculative_probe()
+                    && scrutinee_ty.core != TermId::ANY_TYPE
+                    && !fcu_tyres::contains_symbolic_param(elab.pool(), scrutinee_ty.core)
+                {
+                    let got_s = elab.format_type_ref(scrutinee_ty);
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2237),
+                        format!(
+                            "range pattern is not supported for type `{got_s}` (must be a numeric/char primitive or implement `RangePatternView`)"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                elab.body.pat_wild(span)
+            };
+            // Only built-in numeric suffixes preserve the literal magnitude.
+            // A user-defined conversion is a computed bound for coverage.
+            let literal_bound = |id: Option<crate::hir_repr::OwnedExprId>| {
+                let id = id?;
+                let (negative, inner) = match file.expr(id).kind {
+                    OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => (true, inner),
+                    _ => (false, id),
                 };
+                let raw = match &file.expr(inner).kind {
+                    OwnedExprKind::LiteralConversion { literal, suffix } => {
+                        let prim = crate::ingest::builtin_name_to_primitive(suffix)?;
+                        if !matches!(
+                            prim,
+                            Primitive::F16
+                                | Primitive::Bf16
+                                | Primitive::F32
+                                | Primitive::F64
+                                | Primitive::Usize
+                                | Primitive::Isize
+                        ) && prim.fixed_integer_layout().is_none()
+                        {
+                            return None;
+                        }
+                        *literal
+                    }
+                    _ => inner,
+                };
+                match &file.expr(raw).kind {
+                    OwnedExprKind::Lit(lit) => Some((negative, lit)),
+                    _ => None,
+                }
+            };
+            if is_float_scrut {
+                // Ordered comparisons leave NaN uncovered.
+                let parse_float_term = |elab: &mut UnitElab<'_, '_, '_>, id| {
+                    let (negative, lit) = literal_bound(id)?;
+                    let digits = match lit {
+                        OwnedLit::Float(s) => crate::exprs::split_float_suffix(s).0,
+                        OwnedLit::Integer(s) => s.as_str(),
+                        _ => return None,
+                    };
+                    crate::exprs::intern_float_term_for_ty(
+                        elab.pool(),
+                        elab.tid(),
+                        digits,
+                        negative,
+                        scrutinee_ty.core,
+                    )
+                };
+                let lo_val = parse_float_term(elab, *start);
+                let hi_val = parse_float_term(elab, *end);
                 // Compute a canonical predicate ID (top bit 0) from literal endpoints so
                 // complementary `P` and `not P` pairs can be detected cleanly while
                 // keeping float ranges non-exhaustive on their own (`NaN` uncovered).
@@ -2444,37 +2445,15 @@ pub fn elaborate_pattern(
                     },
                 ));
             }
-            let parse_int = |opt_e: Option<crate::hir_repr::OwnedExprId>| -> Option<i128> {
-                let eid = opt_e?;
-                let eff = match &file.expr(eid).kind {
-                    OwnedExprKind::LiteralConversion { literal, .. } => *literal,
-                    _ => eid,
-                };
-                match &file.expr(eff).kind {
-                    OwnedExprKind::Lit(OwnedLit::Integer(s)) => parse_int_pattern_literal(s),
-                    OwnedExprKind::Lit(OwnedLit::Char(c)) => Some(*c as i128),
-                    OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => {
-                        let inner_eff = match &file.expr(*inner).kind {
-                            OwnedExprKind::LiteralConversion { literal, .. } => *literal,
-                            _ => *inner,
-                        };
-                        if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(inner_eff).kind
-                        {
-                            parse_uint_pattern_literal(s).and_then(|mag| {
-                                if mag == 0 {
-                                    Some(0)
-                                } else if mag <= (i128::MAX as u128) + 1 {
-                                    Some(mag.wrapping_neg() as i128)
-                                } else {
-                                    None
-                                }
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
+            let parse_int = |id| match literal_bound(id)? {
+                (false, OwnedLit::Integer(s)) => parse_int_pattern_literal(s),
+                (false, OwnedLit::Char(c)) => Some(*c as i128),
+                (true, OwnedLit::Integer(s)) => {
+                    let magnitude = parse_uint_pattern_literal(s)?;
+                    (magnitude <= i128::MIN.unsigned_abs())
+                        .then(|| magnitude.wrapping_neg() as i128)
                 }
+                _ => None,
             };
             let lo = parse_int(*start);
             let hi = parse_int(*end);
@@ -2549,143 +2528,6 @@ pub fn elaborate_pattern(
                     payload_ty: None,
                     payload: Box::new(PaPattern::Wild),
                 }
-            };
-            let pat_ir = if is_builtin_int_or_char_range && (start.is_some() || end.is_some()) {
-                let tmp_loc = elab.alloc_local(
-                    scrutinee_ty,
-                    LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-                    crate::locals::NO_HIR_LOCAL,
-                    OptSymId::NONE,
-                );
-                let bool_ty = TypeRef::from_closed(TermId::BOOL);
-                let make_bound_lit = |elab: &mut UnitElab<'_, '_, '_>, val: i128| {
-                    let term = if matches!(
-                        elab.pool().view(scrutinee_ty.core),
-                        TermData::Primitive(Primitive::Char)
-                    ) {
-                        elab.pool().intern_term(
-                            elab.tid(),
-                            &semantic_pool::TermKey::ValChar(
-                                char::from_u32(val as u32).unwrap_or('\0'),
-                            ),
-                        )
-                    } else {
-                        let neg = val < 0;
-                        let mag = val.unsigned_abs();
-                        let mut limbs = SmallVec::<[u32; 4]>::new();
-                        let mut rem = mag;
-                        while rem != 0 {
-                            limbs.push((rem & 0xFFFF_FFFF) as u32);
-                            rem >>= 32;
-                        }
-                        elab.pool().intern_term(
-                            elab.tid(),
-                            &semantic_pool::TermKey::ValIntBig {
-                                negative: neg,
-                                limbs: &limbs,
-                            },
-                        )
-                    };
-                    elab.body.emit_lit_term(term, scrutinee_ty, span)
-                };
-                let lo_expr = match (*start, lo) {
-                    (Some(_), Some(lv)) => Some(make_bound_lit(elab, lv)),
-                    (Some(eid), None) => {
-                        let (e, ety) = crate::exprs::elaborate_expr(
-                            exec,
-                            elab,
-                            file,
-                            eid,
-                            Some(scrutinee_ty),
-                        )?;
-                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
-                            elab,
-                            e,
-                            ety,
-                            Some(scrutinee_ty),
-                            span,
-                        );
-                        Some(ce)
-                    }
-                    (None, _) => None,
-                };
-                let hi_expr = match (*end, hi) {
-                    (Some(_), Some(hv)) => Some(make_bound_lit(elab, hv)),
-                    (Some(eid), None) => {
-                        let (e, ety) = crate::exprs::elaborate_expr(
-                            exec,
-                            elab,
-                            file,
-                            eid,
-                            Some(scrutinee_ty),
-                        )?;
-                        let (ce, _) = crate::exprs::coerce_to_expected_wrapper(
-                            elab,
-                            e,
-                            ety,
-                            Some(scrutinee_ty),
-                            span,
-                        );
-                        Some(ce)
-                    }
-                    (None, _) => None,
-                };
-                let mut cond_opt: Option<body_ir::ExprId> = None;
-                if let Some(rhs) = lo_expr {
-                    let lhs = elab.body.emit_local(tmp_loc, scrutinee_ty, span);
-                    let cmp = elab.body.emit_int_binary(
-                        body_ir::IntegerOp::GreaterEqual,
-                        lhs,
-                        rhs,
-                        bool_ty,
-                        span,
-                    );
-                    cond_opt = Some(cmp);
-                }
-                if let Some(rhs) = hi_expr {
-                    let lhs = elab.body.emit_local(tmp_loc, scrutinee_ty, span);
-                    let op = if *inclusive {
-                        body_ir::IntegerOp::LessEqual
-                    } else {
-                        body_ir::IntegerOp::Less
-                    };
-                    let cmp = elab.body.emit_int_binary(op, lhs, rhs, bool_ty, span);
-                    cond_opt = Some(match cond_opt {
-                        Some(prev) => {
-                            elab.body
-                                .emit_binary(body_ir::RawOp::AND, prev, cmp, bool_ty, span)
-                        }
-                        None => cmp,
-                    });
-                }
-                let wild = elab.body.pat_wild(span);
-                let bind = elab.body.pat_binding(tmp_loc, wild, span);
-                if let Some(cond) = cond_opt {
-                    elab.body.pat_guard(bind, cond, span)
-                } else {
-                    bind
-                }
-            } else if start.is_none() && end.is_none() {
-                elab.body.pat_wild(span)
-            } else {
-                // Never silently degrade an unsupported range pattern to `PatView::Wild`
-                // (Issue 0119): if the scrutinee is neither a built-in scalar range type
-                // nor implements `RangePatternView`, reject it cleanly.
-                if !elab.undo.in_speculative_probe()
-                    && scrutinee_ty.core != TermId::ANY_TYPE
-                    && !fcu_tyres::contains_symbolic_param(elab.pool(), scrutinee_ty.core)
-                {
-                    let got_s = elab.format_type_ref(scrutinee_ty);
-                    let diag = elab.emit_error(
-                        pat.span,
-                        Some(2237),
-                        format!(
-                            "range pattern is not supported for type `{got_s}` (must be a numeric/char primitive or implement `RangePatternView`)"
-                        ),
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
-                elab.body.pat_wild(span)
             };
             let range_exact = is_builtin_int_or_char_range
                 && literal_bounds_complete
@@ -3102,13 +2944,10 @@ pub fn elaborate_pattern(
         }),
         OwnedPatternKind::Guard(inner_id, guard_expr) => {
             let inner = elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, mutable)?;
-            let (g_expr, _) = elaborate_expr(
-                exec,
-                elab,
-                file,
-                *guard_expr,
-                Some(TypeRef::from_closed(TermId::BOOL)),
-            )?;
+            let boolean = TypeRef::from_closed(TermId::BOOL);
+            let (g_expr, guard_ty) = elaborate_expr(exec, elab, file, *guard_expr, Some(boolean))?;
+            let value_ty = crate::exprs::unwrap_computation(elab.pool(), guard_ty);
+            crate::exprs::unify_expected(elab, value_ty, boolean, file.expr(*guard_expr).span)?;
             Ok(ElabPattern::approx(
                 elab.body.pat_guard(inner.pat_id, g_expr, span),
                 inner.pa_pat,
@@ -3851,6 +3690,24 @@ fn pa_pattern_has_synthetic_splice(p: &PaPattern) -> bool {
     }
 }
 
+/// Open enums used for literal coverage cannot be dispatched as runtime
+/// enum tags. An exact view can still switch on the result of a view call
+/// without inspecting a tag on the subject. Keep mixed enum plans on the
+/// sequential path until the provenance of each enum switch is available.
+fn needs_literal_fallback(has_proxy: bool, structural_exact: bool, dag: &DecisionDag) -> bool {
+    has_proxy
+        && (!structural_exact
+            || dag.nodes.iter().any(|node| {
+                matches!(
+                    node,
+                    DagNode::Switch {
+                        kind: SwitchKind::Enum { .. },
+                        ..
+                    }
+                )
+            }))
+}
+
 fn type_desc_has_synthetic_open_enum(td: &TypeDesc) -> bool {
     match td {
         TypeDesc::Enum(e) => {
@@ -3997,7 +3854,9 @@ pub fn compile_match_plan_opts(
     // for them or for synthetic CMTT `pat_splice` cases, since neither `comptime_vm` nor `fcu_iir`
     // switches on non-nominal values as enum variants — let both backends lower their exact
     // `BodyIr` `PatView::LitTerm` / `PatView::Guard` / spliced patterns directly!
-    if has_synthetic_splice_case || has_synthetic_open_enum {
+    if has_synthetic_splice_case
+        || needs_literal_fallback(has_synthetic_open_enum, structural_exact, &output.dag)
+    {
         return MatchPlanIdx::NONE;
     }
 
@@ -4146,7 +4005,9 @@ pub fn compile_case_fn_match_plan(
         }
     }
 
-    if has_synthetic_splice_case || has_synthetic_open_enum {
+    if has_synthetic_splice_case
+        || needs_literal_fallback(has_synthetic_open_enum, structural_exact, &output.dag)
+    {
         return MatchPlanIdx::NONE;
     }
 
@@ -4668,6 +4529,7 @@ fn extract_tuple_elem_tys(pool: &semantic_pool::SemanticPool, ty: TermId) -> Sma
         TermData::NormalForm { args, .. } => {
             if args.len() == 1 {
                 match pool.view(args[0]) {
+                    TermData::ValUnit => return SmallVec::new(),
                     TermData::ValTuple(elems) => return elems,
                     TermData::ValListConcat { .. } | TermData::ValNominal { .. } => {
                         let flat = crate::sigs::extract_subject_clause_args(pool, ty);

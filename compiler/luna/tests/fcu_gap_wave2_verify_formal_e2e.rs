@@ -1576,3 +1576,131 @@ where ensures p.*'old.id > 0i32
     let diagnostics = report.diagnostics.join("\n");
     assert!(diagnostics.contains("copyable entry load"), "{diagnostics}");
 }
+
+#[test]
+fn issue_0343_closures_cannot_target_outer_control_frames() {
+    for jump in ["break", "continue"] {
+        let source = format!(
+            r#"
+pub fn main() -> i32 {{
+    while true {{
+        let f = || -> void {{ {jump}; }};
+        f();
+        break;
+    }}
+    0i32
+}}
+"#
+        );
+        assert_has_error_code(&check_source(jump, &source), 2212, jump);
+    }
+    let source = r#"
+effect ask(x: i32, catch k: Continuation) -> i32;
+fn request() -> #ask i32 { ask(1i32)# }
+pub fn main() -> i32 {
+    request()# {
+        ask(x, _k) => {
+            let f = || -> i32 { resume x };
+            f()
+        }
+    }
+}
+"#;
+    assert_has_error_code(&check_source("outer_resume", source), 2244, "outer resume");
+}
+
+#[test]
+fn issue_0343_closure_local_loop_restores_outer_loop_and_handler() {
+    let src = r#"
+effect ask(x: i32, catch k: Continuation) -> i32;
+fn request() -> #ask i32 { ask(42i32)# }
+pub fn main() -> i32 {
+    request()# {
+        ask(x, _k) => {
+            while true {
+                let f = || -> i32 {
+                    while true { break; }
+                    0i32
+                };
+                let _ = f();
+                break;
+            }
+            resume x
+        }
+    }
+}
+"#;
+    let report = check_source("restore_control", src);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run("restore_control", src, opt).status.code(),
+            Some(42)
+        );
+    }
+}
+
+#[test]
+fn issue_0351_contract_predicates_require_boolean_values() {
+    for (tag, statement) in [
+        ("assert_type", "asserts x;"),
+        ("assume_type", "assumes x;"),
+        ("invariant_type", "while false { invariant x; }"),
+    ] {
+        let source = format!("pub fn check(x: u64) {{ {statement} }}");
+        let report = check_source(tag, &source);
+        assert_has_error_code(&report, 2202, tag);
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("expected `bool`, found `u64`"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+    let source = r#"
+pub fn check(x: u64) -> result: u64
+where requires x, ensures result
+{
+    x
+}
+"#;
+    let report = check_source("contract_types", source);
+    let diagnostics = report.diagnostics.join("\n");
+    assert_eq!(diagnostics.matches("[E2202]").count(), 2, "{diagnostics}");
+    assert_eq!(
+        diagnostics.lines().filter(|line| line.contains("[E2202]") && line.contains("expected `bool`, found `u64`")).count(),
+        2,
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn issue_0351_boolean_contracts_keep_program_point_obligations() {
+    let source = r#"
+verified fn check(x: i32) -> result: i32
+where requires x == 41i32, ensures result == 42i32
+{
+    var n = x;
+    asserts n == 41i32;
+    n = 42i32;
+    asserts n == 42i32;
+    n
+}
+pub fn main() -> i32 {
+    assumes true;
+    check(41i32)
+}
+"#;
+    let invalid = source.replace("asserts n == 41i32;", "asserts n == 42i32;");
+    assert_has_error_code(
+        &check_source("premature_fact", &invalid),
+        7504,
+        "premature_fact",
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let result = build_and_run("boolean_contracts", source, opt);
+        assert_eq!(result.status.code(), Some(42), "{opt:?}: {result:?}");
+    }
+}
