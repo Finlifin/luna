@@ -16,6 +16,7 @@ use comptime_runtime::{
     bitvec::BitVec,
     decimal::DecimalValue,
     float16::{Float16Format, Float16Op},
+    ieee::IeeeFormat,
     machine::MachineInteger,
 };
 use semantic_pool::{
@@ -575,6 +576,41 @@ fn decode_float_val(
         expected: "floating-point value",
         detail: format!("got {val}"),
     })
+}
+
+/// Preserve the actual scalar format, including in generic functions whose
+/// declared return type is bool and whose operand type is still a binder.
+pub(crate) fn machine_float_bits(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    val: ComptimeVal,
+) -> VmResult<(IeeeFormat, u64)> {
+    Ok(match decode_float_val(arena, pool, budget, val)? {
+        DecodedFloat::F64(bits) => (IeeeFormat::F64, bits),
+        DecodedFloat::F32(bits) => (IeeeFormat::F32, bits.into()),
+        DecodedFloat::F16(bits) => (IeeeFormat::F16, bits.into()),
+        DecodedFloat::Bf16(bits) => (IeeeFormat::Bf16, bits.into()),
+        DecodedFloat::Decimal(_) => {
+            return Err(VmError::TypeMismatch {
+                expected: "machine float",
+                detail: "exact Float has no IEEE storage format".into(),
+            });
+        }
+    })
+}
+
+pub(crate) fn machine_float_value(
+    arena: &mut ComptimeArena,
+    format: IeeeFormat,
+    bits: u64,
+) -> VmResult<ComptimeVal> {
+    match format {
+        IeeeFormat::F64 => arena.from_f64_bits(bits),
+        IeeeFormat::F32 => Ok(ComptimeVal::from_f32_bits(bits as u32)),
+        IeeeFormat::F16 => Ok(ComptimeVal::from_f16_bits(bits as u16)),
+        IeeeFormat::Bf16 => Ok(ComptimeVal::from_bf16_bits(bits as u16)),
+    }
 }
 
 pub fn eval_float_neg_val(

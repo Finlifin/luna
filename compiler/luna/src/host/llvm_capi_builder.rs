@@ -458,6 +458,8 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
 mod imp {
     mod dwarf;
 
+    use comptime_runtime::ieee::IeeeFormat;
+
     use super::*;
     use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_ulonglong, c_void};
     use std::process::Command;
@@ -2053,29 +2055,13 @@ mod imp {
         },
     }
 
-    /// Storage layout shared by the scalar IEEE operations. The positive
-    /// infinity bit pattern is also the exponent mask.
-    #[derive(Clone, Copy)]
-    struct IeeeLayout {
-        width: u32,
-        infinity: u64,
-        fraction: u64,
-    }
-
-    impl IeeeLayout {
-        fn from_kind(kind: c_int) -> Option<Self> {
-            let (width, infinity, fraction) = match kind {
-                LLVM_HALF_TYPE_KIND => (16, 0x7C00, 0x03FF),
-                LLVM_BFLOAT_TYPE_KIND => (16, 0x7F80, 0x007F),
-                LLVM_FLOAT_TYPE_KIND => (32, 0x7F80_0000, 0x007F_FFFF),
-                LLVM_DOUBLE_TYPE_KIND => (64, 0x7FF0_0000_0000_0000, 0x000F_FFFF_FFFF_FFFF),
-                _ => return None,
-            };
-            Some(Self {
-                width,
-                infinity,
-                fraction,
-            })
+    fn ieee_format(kind: c_int) -> Option<IeeeFormat> {
+        match kind {
+            LLVM_HALF_TYPE_KIND => Some(IeeeFormat::F16),
+            LLVM_BFLOAT_TYPE_KIND => Some(IeeeFormat::Bf16),
+            LLVM_FLOAT_TYPE_KIND => Some(IeeeFormat::F32),
+            LLVM_DOUBLE_TYPE_KIND => Some(IeeeFormat::F64),
+            _ => None,
         }
     }
 
@@ -2094,66 +2080,74 @@ mod imp {
     }
 
     impl ActiveModule {
-        /// Avoid the incorrect masked select produced by some x86 LLVM backends
-        /// for `llvm.minimumnum` and `llvm.maximumnum` at -O0. Signed integer
-        /// order on the transformed bits orders -0 below +0 even without FP flags.
-        fn number_extremum(
+        /// Work on complete IEEE encodings. This keeps nextafter in the source
+        /// format and avoids incorrect masked selects on some x86 LLVM backends
+        /// for `llvm.minimumnum` and `llvm.maximumnum` at -O0.
+        fn ordered_float_pair(
             &self,
             a: LLVMValueRef,
             b: LLVMValueRef,
-            minimum: bool,
+            op: &str,
             name: *const c_char,
         ) -> Option<LLVMValueRef> {
             let sym = &self.engine.sym;
             let builder = self.builder;
             unsafe {
                 let ft = (sym.type_of)(a);
-                let fmt = IeeeLayout::from_kind((sym.get_type_kind)(ft))?;
+                let fmt = ieee_format((sym.get_type_kind)(ft))?;
                 if ft != (sym.type_of)(b) {
                     return None;
                 }
-                let it = (sym.int_type_in_context)(self.context, fmt.width);
+                let it = (sym.int_type_in_context)(self.context, fmt.width());
                 let constant = |n| (sym.const_int)(it, n, 0);
-                let magnitude = constant(fmt.infinity | fmt.fraction);
+                let cmp = |pred, x, y| (sym.build_icmp)(builder, pred, x, y, c"fp.cmp".as_ptr());
+                let select =
+                    |cond, t, f| (sym.build_select)(builder, cond, t, f, c"fp.sel".as_ptr());
+                let sign = constant(fmt.sign_mask());
+                let mag = constant(fmt.sign_mask() - 1);
                 let decode = |v| {
                     let raw = (sym.build_bit_cast)(builder, v, it, c"fp.bits".as_ptr());
-                    let abs = (sym.build_and)(builder, raw, magnitude, c"fp.abs".as_ptr());
-                    let nan = (sym.build_icmp)(
-                        builder,
-                        LLVM_INT_UGT,
-                        abs,
-                        constant(fmt.infinity),
-                        c"fp.nan".as_ptr(),
-                    );
-                    // Reverse magnitude order for negatives while retaining their sign.
-                    let neg = (sym.build_icmp)(
-                        builder,
-                        LLVM_INT_SLT,
-                        raw,
-                        constant(0),
-                        c"fp.neg".as_ptr(),
-                    );
-                    let flip = (sym.build_select)(
-                        builder,
-                        neg,
-                        magnitude,
-                        constant(0),
-                        c"fp.flip".as_ptr(),
-                    );
-                    let key = (sym.build_xor)(builder, raw, flip, c"fp.key".as_ptr());
-                    (raw, key, nan)
+                    let abs = (sym.build_and)(builder, raw, mag, c"fp.abs".as_ptr());
+                    let nan = cmp(LLVM_INT_UGT, abs, constant(fmt.infinity()));
+                    (raw, abs, nan)
                 };
-                let (x, kx, nx) = decode(a);
-                let (y, ky, ny) = decode(b);
-                let pred = if minimum { LLVM_INT_SLT } else { LLVM_INT_SGT };
-                let first = (sym.build_icmp)(builder, pred, kx, ky, c"fp.first".as_ptr());
-                let ordered = (sym.build_select)(builder, first, x, y, c"fp.ordered".as_ptr());
-                let quiet_nan = constant(fmt.infinity | ((fmt.fraction + 1) >> 1));
-                let when_nan = (sym.build_select)(builder, ny, quiet_nan, y, c"fp.xnan".as_ptr());
-                let when_number =
-                    (sym.build_select)(builder, ny, x, ordered, c"fp.number".as_ptr());
-                let bits =
-                    (sym.build_select)(builder, nx, when_nan, when_number, c"fp.extremum".as_ptr());
+                let (x, ax, nx) = decode(a);
+                let (y, ay, ny) = decode(b);
+                let zero = constant(0);
+                let quiet_nan = constant(fmt.quiet_nan());
+                let bits = if op == "nextafter" {
+                    // Move toward zero when signs differ or magnitude decreases.
+                    // Both encodings of zero compare equal and return y.
+                    let sx = (sym.build_and)(builder, x, sign, c"fp.sx".as_ptr());
+                    let sy = (sym.build_and)(builder, y, sign, c"fp.sy".as_ptr());
+                    let down = (sym.build_or)(
+                        builder,
+                        cmp(LLVM_INT_NE, sx, sy),
+                        cmp(LLVM_INT_UGT, ax, ay),
+                        c"fp.down".as_ptr(),
+                    );
+                    let delta = select(down, constant(u64::MAX), constant(1));
+                    let step = (sym.build_add)(builder, x, delta, c"fp.step".as_ptr());
+                    let from_zero = (sym.build_or)(builder, sy, constant(1), c"fp.tiny".as_ptr());
+                    let at_zero = select(cmp(LLVM_INT_EQ, ay, zero), y, from_zero);
+                    let moving = select(cmp(LLVM_INT_EQ, ax, zero), at_zero, step);
+                    let value = select(cmp(LLVM_INT_EQ, x, y), y, moving);
+                    let nan = (sym.build_or)(builder, nx, ny, c"fp.nan".as_ptr());
+                    select(nan, quiet_nan, value)
+                } else {
+                    // Signed integer order on these keys puts -0 below +0.
+                    let key = |raw| {
+                        let flip = select(cmp(LLVM_INT_SLT, raw, zero), mag, zero);
+                        (sym.build_xor)(builder, raw, flip, c"fp.key".as_ptr())
+                    };
+                    let pred = if op == "minimumnum" {
+                        LLVM_INT_SLT
+                    } else {
+                        LLVM_INT_SGT
+                    };
+                    let ordered = select(cmp(pred, key(x), key(y)), x, y);
+                    select(nx, select(ny, quiet_nan, y), select(ny, x, ordered))
+                };
                 Some((sym.build_bit_cast)(builder, bits, ft, name))
             }
         }
@@ -6602,15 +6596,11 @@ mod imp {
                     let r = call_llvm_intr("llvm.fma", &mut ov, &mut ca, false);
                     return self.push_val(r);
                 }
-                "minimumnum" | "maximumnum" => {
+                "minimumnum" | "maximumnum" | "nextafter" => {
                     if let [a, b] = vals.as_slice()
                         && let Some(active) = self.active.as_ref()
-                        && let Some(r) = active.number_extremum(
-                            *a,
-                            *b,
-                            op_short == "minimumnum",
-                            c_name.as_ptr(),
-                        )
+                        && let Some(r) =
+                            active.ordered_float_pair(*a, *b, op_short, c_name.as_ptr())
                     {
                         return self.push_val(r);
                     }
@@ -6675,12 +6665,12 @@ mod imp {
                 "isnormal" | "issubnormal" => {
                     let ft = unsafe { (sym.type_of)(vals[0]) };
                     let fk = unsafe { (sym.get_type_kind)(ft) };
-                    let Some(fmt) = IeeeLayout::from_kind(fk) else {
+                    let Some(fmt) = ieee_format(fk) else {
                         self.record_error(format!("{op_short} requires a floating operand"));
                         return self.const_undef(ret_ty);
                     };
-                    let ity = unsafe { (sym.int_type_in_context)(ctx, fmt.width) };
-                    let (exp_mask, mant_mask) = (fmt.infinity, fmt.fraction);
+                    let ity = unsafe { (sym.int_type_in_context)(ctx, fmt.width()) };
+                    let (exp_mask, mant_mask) = (fmt.infinity(), fmt.fraction_mask());
                     let bits =
                         unsafe { (sym.build_bit_cast)(builder, vals[0], ity, c"fp_bits".as_ptr()) };
                     let zero = unsafe { (sym.const_int)(ity, 0, 0) };
@@ -6806,7 +6796,7 @@ mod imp {
                     };
                     return self.push_val(r);
                 }
-                "atan2" | "hypot" | "fdim" | "nextafter" => {
+                "atan2" | "hypot" | "fdim" => {
                     let ft = unsafe { (sym.type_of)(vals[0]) };
                     let fk = unsafe { (sym.get_type_kind)(ft) };
                     let f32_ty = unsafe { (sym.float_type_in_context)(ctx) };

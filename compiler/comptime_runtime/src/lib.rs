@@ -5,6 +5,7 @@
 //! contracts before invoking the value operations.
 pub mod decimal;
 pub mod float16;
+pub mod ieee;
 pub mod integer;
 
 pub use integer::{Budget, Error, Integer};

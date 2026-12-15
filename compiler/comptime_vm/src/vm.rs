@@ -4834,6 +4834,21 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let read_u128 = |vm: &mut Self, idx: usize| -> VmResult<u128> {
             Ok((read_i128(vm, idx)? as u128) & mask)
         };
+        let read_ieee = |vm: &mut Self, idx: usize| {
+            let val = *args.get(idx).ok_or_else(|| {
+                VmError::InvalidOperation(format!("intrinsic `{canonical_name}` missing arg {idx}"))
+            })?;
+            crate::val_ops::machine_float_bits(&vm.arena, vm.host.pool(), &mut vm.budget, val)
+        };
+        let matching_float = |vm: &mut Self, idx: usize, format| {
+            let (other, bits) = read_ieee(vm, idx)?;
+            if other != format {
+                return Err(VmError::InvalidOperation(format!(
+                    "intrinsic `{canonical_name}` requires matching floating formats"
+                )));
+            }
+            Ok(bits)
+        };
         let read_f64 = |vm: &mut Self, idx: usize| -> VmResult<f64> {
             let v = *args.get(idx).ok_or_else(|| {
                 VmError::InvalidOperation(format!("intrinsic `{canonical_name}` missing arg {idx}"))
@@ -5219,10 +5234,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let e = read_i128(self, 1)? as i32;
                 make_float(self, a.powi(e))
             }
-            "ldexp" => {
-                let a = read_f64(self, 0)?;
-                let e = read_i128(self, 1)? as i32;
-                make_float(self, a * (2.0f64).powi(e))
+            "ldexp" | "nextafter" => {
+                let (format, x) = read_ieee(self, 0)?;
+                let bits = if op == "ldexp" {
+                    format.scale_pow2(x, read_i128(self, 1)? as i32)
+                } else {
+                    format.next_after(x, matching_float(self, 1, format)?)
+                };
+                crate::val_ops::machine_float_value(&mut self.arena, format, bits)
             }
             "hypot" => {
                 let a = read_f64(self, 0)?;
@@ -5308,29 +5327,20 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 };
                 make_float(self, value)
             }
-            "isnan" => {
-                let x = read_f64(self, 0)?;
-                Ok(ComptimeVal::bool(x.is_nan()))
-            }
-            "isinf" => {
-                let x = read_f64(self, 0)?;
-                Ok(ComptimeVal::bool(x.is_infinite()))
-            }
-            "isfinite" => {
-                let x = read_f64(self, 0)?;
-                Ok(ComptimeVal::bool(x.is_finite()))
-            }
-            "isnormal" => {
-                let x = read_f64(self, 0)?;
-                Ok(ComptimeVal::bool(x.is_normal()))
-            }
-            "issubnormal" => {
-                let x = read_f64(self, 0)?;
-                Ok(ComptimeVal::bool(x.is_subnormal()))
-            }
-            "signbit" => {
-                let x = read_f64(self, 0)?;
-                Ok(ComptimeVal::bool(x.is_sign_negative()))
+            "isnan" | "isinf" | "isfinite" | "isnormal" | "issubnormal" | "signbit" => {
+                use std::num::FpCategory;
+                let (format, bits) = read_ieee(self, 0)?;
+                let category = format.classify(bits);
+                let result = match op {
+                    "isnan" => category == FpCategory::Nan,
+                    "isinf" => category == FpCategory::Infinite,
+                    "isfinite" => !matches!(category, FpCategory::Nan | FpCategory::Infinite),
+                    "isnormal" => category == FpCategory::Normal,
+                    "issubnormal" => category == FpCategory::Subnormal,
+                    "signbit" => bits & format.sign_mask() != 0,
+                    _ => unreachable!(),
+                };
+                Ok(ComptimeVal::bool(result))
             }
             _ => Err(VmError::InvalidOperation(format!(
                 "unsupported comptime target intrinsic `{canonical_name}`"

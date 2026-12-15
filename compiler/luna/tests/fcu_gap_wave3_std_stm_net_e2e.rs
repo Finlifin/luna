@@ -599,6 +599,51 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn builtin_math_steps_scales_and_classifies_in_the_operand_format() {
+    let tmp = TempCaseDir::new("math_steps");
+    let src = r#"
+const SMALL_F32: bool = meta.math.issubnormal(1.0e-40f32) and not meta.math.isnormal(1.0e-40f32);
+const SMALL_F16: bool = meta.math.issubnormal(1.0e-6f16) and not meta.math.isnormal(1.0e-6f16);
+const SMALL_BF16: bool = meta.math.issubnormal(1.0e-40bf16) and not meta.math.isnormal(1.0e-40bf16);
+const HIGH: f64 = meta.math.ldexp(1.0e-300f64, 1500);
+const LOW: f64 = meta.math.ldexp(1.0e300f64, -1500);
+const HALF: f16 = meta.math.ldexp(1.0f16, -24);
+const NEXT: f16 = meta.math.nextafter(1.0f16, 2.0f16);
+const PREV: bf16 = meta.math.nextafter(-1.0bf16, 0.0bf16);
+const NEG_ZERO: f32 = meta.math.nextafter(0.0f32, -0.0f32);
+
+^attrs.compilation.inline_never
+fn step(x: f16, y: f16) -> u16 {
+    math.f16_to_bits(math.nextafter(x, y))
+}
+
+pub fn main() -> i32 {
+    if not SMALL_F32 or not SMALL_F16 or not SMALL_BF16 { return 1; }
+    if not math.issubnormal(1.0e-40f32) or math.isnormal(1.0e-6f16) { return 2; }
+    if not math.isfinite(HIGH) or HIGH != math.ldexp(1.0e-300f64, 1500) { return 3; }
+    if LOW == 0.0f64 or LOW != math.ldexp(1.0e300f64, -1500) { return 4; }
+    if math.f16_to_bits(HALF) != 1u16 or not math.issubnormal(HALF) { return 5; }
+    if math.f16_to_bits(NEXT) != 0x3C01u16 or step(1.0f16, 2.0f16) != 0x3C01u16 { return 6; }
+    if math.bf16_to_bits(PREV) != 0xBF7Fu16 { return 7; }
+    if math.bf16_to_bits(math.nextafter(1.0bf16, 2.0bf16)) != 0x3F81u16 { return 8; }
+    if not math.signbit(NEG_ZERO) or step(0.0f16, -0.0f16) != 0x8000u16 { return 9; }
+    if step(-0.0f16, 1.0f16) != 1u16 or step(0.0f16, -1.0f16) != 0x8001u16 { return 10; }
+    if step(-HALF, 0.0f16) != 0x8000u16 or step(-1.0f16, -2.0f16) != 0xBC01u16 { return 11; }
+    if step(math.f16_from_bits(0x7C00u16), 1.0f16) != 0x7BFFu16 { return 12; }
+    if step(math.f16_from_bits(0x7BFFu16), math.f16_from_bits(0x7C00u16)) != 0x7C00u16 { return 13; }
+    if not math.isnan(math.nextafter(1.0bf16, math.bf16_from_bits(0x7FC1u16))) { return 14; }
+    if math.f32_to_bits(math.nextafter(1.0f32, 0.0f32)) != 0x3F7FFFFFu32 { return 15; }
+    if math.f64_to_bits(math.nextafter(1.0f64, 2.0f64)) != 0x3FF0000000000001u64 { return 16; }
+    0
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run_output(tmp.path(), "math_steps", src, opt);
+        assert_exit_zero(&out, &format!("IEEE stepping and scaling {opt:?}"));
+    }
+}
+
+#[test]
 fn builtin_math_f16_and_bf16_transcendentals_e2e() {
     let tmp = TempCaseDir::new("half_math");
     let src = r#"
