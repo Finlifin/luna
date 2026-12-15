@@ -281,6 +281,108 @@ fn bounded_stack_reflection_records_the_switch_abi_and_omits_unknown_values() {
 }
 
 #[test]
+fn union_queries_distinguish_published_and_staged_nominals_in_both_tiers() {
+    let fcu = Fcu::new(1);
+    let exec = CountingExec::default();
+    let mut staged = StagedSynthDefs::new(AnalUnit::NONE, PackageId(0), FileId(0), ModuleId(0));
+    let field = SynthFieldSpec {
+        name: fcu.pool.intern_sym(ThreadId::MAIN, "bits"),
+        ty: TermId::U32,
+    };
+    let decl = staged
+        .stage_union(
+            &fcu.pool,
+            fcu.pool.intern_sym(ThreadId::MAIN, "Draft"),
+            vec![field],
+            true,
+            16,
+        )
+        .unwrap();
+    let nominal = |decl| {
+        fcu.pool
+            .intern_term(ThreadId::MAIN, &TermKey::Nominal { decl, args: &[] })
+    };
+    let mut operands = vec![nominal(decl)];
+    for (name, kind) in [
+        ("Bits", DeclKind::Union),
+        ("Point", DeclKind::Struct),
+        ("Tag", DeclKind::Enum),
+    ] {
+        let decl = alloc_decl(&fcu, name, kind, DeclFlags::empty());
+        fcu.decls.nominals.publish(
+            decl.0,
+            NominalHeaderData {
+                kind,
+                packed_mode: 0,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: ExtraSlice::EMPTY,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: OptTermId::NONE,
+            },
+        );
+        operands.push(nominal(decl));
+    }
+    operands.push(TermId::U32);
+    let mut b = BodyIrBuilder::new(
+        body_ir::AnalUnitId(0),
+        alloc_decl(&fcu, "query", DeclKind::Function, DeclFlags::IS_COMPTIME),
+        FunctionPhase::Comptime,
+        SafetyLevel::Safe,
+        ContractBoundary::Public,
+        SPAN,
+    );
+    let results: Vec<_> = operands
+        .into_iter()
+        .map(|ty| {
+            let operand = b.emit_type_value(
+                TypeRef::from_closed(ty),
+                TypeRef::from_closed(TermId::TYPE),
+                SPAN,
+            );
+            b.emit_type_kind(
+                TypeKindQuery::Union,
+                operand,
+                TypeRef::from_closed(TermId::BOOL),
+                SPAN,
+            )
+        })
+        .collect();
+    let root = b.emit_tuple(&results, TypeRef::from_closed(TermId::ANY_TYPE), SPAN);
+    let body = Arc::new(b.finish(root));
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let mut host = FcuComptimeHost::new(&mut pt, &exec);
+    for tier in [ExecutionTier::Tier0Only, ExecutionTier::Tier1Only] {
+        let mut diags = Vec::new();
+        let mut vm = ComptimeVm::new(
+            &mut host,
+            AnalUnit::NONE,
+            VmBudget::default(),
+            &mut staged,
+            &mut diags,
+        )
+        .with_tier(tier);
+        let result = vm.eval_body(&body, &[]).unwrap();
+        let TermData::ValTuple(values) = fcu.pool.view(result) else {
+            panic!("expected tuple")
+        };
+        assert_eq!(
+            &values[..],
+            &[
+                TermId::VAL_TRUE,
+                TermId::VAL_TRUE,
+                TermId::VAL_FALSE,
+                TermId::VAL_FALSE,
+                TermId::VAL_FALSE
+            ],
+            "{tier:?}"
+        );
+    }
+}
+
+#[test]
 fn direct_reflection_layout_type_id_and_bounded_stack_bytes_zero_package() {
     let fcu = Fcu::new(1);
     let exec = CountingExec::default();

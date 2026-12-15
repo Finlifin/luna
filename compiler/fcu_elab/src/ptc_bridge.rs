@@ -555,16 +555,15 @@ pub(crate) fn predicate_name_to_type_kind(name: &str) -> Option<TypeKind> {
             Some(TypeKind::UnsignedInteger)
         }
         "is_float" | "is_floating_point" => Some(TypeKind::FloatingPoint),
-        "is_struct" => Some(TypeKind::Nominal(NominalKind::Struct)),
-        "is_enum" => Some(TypeKind::Nominal(NominalKind::Enum)),
-        "is_newtype" => Some(TypeKind::Nominal(NominalKind::Newtype)),
         "is_record" | "is_anonymous_record" => Some(TypeKind::Record),
-        "is_union" => Some(TypeKind::Union),
         "is_module" => Some(TypeKind::Module),
         "is_tuple" => Some(TypeKind::Tuple),
         "is_pointer" => Some(TypeKind::Pointer),
         "is_fn" | "is_function" => Some(TypeKind::Function),
-        _ => None,
+        _ => fcu::decl_table::nominal_predicate_kind(name).map(|kind| match kind {
+            NominalKind::Union => TypeKind::Union,
+            _ => TypeKind::Nominal(kind),
+        }),
     }
 }
 

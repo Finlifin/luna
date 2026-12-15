@@ -1229,6 +1229,28 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
     }
 }
 
+pub(crate) fn eval_nominal_kind<H: ComptimeHost + ?Sized>(
+    host: &mut H,
+    staged: &StagedSynthDefs,
+    expected: NominalKind,
+    operand: TermId,
+) -> VmResult<TermId> {
+    let matched =
+        fcu::decl_table::matches_nominal_kind(host.pool().view(operand), expected, |decl| {
+            nominal_decl_kind(host, staged, decl)
+        })
+        .ok_or_else(|| {
+            VmError::InvalidOperation(format!(
+                "cannot evaluate {expected:?} predicate on a symbolic or unavailable type"
+            ))
+        })?;
+    Ok(if matched {
+        TermId::VAL_TRUE
+    } else {
+        TermId::VAL_FALSE
+    })
+}
+
 /// Evaluate `0x79 TYPE_KIND` classification queries.
 pub fn eval_type_kind<H: ComptimeHost + ?Sized>(
     host: &mut H,
@@ -1295,16 +1317,18 @@ pub fn eval_type_kind<H: ComptimeHost + ?Sized>(
             )
         ),
         TypeKindQuery::NominalStruct => {
-            nominal_kind_of(host, staged, operand) == Some(NominalKind::Struct)
+            return eval_nominal_kind(host, staged, NominalKind::Struct, operand);
         }
         TypeKindQuery::NominalEnum => {
-            nominal_kind_of(host, staged, operand) == Some(NominalKind::Enum)
+            return eval_nominal_kind(host, staged, NominalKind::Enum, operand);
         }
         TypeKindQuery::NominalNewtype => {
-            nominal_kind_of(host, staged, operand) == Some(NominalKind::Newtype)
+            return eval_nominal_kind(host, staged, NominalKind::Newtype, operand);
+        }
+        TypeKindQuery::Union => {
+            return eval_nominal_kind(host, staged, NominalKind::Union, operand);
         }
         TypeKindQuery::Record => matches!(view, TermData::Record(_)),
-        TypeKindQuery::Union => false,
         TypeKindQuery::Module => matches!(
             view,
             TermData::Nominal { decl, .. }
@@ -2379,6 +2403,14 @@ fn nominal_kind_of<H: ComptimeHost + ?Sized>(
     let TermData::Nominal { decl, .. } = host.pool().view(ty) else {
         return None;
     };
+    nominal_decl_kind(host, staged, decl)
+}
+
+fn nominal_decl_kind<H: ComptimeHost + ?Sized>(
+    host: &mut H,
+    staged: &StagedSynthDefs,
+    decl: DeclId,
+) -> Option<NominalKind> {
     if is_staged_decl(decl) {
         let nom = staged.lookup_nominal(decl)?;
         return match nom.key.kind {
@@ -2390,13 +2422,7 @@ fn nominal_kind_of<H: ComptimeHost + ?Sized>(
         };
     }
     let hdr = host.ensure_nominal_header(decl).ok()?;
-    match hdr.kind {
-        DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
-        DeclKind::Union => Some(NominalKind::Union),
-        DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
-        DeclKind::Newtype => Some(NominalKind::Newtype),
-        _ => None,
-    }
+    hdr.kind.nominal_kind()
 }
 
 fn decl_display_name<H: ComptimeHost + ?Sized>(

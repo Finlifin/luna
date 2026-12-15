@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
 use bitflags::bitflags;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
+use semantic_pool::{NominalKind, TermData};
 
 use crate::handles::{
     BodyIrHandle, DeclId, ExtraSlice, FileId, FnSummaryId, ModuleId, OptDeclId, OptSymId,
@@ -329,7 +330,48 @@ pub enum DeclKind {
     Union = 24,
 }
 
+/// Nominal axis queried by a `Type.predicates` method, before or after specialization.
+pub fn nominal_predicate_kind(name: &str) -> Option<NominalKind> {
+    match name {
+        "is_struct" => Some(NominalKind::Struct),
+        "is_enum" => Some(NominalKind::Enum),
+        "is_union" => Some(NominalKind::Union),
+        "is_newtype" => Some(NominalKind::Newtype),
+        _ => None,
+    }
+}
+
+/// An unresolved head must stay undecided. Arguments need not be closed to
+/// classify a known nominal head, and a normal form keeps its own identity.
+pub fn matches_nominal_kind(
+    subject: TermData,
+    expected: NominalKind,
+    resolve: impl FnOnce(DeclId) -> Option<NominalKind>,
+) -> Option<bool> {
+    match subject {
+        TermData::Nominal { decl, .. } => resolve(decl).map(|kind| kind == expected),
+        TermData::Rigid { .. }
+        | TermData::Bound { .. }
+        | TermData::Hole { .. }
+        | TermData::DomainMarker(_)
+        | TermData::ComptimeCall { .. }
+        | TermData::AssociatedType { .. }
+        | TermData::FieldType { .. } => None,
+        _ => Some(false),
+    }
+}
+
 impl DeclKind {
+    pub const fn nominal_kind(self) -> Option<NominalKind> {
+        match self {
+            Self::Struct | Self::SyntheticStruct => Some(NominalKind::Struct),
+            Self::Enum | Self::SyntheticEnum => Some(NominalKind::Enum),
+            Self::Union => Some(NominalKind::Union),
+            Self::Newtype => Some(NominalKind::Newtype),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
@@ -896,6 +938,13 @@ impl DenseDeclTable {
     #[inline]
     pub fn lookup_by_stable_hash(&self, hash: StableDefHash128) -> Option<DeclId> {
         self.stable_hash_map.read().get(&hash).copied()
+    }
+
+    /// Evaluate a nominal type predicate against published definitions.
+    pub fn eval_nominal_predicate(&self, name: &str, subject: TermData) -> Option<bool> {
+        matches_nominal_kind(subject, nominal_predicate_kind(name)?, |decl| {
+            self.meta(decl)?.kind.nominal_kind()
+        })
     }
 
     #[inline]

@@ -142,6 +142,60 @@ fn emit_llvm_ir(tag: &str, src: &str, opt_level: OptimizationLevel) -> String {
 }
 
 #[test]
+fn union_predicates_agree_for_literals_parameters_and_builder_results() {
+    let src = r#"
+use meta.UnionBuilder;
+
+pub union Bits { bits: u32, val: f32, }
+pub typealias Alias = Bits;
+pub union Slot where T :- Copy { item: T, raw: u64, }
+pub struct Point { x: u32, }
+
+comptime fn classify(subject: Type) -> bool {
+    Type.predicates.is_union(subject) and not Type.predicates.is_struct(subject)
+}
+
+comptime fn check_kinds() -> i32 {
+    if not Type.predicates.is_union(Bits) or Type.predicates.is_union(Point) {
+        return 1i32;
+    }
+    if not classify(Alias) or not classify(Slot<u32>) {
+        return 2i32;
+    }
+    if classify(Point) or classify(u32) {
+        return 3i32;
+    }
+    var builder = UnionBuilder.new(.name = .Synth, .is_c_abi = true);
+    builder.add_field(.bits, u32);
+    let Draft = builder.Build()! { _ => return 4i32, };
+    if not Type.predicates.is_union(Draft) or not classify(Draft) {
+        return 5i32;
+    }
+    0i32
+}
+
+const RESULT_CODE: i32 = check_kinds();
+
+fn after_specialization() -> bool
+where T
+{
+    Type.predicates.is_union(T)
+}
+
+pub fn main() -> i32 {
+    if not after_specialization<Alias>() or after_specialization<Point>() {
+        return 6i32;
+    }
+    RESULT_CODE
+}
+"#;
+    assert_eq!(
+        build_and_run_exit_code("union_predicates", src, OptimizationLevel::O0),
+        0
+    );
+}
+
+#[test]
 fn native_union_bit_reinterpret_layout_and_c_abi_e2e() {
     let src = r#"
 ^attrs.abi(.c)

@@ -5663,22 +5663,6 @@ impl<'a> UnitLowerer<'a> {
                             });
                             if let Some(t) = target_ty {
                                 let res = match method_name {
-                                    "is_struct" => Some(matches!(
-                                        self.fcu.pool.view(t),
-                                        TermData::Nominal { decl, .. }
-                                            if self.fcu.decls.meta(decl).is_some_and(|m| matches!(
-                                                m.kind,
-                                                fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
-                                            ))
-                                    )),
-                                    "is_enum" => Some(matches!(
-                                        self.fcu.pool.view(t),
-                                        TermData::Nominal { decl, .. }
-                                            if self.fcu.decls.meta(decl).is_some_and(|m| matches!(
-                                                m.kind,
-                                                fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum
-                                            ))
-                                    )),
                                     "is_optional" => {
                                         Some(matches!(self.fcu.pool.view(t), TermData::Optional(_)))
                                     }
@@ -5736,7 +5720,7 @@ impl<'a> UnitLowerer<'a> {
                                             _ => Some(false),
                                         }
                                     }),
-                                    _ => None,
+                                    _ => self.fcu.decls.eval_nominal_predicate(method_name, self.fcu.pool.view(t)),
                                 };
                                 if let Some(b) = res {
                                     return Ok(self.unit.push_inst(

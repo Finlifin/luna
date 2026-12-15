@@ -206,16 +206,6 @@ impl<'fcu> FcuPtcWorld<'fcu> {
         self.predicate_rules.insert(decl, (param_sorts, body));
     }
 
-    fn decl_kind_to_nominal(kind: DeclKind) -> Option<NominalKind> {
-        match kind {
-            DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
-            DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
-            DeclKind::Union => Some(NominalKind::Union),
-            DeclKind::Newtype => Some(NominalKind::Newtype),
-            _ => None,
-        }
-    }
-
     fn match_impl_subject(
         &self,
         pattern: TermId,
@@ -351,13 +341,13 @@ impl PtcWorld for FcuPtcWorld<'_> {
 
     fn nominal_kind(&mut self, decl: DeclId) -> Option<NominalKind> {
         if let Some(nom) = self.fcu.decls.nominals.get(decl.0) {
-            return Self::decl_kind_to_nominal(nom.kind);
+            return nom.kind.nominal_kind();
         }
         self.fcu
             .decls
             .meta
             .get(decl.0)
-            .and_then(|m| Self::decl_kind_to_nominal(m.kind))
+            .and_then(|m| m.kind.nominal_kind())
     }
 
     fn normal_form_role(&mut self, decl: DeclId) -> Option<NormalFormRole> {

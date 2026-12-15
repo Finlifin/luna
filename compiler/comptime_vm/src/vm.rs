@@ -5784,6 +5784,22 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         _result_ty: TermId,
     ) -> VmResult<TermId> {
         let tid = self.host.tid();
+        if let Some(kind) = bname
+            .strip_prefix("type_predicate_")
+            .and_then(fcu::decl_table::nominal_predicate_kind)
+        {
+            let [subject] = args else {
+                return Err(VmError::InvalidOperation(format!(
+                    "{bname} expects one type argument"
+                )));
+            };
+            return crate::reflection::eval_nominal_kind(
+                self.host,
+                self.staged_synth,
+                kind,
+                *subject,
+            );
+        }
         match bname {
             "struct_field_type" => {
                 if args.len() < 2 {
@@ -6570,11 +6586,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let res = args.len() >= 2 && args[0] == args[1];
                 Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
             }
-            "type_predicate_is_struct"
-            | "type_predicate_is_enum"
-            | "type_predicate_is_optional"
+            "type_predicate_is_optional"
             | "type_predicate_is_error"
             | "type_predicate_is_pointer"
+            | "type_predicate_is_record"
+            | "type_predicate_is_anonymous_record"
             | "type_predicate_is_tuple" => {
                 let Some(t) = args.first().copied() else {
                     return Ok(self.pool().intern_term(tid, &TermKey::ValBool(false)));
@@ -6594,30 +6610,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     )));
                 }
                 let res = match bname {
-                    "type_predicate_is_struct" => {
-                        if let TermData::Nominal { decl, .. } = self.pool().view(t) {
-                            self.host.ensure_nominal_header(decl).is_ok_and(|hdr| {
-                                matches!(
-                                    hdr.kind,
-                                    fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
-                                )
-                            })
-                        } else {
-                            false
-                        }
-                    }
-                    "type_predicate_is_enum" => {
-                        if let TermData::Nominal { decl, .. } = self.pool().view(t) {
-                            self.host.ensure_nominal_header(decl).is_ok_and(|hdr| {
-                                matches!(
-                                    hdr.kind,
-                                    fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum
-                                )
-                            })
-                        } else {
-                            false
-                        }
-                    }
                     "type_predicate_is_optional" => {
                         matches!(self.pool().view(t), TermData::Optional(_))
                     }
@@ -7040,12 +7032,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     subj,
                     _result_ty,
                 )
-            }
-            "type_predicate_is_anonymous_record" => {
-                let res = args
-                    .first()
-                    .is_some_and(|&t| matches!(self.pool().view(t), TermData::Record(_)));
-                Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
             }
             "object_length" => {
                 let obj_arg = args.last().copied().unwrap_or(TermId::VAL_UNIT);

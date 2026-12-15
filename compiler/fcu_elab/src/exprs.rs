@@ -18541,22 +18541,6 @@ fn eval_type_refinement_pred(
                     _ => eval_type_expr(exec, elab.pt, file, first_arg, &scope).ok()?,
                 };
                 return match pred_name {
-                    "is_struct" => Some(matches!(
-                        elab.pool().view(target_t),
-                        TermData::Nominal { decl, .. }
-                            if elab.pt.fcu.decls.meta(decl).is_some_and(|m| matches!(
-                                m.kind,
-                                DeclKind::Struct | DeclKind::SyntheticStruct
-                            ))
-                    )),
-                    "is_enum" => Some(matches!(
-                        elab.pool().view(target_t),
-                        TermData::Nominal { decl, .. }
-                            if elab.pt.fcu.decls.meta(decl).is_some_and(|m| matches!(
-                                m.kind,
-                                DeclKind::Enum | DeclKind::SyntheticEnum
-                            ))
-                    )),
                     "is_optional" => {
                         Some(matches!(elab.pool().view(target_t), TermData::Optional(_)))
                     }
@@ -18592,7 +18576,11 @@ fn eval_type_refinement_pred(
                             eval_type_expr(exec, elab.pt, file, second_arg, &scope).ok()?;
                         Some(target_t == other_t)
                     }
-                    _ => None,
+                    _ => elab
+                        .pt
+                        .fcu
+                        .decls
+                        .eval_nominal_predicate(pred_name, elab.pool().view(target_t)),
                 };
             }
             None
@@ -22768,27 +22756,7 @@ fn enforce_instantiated_capabilities(
                     {
                         let mut ait = args.into_iter();
                         if let (Some(subj), None) = (ait.next(), ait.next()) {
-                            let kind_opt = match pname {
-                                "is_bool" => Some(fcu_ptc::TypeKind::Boolean),
-                                "is_char" => Some(fcu_ptc::TypeKind::Char),
-                                "is_symbol" => Some(fcu_ptc::TypeKind::Symbol),
-                                "is_int" => Some(fcu_ptc::TypeKind::Integer),
-                                "is_signed_int" => Some(fcu_ptc::TypeKind::SignedInteger),
-                                "is_unsigned_int" => Some(fcu_ptc::TypeKind::UnsignedInteger),
-                                "is_float" => Some(fcu_ptc::TypeKind::FloatingPoint),
-                                "is_struct" => Some(fcu_ptc::TypeKind::Nominal(
-                                    semantic_pool::NominalKind::Struct,
-                                )),
-                                "is_enum" => Some(fcu_ptc::TypeKind::Nominal(
-                                    semantic_pool::NominalKind::Enum,
-                                )),
-                                "is_record" => Some(fcu_ptc::TypeKind::Record),
-                                "is_union" => Some(fcu_ptc::TypeKind::Union),
-                                "is_tuple" => Some(fcu_ptc::TypeKind::Tuple),
-                                "is_pointer" => Some(fcu_ptc::TypeKind::Pointer),
-                                "is_function" => Some(fcu_ptc::TypeKind::Function),
-                                _ => None,
-                            };
+                            let kind_opt = crate::ptc_bridge::predicate_name_to_type_kind(pname);
                             if let Some(kind) = kind_opt {
                                 let base_f = fcu_ptc::Formula::has_kind(subj, kind);
                                 let goal_f = if expected {
