@@ -1,0 +1,322 @@
+use std.prelude.*;
+
+const PI: f64 = 3.141592653589793f64;
+
+enum Binary {
+    add,
+    subtract,
+    multiply,
+    divide,
+    power,
+}
+
+enum Unary {
+    sin,
+    cos,
+    root,
+    square,
+    inverse,
+}
+
+enum Memory {
+    clear,
+    recall,
+    add,
+    subtract,
+}
+
+derive Clone, Copy, Eq for Binary;
+derive Clone, Copy, Eq for Unary;
+derive Clone, Copy, Eq for Memory;
+
+enum Action {
+    digit(char),
+    decimal,
+    erase,
+    sign,
+    percent,
+    clear,
+    angle,
+    pi,
+    equals,
+    binary(Binary),
+    unary(Unary),
+    memory(Memory),
+    history(usize),
+}
+
+derive Clone, Copy, Eq for Action;
+
+impl Binary {
+    fn symbol(self) -> str =
+        self match {
+            .add => "+",
+            .subtract => "−",
+            .multiply => "×",
+            .divide => "÷",
+            .power => "xʸ",
+        }
+
+    fn apply(self, lhs: f64, rhs: f64) -> f64 =
+        self match {
+            .add => lhs + rhs,
+            .subtract => lhs - rhs,
+            .multiply => lhs * rhs,
+            .divide => lhs / rhs,
+            .power => lhs.powf(rhs),
+        }
+}
+
+impl Unary {
+    fn apply(self, x: f64, degrees: bool) -> f64 {
+        let angle = if degrees { x * PI / 180.0f64 } else { x }
+        self match {
+            .sin => angle.sin(),
+            .cos => angle.cos(),
+            .root => x.sqrt(),
+            .square => x * x,
+            .inverse => 1.0f64 / x,
+        }
+    }
+}
+
+impl Action {
+    fn shortcut(ch: char) -> ?Self {
+        ch match {
+            '0'..='9' => return Action.digit(ch),
+            '.' or ',' => return Action.decimal,
+            '+' => return Action.binary(Binary.add),
+            '-' => return Action.binary(Binary.subtract),
+            '*' => return Action.binary(Binary.multiply),
+            '/' => return Action.binary(Binary.divide),
+            '^' => return Action.binary(Binary.power),
+            '=' => return Action.equals,
+            '%' => return Action.percent,
+            's' => return Action.unary(Unary.sin),
+            'c' => return Action.unary(Unary.cos),
+            'r' => return Action.unary(Unary.root),
+            'p' => return Action.pi,
+            'a' => return Action.history(0usize),
+            'd' => return Action.angle,
+            _ => return null,
+        }
+    }
+}
+
+fn number(x: f64) -> String {
+    if x.abs() < 1000000000000.0f64 and x == x.round() {
+        return std.fmt.format("{}", x.as(i64));
+    }
+
+    -- Keep the accumulator at full precision. Suppress binary noise
+    -- in the display without rounding very small values to zero.
+    let scale = (10.0f64).powf(12.0f64 - x.abs().log10().floor());
+    let rounded = if scale.is_finite() and scale > 0.0f64 { (x * scale).round() / scale } else { x }
+    std.fmt.format("{}", rounded)
+}
+
+struct Calc {
+    entry: String,
+    previous: String,
+    value: f64,
+    memory: f64,
+    degrees: bool,
+    lhs: f64,
+    op: ?Binary,
+    waiting: bool,
+    fault: bool,
+    history: Array<f64, 3>,
+    count: usize,
+}
+
+impl Calc {
+    fn new() -> Self {
+        Calc {
+            entry: String.new(),
+            previous: String.new(),
+            value: 0.0f64,
+            memory: 0.0f64,
+            degrees: true,
+            lhs: 0.0f64,
+            op: null,
+            waiting: false,
+            fault: false,
+            history: [0.0f64, 0.0f64, 0.0f64],
+            count: 0usize,
+        }
+    }
+
+    fn clear(*self) {
+        self.previous.clear();
+        self.op.* = null;
+        self.value.* = 0.0f64;
+        self.waiting.* = false;
+        self.entry.clear();
+        self.fault.* = false;
+    }
+
+    fn display(*self) -> String {
+        if self.fault.* {
+            return String.from_str("Error");
+        }
+        if self.entry.len() > 0usize {
+            return String.from_str(self.entry.as_str());
+        }
+        number(self.value.*)
+    }
+
+    fn accept(*self, x: f64) {
+        self.entry.clear();
+        self.waiting.* = false;
+        if not x.is_finite() {
+            self.clear();
+            self.fault.* = true;
+        } else {
+            self.value.* = x;
+        }
+    }
+
+    fn save(*self) {
+        self.history[2].* = self.history[1].*;
+        self.history[1].* = self.history[0].*;
+        self.history[0].* = self.value.*;
+        if self.count.* < 3usize {
+            self.count.* += 1usize;
+        }
+    }
+
+    fn press(*self, action: Action) {
+        if self.fault.* and action != Action.angle {
+            self.clear();
+        }
+        if action != Action.angle and action != Action.memory(Memory.clear) {
+            self.previous.clear();
+        }
+
+        action match {
+            .clear => self.clear(),
+            .angle => {
+                self.degrees.* = not self.degrees.*;
+            },
+            .digit(ch) => self.enter(ch),
+            .decimal => self.enter('.'),
+            .erase => self.erase(),
+            .sign => self.negate(),
+            .percent => self.percent(),
+            .pi => self.accept(PI),
+            .history(index) => self.recall(index),
+            .memory(command) => self.update_memory(command),
+            .unary(op) => self.transform(op),
+            .binary(op) => self.chain(op),
+            .equals => self.chain(null),
+        }
+    }
+
+    fn enter(*self, ch: char) {
+        return while self.entry.len() >= 13usize;
+        if ch == '.' {
+            return while self.entry.as_str().find(".") matches _?;
+            if self.entry.len() == 0usize {
+                self.entry.push_char('0');
+            }
+        } else if self.entry.equals_str("0") {
+            self.entry.clear();
+        }
+        self.entry.push_char(ch);
+        self.sync_entry();
+    }
+
+    fn erase(*self) {
+        let _ = self.entry.pop_char();
+        if self.entry.equals_str("-") {
+            self.entry.clear();
+        }
+        self.sync_entry();
+    }
+
+    fn sync_entry(*self) {
+        self.waiting.* = false;
+        self.value.* = builtin.text.parse_f64(self.entry.as_str())! {
+            _ => 0.0f64,
+        }
+    }
+
+    fn negate(*self) {
+        if self.entry.len() == 0usize {
+            self.accept(-self.value.*);
+            return;
+        }
+        let text = self.entry.as_str();
+        let signed = if text.find("-") matches _? {
+            String.from_str(text.slice(1, text.byte_length()).unwrap_or(""))
+        } else {
+            std.fmt.format("-{}", text)
+        }
+        self.entry.* = signed;
+        self.value.* = -self.value.*;
+    }
+
+    fn percent(*self) {
+        let base = self.op.* match {
+            .add? or .subtract? => self.lhs.*,
+            _ => 1.0f64,
+        }
+        self.accept(base * (self.value.* / 100.0f64));
+    }
+
+    fn recall(*self, index: usize) {
+        if index < self.count.* {
+            self.accept(self.history[index].*);
+        }
+    }
+
+    fn update_memory(*self, command: Memory) {
+        let total = command match {
+            .clear => 0.0f64,
+            .recall => {
+                self.accept(self.memory.*);
+                return;
+            },
+            .add => self.memory.* + self.value.*,
+            .subtract => self.memory.* - self.value.*,
+        }
+        if total.is_finite() {
+            self.memory.* = total;
+        } else {
+            self.accept(total);
+        }
+    }
+
+    fn transform(*self, op: Unary) {
+        self.accept(op.apply(self.value.*, self.degrees.*));
+        if not self.fault.* and self.op.* matches null {
+            self.save();
+        }
+    }
+
+    fn evaluate(*self, final_step: bool) {
+        let op? = self.op.* else { return; }
+        return while self.waiting.* and not final_step;
+        let left = self.lhs.*;
+        let right = self.value.*;
+        if final_step {
+            let a = number(left);
+            let b = number(right);
+            self.previous.* = std.fmt.format("{}  {}  {}  =", a.as_str(), op.symbol(), b.as_str());
+        }
+        self.accept(op.apply(left, right));
+    }
+
+    fn chain(*self, next: ?Binary) {
+        self.evaluate(next matches null);
+        return while self.fault.*;
+        self.entry.clear();
+        self.op.* = next;
+        self.waiting.* = next matches _?;
+        if self.waiting.* {
+            self.lhs.* = self.value.*;
+        } else {
+            self.save();
+        }
+    }
+}

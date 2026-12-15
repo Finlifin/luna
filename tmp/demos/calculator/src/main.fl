@@ -1,0 +1,163 @@
+use std.prelude.*;
+
+mod model;
+mod keys;
+
+mod animation;
+mod interaction;
+
+use interaction.{Interaction, Target}
+
+mod effects;
+mod styles;
+mod layout;
+mod paint;
+mod tests;
+
+use animation.Motion;
+use layout.{H, Keypad, W, mount}
+use model.{Action, Calc}
+use paint.{Ink, draw}
+use silver_desktop.{DesktopErr, DesktopEvent, DesktopWindow}
+use silver_gui.DirtyMask;
+use styles.Palette;
+
+fn activate(pad: *Keypad, input: *Interaction, motion: *Motion, target: Target, calc: *Calc, win: *DesktopWindow) {
+    input.copied.* = false;
+    target match {
+        .copy => {
+            let text = calc.display();
+            input.copied.* = win.set_clipboard(text.as_str());
+        },
+        .key(slot) => {
+            calc.press(pad.keys[slot].*.action);
+        },
+        .history(index) => calc.press(Action.history(index)),
+    }
+    motion.impulse(target);
+}
+
+fn run(win: *DesktopWindow) -> i32 {
+    let (w, h) = win.physical_size();
+    var ink = Ink.new(w, h)! {
+        _ => return 3i32,
+    }
+    var light = false;
+    var palette = Palette.new(light);
+    var sheet = palette.keys();
+    var app = mount();
+    var calc = Calc.new();
+    var motion = Motion.new();
+    var input = Interaction.default();
+    var dirty = DirtyMask.empty();
+    dirty.mark(0u8);
+    var prev = win.ticks_ms();
+    while true {
+        while true {
+            let ev? = win.poll_event() else { break; }
+            ev match {
+                .quit => return 0i32,
+                .focus_lost => {
+                    input.held = null;
+                    input.hover = null;
+                },
+                .resized(width, height) => {
+                    ink.resize(width, height)! {
+                        _ => return 3i32,
+                    }
+                },
+                .mouse_move(x, y) => {
+                    input.hover = ink.view.hit(app.ref, x, y);
+                },
+                .mouse_down(x, y, b) => {
+                    if b == 1u8 {
+                        input.held = ink.view.hit(app.ref, x, y);
+                    }
+                },
+                .mouse_up(x, y, b) => {
+                    if b == 1u8 {
+                        let key? = ink.view.hit(app.ref, x, y) else {
+                            input.held = null;
+                            dirty.mark(0u8);
+                            continue;
+                        }
+                        if input.pressed(key) {
+                            activate(app.ref, input.ref, motion.ref, key, calc.ref, win);
+                        }
+                        input.held = null;
+                    }
+                },
+                .key_down(key, _) => {
+                    let action = key match {
+                        .enter => Action.equals,
+                        .backspace => Action.erase,
+                        .escape or .delete => Action.clear,
+                        _ => continue,
+                    }
+                    let target? = app.target(action) else { continue; }
+                    activate(app.ref, input.ref, motion.ref, target, calc.ref, win);
+                },
+                .text_input(s) => {
+                    for ch in s.as_str().chars() {
+                        if ch == 't' {
+                            light = not light;
+                            palette = Palette.new(light);
+                            sheet = palette.keys();
+                        } else if ch == 'm' {
+                            motion.reduced = not motion.reduced;
+                        } else if ch == 'q' {
+                            return 0i32;
+                        } else if ch == 'x' {
+                            activate(app.ref, input.ref, motion.ref, Target.copy, calc.ref, win);
+                        } else {
+                            let action? = Action.shortcut(ch) else { continue; }
+                            let target? = app.target(action) else { continue; }
+                            activate(app.ref, input.ref, motion.ref, target, calc.ref, win);
+                        }
+                    }
+                },
+                _ => {},
+            }
+            dirty.mark(0u8);
+        }
+        let now = win.ticks_ms();
+        let elapsed = now - prev;
+        if not dirty.any_dirty() or not win.frame_ready() {
+            if not dirty.any_dirty() {
+                prev = now;
+            }
+            win.wait_event();
+            continue;
+        }
+        prev = now;
+        dirty.clear();
+        if motion.tick(elapsed.min(32u64).as(f32) * 0.001f32, input) {
+            dirty.mark(1u8);
+        }
+        draw(ink.ref, app.ref, calc.ref, motion.ref, input, palette, sheet.ref)! {
+            _ => return 4i32,
+        }
+        if not win.present_bytes(ink.canvas.framebuffer().rgba_bytes()) {
+            dirty.mark(0u8);
+        }
+    }
+    0i32
+}
+
+fn launch_error(message: str) -> i32 {
+    std.fmt.eprintln("Orbit: {}", message)! {
+        _ => return 1i32,
+    }
+    1i32
+}
+
+pub fn main() -> i32 {
+    var win = DesktopWindow.open("Orbit  /  Silver", W, H)! {
+        DesktopErr.NativeUnavailable =>
+            return launch_error("Cannot load libsilver_window.so. Run tmp/demos/calculator/run.sh from the Luna repository."),
+        DesktopErr.CreateWindowFailed =>
+            return launch_error("Cannot open a Wayland window. Check WAYLAND_DISPLAY and XDG_RUNTIME_DIR in your desktop session."),
+        _ => return launch_error("Window initialization failed."),
+    }
+    run(win.ref)
+}

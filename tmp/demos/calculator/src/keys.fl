@@ -1,0 +1,103 @@
+use interaction.{Interaction, Target}
+use model.{Action, Binary, Memory, Unary}
+use silver_gui.style.{HOVER, PRESSED, SELECTED}
+use silver_gui.{Appearance, Component, UiNode, button, theme_ctx}
+use std.prelude.*;
+use styles.{KeyRole, KeyStyles}
+
+const KEY_COUNT: usize = 33usize;
+
+struct KeyButton {
+    slot: usize,
+    label: str,
+    action: Action,
+}
+
+derive Clone, Copy for KeyButton;
+
+impl KeyButton {
+    fn all() -> Array<KeyButton, KEY_COUNT> {
+        let specs =
+            [
+                ("MC", Action.memory(Memory.clear)),
+                ("MR", Action.memory(Memory.recall)),
+                ("M+", Action.memory(Memory.add)),
+                ("M−", Action.memory(Memory.subtract)),
+                ("DEG", Action.angle),
+                ("sin", Action.unary(Unary.sin)),
+                ("cos", Action.unary(Unary.cos)),
+                ("√x", Action.unary(Unary.root)),
+                ("x²", Action.unary(Unary.square)),
+                ("1/x", Action.unary(Unary.inverse)),
+                ("AC", Action.clear),
+                ("±", Action.sign),
+                ("%", Action.percent),
+                ("⌫", Action.erase),
+                ("÷", Action.binary(Binary.divide)),
+                ("7", Action.digit('7')),
+                ("8", Action.digit('8')),
+                ("9", Action.digit('9')),
+                ("π", Action.pi),
+                ("×", Action.binary(Binary.multiply)),
+                ("4", Action.digit('4')),
+                ("5", Action.digit('5')),
+                ("6", Action.digit('6')),
+                ("xʸ", Action.binary(Binary.power)),
+                ("−", Action.binary(Binary.subtract)),
+                ("1", Action.digit('1')),
+                ("2", Action.digit('2')),
+                ("3", Action.digit('3')),
+                ("Ans", Action.history(0usize)),
+                ("+", Action.binary(Binary.add)),
+                ("0", Action.digit('0')),
+                (".", Action.decimal),
+                ("=", Action.equals),
+            ];
+        Array<KeyButton, KEY_COUNT>
+            .from_fn(
+                |i| {
+                    let (label, action) = specs[i].*;
+                    KeyButton { slot: i, label: label, action: action }
+                },
+            )
+    }
+
+    fn tag(self) -> u32 = self.slot.as(u32) + 1u32;
+
+    fn span(self) -> u16 =
+        self.action match {
+            .digit('0') or .equals => 2u16,
+            _ => 1u16,
+        }
+
+    fn role(self) -> KeyRole =
+        self.action match {
+            .memory(_) or .angle => KeyRole.memory,
+            .digit(_) or .decimal => KeyRole.number,
+            .binary(_) => KeyRole.operator,
+            .clear => KeyRole.clear,
+            .equals => KeyRole.equals,
+            _ => KeyRole.function,
+        }
+
+    fn appearance(self, sheet: *KeyStyles, input: Interaction, pending: ?Binary) -> Appearance {
+        let target = Target.key(self.slot);
+        let pointer = when {
+            input.pressed(target) => PRESSED,
+            input.hovered(target) => HOVER,
+            else => 0u64,
+        }
+        let selected = pending match {
+            op? if self.action == Action.binary(op) => SELECTED,
+            _ => 0u64,
+        }
+        sheet.resolve(self.role(), builtin.math.bit_or(pointer, selected), Appearance.empty())
+    }
+}
+
+impl Component for KeyButton {
+    fn view(*self) -> #[theme_ctx] UiNode {
+        let key = self.*;
+        button { key.label, tag: key.tag(), height: 58px, grid_col_span: key.span() }#
+    }
+}

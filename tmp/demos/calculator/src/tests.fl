@@ -1,0 +1,193 @@
+use animation.Motion;
+use interaction.{Interaction, Target}
+use layout.mount;
+use model.{Action, Binary, Calc, Memory, Unary, number}
+use paint.{Ink, draw}
+use std.prelude.*;
+use styles.Palette;
+
+test calculator_session {
+    var c = Calc.new();
+    c.press(Action.digit('2'));
+    c.press(Action.digit('0'));
+    c.press(Action.digit('0'));
+    c.press(Action.binary(Binary.add));
+    c.press(Action.digit('1'));
+    c.press(Action.digit('0'));
+    c.press(Action.percent);
+    c.press(Action.equals);
+    if c.value != 220.0f64 {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.memory(Memory.add));
+    c.press(Action.binary(Binary.divide));
+    c.press(Action.digit('0'));
+    c.press(Action.equals);
+    if not c.fault {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.memory(Memory.recall));
+    if c.value != 220.0f64 {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.clear);
+    c.press(Action.decimal);
+    c.press(Action.digit('5'));
+    c.press(Action.unary(Unary.square));
+    if c.value != 0.25f64 {
+        builtin.control.runtime_abort();
+    }
+}
+
+test keypad_geometry_and_motion {
+    var pad = mount();
+    for i in 1u32..34u32 {
+        let r? = pad.app.rect_of_tag(i) else { builtin.control.runtime_abort(); }
+        let tag? = pad.app.hit_test_tag(r.center()) else { builtin.control.runtime_abort(); }
+        let slot = i - 1u32;
+        let col = if slot == 31u32 {
+            2u32
+        } else if slot == 32u32 {
+            3u32
+        } else {
+            slot % 5u32
+        }
+        assert(r.x == col.as(f32) * 90.0f32);
+        assert(r.y == (slot / 5u32).as(f32) * 68.0f32);
+        assert(r.height == 58.0f32);
+        assert(r.width == (slot == 30u32 or slot == 32u32).select(170.0f32, 80.0f32));
+        if tag != i or r.right() > 440.0f32 or r.bottom() > 466.0f32 {
+            builtin.control.runtime_abort();
+        }
+    }
+    var m = Motion.new();
+    var input = Interaction.default();
+    input.held = Target.key(23usize);
+    for _ in 0usize..12usize {
+        let _ = m.tick(0.016f32, input);
+    }
+    if m.keys[23].*.pos() < 0.8f32 {
+        builtin.control.runtime_abort();
+    }
+    input.held = null;
+    for _ in 0usize..120usize {
+        let _ = m.tick(0.016f32, input);
+    }
+    if m.tick(0.016f32, input) or m.keys[23].*.pos() != 0.0f32 {
+        builtin.control.runtime_abort();
+    }
+}
+
+test calculator_scientific_and_recall {
+    var c = Calc.new();
+    c.press(Action.digit('9'));
+    c.press(Action.digit('0'));
+    c.press(Action.unary(Unary.sin));
+    if (c.value - 1.0f64).abs() > 0.00000001f64 {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.angle);
+    c.press(Action.pi);
+    c.press(Action.unary(Unary.cos));
+    if (c.value + 1.0f64).abs() > 0.00000001f64 {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.unary(Unary.root));
+    if not c.fault {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.digit('2'));
+    c.press(Action.binary(Binary.power));
+    c.press(Action.digit('3'));
+    c.press(Action.equals);
+    if c.value != 8.0f64 {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.history(1usize));
+    if c.value != -1.0f64 {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.history(0usize));
+    if c.value != 8.0f64 {
+        builtin.control.runtime_abort();
+    }
+}
+
+test calculator_entry {
+    var c = Calc.new();
+    for ch in "12.3.4".chars() {
+        let action? = Action.shortcut(ch) else { builtin.control.runtime_abort(); }
+        c.press(action);
+    }
+    if not c.entry.equals_str("12.34") {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.erase);
+    if c.value != 12.3f64 {
+        builtin.control.runtime_abort();
+    }
+    for ch in "+*2=".chars() {
+        let action? = Action.shortcut(ch) else { builtin.control.runtime_abort(); }
+        c.press(action);
+    }
+    if c.value != 24.6f64 {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.digit('3'));
+    c.press(Action.sign);
+    c.press(Action.digit('5'));
+    if c.value != -35.0f64 {
+        builtin.control.runtime_abort();
+    }
+    c.press(Action.clear);
+    for ch in "0.1+0.2=".chars() {
+        let action? = Action.shortcut(ch) else { builtin.control.runtime_abort(); }
+        c.press(action);
+    }
+    let result = c.display();
+    if not result.equals_str("0.3") {
+        builtin.control.runtime_abort();
+    }
+}
+
+test orbit_render {
+    var pad = mount();
+    var calc = Calc.new();
+    calc.press(Action.digit('4'));
+    calc.press(Action.digit('2'));
+    var motion = Motion.new();
+    motion.intro = silver_gui.SpringState.at_rest(0.0f32);
+    var ink = Ink.new(605u32, 910u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let palette = Palette.new(false);
+    var sheet = palette.keys();
+    draw(ink.ref, pad.ref, calc.ref, motion.ref, Interaction.default(), palette, sheet.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ink.view.hit(pad.ref, 78i32, 333i32) matches Target.key(0usize)?);
+    let dark = ink.canvas.pixel_srgb(0u32, 0u32);
+    assert_eq(dark[0usize].*, 19u8);
+    let passes = pad.app.layout_passes();
+    let light = Palette.new(true);
+    var alternate = light.keys();
+    draw(ink.ref, pad.ref, calc.ref, motion.ref, Interaction.default(), light, alternate.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let bright = ink.canvas.pixel_srgb(0u32, 0u32);
+    assert_eq(bright[0usize].*, 245u8);
+    assert_eq(pad.app.layout_passes(), passes);
+    assert(ink.view.hit(pad.ref, 210i32, 230i32) matches null);
+    motion.reduced = true;
+    motion.impulse(Target.key(32usize));
+    assert(not motion.tick(0.016f32, Interaction.default()));
+    assert(motion.keys[32usize].*.pos() == 0.0f32);
+    ink.resize(726u32, 1092u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert_eq(ink.atlas.entry_count(), 0usize);
+    draw(ink.ref, pad.ref, calc.ref, motion.ref, Interaction.default(), light, alternate.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ink.atlas.entry_count() > 0usize);
+}
