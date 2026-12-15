@@ -975,3 +975,74 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("float_cast", src, opt), 0, "{opt:?}");
     }
 }
+
+#[test]
+fn issue_0323_optional_propagation_requires_optional_types() {
+    let source = r#"
+pub fn pair(x: ?i32) -> Tuple<i32, bool> {
+    let n = x?;
+    (n, true)
+}
+pub fn scalar(n: i32) -> ?i32 { n? }
+pub fn generic(x: ?i32, fallback: T) -> T where T {
+    let _ = x?;
+    fallback
+}
+pub fn closure() {
+    let f = |n: ?i32| -> Tuple<i32, bool> {
+        let v = n?;
+        (v, true)
+    };
+}
+"#;
+    let (errors, diagnostics) = check_source("optional_types", source);
+    assert_eq!(errors, 4, "{diagnostics}");
+    assert_eq!(diagnostics.matches("[E2241]").count(), 4, "{diagnostics}");
+    assert_eq!(
+        diagnostics
+            .lines()
+            .filter(|line| line.starts_with("[E2241]") && line.contains("non-optional type"))
+            .count(),
+        3,
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("requires an optional operand"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn issue_0323_optional_propagation_preserves_payload_and_absence() {
+    let src = r#"
+fn constrained(n: T) -> T
+where T, requires T == ?i32
+{
+    let _ = n?;
+    n
+}
+
+fn carry(n: ?T) -> ?T where T {
+    let v = n?;
+    v
+}
+
+fn pair(n: ?i32) -> ?Tuple<i32, bool> {
+    let v = n?;
+    (v, true)
+}
+
+fn main() -> i32 {
+    let empty: ?i32 = null;
+    let some: ?i32 = 42i32;
+    return 1i32 while pair(carry(constrained(empty))) != null;
+    pair(carry(constrained(some))) match {
+        (v, true)? => v,
+        _ => 2i32,
+    }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("optional_payload", src, opt), 42);
+    }
+}

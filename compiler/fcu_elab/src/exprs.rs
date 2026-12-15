@@ -303,6 +303,38 @@ fn finish_closure_result(
     Ok((body, result))
 }
 
+/// A symbolic type is usable as an optional only if the current type
+/// context proves its equality to an actual optional constructor. Keep
+/// the runtime substitution attached to the proven payload.
+fn optional_shape(elab: &UnitElab<'_, '_, '_>, ty: TypeRef) -> Option<(TypeRef, TypeRef)> {
+    match elab.pool().view(ty.core) {
+        TermData::Optional(inner) => return Some((ty, TypeRef::new(inner, ty.env))),
+        TermData::Bound { .. }
+        | TermData::Rigid { .. }
+        | TermData::AssociatedType { .. }
+        | TermData::FieldType { .. }
+        | TermData::ComptimeCall { .. } => {}
+        _ => return None,
+    }
+    let mut world = FcuPtcWorld::new(elab.pt.fcu);
+    for fact in elab.ptc.assumptions() {
+        let Formula::Atom(fcu_ptc::Atom::TypeEq(left, right)) = fact else {
+            continue;
+        };
+        for candidate in [*left, *right] {
+            if let TermData::Optional(inner) = elab.pool().view(candidate.core)
+                && elab
+                    .ptc
+                    .prove_type_eq(&mut world, ty, candidate, PtcBudget::default())
+                    == QueryOutcome::Valid
+            {
+                return Some((candidate, TypeRef::new(inner, candidate.env)));
+            }
+        }
+    }
+    None
+}
+
 fn finish_inferred_exits(
     elab: &mut UnitElab<'_, '_, '_>,
     frame: &CaptureFrame,
@@ -312,7 +344,7 @@ fn finish_inferred_exits(
     for &(value, span) in &frame.pending_propagations {
         let src = elab.body.expr_ty(value);
         let allowed = match elab.pool().view(src.core) {
-            TermData::Optional(_) => matches!(elab.pool().view(target.core), TermData::Optional(_)),
+            TermData::Optional(_) => optional_shape(elab, target).is_some(),
             _ => {
                 let (required, open) = collect_enclosing_ret_error_row(elab.pool(), src.core);
                 let (provided, deferred) =
@@ -3244,71 +3276,57 @@ fn elaborate_expr_guarded(
         ),
         OwnedExprKind::OptionPropagate(inner) => {
             let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
-            match elab.pool().view(v_ty.core) {
-                TermData::Optional(t) => {
-                    let inner_ty = TypeRef::new(t, v_ty.env);
-                    let ret_ty = inferred_propagation_target(elab, span, "?", v_ty)?;
-                    let enc_allows_opt = ret_ty.core == TermId::ANY_TYPE
-                        || matches!(
-                            elab.pool().view(ret_ty.core),
-                            TermData::Optional(_)
-                                | TermData::Bound { .. }
-                                | TermData::Rigid { .. }
-                                | TermData::NormalForm { .. }
-                                | TermData::AssociatedType { .. }
-                                | TermData::FieldType { .. }
-                                | TermData::ComptimeCall { .. }
-                        );
-                    if !enc_allows_opt {
-                        let ret_s = elab.format_type_ref(ret_ty);
-                        let diag = elab.emit_error(
-                                span,
-                                Some(2241),
-                                format!(
-                                    "cannot use `?` optional propagation in function returning non-optional type `{ret_s}`"
-                                ),
-                            );
-                        return Err(ElabError::Failed(diag));
-                    }
-                    let ok_loc = elab.alloc_local(
-                        inner_ty,
-                        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-                        u32::MAX,
-                        OptSymId::NONE,
-                    );
-                    let ok_wild = elab.body.pat_wild(range);
-                    let ok_bind = elab.body.pat_binding(ok_loc, ok_wild, range);
-                    let ok_pat = elab.body.pat_optional_present(ok_bind, range);
-                    let ok_body = elab.body.emit_local(ok_loc, inner_ty, range);
-                    let null_pat = elab.body.pat_optional_absent(range);
-                    let null_val = elab.body.emit_optional_absent(ret_ty, range);
-                    remember_inferred_exit(elab, null_val, span);
-                    let null_ret =
-                        elab.body
-                            .emit_return(null_val, TypeRef::from_closed(TermId::NEVER), range);
-                    let ir_arms = [
-                        MatchArmRef {
-                            pattern: ok_pat,
-                            guard: ExprId::NONE,
-                            body: ok_body,
-                        },
-                        MatchArmRef {
-                            pattern: null_pat,
-                            guard: ExprId::NONE,
-                            body: null_ret,
-                        },
-                    ];
-                    let e = elab.body.emit_match(
-                        v_e,
-                        body_ir::MatchPlanIdx::NONE,
-                        &ir_arms,
-                        inner_ty,
-                        range,
-                    );
-                    Ok((e, inner_ty))
-                }
-                _ => Ok((v_e, v_ty)),
+            let Some((optional_ty, inner_ty)) = optional_shape(elab, v_ty) else {
+                let actual = elab.format_type_ref(v_ty);
+                return Err(ElabError::Failed(elab.emit_error(
+                    span,
+                    Some(2241),
+                    format!("`?` requires an optional operand, found `{actual}`"),
+                )));
+            };
+            // Inferred closures record the absent branch provisionally
+            // until their tail and explicit returns determine the payload.
+            let ret_ty = inferred_propagation_target(elab, span, "?", optional_ty)?;
+            if optional_shape(elab, ret_ty).is_none() {
+                let ret_s = elab.format_type_ref(ret_ty);
+                return Err(ElabError::Failed(elab.emit_error(
+                    span,
+                    Some(2241),
+                    format!("cannot use `?` optional propagation in function returning non-optional type `{ret_s}`"),
+                )));
             }
+            let ok_loc = elab.alloc_local(
+                inner_ty,
+                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                u32::MAX,
+                OptSymId::NONE,
+            );
+            let ok_wild = elab.body.pat_wild(range);
+            let ok_bind = elab.body.pat_binding(ok_loc, ok_wild, range);
+            let ok_pat = elab.body.pat_optional_present(ok_bind, range);
+            let ok_body = elab.body.emit_local(ok_loc, inner_ty, range);
+            let null_pat = elab.body.pat_optional_absent(range);
+            let null_val = elab.body.emit_optional_absent(ret_ty, range);
+            remember_inferred_exit(elab, null_val, span);
+            let null_ret =
+                elab.body
+                    .emit_return(null_val, TypeRef::from_closed(TermId::NEVER), range);
+            let ir_arms = [
+                MatchArmRef {
+                    pattern: ok_pat,
+                    guard: ExprId::NONE,
+                    body: ok_body,
+                },
+                MatchArmRef {
+                    pattern: null_pat,
+                    guard: ExprId::NONE,
+                    body: null_ret,
+                },
+            ];
+            let e =
+                elab.body
+                    .emit_match(v_e, body_ir::MatchPlanIdx::NONE, &ir_arms, inner_ty, range);
+            Ok((e, inner_ty))
         }
         OwnedExprKind::EffectRequest(inner) => {
             elab.body.header.flags |= BodyFlags::HAS_EFFECTS;
