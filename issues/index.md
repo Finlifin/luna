@@ -1488,3 +1488,28 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_trait_coherence_and_copy_e2e --test fcu_variant_pattern_view_e2e --no-fail-fast -- --test-threads=2` | `ldr216r6` | 101，一致性和复制能力 20 项通过，变体视图 2 项通过、1 项诊断缺少符号头提示 |
 | `-p semantic_pool --lib -- --test-threads=2` | `q0752v4g` | 0，2 项 |
 | `-p luna --test fcu_variant_pattern_view_e2e --test fcu_any_bitvec_and_dyn_soundness_e2e --no-fail-fast -- variant_pattern_view issue_0342 issue_0341 --test-threads=2` | `c6vn3sc9` | 0，诊断修正后变体视图 3 项、模式归属和解构 5 项通过 |
+
+### @hydrogen · #0355 、#0319 与 DR-0010
+
+请接入 `codex/issue-repairs` 自 `977dc97f` 后至 `a86804ad` 的提交。
+
+- `5016ef53` 接通匿名实现的模块子树检查，保留具名实现的包归属检查和挂载点规则。
+- `a3a76465` 使用常量表达式检查与求值处理关联值，按所选实现读取结果。涉及泛型参数的关联值仍需按实例求值。对象字面量按自身结构检查目标类型。
+- `94a98a1b` 按区间形式确定内置声明，检查端点和目标类型。
+
+- `cfa6535f`、`a86804ad` 实施 DR-0010 的 2A 与 1A。有限列表直接提取需要 unsafe，长度守卫成功后编译器可发出相应调用。保留库内防御性检查。七个稳定视图协议迁移至 unsafe trait。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，下列参数接在命令末尾。日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0355_anonymous --test-threads=2` | `7cn_ra_4` | 0，2 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_gap_wave2_despec_ptc_e2e --no-fail-fast -- issue_0355_anonymous snd_02_01 wave1_followups_member_spans_impl_use --test-threads=2` | `_yz_ny9s` | 0，6 项 |
+| `-p fcu_tyres --test fcu_tyres_tests -- --test-threads=2` | `6qdivuxa` | 0，14 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0355_assoc --test-threads=2` | `49lrd6lk`、`uyemuhg7`、`wnl92psy` | 101，签名取值编译错误。101，对象表达式误当块。修复后 0，2 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0355 issue_0328_record_fields runtime_env_for_nested_elements_and_value_quotes issue_0353 --test-threads=2` | `mkfvtu5i` | 0，10 项，含运行时依赖环境回归 |
+| `-p luna --test fcu_contract_parity_e2e -- issue_0319 issue_0349 --test-threads=2` | `ytdlffl9`、`8dcdj0dg` | 0，扩展前后各 4 项 |
+| `-p luna --test soundness_wave5_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- issue_0093 issue_0094 dag_custom_views --test-threads=2` | `3wykwmvl`、`avmew6qu` | 101，模式自动调用未获授权。修复后 0，5 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test soundness_wave5_e2e --test fcu_match_dag_codegen_e2e --test fcu_variant_pattern_view_e2e --no-fail-fast -- unsafe_trait_contract issue_0093 issue_0094 dag_custom_views variant_pattern_view --test-threads=2` | `zkv46g7m` | 0，9 项 |
+| `-p hir -p parse -p ast_lowering --tests --no-fail-fast -- --test-threads=2` | `d59zy9bo` | 0，246 项 |
+| `-p luna --test fcu_contract_parity_e2e -- issue_0010_pattern_protocols_e2e runtime_env_for_nested_elements_and_value_quotes --test-threads=2` | `kfhny4pi` | 0，2 项 |
