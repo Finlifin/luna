@@ -89,12 +89,17 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 vec![
                     (
                         "path",
-                        schema_string("Target .fl file or package directory (defaults to workspace root)"),
+                        schema_string(
+                            "Target .fl file or package directory (defaults to workspace root)",
+                        ),
                     ),
                     ("overlays", schema_overlays()),
                     (
                         "max_diagnostics",
-                        schema_integer("Maximum number of diagnostics to include in the response", Some(1)),
+                        schema_integer(
+                            "Maximum number of diagnostics to include in the response",
+                            Some(1),
+                        ),
                     ),
                 ],
                 &[],
@@ -107,11 +112,15 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 vec![
                     (
                         "path",
-                        schema_string("Target .fl file, package directory, or umbrella workspace root (defaults to workspace root)"),
+                        schema_string(
+                            "Target .fl file, package directory, or umbrella workspace root (defaults to workspace root)",
+                        ),
                     ),
                     (
                         "filter",
-                        schema_string("Optional substring filter matched against qualified test names"),
+                        schema_string(
+                            "Optional substring filter matched against qualified test names",
+                        ),
                     ),
                     (
                         "list_only",
@@ -119,11 +128,15 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     ),
                     (
                         "workspace",
-                        schema_boolean("If true, run tests across all workspace umbrella members in topological order"),
+                        schema_boolean(
+                            "If true, run tests across all workspace umbrella members in topological order",
+                        ),
                     ),
                     (
                         "member",
-                        schema_string("Run tests for a specific workspace member package name (mutually exclusive with workspace=true)"),
+                        schema_string(
+                            "Run tests for a specific workspace member package name (mutually exclusive with workspace=true)",
+                        ),
                     ),
                 ],
                 &[],
@@ -147,11 +160,16 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     ),
                     (
                         "include_private",
-                        schema_boolean("Include non-public declarations in the outline (defaults to false)"),
+                        schema_boolean(
+                            "Include non-public declarations in the outline (defaults to false)",
+                        ),
                     ),
                     (
                         "max_items",
-                        schema_integer("Maximum number of top-level items to return before truncating", Some(1)),
+                        schema_integer(
+                            "Maximum number of top-level items to return before truncating",
+                            Some(1),
+                        ),
                     ),
                     ("overlays", schema_overlays()),
                 ],
@@ -169,7 +187,9 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     ),
                     (
                         "path",
-                        schema_string("Optional anchor file or package directory (defaults to workspace root)"),
+                        schema_string(
+                            "Optional anchor file or package directory (defaults to workspace root)",
+                        ),
                     ),
                     (
                         "max_results",
@@ -199,14 +219,22 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 vec![
                     (
                         "target",
-                        schema_string("Qualified symbol name (e.g. `math.add`) or `file:line:col` locator"),
+                        schema_string(
+                            "Qualified symbol name (e.g. `math.add`) or `file:line:col` locator",
+                        ),
                     ),
                     (
                         "file",
                         schema_string("Source file path when locating the symbol by position"),
                     ),
-                    ("line", schema_integer("1-based line number (used with file and col)", Some(1))),
-                    ("col", schema_integer("1-based column number (used with file and line)", Some(1))),
+                    (
+                        "line",
+                        schema_integer("1-based line number (used with file and col)", Some(1)),
+                    ),
+                    (
+                        "col",
+                        schema_integer("1-based column number (used with file and line)", Some(1)),
+                    ),
                     (
                         "max_results",
                         schema_integer("Maximum number of references to return", Some(1)),
@@ -227,11 +255,15 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     ),
                     (
                         "path",
-                        schema_string("Optional anchor file or package directory (defaults to workspace root)"),
+                        schema_string(
+                            "Optional anchor file or package directory (defaults to workspace root)",
+                        ),
                     ),
                     (
                         "why_not",
-                        schema_string("Optional trait name to diagnose missing methods, associated items, or unmet bounds"),
+                        schema_string(
+                            "Optional trait name to diagnose missing methods, associated items, or unmet bounds",
+                        ),
                     ),
                     ("overlays", schema_overlays()),
                 ],
@@ -258,11 +290,15 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 vec![
                     (
                         "item",
-                        schema_string("Qualified item path (dot-separated, e.g. `my_pkg.math.add`)"),
+                        schema_string(
+                            "Qualified item path (dot-separated, e.g. `my_pkg.math.add`)",
+                        ),
                     ),
                     (
                         "path",
-                        schema_string("Optional package directory or .fl entry file (defaults to workspace root)"),
+                        schema_string(
+                            "Optional package directory or .fl entry file (defaults to workspace root)",
+                        ),
                     ),
                     ("overlays", schema_overlays()),
                 ],
@@ -276,11 +312,15 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 vec![
                     (
                         "item",
-                        schema_string("Qualified function path (dot-separated, e.g. `my_pkg.process`)"),
+                        schema_string(
+                            "Qualified function path (dot-separated, e.g. `my_pkg.process`)",
+                        ),
                     ),
                     (
                         "path",
-                        schema_string("Optional package directory or .fl entry file (defaults to workspace root)"),
+                        schema_string(
+                            "Optional package directory or .fl entry file (defaults to workspace root)",
+                        ),
                     ),
                     ("overlays", schema_overlays()),
                 ],
@@ -292,14 +332,20 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             description: "Expand Flurry macros and attribute derives for a source file, optionally filtered by item name or 1-based line number.",
             input_schema: schema_object(
                 vec![
-                    ("path", schema_string("Path to the .fl source file to expand")),
+                    (
+                        "path",
+                        schema_string("Path to the .fl source file to expand"),
+                    ),
                     (
                         "item",
                         schema_string("Optional item name filter to narrow expanded output"),
                     ),
                     (
                         "line",
-                        schema_integer("Optional 1-based line filter to narrow expanded output", Some(1)),
+                        schema_integer(
+                            "Optional 1-based line filter to narrow expanded output",
+                            Some(1),
+                        ),
                     ),
                     (
                         "format",
@@ -320,7 +366,9 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 vec![
                     (
                         "path",
-                        schema_string("Target .fl file or package directory (defaults to workspace root)"),
+                        schema_string(
+                            "Target .fl file or package directory (defaults to workspace root)",
+                        ),
                     ),
                     (
                         "emit",
@@ -331,7 +379,9 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     ),
                     (
                         "item",
-                        schema_string("Optional symbol/item filter to slice only the matching declaration or function"),
+                        schema_string(
+                            "Optional symbol/item filter to slice only the matching declaration or function",
+                        ),
                     ),
                     (
                         "max_lines",
@@ -346,10 +396,15 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             description: "Evaluate an ad-hoc Flurry expression in comptime or runtime mode (or inspect type size/alignment layout) without modifying workspace files.",
             input_schema: schema_object(
                 vec![
-                    ("expr", schema_string("Flurry expression (or type expression when layout=true)")),
+                    (
+                        "expr",
+                        schema_string("Flurry expression (or type expression when layout=true)"),
+                    ),
                     (
                         "pkg",
-                        schema_string("Optional package directory or .fl file providing scope and dependencies"),
+                        schema_string(
+                            "Optional package directory or .fl file providing scope and dependencies",
+                        ),
                     ),
                     (
                         "mode",
@@ -360,7 +415,9 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     ),
                     (
                         "layout",
-                        schema_boolean("If true, compute target size/alignment layout for the type expression"),
+                        schema_boolean(
+                            "If true, compute target size/alignment layout for the type expression",
+                        ),
                     ),
                     ("overlays", schema_overlays()),
                 ],
@@ -378,11 +435,15 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                     ),
                     (
                         "list",
-                        schema_boolean("If true (or when `code` is omitted), return the catalog of error codes"),
+                        schema_boolean(
+                            "If true (or when `code` is omitted), return the catalog of error codes",
+                        ),
                     ),
                     (
                         "stage",
-                        schema_string("Optional compiler stage filter when listing codes (lex, parse, macro, resolve, lowering, elab, verify, backend)"),
+                        schema_string(
+                            "Optional compiler stage filter when listing codes (lex, parse, macro, resolve, lowering, elab, verify, backend)",
+                        ),
                     ),
                 ],
                 &[],
@@ -393,13 +454,24 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             description: "Deterministically rename a Flurry symbol across the workspace using semantic resolution. Use `dry_run: true` to preview edits before applying to disk.",
             input_schema: schema_object(
                 vec![
-                    ("file", schema_string("Path to the .fl source file containing the symbol")),
-                    ("line", schema_integer("1-based line number of the symbol", Some(1))),
-                    ("col", schema_integer("1-based column number of the symbol", Some(1))),
+                    (
+                        "file",
+                        schema_string("Path to the .fl source file containing the symbol"),
+                    ),
+                    (
+                        "line",
+                        schema_integer("1-based line number of the symbol", Some(1)),
+                    ),
+                    (
+                        "col",
+                        schema_integer("1-based column number of the symbol", Some(1)),
+                    ),
                     ("new_name", schema_string("New identifier name")),
                     (
                         "dry_run",
-                        schema_boolean("If true, return planned edits without writing files to disk (defaults to false)"),
+                        schema_boolean(
+                            "If true, return planned edits without writing files to disk (defaults to false)",
+                        ),
                     ),
                 ],
                 &["file", "line", "col", "new_name"],
@@ -411,7 +483,9 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
             input_schema: schema_object(
                 vec![(
                     "path",
-                    schema_string("Package or umbrella workspace directory (defaults to workspace root)"),
+                    schema_string(
+                        "Package or umbrella workspace directory (defaults to workspace root)",
+                    ),
                 )],
                 &[],
             ),
@@ -464,7 +538,9 @@ fn require_str<'a>(args: &'a JsonValue, key: &str) -> Result<&'a str, RpcError> 
         Some(_) => Err(invalid_params(format!(
             "parameter '{key}' must be a string"
         ))),
-        None => Err(invalid_params(format!("missing required parameter '{key}'"))),
+        None => Err(invalid_params(format!(
+            "missing required parameter '{key}'"
+        ))),
     }
 }
 
@@ -503,7 +579,9 @@ fn require_positive_usize(args: &JsonValue, key: &str) -> Result<usize, RpcError
                 "parameter '{key}' must be an integer >= 1"
             ))),
         },
-        None => Err(invalid_params(format!("missing required parameter '{key}'"))),
+        None => Err(invalid_params(format!(
+            "missing required parameter '{key}'"
+        ))),
     }
 }
 
@@ -590,11 +668,7 @@ fn resolve_fcu_entry_file(path: &Path) -> Result<PathBuf, String> {
 
 /// Rewrite temporary overlay workspace paths in an [`FcuCheckReport`] back to the user's
 /// original workspace paths so diagnostics never expose ephemeral temp directories.
-fn remap_check_report_paths(
-    report: &mut FcuCheckReport,
-    temp_root: &Path,
-    source_root: &Path,
-) {
+fn remap_check_report_paths(report: &mut FcuCheckReport, temp_root: &Path, source_root: &Path) {
     let tmp_str = temp_root.to_string_lossy();
     let orig_str = source_root.to_string_lossy();
     if let Ok(rel) = report.entry_path.strip_prefix(temp_root) {
@@ -658,7 +732,10 @@ fn handle_check(session: &mut McpSession, args: &JsonValue) -> Result<ToolOutcom
         session.jobs,
     ) {
         Ok(mut report) => {
-            if let (Some(tmp), Some(orig)) = (materialized.temp_root(), materialized.source_root.as_deref()) {
+            if let (Some(tmp), Some(orig)) = (
+                materialized.temp_root(),
+                materialized.source_root.as_deref(),
+            ) {
                 remap_check_report_paths(&mut report, tmp, orig);
             }
             let has_errors = report.has_errors();
@@ -694,7 +771,10 @@ fn select_test_packages(
         } else {
             let parent = anchor.parent().unwrap_or_else(|| Path::new("."));
             find_nearest_manifest(parent).ok_or_else(|| {
-                format!("no package.fl or umbrella.fl found for '{}'", anchor.display())
+                format!(
+                    "no package.fl or umbrella.fl found for '{}'",
+                    anchor.display()
+                )
             })?
         }
     } else {
@@ -774,7 +854,10 @@ fn handle_test(session: &mut McpSession, args: &JsonValue) -> Result<ToolOutcome
     if let Err(e) = fs::create_dir_all(&test_out_dir) {
         return Ok(ToolOutcome::domain_error(
             "io_error",
-            format!("cannot create test output directory '{}': {e}", test_out_dir.display()),
+            format!(
+                "cannot create test output directory '{}': {e}",
+                test_out_dir.display()
+            ),
         ));
     }
 

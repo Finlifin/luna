@@ -10,17 +10,17 @@ use crate::fcu_driver::{FcuTestCaseResult, FcuTestReport};
 use super::format::{OutputFormat, OutputOptions, format_duration_ms, round_ms};
 
 const ANSI_GREEN: &str = "\x1b[32m";
+
 const ANSI_RED: &str = "\x1b[31m";
+
 const ANSI_DIM: &str = "\x1b[2m";
+
 const ANSI_BOLD: &str = "\x1b[1m";
+
 const ANSI_RESET: &str = "\x1b[0m";
 
 /// Render an [`FcuTestReport`] according to `opts.format` (`text`, `concise`, `json`, `jsonl`).
-pub fn render_test_report(
-    report: &FcuTestReport,
-    list_only: bool,
-    opts: &OutputOptions,
-) -> String {
+pub fn render_test_report(report: &FcuTestReport, list_only: bool, opts: &OutputOptions) -> String {
     match opts.format {
         OutputFormat::Text => render_test_report_text(report, list_only, opts),
         OutputFormat::Concise => render_test_report_concise(report, list_only),
@@ -54,12 +54,7 @@ pub fn test_report_to_json(report: &FcuTestReport, list_only: bool) -> JsonValue
         ("duration_ms", JsonValue::Float(round_ms(duration_ms))),
         (
             "cases",
-            JsonValue::array(
-                report
-                    .cases
-                    .iter()
-                    .map(|c| test_case_to_json(c, list_only)),
-            ),
+            JsonValue::array(report.cases.iter().map(|c| test_case_to_json(c, list_only))),
         ),
     ])
 }
@@ -74,7 +69,10 @@ pub fn render_workspace_package_line(
     let ok = report.failed_tests == 0;
     let status = style_status(ok, use_ansi);
     let dur = style_dim(
-        &format!("({})", format_duration_ms(effective_duration_ms(report, false))),
+        &format!(
+            "({})",
+            format_duration_ms(effective_duration_ms(report, false))
+        ),
         use_ansi,
     );
     format!(
@@ -105,7 +103,11 @@ pub fn render_workspace_summary(
 ) -> String {
     let ok = passed_pkgs == total_pkgs && failed_tests == 0;
     let status = style_status(ok, use_ansi);
-    let pkg_word = if total_pkgs == 1 { "package" } else { "packages" };
+    let pkg_word = if total_pkgs == 1 {
+        "package"
+    } else {
+        "packages"
+    };
     format!(
         "workspace test result: {status}. {passed_pkgs}/{total_pkgs} {pkg_word} passed; {passed_tests} passed; {failed_tests} failed; {filtered_out} filtered out; finished in {}",
         format_duration_ms(elapsed_ms)
@@ -164,13 +166,15 @@ fn render_test_report_text(
     if !opts.quiet {
         for case in &report.cases {
             let status = style_status(case.passed, use_ansi);
-            let timing = style_dim(&format!("({})", format_duration_ms(case.duration_ms)), use_ansi);
+            let timing = style_dim(
+                &format!("({})", format_duration_ms(case.duration_ms)),
+                use_ansi,
+            );
             let _ = writeln!(out, "test {} ... {status} {timing}", case.name);
         }
     }
 
-    let failed_cases: Vec<&FcuTestCaseResult> =
-        report.cases.iter().filter(|c| !c.passed).collect();
+    let failed_cases: Vec<&FcuTestCaseResult> = report.cases.iter().filter(|c| !c.passed).collect();
     if !failed_cases.is_empty() {
         out.push('\n');
         if use_ansi {
@@ -196,8 +200,7 @@ fn render_test_report_concise(report: &FcuTestReport, list_only: bool) -> String
         return out;
     }
 
-    let failed_cases: Vec<&FcuTestCaseResult> =
-        report.cases.iter().filter(|c| !c.passed).collect();
+    let failed_cases: Vec<&FcuTestCaseResult> = report.cases.iter().filter(|c| !c.passed).collect();
     if !failed_cases.is_empty() {
         for case in failed_cases {
             write_failure_detail(&mut out, case, true);
@@ -251,7 +254,11 @@ fn render_test_report_jsonl(report: &FcuTestReport, list_only: bool) -> String {
 fn write_inventory_text(out: &mut String, report: &FcuTestReport) {
     if report.cases.is_empty() {
         if report.filtered_out > 0 {
-            let _ = writeln!(out, "No tests found ({} filtered out).", report.filtered_out);
+            let _ = writeln!(
+                out,
+                "No tests found ({} filtered out).",
+                report.filtered_out
+            );
         } else {
             out.push_str("No tests found.\n");
         }
@@ -485,13 +492,24 @@ mod tests {
             ..Default::default()
         };
         let rendered = render_test_report(&report, false, &opts);
-        assert!(rendered.contains("running 2 tests (1 filtered out)\n"), "{rendered}");
-        assert!(rendered.contains("test math.add ... ok (0.4ms)\n"), "{rendered}");
-        assert!(rendered.contains("test math.fail ... FAILED (1.2ms)\n"), "{rendered}");
+        assert!(
+            rendered.contains("running 2 tests (1 filtered out)\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("test math.add ... ok (0.4ms)\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("test math.fail ... FAILED (1.2ms)\n"),
+            "{rendered}"
+        );
         assert!(rendered.contains("failures:\n\n---- math.fail ----\nexit code: 1\nstderr:\n  assertion failed: expected 4, got 5\n"), "{rendered}");
         assert!(!rendered.contains("stdout:"), "{rendered}");
         assert!(
-            rendered.contains("test result: FAILED. 1 passed; 1 failed; 1 filtered out; finished in 14.2ms\n"),
+            rendered.contains(
+                "test result: FAILED. 1 passed; 1 failed; 1 filtered out; finished in 14.2ms\n"
+            ),
             "{rendered}"
         );
     }
@@ -559,8 +577,17 @@ mod tests {
         );
         let lines: Vec<&str> = jsonl_str.lines().collect();
         assert_eq!(lines.len(), 4);
-        assert_eq!(JsonValue::parse(lines[0]).unwrap().get_str("kind"), Some("suite_start"));
-        assert_eq!(JsonValue::parse(lines[1]).unwrap().get_str("kind"), Some("case"));
-        assert_eq!(JsonValue::parse(lines[3]).unwrap().get_str("kind"), Some("suite_end"));
+        assert_eq!(
+            JsonValue::parse(lines[0]).unwrap().get_str("kind"),
+            Some("suite_start")
+        );
+        assert_eq!(
+            JsonValue::parse(lines[1]).unwrap().get_str("kind"),
+            Some("case")
+        );
+        assert_eq!(
+            JsonValue::parse(lines[3]).unwrap().get_str("kind"),
+            Some("suite_end")
+        );
     }
 }

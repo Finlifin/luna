@@ -118,11 +118,7 @@ impl McpSession {
     /// Run a closure with temporary in-memory overlays applied to `self.analyzer`, then
     /// restore the prior `open_docs` state and invalidate affected snapshots so speculative
     /// overlays never pollute subsequent tool calls while keeping the sysroot cache hot.
-    pub fn with_analyzer_overlays<T, F>(
-        &mut self,
-        overlays: &BTreeMap<PathBuf, String>,
-        f: F,
-    ) -> T
+    pub fn with_analyzer_overlays<T, F>(&mut self, overlays: &BTreeMap<PathBuf, String>, f: F) -> T
     where
         F: FnOnce(&mut Self) -> T,
     {
@@ -262,7 +258,11 @@ impl McpServer {
                 Ok(false)
             }
             "ping" => {
-                send_response(writer, id, JsonValue::object(Vec::<(&str, JsonValue)>::new()))?;
+                send_response(
+                    writer,
+                    id,
+                    JsonValue::object(Vec::<(&str, JsonValue)>::new()),
+                )?;
                 Ok(false)
             }
             "tools/list" => {
@@ -318,7 +318,11 @@ impl McpServer {
             }
             "shutdown" => {
                 self.shutdown_requested = true;
-                send_response(writer, id, JsonValue::object(Vec::<(&str, JsonValue)>::new()))?;
+                send_response(
+                    writer,
+                    id,
+                    JsonValue::object(Vec::<(&str, JsonValue)>::new()),
+                )?;
                 Ok(true)
             }
             _ => {
@@ -654,10 +658,7 @@ mod tests {
         overlays.insert(target.clone(), "pub fn foo() -> u64 { 1 }".to_owned());
 
         let saw_overlay = session.with_analyzer_overlays(&overlays, |s| {
-            s.analyzer
-                .open_docs
-                .get(&target)
-                .map(|d| d.text.clone())
+            s.analyzer.open_docs.get(&target).map(|d| d.text.clone())
         });
         assert_eq!(saw_overlay.as_deref(), Some("pub fn foo() -> u64 { 1 }"));
         assert!(

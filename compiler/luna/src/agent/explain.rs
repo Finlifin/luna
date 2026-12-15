@@ -32,10 +32,7 @@ pub fn all_entries() -> &'static [ExplainEntry] {
 
 /// Look up an encyclopedia entry by code (`E6001`, `6001`, `W4001`, `E2xxx`, or stage name).
 pub fn lookup_entry(raw: &str) -> Result<&'static ExplainEntry, String> {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
     if trimmed.is_empty() {
         return Err("diagnostic code must not be empty (try `luna explain --list`)".to_string());
     }
@@ -201,7 +198,11 @@ pub fn list_codes(stage_filter: Option<&str>, format: OutputFormat) -> String {
         OutputFormat::Concise => {
             let mut out = String::new();
             for entry in &filtered {
-                let _ = writeln!(out, "{} [{}] {}: {}", entry.code, entry.stage, entry.name, entry.title);
+                let _ = writeln!(
+                    out,
+                    "{} [{}] {}: {}",
+                    entry.code, entry.stage, entry.name, entry.title
+                );
             }
             out
         }
@@ -228,7 +229,11 @@ pub fn list_codes(stage_filter: Option<&str>, format: OutputFormat) -> String {
                     current_stage = entry.stage;
                     let _ = writeln!(out, "== {} ==", stage_heading(current_stage));
                 }
-                let _ = writeln!(out, "  {:<6} {:<34} {}", entry.code, entry.name, entry.title);
+                let _ = writeln!(
+                    out,
+                    "  {:<6} {:<34} {}",
+                    entry.code, entry.name, entry.title
+                );
             }
             let _ = writeln!(
                 out,
@@ -488,7 +493,6 @@ const CATALOG: &[ExplainEntry] = &[
         good_example: None,
         related: &["E2005"],
     },
-
     // =========================================================================
     // Parsing (E2000..E2099, W2901..W2903)
     // =========================================================================
@@ -586,8 +590,12 @@ const CATALOG: &[ExplainEntry] = &[
             - Address-of is postfix `value.ref`, deref is `ptr.*`, mutable receiver is `*self` (not `&value`, `&mut self`).\n\
             - Generic parameters live in `where` clauses (`fn id(x: T) -> T where T: Type`), not `fn id<T>(...)`.\n\
             - Return types use `->` (not `:`), and ABI attributes use `^attrs.abi(...)` (not `extern fn`).",
-        bad_example: Some("use std::mem;\nfn inc(&mut self) {\n    let mut n = 0;\n    if a && !b { n = n + 1; }\n}"),
-        good_example: Some("use std.mem;\nfn inc(*self) {\n    var n = 0;\n    if a and not b { n = n + 1; }\n}"),
+        bad_example: Some(
+            "use std::mem;\nfn inc(&mut self) {\n    let mut n = 0;\n    if a && !b { n = n + 1; }\n}",
+        ),
+        good_example: Some(
+            "use std.mem;\nfn inc(*self) {\n    var n = 0;\n    if a and not b { n = n + 1; }\n}",
+        ),
         related: &["E2005", "E2261", "E4005"],
     },
     ExplainEntry {
@@ -642,7 +650,6 @@ const CATALOG: &[ExplainEntry] = &[
         good_example: None,
         related: &["E2007"],
     },
-
     // =========================================================================
     // Macro Expansion (E3000..E3018)
     // =========================================================================
@@ -893,7 +900,6 @@ const CATALOG: &[ExplainEntry] = &[
         good_example: None,
         related: &["E1004", "E3011"],
     },
-
     // =========================================================================
     // Name Resolution (E4000..E4015)
     // =========================================================================
@@ -1105,7 +1111,6 @@ const CATALOG: &[ExplainEntry] = &[
         good_example: Some("pub use inner.{Foo, Bar};"),
         related: &["E4011"],
     },
-
     // =========================================================================
     // AST-to-HIR Lowering (E5000..E5011)
     // =========================================================================
@@ -1158,7 +1163,9 @@ const CATALOG: &[ExplainEntry] = &[
         summary: "A clause in a signature or impl header uses a form that cannot be lowered.",
         details: "Verify `where` type/value parameters, default values, `quote` runtime-dependent parameters, and `requires` trait bounds.",
         bad_example: None,
-        good_example: Some("fn push(*self, val: T) -> !DecideAllocErr(allocator) void\nwhere\n    .A: Type = std.mem.DefaultAllocator,\n    requires A :- std.mem.Allocator,\n    quote .allocator: lift *A = std.mem.DefaultAllocator.default"),
+        good_example: Some(
+            "fn push(*self, val: T) -> !DecideAllocErr(allocator) void\nwhere\n    .A: Type = std.mem.DefaultAllocator,\n    requires A :- std.mem.Allocator,\n    quote .allocator: lift *A = std.mem.DefaultAllocator.default",
+        ),
         related: &["E6004"],
     },
     ExplainEntry {
@@ -1265,7 +1272,6 @@ const CATALOG: &[ExplainEntry] = &[
         good_example: Some("fn add(x: i32, y: i32) -> i32 { x + y }"),
         related: &["E4007", "E5005"],
     },
-
     // =========================================================================
     // Elaboration & Type Checking: Canonical E6xxx + Active FCU E21xx..E29xx
     // =========================================================================
@@ -1331,7 +1337,9 @@ const CATALOG: &[ExplainEntry] = &[
         summary: "Containers parameterized by a runtime-dependent allocator (`quote .allocator`) have distinct types per allocator identity.",
         details: "Allocating containers (`Box`, `Vec`, `String`) carry an optional allocator via `where .A: Type = std.mem.DefaultAllocator, requires A :- std.mem.Allocator, quote .allocator: lift *A = std.mem.DefaultAllocator.default`. Two containers with different runtime allocator identities have incompatible dependent types (sharing a core type with distinct runtime environments). Use `std.mem.Id<allocator>`, `std.mem.DecideAllocErr(allocator)`, and `std.mem.deliver_alloc<allocator>(res)`.",
         bad_example: None,
-        good_example: Some("use std.mem.{Allocator, DecideAllocErr, DefaultAllocator};\nfn make_buf() -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>\nwhere\n    .A: Type = DefaultAllocator,\n    requires A :- Allocator,\n    quote .allocator: lift *A = DefaultAllocator.default"),
+        good_example: Some(
+            "use std.mem.{Allocator, DecideAllocErr, DefaultAllocator};\nfn make_buf() -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>\nwhere\n    .A: Type = DefaultAllocator,\n    requires A :- Allocator,\n    quote .allocator: lift *A = DefaultAllocator.default",
+        ),
         related: &["E6002", "E8105"],
     },
     ExplainEntry {
@@ -1386,7 +1394,6 @@ const CATALOG: &[ExplainEntry] = &[
         good_example: None,
         related: &["E2223", "E2268", "E8104"],
     },
-
     // Active FCU elaboration codes (E2101..E2902)
     ExplainEntry {
         code: "E2101",
@@ -2259,7 +2266,6 @@ const CATALOG: &[ExplainEntry] = &[
         good_example: None,
         related: &["E2901"],
     },
-
     // =========================================================================
     // Verification, Memory Effects & Resources (E7000, E7301..E7505)
     // =========================================================================
@@ -2575,7 +2581,6 @@ const CATALOG: &[ExplainEntry] = &[
         good_example: None,
         related: &["E7306"],
     },
-
     // =========================================================================
     // Backend & IIR Verification (E8000, E8100..E8112, E8200)
     // =========================================================================
@@ -2774,7 +2779,6 @@ const CATALOG: &[ExplainEntry] = &[
         good_example: None,
         related: &["E8100", "E8104"],
     },
-
     // =========================================================================
     // General & Dependency Graph (E9000..E9999)
     // =========================================================================
@@ -2846,7 +2850,11 @@ mod tests {
         let parsed = JsonValue::parse(listed.trim()).expect("valid list json");
         assert_eq!(parsed.get_str("stage_filter"), Some("verify"));
         let codes = parsed.get_array("codes").expect("codes array");
-        assert!(codes.len() >= 20, "expected full verify catalog, got {}", codes.len());
+        assert!(
+            codes.len() >= 20,
+            "expected full verify catalog, got {}",
+            codes.len()
+        );
         assert!(codes.iter().all(|c| c.get_str("stage") == Some("verify")));
     }
 

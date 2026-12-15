@@ -474,14 +474,8 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
             }
             _ if flag.starts_with('-') => {
                 let count = match flag {
-                    "--inline-functions"
-                    | "--discard-result"
-                    | "--no-cache"
-                    | "--no-ansi"
-                    | "--quiet"
-                    | "-q"
-                    | "-g"
-                    | "-g0" => 0,
+                    "--inline-functions" | "--discard-result" | "--no-cache" | "--no-ansi"
+                    | "--quiet" | "-q" | "-g" | "-g0" => 0,
                     "--with-inputs" if packages && command != "check" => 0,
                     "--package" if packages => 4,
                     "--dependency" if packages => 3,
@@ -1520,7 +1514,9 @@ fn parse_explain(args: &[OsString]) -> Result<Command, String> {
         i += 1;
     }
     if !list && code.is_none() {
-        return Err("explain requires a diagnostic code (e.g. `luna explain E6001`) or `--list`".into());
+        return Err(
+            "explain requires a diagnostic code (e.g. `luna explain E6001`) or `--list`".into(),
+        );
     }
     Ok(Command::Explain {
         code,
@@ -1814,7 +1810,11 @@ fn parse_inspect(args: &[OsString]) -> Result<Command, String> {
             cache_dir,
             overlays,
         },
-        _ => return Err(format!("unknown inspect subcommand '{sub}'; expected item or verify")),
+        _ => {
+            return Err(format!(
+                "unknown inspect subcommand '{sub}'; expected item or verify"
+            ));
+        }
     };
     Ok(Command::Inspect(cmd))
 }
@@ -1998,7 +1998,9 @@ fn parse_refactor(args: &[OsString]) -> Result<Command, String> {
         return Ok(Command::HelpTopic(help(&["refactor"])?));
     }
     if sub != "rename" {
-        return Err(format!("unknown refactor subcommand '{sub}'; expected rename"));
+        return Err(format!(
+            "unknown refactor subcommand '{sub}'; expected rename"
+        ));
     }
     let mut positionals: Vec<String> = Vec::new();
     let mut dry_run = false;

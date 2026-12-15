@@ -5,9 +5,7 @@ use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
 
 use anar::json::JsonValue;
-use diagnostic::{
-    StructuredDiagnostic, StructuredLabel, StructuredSpan, StructuredSuggestion,
-};
+use diagnostic::{StructuredDiagnostic, StructuredLabel, StructuredSpan, StructuredSuggestion};
 
 use crate::fcu_driver::FcuCheckReport;
 
@@ -57,16 +55,12 @@ pub struct OutputOptions {
 impl OutputOptions {
     /// Returns `true` when ANSI styling should be emitted to stdout.
     pub fn use_ansi_stdout(&self) -> bool {
-        !self.no_ansi
-            && std::env::var_os("NO_COLOR").is_none()
-            && io::stdout().is_terminal()
+        !self.no_ansi && std::env::var_os("NO_COLOR").is_none() && io::stdout().is_terminal()
     }
 
     /// Returns `true` when ANSI styling should be emitted to stderr.
     pub fn use_ansi_stderr(&self) -> bool {
-        !self.no_ansi
-            && std::env::var_os("NO_COLOR").is_none()
-            && io::stderr().is_terminal()
+        !self.no_ansi && std::env::var_os("NO_COLOR").is_none() && io::stderr().is_terminal()
     }
 }
 
@@ -88,10 +82,7 @@ impl DiagnosticSummary {
         truncated_count: usize,
         elapsed_ms: f64,
     ) -> Self {
-        let error_count = diagnostics
-            .iter()
-            .filter(|d| d.severity == "error")
-            .count();
+        let error_count = diagnostics.iter().filter(|d| d.severity == "error").count();
         let warning_count = diagnostics
             .iter()
             .filter(|d| d.severity == "warning")
@@ -126,7 +117,9 @@ pub fn apply_max_diagnostics<'a>(
     max_diagnostics: Option<usize>,
 ) -> (&'a [StructuredDiagnostic], usize) {
     match max_diagnostics {
-        Some(limit) if diagnostics.len() > limit => (&diagnostics[..limit], diagnostics.len() - limit),
+        Some(limit) if diagnostics.len() > limit => {
+            (&diagnostics[..limit], diagnostics.len() - limit)
+        }
         _ => (diagnostics, 0),
     }
 }
@@ -180,7 +173,10 @@ pub fn suggestion_to_json(suggestion: &StructuredSuggestion) -> JsonValue {
     JsonValue::object([
         ("file", JsonValue::from(suggestion.file.as_str())),
         ("span", span_to_json(&suggestion.span)),
-        ("replacement", JsonValue::from(suggestion.replacement.as_str())),
+        (
+            "replacement",
+            JsonValue::from(suggestion.replacement.as_str()),
+        ),
         ("message", JsonValue::from(suggestion.message.as_str())),
         (
             "applicability",
@@ -417,10 +413,7 @@ pub fn check_report_to_diagnostics(report: &FcuCheckReport) -> Vec<StructuredDia
 
 /// Convert an [`FcuCheckReport`] into a rich JSON object suitable for both
 /// `luna check --format json` and the `flurry_check` MCP tool.
-pub fn check_report_to_json(
-    report: &FcuCheckReport,
-    max_diagnostics: Option<usize>,
-) -> JsonValue {
+pub fn check_report_to_json(report: &FcuCheckReport, max_diagnostics: Option<usize>) -> JsonValue {
     let all_diags = check_report_to_diagnostics(report);
     let warning_count = all_diags.iter().filter(|d| d.severity == "warning").count();
     let (visible, truncated_count) = apply_max_diagnostics(&all_diags, max_diagnostics);
@@ -532,7 +525,12 @@ fn write_summary_line(out: &mut String, summary: &DiagnosticSummary) {
 mod tests {
     use super::*;
 
-    fn sample_diag(code: &str, code_num: u32, sev: &'static str, msg: &str) -> StructuredDiagnostic {
+    fn sample_diag(
+        code: &str,
+        code_num: u32,
+        sev: &'static str,
+        msg: &str,
+    ) -> StructuredDiagnostic {
         StructuredDiagnostic {
             code: Some(code.to_string()),
             code_num: Some(code_num),
@@ -561,7 +559,10 @@ mod tests {
         assert_eq!(OutputFormat::parse("text").unwrap(), OutputFormat::Text);
         assert_eq!(OutputFormat::parse("JSON").unwrap(), OutputFormat::Json);
         assert_eq!(OutputFormat::parse("jsonl").unwrap(), OutputFormat::Jsonl);
-        assert_eq!(OutputFormat::parse("concise").unwrap(), OutputFormat::Concise);
+        assert_eq!(
+            OutputFormat::parse("concise").unwrap(),
+            OutputFormat::Concise
+        );
         assert!(OutputFormat::parse("yaml").is_err());
     }
 

@@ -25,9 +25,13 @@ const MAX_MCP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Re-export JSON-RPC error codes used by the MCP server.
 pub const ERR_PARSE: i64 = PARSE_ERROR;
+
 pub const ERR_INVALID_REQUEST: i64 = INVALID_REQUEST;
+
 pub const ERR_METHOD_NOT_FOUND: i64 = METHOD_NOT_FOUND;
+
 pub const ERR_INVALID_PARAMS: i64 = INVALID_PARAMS;
+
 pub const ERR_INTERNAL: i64 = INTERNAL_ERROR;
 
 /// Negotiate the MCP protocol version against the server's supported version list.
@@ -117,9 +121,10 @@ fn parse_content_length_value(line: &str) -> io::Result<Option<usize>> {
     if !name.trim().eq_ignore_ascii_case("Content-Length") {
         return Ok(None);
     }
-    let len = value.trim().parse::<usize>().map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
-    })?;
+    let len = value
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header"))?;
     Ok(Some(len))
 }
 
@@ -420,8 +425,14 @@ pub fn schema_overlays() -> JsonValue {
                             (
                                 "properties",
                                 JsonValue::object([
-                                    ("path", JsonValue::object([("type", JsonValue::from("string"))])),
-                                    ("content", JsonValue::object([("type", JsonValue::from("string"))])),
+                                    (
+                                        "path",
+                                        JsonValue::object([("type", JsonValue::from("string"))]),
+                                    ),
+                                    (
+                                        "content",
+                                        JsonValue::object([("type", JsonValue::from("string"))]),
+                                    ),
                                 ]),
                             ),
                             (
@@ -440,10 +451,7 @@ pub fn schema_overlays() -> JsonValue {
     ])
 }
 
-pub fn schema_object(
-    properties: Vec<(&str, JsonValue)>,
-    required: &[&str],
-) -> JsonValue {
+pub fn schema_object(properties: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonValue {
     let mut fields = vec![
         ("type", JsonValue::from("object")),
         ("properties", JsonValue::object(properties)),

@@ -81,20 +81,13 @@ pub fn outline_path(
 
     // Deterministic order by (file path, start line, start col, name).
     all_items.sort_by(|a, b| {
-        (
-            &a.file,
-            a.span.line,
-            a.span.col,
-            a.span.end_line,
-            &a.name,
-        )
-            .cmp(&(
-                &b.file,
-                b.span.line,
-                b.span.col,
-                b.span.end_line,
-                &b.name,
-            ))
+        (&a.file, a.span.line, a.span.col, a.span.end_line, &a.name).cmp(&(
+            &b.file,
+            b.span.line,
+            b.span.col,
+            b.span.end_line,
+            &b.name,
+        ))
     });
 
     let total_items = all_items.len();
@@ -114,7 +107,10 @@ pub fn outline_path(
     let warnings_json: Vec<JsonValue> = parse_warnings.into_iter().map(JsonValue::from).collect();
 
     Ok(JsonValue::object([
-        ("path", JsonValue::from(input.to_string_lossy().into_owned())),
+        (
+            "path",
+            JsonValue::from(input.to_string_lossy().into_owned()),
+        ),
         ("files_scanned", JsonValue::from(files.len())),
         ("files", JsonValue::Array(files_json)),
         ("include_private", JsonValue::from(opts.include_private)),
@@ -196,7 +192,15 @@ fn render_item_flurry(item: &JsonValue, indent: usize, out: &mut String) {
     let kind = item.get_str("kind").unwrap_or("");
     let is_container = matches!(
         kind,
-        "struct" | "enum" | "error" | "union" | "trait" | "impl" | "extend" | "module" | "effect_enum"
+        "struct"
+            | "enum"
+            | "error"
+            | "union"
+            | "trait"
+            | "impl"
+            | "extend"
+            | "module"
+            | "effect_enum"
     );
 
     if is_container && !children.is_empty() {
@@ -215,7 +219,10 @@ fn render_item_flurry(item: &JsonValue, indent: usize, out: &mut String) {
     } else {
         out.push_str(&pad);
         out.push_str(sig.trim_end());
-        if !sig.trim_end().ends_with(';') && !sig.trim_end().ends_with(',') && !sig.trim_end().ends_with('}') {
+        if !sig.trim_end().ends_with(';')
+            && !sig.trim_end().ends_with(',')
+            && !sig.trim_end().ends_with('}')
+        {
             if matches!(kind, "field" | "variant" | "union_variant") {
                 out.push(',');
             } else {
@@ -272,7 +279,13 @@ impl OutlineItem {
             ("signature", JsonValue::from(self.signature.as_str())),
             (
                 "attributes",
-                JsonValue::Array(self.attributes.iter().cloned().map(JsonValue::from).collect()),
+                JsonValue::Array(
+                    self.attributes
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::from)
+                        .collect(),
+                ),
             ),
             (
                 "children",
@@ -302,10 +315,7 @@ fn collect_outline_files(input: &Path, overlays: &FileOverlays) -> Result<Vec<Pa
     }
 
     if !norm.is_dir() {
-        return Err(format!(
-            "outline path '{}' does not exist",
-            input.display()
-        ));
+        return Err(format!("outline path '{}' does not exist", input.display()));
     }
 
     // For a package directory with `package.fl` + `src/`, scan `src/` (plus any root `.fl`
@@ -382,9 +392,7 @@ fn outline_single_source(
         let mut budget = macro_expander::MacroBudget::default();
         match macro_expander::expand_source_file(&source_map, &sf, &mut budget) {
             Ok((expanded, _lex_errors)) => {
-                let text = expanded
-                    .source_text
-                    .unwrap_or_else(|| src.to_owned());
+                let text = expanded.source_text.unwrap_or_else(|| src.to_owned());
                 (
                     expanded.tokens,
                     expanded.symbols,
@@ -657,7 +665,9 @@ impl<'a> ExtractCtx<'a> {
             .span_offsets(outer_span)
             .or_else(|| self.span_offsets(inner_span))
             .unwrap_or((0, 0));
-        let (inner_lo, inner_hi) = self.span_offsets(inner_span).unwrap_or((outer_lo, outer_hi));
+        let (inner_lo, inner_hi) = self
+            .span_offsets(inner_span)
+            .unwrap_or((outer_lo, outer_hi));
 
         // Header start: start after any leading `^attr` nodes so `signature` itself doesn't
         // duplicate the attributes already listed in `attributes`.
@@ -702,7 +712,9 @@ impl<'a> ExtractCtx<'a> {
 
             NodeKind::FunctionTemplateDef if children.len() == 1 => {
                 let mut inner = self.extract_node(children[0], container)?;
-                if !inner.signature.starts_with("template ") && !inner.signature.starts_with("pub template ") {
+                if !inner.signature.starts_with("template ")
+                    && !inner.signature.starts_with("pub template ")
+                {
                     inner.signature = format!("template {}", inner.signature);
                 }
                 inner.attributes = [attributes, inner.attributes].concat();
@@ -1038,7 +1050,8 @@ impl<'a> ExtractCtx<'a> {
                 // Compact multi-line block initializers to keep the outline concise.
                 let sig = if raw.contains('\n') && init_node != 0 {
                     let init_end = self.before_body_offset(init_node, inner_hi);
-                    let prefix = normalize_signature_slice(self.slice_range(header_start, init_end));
+                    let prefix =
+                        normalize_signature_slice(self.slice_range(header_start, init_end));
                     format!("{} ...", prefix.trim_end())
                 } else {
                     normalize_signature_slice(raw)
