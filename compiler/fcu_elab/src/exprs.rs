@@ -28092,8 +28092,8 @@ pub(crate) fn unify_expected(
     unify_expected_inner(elab, found, expected, span, true)
 }
 
-/// A port aliases existing storage and cannot insert a value conversion.
-pub(crate) fn unify_splice_binding(
+/// A binding observes an existing value and cannot insert a value conversion.
+pub(crate) fn unify_binding_type(
     elab: &mut UnitElab<'_, '_, '_>,
     found: TypeRef,
     expected: TypeRef,
@@ -29379,7 +29379,7 @@ fn unify_expected_inner(
 /// Evaluate a type expression in `elab` and attach the matching local runtime environment
 /// whenever the evaluated `core` term contains runtime `Hole`s (either directly referenced
 /// locals in `ty_expr` or carried `ENV_PARAM` slots of the enclosing specialized function).
-fn eval_type_expr_to_type_ref(
+pub(crate) fn eval_type_expr_to_type_ref(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,

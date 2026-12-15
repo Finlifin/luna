@@ -745,3 +745,22 @@ fn issue_0320_loops_without_normal_exits_diverge() {
         assert_accepted(src, false);
     }
 }
+
+#[test]
+fn issue_0336_typed_patterns_constrain_the_input_without_converting_it() {
+    for src in [
+        "fn f(v: i32) -> bool { v match { (x: bool) => x } }",
+        "fn f(v: i32) -> ?i32 { v match { (x: ?i32) => x } }",
+        "fn f(v: i32) -> i32 { v match { (_: u32) => 1i32 } }",
+        "struct A { n: i32 } struct B { n: i32 } fn f(v: A) -> i32 { v match { (x: B) => x.n } }",
+    ] {
+        assert_rejected(src, Some(2202), "type mismatch", false);
+    }
+    for src in [
+        "fn f(v: i32) -> i32 { v match { (x: i32) => x } }",
+        "fn f(v: T) -> T where T { v match { (x: T) => x } }",
+        "fn f(v: ?i32) -> ?i32 { v match { (x: ?i32) => x } }",
+    ] {
+        assert_accepted(src, false);
+    }
+}

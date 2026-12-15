@@ -2579,20 +2579,13 @@ pub fn elaborate_pattern(
             })
         }
         OwnedPatternKind::Typed(inner_id, ty_expr) => {
-            let mut scope = crate::sigs::TypeEvalScope::new();
-            for &(sym, def_id, term, dom) in &elab.clause_scope {
-                let name = elab.pool().sym_str(sym).to_string();
-                let sort = elab.pool().sort(term);
-                scope.params.push((name, def_id, term, dom, sort));
-            }
-            let target_ty = crate::sigs::eval_type_expr(exec, elab.pt, file, *ty_expr, &scope)
-                .map(TypeRef::from_closed)
-                .unwrap_or(scrutinee_ty);
-            let mut el = elaborate_pattern(exec, elab, file, *inner_id, target_ty, mutable)?;
-            if target_ty.core != scrutinee_ty.core {
-                el.structural_exact = false;
-            }
-            Ok(el)
+            let scope = crate::exprs::current_type_scope(elab);
+            let annotated =
+                crate::exprs::eval_type_expr_to_type_ref(exec, elab, file, *ty_expr, &scope)?;
+            crate::exprs::unify_binding_type(elab, scrutinee_ty, annotated, pat.span)?;
+            // The annotation constrains the existing input. Preserve its
+            // runtime identities and representation in nested bindings.
+            elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, mutable)
         }
         OwnedPatternKind::HandlerBind(inner_id, cap_expr) => {
             verify_handler_bind_capabilities(

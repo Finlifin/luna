@@ -401,7 +401,7 @@ fn bind_context_port(
     };
     elab.check_local_initialized(local, span)?;
     let found = elab.current_local_ty(local);
-    crate::exprs::unify_splice_binding(elab, found, required, span)?;
+    crate::exprs::unify_binding_type(elab, found, required, span)?;
     Ok(PortBinding { port, local })
 }
 
@@ -528,7 +528,7 @@ pub fn elaborate_code_splice(
         let (val_e, val_ty) = elaborate_expr(exec, elab, file, sub.binding, expected_port_ty)?;
         if let Some(exp_ty) = expected_port_ty {
             if val_ty.core != TermId::ANY_TYPE {
-                crate::exprs::unify_splice_binding(elab, val_ty, exp_ty, span)?;
+                crate::exprs::unify_binding_type(elab, val_ty, exp_ty, span)?;
             }
         }
         let local = if let body_ir::ExprView::Local(existing_loc) = elab.body.expr_view(val_e) {
