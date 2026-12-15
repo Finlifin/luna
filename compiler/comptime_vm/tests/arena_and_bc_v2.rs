@@ -976,3 +976,83 @@ fn issue_0314_aggregate_equality_across_freeze_boundaries() {
         Err(VmError::BudgetExhausted)
     ));
 }
+
+#[test]
+fn issue_0313_machine_casts_agree_in_arena_and_term_kernel() {
+    use body_ir::UnaryConvOp::{ComptimeFloatConvert, PrimitiveConvert};
+    use comptime_vm::{ops_kernel::eval_unary_conv, val_ops::eval_unary_conv_val};
+    let fcu = Fcu::new(1);
+    let pool = &fcu.pool;
+    let mut arena = ComptimeArena::default();
+    let tid = ThreadId::MAIN;
+    let target = semantic_pool::TargetData::x86_64();
+    for (input, ty, expected) in [
+        (
+            arena.from_f64_bits(0x3ff0_0000_1000_0000).unwrap(),
+            TermId::F32,
+            TermKey::ValFloat32(0x3f80_0000),
+        ),
+        (
+            arena.from_f64_bits(0x3ff0_0200_0000_0001).unwrap(),
+            TermId::F16,
+            TermKey::ValFloat16(0x3c01),
+        ),
+        (
+            arena.from_f64_bits(0x3ff0_1000_0000_0001).unwrap(),
+            TermId::BF16,
+            TermKey::ValBFloat16(0x3f81),
+        ),
+        (
+            ComptimeVal::from_f32_bits(0.1f32.to_bits()),
+            TermId::F64,
+            TermKey::ValFloat64(f64::from(0.1f32).to_bits()),
+        ),
+        (
+            ComptimeVal::from_f16_bits(0xfc00),
+            TermId::F32,
+            TermKey::ValFloat32(0xff80_0000),
+        ),
+        (
+            ComptimeVal::from_bf16_bits(0x8000),
+            TermId::F16,
+            TermKey::ValFloat16(0x8000),
+        ),
+        (
+            ComptimeVal::from_f32_bits(0x7fc0_0000),
+            TermId::BF16,
+            TermKey::ValBFloat16(0x7fc0),
+        ),
+    ] {
+        let term = arena.freeze_val_to_term(pool, tid, input, false).unwrap();
+        let expected = pool.intern_term(tid, &expected);
+        for op in [PrimitiveConvert, ComptimeFloatConvert] {
+            let mut sensitive = false;
+            let mut budget = VmBudget::with_steps(3);
+            assert_eq!(
+                eval_unary_conv(pool, tid, target, &mut budget, &mut sensitive, op, term, ty)
+                    .unwrap(),
+                expected
+            );
+            for v in [input, ComptimeVal::term(term)] {
+                let out = eval_unary_conv_val(
+                    &mut arena,
+                    pool,
+                    tid,
+                    target,
+                    &mut budget,
+                    &mut sensitive,
+                    op,
+                    v,
+                    ty,
+                )
+                .unwrap();
+                assert!(out.as_term().is_none());
+                assert_eq!(
+                    arena.freeze_val_to_term(pool, tid, out, false).unwrap(),
+                    expected
+                );
+            }
+            assert!(!sensitive);
+        }
+    }
+}

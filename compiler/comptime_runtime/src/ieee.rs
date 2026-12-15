@@ -86,46 +86,67 @@ impl IeeeFormat {
         }
     }
 
-    /// Scale by 2^power, rounding once at the subnormal boundary. Never
-    /// materialize a power or shift by the unbounded source exponent.
-    pub fn scale_pow2(self, bits: u64, power: i32) -> u64 {
-        let sign = bits & self.sign_mask();
-        let magnitude = bits & (self.sign_mask() - 1);
-        let fraction = self.fraction_bits();
-        if magnitude > self.infinity() {
-            return bits | (1 << (fraction - 1));
-        }
-        if magnitude == 0 || magnitude == self.infinity() {
+    /// Convert the original binary significand directly, including when
+    /// the destination is subnormal. An identity cast preserves every bit.
+    pub fn convert(self, bits: u64, dst: Self) -> u64 {
+        if self == dst {
             return bits;
         }
-        let exp = (magnitude >> fraction) as i64;
-        let mantissa = (magnitude & self.fraction_mask()) | (u64::from(exp != 0) << fraction);
-        let leading = 63 - mantissa.leading_zeros();
-        // Use biased exponents. A subnormal has the same scale as exponent 1
-        // but lacks the implicit leading bit.
-        let scaled = exp.max(1) + i64::from(power);
-        let shift = fraction - leading;
-        let normalized = scaled - i64::from(shift);
-        if normalized >= (self.infinity() >> fraction) as i64 {
-            return sign | self.infinity();
+        self.convert_scaled(bits, dst, 0)
+    }
+
+    pub fn scale_pow2(self, bits: u64, power: i32) -> u64 {
+        self.convert_scaled(bits, self, power)
+    }
+
+    fn convert_scaled(self, bits: u64, dst: Self, power: i32) -> u64 {
+        let sign = if bits & self.sign_mask() != 0 {
+            dst.sign_mask()
+        } else {
+            0
+        };
+        let src_frac = self.fraction_bits();
+        let dst_frac = dst.fraction_bits();
+        let fraction = bits & self.fraction_mask();
+        let exponent = (bits & self.infinity()) >> src_frac;
+        let src_max = self.infinity() >> src_frac;
+        let dst_max = dst.infinity() >> dst_frac;
+        if exponent == src_max {
+            if fraction == 0 {
+                return sign | dst.infinity();
+            }
+            // Align the high payload bits and quiet a signaling NaN.
+            let payload = (fraction << (63 - src_frac)) >> (63 - dst_frac);
+            return sign | dst.quiet_nan() | payload;
         }
-        if normalized > 0 {
-            return sign
-                | ((normalized as u64) << fraction)
-                | ((mantissa << shift) & self.fraction_mask());
-        }
-        if scaled >= 1 {
-            return sign | (mantissa << (scaled - 1));
-        }
-        let discard = 1 - scaled;
-        if discard > i64::from(leading) + 1 {
+        let mantissa = fraction | (u64::from(exponent != 0) << src_frac);
+        if mantissa == 0 {
             return sign;
         }
-        let quotient = mantissa >> discard;
-        let remainder = mantissa & ((1 << discard) - 1);
-        let halfway = 1 << (discard - 1);
-        let increment = remainder > halfway || (remainder == halfway && quotient & 1 != 0);
-        // A carry from a rounded subnormal gives the minimum normal encoding.
-        sign | (quotient + u64::from(increment))
+        // Exact magnitude = mantissa * 2^scale. Use i64 for extreme powers.
+        let scale =
+            exponent.max(1) as i64 - (src_max >> 1) as i64 - i64::from(src_frac) + i64::from(power);
+        let leading = i64::from(63 - mantissa.leading_zeros());
+        let biased = scale + leading + (dst_max >> 1) as i64;
+        if biased >= dst_max as i64 {
+            return sign | dst.infinity();
+        }
+        // Clamp the exponent before rounding to avoid double rounding
+        // when the result has no implicit leading bit.
+        let discard = leading - i64::from(dst_frac) + (1 - biased).max(0);
+        let rounded = if discard <= 0 {
+            mantissa << -discard
+        } else if discard > leading + 1 {
+            return sign;
+        } else {
+            let quotient = mantissa >> discard;
+            let remainder = mantissa & ((1 << discard) - 1);
+            let halfway = 1 << (discard - 1);
+            let increment = remainder > halfway || (remainder == halfway && quotient & 1 != 0);
+            quotient + u64::from(increment)
+        };
+        // Add the implicit bit back into the exponent. Carries encode
+        // the smallest normal or infinity without a second rounding step.
+        sign | ((((biased.max(1) - 1) as u64) << dst_frac) + rounded)
     }
 }

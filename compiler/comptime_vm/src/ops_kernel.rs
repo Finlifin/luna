@@ -22,6 +22,7 @@ use comptime_runtime::{
     bitvec::BitVec,
     decimal::{DecimalLiteral, DecimalValue},
     float16::{Float16Format, Float16Op},
+    ieee::IeeeFormat,
     machine::MachineInteger,
 };
 use semantic_pool::{
@@ -832,6 +833,18 @@ pub fn eval_unary_conv(
     result_ty: TermId,
 ) -> VmResult<TermId> {
     budget.charge(1)?;
+    if let Some(dst) = cast_format(pool, op, result_ty)
+        && let Some((src, bits)) = term_float_bits(pool, operand)
+    {
+        let result = src.convert(bits, dst);
+        let key = match dst {
+            IeeeFormat::F16 => TermKey::ValFloat16(result as u16),
+            IeeeFormat::Bf16 => TermKey::ValBFloat16(result as u16),
+            IeeeFormat::F32 => TermKey::ValFloat32(result as u32),
+            IeeeFormat::F64 => TermKey::ValFloat64(result),
+        };
+        return Ok(pool.intern_term(tid, &key));
+    }
     match op {
         UnaryConvOp::Snapshot => Ok(operand),
         UnaryConvOp::NewtypeConvert => match pool.view(operand) {
@@ -1170,6 +1183,32 @@ pub fn eval_unary_conv(
             ))
         }
     }
+}
+
+pub(crate) fn cast_format(pool: &SemanticPool, op: UnaryConvOp, ty: TermId) -> Option<IeeeFormat> {
+    if !matches!(
+        op,
+        UnaryConvOp::PrimitiveConvert | UnaryConvOp::ComptimeFloatConvert
+    ) {
+        return None;
+    }
+    Some(match pool.view(ty) {
+        TermData::Primitive(Primitive::F16) => IeeeFormat::F16,
+        TermData::Primitive(Primitive::Bf16) => IeeeFormat::Bf16,
+        TermData::Primitive(Primitive::F32) => IeeeFormat::F32,
+        TermData::Primitive(Primitive::F64) => IeeeFormat::F64,
+        _ => return None,
+    })
+}
+
+pub(crate) fn term_float_bits(pool: &SemanticPool, term: TermId) -> Option<(IeeeFormat, u64)> {
+    Some(match pool.view(term) {
+        TermData::ValFloat16(bits) => (IeeeFormat::F16, bits.into()),
+        TermData::ValBFloat16(bits) => (IeeeFormat::Bf16, bits.into()),
+        TermData::ValFloat32(bits) => (IeeeFormat::F32, bits.into()),
+        TermData::ValFloat64(bits) => (IeeeFormat::F64, bits),
+        _ => return None,
+    })
 }
 
 fn to_decimal_for_conv(

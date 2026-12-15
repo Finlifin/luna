@@ -945,3 +945,33 @@ fn main() -> i32 { check(0.0f64 / 0.0f64) }
         assert_eq!(build_and_run_opt("nested_float_eq", src, opt), 0, "{opt:?}");
     }
 }
+
+#[test]
+fn issue_0313_machine_float_casts_round_once() {
+    let src = r#"
+const MID: f32 = (1.0f64 + 1.0f64 / 16777216.0f64).as(f32);
+const HIGH: f32 = ((0x47effffff0000000u64'bitvec).as(f64)).as(f32);
+const WIDE: f64 = 0.1f32.as(f64);
+const NEG_ZERO: f32 = (-0.0f64).as(f32);
+const INF: f64 = (1.0f32 / 0.0f32).as(f64);
+const NAN: f32 = (0.0f64 / 0.0f64).as(f32);
+
+^attrs.compilation.inline_never
+fn check(x: f64, high: f64, y: f32) -> i32 {
+    return 1i32 while MID != 1.0f32 or MID != x.as(f32);
+    return 2i32 while HIGH != high.as(f32);
+    return 3i32 while WIDE != y.as(f64);
+    return 4i32 while 1.0f32 / NEG_ZERO > 0.0f32;
+    return 5i32 while INF != 1.0f64 / 0.0f64;
+    return 6i32 while NAN == NAN;
+    0i32
+}
+
+fn main() -> i32 {
+    check(1.0f64 + 1.0f64 / 16777216.0f64, (0x47effffff0000000u64'bitvec).as(f64), 0.1f32)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("float_cast", src, opt), 0, "{opt:?}");
+    }
+}

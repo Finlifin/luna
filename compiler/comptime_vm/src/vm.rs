@@ -4858,7 +4858,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             let val = *args.get(idx).ok_or_else(|| {
                 VmError::InvalidOperation(format!("intrinsic `{canonical_name}` missing arg {idx}"))
             })?;
-            crate::val_ops::machine_float_bits(&vm.arena, vm.host.pool(), &mut vm.budget, val)
+            crate::val_ops::machine_float_bits(&vm.arena, vm.host.pool(), val)
         };
         let matching_float = |vm: &mut Self, idx: usize, format| {
             let (other, bits) = read_ieee(vm, idx)?;

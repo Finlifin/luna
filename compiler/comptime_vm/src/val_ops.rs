@@ -518,36 +518,19 @@ fn decode_float_val(
     budget: &mut VmBudget,
     val: ComptimeVal,
 ) -> VmResult<DecodedFloat> {
-    if let Some(bits) = val.as_f64_bits_inline() {
-        return Ok(DecodedFloat::F64(bits));
+    if let Some((fmt, bits)) = read_machine_float(arena, pool, val) {
+        return Ok(match fmt {
+            IeeeFormat::F64 => DecodedFloat::F64(bits),
+            IeeeFormat::F32 => DecodedFloat::F32(bits as u32),
+            IeeeFormat::F16 => DecodedFloat::F16(bits as u16),
+            IeeeFormat::Bf16 => DecodedFloat::Bf16(bits as u16),
+        });
     }
-    if let Some((kind, raw)) = val.as_narrow() {
-        return match kind {
-            NarrowKind::F32 => Ok(DecodedFloat::F32(raw)),
-            NarrowKind::F16 => Ok(DecodedFloat::F16(raw as u16)),
-            NarrowKind::Bf16 => Ok(DecodedFloat::Bf16(raw as u16)),
-            _ => Err(VmError::TypeMismatch {
-                expected: "floating-point value",
-                detail: format!("got {val}"),
-            }),
-        };
-    }
-    if let Some(obj) = arena.get(val) {
-        return match obj {
-            ArenaObj::BoxedF64(bits) => Ok(DecodedFloat::F64(*bits)),
-            ArenaObj::DecimalFloat(d) => Ok(DecodedFloat::Decimal(d.clone())),
-            _ => Err(VmError::TypeMismatch {
-                expected: "floating-point value",
-                detail: format!("got arena {obj:?}"),
-            }),
-        };
+    if let Some(ArenaObj::DecimalFloat(d)) = arena.get(val) {
+        return Ok(DecodedFloat::Decimal(d.clone()));
     }
     if let Some(t) = val.as_term() {
         return match pool.view(t) {
-            TermData::ValFloat64(bits) => Ok(DecodedFloat::F64(bits)),
-            TermData::ValFloat32(bits) => Ok(DecodedFloat::F32(bits)),
-            TermData::ValFloat16(bits) => Ok(DecodedFloat::F16(bits)),
-            TermData::ValBFloat16(bits) => Ok(DecodedFloat::Bf16(bits)),
             TermData::ValDecimal(d) => {
                 let digits = pool.sym_str(d.digits);
                 let exp = Integer::from_sign_and_limbs(d.exp_negative, d.exp_limbs.to_vec());
@@ -580,21 +563,34 @@ fn decode_float_val(
 pub(crate) fn machine_float_bits(
     arena: &ComptimeArena,
     pool: &SemanticPool,
-    budget: &mut VmBudget,
     val: ComptimeVal,
 ) -> VmResult<(IeeeFormat, u64)> {
-    Ok(match decode_float_val(arena, pool, budget, val)? {
-        DecodedFloat::F64(bits) => (IeeeFormat::F64, bits),
-        DecodedFloat::F32(bits) => (IeeeFormat::F32, bits.into()),
-        DecodedFloat::F16(bits) => (IeeeFormat::F16, bits.into()),
-        DecodedFloat::Bf16(bits) => (IeeeFormat::Bf16, bits.into()),
-        DecodedFloat::Decimal(_) => {
-            return Err(VmError::TypeMismatch {
-                expected: "machine float",
-                detail: "exact Float has no IEEE storage format".into(),
-            });
-        }
+    read_machine_float(arena, pool, val).ok_or_else(|| VmError::TypeMismatch {
+        expected: "machine float",
+        detail: format!("got {val}"),
     })
+}
+
+fn read_machine_float(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+) -> Option<(IeeeFormat, u64)> {
+    if let Some(term) = val.as_term() {
+        return crate::ops_kernel::term_float_bits(pool, term);
+    }
+    if let Some((kind, bits)) = val.as_narrow() {
+        let fmt = match kind {
+            NarrowKind::F16 => IeeeFormat::F16,
+            NarrowKind::Bf16 => IeeeFormat::Bf16,
+            NarrowKind::F32 => IeeeFormat::F32,
+            _ => return None,
+        };
+        return Some((fmt, bits.into()));
+    }
+    arena
+        .read_f64_bits(pool, val)
+        .map(|bits| (IeeeFormat::F64, bits))
 }
 
 pub(crate) fn machine_float_value(
@@ -1574,6 +1570,12 @@ pub fn eval_unary_conv_val(
     operand: ComptimeVal,
     result_ty: TermId,
 ) -> VmResult<ComptimeVal> {
+    if let Some(dst) = crate::ops_kernel::cast_format(pool, op, result_ty)
+        && let Some((src, bits)) = read_machine_float(arena, pool, operand)
+    {
+        budget.charge(1)?;
+        return machine_float_value(arena, dst, src.convert(bits, dst));
+    }
     match op {
         UnaryConvOp::Snapshot => Ok(operand),
         UnaryConvOp::PrimitiveConvert
