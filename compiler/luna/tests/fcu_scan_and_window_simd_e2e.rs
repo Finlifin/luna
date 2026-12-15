@@ -1025,3 +1025,125 @@ fn mode1_borrow_identity_and_failing_allocator_e2e() {
         0
     );
 }
+
+// Issues 0213 and 0221. Exercise both probes on the real Slice and str access paths.
+#[test]
+fn byte_loops_preserve_position_remaining_length_and_signed_widening() {
+    let mut src = String::from("use std.collections.Vec;\n");
+    for (name, condition) in [
+        ("at_a", "i > 0usize and b == 65u8"),
+        ("at_five", "i == 5usize"),
+        ("long_suffix", "(len - i) > 16usize and b == 65u8"),
+        ("short_suffix", "(len - i) < 16usize"),
+        ("negative", "b'bitvec.as(i8).as(i32) < 0i32"),
+    ] {
+        src.push_str(&format!(
+            r#"
+^attrs.compilation.inline_never
+fn {name}(bytes: builtin.mem.Slice<u8>) -> usize {{
+    let len = bytes.len();
+    var i: usize = 0usize;
+    while i < len {{
+        let b = bytes.get(i) match {{ v? => v, null => break, }};
+        if b == 0u8 {{ break; }}
+        if {condition} {{ break; }}
+        i = i + 1usize;
+    }}
+    i
+}}
+"#
+        ));
+    }
+    for (name, condition) in [
+        ("year", "i == 4usize"),
+        ("stop_nine", "i > 0usize and b == 57u8"),
+    ] {
+        src.push_str(&format!(
+            r#"
+^attrs.compilation.inline_never
+fn {name}(s: str) -> Tuple<u64, usize> {{
+    let base = s.ptr();
+    let len = s.len();
+    var i: usize = 0usize;
+    var acc: u64 = 0u64;
+    while i < len {{
+        let b = unsafe {{ base.padding_add(i).* }};
+        if b < 48u8 or b > 57u8 {{ break; }}
+        if {condition} {{ break; }}
+        acc = acc *% 10u64 +% (b - 48u8).as(u64);
+        i = i + 1usize;
+    }}
+    (acc, i)
+}}
+"#
+        ));
+    }
+    src.push_str(
+        r#"
+^attrs.compilation.inline_never
+fn absolute_digit(s: str) -> u64 {
+    let base = s.ptr();
+    let len = s.len();
+    var i: usize = 0usize;
+    var acc: u64 = 0u64;
+    while i < len {
+        let b = unsafe { base.* };
+        if b < 48u8 or b > 57u8 { break; }
+        acc = acc *% 10u64 +% (b - 48u8).as(u64);
+        i = i + 1usize;
+    }
+    acc
+}
+
+^attrs.compilation.inline_never
+fn framed(s: str) -> usize {
+    let base = s.ptr();
+    let len = s.len();
+    var i: usize = 0usize;
+    while i < len {
+        let b = unsafe { base.read_padding(i, u8) };
+        if b <= 127u8 {
+            if len - i > 4usize and b == 65u8 { break; }
+            i = i + 1usize;
+        } else {
+            if len - i < 2usize { break; }
+            let next = unsafe { base.read_padding(i + 1usize, u8) };
+            if next == 0u8 { break; }
+            i = i + 2usize;
+        }
+    }
+    i
+}
+
+pub fn main() -> i32 {
+    var v = Vec<u8>.new();
+    var k: usize = 0usize;
+    while k < 31usize {
+        if k == 3usize { v.push(65u8); }
+        else if k == 7usize { v.push(255u8); }
+        else { v.push(120u8); }
+        k = k + 1usize;
+    }
+    v.push(0u8);
+    let sl = v.as_slice();
+    var failures: i32 = 0;
+    if at_a(sl) != 3usize { failures = failures + 1; }
+    if at_five(sl) != 5usize { failures = failures + 2; }
+    if long_suffix(sl) != 3usize { failures = failures + 4; }
+    if short_suffix(sl) != 17usize { failures = failures + 8; }
+    if negative(sl) != 7usize { failures = failures + 16; }
+    let (v1, n1) = year("20261215");
+    let (v2, n2) = stop_nine("12394567");
+    if v1 != 2026u64 or n1 != 4usize { failures = failures + 32; }
+    if v2 != 123u64 or n2 != 3usize { failures = failures + 64; }
+    if absolute_digit("12345678") != 11111111u64 { return 128; }
+    if framed("abcAdefghijklmnopqrstuvwxyz012345") != 3usize { return 129; }
+    failures
+}
+"#,
+    );
+    let results = [OptimizationLevel::O0, OptimizationLevel::O2].map(|opt| {
+        build_and_run_exit_code("byte_loop_breaks", &src, opt, BitVecOptConfig::default())
+    });
+    assert_eq!(results, [0, 0]);
+}

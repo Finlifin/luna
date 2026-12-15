@@ -82,6 +82,12 @@ enum DVal {
         width: u32,
         signed: bool,
     },
+    /// A loop-invariant pointer or its integer address, before adding the cursor.
+    BasePtr(u32),
+    BaseAddr(u32),
+    /// The current (unknown) index, or its successor. Neither is a constant.
+    Index,
+    NextIndex,
     /// Buffer pointer at `cursor + offset`.
     Ptr {
         base_id: u32,
@@ -203,6 +209,20 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
         }
     }
 
+    fn read_byte(&mut self, base_id: u32, ty: TermId) -> DFlow {
+        if int_term_layout(self.fcu, ty) != Some((8, false))
+            || self.observed_base_id.is_some_and(|prev| prev != base_id)
+        {
+            return DFlow::Bail;
+        }
+        self.observed_base_id = Some(base_id);
+        DFlow::Normal(DVal::Int {
+            bits: self.byte0 as u128,
+            width: 8,
+            signed: false,
+        })
+    }
+
     fn eval_inst(
         &mut self,
         unit: &IirUnit,
@@ -296,8 +316,8 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                             self.cursor_offset = offset;
                             self.cursor_assigned = true;
                         }
-                        DVal::Int { bits, .. } => {
-                            self.cursor_offset = bits as i64;
+                        DVal::NextIndex => {
+                            self.cursor_offset = 1;
                             self.cursor_assigned = true;
                         }
                         _ => return DFlow::Bail,
@@ -569,14 +589,8 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                     other => return other,
                 };
                 match pv {
-                    DVal::Ptr { base_id, offset } if offset == 0 => {
-                        self.observed_base_id = Some(base_id);
-                        DFlow::Normal(DVal::Int {
-                            bits: self.byte0 as u128,
-                            width: 8,
-                            signed: false,
-                        })
-                    }
+                    DVal::Ptr { base_id, offset: 0 } => self.read_byte(base_id, inst_ty),
+                    DVal::BasePtr(_) => DFlow::Bail,
                     DVal::Ptr { .. } => {
                         self.read_beyond_0 = true;
                         DFlow::Bail
@@ -707,7 +721,10 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                 };
                 for arm in arms {
                     let mut bound: Vec<(LocalIdx, DVal)> = Vec::new();
-                    if self.match_pat(unit, arm.pattern, &sv, &mut bound) {
+                    let Some(matched) = self.match_pat(unit, arm.pattern, &sv, &mut bound) else {
+                        return DFlow::Bail;
+                    };
+                    if matched {
                         for (loc, val) in bound {
                             if loc.index() < locals.len() {
                                 locals[loc.index()] = val;
@@ -771,6 +788,7 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                 let short = name.rsplit('.').next().unwrap_or(name);
                 match short {
                     "ptr_addr" | "addr" => match ivals.first() {
+                        Some(DVal::BasePtr(b)) => DFlow::Normal(DVal::BaseAddr(*b)),
                         Some(DVal::Ptr { base_id, offset }) => DFlow::Normal(DVal::Addr {
                             base_id: *base_id,
                             offset: *offset,
@@ -781,6 +799,7 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                         _ => DFlow::Bail,
                     },
                     "raw_ptr" => match ivals.last() {
+                        Some(DVal::BaseAddr(b)) => DFlow::Normal(DVal::BasePtr(*b)),
                         Some(DVal::Addr { base_id, offset }) => DFlow::Normal(DVal::Ptr {
                             base_id: *base_id,
                             offset: *offset,
@@ -795,12 +814,7 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                         | Some(DVal::Addr { base_id, offset })
                             if *offset == 0 =>
                         {
-                            self.observed_base_id = Some(*base_id);
-                            DFlow::Normal(DVal::Int {
-                                bits: self.byte0 as u128,
-                                width: 8,
-                                signed: false,
-                            })
+                            self.read_byte(*base_id, inst_ty)
                         }
                         Some(DVal::Ptr { .. }) | Some(DVal::Addr { .. }) => {
                             self.read_beyond_0 = true;
@@ -808,19 +822,19 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                         }
                         _ => DFlow::Bail,
                     },
-                    "padding_add" | "ptr_add" | "offset" => {
-                        if ivals.len() == 2 {
-                            if let (DVal::Ptr { base_id, offset }, DVal::Int { bits, .. }) =
-                                (&ivals[0], &ivals[1])
-                            {
-                                return DFlow::Normal(DVal::Ptr {
-                                    base_id: *base_id,
-                                    offset: offset.wrapping_add(*bits as i64),
-                                });
-                            }
+                    "padding_add" | "ptr_add" | "offset" => match ivals.as_slice() {
+                        [DVal::BasePtr(b), DVal::Index] => DFlow::Normal(DVal::Ptr {
+                            base_id: *b,
+                            offset: 0,
+                        }),
+                        [DVal::Ptr { base_id, offset: 0 }, DVal::Int { bits: 1, .. }] => {
+                            DFlow::Normal(DVal::Ptr {
+                                base_id: *base_id,
+                                offset: 1,
+                            })
                         }
-                        DFlow::Bail
-                    }
+                        _ => DFlow::Bail,
+                    },
                     "byte_diff" => {
                         if ivals.len() == 2 {
                             if let (
@@ -838,27 +852,20 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                         DFlow::Bail
                     }
                     "str_ptr" => match ivals.first() {
-                        Some(DVal::Ptr { base_id, offset }) => DFlow::Normal(DVal::Ptr {
-                            base_id: *base_id,
-                            offset: *offset,
-                        }),
+                        Some(DVal::BasePtr(b)) => DFlow::Normal(DVal::BasePtr(*b)),
                         _ => DFlow::Bail,
                     },
-                    "str_len" => DFlow::Normal(DVal::RemMinus(0)),
                     "str_byte" | "str_get_byte" => {
-                        if ivals.len() == 2 {
-                            if let (DVal::Ptr { base_id, offset: 0 }, DVal::Int { bits: 0, .. }) =
-                                (&ivals[0], &ivals[1])
-                            {
-                                self.observed_base_id = Some(*base_id);
-                                return DFlow::Normal(DVal::OptionalPresent(Box::new(DVal::Int {
-                                    bits: self.byte0 as u128,
-                                    width: 8,
-                                    signed: false,
-                                })));
-                            }
+                        let [DVal::BasePtr(base_id), DVal::Index] = ivals.as_slice() else {
+                            return DFlow::Bail;
+                        };
+                        let TermData::Optional(inner) = self.fcu.pool.view(inst_ty) else {
+                            return DFlow::Bail;
+                        };
+                        match self.read_byte(*base_id, inner) {
+                            DFlow::Normal(b) => DFlow::Normal(DVal::OptionalPresent(Box::new(b))),
+                            other => other,
                         }
-                        DFlow::Bail
                     }
                     "assume" | "assumes" => DFlow::Normal(DVal::Unit),
                     "wrapping_add" | "add" => {
@@ -1079,15 +1086,20 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                 };
                 DFlow::Normal(out)
             }
-            // Pointer/address arithmetic: `addr + delta` or `end_addr - p_addr`
+            // Only a read at base + i and an advance by one prove a digit step.
+            (IntegerOp::Add | IntegerOp::WrappingAdd, DVal::Index, DVal::Int { bits: 1, .. })
+            | (IntegerOp::Add | IntegerOp::WrappingAdd, DVal::Int { bits: 1, .. }, DVal::Index) => {
+                DFlow::Normal(DVal::NextIndex)
+            }
+            (IntegerOp::Add | IntegerOp::WrappingAdd, DVal::BaseAddr(base_id), DVal::Index)
+            | (IntegerOp::Add | IntegerOp::WrappingAdd, DVal::Index, DVal::BaseAddr(base_id)) => {
+                DFlow::Normal(DVal::Addr { base_id, offset: 0 })
+            }
             (
                 IntegerOp::Add | IntegerOp::WrappingAdd,
-                DVal::Addr { base_id, offset },
-                DVal::Int { bits, .. },
-            ) => DFlow::Normal(DVal::Addr {
-                base_id,
-                offset: offset.wrapping_add(bits as i64),
-            }),
+                DVal::Addr { base_id, offset: 0 },
+                DVal::Int { bits: 1, .. },
+            ) => DFlow::Normal(DVal::Addr { base_id, offset: 1 }),
             (
                 IntegerOp::Subtract | IntegerOp::WrappingSubtract,
                 DVal::AddrEnd { base_id: b1 },
@@ -1353,28 +1365,33 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
         pat: body_ir::PatId,
         val: &DVal,
         bound: &mut Vec<(LocalIdx, DVal)>,
-    ) -> bool {
+    ) -> Option<bool> {
         if !pat.is_some() {
-            return true;
+            return Some(true);
         }
         match unit.patterns.view(pat) {
-            body_ir::PatView::Wild | body_ir::PatView::Unit => true,
+            body_ir::PatView::Wild | body_ir::PatView::Unit => Some(true),
             body_ir::PatView::Binding { local, inner }
             | body_ir::PatView::Observe { local, inner } => {
                 bound.push((local, val.clone()));
                 if inner.is_some() {
                     self.match_pat(unit, inner, val, bound)
                 } else {
-                    true
+                    Some(true)
                 }
             }
             body_ir::PatView::OptionalPresent(inner) => match val {
                 DVal::OptionalPresent(v) => self.match_pat(unit, inner, v, bound),
-                _ => false,
+                DVal::OptionalAbsent => Some(false),
+                _ => None,
             },
-            body_ir::PatView::OptionalAbsent => matches!(val, DVal::OptionalAbsent),
+            body_ir::PatView::OptionalAbsent => match val {
+                DVal::OptionalPresent(_) => Some(false),
+                DVal::OptionalAbsent => Some(true),
+                _ => None,
+            },
             body_ir::PatView::Remap { pattern, .. } => self.match_pat(unit, pattern, val, bound),
-            _ => false,
+            _ => None,
         }
     }
 }
@@ -1557,17 +1574,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
             }
             DigitCursorKind::Index {
-                cursor: c,
-                len: l,
-                idx_bits,
-                ..
+                cursor: c, len: l, ..
             } => {
-                init_locals[c.index()] = DVal::Int {
-                    bits: 0,
-                    width: idx_bits,
-                    signed: false,
-                };
-                init_locals[l.index()] = DVal::RemMinus(0);
+                init_locals[c.index()] = DVal::Index;
+                // The absolute limit cannot stand in for the remaining length.
                 // Populate all loop-invariant buffer locals (`*u8`, `Slice<u8>`, `str`) as candidate bases.
                 let mut next_bid = 2u32;
                 for (li, meta) in unit.locals.iter().enumerate() {
@@ -1577,28 +1587,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     let ty = unwrap_value_term(self.fcu, meta.ty.core);
                     if self.is_byte_ptr_term(ty) {
-                        init_locals[li] = DVal::Ptr {
-                            base_id: next_bid,
-                            offset: 0,
-                        };
+                        init_locals[li] = DVal::BasePtr(next_bid);
                         base_candidates.push((next_bid, DigitBufferBase::PtrLocal(loc)));
                         next_bid += 1;
                     } else if self.is_byte_slice_term(ty) {
-                        init_locals[li] = DVal::Struct(vec![
-                            DVal::Addr {
-                                base_id: next_bid,
-                                offset: 0,
-                            },
-                            DVal::RemMinus(0),
-                        ]);
+                        init_locals[li] =
+                            DVal::Struct(vec![DVal::BaseAddr(next_bid), DVal::Unknown]);
                         base_candidates.push((next_bid, DigitBufferBase::SliceLocal(loc)));
                         next_bid += 1;
                     } else if matches!(self.fcu.pool.view(ty), TermData::Primitive(Primitive::Str))
                     {
-                        init_locals[li] = DVal::Ptr {
-                            base_id: next_bid,
-                            offset: 0,
-                        };
+                        init_locals[li] = DVal::BasePtr(next_bid);
                         base_candidates.push((next_bid, DigitBufferBase::StrLocal(loc)));
                         next_bid += 1;
                     }

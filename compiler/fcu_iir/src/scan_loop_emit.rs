@@ -106,7 +106,16 @@ enum EvalVal {
         width: u32,
         signed: bool,
     },
-    /// Pointer at `base + offset` relative to the cursor's starting byte (`offset == 0`).
+    /// The invariant buffer origin is not the current byte of an index loop.
+    BasePtr(u32),
+    BaseAddr(u32),
+    /// Current index plus a proven small displacement.
+    Index(i64),
+    /// The loop limit, or a particular slice length (guarded by the clamped limit).
+    Length(Option<u32>),
+    /// Unsigned interval for intermediate bounds checks.
+    Range(u128, u128),
+    /// Pointer at `cursor + offset`.
     Ptr {
         base_id: u32,
         offset: i64,
@@ -124,7 +133,7 @@ enum EvalVal {
     AddrEnd {
         base_id: u32,
     },
-    /// Symbolic remaining length `rem - delta` (valid when `rem >= probe_rem`).
+    /// Symbolic remaining length `rem - delta`.
     RemMinus(i64),
     /// Symbolic byte read from buffer at `cursor + offset` (used in Mode 2 interval splitting).
     SymByte {
@@ -204,17 +213,26 @@ enum EvalFlow {
     Bail,
 }
 
+fn bool_flow(value: bool) -> EvalFlow {
+    EvalFlow::Normal(EvalVal::Int {
+        bits: u128::from(value),
+        width: 1,
+        signed: false,
+    })
+}
+
 /// Byte source fed to [`ScanIirEval`].
 #[derive(Clone, Copy, Debug)]
 enum ByteFeed {
     /// Mode 1: concrete single byte `b0` at offset 0; any read at `offset > 0` yields `ReadAhead`.
-    SingleByte { b0: u8, probe_rem: u64 },
+    SingleByte { b0: u8 },
     /// Mode 2: symbolic bytes `b_0..b_3` constrained by `constraints: [ByteSet; 4]`.
-    Symbolic { probe_rem: u64 },
+    Symbolic,
 }
 
 /// Bounded pure `IirUnit` evaluator supporting both concrete 256-byte Mode 1 probes and
 /// interval-splitting symbolic Mode 2 multi-byte rule extraction.
+#[derive(Clone)]
 struct ScanIirEval<'a> {
     fcu: &'a Fcu,
     all_units: &'a [IirUnit],
@@ -230,7 +248,11 @@ struct ScanIirEval<'a> {
     cursor_assigned: bool,
     mutated_other_local: bool,
     had_side_effect: bool,
-    depended_on_rem: bool,
+    /// A continuation is valid only when its consumed prefix implies every
+    /// assumed bound. A scalar break can only rely on the current byte.
+    required_rem: u128,
+    index_is_zero: bool,
+    tested_zero: bool,
     observed_base_id: Option<u32>,
     max_read_offset: Option<u32>,
     /// Symbolic per-byte domain constraints for Mode 2 (`b_0..b_3`).
@@ -240,6 +262,47 @@ struct ScanIirEval<'a> {
 }
 
 impl<'a> ScanIirEval<'a> {
+    /// Some arithmetic helpers branch on a zero operand. If the index is
+    /// tested, prove the same step for both zero and all nonzero indices.
+    /// A different byte partition or a different action requires scalar replay.
+    fn probe(&mut self, unit: &IirUnit, parsed: &ParsedByteLoop, init: &[EvalVal]) -> EvalFlow {
+        let run = |eval: &mut Self| {
+            eval.eval_root_unit(
+                unit,
+                parsed.extra_guard,
+                &parsed.body_stmts,
+                parsed.body_tail,
+                init.to_vec(),
+                parsed.inner_skip_loop_idx,
+            )
+        };
+        let mut zero = self.clone();
+        let flow = run(self);
+        if !self.tested_zero
+            || !matches!(
+                flow,
+                EvalFlow::Normal(_) | EvalFlow::ContinueLoop | EvalFlow::BreakLoop
+            )
+        {
+            return flow;
+        }
+        zero.index_is_zero = true;
+        let alt = run(&mut zero);
+        if std::mem::discriminant(&flow) != std::mem::discriminant(&alt)
+            || self.cursor_assigned != zero.cursor_assigned
+            || self.cursor_offset != zero.cursor_offset
+            || self.observed_base_id != zero.observed_base_id
+            || self.max_read_offset != zero.max_read_offset
+            || self.sym_domains != zero.sym_domains
+            || zero.had_side_effect
+            || zero.mutated_other_local
+        {
+            return EvalFlow::Event;
+        }
+        self.required_rem = self.required_rem.max(zero.required_rem);
+        flow
+    }
+
     fn eval_root_unit(
         &mut self,
         unit: &IirUnit,
@@ -322,7 +385,7 @@ impl<'a> ScanIirEval<'a> {
         self.max_read_offset = Some(self.max_read_offset.map_or(off, |m| m.max(off)));
 
         match self.feed {
-            ByteFeed::SingleByte { b0, .. } => {
+            ByteFeed::SingleByte { b0 } => {
                 if off == 0 {
                     EvalFlow::Normal(EvalVal::Int {
                         bits: b0 as u128,
@@ -333,7 +396,7 @@ impl<'a> ScanIirEval<'a> {
                     EvalFlow::ReadAhead
                 }
             }
-            ByteFeed::Symbolic { .. } => {
+            ByteFeed::Symbolic => {
                 if off >= 4 {
                     return EvalFlow::Bail;
                 }
@@ -517,8 +580,8 @@ impl<'a> ScanIirEval<'a> {
                                 self.cursor_offset = *offset;
                                 self.cursor_assigned = true;
                             }
-                            EvalVal::Int { bits, .. } if *bits <= 16 => {
-                                self.cursor_offset = *bits as i64;
+                            EvalVal::Index(delta) => {
+                                self.cursor_offset = *delta;
                                 self.cursor_assigned = true;
                             }
                             _ => return EvalFlow::Event,
@@ -1060,6 +1123,7 @@ impl<'a> ScanIirEval<'a> {
     fn eval_intrinsic(&mut self, op_short: &str, args: &[EvalVal], ret_ty: TermId) -> EvalFlow {
         match op_short {
             "ptr_addr" => match args.first() {
+                Some(EvalVal::BasePtr(bid)) => EvalFlow::Normal(EvalVal::BaseAddr(*bid)),
                 Some(EvalVal::Ptr { base_id, offset }) => EvalFlow::Normal(EvalVal::Addr {
                     base_id: *base_id,
                     offset: *offset,
@@ -1070,6 +1134,7 @@ impl<'a> ScanIirEval<'a> {
                 _ => EvalFlow::Event,
             },
             "raw_ptr" => match args.first() {
+                Some(EvalVal::BaseAddr(bid)) => EvalFlow::Normal(EvalVal::BasePtr(*bid)),
                 Some(EvalVal::Addr { base_id, offset }) => EvalFlow::Normal(EvalVal::Ptr {
                     base_id: *base_id,
                     offset: *offset,
@@ -1147,36 +1212,11 @@ impl<'a> ScanIirEval<'a> {
                     _ => EvalFlow::Event,
                 }
             }
-            "integer_representation" if args.len() == 1 => match &args[0] {
-                EvalVal::Int { bits, .. } => EvalFlow::Normal(EvalVal::Int {
-                    bits: *bits,
-                    width: 128,
-                    signed: false,
-                }),
-                EvalVal::Addr { .. } | EvalVal::AddrEnd { .. } | EvalVal::RemMinus(_) => {
-                    EvalFlow::Normal(args[0].clone())
-                }
-                _ => EvalFlow::Event,
-            },
+            "integer_representation" if args.len() == 1 => {
+                self.eval_unary_conv(UnaryConvOp::IntegerRepresentation, args[0].clone(), ret_ty)
+            }
             "try_integer_convert" if args.len() == 1 => {
-                let inner_ty = match self.fcu.pool.view(ret_ty) {
-                    TermData::Optional(it) => it,
-                    _ => ret_ty,
-                };
-                let (dst_w, dst_s) = self.int_width_signed(inner_ty).unwrap_or((64, false));
-                match &args[0] {
-                    EvalVal::Int { bits, .. } => {
-                        EvalFlow::Normal(EvalVal::OptionalPresent(Box::new(EvalVal::Int {
-                            bits: mask_width(*bits, dst_w),
-                            width: dst_w,
-                            signed: dst_s,
-                        })))
-                    }
-                    EvalVal::Addr { .. } => {
-                        EvalFlow::Normal(EvalVal::OptionalPresent(Box::new(args[0].clone())))
-                    }
-                    _ => EvalFlow::Event,
-                }
+                self.eval_unary_conv(UnaryConvOp::TryIntegerConvert, args[0].clone(), ret_ty)
             }
             "bitreverse" | "bit_reverse" if args.len() == 1 => match &args[0] {
                 EvalVal::Int {
@@ -1217,15 +1257,56 @@ impl<'a> ScanIirEval<'a> {
         if let Some(cmp_op) = integer_op_as_cmp(op) {
             return self.eval_scalar_cmp(cmp_op, lv, rv);
         }
+        use IntegerOp::{Add, Multiply, Subtract, WrappingAdd, WrappingMultiply, WrappingSubtract};
         match (op, lv, rv) {
+            (Add | WrappingAdd, EvalVal::BaseAddr(base_id), EvalVal::Index(offset))
+            | (Add | WrappingAdd, EvalVal::Index(offset), EvalVal::BaseAddr(base_id)) => {
+                EvalFlow::Normal(EvalVal::Addr { base_id, offset })
+            }
+            (Add | WrappingAdd, EvalVal::BaseAddr(base_id), EvalVal::Int { bits, .. })
+                if self.index_is_zero && bits <= 16 =>
+            {
+                EvalFlow::Normal(EvalVal::Addr {
+                    base_id,
+                    offset: bits as i64,
+                })
+            }
+            (Add | WrappingAdd, EvalVal::Index(d), EvalVal::Int { bits, .. })
+            | (Add | WrappingAdd, EvalVal::Int { bits, .. }, EvalVal::Index(d))
+                if bits <= 16 && d + bits as i64 <= 16 =>
+            {
+                let delta = d + bits as i64;
+                self.required_rem = self.required_rem.max(delta as u128);
+                EvalFlow::Normal(EvalVal::Index(delta))
+            }
             (
-                IntegerOp::Add | IntegerOp::WrappingAdd,
-                EvalVal::Addr { base_id, offset },
-                EvalVal::Int { bits, .. },
-            ) if bits <= 64 => EvalFlow::Normal(EvalVal::Addr {
-                base_id,
-                offset: offset.saturating_add(bits as i64),
-            }),
+                Multiply | WrappingMultiply,
+                idx @ EvalVal::Index(_),
+                EvalVal::Int { bits: 1, .. },
+            )
+            | (
+                Multiply | WrappingMultiply,
+                EvalVal::Int { bits: 1, .. },
+                idx @ EvalVal::Index(_),
+            ) => EvalFlow::Normal(idx),
+            (Subtract | WrappingSubtract, EvalVal::Int { bits, .. }, EvalVal::Index(_)) => {
+                let max = mask_width(u128::MAX, self.fcu.target_pointer_bits);
+                match bits.checked_sub(max) {
+                    Some(min) => EvalFlow::Normal(EvalVal::Range(min, bits)),
+                    None => EvalFlow::Event,
+                }
+            }
+            (Subtract | WrappingSubtract, EvalVal::Length(None), EvalVal::Index(d)) => {
+                EvalFlow::Normal(EvalVal::RemMinus(d))
+            }
+            (Add | WrappingAdd, EvalVal::Addr { base_id, offset }, EvalVal::Int { bits, .. })
+                if bits <= 16 && offset + bits as i64 <= 16 =>
+            {
+                EvalFlow::Normal(EvalVal::Addr {
+                    base_id,
+                    offset: offset + bits as i64,
+                })
+            }
             (
                 IntegerOp::Subtract | IntegerOp::WrappingSubtract,
                 EvalVal::AddrEnd { base_id: b1 },
@@ -1274,22 +1355,39 @@ impl<'a> ScanIirEval<'a> {
             | UnaryConvOp::Snapshot => {
                 let Some((dst_w, dst_s)) = self.int_width_signed(dst_ty) else {
                     return match v {
-                        EvalVal::Ptr { .. } | EvalVal::PtrEnd { .. } => EvalFlow::Normal(v),
+                        EvalVal::BasePtr(_) | EvalVal::Ptr { .. } | EvalVal::PtrEnd { .. } => {
+                            EvalFlow::Normal(v)
+                        }
                         _ => EvalFlow::Normal(EvalVal::Opaque),
                     };
                 };
                 match v {
-                    EvalVal::Int { bits, .. } => EvalFlow::Normal(EvalVal::Int {
-                        bits: mask_width(bits, dst_w),
+                    EvalVal::Int {
+                        bits,
+                        width,
+                        signed,
+                    } => EvalFlow::Normal(EvalVal::Int {
+                        bits: if signed && op == UnaryConvOp::PrimitiveConvert && dst_w > width {
+                            mask_width(sign_extend(bits, width) as u128, dst_w)
+                        } else {
+                            mask_width(bits, dst_w)
+                        },
                         width: dst_w,
                         signed: dst_s,
                     }),
-                    EvalVal::Addr { .. }
+                    EvalVal::BaseAddr(_)
+                    | EvalVal::Addr { .. }
                     | EvalVal::AddrEnd { .. }
+                    | EvalVal::Index(_)
+                    | EvalVal::Length(_)
                     | EvalVal::RemMinus(_)
-                    | EvalVal::Ptr { .. }
-                    | EvalVal::PtrEnd { .. } => EvalFlow::Normal(v),
-                    EvalVal::SymByte { offset } if dst_w >= 8 => {
+                        if !dst_s && dst_w == self.fcu.target_pointer_bits =>
+                    {
+                        EvalFlow::Normal(v)
+                    }
+                    // SymBits represents an unsigned concatenation. A symbolic signed
+                    // cast needs a sign-bit split, so keep that path scalar.
+                    EvalVal::SymByte { offset } if !dst_s && dst_w >= 8 => {
                         if dst_w == 8 {
                             EvalFlow::Normal(EvalVal::SymByte { offset })
                         } else {
@@ -1304,7 +1402,7 @@ impl<'a> ScanIirEval<'a> {
                             })
                         }
                     }
-                    EvalVal::SymBits { width, pieces } if dst_w >= width => {
+                    EvalVal::SymBits { width, pieces } if !dst_s && dst_w >= width => {
                         EvalFlow::Normal(EvalVal::SymBits {
                             width: dst_w,
                             pieces,
@@ -1313,87 +1411,136 @@ impl<'a> ScanIirEval<'a> {
                     _ => EvalFlow::Event,
                 }
             }
+            // Raw representation preserves the source bit pattern, including for signed inputs.
             UnaryConvOp::IntegerRepresentation => match v {
-                EvalVal::Int { bits, .. } => EvalFlow::Normal(EvalVal::Int {
-                    bits,
+                EvalVal::Int { bits, width, .. } => EvalFlow::Normal(EvalVal::Int {
+                    bits: mask_width(bits, width),
                     width: 128,
                     signed: false,
                 }),
-                EvalVal::Addr { .. } | EvalVal::AddrEnd { .. } | EvalVal::RemMinus(_) => {
+                EvalVal::BaseAddr(_) | EvalVal::Addr { .. } | EvalVal::Index(_) => {
                     EvalFlow::Normal(v)
                 }
                 _ => EvalFlow::Event,
             },
             UnaryConvOp::TryIntegerConvert => {
-                let inner_ty = match self.fcu.pool.view(dst_ty) {
-                    TermData::Optional(it) => it,
-                    _ => dst_ty,
+                let TermData::Optional(inner_ty) = self.fcu.pool.view(dst_ty) else {
+                    return EvalFlow::Event;
                 };
-                let (dst_w, dst_s) = self.int_width_signed(inner_ty).unwrap_or((64, false));
-                match v {
-                    EvalVal::Int { bits, .. } => {
-                        EvalFlow::Normal(EvalVal::OptionalPresent(Box::new(EvalVal::Int {
-                            bits: mask_width(bits, dst_w),
+                let Some((dst_w, dst_s)) = self.int_width_signed(inner_ty) else {
+                    return EvalFlow::Event;
+                };
+                let converted = match v {
+                    EvalVal::Int {
+                        bits,
+                        width,
+                        signed,
+                    } => {
+                        let raw = if signed {
+                            sign_extend(bits, width) as u128
+                        } else {
+                            mask_width(bits, width)
+                        };
+                        let out = mask_width(raw, dst_w);
+                        let back = if dst_s {
+                            sign_extend(out, dst_w) as u128
+                        } else {
+                            out
+                        };
+                        if back != raw
+                            || (signed && (raw as i128) < 0) != (dst_s && (back as i128) < 0)
+                        {
+                            return EvalFlow::Normal(EvalVal::OptionalAbsent);
+                        }
+                        EvalVal::Int {
+                            bits: out,
                             width: dst_w,
                             signed: dst_s,
-                        })))
+                        }
                     }
-                    EvalVal::Addr { .. } => EvalFlow::Normal(EvalVal::OptionalPresent(Box::new(v))),
-                    _ => EvalFlow::Event,
-                }
+                    EvalVal::Index(_) | EvalVal::BaseAddr(_) | EvalVal::Addr { .. }
+                        if !dst_s && dst_w == self.fcu.target_pointer_bits =>
+                    {
+                        v
+                    }
+                    _ => return EvalFlow::Event,
+                };
+                EvalFlow::Normal(EvalVal::OptionalPresent(Box::new(converted)))
             }
             _ => EvalFlow::Event,
         }
     }
 
-    fn eval_scalar_cmp(&mut self, op: ScalarCmpOp, lv: EvalVal, rv: EvalVal) -> EvalFlow {
-        let probe_rem = match self.feed {
-            ByteFeed::SingleByte { probe_rem, .. } | ByteFeed::Symbolic { probe_rem } => probe_rem,
+    /// Prove a comparison for every remaining length at or above a threshold.
+    /// The caller must discharge this threshold against the consumed prefix.
+    fn compare_remaining(&mut self, op: ScalarCmpOp, delta: i64, rhs: u128) -> EvalFlow {
+        let strict = !matches!(op, ScalarCmpOp::Ge | ScalarCmpOp::Lt);
+        let Some(bound) = rhs
+            .checked_add(delta as u128)
+            .and_then(|n| n.checked_add(u128::from(strict)))
+        else {
+            return EvalFlow::Event;
         };
+        self.required_rem = self.required_rem.max(bound);
+        bool_flow(matches!(
+            op,
+            ScalarCmpOp::Ge | ScalarCmpOp::Gt | ScalarCmpOp::Ne
+        ))
+    }
+
+    fn compare_index(&mut self, op: ScalarCmpOp, delta: i64, rhs: u128) -> EvalFlow {
+        let min = delta as u128;
+        let max = mask_width(u128::MAX, self.fcu.target_pointer_bits);
+        if cmp_definitely_true(op, min, max, rhs) {
+            return bool_flow(true);
+        }
+        if cmp_definitely_false(op, min, max, rhs) {
+            return bool_flow(false);
+        }
+        if rhs == min {
+            self.tested_zero = true;
+            return bool_flow(cmp_unsigned(op, min + u128::from(!self.index_is_zero), rhs));
+        }
+        EvalFlow::Event
+    }
+
+    fn compare_limit(&mut self, op: ScalarCmpOp, delta: i64, base: Option<u32>) -> EvalFlow {
+        if let Some(bid) = base {
+            // Only the observed slice is protected by min(loop limit, slice length).
+            if self.observed_base_id.is_some_and(|prev| prev != bid) {
+                return EvalFlow::Bail;
+            }
+            self.observed_base_id = Some(bid);
+        }
+        self.compare_remaining(flip_cmp(op), 0, delta as u128)
+    }
+
+    fn eval_scalar_cmp(&mut self, op: ScalarCmpOp, lv: EvalVal, rv: EvalVal) -> EvalFlow {
         match (lv, rv) {
             (EvalVal::RemMinus(d), EvalVal::Int { bits, .. }) => {
-                let trivial_nonempty = d == 0
-                    && ((op == ScalarCmpOp::Gt && bits == 0)
-                        || (op == ScalarCmpOp::Ge && bits == 1));
-                if !trivial_nonempty {
-                    self.depended_on_rem = true;
-                }
-                let lhs = (probe_rem as i64).saturating_sub(d).max(0) as u128;
-                let b = cmp_unsigned(op, lhs, bits);
-                EvalFlow::Normal(EvalVal::Int {
-                    bits: u128::from(b),
-                    width: 1,
-                    signed: false,
-                })
+                self.compare_remaining(op, d, bits)
             }
             (EvalVal::Int { bits, .. }, EvalVal::RemMinus(d)) => {
-                let trivial_nonempty = d == 0
-                    && ((op == ScalarCmpOp::Lt && bits == 0)
-                        || (op == ScalarCmpOp::Le && bits == 1));
-                if !trivial_nonempty {
-                    self.depended_on_rem = true;
-                }
-                let rhs = (probe_rem as i64).saturating_sub(d).max(0) as u128;
-                let b = cmp_unsigned(op, bits, rhs);
-                EvalFlow::Normal(EvalVal::Int {
-                    bits: u128::from(b),
-                    width: 1,
-                    signed: false,
-                })
+                self.compare_remaining(flip_cmp(op), d, bits)
             }
-            // Overflow check `base_addr > u128::MAX - offset` for valid buffer addresses (`offset <= 16`)
-            (EvalVal::Addr { offset, .. }, EvalVal::Int { bits, .. })
-                if offset >= 0 && offset <= 16 && bits >= (u128::MAX - 64) =>
-            {
-                let res = match op {
-                    ScalarCmpOp::Gt | ScalarCmpOp::Ge | ScalarCmpOp::Eq => false,
-                    ScalarCmpOp::Lt | ScalarCmpOp::Le | ScalarCmpOp::Ne => true,
+            (EvalVal::Index(d), EvalVal::Length(base)) => self.compare_limit(op, d, base),
+            (EvalVal::Length(base), EvalVal::Index(d)) => self.compare_limit(flip_cmp(op), d, base),
+            (EvalVal::Index(d), EvalVal::Int { bits, .. }) => self.compare_index(op, d, bits),
+            (EvalVal::Int { bits, .. }, EvalVal::Index(d)) => {
+                self.compare_index(flip_cmp(op), d, bits)
+            }
+            (EvalVal::BaseAddr(_) | EvalVal::Addr { .. }, rhs) => {
+                let (lo, hi) = match rhs {
+                    EvalVal::Range(lo, hi) => (lo, hi),
+                    EvalVal::Int { bits, .. } => (bits, bits),
+                    _ => return EvalFlow::Event,
                 };
-                EvalFlow::Normal(EvalVal::Int {
-                    bits: u128::from(res),
-                    width: 1,
-                    signed: false,
-                })
+                let max = mask_width(u128::MAX, self.fcu.target_pointer_bits);
+                if max < lo && lo <= hi {
+                    bool_flow(cmp_unsigned(op, max, lo))
+                } else {
+                    EvalFlow::Event
+                }
             }
             (
                 EvalVal::Int {
@@ -2230,7 +2377,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let mut saw_read_ahead = false;
         let mut observed_base: Option<u32> = None;
         let mut all_stops_pure_break = true;
-        let mut any_depended_on_rem = false;
         let mut stop_bases: Option<u32> = None;
 
         for b0 in 0..=255u8 {
@@ -2241,29 +2387,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 loop_label: label,
                 cursor_local,
                 primary_base_id,
-                feed: ByteFeed::SingleByte { b0, probe_rem: 16 },
+                feed: ByteFeed::SingleByte { b0 },
                 steps_left: MAX_PROBE_STEPS,
                 cursor_offset: 0,
                 cursor_assigned: false,
                 mutated_other_local: false,
                 had_side_effect: false,
-                depended_on_rem: false,
+                required_rem: 1,
+                index_is_zero: false,
+                tested_zero: false,
                 observed_base_id: None,
                 max_read_offset: None,
                 sym_domains: [ByteSet::full(); 4],
                 pending_splits: None,
             };
-            let flow = eval.eval_root_unit(
-                unit,
-                parsed.extra_guard,
-                &parsed.body_stmts,
-                parsed.body_tail,
-                init_locals.clone(),
-                parsed.inner_skip_loop_idx,
-            );
-            if eval.depended_on_rem {
-                any_depended_on_rem = true;
-            }
+            let flow = eval.probe(unit, &parsed, &init_locals);
             match flow {
                 EvalFlow::Bail => return None,
                 EvalFlow::ReadAhead => {
@@ -2275,6 +2413,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     if !eval.had_side_effect
                         && !eval.mutated_other_local
                         && eval.cursor_assigned
+                        && eval.required_rem <= 1
                         && eval.cursor_offset == 1
                         && eval.max_read_offset == Some(0)
                     {
@@ -2299,7 +2438,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     if eval.had_side_effect
                         || eval.mutated_other_local
                         || eval.cursor_assigned
-                        || eval.depended_on_rem
+                        || eval.required_rem > 1
                         || eval.max_read_offset != Some(0)
                     {
                         all_stops_pure_break = false;
@@ -2382,24 +2521,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             return None;
         }
 
-        let pure_break =
-            if all_stops_pure_break && !any_depended_on_rem && stop_bases == observed_base {
-                let scalar_cont_plan = synthesize_byte_classifier(continue_set, false);
-                if scalar_cont_plan.verify_exhaustive(continue_set)
-                    && scalar_cont_plan.vector_op_cost() <= 10
-                {
-                    let max_cont_byte = continue_set.iter().last().filter(|&m| m < 255);
-                    Some(PureBreakFastPath {
-                        scalar_cont_plan,
-                        max_cont_byte,
-                        peel_sparse: continue_set.count() <= 64,
-                    })
-                } else {
-                    None
-                }
+        let pure_break = if all_stops_pure_break && stop_bases == observed_base {
+            let scalar_cont_plan = synthesize_byte_classifier(continue_set, false);
+            if scalar_cont_plan.verify_exhaustive(continue_set)
+                && scalar_cont_plan.vector_op_cost() <= 10
+            {
+                let max_cont_byte = continue_set.iter().last().filter(|&m| m < 255);
+                Some(PureBreakFastPath {
+                    scalar_cont_plan,
+                    max_cont_byte,
+                    peel_sparse: continue_set.count() <= 64,
+                })
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
         Some(SimdByteLoopPlan::FirstEvent {
             cursor: resolved_cursor,
@@ -2439,26 +2577,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 loop_label: parsed.label,
                 cursor_local,
                 primary_base_id,
-                feed: ByteFeed::Symbolic { probe_rem: 4 },
+                feed: ByteFeed::Symbolic,
                 steps_left: MAX_PROBE_STEPS,
                 cursor_offset: 0,
                 cursor_assigned: false,
                 mutated_other_local: false,
                 had_side_effect: false,
-                depended_on_rem: false,
+                required_rem: 1,
+                index_is_zero: false,
+                tested_zero: false,
                 observed_base_id: None,
                 max_read_offset: None,
                 sym_domains: dom,
                 pending_splits: Some(Vec::new()),
             };
-            let flow = eval.eval_root_unit(
-                unit,
-                parsed.extra_guard,
-                &parsed.body_stmts,
-                parsed.body_tail,
-                init_locals.clone(),
-                parsed.inner_skip_loop_idx,
-            );
+            let flow = eval.probe(unit, parsed, &init_locals);
             if let Some(splits) = eval.pending_splits.take() {
                 if worklist.len() + splits.len() > MAX_SYMBOLIC_PATHS {
                     return None;
@@ -2477,7 +2610,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     let step = eval.cursor_offset as usize;
                     // Every byte read on this accepting path must lie strictly within `0..step`.
-                    if eval.max_read_offset.is_some_and(|m| m as usize >= step) {
+                    if eval.required_rem > step as u128
+                        || eval.max_read_offset.is_some_and(|m| m as usize >= step)
+                    {
                         return None;
                     }
                     rules.push(PrefixRule::new(eval.sym_domains[..step].to_vec()));
@@ -2688,12 +2823,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 len: l_loc,
                 base,
             } => {
-                init_locals[c_loc.index()] = EvalVal::Int {
-                    bits: 0,
-                    width: self.fcu.target_pointer_bits,
-                    signed: false,
-                };
-                init_locals[l_loc.index()] = EvalVal::RemMinus(0);
+                init_locals[c_loc.index()] = EvalVal::Index(0);
+                init_locals[l_loc.index()] = EvalVal::Length(None);
                 // Populate all loop-invariant `*u8` and `Slice<u8>` locals with distinct base IDs.
                 let mut primary_bid = 0u32;
                 let mut next_bid = 1u32;
@@ -2706,10 +2837,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     if self.is_byte_ptr_term(lt) {
                         let bid = next_bid;
                         next_bid += 1;
-                        init_locals[li] = EvalVal::Ptr {
-                            base_id: bid,
-                            offset: 0,
-                        };
+                        init_locals[li] = EvalVal::BasePtr(bid);
                         base_candidates.insert(loc, (bid, false));
                         if base == BufferBase::PtrLocal(loc) {
                             primary_bid = bid;
@@ -2718,11 +2846,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         let bid = next_bid;
                         next_bid += 1;
                         init_locals[li] = EvalVal::Struct(vec![
-                            EvalVal::Addr {
-                                base_id: bid,
-                                offset: 0,
-                            },
-                            EvalVal::RemMinus(0),
+                            EvalVal::BaseAddr(bid),
+                            EvalVal::Length(Some(bid)),
                         ]);
                         base_candidates.insert(loc, (bid, true));
                         if base == BufferBase::SliceLocal(loc) {
@@ -3061,16 +3186,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     loop_label: LocalIdx(u32::MAX),
                     cursor_local: cur_loc,
                     primary_base_id: 1,
-                    feed: ByteFeed::SingleByte {
-                        b0: 0,
-                        probe_rem: 16,
-                    },
+                    feed: ByteFeed::SingleByte { b0: 0 },
                     steps_left: 64,
                     cursor_offset: 0,
                     cursor_assigned: false,
                     mutated_other_local: false,
                     had_side_effect: false,
-                    depended_on_rem: false,
+                    required_rem: 1,
+                    index_is_zero: false,
+                    tested_zero: false,
                     observed_base_id: None,
                     max_read_offset: None,
                     sym_domains: [ByteSet::full(); 4],
