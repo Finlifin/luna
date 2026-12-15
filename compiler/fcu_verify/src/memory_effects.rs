@@ -1399,7 +1399,7 @@ struct MemoryVerifier<'a, 'fcu> {
     /// Canonical `std.sync.Sync` trait declaration discovered once per function (if loaded),
     /// used to reject `!Sync` shared pointer captures in `EffectAbi::Async` handler arms (Issue 0087).
     sync_trait: Option<DeclId>,
-    /// When evaluating an `EffectAbi::Async` handler arm body, records `(arm_pre_node_count, op_decl)`
+    /// While evaluating an async arm, records (entry node count, entry scope depth, operation)
     /// so unsynchronized writes/kills to captured outer storage are rejected (Issue 0087).
     async_arm_outer_write_limit: Option<(u32, usize, DeclId)>,
 }
@@ -2192,20 +2192,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
-    // Locals receive node IDs before analysis, including those declared
-    // in the handler itself. Only an enclosing scope can supply a capture.
     fn is_outer_resource(
         state: &TwoGraphState,
         id: ResourceNodeId,
         limit: u32,
         depth: usize,
     ) -> bool {
-        if id.0 >= limit {
+        let Some(node) = state.nodes.get(id.0 as usize) else {
             return false;
-        }
-        match state.nodes[id.0 as usize].origin {
-            ResourceOrigin::Local(loc) => Self::local_scope_depth(state, loc) as usize <= depth,
-            _ => true,
+        };
+        // A static's node is allocated on first use, even inside the arm.
+        // Conversely, arm-local bindings can have preallocated nodes.
+        match node.origin {
+            ResourceOrigin::GlobalStatic(_)
+            | ResourceOrigin::RootRegion(_)
+            | ResourceOrigin::Param(_)
+            | ResourceOrigin::EnvParam(_) => true,
+            ResourceOrigin::Local(loc) => {
+                id.0 < limit && Self::local_scope_depth(state, loc) as usize <= depth
+            }
+            ResourceOrigin::Temporary(_)
+            | ResourceOrigin::HeapAlloc(_)
+            | ResourceOrigin::Constant => id.0 < limit,
         }
     }
 

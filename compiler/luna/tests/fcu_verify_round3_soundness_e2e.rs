@@ -261,6 +261,49 @@ fn main() -> i32 {
 }
 
 #[test]
+fn issue_0311_async_static_writes_are_independent_of_first_use() {
+    let dir = fresh_temp_dir("issue0311");
+    for (name, setup, arm) in [
+        ("direct", "", "COUNTER = n; COUNTER"),
+        ("pointer", "", "COUNTER.ref.* = n; COUNTER"),
+        ("call", "", "set(COUNTER.ref, n)"),
+        ("prior", "let _ = COUNTER.ref;", "COUNTER = n; COUNTER"),
+        ("local", "", "var slot = 0i32; set(slot.ref, n)"),
+    ] {
+        let source = format!(
+            r#"static COUNTER: i32 = 0;
+async effect step(n: i32) -> i32;
+
+fn set(p: *i32, n: i32) -> i32 {{
+    p.* = n;
+    p.*
+}}
+
+fn run() -> #AsyncRuntimeOps i32 {{
+    {setup}
+    do {{
+        let a = step(1)#;
+        let b = step(2)#;
+        a.await + b.await
+    }}# {{
+        async step(n) => {{ {arm} }},
+    }}
+}}
+"#
+        );
+        let (errors, diagnostics) = check_case(&dir, name, &source);
+        if name == "local" {
+            assert_eq!(errors, 0, "{diagnostics}");
+        } else {
+            assert!(
+                errors > 0 && diagnostics.contains("E7405") && diagnostics.contains("COUNTER"),
+                "{name}: expected a conflict on the shared static, got {diagnostics}"
+            );
+        }
+    }
+}
+
+#[test]
 fn issue_0049_async_effect_unawaited_and_task_local_escape() {
     let dir = fresh_temp_dir("issue0049");
 
