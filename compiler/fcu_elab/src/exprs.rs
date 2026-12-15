@@ -4110,43 +4110,74 @@ fn elaborate_expr_guarded(
             end,
             inclusive,
         } => {
-            let start_is_plain_int = start.is_some_and(|s| {
-                matches!(&file.expr(s).kind, OwnedExprKind::Lit(OwnedLit::Integer(_)))
-            });
-            let (s_e, e_e) = if start_is_plain_int && end.is_some() {
-                let ee = elaborate_expr(exec, elab, file, end.unwrap(), None)?;
-                let se = elaborate_expr(exec, elab, file, start.unwrap(), Some(ee.1))?;
-                (Some(se), Some(ee))
-            } else {
-                let se = match start {
-                    Some(s) => Some(elaborate_expr(exec, elab, file, *s, None)?),
-                    None => None,
-                };
-                let ee = match end {
-                    Some(e) => Some(elaborate_expr(exec, elab, file, *e, se.map(|(_, t)| t))?),
-                    None => None,
-                };
-                (se, ee)
+            let Some(decl) = crate::sigs::lookup_builtin_range_decl(
+                elab.pt.fcu,
+                elab.tid(),
+                start.is_some(),
+                end.is_some(),
+                *inclusive,
+            ) else {
+                return Err(ElabError::Failed(elab.emit_error(
+                    span,
+                    Some(2202),
+                    "range expression requires the builtin range declaration".to_string(),
+                )));
             };
-            let mut items = SmallVec::<[ExprId; 3]>::new();
-            let mut item_tys = SmallVec::<[TermId; 3]>::new();
-            if let Some((se, st)) = s_e {
-                items.push(se);
-                item_tys.push(st.core);
-            }
-            if let Some((ee, et)) = e_e {
-                items.push(ee);
-                item_tys.push(et.core);
-            }
-            let _ = inclusive;
-            let tup_ty = expected.unwrap_or_else(|| {
-                TypeRef::from_closed(
-                    elab.pool()
-                        .intern_term(elab.tid(), &TermKey::Tuple(&item_tys)),
-                )
+            let mut index_ty = expected.and_then(|ty| match elab.pool().view(ty.core) {
+                TermData::Nominal { decl: head, args } if head == decl => {
+                    args.first().map(|&arg| TypeRef::new(arg, ty.env))
+                }
+                _ => None,
             });
-            let expr_out = elab.body.emit_tuple(&items, tup_ty, range);
-            Ok((expr_out, tup_ty))
+            let mut fields = SmallVec::<[ExprId; 3]>::new();
+            // Infer a bare integer from the other endpoint. Only a literal
+            // can be deferred, so effectful endpoints retain source order.
+            let defer_start = index_ty.is_none()
+                && end.is_some()
+                && start.is_some_and(|s| {
+                    matches!(file.expr(s).kind, OwnedExprKind::Lit(OwnedLit::Integer(_)))
+                });
+            let bounds = if defer_start {
+                [*end, *start]
+            } else {
+                [*start, *end]
+            };
+            for bound in bounds.into_iter().flatten() {
+                let (expr, ty) = elaborate_expr(exec, elab, file, bound, index_ty)?;
+                if let Some(index) = index_ty {
+                    unify_expected(elab, ty, index, file.expr(bound).span)?;
+                } else {
+                    index_ty = Some(ty);
+                }
+                fields.push(expr);
+            }
+            if defer_start {
+                fields.reverse();
+            }
+            if *inclusive && start.is_some() && end.is_some() {
+                fields.push(elab.body.emit_lit_bool(
+                    false,
+                    TypeRef::from_closed(TermId::BOOL),
+                    range,
+                ));
+            }
+            let arg = index_ty.map(|ty| ty.core);
+            let core = elab.pool().intern_term(
+                elab.tid(),
+                &TermKey::Nominal {
+                    decl,
+                    args: arg.as_slice(),
+                },
+            );
+            let ty = TypeRef::new(core, index_ty.map_or(fcu::RuntimeEnvId::EMPTY, |ty| ty.env));
+            let prep = hoist_partial_eval_operands(elab, &mut fields, range);
+            let record = elab.body.emit_record(decl, &fields, ty, range);
+            let expr = wrap_call_prep_if_needed(elab, &prep, record, ty, range);
+            let (expr, ty) = coerce_to_expected_wrapper(elab, expr, ty, expected, range);
+            if let Some(exp) = expected {
+                unify_expected(elab, ty, exp, span)?;
+            }
+            Ok((expr, ty))
         }
         OwnedExprKind::Await(inner) => {
             elaborate_await_expr(exec, elab, file, *inner, expected, span)

@@ -2744,28 +2744,8 @@ pub fn eval_type_expr(
             if *inclusive && start.is_some() && end.is_some() {
                 fields.push(pool.intern_term(tid, &TermKey::ValBool(false)));
             }
-            let range_name = match (start.is_some(), end.is_some(), *inclusive) {
-                (true, true, false) => "Range",
-                (true, true, true) => "RangeInclusive",
-                (true, false, _) => "RangeFrom",
-                (false, true, false) => "RangeTo",
-                (false, true, true) => "RangeToInclusive",
-                (false, false, _) => "RangeFull",
-            };
-            let range_sym = pool.intern_sym(tid, range_name);
-            let builtin_sym = pool.intern_sym(tid, "builtin");
-            let range_decl = pt
-                .fcu
-                .packages
-                .find_by_name(builtin_sym)
-                .and_then(|(_, root)| pt.fcu.modules.lookup_export(root, range_sym))
-                .and_then(|d| {
-                    pt.fcu
-                        .decls
-                        .meta(d)
-                        .is_some_and(|m| m.kind == DeclKind::Struct)
-                        .then_some(d)
-                });
+            let range_decl =
+                lookup_builtin_range_decl(pt.fcu, tid, start.is_some(), end.is_some(), *inclusive);
             if let Some(decl) = range_decl {
                 let range_ty = if fields.is_empty() {
                     pool.intern_term(tid, &TermKey::Nominal { decl, args: &[] })
@@ -5652,6 +5632,38 @@ pub(crate) fn normalize_assoc_field_type(
         }
     }
     elem
+}
+
+/// Range syntax names the same builtin declaration in type and value contexts.
+pub(crate) fn lookup_builtin_range_decl(
+    fcu: &Fcu,
+    tid: ThreadId,
+    start: bool,
+    end: bool,
+    inclusive: bool,
+) -> Option<DeclId> {
+    let name = match (start, end, inclusive) {
+        (true, true, false) => "Range",
+        (true, true, true) => "RangeInclusive",
+        (true, false, _) => "RangeFrom",
+        (false, true, false) => "RangeTo",
+        (false, true, true) => "RangeToInclusive",
+        (false, false, _) => "RangeFull",
+    };
+    let sym = fcu.pool.intern_sym(tid, name);
+    let (pkg, root) = fcu
+        .packages
+        .find_by_name(fcu.pool.intern_sym(tid, "builtin"))?;
+    let matches_range = |&d: &DeclId| {
+        fcu.decls
+            .meta(d)
+            .is_some_and(|m| m.pkg == pkg && m.name == sym && m.kind == DeclKind::Struct)
+    };
+    // The re-export may still be pending during cold builtin elaboration.
+    fcu.modules
+        .lookup_export(root, sym)
+        .filter(matches_range)
+        .or_else(|| (0..fcu.decls.decl_count()).map(DeclId).find(matches_range))
 }
 
 /// Lookup the `builtin.Tuple` declaration head (if loaded in the current `Fcu`).

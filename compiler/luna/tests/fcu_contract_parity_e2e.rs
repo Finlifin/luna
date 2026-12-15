@@ -5826,3 +5826,45 @@ pub fn main() -> i32 {
     build_and_run_ok("inclusive_max_o0", src);
     build_and_run_at("inclusive_max_o2", src, OptimizationLevel::O2);
 }
+
+#[test]
+fn issue_0319_literal_shapes_must_match_the_target() {
+    for (tag, ty, expr) in [
+        ("record_scalar", "i32", "{ value: 12i32 }"),
+        ("record_nominal", "Item", "{ value: 12i32 }"),
+        ("range_scalar", "i32", "1..3"),
+        ("range_nominal", "Item", "1..3"),
+        ("range_inclusive", "Range<i32>", "1..=3"),
+        ("range_bound", "Range<u32>", "1i32..3i32"),
+        ("range_mixed", "Range<i32>", "1..true"),
+    ] {
+        let source = format!(
+            "use std.prelude.*; struct Item {{ value: i32, }} pub fn read() -> {ty} {{ {expr} }}"
+        );
+        assert_rejects_semantic(tag, &source, &["E2202"]);
+    }
+}
+
+#[test]
+fn issue_0319_ranges_retain_their_nominal_shape() {
+    let source = r#"
+use std.prelude.*;
+fn width(r: Range<i32>) -> i32 { r.end - r.start }
+fn main() -> i32 {
+    let bounded: Range<i32> = 2..5;
+    let inferred = 1..5i32;
+    let lower: RangeFrom<i32> = 2..;
+    let upper: RangeTo<i32> = ..5;
+    let closed: RangeInclusive<i32> = 2..=5;
+    let through: RangeToInclusive<i32> = ..=6;
+    let full: RangeFull = ..;
+    return 1 while width(bounded) != 3 or width(inferred) != 4;
+    return 2 while lower.start != 2 or upper.end != 5 or through.end != 6;
+    return 3 while closed.start().* != 2 or closed.end().* != 5;
+    0
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        build_and_run_at("range_values", source, opt);
+    }
+}
