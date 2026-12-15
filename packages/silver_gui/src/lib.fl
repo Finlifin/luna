@@ -18,9 +18,13 @@ pub mod control_chain;
 pub mod dsl;
 pub mod runtime;
 pub mod theme;
+pub mod style;
+
+pub use style.{Appearance, StyleSheet}
+
 mod tests;
 
-pub use app.{GuiErr, SilverApp};
+pub use app.{GuiErr, SilverApp}
 pub use control_chain.{
     ActiveAnimGuard,
     DebouncedSearchState,
@@ -40,8 +44,9 @@ pub use control_chain.{
     render_dirty,
     run_spring,
     run_spring_2d,
-};
+}
 pub use dsl.{
+    Component,
     DirtyMask,
     State,
     UiChildren,
@@ -50,30 +55,23 @@ pub use dsl.{
     UiProps,
     button,
     card,
+    components,
     grid,
     hbox,
     label,
     panel,
     progress,
+    repeat,
     show_if,
     spacer,
     vbox,
-};
-pub use runtime.{
-    CoroutineStep,
-    DragSummary,
-    StackInstance,
-    WidgetEvent,
-    WidgetFlags,
-    WidgetId,
-    drag_controller,
-    pull_event,
-};
-pub use theme.{Theme, theme_ctx};
+}
+pub use runtime.{CoroutineStep, DragSummary, StackInstance, WidgetEvent, WidgetFlags, WidgetId, drag_controller, pull_event}
+pub use theme.{Theme, theme_ctx}
 
 -- Convenient top-level re-exports from independent Silver packages
-pub use silver_draw.{BackendKind, DualRenderBackend, FrameSubmission, SpringTrack};
-pub use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx};
+pub use silver_draw.{BackendKind, DualRenderBackend, FrameSubmission, SpringTrack}
+pub use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx}
 pub use silver_layout.{
     AlignItems,
     CornerRadii,
@@ -88,17 +86,7 @@ pub use silver_layout.{
     Size,
     Vec2,
     layout_style,
-};
-pub use silver_raster.{FillStyle, OklchColor};
-pub use silver_text.{GlyphAtlas, TextRope, TextShaper, TextStyle};
-pub use silver_window.{
-    KeyCode,
-    KeyModifiers,
-    PlatformKind,
-    PointerButton,
-    WindowConfig,
-    WindowEvent,
-    WindowId,
-    WindowManager,
-    window_config,
-};
+}
+pub use silver_raster.{FillStyle, OklchColor}
+pub use silver_text.{GlyphAtlas, TextRope, TextShaper, TextStyle}
+pub use silver_window.{KeyCode, KeyModifiers, PlatformKind, PointerButton, WindowConfig, WindowEvent, WindowId, WindowManager, window_config}

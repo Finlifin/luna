@@ -8,7 +8,7 @@
     - RAII `Drop` of `StackInstance` aborts the suspended `TypedContinuation`,
       unwinding the live stack frame so every local guard's `Drop` IS Unmount.
 -}
-use builtin.mem.{ptr_addr, raw_ptr};
+use builtin.mem.{MaybeUninit, ptr_addr, raw_ptr};
 use silver_layout.Vec2;
 use silver_window.KeyCode;
 use std.prelude.*;
@@ -110,53 +110,76 @@ pub enum CoroutineStep {
 -}
 pub struct StackInstance {
     id: WidgetId,
-    state: CoroutineStep,
+    state: MaybeUninit<CoroutineStep>,
     events_delivered: u64,
     pool_ctx: usize,
-    resume_fn: fn(usize, TypedContinuation<WidgetEvent, CoroutineStep>, WidgetEvent) -> CoroutineStep,
+    resume_fn: fn(usize, TypedContinuation<WidgetEvent, CoroutineStep>, WidgetEvent, *MaybeUninit<CoroutineStep>) -> void,
 }
 
 fn resume_pull_step(
     k: TypedContinuation<WidgetEvent, CoroutineStep>,
     ev: WidgetEvent,
 ) -> #pull_event CoroutineStep {
-    k.resume_with(ev)
+    var input = ev;
+    var output = unsafe { MaybeUninit<CoroutineStep>.uninit() }
+    let raw = k.into_linear_raw();
+    let status = unsafe { raw.resume_raw(ptr_addr(input.ref), ptr_addr(output.as_mut_ptr())) }
+    if status != 0usize { builtin.control.runtime_abort(); }
+    unsafe { output.assume_init_read() }
 }
 
 fn resume_unpooled(
     _pool_ctx: usize,
     k: TypedContinuation<WidgetEvent, CoroutineStep>,
     ev: WidgetEvent,
-) -> CoroutineStep {
-    resume_pull_step(k, ev)# {
+    output: *MaybeUninit<CoroutineStep>,
+) {
+    let next = resume_pull_step(k, ev)# {
         pull_event(k2) => CoroutineStep.waiting(
             unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) },
         ),
-    }
+    };
+    unsafe { output.write_linear(next) };
 }
 
 fn resume_pooled(
     pool_ctx: usize,
     k: TypedContinuation<WidgetEvent, CoroutineStep>,
     ev: WidgetEvent,
-) -> CoroutineStep
+    output: *MaybeUninit<CoroutineStep>,
+)
 where
     P: Type,
     requires P :- StackPool,
 {
     let pool = unsafe { raw_ptr(P, pool_ctx) };
-    (resume_pull_step(k, ev)# {
+    let next = (resume_pull_step(k, ev)# {
         pull_event(k2) => CoroutineStep.waiting(
             unsafe { TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k2) },
         ),
-    }).use(pool)
+    }).use(pool);
+    unsafe { output.write_linear(next) };
+}
+
+-- A mounted instance always owns exactly one step. Take replaces the
+-- step with done before invoking user code, including during unmount.
+fn store_step(step: CoroutineStep) -> &step MaybeUninit<CoroutineStep> {
+    var slot = unsafe { MaybeUninit<CoroutineStep>.uninit() }
+    unsafe { slot.write_linear(step) };
+    slot
 }
 
 impl StackInstance {
+    fn take_step(*self) -> CoroutineStep {
+        let prev = unsafe { self.state.assume_init_read() }
+        unsafe { self.state.write_linear(CoroutineStep.done) };
+        prev
+    }
+
     pub fn from_step(id: WidgetId, initial: CoroutineStep) -> &initial Self {
         StackInstance {
             id: id,
-            state: initial,
+            state: store_step(initial),
             events_delivered: 0u64,
             pool_ctx: 0usize,
             resume_fn: resume_unpooled,
@@ -166,7 +189,7 @@ impl StackInstance {
     pub fn spawn(
         id: WidgetId,
         entry: %c fn() -> #pull_event CoroutineStep,
-    ) -> Self
+    ) -> &entry Self
     where
         c: Type.vars.Closure,
     {
@@ -177,7 +200,7 @@ impl StackInstance {
         };
         StackInstance {
             id: id,
-            state: initial,
+            state: store_step(initial),
             events_delivered: 0u64,
             pool_ctx: 0usize,
             resume_fn: resume_unpooled,
@@ -193,7 +216,7 @@ impl StackInstance {
         id: WidgetId,
         pool: *P,
         entry: %c fn() -> #pull_event CoroutineStep,
-    ) -> &pool Self
+    ) -> &pool &entry Self
     where
         P: Type,
         requires P :- StackPool,
@@ -206,10 +229,10 @@ impl StackInstance {
         }).use(pool);
         StackInstance {
             id: id,
-            state: initial,
+            state: store_step(initial),
             events_delivered: 0u64,
             pool_ctx: unsafe { ptr_addr(pool) },
-            resume_fn: |pctx, k, ev| resume_pooled<P>(pctx, k, ev),
+            resume_fn: |pctx, k, ev, output| resume_pooled<P>(pctx, k, ev, output),
         }
     }
 
@@ -217,7 +240,8 @@ impl StackInstance {
     pub fn events_delivered(*self) -> u64 { self.events_delivered.* }
 
     pub fn is_alive(*self) -> bool {
-        self.state match {
+        let step = unsafe { self.state.as_ptr() }
+        step match {
             .waiting(_) => true,
             .done => false,
         }
@@ -228,13 +252,12 @@ impl StackInstance {
         stack frame until its next `pull_event()#` suspension or completion.
     -}
     pub fn send(*self, ev: WidgetEvent) -> bool {
-        let prev = unsafe { builtin.mem.replace(self.state, CoroutineStep.done) };
+        let prev = self.take_step();
         prev match {
             .waiting(k) => {
                 self.events_delivered.* = self.events_delivered.* + 1u64;
                 let rf = self.resume_fn.*;
-                let next = rf(self.pool_ctx.*, k, ev);
-                self.state.* = next;
+                rf(self.pool_ctx.*, k, ev, self.state);
                 self.is_alive()
             },
             .done => false,
@@ -242,13 +265,14 @@ impl StackInstance {
     }
 
     pub fn unmount(*self) {
-        let prev = unsafe { builtin.mem.replace(self.state, CoroutineStep.done) };
+        let prev = self.take_step();
         prev match {
             .waiting(k) => {
                 let rf = self.resume_fn.*;
-                let next = rf(self.pool_ctx.*, k, WidgetEvent.unmount);
+                rf(self.pool_ctx.*, k, WidgetEvent.unmount, self.state);
+                let next = self.take_step();
                 next match {
-                    .waiting(rem) => rem.abort(),
+                    .waiting(rem) => unsafe { rem.into_linear_raw().abort_raw() },
                     .done => {},
                 }
             },
@@ -269,9 +293,9 @@ impl Drop for StackInstance {
 -- live directly on the coroutine's bounded stack frame across frames!
 
 pub struct DragSummary {
-    drag_count: u32,
-    last_delta: Vec2,
-    active: bool,
+    pub drag_count: u32,
+    pub last_delta: Vec2,
+    pub active: bool,
 }
 
 derive Clone, Copy, Debug for DragSummary;

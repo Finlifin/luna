@@ -109,6 +109,21 @@ impl SpringState {
     pub pure fn pos(self) -> f32 { self.pos }
     pub pure fn vel(self) -> f32 { self.vel }
 
+    -- Integrate elapsed frame time in bounded steps. A slow frame must
+    -- not amplify the spring or discard all time beyond the first step.
+    -- Limit catch-up after a long pause to avoid unbounded work.
+    pub fn advance(*self, target: f32, stiffness: f32, damping: f32, elapsed: f32) -> bool {
+        var remaining = f32_clamp(elapsed, 0.0f32, 0.125f32);
+        while remaining > 0.0000001f32 {
+            let dt = f32_clamp(remaining, 0.0f32, 0.008333333f32);
+            if not self.step(target, stiffness, damping, dt) {
+                return false;
+            }
+            remaining -= dt;
+        }
+        self.pos.* != target or self.vel.* != 0.0f32
+    }
+
     {-
         Advance one semi-implicit Euler spring integration step.
         Returns `true` while still animating, `false` once settled at `target`.
@@ -333,7 +348,7 @@ impl VsyncHub {
             node_addr: node_addr,
         };
         while not wnode.is_woken() {
-            AsyncRuntimeOps.park_wait_node(node_addr)#;
+            AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(node_addr))#;
         }
         guard.node_addr = 0usize;
         self.last_tick.*
@@ -489,8 +504,8 @@ pub fn interruptible_spring_card(
                     let _guard = ActiveAnimGuard.enter(active_anims);
                     while true {
                         let tick = SilverLoopOps.next_vsync()#.await;
-                        telemetry.frames_animated.* = telemetry.frames_animated.* + 1u32;
-                        let moving = spring.step(goal, k, c, tick.dt_secs());
+                        let _ = unsafe { builtin.atomics.atomic_fetch_add(telemetry.frames_animated, 1u32, 0u8) }
+                        let moving = spring.advance(goal, k, c, tick.dt_secs());
                         render_dirty()#;
                         if not moving {
                             return;
@@ -793,21 +808,21 @@ pub fn debounced_search_controller(
                         res
                     }# {
                         async fetch_search_results(fq) => {
-                            state.fetches_started.* = state.fetches_started.* + 1u32;
+                            let _ = unsafe { builtin.atomics.atomic_fetch_add(state.fetches_started, 1u32, 0u8) }
                             var fguard = FetchCancelGuard {
                                 cancelled_counter: state.fetches_cancelled,
                                 completed: false,
                             };
                             sleep_ns(state.fetch_latency_ms.* * 1_000_000u64)#;
                             fguard.completed = true;
-                            state.fetches_completed.* = state.fetches_completed.* + 1u32;
+                            let _ = unsafe { builtin.atomics.atomic_fetch_add(state.fetches_completed, 1u32, 0u8) }
                             fq * 100u32 + 7u32
                         },
                         async run_shimmer_anim() => {
                             let _aguard = ActiveAnimGuard.enter(active_anims);
                             while true {
                                 let _tick = SilverLoopOps.next_vsync()#.await;
-                                state.shimmer_frames.* = state.shimmer_frames.* + 1u32;
+                                let _ = unsafe { builtin.atomics.atomic_fetch_add(state.shimmer_frames, 1u32, 0u8) }
                                 render_dirty()#;
                             }
                         },
@@ -930,7 +945,7 @@ pub fn nested_panel_controller(
                     let _aguard = ActiveAnimGuard.enter(active_anims);
                     while true {
                         let _tick = SilverLoopOps.next_vsync()#.await;
-                        telemetry.child_frames.* = telemetry.child_frames.* + 1u32;
+                        let _ = unsafe { builtin.atomics.atomic_fetch_add(telemetry.child_frames, 1u32, 0u8) }
                         render_dirty()#;
                     }
                 },
@@ -938,7 +953,7 @@ pub fn nested_panel_controller(
         },
         async run_bg_download() => {
             let _dl_guard = ScopeDropTag { telemetry: telemetry, tag: 4u32 };
-            telemetry.download_started.* = true;
+            unsafe { builtin.atomics.atomic_store(telemetry.download_started, true, 2u8) };
             sleep_ns(60_000_000_000u64)#;
         },
     };
