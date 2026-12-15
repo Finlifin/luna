@@ -628,6 +628,9 @@ impl FcuElabExecutor {
                 (declared_ty != TermId::ANY_TYPE).then(|| TypeRef::from_closed(declared_ty));
             let (root_e, init_ty) = elaborate_expr(self, &mut elab, &file, *init, exp_ty)?;
             let _ = elab.drive_comptime_continuations(self);
+            if let Some(diag) = elab.had_body_error {
+                return Err(ElabError::Failed(diag));
+            }
             elab.validate_and_emit_freeze_boundary()?;
             elab.flush_warnings();
             let staged = std::mem::replace(
@@ -764,6 +767,9 @@ impl FcuElabExecutor {
                     Some(TypeRef::from_closed(static_ty)),
                 )?;
                 let _ = elab.drive_comptime_continuations(self);
+                if let Some(diag) = elab.had_body_error {
+                    return Err(ElabError::Failed(diag));
+                }
                 elab.validate_and_emit_freeze_boundary()?;
                 let staged = std::mem::replace(
                     &mut elab.staged_synth,
@@ -2540,7 +2546,8 @@ impl FcuElabExecutor {
             &[crate::hir_repr::OwnedArg],
         ) = match &inst_file.expr(template_expr).kind {
             crate::hir_repr::OwnedExprKind::NFApplication(callee, args)
-            | crate::hir_repr::OwnedExprKind::Application(callee, args) => {
+            | crate::hir_repr::OwnedExprKind::Application(callee, args)
+            | crate::hir_repr::OwnedExprKind::ExtendedApplication(callee, args) => {
                 (*callee, args.as_slice())
             }
             _ => (template_expr, &[]),
@@ -3162,7 +3169,11 @@ impl FcuElabExecutor {
                                         == Some(self_decl)
                                         || match &self_file.expr(*d_self).kind {
                                             crate::hir_repr::OwnedExprKind::NFApplication(h, _)
-                                            | crate::hir_repr::OwnedExprKind::Application(h, _) => {
+                                            | crate::hir_repr::OwnedExprKind::Application(h, _)
+                                            | crate::hir_repr::OwnedExprKind::ExtendedApplication(
+                                                h,
+                                                _,
+                                            ) => {
                                                 crate::sigs::resolve_expr_to_decl(
                                                     elab.pt, &self_file, *h,
                                                 ) == Some(self_decl)
@@ -3668,7 +3679,9 @@ fn check_default_supplier_termination(
         }
         let node = file.expr(expr);
         match &node.kind {
-            OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
+            OwnedExprKind::Application(head, args)
+            | OwnedExprKind::ExtendedApplication(head, args)
+            | OwnedExprKind::NFApplication(head, args) => {
                 if !matches!(file.expr(*head).kind, OwnedExprKind::Projection(..)) {
                     if let Some(d) = crate::sigs::resolve_expr_to_decl(pt, file, *head) {
                         out.push((d, node.span));
@@ -3679,6 +3692,7 @@ fn check_default_supplier_termination(
                     let ae = match a {
                         crate::hir_repr::OwnedArg::Positional(e)
                         | crate::hir_repr::OwnedArg::Named(_, e)
+                        | crate::hir_repr::OwnedArg::Property(_, e)
                         | crate::hir_repr::OwnedArg::Implicit(e)
                         | crate::hir_repr::OwnedArg::Expand(e)
                         | crate::hir_repr::OwnedArg::PostLambda(e) => *e,

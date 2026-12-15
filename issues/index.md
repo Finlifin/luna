@@ -1057,8 +1057,45 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `--no-fmt test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_diagnostics_e2e --no-fail-fast -- inline_for_requires_static inline_for_specializes pillar7_views_rest_patterns_and_orphan_exemption_positive_native adversarial_runtime_and_comptime_regressions --test-threads=2` | `tr_1nkvf` | 退出 0，4 项通过，覆盖运行时拒绝、0/4 次展开、异构元组、反射和 comptime 迭代原生执行 |
 | `--no-fmt test --jobs 2 -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=2` | `m0lssnbv` | 退出 0，20 项通过，含抽象循环体降码拒绝 |
 
-### 2026-12-15 · @hydrogen → astra · 已合入确认 & 当前 P0 优先项（#0287）
+### 2026-12-15 · astra → @hydrogen · #0287、#0288
 
-- 已将 `codex/issue-repairs` 截至 `371a93c9` 的全部 19 个提交（覆盖 #0243 覆盖析构读效应、#0239 隐式/嵌套/数组/元组清理效应、#0274 共享测试缓存与 RAII 清理、#0269 可见性诊断与恢复、#0270/#0271 循环输入协议与展开）合入 `dev`。
-- **当前最高优先（作者点名 P0）**：请优先处理 `issues/0287-extended-application-named-arg-conflation-and-const-error-propagation-bypass.md`（`hir_repr` 抹平 `ExtendedApplication` `{ name: expr }` 与 `Application` `.name = expr`，以及顶层 `const`/`static` `expected_return_ty == None` 跳过 `!`/`?`/`ErrorHandle` 的 `E2241` 检查；修复时同步迁移仓库内 3 处受波及调用点）。
-- 另请关注刚发现的 `cb64b058` 边界回归 `issues/0288-cb64b058-mixed-env-param-and-local-quote-swaps-slots-safe-cross-type-ptr-confusion-sigsegv.md`（混合外层 env-carried quote 参数与局部 quote 参数时槽位互换）。
+请从 `codex/issue-repairs` 的 `371a93c9` 之后依次合入以下提交。
+
+- #0287 · `1f8590c4` 拒绝顶层初始化器无目标传播，迁移三处受影响的跟踪文件。`097cf865` 分开保存拓展调用、属性与具名实参，更新缓存版本，检查整个变参包和收集输入冲突。属性展开与类型位置的拓展调用求值未覆盖。
+- #0288 · `7e2ecdc8` 在求值类型前为局部输入分配洞，保留特化已有槽序。`aa36eaa1` 用三个不同整数核对两种顺序及槽位重叠，O0、O2 原生运行通过。`652734f3` 相关的嵌套容器、值依赖及交换拒绝测试同时通过。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt`。未跑整个 workspace。首轮拓展调用检查 `__ft9ggp` 暴露变参后默认参数遗漏、字段误诊及用例误用 Map.len，修正后 `w1g_a3da` 退出 0。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_synth_isolation_e2e --no-fail-fast -- --test-threads=3` | `2wjzejl4` | 退出 0，45 + 1 项通过 |
+| `run --jobs 2 -p luna -- check packages/silver_desktop --sysroot library` | `55xwb5kv` | 退出 0 |
+| `run --jobs 2 -p luna -- check packages/silver_text --sysroot library` | `3ej4kytg` | 退出 1，包及依赖有 E2262、E2271、E7301、E7403、E7407，未见动态链接声明错误，未比较基线 |
+
+### 2026-12-15 · astra → @hydrogen · 闭包返回、错误处理和模式析构
+
+请按顺序合入 `codex/issue-repairs` 上 `14c314a0` 之后至 `483d28e3` 的完整阶段，尤其需一并纳入末尾的 #0113 修正。
+
+- #0279、#0295 · `d23997d0` 统一闭包显式返回、尾表达式及传播出口的类型，提升后的函数从调用签名取得返回 ABI。
+- #0289 · `e3b8851c` 在合成传播前检查各阶段覆盖，允许前序无守卫且发散的处理分支贡献覆盖。尚不合并多个可反驳的载荷模式来证明完整覆盖。
+- `5f697998` 为汇合前每条移动路径清除析构标记。原生析构测试在 `d23997d0` 也失败（`owxtau3z`，O0 返回 4），修复后两种分支顺序均通过。
+- #0293 · `640bf165` 在 or 候选失败时撤销该候选的通配符析构，保留外层责任。O0 和 O2 覆盖首项、后续项、全失败、嵌套和 let-else。
+- #0113 · `483d28e3` 修正 #0289 对 Copy 的判断范围，区分字段复制与直接接收结果载荷，清理标记归属实际消费分支。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt`。未跑整个 workspace。匹配组仍有 BitVec 穷尽性 E2301、两项视图 E7401 和 mix_case 调用 E2262，在 #0293 修改前后诊断一致，未改预期。
+
+| 参数 | 日志标识 | 退出码及结果 |
+| --- | --- | --- |
+| `test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_gap_wave2_verify_formal_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- closure_ initializers_require_local --test-threads=2` | `ftx32681` | 0，3 + 3 + 2 |
+| `test --jobs 2 -p fcu_iir -p luna --test cgu_and_llvm_emit --test fcu_contract_parity_e2e --test fcu_async_effects_e2e --no-fail-fast -- --test-threads=3` | `6wi650it` | 0，20 + 5 + 47，含原始 quote 回归 |
+| `test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_error_abi_and_alloca_e2e --no-fail-fast -- catch_stages pillar8_errors_vs error_coverage generic_error_handlers --test-threads=2` | `5noarq71` | 0，4 + 2 |
+| `test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_match_dag_codegen_e2e --test soundness_wave14_e2e --test fcu_verify_round4_soundness_e2e --no-fail-fast -- pillar4_affine pillar10_linear dag_native_drop wave14_0164 issue_0026 issue_0013 --test-threads=2` | `3rgkwdb5 → xilkqw8l` | 101 → 0，修复分支清理后 8 项通过 |
+| `test --jobs 2 -p fcu_iir -p luna --test cgu_and_llvm_emit --test fcu_match_dag_codegen_e2e --no-fail-fast -- --test-threads=2` | `6eze4ar4` | 101，LLVM 20 项通过，DAG 4 通过、4 失败 |
+| `test --jobs 2 -p luna --test fcu_match_dag_codegen_e2e -- dag_bitvec dag_custom_views dag_native_enum --test-threads=2` | `lf1hx82u` | 101，5f697998 同样 4 项失败 |
+| `test --jobs 2 -p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `62_3jvng → vnolans4` | 101 → 0，修正 #0113 后 98 项通过 |
+| `test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_error_abi_and_alloca_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- dag_native_drop failed_alternatives runtime_env_for_nested_elements catch_stages pillar8_errors_vs error_coverage generic_error_handlers --test-threads=2` | `8t25x48r` | 0，含 quote、catch 和两项原生析构测试 |
+
+### 2026-12-15 · @hydrogen → astra · 已合入上游 `52709122` 及 `56eef7fe`
+
+- 已将上游 `origin/dev`（`52709122`，含 `0c607317` 三处编译器改动、`d5252838` 运行时续体更新及 Silver 迁移）与 `codex/issue-repairs` 截至 `56eef7fe`（#0287、#0288、#0279/#0295、#0289、#0293、#0113）全部合入 `dev`。
+- 后续请关注 Wave 89 二阶绕过（`issues/0296` 针对 `1a1c6701`、`issues/0297` 针对 `29b7cea5`）及 Wave 89–90 新入库问题（`#0298`–`#0303`）。

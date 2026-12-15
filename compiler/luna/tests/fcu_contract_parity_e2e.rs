@@ -231,6 +231,10 @@ fn assert_rejects_two_package(tag: &str, base_lib: &str, app_main: &str, expecte
 
 /// Build `source` natively via `build_path_fcu`, execute the ELF binary, and assert exit code 0.
 fn build_and_run_ok(tag: &str, source: &str) -> Output {
+    build_and_run_at(tag, source, OptimizationLevel::O0)
+}
+
+fn build_and_run_at(tag: &str, source: &str, opt_level: OptimizationLevel) -> Output {
     let case = TempCase::new(tag);
     let entry = case.write("main.fl", source);
     let exe = case.root.join("prog_bin");
@@ -240,7 +244,7 @@ fn build_and_run_ok(tag: &str, source: &str) -> Output {
         shared_cache_dir(),
         &exe,
         FcuBuildOptions {
-            opt_level: OptimizationLevel::O0,
+            opt_level,
             lto_mode: LtoMode::None,
             jobs: 2,
             verify_modules: true,
@@ -5346,4 +5350,275 @@ fn main() -> i32 {
 }
 "#,
     );
+}
+
+#[test]
+fn initializers_require_local_error_and_null_handling() {
+    let definitions = r#"
+enum DemoErr { Bad, Other, }
+pure comptime fn fallible(ok: bool) -> !DemoErr i32 {
+    if ok { return 42; }
+    error DemoErr.Bad
+}
+pure comptime fn maybe(ok: bool) -> ?i32 {
+    if ok { return 42; }
+    null
+}
+"#;
+    for kind in ["const", "static"] {
+        for (tag, expr) in [
+            ("error", "fallible(true)!"),
+            ("optional", "maybe(true)?"),
+            ("residual", "fallible(true)! { DemoErr.Bad => 0i32, }"),
+            ("nested", "1i32 + fallible(true)!"),
+        ] {
+            let src =
+                format!("{definitions}\n{kind} VALUE: i32 = {expr};\nfn main() -> i32 {{ VALUE }}");
+            assert_rejects_semantic(tag, &src, &["E2241"]);
+        }
+    }
+    assert_check_ok(
+        "handled_initializers",
+        &format!(
+            r#"{definitions}
+const VALUE: i32 = fallible(true)! {{ DemoErr.Bad => 0i32, DemoErr.Other => 1i32, }};
+static OTHER: i32 = maybe(false) match {{ n? => n, null => 0i32, }};
+pure comptime fn forward() -> !DemoErr i32 {{ fallible(true)! }}
+fn main() -> i32 {{ VALUE + OTHER }}
+"#
+        ),
+    );
+    assert_rejects_semantic(
+        "dynamic_link_unhandled",
+        r#"
+use std.ffi.c;
+const Cairo: Type = c.DynamicLink { cairo_create: fn(usize) -> usize, }!;
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2241"],
+    );
+}
+
+#[test]
+fn extended_properties_and_named_packages_are_distinct() {
+    let defs = r#"
+pure comptime fn count(.flag: bool = false, ...props: meta.Map<Symbol, i32>) -> usize {
+    if flag { return props.length().as(usize) + 10usize; }
+    props.length().as(usize)
+}
+pure comptime fn forward(...entries: meta.Map<Symbol, i32>) -> usize {
+    count(.props = entries)
+}
+"#;
+    build_and_run_ok(
+        "distinct_properties",
+        &format!(
+            r#"{defs}
+const FIRST: usize = count {{ flag: 7i32, }};
+const SECOND: usize = count(.flag = true) {{ flag: 8i32, }};
+const THIRD: usize = forward {{ one: 1i32, two: 2i32, }};
+fn main() -> i32 {{
+    return 1i32 while FIRST != 1usize;
+    return 2i32 while SECOND != 11usize;
+    return 3i32 while THIRD != 2usize;
+    0i32
+}}
+"#
+        ),
+    );
+    for (tag, call) in [
+        ("typo", "count(.flga = true)"),
+        ("duplicate", "count(.flag = true, .flag = false)"),
+        ("mixed_pack", "count(.props = entries) { extra: 1i32, }"),
+    ] {
+        assert_rejects_semantic(
+            tag,
+            &format!(
+                r#"{defs}
+pure comptime fn bad(...entries: meta.Map<Symbol, i32>) -> usize {{ {call} }}
+const N: usize = bad {{ x: 1i32, }};
+fn main() -> i32 {{ 0i32 }}
+"#
+            ),
+            &["E2267"],
+        );
+    }
+    assert_rejects_semantic(
+        "named_symbol",
+        r#"
+use std.ffi.c;
+const Cairo: Type = c.DynamicLink(.cairo_create = fn(usize) -> usize) match {
+    t! => t,
+    error _ => c.void,
+};
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2267"],
+    );
+}
+
+#[test]
+fn runtime_env_mixes_carried_and_local_inputs() {
+    let source = r#"
+struct Pair where quote left: lift *u32, quote right: lift *u32 {
+    tag: u32,
+}
+
+impl Pair<left, right>
+where quote left: lift *u32, quote right: lift *u32
+{
+    fn score(*self) -> u32 = left.* * 10u32 + right.*;
+}
+
+fn check() -> i32
+where quote first: lift *u32, quote second: lift *u32
+{
+    let local = 3u32;
+    let a: Pair<second, local.ref> = Pair<second, local.ref> { tag: 1u32 }
+    let b = Pair<local.ref, first> { tag: 2u32 }
+    let c = Pair<first, local.ref> { tag: 3u32 }
+    return 1i32 while a.score() != 23u32;
+    return 2i32 while b.score() != 31u32;
+    return 3i32 while c.score() != 13u32;
+    0i32
+}
+
+fn main() -> i32 {
+    let x = 1u32;
+    let y = 2u32;
+    check<x.ref, y.ref>()
+}
+"#;
+    build_and_run_ok("mixed_quote_inputs", source);
+    build_and_run_at("mixed_quote_inputs_o2", source, OptimizationLevel::O2);
+}
+
+#[test]
+fn closure_result_unifies_early_returns_and_tail() {
+    let source = r#"
+fn main() -> i32 {
+    let annotated = |n: i32| -> i32 { return n + 1i32; };
+    let inferred = |n: i32| { return n + 2i32; };
+    let branch = |n: i32| {
+        if n == 0i32 { return 9i32; }
+        let inner = | | { return true; };
+        if inner() { return n; }
+        0i32
+    };
+    let lifted = |n: ?i32| {
+        if n == null { return 4i32; }
+        n
+    };
+    return 1i32 while annotated(41i32) != 42i32;
+    return 2i32 while inferred(40i32) != 42i32;
+    return 3i32 while branch(0i32) != 9i32;
+    return 4i32 while branch(8i32) != 8i32;
+    return 5i32 while lifted(null).unwrap() != 4i32;
+    0i32
+}
+"#;
+    build_and_run_ok("closure_exit_o0", source);
+    build_and_run_at("closure_exit_o2", source, OptimizationLevel::O2);
+}
+
+#[test]
+fn closure_result_rejects_conflicting_exits() {
+    for (tag, body, code) in [
+        (
+            "early",
+            "|n: i32| { if n == 0i32 { return false; } n }",
+            "E2202",
+        ),
+        (
+            "only_returns",
+            "|n: i32| { if n == 0i32 { return false; } return n; }",
+            "E2202",
+        ),
+        ("bare_return", "|n: i32| -> i32 { return; }", "E2202"),
+        ("wrong_tail", "|n: i32| -> bool { n }", "E2202"),
+        ("null_exit", "|n: ?i32| { n? }", "E2241"),
+        ("error_exit", "|n: !DemoErr i32| { n! }", "E2241"),
+    ] {
+        let src = format!("enum DemoErr {{ Bad, }}\nfn main() -> i32 {{ let f = {body}; 0i32 }}");
+        assert_rejects_semantic(tag, &src, &[code]);
+    }
+}
+
+#[test]
+fn catch_stages_require_terminal_error_coverage() {
+    let defs = r#"
+enum FirstErr { Missing, }
+enum SecondErr { Invalid, }
+fn fail() -> ![FirstErr, SecondErr] i32 { error SecondErr.Invalid }
+"#;
+    for (tag, arms, code) in [
+        (
+            "guarded_post",
+            "FirstErr.Missing => {}, catch _ if false => 1i32,",
+            "E2244",
+        ),
+        (
+            "discarded_mid",
+            "_ => 2i32, catch _ if false => 1i32,",
+            "E2244",
+        ),
+        (
+            "observed_pre",
+            "catch _ => {}, _ => {}, catch _ if false => 3i32,",
+            "E2244",
+        ),
+        (
+            "foreign_mid",
+            "OtherErr.Unrelated => {}, catch _ => 1i32,",
+            "E2243",
+        ),
+    ] {
+        let src = format!(
+            "{defs}\nenum OtherErr {{ Unrelated, }}\nfn main() -> i32 {{ fail()! {{ {arms} }} }}"
+        );
+        assert_rejects_semantic(tag, &src, &[code]);
+    }
+    build_and_run_ok(
+        "catch_propagate",
+        &format!(
+            r#"{defs}
+fn forward() -> !SecondErr i32 {{
+    fail()! {{
+        FirstErr.Missing => return 2i32,
+        catch _ if false => 3i32,
+    }}
+}}
+fn main() -> i32 {{
+    forward()! {{ SecondErr.Invalid => 0i32, }}
+}}
+"#
+        ),
+    );
+}
+
+#[test]
+fn catch_stages_preserve_observed_payload_until_cleanup() {
+    let src = r#"
+struct TrackErr { log: *i32, }
+impl Drop for TrackErr {
+    fn drop(*self) { self.log.*.* = self.log.*.* * 10i32 + 4i32; }
+}
+fn fail(log: *i32) -> !TrackErr i32 { error TrackErr { log: log } }
+fn recover(log: *i32) -> i32 {
+    fail(log)! {
+        catch _ => { log.* = log.* * 10i32 + 1i32; },
+        TrackErr { log: p } => { p.* = p.* * 10i32 + 2i32; },
+        catch _ => { log.* = log.* * 10i32 + 3i32; 42i32 },
+    }
+}
+fn main() -> i32 {
+    var log = 0i32;
+    let n = recover(log.ref);
+    return 1i32 while n != 42i32;
+    return 2i32 while log != 1234i32;
+    0i32
+}
+"#;
+    build_and_run_ok("catch_drop_o0", src);
+    build_and_run_at("catch_drop_o2", src, OptimizationLevel::O2);
 }

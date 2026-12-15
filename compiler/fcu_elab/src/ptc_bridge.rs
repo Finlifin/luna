@@ -571,6 +571,7 @@ fn extract_arg_expr(arg: &OwnedArg) -> OwnedExprId {
     match arg {
         OwnedArg::Positional(e)
         | OwnedArg::Named(_, e)
+        | OwnedArg::Property(_, e)
         | OwnedArg::Implicit(e)
         | OwnedArg::Expand(e)
         | OwnedArg::PostLambda(e) => *e,
@@ -720,7 +721,8 @@ pub(crate) fn eval_ptc_value_term(
             let cv = elab.pt.ensure_const_val(decl, exec).ok()?;
             (cv.val != TermId::ANY_TYPE).then_some(cv.val)
         }
-        OwnedExprKind::Application(callee, args) => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args) => {
             if args.len() != 1 {
                 return None;
             }
@@ -1213,7 +1215,8 @@ pub(crate) fn lower_hir_expr_to_ptc_formula(
                 lower_match_pattern(exec, elab, file, arm0.pat, MatchDomain::Value, depth + 1)?;
             Some(Formula::matches(MatchDomain::Value, val_subj, mp))
         }
-        OwnedExprKind::Application(callee, args) => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args) => {
             let pred_name = resolve_type_predicate_callee(exec, elab, file, *callee)?;
             lower_type_predicate_call_to_ptc(exec, elab, file, pred_name, args, depth + 1)
         }

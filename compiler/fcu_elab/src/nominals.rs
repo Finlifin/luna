@@ -49,6 +49,7 @@ pub fn elaborate_nominal_header(
         params: Vec::new(),
         self_ty: Some(self_term),
         known_type_heads: SmallVec::new(),
+        runtime_inputs: Vec::new(),
     };
     // If this nominal is nested inside a generic parent nominal or comptime function
     // (e.g. `struct Holder where T { newtype Wrapped = T; }` or
@@ -1782,7 +1783,8 @@ pub(crate) fn eval_attr_list_to_object(
                 }
                 Some(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&rec)))
             }
-            OwnedExprKind::Application(callee, args) => {
+            OwnedExprKind::Application(callee, args)
+            | OwnedExprKind::ExtendedApplication(callee, args) => {
                 let all_pos = args.iter().all(|a| matches!(a, OwnedArg::Positional(_)));
                 let callee_decl = crate::sigs::resolve_expr_to_decl(pt, file, *callee);
                 let fast = if all_pos && let Some(fn_decl) = callee_decl {
@@ -1792,6 +1794,7 @@ pub(crate) fn eval_attr_list_to_object(
                         let ae = match a {
                             OwnedArg::Positional(e)
                             | OwnedArg::Named(_, e)
+                            | OwnedArg::Property(_, e)
                             | OwnedArg::Implicit(e)
                             | OwnedArg::Expand(e)
                             | OwnedArg::PostLambda(e) => *e,

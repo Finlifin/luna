@@ -2777,12 +2777,15 @@ fn req_expr_mentions_runtime_param_or_lit(
         | OwnedExprKind::Cast(inner, _) => {
             req_expr_mentions_runtime_param_or_lit(file, *inner, param_names, depth + 1)
         }
-        OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
+        OwnedExprKind::Application(head, args)
+        | OwnedExprKind::ExtendedApplication(head, args)
+        | OwnedExprKind::NFApplication(head, args) => {
             req_expr_mentions_runtime_param_or_lit(file, *head, param_names, depth + 1)
                 || args.iter().any(|a| {
                     let e = match a {
                         OwnedArg::Positional(e)
                         | OwnedArg::Named(_, e)
+                        | OwnedArg::Property(_, e)
                         | OwnedArg::Expand(e)
                         | OwnedArg::Implicit(e)
                         | OwnedArg::PostLambda(e) => *e,
@@ -2826,21 +2829,23 @@ fn is_type_level_requires_atom(
             // and mention no runtime parameters.
             let has_type_layout_head =
                 |eid: crate::hir_repr::OwnedExprId| match &file.expr(eid).kind {
-                    OwnedExprKind::Application(h, _) => matches!(
-                        &file.expr(*h).kind,
-                        OwnedExprKind::Projection(_, name)
-                            if matches!(
-                                name.as_str(),
-                                "size_of" | "align_of" | "stride_of" | "bit_width_of"
-                            )
-                    ),
+                    OwnedExprKind::Application(h, _) | OwnedExprKind::ExtendedApplication(h, _) => {
+                        matches!(
+                            &file.expr(*h).kind,
+                            OwnedExprKind::Projection(_, name)
+                                if matches!(
+                                    name.as_str(),
+                                    "size_of" | "align_of" | "stride_of" | "bit_width_of"
+                                )
+                        )
+                    }
                     _ => false,
                 };
             (has_type_layout_head(*l) || has_type_layout_head(*r))
                 && !req_expr_mentions_runtime_param_only(file, *l, param_names, 0)
                 && !req_expr_mentions_runtime_param_only(file, *r, param_names, 0)
         }
-        OwnedExprKind::Application(_, _) => {
+        OwnedExprKind::Application(_, _) | OwnedExprKind::ExtendedApplication(_, _) => {
             !req_expr_mentions_runtime_param_or_lit(file, expr_id, param_names, 0)
         }
         _ => false,
@@ -2876,12 +2881,15 @@ fn req_expr_mentions_runtime_param_only(
         | OwnedExprKind::Cast(inner, _) => {
             req_expr_mentions_runtime_param_only(file, *inner, param_names, depth + 1)
         }
-        OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
+        OwnedExprKind::Application(head, args)
+        | OwnedExprKind::ExtendedApplication(head, args)
+        | OwnedExprKind::NFApplication(head, args) => {
             req_expr_mentions_runtime_param_only(file, *head, param_names, depth + 1)
                 || args.iter().any(|a| {
                     let e = match a {
                         OwnedArg::Positional(e)
                         | OwnedArg::Named(_, e)
+                        | OwnedArg::Property(_, e)
                         | OwnedArg::Expand(e)
                         | OwnedArg::Implicit(e)
                         | OwnedArg::PostLambda(e) => *e,
@@ -3007,7 +3015,7 @@ fn canonicalize_req_expr(
                 }
             }
         }
-        OwnedExprKind::Application(head, args) => {
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
             let ch = canonicalize_req_expr(file, *head, param_names, depth + 1);
             let cargs = args
                 .iter()
@@ -3015,6 +3023,7 @@ fn canonicalize_req_expr(
                     let e = match a {
                         OwnedArg::Positional(e)
                         | OwnedArg::Named(_, e)
+                        | OwnedArg::Property(_, e)
                         | OwnedArg::Expand(e)
                         | OwnedArg::Implicit(e)
                         | OwnedArg::PostLambda(e) => *e,

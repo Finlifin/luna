@@ -64,6 +64,10 @@ pub struct EffectFrame {
 pub struct CaptureFrame {
     pub outer_local_cutoff: usize,
     pub captured_locals: Vec<(LocalIdx, LocalIdx, TypeRef)>,
+    /// Explicit returns belonging to this result inference boundary.
+    pub pending_returns: Vec<(body_ir::ExprId, SourceSpan)>,
+    /// Synthesized early exits whose destination is inferred from the closure body.
+    pub pending_propagations: Vec<(body_ir::ExprId, SourceSpan)>,
 }
 
 /// Occurrence-typing refinement fact attached to a local at a specific `write_version`.
@@ -813,6 +817,9 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             control_depth: self.control.len(),
             effect_depth: self.effects.len(),
             capture_depth: self.captures.len(),
+            pending_exit_lengths: self.captures.last().map_or((0, 0), |f| {
+                (f.pending_returns.len(), f.pending_propagations.len())
+            }),
             modal_snapshot: self.modal,
             non_replayable_count: self.undo.non_replayable_count(),
             prev_mode,
@@ -913,6 +920,14 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         self.control.truncate(cp.control_depth);
         self.effects.truncate(cp.effect_depth);
         self.captures.truncate(cp.capture_depth);
+        // Branch-local inference can roll back while keeping its emitted
+        // code. Exit constraints have the lifetime of that code.
+        if !retain_body_code && let Some(frame) = self.captures.last_mut() {
+            frame.pending_returns.truncate(cp.pending_exit_lengths.0);
+            frame
+                .pending_propagations
+                .truncate(cp.pending_exit_lengths.1);
+        }
         self.modal = cp.modal_snapshot;
         self.undo.restore_mode(cp.prev_mode, cp.prev_probe_depth);
     }

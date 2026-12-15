@@ -548,6 +548,16 @@ fn main() -> i32 {
             code, 0,
             "drop & fallback parity suite failed at {opt:?} with exit code {code}"
         );
+        // Both moving paths join before the live path in this order.
+        let reordered = src.replace("        Holder.empty => 0i32,\n", "").replace(
+            "Holder.two(first, _) => first.tag,",
+            "Holder.two(first, _) => first.tag,\n        Holder.empty => 0i32,",
+        );
+        assert_eq!(
+            build_and_run_exit_code("drop_after_moving_paths", &reordered, opt),
+            0,
+            "drop after moving arms at {opt:?}"
+        );
     }
 }
 
@@ -1531,6 +1541,59 @@ fn main() -> i32 {
         assert_eq!(
             code, 0,
             "BitVec DAG native suite failed at {opt:?} with exit code {code}"
+        );
+    }
+}
+
+#[test]
+fn failed_alternatives_cancel_only_their_own_wildcard_drops() {
+    let src = r#"
+struct Mark { counter: *i32, weight: i32, }
+impl Drop for Mark {
+    fn drop(*self) {
+        self.counter.*.* += self.weight.*;
+    }
+}
+
+fn group(p: *i32, n: i32) -> Tuple<?Mark, i32, Mark> {
+    (Mark { counter: p, weight: 10i32 }, n, Mark { counter: p, weight: 1i32 })
+}
+
+fn matched(p: *i32, n: i32) -> i32 {
+    group(p, n) match {
+        (_?, 1i32, x) or (_?, 2i32, x) or (_?, 3i32, x) => x.weight,
+        _ => 0i32,
+    }
+}
+
+fn nested(p: *i32) -> i32 {
+    let prefix: ?Mark = Mark { counter: p, weight: 100i32 };
+    (prefix, group(p, 2i32)) match {
+        (_?, ((_?, 1i32, x) or (_?, 2i32, x))) => x.weight,
+        _ => 0i32,
+    }
+}
+
+fn bound(p: *i32) -> i32 {
+    let (_?, 1i32, x) or (_?, 2i32, x) = group(p, 2i32) else { return 0i32; };
+    x.weight
+}
+
+fn main() -> i32 {
+    var count = 0i32;
+    return 1i32 while matched(count.ref, 1i32) != 1i32 or count != 11i32;
+    return 2i32 while matched(count.ref, 3i32) != 1i32 or count != 22i32;
+    return 3i32 while matched(count.ref, 4i32) != 0i32 or count != 33i32;
+    return 4i32 while nested(count.ref) != 1i32 or count != 144i32;
+    return 5i32 while bound(count.ref) != 1i32 or count != 155i32;
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("or_wildcard_cleanup", src, opt),
+            0,
+            "{opt:?}"
         );
     }
 }

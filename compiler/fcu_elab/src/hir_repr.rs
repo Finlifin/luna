@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 7;
+pub const OWNED_FILE_HIR_VERSION: u32 = 8;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -662,6 +662,7 @@ pub enum OwnedUnOp {
 pub enum OwnedArg {
     Positional(OwnedExprId),
     Named(String, OwnedExprId),
+    Property(String, OwnedExprId),
     Expand(OwnedExprId),
     Implicit(OwnedExprId),
     PostLambda(OwnedExprId),
@@ -765,6 +766,7 @@ pub enum OwnedExprKind {
     SelfValue,
     Projection(OwnedExprId, String),
     Application(OwnedExprId, Vec<OwnedArg>),
+    ExtendedApplication(OwnedExprId, Vec<OwnedArg>),
     NFApplication(OwnedExprId, Vec<OwnedArg>),
     Index(OwnedExprId, Vec<OwnedArg>),
     Binary(OwnedBinOp, OwnedExprId, OwnedExprId),
@@ -1599,8 +1601,17 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             hir::ExprKind::Projection(base, id) => {
                 OwnedExprKind::Projection(self.lower_expr(base), id.name.to_string())
             }
-            hir::ExprKind::Application(callee, args)
-            | hir::ExprKind::ExtendedApplication(callee, args) => {
+            hir::ExprKind::ExtendedApplication(callee, args) => {
+                let head = self.lower_expr(callee);
+                let mut entries = self.lower_args(args);
+                for entry in &mut entries {
+                    if let OwnedArg::Named(name, expr) = entry {
+                        *entry = OwnedArg::Property(std::mem::take(name), *expr);
+                    }
+                }
+                OwnedExprKind::ExtendedApplication(head, entries)
+            }
+            hir::ExprKind::Application(callee, args) => {
                 OwnedExprKind::Application(self.lower_expr(callee), self.lower_args(args))
             }
             hir::ExprKind::NFApplication(callee, args) => {
@@ -2498,10 +2509,15 @@ fn hash_expr(h: &mut Sha256, file: &OwnedFileHir, id: OwnedExprId) -> u32 {
             w += hash_expr(h, file, *base);
             h.update(name.as_bytes());
         }
-        OwnedExprKind::Application(c, args)
+        OwnedExprKind::ExtendedApplication(c, args)
+        | OwnedExprKind::Application(c, args)
         | OwnedExprKind::NFApplication(c, args)
         | OwnedExprKind::Index(c, args) => {
-            h.update(&[13]);
+            if matches!(file.expr(id).kind, OwnedExprKind::ExtendedApplication(..)) {
+                h.update(&[101]);
+            } else {
+                h.update(&[13]);
+            }
             w += hash_expr(h, file, *c);
             for a in args {
                 w += hash_arg(h, file, a);
@@ -2706,6 +2722,11 @@ fn hash_arg(h: &mut Sha256, file: &OwnedFileHir, arg: &OwnedArg) -> u32 {
     match arg {
         OwnedArg::Positional(e) => {
             h.update(&[0]);
+            hash_expr(h, file, *e)
+        }
+        OwnedArg::Property(n, e) => {
+            h.update(&[5]);
+            h.update(n.as_bytes());
             hash_expr(h, file, *e)
         }
         OwnedArg::Named(n, e) => {
@@ -4065,6 +4086,11 @@ fn enc_args(e: &mut Enc, args: &[OwnedArg]) {
                 e.u8(0);
                 e.u32(ex.0);
             }
+            OwnedArg::Property(n, ex) => {
+                e.u8(5);
+                e.str(n);
+                e.u32(ex.0);
+            }
             OwnedArg::Named(n, ex) => {
                 e.u8(1);
                 e.str(n);
@@ -4093,6 +4119,7 @@ fn dec_args(d: &mut Dec<'_>) -> Result<Vec<OwnedArg>, String> {
         let tag = d.u8()?;
         out.push(match tag {
             0 => OwnedArg::Positional(OwnedExprId(d.u32()?)),
+            5 => OwnedArg::Property(d.str()?, OwnedExprId(d.u32()?)),
             1 => OwnedArg::Named(d.str()?, OwnedExprId(d.u32()?)),
             2 => OwnedArg::Expand(OwnedExprId(d.u32()?)),
             3 => OwnedArg::Implicit(OwnedExprId(d.u32()?)),
@@ -4290,6 +4317,11 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.u8(13);
             e.u32(base.0);
             e.str(name);
+        }
+        OwnedExprKind::ExtendedApplication(c, args) => {
+            e.u8(101);
+            e.u32(c.0);
+            enc_args(e, args);
         }
         OwnedExprKind::Application(c, args) => {
             e.u8(14);
@@ -4808,6 +4840,7 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         }
         12 => OwnedExprKind::SelfValue,
         13 => OwnedExprKind::Projection(OwnedExprId(d.u32()?), d.str()?),
+        101 => OwnedExprKind::ExtendedApplication(OwnedExprId(d.u32()?), dec_args(d)?),
         14 => OwnedExprKind::Application(OwnedExprId(d.u32()?), dec_args(d)?),
         15 => OwnedExprKind::NFApplication(OwnedExprId(d.u32()?), dec_args(d)?),
         16 => OwnedExprKind::Index(OwnedExprId(d.u32()?), dec_args(d)?),

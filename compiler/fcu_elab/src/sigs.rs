@@ -36,6 +36,9 @@ use crate::ingest::builtin_name_to_primitive;
 /// Local lexical type environment used while elaborating signatures, headers, and type expressions.
 #[derive(Clone, Debug, Default)]
 pub struct TypeEvalScope {
+    /// Runtime argument occurrences bound before evaluating the enclosing
+    /// type. File-local IDs must never escape this evaluation.
+    pub runtime_inputs: Vec<(fcu::FileId, OwnedExprId, TermId)>,
     /// `(name, optional def_id, term_id, domain_ty, sort)`
     pub params: Vec<(String, Option<(u32, u32)>, TermId, TermId, Sort)>,
     /// Optional `Self` type in scope inside `trait` / `impl` / nominal blocks.
@@ -98,6 +101,7 @@ impl TypeEvalScope {
             params,
             self_ty,
             known_type_heads,
+            runtime_inputs: self.runtime_inputs.clone(),
         }
     }
 }
@@ -1491,6 +1495,7 @@ fn extract_type_clauses(
                 let arg_expr = match args[0] {
                     OwnedArg::Positional(e)
                     | OwnedArg::Named(_, e)
+                    | OwnedArg::Property(_, e)
                     | OwnedArg::Implicit(e)
                     | OwnedArg::Expand(e)
                     | OwnedArg::PostLambda(e) => e,
@@ -1565,6 +1570,7 @@ fn collect_trait_application_parts<'a>(
             lookup_module_or_prelude_export(pt, file.module, file.pkg, sym)
         }
         OwnedExprKind::Application(head, call_args)
+        | OwnedExprKind::ExtendedApplication(head, call_args)
         | OwnedExprKind::NFApplication(head, call_args) => {
             let decl = collect_trait_application_parts(pt, file, *head, raw_args)?;
             for a in call_args {
@@ -1771,7 +1777,7 @@ pub fn eval_trait_application(
 
     let mut args = SmallVec::new();
     for a in raw_args {
-        if let OwnedArg::Positional(ae) | OwnedArg::Named(_, ae) = a {
+        if let OwnedArg::Positional(ae) | OwnedArg::Named(_, ae) | OwnedArg::Property(_, ae) = a {
             args.push(eval_type_expr(exec, pt, file, *ae, scope)?);
         }
     }
@@ -1832,6 +1838,13 @@ pub fn eval_type_expr(
 ) -> ElabResult<TermId> {
     if expr_id.is_none() {
         return Ok(TermId::VOID);
+    }
+    if let Some(&(_, _, term)) = scope
+        .runtime_inputs
+        .iter()
+        .find(|&&(fid, id, _)| fid == file.file_id && id == expr_id)
+    {
+        return Ok(term);
     }
     let expr = file.expr(expr_id);
     let pool = &pt.fcu.pool;
@@ -2479,6 +2492,15 @@ pub fn eval_type_expr(
                 }
                 for a in &seg.args {
                     match a {
+                        OwnedArg::Property(_, e) => {
+                            return Err(sig_error(
+                                pt.fcu,
+                                pt.active_unit,
+                                file.file_id,
+                                file.expr(*e).span,
+                                "property cannot bind a type parameter".to_string(),
+                            ));
+                        }
                         OwnedArg::Positional(ae)
                         | OwnedArg::Implicit(ae)
                         | OwnedArg::PostLambda(ae) => {
@@ -2514,6 +2536,9 @@ pub fn eval_type_expr(
             }
             Ok(TermId::ANY_TYPE)
         }
+        // Brace expressions construct values. Their fields are elaborated in
+        // the body and cannot be used as raw type parameters during probing.
+        OwnedExprKind::ExtendedApplication(..) => Ok(TermId::ANY_TYPE),
         OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
             let mut raw_args = SmallVec::<[RawTypeArg; 8]>::with_capacity(args.len());
             let mut pos_args = SmallVec::<[TermId; 8]>::with_capacity(args.len());
@@ -2524,6 +2549,15 @@ pub fn eval_type_expr(
                 if let OwnedExprKind::NFApplication(inner_head, nf_args) = &file.expr(*head).kind {
                     for a in nf_args {
                         match a {
+                            OwnedArg::Property(_, e) => {
+                                return Err(sig_error(
+                                    pt.fcu,
+                                    pt.active_unit,
+                                    file.file_id,
+                                    file.expr(*e).span,
+                                    "property cannot bind a type parameter".to_string(),
+                                ));
+                            }
                             OwnedArg::Named(name, e) => {
                                 let sym = pool.intern_sym(tid, name);
                                 let val = eval_type_expr(exec, pt, file, *e, scope)?;
@@ -2549,6 +2583,15 @@ pub fn eval_type_expr(
                 };
             for a in args {
                 match a {
+                    OwnedArg::Property(_, e) => {
+                        return Err(sig_error(
+                            pt.fcu,
+                            pt.active_unit,
+                            file.file_id,
+                            file.expr(*e).span,
+                            "property cannot bind a type parameter".to_string(),
+                        ));
+                    }
                     OwnedArg::Named(name, e) => {
                         let sym = pool.intern_sym(tid, name);
                         let val = eval_type_expr(exec, pt, file, *e, scope)?;
@@ -2824,6 +2867,7 @@ pub fn eval_type_expr(
                         let tr_e = as_args.first().and_then(|a| match a {
                             OwnedArg::Positional(e)
                             | OwnedArg::Named(_, e)
+                            | OwnedArg::Property(_, e)
                             | OwnedArg::Implicit(e)
                             | OwnedArg::Expand(e)
                             | OwnedArg::PostLambda(e) => Some(*e),
@@ -6075,7 +6119,10 @@ fn collect_effect_row_ops(
             if let Some(op_decl) = resolve_expr_to_decl(pt, file, *head) {
                 let mut args: SmallVec<[TermId; 2]> = SmallVec::new();
                 for a in nf_args {
-                    if let OwnedArg::Positional(ae) | OwnedArg::Named(_, ae) = a {
+                    if let OwnedArg::Positional(ae)
+                    | OwnedArg::Named(_, ae)
+                    | OwnedArg::Property(_, ae) = a
+                    {
                         args.push(eval_type_expr(exec, pt, file, *ae, scope)?);
                     }
                 }
@@ -6239,6 +6286,7 @@ pub fn elaborate_trait_header(
         params: Vec::new(),
         self_ty: Some(self_param),
         known_type_heads: SmallVec::new(),
+        runtime_inputs: Vec::new(),
     };
     let (tparams, mut super_caps) = elaborate_clauses(
         exec,
@@ -6779,6 +6827,7 @@ pub fn elaborate_impl_header(
         let deriver_decl = if let Some(strat_expr) = derive_strategy_opt {
             let (head_expr, raw_call_args) = match &file.expr(strat_expr).kind {
                 OwnedExprKind::Application(head, call_args)
+                | OwnedExprKind::ExtendedApplication(head, call_args)
                 | OwnedExprKind::NFApplication(head, call_args) => (*head, call_args.as_slice()),
                 _ => (strat_expr, &[][..]),
             };
@@ -6786,6 +6835,7 @@ pub fn elaborate_impl_header(
                 let ae = match a {
                     OwnedArg::Positional(e)
                     | OwnedArg::Named(_, e)
+                    | OwnedArg::Property(_, e)
                     | OwnedArg::Implicit(e)
                     | OwnedArg::Expand(e)
                     | OwnedArg::PostLambda(e) => *e,
@@ -8276,7 +8326,8 @@ fn sig_expr_root_param(file: &OwnedFileHir, mut expr: OwnedExprId, params: &[&st
             | OwnedExprKind::TakeRefCell { target: base, .. } => {
                 expr = *base;
             }
-            OwnedExprKind::Application(base, args) => {
+            OwnedExprKind::Application(base, args)
+            | OwnedExprKind::ExtendedApplication(base, args) => {
                 if let Some(slot) = sig_expr_root_param(file, *base, params) {
                     return Some(slot);
                 }
@@ -8284,6 +8335,7 @@ fn sig_expr_root_param(file: &OwnedFileHir, mut expr: OwnedExprId, params: &[&st
                     let ae = match a {
                         crate::hir_repr::OwnedArg::Positional(e)
                         | crate::hir_repr::OwnedArg::Named(_, e)
+                        | crate::hir_repr::OwnedArg::Property(_, e)
                         | crate::hir_repr::OwnedArg::Implicit(e)
                         | crate::hir_repr::OwnedArg::Expand(e)
                         | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
@@ -8313,12 +8365,13 @@ fn collect_sig_separated_pairs(
             collect_sig_separated_pairs(file, *l, params, out);
             collect_sig_separated_pairs(file, *r, params, out);
         }
-        OwnedExprKind::Application(head, args)
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
             if sig_expr_head_name(file, *head) == Some("separated") && args.len() == 2 =>
         {
             let arg_expr = |a: &crate::hir_repr::OwnedArg| match a {
                 crate::hir_repr::OwnedArg::Positional(e)
                 | crate::hir_repr::OwnedArg::Named(_, e)
+                | crate::hir_repr::OwnedArg::Property(_, e)
                 | crate::hir_repr::OwnedArg::Implicit(e)
                 | crate::hir_repr::OwnedArg::Expand(e)
                 | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
@@ -8373,70 +8426,76 @@ fn collect_sig_outcome_guarantees(
                 has_connect,
             );
         }
-        OwnedExprKind::Application(head, args) => match sig_expr_head_name(file, *head) {
-            Some("system" | "mem_system_eff") => {
-                *has_system = true;
-            }
-            Some("empty_effect" | "mem_empty_eff") => {
-                *has_empty = true;
-            }
-            Some("connect" | "mem_connect" | "mem_connect_eff") => {
-                if args.len() >= 2 {
-                    let arg0 = match &args[0] {
-                        OwnedArg::Positional(e)
-                        | OwnedArg::Named(_, e)
-                        | OwnedArg::Implicit(e)
-                        | OwnedArg::Expand(e)
-                        | OwnedArg::PostLambda(e) => *e,
-                    };
-                    let arg1 = match &args[1] {
-                        OwnedArg::Positional(e)
-                        | OwnedArg::Named(_, e)
-                        | OwnedArg::Implicit(e)
-                        | OwnedArg::Expand(e)
-                        | OwnedArg::PostLambda(e) => *e,
-                    };
-                    if let Some(src_slot) = sig_expr_root_param(file, arg0, params) {
-                        let dst_slot = sig_expr_root_param(file, arg1, params).unwrap_or(u32::MAX);
-                        SignatureGuarantee::Connect(src_slot, dst_slot).encode(out);
-                        *has_connect = true;
-                    }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
+            match sig_expr_head_name(file, *head) {
+                Some("system" | "mem_system_eff") => {
+                    *has_system = true;
                 }
-            }
-            Some("kill" | "mem_kill_eff") => {
-                for a in args {
-                    let ae = match a {
-                        crate::hir_repr::OwnedArg::Positional(e)
-                        | crate::hir_repr::OwnedArg::Named(_, e)
-                        | crate::hir_repr::OwnedArg::Implicit(e)
-                        | crate::hir_repr::OwnedArg::Expand(e)
-                        | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
-                    };
-                    if let Some(slot) = sig_expr_root_param(file, ae, params) {
-                        let inner = match &file.expr(ae).kind {
-                            OwnedExprKind::TakeRefCell { target, .. }
-                            | OwnedExprKind::TakeCell(target) => *target,
-                            _ => ae,
+                Some("empty_effect" | "mem_empty_eff") => {
+                    *has_empty = true;
+                }
+                Some("connect" | "mem_connect" | "mem_connect_eff") => {
+                    if args.len() >= 2 {
+                        let arg0 = match &args[0] {
+                            OwnedArg::Positional(e)
+                            | OwnedArg::Named(_, e)
+                            | OwnedArg::Property(_, e)
+                            | OwnedArg::Implicit(e)
+                            | OwnedArg::Expand(e)
+                            | OwnedArg::PostLambda(e) => *e,
                         };
-                        let is_bare_param = matches!(
-                            file.expr(inner).kind,
-                            OwnedExprKind::ResolvedLocal(_, _)
-                                | OwnedExprKind::ResolvedFnParam(_, _)
-                                | OwnedExprKind::UnresolvedIdent(_)
-                                | OwnedExprKind::SelfValue
-                        );
-                        if is_bare_param {
-                            SignatureGuarantee::Kill(slot)
-                        } else {
-                            SignatureGuarantee::KillInterior(slot)
+                        let arg1 = match &args[1] {
+                            OwnedArg::Positional(e)
+                            | OwnedArg::Named(_, e)
+                            | OwnedArg::Property(_, e)
+                            | OwnedArg::Implicit(e)
+                            | OwnedArg::Expand(e)
+                            | OwnedArg::PostLambda(e) => *e,
+                        };
+                        if let Some(src_slot) = sig_expr_root_param(file, arg0, params) {
+                            let dst_slot =
+                                sig_expr_root_param(file, arg1, params).unwrap_or(u32::MAX);
+                            SignatureGuarantee::Connect(src_slot, dst_slot).encode(out);
+                            *has_connect = true;
                         }
-                        .encode(out);
-                        *has_kill = true;
                     }
                 }
+                Some("kill" | "mem_kill_eff") => {
+                    for a in args {
+                        let ae = match a {
+                            crate::hir_repr::OwnedArg::Positional(e)
+                            | crate::hir_repr::OwnedArg::Named(_, e)
+                            | crate::hir_repr::OwnedArg::Property(_, e)
+                            | crate::hir_repr::OwnedArg::Implicit(e)
+                            | crate::hir_repr::OwnedArg::Expand(e)
+                            | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
+                        };
+                        if let Some(slot) = sig_expr_root_param(file, ae, params) {
+                            let inner = match &file.expr(ae).kind {
+                                OwnedExprKind::TakeRefCell { target, .. }
+                                | OwnedExprKind::TakeCell(target) => *target,
+                                _ => ae,
+                            };
+                            let is_bare_param = matches!(
+                                file.expr(inner).kind,
+                                OwnedExprKind::ResolvedLocal(_, _)
+                                    | OwnedExprKind::ResolvedFnParam(_, _)
+                                    | OwnedExprKind::UnresolvedIdent(_)
+                                    | OwnedExprKind::SelfValue
+                            );
+                            if is_bare_param {
+                                SignatureGuarantee::Kill(slot)
+                            } else {
+                                SignatureGuarantee::KillInterior(slot)
+                            }
+                            .encode(out);
+                            *has_kill = true;
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        },
+        }
         _ => {}
     }
 }
@@ -8463,7 +8522,7 @@ fn sig_param_path(
             | OwnedExprKind::TakeRefCell { target: base, .. }
             | OwnedExprKind::Ref(base)
             | OwnedExprKind::Deref(base) => expr = *base,
-            OwnedExprKind::Application(..) => return None,
+            OwnedExprKind::Application(..) | OwnedExprKind::ExtendedApplication(..) => return None,
             _ => break,
         }
     }
@@ -8567,7 +8626,7 @@ fn collect_sig_accesses(
             collect_sig_accesses(exec, pt, file, *l, params, domains, out)
                 && collect_sig_accesses(exec, pt, file, *r, params, domains, out)
         }
-        OwnedExprKind::Application(head, args) => {
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
             if matches!(
                 sig_expr_head_name(file, *head),
                 Some("connect" | "mem_connect" | "mem_connect_eff")
@@ -8589,7 +8648,9 @@ fn collect_sig_accesses(
             };
             for arg in args {
                 let ae = match arg {
-                    OwnedArg::Positional(e) | OwnedArg::Named(_, e) => *e,
+                    OwnedArg::Positional(e) | OwnedArg::Named(_, e) | OwnedArg::Property(_, e) => {
+                        *e
+                    }
                     _ => return false,
                 };
                 let Some((slot, path)) = sig_access_path(exec, pt, file, ae, params, domains)
@@ -8649,7 +8710,7 @@ fn expr_contains_system_call(file: &OwnedFileHir, expr: OwnedExprId, depth: u32)
         return false;
     }
     match &file.expr(expr).kind {
-        OwnedExprKind::Application(head, args) => {
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
             if matches!(
                 sig_expr_head_name(file, *head),
                 Some("system" | "mem_system_eff")
@@ -8660,6 +8721,7 @@ fn expr_contains_system_call(file: &OwnedFileHir, expr: OwnedExprId, depth: u32)
                 let ae = match a {
                     crate::hir_repr::OwnedArg::Positional(e)
                     | crate::hir_repr::OwnedArg::Named(_, e)
+                    | crate::hir_repr::OwnedArg::Property(_, e)
                     | crate::hir_repr::OwnedArg::Implicit(e)
                     | crate::hir_repr::OwnedArg::Expand(e)
                     | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
@@ -8699,7 +8761,7 @@ fn collect_spec_effect_call_names<'a>(
             collect_spec_effect_call_names(file, *l, out, depth + 1);
             collect_spec_effect_call_names(file, *r, out, depth + 1);
         }
-        OwnedExprKind::Application(head, _) => {
+        OwnedExprKind::Application(head, _) | OwnedExprKind::ExtendedApplication(head, _) => {
             if let Some(n) = sig_expr_head_name(file, *head) {
                 out.push(n);
             }
@@ -8978,7 +9040,10 @@ pub(crate) fn extract_type_abi_attr(
     attr_expr: OwnedExprId,
 ) -> Option<semantic_pool::AbiKind> {
     match &file.expr(attr_expr).kind {
-        OwnedExprKind::Application(callee, args) if args.len() == 1 => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args)
+            if args.len() == 1 =>
+        {
             let is_abi_callee = match &file.expr(*callee).kind {
                 OwnedExprKind::Projection(_, name)
                 | OwnedExprKind::UnresolvedIdent(name)
