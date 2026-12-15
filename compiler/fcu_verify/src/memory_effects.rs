@@ -653,6 +653,52 @@ struct ViewDep {
 
 type DepSet = SmallVec<[ViewDep; 4]>;
 
+/// Collect writes before invalidating any actual argument. A single call
+/// may also read the same place. Interior buffers are tracked per owner,
+/// while a layout dependency belongs to a particular projected slot.
+#[derive(Default)]
+struct CallWrites {
+    owners: SmallVec<[ResourceNodeId; 8]>,
+    opaque_paths: SmallVec<[(ResourceNodeId, Projection); 4]>,
+    layouts: SmallVec<[(ResourceNodeId, Projection); 4]>,
+}
+
+impl CallWrites {
+    fn layout(&mut self, node: ResourceNodeId, path: Projection) {
+        if !self.layouts.iter().any(|(n, p)| *n == node && *p == path) {
+            self.layouts.push((node, path));
+        }
+    }
+
+    fn write(&mut self, dep: &ViewDep, path: &Projection) {
+        if dep.strength != DepStrength::LayoutStable && !dep.from_connect {
+            self.layout(dep.node, path.clone());
+        }
+    }
+
+    fn opaque_arg(&mut self, dep: &ViewDep) {
+        if !self.owners.contains(&dep.node) {
+            self.owners.push(dep.node);
+        }
+        self.opaque_paths.push((dep.node, dep.field.clone()));
+        self.write(dep, &dep.field);
+    }
+
+    fn unknown_alias(&mut self, node: ResourceNodeId) {
+        if !self.owners.contains(&node) {
+            self.owners.push(node);
+        }
+        self.opaque_paths.push((node, Projection::Whole));
+        self.layout(node, Projection::Whole);
+    }
+
+    fn apply_layouts(&self, state: &mut TwoGraphState, site: ExprId) {
+        for (node, path) in &self.layouts {
+            state.invalidate_layout_at(*node, path, site);
+        }
+    }
+}
+
 fn insert_dep(set: &mut DepSet, dep: ViewDep) {
     if let Some(existing) = set.iter_mut().find(|d| {
         d.node == dep.node
@@ -3776,9 +3822,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 Vec::new(),
                             );
                         }
-                        let is_enum = state.nodes[nid.0 as usize].is_enum;
-                        if is_enum {
-                            state.invalidate_layout(nid, expr);
+                        state.invalidate_layout(nid, expr);
+                        if state.nodes[nid.0 as usize].is_enum {
                             state.bump_interior_generation(nid, expr);
                             state.bump_rebind_generation(nid, expr);
                         } else {
@@ -3842,9 +3887,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         TermId::VOID
                     };
                     if let Some(&nid) = state.local_nodes.get(place.root.index()) {
+                        let path: SmallVec<[u32; 4]> = place.fields().map(|f| f.index).collect();
+                        state.invalidate_layout_at(nid, &Projection::fields(&path), expr);
                         if state.nodes[nid.0 as usize].is_enum || type_is_enum(self.pt.fcu, val_ty)
                         {
-                            state.invalidate_layout(nid, expr);
                             state.bump_interior_generation(nid, expr);
                             state.bump_rebind_generation(nid, expr);
                         } else if type_may_own_drop_resource(self.pt.fcu, val_ty, 0) {
@@ -4526,11 +4572,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 union_deps(slot, &val_deps);
                             }
                         }
+                        if dep.strength != DepStrength::LayoutStable {
+                            state.invalidate_layout_at(dep.node, &dep.field, expr);
+                        }
                         if is_enum
                             && dep.strength != DepStrength::LayoutStable
                             && dep.field == FootprintEntry::WHOLE_SLOT
                         {
-                            state.invalidate_layout(dep.node, expr);
                             state.bump_interior_generation(dep.node, expr);
                             state.bump_rebind_generation(dep.node, expr);
                             self.record_access_for_dep_with_field(
@@ -5101,11 +5149,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     // Issue 0100: conservatively invalidate receiver, mutable pointer arguments,
                     // unseparated aliasing parameters, and global statics on impure `DynCall`
                     // (matching unannotated indirect calls so `d.grow(v.ref)` kills `v.as_slice()`).
-                    let mut nodes_to_inval: SmallVec<[ResourceNodeId; 8]> = SmallVec::new();
+                    let mut writes = CallWrites::default();
                     for rdep in &recv_all_deps {
-                        if !nodes_to_inval.contains(&rdep.node) {
-                            nodes_to_inval.push(rdep.node);
-                        }
+                        writes.opaque_arg(rdep);
                     }
                     for (ai, deps) in arg_deps.iter().enumerate() {
                         let arg_ty = arg_exprs
@@ -5124,9 +5170,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             continue;
                         }
                         for adep in deps {
-                            if !nodes_to_inval.contains(&adep.node) {
-                                nodes_to_inval.push(adep.node);
-                            }
+                            writes.opaque_arg(adep);
                             if let Some(ResourceOrigin::Param(p_slot)) =
                                 state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
                             {
@@ -5158,9 +5202,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         .map_or(TermId::ANY_TYPE, |m| m.ty.core);
                                     if pointer_params_may_alias(self.pt.fcu, p_ty, q_ty) {
                                         let q_nid = ResourceNodeId(ni as u32);
-                                        if !nodes_to_inval.contains(&q_nid) {
-                                            nodes_to_inval.push(q_nid);
-                                        }
+                                        writes.unknown_alias(q_nid);
                                     }
                                 }
                             }
@@ -5169,14 +5211,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     for (ni, node) in state.nodes.iter().enumerate() {
                         if matches!(node.origin, ResourceOrigin::GlobalStatic(_)) {
                             let nid = ResourceNodeId(ni as u32);
-                            if !nodes_to_inval.contains(&nid) {
-                                nodes_to_inval.push(nid);
-                            }
+                            writes.unknown_alias(nid);
                         }
                     }
-                    for nid in nodes_to_inval {
+                    writes.apply_layouts(state, expr);
+                    for &nid in &writes.owners {
                         state.bump_interior_generation(nid, expr);
-                        state.invalidate_layout(nid, expr);
                         // Issue 0153: record `Write` + `FootprintKind::Kill(INTERIOR_SUBVIEW_FIELD)`
                         // for any `ResourceOrigin::Param(p_slot)` affected by an impure `DynCall`
                         // (`fn call_mut(m: dyn Mutator) { m.mutate(); }` or mutable pointer args),
@@ -5204,16 +5244,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 callee: Some(member),
                                 ..Default::default()
                             };
-                            self.record_footprint_guarded(
-                                FootprintEntry {
-                                    kind: FootprintKind::Write,
-                                    root_kind: FootprintRootKind::Param,
-                                    slot: p_slot,
-                                    field_or_target: FootprintEntry::WHOLE_SLOT,
-                                },
-                                &state.path_facts,
-                                site,
-                            );
+                            for (_, path) in writes.opaque_paths.iter().filter(|(n, _)| *n == nid) {
+                                self.record_footprint_guarded(
+                                    FootprintEntry {
+                                        kind: FootprintKind::Write,
+                                        root_kind: FootprintRootKind::Param,
+                                        slot: p_slot,
+                                        field_or_target: path.clone(),
+                                    },
+                                    &state.path_facts,
+                                    site,
+                                );
+                            }
                             if may_own_interior {
                                 self.record_footprint_guarded(
                                     FootprintEntry {
@@ -7480,7 +7522,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 // 3. Any `GlobalStatic` may be mutated/reallocated.
                 // 4. An opaque impure closure (`%c fn(...)`) may hold captured pointers aliasing
                 //    any external `Param` passed into this function.
-                let mut nodes_to_inval: SmallVec<[ResourceNodeId; 8]> = SmallVec::new();
+                let mut writes = CallWrites::default();
                 for (ai, deps) in arg_deps.iter().enumerate() {
                     let arg_ty = arg_exprs
                         .get(ai)
@@ -7508,9 +7550,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                     };
                     for adep in deps {
-                        if !nodes_to_inval.contains(&adep.node) {
-                            nodes_to_inval.push(adep.node);
-                        }
+                        writes.opaque_arg(adep);
                         // Issue 0128: passing a mutable pointer/view parameter (`Param(p)`) whose
                         // pointee may own a `Drop` resource or `enum` (`*Vec<i32>`, `*Box<T>`,
                         // generic `*T`) to an impure opaque closure parameter (`fn run(v: *Vec<i32>,
@@ -7527,14 +7567,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 call_expr,
                                 None,
                             );
-                        } else {
-                            self.record_access_for_dep(
-                                state,
-                                adep,
-                                FootprintKind::Write,
-                                call_expr,
-                            );
                         }
+                        // A possible interior kill does not subsume a write
+                        // to the tagged storage in the caller.
+                        self.record_access_for_dep(state, adep, FootprintKind::Write, call_expr);
                         if let Some(ResourceOrigin::Param(p_slot)) =
                             state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
                         {
@@ -7565,9 +7601,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     .map_or(TermId::ANY_TYPE, |m| m.ty.core);
                                 if pointer_params_may_alias(self.pt.fcu, p_ty, q_ty) {
                                     let q_nid = ResourceNodeId(ni as u32);
-                                    if !nodes_to_inval.contains(&q_nid) {
-                                        nodes_to_inval.push(q_nid);
-                                    }
+                                    writes.unknown_alias(q_nid);
                                 }
                             }
                         }
@@ -7598,8 +7632,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             _ => None,
                         })
                         .unwrap_or(false);
-                    if !skip_param_inval && !nodes_to_inval.contains(&cdep.node) {
-                        nodes_to_inval.push(cdep.node);
+                    if !skip_param_inval {
+                        writes.opaque_arg(cdep);
                     }
                 }
                 let may_have_env = callable_may_have_closure_env(self.pt.fcu, callee_ty);
@@ -7628,14 +7662,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     };
                     if should_inval {
                         let nid = ResourceNodeId(ni as u32);
-                        if !nodes_to_inval.contains(&nid) {
-                            nodes_to_inval.push(nid);
-                        }
+                        writes.unknown_alias(nid);
                     }
                 }
-                for nid in nodes_to_inval {
+                writes.apply_layouts(state, call_expr);
+                for &nid in &writes.owners {
                     state.bump_interior_generation(nid, call_expr);
-                    state.invalidate_layout(nid, call_expr);
                 }
             }
             self.output.callsite_behaviors.push(CallsiteBehaviorEntry {
@@ -7967,7 +7999,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let mut written_param_slots: SmallVec<[u32; 4]> = SmallVec::new();
         let mut nodes_to_bump_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
         let mut nodes_to_bump_interior_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
-        let mut nodes_to_inval_layout: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
+        let mut writes = CallWrites::default();
         // Issue 0163: `(view_local, backing_node, pre_bump_interior_gen)` records view-carrier
         // locals (like `var s = v.as_slice()`) that underwent an in-place interior kill
         // (`s.fill(...)` / `s.fill_with(...)`) so sibling views derived from `v` are invalidated
@@ -8293,6 +8325,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         for adep in actuals {
                             self.check_dep_valid(state, adep, call_expr);
                             let eff_field = adep.field.project(&fp.field_or_target);
+                            if fp.kind == FootprintKind::Write {
+                                writes.write(adep, &eff_field);
+                            }
                             self.record_access_for_dep_with_field(
                                 state,
                                 adep,
@@ -8452,18 +8487,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         }
                                     }
                                 }
-                            } else if fp.kind == FootprintKind::Write {
-                                let is_enum = state
-                                    .nodes
-                                    .get(adep.node.0 as usize)
-                                    .is_some_and(|n| n.is_enum);
-                                if is_enum
-                                    && adep.strength != DepStrength::LayoutStable
-                                    && adep.field == FootprintEntry::WHOLE_SLOT
-                                    && !nodes_to_inval_layout.contains(&adep.node)
-                                {
-                                    nodes_to_inval_layout.push(adep.node);
-                                }
                             }
                         }
                     }
@@ -8474,6 +8497,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         for edep in actual_envs {
                             self.check_dep_valid(state, edep, call_expr);
                             let eff_field = edep.field.project(&fp.field_or_target);
+                            if fp.kind == FootprintKind::Write {
+                                writes.write(edep, &eff_field);
+                            }
                             self.record_access_for_dep_with_field(
                                 state,
                                 edep,
@@ -8582,9 +8608,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
         }
-        for nid in nodes_to_inval_layout {
-            state.invalidate_layout(nid, call_expr);
-        }
+        writes.apply_layouts(state, call_expr);
 
         // Container write provenance propagation (`values.ref.push(local.ref)` -> `E7306`/`E7302`,
         // Issue 0102): when a mutating call writes to ANY container argument (`dst_slot`) that can
@@ -8950,17 +8974,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                             }
                             let mut propagated = adep.clone();
-                            let arg_is_ptr =
-                                arg_exprs.get(edge.param_slot as usize).is_some_and(|&ae| {
-                                    ae.is_some()
-                                        && ae.index() < self.body.node_count()
-                                        && type_is_pointer(self.pt.fcu, self.body.ty(ae).core)
-                                });
-                            let addr_root_local = arg_exprs
+                            let actual = arg_exprs
                                 .get(edge.param_slot as usize)
                                 .copied()
-                                .filter(|ae| ae.is_some() && ae.index() < self.body.node_count())
-                                .and_then(|ae| match self.body.expr_view(ae) {
+                                .filter(|ae| ae.is_some() && ae.index() < self.body.node_count());
+                            let ptr_ty = actual
+                                .map(|ae| self.body.ty(ae).core)
+                                .filter(|&ty| type_is_pointer(self.pt.fcu, ty));
+                            let arg_is_ptr = ptr_ty.is_some();
+                            let addr_root_local =
+                                actual.and_then(|ae| match self.body.expr_view(ae) {
                                     ExprView::AddressOf(inner) => {
                                         self.resolve_root_local(inner).map(|(l, _)| l)
                                     }
@@ -9011,7 +9034,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // view provenance without binding the container's own buffer epoch
                             // (so `Atomic.load`, `raw.replace`, `Vec.get` extracted elements are
                             // not invalidated when a closure/mutation touches `*self`!).
-                            if (arg_is_ptr || edge.field_index.is_deref_value())
+                            // A direct slot reborrow from inline storage has no buffer
+                            // generation of its own. Never erase a generation already
+                            // carried by the input, including one borrowed from a container.
+                            let slot_only = edge.field_index == Projection::Whole
+                                && edge.strength == DepStrength::Alive
+                                && adep.strength == DepStrength::Alive
+                                && adep.field == Projection::Whole
+                                && adep.interior_generation.is_none()
+                                && adep.rebind_generation.is_none()
+                                && !adep.indirect_deref
+                                && !adep.loaded_ptr
+                                && !adep.from_connect
+                                && addr_root_local.is_some_and(|l| {
+                                    state.local_nodes.get(l.index()) == Some(&adep.node)
+                                })
+                                && ptr_ty.is_some_and(|ptr| {
+                                    is_inline_slot_reborrow(
+                                        self.pt,
+                                        ptr,
+                                        call_ret_ty,
+                                        &self.view_protocol_traits,
+                                    )
+                                });
+                            if !slot_only
+                                && (arg_is_ptr || edge.field_index.is_deref_value())
                                 && edge.field_index != PARAMETRIC_ELEM_PROVENANCE_FIELD
                                 && propagated.interior_generation.is_none()
                                 && let Some(node) = state.nodes.get(adep.node.0 as usize)
@@ -11658,6 +11705,84 @@ fn deferred_error_row_may_carry_view(
         | TermData::FieldType { .. }
         | TermData::VariantFieldType { .. } => true,
         _ => type_may_carry_view_inner(fcu, errors, depth + 1, visited, view_traits, None),
+    }
+}
+
+fn is_inline_slot_reborrow(
+    pt: &PerThread<'_>,
+    ptr: TermId,
+    result: TermId,
+    view_traits: &[DeclId],
+) -> bool {
+    let semantic_pool::TermData::Pointer(slot) = pt.fcu.pool.view(ptr) else {
+        return false;
+    };
+    let mut budget = 256;
+    inline_slot_shape(pt, slot, ptr, 0, &mut budget) == Some(false)
+        && !type_may_carry_view(pt.fcu, slot, view_traits)
+        && !type_may_own_drop_resource(pt.fcu, slot, 0)
+        && inline_slot_shape(pt, result, ptr, 0, &mut budget) == Some(true)
+}
+
+/// Some(false) means plain inline data, Some(true) also includes at least
+/// one exact slot pointer. Unknown shapes and other borrows fail the proof.
+fn inline_slot_shape(
+    pt: &PerThread<'_>,
+    ty: TermId,
+    pointer: TermId,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<bool> {
+    use semantic_pool::TermData;
+    if depth >= 16 || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    let fcu = pt.fcu;
+    let mut direct = |field| inline_slot_shape(pt, field, pointer, depth + 1, budget);
+    match fcu.pool.view(ty) {
+        TermData::Pointer(_) => (ty == pointer).then_some(true),
+        TermData::Primitive(p) => (p.fixed_integer_layout().is_some()
+            || matches!(
+                p,
+                semantic_pool::Primitive::Bool
+                    | semantic_pool::Primitive::Char
+                    | semantic_pool::Primitive::F16
+                    | semantic_pool::Primitive::Bf16
+                    | semantic_pool::Primitive::F32
+                    | semantic_pool::Primitive::F64
+                    | semantic_pool::Primitive::Usize
+                    | semantic_pool::Primitive::Isize
+            ))
+        .then_some(false),
+        TermData::Tuple(ts) => ts.iter().try_fold(false, |any, &t| Some(direct(t)? || any)),
+        TermData::Record(fields) => fields
+            .iter()
+            .try_fold(false, |any, &(_, t)| Some(direct(t)? || any)),
+        TermData::Optional(inner) => direct(inner),
+        TermData::Nominal { decl, args } => {
+            let header = fcu.decls.nominals.get(decl.0)?;
+            if !matches!(
+                header.kind,
+                fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
+            ) {
+                return None;
+            }
+            let words = fcu.pool.extra_slice(header.fields);
+            if words.is_empty() {
+                return None;
+            }
+            words.chunks_exact(2).try_fold(false, |any, field| {
+                let raw = TermId(field[1]);
+                let ty = if args.is_empty() {
+                    raw
+                } else {
+                    semantic_pool::subst_term(&fcu.pool, pt.tid, raw, 0, &args)
+                };
+                Some(direct(ty)? || any)
+            })
+        }
+        _ => None,
     }
 }
 

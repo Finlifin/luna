@@ -454,6 +454,7 @@ impl Condvar {
             modify(self)
                 and read(.external)
                 and write(.external)
+                and write(guard.as_cell())
                 and kill(guard.lock)
                 and kill(.external)
                 and system(),

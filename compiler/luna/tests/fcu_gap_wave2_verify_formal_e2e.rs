@@ -1295,3 +1295,118 @@ fn main() -> i32 {
         assert_eq!(report.error_count, 0, "{tag}: {:?}", report.diagnostics);
     }
 }
+
+#[test]
+fn aggregate_writes_invalidate_only_overlapping_variant_views() {
+    let template = r#"
+enum Value { num(i32), flag(bool), }
+struct Inner { value: Value, }
+struct Wrap { inner: Inner, count: i32, }
+
+fn replace(w: *Wrap) {
+    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };
+}
+fn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }
+fn set_count(p: *i32) { p.* = 4i32; }
+fn change_count(w: *Wrap) { w.count.* = 4i32; }
+fn inspect(w: *Wrap) -> i32 { w.count.* }
+fn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }
+fn indirect_count(f: fn(*i32), p: *i32) { f(p); }
+trait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }
+struct Editor {}
+impl Change for Editor {
+    fn change(*self, w: *Wrap) { replace(w); }
+    fn count(*self, n: *i32) { set_count(n); }
+}
+fn dispatch_count(c: dyn Change, w: *Wrap) { c.count(w.count); }
+fn dispatch(c: dyn Change, w: *Wrap) { c.change(w); }
+
+fn main() -> i32 {
+    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };
+    let old: *i32 = w.inner.value.ref match {
+        .num(n) => n,
+        .flag(_) => return 0i32,
+    };
+    ACTION
+    old.*
+}
+"#;
+    for (tag, action) in [
+        ("whole", "replace(w.ref);"),
+        ("parent", "replace_inner(w.inner.ref);"),
+        ("indirect", "indirect(replace, w.ref);"),
+        ("dyn", "let e = Editor {}; dispatch(e.dyn(Change), w.ref);"),
+        ("local", "w.inner = Inner { value: Value.num(5i32) };"),
+        (
+            "pointer",
+            "let p = w.inner.ref; p.* = Inner { value: Value.num(5i32) };",
+        ),
+    ] {
+        let report = check_source(tag, &template.replace("ACTION", action));
+        assert_has_error_code(&report, 7303, tag);
+    }
+    for (tag, action) in [
+        ("read", "let n = inspect(w.ref);"),
+        ("formal_field", "change_count(w.ref);"),
+        ("actual_field", "set_count(w.count.ref);"),
+        ("indirect_field", "indirect_count(set_count, w.count.ref);"),
+        (
+            "dyn_field",
+            "let e = Editor {}; dispatch_count(e.dyn(Change), w.ref);",
+        ),
+        ("local_field", "w.count = 3i32;"),
+    ] {
+        let report = check_source(tag, &template.replace("ACTION", action));
+        assert_eq!(report.error_count, 0, "{tag}: {:?}", report.diagnostics);
+    }
+}
+
+#[test]
+fn condvar_wait_while_callback_can_update_guarded_value() {
+    let source = r#"
+use std.sync.Mutex;
+use std.sync.Condvar;
+
+fn update(value: *i32) -> bool {
+    value.* = 42i32;
+    false
+}
+fn main() -> i32 {
+    var m = Mutex<i32>.new(1i32);
+    var cv = Condvar.new();
+    let guard = cv.wait_while(m.lock(), update);
+    guard.as_ptr().* - 42i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let result = build_and_run("condvar_callback_write", source, opt);
+        assert_eq!(result.status.code(), Some(0), "{opt:?}");
+    }
+}
+
+#[test]
+fn inline_slot_reborrow_preserves_existing_buffer_dependencies() {
+    let source = r#"
+use std.collections.Vec;
+struct Handle where T { slot: *T, }
+pub fn keep(p: *i32) -> &p Handle<i32> { Handle<i32> { slot: p } }
+fn main() -> i32 {
+    INPUT
+    h.slot.*
+}
+"#;
+    let plain = source.replace("INPUT", "var x = 1i32; let h = keep(x.ref); x = 2i32;");
+    let report = check_source("inline_slot", &plain);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    let buffered = source.replace(
+        "INPUT",
+        r#"
+    var v = Vec<i32>.new();
+    v.push(1i32);
+    let p? = v.get_ref(0usize) else { return 1i32; };
+    let h = keep(p);
+    v.push(2i32);
+    "#,
+    );
+    assert_has_error_code(&check_source("buffer_slot", &buffered), 7302, "buffer_slot");
+}
