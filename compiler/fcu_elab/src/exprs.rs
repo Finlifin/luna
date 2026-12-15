@@ -111,7 +111,7 @@ pub fn elaborate_body_in_unit(
         return Err(ElabError::Failed(diag));
     }
     if let Some(exp) = expected {
-        let null_mismatch = has_optional_any_mismatch(elab.pool(), coerced_ty.core, exp.core, 0);
+        let null_mismatch = has_optional_any_mismatch(elab.pt.fcu, coerced_ty.core, exp.core, 0);
         if !elab.undo.in_speculative_probe()
             && exp.core != TermId::ANY_TYPE
             && exp.core != TermId::VOID
@@ -664,12 +664,8 @@ fn is_optional_any(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {
 /// Ensures `term_contains_any_marker` early-skips never silently accept `null` for non-optional
 /// call parameters, tuple elements, `if`/`match` branches, struct/variant fields, or returns
 /// (Issue 0149).
-fn has_optional_any_mismatch(
-    pool: &semantic_pool::SemanticPool,
-    found: TermId,
-    expected: TermId,
-    depth: u32,
-) -> bool {
+fn has_optional_any_mismatch(fcu: &fcu::Fcu, found: TermId, expected: TermId, depth: u32) -> bool {
+    let pool = &fcu.pool;
     if depth > 8 || expected == TermId::ANY_TYPE || found == TermId::ANY_TYPE {
         return false;
     }
@@ -686,53 +682,43 @@ fn has_optional_any_mismatch(
     }
     match pool.view(expected) {
         TermData::RefinedTrait { base, .. } => {
-            return has_optional_any_mismatch(pool, found, base, depth + 1);
+            return has_optional_any_mismatch(fcu, found, base, depth + 1);
         }
         TermData::Computation { result, .. } => {
-            return has_optional_any_mismatch(pool, found, result, depth + 1);
+            return has_optional_any_mismatch(fcu, found, result, depth + 1);
         }
         _ => {}
     }
     match pool.view(found) {
         TermData::Computation { result, .. } => {
-            has_optional_any_mismatch(pool, result, expected, depth + 1)
+            has_optional_any_mismatch(fcu, result, expected, depth + 1)
         }
         TermData::Optional(f_inner) => match pool.view(expected) {
             TermData::Optional(e_inner) => {
-                has_optional_any_mismatch(pool, f_inner, e_inner, depth + 1)
+                has_optional_any_mismatch(fcu, f_inner, e_inner, depth + 1)
             }
             TermData::ErrorResult { result, .. } => {
-                has_optional_any_mismatch(pool, found, result, depth + 1)
+                has_optional_any_mismatch(fcu, found, result, depth + 1)
             }
             TermData::NormalForm { .. } => false,
             _ => true,
         },
-        TermData::Tuple(fs) => {
-            let f_vec: SmallVec<[TermId; 8]> = fs.into_iter().collect();
-            let e_vec: SmallVec<[TermId; 8]> = match pool.view(expected) {
-                TermData::Tuple(es) => es.into_iter().collect(),
-                TermData::NormalForm { args, .. } => {
-                    let mut out = SmallVec::new();
-                    if args.len() == 1 {
-                        if !collect_comptime_list_elements(pool, args[0], &mut out, 0) {
-                            out.push(args[0]);
-                        }
-                    } else {
-                        out.extend(args.into_iter());
-                    }
-                    out
-                }
-                _ => return false,
+        TermData::Tuple(_) | TermData::NormalForm { .. } => {
+            let (Some(f_vec), Some(e_vec)) = (
+                tuple_field_types(fcu, found),
+                tuple_field_types(fcu, expected),
+            ) else {
+                return false;
             };
             f_vec.len() == e_vec.len()
                 && f_vec
                     .iter()
                     .zip(e_vec.iter())
-                    .any(|(&f, &e)| has_optional_any_mismatch(pool, f, e, depth + 1))
+                    .any(|(&f, &e)| has_optional_any_mismatch(fcu, f, e, depth + 1))
         }
         TermData::ErrorResult { result: fr, .. } => match pool.view(expected) {
             TermData::ErrorResult { result: er, .. } => {
-                has_optional_any_mismatch(pool, fr, er, depth + 1)
+                has_optional_any_mismatch(fcu, fr, er, depth + 1)
             }
             _ => false,
         },
@@ -2536,7 +2522,7 @@ fn elaborate_expr_guarded(
                         }
                         if let Some(exp) = ret_exp {
                             let null_mismatch = has_optional_any_mismatch(
-                                elab.pool(),
+                                elab.pt.fcu,
                                 coerced_ty.core,
                                 exp.core,
                                 0,
@@ -2799,59 +2785,11 @@ fn elaborate_expr_guarded(
                             _ => break,
                         }
                     }
-                    match elab.pool().view(core) {
-                        TermData::Tuple(ts) => ts
-                            .into_iter()
-                            .map(|t| compact_projected_type_ref(elab.pool(), elab.tid(), t, env))
-                            .collect(),
-                        TermData::NormalForm { head, args, .. }
-                            if elab.pt.fcu.decls.meta(head).is_some_and(|m| {
-                                elab.pool().sym_str(m.name) == "Tuple"
-                                    && elab
-                                        .pt
-                                        .fcu
-                                        .protocols
-                                        .builtin_implementation_packages
-                                        .contains(&m.pkg)
-                            }) =>
-                        {
-                            if args.len() == 1 {
-                                match elab.pool().view(args[0]) {
-                                    TermData::Tuple(ts)
-                                    | TermData::ValTuple(ts)
-                                    | TermData::ValListConcat { parts: ts, .. } => ts
-                                        .into_iter()
-                                        .map(|t| {
-                                            compact_projected_type_ref(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                t,
-                                                env,
-                                            )
-                                        })
-                                        .collect(),
-                                    _ => args
-                                        .into_iter()
-                                        .map(|t| {
-                                            compact_projected_type_ref(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                t,
-                                                env,
-                                            )
-                                        })
-                                        .collect(),
-                                }
-                            } else {
-                                args.into_iter()
-                                    .map(|t| {
-                                        compact_projected_type_ref(elab.pool(), elab.tid(), t, env)
-                                    })
-                                    .collect()
-                            }
-                        }
-                        _ => SmallVec::new(),
-                    }
+                    tuple_field_types(elab.pt.fcu, core)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|t| compact_projected_type_ref(elab.pool(), elab.tid(), t, env))
+                        .collect()
                 })
                 .unwrap_or_default();
             let mut ir_items = SmallVec::<[ExprId; 8]>::with_capacity(items.len());
@@ -2869,9 +2807,26 @@ fn elaborate_expr_guarded(
                 &item_refs,
                 fcu::RuntimeEnvId::EMPTY,
             );
-            let tup_core = elab
-                .pool()
-                .intern_term(elab.tid(), &TermKey::Tuple(&shifted_item_tys));
+            // Tuple syntax supplies positional type arguments to the registered
+            // constructor. Keep the merged environment on the resulting reference.
+            let tup_core = if let Some(head) = elab.pt.fcu.protocols.tuple_nf_decl {
+                let args: SmallVec<[_; 8]> = shifted_item_tys
+                    .iter()
+                    .map(|&core| crate::sigs::RawTypeArg::Positional(core, span))
+                    .collect();
+                crate::sigs::bind_and_canonicalize_nf_args(
+                    exec,
+                    elab.pt,
+                    head,
+                    &args,
+                    file.file_id,
+                    span,
+                )?
+            } else {
+                // A standalone unit without the builtin package has no NF declaration.
+                elab.pool()
+                    .intern_term(elab.tid(), &TermKey::Tuple(&shifted_item_tys))
+            };
             let tup_ty = TypeRef::new(tup_core, merged_env);
             let prep_stmts = hoist_partial_eval_operands(elab, &mut ir_items, range);
             let e = elab.body.emit_tuple(&ir_items, tup_ty, range);
@@ -5782,9 +5737,9 @@ fn elaborate_if_expr(
                                 )
                         });
                     let then_opt_mismatch =
-                        has_optional_any_mismatch(elab.pool(), cthen_ty.core, join_ty.core, 0);
+                        has_optional_any_mismatch(elab.pt.fcu, cthen_ty.core, join_ty.core, 0);
                     let else_opt_mismatch =
-                        has_optional_any_mismatch(elab.pool(), celse_ty.core, join_ty.core, 0);
+                        has_optional_any_mismatch(elab.pt.fcu, celse_ty.core, join_ty.core, 0);
                     if (!is_inline || check_inline_against_expected)
                         && !elab.undo.in_speculative_probe()
                         && join_ty.core != TermId::VOID
@@ -6509,7 +6464,7 @@ fn elaborate_match_expr(
             coerce_to_expected_wrapper(elab, raw_body_e, body_ty, res_ty, range);
         if let Some(exp) = res_ty {
             let opt_any_mismatch =
-                has_optional_any_mismatch(elab.pool(), coerced_ty.core, exp.core, 0);
+                has_optional_any_mismatch(elab.pt.fcu, coerced_ty.core, exp.core, 0);
             if !elab.undo.in_speculative_probe()
                 && exp.core != TermId::ANY_TYPE
                 && coerced_ty.core != TermId::ANY_TYPE
@@ -11846,7 +11801,7 @@ fn elaborate_call_expr(
                                             range,
                                         );
                                         let opt_mismatch = has_optional_any_mismatch(
-                                            elab.pool(),
+                                            elab.pt.fcu,
                                             coerced_fty.core,
                                             eff_f_exp.core,
                                             0,
@@ -11960,7 +11915,7 @@ fn elaborate_call_expr(
                                         && coerced_fty.core != TermId::ANY_TYPE
                                         && coerced_fty.core != TermId::NEVER
                                         && (has_optional_any_mismatch(
-                                            elab.pool(),
+                                            elab.pt.fcu,
                                             coerced_fty.core,
                                             fe.core,
                                             0,
@@ -13508,7 +13463,7 @@ fn elaborate_call_expr(
                                     && coerced_fty.core != TermId::ANY_TYPE
                                     && coerced_fty.core != TermId::NEVER
                                     && (has_optional_any_mismatch(
-                                        elab.pool(),
+                                        elab.pt.fcu,
                                         coerced_fty.core,
                                         eff_f_exp.core,
                                         0,
@@ -17305,7 +17260,7 @@ fn finish_decl_call_with_positionals(
                 (norm_core, norm_env)
             };
             let (arg_e, arg_ty) = pre_args[arg_idx];
-            let opt_any_mismatch = has_optional_any_mismatch(elab.pool(), arg_ty.core, inst_pt, 0);
+            let opt_any_mismatch = has_optional_any_mismatch(elab.pt.fcu, arg_ty.core, inst_pt, 0);
             let opt_any_needs_retype = is_optional_any(elab.pool(), arg_ty.core)
                 && inst_pt != TermId::ANY_TYPE
                 && !crate::sigs::term_contains_any_marker(elab.pool(), inst_pt, 0);
@@ -19141,7 +19096,7 @@ fn check_tuple_against_refined_expected(
     };
     let lex_caps = build_lexical_capability_env(exec, elab, q_phase);
     for (&act_ty, &exp_ty) in act_elems.iter().zip(exp_elems.iter()) {
-        let opt_any_mismatch = has_optional_any_mismatch(elab.pool(), act_ty, exp_ty, 0);
+        let opt_any_mismatch = has_optional_any_mismatch(elab.pt.fcu, act_ty, exp_ty, 0);
         if !opt_any_mismatch
             && (act_ty == TermId::ANY_TYPE
                 || act_ty == TermId::NEVER
@@ -21230,6 +21185,27 @@ pub(crate) fn check_struct_field_visibility(
     Err(ElabError::Failed(diag))
 }
 
+/// A field view for projections and contextual typing only. The type itself
+/// retains its constructor and ordinary comptime arguments.
+fn tuple_field_types(fcu: &fcu::Fcu, core: TermId) -> Option<SmallVec<[TermId; 8]>> {
+    match fcu.pool.view(core) {
+        TermData::Tuple(items) => Some(items.into_iter().collect()),
+        TermData::NormalForm { head, args, .. } if fcu.protocols.tuple_nf_decl == Some(head) => {
+            if let &[arg] = args.as_slice() {
+                match fcu.pool.view(arg) {
+                    TermData::Tuple(ts) | TermData::ValTuple(ts) => {
+                        return Some(ts.into_iter().collect());
+                    }
+                    TermData::ValUnit => return Some(SmallVec::new()),
+                    _ => {}
+                }
+            }
+            Some(crate::sigs::extract_subject_clause_args(&fcu.pool, core))
+        }
+        _ => None,
+    }
+}
+
 /// Resolve a field projection step `(index, owner, field_core, anon_sym)` on a value type.
 fn resolve_projection_field_meta(
     exec: &FcuElabExecutor,
@@ -21259,9 +21235,11 @@ fn resolve_projection_field_meta(
                 OptSymId::NONE,
             ))
         }
-        TermData::Tuple(elems) => {
+        TermData::Tuple(_) | TermData::NormalForm { .. } => {
             let idx: usize = field_name.parse().ok()?;
-            let elem = elems.into_iter().nth(idx)?;
+            let elem = tuple_field_types(elab.pt.fcu, base_core)?
+                .get(idx)
+                .copied()?;
             Some((
                 idx as u32,
                 body_ir::FieldOwner::Anonymous,
@@ -21328,10 +21306,11 @@ fn emit_local_place_ptr(
                     })
                     .unwrap_or(TermId::ANY_TYPE)
             }
-            (body_ir::FieldOwner::Anonymous, TermData::Tuple(elems)) => elems
-                .into_iter()
-                .nth(pf.index as usize)
-                .unwrap_or(TermId::ANY_TYPE),
+            (body_ir::FieldOwner::Anonymous, TermData::Tuple(_) | TermData::NormalForm { .. }) => {
+                tuple_field_types(elab.pt.fcu, cur_val_ty.core)
+                    .and_then(|fields| fields.get(pf.index as usize).copied())
+                    .unwrap_or(TermId::ANY_TYPE)
+            }
             (body_ir::FieldOwner::Anonymous, TermData::Record(entries)) => entries
                 .into_iter()
                 .nth(pf.index as usize)
@@ -21400,10 +21379,11 @@ fn emit_local_place_value(
                     })
                     .unwrap_or(TermId::ANY_TYPE)
             }
-            (body_ir::FieldOwner::Anonymous, TermData::Tuple(elems)) => elems
-                .into_iter()
-                .nth(pf.index as usize)
-                .unwrap_or(TermId::ANY_TYPE),
+            (body_ir::FieldOwner::Anonymous, TermData::Tuple(_) | TermData::NormalForm { .. }) => {
+                tuple_field_types(elab.pt.fcu, cur_ty.core)
+                    .and_then(|fields| fields.get(pf.index as usize).copied())
+                    .unwrap_or(TermId::ANY_TYPE)
+            }
             (body_ir::FieldOwner::Anonymous, TermData::Record(entries)) => entries
                 .into_iter()
                 .nth(pf.index as usize)

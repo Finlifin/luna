@@ -970,3 +970,66 @@ pub fn pick(c: Choice<i32>) -> i32 {
         &["E2202"],
     );
 }
+
+#[test]
+fn tuple_pointer_preserves_inferred_nominal_identity() {
+    let src = r#"
+typealias Pair = Tuple<i32, i32>;
+fn sum(p: *Pair) -> i32 {
+    let ref (x, y) = p;
+    x + y
+}
+fn nested(p: *Tuple<Pair, i32>) -> i32 {
+    let ref ((x, y), z) = p;
+    x + y + z
+}
+pub fn main() -> i32 {
+    var pair = (9i32, 10i32);
+    var outer = ((10i32, 11i32), 2i32);
+    sum(pair.ref) + nested(outer.ref)
+}
+"#;
+    assert_check_ok("tuple_pointer", src);
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("tuple_pointer", src, opt), 42);
+    }
+    for (tag, ty) in [
+        ("signedness", "Tuple<i32, u32>"),
+        ("arity", "Tuple<i32, i32, i32>"),
+        ("optional", "Tuple<i32, ?i32>"),
+    ] {
+        assert_check_rejects(
+            tag,
+            &format!(
+                r#"
+fn consume(p: *{ty}) -> i32 {{ 0i32 }}
+pub fn main() -> i32 {{
+    var pair = (9i32, 10i32);
+    consume(pair.ref)
+}}
+"#
+            ),
+            &["E2202"],
+        );
+    }
+}
+
+#[test]
+fn inferred_tuple_keeps_linear_field_obligations() {
+    let src = r#"
+struct Token { id: i32 }
+impl Linear for Token {}
+pub fn main() -> i32 {
+    let pair = (Token { id: 40i32 }, 2i32);
+    let (Token { id }, n) = pair;
+    id + n
+}
+"#;
+    assert_check_ok("consume_tuple_fields", src);
+    assert_check_rejects(
+        "discard_tuple_field",
+        &src.replace("(Token { id }, n)", "(_, n)")
+            .replace("id + n", "n"),
+        &["E7409"],
+    );
+}
