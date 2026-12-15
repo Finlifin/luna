@@ -2392,7 +2392,21 @@ fn elaborate_expr_guarded(
             if let Some(root_local) = resolve_hir_local_root(elab, file, *inner) {
                 elab.mark_local_address_taken(root_local);
             }
-            let (inner_e, inner_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
+            let (inner_e, inner_ty) =
+                if let OwnedExprKind::Projection(base, name) = &file.expr(*inner).kind {
+                    elaborate_projection_inner(
+                        exec,
+                        elab,
+                        file,
+                        *base,
+                        name,
+                        None,
+                        ProjectionUse::Address,
+                        file.expr(*inner).span,
+                    )?
+                } else {
+                    elaborate_expr(exec, elab, file, *inner, None)?
+                };
             // Reject taking an aligned pointer to any direct or nested field of a packed struct
             // (`x.b.ref`, `p.inner.v.ref`, `q.inner.*.ref`).
             if expr_projects_packed_field(exec, elab, inner_e) {
@@ -2434,7 +2448,7 @@ fn elaborate_expr_guarded(
                     *base_id,
                     field_name,
                     None,
-                    true,
+                    ProjectionUse::Deref,
                     file.expr(*inner).span,
                 )?;
                 let pointee = match elab.pool().view(ptr_ty.core) {
@@ -19205,7 +19219,23 @@ fn elaborate_projection(
     expected: Option<TypeRef>,
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
-    elaborate_projection_inner(exec, elab, file, base_id, field_name, expected, false, span)
+    elaborate_projection_inner(
+        exec,
+        elab,
+        file,
+        base_id,
+        field_name,
+        expected,
+        ProjectionUse::Value,
+        span,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectionUse {
+    Value,
+    Deref,
+    Address,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19216,7 +19246,7 @@ fn elaborate_projection_inner(
     base_id: OwnedExprId,
     field_name: &str,
     expected: Option<TypeRef>,
-    allow_packed_ptr: bool,
+    usage: ProjectionUse,
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
     let range = UnitElab::to_range(span);
@@ -19431,7 +19461,10 @@ fn elaborate_projection_inner(
                                         fcu::RuntimeEnvId::EMPTY
                                     };
                                     let fty = TypeRef::new(fty_core, fty_env);
-                                    if !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
+                                    // An address operand is a place. No intermediate
+                                    // aggregate is consumed along its projection chain.
+                                    if usage != ProjectionUse::Address
+                                        && !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
                                         && !elab.modal.contains(UnitModalFlags::IN_SPEC)
                                         && is_type_provably_non_copy(exec, elab, fty.core)
                                     {
@@ -19468,8 +19501,22 @@ fn elaborate_projection_inner(
         }
     }
 
-    let (base_e, base_ty) = elaborate_expr(exec, elab, file, base_id, None)?;
-
+    let (base_e, base_ty) = if usage == ProjectionUse::Address
+        && let OwnedExprKind::Projection(parent, name) = &file.expr(base_id).kind
+    {
+        elaborate_projection_inner(
+            exec,
+            elab,
+            file,
+            *parent,
+            name,
+            None,
+            usage,
+            file.expr(base_id).span,
+        )?
+    } else {
+        elaborate_expr(exec, elab, file, base_id, None)?
+    };
     // Auto-deref pointer field projection (`ptr.field` -> `Op::PtrField`).
     let (is_ptr, inner_core) = match elab.pool().view(base_ty.core) {
         TermData::Pointer(inner) => (true, inner),
@@ -19495,7 +19542,7 @@ fn elaborate_projection_inner(
             ) {
                 let is_union = hdr.kind == DeclKind::Union;
                 if is_ptr
-                    && !allow_packed_ptr
+                    && usage != ProjectionUse::Deref
                     && hdr.packed_mode != semantic_pool::PackedMode::None as u8
                 {
                     let diag = elab.emit_error(
@@ -19509,7 +19556,7 @@ fn elaborate_projection_inner(
                 for (idx, f) in fields.iter().enumerate() {
                     if f.name == field_sym {
                         if is_union
-                            && !allow_packed_ptr
+                            && usage != ProjectionUse::Deref
                             && !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
                             && !elab.modal.contains(UnitModalFlags::IN_SPEC)
                         {
@@ -21142,7 +21189,7 @@ fn resolve_assign_place_inner(
                     *base_id,
                     field_name,
                     None,
-                    true,
+                    ProjectionUse::Deref,
                     file.expr(*ptr_expr).span,
                 )?
             } else {

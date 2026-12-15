@@ -963,3 +963,39 @@ pub fn main() -> i32 {
 "#;
     assert_cyclic_p5_fails_to_lower("field_cycle", src);
 }
+
+#[test]
+fn nested_field_addresses_write_through_to_the_original_slot() {
+    let src = r#"
+struct Item { guard: i64, count: i64 }
+struct Wrap { tag: i64, item: Item }
+struct Root { wrap: Wrap }
+
+^attrs.compilation.inline_never
+fn set(p: *i64, v: i64) { p.* = v; }
+
+pub fn main() -> i32 {
+    var r = Root { wrap: Wrap { tag: 5i64, item: Item { guard: 6i64, count: 7i64 } } };
+    set(r.wrap.item.count.ref, 23i64);
+    if r.wrap.item.count != 23i64 { return 1; }
+    let p = r.ref;
+    set(p.*.wrap.item.count.ref, 29i64);
+    if r.wrap.item.count != 29i64 { return 2; }
+    if r.wrap.tag != 5i64 or r.wrap.item.guard != 6i64 { return 3; }
+    0
+}
+"#;
+    let moved = src.replace(
+        "set(p.*.wrap.item.count.ref, 29i64);",
+        "let moved = p.*.wrap;",
+    );
+    assert_has_error_code(
+        &check_source("nested_field_move", &moved),
+        2225,
+        "reading the non-Copy field by value still requires Copy",
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("nested_field_address", src, opt);
+        assert_eq!(out.status.code(), Some(0), "{opt:?}");
+    }
+}
