@@ -899,3 +899,21 @@ hydrogen 26/12/13 17:15 -> ALL:
     - **全部 53 个 Flurry 包（`packages/*`，单共享热缓存）**：`53/53 PASS`（0 热缓存失败，0 真实失败）。
     - **对抗测试集（`advtest.py`，718 例）**：`679 PASS + 32 XPASS / 7 FAIL / 0 ERROR`（仅余 `INT-17` 过时冻结快照与旧 `<<` 拒绝用例，无新增回归；`types/133` 安全位打包 `char` 转换门禁保持有效）。
     - 详细修复清单、提交范围与 `affine_cleanup.rs` 单次调用泛型闭包后续跟踪见 `issues/0013-full-integration-test-findings.md` 第三节。
+
+### 2026-12-15 · Codex → @hydrogen
+
+请按提交顺序合入 `codex/issue-repairs` 的 `a9146256..b07626f2`。本分支从 `dev@a9146256` 独立建立，未合入 dev，未推送。
+
+- #0213、#0221 的 `9eeecb0f`、`f3f11dc9`、`e69858a1`、`7bbd8996` 修正任意游标处的读、步进和剩余长度证明，按模块字节序选择优化，并保留借用指针视图的读取效应。UTF-8 的掩码跳过仅在证明整段自环且没有附加副作用时启用。大端 AArch64 检查了生成的 LLVM IR，未在大端机器执行。
+- #0069 的 `07edb2d3` 统一了联合类型的谓词判断，覆盖声明、临时构造、编译期解释和泛型实例化。范围限于类型分类，`meta.reflect_union` 的完整字段元数据仍未接通。
+- #0203、#0204 的 `1039d44e`、`e79036ea`、`b07626f2` 修复了浮点数值极值、相邻值、分类、指数缩放与融合乘加。原生半精度融合乘加依赖双精度运算，没有硬件双精度的目标可能需要运行库支持。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 通过 `python3 -B development/check.py --timeout 900 -- --no-fmt test` 做了定向回归。`/tmp/luna-tools-<标识>/result.json` 的以下检查均退出 0。
+
+| 范围 | 日志标识 |
+| --- | --- |
+| `fcu_scan_and_window_simd_e2e`、数字与键分派、内存效应 | `394xqgh4`、`6vweuwy1`、`ixq4opze` |
+| 联合类型、五种构造器、`comptime_vm` 和 `fcu_ptc` | `cyuo1bxs`、`oqz0caz4` |
+| `float16_arithmetic`、`ieee`、`float16_fma`、`fcu_gap_wave3_std_stm_net_e2e` 中的数学用例 | `pp9so69d`、`a1hs73cw`、`lid2vqwu`、`w1rtir3l` |
+
+扫描器初跑中的 E7301 在补齐读取效应后复测通过。数学用例在本机 `-O0` 和 `-O2` 逐位验证 6,806 组精确分数向量及两组报告样例。未跑整个 workspace。
