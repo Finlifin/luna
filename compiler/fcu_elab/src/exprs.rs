@@ -134,7 +134,7 @@ pub fn elaborate_body_in_unit(
 /// Unwrap all adjacent outer algebraic effect `Computation { result, .. }` layers to the
 /// underlying result type (stopping at any non-`Computation` qualifier or type, with no fixed
 /// layer cap).
-fn unwrap_computation(pool: &semantic_pool::SemanticPool, tr: TypeRef) -> TypeRef {
+pub(crate) fn unwrap_computation(pool: &semantic_pool::SemanticPool, tr: TypeRef) -> TypeRef {
     let mut cur = tr.core;
     let mut visited: SmallVec<[TermId; 8]> = SmallVec::new();
     while let TermData::Computation { result, .. } = pool.view(cur) {

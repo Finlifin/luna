@@ -862,6 +862,21 @@ pub fn elaborate_pattern(
                     ));
                 }
             }
+            // Reuse expression literal inference (including signs, numeric
+            // widths and suffix protocols) before encoding the pattern.
+            // A match observes its input and cannot lift a payload into a
+            // wrapper. Dot names first need enum and view resolution below.
+            match &file.expr(*expr_id).kind {
+                OwnedExprKind::Lit(OwnedLit::Symbol(_)) => {}
+                OwnedExprKind::Lit(_)
+                | OwnedExprKind::LiteralConversion { .. }
+                | OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, _) => {
+                    let (_, literal_ty) =
+                        elaborate_expr(exec, elab, file, *expr_id, Some(scrutinee_ty))?;
+                    crate::exprs::unify_binding_type(elab, literal_ty, scrutinee_ty, pat.span)?;
+                }
+                _ => {}
+            }
             let (effective_expr, pat_float_suffix_ty) = match &file.expr(*expr_id).kind {
                 OwnedExprKind::LiteralConversion { literal, suffix } => {
                     let s_ty = crate::ingest::builtin_name_to_primitive(suffix)
@@ -1186,6 +1201,12 @@ pub fn elaborate_pattern(
                             ));
                         }
                     } else {
+                        crate::exprs::unify_binding_type(
+                            elab,
+                            TypeRef::from_closed(TermId::SYMBOL),
+                            scrutinee_ty,
+                            pat.span,
+                        )?;
                         let sym = elab.intern_sym(s);
                         let term = elab
                             .pool()
@@ -3112,13 +3133,10 @@ pub fn elaborate_pattern(
         }),
         OwnedPatternKind::Guard(inner_id, guard_expr) => {
             let inner = elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, mutable)?;
-            let (g_expr, _) = elaborate_expr(
-                exec,
-                elab,
-                file,
-                *guard_expr,
-                Some(TypeRef::from_closed(TermId::BOOL)),
-            )?;
+            let boolean = TypeRef::from_closed(TermId::BOOL);
+            let (g_expr, guard_ty) = elaborate_expr(exec, elab, file, *guard_expr, Some(boolean))?;
+            let value_ty = crate::exprs::unwrap_computation(elab.pool(), guard_ty);
+            crate::exprs::unify_expected(elab, value_ty, boolean, file.expr(*guard_expr).span)?;
             Ok(ElabPattern::approx(
                 elab.body.pat_guard(inner.pat_id, g_expr, span),
                 inner.pa_pat,

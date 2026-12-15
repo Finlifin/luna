@@ -1355,3 +1355,52 @@ pub fn main() -> i32 {
         &["E2202"],
     );
 }
+
+#[test]
+fn issue_0347_literal_patterns_and_nested_guards_require_matching_types() {
+    for (tag, ty, pat) in [
+        ("boolean", "i32", "true"),
+        ("integer", "bool", "1"),
+        ("negative", "bool", "-1"),
+        ("width", "i32", "1u8"),
+        ("float", "i32", "1.5"),
+        ("character", "bool", "'a'"),
+        ("string", "i32", "\"hello\""),
+        ("symbol", "i32", ".hello"),
+        ("wrapper", "?i32", "1"),
+        ("guard", "Tuple<i32, bool>", "((n if n), _)"),
+    ] {
+        let src =
+            format!("pub fn f(x: {ty}) -> i32 {{ let {pat} = x else {{ return 0i32; }}; 1i32 }}");
+        assert_check_rejects(tag, &src, &["E2202", "type mismatch"]);
+    }
+    assert_check_rejects(
+        "match_guard_type",
+        "pub fn f(x: Tuple<i32, bool>) -> i32 { x match { ((n if n), _) => 1i32, _ => 0i32 } }",
+        &["E2202", "expected `bool`, found `i32`"],
+    );
+    assert_check_rejects(
+        "match_literal_type",
+        "pub fn f(x: i32) -> i32 { x match { true => 1i32, _ => 0i32 } }",
+        &["E2202", "expected `i32`, found `bool`"],
+    );
+}
+
+#[test]
+fn issue_0347_contextual_literals_and_nested_boolean_guard_execute() {
+    let src = r#"
+fn check(x: Tuple<i8, f32, bool>) -> i32 {
+    let (-128i8, 2, (b if b)) = x else { return 0i32; };
+    42i32
+}
+pub fn main() -> i32 {
+    return 1i32 while check((-128i8, 2.0f32, false)) != 0i32;
+    return 2i32 while check((-127i8, 2.0f32, true)) != 0i32;
+    return 3i32 while check((-128i8, 3.0f32, true)) != 0i32;
+    check((-128i8, 2.0f32, true))
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("typed_literals", src, opt), 42);
+    }
+}
