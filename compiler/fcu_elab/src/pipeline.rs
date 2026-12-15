@@ -436,7 +436,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
         ImplQueryContext, LocalImplOverlay, MountedNamedImpls, QueryPhase, TraitGoal,
         check_bucket_coherence, decode_clauses, decode_decl_slice, decode_param_decls,
     };
-    use semantic_pool::{Primitive, TermData, TermKey};
+    use semantic_pool::{TermData, TermKey};
     use std::collections::{HashMap, HashSet};
 
     let mut pt = fcu.per_thread(ThreadId::MAIN);
@@ -820,85 +820,15 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             {
                 assoc_map.insert(ameta.name, TermId(rec.equation_term.0));
             }
-            if let Some((afile, aitem)) = exec.load_decl_hir(fcu, ad)
+            // Check unused values as eagerly as used ones. Type equations and
+            // type constructors are reduced through the associated recipe.
+            if let Some((_, aitem)) = exec.load_decl_hir(fcu, ad)
                 && let crate::hir_repr::OwnedItemKind::Associated(assoc) = &aitem.kind
-                && let Some(def_expr) = assoc.default
-                && let Some(asig) = fcu
-                    .decls
-                    .sigs
-                    .get(ad.0)
-                    .copied()
-                    .or_else(|| pt.ensure_decl_sig(ad, exec).ok().copied())
-                && asig.sig != TermId::TYPE
-                && asig.sig != TermId::ANY_TYPE
+                && assoc.default.is_some()
+                && let Ok(asig) = pt.ensure_decl_sig(ad, exec)
+                && crate::sigs::is_assoc_value(&fcu.pool, asig.sig)
             {
-                let lit_ty_opt = match &afile.expr(def_expr).kind {
-                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Bool(_)) => {
-                        Some(TermId::BOOL)
-                    }
-                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::String(_)) => {
-                        Some(TermId::STR)
-                    }
-                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Char(_)) => {
-                        Some(TermId::CHAR)
-                    }
-                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(_)) => {
-                        Some(TermId::INTEGER)
-                    }
-                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Float(_)) => {
-                        Some(TermId::FLOAT)
-                    }
-                    _ => None,
-                };
-                if let Some(lt) = lit_ty_opt {
-                    let ok = lt == asig.sig
-                        || (lt == TermId::INTEGER
-                            && matches!(
-                                fcu.pool.view(asig.sig),
-                                TermData::Primitive(
-                                    Primitive::I8
-                                        | Primitive::I16
-                                        | Primitive::I32
-                                        | Primitive::I64
-                                        | Primitive::I128
-                                        | Primitive::Isize
-                                        | Primitive::U8
-                                        | Primitive::U16
-                                        | Primitive::U32
-                                        | Primitive::U64
-                                        | Primitive::U128
-                                        | Primitive::SizedInt { .. }
-                                        | Primitive::Usize
-                                        | Primitive::Integer
-                                )
-                            ))
-                        || (lt == TermId::FLOAT
-                            && matches!(
-                                fcu.pool.view(asig.sig),
-                                TermData::Primitive(
-                                    Primitive::F16
-                                        | Primitive::Bf16
-                                        | Primitive::F32
-                                        | Primitive::F64
-                                        | Primitive::Float
-                                )
-                            ));
-                    if !ok {
-                        let exp_s = crate::type_display::format_term(fcu, asig.sig);
-                        let got_s = crate::type_display::format_term(fcu, lt);
-                        let aname = fcu.pool.sym_str(ameta.name).to_string();
-                        fcu.diags.emit(
-                            unit,
-                            ameta.file,
-                            aitem.span,
-                            Severity::Error,
-                            Some(2202),
-                            format!(
-                                "type mismatch in associated item `{aname}`: expected `{exp_s}`, found `{got_s}`"
-                            ),
-                        );
-                    }
-                }
+                let _ = pt.ensure_const_val(ad, exec);
             }
         }
 

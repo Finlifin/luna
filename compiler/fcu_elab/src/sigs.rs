@@ -4873,7 +4873,18 @@ pub(crate) fn term_contains_symbolic(
     }
 }
 
-fn extract_fn_ret_ty(pool: &semantic_pool::SemanticPool, mut sig: TermId) -> TermId {
+fn extract_fn_ret_ty(pool: &semantic_pool::SemanticPool, sig: TermId) -> TermId {
+    function_result(pool, sig).unwrap_or(TermId::TYPE)
+}
+
+/// HIR classifies associated declarations by their parameters. The domain
+/// distinguishes value initializers from type equations and constructors.
+pub(crate) fn is_assoc_value(pool: &semantic_pool::SemanticPool, sig: TermId) -> bool {
+    !matches!(sig, TermId::TYPE | TermId::ANY_TYPE)
+        && function_result(pool, sig) != Some(TermId::TYPE)
+}
+
+fn function_result(pool: &semantic_pool::SemanticPool, mut sig: TermId) -> Option<TermId> {
     loop {
         match pool.view(sig) {
             TermData::ComptimeFunction(i)
@@ -4881,8 +4892,8 @@ fn extract_fn_ret_ty(pool: &semantic_pool::SemanticPool, mut sig: TermId) -> Ter
             | TermData::UnsafeFunction(i)
             | TermData::AbiFunction { inner: i, .. }
             | TermData::NormalFormFunction { inner: i, .. } => sig = i,
-            TermData::Function { result, .. } => return result,
-            _ => return TermId::TYPE,
+            TermData::Function { result, .. } => return Some(result),
+            _ => return None,
         }
     }
 }

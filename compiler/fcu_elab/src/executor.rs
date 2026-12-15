@@ -511,15 +511,22 @@ impl FcuElabExecutor {
         let Some((file, item)) = self.load_decl_hir(pt.fcu, decl) else {
             return Err(ElabError::MissingData(unit));
         };
-        let OwnedItemKind::Const { ty, init } = &item.kind else {
-            return Err(ElabError::MissingData(unit));
+        let (declared_ty, init) = match &item.kind {
+            OwnedItemKind::Const { ty, init } => (
+                eval_type_expr(self, pt, &file, *ty, &TypeEvalScope::new())?,
+                init,
+            ),
+            OwnedItemKind::Associated(assoc) => (
+                pt.ensure_decl_sig(decl, self)?.sig,
+                assoc.default.as_ref().ok_or(ElabError::MissingData(unit))?,
+            ),
+            _ => return Err(ElabError::MissingData(unit)),
         };
 
-        let scope = TypeEvalScope::new();
-        let declared_ty = eval_type_expr(self, pt, &file, *ty, &scope)?;
-
         // Fast path for builtin concentrated bindings (`const Tuple = .Tuple'builtin`, `const target = .build_target'builtin`).
-        if let crate::hir_repr::OwnedExprKind::Builtin(bname) = &file.expr(*init).kind {
+        if matches!(item.kind, OwnedItemKind::Const { .. })
+            && let crate::hir_repr::OwnedExprKind::Builtin(bname) = &file.expr(*init).kind
+        {
             let val = if bname == "build_target" {
                 let arch_sym = pt.fcu.pool.intern_sym(pt.tid, &pt.fcu.target_arch);
                 let os_sym = pt.fcu.pool.intern_sym(pt.tid, &pt.fcu.target_os);
@@ -589,7 +596,8 @@ impl FcuElabExecutor {
         }
 
         // Fast path for runtime global singleton pointer constants (`pub const default: *Alloc = GLOBAL.ref;`).
-        if matches!(pt.fcu.pool.view(declared_ty), TermData::Pointer(_))
+        if matches!(item.kind, OwnedItemKind::Const { .. })
+            && matches!(pt.fcu.pool.view(declared_ty), TermData::Pointer(_))
             && matches!(
                 file.expr(*init).kind,
                 crate::hir_repr::OwnedExprKind::Ref(_)
@@ -654,6 +662,11 @@ impl FcuElabExecutor {
             let _ = elab.drive_comptime_continuations(self);
             if let Some(diag) = elab.had_body_error {
                 return Err(ElabError::Failed(diag));
+            }
+            if matches!(item.kind, OwnedItemKind::Associated(_))
+                && let Some(expected) = exp_ty
+            {
+                crate::exprs::unify_expected(&mut elab, init_ty, expected, file.expr(*init).span)?;
             }
             elab.validate_and_emit_freeze_boundary()?;
             elab.flush_warnings();

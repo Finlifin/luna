@@ -3063,18 +3063,21 @@ fn elaborate_expr_guarded(
                 .into_iter()
                 .zip(shifted_field_tys.into_iter())
                 .collect();
-            let obj_ty = expected.unwrap_or_else(|| {
-                if fields.is_empty() {
-                    TypeRef::from_closed(TermId::OBJECT)
-                } else {
-                    TypeRef::new(
-                        elab.pool()
-                            .intern_term(elab.tid(), &TermKey::Record(&fields)),
-                        merged_rec_env,
-                    )
-                }
-            });
             let all_named = !fields.is_empty() && out_entries.len() == fields.len();
+            // Positional entries belong to Object. A contextual scalar type
+            // cannot change the representation of an object literal.
+            let obj_ty = if !all_named || expected.is_some_and(|ty| ty.core == TermId::OBJECT) {
+                TypeRef::from_closed(TermId::OBJECT)
+            } else {
+                TypeRef::new(
+                    elab.pool()
+                        .intern_term(elab.tid(), &TermKey::Record(&fields)),
+                    merged_rec_env,
+                )
+            };
+            if let Some(exp) = expected {
+                unify_expected(elab, obj_ty, exp, span)?;
+            }
             let is_runtime_record = !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
                 && !matches!(
                     elab.body.header.phase(),
@@ -20800,7 +20803,13 @@ fn elaborate_decl_ref(
         .meta(decl)
         .map_or(DeclKind::Function, |m| m.kind);
     match kind {
-        DeclKind::Const => {
+        DeclKind::Const | DeclKind::AssocConst | DeclKind::AssocType
+            if kind == DeclKind::Const
+                || crate::sigs::is_assoc_value(
+                    &elab.pt.fcu.pool,
+                    elab.pt.ensure_decl_sig(decl, exec)?.sig,
+                ) =>
+        {
             let cv = elab.pt.ensure_const_val(decl, exec)?;
             let mut ty = TypeRef::from_closed(cv.ty);
             if !elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
@@ -30023,7 +30032,10 @@ pub(crate) fn find_trait_method_for_receiver(
                     continue;
                 }
                 let methods = decode_decl_slice(elab.pool(), hdr.methods);
-                for m_decl in methods {
+                for m_decl in methods
+                    .into_iter()
+                    .chain(decode_decl_slice(elab.pool(), hdr.assoc_recipes))
+                {
                     if let Some(meta) = elab.pt.fcu.decls.meta(m_decl) {
                         if meta.name == method_sym {
                             return Some(m_decl);

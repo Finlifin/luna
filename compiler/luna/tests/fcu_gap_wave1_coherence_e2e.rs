@@ -1281,3 +1281,64 @@ mod other {
 "#,
     );
 }
+
+#[test]
+fn issue_0355_assoc_checks_unused_value_expressions() {
+    for (tag, expr) in [
+        ("name", "BAD"),
+        ("call", "bad()"),
+        ("object", "{ BAD }"),
+        ("block", "do { BAD }"),
+        ("literal", "true"),
+    ] {
+        assert_check_rejects(
+            tag,
+            &format!(
+                r#"
+use std.prelude.*;
+trait HasCap {{ assoc CAP: i32; }}
+const BAD: str = "hello";
+pure comptime fn bad() -> str {{ BAD }}
+struct S {{}}
+impl HasCap for S {{ assoc CAP: i32 = {expr}; }}
+fn main() -> i32 {{ 0 }}
+"#
+            ),
+            &["type mismatch"],
+        );
+    }
+}
+
+#[test]
+fn issue_0355_assoc_rejects_invalid_value_at_use() {
+    assert_check_rejects(
+        "assoc_used",
+        r#"
+use std.prelude.*;
+trait HasCap { assoc CAP: i32; }
+const BAD: str = "hello";
+struct S {}
+impl HasCap for S { assoc CAP: i32 = BAD; }
+fn main() -> i32 { S.CAP }
+"#,
+        &["E2202"],
+    );
+}
+
+#[test]
+fn issue_0355_assoc_value_reaches_native_code() {
+    build_and_run_zero(
+        "assoc_value",
+        r#"
+use std.prelude.*;
+trait HasCap { assoc CAP: i32; }
+const BASE: i32 = 40;
+pure comptime fn cap() -> i32 { BASE + 2 }
+struct S {}
+impl HasCap for S { assoc CAP: i32 = do { cap() }; }
+struct Other {}
+impl HasCap for Other { assoc CAP: i32 = BASE; }
+fn main() -> i32 { if S.CAP == 42 and Other.CAP == 40 { 0 } else { 1 } }
+"#,
+    );
+}
