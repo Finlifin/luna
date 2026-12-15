@@ -1244,6 +1244,22 @@ impl<'a> ScanIirEval<'a> {
                             "bit_and" | "and" => am & bm,
                             "bit_or" | "or" => am | bm,
                             "bit_xor" | "xor" => am ^ bm,
+                            "sub_sat" | "saturating_sub" | "add_sat" | "saturating_add" if rs => {
+                                if !(1..=128).contains(&rw) {
+                                    return EvalFlow::Bail;
+                                }
+                                let left = sign_extend(am, rw);
+                                let right = sign_extend(bm, rw);
+                                let value = if matches!(op_short, "add_sat" | "saturating_add") {
+                                    left.saturating_add(right)
+                                } else {
+                                    left.saturating_sub(right)
+                                };
+                                // Saturate at i128 first, then clamp to the actual
+                                // lane width before restoring the raw bit pattern.
+                                let max = (mask_width(u128::MAX, rw) >> 1) as i128;
+                                value.clamp(!max, max) as u128
+                            }
                             "sub_sat" | "saturating_sub" => am.saturating_sub(bm),
                             "add_sat" | "saturating_add" => {
                                 am.saturating_add(bm).min(mask_width(u128::MAX, rw))
