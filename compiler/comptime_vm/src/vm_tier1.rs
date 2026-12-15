@@ -1773,6 +1773,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     type_ctor_sub::NOMINAL_TYPE
                     | type_ctor_sub::WITH_TYPE_INPUTS
                     | type_ctor_sub::CHECK_TYPE_ALIAS => {
+                        self.sync_bc_slots_to_frame(bc, local_slots);
                         let expr = ExprId(bc.wide_descs[d + 1]);
                         regs[dst] = match self.eval_tier0_types(body, expr)? {
                             crate::vm::EvalFlow::Value(v) => v,

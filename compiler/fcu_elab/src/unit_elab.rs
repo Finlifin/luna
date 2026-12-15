@@ -1524,6 +1524,14 @@ impl ComptimeHost for UnitComptimeHost<'_, '_, '_, '_> {
         self.inner.ensure_decl_sig(decl)
     }
 
+    fn form_nominal_type(
+        &mut self,
+        decl: DeclId,
+        inputs: &[fcu::NominalInput],
+    ) -> VmResult<TermId> {
+        self.inner.form_nominal_type(decl, inputs)
+    }
+
     fn ensure_decl_attrs(&mut self, decl: DeclId) -> VmResult<fcu::DeclAttrBits> {
         self.inner.ensure_decl_attrs(decl)
     }

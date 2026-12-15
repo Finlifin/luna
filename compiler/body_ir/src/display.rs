@@ -1688,13 +1688,19 @@ fn fmt_expr(
         ExprView::NominalType {
             declaration,
             arguments,
+            order,
             ..
         } => {
             f.write_str("(nominal-type ")?;
             decls.fmt_decl(declaration, f)?;
-            for a in arguments.iter() {
-                f.write_str(" ")?;
+            for (idx, a) in arguments.iter().enumerate() {
+                let slot = order
+                    .and_then(|o| o.get(idx))
+                    .copied()
+                    .unwrap_or(idx as u32);
+                write!(f, " (slot {slot} ")?;
                 fmt_nf_arg(b, pool, decls, a, f)?;
+                f.write_str(")")?;
             }
             f.write_str(")")
         }

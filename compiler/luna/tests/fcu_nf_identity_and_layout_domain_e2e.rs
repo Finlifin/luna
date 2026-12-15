@@ -490,3 +490,210 @@ fn main() -> i32 {
 "#;
     assert_runs_same_at_o0_and_o2("q12_valid_controls", src, 1);
 }
+
+// Issue 0225. Nominal identity is determined by the declaration and its bound inputs.
+#[test]
+fn nominal_application_orders_explicit_inputs_before_dependent_defaults() {
+    let src = r#"
+struct Pair where A: Type, B: Type { a: A, b: B }
+struct Repeated where A: Type, .B: Type = A { a: A, b: B }
+struct FixedBuf where T: Type, .N: usize = 4usize { data: Array<T, N> }
+
+pure comptime fn NamedPair(a: Type, b: Type) -> Type {
+    Pair<.B = b, .A = a>
+}
+pure comptime fn Repeat(a: Type) -> Type {
+    Repeated<a>
+}
+pure comptime fn InOrder() -> Type {
+    var i = 0usize;
+    Pair<.B = do { i = i + 1usize; if i == 1usize { u64 } else { u16 } },
+         .A = do { i = i + 1usize; if i == 2usize { u8 } else { u32 } }>
+}
+const RIGHT = NamedPair(u8, u64) == Pair<u8, u64>;
+const WRONG = NamedPair(u8, u64) == Pair<u64, u8>;
+const ORDERED = InOrder() == Pair<u8, u64>;
+const REPEATED = Repeat(u16) == Repeated<u16, .B = u16>;
+pure comptime fn Buffer(t: Type) -> Type { FixedBuf<t> }
+const SIZE: usize = Type.size_of(FixedBuf<u32>);
+const COMPUTED: usize = Type.size_of(Buffer(u32));
+pure comptime fn measure(t: Type) -> usize { Type.size_of(FixedBuf<t, .N = 2usize>) }
+const SMALL: usize = measure(u16);
+struct NeedCopy where T: Type, requires T :- Copy { val: T }
+pure comptime fn Checked(t: Type) -> Type { NeedCopy<t> }
+const ACCEPTED = Checked(u16) == NeedCopy<u16>;
+newtype Tagged<T, value: T> = T;
+pure comptime fn Selected(t: Type, flag: bool) -> Type { Tagged<.value = flag, .T = t> }
+const TAG = Selected(bool, true) == Tagged<bool, true>;
+newtype Flags<a: bool, b: bool> = bool;
+pure comptime fn Pack(a: bool) -> Type {
+    var seen = false;
+    let result = Flags<...do { seen = not seen; (a, seen) }>;
+    if seen { result } else { bool }
+}
+const SPREAD = Pack(false) == Flags<false, true>;
+pure comptime fn Pick(t: Type, early: bool) -> Type {
+    Pair<.B = do { if early { return t; } u16 }, .A = t>
+}
+const EXIT = Pick(u32, true) == u32 and Pick(u32, false) == Pair<u32, u16>;
+
+pub fn main() -> i32 {
+    if not RIGHT or WRONG { return 1; }
+    if not ORDERED { return 2; }
+    if not REPEATED { return 3; }
+    if SIZE != 16usize or COMPUTED != 16usize or SMALL != 4usize { return 4; }
+    if not ACCEPTED or not TAG { return 5; }
+    if not SPREAD or not EXIT { return 6; }
+    0
+}
+"#;
+    assert_runs_same_at_o0_and_o2("nominal_inputs", src, 0);
+}
+
+#[test]
+fn nominal_application_keeps_quoted_defaults_across_comptime_and_runtime() {
+    let src = r#"
+use std.collections.Vec;
+use std.mem.{Box, DefaultAllocator};
+
+pure comptime fn PickVec(b: bool) -> Type {
+    if b { Vec<u64> } else { i32 }
+}
+
+const V = Vec<u64> == Vec<u64, .A = DefaultAllocator, .allocator = DefaultAllocator.default>;
+const B = Box<u32> == Box<u32, .allocator = DefaultAllocator.default, .A = DefaultAllocator>;
+const PICKED = PickVec(true) == Vec<u64, .A = DefaultAllocator, .allocator = DefaultAllocator.default>;
+
+fn length(v: PickVec(true)) -> usize { v.len() }
+fn deferred(comptime b: bool, v: defer PickVec(b)) -> usize {
+    inline if b { v.len() } else { v.as(usize) }
+}
+pub fn main() -> i32 {
+    if not V or not B or not PICKED { return 1; }
+    var v = Vec<u64>.new();
+    v.push(10u64);
+    if length(v) != 1usize { return 2; }
+    var w = Vec<u64>.new();
+    w.push(1u64);
+    if deferred(true, w) != 1usize { return 3; }
+    0
+}
+"#;
+    assert_runs_same_at_o0_and_o2("nominal_allocator", src, 0);
+}
+
+#[test]
+fn nominal_application_rejects_invalid_arguments_and_transposed_values() {
+    for (name, args, diag) in [
+        ("few", "u8", "E2267"),
+        ("many", "u8, u16, u32", "E2267"),
+        ("duplicate", "u8, .A = u16, .B = u32", "E2266"),
+        ("unknown", "u8, .C = u16", "E2266"),
+        ("wrong_domain", "u8, 9u64", "E2202"),
+    ] {
+        let src = format!(
+            "struct Pair where A: Type, B: Type {{ a: A, b: B }}\n\
+             pure comptime fn Make() -> Type {{ Pair<{args}> }}\n\
+             const SIZE: usize = Type.size_of(Make());\n\
+             pub fn main() -> i32 {{ SIZE.as(i32) }}"
+        );
+        assert_check_rejects(name, &src, &[diag]);
+    }
+    assert_check_rejects(
+        "explicit_arguments",
+        r#"
+struct Wrapper where T: Type { value: T }
+pub fn main() -> i32 {
+    let x: Wrapper<u8> = Wrapper<u64> { value: 7u64 };
+    x.value.as(i32)
+}
+"#,
+        &["E2202", "Wrapper"],
+    );
+    assert_check_rejects(
+        "transposed",
+        r#"
+struct Pair where A: Type, B: Type { a: A, b: B }
+pure comptime fn NamedPair() -> Type { Pair<.B = u64, .A = u8> }
+pub fn main() -> i32 {
+    let p: NamedPair() = Pair<u64, u8> { a: 9u64, b: 5u8 };
+    p.b.as(i32)
+}
+"#,
+        &["E2202"],
+    );
+}
+
+#[test]
+fn nominal_application_checks_formation_after_evaluating_inputs() {
+    assert_check_rejects(
+        "missing_copy",
+        r#"
+use std.collections.Vec;
+struct NeedCopy where T: Type, requires T :- Copy { val: T }
+pure comptime fn Make(t: Type) -> Type { NeedCopy<t> }
+const BAD = Make(Vec<u64>);
+pub fn main() -> i32 { Type.size_of(BAD).as(i32) }
+"#,
+        &["Copy"],
+    );
+    assert_check_rejects(
+        "static_missing_copy",
+        r#"
+use std.collections.Vec;
+struct NeedCopy where T: Type, requires T :- Copy { val: T }
+const SIZE = Type.size_of(NeedCopy<Vec<u64>>);
+pub fn main() -> i32 { SIZE.as(i32) }
+"#,
+        &["Copy"],
+    );
+    assert_check_rejects(
+        "dependent_domain",
+        r#"
+newtype Tagged<T, value: T> = T;
+pure comptime fn Build(t: Type, n: u16) -> Type { Tagged<.value = n, .T = t> }
+const BAD = Build(u8, 1u16);
+pub fn main() -> i32 { Type.size_of(BAD).as(i32) }
+"#,
+        &["u16", "u8"],
+    );
+    assert_check_rejects(
+        "quoted_domain",
+        r#"
+static GLOBAL: u16 = 0u16;
+struct Handle where quote p: lift *u8 { data: u8 }
+const BAD = Handle<GLOBAL.ref>;
+pub fn main() -> i32 { Type.size_of(BAD).as(i32) }
+"#,
+        &["u16", "u8"],
+    );
+    assert_check_rejects(
+        "value_in_field_type",
+        r#"
+struct BadBuf where T: Type, .N: usize = 4usize { data: [T, N] }
+pub fn main() -> i32 { Type.size_of(BadBuf<u32>).as(i32) }
+"#,
+        &["E2202", "expected a type"],
+    );
+    assert_check_rejects(
+        "failed_predicate",
+        r#"
+pure comptime fn enabled(b: bool) -> bool { b }
+struct Enabled where flag: bool, requires enabled(flag) { data: u8 }
+pure comptime fn Make(b: bool) -> Type { Enabled<b> }
+const BAD = Make(false);
+pub fn main() -> i32 { Type.size_of(BAD).as(i32) }
+"#,
+        &["formation predicate"],
+    );
+    assert_check_rejects(
+        "mismatched_inputs",
+        r#"
+struct Same where A: Type, B: Type, requires A == B { a: A, b: B }
+pure comptime fn Make(t: Type) -> Type { Same<t, u64> }
+const BAD = Make(u8);
+pub fn main() -> i32 { Type.size_of(BAD).as(i32) }
+"#,
+        &["formation constraint"],
+    );
+}

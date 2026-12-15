@@ -11286,7 +11286,17 @@ fn elaborate_call_expr(
                                 OwnedExprKind::ResolvedLocal(..)
                                     | OwnedExprKind::ResolvedFnParam(..)
                             );
+                            // A nominal input may read invocation locals or have
+                            // effects. Route the application before doing layout.
+                            let nominal_input = matches!(
+                                &file.expr(ae).kind,
+                                OwnedExprKind::NFApplication(head, _)
+                                    if resolve_expr_to_decl(elab.pt, file, *head)
+                                        .and_then(|decl| elab.pt.fcu.decls.meta(decl))
+                                        .and_then(|m| m.kind.nominal_kind()).is_some()
+                            );
                             if !is_local_or_param
+                                && !nominal_input
                                 && let Some(subject) = try_eval_type_receiver(exec, elab, file, ae)?
                                 && subject != TermId::ANY_TYPE
                                 && !crate::sigs::term_contains_any_marker(elab.pool(), subject, 0)
@@ -13046,15 +13056,6 @@ fn elaborate_call_expr(
                                 .map(|(_, e)| TypeRef::new(res_core, e))
                                 .or(expected),
                         );
-                        let res_ty = expected
-                            .filter(|exp| match elab.pool().view(exp.core) {
-                                TermData::Nominal { decl: ed, .. } => ed == nom_decl,
-                                _ => false,
-                            })
-                            .unwrap_or_else(|| TypeRef::new(res_core, res_env));
-                        if res_env.is_empty() && !res_ty.env.is_empty() {
-                            res_env = res_ty.env;
-                        }
                         let mut ir_fields = SmallVec::<[ExprId; 8]>::new();
                         for (fi, f) in fields.iter().enumerate() {
                             let fty_core = if eff_args.is_empty() {
@@ -13176,19 +13177,10 @@ fn elaborate_call_expr(
                                 args: &eff_args,
                             },
                         );
-                        let res_ty = expected
-                            .filter(|exp| match elab.pool().view(exp.core) {
-                                TermData::Nominal { decl: ed, .. } => {
-                                    ed == nom_decl
-                                        && !crate::sigs::term_contains_any_marker(
-                                            elab.pool(),
-                                            exp.core,
-                                            0,
-                                        )
-                                }
-                                _ => false,
-                            })
-                            .unwrap_or_else(|| TypeRef::new(final_res_core, res_env));
+                        // The expected nominal can supply missing inputs, but cannot
+                        // replace the constructor's own arguments or runtime origins.
+                        // Unification below compares the inferred instance to its target.
+                        let res_ty = TypeRef::new(final_res_core, res_env);
                         if !elab.undo.in_speculative_probe()
                             && !eff_args.is_empty()
                             && let Ok(nom_sig) = elab.pt.ensure_decl_sig(nom_decl, exec).copied()
@@ -13435,15 +13427,7 @@ fn elaborate_call_expr(
     if let Some(decl) = resolve_expr_to_decl(elab.pt, file, actual_callee) {
         if let Some(meta) = elab.pt.fcu.decls.meta(decl).copied() {
             // Normal-form head / parameterized nominal type application (`Tuple<...>`, `Slice<Ts[i]>`, `SoaTupleVec<...>`).
-            let is_nominal_type = matches!(
-                meta.kind,
-                DeclKind::Struct
-                    | DeclKind::SyntheticStruct
-                    | DeclKind::Enum
-                    | DeclKind::SyntheticEnum
-                    | DeclKind::Union
-                    | DeclKind::Newtype
-            );
+            let is_nominal_type = meta.kind.nominal_kind().is_some();
             if is_nf_app || meta.kind == DeclKind::NormalFormHead {
                 let in_comptime_ctx = elab.modal.contains(UnitModalFlags::IN_COMPTIME)
                     || matches!(
@@ -13452,11 +13436,19 @@ fn elaborate_call_expr(
                     );
                 let ty_ty = TypeRef::from_closed(TermId::TYPE);
                 if in_comptime_ctx {
-                    if !is_nominal_type
-                        && let Some(nf_sig) = crate::sigs::extract_nf_head_sig(exec, elab.pt, decl)
-                    {
-                        let e = elaborate_nf_head_app_in_comptime(
-                            exec, elab, file, decl, &nf_sig, args, span,
+                    if is_nominal_type {
+                        let sig = *elab.pt.ensure_decl_sig(decl, exec)?;
+                        let params = fcu_tyres::decode_param_decls(elab.pool(), sig.type_params);
+                        let head = TypeApplication::Nominal(&params);
+                        let e = elaborate_type_app_in_comptime(
+                            exec, elab, file, decl, head, args, span,
+                        )?;
+                        return Ok((e, ty_ty));
+                    }
+                    if let Some(nf_sig) = crate::sigs::extract_nf_head_sig(exec, elab.pt, decl) {
+                        let head = TypeApplication::NormalForm(&nf_sig);
+                        let e = elaborate_type_app_in_comptime(
+                            exec, elab, file, decl, head, args, span,
                         )?;
                         return Ok((e, ty_ty));
                     }
@@ -13477,13 +13469,9 @@ fn elaborate_call_expr(
                             }
                         }
                     }
-                    let e = if is_nominal_type {
-                        elab.body
-                            .emit_nominal_type(decl, &[], None, None, &nf_inputs, ty_ty, range)
-                    } else {
-                        elab.body
-                            .emit_normal_form_type(decl, &nf_inputs, None, ty_ty, range)
-                    };
+                    let e = elab
+                        .body
+                        .emit_normal_form_type(decl, &nf_inputs, None, ty_ty, range);
                     return Ok((e, ty_ty));
                 }
                 let scope = current_type_scope(elab);
@@ -28140,12 +28128,8 @@ fn unify_expected_inner(
     if allow_value_lifting && expected_unwrapped.core == TermId::OBJECT {
         return Ok(());
     }
-    if let TermData::FieldType { field, .. } = elab.pool().view(expected_unwrapped.core) {
-        if let TermData::ValSymbol(fsym) = elab.pool().view(field) {
-            if elab.pool().sym_str(fsym) == "Any" {
-                return Ok(());
-            }
-        }
+    if crate::sigs::is_any_domain(elab.pool(), expected_unwrapped.core) {
+        return Ok(());
     }
     // Normalize unreduced `TupleAppend` terms (including inside `Nominal`, `ErrorResult`,
     // `Optional`, `Pointer`, `Tuple`, e.g. `FastAcc<TupleAppend<Tuple<>, String>>` -> `FastAcc<(String)>`).
@@ -32115,17 +32099,19 @@ pub(crate) fn extract_const_term_for_stage(
     }
 }
 
-/// Signature-driven normal-form head elaboration in comptime expressions.
-///
-/// Enforces the exact same parameter-routing, duplicate/unknown/mixing rejection, domain checks,
-/// variadic collection packing, and canonical one-slot-per-formal-parameter layout as type-level
-/// `sigs::bind_and_canonicalize_nf_args`, while preserving source-order evaluation.
-fn elaborate_nf_head_app_in_comptime(
+enum TypeApplication<'a> {
+    Nominal(&'a [fcu_tyres::ParamDecl]),
+    NormalForm(&'a crate::sigs::NfHeadSig),
+}
+
+/// Route arguments using the declaration, retaining evaluation order separately
+/// from the formal slot order. Nominal defaults must wait for evaluated inputs.
+fn elaborate_type_app_in_comptime(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     decl: DeclId,
-    nf_sig: &crate::sigs::NfHeadSig,
+    head: TypeApplication<'_>,
     args: &[OwnedArg],
     span: SourceSpan,
 ) -> ElabResult<ExprId> {
@@ -32138,8 +32124,13 @@ fn elaborate_nf_head_app_in_comptime(
         .meta(decl)
         .map(|m| elab.pool().sym_str(m.name).to_string())
         .unwrap_or_else(|| format!("decl#{}", decl.0));
-    let tparams = &nf_sig.params;
-    let collector_idx = nf_sig.collector_index;
+    let (tparams, collector_idx, kind) = match head {
+        TypeApplication::Nominal(params) => (params, None, "nominal"),
+        TypeApplication::NormalForm(sig) => {
+            (sig.params.as_slice(), sig.collector_index, "normal-form")
+        }
+    };
+    let nominal = matches!(head, TypeApplication::Nominal(_));
 
     let mut slots: SmallVec<[Option<(ExprId, TypeRef, usize)>; 8]> =
         smallvec::smallvec![None; tparams.len()];
@@ -32150,6 +32141,7 @@ fn elaborate_nf_head_app_in_comptime(
     let mut collector_collecting = false;
     let mut pos_cursor = 0usize;
     let mut next_order = 0usize;
+    let mut empty_spreads = Vec::new();
     let scope = current_type_scope(elab);
 
     let next_fixed_slot = |cursor: &mut usize,
@@ -32197,6 +32189,54 @@ fn elaborate_nf_head_app_in_comptime(
         }
     };
 
+    let fixed_input = |elab: &mut UnitElab<'_, '_, '_>,
+                       idx: usize,
+                       ae: OwnedExprId,
+                       bound: &mut [TermId]|
+     -> ElabResult<(ExprId, TypeRef)> {
+        let dom = subst_dom(elab, idx, bound);
+        let arg_span = file.expr(ae).span;
+        if nominal && tparams[idx].sort == Sort::Runtime {
+            // A forwarded quote is a VM input, not the lexical binder in this
+            // body's type scope. A static address quotes an origin without
+            // constructing a comptime pointer.
+            let (ir, ty) = if matches!(file.expr(ae).kind, OwnedExprKind::Ref(_)) {
+                let identity = eval_type_expr(exec, elab.pt, file, ae, &scope)?;
+                if elab.pool().sort(identity) != Sort::Runtime {
+                    let diag = elab.emit_error(
+                        arg_span,
+                        Some(2202),
+                        "expected a runtime dependency identity",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                let ty = TypeRef::from_closed(dom);
+                let ir = elab.body.emit_comptime_value(
+                    TypeRef::from_closed(identity),
+                    ty,
+                    UnitElab::to_range(arg_span),
+                );
+                (ir, ty)
+            } else {
+                elaborate_expr(exec, elab, file, ae, None)?
+            };
+            bound[idx] = extract_const_term_for_stage(elab, ir).unwrap_or(TermId::ANY_TYPE);
+            return Ok((ir, ty));
+        }
+        let (ir, actual) = elaborate_expr(exec, elab, file, ae, make_hint(elab, dom))?;
+        check_nf_arg_against_domain(elab, actual.core, dom, arg_span)?;
+        bound[idx] = extract_const_term_for_stage(elab, ir)
+            .or_else(|| {
+                if nominal {
+                    None
+                } else {
+                    eval_type_expr(exec, elab.pt, file, ae, &scope).ok()
+                }
+            })
+            .unwrap_or(TermId::ANY_TYPE);
+        Ok((ir, actual))
+    };
+
     for a in args {
         match a {
             OwnedArg::Named(name, ae) => {
@@ -32210,7 +32250,7 @@ fn elaborate_nf_head_app_in_comptime(
                         arg_span,
                         Some(2266),
                         format!(
-                            "unknown named parameter `.{name}` in normal-form application `{head_name}`"
+                            "unknown named parameter `.{name}` in {kind} application `{head_name}`"
                         ),
                     );
                     return Err(ElabError::Failed(diag));
@@ -32221,7 +32261,7 @@ fn elaborate_nf_head_app_in_comptime(
                             arg_span,
                             Some(2266),
                             format!(
-                                "duplicate argument for parameter `.{name}` in normal-form application `{head_name}`"
+                                "duplicate argument for parameter `.{name}` in {kind} application `{head_name}`"
                             ),
                         );
                         return Err(ElabError::Failed(diag));
@@ -32252,19 +32292,12 @@ fn elaborate_nf_head_app_in_comptime(
                             arg_span,
                             Some(2266),
                             format!(
-                                "duplicate argument for parameter `.{name}` in normal-form application `{head_name}`"
+                                "duplicate argument for parameter `.{name}` in {kind} application `{head_name}`"
                             ),
                         );
                         return Err(ElabError::Failed(diag));
                     }
-                    let dom = subst_dom(elab, idx, &bound_vals);
-                    let hint = make_hint(elab, dom);
-                    let (ir_a, actual_ty) = elaborate_expr(exec, elab, file, *ae, hint)?;
-                    check_nf_arg_against_domain(elab, actual_ty.core, dom, arg_span)?;
-                    let val_term = extract_const_term_for_stage(elab, ir_a)
-                        .or_else(|| eval_type_expr(exec, elab.pt, file, *ae, &scope).ok())
-                        .unwrap_or(TermId::ANY_TYPE);
-                    bound_vals[idx] = val_term;
+                    let (ir_a, actual_ty) = fixed_input(elab, idx, *ae, &mut bound_vals)?;
                     slots[idx] = Some((ir_a, actual_ty, next_order));
                     next_order += 1;
                 }
@@ -32273,14 +32306,7 @@ fn elaborate_nf_head_app_in_comptime(
                 let arg_span = file.expr(*ae).span;
                 if let Some(idx) = next_fixed_slot(&mut pos_cursor, &slots, tparams, collector_idx)
                 {
-                    let dom = subst_dom(elab, idx, &bound_vals);
-                    let hint = make_hint(elab, dom);
-                    let (ir_a, actual_ty) = elaborate_expr(exec, elab, file, *ae, hint)?;
-                    check_nf_arg_against_domain(elab, actual_ty.core, dom, arg_span)?;
-                    let val_term = extract_const_term_for_stage(elab, ir_a)
-                        .or_else(|| eval_type_expr(exec, elab.pt, file, *ae, &scope).ok())
-                        .unwrap_or(TermId::ANY_TYPE);
-                    bound_vals[idx] = val_term;
+                    let (ir_a, actual_ty) = fixed_input(elab, idx, *ae, &mut bound_vals)?;
                     slots[idx] = Some((ir_a, actual_ty, next_order));
                     next_order += 1;
                 } else if let Some(ci) = collector_idx {
@@ -32318,7 +32344,7 @@ fn elaborate_nf_head_app_in_comptime(
                         arg_span,
                         Some(2267),
                         format!(
-                            "too many positional arguments in normal-form application `{head_name}`: expected {fixed_count}"
+                            "too many positional arguments in {kind} application `{head_name}`: expected {fixed_count}"
                         ),
                     );
                     return Err(ElabError::Failed(diag));
@@ -32329,15 +32355,14 @@ fn elaborate_nf_head_app_in_comptime(
                 let mut probe = pos_cursor;
                 let has_unfilled_fixed =
                     next_fixed_slot(&mut probe, &slots, tparams, collector_idx).is_some();
-                if has_unfilled_fixed {
+                if has_unfilled_fixed || nominal {
                     if let OwnedExprKind::Tuple(tuple_elems) = &file.expr(*ae).kind {
                         for &te in tuple_elems {
-                            let te_span = file.expr(te).span;
                             let Some(idx) =
                                 next_fixed_slot(&mut pos_cursor, &slots, tparams, collector_idx)
                             else {
                                 let diag = elab.emit_error(
-                                    te_span,
+                                    file.expr(te).span,
                                     Some(2267),
                                     format!(
                                         "tuple spread exceeds fixed prefix parameters of `{head_name}`"
@@ -32345,14 +32370,7 @@ fn elaborate_nf_head_app_in_comptime(
                                 );
                                 return Err(ElabError::Failed(diag));
                             };
-                            let dom = subst_dom(elab, idx, &bound_vals);
-                            let hint = make_hint(elab, dom);
-                            let (ir_a, actual_ty) = elaborate_expr(exec, elab, file, te, hint)?;
-                            check_nf_arg_against_domain(elab, actual_ty.core, dom, te_span)?;
-                            let val_term = extract_const_term_for_stage(elab, ir_a)
-                                .or_else(|| eval_type_expr(exec, elab.pt, file, te, &scope).ok())
-                                .unwrap_or(TermId::ANY_TYPE);
-                            bound_vals[idx] = val_term;
+                            let (ir_a, actual_ty) = fixed_input(elab, idx, te, &mut bound_vals)?;
                             slots[idx] = Some((ir_a, actual_ty, next_order));
                             next_order += 1;
                         }
@@ -32392,6 +32410,10 @@ fn elaborate_nf_head_app_in_comptime(
                             TypeRef::from_closed(TermId::VOID),
                             tup_range,
                         );
+                        if nominal && tup_elems.is_empty() {
+                            empty_spreads.push((next_order, tup_let));
+                            next_order += 1;
+                        }
                         for (ti, &et) in tup_elems.iter().enumerate() {
                             let Some(idx) =
                                 next_fixed_slot(&mut pos_cursor, &slots, tparams, collector_idx)
@@ -32454,14 +32476,101 @@ fn elaborate_nf_head_app_in_comptime(
                     let diag = elab.emit_error(
                         arg_span,
                         Some(2267),
-                        format!(
-                            "unexpected spread argument in normal-form application `{head_name}`"
-                        ),
+                        format!("unexpected spread argument in {kind} application `{head_name}`"),
                     );
                     return Err(ElabError::Failed(diag));
                 }
             }
         }
+    }
+
+    if nominal {
+        let mut ordered = SmallVec::<[(usize, Option<u32>, ExprId, TypeRef); 8]>::new();
+        for (i, pd) in tparams.iter().enumerate() {
+            if let Some((expr, ty, order)) = slots[i] {
+                ordered.push((order, Some(i as u32), expr, ty));
+            } else if pd.default_val == TermId::ANY_TYPE {
+                let name = pd
+                    .name
+                    .get()
+                    .map(|s| elab.pool().sym_str(s).to_string())
+                    .unwrap_or_else(|| format!("#{i}"));
+                let diag = elab.emit_error(
+                    span,
+                    Some(2267),
+                    format!(
+                        "missing required argument `{name}` in nominal application `{head_name}`"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+        // A fully known application is checkable in its definition, including
+        // nested nominal inputs. Leave computed defaults and effectful inputs
+        // in the invocation path so no argument is executed speculatively.
+        if empty_spreads.is_empty()
+            && !elab.undo.in_speculative_probe()
+            && tparams.iter().enumerate().all(|(i, p)| {
+                if let Some((ir, _, _)) = slots[i] {
+                    matches!(
+                        elab.body.expr_view(ir),
+                        body_ir::ExprView::TypeValue(_) | body_ir::ExprView::ComptimeValue(_)
+                    ) && is_closed_concrete_term(elab.pool(), bound_vals[i])
+                } else {
+                    is_closed_concrete_term(elab.pool(), p.default_val)
+                }
+            })
+        {
+            let known: SmallVec<[_; 8]> = ordered
+                .iter()
+                .filter_map(|&(_, slot, _, ty)| {
+                    let slot = slot?;
+                    Some(fcu::NominalInput {
+                        slot,
+                        value: bound_vals[slot as usize],
+                        domain: ty.core,
+                    })
+                })
+                .collect();
+            let ty = crate::sigs::form_nominal_type(exec, elab.pt, decl, &known)
+                .map_err(|msg| ElabError::Failed(elab.emit_error(span, Some(2225), msg)))?;
+            return Ok(elab
+                .body
+                .emit_type_value(TypeRef::from_closed(ty), ty_ty, range));
+        }
+        ordered.extend(
+            empty_spreads
+                .into_iter()
+                .map(|(ord, expr)| (ord, None, expr, TypeRef::from_closed(TermId::VOID))),
+        );
+        ordered.sort_by_key(|item| item.0);
+        let mut prep = SmallVec::<[ExprId; 8]>::new();
+        let mut order = SmallVec::<[u32; 8]>::new();
+        let mut inputs = SmallVec::<[body_ir::NormalFormArgumentInput; 8]>::new();
+        for (_, slot, expr, ty) in ordered {
+            let Some(slot) = slot else {
+                prep.push(expr);
+                continue;
+            };
+            let loc = elab.alloc_local(
+                ty,
+                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                u32::MAX,
+                OptSymId::NONE,
+            );
+            prep.push(
+                elab.body
+                    .emit_let(loc, expr, TypeRef::from_closed(TermId::VOID), range),
+            );
+            order.push(slot);
+            inputs.push(body_ir::NormalFormArgumentInput::Value(
+                elab.body.emit_local(loc, ty, range),
+            ));
+        }
+        let e = elab
+            .body
+            .emit_nominal_type(decl, &[], None, Some(&order), &inputs, ty_ty, range);
+        return Ok(wrap_call_prep_if_needed(elab, &prep, e, ty_ty, range));
     }
 
     // Detect if named arguments reordered evaluation relative to declaration order.
@@ -32573,7 +32682,7 @@ fn elaborate_nf_head_app_in_comptime(
                 span,
                 Some(2267),
                 format!(
-                    "missing required argument for parameter `{pname}` in normal-form application `{head_name}`"
+                    "missing required argument for parameter `{pname}` in {kind} application `{head_name}`"
                 ),
             );
             return Err(ElabError::Failed(diag));

@@ -3621,6 +3621,8 @@ pub enum ExprView<'a> {
         declaration: DeclId,
         preparations: NfPrepsSlice<'a>,
         bindings: Option<LocalSlice<'a>>,
+        /// Formal slot of each explicit input in evaluation order. Omitted
+        /// slots receive their declaration defaults after the last input.
         order: Option<&'a [u32]>,
         arguments: NfArgsSlice<'a>,
     },

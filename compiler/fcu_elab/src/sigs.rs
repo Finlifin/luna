@@ -4477,6 +4477,227 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     }
 }
 
+/// `Type.vars.Any` can survive signature substitution as a nested field
+/// projection. Only the projection rooted at Type denotes this domain.
+pub(crate) fn is_any_domain(pool: &semantic_pool::SemanticPool, term: TermId) -> bool {
+    fn base(pool: &semantic_pool::SemanticPool, term: TermId, name: &str) -> Option<TermId> {
+        let TermData::FieldType { subject, field } = pool.view(term) else {
+            return None;
+        };
+        let TermData::ValSymbol(sym) = pool.view(field) else {
+            return None;
+        };
+        (pool.sym_str(sym) == name).then_some(subject)
+    }
+    term == TermId::ANY_TYPE
+        || base(pool, term, "Any").and_then(|t| base(pool, t, "vars")) == Some(TermId::TYPE)
+}
+
+/// Finish a nominal application only after the VM has evaluated every explicit
+/// input. A declaration default is scoped over earlier formal slots, never the
+/// enclosing function's binder or the order of argument evaluation.
+pub(crate) fn form_nominal_type(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    inputs: &[fcu::NominalInput],
+) -> Result<TermId, String> {
+    use fcu::UnitExecutor;
+    let sig = *pt
+        .ensure_decl_sig(decl, exec)
+        .map_err(|_| "cannot load nominal signature")?;
+    let pool = &pt.fcu.pool;
+    let params = fcu_tyres::decode_param_decls(pool, sig.type_params);
+    let mut slots = smallvec::SmallVec::<[Option<fcu::NominalInput>; 8]>::new();
+    slots.resize(params.len(), None);
+    for &input in inputs {
+        let slot = slots
+            .get_mut(input.slot as usize)
+            .ok_or("too many nominal arguments")?;
+        if slot.replace(input).is_some() {
+            return Err("duplicate nominal argument".into());
+        }
+    }
+    let mut args = SmallVec::<[TermId; 8]>::with_capacity(params.len());
+    for (param, supplied) in params.iter().zip(slots) {
+        let name = param.name.get().map(|s| pool.sym_str(s)).unwrap_or("_");
+        let domain = semantic_pool::subst_term(pool, pt.tid, param.domain, 0, &args);
+        let domain = exec.normalize_term(pt, domain);
+        let value = if let Some(input) = supplied {
+            if param.sort != Sort::Runtime
+                && !is_any_domain(pool, domain)
+                && input.domain != domain
+                && input.domain != TermId::ANY_TYPE
+            {
+                let expected = crate::type_display::format_term(pt.fcu, domain);
+                let actual = crate::type_display::format_term(pt.fcu, input.domain);
+                return Err(format!(
+                    "argument `{name}` expects `{expected}`, found `{actual}`"
+                ));
+            }
+            input.value
+        } else {
+            if param.default_val == TermId::ANY_TYPE {
+                return Err(format!("missing required nominal argument `{name}`"));
+            }
+            let default = semantic_pool::subst_term(pool, pt.tid, param.default_val, 0, &args);
+            let normalized = exec.normalize_term(pt, default);
+            if matches!(pool.view(normalized), TermData::ComptimeCall { .. }) {
+                return Err(format!("cannot evaluate default for `{name}`"));
+            }
+            normalized
+        };
+        if pool.sort(value) != param.sort {
+            return Err(format!("invalid argument for nominal parameter `{name}`"));
+        }
+        if param.sort == Sort::Runtime {
+            if let TermData::RuntimeGlobal(gid) = pool.view(value)
+                && let TermData::Lift(expected) = pool.view(domain)
+                && !is_any_domain(pool, expected)
+            {
+                let actual = match pt.fcu.runtime_origins.origin(gid) {
+                    Some(fcu::GlobalRuntimeOrigin::ConstAddr { ty, .. }) => ty,
+                    Some(fcu::GlobalRuntimeOrigin::StaticAddr(d)) => {
+                        let ty = pt
+                            .ensure_decl_sig(d, exec)
+                            .map_err(|_| "cannot load static type")?
+                            .sig;
+                        pool.intern_term(pt.tid, &TermKey::Pointer(ty))
+                    }
+                    Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {
+                        let d = pt
+                            .fcu
+                            .protocols
+                            .default_allocator_decl
+                            .ok_or("missing default allocator binding")?;
+                        let ty = resolve_decl_as_type(exec, pt, d, &[])
+                            .map_err(|_| "cannot resolve default allocator type")?;
+                        pool.intern_term(pt.tid, &TermKey::Pointer(ty))
+                    }
+                    None => return Err(format!("unknown runtime origin for `{name}`")),
+                };
+                if actual != expected {
+                    let expected = crate::type_display::format_term(pt.fcu, expected);
+                    let actual = crate::type_display::format_term(pt.fcu, actual);
+                    return Err(format!(
+                        "quoted argument `{name}` expects `{expected}`, found `{actual}`"
+                    ));
+                }
+            }
+        } else {
+            let file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+            validate_term_matches_domain(
+                pt,
+                file,
+                SourceSpan::DUMMY,
+                pt.active_unit,
+                value,
+                domain,
+            )
+            .map_err(|_| format!("argument outside the domain of `{name}`"))?;
+        }
+        args.push(value);
+    }
+    if !sig.capabilities.is_empty() {
+        check_nominal_formation(exec, pt, sig.capabilities, &args)?;
+    }
+    Ok(pool.intern_term(pt.tid, &TermKey::Nominal { decl, args: &args }))
+}
+
+fn check_nominal_formation(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    capabilities: ExtraSlice,
+    args: &[TermId],
+) -> Result<(), String> {
+    use fcu_tyres::{CapabilityEnv, CapabilityOutcome, ImplQueryContext, QueryPhase};
+    let local = fcu_tyres::LocalImplOverlay::new();
+    let named = fcu_tyres::MountedNamedImpls::new();
+    let qctx = ImplQueryContext::new(&local, &named);
+    let env = CapabilityEnv::new();
+    let inputs: SmallVec<[_; 8]> = args
+        .iter()
+        .copied()
+        .map(fcu::TypeRef::from_closed)
+        .collect();
+    let stack = fcu_ptc::LocalPtcStack::new();
+    let mut world = fcu_ptc::FcuPtcWorld::new(pt.fcu);
+    let mut oracle = fcu_tyres::FcuPtcAdapter::new(&stack, &mut world, pt.tid);
+    let mut budget = fcu_tyres::Budget::default();
+    for clause in fcu_tyres::decode_clauses(&pt.fcu.pool, capabilities) {
+        if let ClauseItem::ComptimePred { expr, expected } = clause {
+            let expr = semantic_pool::subst_term(&pt.fcu.pool, pt.tid, expr, 0, args);
+            let result = fcu::UnitExecutor::normalize_term(exec, pt, expr);
+            if !matches!(pt.fcu.pool.view(result), TermData::ValBool(b) if b == expected) {
+                return Err("nominal formation predicate not satisfied".into());
+            }
+            continue;
+        }
+        // Match the existing concrete negative-bound check. Never treat a
+        // blocked or exhausted lookup as evidence of absence.
+        let positive;
+        let (goal, negated) = match &clause {
+            ClauseItem::NotTraitBound {
+                subject,
+                trait_id,
+                trait_args,
+            } => {
+                positive = ClauseItem::TraitBound {
+                    subject: *subject,
+                    trait_id: *trait_id,
+                    trait_args: trait_args.clone(),
+                };
+                (&positive, true)
+            }
+            other => (other, false),
+        };
+        let mut phase = QueryPhase::Runtime;
+        let description = if let ClauseItem::TraitBound {
+            trait_id, subject, ..
+        } = goal
+        {
+            if fcu_tyres::is_pure_comptime_trait(pt, *trait_id)
+                || fcu_tyres::is_two_phase_protocol_trait(pt, *trait_id)
+            {
+                phase = QueryPhase::Comptime;
+            }
+            let name = pt
+                .fcu
+                .decls
+                .meta(*trait_id)
+                .map(|m| pt.fcu.pool.sym_str(m.name))
+                .unwrap_or("_");
+            let subject = semantic_pool::subst_term(&pt.fcu.pool, pt.tid, *subject, 0, args);
+            let ty = crate::type_display::format_term(pt.fcu, subject);
+            format!("trait bound `{ty} :- {name}`")
+        } else {
+            "nominal formation constraint".into()
+        };
+        let result = fcu_tyres::discharge_clauses(
+            pt,
+            Some(exec),
+            &qctx,
+            &env,
+            std::slice::from_ref(goal),
+            &inputs,
+            phase,
+            &mut Vec::new(),
+            &mut oracle,
+            &mut budget,
+        );
+        match result {
+            Ok(_) if !negated => {}
+            Err(CapabilityOutcome::Unsatisfied) if negated => {}
+            Err(CapabilityOutcome::Unsatisfied) => {
+                return Err(format!("{description} not satisfied"));
+            }
+            Ok(_) => return Err(format!("negated {description} violated")),
+            Err(_) => return Err(format!("could not establish {description}")),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn term_contains_any_marker(
     pool: &semantic_pool::SemanticPool,
     t: TermId,

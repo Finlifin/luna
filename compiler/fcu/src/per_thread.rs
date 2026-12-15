@@ -20,6 +20,15 @@ use crate::summary::FnVerificationSummary;
 use crate::unit::{AnalUnit, ElabError, ElabResult, VerifyKey};
 use crate::wait_graph::{WaitDecision, WaitEdge, canonicalize_intra_thread_cycle};
 
+/// An evaluated argument of a nominal type constructor. The slot is assigned
+/// during elaboration, before values are available to instantiate the signature.
+#[derive(Clone, Copy, Debug)]
+pub struct NominalInput {
+    pub slot: u32,
+    pub value: TermId,
+    pub domain: TermId,
+}
+
 /// Provider trait implemented by downstream compilation stages (`elaboration`, `program_verification`,
 /// `comptime_vm`, tests) to compute an `AnalUnit` when claimed by single-flight execution.
 ///
@@ -35,6 +44,17 @@ pub trait UnitExecutor: Sync {
         _type_args: &[crate::TermId],
     ) -> ElabResult<Option<std::sync::Arc<body_ir::BodyIr>>> {
         Ok(None)
+    }
+
+    /// Complete omitted arguments and check formation after invocation has
+    /// supplied the actual inputs. Only an elaborator can discharge the bounds.
+    fn form_nominal_type(
+        &self,
+        _pt: &mut PerThread<'_>,
+        _decl: DeclId,
+        _inputs: &[NominalInput],
+    ) -> Result<TermId, String> {
+        Err("nominal type formation requires an elaborator".into())
     }
 
     /// Normalize a semantic term (e.g. deferred `FieldType` projections, associated comptime

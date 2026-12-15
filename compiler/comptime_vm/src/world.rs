@@ -93,6 +93,17 @@ pub trait ComptimeHost {
 
     fn ensure_decl_sig(&mut self, decl: DeclId) -> VmResult<DeclSigData>;
 
+    fn form_nominal_type(
+        &mut self,
+        _decl: DeclId,
+        _inputs: &[fcu::NominalInput],
+    ) -> VmResult<TermId> {
+        Err(VmError::TypeMismatch {
+            expected: "nominal type",
+            detail: "this host cannot check nominal formation".into(),
+        })
+    }
+
     fn ensure_decl_attrs(&mut self, decl: DeclId) -> VmResult<DeclAttrBits>;
 
     fn ensure_comptime_body(&mut self, decl: DeclId) -> VmResult<Arc<BodyIr>>;
@@ -582,6 +593,20 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
     fn ensure_decl_sig(&mut self, decl: DeclId) -> VmResult<DeclSigData> {
         self.tap_dep(Dependee::DeclSig(decl));
         Ok(*self.pt.ensure_decl_sig(decl, self.exec)?)
+    }
+
+    fn form_nominal_type(
+        &mut self,
+        decl: DeclId,
+        inputs: &[fcu::NominalInput],
+    ) -> VmResult<TermId> {
+        self.tap_dep(Dependee::DeclSig(decl));
+        self.exec
+            .form_nominal_type(self.pt, decl, inputs)
+            .map_err(|detail| VmError::TypeMismatch {
+                expected: "valid nominal application",
+                detail,
+            })
     }
 
     fn ensure_decl_attrs(&mut self, decl: DeclId) -> VmResult<DeclAttrBits> {

@@ -168,6 +168,13 @@ pub fn elaborate_nominal_header(
                     return Err(ElabError::Failed(diag));
                 }
                 let ty = eval_type_expr(exec, pt, &file, f.ty, &scope)?;
+                crate::sigs::validate_is_type_term(
+                    pt,
+                    file.file_id,
+                    file.expr(f.ty).span,
+                    pt.active_unit,
+                    ty,
+                )?;
                 if is_comptime_only_term(&pt.fcu.pool, ty) {
                     has_comptime_only_field = true;
                 }
@@ -236,6 +243,13 @@ pub fn elaborate_nominal_header(
                     return Err(ElabError::Failed(diag));
                 }
                 let ty = eval_type_expr(exec, pt, &file, f.ty, &scope)?;
+                crate::sigs::validate_is_type_term(
+                    pt,
+                    file.file_id,
+                    file.expr(f.ty).span,
+                    pt.active_unit,
+                    ty,
+                )?;
                 if is_comptime_only_term(&pt.fcu.pool, ty) {
                     has_comptime_only_field = true;
                 }

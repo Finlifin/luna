@@ -368,6 +368,15 @@ impl UnitExecutor for FcuElabExecutor {
         self.elaborate_specialized_fn_body(pt, decl, type_args, false)
     }
 
+    fn form_nominal_type(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        inputs: &[fcu::NominalInput],
+    ) -> Result<TermId, String> {
+        crate::sigs::form_nominal_type(self, pt, decl, inputs)
+    }
+
     fn normalize_term(&self, pt: &mut PerThread<'_>, term: TermId) -> TermId {
         let ne = crate::sigs::normalize_assoc_field_type(self, pt, term);
         crate::sigs::normalize_deferred_error_result(self, pt, ne)

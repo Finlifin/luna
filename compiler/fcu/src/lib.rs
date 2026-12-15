@@ -55,7 +55,7 @@ pub use handles::{
     BodyIrHandle, BucketId, CguId, DiagId, FnSummaryId, MAX_THREADS, SourceSpan, StableDefHash128,
     ThreadId, TypeHeadKey, TypeHeadKind, UnitSlotIdx,
 };
-pub use per_thread::{PerThread, UnitExecutor};
+pub use per_thread::{NominalInput, PerThread, UnitExecutor};
 pub use scheduler::{
     ChaseLevDeque, MAX_STEAL_NESTING, StealOutcome, WeightedUnit, WorkStealingPool,
 };

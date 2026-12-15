@@ -2932,6 +2932,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 declaration,
                 preparations,
                 arguments,
+                order,
                 ..
             } => {
                 for prep in preparations.iter() {
@@ -2940,17 +2941,36 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         flow => return Ok(flow),
                     }
                 }
-                let mut args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(arguments.len());
-                for a in arguments.iter() {
-                    args.push(self.eval_nf_arg(body, a)?);
+                if order.is_some_and(|o| o.len() != arguments.len()) {
+                    return Err(VmError::InvalidControlFlow(
+                        "invalid nominal input schedule",
+                    ));
                 }
-                Ok(EvalFlow::Value(VmVal::term(self.pool().intern_term(
-                    tid,
-                    &TermKey::Nominal {
-                        decl: declaration,
-                        args: &args,
-                    },
-                ))))
+                let mut inputs = SmallVec::<[fcu::NominalInput; 4]>::with_capacity(arguments.len());
+                for (idx, arg) in arguments.iter().enumerate() {
+                    let (value, domain) = match arg {
+                        NfArgView::Value(e) => {
+                            let v = match self.eval_expr_tier0(body, e)? {
+                                EvalFlow::Value(v) => v,
+                                flow => return Ok(flow),
+                            };
+                            let domain = self.resolve_active_type_term(body.ty(e).core);
+                            (
+                                self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                                domain,
+                            )
+                        }
+                        _ => (self.eval_nf_arg(body, arg)?, TermId::ANY_TYPE),
+                    };
+                    let slot = order.map_or(idx as u32, |o| o[idx]);
+                    inputs.push(fcu::NominalInput {
+                        slot,
+                        value,
+                        domain,
+                    });
+                }
+                let ty = self.host.form_nominal_type(declaration, &inputs)?;
+                Ok(EvalFlow::Value(VmVal::term(ty)))
             }
             ExprView::WithTypeInputs {
                 preparations,
