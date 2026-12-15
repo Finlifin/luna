@@ -2594,7 +2594,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             active_dp_drop_frames: Vec::new(),
             capturing_resume: None,
             direct_resume: None,
-            active_wild_drops: FxHashMap::default(),
+            active_wild_drops: PatternDropState::default(),
             osdc_frame: None,
             deferred_osdc_live_locals: None,
             pending_osdc_thunks: Vec::new(),
@@ -2787,7 +2787,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
-                    active_wild_drops: FxHashMap::default(),
+                    active_wild_drops: PatternDropState::default(),
                     osdc_frame: None,
                     deferred_osdc_live_locals: None,
                     pending_osdc_thunks: Vec::new(),
@@ -3004,7 +3004,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self_aborted_slot: aborted_slot,
                         restore_ev: ev_restore,
                     }),
-                    active_wild_drops: FxHashMap::default(),
+                    active_wild_drops: PatternDropState::default(),
                     osdc_frame: None,
                     deferred_osdc_live_locals: None,
                     pending_osdc_thunks: Vec::new(),
@@ -3293,7 +3293,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
-                    active_wild_drops: FxHashMap::default(),
+                    active_wild_drops: PatternDropState::default(),
                     osdc_frame: None,
                     deferred_osdc_live_locals: None,
                     pending_osdc_thunks: Vec::new(),
@@ -3505,7 +3505,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_dp_drop_frames: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
-                    active_wild_drops: FxHashMap::default(),
+                    active_wild_drops: PatternDropState::default(),
                     osdc_frame: None,
                     deferred_osdc_live_locals: None,
                     pending_osdc_thunks: Vec::new(),
@@ -5503,6 +5503,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             let f_ty = self.lower_type(ft);
                             let val_slot = self.sink.build_alloca(f_ty, "wild_drop_val");
                             ctx.active_wild_drops
+                                .slots
                                 .insert(wpat, (flag_slot, val_slot, glue_idx));
                             wild_list.push((flag_slot, val_slot, glue_idx, env_atoms));
                         }
@@ -6215,6 +6216,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                     let f_ty = self.lower_type(ft);
                                     let val_slot = self.sink.build_alloca(f_ty, "wild_drop_val");
                                     ctx.active_wild_drops
+                                        .slots
                                         .insert(wpat, (flag_slot, val_slot, glue_idx));
                                     arm_wild_list.push((flag_slot, val_slot, glue_idx, env_atoms));
                                 }
@@ -10755,12 +10757,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             PatView::Wild => {
                 if !by_ptr
                     && !matches!(self.fcu.pool.view(scrut_ty_term), TermData::Pointer(_))
-                    && let Some(&(flag_slot, val_slot, _)) = ctx.active_wild_drops.get(&pat)
+                    && let Some(&(flag_slot, val_slot, _)) = ctx.active_wild_drops.slots.get(&pat)
                 {
                     let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
                     let one_i8 = self.sink.const_int(i8_ty, 1, false);
                     self.sink.build_store(scrut_val, val_slot);
                     self.sink.build_store(one_i8, flag_slot);
+                    ctx.active_wild_drops.writes.push(flag_slot);
                 }
                 Ok(())
             }
@@ -11168,7 +11171,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         ctx.current_bb = ok_bb;
                         if inner.is_some()
                             && (!matches!(ctx.unit.patterns.view(inner), PatView::Wild)
-                                || ctx.active_wild_drops.contains_key(&inner))
+                                || ctx.active_wild_drops.slots.contains_key(&inner))
                         {
                             let inner_err_union_term = match ctx.unit.patterns.view(inner) {
                                 PatView::Binding { local, .. } if canon_errs.len() > 1 => {
@@ -11666,6 +11669,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let ok_lbl = self.fresh_label("or_ok");
                 let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
                 for (ai, alt) in alt_vec.iter().enumerate() {
+                    let checkpoint = ctx.active_wild_drops.writes.len();
                     let next_bb = if ai + 1 < alt_vec.len() {
                         let lbl = self.fresh_label("or_next");
                         self.sink.append_block(ctx.func, &lbl)
@@ -11689,6 +11693,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.position_at_end(next_bb);
                         ctx.current_bb = next_bb;
                         ctx.terminated = false;
+                        // These slots were initialized before matching. A failed
+                        // alternative never owned their values. Keep the log for
+                        // outer alternatives that may themselves backtrack.
+                        let written = &ctx.active_wild_drops.writes[checkpoint..];
+                        if alt_failed && !written.is_empty() {
+                            let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+                            let zero = self.sink.const_int(i8_ty, 0, false);
+                            for &flag in written {
+                                self.sink.build_store(zero, flag);
+                            }
+                        }
                     } else if alt_failed {
                         *used_fail = true;
                     }
@@ -15098,6 +15113,15 @@ fn inst_contains_nonlocal_exit(unit: &IirUnit, root: IirId, enclosing_loops: &[L
     false
 }
 
+/// Wildcard slots belong to one match arm or let pattern. Record the
+/// stores emitted in pattern order so each alternative can cancel its own
+/// tentative drops without clearing an enclosing pattern's earlier ones.
+#[derive(Default)]
+struct PatternDropState {
+    slots: FxHashMap<PatId, (LlvmValId, LlvmValId, u32)>,
+    writes: smallvec::SmallVec<[LlvmValId; 4]>,
+}
+
 struct PendingClosure {
     symbol: String,
     param_tys: Vec<LlvmTypeId>,
@@ -15416,7 +15440,7 @@ struct FnEmitCtx<'a> {
     active_dp_drop_frames: Vec<ActiveDpDropFrame>,
     capturing_resume: Option<CapturingResumeCtx>,
     direct_resume: Option<DirectResumeCtx>,
-    active_wild_drops: FxHashMap<PatId, (LlvmValId, LlvmValId, u32)>,
+    active_wild_drops: PatternDropState,
     /// OSDCU intrusive `DropNode` + compact `DropFrame` (present ONLY when this function has
     /// at least one `Drop` spanning a potential unwind/suspend point).
     osdc_frame: Option<OsdcFrameCtx>,
