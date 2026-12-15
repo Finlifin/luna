@@ -8689,6 +8689,12 @@ fn elaborate_error_handle_expr(
 
         // Error path: optional `before` catch -> ordinary `arms` -> optional `after` catch.
         let mut err_stmts: SmallVec<[ExprId; 4]> = SmallVec::new();
+        // Keep the real arms in source order, excluding synthesized
+        // fallthrough and propagation. Only the final stage supplies a
+        // value. Earlier stages discharge an error only by exiting.
+        let mut checked = SmallVec::<[MatchArmRef; 8]>::new();
+        let sources: SmallVec<[&OwnedPatternArm; 8]> =
+            before.into_iter().chain(arms).chain(after).collect();
         if let Some(pre) = before {
             elab.uninit_locals = uninit_before_err_arms.clone();
             elab.locals.push_scope();
@@ -8715,6 +8721,12 @@ fn elaborate_error_handle_expr(
                     let u = elab.body.emit_unit(void_ty, range);
                     elab.body.emit_block(&[pre_body_e], u, void_ty, range)
                 };
+            let pre_arm = MatchArmRef {
+                pattern: pre_pat.pat_id,
+                guard: pre_guard,
+                body: pre_arm_body,
+            };
+            checked.push(pre_arm);
             let skip_pat = elab.body.pat_wild(range);
             let skip_body = elab.body.emit_unit(void_ty, range);
             let pre_scrut = elab.body.emit_local(scrut_loc, scrut_ty, range);
@@ -8722,11 +8734,7 @@ fn elaborate_error_handle_expr(
                 pre_scrut,
                 body_ir::MatchPlanIdx::NONE,
                 &[
-                    MatchArmRef {
-                        pattern: pre_pat.pat_id,
-                        guard: pre_guard,
-                        body: pre_arm_body,
-                    },
+                    pre_arm,
                     MatchArmRef {
                         pattern: skip_pat,
                         guard: ExprId::NONE,
@@ -8783,6 +8791,7 @@ fn elaborate_error_handle_expr(
                         body: arm_body,
                     });
                 }
+                checked.extend_from_slice(&mid_arms);
                 let fallthrough_pat = elab.body.pat_wild(range);
                 let fallthrough_body = elab.body.emit_unit(void_ty, range);
                 mid_arms.push(MatchArmRef {
@@ -8828,6 +8837,18 @@ fn elaborate_error_handle_expr(
                 guard: post_guard,
                 body: post_body_e,
             });
+            let final_start = checked.len();
+            checked.extend_from_slice(&post_arms);
+            validate_error_handle_arms(
+                exec,
+                elab,
+                file,
+                &scrut_errors,
+                &checked,
+                &sources,
+                final_start,
+                span,
+            )?;
             push_propagate_arms(elab, &mut post_arms);
             let post_scrut = elab.body.emit_local(scrut_loc, scrut_ty, range);
             elab.body.emit_match(
@@ -8876,6 +8897,18 @@ fn elaborate_error_handle_expr(
                     body: body_e,
                 });
             }
+            let final_start = checked.len();
+            checked.extend_from_slice(&ord_arms);
+            validate_error_handle_arms(
+                exec,
+                elab,
+                file,
+                &scrut_errors,
+                &checked,
+                &sources,
+                final_start,
+                span,
+            )?;
             push_propagate_arms(elab, &mut ord_arms);
             let ord_scrut = elab.body.emit_local(scrut_loc, scrut_ty, range);
             elab.body.emit_match(
@@ -9086,7 +9119,17 @@ fn elaborate_error_handle_expr(
         });
     }
 
-    validate_error_handle_arms(exec, elab, file, &scrut_errors, &ir_arms[1..], arms, span)?;
+    let sources: SmallVec<[&OwnedPatternArm; 8]> = arms.iter().collect();
+    validate_error_handle_arms(
+        exec,
+        elab,
+        file,
+        &scrut_errors,
+        &ir_arms[1..],
+        &sources,
+        0,
+        span,
+    )?;
 
     // Partial error handler (`expr! { ... }`): append propagation arms for any error types in
     // `scrut_errors` that belong to the enclosing function's return error row so unhandled errors
@@ -9125,7 +9168,8 @@ fn validate_error_handle_arms(
     file: &OwnedFileHir,
     scrut_errors: &[TermId],
     user_ir_arms: &[MatchArmRef],
-    arms: &[OwnedPatternArm],
+    arms: &[&OwnedPatternArm],
+    final_start: usize,
     span: SourceSpan,
 ) -> ElabResult<()> {
     if elab.undo.in_speculative_probe()
@@ -9433,6 +9477,8 @@ fn validate_error_handle_arms(
                     );
                 }
             }
+            body_ir::PatView::Variant { fields, .. }
+                if !fields.iter().all(|p| is_irrefutable_body_pat(body, p)) => {}
             body_ir::PatView::VariantUnit { declaration, index }
             | body_ir::PatView::Variant {
                 declaration, index, ..
@@ -9451,8 +9497,13 @@ fn validate_error_handle_arms(
                     }
                 }
             }
-            body_ir::PatView::Record { declaration, .. } => {
-                if target_decl == Some(declaration) {
+            body_ir::PatView::Record {
+                declaration,
+                fields,
+            } => {
+                if target_decl == Some(declaration)
+                    && fields.iter().all(|p| is_irrefutable_body_pat(body, p))
+                {
                     *covers_all = true;
                 }
             }
@@ -9486,8 +9537,10 @@ fn validate_error_handle_arms(
         };
         let mut covers_all = false;
         let mut matched_variants = SmallVec::<[u32; 8]>::new();
-        for ir_arm in user_ir_arms {
-            if !ir_arm.guard.is_none() {
+        for (index, ir_arm) in user_ir_arms.iter().enumerate() {
+            if ir_arm.guard.is_some()
+                || (index < final_start && elab.body.expr_ty(ir_arm.body).core != TermId::NEVER)
+            {
                 continue;
             }
             record_pat_coverage(

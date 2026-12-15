@@ -1455,7 +1455,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 expr,
                                 true,
                             );
-                        } else if pattern_consumes_scrutinee(self.body, arm.pattern) {
+                        } else if pattern_consumes_scrutinee(self.body, arm.pattern)
+                            && !pattern_all_bindings_copy(self, arm.pattern)
+                        {
+                            // Extracting only Copy fields observes the aggregate. Its
+                            // owner still supplies subsequent matches and cleanup.
                             pre_consume_scrut = arm_state
                                 .locals
                                 .get(scrut_local.index())
