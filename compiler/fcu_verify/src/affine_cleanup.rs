@@ -1461,11 +1461,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 expr,
                                 true,
                             );
-                        } else if pattern_consumes_scrutinee(self.body, arm.pattern)
-                            && !pattern_all_bindings_copy(self, arm.pattern)
-                        {
-                            // Extracting only Copy fields observes the aggregate. Its
-                            // owner still supplies subsequent matches and cleanup.
+                        } else if pattern_consumes_scrutinee(self, arm.pattern) {
                             pre_consume_scrut = arm_state
                                 .locals
                                 .get(scrut_local.index())
@@ -6080,12 +6076,28 @@ fn pattern_all_bindings_copy(checker: &AffineChecker<'_, '_>, pat: PatId) -> boo
     }
 }
 
-fn pattern_consumes_scrutinee(body: BodyIrRef<'_>, pat: PatId) -> bool {
+fn pattern_consumes_scrutinee(checker: &AffineChecker<'_, '_>, pat: PatId) -> bool {
+    pattern_moves_value(checker, pat, false)
+}
+
+fn pattern_moves_value(checker: &AffineChecker<'_, '_>, pat: PatId, projected: bool) -> bool {
+    let body = checker.body;
     if pat.is_none() || pat.index() >= body.patterns.len() {
         return false;
     }
     match body.pat_view(pat) {
-        PatView::Binding { .. } => true,
+        // A direct payload binding takes delivery of the selected case.
+        // Only field projections leave the aggregate intact when all
+        // extracted fields are Copy, including inside a result pattern.
+        PatView::Binding { local, inner } => {
+            !projected
+                || !checker
+                    .local_is_copy
+                    .get(local.index())
+                    .copied()
+                    .unwrap_or(false)
+                || pattern_moves_value(checker, inner, projected)
+        }
         PatView::Observe { .. } => false,
         PatView::Variant { fields, .. }
         | PatView::Record { fields, .. }
@@ -6094,16 +6106,18 @@ fn pattern_consumes_scrutinee(body: BodyIrRef<'_>, pat: PatId) -> bool {
         | PatView::NominalType { fields, .. }
         | PatView::NormalForm {
             arguments: fields, ..
-        }
-        | PatView::Or(fields) => fields.iter().any(|f| pattern_consumes_scrutinee(body, f)),
+        } => fields.iter().any(|f| pattern_moves_value(checker, f, true)),
         PatView::AnonRecord(fields) => fields
             .iter()
-            .any(|(_, p)| pattern_consumes_scrutinee(body, p)),
+            .any(|(_, p)| pattern_moves_value(checker, p, true)),
+        PatView::Or(fields) => fields
+            .iter()
+            .any(|f| pattern_moves_value(checker, f, projected)),
         PatView::OptionalPresent(inner)
         | PatView::ErrorResult { inner, .. }
         | PatView::Guard { pattern: inner, .. }
-        | PatView::Remap { pattern: inner, .. } => pattern_consumes_scrutinee(body, inner),
-        PatView::Then { first, .. } => pattern_consumes_scrutinee(body, first),
+        | PatView::Remap { pattern: inner, .. } => pattern_moves_value(checker, inner, projected),
+        PatView::Then { first, .. } => pattern_moves_value(checker, first, projected),
         _ => false,
     }
 }
