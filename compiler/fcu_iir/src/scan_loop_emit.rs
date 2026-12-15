@@ -462,6 +462,7 @@ impl<'a> ScanIirEval<'a> {
                 value,
                 guard,
                 otherwise,
+                ..
             } => {
                 let v = match self.eval_inst(unit, value, locals, depth, is_root_unit) {
                     EvalFlow::Normal(v) => v,

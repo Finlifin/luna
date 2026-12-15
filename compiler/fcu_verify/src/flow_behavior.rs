@@ -3700,6 +3700,178 @@ pub fn verify_flow_and_certify_summary(
         }
     }
 
+    // Issue 0161: Behavioral subtyping for trait `ensures` postconditions (Liskov dual of 0158).
+    // When verifying a trait `impl` method whose corresponding trait declaration declares
+    // `ensures` postconditions, ALSO prove every trait postcondition against EVERY reachable
+    // return path of this `impl` body so omitting or weakening `ensures` on the `impl` can NEVER
+    // allow a body violating the trait contract (`E7504`).
+    if body.root.is_some()
+        && let Some(trait_member) = resolve_impl_trait_member(checker.pt.fcu, body.header.decl)
+    {
+        let tm_contract = checker.provider.resolve_contract(checker.pt, trait_member);
+        let has_tm_post = tm_contract.is_some_and(|c| !c.postconditions.is_empty());
+        let has_live_tm_body = checker.pt.fcu.decls.bodies.get(trait_member.0).is_live();
+        if has_tm_post || has_live_tm_body {
+            let tm_safety = tm_contract
+                .map(|c| c.safety_level)
+                .or_else(|| {
+                    checker
+                        .provider
+                        .resolve_decl_sig(checker.pt, trait_member)
+                        .map(|s| s.safety_level)
+                })
+                .unwrap_or(SafetyLevel::Safe);
+            let effective_verified =
+                safety_level == SafetyLevel::Verified || tm_safety == SafetyLevel::Verified;
+            match checker
+                .provider
+                .body_for(checker.pt, VerifyKey::Decl(trait_member))
+            {
+                Ok(Some(tm_body_arc)) => {
+                    let tm_body = (*tm_body_arc).as_ref();
+                    let tm_posts: Vec<ExprId> = tm_body
+                        .contracts
+                        .postconditions_slice(tm_body.extra)
+                        .iter()
+                        .collect();
+                    if !tm_posts.is_empty() {
+                        let tm_param_count =
+                            (tm_body.header.param_count as usize).min(tm_body.locals.len());
+                        let mut tm_mod = FxHashSet::default();
+                        let mut tm_addr = FxHashSet::default();
+                        let mut tm_defined = FxHashSet::default();
+                        if tm_body.root.is_some() {
+                            scan_expr_locals(
+                                tm_body,
+                                tm_body.root,
+                                &mut tm_mod,
+                                &mut tm_addr,
+                                &mut tm_defined,
+                            );
+                        }
+                        let shared_params = tm_param_count.min(param_count);
+                        for tm_post in tm_posts {
+                            let mut post_locals = FxHashSet::default();
+                            collect_referenced_locals(tm_body, tm_post, &mut post_locals);
+                            let mut ret_bind_locals: Vec<LocalIdx> = Vec::new();
+                            for loc in post_locals {
+                                let is_header_ret = tm_body.header.result_local.is_some()
+                                    && loc == tm_body.header.result_local;
+                                let is_ensures_ret = loc.index() >= tm_param_count
+                                    && loc.index() < tm_body.locals.len()
+                                    && !tm_defined.contains(&loc)
+                                    && !tm_body.locals[loc.index()]
+                                        .flags
+                                        .contains(LocalFlags::MUTABLE);
+                                if is_header_ret || is_ensures_ret {
+                                    ret_bind_locals.push(loc);
+                                }
+                            }
+
+                            let mut any_false = false;
+                            let mut all_true = true;
+                            if checker.return_paths.is_empty() {
+                                let mut path_env = env.clone();
+                                for i in 0..shared_params {
+                                    let synth = LocalIdx(CALLEE_PARAM_BASE + i as u32);
+                                    if let Some(dom) = primitive_int_domain(
+                                        checker.pt.fcu,
+                                        tm_body.locals[i].ty.core,
+                                    ) {
+                                        path_env.seed_local_type(synth, dom);
+                                    }
+                                    path_env.bind_snapshot(synth, LocalIdx::new(i as u32));
+                                }
+                                match eval_bool_predicate_mapped(
+                                    checker.pt.fcu,
+                                    tm_body,
+                                    &path_env,
+                                    tm_post,
+                                    CALLEE_PARAM_BASE,
+                                ) {
+                                    Some(true) => {}
+                                    Some(false) => {
+                                        any_false = true;
+                                        all_true = false;
+                                    }
+                                    None => all_true = false,
+                                }
+                            } else {
+                                for (ret_env, ret_val) in &checker.return_paths {
+                                    let mut path_env = ret_env.clone();
+                                    for i in 0..shared_params {
+                                        let synth = LocalIdx(CALLEE_PARAM_BASE + i as u32);
+                                        if let Some(dom) = primitive_int_domain(
+                                            checker.pt.fcu,
+                                            tm_body.locals[i].ty.core,
+                                        ) {
+                                            path_env.seed_local_type(synth, dom);
+                                        }
+                                        path_env.bind_snapshot(synth, LocalIdx::new(i as u32));
+                                    }
+                                    for &rloc in &ret_bind_locals {
+                                        let synth_ret = LocalIdx(CALLEE_PARAM_BASE + rloc.0);
+                                        if let Some(dom) = primitive_int_domain(
+                                            checker.pt.fcu,
+                                            tm_body.locals[rloc.index()].ty.core,
+                                        ) {
+                                            path_env.seed_local_type(synth_ret, dom);
+                                        }
+                                        path_env.assign_val(synth_ret, ret_val);
+                                    }
+                                    match eval_bool_predicate_mapped(
+                                        checker.pt.fcu,
+                                        tm_body,
+                                        &path_env,
+                                        tm_post,
+                                        CALLEE_PARAM_BASE,
+                                    ) {
+                                        Some(true) => {}
+                                        Some(false) => {
+                                            any_false = true;
+                                            all_true = false;
+                                        }
+                                        None => all_true = false,
+                                    }
+                                }
+                            }
+
+                            if any_false {
+                                checker.emit_error(
+                                    body.root,
+                                    diag_code::UNPROVEN_PREDICATE,
+                                    "impl method statically violates trait postcondition (`ensures`)",
+                                );
+                                checker.clears_no_trap = true;
+                            } else if !all_true {
+                                checker.clears_no_trap = true;
+                                if effective_verified {
+                                    checker.emit_error(
+                                        body.root,
+                                        diag_code::UNPROVEN_PREDICATE,
+                                        "verified impl method cannot statically prove trait postcondition (`ensures`)",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    if has_tm_post {
+                        checker.clears_no_trap = true;
+                        if effective_verified && body.contracts.postconditions.is_empty() {
+                            checker.emit_error(
+                                body.root,
+                                diag_code::UNPROVEN_PREDICATE,
+                                "verified impl method cannot statically prove trait postcondition (`ensures`)",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Check function-level `decreases` termination clauses.
     let self_dec_proven = if dec_clauses.is_empty() {
         !checker.has_self_recursion
@@ -3994,4 +4166,21 @@ fn pattern_is_irrefutable(body: BodyIrRef<'_>, pat: PatId) -> bool {
         PatView::Tuple(fields) => fields.iter().all(|f| pattern_is_irrefutable(body, f)),
         _ => false,
     }
+}
+
+/// If `impl_method` is a method inside a trait `impl`, resolve the corresponding trait member
+/// `DeclId` (matching by member name) so trait-declared `ensures` postconditions are verified
+/// against the `impl` body (Issue 0161).
+fn resolve_impl_trait_member(fcu: &fcu::Fcu, impl_method: DeclId) -> Option<DeclId> {
+    let meta = fcu.decls.meta(impl_method)?;
+    let parent_decl = meta.parent.get()?;
+    let impl_hdr = fcu.decls.impls.get(parent_decl.0)?;
+    let trait_hdr = fcu.decls.traits.get(impl_hdr.trait_decl.0)?;
+    for &raw_m in fcu.pool.extra_slice(trait_hdr.members) {
+        let tm = DeclId(raw_m);
+        if fcu.decls.meta(tm).is_some_and(|m| m.name == meta.name) {
+            return Some(tm);
+        }
+    }
+    None
 }

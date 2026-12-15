@@ -385,6 +385,7 @@ fn fmt_inst(f: &mut fmt::Formatter<'_>, fcu: &Fcu, u: &IirUnit, id: IirId) -> fm
             value,
             guard,
             otherwise,
+            ..
         } => {
             write!(f, "(let-pattern p{} ", pattern.0)?;
             fmt_inst(f, fcu, u, value)?;

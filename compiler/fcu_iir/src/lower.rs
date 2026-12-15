@@ -4932,15 +4932,25 @@ impl<'a> UnitLowerer<'a> {
                 }
                 let g = self.lower_combined_guard(pattern, guard, span)?;
                 let mut o = self.lower_expr(otherwise)?;
-                // Issue 0113: refutable `let pat = tmp else { ... }` on a droppable temporary
-                // (e.g. `let v! = fail() else { return 10; }`) must drop `tmp` when the pattern
-                // fails and enters `otherwise`, and also on pattern success if `pattern` does not
-                // move any non-Copy binding out of `tmp`.
+                // Issue 0113 & Issue 0160:
+                // - Refutable `let pat = tmp else { ... }` on a droppable temporary must drop
+                //   `tmp` when entering `otherwise`, and also on success if `pattern` does not
+                //   move any non-Copy binding out of `tmp`.
+                // - For ANY non-`Local` rvalue scrutinee whose matched path does NOT run whole
+                //   `drop_on_ok` (all irrefutable `let (_, x2) = rvalue;` / `let (_, tag) = ...;`
+                //   AND refutable moving `let (_, x2)? = opt else { ... };`), register wildcard
+                //   drop glues and mark `drop_wilds = true` so `_` fields never leak or deadlock!
+                let is_user_local_scrut = matches!(self.body.expr_view(value), ExprView::Local(_));
                 let drop_temp_let_pat = otherwise.is_some()
-                    && !matches!(self.body.expr_view(value), ExprView::Local(_))
+                    && !is_user_local_scrut
                     && !matches!(self.body.pat_view(pattern), PatView::Binding { .. })
                     && !self.is_comptime_erased_type(v_ty.core)
                     && self.term_needs_drop_lower(v_ty.core);
+                let pat_moves = self.pat_moves_non_copy(pattern);
+                let drop_wilds = !is_user_local_scrut && (!drop_temp_let_pat || pat_moves);
+                if drop_wilds {
+                    self.register_pat_wild_drop_glues(pattern, v_ty, false);
+                }
                 if drop_temp_let_pat {
                     let tmp = self.alloc_temp_local(v_ty);
                     let let_id = self.unit.push_inst(
@@ -4961,13 +4971,15 @@ impl<'a> UnitLowerer<'a> {
                         span,
                     );
                     let extra_idx = self.unit.extra.len() as u32;
-                    self.unit.extra.extend_from_slice(&[loc_ref.0, g.0, o.0]);
+                    self.unit
+                        .extra
+                        .extend_from_slice(&[loc_ref.0, g.0, o.0, u32::from(drop_wilds)]);
                     let lp_id = self
                         .unit
                         .push_inst(IirOp::LetPattern, pack2(pattern.0, extra_idx), ty, span);
                     let mut stmts_extra: SmallVec<[u32; 4]> = SmallVec::new();
                     stmts_extra.push(let_id.0);
-                    let tail = if !self.pat_moves_non_copy(pattern) {
+                    let tail = if !pat_moves {
                         stmts_extra.push(lp_id.0);
                         let drop_on_ok = self.emit_temp_local_drop(tmp, v_ty, span);
                         stmts_extra.push(drop_on_ok.0);
@@ -4990,7 +5002,9 @@ impl<'a> UnitLowerer<'a> {
                         .push_inst(IirOp::Block, pack2(tail.0, blk_extra), ty, span));
                 }
                 let extra_idx = self.unit.extra.len() as u32;
-                self.unit.extra.extend_from_slice(&[v.0, g.0, o.0]);
+                self.unit
+                    .extra
+                    .extend_from_slice(&[v.0, g.0, o.0, u32::from(drop_wilds)]);
                 Ok(self
                     .unit
                     .push_inst(IirOp::LetPattern, pack2(pattern.0, extra_idx), ty, span))

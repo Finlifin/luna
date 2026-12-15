@@ -1321,6 +1321,7 @@ impl<'a> VerifyCtx<'a> {
                 value,
                 guard,
                 otherwise,
+                ..
             } => {
                 if pattern.index() >= u.patterns.ops.len() {
                     self.errors.push(IirVerifyError::InvalidTableIndex {

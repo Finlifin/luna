@@ -1943,29 +1943,49 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                 }
             }
 
-            // 2b. Runtime `requires` precondition behavioral-subtyping conformance (`Issue 0158`):
-            //     By Liskov substitution (`trait_requires => impl_requires`), an `impl` method may
-            //     repeat or weaken the trait method's runtime `requires` preconditions, but may NOT
-            //     strengthen or add new runtime `requires` preconditions not implied by the trait.
+            // 2b & 2c. Runtime `requires` (contravariant) & `ensures` (covariant) behavioral-subtyping
+            //          conformance (`Issues 0158 & 0161`):
+            //          - `trait_requires => impl_requires`: an `impl` method may repeat or weaken
+            //            runtime `requires`, but may NOT add or strengthen them.
+            //          - `impl_ensures => trait_ensures`: an `impl` method may repeat or strengthen
+            //            runtime `ensures`, but may NOT omit or weaken them.
             if let (Some((im_file, im_item)), Some((tm_file, tm_item))) =
                 (exec.load_decl_hir(fcu, im), exec.load_decl_hir(fcu, tm))
                 && let (Some(im_hir_sig), Some(tm_hir_sig)) =
                     (item_fn_sig(&im_item), item_fn_sig(&tm_item))
-                && !im_hir_sig.clause_constraints.is_empty()
-                && !impl_runtime_requires_implied_by_trait(
-                    &im_file, im_hir_sig, &tm_file, tm_hir_sig,
-                )
             {
-                fcu.diags.emit(
-                    unit,
-                    im_meta.file,
-                    mspan,
-                    Severity::Error,
-                    Some(2202),
-                    format!(
-                        "method `{mname}` in `impl {trait_name}` has stricter `requires` precondition than declared in trait `{trait_name}`"
-                    ),
-                );
+                if !im_hir_sig.clause_constraints.is_empty()
+                    && !impl_runtime_requires_implied_by_trait(
+                        &im_file, im_hir_sig, &tm_file, tm_hir_sig,
+                    )
+                {
+                    fcu.diags.emit(
+                        unit,
+                        im_meta.file,
+                        mspan,
+                        Severity::Error,
+                        Some(2202),
+                        format!(
+                            "method `{mname}` in `impl {trait_name}` has stricter `requires` precondition than declared in trait `{trait_name}`"
+                        ),
+                    );
+                }
+                if !tm_hir_sig.clause_constraints.is_empty()
+                    && !impl_runtime_ensures_implies_trait(
+                        &im_file, im_hir_sig, &tm_file, tm_hir_sig,
+                    )
+                {
+                    fcu.diags.emit(
+                        unit,
+                        im_meta.file,
+                        mspan,
+                        Severity::Error,
+                        Some(2202),
+                        format!(
+                            "method `{mname}` in `impl {trait_name}` has weaker or missing `ensures` postcondition than declared in trait `{trait_name}`"
+                        ),
+                    );
+                }
             }
 
             if im_params.len() != tm_params.len() {
@@ -2841,13 +2861,17 @@ fn canonicalize_req_expr(
     }
 }
 
-fn collect_runtime_req_atoms(
+fn collect_runtime_contract_atoms(
     file: &crate::hir_repr::OwnedFileHir,
     fn_sig: &crate::hir_repr::OwnedFnSig,
+    collect_ensures: bool,
 ) -> Vec<CanonReq> {
     use crate::hir_repr::{OwnedBinOp, OwnedClauseConstraintKind, OwnedExprKind};
-    let param_names: smallvec::SmallVec<[&str; 8]> =
+    let mut param_names: smallvec::SmallVec<[&str; 8]> =
         fn_sig.params.iter().map(|p| p.name.as_str()).collect();
+    if collect_ensures && let Some(ref ret_bind) = fn_sig.return_bind {
+        param_names.push(ret_bind.as_str());
+    }
     let mut out = Vec::new();
     fn split_and(
         file: &crate::hir_repr::OwnedFileHir,
@@ -2870,8 +2894,14 @@ fn collect_runtime_req_atoms(
         out.push(canonicalize_req_expr(file, expr_id, param_names, 0));
     }
     for c in &fn_sig.clause_constraints {
-        if let OwnedClauseConstraintKind::Requires(e) = c.kind {
-            split_and(file, e, &param_names, &mut out, 0);
+        match c.kind {
+            OwnedClauseConstraintKind::Requires(e) if !collect_ensures => {
+                split_and(file, e, &param_names, &mut out, 0);
+            }
+            OwnedClauseConstraintKind::Ensures(e) if collect_ensures => {
+                split_and(file, e, &param_names, &mut out, 0);
+            }
+            _ => {}
         }
     }
     out
@@ -2973,23 +3003,14 @@ fn canon_req_implied(
     }
 }
 
-fn impl_runtime_requires_implied_by_trait(
-    im_file: &crate::hir_repr::OwnedFileHir,
-    im_sig: &crate::hir_repr::OwnedFnSig,
-    tm_file: &crate::hir_repr::OwnedFileHir,
-    tm_sig: &crate::hir_repr::OwnedFnSig,
-) -> bool {
-    let im_atoms = collect_runtime_req_atoms(im_file, im_sig);
-    if im_atoms.is_empty() {
+fn atoms_imply_atoms(hypotheses: &[CanonReq], goals: &[CanonReq], var_count: usize) -> bool {
+    if goals.is_empty() {
         return true;
     }
-    let tm_atoms = collect_runtime_req_atoms(tm_file, tm_sig);
-    let param_count = im_sig.params.len().max(tm_sig.params.len());
-    let mut bounds: Vec<ParamIntBound> =
-        (0..param_count).map(|_| ParamIntBound::default()).collect();
+    let mut bounds: Vec<ParamIntBound> = (0..var_count).map(|_| ParamIntBound::default()).collect();
     let mut rels: Vec<(usize, CanonCmpOp, usize)> = Vec::new();
     let mut contradictory = false;
-    for atom in &tm_atoms {
+    for atom in hypotheses {
         match atom {
             CanonReq::Bool(false) => contradictory = true,
             CanonReq::Cmp(op, lhs, rhs) => match (lhs.as_ref(), rhs.as_ref()) {
@@ -3026,10 +3047,102 @@ fn impl_runtime_requires_implied_by_trait(
             _ => {}
         }
     }
+    // One-pass relational bound propagation (e.g. `requires d > 0` + `ensures result >= d` => `result > 0`).
+    for _ in 0..2 {
+        for &(i, op, j) in &rels {
+            if i >= bounds.len() || j >= bounds.len() {
+                continue;
+            }
+            let (i_min, i_max) = (bounds[i].min, bounds[i].max);
+            let (j_min, j_max) = (bounds[j].min, bounds[j].max);
+            match op {
+                CanonCmpOp::Eq => {
+                    if let Some(v) = j_min {
+                        bounds[i].tighten_min(v);
+                    }
+                    if let Some(v) = j_max {
+                        bounds[i].tighten_max(v);
+                    }
+                    if let Some(v) = i_min {
+                        bounds[j].tighten_min(v);
+                    }
+                    if let Some(v) = i_max {
+                        bounds[j].tighten_max(v);
+                    }
+                }
+                CanonCmpOp::Ge => {
+                    if let Some(v) = j_min {
+                        bounds[i].tighten_min(v);
+                    }
+                    if let Some(v) = i_max {
+                        bounds[j].tighten_max(v);
+                    }
+                }
+                CanonCmpOp::Gt => {
+                    if let Some(v) = j_min.and_then(|x| x.checked_add(1)) {
+                        bounds[i].tighten_min(v);
+                    }
+                    if let Some(v) = i_max.and_then(|x| x.checked_sub(1)) {
+                        bounds[j].tighten_max(v);
+                    }
+                }
+                CanonCmpOp::Le => {
+                    if let Some(v) = j_max {
+                        bounds[i].tighten_max(v);
+                    }
+                    if let Some(v) = i_min {
+                        bounds[j].tighten_min(v);
+                    }
+                }
+                CanonCmpOp::Lt => {
+                    if let Some(v) = j_max.and_then(|x| x.checked_sub(1)) {
+                        bounds[i].tighten_max(v);
+                    }
+                    if let Some(v) = i_min.and_then(|x| x.checked_add(1)) {
+                        bounds[j].tighten_min(v);
+                    }
+                }
+                CanonCmpOp::Ne => {}
+            }
+        }
+    }
     if bounds.iter().any(ParamIntBound::is_contradictory) {
         contradictory = true;
     }
-    im_atoms
+    goals
         .iter()
-        .all(|req| canon_req_implied(req, &tm_atoms, &bounds, &rels, contradictory))
+        .all(|goal| canon_req_implied(goal, hypotheses, &bounds, &rels, contradictory))
+}
+
+fn impl_runtime_requires_implied_by_trait(
+    im_file: &crate::hir_repr::OwnedFileHir,
+    im_sig: &crate::hir_repr::OwnedFnSig,
+    tm_file: &crate::hir_repr::OwnedFileHir,
+    tm_sig: &crate::hir_repr::OwnedFnSig,
+) -> bool {
+    let im_atoms = collect_runtime_contract_atoms(im_file, im_sig, false);
+    if im_atoms.is_empty() {
+        return true;
+    }
+    let tm_atoms = collect_runtime_contract_atoms(tm_file, tm_sig, false);
+    let param_count = im_sig.params.len().max(tm_sig.params.len());
+    atoms_imply_atoms(&tm_atoms, &im_atoms, param_count)
+}
+
+fn impl_runtime_ensures_implies_trait(
+    im_file: &crate::hir_repr::OwnedFileHir,
+    im_sig: &crate::hir_repr::OwnedFnSig,
+    tm_file: &crate::hir_repr::OwnedFileHir,
+    tm_sig: &crate::hir_repr::OwnedFnSig,
+) -> bool {
+    let tm_ensures = collect_runtime_contract_atoms(tm_file, tm_sig, true);
+    if tm_ensures.is_empty() {
+        return true;
+    }
+    let mut hypotheses = collect_runtime_contract_atoms(im_file, im_sig, true);
+    // Trait `requires` preconditions hold on every valid call and may be used alongside
+    // the impl's `ensures` to imply the trait's `ensures` (e.g. `requires d > 0` + `ensures result >= d`).
+    hypotheses.extend(collect_runtime_contract_atoms(tm_file, tm_sig, false));
+    let var_count = im_sig.params.len().max(tm_sig.params.len()) + 1;
+    atoms_imply_atoms(&hypotheses, &tm_ensures, var_count)
 }

@@ -1226,6 +1226,7 @@ impl<'a> RewriteCtx<'a> {
                 value,
                 guard,
                 otherwise,
+                drop_wilds,
             } => {
                 let nv = f(self, value);
                 let ng = f(self, guard);
@@ -1240,6 +1241,7 @@ impl<'a> RewriteCtx<'a> {
                         value: nv,
                         guard: ng,
                         otherwise: no,
+                        drop_wilds,
                     },
                     ty,
                     span,
@@ -2574,11 +2576,13 @@ impl<'a> UnitCloner<'a> {
                 value,
                 guard,
                 otherwise,
+                drop_wilds,
             } => IirInstView::LetPattern {
                 pattern: self.clone_pat(pattern),
                 value: self.clone_inst(value),
                 guard: self.clone_inst(guard),
                 otherwise: self.clone_inst(otherwise),
+                drop_wilds,
             },
             IirInstView::AssignLocal { root, value } => IirInstView::AssignLocal {
                 root: self.map_local(root),
@@ -3605,10 +3609,11 @@ pub(crate) fn push_inst_view(
             value,
             guard,
             otherwise,
+            drop_wilds,
         } => {
             let idx = unit.extra.len() as u32;
             unit.extra
-                .extend_from_slice(&[value.0, guard.0, otherwise.0]);
+                .extend_from_slice(&[value.0, guard.0, otherwise.0, u32::from(drop_wilds)]);
             unit.push_inst(IirOp::LetPattern, pack2(pattern.0, idx), ty, span)
         }
         IirInstView::AssignLocal { root, value } => {

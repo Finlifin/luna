@@ -4938,6 +4938,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 value,
                 guard,
                 otherwise,
+                drop_wilds,
             } => {
                 let scrut_val = self.emit_inst(ctx, value)?;
                 let scrut_ty_term = ctx.unit.tys[value.index()].core;
@@ -4948,6 +4949,50 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let ok_lbl = self.fresh_label("letpat_ok");
                 let fail_bb = self.sink.append_block(ctx.func, &fail_lbl);
                 let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                let prev_wild_drops = std::mem::take(&mut ctx.active_wild_drops);
+                let mut wild_list: Vec<(
+                    LlvmValId,
+                    LlvmValId,
+                    u32,
+                    smallvec::SmallVec<[semantic_pool::RuntimeAtom; 4]>,
+                )> = Vec::new();
+                if drop_wilds {
+                    let scrut_env_id = {
+                        let inst_env = ctx.unit.tys[value.index()].env;
+                        if !inst_env.is_empty() {
+                            inst_env
+                        } else if let Some(IirInstView::Local(loc)) = ctx.unit.inst_view(value)
+                            && loc.index() < ctx.unit.locals.len()
+                        {
+                            ctx.unit.locals[loc.index()].ty.env
+                        } else {
+                            fcu::RuntimeEnvId::EMPTY
+                        }
+                    };
+                    let scrut_env_atoms = self.fcu.pool.env_atoms(scrut_env_id);
+                    let mut targets = Vec::new();
+                    self.collect_wild_drop_targets(
+                        ctx.unit,
+                        pattern,
+                        scrut_ty_term,
+                        &scrut_env_atoms,
+                        false,
+                        &mut targets,
+                    );
+                    if !targets.is_empty() {
+                        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+                        let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+                        for (wpat, ft, glue_idx, env_atoms) in targets {
+                            let flag_slot = self.sink.build_alloca(i8_ty, "wild_drop_flg");
+                            self.sink.build_store(zero_i8, flag_slot);
+                            let f_ty = self.lower_type(ft);
+                            let val_slot = self.sink.build_alloca(f_ty, "wild_drop_val");
+                            ctx.active_wild_drops
+                                .insert(wpat, (flag_slot, val_slot, glue_idx));
+                            wild_list.push((flag_slot, val_slot, glue_idx, env_atoms));
+                        }
+                    }
+                }
                 let mut used_fail = false;
                 self.emit_pattern_match(
                     ctx,
@@ -4957,11 +5002,25 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     fail_bb,
                     &mut used_fail,
                 )?;
+                ctx.active_wild_drops = prev_wild_drops;
                 if guard.is_some() && !ctx.terminated {
                     let gv = self.emit_inst(ctx, guard)?;
                     used_fail = true;
-                    self.sink.build_cond_br(gv, ok_bb, fail_bb);
+                    if wild_list.is_empty() {
+                        self.sink.build_cond_br(gv, ok_bb, fail_bb);
+                    } else {
+                        let wd_lbl = self.fresh_label("letpat_wild_drop");
+                        let wd_bb = self.sink.append_block(ctx.func, &wd_lbl);
+                        self.sink.build_cond_br(gv, wd_bb, fail_bb);
+                        self.sink.position_at_end(wd_bb);
+                        ctx.current_bb = wd_bb;
+                        self.emit_wild_drop_cleanups(ctx, &wild_list)?;
+                        self.sink.build_br(ok_bb);
+                    }
                 } else if !ctx.terminated {
+                    if !wild_list.is_empty() {
+                        self.emit_wild_drop_cleanups(ctx, &wild_list)?;
+                    }
                     self.sink.build_br(ok_bb);
                 }
                 self.sink.position_at_end(fail_bb);
@@ -9592,7 +9651,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
         let zero_i8 = self.sink.const_int(i8_ty, 0, false);
         let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
-        for (flag_slot, val_slot, glue_idx, env_atoms) in wild_list {
+        for (flag_slot, val_slot, glue_idx, env_atoms) in wild_list.iter().rev() {
             let flg = self.sink.build_load(i8_ty, *flag_slot, "wd_flg");
             let is_live = self
                 .sink
@@ -12995,6 +13054,7 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
                 value,
                 guard,
                 otherwise,
+                ..
             } => {
                 collect_pat_locals(unit, pattern, out);
                 stack.push(value);

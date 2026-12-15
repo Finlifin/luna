@@ -1201,8 +1201,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         value,
                         guard,
                         otherwise,
+                        drop_wilds,
                     } if !guard.is_some()
                         && !otherwise.is_some()
+                        && !drop_wilds
                         && self.is_pure_prelude_value(unit, value, 0) =>
                     {
                         if let PatView::Binding { local, inner } = unit.patterns.view(pattern)

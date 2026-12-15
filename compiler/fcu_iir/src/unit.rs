@@ -1230,6 +1230,7 @@ pub enum IirInstView {
         value: IirId,
         guard: IirId,
         otherwise: IirId,
+        drop_wilds: bool,
     },
     AssignLocal {
         root: LocalIdx,
@@ -1765,12 +1766,13 @@ impl IirUnit {
             IirOp::LetPattern => {
                 let (pat, idx) = unpack2(data);
                 let b = idx as usize;
-                let s = extra.get(b..b + 3)?;
+                let s = extra.get(b..b + 4)?;
                 IirInstView::LetPattern {
                     pattern: body_ir::PatId(pat),
                     value: IirId(s[0]),
                     guard: IirId(s[1]),
                     otherwise: IirId(s[2]),
+                    drop_wilds: s[3] != 0,
                 }
             }
             IirOp::AssignLocal => {
@@ -2663,11 +2665,13 @@ fn hash_inst_view_structural(fcu: &Fcu, view: &IirInstView, h: &mut Sha256) {
             value,
             guard,
             otherwise,
+            drop_wilds,
         } => {
             h.update_u32(pattern.0);
             h.update_u32(value.0);
             h.update_u32(guard.0);
             h.update_u32(otherwise.0);
+            h.update_u8(u8::from(*drop_wilds));
         }
         IirInstView::AssignPlace {
             root,
