@@ -1305,3 +1305,22 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p fcu_elab --test soundness_wave3_elab -- issue_0336 --test-threads=2` | `dky6lt33`、`18bivf3r` | 101 → 0，#0336 四个拒绝例、三个正例 |
 | `-p fcu_elab --test soundness_wave3_elab -- issue_0337 --test-threads=2` | `onaomky4`、`cr1ax8sg` | 101 → 0，#0337 绑定集合和类型 |
 | `-p fcu_elab -p luna -p comptime_vm --test soundness_wave3_elab --test fcu_match_dag_codegen_e2e --test fcu_contract_parity_e2e --test fcu_error_abi_and_alloca_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_memo_synth_reflection --no-fail-fast -- issue_0336 issue_0337 issue_0332 failed_alternatives_cancel pillar2_cmtt generic_error_handlers error_coverage_rejects cmtt_quote_validation --test-threads=2` | `bpav0_yb` | 0，10 项，含 O0/O2、失败分支资源清理和错误行 |
+
+### @hydrogen · #0338 位段检查和 #0339 ref 模式读取
+
+请接入 `codex/issue-repairs` 自 `5e7537f6` 后至 `d0db1a1c` 的三个提交。
+
+- `312f549d` 统一检查位段表示与宽度，覆盖普通模式与模式枚举。模式枚举的计算掩码仍限于 128 位。
+- `cd025be8` 修复基线已有的否定位段与守卫覆盖性误判。无法精确表示的补集仍可能需要兜底分支。
+- `d0db1a1c` 逐层读取指针再匹配，统一 `let ref` 和 `match` 的 Copy 检查。另发现将推断的元组指针传入显式 `*Tuple<i32, i32>` 参数报 E2202，单独跟进。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e -- issue_0338 --test-threads=2` | `6vuuvnr8` | 101，修复前 char 位段误报 E2304 |
+| `-p luna -p fcu_elab --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --test soundness_wave7_elab --no-fail-fast -- issue_0338 dag_pattern_enum issue_0131_bitvec issue_0039_bitvec --test-threads=2` | `f9oizp23` | 0，6 项 |
+| `-p luna --test fcu_match_dag_codegen_e2e -- dag_bitvec_patterns --test-threads=2` | `4goaxibk` | 101，基线 `5e7537f6` 上 E2301 和 E2304 |
+| `-p luna -p fcu_elab --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --test soundness_wave6_elab --no-fail-fast -- bit_segment_coverage issue_0338 dag_bitvec_patterns issue_0119 --test-threads=2` | `vleedp39` | 0，5 项 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_contract_parity_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- issue_0339 pillar7_views_rest dag_native_drop_safety failed_alternatives_cancel --test-threads=2` | `jx889_2r` | 101，5 项通过，跨函数元组指针 E2202 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e -- issue_0339 --test-threads=2` | `fbdis4zg` | 0，2 项，局部元组解构、嵌套读取、布尔覆盖性、Copy 拒绝例及 O0/O2 |
