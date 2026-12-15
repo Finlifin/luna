@@ -1098,3 +1098,128 @@ impl Child for T where T, requires T :- Base {}
 "#,
     );
 }
+
+#[test]
+fn issue_0353_methods_check_function_types_and_universal_parameters() {
+    for (tag, signature, implementation, diagnostic) in [
+        (
+            "callback_result",
+            "fn value(*self) -> fn() -> i32;",
+            "fn value(*self) -> i32 { 1 }",
+            "return type of method",
+        ),
+        (
+            "callback_input",
+            "fn value(*self, f: fn() -> i32) -> i32;",
+            "fn value(*self, f: i32) -> i32 { f }",
+            "parameter 2 of method",
+        ),
+        (
+            "generic_result",
+            "fn value(self) -> i32;",
+            "fn value(self) -> T { self.item }",
+            "return type of method",
+        ),
+        (
+            "generic_input",
+            "fn value(self, f: i32) -> i32;",
+            "fn value(self, f: T) -> i32 { 1 }",
+            "parameter 2 of method",
+        ),
+        (
+            "phase",
+            "fn value(self, n: i32) -> i32;",
+            "fn value(self, comptime n: i32) -> i32 { n }",
+            "incompatible evaluation phase",
+        ),
+        (
+            "arity",
+            "fn value(self) -> i32;",
+            "fn value(self) -> i32 where X { 0 }",
+            "incompatible generic parameters",
+        ),
+        (
+            "nested",
+            "fn value(self) -> ?i32;",
+            "fn value(self) -> ?T { null }",
+            "return type of method",
+        ),
+        (
+            "domain",
+            "fn value(self) -> i32 where N: i32;",
+            "fn value(self) -> i32 where N: bool { 0 }",
+            "incompatible generic parameters",
+        ),
+    ] {
+        let src = format!(
+            "trait Query {{ {signature} }} struct Data where T {{ item: T }} impl Query for Data<T> where T {{ {implementation} }}"
+        );
+        assert_check_rejects(tag, &src, &[diagnostic]);
+    }
+}
+
+#[test]
+fn issue_0353_methods_substitute_trait_arguments_and_rename_binders() {
+    assert_check_ok(
+        "rebase_method",
+        r#"
+trait Read where U {
+    fn run(*self, f: fn(U) -> U, x: X) -> X where X;
+}
+struct Reader {}
+impl Read<i32> for Reader {
+    fn run(*self, f: fn(i32) -> i32, x: Y) -> Y where Y { x }
+}
+"#,
+    );
+    assert_check_ok(
+        "proven_equality",
+        r#"
+trait Read { fn read(self) -> i32; }
+struct Reader where T { value: T }
+impl Read for Reader<T>
+where T, requires T == i32
+{
+    fn read(self) -> T { self.value }
+}
+"#,
+    );
+    assert_check_ok(
+        "method_arguments",
+        r#"
+trait Query where U {
+    fn read(self) -> U;
+    fn forward(*self, x: X) -> X where X;
+    fn callback(*self, f: fn() -> i32) -> i32;
+}
+struct Data where T { item: T }
+impl Query<T> for Data<T> where T {
+    fn read(self) -> T { self.item }
+    fn forward(*self, x: Y) -> Y where Y { x }
+    fn callback(*self, f: fn() -> i32) -> i32 { f() }
+}
+"#,
+    );
+}
+
+#[test]
+fn issue_0353_compatible_callback_survives_dynamic_dispatch() {
+    build_and_run_zero(
+        "dyn_callback",
+        r#"
+trait Apply {
+    fn apply(*self, f: fn(i32) -> i32) -> i32;
+}
+struct Data where T { item: T }
+impl Apply for Data<i32> {
+    fn apply(*self, f: fn(i32) -> i32) -> i32 { f(self.item.*) }
+}
+fn twice(x: i32) -> i32 { x + x }
+pub fn main() -> i32 {
+    let data = Data<i32> { item: 21 };
+    let view: dyn Apply = data.ref.dyn(Apply);
+    if view.apply(twice) == 42 { 0 } else { 1 }
+}
+"#,
+    );
+}
