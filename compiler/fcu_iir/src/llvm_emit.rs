@@ -4853,15 +4853,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(self.sink.build_load(dst_ty, dst_slot, "emb_ok_val"))
     }
 
-    fn callable_effect_row(&self, mut ty: TermId) -> TermId {
+    fn callable_result(&self, mut ty: TermId) -> Option<TermId> {
         loop {
             match self.fcu.pool.view(ty) {
-                TermData::Function { result, .. } => {
-                    return match self.fcu.pool.view(result) {
-                        TermData::Computation { .. } => result,
-                        _ => TermId::EMPTY_ROW,
-                    };
-                }
+                TermData::Function { result, .. } => return Some(result),
                 TermData::PureFunction(inner)
                 | TermData::UnsafeFunction(inner)
                 | TermData::ComptimeFunction(inner)
@@ -4870,9 +4865,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 | TermData::AbiFunction { inner, .. } => ty = inner,
                 TermData::Closure { signature, .. }
                 | TermData::ContextualClosure { signature, .. } => ty = signature,
-                _ => return TermId::EMPTY_ROW,
+                _ => return None,
             }
         }
+    }
+
+    fn callable_effect_row(&self, ty: TermId) -> TermId {
+        self.callable_result(ty)
+            .filter(|&t| matches!(self.fcu.pool.view(t), TermData::Computation { .. }))
+            .unwrap_or(TermId::EMPTY_ROW)
     }
 
     fn is_void_term(&self, term: TermId) -> bool {
@@ -7631,11 +7632,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if cl_takes_ctx {
                     cl_param_tys.push(ptr_ty);
                 }
-                let ret_term = ctx
-                    .unit
-                    .tys
-                    .get(body.index())
-                    .map_or(TermId::VOID, |t| t.core);
+                // A body ending in an explicit return diverges locally. The
+                // lifted function still delivers the signature's result.
+                let mut ret_term = self.callable_result(inst_ty_term).ok_or_else(|| {
+                    EmitError::MalformedUnit("closure has no callable signature".into())
+                })?;
+                while let TermData::Computation { result, .. } = self.fcu.pool.view(ret_term) {
+                    ret_term = result;
+                }
                 let cl_ret_ty = if self.is_void_term(ret_term) {
                     self.sink.define_type(LlvmTypeDesc::Void)
                 } else {

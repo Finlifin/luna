@@ -5492,3 +5492,54 @@ fn main() -> i32 {
     build_and_run_ok("mixed_quote_inputs", source);
     build_and_run_at("mixed_quote_inputs_o2", source, OptimizationLevel::O2);
 }
+
+#[test]
+fn closure_result_unifies_early_returns_and_tail() {
+    let source = r#"
+fn main() -> i32 {
+    let annotated = |n: i32| -> i32 { return n + 1i32; };
+    let inferred = |n: i32| { return n + 2i32; };
+    let branch = |n: i32| {
+        if n == 0i32 { return 9i32; }
+        let inner = | | { return true; };
+        if inner() { return n; }
+        0i32
+    };
+    let lifted = |n: ?i32| {
+        if n == null { return 4i32; }
+        n
+    };
+    return 1i32 while annotated(41i32) != 42i32;
+    return 2i32 while inferred(40i32) != 42i32;
+    return 3i32 while branch(0i32) != 9i32;
+    return 4i32 while branch(8i32) != 8i32;
+    return 5i32 while lifted(null).unwrap() != 4i32;
+    0i32
+}
+"#;
+    build_and_run_ok("closure_exit_o0", source);
+    build_and_run_at("closure_exit_o2", source, OptimizationLevel::O2);
+}
+
+#[test]
+fn closure_result_rejects_conflicting_exits() {
+    for (tag, body, code) in [
+        (
+            "early",
+            "|n: i32| { if n == 0i32 { return false; } n }",
+            "E2202",
+        ),
+        (
+            "only_returns",
+            "|n: i32| { if n == 0i32 { return false; } return n; }",
+            "E2202",
+        ),
+        ("bare_return", "|n: i32| -> i32 { return; }", "E2202"),
+        ("wrong_tail", "|n: i32| -> bool { n }", "E2202"),
+        ("null_exit", "|n: ?i32| { n? }", "E2241"),
+        ("error_exit", "|n: !DemoErr i32| { n! }", "E2241"),
+    ] {
+        let src = format!("enum DemoErr {{ Bad, }}\nfn main() -> i32 {{ let f = {body}; 0i32 }}");
+        assert_rejects_semantic(tag, &src, &[code]);
+    }
+}

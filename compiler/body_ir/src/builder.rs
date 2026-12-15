@@ -927,6 +927,12 @@ impl BodyIrBuilder {
         self.push_expr(RawOp::RETURN, value.0 as u64, ty, span)
     }
 
+    /// Install a wrapper conversion determined after closure result inference.
+    pub fn set_return_value(&mut self, exit: ExprId, value: ExprId) {
+        assert!(self.ops[exit.index()] == RawOp::RETURN);
+        self.data[exit.index()] = value.0 as u64;
+    }
+
     pub fn emit_discard(&mut self, expr: ExprId, ty: TypeRef, span: SourceRange) -> ExprId {
         self.push_expr(RawOp::DISCARD, expr.0 as u64, ty, span)
     }

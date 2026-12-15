@@ -135,6 +135,7 @@ pub struct UndoCheckpoint {
     pub control_depth: usize,
     pub effect_depth: usize,
     pub capture_depth: usize,
+    pub pending_exit_lengths: (usize, usize),
     pub modal_snapshot: UnitModalFlags,
     pub non_replayable_count: u32,
     pub prev_mode: AttemptMode,

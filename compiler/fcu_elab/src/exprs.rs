@@ -239,11 +239,68 @@ fn inferred_propagation_target(
 
 fn remember_inferred_exit(elab: &mut UnitElab<'_, '_, '_>, value: ExprId, span: SourceSpan) {
     if elab.expected_return_ty.is_none()
-        && !elab.undo.in_speculative_probe()
         && let Some(frame) = elab.captures.last_mut()
     {
         frame.pending_propagations.push((value, span));
     }
+}
+
+/// A diverging body contributes no fallthrough value. Explicit returns still
+/// constrain the signature and belong only to the innermost closure frame.
+fn finish_closure_result(
+    elab: &mut UnitElab<'_, '_, '_>,
+    frame: &CaptureFrame,
+    body: ExprId,
+    body_ty: TypeRef,
+    expected: Option<TypeRef>,
+    span: SourceSpan,
+) -> ElabResult<(ExprId, TypeRef)> {
+    let tail = unwrap_computation(elab.pool(), body_ty);
+    let mut result = expected
+        .map(|t| unwrap_computation(elab.pool(), t))
+        .unwrap_or(tail);
+    let mut exits = SmallVec::<[(ExprId, ExprId, TypeRef, SourceSpan); 4]>::new();
+    for &(exit, site) in &frame.pending_returns {
+        let body_ir::ExprView::Return(value) = elab.body.expr_view(exit) else {
+            unreachable!("pending closure exit must refer to a return");
+        };
+        let ty = if value.is_some() {
+            unwrap_computation(elab.pool(), elab.body.expr_ty(value))
+        } else {
+            TypeRef::from_closed(TermId::VOID)
+        };
+        if ty.core == TermId::NEVER {
+            continue;
+        }
+        if expected.is_none()
+            && (result.core == TermId::NEVER
+                || (result != ty
+                    && can_coerce_payload(elab, result, ty, true)
+                    && !can_coerce_payload(elab, ty, result, true)))
+        {
+            result = ty;
+        }
+        exits.push((exit, value, ty, site));
+    }
+    for (exit, value, ty, site) in exits {
+        let range = elab.body.expr_span(exit);
+        let value = if !value.is_some() && result.core != TermId::VOID {
+            elab.body.emit_unit(ty, range)
+        } else {
+            value
+        };
+        let (converted, actual) = coerce_to_expected_wrapper(elab, value, ty, Some(result), range);
+        unify_expected(elab, actual, result, site)?;
+        elab.body.set_return_value(exit, converted);
+    }
+    finish_inferred_exits(elab, frame, result)?;
+    if tail.core == TermId::NEVER || tail == result {
+        return Ok((body, result));
+    }
+    let range = elab.body.expr_span(body);
+    let (body, actual) = coerce_to_expected_wrapper(elab, body, tail, Some(result), range);
+    unify_expected(elab, actual, result, span)?;
+    Ok((body, result))
 }
 
 fn finish_inferred_exits(
@@ -2437,6 +2494,17 @@ fn elaborate_expr_guarded(
             };
             let ty = TypeRef::from_closed(TermId::NEVER);
             let e = elab.body.emit_return(val_e, ty, range);
+            if ret_exp.is_none()
+                && let Some(frame) = elab.captures.last_mut()
+            {
+                frame.pending_returns.push((e, span));
+            } else if opt_val.is_none()
+                && !val_e.is_some()
+                && !elab.captures.is_empty()
+                && let Some(exp) = ret_exp
+            {
+                unify_expected(elab, TypeRef::from_closed(TermId::VOID), exp, span)?;
+            }
             Ok((e, ty))
         }
         OwnedExprKind::Match(scrut, arms) => {
@@ -6690,6 +6758,7 @@ fn elaborate_as_async_thunk(
     elab.captures.push(CaptureFrame {
         outer_local_cutoff: outer_cutoff,
         captured_locals: Vec::new(),
+        pending_returns: Vec::new(),
         pending_propagations: Vec::new(),
     });
     elab.locals.push_scope();
@@ -6728,20 +6797,18 @@ fn elaborate_as_async_thunk(
     let frame = elab.captures.pop().unwrap_or(CaptureFrame {
         outer_local_cutoff: outer_cutoff,
         captured_locals: Vec::new(),
+        pending_returns: Vec::new(),
         pending_propagations: Vec::new(),
     });
     let (raw_body_e, raw_body_ty) = body_res?;
-    finish_inferred_exits(elab, &frame, raw_body_ty)?;
-    let (body_e, coerced_ty) = if let Some(exp) = inner_expected {
-        let (ce, ct) = coerce_to_expected_wrapper(elab, raw_body_e, raw_body_ty, Some(exp), range);
-        if ct.core != TermId::NEVER && (ct.core != TermId::VOID || exp.core == TermId::VOID) {
-            unify_expected(elab, ct, exp, file.expr(body_expr_id).span)?;
-        }
-        (ce, ct)
-    } else {
-        (raw_body_e, raw_body_ty)
-    };
-    let val_ty = unwrap_computation(elab.pool(), coerced_ty);
+    let (body_e, val_ty) = finish_closure_result(
+        elab,
+        &frame,
+        raw_body_e,
+        raw_body_ty,
+        inner_expected,
+        file.expr(body_expr_id).span,
+    )?;
     let mut cap_specs = SmallVec::<[CaptureSpec; 4]>::with_capacity(frame.captured_locals.len());
     for &(outer_local, cap_local, cap_ty) in &frame.captured_locals {
         let init_e = if outer_local != cap_local
@@ -19977,6 +20044,7 @@ fn elaborate_closure_expr(
     elab.captures.push(CaptureFrame {
         outer_local_cutoff: outer_cutoff,
         captured_locals: Vec::new(),
+        pending_returns: Vec::new(),
         pending_propagations: Vec::new(),
     });
     elab.locals.push_scope();
@@ -20084,11 +20152,12 @@ fn elaborate_closure_expr(
     let frame = elab.captures.pop().unwrap_or(CaptureFrame {
         outer_local_cutoff: outer_cutoff,
         captured_locals: Vec::new(),
+        pending_returns: Vec::new(),
         pending_propagations: Vec::new(),
     });
 
     let (body_e, body_ty) = body_res?;
-    finish_inferred_exits(elab, &frame, body_ty)?;
+    let (body_e, body_ty) = finish_closure_result(elab, &frame, body_e, body_ty, ret_exp, span)?;
     let mut cap_specs = SmallVec::<[CaptureSpec; 4]>::with_capacity(frame.captured_locals.len());
     let mut cap_type_refs = SmallVec::<[TypeRef; 4]>::with_capacity(frame.captured_locals.len());
     for &(outer_local, cap_local, cap_ty) in &frame.captured_locals {
