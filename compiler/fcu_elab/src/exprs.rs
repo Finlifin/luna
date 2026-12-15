@@ -19780,33 +19780,10 @@ fn elaborate_projection_inner(
                             hdr.kind,
                             DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Union
                         ) {
-                            let is_union = hdr.kind == DeclKind::Union;
                             let fields = decode_nominal_fields(elab.pool(), hdr.fields);
                             for (idx, f) in fields.iter().enumerate() {
                                 if f.name == field_sym {
-                                    if is_union
-                                        && !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
-                                        && !elab.modal.contains(UnitModalFlags::IN_SPEC)
-                                    {
-                                        let uname = elab
-                                            .pt
-                                            .fcu
-                                            .decls
-                                            .meta(decl)
-                                            .map(|m| elab.pool().sym_str(m.name).to_string())
-                                            .unwrap_or_else(|| format!("union#{}", decl.0));
-                                        let diag = elab.emit_error(
-                                            span,
-                                            Some(2272),
-                                            format!(
-                                                "accessing field `{field_name}` of union `{uname}` requires an `unsafe` block or function"
-                                            ),
-                                        );
-                                        return Err(ElabError::Failed(diag));
-                                    }
-                                    check_struct_field_visibility(
-                                        exec, elab, decl, idx, field_name, span,
-                                    )?;
+                                    check_projected_field(exec, elab, decl, idx, field_name, span)?;
                                     let fty_core = if args.is_empty() {
                                         f.ty
                                     } else {
@@ -19899,7 +19876,6 @@ fn elaborate_projection_inner(
                 hdr.kind,
                 DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Union
             ) {
-                let is_union = hdr.kind == DeclKind::Union;
                 if is_ptr
                     && usage != ProjectionUse::Deref
                     && hdr.packed_mode != semantic_pool::PackedMode::None as u8
@@ -19914,28 +19890,7 @@ fn elaborate_projection_inner(
                 let fields = decode_nominal_fields(elab.pool(), hdr.fields);
                 for (idx, f) in fields.iter().enumerate() {
                     if f.name == field_sym {
-                        if is_union
-                            && usage != ProjectionUse::Deref
-                            && !elab.modal.contains(UnitModalFlags::IN_UNSAFE)
-                            && !elab.modal.contains(UnitModalFlags::IN_SPEC)
-                        {
-                            let uname = elab
-                                .pt
-                                .fcu
-                                .decls
-                                .meta(decl)
-                                .map(|m| elab.pool().sym_str(m.name).to_string())
-                                .unwrap_or_else(|| format!("union#{}", decl.0));
-                            let diag = elab.emit_error(
-                                span,
-                                Some(2272),
-                                format!(
-                                    "reading field `{field_name}` of union `{uname}` requires an `unsafe` block or function"
-                                ),
-                            );
-                            return Err(ElabError::Failed(diag));
-                        }
-                        check_struct_field_visibility(exec, elab, decl, idx, field_name, span)?;
+                        check_projected_field(exec, elab, decl, idx, field_name, span)?;
                         let fty_core = if args.is_empty() {
                             f.ty
                         } else {
@@ -21009,6 +20964,51 @@ fn is_module_within_subtree(
     false
 }
 
+// Construction only checks visibility. All subsequent projections use
+// the same permission check, regardless of how the resulting place is used.
+fn check_projected_field(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    decl: DeclId,
+    idx: usize,
+    field_name: &str,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    check_union_access(elab, decl, Some(field_name), span)?;
+    check_struct_field_visibility(exec, elab, decl, idx, field_name, span)
+}
+
+fn check_union_access(
+    elab: &mut UnitElab<'_, '_, '_>,
+    decl: DeclId,
+    field: Option<&str>,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    if elab
+        .modal
+        .intersects(UnitModalFlags::IN_UNSAFE | UnitModalFlags::IN_SPEC)
+    {
+        return Ok(());
+    }
+    let Some(meta) = elab.pt.fcu.decls.meta(decl) else {
+        return Ok(());
+    };
+    if meta.kind != DeclKind::Union {
+        return Ok(());
+    }
+    let name = elab.pool().sym_str(meta.name);
+    let action = match field {
+        Some(f) => format!("accessing field `{f}` of union `{name}`"),
+        None => format!("assigning to union `{name}`"),
+    };
+    let diag = elab.emit_error(
+        span,
+        Some(2272),
+        format!("{action} requires an `unsafe` block or function"),
+    );
+    Err(ElabError::Failed(diag))
+}
+
 /// Enforce three-tier struct field visibility (`Package = 0`, `Public = 1`, `Private = 2`)
 /// on struct field reads, writes, constructions, and destructuring patterns
 /// (`docs/code-organization/visibility.md`).
@@ -21311,7 +21311,13 @@ fn resolve_assign_place(
     lhs_span: SourceSpan,
     range: SourceRange,
 ) -> ElabResult<AssignPlace> {
-    resolve_assign_place_inner(exec, elab, file, lhs_id, lhs_span, range, false)
+    let place = resolve_assign_place_inner(exec, elab, file, lhs_id, lhs_span, range, false)?;
+    if let Some(ty) = place.expected_rhs_ty()
+        && let TermData::Nominal { decl, .. } = elab.pool().view(ty.core)
+    {
+        check_union_access(elab, decl, None, lhs_span)?;
+    }
+    Ok(place)
 }
 
 fn resolve_assign_place_inner(
@@ -21651,7 +21657,7 @@ fn resolve_assign_place_inner(
                             return Err(ElabError::Failed(diag));
                         };
                         if let body_ir::FieldOwner::Nominal(sdecl) = owner {
-                            check_struct_field_visibility(
+                            check_projected_field(
                                 exec,
                                 elab,
                                 sdecl,
@@ -21686,7 +21692,7 @@ fn resolve_assign_place_inner(
                             return Err(ElabError::Failed(diag));
                         };
                         if let body_ir::FieldOwner::Nominal(sdecl) = owner {
-                            check_struct_field_visibility(
+                            check_projected_field(
                                 exec,
                                 elab,
                                 sdecl,
@@ -21734,7 +21740,7 @@ fn resolve_assign_place_inner(
                         return Err(ElabError::Failed(diag));
                     };
                     if let body_ir::FieldOwner::Nominal(sdecl) = owner {
-                        check_struct_field_visibility(
+                        check_projected_field(
                             exec,
                             elab,
                             sdecl,
