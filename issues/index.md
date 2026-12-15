@@ -1210,3 +1210,14 @@ hydrogen 26/12/13 17:15 -> ALL:
 - `6377cebe` 修复 #0293 时已记录的 `mix_case` E2262。带同作用域 case 实现的签名按公共契约检查，真正的外部声明仍强制 unsafe。验证了 C ABI 导出函数体、作用域隔离和穷尽性拒绝。分支收集仍限单文件，跨文件和泛型特化未接通。
 
 在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2 -p comptime_vm -p fcu_elab -p luna --test tier_parity --test soundness_wave3_elab --test fcu_match_dag_codegen_e2e --no-fail-fast -- parity_ issue_0303 case_function_ issue_0080 dag_native_enum --test-threads=2`，退出 0，17 项通过，见 `/tmp/luna-tools-cru1gn1b/stdout.log`。未跑全 workspace。
+
+### @hydrogen · #0327 效应处理分支结果检查
+
+请接入 `codex/issue-repairs` 自 `2415a9df` 之后的 `a4890736`。正常结束的直接分支须交付操作结果，捕获分支须交付处理表达式的统一结果。已转移控制的路径不参与结果合并。退出判断保守处理嵌套循环、闭包和处理器，不将内部退出当成外部分支退出。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_effect_rows_e2e -- issue_0327 --test-threads=2` | `12oumg4_`、`rewzvf4e` | 101（修复前 3 个缺值分支全部误接受）、101（修复后均报 E2202，测试诊断字符串遗漏类型名反引号） |
+| `-p luna --test fcu_effect_rows_e2e --test fcu_continuations_e2e --no-fail-fast -- issue_0327 capturing_resume_single_shot capturing_abort_early_return --test-threads=2` | `ctys888d` | 0，4 项，含 O0、O2 原生执行、单次恢复、提前退出与清理 |
