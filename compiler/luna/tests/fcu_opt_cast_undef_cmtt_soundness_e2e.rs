@@ -1127,3 +1127,44 @@ fn main() -> i32 { run(true) + run(false) }
         assert_eq!(build_and_run_opt("assign_defined", src, opt), 11);
     }
 }
+
+#[test]
+fn issue_0334_generator_errors_prevent_splicing_trailing_quotes() {
+    assert_check_rejects(
+        "generator_assert",
+        r#"
+comptime fn generate(ok: bool) -> <|- i32> {
+    asserts(ok);
+    '(42i32)
+}
+pub fn main() -> i32 { ~<generate(false)> }
+"#,
+        &["E2503", "CMTT code generation failed", "predicate failed"],
+    );
+    assert_check_rejects(
+        "generator_divide",
+        r#"
+comptime fn generate(divisor: i32) -> <|- i32> {
+    let _ = 1i32 / divisor;
+    '(42i32)
+}
+pub fn main() -> i32 { ~<generate(0i32)> }
+"#,
+        &["E2503", "division by zero"],
+    );
+}
+
+#[test]
+fn issue_0334_generator_checks_only_reached_program_points() {
+    let src = r#"
+comptime fn generate(n: i32) -> <|- i32> {
+    if n == 0i32 { return '(10i32); }
+    asserts(n > 0i32);
+    '(32i32)
+}
+fn main() -> i32 { ~<generate(0i32)> + ~<generate(1i32)> }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("generator_reachable", src, opt), 42);
+    }
+}

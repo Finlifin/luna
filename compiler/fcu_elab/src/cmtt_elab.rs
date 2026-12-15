@@ -950,12 +950,11 @@ pub fn eval_code_producing_comptime_call(
     for d in diags {
         match d.severity {
             comptime_vm::DiagnosticSeverity::Error => {
-                if !elab.undo.in_speculative_probe() {
-                    let id = elab.emit_error(span, Some(2503), d.message);
-                    if first_err_diag.is_none() {
-                        first_err_diag = Some(id);
-                    }
+                if elab.undo.in_speculative_probe() {
+                    return Err(ElabError::TransitiveFail);
                 }
+                let id = elab.emit_error(span, Some(2503), d.message);
+                first_err_diag.get_or_insert(id);
             }
             comptime_vm::DiagnosticSeverity::Warning => {
                 if !elab.undo.in_speculative_probe() {
@@ -969,24 +968,20 @@ pub fn eval_code_producing_comptime_call(
         return Err(ElabError::Failed(id));
     }
 
-    let vm_res_handle = match eval_res {
-        Ok(val) => val.as_code(),
-        Err(vm_err) => {
-            if static_handle.is_none() {
-                if !elab.undo.in_speculative_probe() {
-                    let msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
-                    let id = elab.emit_error(
-                        span,
-                        Some(2503),
-                        format!("CMTT code generation failed: {msg}"),
-                    );
-                    return Err(ElabError::Failed(id));
-                }
-                return Err(ElabError::TransitiveFail);
-            }
-            None
+    // A static handle can represent a successful staged result, but cannot
+    // establish that the generator reached its quote without failing.
+    let value = eval_res.map_err(|vm_err| {
+        if elab.undo.in_speculative_probe() {
+            return ElabError::TransitiveFail;
         }
-    };
+        let msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
+        ElabError::Failed(elab.emit_error(
+            span,
+            Some(2503),
+            format!("CMTT code generation failed: {msg}"),
+        ))
+    })?;
+    let vm_res_handle = value.as_code();
 
     let Some(res_handle) = vm_res_handle.or(static_handle) else {
         return Ok(None);
