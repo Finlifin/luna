@@ -2334,7 +2334,7 @@ fn elaborate_expr_guarded(
                 hir_label: Some(loop_hir_id),
                 loop_local: label_local,
                 continue_break_local: None,
-                expected_break_ty: expected,
+                expected_break_ty: Some(TypeRef::from_closed(TermId::VOID)),
                 is_loop: true,
             });
             // Pre-scan the loop body for mutations/pointer writes/calls/effects so narrowed
@@ -2345,7 +2345,11 @@ fn elaborate_expr_guarded(
             elab.uninit_locals = uninit_before_loop;
             elab.control.pop();
             let (body_e, _) = body_res?;
-            let ty = expected.unwrap_or(TypeRef::from_closed(TermId::VOID));
+            let ty = TypeRef::from_closed(crate::loop_flow::result_type(
+                &elab.body,
+                body_e,
+                label_local,
+            ));
             let loop_e = elab.body.emit_loop(label_local, body_e, ty, range);
             Ok((loop_e, ty))
         }

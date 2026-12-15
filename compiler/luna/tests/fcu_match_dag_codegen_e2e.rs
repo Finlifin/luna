@@ -1705,3 +1705,34 @@ fn main() -> i32 { 0i32 }
         );
     }
 }
+
+#[test]
+fn issue_0320_known_match_exits_and_loop_returns() {
+    let src = r#"
+enum Signal { idle, ready(Tuple<bool, bool>) }
+struct Flag { on: bool }
+
+pub fn spin() -> bool {
+    while true {
+        Signal.ready((true, false)) match {
+            .ready((true, false)) => continue,
+            _ => break,
+        }
+    }
+}
+
+fn value() -> i32 {
+    while true {
+        Flag { on: true } match {
+            Flag { on: true } => return 42i32,
+            _ => break,
+        }
+    }
+}
+
+fn main() -> i32 { value() }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("loop_returns", src, opt), 42);
+    }
+}

@@ -706,3 +706,42 @@ fn call() -> i32 { select(false) }
         false,
     );
 }
+
+#[test]
+fn issue_0320_normal_loop_exits_supply_only_void() {
+    for src in [
+        "fn f() -> i32 { while false {} }",
+        "fn f() -> i32 { while true { break; } }",
+        "fn f(b: bool) -> i32 { while b {} }",
+        "struct Ticket { id: i32 } fn f() -> Ticket { while false {} }",
+        "fn f() -> i32 { while true { true match { true if false => continue, _ => break } } }",
+        "fn f(b: bool) -> i32 { while true { true match { true if b => continue, _ => break } } }",
+        "effect tick(); fn f() -> i32 { while true { tick()# { tick() => break } } }",
+        "struct Flag { on: bool } fn f(b: bool) -> i32 { while true { Flag { on: b } match { Flag { on: true } => continue, _ => break } } }",
+        "fn f(b: bool) -> i32 { while true { if b { break; }; } }",
+        "fn f() -> i32 { while :outer true { while true { break outer; }; } }",
+        "fn f(b: bool) -> i32 { while true { b match { true => continue, false => break } } }",
+        "fn f() -> i32 { let x: i32 = if true { while false {} } else { 1i32 }; x }",
+    ] {
+        assert_rejected(src, Some(2202), "void", false);
+    }
+}
+
+#[test]
+fn issue_0320_loops_without_normal_exits_diverge() {
+    for src in [
+        "fn f() -> bool { while true {} }",
+        "struct Flag { on: bool } fn f() -> bool { while true { Flag { on: true } match { Flag { on: true } => return true, _ => break, } } }",
+        "fn f() -> bool { while true { return true; } }",
+        "fn f() -> bool { while true { continue; break; } }",
+        "fn f() -> bool { while :outer true { while true { continue outer; }; break; } }",
+        "fn f() -> bool { while true { true match { true if true => continue, _ => break } } }",
+        "fn f() -> bool { while true { while true { break; }; } }",
+        "fn f() -> bool { while true { if false { break; }; } }",
+        "fn f() -> bool { while not false and (false or true) {} }",
+        "fn f() -> bool { while true { true match { true => continue, false => break } } }",
+        "fn f() { while false {} }",
+    ] {
+        assert_accepted(src, false);
+    }
+}
