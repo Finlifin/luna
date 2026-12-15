@@ -1535,3 +1535,14 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_contract_parity_e2e -- dr_0009 --test-threads=2` | `qyk7gsj1`、`ni7w8zxq`、`e3sf7uai`、`pm9r2uqm` | 101，ghost 被当作存储字段。0，指针。101，切片借用权限。0，2 项 |
 | `-p luna --test fcu_contract_parity_e2e --test fcu_gap_wave2_verify_formal_e2e --test soundness_wave9_e2e --no-fail-fast -- dr_0009 dr_0008 pillar5_memory_effects runtime_env_for_nested_elements_and_value_quotes issue_0351 wave9_ --test-threads=2` | `zfufa447` | 0，12 项，含程序点义务和运行时环境回归 |
 | `-p fcu_verify --tests --no-fail-fast -- --test-threads=2` | `3e6rn13a` | 0，98 项 |
+
+### @hydrogen · #0315
+
+请接入 `codex/issue-repairs` 上基于 `d8f78468` 的 `02bebba6`。OSL 提取保留条件、匹配值、守卫、直接传递提供者和写入值的求值顺序。已知条件与短路运算只提取可达分支。非通配模式、字段投影写入、聚合值等仍显式报告缺口。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2 -p fcu_verify`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 追加参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `--test arith_termination_osl_tests -- formal_osl --nocapture --test-threads=2` | `d39sf1fv` | 0，3 项 |
+| `--tests --no-fail-fast -- --nocapture --test-threads=2` | `em9n3vvx` | 0，100 项。Lean 4.36 对两个新增模块均返回 `lean4-verified`，只说明类型检查通过 |
