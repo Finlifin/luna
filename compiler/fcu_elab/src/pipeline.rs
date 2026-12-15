@@ -1231,13 +1231,12 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             pool: &semantic_pool::SemanticPool,
             meta: Option<&fcu::DeclMeta>,
             sig: &fcu::DeclSigData,
-        ) -> (bool, bool, Option<fcu::PurityTier>) {
+        ) -> (bool, fcu::PurityTier) {
             let mut is_unsafe = sig.safety_level == fcu::SafetyLevel::Unsafe
                 || meta.is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_UNSAFE));
             let declared_tier = sig.attrs.declared_purity_tier();
             let mut is_pure = meta.is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_PURE))
-                || sig.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME)
-                || declared_tier.is_some_and(|t| (t as u8) >= (fcu::PurityTier::P4 as u8));
+                || sig.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME);
             let mut cur = sig.sig;
             for _ in 0..8 {
                 match pool.view(cur) {
@@ -1257,7 +1256,15 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     _ => break,
                 }
             }
-            (is_unsafe, is_pure, declared_tier)
+            // A method promises both the signature and the attribute minimum.
+            // Body verification checks these guarantees independently.
+            let tier = declared_tier.unwrap_or(fcu::PurityTier::P0);
+            let effective = if is_pure && (tier as u8) < (fcu::PurityTier::P4 as u8) {
+                fcu::PurityTier::P4
+            } else {
+                tier
+            };
+            (is_unsafe, effective)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1773,10 +1780,9 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             //      callers invoke `unsafe` code without an `unsafe` block).
             //    - Non-`pure` `fn` cannot implement a `pure fn` trait method (would let generic
             //      `pure fn` callers perform side effects / static mutation).
-            let (im_is_unsafe, im_is_pure, im_tier) =
+            let (im_is_unsafe, im_tier) =
                 fn_sig_safety_and_purity(&fcu.pool, Some(im_meta), im_sig);
-            let (tm_is_unsafe, tm_is_pure, tm_tier) =
-                fn_sig_safety_and_purity(&fcu.pool, tm_meta, tm_sig);
+            let (tm_is_unsafe, tm_tier) = fn_sig_safety_and_purity(&fcu.pool, tm_meta, tm_sig);
             if im_is_unsafe && !tm_is_unsafe {
                 fcu.diags.emit(
                     unit,
@@ -1803,7 +1809,12 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     ),
                 );
             }
-            if tm_is_pure && !im_is_pure {
+            if (im_tier as u8) < (tm_tier as u8) {
+                let requirement = if tm_tier == fcu::PurityTier::P4 {
+                    "must be declared `pure` or provide an equivalent purity guarantee"
+                } else {
+                    "has a lower purity tier than required"
+                };
                 fcu.diags.emit(
                     unit,
                     im_meta.file,
@@ -1811,20 +1822,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     Severity::Error,
                     Some(2202),
                     format!(
-                        "method `{mname}` in `impl {trait_name}` must be declared `pure` to satisfy trait `{trait_name}`"
-                    ),
-                );
-            } else if let (Some(req_t), Some(got_t)) = (tm_tier, im_tier)
-                && (got_t as u8) < (req_t as u8)
-            {
-                fcu.diags.emit(
-                    unit,
-                    im_meta.file,
-                    mspan,
-                    Severity::Error,
-                    Some(2202),
-                    format!(
-                        "method `{mname}` in `impl {trait_name}` has lower purity tier than required by trait `{trait_name}`"
+                        "method `{mname}` in `impl {trait_name}` {requirement} (expected `{tm_tier:?}`, found `{im_tier:?}`)"
                     ),
                 );
             }

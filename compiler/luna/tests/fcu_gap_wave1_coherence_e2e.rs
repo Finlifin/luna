@@ -958,3 +958,62 @@ pub fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn issue_0354_trait_methods_require_the_promised_purity_tier() {
+    for (required, implementation, actual) in [
+        ("p1", "", "P0"),
+        ("p2", "", "P0"),
+        ("p3", "", "P0"),
+        ("p4", "", "P0"),
+        ("p5", "", "P0"),
+        ("p5", "pure", "P4"),
+        ("p5", "^attrs.purity.p4", "P4"),
+        ("p3", "^attrs.purity.p2", "P2"),
+    ] {
+        let src = format!(
+            r#"
+trait Query {{
+    ^attrs.purity.{required}
+    fn read(*self) -> i32;
+}}
+struct Reader {{}}
+impl Query for Reader {{
+    {implementation}
+    fn read(*self) -> i32 {{ 7 }}
+}}
+"#
+        );
+        let expected = format!("expected `{}`, found `{actual}`", required.to_uppercase());
+        assert_check_rejects("insufficient_purity", &src, &[&expected]);
+    }
+}
+
+#[test]
+fn issue_0354_equal_and_stronger_purity_satisfy_the_interface() {
+    assert_check_ok(
+        "sufficient_purity",
+        r#"
+trait Query {
+    fn ordinary(*self) -> i32;
+    ^attrs.purity.p3
+    fn stable(*self) -> i32;
+    ^attrs.purity.p4
+    fn value(*self) -> i32;
+    ^attrs.purity.p5
+    fn total(*self) -> i32;
+    pure fn declared(*self) -> i32;
+}
+struct Reader {}
+impl Query for Reader {
+    fn ordinary(*self) -> i32 { 0 }
+    pure fn stable(*self) -> i32 { 3 }
+    pure fn value(*self) -> i32 { 4 }
+    ^attrs.purity.p5
+    fn total(*self) -> i32 { 5 }
+    ^attrs.purity.p5
+    fn declared(*self) -> i32 { 5 }
+}
+"#,
+    );
+}
