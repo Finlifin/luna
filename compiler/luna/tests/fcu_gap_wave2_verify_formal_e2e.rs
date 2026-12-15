@@ -1183,3 +1183,115 @@ fn nf_cleanup_preserves_native_writes() {
         assert_eq!(out.status.code(), Some(0), "{opt:?}");
     }
 }
+
+#[test]
+fn stored_pointer_drop_invalidates_variant_layout() {
+    let template = r#"
+enum Value { num(i32), flag(bool), }
+struct Guard { target: *Value, }
+impl Drop for Guard {
+    fn drop(*self) { self.target.*.* = Value.num(3i32); }
+}
+fn main() -> i32 {
+    var v = Value.num(2i32);
+    let old: *i32 = v match {
+        .num(n) => n.ref,
+        .flag(_) => return 0i32,
+    };
+    RETIRE
+    old.*
+}
+"#;
+    for (tag, retire) in [
+        ("scope", "do { let g = Guard { target: v.ref }; };"),
+        ("discard", "let _ = Guard { target: v.ref };"),
+        (
+            "overwrite",
+            "var g = Guard { target: v.ref }; g = Guard { target: v.ref };",
+        ),
+        (
+            "nested",
+            "do { let pair = (Guard { target: v.ref }, 1i32); };",
+        ),
+    ] {
+        assert_has_error_code(
+            &check_source(tag, &template.replace("RETIRE", retire)),
+            7303,
+            tag,
+        );
+    }
+    let scoped = template.replace("RETIRE", "do { let g = Guard { target: v.ref }; };");
+    let wrapped = scoped
+        .replace(
+            "struct Guard",
+            "struct Wrap { value: Value, }\nstruct Guard",
+        )
+        .replace("target: *Value", "target: *Wrap")
+        .replace(
+            "self.target.*.* = Value.num(3i32);",
+            "self.target.*.* = Wrap { value: Value.num(3i32) };",
+        )
+        .replace(
+            "var v = Value.num(2i32);",
+            "var v = Wrap { value: Value.num(2i32) };",
+        )
+        .replace("v match", "v.value match");
+    assert_has_error_code(
+        &check_source("wrapped", &wrapped),
+        7303,
+        "aggregate replacement",
+    );
+
+    let sibling = wrapped
+        .replace(
+            "struct Wrap { value: Value, }",
+            "struct Wrap { value: Value, count: i32, }",
+        )
+        .replace(
+            "value: Value.num(2i32) }",
+            "value: Value.num(2i32), count: 0i32 }",
+        )
+        .replace("target: *Wrap", "target: *i32")
+        .replace("target: v.ref", "target: v.count.ref")
+        .replace("Wrap { value: Value.num(3i32) }", "1i32");
+    let conditional = template
+        .replace("fn main() -> i32", "fn check(flag: bool) -> i32")
+        .replace("RETIRE", "if flag { let g = Guard { target: v.ref }; }");
+    let joined = format!("{conditional}\nfn main() -> i32 {{ check(false) }}");
+    assert_has_error_code(
+        &check_source("joined", &joined),
+        7303,
+        "one predecessor replaces the tag",
+    );
+    let fresh = scoped.replace(
+        "    old.*",
+        "    v match { .num(n) => n, .flag(_) => 0i32, }",
+    );
+    for (tag, src) in [
+        ("fresh", fresh),
+        ("disjoint_scalar", sibling),
+        (
+            "other_slot",
+            scoped
+                .replace("target: v.ref", "target: other.ref")
+                .replace("var v =", "var other = Value.flag(false); var v ="),
+        ),
+        (
+            "payload_only",
+            scoped
+                .replace("target: *Value", "target: *i32")
+                .replace("target: v.ref", "target: old")
+                .replace("Value.num(3i32)", "3i32"),
+        ),
+        (
+            "read_only",
+            scoped.replace(
+                "self.target.*.* = Value.num(3i32);",
+                "let _ = self.target.*;",
+            ),
+        ),
+    ] {
+        let report = check_source(tag, &src);
+        assert_eq!(report.error_count, 0, "{tag}: {:?}", report.diagnostics);
+    }
+}

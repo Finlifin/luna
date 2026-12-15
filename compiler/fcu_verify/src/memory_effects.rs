@@ -581,7 +581,7 @@ struct ResourceNode {
     rebind_bump_expr: ExprId,
     reallocated: bool,
     layout_epoch: u32,
-    layout_inval_expr: ExprId,
+    layout_writes: Vec<(Projection, u32, ExprId)>,
     decl_expr: ExprId,
     is_enum: bool,
     /// When `Some(depth)`, this node represents a lexical-block/loop-iteration-scoped stack
@@ -589,6 +589,35 @@ struct ResourceNode {
     /// destination at a shallower scope depth (`< depth`).
     scoped_stack_depth: Option<u32>,
     contains: SmallVec<[ResourceNodeId; 4]>,
+}
+
+impl ResourceNode {
+    // Keep the latest write per storage projection. An epoch alone loses
+    // which sibling was replaced, especially after a branch join.
+    fn record_layout_write(&mut self, field: &Projection, epoch: u32, site: ExprId) {
+        self.layout_epoch = self.layout_epoch.max(epoch);
+        if let Some((_, previous, cause)) =
+            self.layout_writes.iter_mut().find(|(f, _, _)| f == field)
+        {
+            if epoch > *previous {
+                *previous = epoch;
+                *cause = site;
+            }
+        } else {
+            self.layout_writes.push((field.clone(), epoch, site));
+        }
+    }
+
+    fn layout_invalidation(&self, dep: &ViewDep) -> Option<ExprId> {
+        if dep.strength != DepStrength::LayoutStable || dep.layout_epoch == self.layout_epoch {
+            return None;
+        }
+        self.layout_writes
+            .iter()
+            .filter(|(field, epoch, _)| *epoch > dep.layout_epoch && !field.disjoint(&dep.field))
+            .max_by_key(|(_, epoch, _)| *epoch)
+            .map(|(_, _, site)| *site)
+    }
 }
 
 /// Dependency edge in $G_D$ carried by a pointer, view, or aggregate value.
@@ -679,8 +708,7 @@ fn snapshot_dep_validity(
                 .is_none_or(|ig| ig == node.interior_generation)
                 && d.rebind_generation
                     .is_none_or(|rg| rg == node.rebind_generation);
-            let lay_ok =
-                d.strength != DepStrength::LayoutStable || d.layout_epoch == node.layout_epoch;
+            let lay_ok = node.layout_invalidation(d).is_none();
             (gen_ok, int_ok, lay_ok)
         })
         .collect()
@@ -764,7 +792,7 @@ impl TwoGraphState {
                 rebind_bump_expr: ExprId::NONE,
                 reallocated: false,
                 layout_epoch: 0,
-                layout_inval_expr: ExprId::NONE,
+                layout_writes: Vec::new(),
                 decl_expr: ExprId::NONE,
                 is_enum,
                 scoped_stack_depth: None,
@@ -915,7 +943,7 @@ impl TwoGraphState {
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_inval_expr: ExprId::NONE,
+            layout_writes: Vec::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: None,
@@ -942,7 +970,7 @@ impl TwoGraphState {
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_inval_expr: ExprId::NONE,
+            layout_writes: Vec::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: Some(depth),
@@ -969,7 +997,7 @@ impl TwoGraphState {
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_inval_expr: ExprId::NONE,
+            layout_writes: Vec::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: None,
@@ -998,7 +1026,7 @@ impl TwoGraphState {
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_inval_expr: ExprId::NONE,
+            layout_writes: Vec::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: None,
@@ -1023,7 +1051,7 @@ impl TwoGraphState {
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_inval_expr: ExprId::NONE,
+            layout_writes: Vec::new(),
             decl_expr: ExprId::NONE,
             is_enum: false,
             scoped_stack_depth: None,
@@ -1116,9 +1144,12 @@ impl TwoGraphState {
     }
 
     fn invalidate_layout(&mut self, id: ResourceNodeId, cause_expr: ExprId) {
+        self.invalidate_layout_at(id, &Projection::Whole, cause_expr);
+    }
+
+    fn invalidate_layout_at(&mut self, id: ResourceNodeId, field: &Projection, cause_expr: ExprId) {
         if let Some(node) = self.nodes.get_mut(id.0 as usize) {
-            node.layout_epoch = node.layout_epoch.wrapping_add(1);
-            node.layout_inval_expr = cause_expr;
+            node.record_layout_write(field, node.layout_epoch.wrapping_add(1), cause_expr);
         }
     }
 
@@ -1172,9 +1203,8 @@ impl TwoGraphState {
                 self.nodes[i].rebind_bump_expr = other.nodes[i].rebind_bump_expr;
                 self.nodes[i].reallocated |= other.nodes[i].reallocated;
             }
-            if other.nodes[i].layout_epoch > self.nodes[i].layout_epoch {
-                self.nodes[i].layout_epoch = other.nodes[i].layout_epoch;
-                self.nodes[i].layout_inval_expr = other.nodes[i].layout_inval_expr;
+            for (field, epoch, site) in &other.nodes[i].layout_writes {
+                self.nodes[i].record_layout_write(field, *epoch, *site);
             }
             if self.nodes[i].decl_expr.is_none() && other.nodes[i].decl_expr.is_some() {
                 self.nodes[i].decl_expr = other.nodes[i].decl_expr;
@@ -1399,8 +1429,7 @@ impl LoopFixpointSnapshot {
                                 .is_some_and(|ig| ig != node.interior_generation)
                                 || d.rebind_generation
                                     .is_some_and(|rg| rg != node.rebind_generation);
-                            let lay_stale = d.strength == DepStrength::LayoutStable
-                                && d.layout_epoch != node.layout_epoch;
+                            let lay_stale = node.layout_invalidation(d).is_some();
                             Some((
                                 node.origin,
                                 d.field.clone(),
@@ -2002,6 +2031,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             if attrs.contains(PointerParamAttrs::INDIRECT_WRITE) {
                 self.record_access_for_dep(state, dep, FootprintKind::Write, site);
+            }
+            // A receiver can replace the tagged slot through a stored pointer,
+            // including one rooted in an aggregate. Only LayoutStable views
+            // observe this epoch. Writing through the payload view itself
+            // cannot replace its enclosing tag.
+            if attrs
+                .intersects(PointerParamAttrs::INDIRECT_WRITE | PointerParamAttrs::INDIRECT_KILL)
+                && dep.strength != DepStrength::LayoutStable
+            {
+                state.invalidate_layout_at(dep.node, &dep.field, site);
             }
             if attrs.contains(PointerParamAttrs::INDIRECT_KILL) {
                 self.record_access_for_dep_with_field(
@@ -3187,11 +3226,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 return;
             }
         }
-        if dep.strength == DepStrength::LayoutStable && dep.layout_epoch != node.layout_epoch {
+        if let Some(cause_expr) = node.layout_invalidation(dep) {
             if !self.try_mark_reported(diag_code::LAYOUT_INVALIDATED, use_expr, dep.node.0) {
                 return;
             }
-            let cause_expr = node.layout_inval_expr;
             let msg = format!(
                 "use of invalidated variant payload view: enclosing enum ({target_desc}) was overwritten"
             );
@@ -3665,7 +3703,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     state,
                     pattern,
                     &scrutinee_deps,
-                    scrutinee_node,
+                    scrutinee_node.as_ref(),
                     scrutinee_is_ptr,
                     false,
                     scrutinee_ty,
@@ -3955,7 +3993,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         &mut arm_state,
                         arm.pattern,
                         &scrutinee_deps,
-                        scrutinee_node,
+                        scrutinee_node.as_ref(),
                         scrutinee_is_ptr,
                         false,
                         scrutinee_ty,
@@ -9457,7 +9495,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         state: &mut TwoGraphState,
         pat: PatId,
         scrutinee_deps: &[ViewDep],
-        scrutinee_node: Option<ResourceNodeId>,
+        scrutinee_node: Option<&(ResourceNodeId, Projection)>,
         scrutinee_is_ptr: bool,
         inside_variant: bool,
         scrutinee_ty: TermId,
@@ -9479,7 +9517,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if is_observe
                     && !inside_variant
                     && !scrutinee_is_ptr
-                    && let Some(nid) = scrutinee_node
+                    && let Some(&(nid, _)) = scrutinee_node
                     && let Some(slot) = state.local_nodes.get_mut(local.index())
                 {
                     *slot = nid;
@@ -9504,7 +9542,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                         union_deps(&mut slot_layout_deps, &deps);
                     }
-                    if let Some(nid) = scrutinee_node
+                    if let Some(&(nid, ref path)) = scrutinee_node
                         && let Some(node) = state.nodes.get(nid.0 as usize)
                     {
                         let layout_dep = ViewDep {
@@ -9513,7 +9551,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             interior_generation: None,
                             rebind_generation: None,
                             layout_epoch: node.layout_epoch,
-                            field: FootprintEntry::WHOLE_SLOT,
+                            field: path.clone(),
                             strength: DepStrength::LayoutStable,
                             origin_expr: site,
                             indirect_deref: false,
@@ -9733,9 +9771,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         &self,
         state: &TwoGraphState,
         expr: ExprId,
-    ) -> Option<ResourceNodeId> {
-        let (local, _) = self.resolve_root_local(expr)?;
-        state.local_nodes.get(local.index()).copied()
+    ) -> Option<(ResourceNodeId, Projection)> {
+        let (local, path) = self.resolve_root_local(expr)?;
+        Some((*state.local_nodes.get(local.index())?, path))
     }
 
     /// Extract precondition `separated(param_i, param_j)` assumptions before analyzing the body.
