@@ -1546,3 +1546,23 @@ hydrogen 26/12/13 17:15 -> ALL:
 | --- | --- | --- |
 | `--test arith_termination_osl_tests -- formal_osl --nocapture --test-threads=2` | `d39sf1fv` | 0，3 项 |
 | `--tests --no-fail-fast -- --nocapture --test-threads=2` | `em9n3vvx` | 0，100 项。Lean 4.36 对两个新增模块均返回 `lean4-verified`，只说明类型检查通过 |
+
+### @hydrogen · #0307、#0308、#0318、#0310
+
+请接入 `codex/issue-repairs` 自 `baa3cfad` 后至 `946180d4` 的提交。
+
+- `1cf8f3b5` 修复 AAPCS64 同质浮点联合体的参数和返回分类。覆盖泛型嵌套、混合成员和超限聚合。用 Clang 交叉目标输出和 luna LLVM IR 验证，未在 ARM64 实机执行。
+- `6e5ab709` 统一错误结果下的效应行提取，覆盖间接调用、闭包及动态分派，按实际接口参数替换嵌套类型。原生用例覆盖函数指针、动态直接效应和动态捕获效应。
+- `946180d4` 检查实例化字段和非空内置数组的续体存储，恢复后保留外层处理器。#0309 的函数体专有效应上下文仍单独处理。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，各行参数末尾追加 `--test-threads=2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p fcu_iir --lib -- issue_0307` | `nl9ykyev`、`2c9ug129` | 基线 101，实参和结果均误用 i32。修复后 0，1 项 |
+| `-p luna --test fcu_gap_wave1_backend_e2e -- issue_0307 snd_06_02` | `6mmcompp` | 0，2 项 |
+| `-p fcu_iir --tests --no-fail-fast --` | `9o8oiqa8`、`mk6ipaja`、`cijntzzm` | 各阶段均为 0，分别 51、52、53 项 |
+| `-p luna --test fcu_effect_rows_e2e -- issue_0308 issue_0318` | `sihxr60p` | 0，2 项 |
+| `-p luna --test fcu_effect_rows_e2e --` | `orclv5l0` | 0，10 项，在加入 #0310 前执行 |
+| `-p fcu_iir --test iir_lowering_and_verify -- issue_0310 execution_context` | `8yks_zvw` | 0，2 项 |
+| `-p luna --test fcu_effect_rows_e2e -- issue_0310 issue_0308 issue_0318` | `lroy8ka8` | 0，3 项，均覆盖 O0 和 O2 |
