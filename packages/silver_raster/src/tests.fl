@@ -164,3 +164,42 @@ test silver_raster_half_open_damage_and_transparent_clip_clear {
     check(canvas.pixel_srgb(1, 1)[3usize].* == 255);
     check(canvas.pixel_srgb(0, 2)[3usize].* == 255);
 }
+
+test fractional_text_offset_interpolates_coverage {
+    var atlas = GlyphAtlas.new(128u32, 128u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var shaper = TextShaper.new(64usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let line = shaper.layout_text(atlas.ref, "4", TextStyle.new(24u16), 60.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var base = RasterCanvas.new(64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var moved = RasterCanvas.new(64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let origin = Vec2.new(8.0f32, 16.0f32);
+    let white = LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    base.clear(LinearColor.transparent());
+    base.blit_text_layout(atlas.ref, line.ref, origin, white);
+    var visible = false;
+    for offset in [-0.5f32, 0.5f32] {
+        moved.clear(LinearColor.transparent());
+        moved.blit_text_layout(atlas.ref, line.ref, origin, white, .offset_y = offset);
+        for y in 1u32..63u32 {
+            let adjacent = if offset < 0.0f32 { y + 1u32 } else { y - 1u32 }
+            for x in 0u32..64u32 {
+                let a = base.pixel_srgb(x, y)[3usize].*.as(f32);
+                let b = base.pixel_srgb(x, adjacent)[3usize].*.as(f32);
+                if a > 0.0f32 {
+                    visible = true;
+                }
+                check_near(moved.pixel_srgb(x, y)[3usize].*.as(f32), (a + b) * 0.5f32, 1.0f32);
+            }
+        }
+    }
+    check(visible);
+}

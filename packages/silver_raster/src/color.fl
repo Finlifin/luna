@@ -60,10 +60,10 @@ pub pure fn tone_map_linear(c: LinearColor, mode: ToneMapping) -> LinearColor {
     Avoids muddy gray midpoints when interpolating UI themes and gradients.
 -}
 pub struct OklchColor {
-    l: f32,
-    c: f32,
-    h_deg: f32,
-    alpha: f32,
+    pub l: f32,
+    pub c: f32,
+    pub h_deg: f32,
+    pub alpha: f32,
 }
 
 derive Clone, Copy, Debug for OklchColor;

@@ -100,7 +100,10 @@ impl TextRope {
         Insert UTF-8 text at a byte offset (splitting the target chunk in O(chunk_size)
         without rewriting the rest of the document).
     -}
-    pub fn insert(*self, byte_offset: usize, insertion: str) -> !FontErr void {
+    pub fn insert(*self, byte_offset: usize, insertion: str) -> !FontErr void
+    where
+        outcomes modify(self) and read(insertion) and read(.heap) and write(.heap) and kill(self.chunks.buffer()) and kill(.heap) and system(),
+    {
         if insertion.len() == 0usize {
             return;
         }

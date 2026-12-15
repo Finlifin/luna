@@ -224,7 +224,17 @@ impl SdfInstanceBatch {
         SdfInstanceBatch { instances: Vec<SdfInstance>.new(), clip_stack: Vec<Rect>.new(), last_plan: null }
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.instances.buffer())
+                and kill(self.clip_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
         self.instances.clear();
         self.clip_stack.clear();
     }
@@ -254,7 +264,17 @@ impl SdfInstanceBatch {
         Compile `stream` into a flat std430 `SdfInstance` SSBO batch and a
         Vulkan 1.3 Dynamic Rendering single-pass draw plan.
     -}
-    pub fn compile_stream(*self, stream: *PrimitiveStream, viewport_w: u32, viewport_h: u32, damage_rect: ?Rect, frame_number: u64) -> SdfPassPlan {
+    pub fn compile_stream(*self, stream: *PrimitiveStream, viewport_w: u32, viewport_h: u32, damage_rect: ?Rect, frame_number: u64) -> SdfPassPlan
+    where
+        outcomes
+            modify(self)
+                and modify(stream)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.instances.buffer())
+                and kill(self.clip_stack.buffer())
+                and system(),
+    {
         self.clear();
         let vp_rect = Rect.new(0.0f32, 0.0f32, viewport_w.as(f32), viewport_h.as(f32));
         let active_region = damage_rect match {
@@ -379,8 +399,8 @@ impl SdfInstanceBatch {
                         let pg = tl.glyph_at(gi);
                         let gw = pg.entry.width.as(f32);
                         let gh = pg.entry.height.as(f32);
-                        let gx = origin.x + pg.x + pg.entry.bearing_x;
-                        let gy = origin.y + pg.y - pg.entry.bearing_y;
+                        let gx = builtin.math.floor(origin.x + 0.5f32) + builtin.math.floor(pg.x);
+                        let gy = builtin.math.floor(origin.y + pg.y + 0.5f32);
                         let grect = Rect.new(gx, gy, gw, gh);
                         if not rects_overlap(grect, cur_clip) {
                             culled = culled + 1usize;

@@ -109,13 +109,13 @@ pub struct BackendCapabilities {
 derive Clone, Copy for BackendCapabilities;
 
 pub struct FrameSubmission {
-    backend_kind: BackendKind,
-    frame_number: u64,
-    pass_count: usize,
-    sync2_barrier_count: usize,
+    pub backend_kind: BackendKind,
+    pub frame_number: u64,
+    pub pass_count: usize,
+    pub sync2_barrier_count: usize,
     draw_commands_executed: usize,
-    instanced_sdf_count: usize,
-    instanced_draw_calls: u32,
+    pub instanced_sdf_count: usize,
+    pub instanced_draw_calls: u32,
     culled_primitives: usize,
     ssbo_bytes: usize,
     dynamic_rendering_active: bool,
@@ -272,7 +272,10 @@ impl DualRenderBackend {
         3. Records `wgpu_kit.CommandEncoder` commands and renders into the deterministic
            linear-light `RasterCanvas` (applying Track-1 spring offsets & damage clip).
     -}
-    pub fn submit_frame(*self, stream: *PrimitiveStream, atlas: *GlyphAtlas, damage_rect: ?Rect) -> !RenderErr FrameSubmission {
+    pub fn submit_frame(*self, stream: *PrimitiveStream, atlas: *GlyphAtlas, damage_rect: ?Rect) -> !RenderErr FrameSubmission
+    where
+        outcomes modify(self) and modify(stream) and modify(atlas) and read(.heap) and write(.heap) and kill(self.canvas) and kill(self.sdf_batch) and system(),
+    {
         -- 1. Build RenderGraph DAG & synthesize Vulkan 1.3 Sync2 barriers
         var rg = RenderGraph.new();
         let p_upload = rg.add_pass("glyph_atlas_upload", PassKind.transfer);
