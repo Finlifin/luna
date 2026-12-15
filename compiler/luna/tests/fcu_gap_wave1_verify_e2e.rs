@@ -579,3 +579,73 @@ pub fn main() -> i32 {
     let out = build_and_run("snd_05_05_good_run", good_verified, OptimizationLevel::O0);
     assert_eq!(out.status.code(), Some(21));
 }
+
+#[test]
+fn predicate_facts_follow_evaluation_order() {
+    let template = r#"
+fn change(p: *i32) -> bool { p.* = 1i32; true }
+verified fn verify_input() -> i32 {
+    var x = 0i32;
+    BODY
+    x
+}
+pub fn main() -> i32 { verify_input() }
+"#;
+    for (name, body) in [
+        ("assume_call", "assumes change(x.ref);"),
+        ("false_or", "asserts (x == 1i32) or do { x = 1i32; false };"),
+        (
+            "stale_and",
+            "asserts (x == 0i32) and do { x = 1i32; true }; asserts x == 0i32;",
+        ),
+        (
+            "assume_write",
+            "assumes (x == 0i32) and do { x = 1i32; true };",
+        ),
+        (
+            "assume_pointer",
+            "let p = x.ref; assumes do { p.* = 1i32; true };",
+        ),
+        (
+            "nested_comparison",
+            "if (x == 1i32) == (do { x = 1i32; true }) { } else { asserts false; }",
+        ),
+    ] {
+        let report = check_source(name, &template.replace("BODY", body));
+        assert_has_error_code(&report, 7504, name);
+        if name.starts_with("assume") {
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("side-effect free")),
+                "{:?}",
+                report.diagnostics
+            );
+        }
+    }
+    let positive = r#"
+use std.prelude.*;
+fn one_byte(sl: Slice<u8>) -> i32 {
+    assumes sl.len() == 1usize;
+    sl.len().as(i32)
+}
+pure fn positive(x: i32) -> bool { x > 0i32 }
+verified fn observe() -> i32 {
+    var x = 0i32;
+    asserts (x == 0i32) and do { x = x + 1i32; true };
+    asserts x == 1i32;
+    assumes positive(x);
+    x
+}
+pub fn main() -> i32 {
+    var bytes = Vec<u8>.new();
+    bytes.push(42u8);
+    observe() - one_byte(bytes.as_slice())
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let output = build_and_run("predicate_once", positive, opt);
+        assert_eq!(output.status.code(), Some(0), "{opt:?}");
+    }
+}
