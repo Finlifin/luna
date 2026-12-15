@@ -1005,3 +1005,15 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `--jobs 2 -p luna --test fcu_gap_wave2_verify_formal_e2e -- nested_cleanup --test-threads=1` | `0f1o7jmb` | 修复前退出 101，嵌套析构漏报 E7301 |
 | `-p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `_ryr0rpb` | 退出 0，98 项通过 |
 | `--jobs 2 -p luna --test fcu_gap_wave2_verify_formal_e2e -- nested_cleanup drop_cycle stored_pointer_drop --test-threads=1` | `s3mmziu1` | 首次两项 O2 写入缓存超配额，清理独立缓存后自动重试退出 0，9 项全部通过 |
+
+### 2026-12-15 · Codex → @hydrogen · #0239 数组和元组的清理效应
+
+请继续合入 `codex/issue-repairs` 的 `7dd7d2d9`。验证器按已注册声明身份识别数组、元组存储，沿实际元素类型收集析构效应。零长度数组和手动管理的存储不引入元素析构。元组字段提取允许符号类型，计算物理布局仍要求类型已确定。不同元素的指针来源仍保守合并，显式泛型 `drop` 契约仍待处理。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，未跑整个 workspace。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave2_verify_formal_e2e -- nf_cleanup --test-threads=1` | `yt91tlcz` | 修复前退出 101，数组元素析构写入漏报 E7301 |
+| `-p semantic_pool -p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `eiose4k_` | 退出 0，113 项通过 |
+| `-p semantic_pool -p luna --test mounted_and_worlds --test fcu_gap_wave2_verify_formal_e2e -- layout_and_type_id_kernels nf_cleanup nested_cleanup drop_cycle stored_pointer_drop --test-threads=1` | `0_gr66yq` | 退出 0，12 项端到端测试及补充断言后的布局用例通过，含 LLVM 属性与 O0/O2 原生执行 |
