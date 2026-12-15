@@ -2195,6 +2195,32 @@ pub fn extract_direct_callee_decl(body: BodyIrRef<'_>, callee: ExprId) -> Option
     }
 }
 
+/// Select the explicit destructor used by nominal drop glue. The same
+/// selection must drive dependency discovery, cleanup and partial moves.
+pub(crate) fn nominal_drop_method(
+    fcu: &Fcu,
+    ty: TermId,
+    copy_rigids: &[TermId],
+    linear_rigids: &[TermId],
+) -> Option<DeclId> {
+    if !matches!(fcu.pool.view(ty), TermData::Nominal { .. }) {
+        return None;
+    }
+    let imp =
+        fcu.find_matching_trait_impl(fcu.protocols.drop_trait?, ty, copy_rigids, linear_rigids)?;
+    let methods = fcu.decls.impls.get(imp.0)?.methods;
+    fcu.pool
+        .extra_slice(methods)
+        .iter()
+        .copied()
+        .map(DeclId)
+        .find(|&method| {
+            fcu.decls
+                .meta(method)
+                .is_some_and(|meta| fcu.pool.sym_str(meta.name) == "drop")
+        })
+}
+
 /// Lightweight O(|nodes|) scan of all direct `DeclId` callees and function-value references
 /// in `body`. Used by Tarjan SCC discovery (`scc.rs`) over same-module private functions.
 pub fn collect_direct_callees(body: BodyIrRef<'_>) -> Vec<DeclId> {

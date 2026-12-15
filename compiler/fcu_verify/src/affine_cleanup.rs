@@ -4639,37 +4639,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         if moved_fields.is_empty() {
             return;
         }
-        let semantic_pool::TermData::Nominal { decl: _, .. } = self.pt.fcu.pool.view(ty) else {
-            return;
-        };
-        let Some(drop_trait) = self.pt.fcu.protocols.drop_trait else {
-            return;
-        };
-        let Some(imp_decl) = self.pt.fcu.find_matching_trait_impl(
-            drop_trait,
+        let Some(drop_fn) = crate::provider::nominal_drop_method(
+            self.pt.fcu,
             ty,
             &self.proven_copy_rigids,
             &self.proven_linear_rigids,
         ) else {
-            return;
-        };
-        let mut drop_method_decl = None;
-        if let Some(hdr) = self.pt.fcu.decls.impls.get(imp_decl.0) {
-            for &raw_m in self.pt.fcu.pool.extra_slice(hdr.methods) {
-                let m_decl = fcu::DeclId(raw_m);
-                if self
-                    .pt
-                    .fcu
-                    .decls
-                    .meta(m_decl)
-                    .is_some_and(|m| self.pt.fcu.pool.sym_str(m.name) == "drop")
-                {
-                    drop_method_decl = Some(m_decl);
-                    break;
-                }
-            }
-        }
-        let Some(drop_fn) = drop_method_decl else {
             return;
         };
         // Inspect the user `Drop.drop(*self)` body to determine which fields of `self` (`Local(0)`)

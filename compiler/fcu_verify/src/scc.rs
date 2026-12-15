@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use body_ir::BodyIr;
+use body_ir::{BodyIr, BodyIrRef};
 use fcu::{
     AnalUnit, BodyIrHandle, ContractBoundary, DeclFlags, DeclId, DiagId, FileId, FnSummaryId,
     ModuleId, PerThread, PurityTier, StackBoundKind, TermId, VerifyFlags, VerifyKey,
@@ -21,7 +21,7 @@ use crate::flow_behavior::verify_flow_and_certify_summary;
 use crate::memory_effects::verify_memory_effects;
 use crate::provider::{
     CalleeContractView, CalleeOracle, VerifyBodyProvider, collect_direct_callees,
-    resolve_body_contract_header,
+    nominal_drop_method, resolve_body_contract_header,
 };
 
 /// Canonical cyclic same-module private SCC discovered by Tarjan's algorithm.
@@ -44,6 +44,126 @@ impl std::fmt::Display for PrivateScc {
             self.module.0,
             self.members.len()
         )
+    }
+}
+
+/// Discovery must not demand FnVerify for a member of the very component
+/// being built. Run the regular move analysis with interface-only calls.
+/// Its cleanup roots include temporaries, overwrites and early exits, but
+/// exclude values already transferred to the caller.
+struct CleanupDependencies<'a> {
+    provider: &'a dyn VerifyBodyProvider,
+    methods: Vec<DeclId>,
+}
+
+impl CalleeOracle for CleanupDependencies<'_> {
+    fn resolve_callee(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        _module: ModuleId,
+        decl: DeclId,
+    ) -> Result<CalleeContractView, DiagId> {
+        let meta = self.provider.resolve_meta(pt.fcu, decl);
+        let sig = self.provider.resolve_decl_sig(pt, decl);
+        let contract = self.provider.resolve_contract(pt, decl);
+        Ok(CalleeContractView::from_interface_signature(
+            pt.fcu, meta, sig, contract,
+        ))
+    }
+
+    fn resolve_drop_glue(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        ty: TermId,
+    ) -> Result<CalleeContractView, DiagId> {
+        if let Some(method) = nominal_drop_method(pt.fcu, ty, &[], &[]) {
+            self.methods.push(method);
+            return self.resolve_callee(pt, ModuleId(0), method);
+        }
+        Ok(CalleeContractView::from_interface_signature(
+            pt.fcu, None, None, None,
+        ))
+    }
+
+    fn suppress_diagnostics(&self) -> bool {
+        true
+    }
+
+    fn is_in_cyclic_scc(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Default)]
+struct CycleEdges {
+    direct: Vec<DeclId>,
+    cleanup: Vec<DeclId>,
+}
+
+impl CycleEdges {
+    fn from_body(
+        pt: &mut PerThread<'_>,
+        body: BodyIrRef<'_>,
+        provider: &dyn VerifyBodyProvider,
+    ) -> Self {
+        let mut edges = Self {
+            direct: collect_direct_callees(body),
+            cleanup: Vec::new(),
+        };
+        if pt.fcu.protocols.drop_trait.is_none()
+            || body.root.is_none()
+            || body.header.phase() != Some(body_ir::FunctionPhase::Runtime)
+            || body.header.safety() == Some(body_ir::SafetyLevel::Spec)
+        {
+            return edges;
+        }
+        let decl = body.header.decl;
+        if let Some(&sid) = pt.fcu.decls.verify_summaries.get(decl.0)
+            && let Some(summary) = pt.fcu.summaries.get(sid)
+        {
+            edges.cleanup = Self::published_cleanup(pt.fcu, summary);
+            return edges;
+        }
+        // Scalar-only code cannot schedule nominal cleanup. Keep effectful
+        // bodies in the analysis because a direct-passing slot may own a value.
+        if !body.header.flags.contains(body_ir::BodyFlags::HAS_EFFECTS)
+            && body
+                .locals
+                .iter()
+                .map(|local| local.ty.core)
+                .chain(body.tys.cores.iter().copied())
+                .all(|ty| {
+                    matches!(
+                        pt.fcu.pool.view(ty),
+                        semantic_pool::TermData::Primitive(_) | semantic_pool::TermData::Pointer(_)
+                    )
+                })
+        {
+            return edges;
+        }
+        let mut deps = CleanupDependencies {
+            provider,
+            methods: Vec::new(),
+        };
+        let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
+        let file = provider
+            .resolve_meta(pt.fcu, decl)
+            .map_or(FileId(0), |m| m.file);
+        verify_affine_and_cleanup(pt, unit, file, body, provider, &mut deps);
+        edges.cleanup = deps.methods;
+        edges
+    }
+
+    fn published_cleanup(fcu: &fcu::Fcu, summary: &fcu::FnVerificationSummary) -> Vec<DeclId> {
+        crate::codec::decode_cleanup_plan(fcu.summaries.extra_slice(summary.cleanup_sites))
+            .drop_glue_roots
+            .into_iter()
+            .filter_map(|ty| nominal_drop_method(fcu, ty, &[], &[]))
+            .collect()
+    }
+
+    fn targets(self) -> impl Iterator<Item = DeclId> {
+        self.direct.into_iter().chain(self.cleanup)
     }
 }
 
@@ -80,7 +200,7 @@ pub fn discover_private_scc(
                 continue;
             }
         };
-        let direct = collect_direct_callees((*body).as_ref());
+        let direct = CycleEdges::from_body(pt, (*body).as_ref(), provider).targets();
         let mut priv_edges = Vec::new();
         for callee in direct {
             if let Some(cmeta) = provider.resolve_meta(pt.fcu, callee) {
@@ -197,29 +317,32 @@ pub fn discover_private_scc(
     })
 }
 
-/// Collect direct callee declarations referenced by `decl` from its `BodyIr` (if still live)
-/// or from its published `FnSummary.callsite_behaviors` (if `BodyIr` was dropped in `check_mode`).
-fn direct_callees_for_cycle_check(
+/// Include both explicit calls and cleanup roots even after streaming body release.
+fn callees_for_cycle_check(
     pt: &mut PerThread<'_>,
     decl: DeclId,
     provider: &dyn VerifyBodyProvider,
-) -> Vec<DeclId> {
+) -> CycleEdges {
     if let Ok(Some(body)) = provider.body_for(pt, VerifyKey::Decl(decl)) {
-        return collect_direct_callees((*body).as_ref());
+        return CycleEdges::from_body(pt, (*body).as_ref(), provider);
     }
     if let Some(&sid) = pt.fcu.decls.verify_summaries.get(decl.0)
         && !sid.is_none()
         && let Some(sum) = pt.fcu.summaries.get(sid)
     {
-        return crate::codec::decode_callsite_behaviors(
+        let direct = crate::codec::decode_callsite_behaviors(
             pt.fcu.summaries.extra_slice(sum.callsite_behaviors),
         )
         .into_iter()
         .filter(|e| e.target_id != u32::MAX)
         .map(|e| DeclId(e.target_id))
         .collect();
+        return CycleEdges {
+            direct,
+            cleanup: CycleEdges::published_cleanup(pt.fcu, sum),
+        };
     }
-    Vec::new()
+    CycleEdges::default()
 }
 
 /// Issue 0086: discover whether `root` participates in ANY same-package mutual recursion cycle
@@ -243,7 +366,13 @@ pub fn discover_same_pkg_mutual_cycle(
 
     let mut stack: Vec<DeclId> = Vec::new();
     let mut visited: FxHashSet<DeclId> = FxHashSet::default();
-    for callee in direct_callees_for_cycle_check(pt, root, provider) {
+    let edges = callees_for_cycle_check(pt, root, provider);
+    // A destructor that drops another value of its own type recurs via
+    // implicit glue. Direct-call decreases proofs cannot justify this edge.
+    if edges.cleanup.contains(&root) {
+        return true;
+    }
+    for callee in edges.targets() {
         if callee == root {
             // Direct self-recursion is handled separately by `flow_behavior`'s `decreases` prover.
             continue;
@@ -258,7 +387,7 @@ pub fn discover_same_pkg_mutual_cycle(
     }
 
     while let Some(u) = stack.pop() {
-        for callee in direct_callees_for_cycle_check(pt, u, provider) {
+        for callee in callees_for_cycle_check(pt, u, provider).targets() {
             if callee == root {
                 return true;
             }
@@ -368,6 +497,11 @@ impl CalleeOracle for SccOracle<'_> {
         pt: &mut PerThread<'_>,
         ty: TermId,
     ) -> Result<CalleeContractView, DiagId> {
+        if let Some(method) = nominal_drop_method(pt.fcu, ty, &[], &[])
+            && let Some(draft) = self.scc_table.get(&method)
+        {
+            return Ok(CalleeContractView::from_draft(draft));
+        }
         let summary_id = ensure_fn_verify_or_diag(pt, VerifyKey::DropGlue(ty), self.provider)?;
         let Some(summary) = pt.fcu.summaries.get(summary_id) else {
             return Err(pt.fcu.diags.emit(

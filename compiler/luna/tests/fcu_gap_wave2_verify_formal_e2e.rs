@@ -763,3 +763,108 @@ pub fn main() -> i32 { construct().as(i32) }
     let rep = check_source("closure_assert", &bad);
     assert_has_error_code(&rep, 7504, "nested closure assertion cannot hold");
 }
+
+#[test]
+fn drop_cycle_invalidates_public_p5_contracts() {
+    let src = r#"
+pub struct Guard {}
+
+impl Drop for Guard {
+    ^attrs.purity.p5
+    fn drop(*self) -> void {
+        let _ = through_guard();
+    }
+}
+
+^attrs.purity.p5
+pub verified fn through_guard() -> i64 {
+    let guard = Guard {};
+    1i64
+}
+
+pub fn main() -> i32 {
+    let _ = through_guard();
+    7
+}
+"#;
+    let rep = check_source("drop_public", src);
+    assert_has_error_code(&rep, 7501, "implicit Drop closes a public call cycle");
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.contains("E9001")),
+        "{:?}",
+        rep.diagnostics
+    );
+    let acyclic = src.replacen("let _ = through_guard();", "let _ = 1i64;", 1);
+    let rep = check_source("drop_acyclic", &acyclic);
+    assert_eq!(rep.error_count, 0, "{:?}", rep.diagnostics);
+
+    let temporary = src.replace("let guard = Guard {};", "let _ = Guard {};");
+    let rep = check_source("drop_temp", &temporary);
+    assert_has_error_code(&rep, 7501, "discarding a temporary also invokes Drop");
+}
+
+#[test]
+fn drop_cycle_in_private_helpers_is_not_a_query_cycle() {
+    let src = r#"
+struct Guard { n: i64 }
+
+impl Drop for Guard {
+    fn drop(*self) -> void {
+        if self.*.n > 0i64 { let _ = through_guard(self.*.n); }
+    }
+}
+
+^attrs.purity.p5
+fn through_guard(n: i64) -> i64 {
+    let guard = Guard { n: n };
+    n
+}
+
+pub fn main() -> i32 { through_guard(0i64).as(i32) }
+"#;
+    let rep = check_source("drop_private", src);
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.contains("E9001")),
+        "{:?}",
+        rep.diagnostics
+    );
+    assert_has_error_code(
+        &rep,
+        7501,
+        "private recursion through cleanup cannot promise P5",
+    );
+
+    let ordinary = src.replace("^attrs.purity.p5", "");
+    let rep = check_source("drop_private_safe", &ordinary);
+    assert_eq!(rep.error_count, 0, "{:?}", rep.diagnostics);
+    let ir = emit_llvm_ir("drop_private_ir", &ordinary, OptimizationLevel::O0);
+    assert!(
+        !fn_has_llvm_attr(&ir, "through_guard", "willreturn"),
+        "{ir}"
+    );
+    let out = build_and_run("drop_private_run", &ordinary, OptimizationLevel::O2);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn drop_cycle_discovery_respects_moved_results() {
+    let src = r#"
+pub struct Guard {}
+
+impl Drop for Guard {
+    fn drop(*self) -> void {
+        let _ = make_guard();
+    }
+}
+
+^attrs.purity.p5
+pub verified fn make_guard() -> Guard {
+    let guard = Guard {};
+    guard
+}
+
+pub fn main() -> i32 { 0 }
+"#;
+    let rep = check_source("drop_moved", src);
+    assert_eq!(rep.error_count, 0, "{:?}", rep.diagnostics);
+}

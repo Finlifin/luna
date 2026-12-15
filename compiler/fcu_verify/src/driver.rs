@@ -368,68 +368,52 @@ fn verify_drop_glue_claimed(
     // If `ty` is a nominal type with an explicit `impl Drop for ty`, inspect its `drop` method
     // summary/interface contract so `DropGlue(ty)` accurately propagates `system()`, `Write`,
     // and pure `outcomes empty_effect()` drops (`p5_e7301_implicit_drop_system`, `p6_pure_impure_drop`).
-    if let semantic_pool::TermData::Nominal { .. } = pt.fcu.pool.view(ty) {
-        if let Some(drop_trait) = pt.fcu.protocols.drop_trait
-            && let Some(imp_decl) = pt.fcu.find_matching_trait_impl(drop_trait, ty, &[], &[])
-        {
-            let mut drop_method_decl = None;
-            if let Some(hdr) = pt.fcu.decls.impls.get(imp_decl.0) {
-                for &raw_m in pt.fcu.pool.extra_slice(hdr.methods) {
-                    let m_decl = DeclId(raw_m);
-                    if pt
-                        .fcu
-                        .decls
-                        .meta(m_decl)
-                        .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "drop")
-                    {
-                        drop_method_decl = Some(m_decl);
-                        break;
-                    }
-                }
-            }
-            if let Some(drop_fn) = drop_method_decl {
-                let drop_view = if let Ok(drop_sid) =
-                    ensure_fn_verify_or_diag(pt, VerifyKey::Decl(drop_fn), provider)
-                {
-                    if let Some(s) = pt.fcu.summaries.get(drop_sid) {
-                        CalleeContractView::from_published(pt.fcu, s)
-                    } else {
-                        let meta = provider.resolve_meta(pt.fcu, drop_fn);
-                        let sig = provider.resolve_decl_sig(pt, drop_fn);
-                        let contract = provider.resolve_contract(pt, drop_fn);
-                        CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract)
-                    }
-                } else {
-                    let meta = provider.resolve_meta(pt.fcu, drop_fn);
-                    let sig = provider.resolve_decl_sig(pt, drop_fn);
-                    let contract = provider.resolve_contract(pt, drop_fn);
-                    CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract)
-                };
-                // Filter out `Param(0)` reads on `self` when `drop` is pure/empty_effect, while
-                // preserving `System`, global writes, and impure `Param` writes!
-                let mut draft = SummaryDraft {
-                    flags: drop_view.flags.with(VerifyFlags::AFFINE_ONCE_VERIFIED),
-                    safety_level: drop_view.safety_level,
-                    purity_tier: drop_view.purity_tier,
-                    memory_effect: drop_view.memory_effect,
-                    boundary: ContractBoundary::Private,
-                    stack_bytes: drop_view.stack_bytes,
-                    stack_bound_kind: drop_view.stack_bound_kind,
-                    error_row: TermId::EMPTY_ROW,
-                    effect_row: TermId::EMPTY_ROW,
-                    footprint: drop_view.footprint,
-                    reachability: Vec::new(),
-                    param_contracts: Vec::new(),
-                    separated_pairs: Vec::new(),
-                    cleanup_sites: Vec::new(),
-                    drop_glue_roots: Vec::new(),
-                    flow_elisions: Default::default(),
-                    text_regions: drop_view.text_regions,
-                    callsite_behaviors: Vec::new(),
-                };
-                return Ok(draft.publish_to(pt.fcu));
-            }
-        }
+    if let Some(drop_fn) = crate::provider::nominal_drop_method(pt.fcu, ty, &[], &[]) {
+        // An interface-boundary destructor can re-enter the function currently
+        // waiting for this glue. Its declared P5 cannot certify that cycle.
+        // Local private SCC edges are served from SccOracle's iteration table.
+        let drop_view = if discover_same_pkg_mutual_cycle(pt, drop_fn, provider) {
+            let meta = provider.resolve_meta(pt.fcu, drop_fn);
+            let sig = provider.resolve_decl_sig(pt, drop_fn);
+            let contract = provider.resolve_contract(pt, drop_fn);
+            let mut view =
+                CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
+            view.flags = view.flags.without(VerifyFlags::TERMINATES);
+            view.stack_bound_kind = StackBoundKind::Unbounded;
+            view.purity_tier = crate::codec::join_purity_tier(view.purity_tier, PurityTier::P4);
+            view
+        } else {
+            let sid = ensure_fn_verify_or_diag(pt, VerifyKey::Decl(drop_fn), provider)?;
+            let Some(summary) = pt.fcu.summaries.get(sid) else {
+                return Err(first_or_synth_diag(
+                    pt.fcu,
+                    unit,
+                    "missing destructor summary",
+                ));
+            };
+            CalleeContractView::from_published(pt.fcu, summary)
+        };
+        let mut draft = SummaryDraft {
+            flags: drop_view.flags.with(VerifyFlags::AFFINE_ONCE_VERIFIED),
+            safety_level: drop_view.safety_level,
+            purity_tier: drop_view.purity_tier,
+            memory_effect: drop_view.memory_effect,
+            boundary: ContractBoundary::Private,
+            stack_bytes: drop_view.stack_bytes,
+            stack_bound_kind: drop_view.stack_bound_kind,
+            error_row: TermId::EMPTY_ROW,
+            effect_row: TermId::EMPTY_ROW,
+            footprint: drop_view.footprint,
+            reachability: Vec::new(),
+            param_contracts: Vec::new(),
+            separated_pairs: Vec::new(),
+            cleanup_sites: Vec::new(),
+            drop_glue_roots: Vec::new(),
+            flow_elisions: Default::default(),
+            text_regions: drop_view.text_regions,
+            callsite_behaviors: Vec::new(),
+        };
+        return Ok(draft.publish_to(pt.fcu));
     }
 
     // Trivial Copy / no-drop type vs structural non-Copy drop glue.
