@@ -1,0 +1,407 @@
+-- TrueType outlines in font units. No external rasterizer or bytecode VM.
+use builtin.math.floor;
+use sfnt;
+use sfnt.{SfntDirectory, SfntTableRecord}
+use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min}
+use std.collections.Vec;
+use std.prelude.*;
+
+fn byte(d: Slice<u8>, i: usize) -> u32 {
+    d.get(i).unwrap_or(0u8).as(u32)
+}
+
+fn word(d: Slice<u8>, i: usize) -> u32 = sfnt.read_be_u16(d, i).unwrap_or(0u16).as(u32);
+fn signed(d: Slice<u8>, i: usize) -> i32 = sfnt.read_be_i16(d, i).unwrap_or(0i16).as(i32);
+fn long_word(d: Slice<u8>, i: usize) -> u32 = sfnt.read_be_u32(d, i).unwrap_or(0u32);
+fn has(v: u32, mask: u32) -> bool = builtin.math.bit_and(v.as(u64), mask.as(u64)) != 0u64;
+
+struct Face {
+    map: usize,
+    metrics: usize,
+    count: usize,
+    loca: SfntTableRecord,
+    glyf: SfntTableRecord,
+    wide: bool,
+    units: f32,
+}
+
+derive Clone, Copy for Face;
+
+impl Face {
+    fn parse(d: Slice<u8>) -> ?Face {
+        var dir = SfntDirectory.parse(d)! {
+            _ => return null,
+        }
+        let head = dir.parse_head(d)! {
+            _ => return null,
+        }
+        let cmap? = dir.find_table(0x636d6170u32) else { return null; }
+        let loca? = dir.find_table(0x6c6f6361u32) else { return null; }
+        let glyf? = dir.find_table(0x676c7966u32) else { return null; }
+        let hhea? = dir.find_table(0x68686561u32) else { return null; }
+        let hmtx? = dir.find_table(0x686d7478u32) else { return null; }
+        let count = word(d, hhea.offset.as(usize) + 34usize).as(usize);
+        if count == 0usize or count * 4usize > hmtx.length.as(usize) or head.units_per_em < 16u16 {
+            return null;
+        }
+        let base = cmap.offset.as(usize);
+        var selected: ?usize = null;
+        for i in 0usize..word(d, base + 2usize).as(usize) {
+            let pos = base + 4usize + i * 8usize;
+            let platform = word(d, pos);
+            if platform != 0u32 and platform != 3u32 {
+                continue;
+            }
+            let ptr = base + long_word(d, pos + 4usize).as(usize);
+            let fmt = word(d, ptr);
+            if fmt == 4u32 {
+                selected = ptr;
+            }
+            if fmt == 12u32 {
+                selected = ptr;
+                break;
+            }
+        }
+        let map? = selected else { return null; }
+        Face {
+            map: map,
+            metrics: hmtx.offset.as(usize),
+            count: count,
+            loca: loca,
+            glyf: glyf,
+            wide: head.index_to_loc_format == 1i16,
+            units: head.units_per_em.as(f32),
+        }
+    }
+
+    fn glyph(self, d: Slice<u8>, cp: u32) -> u32 {
+        let m = self.map;
+        if word(d, m) == 12u32 {
+            var lo = 0usize;
+            var hi = long_word(d, m + 12usize).as(usize);
+            while lo < hi {
+                let mid = (lo + hi) / 2usize;
+                let p = m + 16usize + mid * 12usize;
+                let first = long_word(d, p);
+                if cp < first {
+                    hi = mid;
+                } else if cp > long_word(d, p + 4usize) {
+                    lo = mid + 1usize;
+                } else {
+                    return ((long_word(d, p + 8usize).as(u64) + (cp - first).as(u64)) % 65536u64).as(u32);
+                }
+            }
+            return 0u32;
+        }
+        let n = word(d, m + 6usize).as(usize) / 2usize;
+        for i in 0usize..n {
+            let e = m + 14usize + i * 2usize;
+            if cp > word(d, e) {
+                continue;
+            }
+            let start = e + n * 2usize + 2usize;
+            let first = word(d, start);
+            if cp < first {
+                return 0u32;
+            }
+            let delta = word(d, start + n * 2usize);
+            let r = start + n * 4usize;
+            let off = word(d, r);
+            if off == 0u32 {
+                return (cp + delta) % 65536u32;
+            }
+            let id = word(d, r + off.as(usize) + (cp - first).as(usize) * 2usize);
+            if id == 0u32 {
+                return 0u32;
+            }
+            return (id + delta) % 65536u32;
+        }
+        0u32
+    }
+
+    fn location(self, d: Slice<u8>, id: u32) -> usize {
+        let face = self;
+        let stride = if face.wide { 4usize } else { 2usize }
+        let at = id.as(usize) * stride;
+        if at + stride > face.loca.length.as(usize) {
+            return d.len();
+        }
+        let p = face.loca.offset.as(usize) + at;
+        let off = if face.wide { long_word(d, p) } else { word(d, p) * 2u32 }
+        face.glyf.offset.as(usize) + off.as(usize)
+    }
+}
+
+struct Point {
+    x: f32,
+    y: f32,
+    flags: u32,
+}
+
+derive Clone, Copy for Point;
+
+fn mid(a: Point, b: Point) -> Point {
+    Point { x: (a.x + b.x) * 0.5f32, y: (a.y + b.y) * 0.5f32, flags: 1u32 }
+}
+
+struct Mask {
+    gid: u32,
+    left: f32,
+    top: f32,
+    advance: f32,
+    w: usize,
+    h: usize,
+    alpha: Vec<f32>,
+}
+
+impl Mask {
+    -- Integrate signed winding with 8 vertical samples and analytic horizontal
+    -- coverage. Two difference entries per crossing, one prefix sum per row.
+    fn edge(*self, a: Point, b: Point) {
+        if a.y == b.y {
+            return;
+        }
+        let slope = (b.x - a.x) / (b.y - a.y);
+        let sign = if b.y > a.y { 0.125f32 } else { -0.125f32 }
+        let cap = self.h.*.as(f32) * 8.0f32;
+        let start = f32_clamp((f32_min(a.y, b.y) * 8.0f32 - 0.5f32).ceil(), 0.0f32, cap).as(usize);
+        let end = f32_clamp((f32_max(a.y, b.y) * 8.0f32 - 0.5f32).ceil(), 0.0f32, cap).as(usize);
+        for k in start..end {
+            let y = (k.as(f32) + 0.5f32) * 0.125f32;
+            let x = f32_clamp(a.x + slope * (y - a.y), 0.0f32, self.w.*.as(f32));
+            let col = x.as(usize);
+            if col >= self.w.* {
+                continue;
+            }
+            let i = k / 8usize * self.w.* + col;
+            let frac = x - col.as(f32);
+            self.alpha[i].* += sign * (1.0f32 - frac);
+            if col + 1usize < self.w.* {
+                self.alpha[i + 1usize].* += sign * frac;
+            }
+        }
+    }
+
+    fn quad(*self, a: Point, b: Point, c: Point) {
+        let dx = f32_abs(a.x + c.x - 2.0f32 * b.x);
+        let dy = f32_abs(a.y + c.y - 2.0f32 * b.y);
+        let steps = f32_clamp(builtin.math.sqrt(4.0f32 * f32_max(dx, dy)).ceil(), 1.0f32, 64.0f32).as(usize);
+        var prev = a;
+        for i in 1usize..(steps + 1usize) {
+            let t = i.as(f32) / steps.as(f32);
+            let u = 1.0f32 - t;
+            let q = Point { x: u * u * a.x + 2.0f32 * u * t * b.x + t * t * c.x, y: u * u * a.y + 2.0f32 * u * t * b.y + t * t * c.y, flags: 1u32 }
+            self.edge(prev, q);
+            prev = q;
+        }
+    }
+
+    fn contour(*self, pts: *Vec<Point>, first: usize, end: usize) {
+        let a = pts[first].*;
+        let z = pts[end - 1usize].*;
+        let start = if has(z.flags, 1u32) {
+            z
+        } else if has(a.flags, 1u32) {
+            a
+        } else {
+            mid(a, z)
+        }
+        var prev = start;
+        var control = start;
+        var pending = false;
+        for i in first..end {
+            let p = pts[i].*;
+            if has(p.flags, 1u32) {
+                if pending {
+                    self.quad(prev, control, p);
+                } else {
+                    self.edge(prev, p);
+                }
+                prev = p;
+                pending = false;
+            } else {
+                if pending {
+                    let m = mid(control, p);
+                    self.quad(prev, control, m);
+                    prev = m;
+                }
+                control = p;
+                pending = true;
+            }
+        }
+        if pending {
+            self.quad(prev, control, start);
+        } else {
+            self.edge(prev, start);
+        }
+    }
+}
+
+struct TrueType {
+    data: Vec<u8>,
+    face: ?Face,
+}
+
+impl TrueType {
+    fn empty() -> Self = TrueType { data: Vec<u8>.new(), face: null }
+
+    fn load(path: str) -> ?Self {
+        var data = std.fs.read_str(path)! {
+            _ => return null,
+        }
+        let face? = Face.parse(data.as_slice()) else { return null; }
+        TrueType { data: data, face: face }
+    }
+
+    fn system() -> Self {
+        let paths =
+            [
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+            ];
+        for i in 0usize..3usize {
+            let font? = Self.load(paths[i].*) else { continue; }
+            return font;
+        }
+        Self.empty()
+    }
+
+    fn fallback() -> Self {
+        let paths =
+            [
+                "/usr/share/fonts/TTF/NotoSansSC-Regular.ttf",
+                "/usr/share/fonts/truetype/yrdzst-free/YRDZST-Regular.ttf",
+                "/usr/share/fonts/truetype/zcool-free/Zcool-KuHei-Regular.ttf",
+            ];
+        for i in 0usize..3usize {
+            let font? = Self.load(paths[i].*) else { continue; }
+            return font;
+        }
+        Self.empty()
+    }
+
+    fn render(*self, cp: u32, px: f32, phase: u8) -> ?Mask {
+        let face? = self.face.* else { return null; }
+        let d = self.data.as_slice();
+        let id = face.glyph(d, cp);
+        return null while id == 0u32;
+        let pos = face.location(d, id);
+        let end = face.location(d, id + 1u32);
+        let scale = px / face.units;
+        let shift = phase.as(f32) * 0.25f32;
+        let metric = face.metrics + id.as(usize).min(face.count - 1usize) * 4usize;
+        let advance = word(d, metric).as(f32) * scale;
+        if pos == end and cp == 32u32 {
+            return Mask { gid: id, left: 0.0f32, top: 0.0f32, advance: advance, w: 0usize, h: 0usize, alpha: Vec<f32>.new() }
+        }
+        return null while pos + 10usize > end or end > d.len();
+        let left = floor(signed(d, pos + 2usize).as(f32) * scale + shift);
+        let top = (signed(d, pos + 8usize).as(f32) * scale).ceil();
+        let width = (signed(d, pos + 6usize).as(f32) * scale + shift).ceil() - left;
+        let height = top - floor(signed(d, pos + 4usize).as(f32) * scale);
+        return null while width <= 0.0f32 or height <= 0.0f32 or width > 2048.0f32 or height > 2048.0f32;
+        let size = width.as(usize) * height.as(usize);
+        var alpha = Vec<f32>.with_capacity(size);
+        for _ in 0usize..size {
+            alpha.push(0.0f32);
+        }
+        var mask = Mask { gid: id, left: left, top: top, advance: advance, w: width.as(usize), h: height.as(usize), alpha: alpha }
+        var budget = 64usize;
+        let transform = Transform { x: shift - left, y: top, sx: scale, sy: -scale }
+        return null while not mask.outline(d, face, id, transform, budget.ref);
+        mask
+    }
+}
+
+struct Transform {
+    x: f32,
+    y: f32,
+    sx: f32,
+    sy: f32,
+}
+
+derive Clone, Copy for Transform;
+
+impl Mask {
+    fn outline(*self, d: Slice<u8>, face: Face, id: u32, tr: Transform, budget: *usize) -> bool {
+        return false while budget.* == 0usize;
+        budget.* -= 1usize;
+        let pos = face.location(d, id);
+        let end = face.location(d, id + 1u32);
+        return false while pos + 10usize > end or end > d.len() or end > face.glyf.offset.as(usize) + face.glyf.length.as(usize);
+        let contours = signed(d, pos);
+        var off = pos + 10usize;
+        if contours < 0i32 {
+            while off + 6usize <= end {
+                let flags = word(d, off);
+                let child = word(d, off + 2usize);
+                off += 4usize;
+
+                -- XY components. Point attachment and matrix transforms need full point streams.
+                return false while not has(flags, 2u32) or has(flags, 0xc8u32);
+                let wide = has(flags, 1u32);
+                let dx = if wide { signed(d, off) } else { byte(d, off).as(i8).as(i32) }
+                let dy = if wide { signed(d, off + 2usize) } else { byte(d, off + 1usize).as(i8).as(i32) }
+                off += wide.select(4usize, 2usize);
+                var child_tr = tr;
+                child_tr.x += dx.as(f32) * tr.sx;
+                child_tr.y += dy.as(f32) * tr.sy;
+                return false while off > end or not self.outline(d, face, child, child_tr, budget);
+                return true while not has(flags, 32u32);
+            }
+            return false;
+        }
+        return false while contours == 0i32 or contours > 1024i32;
+        let ends = off;
+        off += contours.as(usize) * 2usize;
+        let n = word(d, off - 2usize).as(usize) + 1usize;
+        return false while n > 8192usize or off + 2usize > end;
+        off += 2usize + word(d, off).as(usize);
+        var pts = Vec<Point>.with_capacity(n);
+        while pts.len() < n {
+            return false while off >= end;
+            let flags = byte(d, off);
+            off += 1usize;
+            var run = 1usize;
+            if has(flags, 8u32) {
+                run += byte(d, off).as(usize);
+                off += 1usize;
+            }
+            return false while pts.len() + run > n;
+            for _ in 0usize..run {
+                pts.push(Point { x: 0.0f32, y: 0.0f32, flags: flags });
+            }
+        }
+        for axis in 0usize..2usize {
+            let horizontal = axis == 0usize;
+            var value = 0i32;
+            for i in 0usize..n {
+                let flags = pts[i].flags.*;
+                let positive = has(flags, horizontal.select(16u32, 32u32));
+                if has(flags, horizontal.select(2u32, 4u32)) {
+                    let delta = byte(d, off).as(i32);
+                    value += positive.select(delta, -delta);
+                    off += 1usize;
+                } else if not positive {
+                    value += signed(d, off);
+                    off += 2usize;
+                }
+                return false while off > end;
+                if horizontal {
+                    pts[i].x.* = tr.x + value.as(f32) * tr.sx;
+                } else {
+                    pts[i].y.* = tr.y + value.as(f32) * tr.sy;
+                }
+            }
+        }
+        var first = 0usize;
+        for i in 0usize..contours.as(usize) {
+            let last = word(d, ends + i * 2usize).as(usize) + 1usize;
+            return false while first >= last or last > n;
+            self.contour(pts.ref, first, last);
+            first = last;
+        }
+        true
+    }
+}

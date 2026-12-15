@@ -78,12 +78,12 @@ impl WindowFlags {
 }
 
 pub struct WindowConfig {
-    title: str,
-    width: u32,
-    height: u32,
-    scale_factor: f32,
-    target_hz: u32,
-    flags: WindowFlags,
+    pub title: str,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f32,
+    pub target_hz: u32,
+    pub flags: WindowFlags,
 }
 
 derive Clone, Copy for WindowConfig;
@@ -207,11 +207,11 @@ impl FramePacer {
 
 -- ── Direct-Passing Ambient Window Metrics Effect ─────────────────────────────
 pub struct WindowMetrics {
-    logical_width: f32,
-    logical_height: f32,
+    pub logical_width: f32,
+    pub logical_height: f32,
     physical_width: u32,
     physical_height: u32,
-    scale_factor: f32,
+    pub scale_factor: f32,
 }
 
 derive Clone, Copy, Debug for WindowMetrics;
@@ -285,7 +285,7 @@ impl WindowManager {
         activates `PlatformKind.headless` cleanly with zero failure.
     -}
     pub fn new() -> Self {
-        let wl = WaylandClient.probe_default() match {
+        let wl: ?WaylandClient = WaylandClient.probe_default() match {
             c! => {
                 var client = c;
                 client.connect_default_display() match {
@@ -314,7 +314,10 @@ impl WindowManager {
         self.windows.len()
     }
 
-    pub fn create_window(*self, cfg: WindowConfig) -> !WindowErr WindowId {
+    pub fn create_window(*self, cfg: WindowConfig) -> !WindowErr WindowId
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.windows.buffer()) and kill(.heap) and system(),
+    {
         if cfg.width == 0u32 or cfg.height == 0u32 {
             return error WindowErr.InvalidSize;
         }
@@ -350,7 +353,10 @@ impl WindowManager {
         self.windows[idx].metrics()
     }
 
-    pub fn push_event(*self, id: WindowId, ev: WindowEvent) -> !WindowErr void {
+    pub fn push_event(*self, id: WindowId, ev: WindowEvent) -> !WindowErr void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.windows.buffer()) and kill(.heap) and system(),
+    {
         let idx = id.index();
         if idx >= self.windows.len() {
             return error WindowErr.WindowNotFound(id.raw_id());
@@ -395,7 +401,10 @@ impl WindowManager {
         };
     }
 
-    pub fn poll_event(*self, id: WindowId) -> ?WindowEvent {
+    pub fn poll_event(*self, id: WindowId) -> ?WindowEvent
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.windows.buffer()) and kill(.heap) and system(),
+    {
         let idx = id.index();
         if idx >= self.windows.len() {
             return null;
@@ -403,7 +412,10 @@ impl WindowManager {
         self.windows[idx].events.pop_front()
     }
 
-    pub fn begin_frame(*self, id: WindowId, now_ns: u64) -> !WindowErr f32 {
+    pub fn begin_frame(*self, id: WindowId, now_ns: u64) -> !WindowErr f32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.windows.buffer()) and kill(.heap) and system(),
+    {
         let idx = id.index();
         if idx >= self.windows.len() {
             return error WindowErr.WindowNotFound(id.raw_id());

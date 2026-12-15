@@ -1,0 +1,240 @@
+-- Paint and typography only. Geometry, clocks and compositing are separate.
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+pub const HOVER: u64 = 1u64;
+pub const PRESSED: u64 = 2u64;
+pub const SELECTED: u64 = 4u64;
+pub const FOCUS: u64 = 8u64;
+pub const DISABLED: u64 = 16u64;
+pub const INVALID: u64 = 32u64;
+
+pub struct Appearance {
+    pub background: ?u32,
+    pub foreground: ?u32,
+    pub outline: ?u32,
+    pub stroke: ?f32,
+    pub radius: ?f32,
+    pub font_px: ?u16,
+}
+
+derive Clone, Copy, Debug for Appearance;
+
+impl Appearance {
+    pub pure fn empty() -> Self {
+        Appearance { background: null, foreground: null, outline: null, stroke: null, radius: null, font_px: null }
+    }
+
+    pub pure fn fill(self, color: u32) -> Self {
+        var p = self;
+        p.background = color;
+        p
+    }
+
+    pub pure fn ink(self, color: u32) -> Self {
+        var p = self;
+        p.foreground = color;
+        p
+    }
+
+    pub pure fn border(self, color: u32, width: f32) -> Self {
+        var p = self;
+        p.outline = color;
+        p.stroke = width;
+        p
+    }
+
+    pub pure fn rounded(self, radius: f32) -> Self {
+        var p = self;
+        p.radius = radius;
+        p
+    }
+
+    pub pure fn type_size(self, px: u16) -> Self {
+        var p = self;
+        p.font_px = px;
+        p
+    }
+
+    pub pure fn inherited(self) -> Self {
+        var p = Appearance.empty();
+        p.foreground = self.foreground;
+        p.font_px = self.font_px;
+        p
+    }
+
+    pub pure fn overlay(self, patch: Self) -> Self {
+        var p = self;
+        if patch.background matches _? {
+            p.background = patch.background;
+        }
+        if patch.foreground matches _? {
+            p.foreground = patch.foreground;
+        }
+        if patch.outline matches _? {
+            p.outline = patch.outline;
+        }
+        if patch.stroke matches _? {
+            p.stroke = patch.stroke;
+        }
+        if patch.radius matches _? {
+            p.radius = patch.radius;
+        }
+        if patch.font_px matches _? {
+            p.font_px = patch.font_px;
+        }
+        p
+    }
+}
+
+pub pure fn linear_rgb(rgb: u32) -> LinearColor {
+    LinearColor.from_srgb_u8(rgb'bitvec[16..24].as(u8), rgb'bitvec[8..16].as(u8), rgb'bitvec[0..8].as(u8), 255u8)
+}
+
+pub struct Selector
+where
+    R: Type,
+    requires R :- Copy + Eq,
+{
+    role: ?R,
+    required: u64,
+    excluded: u64,
+    layer: u8,
+}
+
+derive Clone, Copy for Selector<R> where R :- Copy + Eq;
+
+impl Selector<R>
+where
+    R: Type,
+    requires R :- Copy + Eq,
+{
+    pub fn any() -> Self = Selector<R> { role: null, required: 0u64, excluded: 0u64, layer: 0u8 }
+
+    pub fn for_role(role: R) -> Self {
+        var s = Self.any();
+        s.role = role;
+        s
+    }
+
+    pub fn in_layer(self, layer: u8) -> Self {
+        var s = self;
+        s.layer = layer;
+        s
+    }
+
+    pub fn requiring(self, states: u64) -> Self {
+        var s = self;
+        s.required = builtin.math.bit_or(s.required, states);
+        s
+    }
+
+    pub fn excluding(self, states: u64) -> Self {
+        var s = self;
+        s.excluded = builtin.math.bit_or(s.excluded, states);
+        s
+    }
+
+    fn accepts(self, role: R, states: u64) -> bool =
+        self.role.unwrap_or(role) == role
+            and builtin.math.bit_and(states, self.required) == self.required
+            and builtin.math.bit_and(states, self.excluded) == 0u64;
+
+    fn priority(*self) -> u32 {
+        var mask = builtin.math.bit_or(self.required.*, self.excluded.*);
+        var weight = self.layer.*.as(u32) * 256u32;
+        if self.role.* matches _? {
+            weight += 1u32;
+        }
+        while mask > 0u64 {
+            weight += (mask % 2u64).as(u32) * 2u32;
+            mask /= 2u64;
+        }
+        weight
+    }
+}
+
+struct Rule
+where
+    R: Type,
+    requires R :- Copy + Eq,
+{
+    selector: Selector<R>,
+    priority: u32,
+    patch: Appearance,
+}
+
+derive Clone, Copy for Rule<R> where R :- Copy + Eq;
+
+pub struct StyleSheet
+where
+    R: Type,
+    requires R :- Copy + Eq,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rules: Vec<Rule<R>, .A = A, .allocator = allocator>,
+}
+
+impl StyleSheet<R, .A = A, .allocator = alloc>
+where
+    R: Type,
+    requires R :- Copy + Eq,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        StyleSheet<R, .A = A, .allocator = alloc> { rules: Vec<Rule<R>, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn add(*self, selector: Selector<R>, patch: Appearance) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.rules.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_add(selector, patch))
+    }
+
+    -- Stable insertion preserves source order. No per-frame sorting or allocation.
+    pub fn try_add(*self, selector: Selector<R>, patch: Appearance) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.rules.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        var condition = selector;
+        let priority = condition.priority();
+        var i = self.rules.len();
+        while i > 0usize {
+            break while self.rules[i - 1usize].priority.* <= priority;
+            i -= 1usize;
+        }
+        let rule = Rule<R> { selector: condition, priority: priority, patch: patch }
+        let inserted = self.rules.try_insert(i, rule)!;
+        assert(inserted);
+    }
+
+    pub fn resolve(*self, role: R, state: u64, base: Appearance) -> Appearance {
+        var result = base;
+        for i in 0usize..self.rules.len() {
+            let r = self.rules[i].*;
+            if r.selector.accepts(role, state) {
+                result = result.overlay(r.patch);
+            }
+        }
+        result
+    }
+}

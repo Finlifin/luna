@@ -1,20 +1,12 @@
-{-
-    Package manifest for `lang.flurry.packages.silver_desktop`.
-    Interactive native desktop window & GPU presenter (`libSDL2-2.0.so.0` via
-    `std.ffi.c.DynamicLink`): Vulkan-first FIFO VSync, HiDPI scaling, streaming
-    RGBA framebuffer presentation, 1024x1024 VRAM glyph atlas, clipboard, and
-    typed keyboard/text/pointer/wheel events.
--}
 pub const PACKAGE = {
     namespace: "lang.flurry.packages",
     name: "silver_desktop",
     version: "0.1.0",
     entry: "src/lib.fl",
     implicit_prelude: false,
-    description: "Native interactive desktop window and GPU presenter for Silver GUI",
+    description: "Native interactive desktop window and Wayland presenter for Silver GUI",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
+        silver_window: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_window" },
+        std: { namespace: "lang.flurry" },
     },
 }

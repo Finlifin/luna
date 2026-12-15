@@ -84,7 +84,7 @@ async effect make_probe(id: u32) -> DropProbe;
 
 async effect run_job(id: u32);
 
-async effect produce_oneshot(tx: OneshotSender<u32>);
+async effect produce_oneshot(tx: OneshotSender<u32>) -> bool;
 
 async effect produce_channel(tx: Sender<u32>);
 
@@ -105,7 +105,7 @@ test async_effect_double_concurrent_submit_then_await {
     }# {
         async double(value) => {
             check(submitted_ptr.*);
-            ran_ptr.* += 1u32;
+            let _ = unsafe { builtin.atomics.atomic_fetch_add(ran_ptr, 1u32, 0u8) }
             value * 2u32
         },
     }).use(rt);
@@ -144,32 +144,26 @@ test async_effect_unawaited_handle_drains_at_scope_exit {
         check_eq_u32(obs_ptr.*, 0u32);
     }# {
         async report(value) => {
-            obs_ptr.* = value;
+            unsafe { builtin.atomics.atomic_store(obs_ptr, value, 2u8) };
         },
     }).use(rt);
     check_eq_u32(observed, 7u32);
 }
 
 test cooperative_yield_interleaving_across_three_tasks {
-    var log = Vec<u32>.new();
+    var events = EventLog.new();
     var rt = LocalRuntime.new();
-    let log_ptr = log.ref;
+    let log_ptr = events.ref;
     (do {
         let a = ping_pong(1u32, 3u32)#;
         let b = ping_pong(2u32, 3u32)#;
         let c = ping_pong(3u32, 3u32)#;
         let _ = join3(a, b, c)#;
     }# {
-        async ping_pong(id, rounds) => {
-            var r: u32 = 0u32;
-            while r < rounds {
-                log_ptr.push(id);
-                yield_now()#;
-                r += 1u32;
-            }
-        },
+        async ping_pong(id, rounds) => play_rounds(log_ptr, id, rounds)#,
     }).use(rt);
-    check_eq_u64(log.len().as(u64), 9u64);
+    let log = events.values;
+    check_eq_u64(events.len.as(u64), 9u64);
     -- Round-robin interleaving: 1,2,3, 1,2,3, 1,2,3
     check_eq_u32(log[0].*, 1u32);
     check_eq_u32(log[1].*, 2u32);
@@ -184,9 +178,9 @@ test cooperative_yield_interleaving_across_three_tasks {
 }
 
 test virtual_clock_sleep_deterministic_ordering {
-    var order = Vec<u32>.new();
+    var events = EventLog.new();
     var rt = LocalRuntime.new_virtual();
-    let order_ptr = order.ref;
+    let order_ptr = events.ref;
     (do {
         let slow = delayed_tag(30_000_000u64, 30u32)#;
         let fast = delayed_tag(10_000_000u64, 10u32)#;
@@ -195,10 +189,11 @@ test virtual_clock_sleep_deterministic_ordering {
     }# {
         async delayed_tag(delay_ns, tag) => {
             sleep_ns(delay_ns)#;
-            order_ptr.push(tag);
+            record_event(order_ptr, tag);
         },
     }).use(rt);
-    check_eq_u64(order.len().as(u64), 3u64);
+    let order = events.values;
+    check_eq_u64(events.len.as(u64), 3u64);
     check_eq_u32(order[0].*, 10u32);
     check_eq_u32(order[1].*, 20u32);
     check_eq_u32(order[2].*, 30u32);
@@ -242,7 +237,7 @@ fn early_return_body(done_ptr: *u32, drops_ptr: *u32) -> #AsyncRuntimeOps u32 {
         async report(v) => {
             let _probe = DropProbe { id: v, drops_ptr: drops_ptr };
             sleep_ns(100_000_000u64)#;
-            done_ptr.* += v;
+            let _ = unsafe { builtin.atomics.atomic_fetch_add(done_ptr, v, 0u8) }
         },
     }
 }
@@ -289,8 +284,9 @@ test oneshot_send_and_closed_semantics {
     var rt = LocalRuntime.new();
     let res = (do {
         let (tx, rx) = oneshot<u32>()#;
-        let _producer = produce_oneshot(tx)#;
+        let producer = produce_oneshot(tx)#;
         let r1 = rx.await;
+        check(producer.await);
         let val = r1! {
             .Closed => 0u32,
         };
@@ -305,12 +301,7 @@ test oneshot_send_and_closed_semantics {
         check_eq_u32(closed_val, 99u32);
         val
     }# {
-        async produce_oneshot(tx) => {
-            yield_now()#;
-            tx.send(123u32)! {
-                _ => builtin.control.runtime_abort(),
-            };
-        },
+        async produce_oneshot(tx) => { send_once(tx)#; true },
     }).use(rt);
     check_eq_u32(res, 123u32);
 }
@@ -337,16 +328,7 @@ test bounded_channel_backpressure_and_fifo {
         prod.await;
         check_eq_u32(count, 8u32);
     }# {
-        async produce_channel(tx) => {
-            var i: u32 = 0u32;
-            while i < 8u32 {
-                tx.send(i)#! {
-                    _ => {},
-                };
-                i += 1u32;
-            }
-            let _ = tx;
-        },
+        async produce_channel(tx) => produce_numbers(tx, 8u32)#,
     }).use(rt);
     -- 0 + 1 + 2 + 3 + 4 + 5 + 6 + 7 = 28
     check_eq_u32(sum, 28u32);
@@ -362,17 +344,7 @@ test async_mutex_contention_across_yields {
         let c = run_job(3u32)#;
         let _ = join3(a, b, c)#;
     }# {
-        async run_job(_) => {
-            var i: u32 = 0u32;
-            while i < 4u32 {
-                let guard = mu_ptr.lock()#;
-                let cur = guard.get().*;
-                yield_now()#;
-                guard.get().* = cur + 1u32;
-                let _ = guard;
-                i += 1u32;
-            }
-        },
+        async run_job(_) => increment_locked(mu_ptr)#,
     }).use(rt);
     let final_val = (do {
         let g = mu_ptr.lock()#;
@@ -518,11 +490,21 @@ test await_any_n_way_select_and_with_timeout {
     check_eq_u64(rt.snapshot().timers_active().as(u64), 0u64);
 }
 
-async effect send_probe(tx: Sender<DropProbe>, id: u32);
+static rendezvous_drops: std.sync.AtomicU32 = std.sync.atomics.static_atomic_u32(0u32);
+
+struct RendezvousProbe { id: u32, }
+
+impl Drop for RendezvousProbe {
+    fn drop(*self) {
+        let _ = rendezvous_drops.fetch_add(1u32, std.sync.AtomicOrdering.relaxed);
+    }
+}
+
+async effect send_probe(tx: Sender<RendezvousProbe>, id: u32) -> bool;
 
 test rendezvous_channel_zero_capacity_handoff_and_cancel {
     var sum: u32 = 0u32;
-    var probe_drops: u32 = 0u32;
+    rendezvous_drops.store(0u32, std.sync.AtomicOrdering.relaxed);
     var rt = LocalRuntime.new_virtual();
     let sum_ptr = sum.ref;
     (do {
@@ -537,33 +519,23 @@ test rendezvous_channel_zero_capacity_handoff_and_cancel {
         }
         prod.await;
     }# {
-        async produce_channel(tx) => {
-            var i: u32 = 0u32;
-            while i < 6u32 {
-                tx.send(i)#! { _ => {} };
-                i += 1u32;
-            }
-            let _ = tx;
-        },
+        async produce_channel(tx) => produce_numbers(tx, 6u32)#,
     }).use(rt);
     -- 0+1+2+3+4+5 = 15
     check_eq_u32(sum, 15u32);
 
     -- Cancelled rendezvous sender must drop its undelivered DropProbe cleanly.
-    let pd_ptr = probe_drops.ref;
+
     (do {
-        let (tx, _rx) = channel<DropProbe>(0usize);
+        let (tx, _rx) = channel<RendezvousProbe>(0usize);
         let h = send_probe(tx, 7u32)#;
         yield_now()#; -- let sender park in rendezvous queue
         h.cancel()#;
         let _ = h;
     }# {
-        async send_probe(tx, id) => {
-            let p = DropProbe { id: id, drops_ptr: pd_ptr };
-            tx.send(p)#! { _ => {} };
-        },
+        async send_probe(tx, id) => { send_drop_probe(tx, id)#; true },
     }).use(rt);
-    check_eq_u32(probe_drops, 1u32);
+    check_eq_u32(rendezvous_drops.load(std.sync.AtomicOrdering.relaxed), 1u32);
 }
 
 async effect rw_reader(id: u32) -> u32;
@@ -606,7 +578,7 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
         },
         async rw_writer(delta) => {
             let g = rw_ptr.write()#;
-            g.get().* += delta;
+            let _ = unsafe { builtin.atomics.atomic_fetch_add(g.get(), delta, 0u8) }
             let _ = g;
         },
     }).use(rt);
@@ -627,12 +599,10 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
     }# {
         async sem_worker(_) => {
             let permit = sem_ptr.acquire()#! { _ => builtin.control.runtime_abort() };
-            act_ptr.* += 1u32;
-            if act_ptr.* > max_ptr.* {
-                max_ptr.* = act_ptr.*;
-            }
+            let prev = unsafe { builtin.atomics.atomic_fetch_add(act_ptr, 1u32, 0u8) }
+            let _ = unsafe { builtin.atomics.atomic_fetch_max(max_ptr, prev + 1u32, 0u8) }
             yield_now()#;
-            act_ptr.* -= 1u32;
+            let _ = unsafe { builtin.atomics.atomic_fetch_sub(act_ptr, 1u32, 0u8) }
             let _ = permit;
         },
     }).use(rt);
@@ -686,7 +656,7 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
         async once_worker(_) => {
             let p = cell_ptr.get_or_init(|| -> #AsyncRuntimeOps u32 {
                 yield_now()#;
-                init_ptr.* += 1u32;
+                let _ = unsafe { builtin.atomics.atomic_fetch_add(init_ptr, 1u32, 0u8) }
                 55u32
             })#;
             p.*
@@ -730,4 +700,51 @@ test par_map_and_bounded_runtime_zero_leak_reclamation {
     check_eq_u64(snap.active_scopes().as(u64), 0u64);
     check_eq_u64(snap.timers_active().as(u64), 0u64);
     check_eq_u64(rt.active_stack_slots().as(u64), 0u64);
+}
+
+fn record_event(events: *EventLog, id: u32) {
+    let idx = unsafe { builtin.atomics.atomic_fetch_add(events.len, 1usize, 0u8) }
+    unsafe { builtin.atomics.atomic_store(events.values[idx], id, 2u8) };
+}
+
+fn play_rounds(events: *EventLog, id: u32, rounds: u32) -> #AsyncRuntimeOps void {
+    for _ in 0u32..rounds {
+        record_event(events, id);
+        yield_now()#;
+    }
+}
+
+fn produce_numbers(tx: Sender<u32>, count: u32) -> #AsyncRuntimeOps void {
+    for i in 0u32..count {
+        tx.send(i)#! { _ => builtin.control.runtime_abort(), };
+    }
+}
+
+fn increment_locked(mu: *AsyncMutex<u32>) -> #AsyncRuntimeOps void {
+    for _ in 0u32..4u32 {
+        let guard = mu.lock()#;
+        let cur = guard.get().*;
+        yield_now()#;
+        guard.get().* = cur + 1u32;
+    }
+}
+
+fn send_once(tx: OneshotSender<u32>) -> #AsyncRuntimeOps void {
+    yield_now()#;
+    tx.send(123u32)! { _ => builtin.control.runtime_abort(), };
+}
+
+fn send_drop_probe(tx: Sender<RendezvousProbe>, id: u32) -> #AsyncRuntimeOps void {
+    tx.send(RendezvousProbe { id: id })#! { _ => {} };
+}
+
+struct EventLog {
+    len: usize,
+    values: Array<u32, 9>,
+}
+
+impl EventLog {
+    fn new() -> Self {
+        EventLog { len: 0usize, values: Array<u32, 9>.from_repeat(0u32) }
+    }
 }

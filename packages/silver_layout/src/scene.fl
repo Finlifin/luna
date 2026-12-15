@@ -36,14 +36,14 @@ impl NodeId {
 -- ── Packed 1-Byte Node & Dirty Bitfields (`^attrs.packed.bit`) ───────────────
 ^attrs.packed.bit
 pub struct NodeFlags {
-    visible: bool,
-    clip_children: bool,
-    hit_testable: bool,
-    is_relayout_boundary: bool,
-    occluded: bool,
-    uses_rtl: bool,
-    has_intrinsic_size: bool,
-    snap_pixels: bool,
+    pub visible: bool,
+    pub clip_children: bool,
+    pub hit_testable: bool,
+    pub is_relayout_boundary: bool,
+    pub occluded: bool,
+    pub uses_rtl: bool,
+    pub has_intrinsic_size: bool,
+    pub snap_pixels: bool,
 }
 
 derive Clone, Copy, Eq for NodeFlags;

@@ -1,3 +1,4 @@
+use sync.AsyncMutex;
 use builtin.mem.NonNull;
 use builtin.{
     ASYNC_SELECT_PENDING,
@@ -17,7 +18,7 @@ use std.time.Duration;
     runtime's ready queue, allowing peer tasks to make progress.
 -}
 pub fn yield_now() -> #AsyncRuntimeOps void {
-    AsyncRuntimeOps.yield_now()#;
+    AsyncRuntimeOps.suspend(builtin.TaskSuspension.yield_now)#;
 }
 
 {-
@@ -25,7 +26,7 @@ pub fn yield_now() -> #AsyncRuntimeOps void {
     runtime's clock (monotonic wall clock or deterministic virtual clock).
 -}
 pub fn sleep_ns(nanos: u64) -> #AsyncRuntimeOps void {
-    AsyncRuntimeOps.sleep_ns(nanos)#;
+    AsyncRuntimeOps.suspend(builtin.TaskSuspension.sleep(nanos))#;
 }
 
 {-
@@ -33,7 +34,7 @@ pub fn sleep_ns(nanos: u64) -> #AsyncRuntimeOps void {
 -}
 pub fn sleep(dur: Duration) -> #AsyncRuntimeOps void {
     let total_ns = dur.as_secs() * 1_000_000_000u64 + dur.subsec_nanos().as(u64);
-    AsyncRuntimeOps.sleep_ns(total_ns)#;
+    AsyncRuntimeOps.suspend(builtin.TaskSuspension.sleep(total_ns))#;
 }
 
 {-
@@ -247,7 +248,7 @@ where
     }
 
     while not group.is_resolved() {
-        AsyncRuntimeOps.select_park(grp_addr)#;
+        AsyncRuntimeOps.suspend(builtin.TaskSuspension.selection(grp_addr))#;
     }
 
     -- Unregister entries BEFORE cancelling losers so stack-resident entries never dangle.
@@ -333,7 +334,7 @@ where
             registered += 1usize;
         }
         while not group.is_resolved() {
-            AsyncRuntimeOps.select_park(grp_addr)#;
+            AsyncRuntimeOps.suspend(builtin.TaskSuspension.selection(grp_addr))#;
         }
         var u: usize = 0usize;
         while u < registered {
@@ -418,7 +419,23 @@ where
     }
 }
 
-async effect par_map_item(idx: usize);
+async effect run_index(idx: usize);
+
+fn parallel_for(n: usize, work: %c fn(usize) -> #AsyncRuntimeOps void) -> #AsyncRuntimeOps void
+where
+    c: Type.vars.Closure,
+{
+    let callback = work.ref;
+    do {
+        var pending = Vec<AsyncHandle<void>>.with_capacity(n);
+        for i in 0usize..n {
+            pending.push(run_index(i)#);
+        }
+        let _ = await_all<void>(pending)#;
+    }# {
+        async run_index(idx) => callback.*(idx)#,
+    }
+}
 
 {-
     Structured parallel map: spawns one cooperative child task per input element
@@ -436,64 +453,34 @@ where
 {
     var src = items;
     let n = src.len();
-    var out = Vec<?U>.with_capacity(n);
-    var k: usize = 0usize;
-    while k < n {
-        out.push(null);
-        k += 1usize;
-    }
-    var slots = Vec<?T>.with_capacity(n);
+    var inputs = Vec<AsyncMutex<?T>>.with_capacity(n);
+    var outputs = Vec<AsyncMutex<?U>>.with_capacity(n);
     while true {
-        src.pop() match {
-            item? => { slots.push(item); },
-            null => break,
-        }
+        let item? = src.pop() else { break; }
+        inputs.push(AsyncMutex<?T>.new(item));
+        outputs.push(AsyncMutex<?U>.new(null));
     }
-    -- Reverse `slots` so index `i` matches original input index `i`.
-    var lo: usize = 0usize;
-    var hi = if n > 0usize { n - 1usize } else { 0usize };
-    while lo < hi {
-        let a = slots[lo].*;
-        slots[lo].* = slots[hi].*;
-        slots[hi].* = a;
-        lo += 1usize;
-        hi -= 1usize;
-    }
-    let slots_ptr = slots.ref;
-    let out_ptr = out.ref;
-    let f_ptr = f.ref;
-    do {
-        var handles_vec = Vec<AsyncHandle<void>>.with_capacity(n);
-        var i: usize = 0usize;
-        while i < n {
-            let h = par_map_item(i)#;
-            handles_vec.push(h);
-            i += 1usize;
-        }
-        let _ = await_all<void>(handles_vec)#;
-    }# {
-        async par_map_item(idx) => {
-            let taken = slots_ptr[idx].*;
-            slots_ptr[idx].* = null;
-            taken match {
-                v? => {
-                    let res = f_ptr.*(v)#;
-                    out_ptr[idx].* = res;
-                },
-                null => {},
-            }
-        },
-    }
+    let src_ptr = inputs.ref;
+    let dst_ptr = outputs.ref;
+    let callback = f.ref;
+    parallel_for(n, |idx: usize| -> #AsyncRuntimeOps void {
+        let item = take_item<T>(src_ptr[n - 1usize - idx])#;
+        let value = callback.*(item)#;
+        let guard = dst_ptr[idx].lock()#;
+        let _ = unsafe { builtin.mem.replace(guard.get(), value) };
+    })#;
     var result = Vec<U>.with_capacity(n);
-    var r: usize = 0usize;
-    while r < n {
-        let cell = out[r].*;
-        out[r].* = null;
-        cell match {
-            u? => { result.push(u); },
-            null => {},
-        }
-        r += 1usize;
+    while true {
+        let slot? = outputs.pop() else { break; }
+        let value? = slot.into_inner() else { builtin.control.runtime_abort(); }
+        result.push(value);
     }
+    result.reverse();
     result
+}
+
+fn take_item(slot: *AsyncMutex<?T>) -> #AsyncRuntimeOps T where T {
+    let guard = slot.lock()#;
+    let value? = unsafe { builtin.mem.replace(guard.get(), null) } else { builtin.control.runtime_abort(); }
+    value
 }

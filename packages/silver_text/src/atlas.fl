@@ -3,138 +3,13 @@
     with shelf packing, 1/4-pixel horizontal subpixel quantization, and
     analytic stem darkening for thin strokes on linear-light displays.
 -}
-use builtin.math.{floor, sqrt};
-use sfnt.{FontErr, GlyphId};
-use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min};
+use builtin.math.{floor, sqrt}
+use outline.{Mask, TrueType}
+use sfnt.{FontErr, GlyphId}
+use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min}
 use std.collections.Vec;
-use std.ffi.c.DynamicLink;
-use std.ffi.with_cstr;
-use std.mem.{Allocator, DefaultAllocator};
+use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
-
-const FT_LOAD_FLAGS: i32 = 0x10004i32;
-
-const FtLib: Type = DynamicLink(
-    .FT_Init_FreeType = fn(usize) -> i32,
-    .FT_Done_FreeType = fn(usize) -> i32,
-    .FT_New_Face = fn(usize, usize, i64, usize) -> i32,
-    .FT_Done_Face = fn(usize) -> i32,
-    .FT_Set_Pixel_Sizes = fn(usize, u32, u32) -> i32,
-    .FT_Get_Char_Index = fn(usize, u64) -> u32,
-    .FT_Load_Glyph = fn(usize, u32, i32) -> i32,
-)!;
-
-^attrs.packed.byte
-struct FtFaceHead {
-    _pad: Array<u8, 152>,
-    glyph: usize,
-    size: usize,
-}
-
-^attrs.packed.byte
-struct FtBitmap {
-    rows: u32,
-    width: u32,
-    pitch: i32,
-    _pad: u32,
-    buffer: usize,
-}
-
-^attrs.packed.byte
-struct FtGlyphSlot {
-    _pad0: Array<u8, 128>,
-    advance_x: i64,
-    _pad1: Array<u8, 16>,
-    bitmap: FtBitmap,
-    _pad2: Array<u8, 16>,
-    left: i32,
-    top: i32,
-}
-
-fn ft_open_face(ft: *FtLib, ft_lib: usize, path: str, idx: i64) -> usize {
-    var out: usize = 0usize;
-    let out_addr = unsafe { builtin.mem.ptr_addr(out.ref) };
-    let rc = with_cstr(path, |cp| unsafe { ft.FT_New_Face(ft_lib, cp.addr(), idx, out_addr) })! {
-        _ => -1i32,
-    };
-    (rc == 0i32).select(out, 0usize)
-}
-
-struct FtBackend {
-    ft: ?FtLib,
-    ft_lib: usize,
-    face_main: usize,
-    face_cjk: usize,
-    cjk_attempted: bool,
-    cur_px: u16,
-}
-
-impl FtBackend {
-    fn try_load() -> Self {
-        let lib = FtLib.instantiate("libfreetype.so.6")! {
-            _ => return FtBackend {
-                ft: null, ft_lib: 0usize, face_main: 0usize, face_cjk: 0usize,
-                cjk_attempted: false, cur_px: 0u16,
-            },
-        };
-        var b = FtBackend {
-            ft: lib, ft_lib: 0usize, face_main: 0usize, face_cjk: 0usize,
-            cjk_attempted: false, cur_px: 0u16,
-        };
-        b.init_faces();
-        b
-    }
-
-    fn init_faces(*self) {
-        let ft_opt = self.ft.take();
-        ft_opt match {
-            ft? => {
-                var f = ft;
-                var ft_lib: usize = 0usize;
-                if unsafe { f.FT_Init_FreeType(builtin.mem.ptr_addr(ft_lib.ref)) } == 0i32 and ft_lib != 0usize {
-                    var paths: Array<str, 6> = [
-                        "/usr/share/fonts/TTF/FiraCodeNerdFontMono-Retina.ttf",
-                        "/usr/share/fonts/TTF/FiraCodeNerdFontMono-Regular.ttf",
-                        "/usr/share/fonts/TTF/FiraCode-Regular.ttf",
-                        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-                        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                    ];
-                    var main_face: usize = 0usize;
-                    for i in 0usize..6usize {
-                        main_face = ft_open_face(f.ref, ft_lib, paths[i].*, 0i64);
-                        if main_face != 0usize { break; }
-                    }
-                    if main_face != 0usize {
-                        self.ft_lib.* = ft_lib;
-                        self.face_main.* = main_face;
-                    } else {
-                        let _ = unsafe { f.FT_Done_FreeType(ft_lib) };
-                    }
-                }
-                self.ft.* = f;
-            },
-            null => {},
-        }
-    }
-
-    fn is_ready(*self) -> bool = self.face_main.* != 0usize;
-}
-
-impl Drop for FtBackend {
-    fn drop(*self) {
-        let ft_opt = self.ft.take();
-        ft_opt match {
-            ft? => {
-                var f = ft;
-                if self.face_cjk.* != 0usize { let _ = unsafe { f.FT_Done_Face(self.face_cjk.*) }; }
-                if self.face_main.* != 0usize { let _ = unsafe { f.FT_Done_Face(self.face_main.*) }; }
-                if self.ft_lib.* != 0usize { let _ = unsafe { f.FT_Done_FreeType(self.ft_lib.*) }; }
-            },
-            null => {},
-        }
-    }
-}
 
 pub enum GlyphChannel {
     alpha_r8,
@@ -148,11 +23,11 @@ derive Clone, Copy, Eq, Debug for GlyphChannel;
 -}
 ^attrs.packed.bit
 pub struct GlyphEntryFlags {
-    is_color: bool,
-    stem_darkened: bool,
-    subpixel_bit0: bool,
-    subpixel_bit1: bool,
-    valid: bool,
+    pub is_color: bool,
+    pub stem_darkened: bool,
+    pub subpixel_bit0: bool,
+    pub subpixel_bit1: bool,
+    pub valid: bool,
 }
 
 derive Clone, Copy, Eq for GlyphEntryFlags;
@@ -170,8 +45,8 @@ impl GlyphEntryFlags {
     }
 
     pub pure fn subpixel_phase(self) -> u8 {
-        let lo: u8 = if self.subpixel_bit0 { 1u8 } else { 0u8 };
-        let hi: u8 = if self.subpixel_bit1 { 2u8 } else { 0u8 };
+        let lo: u8 = if self.subpixel_bit0 { 1u8 } else { 0u8 }
+        let hi: u8 = if self.subpixel_bit1 { 2u8 } else { 0u8 }
         lo + hi
     }
 }
@@ -207,17 +82,17 @@ pub pure fn apply_stem_darkening(coverage: f32, font_px: f32) -> f32 {
 }
 
 pub struct GlyphEntry {
-    codepoint: u32,
-    glyph_id: GlyphId,
-    font_px: u16,
-    atlas_x: u32,
-    atlas_y: u32,
-    width: u32,
-    height: u32,
-    bearing_x: f32,
-    bearing_y: f32,
-    advance: f32,
-    flags: GlyphEntryFlags,
+    pub codepoint: u32,
+    pub glyph_id: GlyphId,
+    pub font_px: u16,
+    pub atlas_x: u32,
+    pub atlas_y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub bearing_x: f32,
+    pub bearing_y: f32,
+    pub advance: f32,
+    pub flags: GlyphEntryFlags,
 }
 
 derive Clone, Copy, Debug for GlyphEntry;
@@ -234,13 +109,7 @@ derive Clone, Copy for ShelfPacker;
 
 impl ShelfPacker {
     pure fn new(width: u32, height: u32) -> Self {
-        ShelfPacker {
-            width: width,
-            height: height,
-            cursor_x: 1u32,
-            cursor_y: 1u32,
-            row_height: 0u32,
-        }
+        ShelfPacker { width: width, height: height, cursor_x: 1u32, cursor_y: 1u32, row_height: 0u32 }
     }
 
     fn allocate(*self, w: u32, h: u32) -> ?Tuple<u32, u32> {
@@ -288,7 +157,9 @@ where
     rgba_packer: ShelfPacker,
     rgba_pixels: Vec<u8, .A = A, .allocator = allocator>,
     entries: Vec<GlyphEntry, .A = A, .allocator = allocator>,
-    ft: FtBackend,
+    font: TrueType,
+    fallback: TrueType,
+    tried_fallback: bool,
 }
 
 -- Analytic distance to a line segment `ab` for crisp vector glyph strokes
@@ -298,11 +169,7 @@ pure fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
     let bax = bx - ax;
     let bay = by - ay;
     let denom = bax * bax + bay * bay;
-    let h = if denom <= 1.0e-6f32 {
-        0.0f32
-    } else {
-        f32_clamp((pax * bax + pay * bay) / denom, 0.0f32, 1.0f32)
-    };
+    let h = if denom <= 1.0e-6f32 { 0.0f32 } else { f32_clamp((pax * bax + pay * bay) / denom, 0.0f32, 1.0f32) }
     let dx = pax - bax * h;
     let dy = pay - bay * h;
     sqrt(dx * dx + dy * dy)
@@ -320,10 +187,12 @@ pure fn analytic_glyph_dist(cp: u32, u: f32, v: f32) -> f32 {
         let dy = v - 0.5f32;
         return f32_abs(sqrt(dx * dx + dy * dy) - 0.34f32);
     }
+
     -- Vertical stems ('I', 'l', '1', '|')
     if cp == 73u32 or cp == 108u32 or cp == 49u32 or cp == 124u32 {
         return sd_segment(u, v, 0.5f32, 0.14f32, 0.5f32, 0.86f32);
     }
+
     -- Dash / minus / underscore
     if cp == 45u32 {
         return sd_segment(u, v, 0.2f32, 0.5f32, 0.8f32, 0.5f32);
@@ -331,12 +200,14 @@ pure fn analytic_glyph_dist(cp: u32, u: f32, v: f32) -> f32 {
     if cp == 95u32 {
         return sd_segment(u, v, 0.12f32, 0.86f32, 0.88f32, 0.86f32);
     }
+
     -- Period / comma
     if cp == 46u32 or cp == 44u32 {
         let dx = u - 0.5f32;
         let dy = v - 0.80f32;
         return sqrt(dx * dx + dy * dy) - 0.06f32;
     }
+
     -- 'H'
     if cp == 72u32 or cp == 104u32 {
         let d1 = sd_segment(u, v, 0.22f32, 0.14f32, 0.22f32, 0.86f32);
@@ -344,6 +215,7 @@ pure fn analytic_glyph_dist(cp: u32, u: f32, v: f32) -> f32 {
         let d3 = sd_segment(u, v, 0.22f32, 0.50f32, 0.78f32, 0.50f32);
         return f32_min(d1, f32_min(d2, d3));
     }
+
     -- 'S' / 's'
     if cp == 83u32 or cp == 115u32 {
         let d1 = sd_segment(u, v, 0.78f32, 0.18f32, 0.22f32, 0.18f32);
@@ -353,6 +225,7 @@ pure fn analytic_glyph_dist(cp: u32, u: f32, v: f32) -> f32 {
         let d5 = sd_segment(u, v, 0.78f32, 0.82f32, 0.22f32, 0.82f32);
         return f32_min(d1, f32_min(d2, f32_min(d3, f32_min(d4, d5))));
     }
+
     -- CJK / wide ideograph stylized double-frame stroke
     if cp >= 0x3000u32 {
         let top = sd_segment(u, v, 0.16f32, 0.18f32, 0.84f32, 0.18f32);
@@ -361,6 +234,7 @@ pure fn analytic_glyph_dist(cp: u32, u: f32, v: f32) -> f32 {
         let stem = sd_segment(u, v, 0.50f32, 0.14f32, 0.50f32, 0.86f32);
         return f32_min(f32_min(top, bot), f32_min(mid, stem));
     }
+
     -- Deterministic multi-stroke vector glyph keyed on codepoint bits
     let top = sd_segment(u, v, 0.20f32, 0.18f32, 0.80f32, 0.18f32);
     let left = sd_segment(u, v, 0.22f32, 0.18f32, 0.22f32, 0.84f32);
@@ -380,10 +254,7 @@ pub pure fn is_color_emoji(cp: u32) -> bool {
 }
 
 pub pure fn is_wide_codepoint(cp: u32) -> bool {
-    (cp >= 0x3000u32 and cp <= 0x9FFFu32)
-        or (cp >= 0xAC00u32 and cp <= 0xD7AFu32)
-        or (cp >= 0xFF00u32 and cp <= 0xFFEFu32)
-        or is_color_emoji(cp)
+    (cp >= 0x3000u32 and cp <= 0x9FFFu32) or (cp >= 0xAC00u32 and cp <= 0xD7AFu32) or (cp >= 0xFF00u32 and cp <= 0xFFEFu32) or is_color_emoji(cp)
 }
 
 impl GlyphAtlas<.A = A, .allocator = alloc>
@@ -396,12 +267,16 @@ where
         var r8_pixels = Vec<u8, .A = A, .allocator = alloc>.new();
         let r8_len = r8_w.as(usize) * r8_h.as(usize);
         for _ in 0usize..r8_len {
-            r8_pixels.push(0u8)! { _ => return error FontErr.OutOfMemory };
+            r8_pixels.push(0u8)! {
+                _ => return error FontErr.OutOfMemory,
+            };
         }
         var rgba_pixels = Vec<u8, .A = A, .allocator = alloc>.new();
         let rgba_len = rgba_w.as(usize) * rgba_h.as(usize) * 4usize;
         for _ in 0usize..rgba_len {
-            rgba_pixels.push(0u8)! { _ => return error FontErr.OutOfMemory };
+            rgba_pixels.push(0u8)! {
+                _ => return error FontErr.OutOfMemory,
+            };
         }
         GlyphAtlas<.A = A, .allocator = alloc> {
             r8_packer: ShelfPacker.new(r8_w, r8_h),
@@ -409,15 +284,42 @@ where
             rgba_packer: ShelfPacker.new(rgba_w, rgba_h),
             rgba_pixels: rgba_pixels,
             entries: Vec<GlyphEntry, .A = A, .allocator = alloc>.new(),
-            ft: FtBackend.try_load(),
+            font: TrueType.system(),
+            fallback: TrueType.empty(),
+            tried_fallback: false,
         }
     }
 
-    pub fn r8_width(*self) -> u32 { self.r8_packer.*.width }
-    pub fn r8_height(*self) -> u32 { self.r8_packer.*.height }
-    pub fn rgba_width(*self) -> u32 { self.rgba_packer.*.width }
-    pub fn rgba_height(*self) -> u32 { self.rgba_packer.*.height }
-    pub fn entry_count(*self) -> usize { self.entries.len() }
+    -- Recycle storage after discarding layouts that refer to the old coordinates.
+    -- Each allocation rewrites its full bitmap. Sampling is bounded to the entry.
+    pub fn reset(*self)
+    where
+        outcomes modify(self) and read(.heap) and kill(self.entries.buffer()) and system(),
+    {
+        self.entries.clear();
+        self.r8_packer.* = ShelfPacker.new(self.r8_width(), self.r8_height());
+        self.rgba_packer.* = ShelfPacker.new(self.rgba_width(), self.rgba_height());
+    }
+
+    pub fn r8_width(*self) -> u32 {
+        self.r8_packer.*.width
+    }
+
+    pub fn r8_height(*self) -> u32 {
+        self.r8_packer.*.height
+    }
+
+    pub fn rgba_width(*self) -> u32 {
+        self.rgba_packer.*.width
+    }
+
+    pub fn rgba_height(*self) -> u32 {
+        self.rgba_packer.*.height
+    }
+
+    pub fn entry_count(*self) -> usize {
+        self.entries.len()
+    }
 
     pub fn sample_r8(*self, x: u32, y: u32) -> u8 {
         let w = self.r8_packer.*.width;
@@ -435,31 +337,33 @@ where
             return [0u8, 0u8, 0u8, 0u8];
         }
         let base = (y.as(usize) * w.as(usize) + x.as(usize)) * 4usize;
-        [
-            self.rgba_pixels[base].*,
-            self.rgba_pixels[base + 1usize].*,
-            self.rgba_pixels[base + 2usize].*,
-            self.rgba_pixels[base + 3usize].*,
-        ]
+        [self.rgba_pixels[base].*, self.rgba_pixels[base + 1usize].*, self.rgba_pixels[base + 2usize].*, self.rgba_pixels[base + 3usize].*]
     }
 
-    pub fn get_or_rasterize(
-        *self,
-        codepoint: u32,
-        font_px: u16,
-        subpixel_phase: u8,
-    ) -> !FontErr GlyphEntry {
+    fn outline(*self, cp: u32, px: f32, phase: u8) -> ?Mask {
+        let primary? = self.font.render(cp, px, phase) else {
+            return null while not is_wide_codepoint(cp);
+            if not self.tried_fallback.* {
+                self.fallback.* = TrueType.fallback();
+                self.tried_fallback.* = true;
+            }
+            return self.fallback.render(cp, px, phase);
+        }
+        primary
+    }
+
+    pub fn get_or_rasterize(*self, codepoint: u32, font_px: u16, subpixel_phase: u8) -> !FontErr GlyphEntry
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         let phase = subpixel_phase % 4u8;
         let color = is_color_emoji(codepoint);
-        let eff_phase = if color { 0u8 } else { phase };
+        let eff_phase = if color { 0u8 } else { phase }
 
         -- Fast lookup in cached entries
         for i in 0usize..self.entries.len() {
             let e = self.entries[i].*;
-            if e.codepoint == codepoint
-                and e.font_px == font_px
-                and e.flags.subpixel_phase() == eff_phase
-            {
+            if e.codepoint == codepoint and e.font_px == font_px and e.flags.subpixel_phase() == eff_phase {
                 return e;
             }
         }
@@ -467,9 +371,47 @@ where
         let px_f = f32_max(6.0f32, font_px.as(f32));
         let wide = is_wide_codepoint(codepoint);
 
+        let bitmap: ?Mask = if color { null } else { self.outline(codepoint, px_f, eff_phase) }
+        bitmap match {
+            mask? => {
+                var ink = mask;
+                let w = ink.w.as(u32);
+                let h = ink.h.as(u32);
+                let (ax, ay)? = self.r8_packer.allocate(w.max(1u32), h.max(1u32)) else { return error FontErr.AtlasFull; }
+                let stride = self.r8_packer.*.width.as(usize);
+                for y in 0usize..ink.h {
+                    let row = (ay.as(usize) + y) * stride + ax.as(usize);
+                    var winding = 0.0f32;
+                    for x in 0usize..ink.w {
+                        winding += ink.alpha[y * ink.w + x].*;
+                        let coverage = apply_stem_darkening(f32_abs(winding), px_f);
+                        self.r8_pixels[row + x].* = (coverage * 255.0f32 + 0.5f32).as(u8);
+                    }
+                }
+                let entry = GlyphEntry {
+                    codepoint: codepoint,
+                    glyph_id: GlyphId.from_index(ink.gid),
+                    font_px: font_px,
+                    atlas_x: ax,
+                    atlas_y: ay,
+                    width: w,
+                    height: h,
+                    bearing_x: ink.left,
+                    bearing_y: ink.top,
+                    advance: ink.advance,
+                    flags: GlyphEntryFlags.new(false, px_f < 24.0f32, eff_phase),
+                }
+                self.entries.push(entry)! {
+                    _ => return error FontErr.OutOfMemory,
+                }
+                return entry;
+            },
+            null => {},
+        }
+
         -- Whitespace produces zero-area advance-only entry
         if codepoint == 32u32 or codepoint == 9u32 or codepoint == 10u32 or codepoint == 13u32 {
-            let adv = if codepoint == 9u32 { px_f * 2.4f32 } else { px_f * 0.34f32 };
+            let adv = if codepoint == 9u32 { px_f * 2.4f32 } else { px_f * 0.34f32 }
             let entry = GlyphEntry {
                 codepoint: codepoint,
                 glyph_id: GlyphId.from_index(codepoint),
@@ -482,23 +424,26 @@ where
                 bearing_y: px_f * 0.8f32,
                 advance: adv,
                 flags: GlyphEntryFlags.new(false, false, eff_phase),
-            };
-            self.entries.push(entry)! { _ => return error FontErr.OutOfMemory };
+            }
+            self.entries.push(entry)! {
+                _ => return error FontErr.OutOfMemory,
+            }
             return entry;
         }
 
-        let gw_f = if wide { px_f * 0.92f32 } else { px_f * 0.62f32 };
+        let gw_f = if wide { px_f * 0.92f32 } else { px_f * 0.62f32 }
         let gw = f32_max(4.0f32, gw_f).as(u32);
         let gh = f32_max(6.0f32, px_f).as(u32);
-        let advance = if wide { px_f * 1.0f32 } else { px_f * 0.60f32 };
+        let advance = if wide { px_f * 1.0f32 } else { px_f * 0.60f32 }
 
         if color {
             let pos = self.rgba_packer.allocate(gw, gh) match {
                 p? => p,
                 null => return error FontErr.AtlasFull,
-            };
+            }
             let (ax, ay) = pos;
             let aw = self.rgba_packer.*.width;
+
             -- Render warm color badge/emoji disc into RGBA8 channel
             for py in 0u32..gh {
                 for px in 0u32..gw {
@@ -525,121 +470,17 @@ where
                 bearing_y: px_f * 0.85f32,
                 advance: advance,
                 flags: GlyphEntryFlags.new(true, false, 0u8),
-            };
-            self.entries.push(entry)! { _ => return error FontErr.OutOfMemory };
-            return entry;
-        }
-
-        -- Real FreeType2 rasterization path (crisp TrueType/OpenType + CJK fallback)
-        if self.ft.is_ready() {
-            let ft_opt = self.ft.ft.take();
-            let ft_res = ft_opt match {
-                ft? => {
-                    var f = ft;
-                    var out_entry: ?GlyphEntry = null;
-                    let req_px = (font_px < 6u16).select(6u16, font_px);
-                    if self.ft.cur_px.* != req_px {
-                        let _ = unsafe { f.FT_Set_Pixel_Sizes(self.ft.face_main.*, 0u32, req_px.as(u32)) };
-                        if self.ft.face_cjk.* != 0usize {
-                            let _ = unsafe { f.FT_Set_Pixel_Sizes(self.ft.face_cjk.*, 0u32, req_px.as(u32)) };
-                        }
-                        self.ft.cur_px.* = req_px;
-                    }
-                    var face = self.ft.face_main.*;
-                    var gid = unsafe { f.FT_Get_Char_Index(face, codepoint.as(u64)) };
-                    if gid == 0u32 {
-                        if not self.ft.cjk_attempted.* {
-                            self.ft.cjk_attempted.* = true;
-                            var cjk = ft_open_face(f.ref, self.ft.ft_lib.*, "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2i64);
-                            if cjk == 0usize {
-                                cjk = ft_open_face(f.ref, self.ft.ft_lib.*, "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0i64);
-                            }
-                            if cjk != 0usize {
-                                let _ = unsafe { f.FT_Set_Pixel_Sizes(cjk, 0u32, req_px.as(u32)) };
-                                self.ft.face_cjk.* = cjk;
-                            }
-                        }
-                        if self.ft.face_cjk.* != 0usize {
-                            face = self.ft.face_cjk.*;
-                            gid = unsafe { f.FT_Get_Char_Index(face, codepoint.as(u64)) };
-                        }
-                    }
-                    if gid != 0u32 and unsafe { f.FT_Load_Glyph(face, gid, FT_LOAD_FLAGS) } == 0i32 {
-                        let head = unsafe { builtin.mem.raw_read(FtFaceHead, face) };
-                        let slot = unsafe { builtin.mem.raw_read(FtGlyphSlot, head.glyph) };
-                        let bmp = slot.bitmap;
-                        let adv_px = ((slot.advance_x + 32i64) / 64i64).as(u32);
-                        let baseline = ((req_px.as(u32) * 82u32) / 100u32).as(i32);
-                        let left_pos = (slot.left > 0i32).select(slot.left, 0i32).as(u32);
-                        let cell_w = (adv_px > bmp.width + left_pos).select(adv_px, bmp.width + left_pos);
-                        let gw_ft = (cell_w < 2u32).select(2u32, cell_w);
-                        let gh_ft = req_px.as(u32) + 4u32;
-                        self.r8_packer.allocate(gw_ft, gh_ft) match {
-                            pos? => {
-                                let (ax, ay) = pos;
-                                let aw = self.r8_packer.*.width;
-                                for py in 0u32..gh_ft {
-                                    let dst_row = (ay + py).as(usize) * aw.as(usize) + ax.as(usize);
-                                    for px in 0u32..gw_ft { self.r8_pixels[dst_row + px.as(usize)].* = 0u8; }
-                                }
-                                if bmp.rows > 0u32 and bmp.width > 0u32 and bmp.buffer != 0usize {
-                                    let abs_pitch = (bmp.pitch < 0i32).select(0i32 - bmp.pitch, bmp.pitch).as(usize);
-                                    let ox = (slot.left > 0i32).select(slot.left, 0i32);
-                                    let oy = baseline - slot.top;
-                                    for r in 0u32..bmp.rows {
-                                        let dy = oy + r.as(i32);
-                                        if dy >= 0i32 and dy.as(u32) < gh_ft {
-                                            let src_row = bmp.buffer + r.as(usize) * abs_pitch;
-                                            let dst_row = (ay + dy.as(u32)).as(usize) * aw.as(usize) + ax.as(usize);
-                                            for c in 0u32..bmp.width {
-                                                let dx = ox + c.as(i32);
-                                                if dx >= 0i32 and dx.as(u32) < gw_ft {
-                                                    let cov = unsafe { builtin.mem.raw_read(u8, src_row + c.as(usize)) }.as(u32);
-                                                    let eff = (cov > 0u32).select(
-                                                        ((cov + (cov * (255u32 - cov)) / 360u32) > 255u32).select(255u32, cov + (cov * (255u32 - cov)) / 360u32),
-                                                        0u32,
-                                                    );
-                                                    self.r8_pixels[dst_row + dx.as(usize)].* = eff.as(u8);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                out_entry = GlyphEntry {
-                                    codepoint: codepoint,
-                                    glyph_id: GlyphId.from_index(gid),
-                                    font_px: font_px,
-                                    atlas_x: ax,
-                                    atlas_y: ay,
-                                    width: gw_ft,
-                                    height: gh_ft,
-                                    bearing_x: slot.left.as(f32),
-                                    bearing_y: baseline.as(f32),
-                                    advance: (adv_px > 0u32).select(adv_px.as(f32), gw_ft.as(f32)),
-                                    flags: GlyphEntryFlags.new(false, req_px < 24u16, eff_phase),
-                                };
-                            },
-                            null => {},
-                        }
-                    }
-                    self.ft.ft.* = f;
-                    out_entry
-                },
-                null => null,
-            };
-            ft_res match {
-                e? => {
-                    self.entries.push(e)! { _ => return error FontErr.OutOfMemory };
-                    return e;
-                },
-                null => {},
             }
+            self.entries.push(entry)! {
+                _ => return error FontErr.OutOfMemory,
+            }
+            return entry;
         }
 
         let pos = self.r8_packer.allocate(gw, gh) match {
             p? => p,
             null => return error FontErr.AtlasFull,
-        };
+        }
         let (ax, ay) = pos;
         let aw = self.r8_packer.*.width;
         let sub_shift = eff_phase.as(f32) * 0.25f32;
@@ -671,8 +512,10 @@ where
             bearing_y: px_f * 0.82f32,
             advance: advance,
             flags: GlyphEntryFlags.new(false, darkened, eff_phase),
-        };
-        self.entries.push(entry)! { _ => return error FontErr.OutOfMemory };
+        }
+        self.entries.push(entry)! {
+            _ => return error FontErr.OutOfMemory,
+        }
         entry
     }
 }

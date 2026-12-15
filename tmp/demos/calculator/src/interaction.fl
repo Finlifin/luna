@@ -1,0 +1,30 @@
+use std.prelude.*;
+
+enum Target {
+    key(usize),
+    history(usize),
+    copy,
+}
+
+derive Clone, Copy, Eq for Target;
+
+struct Interaction {
+    hover: ?Target,
+    held: ?Target,
+    copied: bool,
+}
+
+derive Clone, Copy, Default for Interaction;
+
+impl Interaction {
+    fn pressed(self, key: Target) -> bool =
+        self.held match {
+            k? => k == key,
+            null => false,
+        }
+    fn hovered(self, key: Target) -> bool =
+        self.hover match {
+            k? => k == key,
+            null => false,
+        }
+}

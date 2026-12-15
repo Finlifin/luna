@@ -1,5 +1,5 @@
 use app.SilverApp;
-use async_rt.{LocalRuntime, sleep_ns, yield_now};
+use async_rt.{LocalRuntime, sleep_ns, yield_now}
 use control_chain.{
     DebouncedSearchState,
     GestureCardState,
@@ -11,39 +11,16 @@ use control_chain.{
     interruptible_spring_card,
     multi_phase_gesture_card,
     nested_panel_controller,
-};
-use dsl.{
-    DirtyMask,
-    State,
-    UiNode,
-    button,
-    card,
-    grid,
-    hbox,
-    label,
-    panel,
-    progress,
-    show_if,
-    spacer,
-    vbox,
-};
-use runtime.{
-    CoroutineStep,
-    DragSummary,
-    StackInstance,
-    WidgetEvent,
-    WidgetFlags,
-    WidgetId,
-    drag_controller,
-    pull_event,
-};
-use silver_draw.{BackendKind, SpringTrack};
-use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx, translate_plain};
-use silver_layout.{AlignItems, JustifyContent, Vec2, f32_abs};
+}
+use dsl.{Component, DirtyMask, State, UiChildren, UiNode, button, card, components, grid, hbox, label, panel, progress, repeat, show_if, spacer, vbox}
+use runtime.{CoroutineStep, DragSummary, StackInstance, WidgetEvent, WidgetFlags, WidgetId, drag_controller, pull_event}
+use silver_draw.{BackendKind, SpringTrack}
+use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx, translate_plain}
+use silver_layout.{AlignItems, JustifyContent, Vec2, f32_abs}
 use silver_window.window_config;
 use std.prelude.*;
 use std.runtime.BoundedStackPool;
-use theme.{Theme, theme_ctx};
+use theme.{Theme, theme_ctx}
 
 fn check(cond: bool) {
     if not cond {
@@ -58,7 +35,6 @@ fn check_near(a: f32, b: f32, eps: f32) {
 }
 
 -- ── Layer 1 RAII Unmount Guard ───────────────────────────────────────────────
-
 struct UnmountProbe {
     dropped_flag: *bool,
 }
@@ -70,7 +46,7 @@ impl Drop for UnmountProbe {
 }
 
 fn widget_with_raii_guard(dropped_flag: *bool, clicks: *u32) -> #pull_event CoroutineStep {
-    let _guard = UnmountProbe { dropped_flag: dropped_flag };
+    let _guard = UnmountProbe { dropped_flag: dropped_flag }
     while true {
         let ev = pull_event()#;
         ev match {
@@ -88,16 +64,10 @@ test silver_gui_layer1_drag_coroutine {
     check(Type.size_of(WidgetFlags) == 1usize);
     check(Type.size_of(?WidgetId) == 4usize);
 
-    var summary = DragSummary {
-        drag_count: 0u32,
-        last_delta: Vec2.zero(),
-        active: false,
-    };
+    var summary = DragSummary { drag_count: 0u32, last_delta: Vec2.zero(), active: false }
     let step0 = drag_controller(summary.ref)# {
-        pull_event(k) => CoroutineStep.waiting(
-            unsafe { std.runtime.TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) },
-        ),
-    };
+        pull_event(k) => CoroutineStep.waiting(unsafe { std.runtime.TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) }),
+    }
     var drag_inst = StackInstance.from_step(WidgetId.from_index(0usize), step0);
     check(drag_inst.is_alive());
     check(drag_inst.send(WidgetEvent.pointer_down(Vec2.new(10.0f32, 20.0f32))));
@@ -119,21 +89,18 @@ test silver_gui_layer1_raii_unmount {
     var clicks: u32 = 0u32;
     do {
         let step0 = widget_with_raii_guard(dropped.ref, clicks.ref)# {
-            pull_event(k) => CoroutineStep.waiting(
-                unsafe { std.runtime.TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) },
-            ),
-        };
+            pull_event(k) => CoroutineStep.waiting(unsafe { std.runtime.TypedContinuation<WidgetEvent, CoroutineStep>.from_raw(k) }),
+        }
         var inst = StackInstance.from_step(WidgetId.from_index(1usize), step0);
         check(inst.send(WidgetEvent.click));
         check(inst.send(WidgetEvent.click));
         check(clicks == 2u32);
         check(not dropped);
-    };
+    }
     check(dropped);
 }
 
 -- ── Layer 2 Zero-Macro Declarative DSL + Direct-Passing #theme_ctx ───────────
-
 fn build_dashboard_view(title: str, progress_val: f32, show_badge: bool, spring_slot: u32) -> #[theme_ctx] UiNode {
     vbox {
         padding: 12.0f32,
@@ -171,32 +138,58 @@ test silver_gui_layer2_zero_macro_dsl_reactive_state_rtl_and_dual_backend {
     check(not dirty.any_dirty());
 
     -- Build full SilverApp (Vulkan-first -> WGPU fallback)
-    let cfg = window_config {
-        title: "Silver Dashboard",
-        width: 320u32,
-        height: 200u32,
-        scale_factor: 1.0f32,
-        target_hz: 60u32,
-    };
+    let cfg = window_config { title: "Silver Dashboard", width: 320u32, height: 200u32, scale_factor: 1.0f32, target_hz: 60u32 }
     let dark = Theme.silver_dark();
-    var app = SilverApp.new(cfg, dark)! { _ => { check(false); return; } };
+    var app = SilverApp.new(cfg, dark)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     let spring = app.add_spring(SpringTrack.new(0.0f32, 0.0f32, 240.0f32, 28.0f32));
 
     -- Render declarative DSL tree under direct-passing `#theme_ctx`
     let view = build_dashboard_view("Silver GUI", 0.72f32, true, spring)# {
         theme_ctx() => dark,
-    };
-    let sub = app.render_tree(view, null)! { _ => { check(false); return; } };
+    }
+    let sub = app.render_tree(view, null)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(sub.frame_number == 1u64);
     check(sub.pass_count == 3usize);
     check(sub.sync2_barrier_count >= 2usize);
 
     -- Hit-test the "Deploy" (tag 101) and "Cancel" (tag 102) buttons in LTR
-    let r_deploy = app.rect_of_tag(101u32) match { r? => r, null => { check(false); return; } };
-    let r_cancel = app.rect_of_tag(102u32) match { r? => r, null => { check(false); return; } };
+    let r_deploy = app.rect_of_tag(101u32) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
+    let r_cancel = app.rect_of_tag(102u32) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
     check(r_deploy.x < r_cancel.x);
-    check(app.hit_test_tag(r_deploy.center()) match { tg? => tg == 101u32, null => false });
-    check(app.hit_test_tag(r_cancel.center()) match { tg? => tg == 102u32, null => false });
+    check(
+        app.hit_test_tag(r_deploy.center()) match {
+            tg? => tg == 101u32,
+            null => false,
+        },
+    );
+    check(
+        app.hit_test_tag(r_cancel.center()) match {
+            tg? => tg == 102u32,
+            null => false,
+        },
+    );
 
     -- Verify button pixels were rendered brighter than background surface
     let bg_px = app.pixel_srgb(2u32, 2u32);
@@ -208,52 +201,82 @@ test silver_gui_layer2_zero_macro_dsl_reactive_state_rtl_and_dual_backend {
     app.set_direction(Direction.rtl);
     let view_rtl = build_dashboard_view("Silver RTL", 0.90f32, false, spring)# {
         theme_ctx() => dark,
-    };
-    let _ = app.render_tree(view_rtl, null)! { _ => { check(false); return; } };
-    let rtl_deploy = app.rect_of_tag(101u32) match { r? => r, null => { check(false); return; } };
-    let rtl_cancel = app.rect_of_tag(102u32) match { r? => r, null => { check(false); return; } };
+    }
+    let _ = app.render_tree(view_rtl, null)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    let rtl_deploy = app.rect_of_tag(101u32) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
+    let rtl_cancel = app.rect_of_tag(102u32) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    }
     check(rtl_deploy.x > rtl_cancel.x);
 
     -- Verify explicit WGPU fallback path also renders identically
     var fb_app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(fb_app.backend_kind() == BackendKind.wgpu_fallback);
     let fb_view = build_dashboard_view("WGPU Fallback", 0.5f32, true, 0u32)# {
         theme_ctx() => Theme.silver_light(),
-    };
-    let fb_sub = fb_app.render_tree(fb_view, null)! { _ => { check(false); return; } };
+    }
+    let fb_sub = fb_app.render_tree(fb_view, null)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(fb_sub.backend_kind == BackendKind.wgpu_fallback);
     check(fb_app.encode_ppm_rgb().len() > 320usize * 200usize * 3usize);
 }
 
 -- ── Layer 3 Structured Async + I18n Integration ──────────────────────────────
-
-async effect load_greeting(key: silver_i18n.MessageKey) -> String;
+async effect load_greeting() -> String;
 
 test silver_gui_async_rt_and_i18n_integration {
-    let en = LocaleTag.parse("en-US")! { _ => { check(false); return; } };
-    var cat = MessageCatalog.new();
-    let k_title = cat.register_template("Welcome to Silver")! { _ => { check(false); return; } };
-    let lctx = LocaleCtx.new(en.ref, cat.ref);
-
     var rt = LocalRuntime.new_virtual();
-    let title = (do {
-        let task = load_greeting(k_title)#;
-        task.await
-    }# {
-        async load_greeting(k) => {
-            translate_plain(k)# {
-                locale_ctx() => lctx,
-            }! { _ => String.new() }
-        },
-    }).use(rt);
+    let title =
+        (do {
+            let task = load_greeting()#;
+            task.await
+        }# {
+            async load_greeting() => {
+                let en = LocaleTag.parse("en-US")! {
+                    _ => builtin.control.runtime_abort(),
+                }
+                var cat = MessageCatalog.new();
+                let k = cat.register_template("Welcome to Silver")! {
+                    _ => builtin.control.runtime_abort(),
+                }
+                let lctx = LocaleCtx.new(en.ref, cat.ref);
+                translate_plain(k)# {
+                    locale_ctx() => lctx,
+                }! {
+                    _ => String.new(),
+                }
+            },
+        })
+            .use(rt);
     check(title.equals_str("Welcome to Silver"));
     check(rt.tasks_completed() == 1u64);
 }
 
 -- ── Proposal 0006: Interruptible Async Control Chains ────────────────────────
-
 async effect spawn_card_task();
 async effect spawn_card_a();
 async effect spawn_card_b();
@@ -273,79 +296,87 @@ test silver_gui_proposal0006_interruptible_spring_handoff {
     let tp = tel.ref;
     var rt = LocalRuntime.new_virtual();
 
-    let _ = rt.block_on<void>(|| {
-        drv.run_component<void>(|| {
-            let _ = do {
-                let card = spawn_card_task()#;
-                yield_rounds(4usize)#;
+    let _ =
+        rt
+            .block_on<void>(
+                || {
+                    drv
+                        .run_component<void>(
+                            || {
+                                let _ = do {
+                                    let card = spawn_card_task()#;
+                                    yield_rounds(4usize)#;
 
-                -- Idle: 0 active animations, 0 VSync subscriptions!
-                check(drv.active_anims() == 0u32);
-                check(drv.vsync_waiter_count() == 0usize);
+                                    -- Idle: 0 active animations, 0 VSync subscriptions!
+                                    check(drv.active_anims() == 0u32);
+                                    check(drv.vsync_waiter_count() == 0usize);
 
-                -- Click #1: start animating toward 1.0
-                check(drv.push_event(WidgetEvent.click));
-                yield_rounds(6usize)#;
-                check(drv.active_anims() == 1u32);
-                check(drv.vsync_waiter_count() == 1usize);
+                                    -- Click #1: start animating toward 1.0
+                                    check(drv.push_event(WidgetEvent.click));
+                                    yield_rounds(6usize)#;
+                                    check(drv.active_anims() == 1u32);
+                                    check(drv.vsync_waiter_count() == 1usize);
 
-                -- Advance 8 frames at 60Hz (~133ms): card is mid-flight with positive velocity
-                var ts: u64 = 0u64;
-                for _ in 0usize..8usize {
-                    ts = ts + 16_666_667u64;
-                    let _ = drv.tick_vsync(0.016666668f32, ts);
-                    yield_rounds(4usize)#;
-                }
-                let mid_pos = sp.pos.*;
-                let mid_vel = sp.vel.*;
-                check(mid_pos > 0.20f32 and mid_pos < 0.95f32);
-                check(mid_vel > 0.50f32);
-                check(drv.active_anims() == 1u32);
-                check(drv.dirty_count() >= 8u64);
+                                    -- Advance 8 frames at 60Hz (~133ms): card is mid-flight with positive velocity
+                                    var ts: u64 = 0u64;
+                                    for _ in 0usize..8usize {
+                                        ts = ts + 16_666_667u64;
+                                        let _ = drv.tick_vsync(0.016666668f32, ts);
+                                        yield_rounds(4usize)#;
+                                    }
+                                    let mid_pos = sp.pos.*;
+                                    let mid_vel = sp.vel.*;
+                                    check(mid_pos > 0.20f32 and mid_pos < 0.95f32);
+                                    check(mid_vel > 0.50f32);
+                                    check(drv.active_anims() == 1u32);
+                                    check(drv.dirty_count() >= 8u64);
 
-                -- Mid-flight Click #2: OSDCU cancels forward spring, preserves (pos, vel),
-                -- runs ActiveAnimGuard.drop, and immediately starts reverse spring toward 0.0!
-                check(drv.push_event(WidgetEvent.click));
-                yield_rounds(6usize)#;
-                check(tp.interruptions.* == 1u32);
-                check(not tp.expanded.*);
-                check(drv.active_anims() == 1u32);
-                check(drv.vsync_waiter_count() == 1usize);
-                -- Position & velocity were NOT reset to 0 or 1 at the moment of interruption!
-                check_near(sp.pos.*, mid_pos, 0.0001f32);
-                check_near(sp.vel.*, mid_vel, 0.0001f32);
+                                    -- Mid-flight Click #2: OSDCU cancels forward spring, preserves (pos, vel),
+                                    -- runs ActiveAnimGuard.drop, and immediately starts reverse spring toward 0.0!
+                                    check(drv.push_event(WidgetEvent.click));
+                                    yield_rounds(6usize)#;
+                                    check(tp.interruptions.* == 1u32);
+                                    check(not tp.expanded.*);
+                                    check(drv.active_anims() == 1u32);
+                                    check(drv.vsync_waiter_count() == 1usize);
 
-                -- One frame later: positive inertia carries slightly forward while decelerating
-                ts = ts + 16_666_667u64;
-                let _ = drv.tick_vsync(0.016666668f32, ts);
-                yield_rounds(4usize)#;
-                check(sp.vel.* < mid_vel);
+                                    -- Position & velocity were NOT reset to 0 or 1 at the moment of interruption!
+                                    check_near(sp.pos.*, mid_pos, 0.0001f32);
+                                    check_near(sp.vel.*, mid_vel, 0.0001f32);
 
-                -- Step VSync until reverse spring settles cleanly at 0.0
-                for _ in 0usize..120usize {
-                    if drv.active_anims() == 0u32 {
-                        break;
-                    }
-                    ts = ts + 16_666_667u64;
-                    let _ = drv.tick_vsync(0.016666668f32, ts);
-                    yield_rounds(4usize)#;
-                }
-                check_near(sp.pos.*, 0.0f32, 0.001f32);
-                check_near(sp.vel.*, 0.0f32, 0.001f32);
-                check(tp.settled_transitions.* == 1u32);
-                check(drv.active_anims() == 0u32);
-                check(drv.vsync_waiter_count() == 0usize);
+                                    -- One frame later: positive inertia carries slightly forward while decelerating
+                                    ts = ts + 16_666_667u64;
+                                    let _ = drv.tick_vsync(0.016666668f32, ts);
+                                    yield_rounds(4usize)#;
+                                    check(sp.vel.* < mid_vel);
 
-                -- Unmount cleanly
-                check(drv.push_event(WidgetEvent.unmount));
-                card.await
-            }# {
-                async spawn_card_task() => {
-                    interruptible_spring_card(sp, drv.active_anims_ptr(), tp)#;
+                                    -- Step VSync until reverse spring settles cleanly at 0.0
+                                    for _ in 0usize..120usize {
+                                        if drv.active_anims() == 0u32 {
+                                            break;
+                                        }
+                                        ts = ts + 16_666_667u64;
+                                        let _ = drv.tick_vsync(0.016666668f32, ts);
+                                        yield_rounds(4usize)#;
+                                    }
+                                    check_near(sp.pos.*, 0.0f32, 0.001f32);
+                                    check_near(sp.vel.*, 0.0f32, 0.001f32);
+                                    check(tp.settled_transitions.* == 1u32);
+                                    check(drv.active_anims() == 0u32);
+                                    check(drv.vsync_waiter_count() == 0usize);
+
+                                    -- Unmount cleanly
+                                    check(drv.push_event(WidgetEvent.unmount));
+                                    card.await
+                                }# {
+                                    async spawn_card_task() => {
+                                        interruptible_spring_card(sp, drv.active_anims_ptr(), tp)#;
+                                    },
+                                }
+                            },
+                        )#;
                 },
-            };
-        })#;
-    });
+            );
     check(rt.active_tasks() == 0usize);
     check(rt.snapshot().timers_active() == 0usize);
 }
@@ -357,96 +388,103 @@ test silver_gui_proposal0006_multi_phase_gesture_and_midair_recatch {
     let gp = gstate.ref;
     var rt = LocalRuntime.new_virtual();
 
-    let _ = rt.block_on<void>(|| {
-        drv.run_component<void>(|| {
-            let _ = do {
-                let card = spawn_card_task()#;
-                yield_rounds(4usize)#;
+    let _ =
+        rt
+            .block_on<void>(
+                || {
+                    drv
+                        .run_component<void>(
+                            || {
+                                let _ = do {
+                                    let card = spawn_card_task()#;
+                                    yield_rounds(4usize)#;
 
-                -- 1. Short tap (< 300ms): cancels long-press timer cleanly
-                check(drv.push_event(WidgetEvent.pointer_down(Vec2.new(10.0f32, 10.0f32))));
-                yield_rounds(4usize)#;
-                sleep_ns(50_000_000u64)#;
-                check(drv.push_event(WidgetEvent.pointer_up(Vec2.new(10.0f32, 10.0f32))));
-                yield_rounds(6usize)#;
-                check(gp.short_taps.* == 1u32);
-                check(gp.long_press_count.* == 0u32);
+                                    -- 1. Short tap (< 300ms): cancels long-press timer cleanly
+                                    check(drv.push_event(WidgetEvent.pointer_down(Vec2.new(10.0f32, 10.0f32))));
+                                    yield_rounds(4usize)#;
+                                    sleep_ns(50_000_000u64)#;
+                                    check(drv.push_event(WidgetEvent.pointer_up(Vec2.new(10.0f32, 10.0f32))));
+                                    yield_rounds(6usize)#;
+                                    check(gp.short_taps.* == 1u32);
+                                    check(gp.long_press_count.* == 0u32);
 
-                -- 2. Long press (>= 300ms) -> live drag -> pointer_up rebound
-                check(drv.push_event(WidgetEvent.pointer_down(Vec2.new(20.0f32, 20.0f32))));
-                yield_rounds(4usize)#;
-                sleep_ns(320_000_000u64)#;
-                yield_rounds(6usize)#;
-                check(gp.is_long_pressed.*);
-                check(gp.long_press_count.* == 1u32);
-                check(gp.is_dragging.*);
+                                    -- 2. Long press (>= 300ms) -> live drag -> pointer_up rebound
+                                    check(drv.push_event(WidgetEvent.pointer_down(Vec2.new(20.0f32, 20.0f32))));
+                                    yield_rounds(4usize)#;
+                                    sleep_ns(320_000_000u64)#;
+                                    yield_rounds(6usize)#;
+                                    check(gp.is_long_pressed.*);
+                                    check(gp.long_press_count.* == 1u32);
+                                    check(gp.is_dragging.*);
 
-                check(drv.push_event(WidgetEvent.pointer_move(Vec2.new(80.0f32, 50.0f32))));
-                yield_rounds(4usize)#;
-                check(drv.push_event(WidgetEvent.pointer_move(Vec2.new(140.0f32, 80.0f32))));
-                yield_rounds(4usize)#;
-                check_near(gp.spring.*.pos.x, 120.0f32, 0.1f32);
-                check_near(gp.spring.*.pos.y, 60.0f32, 0.1f32);
+                                    check(drv.push_event(WidgetEvent.pointer_move(Vec2.new(80.0f32, 50.0f32))));
+                                    yield_rounds(4usize)#;
+                                    check(drv.push_event(WidgetEvent.pointer_move(Vec2.new(140.0f32, 80.0f32))));
+                                    yield_rounds(4usize)#;
+                                    check_near(gp.spring.*.pos.x, 120.0f32, 0.1f32);
+                                    check_near(gp.spring.*.pos.y, 60.0f32, 0.1f32);
 
-                check(drv.push_event(WidgetEvent.pointer_up(Vec2.new(140.0f32, 80.0f32))));
-                yield_rounds(6usize)#;
-                check(not gp.is_dragging.*);
-                check(gp.is_rebounding.*);
-                check(drv.active_anims() == 1u32);
-                check(drv.vsync_waiter_count() == 1usize);
+                                    check(drv.push_event(WidgetEvent.pointer_up(Vec2.new(140.0f32, 80.0f32))));
+                                    yield_rounds(6usize)#;
+                                    check(not gp.is_dragging.*);
+                                    check(gp.is_rebounding.*);
+                                    check(drv.active_anims() == 1u32);
+                                    check(drv.vsync_waiter_count() == 1usize);
 
-                -- Step 6 rebound frames -> card is mid-air heading back toward origin
-                var ts: u64 = 0u64;
-                for _ in 0usize..6usize {
-                    ts = ts + 16_666_667u64;
-                    let _ = drv.tick_vsync(0.016666668f32, ts);
-                    yield_rounds(4usize)#;
-                }
-                let mid_x = gp.spring.*.pos.x;
-                check(mid_x > 10.0f32 and mid_x < 135.0f32);
+                                    -- Step 6 rebound frames -> card is mid-air heading back toward origin
+                                    var ts: u64 = 0u64;
+                                    for _ in 0usize..6usize {
+                                        ts = ts + 16_666_667u64;
+                                        let _ = drv.tick_vsync(0.016666668f32, ts);
+                                        yield_rounds(4usize)#;
+                                    }
+                                    let mid_x = gp.spring.*.pos.x;
+                                    check(mid_x > 10.0f32 and mid_x < 135.0f32);
 
-                -- 3. Mid-air re-catch! Cancels rebound via OSDCU & resumes drag seamlessly
-                check(drv.push_event(WidgetEvent.pointer_down(Vec2.new(50.0f32, 50.0f32))));
-                yield_rounds(6usize)#;
-                check(gp.midair_catches.* == 1u32);
-                check(gp.is_dragging.*);
-                check(not gp.is_rebounding.*);
-                check(drv.active_anims() == 0u32);
-                check(drv.vsync_waiter_count() == 0usize);
-                check_near(gp.spring.*.pos.x, mid_x, 0.01f32);
+                                    -- 3. Mid-air re-catch! Cancels rebound via OSDCU & resumes drag seamlessly
+                                    check(drv.push_event(WidgetEvent.pointer_down(Vec2.new(50.0f32, 50.0f32))));
+                                    yield_rounds(6usize)#;
+                                    check(gp.midair_catches.* == 1u32);
+                                    check(gp.is_dragging.*);
+                                    check(not gp.is_rebounding.*);
+                                    check(drv.active_anims() == 0u32);
+                                    check(drv.vsync_waiter_count() == 0usize);
+                                    check_near(gp.spring.*.pos.x, mid_x, 0.01f32);
 
-                -- Drag +30px from catch position then release to settle cleanly at (0, 0)
-                check(drv.push_event(WidgetEvent.pointer_move(Vec2.new(80.0f32, 50.0f32))));
-                yield_rounds(4usize)#;
-                check_near(gp.spring.*.pos.x, mid_x + 30.0f32, 0.1f32);
-                check(drv.push_event(WidgetEvent.pointer_up(Vec2.new(80.0f32, 50.0f32))));
-                yield_rounds(6usize)#;
-                check(gp.is_rebounding.*);
+                                    -- Drag +30px from catch position then release to settle cleanly at (0, 0)
+                                    check(drv.push_event(WidgetEvent.pointer_move(Vec2.new(80.0f32, 50.0f32))));
+                                    yield_rounds(4usize)#;
+                                    check_near(gp.spring.*.pos.x, mid_x + 30.0f32, 0.1f32);
+                                    check(drv.push_event(WidgetEvent.pointer_up(Vec2.new(80.0f32, 50.0f32))));
+                                    yield_rounds(6usize)#;
+                                    check(gp.is_rebounding.*);
 
-                for _ in 0usize..150usize {
-                    if not gp.is_rebounding.* {
-                        break;
-                    }
-                    ts = ts + 16_666_667u64;
-                    let _ = drv.tick_vsync(0.016666668f32, ts);
-                    yield_rounds(4usize)#;
-                }
-                check(not gp.is_rebounding.*);
-                check(gp.rebounds_settled.* == 1u32);
-                check_near(gp.spring.*.pos.x, 0.0f32, 0.1f32);
-                check_near(gp.spring.*.pos.y, 0.0f32, 0.1f32);
-                check(drv.active_anims() == 0u32);
-                check(drv.vsync_waiter_count() == 0usize);
+                                    for _ in 0usize..150usize {
+                                        if not gp.is_rebounding.* {
+                                            break;
+                                        }
+                                        ts = ts + 16_666_667u64;
+                                        let _ = drv.tick_vsync(0.016666668f32, ts);
+                                        yield_rounds(4usize)#;
+                                    }
+                                    check(not gp.is_rebounding.*);
+                                    check(gp.rebounds_settled.* == 1u32);
+                                    check_near(gp.spring.*.pos.x, 0.0f32, 0.1f32);
+                                    check_near(gp.spring.*.pos.y, 0.0f32, 0.1f32);
+                                    check(drv.active_anims() == 0u32);
+                                    check(drv.vsync_waiter_count() == 0usize);
 
-                check(drv.push_event(WidgetEvent.unmount));
-                card.await
-            }# {
-                async spawn_card_task() => {
-                    multi_phase_gesture_card(gp, drv.active_anims_ptr(), 300u64)#;
+                                    check(drv.push_event(WidgetEvent.unmount));
+                                    card.await
+                                }# {
+                                    async spawn_card_task() => {
+                                        multi_phase_gesture_card(gp, drv.active_anims_ptr(), 300u64)#;
+                                    },
+                                }
+                            },
+                        )#;
                 },
-            };
-        })#;
-    });
+            );
     check(rt.active_tasks() == 0usize);
     check(rt.snapshot().timers_active() == 0usize);
 }
@@ -458,66 +496,73 @@ test silver_gui_proposal0006_debounced_search_and_shimmer_autocancel {
     let st = sstate.ref;
     var rt = LocalRuntime.new_virtual();
 
-    let _ = rt.block_on<void>(|| {
-        drv.run_component<void>(|| {
-            let _ = do {
-                let search = spawn_card_task()#;
-                yield_rounds(4usize)#;
+    let _ =
+        rt
+            .block_on<void>(
+                || {
+                    drv
+                        .run_component<void>(
+                            || {
+                                let _ = do {
+                                    let search = spawn_card_task()#;
+                                    yield_rounds(4usize)#;
 
-                -- Query 1 interrupted during 150ms debounce -> 0 fetches started!
-                check(drv.push_event(WidgetEvent.search_input(1u32)));
-                yield_rounds(4usize)#;
-                sleep_ns(80_000_000u64)#;
-                check(st.fetches_started.* == 0u32);
+                                    -- Query 1 interrupted during 150ms debounce -> 0 fetches started!
+                                    check(drv.push_event(WidgetEvent.search_input(1u32)));
+                                    yield_rounds(4usize)#;
+                                    sleep_ns(80_000_000u64)#;
+                                    check(st.fetches_started.* == 0u32);
 
-                -- Query 2 replaces query 1, passes debounce, starts fetch + shimmer!
-                check(drv.push_event(WidgetEvent.search_input(2u32)));
-                yield_rounds(4usize)#;
-                sleep_ns(170_000_000u64)#;
-                yield_rounds(6usize)#;
-                check(st.fetches_started.* == 1u32);
-                check(drv.active_anims() == 1u32);
-                check(drv.vsync_waiter_count() == 1usize);
-                let _ = drv.tick_vsync(0.016666668f32, 170_000_000u64);
-                yield_rounds(4usize)#;
-                let _ = drv.tick_vsync(0.016666668f32, 186_666_667u64);
-                yield_rounds(4usize)#;
-                check(st.shimmer_frames.* >= 2u32);
-                check(st.committed_query.* == 0u32);
+                                    -- Query 2 replaces query 1, passes debounce, starts fetch + shimmer!
+                                    check(drv.push_event(WidgetEvent.search_input(2u32)));
+                                    yield_rounds(4usize)#;
+                                    sleep_ns(170_000_000u64)#;
+                                    yield_rounds(6usize)#;
+                                    check(st.fetches_started.* == 1u32);
+                                    check(drv.active_anims() == 1u32);
+                                    check(drv.vsync_waiter_count() == 1usize);
+                                    let _ = drv.tick_vsync(0.016666668f32, 170_000_000u64);
+                                    yield_rounds(4usize)#;
+                                    let _ = drv.tick_vsync(0.016666668f32, 186_666_667u64);
+                                    yield_rounds(4usize)#;
+                                    check(st.shimmer_frames.* >= 2u32);
+                                    check(st.committed_query.* == 0u32);
 
-                -- Query 3 arrives MID-FETCH -> OSDCU cancels query 2 fetch + shimmer!
-                check(drv.push_event(WidgetEvent.search_input(3u32)));
-                yield_rounds(6usize)#;
-                check(st.fetches_cancelled.* == 1u32);
-                check(drv.active_anims() == 0u32);
-                check(drv.vsync_waiter_count() == 0usize);
-                check(st.committed_query.* == 0u32);
+                                    -- Query 3 arrives MID-FETCH -> OSDCU cancels query 2 fetch + shimmer!
+                                    check(drv.push_event(WidgetEvent.search_input(3u32)));
+                                    yield_rounds(6usize)#;
+                                    check(st.fetches_cancelled.* == 1u32);
+                                    check(drv.active_anims() == 0u32);
+                                    check(drv.vsync_waiter_count() == 0usize);
+                                    check(st.committed_query.* == 0u32);
 
-                -- Query 3 debounces (150ms), fetches (200ms) while shimmering, then commits!
-                sleep_ns(170_000_000u64)#;
-                yield_rounds(6usize)#;
-                check(st.fetches_started.* == 2u32);
-                check(drv.active_anims() == 1u32);
-                let _ = drv.tick_vsync(0.016666668f32, 400_000_000u64);
-                yield_rounds(4usize)#;
-                sleep_ns(220_000_000u64)#;
-                yield_rounds(8usize)#;
+                                    -- Query 3 debounces (150ms), fetches (200ms) while shimmering, then commits!
+                                    sleep_ns(170_000_000u64)#;
+                                    yield_rounds(6usize)#;
+                                    check(st.fetches_started.* == 2u32);
+                                    check(drv.active_anims() == 1u32);
+                                    let _ = drv.tick_vsync(0.016666668f32, 400_000_000u64);
+                                    yield_rounds(4usize)#;
+                                    sleep_ns(220_000_000u64)#;
+                                    yield_rounds(8usize)#;
 
-                check(st.fetches_completed.* == 1u32);
-                check(st.committed_query.* == 3u32);
-                check(st.committed_result.* == 307u32);
-                check(drv.active_anims() == 0u32);
-                check(drv.vsync_waiter_count() == 0usize);
+                                    check(st.fetches_completed.* == 1u32);
+                                    check(st.committed_query.* == 3u32);
+                                    check(st.committed_result.* == 307u32);
+                                    check(drv.active_anims() == 0u32);
+                                    check(drv.vsync_waiter_count() == 0usize);
 
-                check(drv.push_event(WidgetEvent.unmount));
-                search.await
-            }# {
-                async spawn_card_task() => {
-                    debounced_search_controller(st, drv.active_anims_ptr())#;
+                                    check(drv.push_event(WidgetEvent.unmount));
+                                    search.await
+                                }# {
+                                    async spawn_card_task() => {
+                                        debounced_search_controller(st, drv.active_anims_ptr())#;
+                                    },
+                                }
+                            },
+                        )#;
                 },
-            };
-        })#;
-    });
+            );
     check(rt.active_tasks() == 0usize);
     check(rt.snapshot().timers_active() == 0usize);
 }
@@ -529,35 +574,43 @@ test silver_gui_proposal0006_nested_unmount_cascading_osdc_cleanup {
     let up = utel.ref;
     var rt = LocalRuntime.new_virtual();
 
-    let _ = rt.block_on<void>(|| {
-        drv.run_component<void>(|| {
-            let _ = do {
-                let panel = spawn_card_task()#;
-                yield_rounds(8usize)#;
+    let _ =
+        rt
+            .block_on<void>(
+                || {
+                    drv
+                        .run_component<void>(
+                            || {
+                                let _ = do {
+                                    let panel = spawn_card_task()#;
+                                    yield_rounds(8usize)#;
 
-                check(up.download_started.*);
-                check(drv.active_anims() == 1u32);
-                check(drv.vsync_waiter_count() == 1usize);
-                let _ = drv.tick_vsync(0.016666668f32, 16_666_667u64);
-                yield_rounds(4usize)#;
-                let _ = drv.tick_vsync(0.016666668f32, 33_333_334u64);
-                yield_rounds(4usize)#;
-                check(up.child_frames.* >= 2u32);
-                check(up.drops_recorded.* == 0u32);
+                                    check(up.download_started.*);
+                                    check(drv.active_anims() == 1u32);
+                                    check(drv.vsync_waiter_count() == 1usize);
+                                    let _ = drv.tick_vsync(0.016666668f32, 16_666_667u64);
+                                    yield_rounds(4usize)#;
+                                    let _ = drv.tick_vsync(0.016666668f32, 33_333_334u64);
+                                    yield_rounds(4usize)#;
+                                    check(up.child_frames.* >= 2u32);
+                                    check(up.drops_recorded.* == 0u32);
 
-                -- Unmount cascades OSDCU Drop across child animation, child widget,
-                -- background download timer, and parent guard!
-                check(drv.push_event(WidgetEvent.unmount));
-                panel.await
-            }# {
-                async spawn_card_task() => {
-                    nested_panel_controller(up, drv.active_anims_ptr())#;
+                                    -- Unmount cascades OSDCU Drop across child animation, child widget,
+                                    -- background download timer, and parent guard!
+                                    check(drv.push_event(WidgetEvent.unmount));
+                                    panel.await
+                                }# {
+                                    async spawn_card_task() => {
+                                        nested_panel_controller(up, drv.active_anims_ptr())#;
+                                    },
+                                }
+                            },
+                        )#;
                 },
-            };
-        })#;
-    });
+            );
 
     check(up.drops_recorded.* == 4u32);
+
     -- Parent guard (tag 1) must be the LAST guard dropped (after all children converged!)
     check(up.drop_tag_at(3usize) == 1u32);
     check(drv.active_anims() == 0u32);
@@ -583,46 +636,56 @@ test silver_gui_proposal0006_dual_isolated_drivers_ancestor_snapshot {
     let tb = tel_b.ref;
     var rt = LocalRuntime.new_virtual();
 
-    let _ = rt.block_on<void>(|| {
-        let _ = do {
-            let ha = spawn_card_a()#;
-            let hb = spawn_card_b()#;
-            yield_rounds(6usize)#;
+    let _ =
+        rt
+            .block_on<void>(
+                || {
+                    let _ = do {
+                        let ha = spawn_card_a()#;
+                        let hb = spawn_card_b()#;
+                        yield_rounds(6usize)#;
 
-            -- Click ONLY Card A and tick ONLY Driver A
-            check(da.push_event(WidgetEvent.click));
-            yield_rounds(6usize)#;
-            check(da.active_anims() == 1u32);
-            check(db.active_anims() == 0u32);
-            check(da.vsync_waiter_count() == 1usize);
-            check(db.vsync_waiter_count() == 0usize);
+                        -- Click ONLY Card A and tick ONLY Driver A
+                        check(da.push_event(WidgetEvent.click));
+                        yield_rounds(6usize)#;
+                        check(da.active_anims() == 1u32);
+                        check(db.active_anims() == 0u32);
+                        check(da.vsync_waiter_count() == 1usize);
+                        check(db.vsync_waiter_count() == 0usize);
 
-            let _ = da.tick_vsync(0.016666668f32, 16_666_667u64);
-            yield_rounds(4usize)#;
-            let _ = da.tick_vsync(0.016666668f32, 33_333_334u64);
-            yield_rounds(4usize)#;
-            check(sa.pos.* > 0.05f32);
-            check_near(sb.pos.*, 0.0f32, 0.0001f32);
-            check(da.dirty_count() >= 2u64);
-            check(db.dirty_count() == 0u64);
+                        let _ = da.tick_vsync(0.016666668f32, 16_666_667u64);
+                        yield_rounds(4usize)#;
+                        let _ = da.tick_vsync(0.016666668f32, 33_333_334u64);
+                        yield_rounds(4usize)#;
+                        check(sa.pos.* > 0.05f32);
+                        check_near(sb.pos.*, 0.0f32, 0.0001f32);
+                        check(da.dirty_count() >= 2u64);
+                        check(db.dirty_count() == 0u64);
 
-            check(da.push_event(WidgetEvent.unmount));
-            check(db.push_event(WidgetEvent.unmount));
-            ha.await;
-            hb.await;
-        }# {
-            async spawn_card_a() => {
-                da.run_component<void>(|| {
-                    interruptible_spring_card(sa, da.active_anims_ptr(), ta)#;
-                })#;
-            },
-            async spawn_card_b() => {
-                db.run_component<void>(|| {
-                    interruptible_spring_card(sb, db.active_anims_ptr(), tb)#;
-                })#;
-            },
-        };
-    });
+                        check(da.push_event(WidgetEvent.unmount));
+                        check(db.push_event(WidgetEvent.unmount));
+                        ha.await;
+                        hb.await;
+                    }# {
+                        async spawn_card_a() => {
+                            da
+                                .run_component<void>(
+                                    || {
+                                        interruptible_spring_card(sa, da.active_anims_ptr(), ta)#;
+                                    },
+                                )#;
+                        },
+                        async spawn_card_b() => {
+                            db
+                                .run_component<void>(
+                                    || {
+                                        interruptible_spring_card(sb, db.active_anims_ptr(), tb)#;
+                                    },
+                                )#;
+                        },
+                    }
+                },
+            );
     check(da.active_anims() == 0u32);
     check(db.active_anims() == 0u32);
     check(rt.active_tasks() == 0usize);
@@ -650,17 +713,13 @@ test silver_gui_proposal0006_pooled_stack_instances_1000_bounded_pool {
             check(false);
             return;
         },
-    };
+    }
     var total_clicks: u64 = 0u64;
     let tc = total_clicks.ref;
     do {
         var widgets = Vec<StackInstance>.new();
         for i in 0usize..1000usize {
-            let inst = StackInstance.spawn_on_pool<BoundedStackPool<16384usize>>(
-                WidgetId.from_index(i),
-                pool.ref,
-                || counter_widget(tc)#,
-            );
+            let inst = StackInstance.spawn_on_pool<BoundedStackPool<16384usize>>(WidgetId.from_index(i), pool.ref, || counter_widget(tc)#);
             widgets.push(inst);
         }
         check(pool.active_slots() == 1000usize);
@@ -668,21 +727,21 @@ test silver_gui_proposal0006_pooled_stack_instances_1000_bounded_pool {
             check(widgets[i].send(WidgetEvent.click));
         }
         check(tc.* == 1000u64);
+
         -- Dropping `widgets` unmounts all 1,000 instances and returns every slab slot!
-    };
+    }
     check(pool.active_slots() == 0usize);
 }
 
 test silver_gui_proposal0006_retained_layout_scene_differential_patch {
-    let cfg = window_config {
-        title: "Retained Diff Patch",
-        width: 320u32,
-        height: 200u32,
-        scale_factor: 1.0f32,
-        target_hz: 60u32,
-    };
+    let cfg = window_config { title: "Retained Diff Patch", width: 320u32, height: 200u32, scale_factor: 1.0f32, target_hz: 60u32 }
     let dark = Theme.silver_dark();
-    var app = SilverApp.new_wgpu_fallback(cfg, dark)! { _ => { check(false); return; } };
+    var app = SilverApp.new_wgpu_fallback(cfg, dark)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     var dirty = DirtyMask.empty();
     var prog_state = State<u32>.new(25u32, 0u8, dirty.ref);
     let ps = prog_state.ref;
@@ -691,16 +750,22 @@ test silver_gui_proposal0006_retained_layout_scene_differential_patch {
     dirty.mark(0u8);
     var builds: u32 = 0u32;
     let bp = builds.ref;
-    let sub1 = app.render_if_dirty(
-        dirty.ref,
-        || {
-            bp.* = bp.* + 1u32;
-            build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
-                theme_ctx() => dark,
-            }
+    let sub1 = app
+        .render_if_dirty(
+            dirty.ref,
+            || {
+                bp.* = bp.* + 1u32;
+                build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
+                    theme_ctx() => dark,
+                }
+            },
+            null,
+        )! {
+        _ => {
+            check(false);
+            return;
         },
-        null,
-    )! { _ => { check(false); return; } };
+    }
     check(sub1.frame_number == 1u64);
     check(app.full_rebuilds() == 1u64);
     check(app.layout_passes() == 1u64);
@@ -708,16 +773,22 @@ test silver_gui_proposal0006_retained_layout_scene_differential_patch {
     check(bp.* == 1u32);
 
     -- 2. Static clean frame via `render_if_dirty`: 0 DSL builds, 0 layout, 0 repaint!
-    let sub2 = app.render_if_dirty(
-        dirty.ref,
-        || {
-            bp.* = bp.* + 1u32;
-            build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
-                theme_ctx() => dark,
-            }
+    let sub2 = app
+        .render_if_dirty(
+            dirty.ref,
+            || {
+                bp.* = bp.* + 1u32;
+                build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
+                    theme_ctx() => dark,
+                }
+            },
+            null,
+        )! {
+        _ => {
+            check(false);
+            return;
         },
-        null,
-    )! { _ => { check(false); return; } };
+    }
     check(sub2.frame_number == 1u64);
     check(bp.* == 1u32);
     check(app.full_rebuilds() == 1u64);
@@ -728,8 +799,13 @@ test silver_gui_proposal0006_retained_layout_scene_differential_patch {
     -- 3. Identical `render_tree`: incremental patch detects 0 layout & 0 visual diff -> 0 repaint!
     let identical = build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
         theme_ctx() => dark,
-    };
-    let sub3 = app.render_tree(identical, null)! { _ => { check(false); return; } };
+    }
+    let sub3 = app.render_tree(identical, null)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(sub3.frame_number == 1u64);
     check(app.full_rebuilds() == 1u64);
     check(app.incremental_patches() == 1u64);
@@ -740,16 +816,22 @@ test silver_gui_proposal0006_retained_layout_scene_differential_patch {
     -- 4. Visual-only change (progress 25% -> 80%): repaints frame 2 with ZERO layout recalculation!
     prog_state.set(80u32);
     check(dirty.is_dirty(0u8));
-    let sub4 = app.render_if_dirty(
-        dirty.ref,
-        || {
-            bp.* = bp.* + 1u32;
-            build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
-                theme_ctx() => dark,
-            }
+    let sub4 = app
+        .render_if_dirty(
+            dirty.ref,
+            || {
+                bp.* = bp.* + 1u32;
+                build_dashboard_view("Retained", ps.get().as(f32) / 100.0f32, true, 0u32)# {
+                    theme_ctx() => dark,
+                }
+            },
+            null,
+        )! {
+        _ => {
+            check(false);
+            return;
         },
-        null,
-    )! { _ => { check(false); return; } };
+    }
     check(sub4.frame_number == 2u64);
     check(bp.* == 2u32);
     check(app.full_rebuilds() == 1u64);
@@ -761,8 +843,13 @@ test silver_gui_proposal0006_retained_layout_scene_differential_patch {
     -- 5. Text change on matching topology: incremental layout patch WITHOUT full rebuild!
     let updated_text = build_dashboard_view("Retained Updated", ps.get().as(f32) / 100.0f32, true, 0u32)# {
         theme_ctx() => dark,
-    };
-    let sub5 = app.render_tree(updated_text, null)! { _ => { check(false); return; } };
+    }
+    let sub5 = app.render_tree(updated_text, null)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(sub5.frame_number == 3u64);
     check(app.full_rebuilds() == 1u64);
     check(app.incremental_patches() == 3u64);
@@ -771,8 +858,13 @@ test silver_gui_proposal0006_retained_layout_scene_differential_patch {
     -- 6. Structural topology change (hide badge): triggers clean full rebuild!
     let structural = build_dashboard_view("Retained Updated", ps.get().as(f32) / 100.0f32, false, 0u32)# {
         theme_ctx() => dark,
-    };
-    let sub6 = app.render_tree(structural, null)! { _ => { check(false); return; } };
+    }
+    let sub6 = app.render_tree(structural, null)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(sub6.frame_number == 4u64);
     check(app.full_rebuilds() == 2u64);
     check(app.layout_passes() == 1u64);
@@ -791,21 +883,18 @@ test silver_gui_proposal0006_flagship_10k_control_chain_dashboard {
             check(false);
             return;
         },
-    };
+    }
     var total_clicks: u64 = 0u64;
     let tc = total_clicks.ref;
 
     do {
         var widgets = Vec<StackInstance>.new();
         for i in 0usize..10000usize {
-            let inst = StackInstance.spawn_on_pool<BoundedStackPool<8192usize>>(
-                WidgetId.from_index(i),
-                pool.ref,
-                || counter_widget(tc)#,
-            );
+            let inst = StackInstance.spawn_on_pool<BoundedStackPool<8192usize>>(WidgetId.from_index(i), pool.ref, || counter_widget(tc)#);
             widgets.push(inst);
         }
         check(pool.active_slots() == 10000usize);
+
         -- Deliver clicks to a 256-widget interactive slice while all 10,000 stay mounted
         for i in 0usize..256usize {
             check(widgets[i * 39usize].send(WidgetEvent.click));
@@ -819,9 +908,14 @@ test silver_gui_proposal0006_flagship_10k_control_chain_dashboard {
             height: 200u32,
             scale_factor: 1.0f32,
             target_hz: 60u32,
-        };
+        }
         let dark = Theme.silver_dark();
-        var app = SilverApp.new_wgpu_fallback(cfg, dark)! { _ => { check(false); return; } };
+        var app = SilverApp.new_wgpu_fallback(cfg, dark)! {
+            _ => {
+                check(false);
+                return;
+            },
+        }
         let app_p = app.ref;
         var driver = SilverLoopDriver.new(32usize);
         let drv = driver.ref;
@@ -831,70 +925,194 @@ test silver_gui_proposal0006_flagship_10k_control_chain_dashboard {
         let tp = tel.ref;
         var rt = LocalRuntime.new_virtual();
 
-        let _ = rt.block_on<void>(|| {
-            drv.run_component<void>(|| {
-                let _ = do {
-                    let card = spawn_card_task()#;
-                    yield_rounds(4usize)#;
+        let _ =
+            rt
+                .block_on<void>(
+                    || {
+                        drv
+                            .run_component<void>(
+                                || {
+                                    let _ = do {
+                                        let card = spawn_card_task()#;
+                                        yield_rounds(4usize)#;
 
-                    -- Frame 1: initial mount at pos = 0.0
-                    let v0 = build_dashboard_view("10k Control Chain", sp.pos.*, true, 0u32)# {
-                        theme_ctx() => dark,
-                    };
-                    let s0 = app_p.render_tree(v0, null)! { _ => { check(false); return; } };
-                    check(s0.instanced_draw_calls == 1u32);
-                    check(s0.instanced_sdf_count >= 5usize);
-                    check(app_p.full_rebuilds() == 1u64);
+                                        -- Frame 1: initial mount at pos = 0.0
+                                        let v0 = build_dashboard_view("10k Control Chain", sp.pos.*, true, 0u32)# {
+                                            theme_ctx() => dark,
+                                        }
+                                        let s0 = app_p.render_tree(v0, null)! {
+                                            _ => {
+                                                check(false);
+                                                return;
+                                            },
+                                        }
+                                        check(s0.instanced_draw_calls == 1u32);
+                                        check(s0.instanced_sdf_count >= 5usize);
+                                        check(app_p.full_rebuilds() == 1u64);
 
-                    -- Click to expand, animate 5 frames, render visual-only incremental patches
-                    check(drv.push_event(WidgetEvent.click));
-                    yield_rounds(6usize)#;
-                    var ts: u64 = 0u64;
-                    for _ in 0usize..5usize {
-                        ts = ts + 16_666_667u64;
-                        let _ = drv.tick_vsync(0.016666668f32, ts);
-                        yield_rounds(4usize)#;
-                        let vf = build_dashboard_view("10k Control Chain", sp.pos.*, true, 0u32)# {
-                            theme_ctx() => dark,
-                        };
-                        let sf = app_p.render_tree(vf, null)! { _ => { check(false); return; } };
-                        check(sf.instanced_draw_calls == 1u32);
-                    }
-                    -- All 5 animated frames patched visually with ZERO layout recalculations!
-                    check(app_p.full_rebuilds() == 1u64);
-                    check(app_p.layout_passes() == 1u64);
-                    check(app_p.incremental_patches() == 5u64);
-                    check(app_p.layout_skipped_frames() == 5u64);
+                                        -- Click to expand, animate 5 frames, render visual-only incremental patches
+                                        check(drv.push_event(WidgetEvent.click));
+                                        yield_rounds(6usize)#;
+                                        var ts: u64 = 0u64;
+                                        for _ in 0usize..5usize {
+                                            ts = ts + 16_666_667u64;
+                                            let _ = drv.tick_vsync(0.016666668f32, ts);
+                                            yield_rounds(4usize)#;
+                                            let vf = build_dashboard_view("10k Control Chain", sp.pos.*, true, 0u32)# {
+                                                theme_ctx() => dark,
+                                            }
+                                            let sf = app_p.render_tree(vf, null)! {
+                                                _ => {
+                                                    check(false);
+                                                    return;
+                                                },
+                                            }
+                                            check(sf.instanced_draw_calls == 1u32);
+                                        }
 
-                    -- Mid-air interrupt + settle -> 0 active animations, 0 VSync waiters
-                    check(drv.push_event(WidgetEvent.click));
-                    yield_rounds(6usize)#;
-                    check(tp.interruptions.* == 1u32);
-                    for _ in 0usize..120usize {
-                        if drv.active_anims() == 0u32 {
-                            break;
-                        }
-                        ts = ts + 16_666_667u64;
-                        let _ = drv.tick_vsync(0.016666668f32, ts);
-                        yield_rounds(4usize)#;
-                    }
-                    check(drv.active_anims() == 0u32);
-                    check(drv.vsync_waiter_count() == 0usize);
+                                        -- All 5 animated frames patched visually with ZERO layout recalculations!
+                                        check(app_p.full_rebuilds() == 1u64);
+                                        check(app_p.layout_passes() == 1u64);
+                                        check(app_p.incremental_patches() == 5u64);
+                                        check(app_p.layout_skipped_frames() == 5u64);
 
-                    check(drv.push_event(WidgetEvent.unmount));
-                    card.await
-                }# {
-                    async spawn_card_task() => {
-                        interruptible_spring_card(sp, drv.active_anims_ptr(), tp)#;
+                                        -- Mid-air interrupt + settle -> 0 active animations, 0 VSync waiters
+                                        check(drv.push_event(WidgetEvent.click));
+                                        yield_rounds(6usize)#;
+                                        check(tp.interruptions.* == 1u32);
+                                        for _ in 0usize..120usize {
+                                            if drv.active_anims() == 0u32 {
+                                                break;
+                                            }
+                                            ts = ts + 16_666_667u64;
+                                            let _ = drv.tick_vsync(0.016666668f32, ts);
+                                            yield_rounds(4usize)#;
+                                        }
+                                        check(drv.active_anims() == 0u32);
+                                        check(drv.vsync_waiter_count() == 0usize);
+
+                                        check(drv.push_event(WidgetEvent.unmount));
+                                        card.await
+                                    }# {
+                                        async spawn_card_task() => {
+                                            interruptible_spring_card(sp, drv.active_anims_ptr(), tp)#;
+                                        },
+                                    }
+                                },
+                            )#;
                     },
-                };
-            })#;
-        });
+                );
         let snap = rt.snapshot();
         check(snap.active_tasks() == 0usize);
         check(snap.timers_active() == 0usize);
         check(snap.tasks_spawned() >= 20u64);
-    };
+    }
+
     -- Dropping all 10,000 mounted StackInstance coroutines reclaims every slab slot!
     check(pool.active_slots() == 0usize);
+}
+
+test silver_gui_spring_frame_subdivision {
+    var slow = SpringState.at_rest(0.0f32);
+    var fast = SpringState.at_rest(0.0f32);
+    check(slow.advance(1.0f32, 380.0f32, 24.0f32, 0.05f32));
+    for _ in 0usize..6usize {
+        let _ = fast.advance(1.0f32, 380.0f32, 24.0f32, 0.008333333f32);
+    }
+    check_near(slow.pos(), fast.pos(), 0.0001f32);
+    check_near(slow.vel(), fast.vel(), 0.0001f32);
+    let before = slow.pos();
+    let _ = slow.advance(0.0f32, 380.0f32, 24.0f32, 0.0f32);
+    check(slow.pos() == before);
+}
+
+use style.{Appearance, DISABLED, HOVER, Selector, StyleSheet}
+
+test silver_style_cascade {
+    var sheet = StyleSheet<u32>.new();
+    let empty = Appearance.empty();
+    sheet.add(Selector<u32>.any().in_layer(1u8), empty.ink(7u32));
+    sheet.add(Selector<u32>.for_role(2u32).requiring(HOVER).excluding(DISABLED), empty.fill(3u32).ink(4u32));
+    sheet.add(Selector<u32>.for_role(2u32), empty.fill(2u32));
+    sheet.add(Selector<u32>.for_role(2u32), empty.fill(8u32));
+    let a = sheet.resolve(2u32, HOVER, empty.type_size(16u16));
+    check(
+        a.background match {
+            v? => v == 3u32,
+            null => false,
+        },
+    );
+    check(
+        a.foreground match {
+            v? => v == 7u32,
+            null => false,
+        },
+    );
+    let b = sheet.resolve(2u32, builtin.math.bit_or(HOVER, DISABLED), a.inherited());
+    check(
+        b.background match {
+            v? => v == 8u32,
+            null => false,
+        },
+    );
+    check(
+        b.font_px match {
+            v? => v == 16u16,
+            null => false,
+        },
+    );
+    let theme = Theme.silver_dark();
+    var node = button { "Cascade", appearance: a, font_px: 18u16 }# {
+        theme_ctx() => theme,
+    }
+    check(node.props().font_px == 18u16);
+    check(node.props().fill matches _?);
+}
+
+struct TestItem {
+    id: u32,
+}
+
+impl Component for TestItem {
+    fn view(*self) -> #[theme_ctx] UiNode = button { "item", tag: self.id.*, height: 24px }#;
+}
+
+fn header(i: usize) -> #[theme_ctx] UiNode = label { "header", tag: i.as(u32) + 40u32 }#;
+
+fn dynamic_view(n: usize) -> #[theme_ctx] UiNode {
+    var models = std.collections.Vec<TestItem>.new();
+    for i in 0usize..n {
+        models.push(TestItem { id: i.as(u32) + 1u32 });
+    }
+    var tail = UiChildren.new();
+    if n > 0usize {
+        tail.push(label { "tail", tag: 90u32 }#);
+    }
+    vbox { spacer(), repeat(1usize, header)#, components(models.as_slice())#, show_if(false, spacer()), tail }
+}
+
+test silver_dynamic_component_children {
+    let theme = Theme.silver_dark();
+    let cfg = window_config { title: "List", width: 240u32, height: 240u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let lengths = [0usize, 4usize, 1usize, 0usize];
+    for i in 0usize..4usize {
+        let n = lengths[i].*;
+        var root = dynamic_view(n)# {
+            theme_ctx() => theme,
+        }
+        check(root.child_count() == n + 2usize + (n > 0usize).select(1usize, 0usize));
+        check(root.child_at(1usize).props().tag.unwrap_or(0u32) == 40u32);
+        let _ = app.render_tree(root, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(app.rect_of_tag(n.as(u32) + 1u32) matches null);
+        check((app.rect_of_tag(90u32) matches _?) == (n > 0usize));
+        for k in 1u32..(n.as(u32) + 1u32) {
+            let r? = app.rect_of_tag(k) else { builtin.control.runtime_abort(); }
+            check(app.hit_test_tag(r.center()).unwrap_or(0u32) == k);
+        }
+    }
 }

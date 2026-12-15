@@ -1,7 +1,7 @@
-use atlas.{GlyphAtlas, GlyphEntryFlags, apply_stem_darkening, quantize_subpixel_x};
-use pipeline.{ScriptKind, TextRunFlags, TextShaper, TextStyle};
+use atlas.{GlyphAtlas, GlyphEntryFlags, apply_stem_darkening, quantize_subpixel_x}
+use pipeline.{ScriptKind, TextRunFlags, TextShaper, TextStyle}
 use rope.TextRope;
-use sfnt.{FontErr, GlyphId, SfntDirectory, sfnt_tag};
+use sfnt.{FontErr, GlyphId, SfntDirectory, sfnt_tag}
 use silver_i18n.Direction;
 use std.collections.Vec;
 use std.prelude.*;
@@ -19,16 +19,41 @@ test silver_text_packed_flags_niche_and_sfnt_parser {
 
     -- Minimal valid TrueType SFNT buffer with a valid 54-byte "head" table
     var buf = Vec<u8>.new();
+
     -- sfntVersion = 0x00010000
-    buf.push(0u8); buf.push(1u8); buf.push(0u8); buf.push(0u8);
+    buf.push(0u8);
+    buf.push(1u8);
+    buf.push(0u8);
+    buf.push(0u8);
+
     -- numTables = 1, searchRange=16, entrySelector=0, rangeShift=0
-    buf.push(0u8); buf.push(1u8); buf.push(0u8); buf.push(16u8);
-    buf.push(0u8); buf.push(0u8); buf.push(0u8); buf.push(0u8);
+    buf.push(0u8);
+    buf.push(1u8);
+    buf.push(0u8);
+    buf.push(16u8);
+    buf.push(0u8);
+    buf.push(0u8);
+    buf.push(0u8);
+    buf.push(0u8);
+
     -- Table record: tag="head", checksum=0, offset=28, length=54
-    buf.push(104u8); buf.push(101u8); buf.push(97u8); buf.push(100u8);
-    buf.push(0u8); buf.push(0u8); buf.push(0u8); buf.push(0u8);
-    buf.push(0u8); buf.push(0u8); buf.push(0u8); buf.push(28u8);
-    buf.push(0u8); buf.push(0u8); buf.push(0u8); buf.push(54u8);
+    buf.push(104u8);
+    buf.push(101u8);
+    buf.push(97u8);
+    buf.push(100u8);
+    buf.push(0u8);
+    buf.push(0u8);
+    buf.push(0u8);
+    buf.push(0u8);
+    buf.push(0u8);
+    buf.push(0u8);
+    buf.push(0u8);
+    buf.push(28u8);
+    buf.push(0u8);
+    buf.push(0u8);
+    buf.push(0u8);
+    buf.push(54u8);
+
     -- 54 bytes of head table with unitsPerEm = 1000 (0x03E8) at offset 18
     for i in 0usize..54usize {
         if i == 18usize {
@@ -40,27 +65,41 @@ test silver_text_packed_flags_niche_and_sfnt_parser {
         }
     }
 
-    let dir = SfntDirectory.parse(buf.as_slice())! { _ => { check(false); return; } };
+    let dir = SfntDirectory.parse(buf.as_slice())! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(dir.table_count() == 1usize);
-    let head = dir.parse_head(buf.as_slice())! { _ => { check(false); return; } };
+    let head = dir.parse_head(buf.as_slice())! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(head.units_per_em == 1000u16);
 
     -- Adversarial corrupt header -> FontErr.InvalidHeader
     buf[0].* = 0xFFu8;
-    check(SfntDirectory.parse(buf.as_slice()) match {
-        _! => false,
-        error FontErr.InvalidHeader => true,
-        error _ => false,
-    });
+    check(
+        SfntDirectory.parse(buf.as_slice()) match {
+            _! => false,
+            error FontErr.InvalidHeader => true,
+            error _ => false,
+        },
+    );
 
     -- Adversarial truncated table -> FontErr.TruncatedTable
     buf[0].* = 0u8;
     let _ = buf.pop();
-    check(SfntDirectory.parse(buf.as_slice()) match {
-        _! => false,
-        error FontErr.TruncatedTable => true,
-        error _ => false,
-    });
+    check(
+        SfntDirectory.parse(buf.as_slice()) match {
+            _! => false,
+            error FontErr.TruncatedTable => true,
+            error _ => false,
+        },
+    );
 }
 
 test silver_text_dual_channel_atlas_subpixel_and_stem_darkening {
@@ -71,9 +110,20 @@ test silver_text_dual_channel_atlas_subpixel_and_stem_darkening {
     check(apply_stem_darkening(0.5f32, 12.0f32) > 0.5f32);
     check(apply_stem_darkening(0.5f32, 32.0f32) == 0.5f32);
 
-    var atlas = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! { _ => { check(false); return; } };
+    var atlas = GlyphAtlas.new(128u32, 128u32, 64u32, 64u32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+
     -- R8 alpha channel glyph with stem darkening & subpixel phase
-    let g_alpha = atlas.get_or_rasterize(72u32, 14u16, 2u8)! { _ => { check(false); return; } };
+    let g_alpha = atlas.get_or_rasterize(72u32, 14u16, 2u8)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(not g_alpha.flags.is_color);
     check(g_alpha.flags.stem_darkened);
     check(g_alpha.flags.subpixel_phase() == 2u8);
@@ -86,7 +136,12 @@ test silver_text_dual_channel_atlas_subpixel_and_stem_darkening {
     check(r8_ink > 0u32);
 
     -- RGBA8 color emoji channel (U+1F680 🚀)
-    let g_color = atlas.get_or_rasterize(0x1F680u32, 16u16, 0u8)! { _ => { check(false); return; } };
+    let g_color = atlas.get_or_rasterize(0x1F680u32, 16u16, 0u8)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(g_color.flags.is_color);
     var rgba_alpha: u32 = 0u32;
     for y in 0u32..g_color.height {
@@ -99,21 +154,37 @@ test silver_text_dual_channel_atlas_subpixel_and_stem_darkening {
 }
 
 test silver_text_6stage_pipeline_bidi_kinsoku_and_cluster_hit_test {
-    var atlas = GlyphAtlas.new(256u32, 256u32, 64u32, 64u32)! { _ => { check(false); return; } };
-    var shaper = TextShaper.new(256usize)! { _ => { check(false); return; } };
+    var atlas = GlyphAtlas.new(256u32, 256u32, 64u32, 64u32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    var shaper = TextShaper.new(256usize)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
 
     let style = TextStyle.new(14u16);
     let tl = shaper.layout_text(atlas.ref, "Silver GUI\nFlurry", style, 300.0f32)! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(tl.line_count() == 2usize);
     check(tl.glyph_count() == 15usize);
     check(tl.bounds().width > 40.0f32);
 
     -- Second pass hits LRU advance cache
     let _ = shaper.layout_text(atlas.ref, "Silver GUI", style, 300.0f32)! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(shaper.cache_hits() > 0u64);
 
     -- ClusterMap caret hit-test: x=0 hits offset 0, far right hits end of line 0
@@ -123,17 +194,24 @@ test silver_text_6stage_pipeline_bidi_kinsoku_and_cluster_hit_test {
     -- RTL direction reverses visual order of clusters
     let rtl_style = TextStyle.new(14u16).with_direction(Direction.rtl);
     let rtl_tl = shaper.layout_text(atlas.ref, "AB", rtl_style, 200.0f32)! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(rtl_tl.glyph_count() == 2usize);
+
     -- First visual glyph in RTL is 'B' (byte_offset 1), second is 'A' (byte_offset 0)
     check(rtl_tl.glyph_at(0usize).byte_offset == 1usize);
     check(rtl_tl.glyph_at(1usize).byte_offset == 0usize);
 
     -- CJK Kinsoku line breaking: closing '。' must not start line 2
     let cjk_tl = shaper.layout_text(atlas.ref, "你好世界。继续", style, 58.0f32)! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(cjk_tl.line_count() >= 2usize);
     let line2_first = cjk_tl.line_at(1usize).glyph_start;
     check(cjk_tl.glyph_at(line2_first).entry.codepoint != 0x3002u32);
@@ -141,10 +219,84 @@ test silver_text_6stage_pipeline_bidi_kinsoku_and_cluster_hit_test {
 
 test silver_text_rope_insert_and_viewport_line_slicing {
     var rope = TextRope.from_str("line0\nline1\nline2\nline3")! {
-        _ => { check(false); return; },
-    };
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(rope.line_count() == 4usize);
-    rope.insert(6usize, "INS-")! { _ => { check(false); return; } };
-    let vp = rope.slice_lines(1usize, 3usize)! { _ => { check(false); return; } };
+    rope.insert(6usize, "INS-")! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    let vp = rope.slice_lines(1usize, 3usize)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
     check(vp.equals_str("INS-line1\nline2\n"));
+}
+
+test silver_glyph_phase_and_bearings {
+    var atlas = GlyphAtlas.new(256u32, 256u32, 64u32, 64u32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    let a = atlas.get_or_rasterize(49u32, 16u16, 0u8)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    let b = atlas.get_or_rasterize(49u32, 16u16, 2u8)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    check(a.advance == b.advance);
+    let proportional = TextStyle.new(16u16);
+    var shaper = TextShaper.new(16usize)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    var normal = shaper.layout_text(atlas.ref, "1", proportional, 0.0f32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    check(normal.glyph_at(0usize).x == a.bearing_x);
+    var mono = proportional;
+    mono.flags.monospace = true;
+    var fixed = shaper.layout_text(atlas.ref, "1", mono, 0.0f32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    check(fixed.bounds().width == 16.0f32 * 0.62f32);
+    var different = a.width != b.width or a.height != b.height;
+    for y in 0u32..a.height.min(b.height) {
+        for x in 0u32..a.width.min(b.width) {
+            if atlas.sample_r8(a.atlas_x + x, a.atlas_y + y) != atlas.sample_r8(b.atlas_x + x, b.atlas_y + y) {
+                different = true;
+            }
+        }
+    }
+    check(different);
+    let large = atlas.get_or_rasterize(197u32, 32u16, 0u8)! {
+        _ => {
+            check(false);
+            return;
+        },
+    }
+    check(not large.flags.stem_darkened);
 }

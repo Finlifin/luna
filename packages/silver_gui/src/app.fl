@@ -294,7 +294,10 @@ impl SilverApp {
         self.scene.set_direction(dir);
     }
 
-    pub fn add_spring(*self, spring: SpringTrack) -> u32 {
+    pub fn add_spring(*self, spring: SpringTrack) -> u32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.stream) and kill(.heap) and system(),
+    {
         self.springs_dirty.* = true;
         self.stream.add_spring(spring)
     }
@@ -336,6 +339,7 @@ impl SilverApp {
     ) -> !GuiErr FrameSubmission
     where
         c: Type.vars.Closure,
+        outcomes modify(self) and modify(dirty_mask) and read(.heap) and write(.heap) and kill(self.mounted.buffer()) and kill(self.stream) and kill(self.scene) and kill(self.atlas) and kill(self.shaper) and kill(self.backend) and system(),
     {
         let metrics = self.windows.window_metrics_of(self.window_id.*)! {
             e => return error GuiErr.WindowFailed(e),
@@ -372,7 +376,10 @@ impl SilverApp {
           changed, and skipping both layout & repaint on static clean frames).
         - Structural or direction/scale changes mount a fresh `LayoutScene`.
     -}
-    pub fn render_tree(*self, root_ui: UiNode, damage: ?Rect) -> !GuiErr FrameSubmission {
+    pub fn render_tree(*self, root_ui: UiNode, damage: ?Rect) -> !GuiErr FrameSubmission
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.mounted.buffer()) and kill(self.stream) and kill(self.scene) and kill(self.atlas) and kill(self.shaper) and kill(self.backend) and kill(.heap) and system(),
+    {
         let metrics = self.windows.window_metrics_of(self.window_id.*)! {
             e => return error GuiErr.WindowFailed(e),
         };
@@ -403,10 +410,8 @@ impl SilverApp {
                 r? => r,
                 null => return error GuiErr.NotMounted,
             };
-            var cursor: usize = 0usize;
-            var needs_layout = false;
-            var needs_paint = self.theme_dirty.* or self.springs_dirty.* or has_damage;
-            self.patch_ui_node(root_ui, cursor.ref, needs_layout.ref, needs_paint.ref)!;
+            let (_, needs_layout, visual_change) = self.patch_ui_node(root_ui, 0usize)!;
+            let needs_paint = visual_change or self.theme_dirty.* or self.springs_dirty.* or has_damage;
             self.incremental_patches.* = self.incremental_patches.* + 1u64;
 
             if not needs_layout and not needs_paint {
@@ -505,12 +510,11 @@ impl SilverApp {
     fn patch_ui_node(
         *self,
         node: UiNode,
-        cursor: *usize,
-        needs_layout: *bool,
-        needs_paint: *bool,
-    ) -> !GuiErr void {
-        let idx = cursor.*;
-        cursor.* = idx + 1usize;
+        idx: usize,
+    ) -> !GuiErr Tuple<usize, bool, bool> {
+        var cursor = idx + 1usize;
+        var needs_layout = false;
+        var needs_paint = false;
         let nid = self.mounted[idx].layout_id.*;
         let old_props = self.mounted[idx].props.*;
 
@@ -518,8 +522,8 @@ impl SilverApp {
             self.scene.set_style(nid, node.props.style)! {
                 e => return error GuiErr.LayoutFailed(e),
             };
-            needs_layout.* = true;
-            needs_paint.* = true;
+            needs_layout = true;
+            needs_paint = true;
         }
 
         let text_changed = not self.mounted[idx].text.equals_str(node.text.as_str());
@@ -548,8 +552,8 @@ impl SilverApp {
                 };
             }
             self.mounted[idx].text.* = node.text;
-            needs_layout.* = true;
-            needs_paint.* = true;
+            needs_layout = true;
+            needs_paint = true;
         }
 
         if old_props.clip_children != node.props.clip_children {
@@ -563,11 +567,11 @@ impl SilverApp {
                 },
                 null => {},
             };
-            needs_paint.* = true;
+            needs_paint = true;
         }
 
         if not props_visual_eq(old_props, node.props) {
-            needs_paint.* = true;
+            needs_paint = true;
         }
         self.mounted[idx].props.* = node.props;
 
@@ -577,8 +581,12 @@ impl SilverApp {
                 c? => c,
                 null => break,
             };
-            self.patch_ui_node(child, cursor, needs_layout, needs_paint)!;
+            let (next, layout, paint) = self.patch_ui_node(child, cursor)!;
+            cursor = next;
+            needs_layout = needs_layout or layout;
+            needs_paint = needs_paint or paint;
         }
+        (cursor, needs_layout, needs_paint)
     }
 
     fn flatten_ui_node(*self, node: UiNode) -> !GuiErr NodeId {

@@ -1682,6 +1682,19 @@ impl IirUnit {
                         }
                     }
                 }
+                IirOp::CallIndirect => {
+                    if let Some(IirInstView::CallIndirect { callee, .. }) =
+                        self.inst_view(IirId(i as u32))
+                        && let Some(ty) = self.tys.get(callee.index())
+                        && callable_type_takes_exec_ctx(
+                            fcu,
+                            ty.core,
+                            callable_effect_row(fcu, ty.core),
+                        )
+                    {
+                        return true;
+                    }
+                }
                 IirOp::DynCall => {
                     if let Some(IirInstView::DynCall {
                         receiver, member, ..
@@ -3578,6 +3591,28 @@ pub fn unit_takes_exec_ctx(fcu: &Fcu, unit: &IirUnit) -> bool {
                 .iter()
                 .any(|p| type_carries_continuation(fcu, p.ty.core))
             || unit.uses_ev_ctx_intrinsics(fcu))
+}
+
+pub(crate) fn callable_effect_row(fcu: &Fcu, mut ty: TermId) -> TermId {
+    loop {
+        match fcu.pool.view(ty) {
+            semantic_pool::TermData::Function { result, .. } => {
+                return match fcu.pool.view(result) {
+                    semantic_pool::TermData::Computation { .. } => result,
+                    _ => TermId::EMPTY_ROW,
+                };
+            }
+            semantic_pool::TermData::PureFunction(inner)
+            | semantic_pool::TermData::UnsafeFunction(inner)
+            | semantic_pool::TermData::ComptimeFunction(inner)
+            | semantic_pool::TermData::NormalFormFunction { inner, .. }
+            | semantic_pool::TermData::Lift(inner)
+            | semantic_pool::TermData::AbiFunction { inner, .. } => ty = inner,
+            semantic_pool::TermData::Closure { signature, .. }
+            | semantic_pool::TermData::ContextualClosure { signature, .. } => ty = signature,
+            _ => return TermId::EMPTY_ROW,
+        }
+    }
 }
 
 /// Canonical signature-only predicate for whether an indirect callable (`fn` / `%c fn`)

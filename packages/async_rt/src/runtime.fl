@@ -230,9 +230,9 @@ impl TaskTreeSnapshot {
 -}
 enum StepOutcome {
     done,
-    parked(?NonNull<AsyncSlotHeader>, Continuation),
-    parked_wait_node(?NonNull<SyncWaitNode>, Continuation),
-    parked_select(?NonNull<SelectGroup>, Continuation),
+    parked(usize, Continuation),
+    parked_wait_node(usize, Continuation),
+    parked_select(usize, Continuation),
     yielded(Continuation),
     slept(u64, Continuation),
 }
@@ -1287,12 +1287,12 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
             }
             task_detach_and_free(state, tid);
         },
-        StepOutcome.parked(hdr_opt, k) => {
+        StepOutcome.parked(hdr_addr, k) => {
             task_slot_ptr_checked(state, tid) match {
                 slot? => {
-                    let _ = unsafe { slot.cont.write(k) }
+                    unsafe { slot.cont.write_linear(k) };
                     slot.has_cont.* = true;
-                    let hdr_nn? = hdr_opt else {
+                    let hdr_nn? = NonNull<AsyncSlotHeader>.from_addr(hdr_addr) else {
                         slot.wait_target.* = null;
                         ready_push(state, tid);
                         return;
@@ -1326,12 +1326,12 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
                 },
             }
         },
-        StepOutcome.parked_wait_node(wnode_opt, k) => {
+        StepOutcome.parked_wait_node(wnode_addr, k) => {
             task_slot_ptr_checked(state, tid) match {
                 slot? => {
-                    let _ = unsafe { slot.cont.write(k) }
+                    unsafe { slot.cont.write_linear(k) };
                     slot.has_cont.* = true;
-                    let wnode_nn? = wnode_opt else {
+                    let wnode_nn? = NonNull<SyncWaitNode>.from_addr(wnode_addr) else {
                         slot.wait_target.* = null;
                         ready_push(state, tid);
                         return;
@@ -1353,12 +1353,12 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
                 },
             }
         },
-        StepOutcome.parked_select(grp_opt, k) => {
+        StepOutcome.parked_select(grp_addr, k) => {
             task_slot_ptr_checked(state, tid) match {
                 slot? => {
-                    let _ = unsafe { slot.cont.write(k) }
+                    unsafe { slot.cont.write_linear(k) };
                     slot.has_cont.* = true;
-                    let grp_nn? = grp_opt else {
+                    let grp_nn? = NonNull<SelectGroup>.from_addr(grp_addr) else {
                         slot.wait_target.* = null;
                         ready_push(state, tid);
                         return;
@@ -1397,7 +1397,7 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
             state.yields_count.* += 1u64;
             task_slot_ptr_checked(state, tid) match {
                 slot? => {
-                    let _ = unsafe { slot.cont.write(k) }
+                    unsafe { slot.cont.write_linear(k) };
                     slot.has_cont.* = true;
                     ready_push(state, tid);
                 },
@@ -1411,7 +1411,7 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
         StepOutcome.slept(nanos, k) => {
             task_slot_ptr_checked(state, tid) match {
                 slot? => {
-                    let _ = unsafe { slot.cont.write(k) }
+                    unsafe { slot.cont.write_linear(k) };
                     slot.has_cont.* = true;
                     if nanos == 0u64 {
                         ready_push(state, tid);
@@ -1558,6 +1558,18 @@ fn cancel_task_and_converge(state: *RuntimeState, tid: u64) -> #AsyncRuntimeOps 
 }
 
 -- ── Pool-Parameterized Task Launchers ────────────────────────────────────────
+-- One capture boundary for all suspension reasons. A parked stack
+-- must never retain evidence for a sibling handler that has returned.
+fn suspended(reason: builtin.TaskSuspension, k: Continuation) -> &k StepOutcome {
+    reason match {
+        .slot(addr) => StepOutcome.parked(addr, k),
+        .waiter(addr) => StepOutcome.parked_wait_node(addr, k),
+        .selection(addr) => StepOutcome.parked_select(addr, k),
+        .yield_now => StepOutcome.yielded(k),
+        .sleep(ns) => StepOutcome.slept(ns, k),
+    }
+}
+
 fn run_entry_outcome(entry_fn: fn(usize) -> #AsyncRuntimeOps void, ctx_arg: usize) -> #AsyncRuntimeOps StepOutcome {
     entry_fn(ctx_arg)#;
     StepOutcome.done
@@ -1575,14 +1587,11 @@ where
     requires P :- StackPool,
 {
     let pool = unsafe { pool_ptr.cast<P>().as_ptr() };
-    (run_entry_outcome(entry_fn, ctx_arg)# {
-        AsyncRuntimeOps.park(slot_addr, k) => StepOutcome.parked(NonNull<AsyncSlotHeader>.from_addr(slot_addr), k),
-        AsyncRuntimeOps.park_wait_node(node_addr, k) => StepOutcome.parked_wait_node(NonNull<SyncWaitNode>.from_addr(node_addr), k),
-        AsyncRuntimeOps.select_park(group_addr, k) => StepOutcome.parked_select(NonNull<SelectGroup>.from_addr(group_addr), k),
-        AsyncRuntimeOps.yield_now(k) => StepOutcome.yielded(k),
-        AsyncRuntimeOps.sleep_ns(nanos, k) => StepOutcome.slept(nanos, k),
+    let outcome = (run_entry_outcome(entry_fn, ctx_arg)# {
+        AsyncRuntimeOps.suspend(reason, k) => suspended(reason, k),
     })
-        .use(pool)
+        .use(pool);
+    outcome
 }
 
 fn resume_on_pool_typed(pool_ptr: NonNull<u8>, k: Continuation) -> #AsyncRuntimeOps StepOutcome
@@ -1591,14 +1600,11 @@ where
     requires P :- StackPool,
 {
     let pool = unsafe { pool_ptr.cast<P>().as_ptr() };
-    (resume_raw_outcome(k)# {
-        AsyncRuntimeOps.park(slot_addr, k2) => StepOutcome.parked(NonNull<AsyncSlotHeader>.from_addr(slot_addr), k2),
-        AsyncRuntimeOps.park_wait_node(node_addr, k2) => StepOutcome.parked_wait_node(NonNull<SyncWaitNode>.from_addr(node_addr), k2),
-        AsyncRuntimeOps.select_park(group_addr, k2) => StepOutcome.parked_select(NonNull<SelectGroup>.from_addr(group_addr), k2),
-        AsyncRuntimeOps.yield_now(k2) => StepOutcome.yielded(k2),
-        AsyncRuntimeOps.sleep_ns(nanos, k2) => StepOutcome.slept(nanos, k2),
+    let outcome = (resume_raw_outcome(k)# {
+        AsyncRuntimeOps.suspend(reason, k2) => suspended(reason, k2),
     })
-        .use(pool)
+        .use(pool);
+    outcome
 }
 
 static next_custom_pool_uid: AtomicU64 = static_atomic_u64(0x4000_0000_0000_0000u64);
@@ -1766,40 +1772,22 @@ fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
                     anc? => unsafe { ev_swap_ancestor(anc.addr()) },
                     null => 0usize,
                 }
-                if slot.has_cont.* {
+                -- Install the same capture boundary on every resume. A task
+                -- can park again before returning to this scheduler turn.
+                let outcome = if slot.has_cont.* {
                     slot.has_cont.* = false;
                     let k = unsafe { slot.cont.assume_init_read() }
-                    var out_buf = StepOutcome.done;
-                    let _ = unsafe { k.resume_raw(0, out_buf.ref.addr()) }
-                    anc_opt match {
-                        _? => {
-                            let _ = unsafe { ev_swap_ancestor(prev_anc) }
-                        },
-                        null => {},
-                    }
-                    state.current_task.* = prev_cur;
-                    task_slot_ptr_checked(state, tid) match {
-                        s_after? => {
-                            if s_after.state.* == TASK_STATE_RUNNING {
-                                handle_step_outcome(state, tid, StepOutcome.done);
-                            }
-                        },
-                        null => {},
-                    }
+                    let resume_task = state.resume_on_pool.*;
+                    resume_task(state.alloc_addr.*, state.pool_ptr.*, k)#
                 } else {
-                    let entry_fn = slot.entry_fn.*;
-                    let ctx_arg = slot.ctx_arg.*;
                     let launcher = state.launch_on_pool.*;
-                    let outcome = launcher(state.alloc_addr.*, state.pool_ptr.*, entry_fn, ctx_arg)#;
-                    anc_opt match {
-                        _? => {
-                            let _ = unsafe { ev_swap_ancestor(prev_anc) }
-                        },
-                        null => {},
-                    }
-                    state.current_task.* = prev_cur;
-                    handle_step_outcome(state, tid, outcome);
+                    launcher(state.alloc_addr.*, state.pool_ptr.*, slot.entry_fn.*, slot.ctx_arg.*)#
+                };
+                if anc_opt matches _? {
+                    let _ = unsafe { ev_swap_ancestor(prev_anc) }
                 }
+                state.current_task.* = prev_cur;
+                handle_step_outcome(state, tid, outcome);
                 return true;
             },
             null => {},
@@ -2005,25 +1993,11 @@ fn run_direct_ops(state: *RuntimeState, body: %c fn() -> #AsyncRuntimeOps void) 
                 null => {},
             }
         },
-        AsyncRuntimeOps.park(slot_addr, k) => {
-            let tid = state.current_task.*;
-            handle_step_outcome(state, tid, StepOutcome.parked(NonNull<AsyncSlotHeader>.from_addr(slot_addr), k));
-        },
-        AsyncRuntimeOps.park_wait_node(node_addr, k) => {
-            let tid = state.current_task.*;
-            handle_step_outcome(state, tid, StepOutcome.parked_wait_node(NonNull<SyncWaitNode>.from_addr(node_addr), k));
-        },
-        AsyncRuntimeOps.select_park(group_addr, k) => {
-            let tid = state.current_task.*;
-            handle_step_outcome(state, tid, StepOutcome.parked_select(NonNull<SelectGroup>.from_addr(group_addr), k));
-        },
-        AsyncRuntimeOps.yield_now(k) => {
-            let tid = state.current_task.*;
-            handle_step_outcome(state, tid, StepOutcome.yielded(k));
-        },
-        AsyncRuntimeOps.sleep_ns(nanos, k) => {
-            let tid = state.current_task.*;
-            handle_step_outcome(state, tid, StepOutcome.slept(nanos, k));
+        -- Scheduler callbacks drive tasks through the pooled handler above.
+        -- Suspending the scheduler stack itself has no resumable task owner.
+        AsyncRuntimeOps.suspend(_, k) => {
+            unsafe { k.abort_raw() };
+            builtin.control.runtime_abort();
         },
         AsyncRuntimeOps.current_task_id() => state.current_task.*,
         AsyncRuntimeOps.cancel_task(task_id) => {
@@ -2211,7 +2185,7 @@ where
     if state.tasks_completed.* > 0u64 {
         state.tasks_completed.* -= 1u64;
     }
-    unsafe { result_slot.assume_init() }
+    unsafe { result_slot.assume_init_read() }
 }
 
 -- ── Public LocalRuntime (GuardedStackPool) ───────────────────────────────────

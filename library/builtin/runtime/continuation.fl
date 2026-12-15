@@ -451,6 +451,20 @@ where
     result: MaybeUninit<T>,
 }
 
+impl AsyncSlot<T> where T {
+    -- Caller must have atomically claimed a completed slot exactly once.
+    pub unsafe fn take_completed(*self) -> T {
+        self.result.assume_init_read()
+    }
+}
+
+impl AsyncSlotHeader {
+    -- Only the final reference may release storage after consuming its value.
+    pub unsafe fn release_storage(*self) {
+        free_async_slot_raw(raw.ptr_addr(self))
+    }
+}
+
 {-
     Structured scope guard installed around any `# { async ... }` handler block.
     Normal exit calls `finish()`, which cooperatively drains all child tasks in
@@ -509,6 +523,14 @@ impl Drop for AsyncScopeGuard {
     Low-level cooperative async runtime algebraic effect protocol.
     Implemented by any runtime installed via `(expr).use(runtime)`.
 -}
+pub enum TaskSuspension {
+    slot(usize),
+    waiter(usize),
+    selection(usize),
+    yield_now,
+    sleep(u64),
+}
+
 pub effect enum AsyncRuntimeOps {
     scope_enter() -> AsyncScopeGuard,
     scope_spawn(scope_id: usize, entry_fn: fn(usize) -> #AsyncRuntimeOps void, ctx_addr: usize) -> u64,
@@ -516,11 +538,7 @@ pub effect enum AsyncRuntimeOps {
     scope_cancel(scope_id: usize),
     alloc_raw(size: usize, align: usize) -> Tuple<usize, fn(usize, usize, usize) -> void>,
     slot_init_wake(slot_addr: usize),
-    park(slot_addr: usize, catch k: Continuation),
-    park_wait_node(node_addr: usize, catch k: Continuation),
-    select_park(group_addr: usize, catch k: Continuation),
-    yield_now(catch k: Continuation),
-    sleep_ns(nanos: u64, catch k: Continuation),
+    suspend(reason: TaskSuspension, catch k: Continuation),
     current_task_id() -> u64,
     cancel_task(task_id: u64),
     is_cancelled() -> bool,
@@ -683,7 +701,7 @@ where
         raw.forget(self);
         let slot = unsafe { raw.raw_ptr(AsyncSlot<T>, addr) };
         while unsafe { atomic_load(slot.header.state, ORDER_ACQUIRE) } == ASYNC_SLOT_PENDING {
-            AsyncRuntimeOps.park(addr)#;
+            AsyncRuntimeOps.suspend(TaskSuspension.slot(addr))#;
         }
         let state = unsafe { atomic_swap(slot.header.state, ASYNC_SLOT_TAKEN, ORDER_ACQ_REL) };
         let res: ?T = if state == ASYNC_SLOT_COMPLETED {

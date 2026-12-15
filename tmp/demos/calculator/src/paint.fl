@@ -1,0 +1,157 @@
+use animation.Motion;
+use effects.KeyEffect;
+use interaction.{Interaction, Target}
+use keys.KEY_COUNT;
+use layout.{Keypad, LEFT, TOP, Viewport}
+use model.{Action, Calc, PI, number}
+use silver_gui.style.linear_rgb;
+use silver_gui.{Appearance, CornerRadii, FillStyle, GlyphAtlas, Rect, TextShaper, TextStyle, Vec2}
+use silver_raster.RasterCanvas;
+use silver_text.FontErr;
+use std.prelude.*;
+use styles.{KeyStyles, Palette}
+use wgpu_kit.LinearColor;
+
+struct Ink {
+    canvas: RasterCanvas,
+    view: Viewport,
+    atlas: GlyphAtlas,
+    shaper: TextShaper,
+    color: LinearColor,
+}
+
+impl Ink {
+    fn surface(w: u32, h: u32) -> !FontErr RasterCanvas {
+        var canvas = RasterCanvas.new(w, h)! {
+            _ => return error FontErr.OutOfMemory,
+        }
+        var flags = canvas.flags();
+        flags.hdr_tone_map = false;
+        canvas.set_flags(flags);
+        canvas
+    }
+
+    fn resize(*self, w: u32, h: u32) -> !FontErr void {
+        return while w == self.canvas.width() and h == self.canvas.height();
+        let view = Viewport.fit(w, h);
+        self.canvas.* = Self.surface(w, h)!;
+        if view.scale != self.view.*.scale {
+            self.atlas.reset();
+        }
+        self.view.* = view;
+    }
+
+    fn new(w: u32, h: u32) -> !FontErr Self {
+        Ink {
+            canvas: Self.surface(w, h)!,
+            view: Viewport.fit(w, h),
+            atlas: GlyphAtlas.new(1024u32, 1024u32, 64u32, 64u32)!,
+            shaper: TextShaper.new(512usize)!,
+            color: linear_rgb(0u32),
+        }
+    }
+
+    fn tint(*self, rgb: u32) {
+        self.color.* = linear_rgb(rgb);
+    }
+
+    fn box(*self, rect: Rect, style: Appearance) {
+        let v = self.view.*;
+        let scale = v.scale;
+        let bounds = Rect.new(v.left + rect.x * scale, v.top + rect.y * scale, rect.width * scale, rect.height * scale);
+        let corners = CornerRadii.uniform(style.radius.unwrap_or(0.0f32) * scale);
+        self
+            .canvas
+            .fill_rounded_rect(
+                bounds,
+                corners,
+                FillStyle.solid(self.color.*),
+                style.stroke.unwrap_or(0.0f32) * scale,
+                linear_rgb(style.outline.unwrap_or(0u32)),
+                false,
+            );
+    }
+
+    fn rect(*self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+        self.box(Rect.new(x, y, w, h), Appearance.empty().rounded(radius));
+    }
+
+    fn text(*self, s: str, x: f32, y: f32, size: f32, limit: f32, align: f32, .offset_y: f32 = 0.0f32) -> !FontErr void {
+        return while s.byte_length() == 0u64;
+        let v = self.view.*;
+        var px = (size * v.scale).round().as(u16).max(6u16);
+        var line = self.shaper.layout_text(self.atlas, s, TextStyle.new(px), 0.0f32)!;
+        let width = line.bounds().width;
+        if width > limit * v.scale {
+            px = (px.as(f32) * limit * v.scale / width).as(u16).max(6u16);
+            line = self.shaper.layout_text(self.atlas, s, TextStyle.new(px), 0.0f32)!;
+        }
+        let left = v.left + x * v.scale - line.bounds().width * align;
+        let baseline = (v.top + y * v.scale + px.as(f32) * 0.36f32).round();
+        let origin = Vec2.new(left, baseline - line.line_at(0usize).baseline_y);
+        self.canvas.blit_text_layout(self.atlas, line.ref, origin, self.color.*, .offset_y = offset_y * v.scale);
+    }
+}
+
+fn draw(ink: *Ink, pad: *Keypad, calc: *Calc, motion: *Motion, input: Interaction, palette: Palette, sheet: *KeyStyles) -> !FontErr void {
+    ink.canvas.clear(linear_rgb(palette.surface));
+    let roll = motion.roll.*.pos().as(f32);
+    ink.tint(palette.accent);
+    ink.rect(24.0f32, 24.0f32, 19.0f32, 19.0f32, 9.5f32);
+    ink.tint(palette.surface);
+    ink.rect(28.0f32, 28.0f32, 11.0f32, 11.0f32, 5.5f32);
+    ink.tint(palette.secondary);
+    let phase = roll * PI.as(f32) * 2.0f32 - PI.as(f32) * 0.25f32;
+    ink.rect(30.0f32 + phase.cos() * 11.5f32, 30.0f32 + phase.sin() * 11.5f32, 7.0f32, 7.0f32, 3.5f32);
+    ink.tint(palette.text);
+    ink.text("O R B I T", 56.0f32, 34.0f32, 15.0f32, 87.0f32, 0.0f32)!;
+    ink.tint(palette.muted);
+    ink.text(if input.copied { "COPIED" } else { "COPY  ↗" }, 458.0f32, 34.0f32, 12.0f32, 80.0f32, 1.0f32)!;
+    if calc.memory.* != 0.0f64 {
+        let m = number(calc.memory.*);
+        let label = std.fmt.format("M   {}", m.as_str());
+        ink.tint(palette.accent);
+        ink.text(label.as_str(), 26.0f32, 74.0f32, 15.0f32, 146.0f32, 0.0f32)!;
+    }
+    calc.op.* match {
+        op? => {
+            let a = number(calc.lhs.*);
+            let expression = std.fmt.format("{}  {}", a.as_str(), op.symbol());
+            ink.tint(palette.secondary);
+            ink.text(expression.as_str(), 457.0f32, 74.0f32, 19.0f32, 248.0f32, 1.0f32)!;
+        },
+        null => {},
+    }
+    if calc.previous.len() > 0usize {
+        ink.tint(palette.secondary);
+        ink.text(calc.previous.as_str(), 457.0f32, 74.0f32, 19.0f32, 248.0f32, 1.0f32)!;
+    }
+    let display = calc.display();
+    ink.tint(if calc.fault.* { palette.warning } else { palette.text });
+    ink.text(display.as_str(), 458.0f32, 123.0f32, 63.0f32, 432.0f32, 1.0f32, .offset_y = -9.0f32 * roll)!;
+    for j in 0usize..3usize {
+        let x = 22.0f32 + j.as(f32) * 148.0f32;
+        let over = input.hovered(Target.history(j));
+        ink.tint(if over { palette.raised } else { palette.panel });
+        ink.rect(x, 169.0f32, 144.0f32, 38.0f32, 14.0f32);
+        ink.tint(palette.muted);
+        ink.text("↶", x + 17.0f32, 188.0f32, 16.0f32, 18.0f32, 0.5f32)!;
+        let old = if j < calc.count.* { number(calc.history[j].*) } else { String.from_str("—") }
+        ink.text(old.as_str(), x + 128.0f32, 188.0f32, 16.0f32, 94.0f32, 1.0f32)!;
+    }
+    ink.tint(palette.line);
+    ink.rect(22.0f32, 222.0f32, 440.0f32, 1.0f32, 0.5f32);
+    for j in 0usize..KEY_COUNT {
+        let key = pad.keys[j].*;
+        let bounds? = pad.app.rect_of_tag(key.tag()) else { continue; }
+        let frame = Rect.new(bounds.x + LEFT, bounds.y + TOP, bounds.width, bounds.height);
+        let style = key.appearance(sheet, input, calc.op.*);
+        let fx = KeyEffect.sample(frame, style, motion.keys[j].*.pos(), motion.intro.*.pos(), palette.text);
+        ink.color.* = fx.paint;
+        ink.box(fx.rect, style);
+        ink.tint(style.foreground.unwrap_or(palette.text));
+        let label = if key.action == Action.angle and not calc.degrees.* { "RAD" } else { key.label }
+        let center = fx.rect.center();
+        ink.text(label, center.x, center.y, style.font_px.unwrap_or(20u16).as(f32), frame.width - 16.0f32, 0.5f32)!;
+    }
+}

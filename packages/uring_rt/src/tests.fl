@@ -93,8 +93,8 @@ test async_tcp_echo_and_scatter_gather_writev {
             -- Reply using scatter-gather `writev` (`IoSlice` header + body).
             let hdr: Array<u8, 4> = [79u8, 75u8, 58u8, 32u8]; -- "OK: "
             var iovs: Array<IoSlice, 2> = [
-                IoSlice.from_raw_parts(unsafe { ptr_addr(hdr.ref) }, 4usize),
-                IoSlice.from_raw_parts(unsafe { ptr_addr(rbuf.ref) }, 10usize),
+                unsafe { IoSlice.from_raw_parts(ptr_addr(hdr.ref), 4usize) },
+                unsafe { IoSlice.from_raw_parts(ptr_addr(rbuf.ref), 10usize) },
             ];
             let wn = srv.write_vectored_on(
                 r_addr,

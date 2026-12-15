@@ -4853,26 +4853,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(self.sink.build_load(dst_ty, dst_slot, "emb_ok_val"))
     }
 
-    fn callable_effect_row(&self, mut ty: TermId) -> TermId {
-        loop {
-            match self.fcu.pool.view(ty) {
-                TermData::Function { result, .. } => {
-                    return match self.fcu.pool.view(result) {
-                        TermData::Computation { .. } => result,
-                        _ => TermId::EMPTY_ROW,
-                    };
-                }
-                TermData::PureFunction(inner)
-                | TermData::UnsafeFunction(inner)
-                | TermData::ComptimeFunction(inner)
-                | TermData::NormalFormFunction { inner, .. }
-                | TermData::Lift(inner)
-                | TermData::AbiFunction { inner, .. } => ty = inner,
-                TermData::Closure { signature, .. }
-                | TermData::ContextualClosure { signature, .. } => ty = signature,
-                _ => return TermId::EMPTY_ROW,
-            }
-        }
+    fn callable_effect_row(&self, ty: TermId) -> TermId {
+        crate::unit::callable_effect_row(self.fcu, ty)
     }
 
     fn is_void_term(&self, term: TermId) -> bool {

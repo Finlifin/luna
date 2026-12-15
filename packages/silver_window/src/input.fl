@@ -74,18 +74,27 @@ impl InputResampler {
         InputResampler { samples: VecDeque<PointerSample>.new() }
     }
 
-    pub fn push_sample(*self, sample: PointerSample) {
+    pub fn push_sample(*self, sample: PointerSample)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.samples.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<DefaultAllocator.default>(self.try_push_sample(sample))
     }
 
-    pub fn try_push_sample(*self, sample: PointerSample) -> !AllocErr void {
+    pub fn try_push_sample(*self, sample: PointerSample) -> !AllocErr void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.samples.buffer()) and kill(.heap) and system(),
+    {
         if self.samples.len() == 32 {
             let _ = self.samples.pop_front();
         }
         self.samples.push_back(sample)
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.samples.buffer()) and kill(.heap) and system(),
+    {
         self.samples.clear();
     }
 

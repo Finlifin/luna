@@ -1325,7 +1325,7 @@ struct MemoryVerifier<'a, 'fcu> {
     sync_trait: Option<DeclId>,
     /// When evaluating an `EffectAbi::Async` handler arm body, records `(arm_pre_node_count, op_decl)`
     /// so unsynchronized writes/kills to captured outer storage are rejected (Issue 0087).
-    async_arm_outer_write_limit: Option<(u32, DeclId)>,
+    async_arm_outer_write_limit: Option<(u32, usize, DeclId)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2104,6 +2104,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
         for nid in scoped_frame.into_iter().rev() {
             state.kill_node(nid, exit_expr, KillReason::ScopeExit);
+        }
+    }
+
+    // Locals receive node IDs before analysis, including those declared
+    // in the handler itself. Only an enclosing scope can supply a capture.
+    fn is_outer_resource(
+        state: &TwoGraphState,
+        id: ResourceNodeId,
+        limit: u32,
+        depth: usize,
+    ) -> bool {
+        if id.0 >= limit {
+            return false;
+        }
+        match state.nodes[id.0 as usize].origin {
+            ResourceOrigin::Local(loc) => Self::local_scope_depth(state, loc) as usize <= depth,
+            _ => true,
         }
     }
 
@@ -3718,8 +3735,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         // Issue 0087: reject unsynchronized writes to captured outer `var`
                         // inside an `async effect` handler arm (`async-algebraic-effect.md:45`).
                         if self.unsafe_depth == 0
-                            && let Some((outer_limit, op_decl)) = self.async_arm_outer_write_limit
-                            && nid.0 < outer_limit
+                            && let Some((outer_limit, depth, op_decl)) =
+                                self.async_arm_outer_write_limit
+                            && Self::is_outer_resource(state, nid, outer_limit, depth)
                             && self.try_mark_reported(
                                 diag_code::MUTABLE_BORROW_CONFLICT,
                                 expr,
@@ -4442,8 +4460,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     // Issue 0087: reject unsynchronized pointer writes to captured outer storage
                     // inside an `async effect` handler arm (`async-algebraic-effect.md:45`).
                     if self.unsafe_depth == 0
-                        && let Some((outer_limit, op_decl)) = self.async_arm_outer_write_limit
-                        && dep.node.0 < outer_limit
+                        && let Some((outer_limit, depth, op_decl)) =
+                            self.async_arm_outer_write_limit
+                        && Self::is_outer_resource(state, dep.node, outer_limit, depth)
                         && self.try_mark_reported(
                             diag_code::MUTABLE_BORROW_CONFLICT,
                             expr,
@@ -6081,16 +6100,32 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         // and `active_handler_kills` (`E7302`), while enforcing concurrent
                         // capture `!Sync` and conflicting-write checks (`async-algebraic-effect.md:45`).
                         let (arm_ret_deps, arm_body_expr) = if h.abi == EffectAbi::Async {
-                            let prev_async_limit = self
-                                .async_arm_outer_write_limit
-                                .replace((arm_pre_node_count, op_decl));
-                            let result = if arm.body.is_some()
+                            let prev_async_limit = self.async_arm_outer_write_limit.replace((
+                                arm_pre_node_count,
+                                pre_state.scopes.len(),
+                                op_decl,
+                            ));
+                            // With a runtime installed elaboration emits spawn(scope, thunk).
+                            // The handle borrows the payload until the scope drains, but the
+                            // handler return contract applies to the thunk's output.
+                            let mut thunk = arm.body;
+                            if arm.body.is_some()
                                 && arm.body.index() < self.body.node_count()
+                                && let ExprView::CallSimple { callee, arguments } =
+                                    self.body.expr_view(arm.body)
+                                && let Some(spawn) = self.pt.fcu.protocols.async_spawn_task_fn
+                                && extract_direct_callee_decl(self.body, callee) == Some(spawn)
+                                && let Some(inner) = arguments.iter().nth(1)
+                            {
+                                thunk = inner;
+                            }
+                            let result = if thunk.is_some()
+                                && thunk.index() < self.body.node_count()
                                 && let ExprView::Closure {
                                     body: inner_body,
                                     parameters,
                                     captures,
-                                } = self.body.expr_view(arm.body)
+                                } = self.body.expr_view(thunk)
                             {
                                 let op_name = self.decl_short_name(op_decl);
                                 for cap in captures.iter() {
@@ -7113,8 +7148,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     // Issue 0087: reject unsynchronized pointer writes to captured outer storage
                     // inside an `async effect` handler arm (`async-algebraic-effect.md:45`).
                     if self.unsafe_depth == 0
-                        && let Some((outer_limit, op_decl)) = self.async_arm_outer_write_limit
-                        && dep.node.0 < outer_limit
+                        && let Some((outer_limit, depth, op_decl)) =
+                            self.async_arm_outer_write_limit
+                        && Self::is_outer_resource(state, dep.node, outer_limit, depth)
                         && self.try_mark_reported(
                             diag_code::MUTABLE_BORROW_CONFLICT,
                             expr,
@@ -8268,9 +8304,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // perform unsynchronized (`NO_SYNC`) writes on captured outer storage
                             // (`async-algebraic-effect.md:45`).
                             if self.unsafe_depth == 0
-                                && let Some((outer_limit, op_decl)) =
+                                && let Some((outer_limit, depth, op_decl)) =
                                     self.async_arm_outer_write_limit
-                                && adep.node.0 < outer_limit
+                                && Self::is_outer_resource(state, adep.node, outer_limit, depth)
                                 && (fp.kind == FootprintKind::Kill
                                     || (fp.kind == FootprintKind::Write
                                         && contract.flags.contains(VerifyFlags::NO_SYNC)))

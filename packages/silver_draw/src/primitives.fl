@@ -13,10 +13,10 @@ use wgpu_kit.LinearColor;
 
 ^attrs.packed.bit
 pub struct LayerFlags {
-    use_squircle: bool,
-    has_border: bool,
+    pub use_squircle: bool,
+    pub has_border: bool,
     has_shadow: bool,
-    compositor_track1: bool,
+    pub compositor_track1: bool,
     occluded: bool,
     hdr_bloom: bool,
 }
@@ -30,24 +30,24 @@ impl LayerFlags {
 }
 
 pub struct QuadPrimitive {
-    bounds: Rect,
-    radii: CornerRadii,
-    fill: FillStyle,
-    border_width: f32,
-    border_color: LinearColor,
-    flags: LayerFlags,
-    spring_slot: ?u32,
+    pub bounds: Rect,
+    pub radii: CornerRadii,
+    pub fill: FillStyle,
+    pub border_width: f32,
+    pub border_color: LinearColor,
+    pub flags: LayerFlags,
+    pub spring_slot: ?u32,
 }
 
 derive Clone, Copy, Debug for QuadPrimitive;
 
 pub struct ShadowPrimitive {
-    bounds: Rect,
-    radii: CornerRadii,
-    offset: Vec2,
-    blur_radius: f32,
-    spread: f32,
-    color: LinearColor,
+    pub bounds: Rect,
+    pub radii: CornerRadii,
+    pub offset: Vec2,
+    pub blur_radius: f32,
+    pub spread: f32,
+    pub color: LinearColor,
 }
 
 derive Clone, Copy, Debug for ShadowPrimitive;
@@ -192,7 +192,10 @@ where
         }
     }
 
-    pub fn clear_commands(*self) {
+    pub fn clear_commands(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(self.text_runs.buffer()) and kill(.heap) and system(),
+    {
         self.commands.clear();
         self.text_runs.clear();
         self.quad_count.* = 0usize;
@@ -224,7 +227,10 @@ where
         self.text_runs[idx]
     }
 
-    pub fn add_spring(*self, spring: SpringTrack) -> u32 {
+    pub fn add_spring(*self, spring: SpringTrack) -> u32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.springs.buffer()) and kill(.heap) and system(),
+    {
         let id = self.springs.len().as(u32);
         self.springs.push(spring);
         id
@@ -256,33 +262,54 @@ where
         PresentationState { offset_x: ox, offset_y: 0.0f32, opacity: 1.0f32, frame_number: frame }
     }
 
-    pub fn emit_clear(*self, color: LinearColor) -> !DecideAllocErr(alloc) void {
+    pub fn emit_clear(*self, color: LinearColor) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
         self.commands.push(DrawCmd.clear(color))!;
     }
 
-    pub fn emit_push_clip(*self, rect: Rect) -> !DecideAllocErr(alloc) void {
+    pub fn emit_push_clip(*self, rect: Rect) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
         self.commands.push(DrawCmd.push_clip(rect))!;
     }
 
-    pub fn emit_pop_clip(*self) -> !DecideAllocErr(alloc) void {
+    pub fn emit_pop_clip(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
         self.commands.push(DrawCmd.pop_clip)!;
     }
 
-    pub fn emit_shadow(*self, shadow: ShadowPrimitive) -> !DecideAllocErr(alloc) void {
+    pub fn emit_shadow(*self, shadow: ShadowPrimitive) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
         self.commands.push(DrawCmd.shadow(shadow))!;
         self.shadow_count.* = self.shadow_count.* + 1usize;
     }
 
-    pub fn emit_quad(*self, quad: QuadPrimitive) -> !DecideAllocErr(alloc) void {
+    pub fn emit_quad(*self, quad: QuadPrimitive) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
         self.commands.push(DrawCmd.quad(quad))!;
         self.quad_count.* = self.quad_count.* + 1usize;
     }
 
-    pub fn emit_bezier(*self, bezier: BezierPrimitive) -> !DecideAllocErr(alloc) void {
+    pub fn emit_bezier(*self, bezier: BezierPrimitive) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
         self.commands.push(DrawCmd.bezier(bezier))!;
     }
 
-    pub fn emit_text(*self, layout: TextLayout, origin: Vec2, color: LinearColor) -> !DecideAllocErr(alloc) void {
+    pub fn emit_text(*self, layout: TextLayout, origin: Vec2, color: LinearColor) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(self.text_runs.buffer()) and kill(.heap) and system(),
+    {
         let run_idx = self.text_runs.len();
         self.text_runs.push(layout);
         self.commands.push(DrawCmd.text_run(run_idx, origin, color))!;

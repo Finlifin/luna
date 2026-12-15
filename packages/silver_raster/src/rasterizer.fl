@@ -5,7 +5,7 @@
 -}
 use color.{FillStyle, ToneMapping, tone_map_linear}
 use sdf.{analytic_shadow_alpha, sd_capsule, sd_quad_bezier, sd_rounded_box, sd_squircle}
-use silver_layout.{CornerRadii, Rect, Vec2, f32_clamp, f32_max, f32_min}
+use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp, f32_max, f32_min}
 use silver_text.{GlyphAtlas, TextLayout}
 use std.collections.Vec;
 use std.mem.AllocErr;
@@ -22,7 +22,7 @@ derive Clone, Copy, Eq, Debug for RasterErr;
 ^attrs.packed.bit
 pub struct RasterFlags {
     linear_light_blend: bool,
-    hdr_tone_map: bool,
+    pub hdr_tone_map: bool,
     anti_alias: bool,
     damage_clipped: bool,
     squircle_corners: bool,
@@ -125,13 +125,19 @@ impl RasterCanvas {
         self.flags.* = f;
     }
 
-    pub fn push_clip(*self, clip: Rect) {
+    pub fn push_clip(*self, clip: Rect)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.clip_stack.buffer()) and kill(.heap) and system(),
+    {
         -- A damage rect only limits the current redraw. Never store it in the stack.
         let next = self.stack_clip().intersect(clip).unwrap_or(Rect.zero());
         self.clip_stack.push(next);
     }
 
-    pub fn pop_clip(*self) {
+    pub fn pop_clip(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.clip_stack.buffer()) and kill(.heap) and system(),
+    {
         let _ = self.clip_stack.pop();
     }
 
@@ -230,9 +236,32 @@ impl RasterCanvas {
         let squircle = use_squircle or f.squircle_corners;
         let bc = self.effective_color(border_color);
 
+        -- Encode opaque solid interiors once. The antialiased band, curved
+        -- corners, gradients and translucent layers keep exact SDF coverage.
+        let solid: ?LinearColor = fill match {
+            .solid(color) if color.a == 1.0f32 and not squircle => self.effective_color(color),
+            _ => null,
+        }
+        let radius = f32_max(f32_max(clamped_r.top_left, clamped_r.top_right), f32_max(clamped_r.bottom_left, clamped_r.bottom_right));
+        let inset = f32_max(0.0f32, border_width) + 1.0f32;
         for py in y0..y1 {
             let fy = py.as(f32) + 0.5f32;
+            let room = hy - f32_abs(fy - cy);
+            let margin = if room > radius + inset { inset } else { radius + inset }
+            let start = f32_clamp((cx - hx + margin).ceil(), x0.as(f32), x1.as(f32)).as(u32);
+            let stop = f32_clamp((cx + hx - margin).floor(), x0.as(f32), x1.as(f32)).as(u32);
+            var skip = false;
+            if room >= inset and stop > start {
+                solid match {
+                    c? => {
+                        self.fb.clear_rect(start, py, stop - start, 1u32, c);
+                        skip = true;
+                    },
+                    null => {},
+                }
+            }
             for px in x0..x1 {
+                continue while skip and px >= start and px < stop;
                 let fx = px.as(f32) + 0.5f32;
                 let d = if squircle {
                     sd_squircle(fx - cx, fy - cy, hx, hy, clamped_r.top_left, 4.0f32)
@@ -305,18 +334,22 @@ impl RasterCanvas {
         }
     }
 
-    pub fn blit_text_layout(*self, atlas: *GlyphAtlas, layout: *TextLayout, origin: Vec2, color: LinearColor) {
+    -- Snap the resting baseline only. An animated offset translates mask coverage
+    -- between neighboring rows without adding phase variants to the glyph atlas.
+    pub fn blit_text_layout(*self, atlas: *GlyphAtlas, layout: *TextLayout, origin: Vec2, color: LinearColor, .offset_y: f32 = 0.0f32) {
         let (x0, y0, x1, y1)? = self.pixel_bounds(self.canvas_rect()) else { return; }
         let c = self.effective_color(color);
         for gi in 0usize..layout.glyph_count() {
             let g = layout.glyph_at(gi);
             let e = g.entry;
-            let dx = (origin.x + g.x).as(i32).as(i64);
-            let dy = (origin.y + g.y).as(i32).as(i64);
+            let dx = (builtin.math.floor(origin.x + 0.5f32) + builtin.math.floor(g.x)).as(i32).as(i64);
+            let shift = if e.flags.is_color { offset_y.round() } else { offset_y.floor() }
+            let fraction = if e.flags.is_color { 0.0f32 } else { offset_y - shift }
+            let dy = (builtin.math.floor(origin.y + g.y + 0.5f32) + shift).as(i32).as(i64);
             let left = dx.max(x0.as(i64));
             let right = (dx + e.width.as(i64)).min(x1.as(i64));
             let top = dy.max(y0.as(i64));
-            let bottom = (dy + e.height.as(i64)).min(y1.as(i64));
+            let bottom = (dy + e.height.as(i64) + (fraction > 0.0f32).select(1i64, 0i64)).min(y1.as(i64));
             continue while left >= right or top >= bottom;
             for py in top..bottom {
                 let gy = (py - dy).as(u32);
@@ -329,9 +362,14 @@ impl RasterCanvas {
                             self.fb.blend_pixel(px.as(i32), py.as(i32), lc);
                         }
                     } else {
-                        let cov = atlas.sample_r8(e.atlas_x + gx, e.atlas_y + gy);
-                        if cov > 0u8 {
-                            let alpha = cov.as(f32) / 255.0f32 * c.a;
+                        -- Treat rows outside this glyph as transparent, even next to other atlas entries.
+                        let x = e.atlas_x + gx;
+                        let y = e.atlas_y + gy;
+                        let current = if gy < e.height { atlas.sample_r8(x, y).as(f32) } else { 0.0f32 }
+                        let prior = if fraction > 0.0f32 and gy > 0u32 { atlas.sample_r8(x, y - 1u32).as(f32) } else { 0.0f32 }
+                        let cov = current + fraction * (prior - current);
+                        if cov > 0.0f32 {
+                            let alpha = cov / 255.0f32 * c.a;
                             self.fb.blend_pixel(px.as(i32), py.as(i32), LinearColor.new(c.r, c.g, c.b, alpha));
                         }
                     }

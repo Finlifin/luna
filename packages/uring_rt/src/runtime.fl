@@ -349,7 +349,7 @@ fn run_io_wait_on(reactor_addr: usize, node: *IoWaitNode) -> #AsyncRuntimeOps !U
     if not immediate {
         let wnode_addr = node.wnode_addr();
         var guard = IoWaitGuard.new(reactor, node);
-        AsyncRuntimeOps.park_wait_node(wnode_addr)#;
+        AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(wnode_addr))#;
         guard.disarm();
     }
     if node.cancelled.* {

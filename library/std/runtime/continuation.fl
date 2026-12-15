@@ -64,3 +64,16 @@ where
         }
     }
 }
+
+-- A linear output cannot be discarded by an affine generic consumer.
+-- Transfer the suspended stack to its typed owner for resume or abort.
+impl TypedContinuation<Y, B>
+where
+    Y: Type,
+    B: Type,
+    requires B :- Linear,
+{
+    pub fn into_linear_raw(self) -> &self builtin.Continuation {
+        self.inner
+    }
+}

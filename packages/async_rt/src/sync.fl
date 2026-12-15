@@ -71,8 +71,11 @@ impl IntrusiveWaitQueue {
         }
     }
 
-    fn push_back(*self, node: *SyncWaitNode) {
-        let node_nn = unsafe { NonNull<SyncWaitNode>.new_unchecked(node) }
+    -- The suspended task owns this pinned address. Its queue guard must
+    -- unlink on cancellation before the suspended stack can be reclaimed.
+    unsafe fn push_back(*self, node_addr: usize) {
+        let node_nn? = NonNull<SyncWaitNode>.from_addr(node_addr) else { builtin.control.runtime_abort(); }
+        let node = node_nn.as_ptr();
         let old_tail = self.tail.*;
         let old_tail_addr = old_tail match {
             t? => t.addr(),
@@ -186,9 +189,9 @@ fn park_on_queue(q: *IntrusiveWaitQueue, payload: usize) -> #AsyncRuntimeOps voi
     var waiter = SyncWaitNode.new(payload);
     let q_nn = unsafe { NonNull<IntrusiveWaitQueue>.new_unchecked(q) }
     let n_nn = unsafe { NonNull<SyncWaitNode>.new_unchecked(waiter.ref) }
-    q.push_back(waiter.ref);
+    unsafe { q.push_back(n_nn.addr()) };
     var guard = WaitQueueGuard { queue: q_nn, node: n_nn }
-    AsyncRuntimeOps.park_wait_node(n_nn.addr())#;
+    AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(n_nn.addr()))#;
     guard.queue = null;
     guard.node = null;
     q.unlink(waiter.ref);
@@ -237,11 +240,7 @@ where
 
 -- ── Oneshot<T> ───────────────────────────────────────────────────────────────
 fn free_oneshot_slot(slot: NonNull<u8>) {
-    let hdr = unsafe { slot.cast<AsyncSlotHeader>().as_ptr() }
-    let free_fn = hdr.free_fn.*;
-    let sz = hdr.slot_size.*;
-    let al = hdr.slot_align.*;
-    free_fn(slot.addr(), sz, al);
+    unsafe { slot.cast<AsyncSlotHeader>().as_ptr().release_storage() };
 }
 
 pub struct OneshotSender where T {
@@ -304,13 +303,13 @@ impl OneshotReceiver<T> where T {
         builtin.mem.forget(self);
         let slot_nn? = NonNull<u8>.from_addr(slot_addr) else { return error ChannelErr.Closed; }
         while unsafe { slot_nn.cast<AsyncSlotHeader>().as_ptr() }.load_state() == ASYNC_SLOT_PENDING {
-            AsyncRuntimeOps.park(slot_nn.addr())#;
+            AsyncRuntimeOps.suspend(builtin.TaskSuspension.slot(slot_nn.addr()))#;
         }
         let slot = unsafe { slot_nn.as_ptr().cast_ptr(AsyncSlot<T>) }
         let hdr = unsafe { slot_nn.cast<AsyncSlotHeader>().as_ptr() }
         let st = unsafe { atomic_swap(hdr.state_ptr(), ASYNC_SLOT_TAKEN, ORDER_ACQ_REL) }
         let res: !ChannelErr T = if st == ASYNC_SLOT_COMPLETED {
-            unsafe { slot.result.assume_init_read() }
+            unsafe { slot.take_completed() }
         } else {
             error ChannelErr.Closed
         }
@@ -335,12 +334,12 @@ impl Drop for OneshotReceiver<T> where T {
         let slot_nn? = self.slot.* else { return; }
         self.slot.* = null;
         let slot = unsafe { slot_nn.as_ptr().cast_ptr(AsyncSlot<T>) }
-        let prev = unsafe { atomic_fetch_sub(slot.header.refs_ptr(), 1usize, ORDER_ACQ_REL) }
+        let prev = unsafe { atomic_fetch_sub(slot_nn.cast<AsyncSlotHeader>().as_ptr().refs_ptr(), 1usize, ORDER_ACQ_REL) }
         if prev == 1 {
-            let st = unsafe { atomic_swap(slot.header.state_ptr(), ASYNC_SLOT_TAKEN, ORDER_ACQ_REL) }
+            let st = unsafe { atomic_swap(slot_nn.cast<AsyncSlotHeader>().as_ptr().state_ptr(), ASYNC_SLOT_TAKEN, ORDER_ACQ_REL) }
             if st == ASYNC_SLOT_COMPLETED {
                 unsafe {
-                    slot.result.assume_init_drop();
+                    let _ = slot.take_completed();
                 }
             }
             free_oneshot_slot(slot_nn);
@@ -429,7 +428,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    state: ?NonNull<u8>,
+    state: usize,
 }
 
 pub struct Receiver
@@ -439,7 +438,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    state: ?NonNull<u8>,
+    state: usize,
 }
 
 {-
@@ -468,8 +467,8 @@ where
     }
     let state_nn = try_alloc_box<ChannelState<T, .A = A, .allocator = allocator>, A, allocator>(st)!.cast<u8>();
     (
-        Sender<T, .A = A, .allocator = allocator> { state: state_nn },
-        Receiver<T, .A = A, .allocator = allocator> { state: state_nn },
+        Sender<T, .A = A, .allocator = allocator> { state: state_nn.addr() },
+        Receiver<T, .A = A, .allocator = allocator> { state: state_nn.addr() },
     )
 }
 
@@ -498,14 +497,14 @@ where
     quote alloc: lift *A,
 {
     pub fn clone_sender(*self) -> Self {
-        let state_nn? = self.state.* else { return Sender<T, .A = A, .allocator = alloc> { state: null } }
+        let state_nn? = NonNull<u8>.from_addr(self.state.*) else { return Sender<T, .A = A, .allocator = alloc> { state: 0usize } }
         let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         st.senders.* += 1;
-        Sender<T, .A = A, .allocator = alloc> { state: state_nn }
+        Sender<T, .A = A, .allocator = alloc> { state: state_nn.addr() }
     }
 
     pub fn try_send(*self, value: T) -> !DecideAllocErr(alloc) !ChannelErr void {
-        let state_nn? = self.state.* else {
+        let state_nn? = NonNull<u8>.from_addr(self.state.*) else {
             let _ = value;
             return error ChannelErr.Closed;
         }
@@ -544,7 +543,7 @@ where
     }
 
     pub fn send(*self, value: T) -> #AsyncRuntimeOps !DecideAllocErr(alloc) !ChannelErr void {
-        let state_nn? = self.state.* else {
+        let state_nn? = NonNull<u8>.from_addr(self.state.*) else {
             let _ = value;
             return error ChannelErr.Closed;
         }
@@ -571,9 +570,9 @@ where
             let q_nn = unsafe { NonNull<IntrusiveWaitQueue>.new_unchecked(st.send_waiters) }
             let n_nn = unsafe { NonNull<u8>.new_unchecked(snode.ref.cast_ptr(u8)) }
             let waiter_ptr = unsafe { snode.ref.cast_ptr(SyncWaitNode) }
-            st.send_waiters.push_back(waiter_ptr);
+            unsafe { st.send_waiters.push_back(n_nn.addr()) };
             var guard = RendezvousSendGuard<T> { queue: q_nn, node: n_nn }
-            AsyncRuntimeOps.park_wait_node(n_nn.addr())#;
+            AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(n_nn.addr()))#;
             guard.queue = null;
             guard.node = null;
             st.send_waiters.unlink(waiter_ptr);
@@ -612,8 +611,8 @@ where
     quote alloc: lift *A,
 {
     fn drop(*self) {
-        let state_nn? = self.state.* else { return; }
-        self.state.* = null;
+        let state_nn? = NonNull<u8>.from_addr(self.state.*) else { return; }
+        self.state.* = 0usize;
         let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         if st.senders.* > 0 {
             st.senders.* -= 1;
@@ -635,7 +634,7 @@ where
     quote alloc: lift *A,
 {
     pub fn try_recv(*self) -> !ChannelErr T {
-        let state_nn? = self.state.* else { return error ChannelErr.Closed; }
+        let state_nn? = NonNull<u8>.from_addr(self.state.*) else { return error ChannelErr.Closed; }
         let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         if st.capacity.* == 0usize {
             while true {
@@ -664,7 +663,7 @@ where
     }
 
     pub fn recv(*self) -> #AsyncRuntimeOps !ChannelErr T {
-        let state_nn? = self.state.* else { return error ChannelErr.Closed; }
+        let state_nn? = NonNull<u8>.from_addr(self.state.*) else { return error ChannelErr.Closed; }
         let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         if st.capacity.* == 0usize {
             -- Try immediate handoff from a waiting sender.
@@ -683,9 +682,9 @@ where
             let q_nn = unsafe { NonNull<IntrusiveWaitQueue>.new_unchecked(st.recv_waiters) }
             let n_nn = unsafe { NonNull<u8>.new_unchecked(rnode.ref.cast_ptr(u8)) }
             let waiter_ptr = unsafe { rnode.ref.cast_ptr(SyncWaitNode) }
-            st.recv_waiters.push_back(waiter_ptr);
+            unsafe { st.recv_waiters.push_back(n_nn.addr()) };
             var guard = RendezvousRecvGuard<T> { queue: q_nn, node: n_nn }
-            AsyncRuntimeOps.park_wait_node(n_nn.addr())#;
+            AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(n_nn.addr()))#;
             guard.queue = null;
             guard.node = null;
             st.recv_waiters.unlink(waiter_ptr);
@@ -721,8 +720,8 @@ where
     quote alloc: lift *A,
 {
     fn drop(*self) {
-        let state_nn? = self.state.* else { return; }
-        self.state.* = null;
+        let state_nn? = NonNull<u8>.from_addr(self.state.*) else { return; }
+        self.state.* = 0usize;
         let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         st.receiver_alive.* = false;
         st.send_waiters.wake_all();
@@ -747,6 +746,8 @@ impl AsyncMutex<T> where T {
     pub fn new(value: T) -> Self {
         AsyncMutex<T> { locked: false, waiters: IntrusiveWaitQueue.new(), value: value }
     }
+
+    pub fn into_inner(self) -> T { self.value }
 
     pub fn try_lock(*self) -> &self ?AsyncMutexGuard<T> {
         if self.locked.* {
