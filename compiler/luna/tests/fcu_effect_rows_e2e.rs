@@ -562,3 +562,74 @@ fn main() -> i32 {{ 0i32 }}
         "R3 handler on 10 layers omitting `a9` from output must fail with E2243"
     );
 }
+
+#[test]
+fn issue_0327_handler_fallthrough_requires_a_result() {
+    let src = r#"
+effect ask() -> i32;
+effect pause(catch k: builtin.Continuation);
+fn run() -> #pause i32 { pause()#; 7i32 }
+
+pub fn direct() -> i32 {
+    ask()# { ask() => {} }
+}
+pub fn capture() -> i32 {
+    run()# { pause(_) => {} }
+}
+pub fn partial(flag: bool) -> i32 {
+    ask()# { ask() => { if flag { resume 1i32; } } }
+}
+"#;
+    let report = check_source("void_arms", src);
+    let diagnostics = report.diagnostics.join("\n");
+    assert_eq!(report.error_count, 3, "{diagnostics}");
+    assert_eq!(
+        diagnostics
+            .matches("[E2202] Error: type mismatch: expected `i32`, found `void`")
+            .count(),
+        3,
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn issue_0327_handler_exits_and_void_operations() {
+    let src = r#"
+effect ask() -> i32;
+effect tick();
+effect pause(catch k: builtin.Continuation);
+fn run() -> #pause i32 { pause()#; 7i32 }
+
+pub fn direct(flag: bool) -> i32 {
+    ask()# {
+        ask() => {
+            if flag { resume 1i32; } else { resume 2i32; }
+        },
+    }
+}
+pub fn capture() -> i32 {
+    run()# { pause(_k) => { resume; } }
+}
+pub fn deliver() -> i32 {
+    run()# { pause(_) => 9i32 }
+}
+pub fn empty() {
+    tick()# { tick() => {} }
+}
+
+fn main() -> i32 {
+    empty();
+    return 1i32 while direct(true) != 1i32 or direct(false) != 2i32;
+    return 2i32 while capture() != 7i32;
+    return 3i32 while deliver() != 9i32;
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("handler_exits", src, opt),
+            0,
+            "{opt:?}"
+        );
+    }
+}

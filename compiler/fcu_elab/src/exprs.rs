@@ -7776,6 +7776,49 @@ fn collect_body_unhandled_effects(
     }
 }
 
+/// A statement block can have type void even when no path reaches its
+/// end. In particular, a direct resume carries the operation result type
+/// in BodyIr but transfers control out of this arm. Do not cross nested
+/// handler, loop or closure boundaries when proving an exit.
+fn handler_arm_exits(body: &body_ir::BodyIrBuilder, id: ExprId) -> bool {
+    use body_ir::ExprView;
+    if id.is_none() {
+        return false;
+    }
+    if body.expr_ty(id).core == TermId::NEVER {
+        return true;
+    }
+    match body.expr_view(id) {
+        ExprView::EffectResume(_)
+        | ExprView::Return(_)
+        | ExprView::Break(_)
+        | ExprView::Continue(_) => true,
+        ExprView::Discard(value) | ExprView::UnsafeScope(value) | ExprView::Let { value, .. } => {
+            handler_arm_exits(body, value)
+        }
+        ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+            statements.iter().any(|stmt| handler_arm_exits(body, stmt))
+                || handler_arm_exits(body, result)
+        }
+        ExprView::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            handler_arm_exits(body, condition)
+                || (handler_arm_exits(body, then_branch) && handler_arm_exits(body, else_branch))
+        }
+        ExprView::Match {
+            value, arms_raw, ..
+        } => {
+            handler_arm_exits(body, value)
+                || (!arms_raw.is_empty()
+                    && ExprView::match_arms(arms_raw).all(|arm| handler_arm_exits(body, arm.body)))
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn elaborate_effect_handle_expr(
     exec: &FcuElabExecutor,
@@ -8043,6 +8086,7 @@ fn elaborate_effect_handle_expr(
             }
             None => ExprId::NONE,
         };
+        let mut capturing_result = None;
         let (body_e, group_sig_term) = if op_abi == body_ir::EffectAbi::Async {
             let (thunk_e, thunk_ty, _) = match elaborate_as_async_thunk(
                 exec,
@@ -8138,10 +8182,13 @@ fn elaborate_effect_handle_expr(
                     return Err(e);
                 }
             };
+            if !handler_arm_exits(&elab.body, raw_body_e) {
+                capturing_result = Some(body_ty);
+            }
             // Bidirectionally join `unified_res_ty` with capturing handler arm type (Issue 0136):
             // `null` (`?Any`) + `T` -> `?T`, `T` + `null` -> `?T`, `Never` + `T` -> `T`,
             // `T` + `?T` -> `?T`, `T` + `!E T` -> `!E T`.
-            if body_ty.core != TermId::NEVER && body_ty.core != TermId::ANY_TYPE {
+            if capturing_result.is_some() && body_ty.core != TermId::ANY_TYPE {
                 if unified_res_ty.core == TermId::NEVER || unified_res_ty.core == TermId::ANY_TYPE {
                     unified_res_ty = body_ty;
                 } else if is_optional_any(elab.pool(), unified_res_ty.core) {
@@ -8195,24 +8242,24 @@ fn elaborate_effect_handle_expr(
                     return Err(e);
                 }
             };
-            let (coerced_e, coerced_ty) = coerce_to_expected_wrapper(
-                elab,
-                raw_body_e,
-                body_ty,
-                Some(arm_expected),
-                arm_range,
-            );
-            if coerced_ty.core != TermId::NEVER
-                && (coerced_ty.core != TermId::VOID || arm_expected.core == TermId::VOID)
-            {
+            if handler_arm_exits(&elab.body, raw_body_e) {
+                (raw_body_e, inst_sig)
+            } else {
+                let (coerced_e, coerced_ty) = coerce_to_expected_wrapper(
+                    elab,
+                    raw_body_e,
+                    body_ty,
+                    Some(arm_expected),
+                    arm_range,
+                );
                 if let Err(e) =
                     unify_expected(elab, coerced_ty, arm_expected, file.expr(arm.body).span)
                 {
                     elab.locals.pop_scope();
                     return Err(e);
                 }
+                (coerced_e, inst_sig)
             }
-            (coerced_e, inst_sig)
         };
         elab.locals.pop_scope();
 
@@ -8243,8 +8290,7 @@ fn elaborate_effect_handle_expr(
             });
             (gi, 0)
         };
-        if op_abi == body_ir::EffectAbi::Capturing {
-            let arm_body_ty = elab.body.expr_ty(body_e);
+        if let Some(arm_body_ty) = capturing_result {
             capturing_arm_bodies.push((
                 group_idx,
                 arm_idx,
@@ -8281,11 +8327,7 @@ fn elaborate_effect_handle_expr(
         for (gi, ai, raw_body_e, body_ty, arm_range, arm_span) in capturing_arm_bodies {
             let (coerced_e, coerced_ty) =
                 coerce_to_expected_wrapper(elab, raw_body_e, body_ty, Some(base_res_ty), arm_range);
-            if coerced_ty.core != TermId::NEVER
-                && (coerced_ty.core != TermId::VOID || base_res_ty.core == TermId::VOID)
-            {
-                unify_expected(elab, coerced_ty, base_res_ty, arm_span)?;
-            }
+            unify_expected(elab, coerced_ty, base_res_ty, arm_span)?;
             groups[gi].arms[ai].body = coerced_e;
         }
     }
