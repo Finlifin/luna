@@ -1051,6 +1051,20 @@ fn entry_value(elab: &mut UnitElab<'_, '_, '_>, value: ExprId) -> Option<ExprId>
     })
 }
 
+/// A predicate's expected type guides inference. Check the resulting
+/// expression before using it as a fact or publishing it in a contract.
+pub(crate) fn elaborate_predicate(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    id: OwnedExprId,
+) -> ElabResult<ExprId> {
+    let boolean = TypeRef::from_closed(TermId::BOOL);
+    let (expr, ty) = elaborate_expr(exec, elab, file, id, Some(boolean))?;
+    unify_expected(elab, ty, boolean, file.expr(id).span)?;
+    Ok(expr)
+}
+
 fn elaborate_expr_guarded(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -3441,13 +3455,7 @@ fn elaborate_expr_guarded(
         }
         OwnedExprKind::Assumes(cond) => {
             elab.body.header.flags |= BodyFlags::HAS_SPEC_OPS;
-            let (c_e, _) = elaborate_expr(
-                exec,
-                elab,
-                file,
-                *cond,
-                Some(TypeRef::from_closed(TermId::BOOL)),
-            )?;
+            let c_e = elaborate_predicate(exec, elab, file, *cond)?;
             if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
                 apply_occurrence_refinement(exec, elab, file, *cond, true);
             }
@@ -3462,13 +3470,7 @@ fn elaborate_expr_guarded(
         }
         OwnedExprKind::Asserts(cond) => {
             elab.body.header.flags |= BodyFlags::HAS_SPEC_OPS;
-            let (c_e, _) = elaborate_expr(
-                exec,
-                elab,
-                file,
-                *cond,
-                Some(TypeRef::from_closed(TermId::BOOL)),
-            )?;
+            let c_e = elaborate_predicate(exec, elab, file, *cond)?;
             let e = elab.body.emit_predicate(
                 PredicateKind::Check,
                 Some(PredicateRole::Assert),
@@ -3480,13 +3482,7 @@ fn elaborate_expr_guarded(
         }
         OwnedExprKind::Invariant(cond) => {
             elab.body.header.flags |= BodyFlags::HAS_SPEC_OPS;
-            let (c_e, _) = elaborate_expr(
-                exec,
-                elab,
-                file,
-                *cond,
-                Some(TypeRef::from_closed(TermId::BOOL)),
-            )?;
+            let c_e = elaborate_predicate(exec, elab, file, *cond)?;
             let e = elab.body.emit_predicate(
                 PredicateKind::Check,
                 Some(PredicateRole::Invariant),

@@ -1639,3 +1639,68 @@ pub fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0351_contract_predicates_require_boolean_values() {
+    for (tag, statement) in [
+        ("assert_type", "asserts x;"),
+        ("assume_type", "assumes x;"),
+        ("invariant_type", "while false { invariant x; }"),
+    ] {
+        let source = format!("pub fn check(x: u64) {{ {statement} }}");
+        let report = check_source(tag, &source);
+        assert_has_error_code(&report, 2202, tag);
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("expected `bool`, found `u64`"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+    let source = r#"
+pub fn check(x: u64) -> result: u64
+where requires x, ensures result
+{
+    x
+}
+"#;
+    let report = check_source("contract_types", source);
+    let diagnostics = report.diagnostics.join("\n");
+    assert_eq!(diagnostics.matches("[E2202]").count(), 2, "{diagnostics}");
+    assert_eq!(
+        diagnostics.lines().filter(|line| line.contains("[E2202]") && line.contains("expected `bool`, found `u64`")).count(),
+        2,
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn issue_0351_boolean_contracts_keep_program_point_obligations() {
+    let source = r#"
+verified fn check(x: i32) -> result: i32
+where requires x == 41i32, ensures result == 42i32
+{
+    var n = x;
+    asserts n == 41i32;
+    n = 42i32;
+    asserts n == 42i32;
+    n
+}
+pub fn main() -> i32 {
+    assumes true;
+    check(41i32)
+}
+"#;
+    let invalid = source.replace("asserts n == 41i32;", "asserts n == 42i32;");
+    assert_has_error_code(
+        &check_source("premature_fact", &invalid),
+        7504,
+        "premature_fact",
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let result = build_and_run("boolean_contracts", source, opt);
+        assert_eq!(result.status.code(), Some(42), "{opt:?}: {result:?}");
+    }
+}

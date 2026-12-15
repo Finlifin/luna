@@ -36,7 +36,7 @@ use rustc_hash::FxHashMap;
 use semantic_pool::{GlobalRuntimeDescriptor, NormalFormRole, TermData, TermKey};
 
 use crate::cmtt_elab::elaborate_generator_unit;
-use crate::exprs::{elaborate_body_in_unit, elaborate_expr};
+use crate::exprs::{elaborate_body_in_unit, elaborate_expr, elaborate_predicate};
 use crate::hir_repr::{
     OwnedClauseConstraintKind, OwnedExprId, OwnedExprKind, OwnedFileHir, OwnedItem, OwnedItemKind,
     decode_owned_file_hir,
@@ -1906,7 +1906,7 @@ impl FcuElabExecutor {
             TypeRef::from_closed(inst_ret_ty),
             body_id,
             !body_id.is_none(),
-        );
+        )?;
 
         let root_expr = if body_id.is_none() {
             ExprId::NONE
@@ -3319,7 +3319,7 @@ impl FcuElabExecutor {
             TypeRef::new(inst_ret_ty, ret_env),
             body_id,
             true,
-        );
+        )?;
 
         let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
         if let Some(first_diag) = elab.had_body_error {
@@ -3347,7 +3347,7 @@ impl FcuElabExecutor {
         ret_ty: TypeRef,
         body_id: crate::hir_repr::OwnedBodyId,
         include_outcomes: bool,
-    ) {
+    ) -> ElabResult<()> {
         let prev_spec_modal = elab.modal;
         elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
         if let Some(ret_expr) = fn_sig.return_ty {
@@ -3368,6 +3368,9 @@ impl FcuElabExecutor {
             }
         }
 
+        // Check sibling predicates for diagnostics, then fail the whole
+        // declaration after restoring the result binding and spec mode.
+        let mut first_error = None;
         let mut pre_exprs = Vec::new();
         let mut post_exprs = Vec::new();
         let mut dec_exprs = Vec::new();
@@ -3375,8 +3378,11 @@ impl FcuElabExecutor {
         for c in &fn_sig.clause_constraints {
             match &c.kind {
                 OwnedClauseConstraintKind::Requires(e) => {
-                    if let Ok((ir, _)) = elaborate_expr(self, elab, file, *e, None) {
-                        pre_exprs.push(ir);
+                    match elaborate_predicate(self, elab, file, *e) {
+                        Ok(ir) => pre_exprs.push(ir),
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                        }
                     }
                 }
                 OwnedClauseConstraintKind::Ensures(e) => {
@@ -3448,13 +3454,19 @@ impl FcuElabExecutor {
                 !body_id.is_none(),
             );
             for e in raw_ensures_exprs {
-                if let Ok((ir, _)) = elaborate_expr(self, elab, file, e, None) {
-                    post_exprs.push(ir);
+                match elaborate_predicate(self, elab, file, e) {
+                    Ok(ir) => post_exprs.push(ir),
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                    }
                 }
             }
             elab.locals.pop_scope();
         }
         elab.modal = prev_spec_modal;
+        if let Some(err) = first_error {
+            return Err(err);
+        }
         if !pre_exprs.is_empty() {
             elab.body.set_preconditions(&pre_exprs);
         }
@@ -3464,6 +3476,7 @@ impl FcuElabExecutor {
         if !dec_exprs.is_empty() {
             elab.body.set_decreases(&dec_exprs);
         }
+        Ok(())
     }
 
     /// Verify a concrete specialized `BodyIr` and return its published `FnSummaryId`.
