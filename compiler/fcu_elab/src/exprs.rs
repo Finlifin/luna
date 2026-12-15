@@ -19000,6 +19000,49 @@ fn try_eval_runtime_comptime_call(
     }
 }
 
+/// Specialized clause terms use physical hole indices across the entire
+/// function, including holes inside type arguments. A named quote can be
+/// a later slot or alias a carried slot. Its position in the source argument
+/// list is not its index in that substitution.
+fn runtime_env_for_type_inputs(
+    elab: &UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    inputs: &[OwnedExprId],
+    expected: Option<TypeRef>,
+) -> fcu::RuntimeEnvId {
+    let explicit = local_runtime_atoms(elab, file, inputs);
+    let physical: SmallVec<[RuntimeAtom; 4]> = elab
+        .locals
+        .slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.flags.contains(LocalSlotFlags::ENV_PARAM))
+        .filter_map(|(i, _)| elab.locals.extra(LocalIdx(i as u32))?.runtime_atom)
+        .filter(|atom| {
+            matches!(
+                atom.as_entry(),
+                semantic_pool::RuntimeAtomKind::Local { .. }
+            )
+        })
+        .collect();
+    if !explicit.is_empty() {
+        if explicit.iter().all(|atom| physical.contains(atom)) {
+            return elab.intern_runtime_env(&physical);
+        }
+        return elab.intern_runtime_env(&explicit);
+    }
+    if let Some(exp) = expected
+        && !exp.env.is_empty()
+    {
+        return exp.env;
+    }
+    if physical.is_empty() {
+        fcu::RuntimeEnvId::EMPTY
+    } else {
+        elab.intern_runtime_env(&physical)
+    }
+}
+
 fn extract_type_expr_runtime_env(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -19013,32 +19056,9 @@ fn extract_type_expr_runtime_env(
     }
     let mut ce_hir = SmallVec::<[OwnedExprId; 4]>::new();
     collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir, 0);
-    let atoms = local_runtime_atoms(elab, file, &ce_hir);
-    if !atoms.is_empty() {
-        return elab.intern_runtime_env(&atoms);
-    }
-    if let Some(exp) = expected
-        && !exp.env.is_empty()
-    {
-        return exp.env;
-    }
-    let mut env_atoms = SmallVec::<[RuntimeAtom; 4]>::new();
-    for li in 0..elab.locals.slots.len() {
-        let loc = LocalIdx(li as u32);
-        if elab.locals.slots[li]
-            .flags
-            .contains(LocalSlotFlags::ENV_PARAM)
-            && let Some(atom) = elab.locals.extra(loc).and_then(|ex| ex.runtime_atom)
-            && matches!(
-                atom.as_entry(),
-                semantic_pool::RuntimeAtomKind::Local { .. }
-            )
-        {
-            env_atoms.push(atom);
-        }
-    }
-    if !env_atoms.is_empty() {
-        return elab.intern_runtime_env(&env_atoms);
+    let env = runtime_env_for_type_inputs(elab, file, &ce_hir, expected);
+    if !env.is_empty() {
+        return env;
     }
     let self_sym = elab.intern_sym("self");
     elab.locals
@@ -28668,30 +28688,7 @@ fn eval_type_expr_to_type_ref(
     let env = if term_contains_hole(elab.pool(), core, 0) {
         let mut ce_hir = SmallVec::<[OwnedExprId; 4]>::new();
         collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir, 0);
-        let mut atoms = local_runtime_atoms(elab, file, &ce_hir);
-        if atoms.is_empty() {
-            for li in 0..elab.locals.slots.len() {
-                let loc = LocalIdx(li as u32);
-                if elab.locals.slots[li]
-                    .flags
-                    .contains(LocalSlotFlags::ENV_PARAM)
-                {
-                    if let Some(atom) = elab.locals.extra(loc).and_then(|ex| ex.runtime_atom) {
-                        if matches!(
-                            atom.as_entry(),
-                            semantic_pool::RuntimeAtomKind::Local { .. }
-                        ) {
-                            atoms.push(atom);
-                        }
-                    }
-                }
-            }
-        }
-        if atoms.is_empty() {
-            fcu::RuntimeEnvId::EMPTY
-        } else {
-            elab.intern_runtime_env(&atoms)
-        }
+        runtime_env_for_type_inputs(elab, file, &ce_hir, None)
     } else {
         fcu::RuntimeEnvId::EMPTY
     };

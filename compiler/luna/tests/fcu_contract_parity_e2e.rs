@@ -4717,6 +4717,47 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn runtime_env_rejects_swapped_constructor_quotes() {
+    let src = r#"
+struct Pair where quote left: lift *u32, quote right: lift *u32 {
+    tag: u32,
+}
+
+fn make() -> Pair<left, right>
+where quote left: lift *u32, quote right: lift *u32
+{
+    Pair<right, left> { tag: 7u32 }
+}
+
+pub fn main() -> i32 {
+    let a = 1u32;
+    let b = 2u32;
+    let pair = make<a.ref, b.ref>();
+    pair.tag.as(i32)
+}
+"#;
+    let case = TempCase::new("runtime_env_swap");
+    let entry = case.write("main.fl", src);
+    let err = build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &case.root.join("prog_bin"),
+        FcuBuildOptions {
+            jobs: 2,
+            ..FcuBuildOptions::default()
+        },
+    )
+    .err()
+    .expect("specialization must preserve the order of quote identities");
+    let message = err.to_string();
+    assert!(
+        message.contains("type mismatch") && message.contains("Pair"),
+        "{message}"
+    );
+}
+
+#[test]
 fn runtime_env_checks_ordinary_and_receiver_identities() {
     let program = |body: &str| {
         format!(
