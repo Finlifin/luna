@@ -205,6 +205,116 @@ fn optional_nesting_depth(pool: &semantic_pool::SemanticPool, mut term: TermId) 
 /// to `dst` via outer wrapper conversions (`?`, `!E`) without hiding an unsound inner mismatch
 /// (such as mutable pointer covariance `*T -> *?T`, incompatible function signatures,
 /// `unsafe fn -> fn`, or unimplemented trait objects).
+/// Returns `true` iff single error element `src_err` is provably covered by at least one
+/// element in `dst_errs` (exact structural equality, same-subject associated-type/field-type
+/// projection, gradual `ANY_TYPE`, or PTC-proven type equality such as `requires A == B`).
+///
+/// Unconstrained symbolic parameters (`Rigid`, `Bound`, `AssociatedType`, `FieldType`,
+/// `ComptimeCall`) are NEVER treated as universal wildcards (Issue 0176): `![AErr] T <: ![E] T`,
+/// `![A] T <: ![B] T`, and `![E] T <: ![BErr] T` are all rejected unless PTC proves equality.
+fn error_elem_in_row(elab: &UnitElab<'_, '_, '_>, src_err: TermId, dst_errs: &[TermId]) -> bool {
+    if src_err == TermId::ANY_TYPE {
+        return true;
+    }
+    let same_assoc_proj = |a: TermId, b: TermId| -> bool {
+        match (elab.pool().view(a), elab.pool().view(b)) {
+            (
+                TermData::AssociatedType {
+                    member,
+                    subject: sa,
+                    ..
+                },
+                TermData::FieldType {
+                    subject: sb,
+                    field: fb,
+                },
+            )
+            | (
+                TermData::FieldType {
+                    subject: sb,
+                    field: fb,
+                },
+                TermData::AssociatedType {
+                    member,
+                    subject: sa,
+                    ..
+                },
+            ) => {
+                sa == sb
+                    && matches!(
+                        elab.pool().view(fb),
+                        TermData::ValSymbol(sym)
+                            if elab.pt.fcu.decls.meta(member).is_some_and(|m| m.name == sym)
+                    )
+            }
+            _ => false,
+        }
+    };
+    if dst_errs
+        .iter()
+        .any(|&de| de == TermId::ANY_TYPE || de == src_err || same_assoc_proj(src_err, de))
+    {
+        return true;
+    }
+    let mut world = FcuPtcWorld::new(elab.pt.fcu);
+    for &de in dst_errs {
+        if elab.ptc.prove_type_eq(
+            &mut world,
+            TypeRef::from_closed(src_err),
+            TypeRef::from_closed(de),
+            PtcBudget::default(),
+        ) == QueryOutcome::Valid
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff every error element in `src_errs` is provably covered by `dst_errs`.
+fn error_row_is_covered(
+    elab: &UnitElab<'_, '_, '_>,
+    src_errs: &[TermId],
+    dst_errs: &[TermId],
+) -> bool {
+    src_errs
+        .iter()
+        .all(|&se| error_elem_in_row(elab, se, dst_errs))
+}
+
+/// Collect all error elements from an enclosing return type `enc_ret_core` across nested
+/// `ErrorResult` layers. Returns `(ret_errors, has_deferred_or_any)` where `has_deferred_or_any`
+/// is `true` ONLY for gradual `TermId::ANY_TYPE` or a parametric `TermData::DeferredErrorResult`
+/// (e.g. `!DecideAllocErr(allocator) T`), NEVER for unconstrained `Rigid`/`Bound`/`AssociatedType`.
+fn collect_enclosing_ret_error_row(
+    pool: &semantic_pool::SemanticPool,
+    enc_ret_core: TermId,
+) -> (SmallVec<[TermId; 4]>, bool) {
+    let mut ret_errors: SmallVec<[TermId; 4]> = SmallVec::new();
+    let mut cur = enc_ret_core;
+    for _ in 0..8 {
+        if cur == TermId::ANY_TYPE {
+            return (ret_errors, true);
+        }
+        match pool.view(cur) {
+            TermData::DeferredErrorResult { .. } => {
+                return (ret_errors, true);
+            }
+            TermData::ErrorResult { errors, result } => {
+                for e in errors {
+                    if e == TermId::ANY_TYPE {
+                        return (ret_errors, true);
+                    }
+                    ret_errors.push(e);
+                }
+                cur = result;
+            }
+            _ => break,
+        }
+    }
+    (ret_errors, false)
+}
+
 fn can_coerce_payload(
     elab: &mut UnitElab<'_, '_, '_>,
     src: TypeRef,
@@ -315,19 +425,12 @@ fn can_coerce_payload_probe(
                         errors: src_errs,
                         result: src_res,
                     } => {
-                        let is_sym = |e: TermId| {
-                            e == TermId::ANY_TYPE
-                                || matches!(
-                                    elab.pool().view(e),
-                                    TermData::Rigid { .. }
-                                        | TermData::Bound { .. }
-                                        | TermData::AssociatedType { .. }
-                                        | TermData::FieldType { .. }
-                                        | TermData::ComptimeCall { .. }
-                                )
-                        };
-                        let all_covered = errors.iter().any(|&e| is_sym(e))
-                            || src_errs.iter().all(|se| errors.contains(se) || is_sym(*se));
+                        let dst_has_deferred = matches!(
+                            elab.pool().view(result),
+                            TermData::DeferredErrorResult { .. }
+                        );
+                        let all_covered =
+                            dst_has_deferred || error_row_is_covered(elab, &src_errs, &errors);
                         let eff_res = match elab.pool().view(result) {
                             TermData::DeferredErrorResult { result: inner, .. } => inner,
                             _ => result,
@@ -619,22 +722,12 @@ pub(crate) fn coerce_to_expected_wrapper(
                     errors: src_errs,
                     result: src_res,
                 } => {
-                    let is_symbolic_err = |pool: &semantic_pool::SemanticPool, e: TermId| -> bool {
-                        e == TermId::ANY_TYPE
-                            || matches!(
-                                pool.view(e),
-                                TermData::Rigid { .. }
-                                    | TermData::Bound { .. }
-                                    | TermData::AssociatedType { .. }
-                                    | TermData::FieldType { .. }
-                                    | TermData::ComptimeCall { .. }
-                            )
-                    };
-                    let dst_has_symbolic = errors.iter().any(|e| is_symbolic_err(elab.pool(), *e));
-                    let all_covered = dst_has_symbolic
-                        || src_errs
-                            .iter()
-                            .all(|se| errors.contains(se) || is_symbolic_err(elab.pool(), *se));
+                    let dst_has_deferred = matches!(
+                        elab.pool().view(result),
+                        TermData::DeferredErrorResult { .. }
+                    );
+                    let all_covered =
+                        dst_has_deferred || error_row_is_covered(elab, &src_errs, &errors);
                     let eff_res = match elab.pool().view(result) {
                         TermData::DeferredErrorResult { result: inner, .. } => inner,
                         _ => result,
@@ -2745,22 +2838,15 @@ fn elaborate_expr_guarded(
             let err_ty = if let Some(exp_raw) = expected {
                 let exp = unwrap_computation(elab.pool(), exp_raw);
                 match elab.pool().view(exp.core) {
-                    TermData::ErrorResult { errors, .. } => {
+                    TermData::ErrorResult { errors, result } => {
                         let errs_vec: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                        let exp_has_deferred = matches!(
+                            elab.pool().view(result),
+                            TermData::DeferredErrorResult { .. }
+                        );
                         if !errs_vec.is_empty()
-                            && v_ty.core != TermId::ANY_TYPE
-                            && !matches!(
-                                elab.pool().view(v_ty.core),
-                                TermData::Bound { .. } | TermData::Rigid { .. }
-                            )
-                            && !errs_vec.iter().any(|&et| {
-                                et == v_ty.core
-                                    || et == TermId::ANY_TYPE
-                                    || matches!(
-                                        elab.pool().view(et),
-                                        TermData::Bound { .. } | TermData::Rigid { .. }
-                                    )
-                            })
+                            && !exp_has_deferred
+                            && !error_elem_in_row(elab, v_ty.core, &errs_vec)
                         {
                             let err_str = elab.format_type_ref(v_ty);
                             let exp_str = elab.format_type_ref(exp);
@@ -2775,9 +2861,16 @@ fn elaborate_expr_guarded(
                         }
                         exp
                     }
-                    TermData::DeferredErrorResult { .. }
-                    | TermData::Bound { .. }
-                    | TermData::Rigid { .. } => exp,
+                    TermData::DeferredErrorResult { .. } => exp,
+                    TermData::Bound { .. } | TermData::Rigid { .. } => {
+                        TypeRef::from_closed(elab.pool().intern_term(
+                            elab.tid(),
+                            &TermKey::ErrorResult {
+                                errors: &[v_ty.core],
+                                result: TermId::NEVER,
+                            },
+                        ))
+                    }
                     _ if exp.core == TermId::ANY_TYPE => exp,
                     _ => {
                         let exp_str = elab.format_type_ref(exp);
@@ -2842,49 +2935,13 @@ fn elaborate_expr_guarded(
                         .expected_return_ty
                         .map(|e| unwrap_computation(elab.pool(), e))
                         .unwrap_or(v_ty);
-                    let is_sym_err = |pool: &semantic_pool::SemanticPool, e: TermId| -> bool {
-                        e == TermId::ANY_TYPE
-                            || matches!(
-                                pool.view(e),
-                                TermData::Rigid { .. }
-                                    | TermData::Bound { .. }
-                                    | TermData::NormalForm { .. }
-                                    | TermData::AssociatedType { .. }
-                                    | TermData::FieldType { .. }
-                                    | TermData::ComptimeCall { .. }
-                            )
-                    };
                     if let Some(raw_ret) = elab.expected_return_ty {
                         let enc_ret = unwrap_computation(elab.pool(), raw_ret);
-                        let mut ret_errors: SmallVec<[TermId; 4]> = SmallVec::new();
-                        let mut ret_has_sym = false;
-                        let mut cur = enc_ret.core;
-                        for _ in 0..8 {
-                            if is_sym_err(elab.pool(), cur) {
-                                ret_has_sym = true;
-                                break;
-                            }
-                            match elab.pool().view(cur) {
-                                TermData::DeferredErrorResult { .. } => {
-                                    ret_has_sym = true;
-                                    break;
-                                }
-                                TermData::ErrorResult { errors: re, result } => {
-                                    for e in re {
-                                        if is_sym_err(elab.pool(), e) {
-                                            ret_has_sym = true;
-                                        } else {
-                                            ret_errors.push(e);
-                                        }
-                                    }
-                                    cur = result;
-                                }
-                                _ => break,
-                            }
-                        }
-                        if !ret_has_sym {
+                        let (ret_errors, ret_has_deferred) =
+                            collect_enclosing_ret_error_row(elab.pool(), enc_ret.core);
+                        if !ret_has_deferred {
                             for &err_t in &all_errors {
-                                if !is_sym_err(elab.pool(), err_t) && !ret_errors.contains(&err_t) {
+                                if !error_elem_in_row(elab, err_t, &ret_errors) {
                                     let err_s = elab.format_type_ref(TypeRef::from_closed(err_t));
                                     let ret_s = elab.format_type_ref(enc_ret);
                                     let diag = elab.emit_error(
@@ -5182,7 +5239,14 @@ fn elaborate_if_expr(
             if !matches!(file.expr(el_id).kind, OwnedExprKind::If(..)) {
                 elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
             }
-            let else_res = elaborate_expr(exec, elab, file, el_id, expected.or(Some(then_ty)));
+            let else_expected = expected.or_else(|| {
+                if then_ty.core != TermId::NEVER && then_ty.core != TermId::ANY_TYPE {
+                    Some(then_ty)
+                } else {
+                    None
+                }
+            });
+            let else_res = elaborate_expr(exec, elab, file, el_id, else_expected);
             elab.modal = prev_else_modal;
             elab.in_symbolic_inline_fallback = prev_else_fb;
             match else_res {
@@ -5273,27 +5337,28 @@ fn elaborate_if_expr(
                         && !elab.undo.in_speculative_probe()
                         && join_ty.core != TermId::VOID
                         && join_ty.core != TermId::ANY_TYPE
-                        && cthen_ty.core != TermId::NEVER
-                        && celse_ty.core != TermId::NEVER
-                        && cthen_ty.core != TermId::ANY_TYPE
-                        && celse_ty.core != TermId::ANY_TYPE
-                        && (then_opt_mismatch
-                            || else_opt_mismatch
-                            || (!crate::sigs::term_contains_any_marker(
-                                elab.pool(),
-                                cthen_ty.core,
-                                0,
-                            ) && !crate::sigs::term_contains_any_marker(
-                                elab.pool(),
-                                celse_ty.core,
-                                0,
-                            )))
                     {
-                        if check_inline_against_expected || then_opt_mismatch || else_opt_mismatch {
+                        if cthen_ty.core != TermId::NEVER
+                            && cthen_ty.core != TermId::ANY_TYPE
+                            && (then_opt_mismatch
+                                || !crate::sigs::term_contains_any_marker(
+                                    elab.pool(),
+                                    cthen_ty.core,
+                                    0,
+                                ))
+                        {
                             unify_expected(elab, cthen_ty, join_ty, then_blk.span)?;
+                        }
+                        if celse_ty.core != TermId::NEVER
+                            && celse_ty.core != TermId::ANY_TYPE
+                            && (else_opt_mismatch
+                                || !crate::sigs::term_contains_any_marker(
+                                    elab.pool(),
+                                    celse_ty.core,
+                                    0,
+                                ))
+                        {
                             unify_expected(elab, celse_ty, join_ty, file.expr(el_id).span)?;
-                        } else {
-                            unify_expected(elab, celse_ty, cthen_ty, file.expr(el_id).span)?;
                         }
                     }
                     (cthen, celse, join_ty)
@@ -5713,10 +5778,36 @@ fn elaborate_when_expr(
                                     ety
                                 }
                             });
-                        let (ct, _) =
+                        let (ct, ct_ty) =
                             coerce_to_expected_wrapper(elab, b_e, b_ty, Some(join_ty), arm_range);
-                        let (ce, _) =
+                        let (ce, ce_ty) =
                             coerce_to_expected_wrapper(elab, ee, ety, Some(join_ty), arm_range);
+                        if !is_inline
+                            && !elab.undo.in_speculative_probe()
+                            && join_ty.core != TermId::VOID
+                            && join_ty.core != TermId::ANY_TYPE
+                        {
+                            if ct_ty.core != TermId::NEVER
+                                && ct_ty.core != TermId::ANY_TYPE
+                                && !crate::sigs::term_contains_any_marker(
+                                    elab.pool(),
+                                    ct_ty.core,
+                                    0,
+                                )
+                            {
+                                unify_expected(elab, ct_ty, join_ty, span)?;
+                            }
+                            if ce_ty.core != TermId::NEVER
+                                && ce_ty.core != TermId::ANY_TYPE
+                                && !crate::sigs::term_contains_any_marker(
+                                    elab.pool(),
+                                    ce_ty.core,
+                                    0,
+                                )
+                            {
+                                unify_expected(elab, ce_ty, join_ty, span)?;
+                            }
+                        }
                         (ct, ce, join_ty)
                     }
                     None => (b_e, ExprId::NONE, TypeRef::from_closed(TermId::VOID)),
@@ -8181,15 +8272,13 @@ fn elaborate_error_handle_expr(
         |elab: &mut UnitElab<'_, '_, '_>, target: &mut SmallVec<[MatchArmRef; 8]>| {
             if let Some(raw_ret) = elab.expected_return_ty {
                 let ret_ty = unwrap_computation(elab.pool(), raw_ret);
-                let ret_errors: SmallVec<[TermId; 4]> = match elab.pool().view(ret_ty.core) {
-                    TermData::ErrorResult { errors, .. } => errors.into_iter().collect(),
-                    _ => SmallVec::new(),
-                };
+                let (ret_errors, ret_has_deferred) =
+                    collect_enclosing_ret_error_row(elab.pool(), ret_ty.core);
                 let mut sorted_scrut_errors: SmallVec<[TermId; 4]> =
                     scrut_errors.iter().copied().collect();
                 sort_errors_canonical(elab.pt.fcu, &mut sorted_scrut_errors);
                 for err_t in sorted_scrut_errors {
-                    if ret_errors.contains(&err_t) {
+                    if ret_has_deferred || error_elem_in_row(elab, err_t, &ret_errors) {
                         let err_tr = TypeRef::from_closed(err_t);
                         let err_loc = elab.alloc_local(
                             err_tr,
@@ -8924,33 +9013,8 @@ fn validate_error_handle_arms(
         return Ok(());
     };
     let enc_ret = unwrap_computation(elab.pool(), raw_ret);
-    let mut ret_errors: SmallVec<[TermId; 4]> = SmallVec::new();
-    let mut ret_has_sym = false;
-    let mut cur = enc_ret.core;
-    loop {
-        if is_sym_err(elab.pool(), cur) {
-            ret_has_sym = true;
-            break;
-        }
-        match elab.pool().view(cur) {
-            TermData::DeferredErrorResult { .. } => {
-                ret_has_sym = true;
-                break;
-            }
-            TermData::ErrorResult { errors, result } => {
-                for e in errors {
-                    if is_sym_err(elab.pool(), e) {
-                        ret_has_sym = true;
-                    } else {
-                        ret_errors.push(e);
-                    }
-                }
-                cur = result;
-            }
-            _ => break,
-        }
-    }
-    if ret_has_sym {
+    let (ret_errors, ret_has_deferred) = collect_enclosing_ret_error_row(elab.pool(), enc_ret.core);
+    if ret_has_deferred {
         return Ok(());
     }
 
@@ -9045,7 +9109,7 @@ fn validate_error_handle_arms(
     }
 
     for &err_t in scrut_errors {
-        if is_sym_err(elab.pool(), err_t) || ret_errors.contains(&err_t) {
+        if error_elem_in_row(elab, err_t, &ret_errors) {
             continue;
         }
         let target_decl = match elab.pool().view(err_t) {
@@ -27732,7 +27796,7 @@ fn unify_expected_inner(
                         elab.pool().view(exp_res),
                         TermData::DeferredErrorResult { .. }
                     );
-                    if exp_has_deferred || fnd_errs.iter().all(|fe| exp_errs.contains(fe)) {
+                    if exp_has_deferred || error_row_is_covered(elab, &fnd_errs, &exp_errs) {
                         let eff_exp_res = match elab.pool().view(exp_res) {
                             TermData::DeferredErrorResult { result, .. } => result,
                             _ => exp_res,

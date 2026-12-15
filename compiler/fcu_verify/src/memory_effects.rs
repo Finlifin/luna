@@ -615,6 +615,11 @@ struct ViewDep {
     /// or reallocating the container's interior buffer never kills element-connected views' own
     /// backing allocations (Issue 0163).
     from_connect: bool,
+    /// `true` iff this dependency came from reading a pointer/view value stored inside a by-value
+    /// struct/tuple field (e.g. `pr.a` on `pr: Pair { a: *i32, b: *i32 }`), rather than taking a
+    /// direct sub-field address (`pt.x.ref` or `p.x` on `p: *Point`). Disjoint container fields
+    /// do NOT imply disjoint target pointees in `verify_separated` (Issue 0178).
+    loaded_ptr: bool,
 }
 
 type DepSet = SmallVec<[ViewDep; 4]>;
@@ -645,6 +650,7 @@ fn insert_dep(set: &mut DepSet, dep: ViewDep) {
         existing.layout_epoch = existing.layout_epoch.min(dep.layout_epoch);
         existing.indirect_deref |= dep.indirect_deref;
         existing.from_connect &= dep.from_connect;
+        existing.loaded_ptr |= dep.loaded_ptr;
         return;
     }
     set.push(dep);
@@ -853,6 +859,7 @@ impl TwoGraphState {
                             origin_expr: body.root,
                             indirect_deref: false,
                             from_connect: false,
+                            loaded_ptr: false,
                         },
                     );
                 }
@@ -871,6 +878,7 @@ impl TwoGraphState {
                         origin_expr: body.root,
                         indirect_deref: false,
                         from_connect: false,
+                        loaded_ptr: false,
                     },
                 );
             }
@@ -1670,6 +1678,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr,
                             indirect_deref: false,
                             from_connect: false,
+                            loaded_ptr: false,
                         },
                     );
                 }
@@ -1851,6 +1860,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             origin_expr: expr,
             indirect_deref: false,
             from_connect: false,
+            loaded_ptr: false,
         };
         for (set, suspended) in &mut self.effect_comp_dep_sets {
             if *suspended {
@@ -3374,6 +3384,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: expr,
                         indirect_deref: false,
                         from_connect: false,
+                        loaded_ptr: false,
                     },
                 );
                 deps
@@ -3418,6 +3429,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: expr,
                         indirect_deref: false,
                         from_connect: false,
+                        loaded_ptr: false,
                     },
                 );
                 deps
@@ -4060,6 +4072,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: expr,
                             indirect_deref: false,
                             from_connect: false,
+                            loaded_ptr: false,
                         },
                     );
                     self.record_comp_deps(&out);
@@ -4090,6 +4103,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
+                                loaded_ptr: false,
                             },
                         );
                         union_deps(&mut out, &inner_deps);
@@ -4117,6 +4131,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: expr,
                         indirect_deref: false,
                         from_connect: false,
+                        loaded_ptr: false,
                     },
                 );
                 out
@@ -4144,6 +4159,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: expr,
                         indirect_deref: false,
                         from_connect: false,
+                        loaded_ptr: false,
                     },
                 );
                 out
@@ -5407,6 +5423,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: expr,
                             indirect_deref: false,
                             from_connect: false,
+                            loaded_ptr: false,
                         },
                     );
                     return out;
@@ -5837,6 +5854,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         origin_expr: arm.body,
                                         indirect_deref: false,
                                         from_connect: false,
+                                        loaded_ptr: false,
                                     };
                                     if let Some(slot_deps) =
                                         arm_state.local_deps.get_mut(ploc.index())
@@ -6207,6 +6225,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
+                                loaded_ptr: false,
                             },
                         );
                     }
@@ -6224,6 +6243,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
+                                loaded_ptr: false,
                             },
                         );
                     }
@@ -6464,8 +6484,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 {
                     return DepSet::new();
                 }
+                let val_is_ptr = value.is_some()
+                    && value.index() < self.body.node_count()
+                    && type_is_pointer(self.pt.fcu, self.body.ty(value).core);
                 for d in &mut deps {
                     d.field = d.field.project(&Projection::Field(index));
+                    if !val_is_ptr {
+                        // Issue 0178: reading a pointer/view value out of a by-value struct/tuple
+                        // field (`pr.a` on `pr: Pair`) loads an indirect pointer value rather than
+                        // taking the address of field slot `index`.
+                        d.loaded_ptr = true;
+                    }
                 }
                 deps
             }
@@ -6541,6 +6570,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 origin_expr: expr,
                                 indirect_deref: false,
                                 from_connect: false,
+                                loaded_ptr: false,
                             };
                             if let Some(slot_deps) = closure_state.local_deps.get_mut(ploc.index())
                             {
@@ -6767,6 +6797,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: expr,
                             indirect_deref: false,
                             from_connect: false,
+                            loaded_ptr: false,
                         },
                     );
                     self.record_comp_deps(&deps);
@@ -8784,6 +8815,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: call_expr,
                             indirect_deref: false,
                             from_connect: false,
+                            loaded_ptr: false,
                         },
                     );
                 }
@@ -8803,6 +8835,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: call_expr,
                             indirect_deref: false,
                             from_connect: false,
+                            loaded_ptr: false,
                         },
                     );
                 }
@@ -8821,6 +8854,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: call_expr,
                             indirect_deref: false,
                             from_connect: false,
+                            loaded_ptr: false,
                         },
                     );
                 }
@@ -8865,6 +8899,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         origin_expr: call_expr,
                         indirect_deref: false,
                         from_connect: false,
+                        loaded_ptr: false,
                     },
                 );
             }
@@ -8893,18 +8928,74 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             )
         });
 
+        // Issue 0178: `requires separated(a, b)` is a positive must-prove obligation (relied upon
+        // for LLVM `noalias`). Empty provenance on either side CANNOT prove disjointness!
+        if left.is_empty() || right.is_empty() {
+            if self.try_mark_reported(diag_code::SEPARATED_UNPROVEN, expr, u32::MAX) {
+                let msg = if let Some((ref cname, ref ca, ref cb)) = callee_info {
+                    format!(
+                        "cannot prove memory separation for `{ca}` and `{cb}` in call to `{cname}`: view provenance is unknown and may alias"
+                    )
+                } else {
+                    "cannot prove memory separation `separated(...)`: view provenance is unknown and may alias"
+                        .to_string()
+                };
+                let mut notes = Vec::new();
+                if let Some((ref cname, ref ca, ref cb)) = callee_info {
+                    self.push_help(
+                        &mut notes,
+                        format!(
+                            "`{cname}` requires `separated({ca}, {cb})` (arguments must have provably disjoint origins)"
+                        ),
+                    );
+                }
+                self.emit_error_with_notes(expr, None, diag_code::SEPARATED_UNPROVEN, msg, notes);
+            }
+            return;
+        }
+
         for ld in left {
             for rd in right {
                 let l_orig = state.nodes.get(ld.node.0 as usize).map(|n| n.origin);
                 let r_orig = state.nodes.get(rd.node.0 as usize).map(|n| n.origin);
+                let both_direct =
+                    !ld.indirect_deref && !rd.indirect_deref && !ld.loaded_ptr && !rd.loaded_ptr;
                 match (l_orig, r_orig) {
-                    (Some(ResourceOrigin::Local(a)), Some(ResourceOrigin::Local(b))) if a != b => {
-                        // Distinct local stack slots are provably disjoint.
+                    (Some(ResourceOrigin::Local(a)), Some(ResourceOrigin::Local(b)))
+                        if a != b && both_direct =>
+                    {
+                        // Distinct local stack slots with direct addresses are provably disjoint.
+                    }
+                    (
+                        Some(ResourceOrigin::GlobalStatic(a)),
+                        Some(ResourceOrigin::GlobalStatic(b)),
+                    ) if a != b && both_direct => {
+                        // Distinct static globals with direct addresses are provably disjoint.
+                    }
+                    (
+                        Some(ResourceOrigin::Local(_)),
+                        Some(
+                            ResourceOrigin::Param(_)
+                            | ResourceOrigin::EnvParam(_)
+                            | ResourceOrigin::GlobalStatic(_),
+                        ),
+                    )
+                    | (
+                        Some(
+                            ResourceOrigin::Param(_)
+                            | ResourceOrigin::EnvParam(_)
+                            | ResourceOrigin::GlobalStatic(_),
+                        ),
+                        Some(ResourceOrigin::Local(_)),
+                    ) if both_direct => {
+                        // Direct stack-local storage is always disjoint from direct caller params,
+                        // quote env params, and static globals.
                     }
                     (Some(ResourceOrigin::Param(a)), Some(ResourceOrigin::Param(b))) => {
                         if a == b {
-                            // Same parameter: disjoint only if distinct non-whole fields!
-                            let distinct_fields = ld.field.disjoint(&rd.field);
+                            // Same parameter: disjoint ONLY for direct sub-field addresses on
+                            // distinct fields (`p.x` vs `p.y`), NEVER loaded pointer fields (`pr.a` vs `pr.b`)!
+                            let distinct_fields = both_direct && ld.field.disjoint(&rd.field);
                             if !distinct_fields {
                                 let key = ld.node.0.wrapping_mul(31) ^ rd.node.0;
                                 if !self.try_mark_reported(diag_code::SEPARATED_UNPROVEN, expr, key)
@@ -8961,7 +9052,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 );
                             }
                         } else if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
-                            if self.assumed_separated.contains(&pair) {
+                            if both_direct && self.assumed_separated.contains(&pair) {
                                 if !self.output.separated_pairs.contains(&pair) {
                                     self.output.separated_pairs.push(pair);
                                 }
@@ -9027,12 +9118,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                         }
                     }
-                    (Some(ResourceOrigin::Local(_)), Some(ResourceOrigin::Param(_)))
-                    | (Some(ResourceOrigin::Param(_)), Some(ResourceOrigin::Local(_))) => {
-                        // Stack-local storage is always disjoint from caller-passed parameter views.
-                    }
                     (Some(a), Some(b)) if a == b => {
-                        let distinct_fields = ld.field.disjoint(&rd.field);
+                        // Same root: disjoint ONLY for direct non-indirected sub-field addresses
+                        // (e.g. `pt.x.ref` vs `pt.y.ref`), NEVER loaded pointer fields!
+                        let distinct_fields = both_direct && ld.field.disjoint(&rd.field);
                         if !distinct_fields {
                             let key = ld.node.0.wrapping_mul(31) ^ rd.node.0;
                             if !self.try_mark_reported(diag_code::SEPARATED_UNPROVEN, expr, key) {
@@ -9086,7 +9175,67 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             );
                         }
                     }
-                    _ => {}
+                    // Issue 0178: strict default-deny! Any other origin pair (`Param` vs
+                    // `EnvParam`, `EnvParam` vs `EnvParam`, `GlobalStatic` vs `Param`,
+                    // `GlobalStatic` vs `EnvParam`, `RootRegion` vs anything, or any indirected
+                    // pointer load) is NOT proven disjoint and MUST be rejected with `E7307`.
+                    (l_o, r_o) => {
+                        let key = ld.node.0.wrapping_mul(31) ^ rd.node.0;
+                        if !self.try_mark_reported(diag_code::SEPARATED_UNPROVEN, expr, key) {
+                            continue;
+                        }
+                        let l_desc = l_o
+                            .map(|o| self.describe_resource(o))
+                            .unwrap_or_else(|| "unknown storage".to_string());
+                        let r_desc = r_o
+                            .map(|o| self.describe_resource(o))
+                            .unwrap_or_else(|| "unknown storage".to_string());
+                        let msg = if let Some((ref cname, ref ca, ref cb)) = callee_info {
+                            format!(
+                                "cannot prove memory separation for `{ca}` and `{cb}` in call to `{cname}`: views from {l_desc} and {r_desc} may alias"
+                            )
+                        } else {
+                            format!(
+                                "cannot prove memory separation `separated(...)`: views from {l_desc} and {r_desc} may alias"
+                            )
+                        };
+                        let mut notes = Vec::new();
+                        if let Some((ae, be)) = arg_pair {
+                            if let Some(sp) = self.valid_expr_span(ae)
+                                && sp != primary_span
+                            {
+                                self.push_note_span(
+                                    &mut notes,
+                                    sp,
+                                    format!("first view from {l_desc} passed here"),
+                                );
+                            }
+                            if let Some(sp) = self.valid_expr_span(be)
+                                && sp != primary_span
+                            {
+                                self.push_note_span(
+                                    &mut notes,
+                                    sp,
+                                    format!("second view from {r_desc} passed here"),
+                                );
+                            }
+                        }
+                        if let Some((ref cname, ref ca, ref cb)) = callee_info {
+                            self.push_help(
+                                &mut notes,
+                                format!(
+                                    "callee `{cname}` requires `separated({ca}, {cb})` (arguments must have provably disjoint origins)"
+                                ),
+                            );
+                        }
+                        self.emit_error_with_notes(
+                            expr,
+                            None,
+                            diag_code::SEPARATED_UNPROVEN,
+                            msg,
+                            notes,
+                        );
+                    }
                 }
             }
         }
@@ -9158,6 +9307,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             origin_expr: site,
                             indirect_deref: false,
                             from_connect: false,
+                            loaded_ptr: false,
                         };
                         insert_dep(&mut slot_layout_deps, layout_dep.clone());
                         if scrutinee_is_ptr {

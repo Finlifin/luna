@@ -1193,9 +1193,12 @@ fn fcu_verify_wire_codec_cleanup_plan_and_param_contracts_roundtrip() {
             .ptr_attrs
             .contains(PointerParamAttrs::DEREFERENCEABLE)
     );
-    // Param 1 inherits NOALIAS from `separated_pairs: [(0, 1)]` as well as READONLY | NONNULL.
+    // Issue 0177: `separated_pairs` is preserved on `unit.separated_params`, but pairwise
+    // separation must NOT unilaterally promote Param 1 to function-wide `NOALIAS` when
+    // `fcu_verify` did not certify `PointerParamAttrs::NOALIAS` on Param 1!
+    assert_eq!(unit.separated_params, vec![(0, 1)]);
     assert!(
-        unit.params[1]
+        !unit.params[1]
             .ptr_attrs
             .contains(PointerParamAttrs::NOALIAS)
     );

@@ -10,8 +10,8 @@
 //!   - `nosync` (`NO_SYNC`)
 //!   - `memory(none | argmem: read | argmem: readwrite | read | readwrite)` (`MemoryEffect`)
 //!   - `alwaysinline` / `noinline` / `cold` (`FunctionLinkAttrs`)
-//! - Parameter attributes attached directly from `IirUnit::params` & `IirUnit::separated_params`:
-//!   - `noalias` (proven `separated(param_i, param_j)` or `PointerParamAttrs::NOALIAS`)
+//! - Parameter attributes attached directly from `IirUnit::params`:
+//!   - `noalias` (exclusively when `PointerParamAttrs::NOALIAS` is certified by `fcu_verify`)
 //!   - `readonly`, `writeonly`, `nonnull`, `captures(none)`
 
 use std::fmt;
@@ -3847,11 +3847,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     TermData::Pointer(inner) => self.term_contains_volatile(inner, 0),
                     _ => self.term_contains_volatile(p.ty.core, 0),
                 };
-            let is_separated = unit
-                .separated_params
-                .iter()
-                .any(|&(a, b)| a == i as u16 || b == i as u16);
-            if is_separated || p.ptr_attrs.contains(PointerParamAttrs::NOALIAS) {
+            // Issue 0177: Emit function-wide LLVM `noalias` EXCLUSIVELY when `fcu_verify`
+            // certified `PointerParamAttrs::NOALIAS` (never from pairwise `separated_params`).
+            if !param_volatile && p.ptr_attrs.contains(PointerParamAttrs::NOALIAS) {
                 self.sink.add_param_attr(func, idx, LlvmParamAttr::NoAlias);
             }
             if !param_volatile && p.ptr_attrs.contains(PointerParamAttrs::READONLY) {

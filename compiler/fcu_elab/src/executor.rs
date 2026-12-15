@@ -1599,6 +1599,8 @@ impl FcuElabExecutor {
                     )
                 };
                 let impl_clauses = fcu_tyres::decode_clauses(elab.pool(), ihdr.clauses);
+                let mut impl_trait_args_for_assoc: smallvec::SmallVec<[TermId; 4]> =
+                    smallvec::SmallVec::new();
                 if ihdr.trait_decl != DeclId(u32::MAX) {
                     let impl_trait_args: smallvec::SmallVec<[TermId; 4]> = impl_clauses
                         .iter()
@@ -1619,6 +1621,7 @@ impl FcuElabExecutor {
                             _ => None,
                         })
                         .collect();
+                    impl_trait_args_for_assoc = impl_trait_args.clone();
                     let raw_targs: smallvec::SmallVec<[u32; 4]> =
                         impl_trait_args.iter().map(|t| t.0).collect();
                     let args_slice = if raw_targs.is_empty() {
@@ -1634,8 +1637,141 @@ impl FcuElabExecutor {
                         qphase,
                     ));
                 }
+                // Seed `elab.ptc` with the enclosing impl's own associated type definitions
+                // (`assoc Name: Type = Rhs` -> `Self.'Name == Rhs` and `Self.as(Trait).Name == Rhs`)
+                // so methods inside parametric impls can prove equalities like
+                // `Source.'Err == Target.as(TryFrom<Source>).Err` without symbolic wildcards.
+                let impl_assoc_decls =
+                    fcu_tyres::decode_decl_slice(elab.pool(), ihdr.assoc_recipes);
+                let trait_members: smallvec::SmallVec<[DeclId; 8]> = if ihdr.trait_decl
+                    != DeclId(u32::MAX)
+                    && let Ok(thdr) = elab.pt.ensure_trait_header(ihdr.trait_decl, self)
+                {
+                    fcu_tyres::decode_decl_slice(elab.pool(), thdr.members)
+                } else {
+                    smallvec::SmallVec::new()
+                };
+                for ad in impl_assoc_decls {
+                    let Some(ameta) = elab.pt.fcu.decls.meta(ad) else {
+                        continue;
+                    };
+                    if ameta.kind != fcu::DeclKind::AssocType {
+                        continue;
+                    }
+                    if let Ok(rec) = elab.pt.ensure_trait_assoc(ad, self).copied()
+                        && let Some(eq_raw) = rec.equation_term.get()
+                        && eq_raw != TermId::ANY_TYPE
+                    {
+                        let eq_rhs = if rigid_terms.is_empty() {
+                            eq_raw
+                        } else {
+                            semantic_pool::subst_term(
+                                elab.pool(),
+                                elab.tid(),
+                                eq_raw,
+                                0,
+                                &rigid_terms,
+                            )
+                        };
+                        let name_sym_term = elab
+                            .pool()
+                            .intern_term(elab.tid(), &TermKey::ValSymbol(ameta.name));
+                        let field_lhs = elab.pool().intern_term(
+                            elab.tid(),
+                            &TermKey::FieldType {
+                                subject: subj,
+                                field: name_sym_term,
+                            },
+                        );
+                        elab.ptc.assume(fcu_ptc::Formula::type_eq(
+                            TypeRef::from_closed(field_lhs),
+                            TypeRef::from_closed(eq_rhs),
+                        ));
+                        if let Some(&tm_decl) = trait_members.iter().find(|&&md| {
+                            elab.pt.fcu.decls.meta(md).is_some_and(|mm| {
+                                mm.kind == fcu::DeclKind::AssocType && mm.name == ameta.name
+                            })
+                        }) {
+                            let assoc_lhs = elab.pool().intern_term(
+                                elab.tid(),
+                                &TermKey::AssociatedType {
+                                    subject: subj,
+                                    interface: ihdr.trait_decl,
+                                    member: tm_decl,
+                                    args: &impl_trait_args_for_assoc,
+                                },
+                            );
+                            elab.ptc.assume(fcu_ptc::Formula::type_eq(
+                                TypeRef::from_closed(assoc_lhs),
+                                TypeRef::from_closed(eq_rhs),
+                            ));
+                        }
+                    }
+                }
                 for ic in impl_clauses {
                     match ic {
+                        fcu_tyres::ClauseItem::TypeEq {
+                            left: lhs,
+                            right: rhs,
+                        } => {
+                            let l = if rigid_terms.is_empty() {
+                                lhs
+                            } else {
+                                semantic_pool::subst_term(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    lhs,
+                                    0,
+                                    &rigid_terms,
+                                )
+                            };
+                            let r = if rigid_terms.is_empty() {
+                                rhs
+                            } else {
+                                semantic_pool::subst_term(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    rhs,
+                                    0,
+                                    &rigid_terms,
+                                )
+                            };
+                            elab.ptc.assume(fcu_ptc::Formula::type_eq(
+                                TypeRef::from_closed(l),
+                                TypeRef::from_closed(r),
+                            ));
+                        }
+                        fcu_tyres::ClauseItem::TypeNeq {
+                            left: lhs,
+                            right: rhs,
+                        } => {
+                            let l = if rigid_terms.is_empty() {
+                                lhs
+                            } else {
+                                semantic_pool::subst_term(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    lhs,
+                                    0,
+                                    &rigid_terms,
+                                )
+                            };
+                            let r = if rigid_terms.is_empty() {
+                                rhs
+                            } else {
+                                semantic_pool::subst_term(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    rhs,
+                                    0,
+                                    &rigid_terms,
+                                )
+                            };
+                            elab.ptc.assume(fcu_ptc::Formula::type_neq(
+                                TypeRef::from_closed(l),
+                                TypeRef::from_closed(r),
+                            ));
+                        }
                         fcu_tyres::ClauseItem::TraitBound {
                             subject: cs,
                             trait_id: ct,

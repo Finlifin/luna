@@ -652,22 +652,15 @@ impl<'a> UnitLowerer<'a> {
             {
                 continue;
             }
-            let (mut ptr_attrs, disposition) = param_contracts
+            let (ptr_attrs, disposition) = param_contracts
                 .params
                 .get(i)
                 .copied()
                 .unwrap_or((PointerParamAttrs::empty(), AffineParamDisposition::Copy));
-            // Promote any `separated(a, b)` participant to `NOALIAS` if pointer-typed.
-            let p_idx = self.unit.params.len() as u16;
-            if matches!(self.fcu.pool.view(loc.ty.core), TermData::Pointer(_))
-                && self
-                    .unit
-                    .separated_params
-                    .iter()
-                    .any(|&(a, b)| a == p_idx || b == p_idx)
-            {
-                ptr_attrs |= PointerParamAttrs::NOALIAS;
-            }
+            // Issue 0177: Do NOT promote pairwise `separated(a, b)` to function-wide `NOALIAS`;
+            // `fcu_verify::finalize_param_contracts` already certifies `PointerParamAttrs::NOALIAS`
+            // strictly when a parameter is proven disjoint from EVERY other alias-capable parameter,
+            // `quote` env_param, aggregate, global, and dynamic/effect call.
             self.unit.params.push(IirParam {
                 local: LocalIdx(i as u32),
                 name: loc.name,

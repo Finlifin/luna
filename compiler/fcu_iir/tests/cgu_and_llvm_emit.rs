@@ -533,13 +533,16 @@ fn direct_llvm_emitter_attaches_certified_summary_attrs_and_emits_instructions()
     );
     let body = b.finish(root);
 
-    // Encode certified `separated(0, 1)` + pointer attributes + elided check + cleanup site!
+    // Encode certified `NOALIAS` on param 0 only, plus `separated(0, 1)` + pointer attributes.
+    // Issue 0177: pairwise `separated_pairs` alone must NEVER promote a parameter to global
+    // LLVM `noalias`; only explicit `fcu_verify`-certified `PointerParamAttrs::NOALIAS` may.
     let param_words = encode_param_contracts(&ParamContractsSummary {
         params: vec![
             (
                 PointerParamAttrs::WRITEONLY
                     | PointerParamAttrs::NONNULL
-                    | PointerParamAttrs::NO_CAPTURE,
+                    | PointerParamAttrs::NO_CAPTURE
+                    | PointerParamAttrs::NOALIAS,
                 AffineParamDisposition::BorrowMut,
             ),
             (
@@ -601,9 +604,10 @@ fn direct_llvm_emitter_attaches_certified_summary_attrs_and_emits_instructions()
     );
     assert!(rec.fn_attrs.contains(&LlvmFnAttr::AlwaysInline));
 
-    // Verify `noalias` derived from `separated(0, 1)` + pointer attrs on BOTH parameters!
+    // Verify `noalias` is emitted ONLY from explicit `PointerParamAttrs::NOALIAS` (param 0),
+    // and NOT synthesized from pairwise `separated(0, 1)` alone (param 1, issue 0177).
     assert!(rec.param_attrs.contains(&(0, LlvmParamAttr::NoAlias)));
-    assert!(rec.param_attrs.contains(&(1, LlvmParamAttr::NoAlias)));
+    assert!(!rec.param_attrs.contains(&(1, LlvmParamAttr::NoAlias)));
     assert!(rec.param_attrs.contains(&(0, LlvmParamAttr::WriteOnly)));
     assert!(rec.param_attrs.contains(&(1, LlvmParamAttr::ReadOnly)));
     assert!(rec.param_attrs.contains(&(0, LlvmParamAttr::NonNull)));
