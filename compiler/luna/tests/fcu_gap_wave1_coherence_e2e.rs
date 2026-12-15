@@ -1223,3 +1223,61 @@ pub fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn issue_0355_anonymous_impls_stay_in_their_defining_subtree() {
+    assert_check_rejects(
+        "named_foreign",
+        "impl:foreign i32 { fn extra(self) -> i32 { self } }",
+        &["orphan inherent impl"],
+    );
+    for (name, src) in [
+        (
+            "sibling",
+            "mod a { pub struct A {} } mod b { use @.a.A; impl A {} }",
+        ),
+        ("root_child", "struct A {} mod child { use @.A; impl A {} }"),
+        (
+            "sibling_trait",
+            "mod a { pub struct A {} } mod b { use @.a.A; impl Clone for A { fn clone(*self) -> A { A {} } } }",
+        ),
+        (
+            "blanket",
+            "trait Tag {} mod child { use @.Tag; impl Tag for T where T {} }",
+        ),
+        (
+            "derive",
+            "mod a { pub struct A {} } mod b { use @.a.A; derive Clone for A; }",
+        ),
+    ] {
+        assert_check_rejects(name, src, &["module subtree"]);
+    }
+}
+
+#[test]
+fn issue_0355_anonymous_impls_accept_either_nonroot_anchor() {
+    assert_check_ok(
+        "descendant",
+        r#"
+mod model {
+    pub struct Item {}
+    mod ops {
+        use @.model.Item;
+        impl Item { fn score(*self) -> i32 { 1 } }
+    }
+}
+mod protocol {
+    pub trait Score { fn score(*self) -> i32; }
+    mod ops {
+        use @.model.Item;
+        use @.protocol.Score;
+        impl Score for Item { fn score(*self) -> i32 { 2 } }
+    }
+}
+mod other {
+    use @.model.Item;
+    impl:alt Item { fn other(*self) -> i32 { 3 } }
+}
+"#,
+    );
+}

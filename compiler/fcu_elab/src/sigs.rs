@@ -6599,19 +6599,18 @@ pub fn elaborate_impl_header(
     // Enforce orphan rules, blanket inherent impl prohibition (`impl T where T`), closure-subject
     // prohibition, ordered local identity, and 6-package builtin impl exemption (`AGENTS.md` §3)
     // through the single authoritative `fcu_tyres::coherence` engine.
-    if named_impl.is_none()
-        && (subject != TermId::ANY_TYPE
-            || matches!(file.expr(self_ty_expr).kind, OwnedExprKind::TyAny))
-    {
+    let resolved_subject =
+        subject != TermId::ANY_TYPE || matches!(file.expr(self_ty_expr).kind, OwnedExprKind::TyAny);
+    if resolved_subject && (trait_ref_opt.is_none() || trait_decl != DeclId(u32::MAX)) {
         let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
         let ownership_res = if trait_ref_opt.is_none() {
             fcu_tyres::check_inherent_ownership(pt.fcu, decl, subject)
-        } else if trait_decl != DeclId(u32::MAX) {
-            fcu_tyres::check_impl_ownership(pt.fcu, decl, trait_decl, subject, &derive_trait_args)
         } else {
-            Ok(fcu_tyres::OwnershipResult::LocalTrait(trait_decl))
+            fcu_tyres::check_impl_ownership(pt.fcu, decl, trait_decl, subject, &derive_trait_args)
         };
-        if let Err(err) = ownership_res {
+        if let Err(err) =
+            ownership_res.and_then(|owner| owner.check_locality(pt.fcu, decl, trait_decl, subject))
+        {
             return Err(sig_error(
                 pt.fcu,
                 AnalUnit::impl_header(decl),
@@ -6620,7 +6619,10 @@ pub fn elaborate_impl_header(
                 format_ownership_error(pt.fcu, err, trait_decl, subject),
             ));
         }
+    }
 
+    if named_impl.is_none() && resolved_subject {
+        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
         // Enforce `Copy`/`Drop` and `Linear` vs `Copy`/`Clone`/`Drop` mutual exclusion.
         if let TermData::Nominal {
             decl: subj_decl, ..
