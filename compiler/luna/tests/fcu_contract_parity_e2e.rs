@@ -231,6 +231,10 @@ fn assert_rejects_two_package(tag: &str, base_lib: &str, app_main: &str, expecte
 
 /// Build `source` natively via `build_path_fcu`, execute the ELF binary, and assert exit code 0.
 fn build_and_run_ok(tag: &str, source: &str) -> Output {
+    build_and_run_at(tag, source, OptimizationLevel::O0)
+}
+
+fn build_and_run_at(tag: &str, source: &str, opt_level: OptimizationLevel) -> Output {
     let case = TempCase::new(tag);
     let entry = case.write("main.fl", source);
     let exe = case.root.join("prog_bin");
@@ -240,7 +244,7 @@ fn build_and_run_ok(tag: &str, source: &str) -> Output {
         shared_cache_dir(),
         &exe,
         FcuBuildOptions {
-            opt_level: OptimizationLevel::O0,
+            opt_level,
             lto_mode: LtoMode::None,
             jobs: 2,
             verify_modules: true,
@@ -5455,9 +5459,7 @@ fn main() -> i32 { 0i32 }
 
 #[test]
 fn runtime_env_mixes_carried_and_local_inputs() {
-    build_and_run_ok(
-        "mixed_quote_inputs",
-        r#"
+    let source = r#"
 struct Pair where quote left: lift *u32, quote right: lift *u32 {
     tag: u32,
 }
@@ -5486,6 +5488,7 @@ fn main() -> i32 {
     let y = 2u32;
     check<x.ref, y.ref>()
 }
-"#,
-    );
+"#;
+    build_and_run_ok("mixed_quote_inputs", source);
+    build_and_run_at("mixed_quote_inputs_o2", source, OptimizationLevel::O2);
 }
