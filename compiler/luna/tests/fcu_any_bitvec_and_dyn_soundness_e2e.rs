@@ -677,3 +677,23 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("signed_segments", src, opt), 42);
     }
 }
+
+#[test]
+fn bit_segment_coverage_respects_guards_and_negation() {
+    for pattern in ["not (0b10 (_: u2))", "0b((n if n > 0u4): u4)"] {
+        let src =
+            format!("pub fn f(bits: BitVec<4>) -> bool {{ bits match {{ {pattern} => true }} }}");
+        assert_check_rejects("segment_not_exhaustive", &src, &["E2301", "non-exhaustive"]);
+    }
+    assert_check_ok(
+        "segment_complement",
+        r#"
+pub fn f(bits: BitVec<8>) -> bool {
+    bits match {
+        not (0b01 (_: u4) 11) => false,
+        0b01 (_: u4) 11 => true,
+    }
+}
+"#,
+    );
+}

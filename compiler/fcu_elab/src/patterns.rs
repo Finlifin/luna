@@ -3056,9 +3056,13 @@ pub fn elaborate_pattern(
             } else {
                 Ok(ElabPattern::approx(
                     cur_pat,
-                    PaPattern::EnumVariant {
-                        tag: VariantTag::named(format!("bitvec:{}", pat_id.0)),
-                        payload: VariantPayloadPattern::Unit,
+                    // Guards and unsupported slice tests remain conditional.
+                    // The sequential matcher evaluates the actual BodyIR.
+                    PaPattern::Case {
+                        id: pat_id.0,
+                        is_predicate: true,
+                        payload_ty: None,
+                        payload: Box::new(PaPattern::Wild),
                     },
                 ))
             }
@@ -3594,6 +3598,61 @@ pub fn compile_match_plan(
     )
 }
 
+/// A segmented match is a conjunction. Its complement is the union of
+/// mismatches on individual segments, with all other bits unconstrained.
+/// Bindings are private to the negated pattern and are never exported.
+fn negate_bit_pattern(bits: &BitVecPattern, id: u32) -> Option<PaPattern> {
+    let total = bits.computed_width();
+    let mut remaining = total;
+    let mut choices = Vec::new();
+    for segment in &bits.segments {
+        let prefix = total - remaining;
+        let w = segment.width();
+        remaining -= w;
+        let mismatch = match segment {
+            BitSegmentPattern::Fixed { value, .. } if w != 0 => {
+                let literal = PaPattern::unsigned(value.to_u128()?);
+                BitSegmentPattern::typed_u(w as u8, negate_pa_pattern(&literal, id))
+            }
+            BitSegmentPattern::Fixed { .. } => continue,
+            BitSegmentPattern::Typed { ty, pattern, .. } => {
+                let mut inner = pattern.as_ref();
+                while let PaPattern::Bind { subpattern, .. } = inner {
+                    inner = subpattern;
+                }
+                if matches!(inner, PaPattern::Wild) {
+                    continue;
+                }
+                let neg = negate_pa_pattern(inner, id);
+                if matches!(neg, PaPattern::Case { .. }) {
+                    return None;
+                }
+                BitSegmentPattern::Typed {
+                    width: w,
+                    ty: ty.clone(),
+                    pattern: Box::new(neg),
+                }
+            }
+        };
+        let mut segments = Vec::with_capacity(3);
+        if prefix != 0 {
+            segments.push(BitSegmentPattern::typed_bitvec(prefix, PaPattern::Wild));
+        }
+        segments.push(mismatch);
+        if remaining != 0 {
+            segments.push(BitSegmentPattern::typed_bitvec(remaining, PaPattern::Wild));
+        }
+        choices.push(PaPattern::BitVec(BitVecPattern::with_width(
+            total, segments,
+        )));
+    }
+    match choices.len() {
+        0 => None,
+        1 => choices.pop(),
+        _ => Some(PaPattern::Or(choices)),
+    }
+}
+
 /// Compute a sound `PaPattern` for `not inner` (Issue 0119).
 ///
 /// For discrete finite/ordered primitives (`bool`, `int`, `char`, `?T`), returns the exact
@@ -3602,7 +3661,12 @@ pub fn compile_match_plan(
 /// bit (`0x8000_0000`) of the predicate ID so complementary `(P, not P)` arm pairs are
 /// recognized while `not P` alone stays non-exhaustive (NEVER returning `PaPattern::Wild`!).
 fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
-    use pattern_automata::{IntLit, RangeBound};
+    use pattern_automata::RangeBound;
+    if let PaPattern::BitVec(bits) = inner
+        && let Some(negated) = negate_bit_pattern(bits, pat_id_raw)
+    {
+        return negated;
+    }
     match inner {
         PaPattern::Bind { subpattern, .. } => negate_pa_pattern(subpattern, pat_id_raw),
         PaPattern::Bool(b) => PaPattern::Bool(!b),
@@ -3725,15 +3789,12 @@ fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),
         },
-        _ => {
-            let _ = IntLit::Signed(0);
-            PaPattern::Case {
-                id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
-                is_predicate: true,
-                payload_ty: None,
-                payload: Box::new(PaPattern::Wild),
-            }
-        }
+        _ => PaPattern::Case {
+            id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
+            is_predicate: true,
+            payload_ty: None,
+            payload: Box::new(PaPattern::Wild),
+        },
     }
 }
 
