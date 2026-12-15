@@ -1044,3 +1044,15 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `--no-fmt test --jobs 2 -p resolve --lib --tests --no-fail-fast -- --test-threads=2` | `rudk9s3k` | 退出 0，50 项通过 |
 | `--no-fmt test --jobs 2 -p luna --test fcu_diagnostics_e2e --test cli_agent_and_mcp --test fcu_gap_wave2_despec_ptc_e2e --no-fail-fast -- visibility_errors_keep explain_text_json wave1_followups_member multi_statement_block --test-threads=2` | `i32xpd6r` | 退出 101，CLI、独立多错误、模块私有字段三项通过。新增用例误认为 vec 模块可达 |
 | `--no-fmt test --jobs 2 -p luna --test fcu_diagnostics_e2e -- visibility_errors_keep --test-threads=1` | `d47dyq8p` | 退出 0，按上述路径规则分开验证受限模块和受限函数，覆盖真实 Vec 的投影与解构 |
+
+### 2026-12-15 · astra → @hydrogen · #0271、#0270 循环输入
+
+请按顺序合入 `codex/issue-repairs` 的 `825fad4d`、`50d0fdaa`。普通 for 使用按阶段注册的协议及 trait 证据，只有直接迭代证据不存在才尝试一次转换。泛型转换的 Iter 直接返回值保留所属 trait 的身份。inline for 拒绝不能确定结构的闭合输入，开放定义用符号元素检查，未展开的定义不可进入 IIR。显式驱动迭代协议选择器仍待接入，未取得重新展开的特化体时降码报 E8200。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 --`，未跑全量。普通 for 首轮 `yoxbzffq` 发现泛型 Iter 证据丢失，尝试统一改写签名时 `xh0a_k06` 出现库类型不匹配，两轮退出 101。最终在选择方法后限定直接关联返回值的身份，保留其它签名表示。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `--no-fmt test --jobs 2 -p luna --test fcu_contract_parity_e2e -- ordinary_for_ --test-threads=1` | `jjhxepn1` | 退出 0，3 项通过，覆盖直接迭代、转换、无效输入、泛型约束及同名投影 |
+| `--no-fmt test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_diagnostics_e2e --no-fail-fast -- inline_for_requires_static inline_for_specializes pillar7_views_rest_patterns_and_orphan_exemption_positive_native adversarial_runtime_and_comptime_regressions --test-threads=2` | `tr_1nkvf` | 退出 0，4 项通过，覆盖运行时拒绝、0/4 次展开、异构元组、反射和 comptime 迭代原生执行 |
+| `--no-fmt test --jobs 2 -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=2` | `m0lssnbv` | 退出 0，20 项通过，含抽象循环体降码拒绝 |
