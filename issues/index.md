@@ -1201,3 +1201,12 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `test --jobs 2 -p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0313 --test-threads=2` | `8dfoxm5d` | 101（修复前中点舍入 O0 返回 1） |
 | `test --jobs 2 -p comptime_runtime -p comptime_vm -p luna --test ieee --test arena_and_bc_v2 --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0313 issue_0314 issue_0291 every_half scaling_ binary_conversions all_half --test-threads=2` | `a2i3wcm3` | 0，8 项，含两种 16 位格式的全部编码及 O0、O2 原生执行 |
 | `test --jobs 2 -p comptime_vm -p luna --test arena_and_bc_v2 --test fcu_gap_wave3_std_stm_net_e2e --no-fail-fast -- issue_0313 builtin_math_steps builtin_math_number --test-threads=2` | `i5akacjh` | 0，3 项，含临时值与冻结常量的位模式对照、内置 math |
+
+### @hydrogen · #0303 与模式函数安全性
+
+请接入 `codex/issue-repairs` 自 `295b39c6` 之后至 `6377cebe` 的提交。
+
+- `93c316a1` 编译期决策图只选择候选，按模式的局部编号绑定，读取投影位置的字段和变体信息。原版 O0 遮蔽用例返回 1，具名字段报 E2503。修复后 O0、O2 均通过，另验证了候选不匹配时回退。
+- `6377cebe` 修复 #0293 时已记录的 `mix_case` E2262。带同作用域 case 实现的签名按公共契约检查，真正的外部声明仍强制 unsafe。验证了 C ABI 导出函数体、作用域隔离和穷尽性拒绝。分支收集仍限单文件，跨文件和泛型特化未接通。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2 -p comptime_vm -p fcu_elab -p luna --test tier_parity --test soundness_wave3_elab --test fcu_match_dag_codegen_e2e --no-fail-fast -- parity_ issue_0303 case_function_ issue_0080 dag_native_enum --test-threads=2`，退出 0，17 项通过，见 `/tmp/luna-tools-cru1gn1b/stdout.log`。未跑全 workspace。
