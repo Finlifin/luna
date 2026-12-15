@@ -203,6 +203,8 @@ pub struct CollectedVariantView {
 #[derive(Clone, Debug, Default)]
 pub struct MatchViewCollector {
     pub cur_steps: Vec<PaPlaceStep>,
+    /// Pointer layers explicitly read at each place for coverage analysis.
+    pub ref_inputs: rustc_hash::FxHashSet<(PaPlace, TermId)>,
     pub list_views: Vec<CollectedListView>,
     pub case_views: Vec<CollectedCaseView>,
     pub case_key_to_id: rustc_hash::FxHashMap<(PaPlace, CaseViewKey), u32>,
@@ -416,6 +418,143 @@ fn canonical_lit_expr_key(
     }
 }
 
+/// Alternatives share storage, but each must establish its own complete
+/// set of bindings before the guard or arm can observe any of them.
+#[derive(Default)]
+pub(crate) struct AlternativeBindings {
+    slots: BTreeMap<fcu::SymId, (body_ir::LocalIdx, bool)>,
+    seen: std::collections::BTreeSet<fcu::SymId>,
+}
+
+fn bind_output(
+    elab: &mut UnitElab<'_, '_, '_>,
+    sym: fcu::SymId,
+    hir: u32,
+    ty: TypeRef,
+    mutable: bool,
+    by_ref: bool,
+    span: SourceSpan,
+) -> ElabResult<body_ir::LocalIdx> {
+    if let Some(bindings) = &mut elab.or_pat_bindings {
+        if !bindings.seen.insert(sym) {
+            return Err(ElabError::Failed(elab.emit_error(
+                span,
+                Some(2202),
+                "duplicate binding in pattern alternative",
+            )));
+        }
+        if let Some(&(local, reference)) = bindings.slots.get(&sym) {
+            let slot = elab.locals.slots[local.index()];
+            if reference != by_ref || slot.flags.contains(LocalSlotFlags::IMMUTABLE) == mutable {
+                return Err(ElabError::Failed(elab.emit_error(
+                    span,
+                    Some(2202),
+                    "pattern alternatives must use the same binding mode",
+                )));
+            }
+            // Both directions matter: even a one-way subtype relation would
+            // otherwise make the accepted binding depend on alternative order.
+            crate::exprs::unify_binding_type(elab, ty, slot.ty, span)?;
+            crate::exprs::unify_binding_type(elab, slot.ty, ty, span)?;
+            elab.alias_hir_local(hir, local);
+            return Ok(local);
+        }
+    }
+    let flags = if mutable {
+        LocalSlotFlags::empty()
+    } else {
+        LocalSlotFlags::IMMUTABLE
+    };
+    let local = elab.alloc_local(ty, flags, hir, OptSymId::some(sym));
+    if let Some(bindings) = &mut elab.or_pat_bindings {
+        bindings.slots.insert(sym, (local, by_ref));
+    }
+    Ok(local)
+}
+
+pub(crate) fn elaborate_alternatives<'a, 'b, 'c>(
+    elab: &mut UnitElab<'a, 'b, 'c>,
+    alts: &[OwnedPatId],
+    span: SourceSpan,
+    mut elaborate: impl FnMut(&mut UnitElab<'a, 'b, 'c>, OwnedPatId) -> ElabResult<ElabPattern>,
+) -> ElabResult<ElabPattern> {
+    let nested = elab.or_pat_bindings.is_some();
+    let mut outer = std::mem::take(&mut elab.or_pat_bindings.get_or_insert_default().seen);
+    let mut expected = None;
+    let result = (|| {
+        let mut ids = SmallVec::<[PatId; 4]>::new();
+        let mut patterns = Vec::with_capacity(alts.len());
+        let mut exact = true;
+        for &alt in alts {
+            let part = elaborate(elab, alt)?;
+            let seen = std::mem::take(&mut elab.or_pat_bindings.as_mut().unwrap().seen);
+            if let Some(first) = &expected {
+                if first != &seen {
+                    return Err(ElabError::Failed(elab.emit_error(
+                        span,
+                        Some(2202),
+                        "all `or` alternatives must introduce the same bindings",
+                    )));
+                }
+            } else {
+                if !outer.is_disjoint(&seen) {
+                    return Err(ElabError::Failed(elab.emit_error(
+                        span,
+                        Some(2202),
+                        "duplicate binding in nested pattern alternative",
+                    )));
+                }
+                expected = Some(seen);
+            }
+            exact &= part.structural_exact;
+            ids.push(part.pat_id);
+            patterns.push(part.pa_pat);
+        }
+        Ok(ElabPattern {
+            pat_id: elab.body.pat_or(&ids, UnitElab::to_range(span)),
+            pa_pat: PaPattern::Or(patterns),
+            structural_exact: exact,
+        })
+    })();
+    if nested {
+        if let Some(names) = expected {
+            outer.extend(names);
+        }
+        elab.or_pat_bindings.as_mut().unwrap().seen = outer;
+    } else {
+        elab.or_pat_bindings = None;
+    }
+    result
+}
+
+pub(crate) fn ref_pattern_pointee(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee_ty: TypeRef,
+    span: SourceSpan,
+) -> ElabResult<TypeRef> {
+    let pointee = match elab.pool().view(scrutinee_ty.core) {
+        TermData::Pointer(inner) => TypeRef::new(inner, scrutinee_ty.env),
+        _ => {
+            let diag = elab.emit_error(
+                span,
+                Some(2226),
+                "`ref` pattern requires a pointer scrutinee",
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    };
+    if crate::exprs::missing_pointee_copy(exec, elab, pointee.core) {
+        let diag = elab.emit_error(
+            span,
+            Some(2227),
+            "`ref` pattern cannot move out of a pointer to a non-`Copy` type",
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok(pointee)
+}
+
 /// Elaborate a single pattern against `scrutinee_ty`, binding pattern variables in `elab.locals`.
 pub fn elaborate_pattern(
     exec: &FcuElabExecutor,
@@ -452,24 +591,7 @@ pub fn elaborate_pattern(
                 scrutinee_ty
             };
             let sym = elab.intern_sym(name);
-            let local = if let Some(existing) = elab
-                .or_pat_bindings
-                .as_ref()
-                .and_then(|m| m.get(&sym).copied())
-            {
-                elab.alias_hir_local(pat.local_id, existing);
-                existing
-            } else {
-                let mut flags = LocalSlotFlags::empty();
-                if !mutable {
-                    flags |= LocalSlotFlags::IMMUTABLE;
-                }
-                let loc = elab.alloc_local(bind_ty, flags, pat.local_id, OptSymId::some(sym));
-                if let Some(map) = elab.or_pat_bindings.as_mut() {
-                    map.insert(sym, loc);
-                }
-                loc
-            };
+            let local = bind_output(elab, sym, pat.local_id, bind_ty, mutable, *by_ref, pat.span)?;
             let body_pat = elab.body.pat_binding(local, inner.pat_id, span);
             Ok(ElabPattern {
                 pat_id: body_pat,
@@ -2579,20 +2701,13 @@ pub fn elaborate_pattern(
             })
         }
         OwnedPatternKind::Typed(inner_id, ty_expr) => {
-            let mut scope = crate::sigs::TypeEvalScope::new();
-            for &(sym, def_id, term, dom) in &elab.clause_scope {
-                let name = elab.pool().sym_str(sym).to_string();
-                let sort = elab.pool().sort(term);
-                scope.params.push((name, def_id, term, dom, sort));
-            }
-            let target_ty = crate::sigs::eval_type_expr(exec, elab.pt, file, *ty_expr, &scope)
-                .map(TypeRef::from_closed)
-                .unwrap_or(scrutinee_ty);
-            let mut el = elaborate_pattern(exec, elab, file, *inner_id, target_ty, mutable)?;
-            if target_ty.core != scrutinee_ty.core {
-                el.structural_exact = false;
-            }
-            Ok(el)
+            let scope = crate::exprs::current_type_scope(elab);
+            let annotated =
+                crate::exprs::eval_type_expr_to_type_ref(exec, elab, file, *ty_expr, &scope)?;
+            crate::exprs::unify_binding_type(elab, scrutinee_ty, annotated, pat.span)?;
+            // The annotation constrains the existing input. Preserve its
+            // runtime identities and representation in nested bindings.
+            elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, mutable)
         }
         OwnedPatternKind::HandlerBind(inner_id, cap_expr) => {
             verify_handler_bind_capabilities(
@@ -2620,7 +2735,9 @@ pub fn elaborate_pattern(
                 OptSymId::NONE,
             );
             elab.locals.push_scope();
+            let outer = elab.or_pat_bindings.take();
             let inner_res = elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, false);
+            elab.or_pat_bindings = outer;
             elab.locals.pop_scope();
             let inner = inner_res?;
             let bool_ty = TypeRef::from_closed(TermId::BOOL);
@@ -2657,32 +2774,37 @@ pub fn elaborate_pattern(
         OwnedPatternKind::BitVec { radix, segments } => {
             let total_w = match elab.pool().view(scrutinee_ty.core) {
                 TermData::Primitive(Primitive::BitVec(w)) => w,
-                TermData::Bound { .. } | TermData::Rigid { .. } | TermData::Hole { .. } => 0,
-                _ if scrutinee_ty.core == TermId::ANY_TYPE => 0,
+                TermData::Bound { .. }
+                | TermData::Rigid { .. }
+                | TermData::Hole { .. }
+                | TermData::DomainMarker(semantic_pool::DomainMarker::Any) => {
+                    return Ok(ElabPattern::approx(
+                        elab.body.pat_wild(span),
+                        PaPattern::EnumVariant {
+                            tag: VariantTag::named(format!("bitvec:{}", pat_id.0)),
+                            payload: VariantPayloadPattern::Unit,
+                        },
+                    ));
+                }
                 _ => {
-                    if !elab.undo.in_speculative_probe() {
-                        let got_s = elab.format_type_ref(scrutinee_ty);
-                        let diag = elab.emit_error(
-                            pat.span,
-                            Some(2202),
-                            format!(
-                                "BitVec pattern requires a `BitVec<N>` scrutinee, found `{got_s}`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
+                    if elab.undo.in_speculative_probe() {
+                        return Err(ElabError::TransitiveFail);
                     }
-                    0
+                    let got_s = elab.format_type_ref(scrutinee_ty);
+                    return Err(ElabError::Failed(elab.emit_error(
+                        pat.span,
+                        Some(2202),
+                        format!("BitVec pattern requires a `BitVec<N>` scrutinee, found `{got_s}`"),
+                    )));
                 }
             };
-            if total_w == 0 {
-                return Ok(ElabPattern::approx(
-                    elab.body.pat_wild(span),
-                    PaPattern::EnumVariant {
-                        tag: VariantTag::named(format!("bitvec:{}", pat_id.0)),
-                        payload: VariantPayloadPattern::Unit,
-                    },
-                ));
-            }
+            let width_error = |elab: &mut UnitElab<'_, '_, '_>| {
+                ElabError::Failed(elab.emit_error(
+                    pat.span,
+                    Some(2202),
+                    format!("bit pattern width must equal the input width of {total_w} bits"),
+                ))
+            };
             let bv_loc = elab.alloc_local(
                 scrutinee_ty,
                 LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
@@ -2698,26 +2820,20 @@ pub fn elaborate_pattern(
                 16 => 4,
                 _ => 1,
             };
-            let mut scope = crate::sigs::TypeEvalScope::new();
-            for &(sym, def_id, term, dom) in &elab.clause_scope {
-                let name = elab.pool().sym_str(sym).to_string();
-                let sort = elab.pool().sort(term);
-                scope.params.push((name, def_id, term, dom, sort));
-            }
+            let scope = crate::exprs::current_type_scope(elab);
             let mut pa_segments: Vec<BitSegmentPattern> = Vec::with_capacity(segments.len());
             let mut pa_exact = total_w <= 128;
             let mut pa_bit_sum: u32 = 0;
             for seg in segments {
                 match seg {
                     crate::hir_repr::OwnedBitSegment::Literal { spelling, .. } => {
-                        let stripped = spelling
-                            .strip_prefix("0b")
-                            .or_else(|| spelling.strip_prefix("0B"))
-                            .or_else(|| spelling.strip_prefix("0o"))
-                            .or_else(|| spelling.strip_prefix("0O"))
-                            .or_else(|| spelling.strip_prefix("0x"))
-                            .or_else(|| spelling.strip_prefix("0X"))
-                            .unwrap_or(spelling.as_str());
+                        // HIR already excludes the radix prefix. A second `0x`
+                        // can be a digit followed by a wildcard.
+                        let stripped = spelling.as_str();
+                        let digits = stripped.chars().filter(|&c| c != '_').count();
+                        if digits > (bit_pos / bits_per_digit) as usize {
+                            return Err(width_error(elab));
+                        }
                         // Flush contiguous non-wildcard digit runs MSB-to-LSB.
                         let mut run_bits: u32 = 0;
                         let mut run_val: u128 = 0;
@@ -2734,7 +2850,7 @@ pub fn elaborate_pattern(
                                 }
                                 let w = *run_bits;
                                 let end = *bit_pos;
-                                let start = end.saturating_sub(w);
+                                let start = end - w;
                                 *bit_pos = start;
                                 let slice_ty = TypeRef::from_closed(elab.pool().intern_term(
                                     elab.tid(),
@@ -2814,7 +2930,7 @@ pub fn elaborate_pattern(
                                     &mut pa_exact,
                                 );
                                 pa_wild_bits = pa_wild_bits.saturating_add(bits_per_digit);
-                                bit_pos = bit_pos.saturating_sub(bits_per_digit);
+                                bit_pos -= bits_per_digit;
                             } else if let Some(d) = ch.to_digit(*radix) {
                                 flush_pa_wild(&mut pa_wild_bits, &mut pa_segments, &mut pa_bit_sum);
                                 if run_bits + bits_per_digit > 128 {
@@ -2830,7 +2946,13 @@ pub fn elaborate_pattern(
                                 run_bits += bits_per_digit;
                                 pa_digits.push(ch);
                             } else {
-                                pa_exact = false;
+                                let message =
+                                    format!("invalid base-{radix} bit pattern digit `{ch}`");
+                                return Err(ElabError::Failed(elab.emit_error(
+                                    pat.span,
+                                    Some(2202),
+                                    message,
+                                )));
                             }
                         }
                         flush_run(
@@ -2852,51 +2974,54 @@ pub fn elaborate_pattern(
                         pat: sub_p,
                         ty: ty_e,
                     } => {
-                        let seg_ty_core =
-                            crate::sigs::eval_type_expr(exec, elab.pt, file, *ty_e, &scope)
-                                .unwrap_or(TermId::ANY_TYPE);
-                        let seg_w: u32 = match elab.pool().view(seg_ty_core) {
-                            TermData::Primitive(Primitive::BitVec(w)) => w,
-                            TermData::Primitive(Primitive::Bool) => 1,
-                            TermData::Primitive(Primitive::U8 | Primitive::I8) => 8,
-                            TermData::Primitive(
-                                Primitive::U16 | Primitive::I16 | Primitive::F16 | Primitive::Bf16,
-                            ) => 16,
-                            TermData::Primitive(
-                                Primitive::U32 | Primitive::I32 | Primitive::F32 | Primitive::Char,
-                            ) => 32,
-                            TermData::Primitive(
-                                Primitive::U64 | Primitive::I64 | Primitive::F64,
-                            ) => 64,
-                            TermData::Primitive(Primitive::U128 | Primitive::I128) => 128,
-                            TermData::Primitive(Primitive::SizedInt { width, .. }) => width.into(),
-                            _ => {
-                                pa_exact = false;
-                                bit_pos
-                            }
+                        let seg_ty = crate::exprs::eval_type_expr_to_type_ref(
+                            exec, elab, file, *ty_e, &scope,
+                        )?;
+                        let seg_ty_core = seg_ty.core;
+                        let Some(seg_w) =
+                            crate::nominals::bit_segment_width(elab.pt.fcu, seg_ty_core)
+                        else {
+                            let name = elab.format_type_ref(seg_ty);
+                            let message = format!(
+                                "cannot decode a bit segment as `{name}`: expected a fixed-width type accepting every bit pattern"
+                            );
+                            return Err(ElabError::Failed(elab.emit_error(
+                                file.expr(*ty_e).span,
+                                Some(2202),
+                                message,
+                            )));
                         };
                         let end = bit_pos;
-                        let start = end.saturating_sub(seg_w);
-                        bit_pos = start;
+                        bit_pos = end.checked_sub(seg_w).ok_or_else(|| width_error(elab))?;
                         let slice_ty_core = elab.pool().intern_term(
                             elab.tid(),
-                            &semantic_pool::TermKey::Primitive(Primitive::BitVec(seg_w.max(1))),
+                            &semantic_pool::TermKey::Primitive(Primitive::BitVec(seg_w)),
                         );
                         let slice_ty = TypeRef::from_closed(slice_ty_core);
-                        let bv_ref = elab.body.emit_local(bv_loc, scrutinee_ty, span);
-                        let slice_e = elab.body.emit_bit_slice(bv_ref, start, end, slice_ty, span);
-                        let seg_ty = TypeRef::from_closed(seg_ty_core);
-                        let val_e =
-                            if seg_ty_core != slice_ty_core && seg_ty_core != TermId::ANY_TYPE {
-                                elab.body.emit_unary_conv(
-                                    body_ir::UnaryConvOp::BitConvert,
-                                    slice_e,
-                                    seg_ty,
-                                    span,
-                                )
-                            } else {
-                                slice_e
-                            };
+                        let slice_e = if seg_w == 0 {
+                            let empty = elab.pool().intern_term(
+                                elab.tid(),
+                                &semantic_pool::TermKey::ValBitVec {
+                                    width: 0,
+                                    words: &[],
+                                },
+                            );
+                            elab.body.emit_lit_term(empty, slice_ty, span)
+                        } else {
+                            let bv_ref = elab.body.emit_local(bv_loc, scrutinee_ty, span);
+                            elab.body
+                                .emit_bit_slice(bv_ref, bit_pos, end, slice_ty, span)
+                        };
+                        let val_e = if seg_ty_core == slice_ty_core {
+                            slice_e
+                        } else {
+                            elab.body.emit_unary_conv(
+                                body_ir::UnaryConvOp::BitConvert,
+                                slice_e,
+                                seg_ty,
+                                span,
+                            )
+                        };
                         let sub_el = elaborate_pattern(exec, elab, file, *sub_p, seg_ty, mutable)?;
                         cur_pat = elab.body.pat_then(cur_pat, val_e, sub_el.pat_id, span);
                         let seg_desc = term_to_type_desc(exec, elab, seg_ty_core);
@@ -2908,7 +3033,7 @@ pub fn elaborate_pattern(
                             }
                             _ => false,
                         };
-                        if desc_valid && sub_el.structural_exact && seg_w > 0 {
+                        if desc_valid && sub_el.structural_exact {
                             pa_bit_sum = pa_bit_sum.saturating_add(seg_w);
                             pa_segments.push(BitSegmentPattern::Typed {
                                 width: seg_w,
@@ -2919,10 +3044,39 @@ pub fn elaborate_pattern(
                             pa_exact = false;
                         }
                     }
-                    crate::hir_repr::OwnedBitSegment::Computed(_) => {
-                        pa_exact = false;
+                    crate::hir_repr::OwnedBitSegment::Computed(expr) => {
+                        let value =
+                            crate::sigs::eval_type_expr(exec, elab.pt, file, *expr, &scope)?;
+                        let Some(fixed) = crate::nominals::computed_bit_segment(elab.pool(), value)
+                        else {
+                            let message = "computed bit segment requires a comptime BitVec value of known width";
+                            return Err(ElabError::Failed(elab.emit_error(
+                                file.expr(*expr).span,
+                                Some(2202),
+                                message,
+                            )));
+                        };
+                        let w = fixed.width();
+                        let end = bit_pos;
+                        bit_pos = end.checked_sub(w).ok_or_else(|| width_error(elab))?;
+                        if w == 0 {
+                            continue;
+                        }
+                        pa_segments.push(BitSegmentPattern::fixed(fixed));
+                        pa_bit_sum += w;
+                        let ty = TypeRef::from_closed(elab.pool().intern_term(
+                            elab.tid(),
+                            &semantic_pool::TermKey::Primitive(Primitive::BitVec(w)),
+                        ));
+                        let base = elab.body.emit_local(bv_loc, scrutinee_ty, span);
+                        let slice = elab.body.emit_bit_slice(base, bit_pos, end, ty, span);
+                        let lit = elab.body.pat_lit_term(value, span);
+                        cur_pat = elab.body.pat_then(cur_pat, slice, lit, span);
                     }
                 }
+            }
+            if bit_pos != 0 {
+                return Err(width_error(elab));
             }
             if pa_exact && pa_bit_sum == total_w {
                 Ok(ElabPattern::exact(
@@ -2932,47 +3086,20 @@ pub fn elaborate_pattern(
             } else {
                 Ok(ElabPattern::approx(
                     cur_pat,
-                    PaPattern::EnumVariant {
-                        tag: VariantTag::named(format!("bitvec:{}", pat_id.0)),
-                        payload: VariantPayloadPattern::Unit,
+                    // Guards and unsupported slice tests remain conditional.
+                    // The sequential matcher evaluates the actual BodyIR.
+                    PaPattern::Case {
+                        id: pat_id.0,
+                        is_predicate: true,
+                        payload_ty: None,
+                        payload: Box::new(PaPattern::Wild),
                     },
                 ))
             }
         }
-        OwnedPatternKind::Or(alts) => {
-            let is_outer_or = elab.or_pat_bindings.is_none();
-            if is_outer_or {
-                elab.or_pat_bindings = Some(BTreeMap::new());
-            }
-            let mut body_alts = SmallVec::<[PatId; 4]>::with_capacity(alts.len());
-            let mut pa_alts = Vec::with_capacity(alts.len());
-            let mut all_exact = true;
-            let mut err_out = None;
-            for &ap in alts {
-                match elaborate_pattern(exec, elab, file, ap, scrutinee_ty, mutable) {
-                    Ok(el) => {
-                        all_exact &= el.structural_exact;
-                        body_alts.push(el.pat_id);
-                        pa_alts.push(el.pa_pat);
-                    }
-                    Err(e) => {
-                        err_out = Some(e);
-                        break;
-                    }
-                }
-            }
-            if is_outer_or {
-                elab.or_pat_bindings = None;
-            }
-            if let Some(e) = err_out {
-                return Err(e);
-            }
-            Ok(ElabPattern {
-                pat_id: elab.body.pat_or(&body_alts, span),
-                pa_pat: PaPattern::Or(pa_alts),
-                structural_exact: all_exact,
-            })
-        }
+        OwnedPatternKind::Or(alts) => elaborate_alternatives(elab, alts, pat.span, |elab, alt| {
+            elaborate_pattern(exec, elab, file, alt, scrutinee_ty, mutable)
+        }),
         OwnedPatternKind::Guard(inner_id, guard_expr) => {
             let inner = elaborate_pattern(exec, elab, file, *inner_id, scrutinee_ty, mutable)?;
             let (g_expr, _) = elaborate_expr(
@@ -2988,28 +3115,25 @@ pub fn elaborate_pattern(
             ))
         }
         OwnedPatternKind::Ref(inner_id) => {
-            let pointee = match elab.pool().view(scrutinee_ty.core) {
-                TermData::Pointer(inner) => TypeRef::new(inner, scrutinee_ty.env),
-                _ => {
-                    let diag = elab.emit_error(
-                        pat.span,
-                        Some(2226),
-                        "`ref` pattern requires a pointer scrutinee",
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
-            };
-            if crate::exprs::is_type_provably_non_copy(exec, elab, pointee.core) {
-                let diag = elab.emit_error(
-                    pat.span,
-                    Some(2227),
-                    "`ref` pattern cannot move out of a pointer to a non-`Copy` type",
-                );
-                return Err(ElabError::Failed(diag));
+            let pointee = ref_pattern_pointee(exec, elab, scrutinee_ty, pat.span)?;
+            if let Some(coll) = elab.match_view_collector.as_mut() {
+                let place = coll.cur_place();
+                coll.ref_inputs.insert((place, scrutinee_ty.core));
             }
-            let mut el = elaborate_pattern(exec, elab, file, *inner_id, pointee, mutable)?;
-            el.structural_exact = false;
-            Ok(el)
+            // Observe the pointer once. Only the loaded value reaches the inner pattern.
+            let local = elab.alloc_local(
+                scrutinee_ty,
+                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                crate::locals::NO_HIR_LOCAL,
+                OptSymId::NONE,
+            );
+            let wild = elab.body.pat_wild(span);
+            let observe = elab.body.pat_observe(local, wild, span);
+            let ptr = elab.body.emit_local(local, scrutinee_ty, span);
+            let read = elab.body.emit_read_ptr(ptr, pointee, span);
+            let inner = elaborate_pattern(exec, elab, file, *inner_id, pointee, mutable)?;
+            let pat = elab.body.pat_then(observe, read, inner.pat_id, span);
+            Ok(ElabPattern::approx(pat, inner.pa_pat))
         }
         OwnedPatternKind::Async(_) => {
             let diag = elab.emit_error(pat.span, Some(2228), "async patterns are not supported");
@@ -3059,17 +3183,15 @@ pub fn elaborate_pattern(
                                 Some((_, dst, hl)) => (elab.intern_sym(dst), *hl),
                                 None => (src_sym, crate::locals::NO_HIR_LOCAL),
                             };
-                            let flags = if mutable {
-                                LocalSlotFlags::empty()
-                            } else {
-                                LocalSlotFlags::IMMUTABLE
-                            };
-                            let _ = elab.alloc_local(
-                                TypeRef::from_closed(out_ty),
-                                flags,
+                            bind_output(
+                                elab,
+                                bind_sym,
                                 hir_loc,
-                                OptSymId::some(bind_sym),
-                            );
+                                TypeRef::from_closed(out_ty),
+                                mutable,
+                                false,
+                                pat.span,
+                            )?;
                         }
                         return Ok(ElabPattern::approx(
                             elab.body.pat_wild(span),
@@ -3123,43 +3245,31 @@ pub fn elaborate_pattern(
                 {
                     crate::exprs::unify_expected(elab, scrutinee_ty, pfrag.subject_ty, pat.span)?;
                 }
-                match comptime_vm::splice_pattern_fragment(&mut elab.body, &pfrag, span) {
-                    Ok((spliced_pat, local_map)) => {
-                        let mut out_by_new: rustc_hash::FxHashMap<
-                            body_ir::LocalIdx,
-                            (fcu::SymId, TypeRef),
-                        > = rustc_hash::FxHashMap::default();
-                        for (out, &(_, new_loc)) in pfrag.outputs.iter().zip(local_map.iter()) {
-                            out_by_new.insert(new_loc, (out.name, out.ty));
-                        }
+                let mut destinations = SmallVec::<[body_ir::LocalIdx; 4]>::new();
+                for out in &pfrag.outputs {
+                    let src = elab.pool().sym_str(out.name).to_string();
+                    let (sym, hir) = match outputs.iter().find(|(name, _, _)| name == &src) {
+                        Some((_, dst, hir)) => (elab.intern_sym(dst), *hir),
+                        None => (out.name, crate::locals::NO_HIR_LOCAL),
+                    };
+                    destinations.push(bind_output(
+                        elab, sym, hir, out.ty, mutable, false, pat.span,
+                    )?);
+                }
+                match comptime_vm::cmtt::splice_pattern_into_bindings(
+                    &mut elab.body,
+                    &pfrag,
+                    span,
+                    &destinations,
+                ) {
+                    Ok((spliced_pat, _)) => {
                         while elab.locals.slots.len() < elab.body.local_count() {
-                            let idx = body_ir::LocalIdx(elab.locals.slots.len() as u32);
-                            if let Some(&(src_sym, out_ty)) = out_by_new.get(&idx) {
-                                let src_name = elab.pool().sym_str(src_sym).to_string();
-                                let mapped = outputs.iter().find(|(s, _, _)| s == &src_name);
-                                let (bind_sym, hir_loc) = match mapped {
-                                    Some((_, dst, hl)) => (elab.intern_sym(dst), *hl),
-                                    None => (src_sym, crate::locals::NO_HIR_LOCAL),
-                                };
-                                let flags = if mutable {
-                                    LocalSlotFlags::empty()
-                                } else {
-                                    LocalSlotFlags::IMMUTABLE
-                                };
-                                elab.locals.push_slot(crate::locals::LocalSlot::new(
-                                    out_ty,
-                                    flags,
-                                    hir_loc,
-                                    OptSymId::some(bind_sym),
-                                ));
-                            } else {
-                                elab.locals.push_slot(crate::locals::LocalSlot::new(
-                                    TypeRef::from_closed(TermId::ANY_TYPE),
-                                    LocalSlotFlags::SYNTHETIC,
-                                    crate::locals::NO_HIR_LOCAL,
-                                    OptSymId::NONE,
-                                ));
-                            }
+                            elab.locals.push_slot(crate::locals::LocalSlot::new(
+                                TypeRef::from_closed(TermId::ANY_TYPE),
+                                LocalSlotFlags::SYNTHETIC,
+                                crate::locals::NO_HIR_LOCAL,
+                                OptSymId::NONE,
+                            ));
                         }
                         return Ok(ElabPattern::approx(
                             spliced_pat,
@@ -3183,17 +3293,15 @@ pub fn elaborate_pattern(
             }
             for (_, dst_name, hir_loc) in outputs {
                 let sym = elab.intern_sym(dst_name);
-                let flags = if mutable {
-                    LocalSlotFlags::empty()
-                } else {
-                    LocalSlotFlags::IMMUTABLE
-                };
-                let _ = elab.alloc_local(
-                    TypeRef::from_closed(TermId::ANY_TYPE),
-                    flags,
+                bind_output(
+                    elab,
+                    sym,
                     *hir_loc,
-                    OptSymId::some(sym),
-                );
+                    TypeRef::from_closed(TermId::ANY_TYPE),
+                    mutable,
+                    false,
+                    pat.span,
+                )?;
             }
             Ok(ElabPattern::approx(
                 elab.body.pat_wild(span),
@@ -3517,6 +3625,61 @@ pub fn compile_match_plan(
     )
 }
 
+/// A segmented match is a conjunction. Its complement is the union of
+/// mismatches on individual segments, with all other bits unconstrained.
+/// Bindings are private to the negated pattern and are never exported.
+fn negate_bit_pattern(bits: &BitVecPattern, id: u32) -> Option<PaPattern> {
+    let total = bits.computed_width();
+    let mut remaining = total;
+    let mut choices = Vec::new();
+    for segment in &bits.segments {
+        let prefix = total - remaining;
+        let w = segment.width();
+        remaining -= w;
+        let mismatch = match segment {
+            BitSegmentPattern::Fixed { value, .. } if w != 0 => {
+                let literal = PaPattern::unsigned(value.to_u128()?);
+                BitSegmentPattern::typed_u(w as u8, negate_pa_pattern(&literal, id))
+            }
+            BitSegmentPattern::Fixed { .. } => continue,
+            BitSegmentPattern::Typed { ty, pattern, .. } => {
+                let mut inner = pattern.as_ref();
+                while let PaPattern::Bind { subpattern, .. } = inner {
+                    inner = subpattern;
+                }
+                if matches!(inner, PaPattern::Wild) {
+                    continue;
+                }
+                let neg = negate_pa_pattern(inner, id);
+                if matches!(neg, PaPattern::Case { .. }) {
+                    return None;
+                }
+                BitSegmentPattern::Typed {
+                    width: w,
+                    ty: ty.clone(),
+                    pattern: Box::new(neg),
+                }
+            }
+        };
+        let mut segments = Vec::with_capacity(3);
+        if prefix != 0 {
+            segments.push(BitSegmentPattern::typed_bitvec(prefix, PaPattern::Wild));
+        }
+        segments.push(mismatch);
+        if remaining != 0 {
+            segments.push(BitSegmentPattern::typed_bitvec(remaining, PaPattern::Wild));
+        }
+        choices.push(PaPattern::BitVec(BitVecPattern::with_width(
+            total, segments,
+        )));
+    }
+    match choices.len() {
+        0 => None,
+        1 => choices.pop(),
+        _ => Some(PaPattern::Or(choices)),
+    }
+}
+
 /// Compute a sound `PaPattern` for `not inner` (Issue 0119).
 ///
 /// For discrete finite/ordered primitives (`bool`, `int`, `char`, `?T`), returns the exact
@@ -3525,7 +3688,12 @@ pub fn compile_match_plan(
 /// bit (`0x8000_0000`) of the predicate ID so complementary `(P, not P)` arm pairs are
 /// recognized while `not P` alone stays non-exhaustive (NEVER returning `PaPattern::Wild`!).
 fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
-    use pattern_automata::{IntLit, RangeBound};
+    use pattern_automata::RangeBound;
+    if let PaPattern::BitVec(bits) = inner
+        && let Some(negated) = negate_bit_pattern(bits, pat_id_raw)
+    {
+        return negated;
+    }
     match inner {
         PaPattern::Bind { subpattern, .. } => negate_pa_pattern(subpattern, pat_id_raw),
         PaPattern::Bool(b) => PaPattern::Bool(!b),
@@ -3648,15 +3816,12 @@ fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
             payload_ty: None,
             payload: Box::new(PaPattern::Wild),
         },
-        _ => {
-            let _ = IntLit::Signed(0);
-            PaPattern::Case {
-                id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
-                is_predicate: true,
-                payload_ty: None,
-                payload: Box::new(PaPattern::Wild),
-            }
-        }
+        _ => PaPattern::Case {
+            id: (pat_id_raw & 0x7FFF_FFFF) | 0x8000_0000,
+            is_predicate: true,
+            payload_ty: None,
+            payload: Box::new(PaPattern::Wild),
+        },
     }
 }
 
@@ -4114,6 +4279,11 @@ fn term_to_type_desc_inner(
         let cur_place = PaPlace {
             steps: cur_steps.clone(),
         };
+        if let TermData::Pointer(inner) = elab.pool().view(ty)
+            && coll.ref_inputs.contains(&(cur_place.clone(), ty))
+        {
+            return term_to_type_desc_inner(exec, elab, inner, collector, cur_steps, depth + 1);
+        }
         if !coll.tainted_places.contains(&cur_place) {
             if let Some(lv) = coll.list_views.iter().find(|lv| lv.place == cur_place) {
                 cur_steps.push(PaPlaceStep::ListElem(0));

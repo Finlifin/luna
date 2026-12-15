@@ -101,26 +101,28 @@ where
     -- SAFETY: Every element slot `0..OutT.arity()` is initialized exactly once via
     -- `builtin.mem.write` before `out.assume_init()`; all `str` slices borrow `input`.
     var out = unsafe { MaybeUninit<OutT>.uninit() };
-    let dst_ptr = unsafe { out.ref.as_mut_ptr() };
-    inline for i in 0usize..OutT.arity() {
-        const F: Type = OutT.ElementType(i);
-        let fp = dst_ptr.elem_ptr(i);
-        inline if F == str {
-            let s = slice_checked(input, starts[i].*, ends[i].*);
-            unsafe {
-                builtin.mem.write(fp, s);
-            }
-        } else {
-            let opt_s: ?str = if sets[i].* {
-                slice_checked(input, starts[i].*, ends[i].*)
+    do {
+        let dst_ptr = unsafe { out.ref.as_mut_ptr() };
+        inline for i in 0usize..OutT.arity() {
+            const F: Type = OutT.ElementType(i);
+            let fp = dst_ptr.elem_ptr(i);
+            inline if F == str {
+                let s = slice_checked(input, starts[i].*, ends[i].*);
+                unsafe {
+                    builtin.mem.write(fp, s);
+                }
             } else {
-                null
-            };
-            unsafe {
-                builtin.mem.write(fp, opt_s);
+                let opt_s: ?str = if sets[i].* {
+                    slice_checked(input, starts[i].*, ends[i].*)
+                } else {
+                    null
+                };
+                unsafe {
+                    builtin.mem.write(fp, opt_s);
+                }
             }
         }
-    }
+    };
     unsafe { out.assume_init() }
 }
 

@@ -1183,3 +1183,396 @@ fn nf_cleanup_preserves_native_writes() {
         assert_eq!(out.status.code(), Some(0), "{opt:?}");
     }
 }
+
+#[test]
+fn stored_pointer_drop_invalidates_variant_layout() {
+    let template = r#"
+enum Value { num(i32), flag(bool), }
+struct Guard { target: *Value, }
+impl Drop for Guard {
+    fn drop(*self) { self.target.*.* = Value.num(3i32); }
+}
+fn main() -> i32 {
+    var v = Value.num(2i32);
+    let old: *i32 = v match {
+        .num(n) => n.ref,
+        .flag(_) => return 0i32,
+    };
+    RETIRE
+    old.*
+}
+"#;
+    for (tag, retire) in [
+        ("scope", "do { let g = Guard { target: v.ref }; };"),
+        ("discard", "let _ = Guard { target: v.ref };"),
+        (
+            "overwrite",
+            "var g = Guard { target: v.ref }; g = Guard { target: v.ref };",
+        ),
+        (
+            "nested",
+            "do { let pair = (Guard { target: v.ref }, 1i32); };",
+        ),
+    ] {
+        assert_has_error_code(
+            &check_source(tag, &template.replace("RETIRE", retire)),
+            7303,
+            tag,
+        );
+    }
+    let scoped = template.replace("RETIRE", "do { let g = Guard { target: v.ref }; };");
+    let wrapped = scoped
+        .replace(
+            "struct Guard",
+            "struct Wrap { value: Value, }\nstruct Guard",
+        )
+        .replace("target: *Value", "target: *Wrap")
+        .replace(
+            "self.target.*.* = Value.num(3i32);",
+            "self.target.*.* = Wrap { value: Value.num(3i32) };",
+        )
+        .replace(
+            "var v = Value.num(2i32);",
+            "var v = Wrap { value: Value.num(2i32) };",
+        )
+        .replace("v match", "v.value match");
+    assert_has_error_code(
+        &check_source("wrapped", &wrapped),
+        7303,
+        "aggregate replacement",
+    );
+
+    let sibling = wrapped
+        .replace(
+            "struct Wrap { value: Value, }",
+            "struct Wrap { value: Value, count: i32, }",
+        )
+        .replace(
+            "value: Value.num(2i32) }",
+            "value: Value.num(2i32), count: 0i32 }",
+        )
+        .replace("target: *Wrap", "target: *i32")
+        .replace("target: v.ref", "target: v.count.ref")
+        .replace("Wrap { value: Value.num(3i32) }", "1i32");
+    let conditional = template
+        .replace("fn main() -> i32", "fn check(flag: bool) -> i32")
+        .replace("RETIRE", "if flag { let g = Guard { target: v.ref }; }");
+    let joined = format!("{conditional}\nfn main() -> i32 {{ check(false) }}");
+    assert_has_error_code(
+        &check_source("joined", &joined),
+        7303,
+        "one predecessor replaces the tag",
+    );
+    let fresh = scoped.replace(
+        "    old.*",
+        "    v match { .num(n) => n, .flag(_) => 0i32, }",
+    );
+    for (tag, src) in [
+        ("fresh", fresh),
+        ("disjoint_scalar", sibling),
+        (
+            "other_slot",
+            scoped
+                .replace("target: v.ref", "target: other.ref")
+                .replace("var v =", "var other = Value.flag(false); var v ="),
+        ),
+        (
+            "payload_only",
+            scoped
+                .replace("target: *Value", "target: *i32")
+                .replace("target: v.ref", "target: old")
+                .replace("Value.num(3i32)", "3i32"),
+        ),
+        (
+            "read_only",
+            scoped.replace(
+                "self.target.*.* = Value.num(3i32);",
+                "let _ = self.target.*;",
+            ),
+        ),
+    ] {
+        let report = check_source(tag, &src);
+        assert_eq!(report.error_count, 0, "{tag}: {:?}", report.diagnostics);
+    }
+}
+
+#[test]
+fn aggregate_writes_invalidate_only_overlapping_variant_views() {
+    let template = r#"
+enum Value { num(i32), flag(bool), }
+struct Inner { value: Value, }
+struct Wrap { inner: Inner, count: i32, }
+
+fn replace(w: *Wrap) {
+    w.* = Wrap { inner: Inner { value: Value.num(8i32) }, count: 1i32 };
+}
+fn replace_inner(p: *Inner) { p.* = Inner { value: Value.num(9i32) }; }
+fn set_count(p: *i32) { p.* = 4i32; }
+fn change_count(w: *Wrap) { w.count.* = 4i32; }
+fn inspect(w: *Wrap) -> i32 { w.count.* }
+fn indirect(f: fn(*Wrap), w: *Wrap) { f(w); }
+fn indirect_count(f: fn(*i32), p: *i32) { f(p); }
+trait Change { fn change(*self, w: *Wrap); fn count(*self, n: *i32); }
+struct Editor {}
+impl Change for Editor {
+    fn change(*self, w: *Wrap) { replace(w); }
+    fn count(*self, n: *i32) { set_count(n); }
+}
+fn dispatch_count(c: dyn Change, w: *Wrap) { c.count(w.count); }
+fn dispatch(c: dyn Change, w: *Wrap) { c.change(w); }
+
+fn main() -> i32 {
+    var w = Wrap { inner: Inner { value: Value.num(2i32) }, count: 0i32 };
+    let old: *i32 = w.inner.value.ref match {
+        .num(n) => n,
+        .flag(_) => return 0i32,
+    };
+    ACTION
+    old.*
+}
+"#;
+    for (tag, action) in [
+        ("whole", "replace(w.ref);"),
+        ("parent", "replace_inner(w.inner.ref);"),
+        ("indirect", "indirect(replace, w.ref);"),
+        ("dyn", "let e = Editor {}; dispatch(e.dyn(Change), w.ref);"),
+        ("local", "w.inner = Inner { value: Value.num(5i32) };"),
+        (
+            "pointer",
+            "let p = w.inner.ref; p.* = Inner { value: Value.num(5i32) };",
+        ),
+    ] {
+        let report = check_source(tag, &template.replace("ACTION", action));
+        assert_has_error_code(&report, 7303, tag);
+    }
+    for (tag, action) in [
+        ("read", "let n = inspect(w.ref);"),
+        ("formal_field", "change_count(w.ref);"),
+        ("actual_field", "set_count(w.count.ref);"),
+        ("indirect_field", "indirect_count(set_count, w.count.ref);"),
+        (
+            "dyn_field",
+            "let e = Editor {}; dispatch_count(e.dyn(Change), w.ref);",
+        ),
+        ("local_field", "w.count = 3i32;"),
+    ] {
+        let report = check_source(tag, &template.replace("ACTION", action));
+        assert_eq!(report.error_count, 0, "{tag}: {:?}", report.diagnostics);
+    }
+}
+
+#[test]
+fn condvar_wait_while_callback_can_update_guarded_value() {
+    let source = r#"
+use std.sync.Mutex;
+use std.sync.Condvar;
+
+fn update(value: *i32) -> bool {
+    value.* = 42i32;
+    false
+}
+fn main() -> i32 {
+    var m = Mutex<i32>.new(1i32);
+    var cv = Condvar.new();
+    let guard = cv.wait_while(m.lock(), update);
+    guard.as_ptr().* - 42i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let result = build_and_run("condvar_callback_write", source, opt);
+        assert_eq!(result.status.code(), Some(0), "{opt:?}");
+    }
+}
+
+#[test]
+fn inline_slot_reborrow_preserves_existing_buffer_dependencies() {
+    let source = r#"
+use std.collections.Vec;
+struct Handle where T { slot: *T, }
+pub fn keep(p: *i32) -> &p Handle<i32> { Handle<i32> { slot: p } }
+fn main() -> i32 {
+    INPUT
+    h.slot.*
+}
+"#;
+    let plain = source.replace("INPUT", "var x = 1i32; let h = keep(x.ref); x = 2i32;");
+    let report = check_source("inline_slot", &plain);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    let buffered = source.replace(
+        "INPUT",
+        r#"
+    var v = Vec<i32>.new();
+    v.push(1i32);
+    let p? = v.get_ref(0usize) else { return 1i32; };
+    let h = keep(p);
+    v.push(2i32);
+    "#,
+    );
+    assert_has_error_code(&check_source("buffer_slot", &buffered), 7302, "buffer_slot");
+}
+
+#[test]
+fn issue_0329_old_is_scoped_to_entry_data_in_postconditions() {
+    let src = r#"
+verified fn body_assertion() -> i32 {
+    var x: i32 = 0;
+    x = 9;
+    asserts(x == x'old);
+    x
+}
+pub fn ordinary(x: i32) -> i32 { x'old }
+pub fn before(x: i32) -> i32
+where requires x == x'old
+{
+    x
+}
+pub fn bad_result(x: i32) -> result: i32
+where ensures result == result'old
+{
+    x
+}
+"#;
+    let report = check_source("old_scope", src);
+    let diagnostics = report.diagnostics.join("\n");
+    assert_eq!(report.error_count, 4, "{diagnostics}");
+    assert_eq!(
+        diagnostics
+            .lines()
+            .filter(|l| l.contains("Error:") && l.contains("'old"))
+            .count(),
+        4,
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn issue_0329_entry_values_are_distinct_from_exit_and_result() {
+    let src = r#"
+struct Flag { value: bool }
+impl Flag {
+    comptime fn flip(self) -> bool
+    where ensures self.value != self'old.value and self.value != self.value'old
+    {
+        self.value = not self.value;
+        self.value
+    }
+}
+
+verified fn same(x: i32) -> result: i32
+where ensures result == x'old
+{
+    x
+}
+
+^attrs.compilation.inline_never
+fn select(x: i32, early: bool) -> result: i32
+where ensures result >= x'old
+{
+    if early { return x; }
+    42i32
+}
+
+fn main() -> i32 {
+    const flipped = comptime {
+        var f = Flag { value: false };
+        f.flip()
+    };
+    return 1i32 while not flipped;
+    return 2i32 while select(8i32, true) != 8i32;
+    select(same(9i32), false)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("old_entry", src, opt);
+        assert_eq!(out.status.code(), Some(42), "{opt:?}: {out:?}");
+    }
+}
+
+#[test]
+fn issue_0329_snapshot_is_not_a_result_binding() {
+    let src = r#"
+verified fn wrong(x: i32) -> answer: i32
+where ensures answer == x'old
+{
+    42i32
+}
+trait Keep {
+    verified fn keep(*self, x: i32) -> answer: i32
+    where ensures answer == x'old;
+}
+struct Bad {}
+impl Keep for Bad {
+    verified fn keep(*self, x: i32) -> i32 { 42i32 }
+}
+"#;
+    let report = check_source("old_result", src);
+    let diagnostics = report.diagnostics.join("\n");
+    assert_eq!(diagnostics.matches("[E7504]").count(), 2, "{diagnostics}");
+}
+
+#[test]
+fn issue_0329_runtime_guard_reads_entry_value_without_named_return() {
+    let source = r#"
+^attrs.compilation.inline_never
+fn check_input(x: i32) -> i32
+where ensures x'old > 0i32
+{
+    42i32
+}
+fn main() -> i32 { check_input(0i32) }
+"#;
+    let ir = emit_llvm_ir("old_guard", source, OptimizationLevel::O0);
+    assert!(ir.contains("call void @llvm.trap("), "{ir}");
+    let output = build_and_run("old_guard", source, OptimizationLevel::O0);
+    assert!(output.status.code().is_none(), "{output:?}");
+}
+
+#[test]
+fn issue_0329_pointer_load_occurs_before_body_writes() {
+    let src = r#"
+struct State { value: i32 }
+^attrs.compilation.inline_never
+fn replace(p: *i32) -> result: i32
+where ensures result == p.*'old
+{
+    let previous = p.*;
+    p.* = 30i32;
+    return previous;
+}
+^attrs.compilation.inline_never
+fn bump(s: *State) -> i32
+where ensures s.value.* > s.value.*'old
+{
+    s.value.* = 12i32;
+    50i32
+}
+fn main() -> i32 {
+    var x = 7i32;
+    let was = replace(x.ref);
+    var state = State { value: 3i32 };
+    let n = bump(state.ref);
+    return 1i32 while x != 30i32 or state.value != 12i32;
+    was + n
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("old_pointer", src, opt);
+        assert_eq!(out.status.code(), Some(57), "{opt:?}: {out:?}");
+    }
+}
+
+#[test]
+fn issue_0329_entry_load_cannot_copy_a_linear_resource() {
+    let src = r#"
+struct Ticket { id: i32 }
+impl Linear for Ticket {}
+pub fn observe(p: *Ticket) -> i32
+where ensures p.*'old.id > 0i32
+{
+    1i32
+}
+"#;
+    let report = check_source("old_linear", src);
+    let diagnostics = report.diagnostics.join("\n");
+    assert!(diagnostics.contains("copyable entry load"), "{diagnostics}");
+}

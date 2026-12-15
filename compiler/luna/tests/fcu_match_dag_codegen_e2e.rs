@@ -1597,3 +1597,142 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0303_comptime_arm_bindings_are_lexical() {
+    let src = r#"
+pure comptime fn shadow(v: ?i32) -> i32 {
+    let x = 100i32;
+    let r = v match { x? => x + 1i32, null => 0i32 };
+    r + x
+}
+
+pure comptime fn PickType(v: ?Type) -> Type {
+    let x: Type = i32;
+    let _ = v match { x? => x, null => bool };
+    x
+}
+
+fn runtime(v: ?i32) -> i32 {
+    let x = 100i32;
+    let r = v match { x? => x + 1i32, null => 0i32 };
+    r + x
+}
+
+pure comptime fn guarded(v: ?i32) -> i32 {
+    let x = 100i32;
+    let n = v match {
+        x? if x < 0i32 => 1i32,
+        x? => x,
+        null => 0i32,
+    };
+    n + x
+}
+
+const GUARDED: i32 = guarded(7i32);
+const OUT: i32 = shadow(7i32);
+const SIZE: usize = Type.size_of(PickType(u64));
+
+fn main() -> i32 {
+    return 1i32 while OUT != 108i32 or OUT != runtime(7i32);
+    return 2i32 while SIZE != 4usize;
+    return 3i32 while GUARDED != 107i32;
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("ct_shadow", src, opt), 0, "{opt:?}");
+    }
+}
+
+#[test]
+fn issue_0303_comptime_named_fields_and_nested_variants() {
+    let src = r#"
+struct Point { x: i32, y: i32 }
+enum Shape { dot, rect { w: i32, h: i32 } }
+
+pure comptime fn point(p: Point) -> i32 {
+    let y = true;
+    let r = p match {
+        Point { x: 0, y } => y,
+        Point { x, y } => x + y,
+    };
+    if y { r } else { 0i32 }
+}
+
+pure comptime fn nested(v: ?Shape) -> i32 {
+    v match {
+        Shape.rect { w: 3, h }? => h,
+        Shape.rect { w, h }? => w + h,
+        _ => 0i32,
+    }
+}
+
+const A: i32 = point(Point { x: 10, y: 20 });
+const B: i32 = point(Point { x: 0, y: 7 });
+const C: i32 = nested(Shape.rect { w: 3, h: 9 });
+const D: i32 = nested(Shape.rect { w: 4, h: 9 });
+const E: i32 = nested(Shape.dot);
+
+fn main() -> i32 {
+    return 1i32 while A != 30i32 or B != 7i32;
+    return 2i32 while C != 9i32 or D != 13i32 or E != 0i32;
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("ct_fields", src, opt), 0, "{opt:?}");
+    }
+}
+
+#[test]
+fn case_function_abi_exports_include_dispatch_bodies() {
+    let src = r#"
+^attrs.abi(.c)
+pub fn exported_case(x: i32) -> i32;
+fn exported_case(case 0) -> i32 { 41i32 }
+fn exported_case(case ..0) -> i32 { 42i32 }
+fn exported_case(case 1..) -> i32 { 43i32 }
+
+fn main() -> i32 { 0i32 }
+"#;
+    let ir = emit_llvm_ir_o0("case_export", src);
+    let dispatch = extract_fn_ir(&ir, "exported_case");
+    for value in ["41", "42", "43"] {
+        assert!(
+            dispatch.contains(value),
+            "missing arm result {value} in {dispatch}"
+        );
+    }
+}
+
+#[test]
+fn issue_0320_known_match_exits_and_loop_returns() {
+    let src = r#"
+enum Signal { idle, ready(Tuple<bool, bool>) }
+struct Flag { on: bool }
+
+pub fn spin() -> bool {
+    while true {
+        Signal.ready((true, false)) match {
+            .ready((true, false)) => continue,
+            _ => break,
+        }
+    }
+}
+
+fn value() -> i32 {
+    while true {
+        Flag { on: true } match {
+            Flag { on: true } => return 42i32,
+            _ => break,
+        }
+    }
+}
+
+fn main() -> i32 { value() }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("loop_returns", src, opt), 42);
+    }
+}

@@ -646,3 +646,145 @@ fn good() -> i32 {
         true,
     );
 }
+
+#[test]
+fn case_function_safety_comes_from_the_head_and_checked_body() {
+    assert_accepted(
+        r#"
+pure fn select(v: bool) -> i32;
+fn select(case true) -> i32 { 1i32 }
+fn select(case false) -> i32 { 2i32 }
+fn call() -> i32 {
+    let f = select;
+    f(true)
+}
+"#,
+        false,
+    );
+    assert_rejected(
+        r#"
+unsafe fn select(v: bool) -> i32;
+fn select(case _) -> i32 { 1i32 }
+fn call() -> i32 { select(true) }
+"#,
+        Some(2262),
+        "cannot call `unsafe` function `select`",
+        false,
+    );
+    assert_rejected(
+        r#"
+fn external(v: bool) -> i32;
+mod nested {
+    fn external(v: bool) -> i32;
+    fn external(case _) -> i32 { 1i32 }
+}
+fn call() -> i32 { external(true) }
+"#,
+        Some(2262),
+        "cannot call `unsafe` function `external`",
+        false,
+    );
+    assert_rejected(
+        r#"
+fn external() -> i32;
+fn select(v: bool) -> i32;
+fn select(case _) -> i32 { external() }
+fn call() -> i32 { select(true) }
+"#,
+        Some(2262),
+        "cannot call `unsafe` function `external`",
+        false,
+    );
+    assert_rejected(
+        r#"
+fn select(v: bool) -> i32;
+fn select(case true) -> i32 { 1i32 }
+fn call() -> i32 { select(false) }
+"#,
+        Some(2301),
+        "non-exhaustive pattern function",
+        false,
+    );
+}
+
+#[test]
+fn issue_0320_normal_loop_exits_supply_only_void() {
+    for src in [
+        "fn f() -> i32 { while false {} }",
+        "fn f() -> i32 { while true { break; } }",
+        "fn f(b: bool) -> i32 { while b {} }",
+        "struct Ticket { id: i32 } fn f() -> Ticket { while false {} }",
+        "fn f() -> i32 { while true { true match { true if false => continue, _ => break } } }",
+        "fn f(b: bool) -> i32 { while true { true match { true if b => continue, _ => break } } }",
+        "effect tick(); fn f() -> i32 { while true { tick()# { tick() => break } } }",
+        "struct Flag { on: bool } fn f(b: bool) -> i32 { while true { Flag { on: b } match { Flag { on: true } => continue, _ => break } } }",
+        "fn f(b: bool) -> i32 { while true { if b { break; }; } }",
+        "fn f() -> i32 { while :outer true { while true { break outer; }; } }",
+        "fn f(b: bool) -> i32 { while true { b match { true => continue, false => break } } }",
+        "fn f() -> i32 { let x: i32 = if true { while false {} } else { 1i32 }; x }",
+    ] {
+        assert_rejected(src, Some(2202), "void", false);
+    }
+}
+
+#[test]
+fn issue_0320_loops_without_normal_exits_diverge() {
+    for src in [
+        "fn f() -> bool { while true {} }",
+        "struct Flag { on: bool } fn f() -> bool { while true { Flag { on: true } match { Flag { on: true } => return true, _ => break, } } }",
+        "fn f() -> bool { while true { return true; } }",
+        "fn f() -> bool { while true { continue; break; } }",
+        "fn f() -> bool { while :outer true { while true { continue outer; }; break; } }",
+        "fn f() -> bool { while true { true match { true if true => continue, _ => break } } }",
+        "fn f() -> bool { while true { while true { break; }; } }",
+        "fn f() -> bool { while true { if false { break; }; } }",
+        "fn f() -> bool { while not false and (false or true) {} }",
+        "fn f() -> bool { while true { true match { true => continue, false => break } } }",
+        "fn f() { while false {} }",
+    ] {
+        assert_accepted(src, false);
+    }
+}
+
+#[test]
+fn issue_0336_typed_patterns_constrain_the_input_without_converting_it() {
+    for src in [
+        "fn f(v: i32) -> bool { v match { (x: bool) => x } }",
+        "fn f(v: i32) -> ?i32 { v match { (x: ?i32) => x } }",
+        "fn f(v: i32) -> i32 { v match { (_: u32) => 1i32 } }",
+        "struct A { n: i32 } struct B { n: i32 } fn f(v: A) -> i32 { v match { (x: B) => x.n } }",
+    ] {
+        assert_rejected(src, Some(2202), "type mismatch", false);
+    }
+    for src in [
+        "fn f(v: i32) -> i32 { v match { (x: i32) => x } }",
+        "fn f(v: T) -> T where T { v match { (x: T) => x } }",
+        "fn f(v: ?i32) -> ?i32 { v match { (x: ?i32) => x } }",
+    ] {
+        assert_accepted(src, false);
+    }
+}
+
+#[test]
+fn issue_0337_alternatives_share_only_compatible_bindings() {
+    for src in [
+        "enum E { a(i32), b(bool) } fn f(v: E) -> i32 { v match { .a(x) or .b(x) => 1i32 } }",
+        "enum E { a(i32), b(?i32) } fn f(v: E) -> i32 { v match { .b(x) or .a(x) => 1i32 } }",
+    ] {
+        assert_rejected(src, Some(2202), "type mismatch", false);
+    }
+    for src in [
+        "enum E { a(i32), b } fn f(v: E) -> i32 { v match { .a(x) or .b => x } }",
+        "enum E { a, b(i32) } fn f(v: E) -> i32 { v match { .a or .b(x) => 0i32 } }",
+        "enum E { a(i32), b(i32) } fn f(v: E) -> i32 { v match { .a(x) or .b(y) => 0i32 } }",
+        "enum E { a(i32), b(i32), c(i32) } fn f(v: E) -> i32 { v match { .a(x) or .b(_) or .c(x) => x } }",
+    ] {
+        assert_rejected(src, Some(2202), "same bindings", false);
+    }
+    for src in [
+        "enum E { a(i32), b(i32) } fn f(v: E) -> i32 { v match { .a(x) or .b(x) => x } }",
+        "enum E { a(i32), b(i32), c(i32) } fn f(v: E) -> i32 { v match { .a(x) or .b(x) or .c(x) => x } }",
+    ] {
+        assert_accepted(src, false);
+    }
+}

@@ -982,8 +982,8 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                 },
                 DVal::Int {
                     bits: b,
-                    width: _wb,
-                    signed: _sb,
+                    width: wb,
+                    signed: sb,
                 },
             ) => {
                 let (w, s) = int_term_layout(self.fcu, inst_ty).unwrap_or((wa, sa));
@@ -1005,22 +1005,36 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                         width: w,
                         signed: s,
                     },
-                    IntegerOp::DivideTrunc | IntegerOp::WrappingDivideTrunc => {
-                        if ub == 0 {
+                    IntegerOp::DivideTrunc
+                    | IntegerOp::WrappingDivideTrunc
+                    | IntegerOp::RemainderTrunc => {
+                        use comptime_runtime::machine::{Error, MachineInteger};
+                        // Match scalar conversion of the RHS to the dividend width.
+                        let rhs = if sb && wb < wa {
+                            sext_u128(b, wb) as u128
+                        } else {
+                            b
+                        };
+                        let (Ok(lhs), Ok(rhs)) = (
+                            MachineInteger::from_bits(ua, wa as u16, sa),
+                            MachineInteger::from_bits(mask_bits_u128(rhs, wa), wa as u16, sa),
+                        ) else {
                             return DFlow::Bail;
-                        }
+                        };
+                        // A trapping iteration must stay in the original scalar loop.
+                        // Even for remainder, the quotient must fit the source width.
+                        let mut budget = comptime_runtime::Budget {
+                            steps: 1,
+                            max_limbs: 0,
+                        };
+                        let value = match lhs.div_rem_trunc(rhs, &mut budget) {
+                            Ok((_, rem)) if op == IntegerOp::RemainderTrunc => rem,
+                            Ok((quot, _)) => quot,
+                            Err(Error::Overflow) if op == IntegerOp::WrappingDivideTrunc => lhs,
+                            Err(_) => return DFlow::Bail,
+                        };
                         DVal::Int {
-                            bits: mask_bits_u128(ua / ub, w),
-                            width: w,
-                            signed: s,
-                        }
-                    }
-                    IntegerOp::RemainderTrunc => {
-                        if ub == 0 {
-                            return DFlow::Bail;
-                        }
-                        DVal::Int {
-                            bits: mask_bits_u128(ua % ub, w),
+                            bits: mask_bits_u128(value.bits(), w),
                             width: w,
                             signed: s,
                         }

@@ -5835,7 +5835,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
                 self.sink.position_at_end(exit_bb);
                 ctx.current_bb = exit_bb;
-                ctx.terminated = false;
+                ctx.terminated = unwrap_value_term(self.fcu, inst_ty_term) == TermId::NEVER;
+                if ctx.terminated {
+                    self.sink.build_unreachable();
+                }
                 Ok(self.sink.const_null(inst_ty))
             }
             IirInstView::Break(label) => {

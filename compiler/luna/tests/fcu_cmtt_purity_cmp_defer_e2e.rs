@@ -536,7 +536,7 @@ fn main() -> i32 {
 }
 
 #[test]
-fn cmtt_loop_chain_local_ptr_purity_and_rt_dep_self_optional_e2e() {
+fn cmtt_loop_chain_and_local_ptr_purity_e2e() {
     // 1. CMTT loop-chained single-hole DFA construction (`COMPTIME-23`).
     let cmtt_dfa = r#"
 struct Transition {
@@ -629,7 +629,11 @@ fn main() -> i32 { update_private() }
         r.diagnostics
     );
     assert_eq!(
-        build_and_run_exit_code("pure_local_multihop_o2", good_local_ptr, OptimizationLevel::O2),
+        build_and_run_exit_code(
+            "pure_local_multihop_o2",
+            good_local_ptr,
+            OptimizationLevel::O2
+        ),
         42
     );
 
@@ -642,9 +646,16 @@ pure fn mutate_param(out: *i32) -> void {
 fn main() -> i32 { 0i32 }
 "#;
     let r = check_source("pure_param_multihop_bad", bad_param_ptr);
-    assert_has_error_code(&r, 7501, "pure fn 2-hop param pointer write must fail E7501");
+    assert_has_error_code(
+        &r,
+        7501,
+        "pure fn 2-hop param pointer write must fail E7501",
+    );
+}
 
-    // 3. Runtime-dependent `Self { ... }` inside `-> ?Self` preserves `storage` env.
+#[test]
+fn runtime_dependent_optional_self_preserves_storage_environment() {
+    // Runtime-dependent `Self { ... }` inside `-> ?Self` preserves `storage` env.
     let rt_dep_self = r#"
 struct NodeStorage {
     values: Array<u32, 3>,

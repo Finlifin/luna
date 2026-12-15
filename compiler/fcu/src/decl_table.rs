@@ -449,6 +449,8 @@ bitflags! {
         /// Lexical impl or one of its members. Retain the declaration identity
         /// for checked calls without exporting a global candidate or name.
         const IS_LOCAL_IMPL              = 1 << 26;
+        /// Function signature implemented by case arms in its lexical scope.
+        const HAS_CASE_BODY              = 1 << 27;
     }
 }
 

@@ -788,3 +788,505 @@ pub fn main() -> i32 {
         42
     );
 }
+
+#[test]
+fn issue_0291_const_and_runtime_primitive_casts_agree() {
+    let src = r#"
+const LOW: u8 = 300u32.as(u8);
+const WIDE: u64 = (-1i8).as(u64);
+const SIGNED: i8 = 255u8.as(i8);
+const SINGLE: i32 = (42.9f32).as(i32);
+const DOUBLE: i32 = (-42.9f64).as(i32);
+const FLAG: i32 = true.as(i32);
+const SCALAR: u32 = 'A'.as(u32);
+const HIGH: i8 = (500.0f64).as(i8);
+
+fn compare(n: u32, s: i8, b: u8, x: f32, y: f64, flag: bool, ch: char, high: f64) -> i32 {
+    return 1i32 while LOW != 44u8 or LOW != n.as(u8);
+    return 2i32 while WIDE != 0xffffffffffffffffu64 or WIDE != s.as(u64);
+    return 3i32 while SIGNED != -1i8 or SIGNED != b.as(i8);
+    return 4i32 while SINGLE != 42i32 or SINGLE != x.as(i32);
+    return 5i32 while DOUBLE != -42i32 or DOUBLE != y.as(i32);
+    return 6i32 while FLAG != 1i32 or FLAG != flag.as(i32);
+    return 7i32 while SCALAR != 65u32 or SCALAR != ch.as(u32);
+    return 8i32 while HIGH != 127i8 or HIGH != high.as(i8);
+    0i32
+}
+
+fn main() -> i32 {
+    compare(300u32, -1i8, 255u8, 42.9f32, -42.9f64, true, 'A', 500.0f64)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("primitive_casts", src, opt), 0, "{opt:?}");
+    }
+}
+
+#[test]
+fn signed_comptime_div_rem_require_representable_quotient() {
+    for (ty, max) in [
+        ("i8", i8::MAX as i128),
+        ("i16", i16::MAX as i128),
+        ("i32", i32::MAX as i128),
+        ("i64", i64::MAX as i128),
+        ("i128", i128::MAX),
+        ("isize", isize::MAX as i128),
+    ] {
+        let src = format!(
+            "const BAD: {ty} = (-{max}{ty} - 1{ty}) % -1{ty};\nfn main() -> i32 {{ BAD.as(i32) }}"
+        );
+        assert_check_rejects(ty, &src, &["E2503", "integer overflow"]);
+    }
+    assert_check_rejects(
+        "narrow_div_overflow",
+        "const BAD: i8 = (-127i8 - 1i8) / -1i8; fn main() -> i32 { BAD.as(i32) }",
+        &["E2503", "integer overflow"],
+    );
+    let source = r#"
+const MINIMUM: i8 = -127i8 - 1i8;
+const NEAR: i8 = -127i8 % -1i8;
+const EDGE: i8 = MINIMUM % 3i8;
+const QUOT: i8 = MINIMUM / 3i8;
+const WRAPPED: i8 = MINIMUM /% -1i8;
+fn main() -> i32 {
+    if NEAR != 0i8 or EDGE != -2i8 or QUOT != -42i8 or WRAPPED != MINIMUM { return 1i32; }
+    0i32
+}
+"#;
+    assert_eq!(
+        build_and_run_opt("signed_div_rem_controls", source, OptimizationLevel::O0),
+        0
+    );
+}
+
+#[test]
+fn hot_pointer_arithmetic_checks_the_compilation_target() {
+    let dir = temp_case_dir("hot_pointer_arithmetic");
+    let path = dir.join("main.fl");
+    fs::write(
+        &path,
+        r#"
+pure comptime fn advance() -> usize {
+    var n = 4294967000usize;
+    var i = 0i64;
+    while i < 512i64 {
+        n = n + 1usize;
+        i = i + 1i64;
+    }
+    n
+}
+const END: usize = advance();
+fn main() -> i32 { END.as(i32) }
+"#,
+    )
+    .unwrap();
+    for (triple, overflow) in [
+        ("x86_64-unknown-linux-gnu", false),
+        ("wasm32-unknown-unknown", true),
+    ] {
+        let target = fcu::FcuTargetSpec::from_triple(triple);
+        let report = luna::fcu_driver::check_path_fcu_for_target(
+            &path,
+            &sysroot_dir(),
+            shared_cache_dir(),
+            2,
+            Some(&target),
+        )
+        .unwrap();
+        let diagnostics = report.diagnostics.join("\n");
+        if overflow {
+            assert!(
+                report.error_count > 0
+                    && diagnostics.contains("E2503")
+                    && diagnostics.contains("integer overflow"),
+                "{diagnostics}"
+            );
+        } else {
+            assert_eq!(report.error_count, 0, "{diagnostics}");
+        }
+    }
+}
+
+#[test]
+fn issue_0314_nested_float_equality_observes_nan_and_signed_zero() {
+    let src = r#"
+pure comptime fn optional_eq(x: f64) -> bool {
+    let value: ?f64 = x;
+    value == value
+}
+
+pure comptime fn tuple_eq(x: f32) -> bool {
+    let pair = (1i32, x);
+    pair == pair
+}
+
+pure comptime fn zero_eq(x: f64, y: f64) -> bool {
+    let a: ?f64 = x;
+    let b: ?f64 = y;
+    (a, 1i32) == (b, 1i32)
+}
+
+const OPT: bool = optional_eq(0.0f64 / 0.0f64);
+const TUP: bool = tuple_eq(0.0f32 / 0.0f32);
+const ZERO: bool = zero_eq(0.0f64, -0.0f64);
+
+fn check(x: f64) -> i32 {
+    let value: ?f64 = x;
+    return 1i32 while OPT;
+    return 2i32 while TUP;
+    return 3i32 while value == value;
+    return 4i32 while not ZERO;
+    0i32
+}
+
+fn main() -> i32 { check(0.0f64 / 0.0f64) }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("nested_float_eq", src, opt), 0, "{opt:?}");
+    }
+}
+
+#[test]
+fn issue_0313_machine_float_casts_round_once() {
+    let src = r#"
+const MID: f32 = (1.0f64 + 1.0f64 / 16777216.0f64).as(f32);
+const HIGH: f32 = ((0x47effffff0000000u64'bitvec).as(f64)).as(f32);
+const WIDE: f64 = 0.1f32.as(f64);
+const NEG_ZERO: f32 = (-0.0f64).as(f32);
+const INF: f64 = (1.0f32 / 0.0f32).as(f64);
+const NAN: f32 = (0.0f64 / 0.0f64).as(f32);
+
+^attrs.compilation.inline_never
+fn check(x: f64, high: f64, y: f32) -> i32 {
+    return 1i32 while MID != 1.0f32 or MID != x.as(f32);
+    return 2i32 while HIGH != high.as(f32);
+    return 3i32 while WIDE != y.as(f64);
+    return 4i32 while 1.0f32 / NEG_ZERO > 0.0f32;
+    return 5i32 while INF != 1.0f64 / 0.0f64;
+    return 6i32 while NAN == NAN;
+    0i32
+}
+
+fn main() -> i32 {
+    check(1.0f64 + 1.0f64 / 16777216.0f64, (0x47effffff0000000u64'bitvec).as(f64), 0.1f32)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("float_cast", src, opt), 0, "{opt:?}");
+    }
+}
+
+#[test]
+fn issue_0323_optional_propagation_requires_optional_types() {
+    let source = r#"
+pub fn pair(x: ?i32) -> Tuple<i32, bool> {
+    let n = x?;
+    (n, true)
+}
+pub fn scalar(n: i32) -> ?i32 { n? }
+pub fn generic(x: ?i32, fallback: T) -> T where T {
+    let _ = x?;
+    fallback
+}
+pub fn closure() {
+    let f = |n: ?i32| -> Tuple<i32, bool> {
+        let v = n?;
+        (v, true)
+    };
+}
+"#;
+    let (errors, diagnostics) = check_source("optional_types", source);
+    assert_eq!(errors, 4, "{diagnostics}");
+    assert_eq!(diagnostics.matches("[E2241]").count(), 4, "{diagnostics}");
+    assert_eq!(
+        diagnostics
+            .lines()
+            .filter(|line| line.starts_with("[E2241]") && line.contains("non-optional type"))
+            .count(),
+        3,
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("requires an optional operand"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn issue_0323_optional_propagation_preserves_payload_and_absence() {
+    let src = r#"
+fn constrained(n: T) -> T
+where T, requires T == ?i32
+{
+    let _ = n?;
+    n
+}
+
+fn carry(n: ?T) -> ?T where T {
+    let v = n?;
+    v
+}
+
+fn pair(n: ?i32) -> ?Tuple<i32, bool> {
+    let v = n?;
+    (v, true)
+}
+
+fn main() -> i32 {
+    let empty: ?i32 = null;
+    let some: ?i32 = 42i32;
+    return 1i32 while pair(carry(constrained(empty))) != null;
+    pair(carry(constrained(some))) match {
+        (v, true)? => v,
+        _ => 2i32,
+    }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("optional_payload", src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0331_read_modify_write_requires_initialized_storage() {
+    let src = r#"
+use std.collections.Slice;
+
+struct Bag { item: i32 }
+impl Bag {
+    fn index_mut(*self, i: usize) -> *i32 { self.item }
+}
+struct Holder { bag: Bag }
+
+pub fn compound(flag: bool) {
+    var count: i32 = undefined;
+    if flag { count = 0i32; }
+    count += 1i32;
+}
+pub fn pointer_index() {
+    var array: *Array<i32, 2> = undefined;
+    array[0usize] = 1i32;
+}
+pub fn receiver() {
+    var bag: Bag = undefined;
+    bag[0usize] = 1i32;
+}
+pub fn slice() {
+    var items: Slice<i32> = undefined;
+    items[0usize] = 1i32;
+}
+pub fn nested() {
+    var holder: Holder = undefined;
+    holder.bag[0usize] = 1i32;
+}
+pub fn bits() {
+    var bits: BitVec<8> = undefined;
+    bits[0..4] = 1;
+}
+pub fn projected() {
+    var ptr: *Bag = undefined;
+    ptr.item = 1i32;
+}
+"#;
+    let (errors, diagnostics) = check_source("assign_read", src);
+    let vars = ["count", "array", "bag", "items", "holder", "bits", "ptr"];
+    assert_eq!(errors, vars.len(), "{diagnostics}");
+    for name in vars {
+        assert!(
+            diagnostics.contains(&format!(
+                "[E2269] Error: use of uninitialized variable `{name}`"
+            )),
+            "{diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn issue_0331_whole_writes_initialize_before_later_updates() {
+    let src = r#"
+struct Bag { item: i32 }
+impl Bag {
+    fn index_mut(*self, i: usize) -> *i32 { self.item }
+}
+fn run(flag: bool) -> i32 {
+    var count: i32 = undefined;
+    if flag { count = 2i32; } else { count = 5i32; }
+    count += 1i32;
+    var bag: Bag = undefined;
+    bag = Bag { item: 0i32 };
+    bag[0usize] = count;
+    var arr: Array<i32, 2> = [1, 2];
+    var p: *Array<i32, 2> = undefined;
+    p = arr.ref;
+    p[0usize] += bag.item;
+    arr[0usize].*
+}
+fn main() -> i32 { run(true) + run(false) }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("assign_defined", src, opt), 11);
+    }
+}
+
+#[test]
+fn issue_0334_generator_errors_prevent_splicing_trailing_quotes() {
+    assert_check_rejects(
+        "generator_assert",
+        r#"
+comptime fn generate(ok: bool) -> <|- i32> {
+    asserts(ok);
+    '(42i32)
+}
+pub fn main() -> i32 { ~<generate(false)> }
+"#,
+        &["E2503", "CMTT code generation failed", "predicate failed"],
+    );
+    assert_check_rejects(
+        "generator_divide",
+        r#"
+comptime fn generate(divisor: i32) -> <|- i32> {
+    let _ = 1i32 / divisor;
+    '(42i32)
+}
+pub fn main() -> i32 { ~<generate(0i32)> }
+"#,
+        &["E2503", "division by zero"],
+    );
+}
+
+#[test]
+fn issue_0334_generator_checks_only_reached_program_points() {
+    let src = r#"
+comptime fn generate(n: i32) -> <|- i32> {
+    if n == 0i32 { return '(10i32); }
+    asserts(n > 0i32);
+    '(32i32)
+}
+fn main() -> i32 { ~<generate(0i32)> + ~<generate(1i32)> }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("generator_reachable", src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0332_splice_requires_typed_context_bindings() {
+    assert_check_rejects(
+        "splice_unrelated_name",
+        r#"
+comptime fn identity() -> < value: i32 |- i32 > { '(value) }
+pub fn main() -> i32 {
+    let value = 42i32;
+    ~<identity()>
+}
+"#,
+        &["E2402", "value"],
+    );
+    assert_check_rejects(
+        "splice_wrong_type",
+        r#"
+comptime fn identity() -> < value: i32 |- i32 > { '(value) }
+pub fn main() -> i32 {
+    let input = true;
+    ~[value = input]<identity()>
+}
+"#,
+        &["E2202", "expected `i32`", "found `bool`"],
+    );
+    assert_check_rejects(
+        "splice_implicit_wrong_type",
+        r#"
+comptime fn identity() -> < value: i32 |- i32 > { '(value) }
+comptime fn outer() -> < value: bool |- i32 > {
+    const inner = identity();
+    '(~<inner>)
+}
+pub fn main() -> i32 {
+    let input = true;
+    ~[value = input]<outer()>
+}
+"#,
+        &["E2202", "expected `i32`", "found `bool`"],
+    );
+}
+
+#[test]
+fn issue_0333_capture_requires_initialization_at_splice() {
+    assert_check_rejects(
+        "splice_partial",
+        r#"
+pub fn read(flag: bool) -> i32 {
+    var value: i32 = undefined;
+    const code = '(value);
+    if flag { value = 42i32; }
+    ~<code>
+}
+"#,
+        &["E2269", "uninitialized variable `value`"],
+    );
+    assert_check_rejects(
+        "splice_read_before_write",
+        r#"
+pub fn read(flag: bool) -> i32 {
+    var value: i32 = undefined;
+    const code = '(do {
+        if flag { value = 42i32; }
+        value
+    });
+    ~<code>
+}
+"#,
+        &["E2269", "uninitialized variable `value`"],
+    );
+}
+
+#[test]
+fn issue_0333_delayed_reads_and_definite_writes() {
+    let src = r#"
+comptime fn identity() -> < value: i32 |- i32 > { '(value) }
+fn main() -> i32 {
+    var first: i32 = undefined;
+    const read = '(first);
+    first = 20i32;
+    let x = ~<read>;
+    var second: i32 = undefined;
+    const init = '(do { second = 11i32; second });
+    let y = ~<init>;
+    ~[value = x]<identity()> + y + second
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("splice_init", src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0337_shared_outputs_across_pattern_splices_and_error_arms() {
+    assert_check_rejects(
+        "or_errors",
+        r#"
+enum LeftErr { Bad(i32) }
+enum RightErr { Bad(bool) }
+pub fn classify(r: ![LeftErr, RightErr] i32) -> i32 {
+    r! { LeftErr.Bad(x) or RightErr.Bad(x) => 0i32 }
+}
+"#,
+        &["E2202", "type mismatch"],
+    );
+    let src = r#"
+comptime fn first() -> <Tuple<bool, i32> -| n: i32> { '<(true, n)> }
+comptime fn second() -> <Tuple<bool, i32> -| n: i32> { '<(false, n)> }
+fn select(flag: bool, value: i32) -> i32 {
+    const left = first();
+    const right = second();
+    (flag, value) match {
+        ~<left> or ~<right> => n,
+        _ => 0i32,
+    }
+}
+fn main() -> i32 { select(true, 17i32) + select(false, 25i32) }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("or_splices", src, opt), 42);
+    }
+}

@@ -424,7 +424,10 @@ impl Slice<T> where T {
         }
     }
 
-    pub fn len(*self) -> usize {
+    pub fn len(*self) -> usize
+    where
+        outcomes read(self),
+    {
         self.raw_len.*
     }
 

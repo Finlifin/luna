@@ -65,3 +65,57 @@ fn scaling_rounds_at_the_destination_boundary_and_handles_extreme_powers() {
         u64::from(1.0f32.to_bits())
     );
 }
+
+#[test]
+fn binary_conversions_round_once_at_normal_and_subnormal_boundaries() {
+    use IeeeFormat::*;
+    for (dst, midpoint, even, half_min) in [
+        (F16, 1.0 + 2f64.powi(-11), 0x3c00, -25),
+        (Bf16, 1.0 + 2f64.powi(-8), 0x3f80, -134),
+        (F32, 1.0 + 2f64.powi(-24), 0x3f800000, -150),
+    ] {
+        let mid = midpoint.to_bits();
+        let tiny = 2f64.powi(half_min).to_bits();
+        for sign in [0, F64.sign_mask()] {
+            let convert = |bits| F64.convert(bits | sign, dst);
+            let s = if sign == 0 { 0 } else { dst.sign_mask() };
+            assert_eq!(convert(mid), s | even);
+            assert_eq!(convert(mid + 1), s | (even + 1));
+            assert_eq!(convert(tiny), s);
+            assert_eq!(convert(tiny + 1), s | 1);
+            assert_eq!(convert(F64.infinity()), s | dst.infinity());
+            assert_eq!(convert(F64.infinity() | 1), s | dst.quiet_nan());
+        }
+    }
+    for bits in [
+        0x47ef_ffff_efff_ffff,
+        0x47ef_ffff_f000_0000,
+        0x380f_ffff_e000_0000,
+    ] {
+        assert_eq!(
+            F64.convert(bits, F32),
+            (f64::from_bits(bits) as f32).to_bits() as u64
+        );
+    }
+}
+
+#[test]
+fn all_half_encodings_survive_exact_widening_and_narrowing() {
+    use IeeeFormat::*;
+    for src in [F16, Bf16] {
+        for bits in 0..=u64::from(u16::MAX) {
+            assert_eq!(src.convert(bits, src), bits);
+            for dst in [F32, F64] {
+                let wider = src.convert(bits, dst);
+                if src.classify(bits) == FpCategory::Nan {
+                    assert_eq!(dst.classify(wider), FpCategory::Nan);
+                } else {
+                    assert_eq!(dst.convert(wider, src), bits);
+                    if src == Bf16 && dst == F32 {
+                        assert_eq!(wider, bits << 16);
+                    }
+                }
+            }
+        }
+    }
+}

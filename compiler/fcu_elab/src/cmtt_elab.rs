@@ -122,7 +122,9 @@ pub fn elaborate_code_quote(
                     let frag_local = frag_builder.push_param(tr, OptSymId::some(sym), false);
                     let tbl_idx = frag_locals.push_slot(crate::locals::LocalSlot::new(
                         tr,
-                        LocalSlotFlags::PARAM | LocalSlotFlags::IMMUTABLE,
+                        LocalSlotFlags::PARAM
+                            | LocalSlotFlags::IMMUTABLE
+                            | LocalSlotFlags::CONTEXT_PORT,
                         crate::locals::NO_HIR_LOCAL,
                         OptSymId::some(sym),
                     ));
@@ -220,6 +222,17 @@ pub fn elaborate_code_quote(
     let mut frag_expr_handles = rustc_hash::FxHashMap::default();
     let mut frag_control = Vec::new();
     let mut frag_uninit = rustc_hash::FxHashSet::default();
+    // Start captures without an input. A read before definite assignment
+    // records a requirement to discharge when the fragment is actually used.
+    for port in &port_entries {
+        if port.default_caller_local.is_none() {
+            continue;
+        }
+        let slot = &mut frag_locals.slots[port.fragment_local.index()];
+        slot.flags.remove(LocalSlotFlags::NEEDS_INPUT);
+        slot.flags.insert(LocalSlotFlags::QUOTE_CAPTURE);
+        frag_uninit.insert(port.fragment_local);
+    }
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
     elab.in_comptime_block = false;
@@ -246,7 +259,27 @@ pub fn elaborate_code_quote(
     } else {
         raw_result_ty
     };
-    let frag_ir = frag_builder.finish(frag_root);
+    let mut frag_ir = frag_builder.finish(frag_root);
+    for port in &port_entries {
+        if port.default_caller_local.is_none() {
+            continue;
+        }
+        let idx = port.fragment_local.index();
+        let slot = &frag_locals.slots[idx];
+        let flags = &mut frag_ir.locals[idx].flags;
+        flags.set(
+            body_ir::LocalFlags::QUOTE_NO_INPUT,
+            !slot.flags.contains(LocalSlotFlags::NEEDS_INPUT),
+        );
+        flags.set(
+            body_ir::LocalFlags::QUOTE_INITIALIZES,
+            !frag_uninit.contains(&port.fragment_local),
+        );
+        flags.set(
+            body_ir::LocalFlags::QUOTE_MAY_WRITE,
+            slot.write_version != 0,
+        );
+    }
     let referenced_locals = collect_fragment_referenced_locals(&frag_ir);
     port_entries.retain(|entry| {
         entry.default_caller_local.is_none() || referenced_locals.contains(&entry.fragment_local)
@@ -337,6 +370,41 @@ pub fn resolve_expr_code_handle(
     resolve_expr_code_handle_in(&elab.body, &elab.locals, &elab.expr_code_handles, expr)
 }
 
+/// An enclosing code interface grants a default correspondence. Ordinary
+/// lexical locals, including later shadows, must be supplied explicitly.
+fn bind_context_port(
+    elab: &mut UnitElab<'_, '_, '_>,
+    port: fcu::SymId,
+    required: TypeRef,
+    span: SourceSpan,
+) -> ElabResult<PortBinding> {
+    let local = elab
+        .locals
+        .name_scopes
+        .iter()
+        .rev()
+        .find_map(|&(name, idx, _)| {
+            (name == port
+                && elab.locals.slots[idx.index()]
+                    .flags
+                    .contains(LocalSlotFlags::CONTEXT_PORT))
+            .then_some(idx)
+        });
+    let Some(local) = local else {
+        let name = elab.pool().sym_str(port).to_string();
+        let diag = elab.emit_error(
+            span,
+            Some(2402),
+            format!("CMTT splice failed: missing required splice port binding for `{name}`"),
+        );
+        return Err(ElabError::Failed(diag));
+    };
+    elab.check_local_initialized(local, span)?;
+    let found = elab.current_local_ty(local);
+    crate::exprs::unify_binding_type(elab, found, required, span)?;
+    Ok(PortBinding { port, local })
+}
+
 /// Elaborate a `splice(code_expr)` expression (`OwnedExprKind::CodeSplice`).
 ///
 /// If `code_expr` resolves to a known local CMTT `CodeHandleId`, splices hygienically via
@@ -405,8 +473,8 @@ pub fn elaborate_code_splice(
     let (code_ir, code_ty) = elaborate_expr(exec, elab, file, code_expr, None)?;
 
     // Validate splice context bindings against `CodeExpr { context, .. }`:
-    // every explicitly supplied port must exist in the code fragment's context, and no required
-    // context port may be left unbound when explicit substitutions are supplied.
+    // Check explicit names first. Remaining ports use their original bindings
+    // or the enclosing code interface once the fragment is resolved.
     let expected_ctx: SmallVec<[(fcu::SymId, TermId); 4]> = match elab.pool().view(code_ty.core) {
         TermData::CodeExpr { context, .. } => context.into_iter().collect(),
         _ => SmallVec::new(),
@@ -424,21 +492,6 @@ pub fn elaborate_code_splice(
                     ),
                 );
                 return Err(ElabError::Failed(diag));
-            }
-        }
-        if !subs.is_empty() {
-            for &(req_sym, _) in &expected_ctx {
-                if !subs.iter().any(|s| elab.intern_sym(&s.port) == req_sym) {
-                    let req_name = elab.pool().sym_str(req_sym).to_string();
-                    let diag = elab.emit_error(
-                        span,
-                        Some(2403),
-                        format!(
-                            "missing CMTT splice context binding for required variable `{req_name}`"
-                        ),
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
             }
         }
     } else if !subs.is_empty()
@@ -459,6 +512,14 @@ pub fn elaborate_code_splice(
     let mut preamble_stmts: SmallVec<[ExprId; 4]> = SmallVec::new();
     for sub in subs {
         let port_sym = elab.intern_sym(&sub.port);
+        if port_bindings.iter().any(|binding| binding.port == port_sym) {
+            let diag = elab.emit_error(
+                span,
+                Some(2403),
+                format!("duplicate CMTT splice binding for `{}`", sub.port),
+            );
+            return Err(ElabError::Failed(diag));
+        }
         let expected_port_ty = expected_ctx
             .iter()
             .find(|&&(s, _)| s == port_sym)
@@ -467,7 +528,7 @@ pub fn elaborate_code_splice(
         let (val_e, val_ty) = elaborate_expr(exec, elab, file, sub.binding, expected_port_ty)?;
         if let Some(exp_ty) = expected_port_ty {
             if val_ty.core != TermId::ANY_TYPE {
-                crate::exprs::unify_expected(elab, exp_ty, val_ty, span)?;
+                crate::exprs::unify_binding_type(elab, val_ty, exp_ty, span)?;
             }
         }
         let local = if let body_ir::ExprView::Local(existing_loc) = elab.body.expr_view(val_e) {
@@ -499,6 +560,7 @@ pub fn elaborate_code_splice(
             if let Ok(frag) = elab.code_store.get_expr(handle).cloned() {
                 let mut effective_bindings: SmallVec<[PortBinding; 8]> =
                     port_bindings.iter().copied().collect();
+                let mut writes = SmallVec::<[(LocalIdx, body_ir::LocalFlags); 4]>::new();
                 for port in frag.ports.iter() {
                     if port.name == fcu::SymId(0)
                         || effective_bindings.iter().any(|b| b.port == port.name)
@@ -522,25 +584,38 @@ pub fn elaborate_code_splice(
                             );
                             return Err(ElabError::Failed(diag));
                         }
-                    } else if let Some(cur_loc) = elab.locals.lookup_name(port.name) {
-                        effective_bindings.push(PortBinding {
-                            port: port.name,
-                            local: cur_loc,
-                        });
+                        let flags = frag.ir.local_meta(port.fragment_local).flags;
+                        if !flags.contains(body_ir::LocalFlags::QUOTE_NO_INPUT) {
+                            elab.check_local_initialized(dl, span)?;
+                        }
+                        if flags.intersects(
+                            body_ir::LocalFlags::QUOTE_MAY_WRITE
+                                | body_ir::LocalFlags::QUOTE_INITIALIZES,
+                        ) {
+                            writes.push((dl, flags));
+                        }
                     } else {
-                        let port_name = elab.pool().sym_str(port.name).to_string();
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2402),
-                            format!(
-                                "CMTT splice failed: missing required splice port binding for `{port_name}`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
+                        let required = frag
+                            .context
+                            .iter()
+                            .find(|c| c.local == port.fragment_local)
+                            .map(|c| c.ty)
+                            .unwrap_or_else(|| frag.ir.local_meta(port.fragment_local).ty);
+                        effective_bindings
+                            .push(bind_context_port(elab, port.name, required, span)?);
                     }
                 }
                 match splice_body_fragment(&mut elab.body, &frag, &effective_bindings, range) {
                     Ok(spliced_root) => {
+                        // All inputs see the pre-splice state, including aliases.
+                        if !elab.undo.in_speculative_probe() {
+                            for (local, flags) in writes {
+                                elab.mark_local_written(local);
+                                if flags.contains(body_ir::LocalFlags::QUOTE_INITIALIZES) {
+                                    elab.uninit_locals.remove(&local);
+                                }
+                            }
+                        }
                         // Keep `elab.locals.slots` synchronized with any fresh hygienic locals pushed
                         // onto `elab.body` by `splice_fragment`.
                         while elab.locals.slots.len() < elab.body.local_count() {
@@ -570,6 +645,18 @@ pub fn elaborate_code_splice(
                     }
                 }
             }
+        }
+    }
+
+    // A deferred splice also needs a checked mapping before VM composition.
+    for &(port, ty) in &expected_ctx {
+        if !port_bindings.iter().any(|b| b.port == port) {
+            port_bindings.push(bind_context_port(
+                elab,
+                port,
+                TypeRef::from_closed(ty),
+                span,
+            )?);
         }
     }
 
@@ -950,12 +1037,11 @@ pub fn eval_code_producing_comptime_call(
     for d in diags {
         match d.severity {
             comptime_vm::DiagnosticSeverity::Error => {
-                if !elab.undo.in_speculative_probe() {
-                    let id = elab.emit_error(span, Some(2503), d.message);
-                    if first_err_diag.is_none() {
-                        first_err_diag = Some(id);
-                    }
+                if elab.undo.in_speculative_probe() {
+                    return Err(ElabError::TransitiveFail);
                 }
+                let id = elab.emit_error(span, Some(2503), d.message);
+                first_err_diag.get_or_insert(id);
             }
             comptime_vm::DiagnosticSeverity::Warning => {
                 if !elab.undo.in_speculative_probe() {
@@ -969,24 +1055,20 @@ pub fn eval_code_producing_comptime_call(
         return Err(ElabError::Failed(id));
     }
 
-    let vm_res_handle = match eval_res {
-        Ok(val) => val.as_code(),
-        Err(vm_err) => {
-            if static_handle.is_none() {
-                if !elab.undo.in_speculative_probe() {
-                    let msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
-                    let id = elab.emit_error(
-                        span,
-                        Some(2503),
-                        format!("CMTT code generation failed: {msg}"),
-                    );
-                    return Err(ElabError::Failed(id));
-                }
-                return Err(ElabError::TransitiveFail);
-            }
-            None
+    // A static handle can represent a successful staged result, but cannot
+    // establish that the generator reached its quote without failing.
+    let value = eval_res.map_err(|vm_err| {
+        if elab.undo.in_speculative_probe() {
+            return ElabError::TransitiveFail;
         }
-    };
+        let msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
+        ElabError::Failed(elab.emit_error(
+            span,
+            Some(2503),
+            format!("CMTT code generation failed: {msg}"),
+        ))
+    })?;
+    let vm_res_handle = value.as_code();
 
     let Some(res_handle) = vm_res_handle.or(static_handle) else {
         return Ok(None);

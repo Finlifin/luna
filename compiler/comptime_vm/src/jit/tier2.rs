@@ -24,7 +24,7 @@ use crate::value::{ComptimeVal, layout};
 use super::code_cache::JitError;
 use super::tier1::{
     decode_slot_index, emit_baseline_inst, emit_epilogue, emit_exit, emit_prologue,
-    is_signed_small_domain,
+    signed_small_tag,
 };
 use super::x86_64::{Assembler, Cond, GpReg, Label, XmmReg};
 use super::{EmittedNativeCode, JitExitKind, JitRuntimeCtx, MAX_DEOPTS};
@@ -518,7 +518,9 @@ fn analyze_loop_candidate(
             | bc_op::INT_REM
             | bc_op::INT_NEG => {
                 let dom = IntDomain::inline_domain(decode_sub(word))?;
-                if !is_signed_small_domain(dom) {
+                // Specialized I64 slots rebox as I64. Pointer-sized arithmetic
+                // needs its own tag and the baseline target-width guard.
+                if signed_small_tag(dom) != Some(layout::IMM_I64_SMALL_TAG) {
                     return None;
                 }
                 reg_modified[dst] = true;

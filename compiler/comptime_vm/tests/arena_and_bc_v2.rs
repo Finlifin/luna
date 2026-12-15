@@ -891,3 +891,168 @@ fn native_bytecode_match_with_break_continue_return_zero_eval_expr_node() {
     // Hotness incremented on entry (+16) + 5 back-edges (continue at i=3 + 4 loop tails at i=1,2,4,5) = 21!
     assert_eq!(bc.hotness.load(Ordering::Relaxed), 21);
 }
+
+#[test]
+fn issue_0314_aggregate_equality_across_freeze_boundaries() {
+    use comptime_vm::val_ops::{eval_bit_eq_val, eval_scalar_eq_val};
+    let fcu = Fcu::new(1);
+    let pool = &fcu.pool;
+    let mut arena = ComptimeArena::default();
+    let ty = TermId::ANY_TYPE;
+    let name = pool.intern_sym(ThreadId::MAIN, "value");
+    let nan64 = arena.from_f64_bits(0x7ff8_0000_0000_1234).unwrap();
+    assert_eq!(
+        eval_bit_eq_val(&arena, pool, nan64, nan64).unwrap(),
+        ComptimeVal::TRUE
+    );
+    for (leaf, expected) in [
+        (nan64, false),
+        (ComptimeVal::from_f32_bits(f32::NAN.to_bits()), false),
+        (ComptimeVal::from_f16_bits(0x7e00), false),
+        (ComptimeVal::from_bf16_bits(0x7fc0), false),
+        (ComptimeVal::from_f32_bits(f32::INFINITY.to_bits()), true),
+    ] {
+        let opt = arena.alloc_optional(ty, Some(leaf)).unwrap();
+        let pair = arena.alloc_tuple(vec![ComptimeVal::TRUE, opt]).unwrap();
+        let list = arena.alloc_list(ty, vec![pair]).unwrap();
+        let record = arena
+            .alloc_anon_record([name].into_iter().collect(), vec![list])
+            .unwrap();
+        let obj = arena
+            .alloc_object(vec![None, Some(name)], vec![ComptimeVal::TRUE, record])
+            .unwrap();
+        let structure = arena.alloc_struct(ty, OptDeclId::NONE, vec![obj]).unwrap();
+        let variant = arena
+            .alloc_enum(ty, OptDeclId::NONE, 2, vec![structure])
+            .unwrap();
+        let value = arena.alloc_error_result(ty, None, variant).unwrap();
+        let frozen = ComptimeVal::term(
+            arena
+                .freeze_val_to_term(pool, ThreadId::MAIN, value, false)
+                .unwrap(),
+        );
+        for (a, b) in [
+            (value, value),
+            (frozen, frozen),
+            (value, frozen),
+            (frozen, value),
+        ] {
+            assert_eq!(
+                eval_scalar_eq_val(&arena, pool, &mut VmBudget::with_steps(32), a, b).unwrap(),
+                ComptimeVal::bool(expected)
+            );
+        }
+    }
+    let wide = arena.alloc_list(ty, vec![nan64; 8192]).unwrap();
+    assert_eq!(
+        eval_scalar_eq_val(&arena, pool, &mut VmBudget::with_steps(2), wide, wide).unwrap(),
+        ComptimeVal::FALSE
+    );
+    let mut deep = ComptimeVal::TRUE;
+    for _ in 0..4096 {
+        deep = arena.alloc_optional(ty, Some(deep)).unwrap();
+    }
+    assert_eq!(
+        eval_scalar_eq_val(&arena, pool, &mut VmBudget::with_steps(4097), deep, deep).unwrap(),
+        ComptimeVal::TRUE
+    );
+    let pos = arena
+        .alloc_tuple(vec![ComptimeVal::from_f32_bits(0)])
+        .unwrap();
+    let neg = arena
+        .alloc_tuple(vec![ComptimeVal::from_f32_bits(1 << 31)])
+        .unwrap();
+    let neg = ComptimeVal::term(
+        arena
+            .freeze_val_to_term(pool, ThreadId::MAIN, neg, false)
+            .unwrap(),
+    );
+    assert_eq!(
+        eval_scalar_eq_val(&arena, pool, &mut VmBudget::with_steps(2), pos, neg).unwrap(),
+        ComptimeVal::TRUE
+    );
+    assert!(matches!(
+        eval_scalar_eq_val(&arena, pool, &mut VmBudget::with_steps(1), pos, pos),
+        Err(VmError::BudgetExhausted)
+    ));
+}
+
+#[test]
+fn issue_0313_machine_casts_agree_in_arena_and_term_kernel() {
+    use body_ir::UnaryConvOp::{ComptimeFloatConvert, PrimitiveConvert};
+    use comptime_vm::{ops_kernel::eval_unary_conv, val_ops::eval_unary_conv_val};
+    let fcu = Fcu::new(1);
+    let pool = &fcu.pool;
+    let mut arena = ComptimeArena::default();
+    let tid = ThreadId::MAIN;
+    let target = semantic_pool::TargetData::x86_64();
+    for (input, ty, expected) in [
+        (
+            arena.from_f64_bits(0x3ff0_0000_1000_0000).unwrap(),
+            TermId::F32,
+            TermKey::ValFloat32(0x3f80_0000),
+        ),
+        (
+            arena.from_f64_bits(0x3ff0_0200_0000_0001).unwrap(),
+            TermId::F16,
+            TermKey::ValFloat16(0x3c01),
+        ),
+        (
+            arena.from_f64_bits(0x3ff0_1000_0000_0001).unwrap(),
+            TermId::BF16,
+            TermKey::ValBFloat16(0x3f81),
+        ),
+        (
+            ComptimeVal::from_f32_bits(0.1f32.to_bits()),
+            TermId::F64,
+            TermKey::ValFloat64(f64::from(0.1f32).to_bits()),
+        ),
+        (
+            ComptimeVal::from_f16_bits(0xfc00),
+            TermId::F32,
+            TermKey::ValFloat32(0xff80_0000),
+        ),
+        (
+            ComptimeVal::from_bf16_bits(0x8000),
+            TermId::F16,
+            TermKey::ValFloat16(0x8000),
+        ),
+        (
+            ComptimeVal::from_f32_bits(0x7fc0_0000),
+            TermId::BF16,
+            TermKey::ValBFloat16(0x7fc0),
+        ),
+    ] {
+        let term = arena.freeze_val_to_term(pool, tid, input, false).unwrap();
+        let expected = pool.intern_term(tid, &expected);
+        for op in [PrimitiveConvert, ComptimeFloatConvert] {
+            let mut sensitive = false;
+            let mut budget = VmBudget::with_steps(3);
+            assert_eq!(
+                eval_unary_conv(pool, tid, target, &mut budget, &mut sensitive, op, term, ty)
+                    .unwrap(),
+                expected
+            );
+            for v in [input, ComptimeVal::term(term)] {
+                let out = eval_unary_conv_val(
+                    &mut arena,
+                    pool,
+                    tid,
+                    target,
+                    &mut budget,
+                    &mut sensitive,
+                    op,
+                    v,
+                    ty,
+                )
+                .unwrap();
+                assert!(out.as_term().is_none());
+                assert_eq!(
+                    arena.freeze_val_to_term(pool, tid, out, false).unwrap(),
+                    expected
+                );
+            }
+            assert!(!sensitive);
+        }
+    }
+}

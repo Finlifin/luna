@@ -18,6 +18,7 @@ pub mod hir_repr;
 mod impl_scope;
 pub mod ingest;
 pub mod locals;
+mod loop_flow;
 pub mod nominals;
 pub mod norm_cont;
 pub mod open_fn;

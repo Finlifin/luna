@@ -1532,8 +1532,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         if !matches!(
             body.header.phase(),
             Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
-        ) || body.contracts.preconditions.is_empty()
-        {
+        ) {
+            return Ok(());
+        }
+        // Read through the caller's value reference once per invocation.
+        // Arena reads mark aggregates shared so later writes detach them.
+        for entry in &body.contracts.entry_snapshots {
+            self.budget.charge(1)?;
+            let value = self.read_local_val(entry.param)?;
+            self.init_local(body, entry.snapshot, value)?;
+        }
+        if body.contracts.preconditions.is_empty() {
             return Ok(());
         }
         let pre_ids: SmallVec<[ExprId; 4]> = body
@@ -1579,6 +1588,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 collect_uninit_postcond_locals(body, post_e, param_count, &mut fallback_locals);
             }
             for loc in fallback_locals {
+                if body
+                    .contracts
+                    .entry_snapshots
+                    .iter()
+                    .any(|s| s.snapshot == loc)
+                {
+                    continue;
+                }
                 let is_uninit = self.frames.last().is_some_and(|f| {
                     matches!(
                         f.locals.get(loc.index()),
@@ -4858,7 +4875,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             let val = *args.get(idx).ok_or_else(|| {
                 VmError::InvalidOperation(format!("intrinsic `{canonical_name}` missing arg {idx}"))
             })?;
-            crate::val_ops::machine_float_bits(&vm.arena, vm.host.pool(), &mut vm.budget, val)
+            crate::val_ops::machine_float_bits(&vm.arena, vm.host.pool(), val)
         };
         let matching_float = |vm: &mut Self, idx: usize, format| {
             let (other, bits) = read_ieee(vm, idx)?;
@@ -8739,79 +8756,34 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         match_plan: body_ir::MatchPlanIdx,
         arms: &[MatchArmRef],
     ) -> VmResult<EvalFlow> {
-        // Fast path: evaluate compiled flat `CompactMatchPlan` decision DAG when attached!
-        if !match_plan.is_none() {
-            if let Some(plan) = body.match_plans.get(match_plan.index()) {
-                let plan_ref = plan.as_ref();
-                let tid = self.host.tid();
+        // A DAG leaf is a candidate, never a source of local identities.
+        // Recheck it before installing bindings. A disagreement must not
+        // commit partial bindings or execute an unmatched arm.
+        let candidate = if !match_plan.is_none()
+            && let Some(plan) = body.match_plans.get(match_plan.index())
+            && !arms
+                .iter()
+                .any(|a| !a.guard.is_none() || pat_contains_guard_or_then(body, a.pattern))
+        {
+            eval_match_plan_dag(
+                self.host,
+                self.staged_synth,
+                &mut self.budget,
+                plan.as_ref(),
+                scrutinee,
+            )?
+            .and_then(|index| arms.get(index as usize))
+        } else {
+            None
+        };
 
-                // Collect guard results via closure borrowing `self` safely by splitting evaluation:
-                // Since `eval_match_plan_dag` needs pool + budget + guard eval, run plan if no
-                // guard needs reentrant VM or bind named locals and dispatch arm body!
-                let mut variant_names: FxHashMap<(DeclId, u32), SymId> = FxHashMap::default();
-                if let TermData::ValNominal {
-                    ty,
-                    variant: Some(v_idx),
-                    ..
-                } = self.pool().view(scrutinee)
-                {
-                    if let TermData::Nominal { decl, .. } = self.pool().view(ty) {
-                        if let Some(sym) = self.resolve_variant_name(decl, v_idx) {
-                            variant_names.insert((decl, v_idx), sym);
-                        }
-                    }
-                }
-
-                let has_guards = arms
-                    .iter()
-                    .any(|a| !a.guard.is_none() || pat_contains_guard_or_then(body, a.pattern));
-                if !has_guards {
-                    let outcome = eval_match_plan_dag(
-                        self.host.pool(),
-                        tid,
-                        &mut self.budget,
-                        plan_ref,
-                        scrutinee,
-                        |_, _| Ok(true),
-                        |d, idx| variant_names.get(&(d, idx)).copied(),
-                    )?;
-                    if let Some(hit) = outcome {
-                        let arm_idx = hit.arm_index as usize;
-                        if let Some(&arm) = arms.get(arm_idx) {
-                            // Bind pattern locals cleanly from arm pattern + DAG outcome.
-                            let mut bindings: SmallVec<[(LocalIdx, TermId); 8]> = SmallVec::new();
-                            if !arm.pattern.is_none() {
-                                let _ = self.match_pat_in_body(
-                                    body,
-                                    arm.pattern,
-                                    scrutinee,
-                                    &mut bindings,
-                                )?;
-                            }
-                            for (local, bval) in bindings {
-                                self.init_local(body, local, VmVal::term(bval))?;
-                            }
-                            for (sym, bval) in hit.named_bindings {
-                                if let Some((idx, _)) = body
-                                    .locals
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(_, m)| m.name == sym.some())
-                                {
-                                    self.init_local(body, LocalIdx(idx as u32), VmVal::term(bval))?;
-                                }
-                            }
-                            return self.eval_expr_tier0(body, arm.body);
-                        }
-                    }
-                }
-            }
-        }
-
-        // General path (or guarded arms): sequential pattern evaluation over `PatternStore`.
-        for arm in arms {
+        // Guarded matches always run in source order. For an unguarded
+        // mismatch, discard partial bindings before trying the source arms.
+        for arm in candidate.into_iter().chain(arms) {
             let mut bindings: SmallVec<[(LocalIdx, TermId); 8]> = SmallVec::new();
-            if !self.match_pat_in_body(body, arm.pattern, scrutinee, &mut bindings)? {
+            if !arm.pattern.is_none()
+                && !self.match_pat_in_body(body, arm.pattern, scrutinee, &mut bindings)?
+            {
                 continue;
             }
             if !arm.guard.is_none() && !self.eval_guard_with_bindings(body, arm.guard, &bindings)? {

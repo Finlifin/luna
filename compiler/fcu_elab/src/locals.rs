@@ -37,6 +37,9 @@ bitflags! {
         const STACK_POOL_GUARD = 1 << 12;
         const ADDRESS_TAKEN    = 1 << 13;
         const RECOVERY_ONLY    = 1 << 14;
+        const CONTEXT_PORT     = 1 << 15;
+        const QUOTE_CAPTURE    = 1 << 16;
+        const NEEDS_INPUT      = 1 << 17;
     }
 }
 

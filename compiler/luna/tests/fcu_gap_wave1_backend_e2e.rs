@@ -509,3 +509,58 @@ pub fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0322_aapcs64_keeps_two_word_arguments_atomic() {
+    let src = r#"
+^attrs.abi(.c)
+pub struct Triple { a: i32, b: i32, c: i32 }
+
+^attrs.abi(.c)
+pub fn fl_receive(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, t: Triple, extra: i64) -> i64 {
+    a + b + c + d + e + f + g + t.a.as(i64) + t.b.as(i64) + t.c.as(i64) + extra * 1000i64
+}
+
+^attrs.abi(.c)
+fn c_receive(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, t: Triple, extra: i64) -> i64;
+
+^attrs.abi(.c)
+pub fn fl_send(extra: i64) -> i64 {
+    let t = Triple { a: 8, b: 9, c: 10 };
+    unsafe { c_receive(1, 2, 3, 4, 5, 6, 7, t, extra) }
+}
+
+^attrs.abi(.c)
+pub fn fl_roundtrip(t: Triple) -> Triple { t }
+
+fn main() -> i32 { 0i32 }
+"#;
+    let ir = emit_llvm_ir_for_target(
+        "aapcs64_spill",
+        src,
+        OptimizationLevel::O0,
+        Some("aarch64-unknown-linux-gnu"),
+        None,
+    );
+    let receive = extract_fn_ir(&ir, "@fl_receive(");
+    let send = extract_fn_ir(&ir, "@fl_send(");
+    let call = send
+        .lines()
+        .find(|line| line.contains("@c_receive("))
+        .expect("C call");
+    for line in [receive.lines().next().unwrap(), call] {
+        assert!(
+            line.contains("[2 x i64]") && !line.contains("byval"),
+            "{line}"
+        );
+        assert!(
+            line.split("[2 x i64]").nth(1).unwrap().contains(", i64 "),
+            "{line}"
+        );
+    }
+    let roundtrip = extract_fn_ir(&ir, "@fl_roundtrip(");
+    assert!(
+        roundtrip.contains("define [2 x i64] @fl_roundtrip([2 x i64]"),
+        "{roundtrip}"
+    );
+}

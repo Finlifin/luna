@@ -761,3 +761,92 @@ fn jit_code_cache_full_graceful_fallback_and_auto_tierup_speedup() {
         );
     }
 }
+
+#[test]
+fn pointer_arithmetic_reuses_native_code_across_target_widths() {
+    use IntegerOp::{Add, DivideTrunc, Multiply, RemainderTrunc, Subtract};
+    let mut fcu = Fcu::new(1);
+    let decl = alloc_decl(&fcu, "pointer_arithmetic");
+    let jit = ComptimeJitEngine::new(JitMode::Osr, DEFAULT_MAX_CODE_BYTES);
+    let exec = DummyExec;
+    let max = i64::from(u32::MAX);
+    let min = i64::from(i32::MIN);
+    for (ty, op, x, y, expected) in [
+        (TermId::USIZE, Some(Add), max, 1, max + 1),
+        (TermId::USIZE, Some(Multiply), 65536, 65536, max + 1),
+        (TermId::USIZE, Some(Subtract), max, 1, max - 1),
+        (TermId::ISIZE, Some(Add), -min - 1, 1, -min),
+        (TermId::ISIZE, Some(Subtract), min, 1, min - 1),
+        (TermId::ISIZE, Some(Multiply), -65536, 65536, -max - 1),
+        (TermId::ISIZE, Some(DivideTrunc), -17, 5, -3),
+        (TermId::ISIZE, Some(RemainderTrunc), -17, 5, -2),
+        (TermId::ISIZE, Some(RemainderTrunc), -17, -1, 0),
+        (TermId::ISIZE, None, min, 0, -min),
+        (TermId::I64, Some(Add), max, 1, max + 1),
+    ] {
+        let mut b = BodyIrBuilder::new(
+            body_ir::AnalUnitId(1),
+            decl,
+            FunctionPhase::Comptime,
+            SafetyLevel::Safe,
+            ContractBoundary::Public,
+            SPAN,
+        );
+        let t = TypeRef::from_closed(ty);
+        let left = b.emit_lit_i64(x, t, SPAN);
+        let root = if let Some(op) = op {
+            let right = b.emit_lit_i64(y, t, SPAN);
+            b.emit_int_binary(op, left, right, t, SPAN)
+        } else {
+            b.emit_int_neg(left, t, SPAN)
+        };
+        let body = Arc::new(b.finish(root));
+        let bc = compile_body_ir(body.clone(), &fcu.pool, ThreadId::MAIN).unwrap();
+        // Keep the same bytecode and cached native artifact while changing
+        // the target. All constants here are inline, independent of the pool.
+        for bits in [64, 32, 64] {
+            fcu.target_pointer_bits = bits;
+            let mut pt = fcu.per_thread(ThreadId::MAIN);
+            let mut host = FcuComptimeHost::new(&mut pt, &exec);
+            let mut staged =
+                StagedSynthDefs::new(AnalUnit::NONE, PackageId(0), FileId(0), ModuleId(0));
+            let mut diags = Vec::new();
+            for tier in [
+                ExecutionTier::Tier0Only,
+                ExecutionTier::Tier1Only,
+                ExecutionTier::JitBaseline,
+                ExecutionTier::JitOsr,
+            ] {
+                let mut vm = ComptimeVm::new(
+                    &mut host,
+                    AnalUnit::NONE,
+                    VmBudget::default(),
+                    &mut staged,
+                    &mut diags,
+                )
+                .with_tier(tier)
+                .with_jit_engine(&jit);
+                let result = if matches!(tier, ExecutionTier::Tier0Only) {
+                    vm.eval_body_tier0(&body, &[])
+                } else {
+                    vm.eval_body_tier1(&bc, &[])
+                };
+                let context = format!("{tier:?} {bits} {ty:?} {op:?} {x} {y}");
+                assert_eq!(vm.is_target_sensitive(), ty != TermId::I64, "{context}");
+                if bits == 32
+                    && ((ty == TermId::USIZE && expected > max)
+                        || (ty == TermId::ISIZE && i32::try_from(expected).is_err()))
+                {
+                    assert_eq!(result, Err(VmError::IntegerOverflow), "{context}");
+                } else {
+                    let value =
+                        comptime_vm::ops_kernel::term_to_integer(vm.pool(), result.unwrap())
+                            .unwrap();
+                    assert_eq!(value.to_i128().unwrap(), i128::from(expected), "{context}");
+                }
+            }
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", any(unix, windows)))]
+    assert!(jit.stats().baseline_compiled > 0);
+}

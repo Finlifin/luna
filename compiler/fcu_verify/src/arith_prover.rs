@@ -976,6 +976,9 @@ impl ArithEnv {
         if self.unreachable {
             return;
         }
+        if let Some(&b) = self.bool_vals.get(&orig) {
+            self.bool_vals.insert(snap, b);
+        }
         let orig_iv = self.interval_of(orig);
         if let Some(&dom) = self.type_domains.get(&orig) {
             self.type_domains.insert(snap, dom);

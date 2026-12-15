@@ -2230,7 +2230,7 @@ pub(crate) fn make_source_span_term<H: ComptimeHost + ?Sized>(
     )
 }
 
-fn resolve_enum_variants<H: ComptimeHost + ?Sized>(
+pub(crate) fn resolve_enum_variants<H: ComptimeHost + ?Sized>(
     host: &mut H,
     staged: &StagedSynthDefs,
     decl: DeclId,

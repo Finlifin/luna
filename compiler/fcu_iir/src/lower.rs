@@ -420,6 +420,7 @@ struct UnitLowerer<'a> {
     unsafe_depth: u32,
     closure_depth: u32,
     in_postcond_check: bool,
+    entry_values: SmallVec<[(LocalIdx, LocalIdx); 2]>,
     pending_stmt_temp_drops: Vec<(LocalIdx, TypeRef)>,
 
     // Output unit being constructed
@@ -589,6 +590,7 @@ impl<'a> UnitLowerer<'a> {
             unsafe_depth: initial_unsafe_depth,
             closure_depth: 0,
             in_postcond_check: false,
+            entry_values: SmallVec::new(),
             pending_stmt_temp_drops: Vec::new(),
             unit,
         }
@@ -777,6 +779,26 @@ impl<'a> UnitLowerer<'a> {
                 root_iir =
                     self.emit_postcondition_guards(root_iir, self.body.span(self.body.root))?;
             }
+            // All checked returns (including early ones) share one set of
+            // observations made before the first body instruction.
+            let span = self.body.header.body_span;
+            let mut entries = SmallVec::new();
+            for &(param, snapshot) in &self.entry_values {
+                let ty = self.unit.locals[param.index()].ty;
+                let read = self.unit.push_inst(IirOp::Local, param.0 as u64, ty, span);
+                entries.push(self.unit.push_inst(
+                    IirOp::Let,
+                    pack2(snapshot.0, read.0),
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                ));
+            }
+            root_iir = self.wrap_with_hoisted_stmts(
+                entries,
+                root_iir,
+                self.unit.tys[root_iir.index()],
+                span,
+            );
             self.unit.root = root_iir;
             let mut ret_ty = self.unit.tys[root_iir.index()];
             if let Some(sig_ret) = self.concrete_sig_return_type() {
@@ -8586,6 +8608,18 @@ impl<'a> UnitLowerer<'a> {
             || ret_ty.core == TermId::VOID
             || self.is_comptime_erased_type(ret_ty.core);
 
+        if !exec_own.is_empty() {
+            for entry in self.body.contracts.entry_snapshots {
+                if let Some(&constant) = self.comptime_param_values.get(&entry.param) {
+                    self.comptime_param_values.insert(entry.snapshot, constant);
+                } else if self.unit.params.iter().any(|p| p.local == entry.param)
+                    && !self.entry_values.contains(&(entry.param, entry.snapshot))
+                {
+                    self.entry_values.push((entry.param, entry.snapshot));
+                }
+            }
+        }
+
         // Identify the return-value binding local (`res`) to bind `ret_val` into once.
         let param_count = (self.body.header.param_count as usize).min(self.body.locals.len());
         let mut res_loc: Option<LocalIdx> = None;
@@ -8600,10 +8634,16 @@ impl<'a> UnitLowerer<'a> {
                     Self::collect_post_referenced_locals(self.body, p, &mut refs, 0);
                     for loc in refs {
                         if loc.index() >= param_count
+                            && !self
+                                .body
+                                .contracts
+                                .entry_snapshots
+                                .iter()
+                                .any(|s| s.snapshot == loc)
                             && loc.index() < self.body.locals.len()
                             && !self.body.locals[loc.index()]
                                 .flags
-                                .contains(LocalFlags::MUTABLE)
+                                .intersects(LocalFlags::MUTABLE | LocalFlags::ENTRY_OBSERVATION)
                         {
                             res_loc = Some(loc);
                             break;
@@ -8677,6 +8717,18 @@ impl<'a> UnitLowerer<'a> {
                 && !tm_posts.is_empty()
             {
                 let tm_body = (**arc).as_ref();
+                // A trait default body's entry loads belong to that body.
+                // Never rebind them to the overriding method's return value.
+                if tm_body
+                    .locals
+                    .iter()
+                    .any(|l| l.flags.contains(LocalFlags::ENTRY_OBSERVATION))
+                {
+                    return Err(self.emit_lower_error(
+                        span,
+                        "cannot yet import an entry load from a trait default body's postcondition",
+                    ));
+                }
                 let tm_param_count =
                     (tm_body.header.param_count as usize).min(tm_body.locals.len());
                 let mut arg_refs: SmallVec<[IirId; 8]> = SmallVec::new();
@@ -8705,6 +8757,30 @@ impl<'a> UnitLowerer<'a> {
                         rt_idx += 1;
                     }
                 }
+                for entry in tm_body.contracts.entry_snapshots {
+                    let Some(param_slot) = param_to_arg[entry.param.index()] else {
+                        continue;
+                    };
+                    let Some(param) = bound_locals[param_slot] else {
+                        continue;
+                    };
+                    let ty = self.unit.locals[param.index()].ty;
+                    let snapshot = if let Some(&(_, loc)) =
+                        self.entry_values.iter().find(|(p, _)| *p == param)
+                    {
+                        loc
+                    } else {
+                        let loc = self.alloc_temp_local(ty);
+                        self.entry_values.push((param, loc));
+                        loc
+                    };
+                    param_to_arg[entry.snapshot.index()] = Some(arg_refs.len());
+                    arg_refs.push(
+                        self.unit
+                            .push_inst(IirOp::Local, snapshot.0 as u64, ty, span),
+                    );
+                    bound_locals.push(Some(snapshot));
+                }
                 if let Some(rloc) = bound_res_loc {
                     let res_slot = arg_refs.len();
                     let rref = self
@@ -8723,6 +8799,7 @@ impl<'a> UnitLowerer<'a> {
                         for loc in refs {
                             if loc.index() >= tm_param_count
                                 && loc.index() < param_to_arg.len()
+                                && param_to_arg[loc.index()].is_none()
                                 && !tm_body.locals[loc.index()]
                                     .flags
                                     .contains(LocalFlags::MUTABLE)

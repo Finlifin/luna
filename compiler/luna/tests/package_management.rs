@@ -261,7 +261,8 @@ pub fn main() -> u64 {
 }
 
 test diamond_sum {
-    assumes main() == 52u64;
+    let actual = main();
+    assumes actual == 52u64;
 }
 "#,
     )
@@ -525,7 +526,8 @@ pub fn main() -> u64 {
 }
 
 test app_computes_84 {
-    assumes main() == 84u64;
+    let actual = main();
+    assumes actual == 84u64;
 }
 "#,
     )

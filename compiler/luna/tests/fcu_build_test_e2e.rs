@@ -368,50 +368,50 @@ const CT_LOOP_RES: u8 = ct_loop_wrapping();
 const CT_SIGNED_COMP: i8 = ct_signed_compound();
 
 test wrapping_comptime_and_runtime {
-    asserts CT_U8_ADD == 4u8;
-    asserts CT_U8_SUB == 255u8;
-    asserts CT_U8_MUL == 144u8;
-    asserts CT_U8_DIV == 25u8;
-    asserts CT_I8_DIV_WRAP == -128i8;
-    asserts CT_U128_ADD_WRAP == 0u128;
-    asserts CT_I128_DIV_WRAP == CT_I128_MIN;
-    asserts CT_LOOP_RES == 119u8;
-    asserts CT_SIGNED_COMP == 2i8;
+    assert(CT_U8_ADD == 4u8);
+    assert(CT_U8_SUB == 255u8);
+    assert(CT_U8_MUL == 144u8);
+    assert(CT_U8_DIV == 25u8);
+    assert(CT_I8_DIV_WRAP == -128i8);
+    assert(CT_U128_ADD_WRAP == 0u128);
+    assert(CT_I128_DIV_WRAP == CT_I128_MIN);
+    assert(CT_LOOP_RES == 119u8);
+    assert(CT_SIGNED_COMP == 2i8);
 
-    asserts id_u8(250u8) +% id_u8(10u8) == 4u8;
-    asserts id_u8(0u8) -% id_u8(1u8) == 255u8;
-    asserts id_u8(200u8) *% id_u8(2u8) == 144u8;
-    asserts id_u8(250u8) /% id_u8(10u8) == 25u8;
-    asserts id_u8(250u8) +% id_u8(10u8) *% id_u8(2u8) == 14u8;
+    assert(id_u8(250u8) +% id_u8(10u8) == 4u8);
+    assert(id_u8(0u8) -% id_u8(1u8) == 255u8);
+    assert(id_u8(200u8) *% id_u8(2u8) == 144u8);
+    assert(id_u8(250u8) /% id_u8(10u8) == 25u8);
+    assert(id_u8(250u8) +% id_u8(10u8) *% id_u8(2u8) == 14u8);
 
-    asserts id_i8(127i8) +% id_i8(1i8) == -128i8;
-    asserts id_i8(-128i8) -% id_i8(1i8) == 127i8;
-    asserts id_i8(100i8) *% id_i8(2i8) == -56i8;
-    asserts id_i8(-128i8) /% id_i8(-1i8) == -128i8;
+    assert(id_i8(127i8) +% id_i8(1i8) == -128i8);
+    assert(id_i8(-128i8) -% id_i8(1i8) == 127i8);
+    assert(id_i8(100i8) *% id_i8(2i8) == -56i8);
+    assert(id_i8(-128i8) /% id_i8(-1i8) == -128i8);
 
     let i64_min = id_i64(-9223372036854775807i64) -% 1i64;
-    asserts i64_min /% id_i64(-1i64) == i64_min;
+    assert(i64_min /% id_i64(-1i64) == i64_min);
     let u128_max = id_u128(0u128) -% 1u128;
-    asserts u128_max +% 1u128 == 0u128;
+    assert(u128_max +% 1u128 == 0u128);
     let i128_min = id_i128(-170141183460469231731687303715884105727i128) -% 1i128;
-    asserts i128_min /% id_i128(-1i128) == i128_min;
+    assert(i128_min /% id_i128(-1i128) == i128_min);
 
     var a: u8 = 250u8;
     a = a +% 10u8;
-    asserts a == 4u8;
+    assert(a == 4u8);
     a = a -% 10u8;
-    asserts a == 250u8;
+    assert(a == 250u8);
     a = a *% 2u8;
-    asserts a == 244u8;
+    assert(a == 244u8);
     a = a /% 4u8;
-    asserts a == 61u8;
+    assert(a == 61u8);
 
     var c = Counter { val: 250u8 };
     c.val = c.val +% 10u8;
-    asserts c.val == 4u8;
+    assert(c.val == 4u8);
     let p = c.val.ref;
     p.* = p.* -% 5u8;
-    asserts c.val == 255u8;
+    assert(c.val == 255u8);
 }
 "#;
     let file = work.join("wrapping.fl");
@@ -619,17 +619,17 @@ pure comptime fn wrapped(x: u7) -> u7 = x +% 1u7;
 const ZERO: u7 = wrapped(127u7);
 
 test widths {
-    asserts Type.size_of(RangeBits) == 8usize;
+    assert(Type.size_of(RangeBits) == 8usize);
     let s = 17_179_869_183u64;
     let l = 1_073_741_823u64;
-    asserts start(RangeBits { start: s.as(u34), len: 7u30 }) == s;
-    asserts length(RangeBits { start: 19u34, len: l.as(u30) }) == l;
+    assert(start(RangeBits { start: s.as(u34), len: 7u30 }) == s);
+    assert(length(RangeBits { start: 19u34, len: l.as(u30) }) == l);
     let packed = RangeBits { start: 9u34, len: 1u30 }
-    asserts packed'bitvec.as(u64) == 17_179_869_193u64;
-    asserts widen(-64i7) == -64i64;
-    asserts wide(18446744073709551617u83) == 18446744073709551617u128;
-    asserts twice(4u34) == 8u34;
-    asserts ZERO == 0u7;
+    assert(packed'bitvec.as(u64) == 17_179_869_193u64);
+    assert(widen(-64i7) == -64i64);
+    assert(wide(18446744073709551617u83) == 18446744073709551617u128);
+    assert(twice(4u34) == 8u34);
+    assert(ZERO == 0u7);
 }
 "#,
     )
@@ -707,22 +707,22 @@ impl Tagged<.beta> for Target {
 }
 
 test generic_nonnull_niche_and_param_trait_impls {
-    asserts Type.size_of(Holder<u64>) == 8usize;
-    asserts Type.size_of(Holder<u8>) == 8usize;
+    assert(Type.size_of(Holder<u64>) == 8usize);
+    assert(Type.size_of(Holder<u8>) == 8usize);
 
     var x: u64 = 42u64;
     var empty_h = Holder<u64>.empty();
-    asserts not empty_h.ref.is_some();
-    asserts empty_h.ref.read_or(7u64) == 7u64;
+    assert(not empty_h.ref.is_some());
+    assert(empty_h.ref.read_or(7u64) == 7u64);
 
     var full_h = Holder<u64>.from_ptr(x.ref);
-    asserts full_h.ref.is_some();
-    asserts full_h.ref.read_or(7u64) == 42u64;
+    assert(full_h.ref.is_some());
+    assert(full_h.ref.read_or(7u64) == 42u64);
 
     let a = (Target { base: 5u64 }).as(Tagged<.alpha>).tag_value();
     let b = (Target { base: 5u64 }).as(Tagged<.beta>).tag_value();
-    asserts a == 15u64;
-    asserts b == 25u64;
+    assert(a == 15u64);
+    assert(b == 25u64);
 }
 "#,
     )

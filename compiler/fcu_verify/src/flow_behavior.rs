@@ -24,8 +24,8 @@ use crate::arith_prover::{
     prove_lex_strict_decrease, prove_measures_well_founded, refine_env_with_expr,
 };
 use crate::codec::{
-    CleanupAction, FlowElisionBitset, SummaryDraft, TextRegionEntry, TextRegionKind, diag_code,
-    join_purity_tier,
+    CallsiteBehaviorEntry, CallsiteBehaviorFlags, CleanupAction, FlowElisionBitset, SummaryDraft,
+    TextRegionEntry, TextRegionKind, diag_code, join_purity_tier,
 };
 use crate::memory_effects::MemoryEffectOutput;
 use crate::provider::{
@@ -58,7 +58,6 @@ fn plan_root_cleanup(
     affine: &mut AffineCleanupOutput,
     mem: &MemoryEffectOutput,
 ) {
-    use crate::codec::CallsiteBehaviorFlags;
     if affine.has_implicit_drop || affine.drop_glue_roots.is_empty() || !mem.has_non_direct_effect {
         return;
     }
@@ -320,6 +319,73 @@ fn scan_expr_locals(
     addr_taken: &mut FxHashSet<LocalIdx>,
     defined: &mut FxHashSet<LocalIdx>,
 ) {
+    visit_flow_exprs(body, root, |_, node| match node {
+        ExprView::Let { binding, .. } => {
+            defined.insert(*binding);
+            modified.insert(*binding);
+        }
+        ExprView::AssignLocal { root, .. } => {
+            modified.insert(*root);
+        }
+        ExprView::AssignPlace { place, .. } => {
+            modified.insert(place.root);
+            addr_taken.insert(place.root);
+        }
+        ExprView::BitAssign { place, .. } | ExprView::BitUpdate { place, .. } => {
+            modified.insert(place.root);
+        }
+        ExprView::AddressOf(inner) => {
+            if let Some(loc) = extract_address_root_local(body, *inner) {
+                addr_taken.insert(loc);
+                modified.insert(loc);
+            }
+        }
+        _ => {}
+    });
+}
+
+/// A predicate observes the state at its program point. It cannot
+/// establish its own preconditions by writing surrounding state.
+fn predicate_write(
+    fcu: &fcu::Fcu,
+    body: BodyIrRef<'_>,
+    root: ExprId,
+    calls: &[CallsiteBehaviorEntry],
+) -> Option<ExprId> {
+    let mut defined = FxHashSet::default();
+    let mut writes = Vec::new();
+    visit_flow_exprs(body, root, |expr, node| match node {
+        ExprView::Let { binding, .. } => {
+            defined.insert(*binding);
+        }
+        ExprView::AssignLocal { root, .. } => writes.push((expr, Some(*root))),
+        ExprView::AssignPlace { place, .. }
+        | ExprView::BitAssign { place, .. }
+        | ExprView::BitUpdate { place, .. } => writes.push((expr, Some(place.root))),
+        ExprView::Call { callee, .. } | ExprView::CallSimple { callee, .. }
+            if crate::memory_effects::is_pure_callable_type(fcu, body.ty(*callee).core) => {}
+        ExprView::Call { .. } | ExprView::CallSimple { .. } | ExprView::DynCall { .. }
+            if !calls.iter().any(|site| {
+                site.expr_id == expr.0 && site.flags.contains(CallsiteBehaviorFlags::READ_ONLY)
+            }) =>
+        {
+            writes.push((expr, None));
+        }
+        ExprView::WritePtr { .. }
+        | ExprView::BitWritePtr { .. }
+        | ExprView::EffectRequest { .. } => writes.push((expr, None)),
+        _ => {}
+    });
+    writes
+        .into_iter()
+        .find_map(|(expr, local)| (!local.is_some_and(|l| defined.contains(&l))).then_some(expr))
+}
+
+fn visit_flow_exprs(
+    body: BodyIrRef<'_>,
+    root: ExprId,
+    mut visit: impl FnMut(ExprId, &ExprView<'_>),
+) {
     if root.is_none() || root.index() >= body.node_count() {
         return;
     }
@@ -329,12 +395,9 @@ fn scan_expr_locals(
         if e.is_none() || e.index() >= body.node_count() || !visited.insert(e) {
             continue;
         }
-        match body.expr_view(e) {
-            ExprView::Let { binding, value } => {
-                defined.insert(binding);
-                modified.insert(binding);
-                stack.push(value);
-            }
+        let node = body.expr_view(e);
+        visit(e, &node);
+        match node {
             ExprView::LetPattern {
                 value,
                 guard,
@@ -345,26 +408,12 @@ fn scan_expr_locals(
                 stack.push(guard);
                 stack.push(otherwise);
             }
-            ExprView::AssignLocal { root, value } => {
-                modified.insert(root);
-                stack.push(value);
-            }
-            ExprView::AssignPlace { place, value } => {
-                modified.insert(place.root);
-                addr_taken.insert(place.root);
-                stack.push(value);
-            }
-            ExprView::BitAssign { place, value, .. } | ExprView::BitUpdate { place, value, .. } => {
-                modified.insert(place.root);
-                stack.push(value);
-            }
-            ExprView::AddressOf(inner) => {
-                if let Some(loc) = extract_address_root_local(body, inner) {
-                    addr_taken.insert(loc);
-                    modified.insert(loc);
-                }
-                stack.push(inner);
-            }
+            ExprView::Let { value, .. }
+            | ExprView::AssignLocal { value, .. }
+            | ExprView::AssignPlace { value, .. }
+            | ExprView::BitAssign { value, .. }
+            | ExprView::BitUpdate { value, .. }
+            | ExprView::AddressOf(value) => stack.push(value),
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
                 for s in statements.iter() {
                     stack.push(s);
@@ -1060,6 +1109,9 @@ fn inspect_loop_header(
                 condition,
                 ..
             } => {
+                if !expr_is_pure_arith(body, condition) {
+                    break;
+                }
                 if modified_prefix.is_empty() {
                     invariants.push((stmt, condition));
                 }
@@ -1069,6 +1121,9 @@ fn inspect_loop_header(
                 condition,
                 ..
             } => {
+                if !expr_is_pure_arith(body, condition) {
+                    break;
+                }
                 if decreases.is_none() {
                     // Check whether any local used in `condition` was already modified in prefix.
                     let mut used = FxHashSet::default();
@@ -1152,6 +1207,7 @@ struct FlowBehaviorChecker<'a, 'fcu> {
     body: BodyIrRef<'a>,
     provider: &'a dyn VerifyBodyProvider,
     oracle: &'a dyn CalleeOracle,
+    calls: &'a [CallsiteBehaviorEntry],
     flow_elisions: FlowElisionBitset,
     has_unbounded_loop: bool,
     has_self_recursion: bool,
@@ -1196,6 +1252,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         body: BodyIrRef<'a>,
         provider: &'a dyn VerifyBodyProvider,
         oracle: &'a dyn CalleeOracle,
+        calls: &'a [CallsiteBehaviorEntry],
         root: ExprId,
         text_active: bool,
         params: impl IntoIterator<Item = LocalIdx>,
@@ -1242,6 +1299,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             body,
             provider,
             oracle,
+            calls,
             flow_elisions: FlowElisionBitset::new(),
             has_unbounded_loop: false,
             has_self_recursion: false,
@@ -1295,6 +1353,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             self.body,
             self.provider,
             self.oracle,
+            self.calls,
             body,
             self.text_active,
             parameters.iter(),
@@ -2519,12 +2578,42 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 role,
                 condition,
             } => {
-                self.walk_expr(env, condition);
+                let replayable = expr_is_pure_arith(self.body, condition);
+                let assume = role == Some(PredicateRole::Assume);
+                let assertion = role == Some(PredicateRole::Assert);
+                let requires = matches!(kind, PredicateKind::Require) || assume;
+                // Prove an assertion from the incoming facts. Walking the
+                // condition still checks its subexpressions, but facts local
+                // to that computation cannot leak into the continuation.
+                let entry_proof = if assertion && replayable && !self.in_probe {
+                    eval_bool_predicate(self.pt.fcu, self.body, env, condition)
+                } else {
+                    None
+                };
+                let result = if assertion && !replayable {
+                    self.walk_expr(&mut env.clone(), condition)
+                } else {
+                    self.walk_expr(env, condition)
+                };
+                if !self.in_probe
+                    && (assume || assertion)
+                    && !replayable
+                    && let Some(write) =
+                        predicate_write(self.pt.fcu, self.body, condition, self.calls)
+                {
+                    let keyword = if assertion { "asserts" } else { "assumes" };
+                    self.emit_error(
+                        write,
+                        diag_code::UNPROVEN_PREDICATE,
+                        format!("`{keyword}` must be side-effect free and cannot modify surrounding state"),
+                    );
+                    self.clears_no_trap = true;
+                    return WalkResult::empty();
+                }
                 if self.in_probe {
                     // During probe passes, do not emit errors or mutate `flow_elisions`;
-                    // only refine path conditions for `Require`/`Assume`/`Assert`.
-                    if matches!(kind, PredicateKind::Require) || role == Some(PredicateRole::Assume)
-                    {
+                    // only refine replayable preconditions and assumptions.
+                    if replayable && requires {
                         refine_env_with_expr(self.pt.fcu, self.body, env, condition, true);
                     }
                     return WalkResult::empty();
@@ -2546,13 +2635,20 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     return WalkResult::empty();
                 }
 
+                let eval = if assertion && replayable {
+                    entry_proof
+                } else if replayable {
+                    eval_bool_predicate(self.pt.fcu, self.body, env, condition)
+                } else {
+                    result.arith.bool_val
+                };
                 if role == Some(PredicateRole::Invariant) {
-                    if self.proven_predicates.contains(&expr) {
+                    if replayable && self.proven_predicates.contains(&expr) {
                         self.flow_elisions.set(expr.0);
                         refine_env_with_expr(self.pt.fcu, self.body, env, condition, true);
                         return WalkResult::empty();
                     }
-                    let eval = eval_bool_predicate(self.pt.fcu, self.body, env, condition);
+
                     if eval == Some(false) {
                         self.emit_error(
                             expr,
@@ -2570,10 +2666,11 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     return WalkResult::empty();
                 }
 
-                let eval = eval_bool_predicate(self.pt.fcu, self.body, env, condition);
                 match (kind, role) {
                     (PredicateKind::Require, _) | (_, Some(PredicateRole::Assume)) => {
-                        refine_env_with_expr(self.pt.fcu, self.body, env, condition, true);
+                        if replayable {
+                            refine_env_with_expr(self.pt.fcu, self.body, env, condition, true);
+                        }
                         if eval == Some(true) {
                             self.flow_elisions.set(expr.0);
                         } else if role == Some(PredicateRole::Assume) {
@@ -2586,7 +2683,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     (PredicateKind::Check | PredicateKind::Ensure, _) => match eval {
                         Some(true) => {
                             self.flow_elisions.set(expr.0);
-                            refine_env_with_expr(self.pt.fcu, self.body, env, condition, true);
+                            if replayable {
+                                refine_env_with_expr(self.pt.fcu, self.body, env, condition, true);
+                            }
                         }
                         Some(false) => {
                             self.emit_error(
@@ -3224,15 +3323,14 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             | ExprView::ScalarGe(left, right) => {
                 self.walk_expr(env, left);
                 self.walk_expr(env, right);
+                let arith = if expr_is_pure_arith(self.body, expr) {
+                    eval_expr_arith(self.pt.fcu, self.body, env, expr, EvalMode::RuntimeChecked)
+                } else {
+                    ArithVal::unknown_with_domain(expr_dom)
+                };
                 WalkResult {
                     text: TextOriginSet::default(),
-                    arith: eval_expr_arith(
-                        self.pt.fcu,
-                        self.body,
-                        env,
-                        expr,
-                        EvalMode::RuntimeChecked,
-                    ),
+                    arith,
                 }
             }
 
@@ -3632,6 +3730,7 @@ pub fn verify_flow_and_certify_summary(
         body,
         provider,
         oracle,
+        &mem.callsite_behaviors,
         body.root,
         text_active,
         (0..param_count).map(|i| LocalIdx::new(i as u32)),
@@ -3650,7 +3749,9 @@ pub fn verify_flow_and_certify_summary(
         .collect();
     for pre in preconds {
         checker.walk_expr(&mut env, pre);
-        refine_env_with_expr(checker.pt.fcu, body, &mut env, pre, true);
+        if expr_is_pure_arith(body, pre) {
+            refine_env_with_expr(checker.pt.fcu, body, &mut env, pre, true);
+        }
     }
 
     // Prepare function-level `decreases` measures and immutable parameter snapshots after `requires`.
@@ -3696,6 +3797,31 @@ pub fn verify_flow_and_certify_summary(
     checker.self_dec_param_measures = self_dec_param_measures;
     checker.self_dec_entry_measures = self_dec_entry_measures;
 
+    // Freeze entry facts once, before any path can mutate a parameter.
+    for entry in body.contracts.entry_snapshots {
+        env.bind_snapshot(entry.snapshot, entry.param);
+    }
+    let inherited = resolve_impl_trait_member(checker.pt.fcu, body.header.decl).map(|member| {
+        let contract = checker.provider.resolve_contract(checker.pt, member);
+        let has_post = contract.is_some_and(|c| !c.postconditions.is_empty());
+        let trait_body = if has_post || checker.pt.fcu.decls.bodies.get(member.0).is_live() {
+            checker
+                .provider
+                .body_for(checker.pt, VerifyKey::Decl(member))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(tm) = &trait_body {
+            for s in &tm.contracts.entry_snapshots {
+                if s.param.index() < param_count {
+                    env.bind_snapshot(LocalIdx(PARAM_SNAP_BASE + s.param.0), s.param);
+                }
+            }
+        }
+        (member, contract, has_post, trait_body)
+    });
     let entry_env_for_dec = env.clone();
 
     if body.root.is_some() {
@@ -3731,6 +3857,11 @@ pub fn verify_flow_and_certify_summary(
                 body.header.result_local.is_some() && loc == body.header.result_local;
             let is_ensures_ret = loc.index() >= param_count
                 && loc.index() < body.locals.len()
+                && !body
+                    .contracts
+                    .entry_snapshots
+                    .iter()
+                    .any(|s| s.snapshot == loc)
                 && !body_defined_locals.contains(&loc)
                 && !body.locals[loc.index()].flags.contains(LocalFlags::MUTABLE);
             if is_header_ret || is_ensures_ret {
@@ -3792,12 +3923,9 @@ pub fn verify_flow_and_certify_summary(
     // return path of this `impl` body so omitting or weakening `ensures` on the `impl` can NEVER
     // allow a body violating the trait contract (`E7504`).
     if body.root.is_some()
-        && let Some(trait_member) = resolve_impl_trait_member(checker.pt.fcu, body.header.decl)
+        && let Some((trait_member, tm_contract, has_tm_post, trait_body)) = inherited
     {
-        let tm_contract = checker.provider.resolve_contract(checker.pt, trait_member);
-        let has_tm_post = tm_contract.is_some_and(|c| !c.postconditions.is_empty());
-        let has_live_tm_body = checker.pt.fcu.decls.bodies.get(trait_member.0).is_live();
-        if has_tm_post || has_live_tm_body {
+        if has_tm_post || trait_body.is_some() {
             let tm_safety = tm_contract
                 .map(|c| c.safety_level)
                 .or_else(|| {
@@ -3809,11 +3937,8 @@ pub fn verify_flow_and_certify_summary(
                 .unwrap_or(SafetyLevel::Safe);
             let effective_verified =
                 safety_level == SafetyLevel::Verified || tm_safety == SafetyLevel::Verified;
-            match checker
-                .provider
-                .body_for(checker.pt, VerifyKey::Decl(trait_member))
-            {
-                Ok(Some(tm_body_arc)) => {
+            match trait_body {
+                Some(tm_body_arc) => {
                     let tm_body = (*tm_body_arc).as_ref();
                     let tm_posts: Vec<ExprId> = tm_body
                         .contracts
@@ -3836,6 +3961,16 @@ pub fn verify_flow_and_certify_summary(
                             );
                         }
                         let shared_params = tm_param_count.min(param_count);
+                        let bind_trait_entries = |env: &mut ArithEnv| {
+                            for s in tm_body.contracts.entry_snapshots {
+                                if s.param.index() < shared_params {
+                                    env.bind_snapshot(
+                                        LocalIdx(CALLEE_PARAM_BASE + s.snapshot.0),
+                                        LocalIdx(PARAM_SNAP_BASE + s.param.0),
+                                    );
+                                }
+                            }
+                        };
                         for tm_post in tm_posts {
                             let mut post_locals = FxHashSet::default();
                             collect_referenced_locals(tm_body, tm_post, &mut post_locals);
@@ -3845,6 +3980,11 @@ pub fn verify_flow_and_certify_summary(
                                     && loc == tm_body.header.result_local;
                                 let is_ensures_ret = loc.index() >= tm_param_count
                                     && loc.index() < tm_body.locals.len()
+                                    && !tm_body
+                                        .contracts
+                                        .entry_snapshots
+                                        .iter()
+                                        .any(|s| s.snapshot == loc)
                                     && !tm_defined.contains(&loc)
                                     && !tm_body.locals[loc.index()]
                                         .flags
@@ -3858,6 +3998,7 @@ pub fn verify_flow_and_certify_summary(
                             let mut all_true = true;
                             if checker.return_paths.is_empty() {
                                 let mut path_env = env.clone();
+                                bind_trait_entries(&mut path_env);
                                 for i in 0..shared_params {
                                     let synth = LocalIdx(CALLEE_PARAM_BASE + i as u32);
                                     if let Some(dom) = primitive_int_domain(
@@ -3885,6 +4026,7 @@ pub fn verify_flow_and_certify_summary(
                             } else {
                                 for (ret_env, ret_val) in &checker.return_paths {
                                     let mut path_env = ret_env.clone();
+                                    bind_trait_entries(&mut path_env);
                                     for i in 0..shared_params {
                                         let synth = LocalIdx(CALLEE_PARAM_BASE + i as u32);
                                         if let Some(dom) = primitive_int_domain(
@@ -3942,7 +4084,7 @@ pub fn verify_flow_and_certify_summary(
                         }
                     }
                 }
-                Ok(None) | Err(_) => {
+                None => {
                     if has_tm_post {
                         checker.clears_no_trap = true;
                         if effective_verified && body.contracts.postconditions.is_empty() {
@@ -4185,6 +4327,8 @@ pub fn verify_flow_and_certify_summary(
         .or(mem.first_error)
         .or(checker.first_error);
 
+    let proven_recursion =
+        first_err.is_none() && checker.has_self_recursion && self_dec_proven && terminates;
     let mut draft = SummaryDraft {
         flags,
         safety_level,
@@ -4205,7 +4349,7 @@ pub fn verify_flow_and_certify_summary(
         text_regions: checker.text_regions,
         callsite_behaviors: mem.callsite_behaviors,
     };
-    if first_err.is_none() && checker.has_self_recursion && self_dec_proven && terminates {
+    if proven_recursion {
         for site in &mut draft.callsite_behaviors {
             if site.target_id == body.header.decl.0 {
                 site.flags

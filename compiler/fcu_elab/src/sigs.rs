@@ -1026,7 +1026,12 @@ fn elaborate_fn_sig_data(
         .is_some_and(|pm| pm.kind == DeclKind::Trait);
     let is_bodyless_extern = matches!(item.kind, OwnedItemKind::FnDeclaration(_))
         && !parent_is_trait
-        && !fn_sig.modifiers.is_normal_form_head;
+        && !fn_sig.modifiers.is_normal_form_head
+        && !pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::HAS_CASE_BODY));
     if is_bodyless_extern && fn_sig.modifiers.is_pure {
         pt.fcu.diags.emit(
             sig_unit,
@@ -5469,40 +5474,6 @@ fn normalize_associated_type_term(
         }
     }
     for impl_decl in candidates {
-        if !trait_args.is_empty() {
-            if let Some((file, item)) = exec.load_decl_hir(pt.fcu, impl_decl) {
-                if let OwnedItemKind::Impl(imp) = &item.kind {
-                    if let Some(tr_ref) = imp.trait_ref {
-                        let empty_scope = TypeEvalScope::new();
-                        if let Ok(imp_tr) = eval_type_expr(exec, pt, &file, tr_ref, &empty_scope) {
-                            let imp_tr_args: SmallVec<[TermId; 4]> = match pt.fcu.pool.view(imp_tr)
-                            {
-                                TermData::TraitObject { args, .. }
-                                | TermData::Nominal { args, .. }
-                                | TermData::NormalForm { args, .. } => args.into_iter().collect(),
-                                _ => SmallVec::new(),
-                            };
-                            if imp_tr_args.len() != trait_args.len() {
-                                continue;
-                            }
-                            let mut matched = true;
-                            for (&ia, &ta) in imp_tr_args.iter().zip(trait_args.iter()) {
-                                if !term_contains_symbolic(&pt.fcu.pool, ia, 0)
-                                    && !term_contains_any_marker(&pt.fcu.pool, ia, 0)
-                                    && !terms_equal_comptime_value(&pt.fcu.pool, ia, ta)
-                                {
-                                    matched = false;
-                                    break;
-                                }
-                            }
-                            if !matched {
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-        }
         let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec) else {
             continue;
         };
@@ -5522,6 +5493,26 @@ fn normalize_associated_type_term(
             subj_inner,
             &mut matched_bindings,
         ) {
+            continue;
+        }
+        // The header already binds named arguments and defaults in the impl's
+        // Self scope. Match the entire relation with a single substitution.
+        let clauses = fcu_tyres::decode_impl_clauses(&pt.fcu.pool, hdr.clauses);
+        if clauses.trait_args.len() != trait_args.len()
+            || !clauses
+                .trait_args
+                .iter()
+                .zip(trait_args)
+                .all(|(&pat, &arg)| {
+                    terms_equal_comptime_value(&pt.fcu.pool, pat, arg)
+                        || match_impl_subject_pattern_sigs(
+                            &pt.fcu.pool,
+                            pat,
+                            arg,
+                            &mut matched_bindings,
+                        )
+                })
+        {
             continue;
         }
         let effective_args: &[TermId] = if matched_bindings.is_empty() {

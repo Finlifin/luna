@@ -15,13 +15,14 @@ use std::cmp::Ordering;
 use body_ir::{
     CompactDagNodeView, CompactMatchPlanRef, CompactPlaceStep, CompactSwitchView,
     CompactVariantTag, ErrorConversion, FloatOp, IntegerOp, PatId, PatInlineLit, PatView,
-    PatternStoreRef, RawOp, TypeUnaryOp, UnaryConvOp, decode_bindings,
+    PatternStoreRef, RawOp, TypeUnaryOp, UnaryConvOp,
 };
 use comptime_runtime::{
     Integer,
     bitvec::BitVec,
     decimal::{DecimalLiteral, DecimalValue},
     float16::{Float16Format, Float16Op},
+    ieee::IeeeFormat,
     machine::MachineInteger,
 };
 use semantic_pool::{
@@ -91,6 +92,81 @@ fn integer_layout_for_ty(
         }
         TermData::Primitive(p) => p.fixed_integer_layout(),
         _ => None,
+    }
+}
+
+/// The source integer's numeric value already encodes sign extension.
+/// Only explicit primitive casts discard high bits at the destination.
+pub(crate) fn truncate_integer(bits: u128, signed: bool, width: u32) -> VmResult<MachineInteger> {
+    let mask = integer_mask(width)?;
+    Ok(MachineInteger::from_bits(
+        bits & mask,
+        width as u16,
+        signed,
+    )?)
+}
+
+fn integer_mask(width: u32) -> VmResult<u128> {
+    match width {
+        1..=128 => Ok(u128::MAX >> (128 - width)),
+        _ => Err(VmError::IntegerOverflow),
+    }
+}
+
+fn primitive_to_machine_int(
+    pool: &SemanticPool,
+    operand: TermId,
+    signed: bool,
+    width: u32,
+) -> VmResult<MachineInteger> {
+    let float = match pool.view(operand) {
+        TermData::ValInt(big) => {
+            // Only the low 128 bits contribute, even for arbitrary precision
+            // inputs. Apply the sign before masking to the target width.
+            let magnitude = big
+                .limbs
+                .iter()
+                .take(4)
+                .rev()
+                .fold(0u128, |n, &word| (n << 32) | u128::from(word));
+            return truncate_integer(
+                if big.negative {
+                    magnitude.wrapping_neg()
+                } else {
+                    magnitude
+                },
+                signed,
+                width,
+            );
+        }
+        TermData::ValBool(v) => return truncate_integer(u128::from(v), signed, width),
+        TermData::ValChar(c) => return truncate_integer(c as u128, signed, width),
+        TermData::ValFloat16(bits) => f16_bits_to_f64(bits),
+        TermData::ValBFloat16(bits) => bf16_bits_to_f64(bits),
+        TermData::ValFloat32(bits) => f64::from(f32::from_bits(bits)),
+        TermData::ValFloat64(bits) => f64::from_bits(bits),
+        other => {
+            return Err(VmError::TypeMismatch {
+                expected: "primitive numeric, boolean or character value",
+                detail: format!("got {other:?}"),
+            });
+        }
+    };
+    // Rust float casts truncate toward zero, map NaN to zero and saturate
+    // at 128 bits. Clamp in integer space to avoid rounding the destination
+    // bounds to a neighboring float (e.g. u64::MAX rounds up to 2^64).
+    let mask = integer_mask(width)?;
+    if signed {
+        let max = (mask >> 1) as i128;
+        Ok(MachineInteger::from_signed(
+            (float as i128).clamp(!max, max),
+            width as u16,
+        )?)
+    } else {
+        Ok(MachineInteger::from_unsigned(
+            (float as u128).min(mask),
+            width as u16,
+        )?)
     }
 }
 
@@ -757,6 +833,18 @@ pub fn eval_unary_conv(
     result_ty: TermId,
 ) -> VmResult<TermId> {
     budget.charge(1)?;
+    if let Some(dst) = cast_format(pool, op, result_ty)
+        && let Some((src, bits)) = term_float_bits(pool, operand)
+    {
+        let result = src.convert(bits, dst);
+        let key = match dst {
+            IeeeFormat::F16 => TermKey::ValFloat16(result as u16),
+            IeeeFormat::Bf16 => TermKey::ValBFloat16(result as u16),
+            IeeeFormat::F32 => TermKey::ValFloat32(result as u32),
+            IeeeFormat::F64 => TermKey::ValFloat64(result),
+        };
+        return Ok(pool.intern_term(tid, &key));
+    }
     match op {
         UnaryConvOp::Snapshot => Ok(operand),
         UnaryConvOp::NewtypeConvert => match pool.view(operand) {
@@ -991,7 +1079,11 @@ pub fn eval_unary_conv(
             if let Some((signed, width)) =
                 integer_layout_for_ty(pool, result_ty, target, target_sensitive)
             {
-                let m = to_machine_int(pool, operand, signed, width)?;
+                let m = if op == UnaryConvOp::PrimitiveConvert {
+                    primitive_to_machine_int(pool, operand, signed, width)?
+                } else {
+                    to_machine_int(pool, operand, signed, width)?
+                };
                 return Ok(machine_int_to_term(pool, tid, m));
             }
             match pool.view(result_ty) {
@@ -1068,7 +1160,7 @@ pub fn eval_unary_conv(
                     target,
                     budget,
                     target_sensitive,
-                    UnaryConvOp::PrimitiveConvert,
+                    UnaryConvOp::ComptimeIntegerConvert,
                     operand,
                     result_ty,
                 );
@@ -1091,6 +1183,32 @@ pub fn eval_unary_conv(
             ))
         }
     }
+}
+
+pub(crate) fn cast_format(pool: &SemanticPool, op: UnaryConvOp, ty: TermId) -> Option<IeeeFormat> {
+    if !matches!(
+        op,
+        UnaryConvOp::PrimitiveConvert | UnaryConvOp::ComptimeFloatConvert
+    ) {
+        return None;
+    }
+    Some(match pool.view(ty) {
+        TermData::Primitive(Primitive::F16) => IeeeFormat::F16,
+        TermData::Primitive(Primitive::Bf16) => IeeeFormat::Bf16,
+        TermData::Primitive(Primitive::F32) => IeeeFormat::F32,
+        TermData::Primitive(Primitive::F64) => IeeeFormat::F64,
+        _ => return None,
+    })
+}
+
+pub(crate) fn term_float_bits(pool: &SemanticPool, term: TermId) -> Option<(IeeeFormat, u64)> {
+    Some(match pool.view(term) {
+        TermData::ValFloat16(bits) => (IeeeFormat::F16, bits.into()),
+        TermData::ValBFloat16(bits) => (IeeeFormat::Bf16, bits.into()),
+        TermData::ValFloat32(bits) => (IeeeFormat::F32, bits.into()),
+        TermData::ValFloat64(bits) => (IeeeFormat::F64, bits),
+        _ => return None,
+    })
 }
 
 fn to_decimal_for_conv(
@@ -1964,79 +2082,31 @@ fn match_inline_lit(pool: &SemanticPool, lit: PatInlineLit, scrutinee: TermId) -
     }
 }
 
-/// Outcome of evaluating a flat [`CompactMatchPlanRef`] decision DAG.
-#[derive(Clone, Debug)]
-pub struct MatchDagOutcome {
-    pub arm_index: u32,
-    pub named_bindings: SmallVec<[(SymId, TermId); 8]>,
-}
-
-/// Evaluate a flat Maranget [`CompactMatchPlanRef`] decision DAG against `scrutinee`.
-///
-/// Supports `Bool`, `Optional`, `Error`, `Enum`, `Int`, `Char`, `ListLen`, `BitSlice`,
-/// `Bind`, `GuardCheck`, `Leaf`, and `Fail` nodes.
-pub fn eval_match_plan_dag<G, V>(
-    pool: &SemanticPool,
-    tid: ThreadId,
+/// Select a candidate arm for an unguarded match. A plan carries names,
+/// not lexical local indices. PatternStore owns all binding and guard work.
+/// Return None when a decision needs the sequential pattern interpreter.
+pub(crate) fn eval_match_plan_dag<H: crate::world::ComptimeHost + ?Sized>(
+    host: &mut H,
+    staged: &crate::synth::StagedSynthDefs,
     budget: &mut VmBudget,
     plan: CompactMatchPlanRef<'_>,
     scrutinee: TermId,
-    mut eval_guard: G,
-    mut resolve_variant_name: V,
-) -> VmResult<Option<MatchDagOutcome>>
-where
-    G: FnMut(u32, &[(SymId, TermId)]) -> VmResult<bool>,
-    V: FnMut(DeclId, u32) -> Option<SymId>,
-{
+) -> VmResult<Option<u32>> {
+    let tid = host.tid();
     let mut node_idx = plan.dag_root;
-    let mut named_bindings: SmallVec<[(SymId, TermId); 8]> = SmallVec::new();
-
     loop {
         budget.charge(1)?;
         match plan.node_view(node_idx) {
-            CompactDagNodeView::Fail => return Ok(None),
-            CompactDagNodeView::Leaf {
-                arm_index,
-                bindings_raw,
-            } => {
-                for b in decode_bindings(bindings_raw) {
-                    let val = project_dag_place(pool, tid, budget, plan, b.place_extra, scrutinee)?;
-                    named_bindings.push((b.name, val));
-                }
-                return Ok(Some(MatchDagOutcome {
-                    arm_index,
-                    named_bindings,
-                }));
-            }
-            CompactDagNodeView::Bind {
-                next, bindings_raw, ..
-            } => {
-                for b in decode_bindings(bindings_raw) {
-                    let val = project_dag_place(pool, tid, budget, plan, b.place_extra, scrutinee)?;
-                    named_bindings.push((b.name, val));
-                }
-                node_idx = next;
-            }
-            CompactDagNodeView::GuardCheck {
-                guard_id,
-                on_pass,
-                on_fail,
-                bindings_raw,
-            } => {
-                let mark = named_bindings.len();
-                for b in decode_bindings(bindings_raw) {
-                    let val = project_dag_place(pool, tid, budget, plan, b.place_extra, scrutinee)?;
-                    named_bindings.push((b.name, val));
-                }
-                if eval_guard(guard_id, &named_bindings)? {
-                    node_idx = on_pass;
-                } else {
-                    named_bindings.truncate(mark);
-                    node_idx = on_fail;
-                }
-            }
+            CompactDagNodeView::Fail | CompactDagNodeView::GuardCheck { .. } => return Ok(None),
+            CompactDagNodeView::Leaf { arm_index, .. } => return Ok(Some(arm_index)),
+            CompactDagNodeView::Bind { next, .. } => node_idx = next,
             CompactDagNodeView::Switch { place_extra, kind } => {
-                let val = project_dag_place(pool, tid, budget, plan, place_extra, scrutinee)?;
+                let Some(val) =
+                    project_dag_place(host, staged, budget, plan, place_extra, scrutinee)?
+                else {
+                    return Ok(None);
+                };
+                let pool = host.pool();
                 let next = match kind {
                     CompactSwitchView::Bool { on_false, on_true } => match pool.view(val) {
                         TermData::ValBool(true) => Some(on_true),
@@ -2081,26 +2151,57 @@ where
                             variant: Some(v_idx),
                             ..
                         } => {
-                            let v_sym = match pool.view(ty) {
-                                TermData::Nominal { decl, .. } => resolve_variant_name(decl, v_idx),
-                                _ => None,
+                            let TermData::Nominal { decl, .. } = pool.view(ty) else {
+                                return Ok(None);
+                            };
+                            let Some(cases) = kind.enum_cases() else {
+                                return Ok(None);
+                            };
+                            let name = if cases
+                                .clone()
+                                .any(|(tag, _)| matches!(tag, CompactVariantTag::Named(_)))
+                            {
+                                let variants =
+                                    crate::reflection::resolve_enum_variants(host, staged, decl)?;
+                                let Some(variant) = variants.get(v_idx as usize) else {
+                                    return Ok(None);
+                                };
+                                Some(variant.name)
+                            } else {
+                                None
                             };
                             let mut found = None;
-                            if let Some(cases) = kind.enum_cases() {
-                                for (tag, target) in cases {
-                                    let hit = match tag {
-                                        CompactVariantTag::Named(s) => v_sym == Some(s),
-                                        CompactVariantTag::Discrete(d) => d == i128::from(v_idx),
-                                    };
-                                    if hit {
-                                        found = Some(target);
-                                        break;
+                            for (tag, target) in cases {
+                                let hit = match tag {
+                                    CompactVariantTag::Discrete(d) => d == i128::from(v_idx),
+                                    CompactVariantTag::Named(sym) => {
+                                        let Some(actual) = name else { return Ok(None) };
+                                        let pool = host.pool();
+                                        if let Some((owner, member)) =
+                                            pool.sym_str(sym).rsplit_once('.')
+                                        {
+                                            let Some(path) = host.decl_path(decl) else {
+                                                return Ok(None);
+                                            };
+                                            if path != owner
+                                                && path.rsplit('.').next() != Some(owner)
+                                            {
+                                                return Ok(None);
+                                            }
+                                            member == pool.sym_str(actual)
+                                        } else {
+                                            sym == actual
+                                        }
                                     }
+                                };
+                                if hit {
+                                    found = Some(target);
+                                    break;
                                 }
                             }
                             found.or(default)
                         }
-                        _ => default,
+                        _ => None,
                     },
                     CompactSwitchView::Int {
                         cases_raw, default, ..
@@ -2179,7 +2280,7 @@ where
                         }
                         found.or(default)
                     }
-                    CompactSwitchView::Case { on_miss, .. } => Some(on_miss),
+                    CompactSwitchView::Case { .. } => None,
                     CompactSwitchView::Unknown(_) => None,
                 };
                 match next {
@@ -2192,18 +2293,42 @@ where
     }
 }
 
-fn project_dag_place(
-    pool: &SemanticPool,
-    tid: ThreadId,
+fn project_dag_place<H: crate::world::ComptimeHost + ?Sized>(
+    host: &mut H,
+    staged: &crate::synth::StagedSynthDefs,
     budget: &mut VmBudget,
     plan: CompactMatchPlanRef<'_>,
     place_extra: body_ir::ExtraIdx,
     mut cur: TermId,
-) -> VmResult<TermId> {
+) -> VmResult<Option<TermId>> {
+    let tid = host.tid();
     for step in plan.place_steps(place_extra) {
+        let pool = host.pool();
         cur = match step {
             CompactPlaceStep::TupleField(idx) => eval_field_read(pool, cur, idx, None)?,
-            CompactPlaceStep::RecordField(sym) => eval_named_field_read(pool, cur, sym, None)?,
+            CompactPlaceStep::RecordField(field)
+            | CompactPlaceStep::VariantRecordField { field, .. } => match pool.view(cur) {
+                TermData::ValNominal { ty, variant, .. } => {
+                    let names: SmallVec<[SymId; 8]> = if let Some(index) = variant {
+                        let TermData::Nominal { decl, .. } = pool.view(ty) else {
+                            return Ok(None);
+                        };
+                        let variants =
+                            crate::reflection::resolve_enum_variants(host, staged, decl)?;
+                        let Some(variant) = variants.get(index as usize) else {
+                            return Ok(None);
+                        };
+                        variant.fields.iter().map(|f| f.name).collect()
+                    } else {
+                        crate::reflection::nominal_or_record_fields(host, staged, ty)?
+                            .into_iter()
+                            .map(|f| f.name)
+                            .collect()
+                    };
+                    eval_named_field_read(host.pool(), cur, field, Some(&names))?
+                }
+                _ => eval_named_field_read(pool, cur, field, None)?,
+            },
             CompactPlaceStep::OptionalInner => match pool.view(cur) {
                 TermData::ValOptional { value: Some(v), .. } => v,
                 _ => return Err(VmError::NonExhaustiveMatch),
@@ -2227,9 +2352,6 @@ fn project_dag_place(
             },
             CompactPlaceStep::VariantTupleField { index, .. } => {
                 eval_field_read(pool, cur, index, None)?
-            }
-            CompactPlaceStep::VariantRecordField { field, .. } => {
-                eval_named_field_read(pool, cur, field, None)?
             }
             CompactPlaceStep::ListElem(idx) => {
                 let mut flat = Vec::new();
@@ -2260,10 +2382,10 @@ fn project_dag_place(
             CompactPlaceStep::BitSlice { lo, hi } => {
                 eval_bit_slice(pool, tid, budget, cur, lo, hi)?
             }
-            CompactPlaceStep::CasePayload(_) => cur,
+            CompactPlaceStep::CasePayload(_) => return Ok(None),
         };
     }
-    Ok(cur)
+    Ok(Some(cur))
 }
 
 fn decode_compact_finite_int(w: &[u32]) -> Integer {

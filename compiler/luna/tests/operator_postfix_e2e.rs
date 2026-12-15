@@ -38,6 +38,7 @@ fn operator_postfix_saturating_wrapping_shifts_rotates_concat_and_custom_e2e() {
     let work = fresh_work_dir("all_ops");
     let src = r#"
 use std.string.String;
+use std.prelude.assert;
 
 fn id_u8(x: u8) -> u8 { x }
 fn id_i8(x: i8) -> i8 { x }
@@ -88,6 +89,12 @@ where
     T :- Add<.postfix = "%">,
 {
     a +% b
+}
+
+fn generic_cross(a: T, b: T) -> T.as(Mul<.postfix = "^">).Output
+where T :- Mul<.postfix = "^">
+{
+    a *^ b
 }
 
 fn generic_shl(a: T, n: u32) -> T.as(Lt<.Rhs = u32, .postfix = "<">).Output
@@ -145,107 +152,110 @@ impl Lt<.postfix = ">"> for Vec2 {
 }
 
 test saturating_comptime_and_runtime {
-    asserts CT_SAT_U8_ADD == 255u8;
-    asserts CT_SAT_U8_SUB == 0u8;
-    asserts CT_SAT_U8_MUL == 255u8;
-    asserts CT_SAT_U8_DIV == 25u8;
-    asserts CT_SAT_I8_ADD == 127i8;
-    asserts CT_SAT_I8_SUB == -128i8;
-    asserts CT_SAT_I8_MUL_POS == 127i8;
-    asserts CT_SAT_I8_MUL_NEG == -128i8;
-    asserts CT_SAT_I8_DIV_OVF == 127i8;
+    assert(CT_SAT_U8_ADD == 255u8);
+    assert(CT_SAT_U8_SUB == 0u8);
+    assert(CT_SAT_U8_MUL == 255u8);
+    assert(CT_SAT_U8_DIV == 25u8);
+    assert(CT_SAT_I8_ADD == 127i8);
+    assert(CT_SAT_I8_SUB == -128i8);
+    assert(CT_SAT_I8_MUL_POS == 127i8);
+    assert(CT_SAT_I8_MUL_NEG == -128i8);
+    assert(CT_SAT_I8_DIV_OVF == 127i8);
 
-    asserts id_u8(250u8) +| id_u8(20u8) == 255u8;
-    asserts id_u8(10u8) -| id_u8(25u8) == 0u8;
-    asserts id_u8(20u8) *| id_u8(20u8) == 255u8;
-    asserts id_u8(250u8) /| id_u8(10u8) == 25u8;
+    assert(id_u8(250u8) +| id_u8(20u8) == 255u8);
+    assert(id_u8(10u8) -| id_u8(25u8) == 0u8);
+    assert(id_u8(20u8) *| id_u8(20u8) == 255u8);
+    assert(id_u8(250u8) /| id_u8(10u8) == 25u8);
     -- Precedence: *| (70) binds tighter than +| (60)
-    asserts id_u8(10u8) +| id_u8(20u8) *| id_u8(20u8) == 255u8;
+    assert(id_u8(10u8) +| id_u8(20u8) *| id_u8(20u8) == 255u8);
 
-    asserts id_i8(120i8) +| id_i8(20i8) == 127i8;
-    asserts id_i8(-120i8) -| id_i8(20i8) == -128i8;
-    asserts id_i8(100i8) *| id_i8(2i8) == 127i8;
-    asserts id_i8(-100i8) *| id_i8(2i8) == -128i8;
-    asserts id_i8(-128i8) /| id_i8(-1i8) == 127i8;
+    assert(id_i8(120i8) +| id_i8(20i8) == 127i8);
+    assert(id_i8(-120i8) -| id_i8(20i8) == -128i8);
+    assert(id_i8(100i8) *| id_i8(2i8) == 127i8);
+    assert(id_i8(-100i8) *| id_i8(2i8) == -128i8);
+    assert(id_i8(-128i8) /| id_i8(-1i8) == 127i8);
 }
 
 test shifts_and_rotates_comptime_and_runtime {
-    asserts CT_SHL_U32 == 1024u32;
-    asserts CT_LSHR_U8 == 8u8;
-    asserts CT_ASHR_I8 == -4i8;
-    asserts CT_ROTL_U8 == 3u8;
-    asserts CT_ROTR_U8 == 192u8;
+    assert(CT_SHL_U32 == 1024u32);
+    assert(CT_LSHR_U8 == 8u8);
+    assert(CT_ASHR_I8 == -4i8);
+    assert(CT_ROTL_U8 == 3u8);
+    assert(CT_ROTR_U8 == 192u8);
 
-    asserts id_u8(1u8) << 4 == 16u8;
-    asserts id_u8(0x80u8) >> 4 == 8u8;
-    asserts id_u8(0x81u8) <<< 1 == 3u8;
-    asserts id_u8(0x81u8) >>> 1 == 192u8;
+    assert(id_u8(1u8) << 4 == 16u8);
+    assert(id_u8(0x80u8) >> 4 == 8u8);
+    assert(id_u8(0x81u8) <<< 1 == 3u8);
+    assert(id_u8(0x81u8) >>> 1 == 192u8);
 
     -- Signed arithmetic right shift preserves sign bit
-    asserts id_i8(-8i8) >> 1 == -4i8;
-    asserts id_i32(-32i32) >> 3 == -4i32;
-    asserts id_i32(1i32) << 5 == 32i32;
+    assert(id_i8(-8i8) >> 1 == -4i8);
+    assert(id_i32(-32i32) >> 3 == -4i32);
+    assert(id_i32(1i32) << 5 == 32i32);
 
     -- Precedence: level 55 sits between == (40) and + (60)
-    asserts 16u32 == id_u32(1u32) << 4;
-    asserts id_u32(1u32) + 2u32 << 2 == 12u32;
+    assert(16u32 == id_u32(1u32) << 4);
+    assert(id_u32(1u32) + 2u32 << 2 == 12u32);
 
     -- BitVec logical shifts & rotates
     let bv: BitVec<8> = 0x81u8'bitvec;
-    asserts (bv << 1).as(u8) == 0x02u8;
-    asserts (bv >> 1).as(u8) == 0x40u8;
-    asserts (bv <<< 1).as(u8) == 0x03u8;
-    asserts (bv >>> 1).as(u8) == 0xC0u8;
+    assert((bv << 1).as(u8) == 0x02u8);
+    assert((bv >> 1).as(u8) == 0x40u8);
+    assert((bv <<< 1).as(u8) == 0x03u8);
+    assert((bv >>> 1).as(u8) == 0xC0u8);
 }
 
 test concat_and_patterns {
-    asserts CT_STR_CONCAT == "hello flurry";
-    asserts CT_LIST_LEN == 5usize;
+    assert(CT_STR_CONCAT == "hello flurry");
+    assert(CT_LIST_LEN == 5usize);
 
     -- BitVec concat via ++
     let hi: BitVec<4> = 0xAu8'bitvec[0..4];
     let lo: BitVec<4> = 0x5u8'bitvec[0..4];
-    asserts (hi ++ lo).as(u8) == 0xA5u8;
+    assert((hi ++ lo).as(u8) == 0xA5u8);
 
     -- Runtime String ++ str via Add<.Rhs = str, .postfix = "+">
     let s = (String.new() ++ "hello") ++ " world";
-    asserts s.as_str() == "hello world";
+    assert(s.as_str() == "hello world");
 
     -- Pattern concat ++
     let tail = "prefix:ok" match {
         "prefix:" ++ rest => rest,
         _ => "bad",
     };
-    asserts tail == "ok";
+    assert(tail == "ok");
 }
 
 test generic_bounds_and_custom_postfixes {
-    asserts generic_sat_add(250u8, 20u8) == 255u8;
-    asserts generic_sat_add(120i8, 20i8) == 127i8;
-    asserts generic_wrap_add(250u8, 20u8) == 14u8;
-    asserts generic_shl(1u32, 6) == 64u32;
+    assert(generic_sat_add(250u8, 20u8) == 255u8);
+    assert(generic_sat_add(120i8, 20i8) == 127i8);
+    assert(generic_wrap_add(250u8, 20u8) == 14u8);
+    assert(generic_shl(1u32, 6) == 64u32);
 
     -- Explicit trait disambiguation with named postfix
-    asserts id_u8(250u8).as(Add<.postfix = "|">).add(20u8) == 255u8;
-    asserts id_u8(250u8).as(Add<.postfix = "%">).add(20u8) == 14u8;
+    assert(id_u8(250u8).as(Add<.postfix = "|">).add(20u8) == 255u8);
+    assert(id_u8(250u8).as(Add<.postfix = "%">).add(20u8) == 14u8);
 
     -- Custom Vec2 postfixes
     let a = Vec2 { x: 1.0, y: 2.0 };
     let b = Vec2 { x: 3.0, y: 4.0 };
     let sum = a + b;
-    asserts sum.x == 4.0 and sum.y == 6.0;
+    assert(sum.x == 4.0 and sum.y == 6.0);
 
     let shifted = a +. 10.0;
-    asserts shifted.x == 11.0 and shifted.y == 12.0;
+    assert(shifted.x == 11.0 and shifted.y == 12.0);
 
     -- Precedence: *. (70) before +. (60)
     let scaled_shifted = a +. 2.0 + (b *. 3.0);
-    asserts scaled_shifted.x == 12.0 and scaled_shifted.y == 16.0;
+    assert(scaled_shifted.x == 12.0 and scaled_shifted.y == 16.0);
 
     -- Cross product via *^
-    asserts a *^ b == -2.0;
+    assert(a *^ b == -2.0);
+    -- Mul<.Rhs = f64, .postfix = "."> yields Vec2, but this projection yields f64.
+    let cross: f64 = generic_cross(a, b);
+    assert(cross == -2.0);
     -- Dot product via <> (Lt<.postfix = ">">)
-    asserts a <> b == 11.0;
+    assert(a <> b == 11.0);
 }
 "#;
     let file = work.join("op_postfix.fl");

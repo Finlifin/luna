@@ -611,3 +611,144 @@ pub fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn issue_0338_bit_segments_require_a_total_representation_and_exact_width() {
+    for (name, ty) in [
+        ("character", "char"),
+        ("record", "Record"),
+        ("optional", "?u32"),
+    ] {
+        let src = format!(
+            r#"
+struct Record {{ value: u32 }}
+pub fn decode(bits: BitVec<32>) -> bool {{
+    bits match {{ 0b(_: {ty}) => true, _ => false }}
+}}
+"#
+        );
+        assert_check_rejects(name, &src, &["E2202", "bit segment", ty]);
+    }
+    for (name, pattern) in [
+        ("wide", "0b(_: u16)"),
+        ("short", "0b(_: u4)"),
+        ("wide_suffix", "0b(_: u8) 1"),
+        ("wide_prefix", "0b1 (_: u8)"),
+        ("empty_input", "0b(_: u1)"),
+    ] {
+        let width = if name == "empty_input" { 0 } else { 8 };
+        let src = format!(
+            "pub fn f(bits: BitVec<{width}>) -> bool {{ bits match {{ {pattern} => true, _ => false }} }}"
+        );
+        assert_check_rejects(name, &src, &["E2202", "width"]);
+    }
+    assert_check_rejects(
+        "enum_segment",
+        r#"
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+enum Packet { data: 0b10101010 (value: char) }
+pub fn main() -> i32 { 0i32 }
+"#,
+        &["E2105", "bit segment", "char"],
+    );
+}
+
+#[test]
+fn issue_0338_alias_and_signed_segments_use_declared_widths() {
+    let src = r#"
+typealias High = i8;
+fn decode(bits: BitVec<16>) -> i32 {
+    bits match {
+        0b(hi: High) (lo: u8) => hi.as(i32) + lo.as(i32),
+    }
+}
+fn has_prefix(bits: BitVec<8>) -> bool {
+    bits match {
+        0b<0b0010'bitvec> (_: u4) => true,
+        _ => false,
+    }
+}
+fn main() -> i32 {
+    if has_prefix(0x2b) and not has_prefix(0x3b) { decode(0xff2b) } else { 0i32 }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("signed_segments", src, opt), 42);
+    }
+}
+
+#[test]
+fn bit_segment_coverage_respects_guards_and_negation() {
+    for pattern in ["not (0b10 (_: u2))", "0b((n if n > 0u4): u4)"] {
+        let src =
+            format!("pub fn f(bits: BitVec<4>) -> bool {{ bits match {{ {pattern} => true }} }}");
+        assert_check_rejects("segment_not_exhaustive", &src, &["E2301", "non-exhaustive"]);
+    }
+    assert_check_ok(
+        "segment_complement",
+        r#"
+pub fn f(bits: BitVec<8>) -> bool {
+    bits match {
+        not (0b01 (_: u4) 11) => false,
+        0b01 (_: u4) 11 => true,
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn issue_0339_ref_patterns_read_each_pointer_layer() {
+    let src = r#"
+fn read(p: *T) -> T where T :- Copy {
+    p match { ref value => value }
+}
+fn nested(pp: **i32) -> i32 {
+    pp match { ref (ref value) => value }
+}
+fn choose(p: *bool) -> i32 {
+    p match { ref true => 1i32, ref false => 2i32 }
+}
+pub fn main() -> i32 {
+    var x: i32 = 10;
+    var p = x.ref;
+    var pair = (9i32, 10i32);
+    var yes = true;
+    var no = false;
+    let ref (a, b) = pair.ref;
+    read(p) + nested(p.ref) + a + b + choose(yes.ref) + choose(no.ref)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("ref_match", src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0339_ref_patterns_require_copy_and_coverage() {
+    assert_check_rejects(
+        "ref_non_pointer",
+        "pub fn bad(x: bool) -> bool { x match { ref v => v } }",
+        &["E2226"],
+    );
+    assert_check_rejects(
+        "ref_non_copy",
+        r#"
+struct Ticket { flag: bool }
+impl Drop for Ticket { fn drop(*self) {} }
+pub fn bad(p: *Ticket) -> Ticket { p match { ref v => v } }
+"#,
+        &["E2227", "Copy"],
+    );
+    assert_check_rejects(
+        "ref_unbounded",
+        "pub fn bad(p: *T) -> T where T { p match { ref v => v } }",
+        &["E2227", "Copy"],
+    );
+    assert_check_rejects(
+        "ref_partial",
+        "pub fn bad(p: *bool) -> i32 { p match { ref true => 1i32 } }",
+        &["E2301"],
+    );
+}

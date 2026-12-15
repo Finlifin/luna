@@ -543,11 +543,23 @@ pub fn main() -> i32 { 0i32 }
     let rep = check_source("snd_05_05_bad_div", bad_div);
     assert_has_error_code(&rep, 7503, "verified fn unproven div-by-zero");
 
-    // 5. Statically proven `verified fn` compiles and runs cleanly!
+    // 5. Nonzero alone still permits signed MIN / -1 (issue 0058).
+    let nonzero_only = r#"
+verified fn nonzero_div(a: i32, b: i32) -> i32
+where requires b != 0i32
+{
+    a / b
+}
+pub fn main() -> i32 { nonzero_div(42i32, 2i32) }
+"#;
+    let rep = check_source("snd_05_05_nonzero_only", nonzero_only);
+    assert_has_error_code(&rep, 7503, "nonzero divisor can still overflow");
+
+    // 6. Discharge both the division-by-zero and signed overflow obligations.
     let good_verified = r#"
 verified fn safe_div(a: i32, b: i32) -> i32
 where
-    requires b != 0i32,
+    requires b != 0i32 and b != -1i32,
     ensures true,
 {
     asserts 1i32 + 1i32 == 2i32;
@@ -566,4 +578,86 @@ pub fn main() -> i32 {
     );
     let out = build_and_run("snd_05_05_good_run", good_verified, OptimizationLevel::O0);
     assert_eq!(out.status.code(), Some(21));
+}
+
+#[test]
+fn predicate_facts_follow_evaluation_order() {
+    let template = r#"
+fn change(p: *i32) -> bool { p.* = 1i32; true }
+verified fn verify_input() -> i32 {
+    var x = 0i32;
+    BODY
+    x
+}
+pub fn main() -> i32 { verify_input() }
+"#;
+    for (name, body) in [
+        ("assume_call", "assumes change(x.ref);"),
+        ("assert_call", "asserts change(x.ref);"),
+        (
+            "assert_write",
+            "asserts (x == 0i32) and do { x = x + 1i32; true };",
+        ),
+        ("assert_mutate_first", "asserts do { x = 1i32; x == 1i32 };"),
+        ("before_update", "asserts x == 1i32; x = 1i32;"),
+        (
+            "after_update",
+            "asserts x == 0i32; x = 1i32; asserts x == 0i32;",
+        ),
+        ("false_or", "asserts (x == 1i32) or do { x = 1i32; false };"),
+        (
+            "stale_and",
+            "asserts (x == 0i32) and do { x = 1i32; true }; asserts x == 0i32;",
+        ),
+        (
+            "assume_write",
+            "assumes (x == 0i32) and do { x = 1i32; true };",
+        ),
+        (
+            "assume_pointer",
+            "let p = x.ref; assumes do { p.* = 1i32; true };",
+        ),
+        (
+            "nested_comparison",
+            "if (x == 1i32) == (do { x = 1i32; true }) { } else { asserts false; }",
+        ),
+    ] {
+        let report = check_source(name, &template.replace("BODY", body));
+        assert_has_error_code(&report, 7504, name);
+        if name.starts_with("assume") || name.starts_with("assert_") {
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("side-effect free")),
+                "{:?}",
+                report.diagnostics
+            );
+        }
+    }
+    let positive = r#"
+use std.prelude.*;
+fn one_byte(sl: Slice<u8>) -> i32 {
+    assumes sl.len() == 1usize;
+    sl.len().as(i32)
+}
+pure fn positive(x: i32) -> bool { x > 0i32 }
+verified fn observe() -> i32 {
+    var x = 0i32;
+    asserts x == 0i32;
+    x = x + 1i32;
+    asserts x == 1i32;
+    assumes positive(x);
+    x
+}
+pub fn main() -> i32 {
+    var bytes = Vec<u8>.new();
+    bytes.push(42u8);
+    observe() - one_byte(bytes.as_slice())
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let output = build_and_run("predicate_program_point", positive, opt);
+        assert_eq!(output.status.code(), Some(0), "{opt:?}");
+    }
 }

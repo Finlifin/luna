@@ -678,6 +678,14 @@ bitflags! {
         const PATTERN_OBSERVE = 1 << 7;
         /// Previous execution-context stack-pool vtable, restored on lexical exit.
         const STACK_POOL_GUARD = 1 << 8;
+        /// Value observed by an entry-time read for a postcondition.
+        const ENTRY_OBSERVATION = 1 << 9;
+        /// Splicing this capture does not require an initialized input.
+        const QUOTE_NO_INPUT = 1 << 10;
+        /// Every normal exit of the fragment assigns the whole capture.
+        const QUOTE_INITIALIZES = 1 << 11;
+        /// A write can invalidate caller refinements even on a single path.
+        const QUOTE_MAY_WRITE = 1 << 12;
     }
 }
 

@@ -333,6 +333,35 @@ pub fn ingest_packages_into(
                         &owner_parent_raw,
                     );
 
+                    // A pattern-function signature is not an external declaration.
+                    // Collect definitions before assigning flags, independent of order.
+                    let case_key = |owner: hir::OwnerId, name: String, arity: usize| {
+                        let raw = owner.def_id.raw();
+                        (
+                            owner_module_id.get(&raw).copied().unwrap_or(mod_id),
+                            owner_parent_raw.get(&raw).copied(),
+                            name,
+                            arity,
+                        )
+                    };
+                    let mut case_groups = FxHashSet::default();
+                    for &ow in &raw_owners {
+                        if let Some(item) = file_in.hir.item(ow)
+                            && let hir::ItemKind::Fn(sig, body) = &item.kind
+                            && sig
+                                .params
+                                .iter()
+                                .any(|p| matches!(p.ty.kind, hir::common::TyParamKind::Case(_)))
+                            && file_in.hir.body(*body).is_some()
+                        {
+                            case_groups.insert(case_key(
+                                ow,
+                                item.ident.name.to_string(),
+                                sig.params.len(),
+                            ));
+                        }
+                    }
+
                     // Pre-assign DeclIds for every owner in this file in item order!
                     let mut local_owner_to_decl: FxHashMap<u32, DeclId> = FxHashMap::default();
                     let mut ordered_owners: Vec<(hir::OwnerId, DeclId, Option<DeclId>)> =
@@ -371,6 +400,8 @@ pub fn ingest_packages_into(
                             is_named_impl,
                             parent_raw.is_some(),
                             parent_is_trait,
+                            matches!(&item.kind, hir::ItemKind::FnDeclaration(sig)
+                                if case_groups.contains(&case_key(ow, name_str.clone(), sig.params.len()))),
                         );
                         if lexical_impls.contains(&ow.def_id.raw())
                             || owner_parent_raw
@@ -1293,6 +1324,7 @@ fn classify_hir_item(
     is_named_impl: bool,
     has_parent: bool,
     parent_is_trait: bool,
+    has_case_body: bool,
 ) -> (DeclKind, DeclFlags, ContractBoundary) {
     let mut flags = DeclFlags::empty();
     if is_public {
@@ -1335,6 +1367,9 @@ fn classify_hir_item(
                 DeclKind::Method
             } else if sig.modifiers.is_normal_form_head {
                 DeclKind::NormalFormHead
+            } else if has_case_body {
+                flags.insert(DeclFlags::HAS_CASE_BODY);
+                DeclKind::Function
             } else {
                 // Bodyless non-trait, non-normal-form function declarations are external FFI
                 // imports whose bodies the compiler cannot verify: they are always `unsafe`

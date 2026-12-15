@@ -1,7 +1,7 @@
 //! Wave 3A (`w3-native-union`) E2E verification suite:
 //! 1. Full-stack native `union` (`GAP-06-06` / `CMP-06-02`):
 //!    - Union construction via both `Union { field: val }` and `Union.field(val)`,
-//!    - Safe field writes (`u.field = val`) and `unsafe` field reads (`u32`/`f32` bit reinterpretation),
+//!    - Unsafe field writes (`u.field = val`) and `unsafe` field reads (`u32`/`f32` bit reinterpretation),
 //!    - `Type.size_of` / `Type.align_of` (including mixed-alignment and `^attrs.layout.align(N)`),
 //!    - `^attrs.abi.c` union C-layout interop & generic `union` with `where` clause,
 //!    - Negative compile-fail tests rejecting safe union field read, non-`Copy` union fields,
@@ -231,8 +231,8 @@ pub fn main() -> i32 {
         return 1i32;
     }
 
-    -- 2. Safe field write (no unsafe required to write!) + unsafe field read
-    u.bits = 0x40000000u32;
+    -- 2. Replacing a union member and reading the shared storage require unsafe.
+    unsafe { u.bits = 0x40000000u32; }
     let f1 = unsafe { u.val };
     if f1 != 2.0f32 {
         return 2i32;
@@ -267,7 +267,7 @@ pub fn main() -> i32 {
     if gv != 42u32 {
         return 8i32;
     }
-    g.raw = 99u64;
+    unsafe { g.raw = 99u64; }
     if unsafe { g.raw } != 99u64 {
         return 9i32;
     }
@@ -495,4 +495,39 @@ pub fn main() -> i32 {
         build_and_run_exit_code("cross_alloc_run", src, OptimizationLevel::O0),
         0
     );
+}
+
+#[test]
+fn union_access_requires_unsafe_through_places_and_pointers() {
+    let template = r#"
+union Cell { number: i32, other: i32, }
+fn main() -> i32 {
+    var cell = Cell.number(7i32);
+    ACCESS
+    0i32
+}
+"#;
+    for (tag, access) in [
+        ("implicit_deref", "let n = cell.ref.number.*;"),
+        ("pointer", "let p = cell.ref; let n = p.number.*;"),
+        ("explicit_deref", "let p = cell.ref; let n = p.*.number;"),
+        ("address", "let addr = cell.number.ref;"),
+        ("write", "cell.number = 8i32;"),
+        ("pointer_write", "let p = cell.ref; p.number.* = 8i32;"),
+        ("replace", "cell = Cell.number(8i32);"),
+        ("replace_ptr", "let p = cell.ref; p.* = Cell.number(8i32);"),
+    ] {
+        let report = check_source(tag, &template.replace("ACCESS", access));
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|msg| msg.contains("E2272") && msg.contains("union")),
+            "{tag}: {:?}",
+            report.diagnostics
+        );
+        let allowed = template.replace("ACCESS", &format!("unsafe {{ {access} }}"));
+        let report = check_source(&format!("{tag}_unsafe"), &allowed);
+        assert_eq!(report.error_count, 0, "{tag}: {:?}", report.diagnostics);
+    }
 }

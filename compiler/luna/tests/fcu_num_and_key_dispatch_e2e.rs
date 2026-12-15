@@ -492,6 +492,187 @@ fn decimal_chunks_use_the_llvm_module_byte_order() {
 }
 
 #[test]
+fn byte_scan_saturation_uses_the_lane_signedness() {
+    let mut src = String::from("use std.prelude.*;\n");
+    let mut checks = String::new();
+    // All guards accept byte 1 and stop on byte 100.
+    for (name, guard) in [
+        (
+            "ceiling",
+            "builtin.math.saturating_add(b.as(i8), 50i8) == 127i8",
+        ),
+        (
+            "floor",
+            "builtin.math.saturating_sub(-100i8, b.as(i8)) == -128i8",
+        ),
+        (
+            "negative",
+            "builtin.math.saturating_sub(0i8, b.as(i8)) < -10i8",
+        ),
+        ("unsigned", "builtin.math.saturating_add(200u8, b) == 255u8"),
+    ] {
+        src.push_str(&format!(
+            r#"
+^attrs.compilation.inline_never
+fn scan_{name}(sl: Slice<u8>) -> usize {{
+    let len = sl.len();
+    var i = 0usize;
+    while i < len {{
+        let b = sl.get(i) match {{ v? => v, null => break, }};
+        if {guard} {{ break; }}
+        i = i + 1usize;
+    }}
+    i
+}}
+"#
+        ));
+        checks.push_str(&format!(
+            "if scan_{name}(v.as_slice()) != at {{ return 1i32; }}\n"
+        ));
+    }
+    src.push_str(&format!(
+        r#"
+fn probe(at: usize) -> i32 {{
+    var v = Vec<u8>.new();
+    var i = 0usize;
+    while i < at {{
+        v.push(1u8);
+        i = i + 1usize;
+    }}
+    v.push(100u8);
+    {checks}
+    0i32
+}}
+fn main() -> i32 {{
+    probe(0usize) + probe(7usize) + probe(15usize) + probe(16usize) + probe(31usize)
+}}
+"#
+    ));
+    let ir = emit_artifact(
+        "scan_sat",
+        &src,
+        OptimizationLevel::O0,
+        BitVecOptConfig::default(),
+        SingleModuleArtifact::LlvmIr,
+    );
+    for name in [
+        "scan_ceiling",
+        "scan_floor",
+        "scan_negative",
+        "scan_unsigned",
+    ] {
+        let body = extract_fn_ir(&ir, name);
+        assert!(
+            body.contains("simd_scan_vec") && body.contains("sc_tail_b"),
+            "{name}: {body}"
+        );
+    }
+    for (opt, config) in [
+        (OptimizationLevel::O0, BitVecOptConfig::default()),
+        (OptimizationLevel::O2, BitVecOptConfig::default()),
+        (OptimizationLevel::O0, BitVecOptConfig::without_scan_simd()),
+    ] {
+        assert_eq!(
+            build_and_run_exit_code("scan_sat", &src, opt, config),
+            0,
+            "{opt:?}"
+        );
+    }
+}
+
+#[test]
+fn decimal_chunk_signed_guards_match_scalar_execution() {
+    let mut src = String::new();
+    let mut main = String::from("fn main() -> i32 {\n");
+    for (name, guard, accept) in [
+        ("negative_dividend", "(-11i32 / 2i32) < 0i32", false),
+        ("negative_divisor", "(11i16 / -2i16) != -5i16", true),
+        ("negative_rem", "(-7i32 % 4i32) < 0i32", false),
+        (
+            "wrapped_min",
+            "((-127i8 - 1i8) /% -1i8) != (-127i8 - 1i8)",
+            true,
+        ),
+        // Only ASCII zero yields i8::MIN. The trap depends on the current byte.
+        (
+            "trapping_rem",
+            "((b.as(i8) - 88i8 - 88i8) % -1i8) < 0i8",
+            false,
+        ),
+        (
+            "trapping_div",
+            "((b.as(i8) - 88i8 - 88i8) / -1i8) == 0i8",
+            false,
+        ),
+    ] {
+        src.push_str(&format!(
+            r#"
+^attrs.compilation.inline_never
+fn parse_{name}(s: str) -> u32 {{
+    let len = s.len().as(u64);
+    var acc = 0u32;
+    var i = 0u64;
+    while i < len {{
+        let b = s.byte(i) match {{ v? => v, null => break, }};
+        if b < 48u8 or b > 57u8 {{ break; }}
+        if {guard} {{ break; }}
+        acc = acc * 10u32 + (b - 48u8).as(u32);
+        i = i + 1u64;
+    }}
+    acc
+}}
+"#
+        ));
+        if name.starts_with("trapping") {
+            // Keep the function reachable without executing a trap.
+            main.push_str(&format!(
+                "if parse_{name}(\"x\") != 0u32 {{ return 3i32; }}\n"
+            ));
+        } else {
+            for input in ["0000017", "00000017", "000000017"] {
+                let expected = if accept { 17 } else { 0 };
+                main.push_str(&format!(
+                    "if parse_{name}(\"{input}\") != {expected}u32 {{ return 1i32; }}\n"
+                ));
+            }
+        }
+    }
+    src.push_str(&main);
+    src.push_str("0i32 }");
+    let ir = emit_artifact(
+        "signed_digits",
+        &src,
+        OptimizationLevel::O0,
+        BitVecOptConfig::default(),
+        SingleModuleArtifact::LlvmIr,
+    );
+    for name in ["parse_negative_divisor", "parse_wrapped_min"] {
+        assert!(
+            extract_fn_ir(&ir, name).contains("digit_chunk_hdr"),
+            "{name}"
+        );
+    }
+    for name in ["parse_trapping_div", "parse_trapping_rem"] {
+        let body = extract_fn_ir(&ir, name);
+        assert!(
+            !body.contains("digit_chunk_hdr") && body.contains("llvm.trap"),
+            "{name}"
+        );
+    }
+    for (opt, config) in [
+        (OptimizationLevel::O0, BitVecOptConfig::default()),
+        (OptimizationLevel::O2, BitVecOptConfig::default()),
+        (OptimizationLevel::O0, BitVecOptConfig::without_scan_simd()),
+    ] {
+        assert_eq!(
+            build_and_run_exit_code("signed_digits", &src, opt, config),
+            0,
+            "{opt:?}"
+        );
+    }
+}
+
+#[test]
 fn decimal_chunked_multiply_add_ir_native_and_fallback() {
     let ir_o0 = emit_artifact(
         "digit_chunk_ir_o0",

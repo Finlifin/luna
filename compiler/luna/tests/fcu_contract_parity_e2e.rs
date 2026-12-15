@@ -5622,3 +5622,87 @@ fn main() -> i32 {
     build_and_run_ok("catch_drop_o0", src);
     build_and_run_at("catch_drop_o2", src, OptimizationLevel::O2);
 }
+
+#[test]
+fn let_else_linear_coverage() {
+    let defs = r#"
+struct Token { id: i32, }
+impl Linear for Token {}
+struct Pair { tag: i32, tok: Token, }
+enum Tagged { item(i32, Token), empty, other, }
+enum ReadErr { Missing, }
+fn read() -> !ReadErr Token { error ReadErr.Missing }
+enum Choice { left(Token), right(Token), empty, }
+fn consume(t: Token) -> i32 { let Token { id } = t; id }
+"#;
+    with_reject_batch("unmatched_linear", || {
+        for (tag, source) in [
+            (
+                "tuple_sibling",
+                "let (0, tok) = (n, t) else { return 0; }; consume(tok)",
+            ),
+            (
+                "record_sibling",
+                "let Pair { tag: 0, tok } = Pair { tag: n, tok: t } else { return 0; }; consume(tok)",
+            ),
+            (
+                "variant_field",
+                "let Tagged.item(0, tok) = Tagged.item(n, t) else { return 0; }; consume(tok)",
+            ),
+            (
+                "variant_union",
+                "let Tagged.empty or Tagged.other = Tagged.item(n, t) else { return 0; }; 1",
+            ),
+            (
+                "computed_filter",
+                "let tok and n is 0 = t else { return 0; }; consume(tok)",
+            ),
+            (
+                "direct_linear",
+                "let Token { id: 0 } = t else { return 0; }; 1",
+            ),
+            (
+                "optional_sibling",
+                "let y: ?i32 = n; let (v?, tok) = (y, t) else { return 0; }; consume(tok) + v",
+            ),
+            (
+                "correlated",
+                "let (true, true, tok) or (false, false, tok) = (n == 1, n == 2, t) else { return 0; }; consume(tok)",
+            ),
+        ] {
+            let program = format!(
+                "{defs}\nfn check(n: i32, t: Token) -> i32 {{ {source} }}\nfn main() -> i32 {{ check(1, Token {{ id: 2 }}) }}"
+            );
+            let case = TempCase::new(tag);
+            let err = collect_check_err(tag, &case.write("main.fl", &program), &program);
+            if !err.contains("E7409") || !err.contains("discards an unmatched `Linear` payload") {
+                record_or_panic(format!(
+                    "[{tag}] expected unmatched linear diagnostic: {err}"
+                ));
+            }
+        }
+    });
+    assert_check_ok(
+        "linear_empty_cases",
+        &format!(
+            r#"{defs}
+fn choose(x: Choice) -> i32 {{
+    let Choice.left(t) or Choice.right(t) = x else {{ return 0; }};
+    consume(t)
+}}
+fn maybe(x: ?Token) -> i32 {{
+    let (t?, _) = (x, 0i32) else {{ return 0; }};
+    consume(t)
+}}
+fn either(x: bool, t: Token) -> i32 {{
+    let (true, tok) or (false, tok) = (x, t) else {{ return 0; }};
+    consume(tok)
+}}
+fn main() -> i32 {{
+    let value! = read() else {{ return 0; }};
+    consume(value) + choose(Choice.empty) + maybe(Token {{ id: 1 }}) + either(true, Token {{ id: 2 }})
+}}
+"#
+        ),
+    );
+}
