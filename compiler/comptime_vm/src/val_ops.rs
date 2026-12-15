@@ -1546,8 +1546,22 @@ pub fn eval_unary_conv_val(
         | UnaryConvOp::ComptimeIntegerConvert => {
             let domain = IntDomain::from_type_term(pool, result_ty);
             if let Some((signed, width, is_ptr)) = domain.layout(target, target_sensitive) {
-                if let Some(v) = arena.read_i128(pool, operand) {
+                // Wider target pointers cannot be represented in host-sized
+                // arena slots. Preserve them as exact terms via the kernel.
+                if (!is_ptr || width <= usize::BITS)
+                    && let Some(v) = arena.read_i128(pool, operand)
+                {
                     budget.charge(1)?;
+                    if op == UnaryConvOp::PrimitiveConvert {
+                        let m = crate::ops_kernel::truncate_integer(v as u128, signed, width)?;
+                        return arena.from_machine_int(
+                            signed,
+                            width,
+                            is_ptr,
+                            m.signed_value().unwrap_or_default(),
+                            m.bits(),
+                        );
+                    }
                     if signed {
                         let m = MachineInteger::from_signed(v, width as u16)?;
                         let s = m.signed_value().ok_or(VmError::IntegerOverflow)?;

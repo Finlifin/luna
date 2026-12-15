@@ -94,6 +94,81 @@ fn integer_layout_for_ty(
     }
 }
 
+/// The source integer's numeric value already encodes sign extension.
+/// Only explicit primitive casts discard high bits at the destination.
+pub(crate) fn truncate_integer(bits: u128, signed: bool, width: u32) -> VmResult<MachineInteger> {
+    let mask = integer_mask(width)?;
+    Ok(MachineInteger::from_bits(
+        bits & mask,
+        width as u16,
+        signed,
+    )?)
+}
+
+fn integer_mask(width: u32) -> VmResult<u128> {
+    match width {
+        1..=128 => Ok(u128::MAX >> (128 - width)),
+        _ => Err(VmError::IntegerOverflow),
+    }
+}
+
+fn primitive_to_machine_int(
+    pool: &SemanticPool,
+    operand: TermId,
+    signed: bool,
+    width: u32,
+) -> VmResult<MachineInteger> {
+    let float = match pool.view(operand) {
+        TermData::ValInt(big) => {
+            // Only the low 128 bits contribute, even for arbitrary precision
+            // inputs. Apply the sign before masking to the target width.
+            let magnitude = big
+                .limbs
+                .iter()
+                .take(4)
+                .rev()
+                .fold(0u128, |n, &word| (n << 32) | u128::from(word));
+            return truncate_integer(
+                if big.negative {
+                    magnitude.wrapping_neg()
+                } else {
+                    magnitude
+                },
+                signed,
+                width,
+            );
+        }
+        TermData::ValBool(v) => return truncate_integer(u128::from(v), signed, width),
+        TermData::ValChar(c) => return truncate_integer(c as u128, signed, width),
+        TermData::ValFloat16(bits) => f16_bits_to_f64(bits),
+        TermData::ValBFloat16(bits) => bf16_bits_to_f64(bits),
+        TermData::ValFloat32(bits) => f64::from(f32::from_bits(bits)),
+        TermData::ValFloat64(bits) => f64::from_bits(bits),
+        other => {
+            return Err(VmError::TypeMismatch {
+                expected: "primitive numeric, boolean or character value",
+                detail: format!("got {other:?}"),
+            });
+        }
+    };
+    // Rust float casts truncate toward zero, map NaN to zero and saturate
+    // at 128 bits. Clamp in integer space to avoid rounding the destination
+    // bounds to a neighboring float (e.g. u64::MAX rounds up to 2^64).
+    let mask = integer_mask(width)?;
+    if signed {
+        let max = (mask >> 1) as i128;
+        Ok(MachineInteger::from_signed(
+            (float as i128).clamp(!max, max),
+            width as u16,
+        )?)
+    } else {
+        Ok(MachineInteger::from_unsigned(
+            (float as u128).min(mask),
+            width as u16,
+        )?)
+    }
+}
+
 fn to_machine_int(
     pool: &SemanticPool,
     term: TermId,
@@ -991,7 +1066,11 @@ pub fn eval_unary_conv(
             if let Some((signed, width)) =
                 integer_layout_for_ty(pool, result_ty, target, target_sensitive)
             {
-                let m = to_machine_int(pool, operand, signed, width)?;
+                let m = if op == UnaryConvOp::PrimitiveConvert {
+                    primitive_to_machine_int(pool, operand, signed, width)?
+                } else {
+                    to_machine_int(pool, operand, signed, width)?
+                };
                 return Ok(machine_int_to_term(pool, tid, m));
             }
             match pool.view(result_ty) {
@@ -1068,7 +1147,7 @@ pub fn eval_unary_conv(
                     target,
                     budget,
                     target_sensitive,
-                    UnaryConvOp::PrimitiveConvert,
+                    UnaryConvOp::ComptimeIntegerConvert,
                     operand,
                     result_ty,
                 );

@@ -788,3 +788,36 @@ pub fn main() -> i32 {
         42
     );
 }
+
+#[test]
+fn issue_0291_const_and_runtime_primitive_casts_agree() {
+    let src = r#"
+const LOW: u8 = 300u32.as(u8);
+const WIDE: u64 = (-1i8).as(u64);
+const SIGNED: i8 = 255u8.as(i8);
+const SINGLE: i32 = (42.9f32).as(i32);
+const DOUBLE: i32 = (-42.9f64).as(i32);
+const FLAG: i32 = true.as(i32);
+const SCALAR: u32 = 'A'.as(u32);
+const HIGH: i8 = (500.0f64).as(i8);
+
+fn compare(n: u32, s: i8, b: u8, x: f32, y: f64, flag: bool, ch: char, high: f64) -> i32 {
+    return 1i32 while LOW != 44u8 or LOW != n.as(u8);
+    return 2i32 while WIDE != 0xffffffffffffffffu64 or WIDE != s.as(u64);
+    return 3i32 while SIGNED != -1i8 or SIGNED != b.as(i8);
+    return 4i32 while SINGLE != 42i32 or SINGLE != x.as(i32);
+    return 5i32 while DOUBLE != -42i32 or DOUBLE != y.as(i32);
+    return 6i32 while FLAG != 1i32 or FLAG != flag.as(i32);
+    return 7i32 while SCALAR != 65u32 or SCALAR != ch.as(u32);
+    return 8i32 while HIGH != 127i8 or HIGH != high.as(i8);
+    0i32
+}
+
+fn main() -> i32 {
+    compare(300u32, -1i8, 255u8, 42.9f32, -42.9f64, true, 'A', 500.0f64)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("primitive_casts", src, opt), 0, "{opt:?}");
+    }
+}
