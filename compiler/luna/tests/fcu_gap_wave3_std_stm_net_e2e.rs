@@ -17,7 +17,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
-use luna::fcu_driver::{FcuBuildOptions, build_path_fcu};
+use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, emit_artifact_path_fcu};
+use luna::host::fcu_codegen::SingleModuleArtifact;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -994,4 +995,211 @@ pub fn main() -> i32 {
         let out = build_and_run_output(tmp.path(), "future_publication", src, opt);
         assert_exit_zero(&out, &format!("single-assignment Future at {opt:?}"));
     }
+}
+
+// Issue 0226. Exercise the public page, slab and large allocation paths together.
+const PAGE_REGIONS: &str = r#"
+use std.mem.{Allocator, Layout, MimAllocator, PageAllocator};
+
+fn resize(alloc: *A) -> i32
+where A, requires A :- Allocator
+{
+    let large? = Layout.new(262144u64, 2097152u64) else { return 1; };
+    let small? = Layout.new(65536u64, 8192u64) else { return 2; };
+    let first = alloc.as(Allocator).allocate_zeroed(large) match {
+        block! => block,
+        error _ => return 3,
+    };
+    if builtin.math.bit_and(first.address(), 2097151usize) != 0 { return 4; }
+    unsafe {
+        if builtin.mem.raw_read(u8, first.address() + 65535usize) != 0 { return 5; }
+        builtin.mem.raw_write(first.address(), 17u8);
+        builtin.mem.raw_write(first.address() + 65535usize, 91u8);
+        let shrunk = alloc.as(Allocator).reallocate(first, small) match {
+            block! => block,
+            error _ => return 6,
+        };
+        if builtin.math.bit_and(shrunk.address(), 8191usize) != 0 { return 7; }
+        let grown = alloc.as(Allocator).reallocate(shrunk, large) match {
+            block! => block,
+            error _ => return 8,
+        };
+        if builtin.math.bit_and(grown.address(), 2097151usize) != 0 { return 9; }
+        if builtin.mem.raw_read(u8, grown.address()) != 17 { return 10; }
+        if builtin.mem.raw_read(u8, grown.address() + 65535usize) != 91 { return 11; }
+        alloc.as(Allocator).deallocate(grown);
+    }
+    0
+}
+
+pub fn main() -> i32 {
+    let page = resize(PageAllocator.default);
+    if page != 0 { return page; }
+    let layout? = Layout.new(64u64, 16u64) else { return 12; };
+    let tiny = MimAllocator.default.as(Allocator).allocate(layout) match {
+        block! => block,
+        error _ => return 13,
+    };
+    unsafe { MimAllocator.default.as(Allocator).deallocate(tiny); }
+    let first = resize(MimAllocator.default);
+    if first != 0 { return first + 20; }
+    let again = resize(MimAllocator.default);
+    if again != 0 { return again + 40; }
+    -- A warm large cache entry must stay intact on whole-reservation targets.
+    let less? = Layout.new(131072u64, 8192u64) else { return 18; };
+    let short = MimAllocator.default.as(Allocator).allocate(less) match {
+        block! => block,
+        error _ => return 19,
+    };
+    unsafe {
+        MimAllocator.default.as(Allocator).deallocate(short);
+        let one = std.mem.map_pages(1usize) match {
+            a! => a,
+            error _ => return 60,
+        };
+        if builtin.math.bit_and(one, std.mem.OS_PAGE_SIZE - 1usize) != 0 { return 61; }
+        std.mem.unmap_pages(one, 1usize);
+        let huge = builtin.mem.usize_max() - (std.mem.OS_PAGE_SIZE - 1usize);
+        std.mem.map_aligned_region(huge, 2097152usize) match {
+            _! => return 62,
+            error .OutOfMemory => {},
+            error _ => return 63,
+        }
+        std.mem.map_aligned_region(65536usize, 8193usize) match {
+            _! => return 14,
+            error .InvalidLayout => {},
+            error _ => return 15,
+        }
+        let addr = std.mem.map_aligned_region(65536usize, 2097152usize) match {
+            a! => a,
+            error _ => return 16,
+        };
+        if builtin.math.bit_and(addr, 2097151usize) != 0 { return 17; }
+        builtin.mem.raw_write(addr + 65535usize, 29u8);
+        std.mem.unmap_pages(addr, 65536usize);
+    }
+    0
+}
+"#;
+
+#[test]
+fn page_regions_preserve_alignment_and_data_during_resize() {
+    let tmp = TempCaseDir::new("page_regions");
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run_output(tmp.path(), "page_regions", PAGE_REGIONS, opt);
+        assert_exit_zero(&out, &format!("page regions at {opt:?}"));
+    }
+}
+
+#[test]
+fn page_regions_use_matching_target_allocators() {
+    let tmp = TempCaseDir::new("page_ir");
+    let path = tmp.path().join("page.fl");
+    fs::write(&path, PAGE_REGIONS).unwrap();
+    for (target, split) in [
+        ("x86_64-pc-windows-msvc", false),
+        ("aarch64-unknown-linux-gnu", false),
+        ("aarch64-apple-darwin", true),
+        ("i686-unknown-linux-gnu", true),
+        ("wasm32-wasip1", false),
+    ] {
+        let bytes = emit_artifact_path_fcu(
+            &path,
+            &sysroot_dir(),
+            &tmp.path().join(".fcu_cache"),
+            FcuBuildOptions {
+                target_triple: Some(target.to_owned()),
+                verify_modules: true,
+                opt_level: OptimizationLevel::O0,
+                jobs: 2,
+                ..FcuBuildOptions::default()
+            },
+            SingleModuleArtifact::LlvmIr,
+        )
+        .unwrap_or_else(|e| panic!("emit {target} page IR: {e}"));
+        let ir = String::from_utf8(bytes).unwrap();
+        let pair = if target.contains("windows") {
+            ("@VirtualAlloc(", "@VirtualFree(", "@HeapAlloc(")
+        } else if target.contains("wasi") {
+            ("@posix_memalign(", "@free(", "@munmap(")
+        } else {
+            ("@mmap(", "@munmap(", "@posix_memalign(")
+        };
+        let (alloc, release, forbidden) = pair;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if target.contains("windows") && Command::new("clang").arg("--version").output().is_ok() {
+            run_reservation_model(tmp.path(), &ir);
+        }
+        assert_eq!(
+            ir.contains("large_cache_try_extend_in_place"),
+            split,
+            "{target} cache extension must respect the release granularity"
+        );
+        assert!(
+            ir.contains(alloc) && ir.contains(release),
+            "{target} requires {alloc} and {release}"
+        );
+        assert!(
+            !ir.contains(forbidden),
+            "{target} emitted {forbidden} for page allocations"
+        );
+    }
+}
+
+// Retarget the integer-only Win64 calls to a host shim. Check each MEM_RELEASE
+// against a still-live VirtualAlloc base, including the reallocation paths.
+// The global heap, empty slab segments and warm cache may outlive main.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_reservation_model(dir: &Path, ir: &str) {
+    fs::write(dir.join("pages.ll"), ir).unwrap();
+    fs::write(
+        dir.join("model.c"),
+        r#"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void *live[128];
+static int count, released;
+
+uintptr_t VirtualAlloc(uintptr_t addr, size_t size, uint32_t kind, uint32_t prot) {
+    if (addr || kind != 0x3000 || prot != 4 || count == 128) abort();
+    void *p;
+    if (posix_memalign(&p, 65536, size)) return 0;
+    memset(p, 0, size);
+    live[count++] = p;
+    return (uintptr_t)p;
+}
+
+int VirtualFree(uintptr_t addr, size_t size, uint32_t kind) {
+    if (!addr || size || kind != 0x8000) abort();
+    for (int i = 0; i < count; ++i) {
+        if ((uintptr_t)live[i] == addr) {
+            free(live[i]);
+            live[i] = NULL;
+            ++released;
+            return 1;
+        }
+    }
+    abort();
+}
+
+__attribute__((destructor)) static void check(void) {
+    if (released < 3) abort(); // PageAllocator and two explicit mappings.
+}
+
+int GetLastError(void) { abort(); }
+int64_t GetStdHandle(int32_t tag) { abort(); }
+int WriteFile(int64_t h, uintptr_t a, uint32_t n, void *p, uintptr_t o) { abort(); }
+"#,
+    )
+    .unwrap();
+    let link = Command::new("clang")
+        .current_dir(dir)
+        .args(["-O2", "pages.ll", "model.c", "-o", "check_release"])
+        .output()
+        .unwrap();
+    assert_exit_zero(&link, "link the Win64 page reservation model");
+    let out = Command::new(dir.join("check_release")).output().unwrap();
+    assert_exit_zero(&out, "release whole reservations at the original base");
 }

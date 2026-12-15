@@ -6,7 +6,7 @@ use sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
 
 {-
     MimAllocator — mimalloc/rpmalloc-inspired segregated slab allocator built
-    directly on `PageAllocator` (`mmap`/`munmap`/`mremap`) with zero libc.
+    directly on `PageAllocator` (zero libc on Linux x86-64).
 
     Architecture:
     - 2 MiB naturally aligned segments (`seg = addr & ~(2 MiB - 1)` in O(1),
@@ -460,7 +460,7 @@ unsafe fn large_cache_remove_at(heap_addr: usize, hdr: *LargeCacheHeader, idx: u
 }
 
 -- Pop a warm page-aligned block of exact size `needed_mapped` aligned to `align`,
--- preferring exact match and falling back to splitting the smallest larger entry.
+-- splitting a larger entry only on targets with independent page lifetimes.
 unsafe fn large_cache_pop(heap_addr: usize, needed_mapped: usize, align: usize) -> ?usize {
     if needed_mapped == 0 or needed_mapped > MAX_LARGE_CACHE_BLOCK {
         return null;
@@ -481,13 +481,12 @@ unsafe fn large_cache_pop(heap_addr: usize, needed_mapped: usize, align: usize) 
         if builtin.math.bit_and(e_addr, align_mask) == 0 {
             if e_bytes == needed_mapped {
                 large_cache_remove_at(heap_addr, hdr, i);
-                if hdr.total_cached_bytes.* >= needed_mapped {
-                    hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - needed_mapped;
-                }
+                let charge = page.reserved_bytes(e_addr, e_bytes);
+                hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - charge;
                 spin_unlock_addr(cache_addr);
                 return e_addr;
             }
-            if e_bytes > needed_mapped and e_bytes < best_split_size {
+            if page.can_split_pages() and e_bytes > needed_mapped and e_bytes < best_split_size {
                 best_split_idx = i;
                 best_split_size = e_bytes;
             }
@@ -517,7 +516,8 @@ unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
     if addr == 0 or mapped_bytes == 0 {
         return;
     }
-    if mapped_bytes > MAX_LARGE_CACHE_BLOCK {
+    let added_bytes = page.reserved_bytes(addr, mapped_bytes);
+    if added_bytes > MAX_LARGE_CACHE_BLOCK {
         page.unmap_pages(addr, mapped_bytes);
         return;
     }
@@ -527,10 +527,9 @@ unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
 
     var cur_addr = addr;
     var cur_bytes = mapped_bytes;
-    var added_bytes = mapped_bytes;
 
     -- Coalesce with any immediately adjacent left/right cached regions (within cap).
-    var merged = true;
+    var merged = page.can_split_pages();
     while merged {
         merged = false;
         let count = hdr.count.*;
@@ -571,15 +570,16 @@ unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
             let oldest = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, 0));
             let o_addr = oldest.addr.*;
             let o_bytes = oldest.mapped_bytes.*;
-            if hdr.total_cached_bytes.* - o_bytes + added_bytes <= MAX_LARGE_CACHE_BYTES {
+            let charge = page.reserved_bytes(o_addr, o_bytes);
+            if hdr.total_cached_bytes.* - charge + added_bytes <= MAX_LARGE_CACHE_BYTES {
                 evict_addr = o_addr;
                 evict_bytes = o_bytes;
                 large_cache_remove_at(heap_addr, hdr, 0);
-                hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - o_bytes;
+                hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - charge;
             } else {
                 -- Still over RSS cap: unmap the incoming block directly outside lock.
                 -- Note: if we merged neighbors out of the cache, restore net total first.
-                let removed_from_cache = cur_bytes - added_bytes;
+                let removed_from_cache = cur_bytes - mapped_bytes;
                 if hdr.total_cached_bytes.* >= removed_from_cache {
                     hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - removed_from_cache;
                 }
@@ -703,16 +703,16 @@ unsafe fn mim_large_reallocate(
     let heap_u64 = mim_heap_addr.load(AtomicOrdering.acquire);
     if heap_u64 != 0 {
         let heap_addr = u64_to_usize_raw(heap_u64);
-        if aligned and new_mapped < old_mapped {
-            -- In-place shrink: return freed tail pages to LargeCache (zero syscall, zero copy!)
-            let tail_addr = builtin.math.wrapping_add(addr, new_mapped);
-            large_cache_push(heap_addr, tail_addr, old_mapped - new_mapped);
-            return RawBlock.from_raw_parts(addr, new_layout);
-        }
-        if aligned and new_mapped > old_mapped {
-            -- Fast path A: in-place extension into adjacent cached pages (zero syscall, zero copy!)
-            if large_cache_try_extend_in_place(heap_addr, addr, old_mapped, new_mapped) {
+        inline if page.can_split_pages() {
+            if aligned and new_mapped < old_mapped {
+                let tail_addr = builtin.math.wrapping_add(addr, new_mapped);
+                large_cache_push(heap_addr, tail_addr, old_mapped - new_mapped);
                 return RawBlock.from_raw_parts(addr, new_layout);
+            }
+            if aligned and new_mapped > old_mapped {
+                if large_cache_try_extend_in_place(heap_addr, addr, old_mapped, new_mapped) {
+                    return RawBlock.from_raw_parts(addr, new_layout);
+                }
             }
         }
         -- Fast path B: pop warm cached block of target size (zero syscall, zero page fault!)
@@ -728,7 +728,7 @@ unsafe fn mim_large_reallocate(
             null => {},
         }
     }
-    -- Fallback: OS mremap(MREMAP_MAYMOVE)
+    -- Fall back to the page allocator for remapping or allocate-copy-release.
     page.page_reallocate(block, new_layout)
 }
 

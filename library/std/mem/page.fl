@@ -36,58 +36,115 @@ pure fn i64_to_usize_raw(v: i64) -> usize {
     }
 }
 
-pub unsafe fn map_pages(bytes: usize) -> !AllocErr usize {
-    sys.alloc_pages(bytes)
+{-
+    Partial unmaps require both mmap semantics and a known page granularity.
+    In particular Linux on AArch64 can use a larger kernel page than the
+    minimum in sys.os_page_size(). Keep such mappings intact.
+-}
+pub pure comptime fn can_split_pages() -> bool {
+    build.target.is_unix() and (build.target.is_arch(.x86_64)
+        or build.target.is_arch(.x86) or build.target.is_macos())
 }
 
+pure comptime fn heap_backed_pages() -> bool {
+    build.target.is_wasm() or build.target.is_wasi()
+}
+
+struct Reservation {
+    base: usize,
+    bytes: usize,
+}
+
+unsafe fn reservation(addr: usize) -> Reservation {
+    builtin.mem.raw_read(Reservation, addr - Type.size_of(Reservation))
+}
+
+-- Charge the cache for the entire allocation, including retained padding.
+pub unsafe fn reserved_bytes(addr: usize, bytes: usize) -> usize {
+    inline if can_split_pages() or heap_backed_pages() {
+        bytes
+    } else {
+        reservation(addr).bytes
+    }
+}
+
+pub unsafe fn map_pages(bytes: usize) -> !AllocErr usize {
+    map_aligned_region(bytes, OS_PAGE_SIZE)
+}
+
+-- Supply the original returned address and size. Only can_split_pages()
+-- targets also permit page-aligned subregions of live mappings.
 pub unsafe fn unmap_pages(addr: usize, bytes: usize) {
-    sys.free_pages(addr, bytes);
+    if addr == 0 or bytes == 0 {
+        return;
+    }
+    inline if can_split_pages() or heap_backed_pages() {
+        sys.free_pages(addr, bytes);
+    } else {
+        let r = reservation(addr);
+        sys.free_pages(r.base, r.bytes);
+    }
+}
+
+unsafe fn map_trimmable(bytes: usize, align: usize) -> !AllocErr usize {
+    if align == OS_PAGE_SIZE {
+        return sys.alloc_pages(bytes);
+    }
+    let extra = align - OS_PAGE_SIZE;
+    let total? = builtin.mem.checked_add_usize(bytes, extra) else { return error AllocErr.OutOfMemory; };
+    let raw = sys.alloc_pages(total)!;
+    let aligned? = builtin.mem.align_up_usize(raw, align) else {
+        sys.free_pages(raw, total);
+        return error AllocErr.OutOfMemory;
+    };
+    let prefix = aligned - raw;
+    if prefix > 0 {
+        sys.free_pages(raw, prefix);
+    }
+    if extra > prefix {
+        sys.free_pages(aligned + bytes, extra - prefix);
+    }
+    aligned
 }
 
 {-
-    Map a virtual region of `bytes` (must be a non-zero multiple of OS_PAGE_SIZE)
-    aligned to `align` (must be a power of two). When `align > OS_PAGE_SIZE`,
-    over-maps by `align - OS_PAGE_SIZE` and trims both ends on Linux x86-64 or
-    allocates via aligned `sys.heap_alloc` on other platforms.
+    The raw base is page-aligned. Advancing to the next alignment boundary
+    leaves at least one page before the payload, enough for the header.
+    Keep it outside the payload even for ordinary page alignment, so later
+    changes of layout or cache reuse cannot lose the release information.
 -}
+unsafe fn map_whole(bytes: usize, align: usize) -> !AllocErr usize {
+    let total? = builtin.mem.checked_add_usize(bytes, align) else { return error AllocErr.OutOfMemory; };
+    let raw = sys.alloc_pages(total)!;
+    let header = Type.size_of(Reservation);
+    let aligned? = builtin.mem.align_up_usize(raw + header, align) else {
+        sys.free_pages(raw, total);
+        return error AllocErr.OutOfMemory;
+    };
+    builtin.mem.raw_write(aligned - header, Reservation { base: raw, bytes: total });
+    aligned
+}
+
 pub unsafe fn map_aligned_region(bytes: usize, align: usize) -> !AllocErr usize {
     if bytes == 0 or align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return error AllocErr.InvalidLayout;
     }
-    let aligned_bytes? = align_up_page(bytes) else { return error AllocErr.InvalidLayout; };
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        if align <= OS_PAGE_SIZE {
-            return map_pages(aligned_bytes);
-        }
-        let extra = align - OS_PAGE_SIZE;
-        let total? = builtin.mem.checked_add_usize(aligned_bytes, extra) else { return error AllocErr.OutOfMemory; };
-        let raw = map_pages(total)!;
-        let aligned = builtin.mem.align_up_usize(raw, align) match {
-            v? => v,
-            null => {
-                unmap_pages(raw, total);
-                return error AllocErr.OutOfMemory;
-            },
-        };
-        let prefix = aligned - raw;
-        if prefix > 0 {
-            unmap_pages(raw, prefix);
-        }
-        let tail_start = builtin.math.wrapping_add(aligned, aligned_bytes);
-        let raw_end = builtin.math.wrapping_add(raw, total);
-        if raw_end > tail_start {
-            unmap_pages(tail_start, raw_end - tail_start);
-        }
-        aligned
+    let size? = align_up_page(bytes) else { return error AllocErr.InvalidLayout; };
+    let alignment = if align < OS_PAGE_SIZE { OS_PAGE_SIZE } else { align };
+    inline if can_split_pages() {
+        map_trimmable(size, alignment)
     } else {
-        if align <= OS_PAGE_SIZE {
-            return sys.alloc_pages(aligned_bytes);
+        inline if heap_backed_pages() {
+            -- WASI and freestanding Wasm implement pages with their aligned
+            -- heap. Keep the exact allocation base for free_pages.
+            let addr = sys.heap_alloc(size, alignment);
+            if addr == 0 {
+                return error AllocErr.OutOfMemory;
+            }
+            addr
+        } else {
+            map_whole(size, alignment)
         }
-        let addr = sys.heap_alloc(aligned_bytes, align);
-        if addr == 0 {
-            return error AllocErr.OutOfMemory;
-        }
-        addr
     }
 }
 
