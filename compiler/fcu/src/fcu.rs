@@ -354,6 +354,12 @@ pub struct Fcu {
     /// - bit 2/3: `Linear` known/value (when `proven_linear_rigids` is empty)
     /// - bit 4/5: `NeedsDrop` known/value
     type_props_cache: parking_lot::RwLock<(TypePropsEpoch, rustc_hash::FxHashMap<TermId, u8>)>,
+    /// Epoch-invalidated index from trait method `SymId` -> traits exporting that method name,
+    /// keyed by `(decls.traits.publish_count(), modules.exported_trait_count())`.
+    trait_methods_cache: parking_lot::RwLock<(
+        (u64, u64),
+        rustc_hash::FxHashMap<semantic_pool::SymId, smallvec::SmallVec<[DeclId; 4]>>,
+    )>,
     pub runtime_origins: GlobalRuntimeOrigins,
     pub refinements: RefinementPool,
     pub pattern_enums:
@@ -432,6 +438,10 @@ impl Fcu {
                 (0, 0, 0, 0, 0, None, None, None, None),
                 rustc_hash::FxHashMap::default(),
             )),
+            trait_methods_cache: parking_lot::RwLock::new((
+                (u64::MAX, u64::MAX),
+                rustc_hash::FxHashMap::default(),
+            )),
             runtime_origins: GlobalRuntimeOrigins::new(),
             refinements: RefinementPool::new(),
             pattern_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
@@ -473,6 +483,48 @@ impl Fcu {
             self.impl_index.publish_count(),
             self.comptime_pred_epoch.load(Ordering::Acquire),
         )
+    }
+
+    #[inline]
+    pub fn trait_methods_epoch(&self) -> (u64, u64) {
+        (
+            self.decls.traits.publish_count(),
+            self.modules.exported_trait_count(),
+        )
+    }
+
+    /// Look up all currently-exported traits known to declare a member named `method_sym`.
+    /// Returns `None` if the index has not been built for the current `(traits, exported_traits)` epoch.
+    #[inline]
+    pub fn lookup_traits_with_method(
+        &self,
+        method_sym: semantic_pool::SymId,
+    ) -> Option<smallvec::SmallVec<[DeclId; 4]>> {
+        let epoch = self.trait_methods_epoch();
+        let guard = self.trait_methods_cache.read();
+        if guard.0 == epoch {
+            Some(guard.1.get(&method_sym).cloned().unwrap_or_default())
+        } else {
+            None
+        }
+    }
+
+    /// Publish the full `method_sym -> traits` index built from all currently-exported trait headers
+    /// under `epoch` (rejecting stale writes if traits changed concurrently).
+    pub fn publish_trait_methods_cache(
+        &self,
+        epoch: (u64, u64),
+        map: rustc_hash::FxHashMap<semantic_pool::SymId, smallvec::SmallVec<[DeclId; 4]>>,
+    ) {
+        if self.trait_methods_epoch() != epoch {
+            return;
+        }
+        let mut guard = self.trait_methods_cache.write();
+        if self.trait_methods_epoch() != epoch {
+            return;
+        }
+        guard.0 = epoch;
+        guard.1 = map;
     }
 
     #[inline]
@@ -1030,13 +1082,13 @@ impl Fcu {
         let target = resolve_env_binding(&self.pool, raw_target);
         let mut candidates = smallvec::SmallVec::<[DeclId; 8]>::new();
         if let Some(head) = type_head_of_binding(&self.pool, target) {
-            for d in self.impl_index.lookup_bucket(trait_decl, head) {
+            for d in self.impl_index.lookup_bucket_small(trait_decl, head) {
                 if !candidates.contains(&d) {
                     candidates.push(d);
                 }
             }
         }
-        for d in self.impl_index.lookup_blankets(trait_decl) {
+        for d in self.impl_index.lookup_blankets_small(trait_decl) {
             if !candidates.contains(&d) {
                 candidates.push(d);
             }

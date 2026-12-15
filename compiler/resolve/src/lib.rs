@@ -48,7 +48,10 @@ pub mod rib;
 pub mod scanner;
 pub mod scope;
 
-pub use base_codec::{BaseCodecError, decode_package_set_base, encode_package_set_base};
+pub use base_codec::{
+    BaseCodecError, decode_package_set_base, encode_package_set_base,
+    encode_package_set_base_for_downstream,
+};
 pub use binding::{Binding, BindingKind, Resolution};
 pub use error::{ResolveError, ResolveResult};
 pub use export_slot::{

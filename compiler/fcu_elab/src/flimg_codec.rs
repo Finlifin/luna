@@ -786,8 +786,10 @@ fn decode_sort(raw: u32) -> Sort {
 
 fn decode_flimg_term_table(
     flimg: &MappedFlimg,
+    str_pool: fcu::FlimgStringPool<'_>,
     pool: &SemanticPool,
     runtime_origins: &GlobalRuntimeOrigins,
+    sym_cache: &mut [OptSymId],
 ) -> Result<Vec<TermId>, FlimgError> {
     let (tags, data, extra, _structural_end) = flimg.term_section()?;
     let n = tags.len();
@@ -1173,13 +1175,11 @@ fn decode_flimg_term_table(
                 }
             }
             TTAG_VAL_STRING => {
-                let s = flimg.string_at(d).unwrap_or("");
-                let sym = pool.intern_sym(ThreadId::MAIN, s);
+                let sym = intern_flimg_str(str_pool, pool, sym_cache, d);
                 pool.intern_term(ThreadId::MAIN, &TermKey::ValString(sym))
             }
             TTAG_VAL_SYMBOL => {
-                let s = flimg.string_at(d).unwrap_or("");
-                let sym = pool.intern_sym(ThreadId::MAIN, s);
+                let sym = intern_flimg_str(str_pool, pool, sym_cache, d);
                 pool.intern_term(ThreadId::MAIN, &TermKey::ValSymbol(sym))
             }
             TTAG_VAL_FUNCTION => {
@@ -1287,8 +1287,7 @@ fn decode_flimg_term_table(
                         if base + 1 >= extra.len() {
                             break;
                         }
-                        let sym = pool
-                            .intern_sym(ThreadId::MAIN, flimg.string_at(extra[base]).unwrap_or(""));
+                        let sym = intern_flimg_str(str_pool, pool, sym_cache, extra[base]);
                         let fty = decoded
                             .get(extra[base + 1] as usize)
                             .copied()
@@ -1422,8 +1421,7 @@ fn decode_flimg_term_table(
                         if base + 1 >= extra.len() {
                             break;
                         }
-                        let sym = pool
-                            .intern_sym(ThreadId::MAIN, flimg.string_at(extra[base]).unwrap_or(""));
+                        let sym = intern_flimg_str(str_pool, pool, sym_cache, extra[base]);
                         let cty = decoded
                             .get(extra[base + 1] as usize)
                             .copied()
@@ -1455,8 +1453,7 @@ fn decode_flimg_term_table(
                         if base + 1 >= extra.len() {
                             break;
                         }
-                        let sym = pool
-                            .intern_sym(ThreadId::MAIN, flimg.string_at(extra[base]).unwrap_or(""));
+                        let sym = intern_flimg_str(str_pool, pool, sym_cache, extra[base]);
                         let cty = decoded
                             .get(extra[base + 1] as usize)
                             .copied()
@@ -1632,8 +1629,7 @@ fn decode_flimg_term_table(
                         if base + 1 >= extra.len() {
                             break;
                         }
-                        let sym = pool
-                            .intern_sym(ThreadId::MAIN, flimg.string_at(extra[base]).unwrap_or(""));
+                        let sym = intern_flimg_str(str_pool, pool, sym_cache, extra[base]);
                         let fv = decoded
                             .get(extra[base + 1] as usize)
                             .copied()
@@ -1949,6 +1945,7 @@ struct RawParamDecl {
     name_str_idx: u32,
 }
 
+#[derive(PartialEq, Eq)]
 enum RawClause {
     TraitArg(u32),
     TraitBound {
@@ -2446,11 +2443,32 @@ fn decode_semantic_meta_blob(
     Ok((parents, out))
 }
 
+#[inline]
+fn intern_flimg_str(
+    str_pool: fcu::FlimgStringPool<'_>,
+    pool: &SemanticPool,
+    sym_cache: &mut [OptSymId],
+    str_idx: u32,
+) -> SymId {
+    if let Some(slot) = sym_cache.get(str_idx as usize)
+        && let Some(sym) = slot.get()
+    {
+        return sym;
+    }
+    let s = str_pool.get(str_idx).unwrap_or("");
+    let sym = pool.intern_sym(ThreadId::MAIN, s);
+    if let Some(slot) = sym_cache.get_mut(str_idx as usize) {
+        *slot = OptSymId::some(sym);
+    }
+    sym
+}
+
 fn materialize_params(
     raw: &[RawParamDecl],
-    flimg: &MappedFlimg,
+    str_pool: fcu::FlimgStringPool<'_>,
     pool: &SemanticPool,
     terms: &[TermId],
+    sym_cache: &mut [OptSymId],
 ) -> ExtraSlice {
     if raw.is_empty() {
         return ExtraSlice::EMPTY;
@@ -2473,8 +2491,7 @@ fn materialize_params(
         let name = if p.name_str_idx == u32::MAX {
             OptSymId::NONE
         } else {
-            let s = flimg.string_at(p.name_str_idx).unwrap_or("");
-            OptSymId::some(pool.intern_sym(ThreadId::MAIN, s))
+            OptSymId::some(intern_flimg_str(str_pool, pool, sym_cache, p.name_str_idx))
         };
         params.push(ParamDecl {
             sort,
@@ -3202,13 +3219,26 @@ pub fn mount_upstream_flimg(
         .pool
         .intern_sym(ThreadId::MAIN, &format!("<flimg:{name}>"));
 
+    // Per-`.flimg` string_idx -> SymId memo table so every string in `StringPool` is interned into
+    // `fcu.pool` at most once across declarations, params, fields, variants, and terms.
+    let str_pool = flimg.string_pool()?;
+    let decl_entries = flimg.decl_entries()?;
+    let mut sym_cache: Vec<OptSymId> = vec![OptSymId::NONE; str_pool.len()];
+
+    // Register Section 11 (`ColdMetaSection`) lazily so mounting never faults in or allocates
+    // 19k+ cold canonical path strings unless actually queried.
+    fcu.cold_meta.register_flimg_decl_paths(
+        local_decl_base,
+        local_decl_count,
+        Arc::clone(&flimg),
+        name.to_string(),
+    );
+
     // Restore package-local submodule `ModuleId`s so module-scoped CGU partitioning matches
     // cold-from-source builds identically (`module_rel == 0` -> `root_mod`).
     let mut mod_table = vec![root_mod];
     for (parent, name_index) in modules {
-        let m_sym = fcu
-            .pool
-            .intern_sym(ThreadId::MAIN, flimg.string_at(name_index)?);
+        let m_sym = intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, name_index);
         let mid = fcu
             .modules
             .add_module(pkg_id, Some(mod_table[parent as usize]), false, m_sym);
@@ -3217,17 +3247,40 @@ pub fn mount_upstream_flimg(
 
     // Pass 1: Allocate all `DeclMeta`s (with accurate `parent` resolved via `open_and_bind_with_base`)
     // so intra-package `Nominal` / `ValFunction` / `Impl` / `Deriver` terms and parent links resolve!
+    report.decls.reserve(local_decl_count as usize);
+    report.def_to_decl.reserve(local_decl_count as usize);
     let mut decl_ids = Vec::with_capacity(local_decl_count as usize);
-    let mut pod_cache = Vec::with_capacity(local_decl_count as usize);
     for local_idx in 0..local_decl_count {
-        let pod = *flimg.decl_entry(local_idx)?;
+        let pod = decl_entries
+            .get(local_idx as usize)
+            .copied()
+            .ok_or(FlimgError::OutOfBounds {
+                what: "decl",
+                index: local_idx,
+                len: decl_entries.len() as u32,
+            })?;
         let kind = DeclKind::from_u8(pod.kind).unwrap_or(DeclKind::Function);
         let decl_flags = DeclFlags::from_bits_truncate(pod.flags);
         let boundary = ContractBoundary::from_u8(pod.boundary).unwrap_or(ContractBoundary::Public);
-        let name_str = flimg
-            .string_at(pod.name_str_idx)
-            .map(|s| s.to_string())
-            .unwrap_or_else(|_| format!("upstream_{local_idx}"));
+        let (name_str, name_sym): (std::borrow::Cow<'_, str>, SymId) =
+            if let Ok(s) = str_pool.get(pod.name_str_idx) {
+                let sym = if let Some(slot) = sym_cache.get(pod.name_str_idx as usize)
+                    && let Some(cached) = slot.get()
+                {
+                    cached
+                } else {
+                    let sym = fcu.pool.intern_sym(ThreadId::MAIN, s);
+                    if let Some(slot) = sym_cache.get_mut(pod.name_str_idx as usize) {
+                        *slot = OptSymId::some(sym);
+                    }
+                    sym
+                };
+                (std::borrow::Cow::Borrowed(s), sym)
+            } else {
+                let fallback = format!("upstream_{local_idx}");
+                let sym = fcu.pool.intern_sym(ThreadId::MAIN, &fallback);
+                (std::borrow::Cow::Owned(fallback), sym)
+            };
         let stable_hash = StableDefHash128(pod.header_hir_hash);
         let parent = meta_recs
             .as_ref()
@@ -3242,7 +3295,6 @@ pub fn mount_upstream_flimg(
             .and_then(|r| mod_table.get(r.module_rel as usize).copied())
             .unwrap_or(root_mod);
 
-        let name_sym = fcu.pool.intern_sym(ThreadId::MAIN, &name_str);
         let decl_id = fcu.decls.alloc_static_decl(DeclMeta {
             pkg: pkg_id,
             kind,
@@ -3267,16 +3319,8 @@ pub fn mount_upstream_flimg(
             report.def_to_decl.insert((def_pkg, def_index), decl_id);
         }
 
-        if let Ok(Some(path_str)) = flimg.cold_decl_path(local_idx) {
-            fcu.cold_meta.set_decl_path(decl_id, path_str.to_string());
-        } else {
-            fcu.cold_meta
-                .set_decl_path(decl_id, format!("{name}.{name_str}"));
-        }
-
         report.decls.push(decl_id);
         decl_ids.push(decl_id);
-        pod_cache.push(pod);
         if decl_flags.contains(DeclFlags::IS_LOCAL_IMPL) {
             continue;
         }
@@ -3293,29 +3337,32 @@ pub fn mount_upstream_flimg(
                 label: "std.mem.DefaultAllocator.default".to_string(),
             });
         }
-        if parent.is_none() && !matches!(kind, DeclKind::Impl | DeclKind::Module) {
-            fcu.modules.insert_export(root_mod, name_sym, decl_id);
-            if kind == DeclKind::Trait {
-                fcu.modules.add_exported_trait(root_mod, decl_id);
-            }
-        }
-
         if parent.is_none() {
-            report.name_to_decl.insert((pkg_id, name_str), decl_id);
-        } else {
+            if !matches!(kind, DeclKind::Impl | DeclKind::Module) {
+                fcu.modules.insert_export(root_mod, name_sym, decl_id);
+                if kind == DeclKind::Trait {
+                    fcu.modules.add_exported_trait(root_mod, decl_id);
+                }
+            }
             report
                 .name_to_decl
-                .entry((pkg_id, name_str))
-                .or_insert(decl_id);
+                .insert((pkg_id, name_str.into_owned()), decl_id);
         }
     }
 
     // Pass 2: Decode `TermSection` once and restore ALL semantic tables + `FrozenImplIndex` + `FrozenInherentIndex`!
-    let term_table = decode_flimg_term_table(&flimg, &fcu.pool, &fcu.runtime_origins)?;
+    let term_table = decode_flimg_term_table(
+        &flimg,
+        str_pool,
+        &fcu.pool,
+        &fcu.runtime_origins,
+        &mut sym_cache,
+    )?;
+    let fn_summaries = flimg.fn_summaries().unwrap_or(&[]);
     let mut impl_buckets: FxHashMap<(DeclId, TypeHeadKey), Vec<DeclId>> = FxHashMap::default();
     let mut impl_blankets: FxHashMap<DeclId, Vec<DeclId>> = FxHashMap::default();
 
-    for (local_idx, (&decl_id, pod)) in decl_ids.iter().zip(&pod_cache).enumerate() {
+    for (local_idx, (&decl_id, pod)) in decl_ids.iter().zip(decl_entries).enumerate() {
         let sig_term = if pod.sig_term > 0 {
             term_table
                 .get((pod.sig_term - 1) as usize)
@@ -3329,39 +3376,37 @@ pub fn mount_upstream_flimg(
 
         if pod.sig_term > 0 {
             let sig_data = if let Some(se) = rec.and_then(|r| r.sig_extras.as_ref()) {
+                let param_domains =
+                    materialize_term_slice(&se.param_domains, &fcu.pool, &term_table);
+                let normal_params = match &se.normal_params {
+                    RawNormalParams::Terms(ts) if *ts == se.param_domains => param_domains,
+                    RawNormalParams::Terms(ts) => {
+                        materialize_term_slice(ts, &fcu.pool, &term_table)
+                    }
+                    RawNormalParams::ParamDecls(ps) => {
+                        materialize_params(ps, str_pool, &fcu.pool, &term_table, &mut sym_cache)
+                    }
+                };
+                let capabilities =
+                    materialize_clauses(&se.capabilities, &flimg, &fcu.pool, &term_table);
+                let requirements = if se.requirements == se.capabilities {
+                    capabilities
+                } else {
+                    materialize_clauses(&se.requirements, &flimg, &fcu.pool, &term_table)
+                };
                 DeclSigData {
                     sig: sig_term,
                     type_params: materialize_params(
                         &se.type_params,
-                        &flimg,
+                        str_pool,
                         &fcu.pool,
                         &term_table,
+                        &mut sym_cache,
                     ),
-                    normal_params: match &se.normal_params {
-                        RawNormalParams::Terms(ts) => {
-                            materialize_term_slice(ts, &fcu.pool, &term_table)
-                        }
-                        RawNormalParams::ParamDecls(ps) => {
-                            materialize_params(ps, &flimg, &fcu.pool, &term_table)
-                        }
-                    },
-                    param_domains: materialize_term_slice(
-                        &se.param_domains,
-                        &fcu.pool,
-                        &term_table,
-                    ),
-                    capabilities: materialize_clauses(
-                        &se.capabilities,
-                        &flimg,
-                        &fcu.pool,
-                        &term_table,
-                    ),
-                    requirements: materialize_clauses(
-                        &se.requirements,
-                        &flimg,
-                        &fcu.pool,
-                        &term_table,
-                    ),
+                    normal_params,
+                    param_domains,
+                    capabilities,
+                    requirements,
                     result_guarantees: if se.result_guarantees.is_empty() {
                         ExtraSlice::EMPTY
                     } else {
@@ -3430,9 +3475,7 @@ pub fn mount_upstream_flimg(
                     .fields
                     .iter()
                     .map(|&(name_idx, ty_idx)| SynthFieldSpec {
-                        name: fcu
-                            .pool
-                            .intern_sym(ThreadId::MAIN, flimg.string_at(name_idx).unwrap_or("")),
+                        name: intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, name_idx),
                         ty: term_table
                             .get(ty_idx as usize)
                             .copied()
@@ -3451,10 +3494,7 @@ pub fn mount_upstream_flimg(
                         let fs: SmallVec<[SynthFieldSpec; 4]> = vfields
                             .iter()
                             .map(|&(fn_idx, ft_idx)| SynthFieldSpec {
-                                name: fcu.pool.intern_sym(
-                                    ThreadId::MAIN,
-                                    flimg.string_at(fn_idx).unwrap_or(""),
-                                ),
+                                name: intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, fn_idx),
                                 ty: term_table
                                     .get(ft_idx as usize)
                                     .copied()
@@ -3462,10 +3502,7 @@ pub fn mount_upstream_flimg(
                             })
                             .collect();
                         SynthVariantSpec {
-                            name: fcu.pool.intern_sym(
-                                ThreadId::MAIN,
-                                flimg.string_at(*vname_idx).unwrap_or(""),
-                            ),
+                            name: intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, *vname_idx),
                             shape,
                             fields: fs,
                         }
@@ -3491,9 +3528,10 @@ pub fn mount_upstream_flimg(
                         align_override: n.align_override,
                         type_params: materialize_params(
                             &n.type_params,
-                            &flimg,
+                            str_pool,
                             &fcu.pool,
                             &term_table,
+                            &mut sym_cache,
                         ),
                         fields: encode_synth_fields(&fcu.pool, ThreadId::MAIN, &fields_vec),
                         variants: encode_synth_variants(&fcu.pool, ThreadId::MAIN, &variants_vec),
@@ -3537,8 +3575,8 @@ pub fn mount_upstream_flimg(
                 for v in &pe.variants {
                     let mut fields = Vec::with_capacity(v.fields.len());
                     for f in &v.fields {
-                        let s = flimg.string_at(f.name_str).unwrap_or("");
-                        let name = fcu.pool.intern_sym(ThreadId::MAIN, s);
+                        let name =
+                            intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, f.name_str);
                         let ty = term_table
                             .get(f.ty as usize)
                             .copied()
@@ -3575,16 +3613,12 @@ pub fn mount_upstream_flimg(
                     .get(sm.return_type as usize)
                     .copied()
                     .unwrap_or(TermId::VOID);
-                let body_source = flimg
-                    .string_at(sm.body_source_str)
-                    .unwrap_or("")
-                    .to_string();
+                let body_source = str_pool.get(sm.body_source_str).unwrap_or("").to_string();
                 let params: Vec<(SymId, TermId)> = sm
                     .params
                     .iter()
                     .map(|&(s_idx, t_idx)| {
-                        let s = flimg.string_at(s_idx).unwrap_or("");
-                        let sym = fcu.pool.intern_sym(ThreadId::MAIN, s);
+                        let sym = intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, s_idx);
                         let ty = term_table
                             .get(t_idx as usize)
                             .copied()
@@ -3596,8 +3630,7 @@ pub fn mount_upstream_flimg(
                     .type_bindings
                     .iter()
                     .map(|&(s_idx, t_idx)| {
-                        let s = flimg.string_at(s_idx).unwrap_or("");
-                        let sym = fcu.pool.intern_sym(ThreadId::MAIN, s);
+                        let sym = intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, s_idx);
                         let ty = term_table
                             .get(t_idx as usize)
                             .copied()
@@ -3609,8 +3642,8 @@ pub fn mount_upstream_flimg(
                     .param_defaults
                     .iter()
                     .map(|&(is_named, def_str_opt)| {
-                        let def_src = def_str_opt
-                            .map(|s_idx| flimg.string_at(s_idx).unwrap_or("").to_string());
+                        let def_src =
+                            def_str_opt.map(|s_idx| str_pool.get(s_idx).unwrap_or("").to_string());
                         (is_named, def_src)
                     })
                     .collect();
@@ -3631,7 +3664,7 @@ pub fn mount_upstream_flimg(
                 );
             }
             if let Some(link_str_idx) = rec.ext_link_name_str
-                && let Ok(link_name) = flimg.string_at(link_str_idx)
+                && let Ok(link_name) = str_pool.get(link_str_idx)
             {
                 fcu.decls
                     .external_link_names
@@ -3639,7 +3672,7 @@ pub fn mount_upstream_flimg(
                     .insert(decl_id, link_name.to_string());
             }
             if let Some(tf_str_idx) = rec.target_features_str
-                && let Ok(tf) = flimg.string_at(tf_str_idx)
+                && let Ok(tf) = str_pool.get(tf_str_idx)
             {
                 fcu.decls.set_target_features(decl_id, tf.to_string());
             }
@@ -3672,9 +3705,10 @@ pub fn mount_upstream_flimg(
                         self_param,
                         type_params: materialize_params(
                             &tr.type_params,
-                            &flimg,
+                            str_pool,
                             &fcu.pool,
                             &term_table,
+                            &mut sym_cache,
                         ),
                         members: encode_decl_slice(&fcu.pool, ThreadId::MAIN, &members_vec),
                         member_phases: encode_phase_slice(&fcu.pool, ThreadId::MAIN, &phases_vec),
@@ -3705,8 +3739,12 @@ pub fn mount_upstream_flimg(
                 let named_impl = if imp.named_impl_str == u32::MAX {
                     OptSymId::NONE
                 } else {
-                    let s = flimg.string_at(imp.named_impl_str).unwrap_or("");
-                    OptSymId::some(fcu.pool.intern_sym(ThreadId::MAIN, s))
+                    OptSymId::some(intern_flimg_str(
+                        str_pool,
+                        &fcu.pool,
+                        &mut sym_cache,
+                        imp.named_impl_str,
+                    ))
                 };
                 let assoc_vec: Vec<DeclId> = imp
                     .assoc_recipes
@@ -3723,9 +3761,10 @@ pub fn mount_upstream_flimg(
                     subject,
                     type_params: materialize_params(
                         &imp.type_params,
-                        &flimg,
+                        str_pool,
                         &fcu.pool,
                         &term_table,
+                        &mut sym_cache,
                     ),
                     clauses: materialize_clauses(&imp.clauses, &flimg, &fcu.pool, &term_table),
                     phase,
@@ -3862,7 +3901,7 @@ pub fn mount_upstream_flimg(
             }
         }
 
-        if let Ok(&summary) = flimg.fn_summary(local_idx as u32) {
+        if let Some(&summary) = fn_summaries.get(local_idx) {
             if summary.summary_hash != [0u8; 16] || summary.flags.0 != 0 {
                 let (
                     error_row,

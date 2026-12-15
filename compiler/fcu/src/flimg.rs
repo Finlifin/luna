@@ -1235,30 +1235,25 @@ impl MappedFlimg {
         bytes_to_pod_slice::<ImportedDeclEntry>(&sec[decls_off..], decl_count)
     }
 
-    /// Zero-copy UTF-8 string lookup from Section 3 (`StringPool`).
-    pub fn string_at(&self, index: u32) -> Result<&str, FlimgError> {
+    /// Pre-verified zero-copy view of Section 3 (`StringPool`) for bulk lookups.
+    pub fn string_pool(&self) -> Result<FlimgStringPool<'_>, FlimgError> {
         let sec = self.verified_section(SectionId::StringPool)?;
         let str_count = read_u32_le(sec, 0)? as usize;
         let byte_len = read_u32_le(sec, 4)? as usize;
-        if (index as usize) >= str_count {
-            return Err(FlimgError::OutOfBounds {
-                what: "string",
-                index,
-                len: str_count as u32,
-            });
-        }
         let offsets = bytes_to_pod_slice::<u32>(&sec[8..], str_count + 1)?;
         let bytes_off = 8 + (str_count + 1) * 4;
         if bytes_off + byte_len > sec.len() {
             return Err(FlimgError::CorruptSection("string pool bytes truncated"));
         }
-        let start = offsets[index as usize] as usize;
-        let end = offsets[index as usize + 1] as usize;
-        if start > end || end > byte_len {
-            return Err(FlimgError::CorruptSection("string offsets invalid"));
-        }
-        std::str::from_utf8(&sec[bytes_off + start..bytes_off + end])
-            .map_err(|_| FlimgError::InvalidUtf8 { index })
+        Ok(FlimgStringPool {
+            offsets,
+            bytes: &sec[bytes_off..bytes_off + byte_len],
+        })
+    }
+
+    /// Zero-copy UTF-8 string lookup from Section 3 (`StringPool`).
+    pub fn string_at(&self, index: u32) -> Result<&str, FlimgError> {
+        self.string_pool()?.get(index)
     }
 
     /// Zero-copy access to Section 4 (`TermSection`) raw SoA columns.
@@ -1276,19 +1271,23 @@ impl MappedFlimg {
         Ok((tags, data, extra, structural_end))
     }
 
-    /// Zero-copy access to a `DeclEntryPod` in Section 5 (`DeclTable`).
-    pub fn decl_entry(&self, local_decl: u32) -> Result<&DeclEntryPod, FlimgError> {
+    /// Pre-verified zero-copy slice of all `DeclEntryPod`s in Section 5 (`DeclTable`).
+    pub fn decl_entries(&self) -> Result<&[DeclEntryPod], FlimgError> {
         let sec = self.verified_section(SectionId::DeclTable)?;
         let decl_count = read_u32_le(sec, 0)? as usize;
-        if (local_decl as usize) >= decl_count {
-            return Err(FlimgError::OutOfBounds {
+        bytes_to_pod_slice::<DeclEntryPod>(&sec[8..], decl_count)
+    }
+
+    /// Zero-copy access to a `DeclEntryPod` in Section 5 (`DeclTable`).
+    pub fn decl_entry(&self, local_decl: u32) -> Result<&DeclEntryPod, FlimgError> {
+        let entries = self.decl_entries()?;
+        entries
+            .get(local_decl as usize)
+            .ok_or(FlimgError::OutOfBounds {
                 what: "decl",
                 index: local_decl,
-                len: decl_count as u32,
-            });
-        }
-        let entries = bytes_to_pod_slice::<DeclEntryPod>(&sec[8..], decl_count)?;
-        Ok(&entries[local_decl as usize])
+                len: entries.len() as u32,
+            })
     }
 
     /// Zero-copy fixed-seed SwissTable lookup straight off `mmap` pages (`Section 6`)!
@@ -1367,19 +1366,23 @@ impl MappedFlimg {
         Ok(&decls[start..end])
     }
 
-    /// O(1) zero-copy borrow of a function's immutable 96B `FnVerificationSummary` (`Section 8`).
-    pub fn fn_summary(&self, local_decl: u32) -> Result<&FnVerificationSummary, FlimgError> {
+    /// Pre-verified zero-copy slice of all immutable 96B `FnVerificationSummary` entries (`Section 8`).
+    pub fn fn_summaries(&self) -> Result<&[FnVerificationSummary], FlimgError> {
         let sec = self.verified_section(SectionId::FnSummarySection)?;
         let count = read_u32_le(sec, 0)? as usize;
-        if (local_decl as usize) >= count {
-            return Err(FlimgError::OutOfBounds {
+        bytes_to_pod_slice::<FnVerificationSummary>(&sec[8..], count)
+    }
+
+    /// O(1) zero-copy borrow of a function's immutable 96B `FnVerificationSummary` (`Section 8`).
+    pub fn fn_summary(&self, local_decl: u32) -> Result<&FnVerificationSummary, FlimgError> {
+        let summaries = self.fn_summaries()?;
+        summaries
+            .get(local_decl as usize)
+            .ok_or(FlimgError::OutOfBounds {
                 what: "fn_summary",
                 index: local_decl,
-                len: count as u32,
-            });
-        }
-        let summaries = bytes_to_pod_slice::<FnVerificationSummary>(&sec[8..], count)?;
-        Ok(&summaries[local_decl as usize])
+                len: summaries.len() as u32,
+            })
     }
 
     /// Zero-copy borrow of `Section 9` (`DepGraphCsrSection`).
@@ -1485,6 +1488,44 @@ impl MappedFlimg {
         } else {
             self.string_at(str_idx).map(Some)
         }
+    }
+}
+
+/// Pre-verified zero-copy view of Section 3 (`StringPool`).
+#[derive(Clone, Copy)]
+pub struct FlimgStringPool<'a> {
+    offsets: &'a [u32],
+    bytes: &'a [u8],
+}
+
+impl<'a> FlimgStringPool<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get(&self, index: u32) -> Result<&'a str, FlimgError> {
+        let idx = index as usize;
+        let str_count = self.len();
+        if idx >= str_count {
+            return Err(FlimgError::OutOfBounds {
+                what: "string",
+                index,
+                len: str_count as u32,
+            });
+        }
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        if start > end || end > self.bytes.len() {
+            return Err(FlimgError::CorruptSection("string offsets invalid"));
+        }
+        std::str::from_utf8(&self.bytes[start..end]).map_err(|_| FlimgError::InvalidUtf8 { index })
     }
 }
 

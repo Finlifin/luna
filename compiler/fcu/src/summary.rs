@@ -610,11 +610,10 @@ impl SummaryStore {
         assert!(chunk_idx < MAX_EXTRA_CHUNKS, "SummaryStore extra overflow");
         let chunk_ptr = self.ensure_extra_chunk(chunk_idx);
         // SAFETY: Holding `extra_write_lock` guarantees exclusive write to `[offset..offset+len)`.
+        // `UnsafeCell<u32>` is `#[repr(transparent)]` over `u32`.
         unsafe {
             let chunk = &*chunk_ptr;
-            for (i, &w) in words.iter().enumerate() {
-                *chunk.words[offset + i].get() = w;
-            }
+            std::ptr::copy_nonoverlapping(words.as_ptr(), chunk.words[offset].get(), words.len());
         }
         *cursor = (pos + words.len()) as u32;
         ExtraSlice {

@@ -29928,35 +29928,84 @@ pub(crate) fn find_trait_method_for_receiver(
     recv_inf: semantic_pool::InferTermId,
     method_sym: fcu::SymId,
 ) -> Option<DeclId> {
-    // Collect traits in lexical scope: current module, parent modules, AND auto-imported builtin
-    // preludes (`builtin`, `meta`, `build`, `attrs`, `verification` — per `AGENTS.md` §5, never `std`).
-    let mut traits: SmallVec<[DeclId; 32]> = SmallVec::new();
+    // Collect ONLY candidate traits that declare a member named `method_sym`, preserving
+    // lexical priority (`owner_sig.capabilities` -> current module chain -> all exported traits).
+    let mut traits: SmallVec<[DeclId; 8]> = SmallVec::new();
     // 1. Traits explicitly named in the enclosing declaration's `requires` capabilities first.
     if let Ok(owner_sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() {
         for cap in fcu_tyres::decode_clauses(elab.pool(), owner_sig.capabilities) {
-            if let fcu_tyres::ClauseItem::TraitBound { trait_id, .. } = cap {
-                if !traits.contains(&trait_id) {
-                    traits.push(trait_id);
-                }
+            if let fcu_tyres::ClauseItem::TraitBound { trait_id, .. } = cap
+                && !traits.contains(&trait_id)
+                && let Ok(tr_hdr) = elab.pt.ensure_trait_header(trait_id, exec)
+                && decode_decl_slice(elab.pool(), tr_hdr.members)
+                    .iter()
+                    .any(|&m| {
+                        elab.pt
+                            .fcu
+                            .decls
+                            .meta(m)
+                            .is_some_and(|meta| meta.name == method_sym)
+                    })
+            {
+                traits.push(trait_id);
             }
         }
     }
-    let mut cur_mod = Some(elab.module);
-    while let Some(m) = cur_mod {
-        elab.pt.fcu.modules.for_each_exported_trait(m, |t| {
+    // 2. O(1) lookup of exported traits declaring `method_sym` via `Fcu::trait_methods_cache`
+    //    (lazily built once per `(traits.publish_count, exported_trait_count)` epoch).
+    let indexed_traits = match elab.pt.fcu.lookup_traits_with_method(method_sym) {
+        Some(list) => list,
+        None => {
+            let mut all_exported: SmallVec<[DeclId; 64]> = SmallVec::new();
+            elab.pt.fcu.modules.for_each_all_exported_trait(|t| {
+                all_exported.push(t);
+            });
+            all_exported.sort_unstable_by_key(|d| d.0);
+            all_exported.dedup();
+            // Ensure headers exist for all currently-exported traits before capturing the epoch.
+            for &t in &all_exported {
+                let _ = elab.pt.ensure_trait_header(t, exec);
+            }
+            let epoch = elab.pt.fcu.trait_methods_epoch();
+            let mut method_map: rustc_hash::FxHashMap<fcu::SymId, SmallVec<[DeclId; 4]>> =
+                rustc_hash::FxHashMap::default();
+            for &t in &all_exported {
+                if let Some(tr_hdr) = elab.pt.fcu.decls.traits.get(t.0) {
+                    for m in decode_decl_slice(elab.pool(), tr_hdr.members) {
+                        if let Some(meta) = elab.pt.fcu.decls.meta(m) {
+                            let entry = method_map.entry(meta.name).or_default();
+                            if !entry.contains(&t) {
+                                entry.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            let result = method_map.get(&method_sym).cloned().unwrap_or_default();
+            elab.pt.fcu.publish_trait_methods_cache(epoch, method_map);
+            result
+        }
+    };
+    if !indexed_traits.is_empty() {
+        // Prioritize traits exported in the current module chain first, then remaining traits.
+        let mut cur_mod = Some(elab.module);
+        while let Some(m) = cur_mod {
+            elab.pt.fcu.modules.for_each_exported_trait(m, |t| {
+                if indexed_traits.contains(&t) && !traits.contains(&t) {
+                    traits.push(t);
+                }
+            });
+            cur_mod = elab.pt.fcu.modules.parent(m);
+        }
+        for t in indexed_traits {
             if !traits.contains(&t) {
                 traits.push(t);
             }
-        });
-        cur_mod = elab.pt.fcu.modules.parent(m);
-    }
-    // Scan all registered modules (package roots AND submodules so `use submod.MyTrait;`
-    // resolves traits declared in sibling/nested submodules as well as upstream packages).
-    elab.pt.fcu.modules.for_each_all_exported_trait(|t| {
-        if !traits.contains(&t) {
-            traits.push(t);
         }
-    });
+    }
+    if traits.is_empty() {
+        return None;
+    }
     let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
         QueryPhase::Comptime
     } else {
@@ -29968,16 +30017,6 @@ pub(crate) fn find_trait_method_for_receiver(
         let Ok(tr_hdr) = elab.pt.ensure_trait_header(trait_id, exec) else {
             continue;
         };
-        let tr_members = decode_decl_slice(elab.pool(), tr_hdr.members);
-        if !tr_members.iter().any(|&m| {
-            elab.pt
-                .fcu
-                .decls
-                .meta(m)
-                .is_some_and(|meta| meta.name == method_sym)
-        }) {
-            continue;
-        }
         let tr_params = decode_param_decls(elab.pool(), tr_hdr.type_params);
         let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
@@ -30114,7 +30153,7 @@ pub(crate) fn find_trait_method_for_receiver(
                 }
             }
             // Fall back to default trait method when the selected impl inherits it.
-            for &m_decl in &tr_members {
+            for m_decl in decode_decl_slice(elab.pool(), tr_hdr.members) {
                 if let Some(meta) = elab.pt.fcu.decls.meta(m_decl) {
                     if meta.name == method_sym {
                         return Some(m_decl);

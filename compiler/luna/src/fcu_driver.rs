@@ -1073,6 +1073,7 @@ fn prepare_fcu_session_once(
     if evicted_corrupt_flimg && flres_path.is_file() {
         let _ = fs::remove_file(&flres_path);
     }
+    let t_flres = Instant::now();
     let cached_resolve_base = if all_upstream_flimg_hit && flres_path.is_file() {
         let decoded = fs::read(&flres_path)
             .ok()
@@ -1092,6 +1093,10 @@ fn prepare_fcu_session_once(
     } else {
         None
     };
+    let flres_decode_ms = elapsed_ms(t_flres);
+    if flres_decode_ms > 0.05 {
+        crate::timings::record_ms("fcu.flres_decode", flres_decode_ms);
+    }
     let warm_resolve_hit = cached_resolve_base.is_some();
 
     // ── Phase 2: Front-End Lex + Builtin-Macro Expand + Parse ───────────────────────────
@@ -1304,7 +1309,7 @@ fn prepare_fcu_session_once(
             crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution")
         })?;
         if base.tree.errors.is_empty() && !diag_ctx.has_errors() {
-            let encoded = resolve::encode_package_set_base(&base);
+            let encoded = resolve::encode_package_set_base_for_downstream(&base);
             let _ = write_bytes_atomic(&flres_path, &encoded);
         }
         resolve::extend_package_set_with_downstream(

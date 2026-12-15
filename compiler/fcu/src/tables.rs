@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use bitflags::bitflags;
 use body_ir::{BodyIr, BodyIrBudget};
@@ -322,6 +322,7 @@ pub struct ModuleTree {
     /// Optional immutable snapshot populated via [`Self::freeze`] after ingestion completes,
     /// allowing lock-free, allocation-free lookups during parallel elaboration.
     frozen: std::sync::OnceLock<FrozenModuleTree>,
+    exported_trait_count: AtomicU64,
 }
 
 impl ModuleTree {
@@ -329,7 +330,13 @@ impl ModuleTree {
         Self {
             modules: RwLock::new(Vec::new()),
             frozen: std::sync::OnceLock::new(),
+            exported_trait_count: AtomicU64::new(0),
         }
+    }
+
+    #[inline(always)]
+    pub fn exported_trait_count(&self) -> u64 {
+        self.exported_trait_count.load(Ordering::Acquire)
     }
 
     /// Freeze module hierarchy & exported traits into a lock-free read-only snapshot.
@@ -398,6 +405,7 @@ impl ModuleTree {
             let mut traits = m.exported_traits.write();
             if !traits.contains(&trait_decl) {
                 traits.push(trait_decl);
+                self.exported_trait_count.fetch_add(1, Ordering::Release);
             }
         }
     }
@@ -720,9 +728,11 @@ pub struct FrozenImplIndex {
     bucket_keys: RwLock<Vec<ImplBucketKey>>,
     /// Demand-published buckets (used during incremental/on-demand elaboration).
     dynamic_buckets: RwLock<FxHashMap<ImplBucketKey, Box<[DeclId]>>>,
-    /// Optional frozen fixed-seed SwissTable mapping `ImplBucketKey -> (start, len)` into `frozen_decls`.
-    frozen_table: RwLock<FrozenSwissTable<ImplBucketKey, (u32, u32)>>,
-    frozen_decls: RwLock<Box<[DeclId]>>,
+    /// Optional frozen fixed-seed SwissTable mapping `ImplBucketKey -> (start, len)` paired with
+    /// its backing `DeclId` array under a single read lock.
+    frozen: RwLock<(FrozenSwissTable<ImplBucketKey, (u32, u32)>, Box<[DeclId]>)>,
+    /// True whenever `publish_bucket` has inserted/updated a bucket since the last `freeze()`.
+    has_post_freeze_dynamic: AtomicBool,
     /// Per-trait blanket impl lists.
     blankets: RwLock<FxHashMap<DeclId, Box<[DeclId]>>>,
     publish_count: AtomicU64,
@@ -734,8 +744,8 @@ impl FrozenImplIndex {
             bucket_ids: RwLock::new(FxHashMap::default()),
             bucket_keys: RwLock::new(Vec::new()),
             dynamic_buckets: RwLock::new(FxHashMap::default()),
-            frozen_table: RwLock::new(FrozenSwissTable::empty()),
-            frozen_decls: RwLock::new(Box::new([])),
+            frozen: RwLock::new((FrozenSwissTable::empty(), Box::new([]))),
+            has_post_freeze_dynamic: AtomicBool::new(false),
             blankets: RwLock::new(FxHashMap::default()),
             publish_count: AtomicU64::new(0),
         }
@@ -774,6 +784,7 @@ impl FrozenImplIndex {
         self.dynamic_buckets
             .write()
             .insert(key, impls.into_boxed_slice());
+        self.has_post_freeze_dynamic.store(true, Ordering::Release);
         self.publish_count.fetch_add(1, Ordering::Release);
     }
 
@@ -801,28 +812,60 @@ impl FrozenImplIndex {
             },
             (0, 0),
         );
-        *self.frozen_decls.write() = flat_decls.into_boxed_slice();
-        *self.frozen_table.write() = FrozenSwissTable::build(&entries, empty);
+        let mut frozen = self.frozen.write();
+        *frozen = (
+            FrozenSwissTable::build(&entries, empty),
+            flat_decls.into_boxed_slice(),
+        );
+        self.has_post_freeze_dynamic.store(false, Ordering::Release);
     }
 
     pub fn lookup_bucket(&self, trait_id: DeclId, head: TypeHeadKey) -> Vec<DeclId> {
         let key = ImplBucketKey { trait_id, head };
-        let table = self.frozen_table.read();
-        if table.capacity() > 0 {
-            if let Some((start, len)) = table.get(key.stable_hash(), key) {
-                let decls = self.frozen_decls.read();
-                let s = start as usize;
-                let e = s + len as usize;
-                if e <= decls.len() {
-                    return decls[s..e].to_vec();
+        if !self.has_post_freeze_dynamic.load(Ordering::Acquire) {
+            let frozen = self.frozen.read();
+            if frozen.0.capacity() > 0 {
+                if let Some((start, len)) = frozen.0.get(key.stable_hash(), key) {
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    if e <= frozen.1.len() {
+                        return frozen.1[s..e].to_vec();
+                    }
                 }
+                return Vec::new();
             }
         }
-        drop(table);
         self.dynamic_buckets
             .read()
             .get(&key)
             .map(|s| s.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Stack-allocated variant of [`Self::lookup_bucket`] avoiding heap allocation for small buckets.
+    pub fn lookup_bucket_small(
+        &self,
+        trait_id: DeclId,
+        head: TypeHeadKey,
+    ) -> SmallVec<[DeclId; 4]> {
+        let key = ImplBucketKey { trait_id, head };
+        if !self.has_post_freeze_dynamic.load(Ordering::Acquire) {
+            let frozen = self.frozen.read();
+            if frozen.0.capacity() > 0 {
+                if let Some((start, len)) = frozen.0.get(key.stable_hash(), key) {
+                    let s = start as usize;
+                    let e = s + len as usize;
+                    if e <= frozen.1.len() {
+                        return SmallVec::from_slice(&frozen.1[s..e]);
+                    }
+                }
+                return SmallVec::new();
+            }
+        }
+        self.dynamic_buckets
+            .read()
+            .get(&key)
+            .map(|s| SmallVec::from_slice(s))
             .unwrap_or_default()
     }
 
@@ -831,6 +874,15 @@ impl FrozenImplIndex {
             .read()
             .get(&trait_id)
             .map(|s| s.to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Stack-allocated variant of [`Self::lookup_blankets`] avoiding heap allocation for small lists.
+    pub fn lookup_blankets_small(&self, trait_id: DeclId) -> SmallVec<[DeclId; 4]> {
+        self.blankets
+            .read()
+            .get(&trait_id)
+            .map(|s| SmallVec::from_slice(s))
             .unwrap_or_default()
     }
 }
@@ -1496,10 +1548,18 @@ pub struct SourceFileLineIndex {
     pub line_starts: Vec<u32>,
 }
 
+struct FlimgDeclPathRange {
+    base_decl: u32,
+    count: u32,
+    flimg: Arc<crate::flimg::MappedFlimg>,
+    pkg_name: String,
+}
+
 pub struct ColdMetaStore {
     pub package_versions: RwLock<FxHashMap<PackageId, String>>,
     pub link_target: Option<String>,
     decl_paths: RwLock<FxHashMap<DeclId, String>>,
+    flimg_path_ranges: RwLock<Vec<FlimgDeclPathRange>>,
     reflection_spans: RwLock<FxHashMap<DeclId, (FileId, SourceSpan)>>,
     expansions: RwLock<Vec<ExpansionRecord>>,
     source_line_indices: RwLock<Vec<SourceFileLineIndex>>,
@@ -1511,6 +1571,7 @@ impl ColdMetaStore {
             package_versions: RwLock::default(),
             link_target: None,
             decl_paths: RwLock::new(FxHashMap::default()),
+            flimg_path_ranges: RwLock::new(Vec::new()),
             reflection_spans: RwLock::new(FxHashMap::default()),
             expansions: RwLock::new(Vec::new()),
             source_line_indices: RwLock::new(Vec::new()),
@@ -1521,8 +1582,46 @@ impl ColdMetaStore {
         self.decl_paths.write().insert(decl, path);
     }
 
+    /// Register a demand-paged `.flimg` declaration range so cold canonical paths
+    /// (`Section 11`) are only faulted in and allocated when `decl_path` is actually queried.
+    pub fn register_flimg_decl_paths(
+        &self,
+        base_decl: u32,
+        count: u32,
+        flimg: Arc<crate::flimg::MappedFlimg>,
+        pkg_name: String,
+    ) {
+        if count == 0 {
+            return;
+        }
+        self.flimg_path_ranges.write().push(FlimgDeclPathRange {
+            base_decl,
+            count,
+            flimg,
+            pkg_name,
+        });
+    }
+
     pub fn decl_path(&self, decl: DeclId) -> Option<String> {
-        self.decl_paths.read().get(&decl).cloned()
+        if let Some(p) = self.decl_paths.read().get(&decl) {
+            return Some(p.clone());
+        }
+        let ranges = self.flimg_path_ranges.read();
+        for r in ranges.iter() {
+            if decl.0 >= r.base_decl && decl.0 - r.base_decl < r.count {
+                let local_idx = decl.0 - r.base_decl;
+                if let Ok(Some(path_str)) = r.flimg.cold_decl_path(local_idx) {
+                    return Some(path_str.to_string());
+                }
+                if let Ok(pod) = r.flimg.decl_entry(local_idx) {
+                    if let Ok(name_str) = r.flimg.string_at(pod.name_str_idx) {
+                        return Some(format!("{}.{name_str}", r.pkg_name));
+                    }
+                }
+                return Some(format!("{}.upstream_{local_idx}", r.pkg_name));
+            }
+        }
+        None
     }
 
     pub fn set_reflection_span(&self, decl: DeclId, file: FileId, span: SourceSpan) {

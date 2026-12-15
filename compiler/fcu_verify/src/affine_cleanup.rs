@@ -129,11 +129,11 @@ struct BorrowTarget {
     field: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LocalTrack {
-    state: InitState,
-    init_expr: Option<ExprId>,
-    drop_flag_emitted: bool,
+/// Cold per-local tracking vectors allocated only when a local participates in partial field
+/// moves, deferred multi-path drop flags, or field-granular borrows. Keeping these out of
+/// `LocalTrack` shrinks per-branch `Vec<LocalTrack>::clone` by ~4x for typical locals.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LocalTrackExtra {
     /// Moves merged before a live predecessor required a dynamic flag.
     /// The diagnostic move_expr alone cannot describe every path.
     pending_moves: SmallVec<[ExprId; 2]>,
@@ -142,12 +142,19 @@ struct LocalTrack {
     field_move_exprs: SmallVec<[(u32, ExprId); 4]>,
     /// Field indices for which per-field dynamic drop flags have been emitted.
     field_drop_flags_emitted: SmallVec<[u32; 4]>,
+    borrowed_fields: SmallVec<[u32; 4]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalTrack {
+    state: InitState,
+    init_expr: Option<ExprId>,
+    drop_flag_emitted: bool,
     /// True iff this local was observed live across a potential unwind/suspend point (OSDCU).
     live_across_unwind: bool,
     shared_borrows: u16,
     mut_borrows: u16,
     whole_borrows: u16,
-    borrowed_fields: SmallVec<[u32; 4]>,
     last_borrow_expr: ExprId,
     /// Active borrow held BY this local (when this local is a pointer referencing another local).
     holds_borrow: Option<BorrowTarget>,
@@ -161,6 +168,7 @@ struct LocalTrack {
     is_owned_dyn: bool,
     /// Saturated count of invocations on this local when called as a callable parameter (`>= 2` => multi-call).
     callable_invocations: u8,
+    extra: Option<Box<LocalTrackExtra>>,
 }
 
 impl Default for LocalTrack {
@@ -169,25 +177,52 @@ impl Default for LocalTrack {
             state: InitState::Uninitialized,
             init_expr: None,
             drop_flag_emitted: false,
-            pending_moves: SmallVec::new(),
-            field_move_exprs: SmallVec::new(),
-            field_drop_flags_emitted: SmallVec::new(),
             live_across_unwind: false,
             shared_borrows: 0,
             mut_borrows: 0,
             whole_borrows: 0,
-            borrowed_fields: SmallVec::new(),
             last_borrow_expr: ExprId::NONE,
             holds_borrow: None,
             is_oneshot_closure: false,
             is_linear_closure: false,
             is_owned_dyn: false,
             callable_invocations: 0,
+            extra: None,
         }
     }
 }
 
 impl LocalTrack {
+    #[inline]
+    fn extra_mut(&mut self) -> &mut LocalTrackExtra {
+        self.extra
+            .get_or_insert_with(|| Box::new(LocalTrackExtra::default()))
+    }
+
+    #[inline]
+    fn pending_moves_slice(&self) -> &[ExprId] {
+        self.extra.as_deref().map_or(&[], |e| &e.pending_moves)
+    }
+
+    #[inline]
+    fn field_move_exprs_slice(&self) -> &[(u32, ExprId)] {
+        self.extra.as_deref().map_or(&[], |e| &e.field_move_exprs)
+    }
+
+    #[inline]
+    fn field_drop_flags_slice(&self) -> &[u32] {
+        self.extra
+            .as_deref()
+            .map_or(&[], |e| &e.field_drop_flags_emitted)
+    }
+
+    #[inline]
+    fn clear_pending_moves(&mut self) {
+        if let Some(e) = self.extra.as_deref_mut() {
+            e.pending_moves.clear();
+        }
+    }
+
     #[inline]
     fn is_borrowed(&self) -> bool {
         self.shared_borrows > 0 || self.mut_borrows > 0
@@ -195,7 +230,11 @@ impl LocalTrack {
 
     #[inline]
     fn is_field_borrowed(&self, field: u32) -> bool {
-        self.whole_borrows > 0 || self.borrowed_fields.contains(&field)
+        self.whole_borrows > 0
+            || self
+                .extra
+                .as_deref()
+                .is_some_and(|e| e.borrowed_fields.contains(&field))
     }
 }
 
@@ -284,7 +323,7 @@ impl FlowState {
                 track.shared_borrows = track.shared_borrows.saturating_add(1);
             }
             match field {
-                Some(f) => track.borrowed_fields.push(f),
+                Some(f) => track.extra_mut().borrowed_fields.push(f),
                 None => track.whole_borrows = track.whole_borrows.saturating_add(1),
             }
             track.last_borrow_expr = borrow_expr;
@@ -300,8 +339,10 @@ impl FlowState {
             }
             match target.field {
                 Some(f) => {
-                    if let Some(pos) = owner_track.borrowed_fields.iter().position(|&x| x == f) {
-                        owner_track.borrowed_fields.swap_remove(pos);
+                    if let Some(extra) = owner_track.extra.as_deref_mut()
+                        && let Some(pos) = extra.borrowed_fields.iter().position(|&x| x == f)
+                    {
+                        extra.borrowed_fields.swap_remove(pos);
                     }
                 }
                 None => owner_track.whole_borrows = owner_track.whole_borrows.saturating_sub(1),
@@ -797,7 +838,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if let Some(track) = state.locals.get_mut(binding.index()) {
                     track.state = InitState::Live;
                     track.init_expr = Some(expr);
-                    track.pending_moves.clear();
+                    track.clear_pending_moves();
                     track.holds_borrow = borrow;
                     track.is_oneshot_closure = is_oneshot;
                     track.is_linear_closure = is_lin_closure;
@@ -1143,15 +1184,17 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if let Some(track) = state.locals.get_mut(root.index()) {
                     track.state = InitState::Live;
                     track.init_expr = Some(expr);
-                    track.pending_moves.clear();
+                    track.clear_pending_moves();
                     track.holds_borrow = new_borrow;
                     track.is_oneshot_closure = is_oneshot;
                     track.is_linear_closure = is_lin_closure;
                     track.is_owned_dyn = is_owned_dyn;
-                    track.field_move_exprs.clear();
+                    if let Some(e) = track.extra.as_deref_mut() {
+                        e.field_move_exprs.clear();
+                    }
                     let emit_whole_flag = track.drop_flag_emitted && needs_drop;
                     let field_flags: SmallVec<[u32; 4]> = if needs_drop {
-                        track.field_drop_flags_emitted.clone()
+                        SmallVec::from_slice(track.field_drop_flags_slice())
                     } else {
                         SmallVec::new()
                     };
@@ -1268,7 +1311,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 track.state = InitState::Live;
                             }
                         }
-                        if track.field_drop_flags_emitted.contains(&fidx) {
+                        if track.field_drop_flags_slice().contains(&fidx) {
                             reinit_field_flag = Some(fidx);
                         }
                     }
@@ -3446,7 +3489,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
 
         state.locals[idx].state = InitState::Moved { move_expr: expr };
-        state.locals[idx].pending_moves.clear();
+        state.locals[idx].clear_pending_moves();
         self.record_param_use(local, AffineParamDisposition::Move);
 
         if needs_drop
@@ -4020,18 +4063,17 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             );
         }
 
-        if let Some((_, mexpr)) = state.locals[idx]
-            .field_move_exprs
-            .iter_mut()
-            .find(|(f, _)| *f == field_index)
         {
-            *mexpr = expr;
-        } else {
-            state.locals[idx].field_move_exprs.push((field_index, expr));
+            let fmes = &mut state.locals[idx].extra_mut().field_move_exprs;
+            if let Some((_, mexpr)) = fmes.iter_mut().find(|(f, _)| *f == field_index) {
+                *mexpr = expr;
+            } else {
+                fmes.push((field_index, expr));
+            }
         }
         let emit_field_clear = self.local_needs_drop[idx]
             && state.locals[idx]
-                .field_drop_flags_emitted
+                .field_drop_flags_slice()
                 .contains(&field_index);
         if emit_field_clear {
             let local_ty = self.body.locals[idx].ty.core;
@@ -4270,7 +4312,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     let mut maybe_moved: SmallVec<[(u32, ExprId); 4]> = SmallVec::new();
                     let lookup_move = |track: &LocalTrack, fi: u32, fallback: ExprId| {
                         track
-                            .field_move_exprs
+                            .field_move_exprs_slice()
                             .iter()
                             .find(|&&(f, _)| f == fi)
                             .map_or(fallback, |&(_, e)| e)
@@ -4305,8 +4347,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         if needs_drop {
                             let init_e = acc.locals[i].init_expr.or(other.locals[i].init_expr);
                             for &(fi, mexpr) in &maybe_moved {
-                                if !acc.locals[i].field_drop_flags_emitted.contains(&fi)
-                                    && !other.locals[i].field_drop_flags_emitted.contains(&fi)
+                                if !acc.locals[i].field_drop_flags_slice().contains(&fi)
+                                    && !other.locals[i].field_drop_flags_slice().contains(&fi)
                                 {
                                     if let Some(ie) = init_e {
                                         self.emit_cleanup_site_field(
@@ -4324,7 +4366,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                         local,
                                         local_ty,
                                     );
-                                    acc.locals[i].field_drop_flags_emitted.push(fi);
+                                    acc.locals[i].extra_mut().field_drop_flags_emitted.push(fi);
                                 }
                             }
                         }
@@ -4373,9 +4415,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     for fi in moved_fields {
                         if !maybe_moved.iter().any(|&(mf, _)| mf == fi) {
                             let mexpr = acc.locals[i]
-                                .field_move_exprs
+                                .field_move_exprs_slice()
                                 .iter()
-                                .chain(other.locals[i].field_move_exprs.iter())
+                                .chain(other.locals[i].field_move_exprs_slice().iter())
                                 .find(|&&(f, _)| f == fi)
                                 .map_or(first_move, |&(_, e)| e);
                             maybe_moved.push((fi, mexpr));
@@ -4384,8 +4426,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     if needs_drop {
                         let init_e = acc.locals[i].init_expr.or(other.locals[i].init_expr);
                         for &(fi, mexpr) in &maybe_moved {
-                            if !acc.locals[i].field_drop_flags_emitted.contains(&fi)
-                                && !other.locals[i].field_drop_flags_emitted.contains(&fi)
+                            if !acc.locals[i].field_drop_flags_slice().contains(&fi)
+                                && !other.locals[i].field_drop_flags_slice().contains(&fi)
                             {
                                 if let Some(ie) = init_e {
                                     self.emit_cleanup_site_field(
@@ -4403,7 +4445,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                     local,
                                     local_ty,
                                 );
-                                acc.locals[i].field_drop_flags_emitted.push(fi);
+                                acc.locals[i].extra_mut().field_drop_flags_emitted.push(fi);
                             }
                         }
                     }
@@ -4432,14 +4474,18 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     InitState::Moved { .. } | InitState::MaybeMoved { .. }
                 )
             {
-                let mut sites = std::mem::take(&mut acc.locals[i].pending_moves);
+                let mut sites: SmallVec<[ExprId; 2]> = acc.locals[i]
+                    .extra
+                    .as_deref_mut()
+                    .map(|e| std::mem::take(&mut e.pending_moves))
+                    .unwrap_or_default();
                 for source in [&acc.locals[i], &other.locals[i]] {
                     if source.drop_flag_emitted {
                         continue;
                     }
                     if let InitState::Moved { move_expr } = source.state {
-                        for site in
-                            std::iter::once(move_expr).chain(source.pending_moves.iter().copied())
+                        for site in std::iter::once(move_expr)
+                            .chain(source.pending_moves_slice().iter().copied())
                         {
                             if !sites.contains(&site) {
                                 sites.push(site);
@@ -4455,8 +4501,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         self.emit_cleanup_site(site, CleanupAction::ClearDropFlag, local, local_ty);
                     }
                     acc.locals[i].drop_flag_emitted = true;
-                } else {
-                    acc.locals[i].pending_moves = sites;
+                } else if !sites.is_empty() {
+                    acc.locals[i].extra_mut().pending_moves = sites;
                 }
             }
             acc.locals[i].state = joined;
@@ -4465,14 +4511,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 .max(other.locals[i].shared_borrows);
             acc.locals[i].mut_borrows = acc.locals[i].mut_borrows.max(other.locals[i].mut_borrows);
             acc.locals[i].drop_flag_emitted |= other.locals[i].drop_flag_emitted;
-            for &fi in &other.locals[i].field_drop_flags_emitted {
-                if !acc.locals[i].field_drop_flags_emitted.contains(&fi) {
-                    acc.locals[i].field_drop_flags_emitted.push(fi);
+            if let Some(o_extra) = other.locals[i].extra.as_deref() {
+                if !o_extra.field_drop_flags_emitted.is_empty() {
+                    let dst = &mut acc.locals[i].extra_mut().field_drop_flags_emitted;
+                    for &fi in &o_extra.field_drop_flags_emitted {
+                        if !dst.contains(&fi) {
+                            dst.push(fi);
+                        }
+                    }
                 }
-            }
-            for &(fi, mexpr) in &other.locals[i].field_move_exprs {
-                if !acc.locals[i].field_move_exprs.iter().any(|&(f, _)| f == fi) {
-                    acc.locals[i].field_move_exprs.push((fi, mexpr));
+                if !o_extra.field_move_exprs.is_empty() {
+                    let dst = &mut acc.locals[i].extra_mut().field_move_exprs;
+                    for &(fi, mexpr) in &o_extra.field_move_exprs {
+                        if !dst.iter().any(|&(f, _)| f == fi) {
+                            dst.push((fi, mexpr));
+                        }
+                    }
                 }
             }
             acc.locals[i].live_across_unwind |= other.locals[i].live_across_unwind;

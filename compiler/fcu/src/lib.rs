@@ -48,8 +48,8 @@ pub use flimg::{
     BlanketEntryPod, BodySlicePod, CsrDepView, DISK_IMPORT_BIT, DISK_INDEX_MASK, DeclEntryPod,
     ExportSlotPod, FLIMG_CHUNK_SIZE, FLIMG_FLAG_HAS_BODIES, FLIMG_FLAG_MODULE_SHARD,
     FLIMG_FORMAT_VERSION, FLIMG_MAGIC, FLIMG_PAGE_SIZE, FLIMG_SECTION_COUNT, FlimgBuilder,
-    FlimgError, FlimgHeader, ImplSlotPod, ImportedDeclEntry, ImportedPkgEntry, MappedFlimg,
-    ReflectionSpanPod, SectionEntry, SectionId,
+    FlimgError, FlimgHeader, FlimgStringPool, ImplSlotPod, ImportedDeclEntry, ImportedPkgEntry,
+    MappedFlimg, ReflectionSpanPod, SectionEntry, SectionId,
 };
 pub use handles::{
     BodyIrHandle, BucketId, CguId, DiagId, FnSummaryId, MAX_THREADS, SourceSpan, StableDefHash128,

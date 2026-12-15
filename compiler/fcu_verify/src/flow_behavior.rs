@@ -170,7 +170,7 @@ fn stack_estimate(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TextOriginSet {
     local_buffer: Option<LocalIdx>,
-    params: Vec<u32>,
+    params: smallvec::SmallVec<[u32; 4]>,
     has_owned_heap: bool,
     has_constant: bool,
 }
@@ -184,8 +184,10 @@ impl TextOriginSet {
     }
 
     fn param(slot: u32) -> Self {
+        let mut params = smallvec::SmallVec::new();
+        params.push(slot);
         Self {
-            params: vec![slot],
+            params,
             ..Self::default()
         }
     }

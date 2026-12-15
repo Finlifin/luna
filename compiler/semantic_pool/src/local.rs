@@ -409,11 +409,10 @@ impl PoolLocal {
         let slot = offset & EXTRA_CHUNK_MASK;
         let chunk_ptr = self.ensure_extra_chunk(chunk_idx);
         // SAFETY: Holding `self.write` guarantees exclusive write access to `[slot..slot+words.len()]`.
+        // `UnsafeCell<u32>` is `#[repr(transparent)]` over `u32`.
         unsafe {
             let chunk = &*chunk_ptr;
-            for (i, &w) in words.iter().enumerate() {
-                *chunk.words[slot + i].get() = w;
-            }
+            ptr::copy_nonoverlapping(words.as_ptr(), chunk.words[slot].get(), words.len());
         }
         cursor.extra_len = end as u32;
         ExtraSlice {

@@ -828,10 +828,10 @@ impl<'fcu> PerThread<'fcu> {
             if let Ok(bucket) = self.ensure_impl_bucket(trait_id, head, exec) {
                 impls.extend(bucket);
             } else {
-                impls.extend(self.fcu.impl_index.lookup_bucket(trait_id, head));
+                impls.extend(self.fcu.impl_index.lookup_bucket_small(trait_id, head));
             }
         }
-        for d in self.fcu.impl_index.lookup_blankets(trait_id) {
+        for d in self.fcu.impl_index.lookup_blankets_small(trait_id) {
             if !impls.contains(&d) {
                 impls.push(d);
             }

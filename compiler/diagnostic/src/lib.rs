@@ -254,10 +254,46 @@ impl DiagnosticBuilder {
     }
 }
 
+/// Per-file cached `ariadne::Source<String>` plus ASCII fast-path flag so emitting many
+/// diagnostics in a large file builds `ariadne::Source` and scans ASCII once per file rather
+/// than once per diagnostic.
+#[derive(Default)]
+struct AriadneSourceCache {
+    entries: std::collections::HashMap<String, (ariadne::Source<String>, bool)>,
+}
+
+impl AriadneSourceCache {
+    fn ensure_file(&mut self, id: &str, content: &str) -> bool {
+        if let Some((_, is_ascii)) = self.entries.get(id) {
+            return *is_ascii;
+        }
+        let is_ascii = content.is_ascii();
+        let src = ariadne::Source::from(content.to_owned());
+        self.entries.insert(id.to_owned(), (src, is_ascii));
+        is_ascii
+    }
+}
+
+impl ariadne::Cache<String> for &mut AriadneSourceCache {
+    type Storage = String;
+
+    fn fetch(&mut self, id: &String) -> Result<&ariadne::Source<Self::Storage>, impl fmt::Debug> {
+        self.entries
+            .get(id)
+            .map(|(src, _)| src)
+            .ok_or_else(|| format!("missing source `{id}`"))
+    }
+
+    fn display<'a>(&self, id: &'a String) -> Option<impl fmt::Display + 'a> {
+        Some(id.as_str())
+    }
+}
+
 /// Context for managing and emitting diagnostics
 pub struct DiagnosticContext<'a> {
     source_map: &'a SourceMap,
     emitted_diagnostics: RefCell<Vec<Diagnostic>>,
+    ariadne_cache: RefCell<AriadneSourceCache>,
     error_count: Cell<usize>,
     warning_count: Cell<usize>,
     emit_to_stderr: bool,
@@ -268,6 +304,7 @@ impl<'a> DiagnosticContext<'a> {
         Self {
             source_map,
             emitted_diagnostics: RefCell::new(Vec::new()),
+            ariadne_cache: RefCell::new(AriadneSourceCache::default()),
             error_count: Cell::new(0),
             warning_count: Cell::new(0),
             emit_to_stderr: true,
@@ -279,6 +316,7 @@ impl<'a> DiagnosticContext<'a> {
         Self {
             source_map,
             emitted_diagnostics: RefCell::new(Vec::new()),
+            ariadne_cache: RefCell::new(AriadneSourceCache::default()),
             error_count: Cell::new(0),
             warning_count: Cell::new(0),
             emit_to_stderr: false,
@@ -498,20 +536,28 @@ impl<'a> DiagnosticContext<'a> {
             }
         };
 
-        let byte_to_char =
-            |content: &str, base: rustc_span::BytePos, pos: rustc_span::BytePos| -> usize {
-                let raw_offset = pos.0.saturating_sub(base.0) as usize;
-                let clamped = raw_offset.min(content.len());
-                if let Some(prefix) = content.get(..clamped) {
-                    prefix.chars().count()
-                } else {
-                    let mut idx = clamped;
-                    while idx > 0 && !content.is_char_boundary(idx) {
-                        idx -= 1;
-                    }
-                    content[..idx].chars().count()
+        let byte_to_char = |content: &str,
+                            is_ascii: bool,
+                            base: rustc_span::BytePos,
+                            pos: rustc_span::BytePos|
+         -> usize {
+            let raw_offset = pos.0.saturating_sub(base.0) as usize;
+            let clamped = raw_offset.min(content.len());
+            if is_ascii {
+                return clamped;
+            }
+            if let Some(prefix) = content.get(..clamped) {
+                prefix.chars().count()
+            } else {
+                let mut idx = clamped;
+                while idx > 0 && !content.is_char_boundary(idx) {
+                    idx -= 1;
                 }
-            };
+                content[..idx].chars().count()
+            }
+        };
+
+        let mut source_cache = self.ariadne_cache.borrow_mut();
 
         let primary_id = format!(
             "{}",
@@ -520,10 +566,21 @@ impl<'a> DiagnosticContext<'a> {
                 .display(FileNameDisplayPreference::Local)
                 .to_string_lossy()
         );
+        let primary_is_ascii = source_cache.ensure_file(&primary_id, primary_content);
 
-        let char_start = byte_to_char(primary_content, source_file.start_pos, primary_span.lo());
-        let char_end =
-            byte_to_char(primary_content, source_file.start_pos, primary_span.hi()).max(char_start);
+        let char_start = byte_to_char(
+            primary_content,
+            primary_is_ascii,
+            source_file.start_pos,
+            primary_span.lo(),
+        );
+        let char_end = byte_to_char(
+            primary_content,
+            primary_is_ascii,
+            source_file.start_pos,
+            primary_span.hi(),
+        )
+        .max(char_start);
 
         let mut report = Report::build(
             diagnostic.level.to_ariadne_kind(),
@@ -590,10 +647,20 @@ impl<'a> DiagnosticContext<'a> {
                 candidate
             };
 
-            let label_char_start =
-                byte_to_char(label_content, label_file.start_pos, label.span.lo());
-            let label_char_end = byte_to_char(label_content, label_file.start_pos, label.span.hi())
-                .max(label_char_start);
+            let label_is_ascii = source_cache.ensure_file(&label_id, label_content);
+            let label_char_start = byte_to_char(
+                label_content,
+                label_is_ascii,
+                label_file.start_pos,
+                label.span.lo(),
+            );
+            let label_char_end = byte_to_char(
+                label_content,
+                label_is_ascii,
+                label_file.start_pos,
+                label.span.hi(),
+            )
+            .max(label_char_start);
 
             let (order, priority) = if label.is_primary {
                 (index as i32, 10)
@@ -628,15 +695,7 @@ impl<'a> DiagnosticContext<'a> {
             report = report.with_help(help);
         }
 
-        let file_sources: Vec<(String, &str)> = owned_sources
-            .iter()
-            .filter_map(|(id, sf)| sf.src.as_deref().map(|src| (id.clone(), src.as_str())))
-            .collect();
-
-        if let Err(e) = report
-            .finish()
-            .write(ariadne::sources(file_sources), &mut *writer)
-        {
+        if let Err(e) = report.finish().write(&mut *source_cache, &mut *writer) {
             let _ = writeln!(writer, "Error printing diagnostic: {}", e);
         }
     }

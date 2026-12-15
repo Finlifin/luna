@@ -1281,13 +1281,15 @@ fn elaborate_fn_sig_data(
     ) {
         attrs |= DeclAttrBits::HAS_HIR_BODY;
     }
+    let param_domains_slice = pt.fcu.pool.alloc_term_slice(pt.tid, &param_domains);
+    let capabilities_slice = encode_clauses(&pt.fcu.pool, pt.tid, &capabilities);
     let sig_data = DeclSigData {
         sig: sig_term,
         type_params: encode_param_decls(&pt.fcu.pool, pt.tid, &type_params),
-        normal_params: pt.fcu.pool.alloc_term_slice(pt.tid, &param_domains),
-        param_domains: pt.fcu.pool.alloc_term_slice(pt.tid, &param_domains),
-        capabilities: encode_clauses(&pt.fcu.pool, pt.tid, &capabilities),
-        requirements: encode_clauses(&pt.fcu.pool, pt.tid, &capabilities),
+        normal_params: param_domains_slice,
+        param_domains: param_domains_slice,
+        capabilities: capabilities_slice,
+        requirements: capabilities_slice,
         result_guarantees: if guarantee_words.is_empty() {
             ExtraSlice::EMPTY
         } else {
@@ -5673,6 +5675,9 @@ pub(crate) fn normalize_assoc_field_type(
 
 /// Lookup the `builtin.Tuple` declaration head (if loaded in the current `Fcu`).
 pub(crate) fn lookup_builtin_tuple_decl(fcu: &Fcu, tid: ThreadId) -> Option<DeclId> {
+    if let Some(d) = fcu.protocols.tuple_nf_decl {
+        return Some(d);
+    }
     let builtin_sym = fcu.pool.intern_sym(tid, "builtin");
     let tuple_sym = fcu.pool.intern_sym(tid, "Tuple");
     let (builtin_pkg, root_mod) = fcu.packages.find_by_name(builtin_sym)?;
@@ -5704,7 +5709,11 @@ pub(crate) fn lookup_inherent_for_head(
     method_sym: semantic_pool::SymId,
 ) -> Vec<DeclId> {
     let mut cands = fcu.inherent_index.lookup(head_key, method_sym);
-    if let Some(tuple_decl) = lookup_builtin_tuple_decl(fcu, tid) {
+    if matches!(
+        head_key.kind,
+        fcu::TypeHeadKind::Tuple | fcu::TypeHeadKind::NormalForm
+    ) && let Some(tuple_decl) = lookup_builtin_tuple_decl(fcu, tid)
+    {
         let nf_head = fcu::TypeHeadKey::normal_form(tuple_decl);
         let tup_head = fcu::TypeHeadKey::new(fcu::TypeHeadKind::Tuple, 0);
         let alt_head = if head_key == nf_head {
