@@ -203,6 +203,8 @@ pub struct CollectedVariantView {
 #[derive(Clone, Debug, Default)]
 pub struct MatchViewCollector {
     pub cur_steps: Vec<PaPlaceStep>,
+    /// Pointer layers explicitly read at each place for coverage analysis.
+    pub ref_inputs: rustc_hash::FxHashSet<(PaPlace, TermId)>,
     pub list_views: Vec<CollectedListView>,
     pub case_views: Vec<CollectedCaseView>,
     pub case_key_to_id: rustc_hash::FxHashMap<(PaPlace, CaseViewKey), u32>,
@@ -523,6 +525,34 @@ pub(crate) fn elaborate_alternatives<'a, 'b, 'c>(
         elab.or_pat_bindings = None;
     }
     result
+}
+
+pub(crate) fn ref_pattern_pointee(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee_ty: TypeRef,
+    span: SourceSpan,
+) -> ElabResult<TypeRef> {
+    let pointee = match elab.pool().view(scrutinee_ty.core) {
+        TermData::Pointer(inner) => TypeRef::new(inner, scrutinee_ty.env),
+        _ => {
+            let diag = elab.emit_error(
+                span,
+                Some(2226),
+                "`ref` pattern requires a pointer scrutinee",
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    };
+    if crate::exprs::missing_pointee_copy(exec, elab, pointee.core) {
+        let diag = elab.emit_error(
+            span,
+            Some(2227),
+            "`ref` pattern cannot move out of a pointer to a non-`Copy` type",
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok(pointee)
 }
 
 /// Elaborate a single pattern against `scrutinee_ty`, binding pattern variables in `elab.locals`.
@@ -3085,28 +3115,25 @@ pub fn elaborate_pattern(
             ))
         }
         OwnedPatternKind::Ref(inner_id) => {
-            let pointee = match elab.pool().view(scrutinee_ty.core) {
-                TermData::Pointer(inner) => TypeRef::new(inner, scrutinee_ty.env),
-                _ => {
-                    let diag = elab.emit_error(
-                        pat.span,
-                        Some(2226),
-                        "`ref` pattern requires a pointer scrutinee",
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
-            };
-            if crate::exprs::is_type_provably_non_copy(exec, elab, pointee.core) {
-                let diag = elab.emit_error(
-                    pat.span,
-                    Some(2227),
-                    "`ref` pattern cannot move out of a pointer to a non-`Copy` type",
-                );
-                return Err(ElabError::Failed(diag));
+            let pointee = ref_pattern_pointee(exec, elab, scrutinee_ty, pat.span)?;
+            if let Some(coll) = elab.match_view_collector.as_mut() {
+                let place = coll.cur_place();
+                coll.ref_inputs.insert((place, scrutinee_ty.core));
             }
-            let mut el = elaborate_pattern(exec, elab, file, *inner_id, pointee, mutable)?;
-            el.structural_exact = false;
-            Ok(el)
+            // Observe the pointer once. Only the loaded value reaches the inner pattern.
+            let local = elab.alloc_local(
+                scrutinee_ty,
+                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                crate::locals::NO_HIR_LOCAL,
+                OptSymId::NONE,
+            );
+            let wild = elab.body.pat_wild(span);
+            let observe = elab.body.pat_observe(local, wild, span);
+            let ptr = elab.body.emit_local(local, scrutinee_ty, span);
+            let read = elab.body.emit_read_ptr(ptr, pointee, span);
+            let inner = elaborate_pattern(exec, elab, file, *inner_id, pointee, mutable)?;
+            let pat = elab.body.pat_then(observe, read, inner.pat_id, span);
+            Ok(ElabPattern::approx(pat, inner.pa_pat))
         }
         OwnedPatternKind::Async(_) => {
             let diag = elab.emit_error(pat.span, Some(2228), "async patterns are not supported");
@@ -4252,6 +4279,11 @@ fn term_to_type_desc_inner(
         let cur_place = PaPlace {
             steps: cur_steps.clone(),
         };
+        if let TermData::Pointer(inner) = elab.pool().view(ty)
+            && coll.ref_inputs.contains(&(cur_place.clone(), ty))
+        {
+            return term_to_type_desc_inner(exec, elab, inner, collector, cur_steps, depth + 1);
+        }
         if !coll.tainted_places.contains(&cur_place) {
             if let Some(lv) = coll.list_views.iter().find(|lv| lv.place == cur_place) {
                 cur_steps.push(PaPlaceStep::ListElem(0));

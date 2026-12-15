@@ -697,3 +697,58 @@ pub fn f(bits: BitVec<8>) -> bool {
 "#,
     );
 }
+
+#[test]
+fn issue_0339_ref_patterns_read_each_pointer_layer() {
+    let src = r#"
+fn read(p: *T) -> T where T :- Copy {
+    p match { ref value => value }
+}
+fn nested(pp: **i32) -> i32 {
+    pp match { ref (ref value) => value }
+}
+fn choose(p: *bool) -> i32 {
+    p match { ref true => 1i32, ref false => 2i32 }
+}
+pub fn main() -> i32 {
+    var x: i32 = 10;
+    var p = x.ref;
+    var pair = (9i32, 10i32);
+    var yes = true;
+    var no = false;
+    let ref (a, b) = pair.ref;
+    read(p) + nested(p.ref) + a + b + choose(yes.ref) + choose(no.ref)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("ref_match", src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0339_ref_patterns_require_copy_and_coverage() {
+    assert_check_rejects(
+        "ref_non_pointer",
+        "pub fn bad(x: bool) -> bool { x match { ref v => v } }",
+        &["E2226"],
+    );
+    assert_check_rejects(
+        "ref_non_copy",
+        r#"
+struct Ticket { flag: bool }
+impl Drop for Ticket { fn drop(*self) {} }
+pub fn bad(p: *Ticket) -> Ticket { p match { ref v => v } }
+"#,
+        &["E2227", "Copy"],
+    );
+    assert_check_rejects(
+        "ref_unbounded",
+        "pub fn bad(p: *T) -> T where T { p match { ref v => v } }",
+        &["E2227", "Copy"],
+    );
+    assert_check_rejects(
+        "ref_partial",
+        "pub fn bad(p: *bool) -> i32 { p match { ref true => 1i32 } }",
+        &["E2301"],
+    );
+}

@@ -1922,25 +1922,12 @@ fn elaborate_expr_guarded(
             let mut cur_init_expr = init_expr;
             let mut cur_bind_ty = bind_ty;
             while let OwnedPatternKind::Ref(inner_pat) = file.pat(cur_pat_id).kind {
-                let pointee = match elab.pool().view(cur_bind_ty.core) {
-                    TermData::Pointer(inner) => TypeRef::new(inner, cur_bind_ty.env),
-                    _ => {
-                        let diag = elab.emit_error(
-                            file.pat(cur_pat_id).span,
-                            Some(2226),
-                            "`ref` pattern requires a pointer scrutinee",
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
-                };
-                if is_type_provably_non_copy(exec, elab, pointee.core) {
-                    let diag = elab.emit_error(
-                        file.pat(cur_pat_id).span,
-                        Some(2227),
-                        "`ref` pattern cannot move out of a pointer to a non-`Copy` type",
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
+                let pointee = crate::patterns::ref_pattern_pointee(
+                    exec,
+                    elab,
+                    cur_bind_ty,
+                    file.pat(cur_pat_id).span,
+                )?;
                 cur_init_expr = elab.body.emit_read_ptr(cur_init_expr, pointee, range);
                 cur_bind_ty = pointee;
                 cur_pat_id = inner_pat;
@@ -2022,7 +2009,7 @@ fn elaborate_expr_guarded(
                 }
                 _ => {
                     let el_pat =
-                        elaborate_pattern(exec, elab, file, decl.pat, bind_ty, decl.mutable)?;
+                        elaborate_pattern(exec, elab, file, cur_pat_id, bind_ty, decl.mutable)?;
                     let uninit_before_pat_extras = elab.uninit_locals.clone();
                     let guard_e = match decl.guard {
                         Some(g) => {
@@ -4043,15 +4030,7 @@ fn elaborate_expr_guarded(
             }
             while let TermData::Pointer(pointee) = elab.pool().view(cur_ty.core) {
                 if !matches!(elab.pool().view(pointee), TermData::Pointer(_)) {
-                    let missing_copy = if is_type_provably_non_copy(exec, elab, pointee) {
-                        true
-                    } else if matches!(elab.pool().view(pointee), TermData::Rigid { .. }) {
-                        // Unconstrained generic type parameter `T`: require `T :- Copy` capability.
-                        !rigid_has_copy_capability(exec, elab, pointee)
-                    } else {
-                        false
-                    };
-                    if missing_copy {
+                    if missing_pointee_copy(exec, elab, pointee) {
                         let diag = elab.emit_error(
                             span,
                             Some(2225),
@@ -25814,6 +25793,16 @@ pub(crate) fn is_type_provably_non_copy(
         }
         _ => false,
     }
+}
+
+pub(crate) fn missing_pointee_copy(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    pointee: TermId,
+) -> bool {
+    is_type_provably_non_copy(exec, elab, pointee)
+        || (matches!(elab.pool().view(pointee), TermData::Rigid { .. })
+            && !rigid_has_copy_capability(exec, elab, pointee))
 }
 
 /// Returns `true` if a `Rigid` type parameter `pointee` has a `Copy` trait bound in the
