@@ -982,6 +982,50 @@ pub fn elaborate_expr(
     res
 }
 
+/// Rebuild value projections on an immutable entry binding. Do not
+/// reinterpret a load through a copied pointer as an entry-time load.
+fn entry_value(elab: &mut UnitElab<'_, '_, '_>, value: ExprId) -> Option<ExprId> {
+    use body_ir::ExprView;
+    let ty = elab.body.expr_ty(value);
+    let span = elab.body.expr_span(value);
+    Some(match elab.body.expr_view(value) {
+        ExprView::Local(param) if param.index() < elab.body.header.param_count as usize => {
+            let slot = elab.locals.get(param)?;
+            if slot.ty != ty {
+                return None;
+            }
+            let snapshot = elab.body.entry_snapshot_for(param).unwrap_or_else(|| {
+                let local = elab.alloc_local(
+                    ty,
+                    LocalSlotFlags::SYNTHETIC | LocalSlotFlags::IMMUTABLE,
+                    crate::locals::NO_HIR_LOCAL,
+                    OptSymId::NONE,
+                );
+                elab.body.add_entry_snapshot(param, local);
+                local
+            });
+            elab.body.emit_local(snapshot, ty, span)
+        }
+        ExprView::Field {
+            value,
+            declaration,
+            index,
+        } => {
+            let base = entry_value(elab, value)?;
+            elab.body.emit_field(base, declaration, index, ty, span)
+        }
+        ExprView::AnonField { value, name, index } => {
+            let base = entry_value(elab, value)?;
+            elab.body.emit_anon_field(base, name, index, ty, span)
+        }
+        ExprView::NamedField { value, name } => {
+            let base = entry_value(elab, value)?;
+            elab.body.emit_named_field(base, name, ty, span)
+        }
+        _ => return None,
+    })
+}
+
 fn elaborate_expr_guarded(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -3599,7 +3643,27 @@ fn elaborate_expr_guarded(
             );
             Ok((e, obj_ty))
         }
-        OwnedExprKind::TakeOld(inner) => elaborate_expr(exec, elab, file, *inner, expected),
+        OwnedExprKind::TakeOld(inner) => {
+            if !elab.modal.contains(UnitModalFlags::IN_ENSURES)
+                || elab.modal.contains(UnitModalFlags::IN_QUOTE)
+                || !elab.captures.is_empty()
+            {
+                return Err(ElabError::Failed(elab.emit_error(
+                    span,
+                    Some(2202),
+                    "`'old` is only valid in an `ensures` postcondition",
+                )));
+            }
+            let (value, ty) = elaborate_expr(exec, elab, file, *inner, None)?;
+            let Some(snapshot) = entry_value(elab, value) else {
+                return Err(ElabError::Failed(elab.emit_error(
+                    span,
+                    Some(2202),
+                    "`'old` requires an entry parameter or a value field of one",
+                )));
+            };
+            Ok((snapshot, ty))
+        }
         OwnedExprKind::TakeBitVec(inner) => {
             let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
             fn is_symbolic_bitvec_operand(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {

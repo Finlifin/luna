@@ -3455,6 +3455,7 @@ impl FcuElabExecutor {
                 );
                 elab.body.header.result_local = ret_loc;
             }
+            elab.modal.insert(crate::undo::UnitModalFlags::IN_ENSURES);
             for e in raw_ensures_exprs {
                 if let Ok((ir, _)) = elaborate_expr(self, elab, file, e, None) {
                     post_exprs.push(ir);

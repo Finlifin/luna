@@ -38,6 +38,7 @@ pub struct BodyBuilderCheckpoint {
     pub pat_ops_len: usize,
     pub pat_extra_len: usize,
     pub locals_len: usize,
+    pub entry_snapshots_len: usize,
     pub env_params_len: usize,
     pub runtime_deliveries_len: usize,
     pub return_empty_replacements_len: usize,
@@ -146,6 +147,7 @@ impl BodyIrBuilder {
             pat_ops_len: self.patterns.ops.len(),
             pat_extra_len: self.patterns.extra.len(),
             locals_len: self.locals.len(),
+            entry_snapshots_len: self.contracts.entry_snapshots.len(),
             env_params_len: self.env_params.len(),
             runtime_deliveries_len: self.runtime_deliveries.len(),
             return_empty_replacements_len: self.return_empty_replacements.len(),
@@ -166,6 +168,9 @@ impl BodyIrBuilder {
         self.patterns.truncate(cp.pat_ops_len, cp.pat_extra_len);
         self.pat_spans.truncate(cp.pat_ops_len);
         self.locals.truncate(cp.locals_len);
+        self.contracts
+            .entry_snapshots
+            .truncate(cp.entry_snapshots_len);
         self.env_params.truncate(cp.env_params_len);
         self.runtime_deliveries.truncate(cp.runtime_deliveries_len);
         self.return_empty_replacements
@@ -337,6 +342,14 @@ impl BodyIrBuilder {
             self.extra.push(e.source.end);
         }
         self.contracts.result_reachability = SmallRange::new(start, (entries.len() * 3) as u32);
+    }
+
+    pub fn entry_snapshot_for(&self, param: LocalIdx) -> Option<LocalIdx> {
+        self.contracts
+            .entry_snapshots
+            .iter()
+            .find(|s| s.param == param)
+            .map(|s| s.snapshot)
     }
 
     pub fn add_entry_snapshot(&mut self, param: LocalIdx, snapshot: LocalIdx) {

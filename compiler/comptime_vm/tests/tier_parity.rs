@@ -1682,3 +1682,45 @@ fn issue_0085_separate_comptime_lambdas_do_not_alias_and_reject_active_self_ref(
         }
     }
 }
+
+#[test]
+fn issue_0329_entry_binding_survives_parameter_assignment_in_both_tiers() {
+    let fcu = Fcu::new(1);
+    let exec = BodyMapExec::default();
+    let decl = alloc_fn_decl(&fcu, "overwrite", true);
+    let mut b = BodyIrBuilder::new(
+        body_ir::AnalUnitId(0),
+        decl,
+        FunctionPhase::Comptime,
+        SafetyLevel::Safe,
+        ContractBoundary::Public,
+        SPAN,
+    );
+    let ty = TypeRef::from_closed(TermId::BOOL);
+    let param = b.push_param(ty, OptSymId::NONE, true);
+    let cp = b.checkpoint();
+    let reserve = |builder: &mut BodyIrBuilder| {
+        let local = builder.push_local(LocalMeta::new(ty, OptSymId::NONE, LocalFlags::empty(), 0));
+        builder.add_entry_snapshot(param, local);
+        local
+    };
+    reserve(&mut b);
+    b.rollback(cp);
+    assert_eq!(b.entry_snapshot_for(param), None);
+    let old = reserve(&mut b);
+    let prior = b.emit_local(old, ty, SPAN);
+    let current = b.emit_local(param, ty, SPAN);
+    let was_false = b.emit_not(prior, ty, SPAN);
+    b.set_postconditions(&[was_false, current]);
+    let yes = b.emit_lit_bool(true, ty, SPAN);
+    let set = b.emit_assign(param, &[], yes, TypeRef::from_closed(TermId::VOID), SPAN);
+    let root = b.emit_block(&[set], current, ty, SPAN);
+    let body = Arc::new(b.finish(root));
+    assert_tier_parity(
+        &fcu,
+        &exec,
+        &body,
+        &[VmVal::term(TermId::VAL_FALSE)],
+        TermId::VAL_TRUE,
+    );
+}

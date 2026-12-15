@@ -593,6 +593,9 @@ pub fn elaborate_open_instance(
         elab.emit_void_unit(item.span)
     };
 
+    if let Some(diag) = elab.had_body_error {
+        return Err(ElabError::Failed(diag));
+    }
     let _ = elab.drive_comptime_continuations(exec);
     elab.validate_and_emit_freeze_boundary()?;
     elab.flush_warnings();

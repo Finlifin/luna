@@ -3797,6 +3797,31 @@ pub fn verify_flow_and_certify_summary(
     checker.self_dec_param_measures = self_dec_param_measures;
     checker.self_dec_entry_measures = self_dec_entry_measures;
 
+    // Freeze entry facts once, before any path can mutate a parameter.
+    for entry in body.contracts.entry_snapshots {
+        env.bind_snapshot(entry.snapshot, entry.param);
+    }
+    let inherited = resolve_impl_trait_member(checker.pt.fcu, body.header.decl).map(|member| {
+        let contract = checker.provider.resolve_contract(checker.pt, member);
+        let has_post = contract.is_some_and(|c| !c.postconditions.is_empty());
+        let trait_body = if has_post || checker.pt.fcu.decls.bodies.get(member.0).is_live() {
+            checker
+                .provider
+                .body_for(checker.pt, VerifyKey::Decl(member))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(tm) = &trait_body {
+            for s in &tm.contracts.entry_snapshots {
+                if s.param.index() < param_count {
+                    env.bind_snapshot(LocalIdx(PARAM_SNAP_BASE + s.param.0), s.param);
+                }
+            }
+        }
+        (member, contract, has_post, trait_body)
+    });
     let entry_env_for_dec = env.clone();
 
     if body.root.is_some() {
@@ -3832,6 +3857,11 @@ pub fn verify_flow_and_certify_summary(
                 body.header.result_local.is_some() && loc == body.header.result_local;
             let is_ensures_ret = loc.index() >= param_count
                 && loc.index() < body.locals.len()
+                && !body
+                    .contracts
+                    .entry_snapshots
+                    .iter()
+                    .any(|s| s.snapshot == loc)
                 && !body_defined_locals.contains(&loc)
                 && !body.locals[loc.index()].flags.contains(LocalFlags::MUTABLE);
             if is_header_ret || is_ensures_ret {
@@ -3893,12 +3923,9 @@ pub fn verify_flow_and_certify_summary(
     // return path of this `impl` body so omitting or weakening `ensures` on the `impl` can NEVER
     // allow a body violating the trait contract (`E7504`).
     if body.root.is_some()
-        && let Some(trait_member) = resolve_impl_trait_member(checker.pt.fcu, body.header.decl)
+        && let Some((trait_member, tm_contract, has_tm_post, trait_body)) = inherited
     {
-        let tm_contract = checker.provider.resolve_contract(checker.pt, trait_member);
-        let has_tm_post = tm_contract.is_some_and(|c| !c.postconditions.is_empty());
-        let has_live_tm_body = checker.pt.fcu.decls.bodies.get(trait_member.0).is_live();
-        if has_tm_post || has_live_tm_body {
+        if has_tm_post || trait_body.is_some() {
             let tm_safety = tm_contract
                 .map(|c| c.safety_level)
                 .or_else(|| {
@@ -3910,11 +3937,8 @@ pub fn verify_flow_and_certify_summary(
                 .unwrap_or(SafetyLevel::Safe);
             let effective_verified =
                 safety_level == SafetyLevel::Verified || tm_safety == SafetyLevel::Verified;
-            match checker
-                .provider
-                .body_for(checker.pt, VerifyKey::Decl(trait_member))
-            {
-                Ok(Some(tm_body_arc)) => {
+            match trait_body {
+                Some(tm_body_arc) => {
                     let tm_body = (*tm_body_arc).as_ref();
                     let tm_posts: Vec<ExprId> = tm_body
                         .contracts
@@ -3937,6 +3961,16 @@ pub fn verify_flow_and_certify_summary(
                             );
                         }
                         let shared_params = tm_param_count.min(param_count);
+                        let bind_trait_entries = |env: &mut ArithEnv| {
+                            for s in tm_body.contracts.entry_snapshots {
+                                if s.param.index() < shared_params {
+                                    env.bind_snapshot(
+                                        LocalIdx(CALLEE_PARAM_BASE + s.snapshot.0),
+                                        LocalIdx(PARAM_SNAP_BASE + s.param.0),
+                                    );
+                                }
+                            }
+                        };
                         for tm_post in tm_posts {
                             let mut post_locals = FxHashSet::default();
                             collect_referenced_locals(tm_body, tm_post, &mut post_locals);
@@ -3946,6 +3980,11 @@ pub fn verify_flow_and_certify_summary(
                                     && loc == tm_body.header.result_local;
                                 let is_ensures_ret = loc.index() >= tm_param_count
                                     && loc.index() < tm_body.locals.len()
+                                    && !tm_body
+                                        .contracts
+                                        .entry_snapshots
+                                        .iter()
+                                        .any(|s| s.snapshot == loc)
                                     && !tm_defined.contains(&loc)
                                     && !tm_body.locals[loc.index()]
                                         .flags
@@ -3959,6 +3998,7 @@ pub fn verify_flow_and_certify_summary(
                             let mut all_true = true;
                             if checker.return_paths.is_empty() {
                                 let mut path_env = env.clone();
+                                bind_trait_entries(&mut path_env);
                                 for i in 0..shared_params {
                                     let synth = LocalIdx(CALLEE_PARAM_BASE + i as u32);
                                     if let Some(dom) = primitive_int_domain(
@@ -3986,6 +4026,7 @@ pub fn verify_flow_and_certify_summary(
                             } else {
                                 for (ret_env, ret_val) in &checker.return_paths {
                                     let mut path_env = ret_env.clone();
+                                    bind_trait_entries(&mut path_env);
                                     for i in 0..shared_params {
                                         let synth = LocalIdx(CALLEE_PARAM_BASE + i as u32);
                                         if let Some(dom) = primitive_int_domain(
@@ -4043,7 +4084,7 @@ pub fn verify_flow_and_certify_summary(
                         }
                     }
                 }
-                Ok(None) | Err(_) => {
+                None => {
                     if has_tm_post {
                         checker.clears_no_trap = true;
                         if effective_verified && body.contracts.postconditions.is_empty() {

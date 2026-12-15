@@ -1532,8 +1532,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         if !matches!(
             body.header.phase(),
             Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
-        ) || body.contracts.preconditions.is_empty()
-        {
+        ) {
+            return Ok(());
+        }
+        // Read through the caller's value reference once per invocation.
+        // Arena reads mark aggregates shared so later writes detach them.
+        for entry in &body.contracts.entry_snapshots {
+            self.budget.charge(1)?;
+            let value = self.read_local_val(entry.param)?;
+            self.init_local(body, entry.snapshot, value)?;
+        }
+        if body.contracts.preconditions.is_empty() {
             return Ok(());
         }
         let pre_ids: SmallVec<[ExprId; 4]> = body
@@ -1579,6 +1588,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 collect_uninit_postcond_locals(body, post_e, param_count, &mut fallback_locals);
             }
             for loc in fallback_locals {
+                if body
+                    .contracts
+                    .entry_snapshots
+                    .iter()
+                    .any(|s| s.snapshot == loc)
+                {
+                    continue;
+                }
                 let is_uninit = self.frames.last().is_some_and(|f| {
                     matches!(
                         f.locals.get(loc.index()),

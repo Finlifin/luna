@@ -1410,3 +1410,119 @@ fn main() -> i32 {
     );
     assert_has_error_code(&check_source("buffer_slot", &buffered), 7302, "buffer_slot");
 }
+
+#[test]
+fn issue_0329_old_is_scoped_to_entry_data_in_postconditions() {
+    let src = r#"
+verified fn body_assertion() -> i32 {
+    var x: i32 = 0;
+    x = 9;
+    asserts(x == x'old);
+    x
+}
+pub fn ordinary(x: i32) -> i32 { x'old }
+pub fn before(x: i32) -> i32
+where requires x == x'old
+{
+    x
+}
+pub fn bad_result(x: i32) -> result: i32
+where ensures result == result'old
+{
+    x
+}
+"#;
+    let report = check_source("old_scope", src);
+    let diagnostics = report.diagnostics.join("\n");
+    assert_eq!(report.error_count, 4, "{diagnostics}");
+    assert_eq!(
+        diagnostics
+            .lines()
+            .filter(|l| l.contains("Error:") && l.contains("'old"))
+            .count(),
+        4,
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn issue_0329_entry_values_are_distinct_from_exit_and_result() {
+    let src = r#"
+struct Flag { value: bool }
+impl Flag {
+    comptime fn flip(self) -> bool
+    where ensures self.value != self'old.value and self.value != self.value'old
+    {
+        self.value = not self.value;
+        self.value
+    }
+}
+
+verified fn same(x: i32) -> result: i32
+where ensures result == x'old
+{
+    x
+}
+
+^attrs.compilation.inline_never
+fn select(x: i32, early: bool) -> result: i32
+where ensures result >= x'old
+{
+    if early { return x; }
+    42i32
+}
+
+fn main() -> i32 {
+    const flipped = comptime {
+        var f = Flag { value: false };
+        f.flip()
+    };
+    return 1i32 while not flipped;
+    return 2i32 while select(8i32, true) != 8i32;
+    select(same(9i32), false)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("old_entry", src, opt);
+        assert_eq!(out.status.code(), Some(42), "{opt:?}: {out:?}");
+    }
+}
+
+#[test]
+fn issue_0329_snapshot_is_not_a_result_binding() {
+    let src = r#"
+verified fn wrong(x: i32) -> answer: i32
+where ensures answer == x'old
+{
+    42i32
+}
+trait Keep {
+    verified fn keep(*self, x: i32) -> answer: i32
+    where ensures answer == x'old;
+}
+struct Bad {}
+impl Keep for Bad {
+    verified fn keep(*self, x: i32) -> i32 { 42i32 }
+}
+"#;
+    let report = check_source("old_result", src);
+    let diagnostics = report.diagnostics.join("\n");
+    assert_eq!(diagnostics.matches("[E7504]").count(), 2, "{diagnostics}");
+}
+
+#[test]
+fn issue_0329_runtime_guard_reads_entry_value_without_named_return() {
+    let source = r#"
+^attrs.compilation.inline_never
+fn check_input(x: i32) -> i32
+where ensures x'old > 0i32
+{
+    42i32
+}
+fn main() -> i32 { check_input(0i32) }
+"#;
+    let ir = emit_llvm_ir("old_guard", source, OptimizationLevel::O0);
+    assert!(ir.contains("call void @llvm.trap("), "{ir}");
+    let output = build_and_run("old_guard", source, OptimizationLevel::O0);
+    assert!(output.status.code().is_none(), "{output:?}");
+}

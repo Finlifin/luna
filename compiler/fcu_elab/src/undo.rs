@@ -43,6 +43,7 @@ bitflags! {
         const IN_QUOTE           = 1 << 5;
         const NUMERIC_DEFAULTS   = 1 << 6;
         const ALLOW_OPEN_DEFER   = 1 << 7;
+        const IN_ENSURES         = 1 << 8;
     }
 }
 
