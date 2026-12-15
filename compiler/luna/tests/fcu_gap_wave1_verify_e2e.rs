@@ -543,11 +543,23 @@ pub fn main() -> i32 { 0i32 }
     let rep = check_source("snd_05_05_bad_div", bad_div);
     assert_has_error_code(&rep, 7503, "verified fn unproven div-by-zero");
 
-    // 5. Statically proven `verified fn` compiles and runs cleanly!
+    // 5. Nonzero alone still permits signed MIN / -1 (issue 0058).
+    let nonzero_only = r#"
+verified fn nonzero_div(a: i32, b: i32) -> i32
+where requires b != 0i32
+{
+    a / b
+}
+pub fn main() -> i32 { nonzero_div(42i32, 2i32) }
+"#;
+    let rep = check_source("snd_05_05_nonzero_only", nonzero_only);
+    assert_has_error_code(&rep, 7503, "nonzero divisor can still overflow");
+
+    // 6. Discharge both the division-by-zero and signed overflow obligations.
     let good_verified = r#"
 verified fn safe_div(a: i32, b: i32) -> i32
 where
-    requires b != 0i32,
+    requires b != 0i32 and b != -1i32,
     ensures true,
 {
     asserts 1i32 + 1i32 == 2i32;
