@@ -5452,3 +5452,40 @@ fn main() -> i32 { 0i32 }
         &["E2267"],
     );
 }
+
+#[test]
+fn runtime_env_mixes_carried_and_local_inputs() {
+    build_and_run_ok(
+        "mixed_quote_inputs",
+        r#"
+struct Pair where quote left: lift *u32, quote right: lift *u32 {
+    tag: u32,
+}
+
+impl Pair<left, right>
+where quote left: lift *u32, quote right: lift *u32
+{
+    fn score(*self) -> u32 = left.* * 10u32 + right.*;
+}
+
+fn check() -> i32
+where quote first: lift *u32, quote second: lift *u32
+{
+    let local = 3u32;
+    let a: Pair<second, local.ref> = Pair<second, local.ref> { tag: 1u32 }
+    let b = Pair<local.ref, first> { tag: 2u32 }
+    let c = Pair<first, local.ref> { tag: 3u32 }
+    return 1i32 while a.score() != 23u32;
+    return 2i32 while b.score() != 31u32;
+    return 3i32 while c.score() != 13u32;
+    0i32
+}
+
+fn main() -> i32 {
+    let x = 1u32;
+    let y = 2u32;
+    check<x.ref, y.ref>()
+}
+"#,
+    );
+}

@@ -49,6 +49,7 @@ pub fn elaborate_nominal_header(
         params: Vec::new(),
         self_ty: Some(self_term),
         known_type_heads: SmallVec::new(),
+        runtime_inputs: Vec::new(),
     };
     // If this nominal is nested inside a generic parent nominal or comptime function
     // (e.g. `struct Holder where T { newtype Wrapped = T; }` or

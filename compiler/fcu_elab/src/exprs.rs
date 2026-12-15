@@ -19226,9 +19226,9 @@ fn runtime_env_for_type_inputs(
     file: &OwnedFileHir,
     inputs: &[OwnedExprId],
     expected: Option<TypeRef>,
+    mut scope: Option<&mut TypeEvalScope>,
 ) -> fcu::RuntimeEnvId {
-    let explicit = local_runtime_atoms(elab, file, inputs);
-    let physical: SmallVec<[RuntimeAtom; 4]> = elab
+    let mut physical: SmallVec<[RuntimeAtom; 4]> = elab
         .locals
         .slots
         .iter()
@@ -19242,22 +19242,56 @@ fn runtime_env_for_type_inputs(
             )
         })
         .collect();
-    if !explicit.is_empty() {
-        if explicit.iter().all(|atom| physical.contains(atom)) {
-            return elab.intern_runtime_env(&physical);
+    // Allocate ordinary inputs after the complete carried substitution.
+    // Bind each occurrence before nominal argument alignment, so a fresh
+    // local cannot acquire a hole already used by a specialized clause.
+    let mut explicit = false;
+    for &id in inputs {
+        let Some(atom) = local_runtime_atom(elab, file, id) else {
+            continue;
+        };
+        explicit = true;
+        let index = physical.iter().position(|&a| a == atom).unwrap_or_else(|| {
+            physical.push(atom);
+            physical.len() - 1
+        });
+        if let Some(scope) = scope.as_deref_mut() {
+            let term = elab.pool().intern_term(
+                elab.tid(),
+                &TermKey::Hole {
+                    index: index as u16,
+                    sort: Sort::Runtime,
+                },
+            );
+            scope.runtime_inputs.push((file.file_id, id, term));
         }
-        return elab.intern_runtime_env(&explicit);
     }
-    if let Some(exp) = expected
+    if !explicit
+        && let Some(exp) = expected
         && !exp.env.is_empty()
     {
         return exp.env;
     }
-    if physical.is_empty() {
-        fcu::RuntimeEnvId::EMPTY
+    elab.intern_runtime_env(&physical)
+}
+
+fn eval_scoped_type_inputs(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    scope: &TypeEvalScope,
+) -> ElabResult<TypeRef> {
+    let mut inputs = SmallVec::<[OwnedExprId; 4]>::new();
+    collect_type_expr_runtime_args(exec, elab, file, expr, &mut inputs, 0);
+    let mut bound = (!inputs.is_empty()).then(|| scope.clone());
+    let env = runtime_env_for_type_inputs(elab, file, &inputs, None, bound.as_mut());
+    let core = eval_type_expr(exec, elab.pt, file, expr, bound.as_ref().unwrap_or(scope))?;
+    Ok(if term_contains_hole(elab.pool(), core, 0) {
+        TypeRef::new(core, env)
     } else {
-        elab.intern_runtime_env(&physical)
-    }
+        TypeRef::from_closed(core)
+    })
 }
 
 fn extract_type_expr_runtime_env(
@@ -19273,7 +19307,7 @@ fn extract_type_expr_runtime_env(
     }
     let mut ce_hir = SmallVec::<[OwnedExprId; 4]>::new();
     collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir, 0);
-    let env = runtime_env_for_type_inputs(elab, file, &ce_hir, expected);
+    let env = runtime_env_for_type_inputs(elab, file, &ce_hir, expected, None);
     if !env.is_empty() {
         return env;
     }
@@ -29041,22 +29075,15 @@ fn eval_type_expr_to_type_ref(
         );
         return Err(ElabError::Failed(diag));
     }
-    let core = eval_type_expr(exec, elab.pt, file, ty_expr, scope)?;
+    let ty = eval_scoped_type_inputs(exec, elab, file, ty_expr, scope)?;
     crate::sigs::validate_is_type_term(
         elab.pt,
         file.file_id,
         file.expr(ty_expr).span,
         elab.unit,
-        core,
+        ty.core,
     )?;
-    let env = if term_contains_hole(elab.pool(), core, 0) {
-        let mut ce_hir = SmallVec::<[OwnedExprId; 4]>::new();
-        collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir, 0);
-        runtime_env_for_type_inputs(elab, file, &ce_hir, None)
-    } else {
-        fcu::RuntimeEnvId::EMPTY
-    };
-    Ok(TypeRef::new(core, env))
+    Ok(ty)
 }
 
 /// Merge a sequence of element/capture [`TypeRef`]s into a single deduplicated
@@ -29943,25 +29970,30 @@ fn extract_runtime_identity_of_expr(
     ty
 }
 
+fn local_runtime_atom(
+    elab: &UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    arg: OwnedExprId,
+) -> Option<RuntimeAtom> {
+    let target = match file.expr(arg).kind {
+        OwnedExprKind::Ref(inner) => inner,
+        _ => arg,
+    };
+    let loc = lookup_local_from_expr(elab, file, target)?;
+    Some(
+        elab.locals
+            .extra(loc)
+            .and_then(|ex| ex.runtime_atom)
+            .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0)),
+    )
+}
 fn local_runtime_atoms(
     elab: &UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     args: &[OwnedExprId],
 ) -> SmallVec<[RuntimeAtom; 4]> {
     args.iter()
-        .filter_map(|&arg| {
-            let target = match file.expr(arg).kind {
-                OwnedExprKind::Ref(inner) => inner,
-                _ => arg,
-            };
-            let loc = lookup_local_from_expr(elab, file, target)?;
-            Some(
-                elab.locals
-                    .extra(loc)
-                    .and_then(|ex| ex.runtime_atom)
-                    .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0)),
-            )
-        })
+        .filter_map(|&arg| local_runtime_atom(elab, file, arg))
         .collect()
 }
 
@@ -31015,8 +31047,9 @@ fn try_eval_type_receiver(
         return Ok(None);
     }
     let scope = current_type_scope(elab);
-    let ty = eval_type_expr(exec, elab.pt, file, expr_id, &scope)?;
-    Ok(Some(ty))
+    Ok(Some(
+        eval_scoped_type_inputs(exec, elab, file, expr_id, &scope)?.core,
+    ))
 }
 
 /// Returns `true` if `expr` is a direct or nested field/element projection rooted inside a

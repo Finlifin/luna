@@ -36,6 +36,9 @@ use crate::ingest::builtin_name_to_primitive;
 /// Local lexical type environment used while elaborating signatures, headers, and type expressions.
 #[derive(Clone, Debug, Default)]
 pub struct TypeEvalScope {
+    /// Runtime argument occurrences bound before evaluating the enclosing
+    /// type. File-local IDs must never escape this evaluation.
+    pub runtime_inputs: Vec<(fcu::FileId, OwnedExprId, TermId)>,
     /// `(name, optional def_id, term_id, domain_ty, sort)`
     pub params: Vec<(String, Option<(u32, u32)>, TermId, TermId, Sort)>,
     /// Optional `Self` type in scope inside `trait` / `impl` / nominal blocks.
@@ -98,6 +101,7 @@ impl TypeEvalScope {
             params,
             self_ty,
             known_type_heads,
+            runtime_inputs: self.runtime_inputs.clone(),
         }
     }
 }
@@ -1834,6 +1838,13 @@ pub fn eval_type_expr(
 ) -> ElabResult<TermId> {
     if expr_id.is_none() {
         return Ok(TermId::VOID);
+    }
+    if let Some(&(_, _, term)) = scope
+        .runtime_inputs
+        .iter()
+        .find(|&&(fid, id, _)| fid == file.file_id && id == expr_id)
+    {
+        return Ok(term);
     }
     let expr = file.expr(expr_id);
     let pool = &pt.fcu.pool;
@@ -6275,6 +6286,7 @@ pub fn elaborate_trait_header(
         params: Vec::new(),
         self_ty: Some(self_param),
         known_type_heads: SmallVec::new(),
+        runtime_inputs: Vec::new(),
     };
     let (tparams, mut super_caps) = elaborate_clauses(
         exec,
