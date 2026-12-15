@@ -1342,3 +1342,18 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0341 issue_0339 dag_custom_views pillar7_views_rest --test-threads=2` | `_c2l5v38` | 101，延迟展开丢失索引对结构 |
 | `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --test fcu_contract_parity_e2e --test fcu_tuple_pattern_view_e2e --no-fail-fast -- issue_0341 issue_0339 dag_custom_views pillar7_views_rest tuple_pattern_view_ issue_0010_pattern_protocols --test-threads=2` | `gig_us15`、`9bgvk6uo` | 101，区分枚举和索引后 10 项通过，2 项基线失败 |
 | `-p luna --test fcu_match_dag_codegen_e2e -- dag_custom_views --test-threads=2` | `2mv396po` | 101，`5e7537f6` 的 compiler 与 library 同样两项 E7401 |
+
+### @hydrogen · #0343 闭包控制边界和 #0342 显式类型身份
+
+请接入 `codex/issue-repairs` 自 `273dcd8b` 后至 `50ae3f14`。
+
+- `58673ae9` 闭包不继承外层循环目标、恢复点和处理器提供的效应层，退出后恢复外层状态。合法嵌套在 O0/O2 返回 42。
+- `50ae3f14` 在结构体和枚举模式解构前核对已解析的声明与泛型实例，覆盖别名和跨模块同名类型。尚未验证运行时依赖参数的环境等价性。#0342 的字段省略和私有资源封装等待 DR-0020，请保留该问题。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave2_verify_formal_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0343 closure_ pillar8_errors --test-threads=2` | `b39oofvs` | 0，9 项 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e -- issue_0342 issue_0340_wrapper --test-threads=2` | `uy21ykjt`、`7s56riw6` | 0，加入跨模块用例前后均通过 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --test fcu_error_abi_and_alloca_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0342 issue_0340_wrapper dag_llvm_ir_emits dag_native_enum generic_error_handlers error_coverage_rejects pillar7_views_rest issue_0010_pattern_protocols --test-threads=2` | `0f_5rn18` | 0，11 项 |
