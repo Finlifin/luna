@@ -11,10 +11,13 @@
 //! 4. `complex_flurry_native`: Real `tmp/json_bench/complex/flurry/` built via `build_path_fcu`
 //!    and executed natively, verifying valid benchmark output & exit 0.
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
+use scratch::TempDir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, test_path_fcu};
 
@@ -31,17 +34,8 @@ fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
 }
 
-fn fresh_temp_dir(tag: &str) -> PathBuf {
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "luna_fcu_build_test_e2e_{tag}_{}_{}",
-        std::process::id(),
-        n
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp test dir");
-    dir
+fn fresh_temp_dir(tag: &str) -> TempDir {
+    TempDir::new(tag)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
@@ -125,8 +119,6 @@ pub fn main() -> i32 {
         out.status
     );
     assert_eq!(stdout, "msg=hello flurry fcu, sum=42, len=3\n");
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -173,8 +165,6 @@ fn soa_kit_tests_native() {
         "all 10/10 soa_kit tests must pass natively"
     );
     assert_eq!(report.failed_tests, 0);
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -271,8 +261,6 @@ fn json_kit_tests_native() {
         warm.shared_lib_reused,
         "warm re-run after editing only a test must reuse cached library .so"
     );
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -322,8 +310,6 @@ fn complex_flurry_native() {
         stdout.contains("COMPLEX|flurry_json_kit|"),
         "expected COMPLEX|flurry_json_kit| benchmark rows in stdout, got:\n{stdout}"
     );
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -462,8 +448,6 @@ test wrapping_comptime_and_runtime {
         check_ctint.has_errors(),
         "wrapping op on unbounded comptime_int must be rejected"
     );
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -606,8 +590,6 @@ pub fn main() -> i32 {
         bad_check.is_err() || bad_check.as_ref().is_ok_and(|r| r.has_errors()),
         "expected undeclared file module `mylib.secret` to be rejected across packages"
     );
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -671,7 +653,6 @@ fn distinct() -> u30 = 2u34;
     for expected in ["1073741824", "-65", "expected `u30`, found `u34`"] {
         assert!(messages.contains(expected), "{messages}");
     }
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -749,5 +730,4 @@ test generic_nonnull_niche_and_param_trait_impls {
     let report =
         test_path_fcu(&source, &sysroot, &cache, &out, FcuBuildOptions::default()).unwrap();
     assert_eq!((report.passed_tests, report.failed_tests), (1, 0));
-    let _ = fs::remove_dir_all(&work);
 }

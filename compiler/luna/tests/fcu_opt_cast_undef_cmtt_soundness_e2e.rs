@@ -14,11 +14,10 @@
 
 mod common;
 
-use common::shared_cache_dir;
+use common::{TempDir, shared_cache_dir};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
 use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
@@ -36,18 +35,8 @@ fn sysroot_dir() -> PathBuf {
     repo_root().join("library")
 }
 
-fn temp_case_dir(name: &str) -> PathBuf {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "luna_fcu_r4_case_{}_{}_{}",
-        std::process::id(),
-        n,
-        name
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create case dir");
-    dir
+fn temp_case_dir(name: &str) -> TempDir {
+    TempDir::new(name)
 }
 
 fn check_source(name: &str, src: &str) -> (usize, String) {

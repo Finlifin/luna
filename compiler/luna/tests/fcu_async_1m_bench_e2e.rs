@@ -10,10 +10,13 @@
 //! - Verifies `/proc/self/maps` VMA count < 256, 0 leaked tasks/scopes/timers/stack slots,
 //!   and prints real timing + VmHWM peak RSS metrics.
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
+use scratch::TempDir;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::{LtoMode, OptimizationLevel};
 use luna::fcu_driver::{FcuBuildOptions, build_path_fcu};
@@ -27,15 +30,9 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn fresh_bench_dir(tag: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "luna-async-1m-bench-{tag}-{}-{id}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("src")).unwrap();
+fn fresh_bench_dir(tag: &str) -> TempDir {
+    let dir = TempDir::new(tag);
+    fs::create_dir(dir.join("src")).unwrap();
     dir
 }
 
@@ -343,7 +340,6 @@ pub fn main() -> i32 {
     if !stderr.is_empty() {
         println!("bench_1m stderr:\n{stderr}");
     }
-    let _ = fs::remove_dir_all(&dir);
     assert_eq!(
         out.status.code(),
         Some(0),

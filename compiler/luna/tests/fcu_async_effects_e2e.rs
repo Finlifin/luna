@@ -5,9 +5,12 @@
 //! - Double `.await` on affine `AsyncHandle<T>` (`E7401`)
 //! - Handling `async effect` without `.use(runtime)` (unhandled `AsyncRuntimeOps`)
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
+use scratch::TempDir;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use luna::fcu_driver::check_path_fcu;
 
@@ -20,16 +23,8 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn fresh_temp_dir(label: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "luna-fcu-async-{label}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn fresh_temp_dir(label: &str) -> TempDir {
+    TempDir::new(label)
 }
 
 fn check_single_file_err(label: &str, src: &str) -> String {
@@ -39,7 +34,6 @@ fn check_single_file_err(label: &str, src: &str) -> String {
     let cache_dir = dir.join("cache");
     let sysroot = repo_root().join("library");
     let report = check_path_fcu(&file, &sysroot, &cache_dir, 1).unwrap();
-    let _ = fs::remove_dir_all(&dir);
     assert!(
         report.error_count > 0,
         "expected check failure for `{label}`, but it succeeded with 0 errors"

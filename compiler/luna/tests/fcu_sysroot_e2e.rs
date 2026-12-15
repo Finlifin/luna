@@ -9,13 +9,14 @@
 //!    run mounting all upstream `.flimg`s, `BodyIrBudget::in_flight_bytes() == 0`, and `threads=1`
 //!    vs `threads=8` deterministic summary parity!
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
+use scratch::TempDir;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use luna::fcu_driver::{FcuCheckReport, check_path_fcu};
-
-static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn repo_root() -> PathBuf {
     // CARGO_MANIFEST_DIR = /home/fin/luna/compiler/luna
@@ -27,16 +28,8 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn make_temp_dir(label: &str) -> PathBuf {
-    let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "luna_fcu_sysroot_e2e_{label}_{}_{}",
-        std::process::id(),
-        seq
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+fn make_temp_dir(label: &str) -> TempDir {
+    TempDir::new(label)
 }
 
 fn print_report(tag: &str, r: &FcuCheckReport) {
@@ -196,8 +189,6 @@ pub fn main() -> i32 {
         report.in_flight_body_bytes, 0,
         "BodyIrBudget::in_flight_bytes() must be 0 after check"
     );
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -226,8 +217,6 @@ fn test_2_real_json_kit() {
         report.in_flight_body_bytes, 0,
         "BodyIrBudget::in_flight_bytes() must be 0 after check"
     );
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -362,6 +351,25 @@ fn test_3_real_complex_json_bench_cold_warm_and_determinism() {
         warm_1t.primary_summaries_published, warm_8t.primary_summaries_published,
         "threads=1 vs threads=8 must produce identical primary summary count"
     );
+}
 
-    let _ = fs::remove_dir_all(&work);
+#[test]
+fn isolated_test_directories_clean_up_on_unwind() {
+    let sibling = make_temp_dir("same_label");
+    let sentinel = sibling.join("keep.flimg");
+    fs::write(&sentinel, b"other case").unwrap();
+    let mut path = PathBuf::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let work = make_temp_dir("same_label");
+        path = work.to_path_buf();
+        fs::create_dir(work.join("cache")).unwrap();
+        fs::write(work.join("cache/test.flimg"), b"scratch").unwrap();
+        panic!("simulated failed assertion");
+    }));
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"simulated failed assertion")
+    );
+    assert!(!path.exists());
+    assert_eq!(fs::read(sentinel).unwrap(), b"other case");
 }

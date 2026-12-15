@@ -1,10 +1,13 @@
 //! End-to-end soundness regression tests for Issue 0020 (error-payload reachability & escape)
 //! and Issue 0021 (closure callee-deps validation & compound closure escape).
 
+mod common;
+
+use common::TempDir;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use fcu_iir::OptimizationLevel;
 use luna::fcu_driver::{FcuBuildOptions, build_path_fcu, check_path_fcu};
@@ -18,30 +21,22 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn fresh_temp_dir(label: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "luna-fcu-reach-sound-{label}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn fresh_temp_dir(label: &str) -> TempDir {
+    TempDir::new(label)
 }
 
 fn check_case(dir: &PathBuf, name: &str, src: &str) -> (usize, String) {
     let sysroot = repo_root().join("library");
-    let cache_dir = dir.join("cache");
+    let cache_dir = common::shared_cache_dir();
     let path = dir.join(format!("{name}.fl"));
     fs::write(&path, src).unwrap();
-    let rep = check_path_fcu(&path, &sysroot, &cache_dir, 2).unwrap();
+    let rep = check_path_fcu(&path, &sysroot, cache_dir, 2).unwrap();
     (rep.error_count, rep.diagnostics.join("\n"))
 }
 
 fn build_and_run_case(dir: &PathBuf, name: &str, src: &str, opt_level: OptimizationLevel) -> i32 {
     let sysroot = repo_root().join("library");
-    let cache_dir = dir.join("cache");
+    let cache_dir = common::shared_cache_dir();
     let path = dir.join(format!("{name}.fl"));
     let bin = dir.join(format!("{name}_{opt_level:?}_bin"));
     fs::write(&path, src).unwrap();
@@ -50,7 +45,7 @@ fn build_and_run_case(dir: &PathBuf, name: &str, src: &str, opt_level: Optimizat
         opt_level,
         ..Default::default()
     };
-    build_path_fcu(&path, &sysroot, &cache_dir, &bin, opts)
+    build_path_fcu(&path, &sysroot, cache_dir, &bin, opts)
         .unwrap_or_else(|e| panic!("expected `{name}` ({opt_level:?}) to build cleanly, got: {e}"));
     let out = Command::new(&bin).output().unwrap();
     out.status.code().unwrap_or(-1)
@@ -267,8 +262,6 @@ fn main() -> i32 {
             "positive Issue 0020 program must exit 0 at {opt:?}"
         );
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -567,6 +560,4 @@ fn main() -> i32 {
         n, 0,
         "builtin.once_with owning closure combinator must verify cleanly:\n{out}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }

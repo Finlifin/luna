@@ -1,10 +1,13 @@
 //! End-to-end diagnostic quality tests for the pure-FCU pipeline (`ariadne` source rendering,
 //! human-readable Flurry `TypePrinter`, multi-error recovery, and PTC/call-argument provenance).
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
+use scratch::TempDir;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use luna::fcu_driver::check_path_fcu;
 
@@ -17,16 +20,8 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn fresh_temp_dir(label: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "luna-fcu-diag-{label}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn fresh_temp_dir(label: &str) -> TempDir {
+    TempDir::new(label)
 }
 
 fn assert_no_internal_debug_leaks(rendered: &str) {
@@ -126,8 +121,6 @@ fn broken_branch_type_assumption(value: T) -> u32 where T {
         stderr.contains("only holds inside the `then` branch"),
         "{stderr}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -175,8 +168,6 @@ fn multi_err(b: Bar, n: u64) -> u32 {
         combined.contains("parameter `s` of `takes_str` expects `str`"),
         "{combined}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -217,8 +208,6 @@ fn main() {
         "expected warm check to mount cached std.flimg, got {:?}",
         warm.mounted_flimg_packages
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -300,8 +289,6 @@ fn bad_ct_block() -> u32 {
             assert!(txt.contains("inline if expr is do"), "{txt}");
         }
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -356,8 +343,6 @@ pub fn main() -> i32 {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -425,8 +410,6 @@ pub fn main() -> i32 {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -554,8 +537,6 @@ pub fn leaks_ok_view(b: *Buf) -> !MyErr ?*u8 {
     );
     let bad_txt = bad_rep.diagnostics.join("\n");
     assert!(bad_txt.contains("[E7304]"), "{bad_txt}");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -918,8 +899,6 @@ pub fn main() -> i32 {
         );
     }
     let _ = bin_path;
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1057,8 +1036,6 @@ fn main() -> i32 {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1159,8 +1136,6 @@ fn adversarial_soundness_rejects_invalid_programs_cleanly() {
             "probe `{name}` leaked internal IDs in diagnostics:\n{joined}"
         );
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1244,8 +1219,6 @@ fn corrupt_flimg_and_flres_auto_recover_cleanly() {
         "corrupt flres recovery failed: {:?}",
         r4.diagnostics
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn assert_no_verifier_internal_leaks(rendered: &str) {
@@ -2033,6 +2006,4 @@ pub fn main() {
     );
     assert!(out.contains("[E7403]") && out.contains("`my_s`"), "{out}");
     assert!(!out.contains("%") && !out.contains("(borrow at e"), "{out}");
-
-    let _ = fs::remove_dir_all(&dir);
 }

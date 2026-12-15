@@ -1,14 +1,17 @@
 //! Cross-boundary projection tests. Private calls use inferred summaries and
 //! public calls can only use guarantees from the signature.
 
-use std::{fs, path::Path, process};
+#[path = "common/scratch.rs"]
+mod scratch;
+
+use scratch::TempDir;
+use std::{fs, path::Path};
 
 use luna::fcu_driver::check_path_fcu;
 
 #[test]
 fn projection_contracts_preserve_the_root_and_every_field() {
-    let dir = std::env::temp_dir().join(format!("luna-projection-{}", process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("projection");
     let sysroot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
     let check = |name: &str, source: &str, n: usize, expected: &[&str]| {
         let path = dir.join(format!("{name}.fl"));
@@ -140,5 +143,4 @@ where outcomes read(p.b)
             ],
         );
     }
-    fs::remove_dir_all(dir).unwrap();
 }

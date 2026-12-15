@@ -6,10 +6,13 @@
 //!   `luna dump --item`, `luna eval`, `luna refactor rename`
 //! - Native stdio `luna mcp` JSON-RPC 2.0 server lifecycle and tool calls
 
+#[path = "common/scratch.rs"]
+mod scratch;
+
+use scratch::TempDir;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anar::json::JsonValue;
 
@@ -26,16 +29,8 @@ fn sysroot_dir() -> PathBuf {
         .join("library")
 }
 
-fn fresh_temp_dir(prefix: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "luna-agent-e2e-{prefix}-{}-{id}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn fresh_temp_dir(prefix: &str) -> TempDir {
+    TempDir::new(prefix)
 }
 
 #[test]
@@ -159,8 +154,6 @@ fn check_json_jsonl_concise_max_diagnostics_and_overlay_work() {
     {
         JsonValue::parse(line).unwrap_or_else(|e| panic!("invalid JSONL line '{line}': {e}"));
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -253,8 +246,6 @@ fn revamped_luna_test_outputs_clean_text_concise_json_jsonl_and_list() {
     assert!(events.len() >= 3, "expected suite_start, case, suite_end");
     assert_eq!(events.first().unwrap().get_str("kind"), Some("suite_start"));
     assert_eq!(events.last().unwrap().get_str("kind"), Some("suite_end"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -420,8 +411,6 @@ fn outline_query_expand_dump_item_eval_and_rename_work_end_to_end() {
     assert!(rj.get_i64("total_edits").unwrap_or(0) >= 2);
     // Original file untouched in dry-run
     assert!(std::fs::read_to_string(&src).unwrap().contains("add_points"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -545,6 +534,4 @@ fn mcp_stdio_server_handles_lifecycle_and_tool_calls() {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "luna mcp exit status: {status}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

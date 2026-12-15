@@ -1,3 +1,7 @@
+#[path = "common/scratch.rs"]
+mod scratch;
+
+use scratch::TempDir;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -83,15 +87,7 @@ fn rejects_conflicting_or_inapplicable_debug_flags() {
 fn source_to_llvm_keeps_fl3_names_and_distinguishes_debug_levels() {
     use std::fs;
     use std::path::Path;
-    let root = std::env::temp_dir().join(format!(
-        "luna-dwarf-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&root).unwrap();
+    let root = TempDir::new("dwarf");
     let src = root.join("demo.fl");
     let code = r#"fn bump(x: u32) -> u32 {
     let y = x +% 1u32;
@@ -241,5 +237,4 @@ pub fn main() -> u32 {
         !bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("does not match"),
         "{bad:?}"
     );
-    fs::remove_dir_all(&root).unwrap();
 }
