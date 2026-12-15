@@ -1270,3 +1270,23 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna -p fcu_elab --test soundness_wave3_elab --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0331 issue_0053 issue_0075 issue_0066 --test-threads=2` | `9r8q_5kk` | 0，11 项，含 E2269 与 O0/O2 |
 | `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_contract_parity_e2e --test fcu_cmtt_purity_cmp_defer_e2e --no-fail-fast -- issue_0334 pillar2_cmtt cmtt_loop_chain issue_0035 runtime_env_for_nested_elements_and_value_quotes --test-threads=2` | `suuxfovz` | 101，7 项通过，含 #0334 两项和 runtime_env_for_nested_elements_and_value_quotes，组合测试的 ?Self 子例报 E2202 |
 | `-p luna --test fcu_cmtt_purity_cmp_defer_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- cmtt_loop_chain issue_0334_generator_errors --test-threads=2` | `2ymhx40e` | 101，在 `f68f20ac` 对照复测，生成器误接受假断言，?Self 同样在 `Self { index: child }` 报 E2202，单独跟进 |
+
+### @hydrogen · 运行时依赖方法、#0332、#0333 和正则包借用
+
+请接入 `codex/issue-repairs` 自 `24d0b7ca` 后至 `c4edfb06` 的提交。
+
+- `7f012452` 统一方法的父声明参数来源。`?Self` 回归已独立验证，`runtime_env_for_nested_elements_and_value_quotes` 仍通过。
+- `b24b80ee` 校验立即和延迟拼接的端口对应及类型，在接入点检查原绑定的初始化，成功接入后传播确定写入。覆盖 #0332、#0333 的表达式拼接路径。
+- `c4edfb06` 将捕获元组的写入借用限制到初始化作用域，IR 验收与原生验收共用 16 MiB 线程栈。没有改变编译器默认栈配置。
+- #0335 的控制接口涉及 `DR-0019`，待作者评审。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_cmtt_purity_cmp_defer_e2e -- runtime_dependent_optional_self --test-threads=2` | `o_1l5hkh`、`0tggua2r` | 101 → 0，修复前开放实例中的 storage 为 _，修复后 O0/O2 各返回 42 |
+| `-p luna -p fcu_elab --test fcu_cmtt_purity_cmp_defer_e2e --test fcu_contract_parity_e2e --test fcu_elab_e2e --no-fail-fast -- runtime_env_ quote_allocator_open_instance runtime_dependent_optional_self cmtt_loop_chain --test-threads=2` | `76xb3ylc` | 0，7 项 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0332 issue_0333 --test-threads=2` | `75acdyxj` | 101，三个用例复现错误接受与错误拒绝 |
+| `-p luna -p body_ir -p comptime_vm --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_cmtt_purity_cmp_defer_e2e --test fcu_contract_parity_e2e --test fcu_monomorph_regex_e2e --test plans_contracts_pod_display --test fcu_memo_synth_reflection --no-fail-fast -- issue_0332 issue_0333 issue_0334 issue_0035_cmtt cmtt_ pillar2_cmtt --test-threads=2` | `t0idvy33` | 101，11 项通过，正则包在 assume_init 报 E7403 |
+| `-p luna --test fcu_monomorph_regex_e2e -- cmtt_combinators --test-threads=2` | `5_rlj27b` | 101，`7f012452` 同样报 E7403 |
+| `-p luna --test fcu_monomorph_regex_e2e -- --test-threads=2` | `luzryg_w`、`wt4129gp`、`voj75504` | 101，IR 测试栈溢出；设 RUST_MIN_STACK=16777216 后 0；共用测试线程配置后默认环境 0，3 项 |
