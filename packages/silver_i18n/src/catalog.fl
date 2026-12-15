@@ -55,7 +55,10 @@ fn owned_str(s: str) -> !I18nErr String {
 }
 
 impl FormatArg {
-    pub fn write_into(self, out: *String) -> !I18nErr void {
+    pub fn write_into(self, out: *String) -> !I18nErr void
+    where
+        outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer()) and kill(.heap) and system(),
+    {
         self match {
             .text(s) => push_text(out, s)!,
             .int(v) => std.fmt.format_into(out, "{}", v),
@@ -181,7 +184,10 @@ impl CompiledMessage {
         CompiledMessage { parts: parts }
     }
 
-    pub fn format_into(*self, locale: *LocaleTag, args: Slice<FormatArg>, out: *String) -> !I18nErr void {
+    pub fn format_into(*self, locale: *LocaleTag, args: Slice<FormatArg>, out: *String) -> !I18nErr void
+    where
+        outcomes modify(out) and modify(self) and modify(locale) and read(args'cell) and read(.heap) and write(.heap) and kill(out.buffer()) and kill(.heap) and system(),
+    {
         let count = self.parts.len();
         for i in 0usize..count {
             self.parts[i] match {
@@ -270,12 +276,18 @@ where
         self.entries.len()
     }
 
-    pub fn register_template(*self, pattern: str) -> !DecideAllocErr(alloc) !I18nErr MessageKey {
+    pub fn register_template(*self, pattern: str) -> !DecideAllocErr(alloc) !I18nErr MessageKey
+    where
+        outcomes modify(self) and read(pattern) and read(.heap) and write(.heap) and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         let compiled = CompiledMessage.compile_template(pattern)!;
         self.register_compiled(compiled)!
     }
 
-    pub fn register_compiled(*self, msg: CompiledMessage) -> !DecideAllocErr(alloc) MessageKey {
+    pub fn register_compiled(*self, msg: CompiledMessage) -> !DecideAllocErr(alloc) MessageKey
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         let idx = self.entries.len();
         self.entries.push(msg)!;
         MessageKey.from_index(idx)

@@ -98,13 +98,19 @@ impl RenderGraph {
         RenderGraph { passes: Vec<PassNode>.new(), edges: Vec<PassEdge>.new() }
     }
 
-    pub fn add_pass(*self, name: str, kind: PassKind) -> u32 {
+    pub fn add_pass(*self, name: str, kind: PassKind) -> u32
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and connect(name, self) and kill(self.passes.buffer()) and kill(.heap) and system(),
+    {
         let id = self.passes.len().as(u32);
         self.passes.push(PassNode { id: id, kind: kind, name: name });
         id
     }
 
-    pub fn add_dependency(*self, producer: u32, consumer: u32) {
+    pub fn add_dependency(*self, producer: u32, consumer: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.edges.buffer()) and kill(.heap) and system(),
+    {
         self.edges.push(PassEdge { from_pass: producer, to_pass: consumer });
     }
 

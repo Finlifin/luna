@@ -27,19 +27,31 @@ impl CommandEncoder {
         CommandEncoder { commands: Vec<DrawCmd>.new() }
     }
 
-    pub fn clear(*self, color: LinearColor) {
+    pub fn clear(*self, color: LinearColor)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
         self.commands.push(DrawCmd.clear(color));
     }
 
-    pub fn set_scissor(*self, rect: ScissorRect) {
+    pub fn set_scissor(*self, rect: ScissorRect)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
         self.commands.push(DrawCmd.set_scissor(rect));
     }
 
-    pub fn fill_rect(*self, x: i32, y: i32, w: u32, h: u32, color: LinearColor) {
+    pub fn fill_rect(*self, x: i32, y: i32, w: u32, h: u32, color: LinearColor)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
         self.commands.push(DrawCmd.fill_rect(x, y, w, h, color));
     }
 
-    pub fn dispatch_compute(*self, gx: u32, gy: u32, gz: u32) {
+    pub fn dispatch_compute(*self, gx: u32, gy: u32, gz: u32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
         self.commands.push(DrawCmd.dispatch_compute(gx, gy, gz));
     }
 
@@ -182,6 +194,8 @@ impl Framebuffer {
                 .new((src.r * sa + dst.r * weight) / alpha, (src.g * sa + dst.g * weight) / alpha, (src.b * sa + dst.b * weight) / alpha, alpha);
         self.write(base, color.to_srgb_u8());
     }
+
+    pub fn rgba_bytes(*self) -> &self.pixels.buffer() Slice<u8> = self.pixels.as_slice();
 
     pub fn pixel_rgba(*self, x: u32, y: u32) -> Tuple<u8, u8, u8, u8> {
         let base = (y.as(usize) * self.width.*.as(usize) + x.as(usize)) * 4usize;

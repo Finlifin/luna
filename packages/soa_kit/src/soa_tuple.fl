@@ -164,7 +164,7 @@ where
     }
 
     -- All tuple slots have been written.
-    unsafe { out.assume_init() }
+    unsafe { out.assume_init_read() }
 }
 
 fn tuple_drop_columns(base: ?*u8, cap: usize, start: usize, end: usize)

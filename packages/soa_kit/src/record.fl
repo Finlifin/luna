@@ -145,7 +145,7 @@ where
         }
 
         -- All reflected fields have been written.
-        unsafe { out.assume_init() }
+        unsafe { out.assume_init_read() }
     }
 
     fn soa_move_row(base: ?*u8, cap: usize, dst_idx: usize, src_idx: usize) {

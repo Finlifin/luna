@@ -209,7 +209,7 @@ test soa_vec_arena_allocator_and_fixed_buffer_oom {
 
     -- The aligned backing array outlives the fixed allocator and all rows.
     let block = unsafe { RawBlock.from_ptr(backing.as_ptr().cast_ptr(u8), raw_layout) }
-    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var fixed = unsafe { FixedBufferAllocator.from_raw_block(block) }
     var fsoa = SoaVec<Particle, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
     let res = fsoa.push(Particle { x: 0.0f32, y: 0.0f32, z: 0.0f32, id: 1u64 });
     expect(res.contains_err(AllocErr.OutOfMemory));
@@ -427,7 +427,7 @@ test soa_tuple_vec_arities_and_fixed_buffer_oom {
 
     -- The aligned backing array outlives the fixed allocator and all rows.
     let block = unsafe { RawBlock.from_ptr(backing.as_ptr().cast_ptr(u8), raw_layout) }
-    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var fixed = unsafe { FixedBufferAllocator.from_raw_block(block) }
     var ftv = SoaTupleVec<Tuple<u64, u64>, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
     let res = ftv.push((1u64, 2u64));
     expect(res.contains_err(AllocErr.OutOfMemory));
