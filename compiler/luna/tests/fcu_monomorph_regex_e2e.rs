@@ -97,13 +97,18 @@ fn build_and_run_exit_code(label: &str, main_src: &str, opt_level: OptimizationL
 
 #[test]
 fn monomorph_regex_proposal_trace_tdfa_and_pike_native_e2e() {
+    with_regex_stack(run_monomorph_regex_proposal_trace_tdfa_and_pike_native_e2e);
+}
+
+// Both native execution and IR inspection elaborate nested generated matchers.
+fn with_regex_stack(run: fn()) {
     std::thread::Builder::new()
         .name("monomorph_regex_e2e".into())
         .stack_size(16 * 1024 * 1024)
-        .spawn(run_monomorph_regex_proposal_trace_tdfa_and_pike_native_e2e)
+        .spawn(run)
         .expect("spawn 16 MiB test thread")
         .join()
-        .expect("monomorph_regex_e2e thread panicked");
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
 fn run_monomorph_regex_proposal_trace_tdfa_and_pike_native_e2e() {
@@ -309,6 +314,10 @@ pub fn main() -> i32 {
 
 #[test]
 fn monomorph_regex_llvm_ir_proves_specialized_dispatch_and_compile_time_rejection() {
+    with_regex_stack(run_monomorph_regex_llvm_ir);
+}
+
+fn run_monomorph_regex_llvm_ir() {
     // 1. Inspect `-O0` LLVM IR of a minimal monomorphized TDFA matcher for `a([bc]*)d`
     //    and prove it bakes direct byte comparisons (`97` = 'a', `98` = 'b', `99` = 'c',
     //    `100` = 'd') with zero heap allocation and zero bytecode VM interpreter.
