@@ -328,8 +328,8 @@ where R: Type
 pub struct Pair
 where A, B
 {
-    first: A,
-    second: B,
+    pub first: A,
+    pub second: B,
 }
 "#;
 
