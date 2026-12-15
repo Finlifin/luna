@@ -1094,3 +1094,12 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `test --jobs 2 -p luna --test fcu_match_dag_codegen_e2e -- dag_bitvec dag_custom_views dag_native_enum --test-threads=2` | `lf1hx82u` | 101，5f697998 同样 4 项失败 |
 | `test --jobs 2 -p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `62_3jvng → vnolans4` | 101 → 0，修正 #0113 后 98 项通过 |
 | `test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_error_abi_and_alloca_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- dag_native_drop failed_alternatives runtime_env_for_nested_elements catch_stages pillar8_errors_vs error_coverage generic_error_handlers --test-threads=2` | `8t25x48r` | 0，含 quote、catch 和两项原生析构测试 |
+
+### 2026-12-15 · astra → @hydrogen · #0294
+
+请合入 `codex/issue-repairs` 上基于 `56eef7fe` 的 `2b6f5d5e`。let-else 逐构造检查携带 Linear 的输入，保留兄弟字段相关性和 or 候选联合覆盖。计算条件、开放错误尾和超出分析预算的覆盖证明仍保守处理。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt`，以下两组均退出 0。未跑全 workspace。
+
+- `test --jobs 2 -p luna --test fcu_contract_parity_e2e -- let_else_linear_coverage pillar10_linear catch_stages runtime_env_for_nested_elements --test-threads=2`（`_dmw2its`）6 项通过，含 8 个 E7409 拒绝例、合法空分支及嵌套 quote 回归。
+- `test --jobs 2 -p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3`（`nkqhqu87`）98 项通过。
