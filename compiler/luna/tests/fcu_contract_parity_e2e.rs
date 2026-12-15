@@ -5394,3 +5394,61 @@ fn main() -> i32 { 0i32 }
         &["E2241"],
     );
 }
+
+#[test]
+fn extended_properties_and_named_packages_are_distinct() {
+    let defs = r#"
+pure comptime fn count(.flag: bool = false, ...props: meta.Map<Symbol, i32>) -> usize {
+    if flag { return props.length().as(usize) + 10usize; }
+    props.length().as(usize)
+}
+pure comptime fn forward(...entries: meta.Map<Symbol, i32>) -> usize {
+    count(.props = entries)
+}
+"#;
+    build_and_run_ok(
+        "distinct_properties",
+        &format!(
+            r#"{defs}
+const FIRST: usize = count {{ flag: 7i32, }};
+const SECOND: usize = count(.flag = true) {{ flag: 8i32, }};
+const THIRD: usize = forward {{ one: 1i32, two: 2i32, }};
+fn main() -> i32 {{
+    return 1i32 while FIRST != 1usize;
+    return 2i32 while SECOND != 11usize;
+    return 3i32 while THIRD != 2usize;
+    0i32
+}}
+"#
+        ),
+    );
+    for (tag, call) in [
+        ("typo", "count(.flga = true)"),
+        ("duplicate", "count(.flag = true, .flag = false)"),
+        ("mixed_pack", "count(.props = entries) { extra: 1i32, }"),
+    ] {
+        assert_rejects_semantic(
+            tag,
+            &format!(
+                r#"{defs}
+pure comptime fn bad(...entries: meta.Map<Symbol, i32>) -> usize {{ {call} }}
+const N: usize = bad {{ x: 1i32, }};
+fn main() -> i32 {{ 0i32 }}
+"#
+            ),
+            &["E2267"],
+        );
+    }
+    assert_rejects_semantic(
+        "named_symbol",
+        r#"
+use std.ffi.c;
+const Cairo: Type = c.DynamicLink(.cairo_create = fn(usize) -> usize) match {
+    t! => t,
+    error _ => c.void,
+};
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2267"],
+    );
+}

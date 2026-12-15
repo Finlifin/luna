@@ -5510,7 +5510,8 @@ fn eval_pattern_view_symbol_type_fn(
             for seg in segments {
                 for a in &seg.args {
                     if let crate::hir_repr::OwnedArg::Positional(ae)
-                    | crate::hir_repr::OwnedArg::Named(_, ae) = a
+                    | crate::hir_repr::OwnedArg::Named(_, ae)
+                    | crate::hir_repr::OwnedArg::Property(_, ae) = a
                     {
                         if let Ok(t) =
                             crate::sigs::eval_type_expr(exec, elab.pt, &a_file, *ae, &impl_scope)
@@ -5528,7 +5529,8 @@ fn eval_pattern_view_symbol_type_fn(
             let mut fn_args: SmallVec<[TermId; 4]> = SmallVec::new();
             for a in args {
                 if let crate::hir_repr::OwnedArg::Positional(ae)
-                | crate::hir_repr::OwnedArg::Named(_, ae) = a
+                | crate::hir_repr::OwnedArg::Named(_, ae)
+                | crate::hir_repr::OwnedArg::Property(_, ae) = a
                 {
                     if let Ok(t) =
                         crate::sigs::eval_type_expr(exec, elab.pt, &a_file, *ae, &impl_scope)

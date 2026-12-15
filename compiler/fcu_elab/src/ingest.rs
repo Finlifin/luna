@@ -1686,7 +1686,9 @@ fn resolve_syntactic_decl(
                 .and_then(|s| name_to_decl.get(&(pkg, s.name.clone())).copied())
         }
         OwnedExprKind::UnresolvedIdent(n) => name_to_decl.get(&(pkg, n.clone())).copied(),
-        OwnedExprKind::Application(head, _) | OwnedExprKind::NFApplication(head, _) => {
+        OwnedExprKind::Application(head, _)
+        | OwnedExprKind::ExtendedApplication(head, _)
+        | OwnedExprKind::NFApplication(head, _) => {
             resolve_syntactic_decl(file, *head, name_to_decl, pkg)
         }
         _ => None,
@@ -1754,7 +1756,9 @@ fn syntactic_type_head(
             }
             None
         }
-        OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
+        OwnedExprKind::Application(head, args)
+        | OwnedExprKind::ExtendedApplication(head, args)
+        | OwnedExprKind::NFApplication(head, args) => {
             let head_is_bitvec = match &file.expr(*head).kind {
                 OwnedExprKind::UnresolvedIdent(n)
                 | OwnedExprKind::Builtin(n)

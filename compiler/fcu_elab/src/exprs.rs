@@ -2442,9 +2442,21 @@ fn elaborate_expr_guarded(
         OwnedExprKind::Match(scrut, arms) => {
             elaborate_match_expr(exec, elab, file, *scrut, arms, expected, span)
         }
-        OwnedExprKind::Application(callee, args) | OwnedExprKind::NFApplication(callee, args) => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args)
+        | OwnedExprKind::NFApplication(callee, args) => {
             let is_nf_app = matches!(expr.kind, OwnedExprKind::NFApplication(..));
-            elaborate_call_expr(exec, elab, file, *callee, args, expected, is_nf_app, span)
+            elaborate_call_expr(
+                exec,
+                elab,
+                file,
+                *callee,
+                args,
+                expected,
+                is_nf_app,
+                matches!(expr.kind, OwnedExprKind::ExtendedApplication(..)),
+                span,
+            )
         }
         OwnedExprKind::Index(base, args) => {
             elaborate_index_expr(exec, elab, file, *base, args, expected, span)
@@ -3626,7 +3638,7 @@ fn elaborate_expr_guarded(
             let target_ty = eval_type_expr_to_type_ref(exec, elab, file, *ty_expr, &scope)?;
             let val_is_intrinsic_call = matches!(
                 &file.expr(*val).kind,
-                OwnedExprKind::Application(callee, _)
+                OwnedExprKind::Application(callee, _) | OwnedExprKind::ExtendedApplication(callee, _)
                     if matches!(
                         file.expr(*callee).kind,
                         OwnedExprKind::TakeIntrinsic(_) | OwnedExprKind::Builtin(_)
@@ -5367,7 +5379,9 @@ fn is_comptime_type_or_reflection_cond(
             _,
         ) => true,
         OwnedExprKind::Binary(OwnedBinOp::Lt(p) | OwnedBinOp::Gt(p), _, _) if p.is_empty() => true,
-        OwnedExprKind::Application(..) | OwnedExprKind::NFApplication(..) => true,
+        OwnedExprKind::Application(..)
+        | OwnedExprKind::ExtendedApplication(..)
+        | OwnedExprKind::NFApplication(..) => true,
         _ => false,
     }
 }
@@ -6433,6 +6447,7 @@ fn resolve_effect_pat_op(
                             let arg_e = match arg {
                                 OwnedArg::Positional(e)
                                 | OwnedArg::Named(_, e)
+                                | OwnedArg::Property(_, e)
                                 | OwnedArg::Expand(e)
                                 | OwnedArg::Implicit(e)
                                 | OwnedArg::PostLambda(e) => *e,
@@ -10255,6 +10270,7 @@ fn elaborate_index_expr(
         let ae0 = match &args[0] {
             OwnedArg::Positional(e)
             | OwnedArg::Named(_, e)
+            | OwnedArg::Property(_, e)
             | OwnedArg::Implicit(e)
             | OwnedArg::Expand(e)
             | OwnedArg::PostLambda(e) => *e,
@@ -10407,6 +10423,7 @@ fn elaborate_index_expr(
         let ae = match a {
             OwnedArg::Positional(e)
             | OwnedArg::Named(_, e)
+            | OwnedArg::Property(_, e)
             | OwnedArg::Implicit(e)
             | OwnedArg::Expand(e)
             | OwnedArg::PostLambda(e) => *e,
@@ -10687,15 +10704,15 @@ fn elaborate_call_expr(
     args: &[OwnedArg],
     expected: Option<TypeRef>,
     is_nf_app: bool,
+    is_extended: bool,
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
     let range = UnitElab::to_range(span);
 
     // Extended call chained onto a positional call (`StaticLink("m") { sin: fn(f64) -> f64 }`):
-    // when the inner callee resolves to a declaration with dual variadic parameters (positional
-    // `VariadicCollector` + extended `ExtendedVariadicCollector`), combine both argument lists
-    // into a single call!
-    if !is_nf_app
+    // when the inner callee resolves to a declaration with a variadic parameter, bind the two
+    // argument lists together while retaining the source of each argument.
+    if is_extended
         && let OwnedExprKind::Application(inner_callee, inner_args) = &file.expr(callee_id).kind
         && let Some(inner_decl) = resolve_expr_to_decl(elab.pt, file, *inner_callee)
         && exec
@@ -10703,15 +10720,10 @@ fn elaborate_call_expr(
             .is_some_and(|(_, item)| match &item.kind {
                 crate::hir_repr::OwnedItemKind::Fn(s, _)
                 | crate::hir_repr::OwnedItemKind::Case(s, _)
-                | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => {
-                    s.params
-                        .iter()
-                        .filter(|p| {
-                            matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))
-                        })
-                        .count()
-                        >= 2
-                }
+                | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => s
+                    .params
+                    .iter()
+                    .any(|p| matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))),
                 _ => false,
             })
     {
@@ -10726,6 +10738,7 @@ fn elaborate_call_expr(
             *inner_callee,
             &combined_args,
             expected,
+            false,
             false,
             span,
         );
@@ -10769,6 +10782,13 @@ fn elaborate_call_expr(
         let scope = current_type_scope(elab);
         for a in explicit_clause_hir {
             match a {
+                OwnedArg::Property(_, e) => {
+                    return Err(ElabError::Failed(elab.emit_error(
+                        file.expr(*e).span,
+                        Some(2267),
+                        "property cannot bind a type parameter".to_string(),
+                    )));
+                }
                 OwnedArg::Positional(ae) | OwnedArg::Implicit(ae) | OwnedArg::Expand(ae) => {
                     collect_type_expr_runtime_args(exec, elab, file, *ae, &mut carried_env_hir, 0);
                     if let Ok(t) = eval_type_expr(exec, elab.pt, file, *ae, &scope) {
@@ -11030,7 +11050,8 @@ fn elaborate_call_expr(
                         if let Some(method_decl) = target_method {
                             let inner_hir_args: &[OwnedArg] = match &file.expr(inner_ty_id).kind {
                                 OwnedExprKind::NFApplication(_, rargs)
-                                | OwnedExprKind::Application(_, rargs) => rargs.as_slice(),
+                                | OwnedExprKind::Application(_, rargs)
+                                | OwnedExprKind::ExtendedApplication(_, rargs) => rargs.as_slice(),
                                 OwnedExprKind::Path { segments, .. } => {
                                     segments.last().map_or(&[], |s| s.args.as_slice())
                                 }
@@ -11176,6 +11197,7 @@ fn elaborate_call_expr(
                     let ae = match a {
                         OwnedArg::Positional(e)
                         | OwnedArg::Named(_, e)
+                        | OwnedArg::Property(_, e)
                         | OwnedArg::Implicit(e)
                         | OwnedArg::Expand(e)
                         | OwnedArg::PostLambda(e) => *e,
@@ -11364,6 +11386,7 @@ fn elaborate_call_expr(
                         let ae = match a {
                             OwnedArg::Positional(e)
                             | OwnedArg::Named(_, e)
+                            | OwnedArg::Property(_, e)
                             | OwnedArg::Implicit(e)
                             | OwnedArg::Expand(e)
                             | OwnedArg::PostLambda(e) => *e,
@@ -11479,7 +11502,9 @@ fn elaborate_call_expr(
                                 target_ty,
                                 expected,
                             );
-                            let has_named = args.iter().any(|a| matches!(a, OwnedArg::Named(..)));
+                            let has_named = args
+                                .iter()
+                                .any(|a| matches!(a, OwnedArg::Named(..) | OwnedArg::Property(..)));
                             let mut payload_exprs = SmallVec::<[ExprId; 4]>::with_capacity(
                                 variant.fields.len().max(args.len()),
                             );
@@ -11508,7 +11533,11 @@ fn elaborate_call_expr(
                                         TypeRef::new(inst_ty, f_env)
                                     };
                                     if let Some(ae) = args.iter().find_map(|a| match a {
-                                        OwnedArg::Named(n, e) if *n == fname => Some(*e),
+                                        OwnedArg::Named(n, e) | OwnedArg::Property(n, e)
+                                            if *n == fname =>
+                                        {
+                                            Some(*e)
+                                        }
                                         _ => None,
                                     }) {
                                         let exp_opt = if f_exp.core == TermId::ANY_TYPE {
@@ -11604,6 +11633,7 @@ fn elaborate_call_expr(
                                     let ae = match a {
                                         OwnedArg::Positional(e)
                                         | OwnedArg::Named(_, e)
+                                        | OwnedArg::Property(_, e)
                                         | OwnedArg::Implicit(e)
                                         | OwnedArg::Expand(e)
                                         | OwnedArg::PostLambda(e) => *e,
@@ -11765,6 +11795,7 @@ fn elaborate_call_expr(
                                 Some(
                                     OwnedArg::Positional(e)
                                     | OwnedArg::Named(_, e)
+                                    | OwnedArg::Property(_, e)
                                     | OwnedArg::Implicit(e)
                                     | OwnedArg::Expand(e)
                                     | OwnedArg::PostLambda(e),
@@ -11844,6 +11875,7 @@ fn elaborate_call_expr(
                     let arg_hir = match args[0] {
                         OwnedArg::Positional(e)
                         | OwnedArg::Named(_, e)
+                        | OwnedArg::Property(_, e)
                         | OwnedArg::Implicit(e)
                         | OwnedArg::Expand(e)
                         | OwnedArg::PostLambda(e) => e,
@@ -12035,7 +12067,8 @@ fn elaborate_call_expr(
                 // - Blanket impl methods (`impl SoaRecord for T where T`) bind their clause param 0 to `target_ty`.
                 let recv_hir_args: &[OwnedArg] = match &file.expr(*recv_id).kind {
                     OwnedExprKind::NFApplication(_, rargs)
-                    | OwnedExprKind::Application(_, rargs) => rargs.as_slice(),
+                    | OwnedExprKind::Application(_, rargs)
+                    | OwnedExprKind::ExtendedApplication(_, rargs) => rargs.as_slice(),
                     OwnedExprKind::Path { segments, .. } => {
                         segments.last().map_or(&[], |s| s.args.as_slice())
                     }
@@ -12857,6 +12890,7 @@ fn elaborate_call_expr(
             let ae = match a {
                 OwnedArg::Positional(e)
                 | OwnedArg::Named(_, e)
+                | OwnedArg::Property(_, e)
                 | OwnedArg::Implicit(e)
                 | OwnedArg::Expand(e)
                 | OwnedArg::PostLambda(e) => *e,
@@ -12890,6 +12924,7 @@ fn elaborate_call_expr(
             let ae = match a {
                 OwnedArg::Positional(e)
                 | OwnedArg::Named(_, e)
+                | OwnedArg::Property(_, e)
                 | OwnedArg::Implicit(e)
                 | OwnedArg::Expand(e)
                 | OwnedArg::PostLambda(e) => *e,
@@ -13085,7 +13120,7 @@ fn elaborate_call_expr(
                         if !handled_object_arg {
                             for (ai, a) in args.iter().enumerate() {
                                 match a {
-                                    OwnedArg::Named(fname, ve) => {
+                                    OwnedArg::Named(fname, ve) | OwnedArg::Property(fname, ve) => {
                                         let fsym = elab.intern_sym(fname);
                                         if let Some(pos) =
                                             fields.iter().position(|f| f.name == fsym)
@@ -13359,6 +13394,7 @@ fn elaborate_call_expr(
                             let first_arg = match &args[0] {
                                 OwnedArg::Positional(e)
                                 | OwnedArg::Named(_, e)
+                                | OwnedArg::Property(_, e)
                                 | OwnedArg::Implicit(e)
                                 | OwnedArg::Expand(e)
                                 | OwnedArg::PostLambda(e) => *e,
@@ -13389,7 +13425,7 @@ fn elaborate_call_expr(
                         if !handled_object_arg {
                             for a in args {
                                 match a {
-                                    OwnedArg::Named(fname, ve) => {
+                                    OwnedArg::Named(fname, ve) | OwnedArg::Property(fname, ve) => {
                                         supplied.push((fname.clone(), *ve, file.expr(*ve).span));
                                     }
                                     OwnedArg::Positional(ve)
@@ -13558,6 +13594,7 @@ fn elaborate_call_expr(
                         match a {
                             OwnedArg::Positional(ae)
                             | OwnedArg::Named(_, ae)
+                            | OwnedArg::Property(_, ae)
                             | OwnedArg::Implicit(ae)
                             | OwnedArg::PostLambda(ae) => {
                                 let (ir_a, _) = elaborate_expr(exec, elab, file, *ae, None)?;
@@ -13579,6 +13616,13 @@ fn elaborate_call_expr(
                     SmallVec::<[crate::sigs::RawTypeArg; 8]>::with_capacity(args.len());
                 for a in args {
                     match a {
+                        OwnedArg::Property(_, e) => {
+                            return Err(ElabError::Failed(elab.emit_error(
+                                file.expr(*e).span,
+                                Some(2267),
+                                "property cannot bind a type parameter".to_string(),
+                            )));
+                        }
                         OwnedArg::Positional(ae)
                         | OwnedArg::Implicit(ae)
                         | OwnedArg::PostLambda(ae) => {
@@ -13681,8 +13725,9 @@ fn elaborate_call_expr(
                                 if let Some((vidx, v)) =
                                     variants.iter().enumerate().find(|(_, v)| v.name == vsym)
                                 {
-                                    let has_named =
-                                        args.iter().any(|a| matches!(a, OwnedArg::Named(..)));
+                                    let has_named = args.iter().any(|a| {
+                                        matches!(a, OwnedArg::Named(..) | OwnedArg::Property(..))
+                                    });
                                     let mut payload_exprs = SmallVec::<[ExprId; 4]>::with_capacity(
                                         v.fields.len().max(args.len()),
                                     );
@@ -13711,7 +13756,12 @@ fn elaborate_call_expr(
                                                 TypeRef::new(fc, fe)
                                             };
                                             if let Some(ae) = args.iter().find_map(|a| match a {
-                                                OwnedArg::Named(n, e) if *n == fname => Some(*e),
+                                                OwnedArg::Named(n, e)
+                                                | OwnedArg::Property(n, e)
+                                                    if *n == fname =>
+                                                {
+                                                    Some(*e)
+                                                }
                                                 _ => None,
                                             }) {
                                                 let (fe, fty) = elaborate_expr(
@@ -13736,6 +13786,7 @@ fn elaborate_call_expr(
                                             let ae = match a {
                                                 OwnedArg::Positional(e)
                                                 | OwnedArg::Named(_, e)
+                                                | OwnedArg::Property(_, e)
                                                 | OwnedArg::Implicit(e)
                                                 | OwnedArg::Expand(e)
                                                 | OwnedArg::PostLambda(e) => *e,
@@ -13911,6 +13962,7 @@ fn elaborate_call_expr(
         let ae = match a {
             OwnedArg::Positional(e)
             | OwnedArg::Named(_, e)
+            | OwnedArg::Property(_, e)
             | OwnedArg::Implicit(e)
             | OwnedArg::Expand(e)
             | OwnedArg::PostLambda(e) => *e,
@@ -14568,14 +14620,17 @@ fn finish_decl_call_with_positionals(
     // Separate named clause arguments (e.g., `.allocator = &arena`) from positional value args,
     // merging any explicit named clause args from `<.A = ..., .allocator = ...>`!
     let mut positional_hir: SmallVec<[OwnedExprId; 8]> = SmallVec::new();
-    let mut named_args: SmallVec<[(&str, OwnedExprId); 4]> =
-        SmallVec::from_slice(explicit_named_clauses);
+    let mut named_args: SmallVec<[(&str, OwnedExprId, bool); 4]> = explicit_named_clauses
+        .iter()
+        .map(|&(n, e)| (n, e, false))
+        .collect();
     for a in raw_args {
         match a {
             OwnedArg::Positional(e) | OwnedArg::PostLambda(e) | OwnedArg::Expand(e) => {
                 positional_hir.push(*e);
             }
-            OwnedArg::Named(n, e) => named_args.push((n.as_str(), *e)),
+            OwnedArg::Named(n, e) => named_args.push((n.as_str(), *e, false)),
+            OwnedArg::Property(n, e) => named_args.push((n.as_str(), *e, true)),
             OwnedArg::Implicit(e) => positional_hir.push(*e),
         }
     }
@@ -14588,7 +14643,29 @@ fn finish_decl_call_with_positionals(
     let mut deferred_clause_goals: SmallVec<[(GoalId, usize, OwnedExprId); 4]> = SmallVec::new();
 
     let mut named_ord_args: SmallVec<[(&str, ExprId, TypeRef); 4]> = SmallVec::new();
-    for (n_idx, &(name, expr_id)) in named_args.iter().enumerate() {
+    let mut ext_named_args: SmallVec<[(&str, ExprId, TypeRef); 4]> = SmallVec::new();
+    for (n_idx, &(name, expr_id, property)) in named_args.iter().enumerate() {
+        if named_args[..n_idx]
+            .iter()
+            .any(|&(n, _, prop)| prop == property && n == name)
+        {
+            return Err(ElabError::Failed(elab.emit_error(
+                file.expr(expr_id).span,
+                Some(2267),
+                format!("duplicate input `{name}`"),
+            )));
+        }
+        if property {
+            if check_call_stage
+                && callee_is_comptime_fn
+                && expr_uses_runtime_local(elab, file, expr_id)
+            {
+                return Err(stage_error(elab, file.expr(expr_id).span));
+            }
+            let (e, t) = elaborate_arg(elab, expr_id, None)?;
+            ext_named_args.push((name, e, t));
+            continue;
+        }
         let arg_sym = elab.intern_sym(name);
         let matched_clause = type_param_decls
             .iter()
@@ -15627,31 +15704,35 @@ fn finish_decl_call_with_positionals(
             _ => None,
         };
         if let Some(csig) = callee_sig {
-            let has_leading_optional =
-                csig.params
-                    .iter()
-                    .skip(recv_count)
-                    .enumerate()
-                    .any(|(i, p)| {
-                        matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Optional(..))
-                            && csig.params[recv_count + i + 1..].iter().any(|q| {
-                                !matches!(
-                                    q.ty.kind,
-                                    crate::hir_repr::OwnedTyParamKind::Optional(..)
-                                        | crate::hir_repr::OwnedTyParamKind::Variadic(..)
-                                ) && !q.ty.is_implicit()
-                            })
-                    });
+            let has_leading_optional = csig
+                .params
+                .iter()
+                .skip(recv_count)
+                .take_while(|p| {
+                    !matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))
+                })
+                .any(|p| {
+                    matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Optional(..))
+                        || p.ty.is_implicit()
+                });
             let has_variadic = csig
                 .params
                 .iter()
                 .any(|p| matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..)));
-            if !has_variadic && !elab.undo.in_speculative_probe() {
+            if !elab.undo.in_speculative_probe() {
                 let fn_name = meta
                     .map(|m| elab.pool().sym_str(m.name).to_string())
                     .unwrap_or_else(|| format!("decl#{}", decl.0));
                 for &(n, _, _) in &named_ord_args {
-                    if !csig.params.iter().any(|p| p.name.as_str() == n) {
+                    if !csig.params.iter().any(|p| {
+                        p.name.as_str() == n
+                            && (p.ty.is_implicit()
+                                || matches!(
+                                    p.ty.kind,
+                                    crate::hir_repr::OwnedTyParamKind::Optional(..)
+                                        | crate::hir_repr::OwnedTyParamKind::Variadic(..)
+                                ))
+                    }) {
                         let diag = elab.emit_error(
                             span,
                             Some(2267),
@@ -15660,7 +15741,17 @@ fn finish_decl_call_with_positionals(
                         return Err(ElabError::Failed(diag));
                     }
                 }
-                if !has_leading_optional && recv_count + pos_pairs.len() > csig.params.len() {
+                if !has_variadic && !ext_named_args.is_empty() {
+                    return Err(ElabError::Failed(elab.emit_error(
+                        span,
+                        Some(2267),
+                        format!("no property collector in `{fn_name}`"),
+                    )));
+                }
+                if !has_variadic
+                    && !has_leading_optional
+                    && recv_count + pos_pairs.len() > csig.params.len()
+                {
                     let expected_user = csig.params.len().saturating_sub(recv_count);
                     let diag = elab.emit_error(
                         span,
@@ -15677,7 +15768,6 @@ fn finish_decl_call_with_positionals(
                 for pair in &pos_pairs {
                     pre_args.push(*pair);
                 }
-                handled_positional_interleave = true;
             }
             let variadic_indices: SmallVec<[usize; 2]> = csig
                 .params
@@ -15688,13 +15778,223 @@ fn finish_decl_call_with_positionals(
                         .then_some(i)
                 })
                 .collect();
-            if !variadic_indices.is_empty() {
-                if !handled_positional_interleave {
-                    for pair in &pos_pairs {
-                        pre_args.push(*pair);
+            let fixed_end = variadic_indices
+                .first()
+                .copied()
+                .unwrap_or(csig.params.len());
+            // Defaults and implicit inputs can precede, separate or follow collectors.
+            let bind_fixed = |elab: &mut UnitElab<'_, '_, '_>,
+                              pre_args: &mut Vec<(ExprId, TypeRef)>,
+                              dep_param_vals: &mut [TermId],
+                              has_dep_param_val: &mut bool,
+                              fixed_end: usize,
+                              consume_positions: bool|
+             -> ElabResult<()> {
+                let mut pos_cursor = 0;
+                for p_idx in pre_args.len()..fixed_end {
+                    let fp = &csig.params[p_idx];
+                    if consume_positions
+                        && !matches!(fp.ty.kind, crate::hir_repr::OwnedTyParamKind::Optional(..))
+                        && !fp.ty.is_implicit()
+                    {
+                        if let Some(&pair) = pos_pairs.get(pos_cursor) {
+                            pos_cursor += 1;
+                            if p_idx < dep_param_vals.len() {
+                                if let Some(dt) = extract_dep_param_term(elab, pair.0) {
+                                    dep_param_vals[p_idx] = dt;
+                                    *has_dep_param_val = true;
+                                }
+                            }
+                            pre_args.push(pair);
+                            continue;
+                        }
                     }
-                    handled_positional_interleave = true;
+                    let p_exp = param_tys
+                        .get(p_idx)
+                        .copied()
+                        .filter(|&pt| pt != TermId::ANY_TYPE)
+                        .and_then(|pt| {
+                            let (pt_dep, clause_depth) = if *has_dep_param_val {
+                                (
+                                    subst_term(elab.pool(), elab.tid(), pt, 0, &dep_param_vals),
+                                    0u32,
+                                )
+                            } else {
+                                (pt, 1u32)
+                            };
+                            let raw_tr = if clause_metas.is_empty() {
+                                Some(TypeRef::from_closed(pt_dep))
+                            } else {
+                                let solved_clauses: SmallVec<[TermId; 8]> = clause_metas
+                                    .iter()
+                                    .map(|&m| {
+                                        freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
+                                            .map(|tr| tr.core)
+                                            .unwrap_or(TermId::ANY_TYPE)
+                                    })
+                                    .collect();
+                                let subst_core = subst_term(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    pt_dep,
+                                    clause_depth,
+                                    &solved_clauses,
+                                );
+                                Some(TypeRef::from_closed(subst_core))
+                            };
+                            raw_tr.map(|tr| {
+                                let norm_core = crate::sigs::normalize_deferred_error_result(
+                                    exec, elab.pt, tr.core,
+                                );
+                                TypeRef::from_closed(norm_core)
+                            })
+                        });
+                    if let Some(&(_, ne, nt)) = named_ord_args
+                        .iter()
+                        .find(|&&(n, _, _)| n == fp.name.as_str())
+                    {
+                        if p_idx < dep_param_vals.len() {
+                            if let Some(dt) = extract_dep_param_term(elab, ne) {
+                                dep_param_vals[p_idx] = dt;
+                                *has_dep_param_val = true;
+                            }
+                        }
+                        pre_args.push((ne, nt));
+                    } else if fp.ty.is_implicit() {
+                        // Implicit passing:
+                        // - `implicit quote` resolves its contextual binding from lexical scope;
+                        // - ordinary `implicit` parameters dispatch through the `ImplicitPassing`
+                        //   protocol (`builtin.protocols.implicit_passing.ImplicitPassing`),
+                        //   evaluating `pass(caller, callee, calling)` at comptime and splicing
+                        //   the resulting `< |- ArgType >` CMTT fragment.
+                        let imp_sym = elab.intern_sym(&fp.name);
+                        if fp.ty.is_quote() {
+                            if let Some(loc) = elab.locals.lookup_name(imp_sym) {
+                                let lty = elab.current_local_ty(loc);
+                                let e = elab.body.emit_local(loc, lty, range);
+                                pre_args.push((e, lty));
+                            } else if !elab.undo.in_speculative_probe() {
+                                let fn_name = meta
+                                    .map(|m| elab.pool().sym_str(m.name).to_string())
+                                    .unwrap_or_else(|| format!("decl#{}", decl.0));
+                                let diag = elab.emit_error(
+                                    span,
+                                    Some(2267),
+                                    format!(
+                                        "missing implicit quote binding `{}` in call to `{fn_name}`",
+                                        fp.name
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                        } else if let Some((imp_e, imp_ty)) = resolve_and_eval_implicit_passing(
+                            exec, elab, decl, &fp.name, p_exp, span, range,
+                        )? {
+                            if p_idx < dep_param_vals.len() {
+                                if let Some(dt) = extract_dep_param_term(elab, imp_e) {
+                                    dep_param_vals[p_idx] = dt;
+                                    *has_dep_param_val = true;
+                                }
+                            }
+                            pre_args.push((imp_e, imp_ty));
+                        } else if !elab.undo.in_speculative_probe() {
+                            let fn_name = meta
+                                .map(|m| elab.pool().sym_str(m.name).to_string())
+                                .unwrap_or_else(|| format!("decl#{}", decl.0));
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2267),
+                                format!(
+                                    "missing implicit argument `{}` in call to `{fn_name}`: no matching `ImplicitPassing<.{}>` implementation found",
+                                    fp.name, fp.name
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                    } else if let crate::hir_repr::OwnedTyParamKind::Optional(_, _, def_e) =
+                        &fp.ty.kind
+                    {
+                        if !def_e.is_none() {
+                            let def_res = elaborate_callee_default_arg(
+                                exec,
+                                elab,
+                                decl,
+                                meta,
+                                &callee_file,
+                                csig,
+                                &type_param_decls,
+                                &clause_metas,
+                                dep_param_vals,
+                                pre_args,
+                                p_idx,
+                                *def_e,
+                                p_exp,
+                                range,
+                            );
+                            if let Ok((raw_de, raw_dt)) = def_res {
+                                let (de, dt) =
+                                    coerce_to_expected_wrapper(elab, raw_de, raw_dt, p_exp, range);
+                                if p_idx < dep_param_vals.len() {
+                                    if let Some(dt_val) = extract_dep_param_term(elab, de) {
+                                        dep_param_vals[p_idx] = dt_val;
+                                        *has_dep_param_val = true;
+                                    }
+                                }
+                                pre_args.push((de, dt));
+                            } else if let Err(e) = def_res {
+                                if elab.undo.in_speculative_probe() {
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    } else if !elab.undo.in_speculative_probe()
+                        && !matches!(fp.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))
+                    {
+                        let fn_name = meta
+                            .map(|m| elab.pool().sym_str(m.name).to_string())
+                            .unwrap_or_else(|| format!("decl#{}", decl.0));
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2267),
+                            format!(
+                                "missing required argument `{}` in call to `{fn_name}`",
+                                fp.name
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
                 }
+                if consume_positions && has_variadic {
+                    pre_args.extend_from_slice(&pos_pairs[pos_cursor..]);
+                } else if consume_positions
+                    && pos_cursor < pos_pairs.len()
+                    && !elab.undo.in_speculative_probe()
+                {
+                    let fn_name = meta
+                        .map(|m| elab.pool().sym_str(m.name).to_string())
+                        .unwrap_or_else(|| format!("decl#{}", decl.0));
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2267),
+                        format!(
+                            "too many positional arguments in call to `{fn_name}`: found {} extra argument(s)",
+                            pos_pairs.len() - pos_cursor
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                Ok(())
+            };
+            bind_fixed(
+                elab,
+                &mut pre_args,
+                &mut dep_param_vals,
+                &mut has_dep_param_val,
+                fixed_end,
+                has_leading_optional,
+            )?;
+            handled_positional_interleave = true;
+            if !variadic_indices.is_empty() {
                 let use_comptime_collector = elab.modal.contains(UnitModalFlags::IN_COMPTIME)
                     || meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME))
                     || matches!(
@@ -15704,47 +16004,38 @@ fn finish_decl_call_with_positionals(
                 let fn_name = meta
                     .map(|m| elab.pool().sym_str(m.name).to_string())
                     .unwrap_or_else(|| format!("decl#{}", decl.0));
-                // Named args that do NOT match any non-variadic parameter belong to an extended
-                // variadic property collector (`...symbols: meta.Map<Symbol, Any>` / `Object`).
-                let ext_named_args: SmallVec<[(&str, ExprId, TypeRef); 4]> = named_ord_args
-                    .iter()
-                    .copied()
-                    .filter(|&(n, _, _)| {
-                        !csig.params.iter().any(|p| {
-                            !matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))
-                                && p.name.as_str() == n
-                        })
-                    })
-                    .collect();
-                let resolve_var_param_ty =
-                    |elab: &mut UnitElab<'_, '_, '_>, p_idx: usize| -> Option<TermId> {
-                        let &pt = param_tys.get(p_idx)?;
-                        if pt == TermId::ANY_TYPE {
-                            return None;
-                        }
-                        let (pt_dep, clause_depth) = if has_dep_param_val {
-                            (
-                                subst_term(elab.pool(), elab.tid(), pt, 0, &dep_param_vals),
-                                0u32,
-                            )
-                        } else {
-                            (pt, 1u32)
-                        };
-                        let resolved = if clause_metas.is_empty() {
-                            pt_dep
-                        } else {
-                            let solved: SmallVec<[TermId; 8]> = clause_metas
-                                .iter()
-                                .map(|&m| {
-                                    freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
-                                        .map(|tr| tr.core)
-                                        .unwrap_or(TermId::ANY_TYPE)
-                                })
-                                .collect();
-                            subst_term(elab.pool(), elab.tid(), pt_dep, clause_depth, &solved)
-                        };
-                        (resolved != TermId::ANY_TYPE).then_some(resolved)
+                let resolve_var_param_ty = |elab: &mut UnitElab<'_, '_, '_>,
+                                            p_idx: usize,
+                                            dep_param_vals: &[TermId],
+                                            has_dep_param_val: bool|
+                 -> Option<TermId> {
+                    let &pt = param_tys.get(p_idx)?;
+                    if pt == TermId::ANY_TYPE {
+                        return None;
+                    }
+                    let (pt_dep, clause_depth) = if has_dep_param_val {
+                        (
+                            subst_term(elab.pool(), elab.tid(), pt, 0, dep_param_vals),
+                            0u32,
+                        )
+                    } else {
+                        (pt, 1u32)
                     };
+                    let resolved = if clause_metas.is_empty() {
+                        pt_dep
+                    } else {
+                        let solved: SmallVec<[TermId; 8]> = clause_metas
+                            .iter()
+                            .map(|&m| {
+                                freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
+                                    .map(|tr| tr.core)
+                                    .unwrap_or(TermId::ANY_TYPE)
+                            })
+                            .collect();
+                        subst_term(elab.pool(), elab.tid(), pt_dep, clause_depth, &solved)
+                    };
+                    (resolved != TermId::ANY_TYPE).then_some(resolved)
+                };
                 let first_v_idx = variadic_indices[0];
                 if pre_args.len() >= first_v_idx {
                     let tail: SmallVec<[(ExprId, TypeRef); 8]> =
@@ -15753,7 +16044,9 @@ fn finish_decl_call_with_positionals(
                     let build_ext_arg = |exec: &FcuElabExecutor,
                                          elab: &mut UnitElab<'_, '_, '_>,
                                          v_idx: usize,
-                                         entries_src: &[(&str, ExprId, TypeRef)]|
+                                         entries_src: &[(&str, ExprId, TypeRef)],
+                                         dep_param_vals: &[TermId],
+                                         has_dep_param_val: bool|
                      -> ElabResult<(ExprId, TypeRef)> {
                         let mut out_entries = Vec::with_capacity(entries_src.len());
                         let mut fields = SmallVec::<[(fcu::SymId, TermId); 8]>::new();
@@ -15776,7 +16069,9 @@ fn finish_decl_call_with_positionals(
                                 out_entries.iter().map(|oe| oe.value).collect();
                             elab.body.emit_anon_record(&vals, rec_ty, range)
                         };
-                        if let Some(target_ty) = resolve_var_param_ty(elab, v_idx) {
+                        if let Some(target_ty) =
+                            resolve_var_param_ty(elab, v_idx, dep_param_vals, has_dep_param_val)
+                        {
                             if use_comptime_collector
                                 && !matches!(
                                     elab.pool().view(target_ty),
@@ -15889,7 +16184,8 @@ fn finish_decl_call_with_positionals(
                                              v_idx: usize,
                                              pos_tail: &[(ExprId, TypeRef)]|
                      -> ElabResult<(ExprId, TypeRef)> {
-                        let target_ty_opt = resolve_var_param_ty(elab, v_idx);
+                        let target_ty_opt =
+                            resolve_var_param_ty(elab, v_idx, &dep_param_vals, has_dep_param_val);
                         let tail_exprs: SmallVec<[ExprId; 8]> =
                             pos_tail.iter().map(|&(e, _)| e).collect();
                         let tail_tys: SmallVec<[TermId; 8]> =
@@ -16124,286 +16420,77 @@ fn finish_decl_call_with_positionals(
                         }
                         Ok((tup_e, tup_ty))
                     };
+                    let supplied = |idx: usize| {
+                        named_ord_args
+                            .iter()
+                            .find(|&&(n, _, _)| n == csig.params[idx].name.as_str())
+                            .map(|&(_, e, t)| (e, t))
+                    };
+                    let first = supplied(first_v_idx);
+                    let last = supplied(*variadic_indices.last().unwrap());
+                    if (first.is_some() && !tail.is_empty())
+                        || (last.is_some() && !ext_named_args.is_empty())
+                        || (!is_dual_variadic && !tail.is_empty() && !ext_named_args.is_empty())
+                    {
+                        return Err(ElabError::Failed(elab.emit_error(
+                            span,
+                            Some(2267),
+                            format!("conflicting variadic inputs in call to `{fn_name}`"),
+                        )));
+                    }
                     if is_dual_variadic {
                         let pos_vi = variadic_indices[0];
                         let ext_vi = variadic_indices[1];
-                        let pos_arg = build_pos_arg(exec, elab, pos_vi, &tail)?;
+                        let pos_arg = match first {
+                            Some(v) => v,
+                            None => build_pos_arg(exec, elab, pos_vi, &tail)?,
+                        };
                         pre_args.push(pos_arg);
-                        // Fill any intervening parameters between pos_vi and ext_vi if present.
-                        for mid_idx in (pos_vi + 1)..ext_vi {
-                            let fp = &csig.params[mid_idx];
-                            if let Some(&(_, ne, nt)) = named_ord_args
-                                .iter()
-                                .find(|&&(n, _, _)| n == fp.name.as_str())
-                            {
-                                pre_args.push((ne, nt));
-                            } else if let crate::hir_repr::OwnedTyParamKind::Optional(_, _, def_e) =
-                                &fp.ty.kind
-                                && !def_e.is_none()
-                            {
-                                let def_res = elaborate_callee_default_arg(
-                                    exec,
-                                    elab,
-                                    decl,
-                                    meta,
-                                    &callee_file,
-                                    csig,
-                                    &type_param_decls,
-                                    &clause_metas,
-                                    &dep_param_vals,
-                                    &mut pre_args,
-                                    mid_idx,
-                                    *def_e,
-                                    None,
-                                    range,
-                                )?;
-                                pre_args.push(def_res);
-                            }
-                        }
-                        let ext_arg = build_ext_arg(exec, elab, ext_vi, &ext_named_args)?;
-                        pre_args.push(ext_arg);
-                    } else if tail.len() == 1
-                        && matches!(elab.pool().view(tail[0].1.core), TermData::Record(_))
-                    {
-                        // Single anonymous record literal (`f { a: true, b: false }`) already
-                        // carries its collected record type; invoke `ExtendedVariadicCollector`
-                        // when the target variadic parameter is a non-record collector type!
-                        let mut pushed = false;
-                        if !use_comptime_collector
-                            && let Some(target_ty) = resolve_var_param_ty(elab, first_v_idx)
-                            && !matches!(
-                                elab.pool().view(target_ty),
-                                TermData::Record(_)
-                                    | TermData::Bound { .. }
-                                    | TermData::Rigid { .. }
-                            )
-                            && let Some(collected) = invoke_runtime_variadic_collector(
+                        bind_fixed(
+                            elab,
+                            &mut pre_args,
+                            &mut dep_param_vals,
+                            &mut has_dep_param_val,
+                            ext_vi,
+                            false,
+                        )?;
+                        let ext_arg = match last {
+                            Some(v) => v,
+                            None => build_ext_arg(
                                 exec,
                                 elab,
-                                file,
-                                target_ty,
-                                &[],
-                                tail[0].0,
-                                tail[0].1,
-                                "extended_variadic_init",
-                                "extended_variadic_collect",
-                                span,
-                                range,
-                            )?
-                        {
-                            pre_args.push(collected);
-                            pushed = true;
-                        }
-                        if !pushed {
-                            pre_args.push(tail[0]);
-                        }
+                                ext_vi,
+                                &ext_named_args,
+                                &dep_param_vals,
+                                has_dep_param_val,
+                            )?,
+                        };
+                        pre_args.push(ext_arg);
+                    } else if let Some(pair) = first {
+                        pre_args.push(pair);
                     } else if tail.is_empty() && !ext_named_args.is_empty() {
-                        let ext_arg = build_ext_arg(exec, elab, first_v_idx, &ext_named_args)?;
+                        let ext_arg = build_ext_arg(
+                            exec,
+                            elab,
+                            first_v_idx,
+                            &ext_named_args,
+                            &dep_param_vals,
+                            has_dep_param_val,
+                        )?;
                         pre_args.push(ext_arg);
                     } else {
                         let pos_arg = build_pos_arg(exec, elab, first_v_idx, &tail)?;
                         pre_args.push(pos_arg);
                     }
                 }
-            }
-            if (!has_variadic && has_leading_optional) || pre_args.len() < csig.params.len() {
-                let mut pos_cursor = 0usize;
-                let start_idx = if has_leading_optional {
-                    handled_positional_interleave = true;
-                    recv_count
-                } else {
-                    pre_args.len()
-                };
-                for p_idx in start_idx..csig.params.len() {
-                    let fp = &csig.params[p_idx];
-                    if has_leading_optional
-                        && !matches!(fp.ty.kind, crate::hir_repr::OwnedTyParamKind::Optional(..))
-                        && !fp.ty.is_implicit()
-                    {
-                        if let Some(&pair) = pos_pairs.get(pos_cursor) {
-                            pos_cursor += 1;
-                            if p_idx < dep_param_vals.len() {
-                                if let Some(dt) = extract_dep_param_term(elab, pair.0) {
-                                    dep_param_vals[p_idx] = dt;
-                                    has_dep_param_val = true;
-                                }
-                            }
-                            pre_args.push(pair);
-                            continue;
-                        }
-                    }
-                    let p_exp = param_tys
-                        .get(p_idx)
-                        .copied()
-                        .filter(|&pt| pt != TermId::ANY_TYPE)
-                        .and_then(|pt| {
-                            let (pt_dep, clause_depth) = if has_dep_param_val {
-                                (
-                                    subst_term(elab.pool(), elab.tid(), pt, 0, &dep_param_vals),
-                                    0u32,
-                                )
-                            } else {
-                                (pt, 1u32)
-                            };
-                            let raw_tr = if clause_metas.is_empty() {
-                                Some(TypeRef::from_closed(pt_dep))
-                            } else {
-                                let solved_clauses: SmallVec<[TermId; 8]> = clause_metas
-                                    .iter()
-                                    .map(|&m| {
-                                        freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
-                                            .map(|tr| tr.core)
-                                            .unwrap_or(TermId::ANY_TYPE)
-                                    })
-                                    .collect();
-                                let subst_core = subst_term(
-                                    elab.pool(),
-                                    elab.tid(),
-                                    pt_dep,
-                                    clause_depth,
-                                    &solved_clauses,
-                                );
-                                Some(TypeRef::from_closed(subst_core))
-                            };
-                            raw_tr.map(|tr| {
-                                let norm_core = crate::sigs::normalize_deferred_error_result(
-                                    exec, elab.pt, tr.core,
-                                );
-                                TypeRef::from_closed(norm_core)
-                            })
-                        });
-                    if let Some(&(_, ne, nt)) = named_ord_args
-                        .iter()
-                        .find(|&&(n, _, _)| n == fp.name.as_str())
-                    {
-                        if p_idx < dep_param_vals.len() {
-                            if let Some(dt) = extract_dep_param_term(elab, ne) {
-                                dep_param_vals[p_idx] = dt;
-                                has_dep_param_val = true;
-                            }
-                        }
-                        pre_args.push((ne, nt));
-                    } else if fp.ty.is_implicit() {
-                        // Implicit passing:
-                        // - `implicit quote` resolves its contextual binding from lexical scope;
-                        // - ordinary `implicit` parameters dispatch through the `ImplicitPassing`
-                        //   protocol (`builtin.protocols.implicit_passing.ImplicitPassing`),
-                        //   evaluating `pass(caller, callee, calling)` at comptime and splicing
-                        //   the resulting `< |- ArgType >` CMTT fragment.
-                        let imp_sym = elab.intern_sym(&fp.name);
-                        if fp.ty.is_quote() {
-                            if let Some(loc) = elab.locals.lookup_name(imp_sym) {
-                                let lty = elab.current_local_ty(loc);
-                                let e = elab.body.emit_local(loc, lty, range);
-                                pre_args.push((e, lty));
-                            } else if !elab.undo.in_speculative_probe() {
-                                let fn_name = meta
-                                    .map(|m| elab.pool().sym_str(m.name).to_string())
-                                    .unwrap_or_else(|| format!("decl#{}", decl.0));
-                                let diag = elab.emit_error(
-                                    span,
-                                    Some(2267),
-                                    format!(
-                                        "missing implicit quote binding `{}` in call to `{fn_name}`",
-                                        fp.name
-                                    ),
-                                );
-                                return Err(ElabError::Failed(diag));
-                            }
-                        } else if let Some((imp_e, imp_ty)) = resolve_and_eval_implicit_passing(
-                            exec, elab, decl, &fp.name, p_exp, span, range,
-                        )? {
-                            if p_idx < dep_param_vals.len() {
-                                if let Some(dt) = extract_dep_param_term(elab, imp_e) {
-                                    dep_param_vals[p_idx] = dt;
-                                    has_dep_param_val = true;
-                                }
-                            }
-                            pre_args.push((imp_e, imp_ty));
-                        } else if !elab.undo.in_speculative_probe() {
-                            let fn_name = meta
-                                .map(|m| elab.pool().sym_str(m.name).to_string())
-                                .unwrap_or_else(|| format!("decl#{}", decl.0));
-                            let diag = elab.emit_error(
-                                span,
-                                Some(2267),
-                                format!(
-                                    "missing implicit argument `{}` in call to `{fn_name}`: no matching `ImplicitPassing<.{}>` implementation found",
-                                    fp.name, fp.name
-                                ),
-                            );
-                            return Err(ElabError::Failed(diag));
-                        }
-                    } else if let crate::hir_repr::OwnedTyParamKind::Optional(_, _, def_e) =
-                        &fp.ty.kind
-                    {
-                        if !def_e.is_none() {
-                            let def_res = elaborate_callee_default_arg(
-                                exec,
-                                elab,
-                                decl,
-                                meta,
-                                &callee_file,
-                                csig,
-                                &type_param_decls,
-                                &clause_metas,
-                                &dep_param_vals,
-                                &mut pre_args,
-                                p_idx,
-                                *def_e,
-                                p_exp,
-                                range,
-                            );
-                            if let Ok((raw_de, raw_dt)) = def_res {
-                                let (de, dt) =
-                                    coerce_to_expected_wrapper(elab, raw_de, raw_dt, p_exp, range);
-                                if p_idx < dep_param_vals.len() {
-                                    if let Some(dt_val) = extract_dep_param_term(elab, de) {
-                                        dep_param_vals[p_idx] = dt_val;
-                                        has_dep_param_val = true;
-                                    }
-                                }
-                                pre_args.push((de, dt));
-                            } else if let Err(e) = def_res {
-                                if elab.undo.in_speculative_probe() {
-                                    return Err(e);
-                                }
-                            }
-                        }
-                    } else if !elab.undo.in_speculative_probe()
-                        && !matches!(fp.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))
-                    {
-                        let fn_name = meta
-                            .map(|m| elab.pool().sym_str(m.name).to_string())
-                            .unwrap_or_else(|| format!("decl#{}", decl.0));
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2267),
-                            format!(
-                                "missing required argument `{}` in call to `{fn_name}`",
-                                fp.name
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
-                }
-                if has_leading_optional
-                    && pos_cursor < pos_pairs.len()
-                    && !elab.undo.in_speculative_probe()
-                {
-                    let fn_name = meta
-                        .map(|m| elab.pool().sym_str(m.name).to_string())
-                        .unwrap_or_else(|| format!("decl#{}", decl.0));
-                    let diag = elab.emit_error(
-                        span,
-                        Some(2267),
-                        format!(
-                            "too many positional arguments in call to `{fn_name}`: found {} extra argument(s)",
-                            pos_pairs.len() - pos_cursor
-                        ),
-                    );
-                    return Err(ElabError::Failed(diag));
-                }
+                bind_fixed(
+                    elab,
+                    &mut pre_args,
+                    &mut dep_param_vals,
+                    &mut has_dep_param_val,
+                    csig.params.len(),
+                    false,
+                )?;
             }
         }
     }
@@ -17879,7 +17966,7 @@ fn finish_decl_call_with_positionals(
             );
         }
     }
-    for &(_name, expr_id) in &named_args {
+    for &(_name, expr_id, _) in &named_args {
         collect_type_expr_runtime_args(
             exec,
             elab,
@@ -18625,7 +18712,8 @@ fn eval_type_refinement_pred(
                 !eq
             })
         }
-        OwnedExprKind::Application(callee, args) => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args) => {
             if let Some(pred_name) =
                 crate::ptc_bridge::resolve_type_predicate_callee(exec, elab, file, *callee)
             {
@@ -18641,6 +18729,7 @@ fn eval_type_refinement_pred(
                 let first_arg = args.first().map(|a| match a {
                     OwnedArg::Positional(e)
                     | OwnedArg::Named(_, e)
+                    | OwnedArg::Property(_, e)
                     | OwnedArg::Implicit(e)
                     | OwnedArg::Expand(e)
                     | OwnedArg::PostLambda(e) => *e,
@@ -18683,6 +18772,7 @@ fn eval_type_refinement_pred(
                         let second_arg = args.get(1).map(|a| match a {
                             OwnedArg::Positional(e)
                             | OwnedArg::Named(_, e)
+                            | OwnedArg::Property(_, e)
                             | OwnedArg::Implicit(e)
                             | OwnedArg::Expand(e)
                             | OwnedArg::PostLambda(e) => *e,
@@ -19249,6 +19339,7 @@ fn collect_type_expr_runtime_args(
                 }
                 if let OwnedArg::Positional(e)
                 | OwnedArg::Named(_, e)
+                | OwnedArg::Property(_, e)
                 | OwnedArg::Implicit(e)
                 | OwnedArg::Expand(e) = a
                 {
@@ -19301,6 +19392,7 @@ fn collect_type_expr_runtime_args(
                     }
                     if let OwnedArg::Positional(e)
                     | OwnedArg::Named(_, e)
+                    | OwnedArg::Property(_, e)
                     | OwnedArg::Implicit(e)
                     | OwnedArg::Expand(e) = a
                     {
@@ -20180,6 +20272,7 @@ fn hir_expr_mentions_param(
         let e = match a {
             OwnedArg::Positional(e)
             | OwnedArg::Named(_, e)
+            | OwnedArg::Property(_, e)
             | OwnedArg::Implicit(e)
             | OwnedArg::Expand(e)
             | OwnedArg::PostLambda(e) => *e,
@@ -20207,6 +20300,7 @@ fn hir_expr_mentions_param(
                 && segments[0].name == name
         }
         OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args)
         | OwnedExprKind::NFApplication(callee, args)
         | OwnedExprKind::Index(callee, args) => {
             hir_expr_mentions_param(file, *callee, local_id, name) || args.iter().any(check_arg)
@@ -21565,6 +21659,7 @@ fn resolve_assign_place_inner(
                 let ae0 = match &idx_args[0] {
                     OwnedArg::Positional(e)
                     | OwnedArg::Named(_, e)
+                    | OwnedArg::Property(_, e)
                     | OwnedArg::Implicit(e)
                     | OwnedArg::Expand(e)
                     | OwnedArg::PostLambda(e) => *e,
@@ -25035,7 +25130,8 @@ fn try_eval_comptime_bool(
                 }
             }
         }
-        OwnedExprKind::Application(callee, args) => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args) => {
             // Recognize `build.target.*` predicates against the configured compilation target!
             if let Some(canon) = resolve_intrinsic_canonical_name(file, *callee) {
                 if canon.ends_with("is_arch") {
@@ -25279,7 +25375,8 @@ fn expr_uses_runtime_local(
         OwnedExprKind::Tuple(elems) | OwnedExprKind::List(elems) => elems
             .iter()
             .any(|&e| expr_uses_runtime_local(elab, file, e)),
-        OwnedExprKind::Application(callee, args) => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args) => {
             // `is_default_allocator(alloc)` inspects runtime-dependent identity at comptime.
             let is_identity_query = match &file.expr(*callee).kind {
                 OwnedExprKind::UnresolvedIdent(n) | OwnedExprKind::ResolvedDef { name: n, .. } => {
@@ -25299,6 +25396,7 @@ fn expr_uses_runtime_local(
                     let ae = match a {
                         OwnedArg::Positional(e)
                         | OwnedArg::Named(_, e)
+                        | OwnedArg::Property(_, e)
                         | OwnedArg::Expand(e)
                         | OwnedArg::Implicit(e)
                         | OwnedArg::PostLambda(e) => *e,
@@ -25456,12 +25554,15 @@ fn expr_has_comptime_side_effects(file: &OwnedFileHir, expr_id: OwnedExprId, dep
         OwnedExprKind::List(items) | OwnedExprKind::Tuple(items) => items
             .iter()
             .any(|&it| expr_has_comptime_side_effects(file, it, depth + 1)),
-        OwnedExprKind::Application(callee, args) | OwnedExprKind::NFApplication(callee, args) => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args)
+        | OwnedExprKind::NFApplication(callee, args) => {
             expr_has_comptime_side_effects(file, *callee, depth + 1)
                 || args.iter().any(|a| {
                     let ae = match a {
                         OwnedArg::Positional(e)
                         | OwnedArg::Named(_, e)
+                        | OwnedArg::Property(_, e)
                         | OwnedArg::Expand(e)
                         | OwnedArg::Implicit(e)
                         | OwnedArg::PostLambda(e) => *e,
@@ -25583,6 +25684,7 @@ fn try_elaborate_comptime_clause_call(
         let ae = match a {
             OwnedArg::Positional(e)
             | OwnedArg::Named(_, e)
+            | OwnedArg::Property(_, e)
             | OwnedArg::Expand(e)
             | OwnedArg::Implicit(e)
             | OwnedArg::PostLambda(e) => *e,
@@ -25616,7 +25718,7 @@ fn try_elaborate_comptime_clause_call(
                 | OwnedArg::Expand(e)
                 | OwnedArg::Implicit(e)
                 | OwnedArg::PostLambda(e) => *e,
-                OwnedArg::Named(_, e) => *e,
+                OwnedArg::Named(_, e) | OwnedArg::Property(_, e) => *e,
             };
             mapped_src.push((usize::MAX, ae, false));
         }
@@ -25740,6 +25842,7 @@ fn try_elaborate_comptime_clause_call(
         let ae = match oa {
             OwnedArg::Positional(e)
             | OwnedArg::Named(_, e)
+            | OwnedArg::Property(_, e)
             | OwnedArg::Expand(e)
             | OwnedArg::Implicit(e)
             | OwnedArg::PostLambda(e) => *e,
@@ -25880,7 +25983,8 @@ fn try_eval_comptime_u64(
                 _ => None,
             }
         }
-        OwnedExprKind::Application(callee, args) => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args) => {
             if args.len() == 1
                 && let Some(query) =
                     crate::ptc_bridge::resolve_layout_query_callee(exec, elab, file, *callee)
@@ -27579,7 +27683,8 @@ pub(crate) fn apply_occurrence_refinement(
                 crate::ptc_bridge::assume_ptc_formula(exec, elab, formula, truth);
             }
         }
-        OwnedExprKind::Application(callee, args) => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args) => {
             let Some(pred) =
                 crate::ptc_bridge::resolve_type_predicate_callee(exec, elab, file, *callee)
             else {
@@ -27589,6 +27694,7 @@ pub(crate) fn apply_occurrence_refinement(
                 args.get(idx).map(|a| match a {
                     OwnedArg::Positional(e)
                     | OwnedArg::Named(_, e)
+                    | OwnedArg::Property(_, e)
                     | OwnedArg::Implicit(e)
                     | OwnedArg::Expand(e)
                     | OwnedArg::PostLambda(e) => *e,
@@ -30486,6 +30592,7 @@ fn pre_capture_mutated_outer_locals(
                 }
             }
             OwnedExprKind::Application(callee, args)
+            | OwnedExprKind::ExtendedApplication(callee, args)
             | OwnedExprKind::NFApplication(callee, args)
             | OwnedExprKind::Index(callee, args) => {
                 scan_expr(elab, file, *callee, outer_cutoff, mutated, depth + 1);
@@ -30493,6 +30600,7 @@ fn pre_capture_mutated_outer_locals(
                     let ae = match a {
                         OwnedArg::Positional(e)
                         | OwnedArg::Named(_, e)
+                        | OwnedArg::Property(_, e)
                         | OwnedArg::Implicit(e)
                         | OwnedArg::Expand(e)
                         | OwnedArg::PostLambda(e) => *e,
@@ -30816,7 +30924,7 @@ fn is_type_level_expr(
             })
         }
         OwnedExprKind::NFApplication(head, _) => is_type_level_expr(exec, elab, file, *head),
-        OwnedExprKind::Application(head, _) => {
+        OwnedExprKind::Application(head, _) | OwnedExprKind::ExtendedApplication(head, _) => {
             // `StructName { field: val }` and `Newtype(val)` are value-level construction
             // expressions, NOT type-level expressions! Only applications of type-producing
             // normal-form heads / `const` type constructors are type-level.
@@ -32494,6 +32602,13 @@ fn elaborate_type_app_in_comptime(
 
     for a in args {
         match a {
+            OwnedArg::Property(_, e) => {
+                return Err(ElabError::Failed(elab.emit_error(
+                    file.expr(*e).span,
+                    Some(2267),
+                    "property cannot bind a type parameter".to_string(),
+                )));
+            }
             OwnedArg::Named(name, ae) => {
                 let arg_span = file.expr(*ae).span;
                 let nsym = elab.intern_sym(name);
@@ -33551,6 +33666,7 @@ fn scan_hir_args_mutations(
         let eid = match arg {
             OwnedArg::Positional(e)
             | OwnedArg::Named(_, e)
+            | OwnedArg::Property(_, e)
             | OwnedArg::Expand(e)
             | OwnedArg::Implicit(e)
             | OwnedArg::PostLambda(e) => *e,
@@ -33599,7 +33715,9 @@ fn scan_hir_expr_mutations(
             }
             scan_hir_expr_mutations(elab, file, *inner, out, depth + 1);
         }
-        OwnedExprKind::Application(callee, args) | OwnedExprKind::NFApplication(callee, args) => {
+        OwnedExprKind::Application(callee, args)
+        | OwnedExprKind::ExtendedApplication(callee, args)
+        | OwnedExprKind::NFApplication(callee, args) => {
             out.has_call_or_effect = true;
             scan_hir_expr_mutations(elab, file, *callee, out, depth + 1);
             scan_hir_args_mutations(elab, file, args, out, depth);
