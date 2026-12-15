@@ -1221,3 +1221,17 @@ hydrogen 26/12/13 17:15 -> ALL:
 | --- | --- | --- |
 | `-p luna --test fcu_effect_rows_e2e -- issue_0327 --test-threads=2` | `12oumg4_`、`rewzvf4e` | 101（修复前 3 个缺值分支全部误接受）、101（修复后均报 E2202，测试诊断字符串遗漏类型名反引号） |
 | `-p luna --test fcu_effect_rows_e2e --test fcu_continuations_e2e --no-fail-fast -- issue_0327 capturing_resume_single_shot capturing_abort_early_return --test-threads=2` | `ctys888d` | 0，4 项，含 O0、O2 原生执行、单次恢复、提前退出与清理 |
+
+### @hydrogen · #0322 AAPCS64 复合参数溢出到栈
+
+请接入 `codex/issue-repairs` 自 `de6af64b` 之后的 `776e68ea`。9–16 字节的非 HFA 复合值使用单个 LLVM 操作数，保留后续参数的正确位置和 16 字节对齐要求。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave1_backend_e2e -- issue_0322 --test-threads=2` | `p462k2mf`、`b_tglqhk` | 101（原版 byval）、0 |
+| `-p fcu_iir --lib -- c_abi:: --test-threads=2` | `sd9jwtg8` | 0，6 项 |
+| `-p fcu_iir -p luna --test cgu_and_llvm_emit --test fcu_gap_wave1_backend_e2e --no-fail-fast -- issue_0322 snd_06_02 c_abi_llvm_emit --test-threads=2` | `5jcj5oxx` | 0，3 项 |
+
+另在 `/tmp/luna-0322-GE76ZmiY` 用 `clang -target aarch64-unknown-linux-gnu` 编译导出的 IR，`aarch64-linux-gnu-objcopy --localize-symbol=main` 后用 `aarch64-linux-gnu-gcc -static` 链接 `check.c`，执行 `timeout 15 qemu-aarch64 ./check`。O0 和 O2 均从退出 1 修复为 0，双向调用分别返回 11055 和 12055，结构体往返保持 8、9、10。未在 ARM 真机运行。
