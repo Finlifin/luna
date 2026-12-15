@@ -8,6 +8,7 @@ use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.iterator.{IntoIterator, Iterator, emit_item}
+use protocols.memory.{kill, modify, read, system, write}
 use protocols.ops.{Index, VariadicCollector}
 use protocols.patterns.{ListPatternView, StableListPatternView}
 use protocols.resources.{Clone, Copy, Drop}
@@ -259,7 +260,11 @@ impl Array<T, N> where T, N: usize {
         }
     }
 
-    pub fn fill(*self, value: T) where requires T :- Clone {
+    pub fn fill(*self, value: T)
+    where
+        requires T :- Clone,
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system(),
+    {
         let base = unsafe { self.as_mut_ptr() };
         var i: usize = 0;
         while i < N {
@@ -273,7 +278,20 @@ impl Array<T, N> where T, N: usize {
         }
     }
 
-    pub fn fill_with(*self, f: %c fn() -> T) where c: Type.vars.Closure {
+    pub fn fill_with(*self, f: %c fn() -> T)
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*'cell)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
+    {
         var i: usize = 0;
         while i < N {
             let next = f();

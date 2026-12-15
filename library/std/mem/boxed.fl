@@ -113,7 +113,16 @@ where
         value
     }
 
-    pub fn replace(*self, value: T) -> T {
+    pub fn replace(*self, value: T) -> T
+    where
+        outcomes
+            modify(self)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.pointee())
+                and kill(.heap)
+                and system(),
+    {
         let addr = self.raw_addr.*;
         let old = unsafe { builtin.mem.raw_read(T, addr) }
         unsafe {
@@ -122,7 +131,16 @@ where
         old
     }
 
-    pub fn set(*self, value: T) {
+    pub fn set(*self, value: T)
+    where
+        outcomes
+            modify(self)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.pointee())
+                and kill(.heap)
+                and system(),
+    {
         let addr = self.raw_addr.*;
         let old = unsafe { builtin.mem.raw_read(T, addr) }
         unsafe {

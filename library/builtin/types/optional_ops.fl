@@ -6,6 +6,7 @@
 use mem.raw;
 use numeric.comparison.Eq;
 use primitives.{Type, bool, str}
+use protocols.memory.{kill, modify, read, system, write}
 use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
 use control.{runtime_abort, runtime_panic}
@@ -61,9 +62,25 @@ pub trait OptionalOps where T {
         Inner,
         requires T == ?Inner;
 
-    fn take(*self) -> ?T;
-    fn take_if(*self, pred: %c fn(*T) -> bool) -> ?T where c: Type.vars.Closure;
-    fn replace(*self, value: T) -> ?T;
+    fn take(*self) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system();
+    fn take_if(*self, pred: %c fn(*T) -> bool) -> ?T
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*'cell)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system();
+    fn replace(*self, value: T) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system();
 
     fn ok_or(self, err: E) -> !E T where E;
     fn ok_or_else(self, err: %c fn() -> E) -> !E T where E, c: Type.vars.Closure;
@@ -273,11 +290,27 @@ impl OptionalOps<T> for ?T where T {
         }
     }
 
-    fn take(*self) -> ?T {
+    fn take(*self) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system(),
+    {
         unsafe { raw.replace(self, null) }
     }
 
-    fn take_if(*self, pred: %c fn(*T) -> bool) -> ?T where c: Type.vars.Closure {
+    fn take_if(*self, pred: %c fn(*T) -> bool) -> ?T
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*'cell)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
+    {
         let current = unsafe { raw.replace(self, null) };
         current match {
             value? =>
@@ -291,7 +324,10 @@ impl OptionalOps<T> for ?T where T {
         }
     }
 
-    fn replace(*self, value: T) -> ?T {
+    fn replace(*self, value: T) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system(),
+    {
         unsafe { raw.replace(self, value) }
     }
 

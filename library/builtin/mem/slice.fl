@@ -20,7 +20,7 @@ use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.iterator.{Iterator, SliceIter, emit_item, slice_iter}
-use protocols.memory.{AsCell, ptr_from_addr, union_view}
+use protocols.memory.{AsCell, kill, modify, ptr_from_addr, read, system, union_view, write}
 use protocols.ops.{Index, SpaceApply, VariadicCollector}
 use protocols.patterns.{
     ConcatPatternView,
@@ -808,7 +808,11 @@ impl Slice<T> where T {
         self.rotate_left(len - k);
     }
 
-    pub fn fill(*self, value: T) where requires T :- Clone {
+    pub fn fill(*self, value: T)
+    where
+        requires T :- Clone,
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and kill(.heap) and system(),
+    {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
         var i: usize = 0;
@@ -823,7 +827,20 @@ impl Slice<T> where T {
         }
     }
 
-    pub fn fill_with(*self, f: %c fn() -> T) where c: Type.vars.Closure {
+    pub fn fill_with(*self, f: %c fn() -> T)
+    where
+        c: Type.vars.Closure,
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.*)
+                and kill(.heap)
+                and read(.external)
+                and write(.external)
+                and kill(.external)
+                and system(),
+    {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
         var i: usize = 0;
@@ -857,7 +874,11 @@ impl Slice<T> where T {
         ()
     }
 
-    pub fn clone_from_slice(*self, src: Slice<T>) -> !SliceCopyLenErr void where requires T :- Clone {
+    pub fn clone_from_slice(*self, src: Slice<T>) -> !SliceCopyLenErr void
+    where
+        requires T :- Clone,
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and kill(.heap) and system(),
+    {
         let len = self.raw_len.*;
         if len != src.raw_len {
             return error SliceCopyLenErr.LengthMismatch;

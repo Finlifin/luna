@@ -609,6 +609,12 @@ struct ViewDep {
     /// (e.g. `pp.*`, `self.log.*`, `env.out.*`). Dereferencing an indirect pointer
     /// accesses memory outside LLVM's direct `memory(argmem: ...)` parameter region (Issue 0032).
     indirect_deref: bool,
+    /// `true` iff this dependency was stored into a container as an element-level borrowed view
+    /// via `connect(value, container)` / container-store propagation (e.g. `v.push(s.as_str())`),
+    /// rather than representing the container's own backing storage (`v.as_slice()`). Overwriting
+    /// or reallocating the container's interior buffer never kills element-connected views' own
+    /// backing allocations (Issue 0163).
+    from_connect: bool,
 }
 
 type DepSet = SmallVec<[ViewDep; 4]>;
@@ -638,6 +644,7 @@ fn insert_dep(set: &mut DepSet, dep: ViewDep) {
         };
         existing.layout_epoch = existing.layout_epoch.min(dep.layout_epoch);
         existing.indirect_deref |= dep.indirect_deref;
+        existing.from_connect &= dep.from_connect;
         return;
     }
     set.push(dep);
@@ -845,6 +852,7 @@ impl TwoGraphState {
                             strength: DepStrength::Alive,
                             origin_expr: body.root,
                             indirect_deref: false,
+                            from_connect: false,
                         },
                     );
                 }
@@ -862,6 +870,7 @@ impl TwoGraphState {
                         strength: DepStrength::Alive,
                         origin_expr: body.root,
                         indirect_deref: false,
+                        from_connect: false,
                     },
                 );
             }
@@ -1660,6 +1669,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             strength: DepStrength::Alive,
                             origin_expr,
                             indirect_deref: false,
+                            from_connect: false,
                         },
                     );
                 }
@@ -1840,6 +1850,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             strength: DepStrength::Alive,
             origin_expr: expr,
             indirect_deref: false,
+            from_connect: false,
         };
         for (set, suspended) in &mut self.effect_comp_dep_sets {
             if *suspended {
@@ -3362,6 +3373,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         strength: DepStrength::Alive,
                         origin_expr: expr,
                         indirect_deref: false,
+                        from_connect: false,
                     },
                 );
                 deps
@@ -3405,6 +3417,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         strength: DepStrength::Alive,
                         origin_expr: expr,
                         indirect_deref: false,
+                        from_connect: false,
                     },
                 );
                 deps
@@ -4046,6 +4059,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             strength: DepStrength::Alive,
                             origin_expr: expr,
                             indirect_deref: false,
+                            from_connect: false,
                         },
                     );
                     self.record_comp_deps(&out);
@@ -4075,6 +4089,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 strength: DepStrength::Alive,
                                 origin_expr: expr,
                                 indirect_deref: false,
+                                from_connect: false,
                             },
                         );
                         union_deps(&mut out, &inner_deps);
@@ -4101,6 +4116,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         strength: DepStrength::Alive,
                         origin_expr: expr,
                         indirect_deref: false,
+                        from_connect: false,
                     },
                 );
                 out
@@ -4127,6 +4143,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         strength: DepStrength::Alive,
                         origin_expr: expr,
                         indirect_deref: false,
+                        from_connect: false,
                     },
                 );
                 out
@@ -4761,6 +4778,62 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.output.has_dynamic_call = true;
                 self.output.clears_terminates = true;
                 self.output.callee_stack_bound = StackBoundKind::Unbounded;
+                // Issue 0162: a `DynCall` receiving a pointer parameter (or a local carrying a
+                // pointer parameter) may read through it even when the trait method is `pure`,
+                // and may read, write, or capture it when impure. Mark `param_read` (and
+                // `param_written` + `param_captured` when impure) so LLVM never emits unsound
+                // `ptr readonly` / `ptr writeonly` / `captures(none)`!
+                for deps in std::iter::once(&recv_all_deps).chain(arg_deps.iter()) {
+                    for dep in deps {
+                        let Some(node) = state.nodes.get(dep.node.0 as usize) else {
+                            continue;
+                        };
+                        match node.origin {
+                            ResourceOrigin::Param(p_slot) => {
+                                if let Some(rd) = self.param_read.get_mut(p_slot as usize) {
+                                    *rd = true;
+                                }
+                                if !member_is_pure {
+                                    if let Some(wr) = self.param_written.get_mut(p_slot as usize) {
+                                        *wr = true;
+                                    }
+                                    if let Some(cap) = self.param_captured.get_mut(p_slot as usize)
+                                    {
+                                        *cap = true;
+                                    }
+                                }
+                            }
+                            ResourceOrigin::Local(loc) => {
+                                if let Some(carried) = state.local_deps.get(loc.index()) {
+                                    for cdep in carried {
+                                        if let Some(ResourceOrigin::Param(p_slot)) =
+                                            state.nodes.get(cdep.node.0 as usize).map(|n| n.origin)
+                                        {
+                                            if let Some(rd) =
+                                                self.param_read.get_mut(p_slot as usize)
+                                            {
+                                                *rd = true;
+                                            }
+                                            if !member_is_pure {
+                                                if let Some(wr) =
+                                                    self.param_written.get_mut(p_slot as usize)
+                                                {
+                                                    *wr = true;
+                                                }
+                                                if let Some(cap) =
+                                                    self.param_captured.get_mut(p_slot as usize)
+                                                {
+                                                    *cap = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if member_is_pure {
                     self.output.memory_effect =
                         join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemRead);
@@ -5333,6 +5406,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             strength: DepStrength::Alive,
                             origin_expr: expr,
                             indirect_deref: false,
+                            from_connect: false,
                         },
                     );
                     return out;
@@ -5394,6 +5468,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 arguments,
                 ..
             } => {
+                let op_is_memory_pure = self.effect_decl_is_memory_pure(operation.declaration);
                 let mut per_arg_deps: SmallVec<[DepSet; 6]> = SmallVec::new();
                 let mut arg_deps = DepSet::new();
                 for a in arguments.iter() {
@@ -5401,15 +5476,65 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.check_no_borrowing_callable_escape(state, a, "an effect request argument");
                     for dep in &d {
                         self.check_dep_valid(state, dep, expr);
-                        if let Some(ResourceOrigin::Param(caller_src)) =
-                            state.nodes.get(dep.node.0 as usize).map(|n| n.origin)
-                            && let Some(cap) = self.param_captured.get_mut(caller_src as usize)
-                        {
-                            *cap = true;
+                        // Issue 0148 & Issue 0162: passing a pointer parameter (or a local carrying
+                        // one) into an `EffectRequest` lets the handler read, write, or capture it!
+                        let Some(node) = state.nodes.get(dep.node.0 as usize) else {
+                            continue;
+                        };
+                        match node.origin {
+                            ResourceOrigin::Param(caller_src) => {
+                                if let Some(cap) = self.param_captured.get_mut(caller_src as usize)
+                                {
+                                    *cap = true;
+                                }
+                                if let Some(rd) = self.param_read.get_mut(caller_src as usize) {
+                                    *rd = true;
+                                }
+                                if !op_is_memory_pure
+                                    && let Some(wr) =
+                                        self.param_written.get_mut(caller_src as usize)
+                                {
+                                    *wr = true;
+                                }
+                            }
+                            ResourceOrigin::Local(loc) => {
+                                if let Some(carried) = state.local_deps.get(loc.index()) {
+                                    for cdep in carried {
+                                        if let Some(ResourceOrigin::Param(caller_src)) =
+                                            state.nodes.get(cdep.node.0 as usize).map(|n| n.origin)
+                                        {
+                                            if let Some(cap) =
+                                                self.param_captured.get_mut(caller_src as usize)
+                                            {
+                                                *cap = true;
+                                            }
+                                            if let Some(rd) =
+                                                self.param_read.get_mut(caller_src as usize)
+                                            {
+                                                *rd = true;
+                                            }
+                                            if !op_is_memory_pure
+                                                && let Some(wr) =
+                                                    self.param_written.get_mut(caller_src as usize)
+                                            {
+                                                *wr = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     union_deps(&mut arg_deps, &d);
                     per_arg_deps.push(d);
+                }
+                if !op_is_memory_pure {
+                    self.output.memory_effect = MemoryEffect::Unknown;
+                    self.output.purity_tier = PurityTier::P0;
+                } else {
+                    self.output.memory_effect =
+                        join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
                 }
                 if !arg_deps.is_empty() {
                     self.record_comp_deps(&arg_deps);
@@ -5711,6 +5836,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         strength: DepStrength::Alive,
                                         origin_expr: arm.body,
                                         indirect_deref: false,
+                                        from_connect: false,
                                     };
                                     if let Some(slot_deps) =
                                         arm_state.local_deps.get_mut(ploc.index())
@@ -6080,6 +6206,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 strength: DepStrength::Alive,
                                 origin_expr: expr,
                                 indirect_deref: false,
+                                from_connect: false,
                             },
                         );
                     }
@@ -6096,6 +6223,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 strength: DepStrength::Alive,
                                 origin_expr: expr,
                                 indirect_deref: false,
+                                from_connect: false,
                             },
                         );
                     }
@@ -6412,6 +6540,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 strength: DepStrength::Alive,
                                 origin_expr: expr,
                                 indirect_deref: false,
+                                from_connect: false,
                             };
                             if let Some(slot_deps) = closure_state.local_deps.get_mut(ploc.index())
                             {
@@ -6637,6 +6766,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             strength: DepStrength::Alive,
                             origin_expr: expr,
                             indirect_deref: false,
+                            from_connect: false,
                         },
                     );
                     self.record_comp_deps(&deps);
@@ -7004,6 +7134,61 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             self.output.clears_terminates = true;
             self.output.clears_no_trap = true;
             self.output.callee_stack_bound = StackBoundKind::Unbounded;
+            // Issue 0162: an indirect `fn` pointer or `%c fn` closure call receiving a pointer
+            // parameter (directly or via a local view carrier) may read through it even when
+            // `pure`, and may read, write, or capture it when impure. Never emit false LLVM
+            // `ptr readonly` / `ptr writeonly` / `captures(none)`!
+            for deps in std::iter::once(&callee_deps)
+                .chain(arg_deps.iter())
+                .chain(env_deps.iter())
+            {
+                for dep in deps {
+                    let Some(node) = state.nodes.get(dep.node.0 as usize) else {
+                        continue;
+                    };
+                    match node.origin {
+                        ResourceOrigin::Param(p_slot) => {
+                            if let Some(rd) = self.param_read.get_mut(p_slot as usize) {
+                                *rd = true;
+                            }
+                            if !is_pure_callee {
+                                if let Some(wr) = self.param_written.get_mut(p_slot as usize) {
+                                    *wr = true;
+                                }
+                                if let Some(cap) = self.param_captured.get_mut(p_slot as usize) {
+                                    *cap = true;
+                                }
+                            }
+                        }
+                        ResourceOrigin::Local(loc) => {
+                            if let Some(carried) = state.local_deps.get(loc.index()) {
+                                for cdep in carried {
+                                    if let Some(ResourceOrigin::Param(p_slot)) =
+                                        state.nodes.get(cdep.node.0 as usize).map(|n| n.origin)
+                                    {
+                                        if let Some(rd) = self.param_read.get_mut(p_slot as usize) {
+                                            *rd = true;
+                                        }
+                                        if !is_pure_callee {
+                                            if let Some(wr) =
+                                                self.param_written.get_mut(p_slot as usize)
+                                            {
+                                                *wr = true;
+                                            }
+                                            if let Some(cap) =
+                                                self.param_captured.get_mut(p_slot as usize)
+                                            {
+                                                *cap = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if is_pure_callee {
                 let has_arg_views = arg_deps.iter().any(|d| !d.is_empty());
                 let mem = if has_arg_views {
@@ -7515,6 +7700,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let mut nodes_to_bump_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
         let mut nodes_to_bump_interior_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
         let mut nodes_to_inval_layout: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
+        // Issue 0163: `(view_local, backing_node, pre_bump_interior_gen)` records view-carrier
+        // locals (like `var s = v.as_slice()`) that underwent an in-place interior kill
+        // (`s.fill(...)` / `s.fill_with(...)`) so sibling views derived from `v` are invalidated
+        // while `s` itself stays valid if it was already valid prior to the call!
+        let mut carried_interior_reanchors: SmallVec<[(LocalIdx, ResourceNodeId, u32); 4]> =
+            SmallVec::new();
         for fp in &contract.footprint {
             match fp.root_kind {
                 FootprintRootKind::Param => {
@@ -7565,7 +7756,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                     )) && let Some(slot_deps) =
                                                         state.local_deps.get_mut(dst_loc.index())
                                                     {
-                                                        union_deps(slot_deps, src_deps);
+                                                        for sd in src_deps {
+                                                            let mut connected = sd.clone();
+                                                            connected.from_connect = true;
+                                                            insert_dep(slot_deps, connected);
+                                                        }
                                                     }
                                                 }
                                                 ResourceOrigin::Param(caller_dst) => {
@@ -7878,6 +8073,57 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     if !nodes_to_bump_interior_gen.contains(&adep.node) {
                                         nodes_to_bump_interior_gen.push(adep.node);
                                     }
+                                    // Issue 0163: when `kill(self.*)` runs on a non-owning view
+                                    // carrier local (`*Slice<T>`, `*str`, `**T`), `s.ref` carries
+                                    // `s_node` while `s`'s backing container (`v_node` / `arr_node`)
+                                    // lives in `state.local_deps[s]` with `from_connect == false`.
+                                    // Propagate `interior_generation` invalidation (and `Param`
+                                    // `Kill(INTERIOR_SUBVIEW_FIELD)`) to every non-`connect`
+                                    // carried backing dependency so sibling views derived directly
+                                    // from `v` or `arr` are invalidated (`E7302`) — while NEVER
+                                    // bumping element-connected views (`from_connect == true`) or
+                                    // owning containers (`Vec<str>`, `Box<str>`, `HashMap`)!
+                                    if let Some(ResourceOrigin::Local(loc)) =
+                                        state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
+                                        && let Some(loc_ty) =
+                                            self.body.locals.get(loc.index()).map(|m| m.ty.core)
+                                        && !self.provider.needs_drop_type(self.pt, loc_ty)
+                                        && type_may_carry_view(
+                                            self.pt.fcu,
+                                            loc_ty,
+                                            &self.view_protocol_traits,
+                                        )
+                                        && let Some(carried) =
+                                            state.local_deps.get(loc.index()).cloned()
+                                    {
+                                        for cdep in &carried {
+                                            if cdep.from_connect {
+                                                continue;
+                                            }
+                                            if !nodes_to_bump_interior_gen.contains(&cdep.node) {
+                                                nodes_to_bump_interior_gen.push(cdep.node);
+                                            }
+                                            if let Some(cnode) =
+                                                state.nodes.get(cdep.node.0 as usize)
+                                                && cdep.interior_generation
+                                                    == Some(cnode.interior_generation)
+                                            {
+                                                carried_interior_reanchors.push((
+                                                    loc,
+                                                    cdep.node,
+                                                    cnode.interior_generation,
+                                                ));
+                                            }
+                                            self.record_access_for_dep_with_field(
+                                                state,
+                                                cdep,
+                                                FootprintKind::Kill,
+                                                INTERIOR_SUBVIEW_FIELD,
+                                                call_expr,
+                                                Some(callee_decl),
+                                            );
+                                        }
+                                    }
                                 } else if !nodes_to_bump_gen.contains(&adep.node) {
                                     nodes_to_bump_gen.push(adep.node);
                                 }
@@ -8050,6 +8296,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         for nid in nodes_to_bump_interior_gen {
             state.bump_interior_generation(nid, call_expr);
         }
+        // Issue 0163: re-anchor only the view-carrier local (`s`) whose elements were overwritten
+        // in place (`s.fill(...)`), and ONLY when its carried dep was already valid prior to the
+        // bump, so `s` itself remains usable (`s.fill(9); s.get(0)`) while every other view
+        // derived from `v` or `s` (`elem_p`, `inner_p`, sibling `s2`) sees the bumped epoch (`E7302`).
+        for (loc, backing_nid, pre_ig) in carried_interior_reanchors {
+            if let Some(new_ig) = state
+                .nodes
+                .get(backing_nid.0 as usize)
+                .map(|n| n.interior_generation)
+                && let Some(slot_deps) = state.local_deps.get_mut(loc.index())
+            {
+                for dep in slot_deps.iter_mut() {
+                    if dep.node == backing_nid && dep.interior_generation == Some(pre_ig) {
+                        dep.interior_generation = Some(new_ig);
+                    }
+                }
+            }
+        }
         for nid in nodes_to_inval_layout {
             state.invalidate_layout(nid, call_expr);
         }
@@ -8140,7 +8404,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 );
                                 if let Some(slot_deps) = state.local_deps.get_mut(loc.index()) {
                                     for od in other_deps {
-                                        insert_dep(slot_deps, od.clone());
+                                        let mut connected = od.clone();
+                                        connected.from_connect = true;
+                                        insert_dep(slot_deps, connected);
                                     }
                                 }
                             }
@@ -8517,6 +8783,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             strength: DepStrength::Alive,
                             origin_expr: call_expr,
                             indirect_deref: false,
+                            from_connect: false,
                         },
                     );
                 }
@@ -8535,6 +8802,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             strength: edge.strength,
                             origin_expr: call_expr,
                             indirect_deref: false,
+                            from_connect: false,
                         },
                     );
                 }
@@ -8552,6 +8820,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             strength: edge.strength,
                             origin_expr: call_expr,
                             indirect_deref: false,
+                            from_connect: false,
                         },
                     );
                 }
@@ -8595,6 +8864,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         strength: DepStrength::Alive,
                         origin_expr: call_expr,
                         indirect_deref: false,
+                        from_connect: false,
                     },
                 );
             }
@@ -8887,6 +9157,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             strength: DepStrength::LayoutStable,
                             origin_expr: site,
                             indirect_deref: false,
+                            from_connect: false,
                         };
                         insert_dep(&mut slot_layout_deps, layout_dep.clone());
                         if scrutinee_is_ptr {
@@ -10276,10 +10547,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let rd = self.param_read.get(i).copied().unwrap_or(false);
                 let wr = self.param_written.get(i).copied().unwrap_or(false);
                 let cap = self.param_captured.get(i).copied().unwrap_or(false);
-                if rd && !wr {
-                    attrs |= PointerParamAttrs::READONLY;
-                } else if wr && !rd {
-                    attrs |= PointerParamAttrs::WRITEONLY;
+                // Issue 0162: NEVER certify LLVM `readonly` or `writeonly` when the pointer
+                // parameter may be captured (`cap == true`), because any alias derived from the
+                // captured pointer may be read or written by opaque callees, helpers, or effects!
+                if !cap {
+                    if rd && !wr {
+                        attrs |= PointerParamAttrs::READONLY;
+                    } else if wr && !rd {
+                        attrs |= PointerParamAttrs::WRITEONLY;
+                    }
                 }
                 if !cap && !self.output.has_dynamic_call {
                     attrs |= PointerParamAttrs::NOCAPTURE;

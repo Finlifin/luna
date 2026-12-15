@@ -3993,8 +3993,6 @@ pub fn verify_flow_and_certify_summary(
     let mut memory_effect = mem.memory_effect;
     if !no_sync || checker.has_volatile_access || effect_row != TermId::EMPTY_ROW {
         purity_tier = PurityTier::P0;
-    }
-    if checker.has_volatile_access {
         memory_effect = MemoryEffect::Unknown;
     }
     if !terminates && (purity_tier as u8) > (PurityTier::P4 as u8) {
