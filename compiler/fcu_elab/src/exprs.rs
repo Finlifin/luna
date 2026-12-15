@@ -3068,7 +3068,16 @@ fn elaborate_expr_guarded(
             params,
             ret_ty,
             body,
-        } => elaborate_closure_expr(exec, elab, file, params, *ret_ty, *body, expected, span),
+        } => elaborate_closure_expr(
+            exec,
+            elab,
+            file,
+            Some(params),
+            *ret_ty,
+            *body,
+            expected,
+            span,
+        ),
 
         OwnedExprKind::ErrorNew(inner) => {
             let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
@@ -3912,7 +3921,10 @@ fn elaborate_expr_guarded(
                 Ok((e, ty_ty))
             }
         }
-        OwnedExprKind::TyTraitObject(_)
+        OwnedExprKind::TyClosure(..)
+        | OwnedExprKind::ContextualExprType(..)
+        | OwnedExprKind::ContextualPatternType(..)
+        | OwnedExprKind::TyTraitObject(_)
         | OwnedExprKind::RefinedType { .. }
         | OwnedExprKind::LiftType(_)
         | OwnedExprKind::TyFn { .. }
@@ -4126,11 +4138,49 @@ fn elaborate_expr_guarded(
                 span,
             )
         }
-        _ => {
-            let ty = expected.unwrap_or(TypeRef::from_closed(TermId::VOID));
-            let e = elab.body.emit_unit(ty, range);
-            Ok((e, ty))
+        OwnedExprKind::TacticParameter(index) => {
+            let Some(&local) = elab
+                .captures
+                .last()
+                .and_then(|frame| frame.tactic_params.get(*index as usize))
+            else {
+                return Err(ElabError::Failed(elab.emit_error(
+                    span,
+                    Some(2202),
+                    format!("no tactic lambda parameter `_{index}` in this scope"),
+                )));
+            };
+            let ty = elab.locals.get(local).expect("active tactic parameter").ty;
+            Ok((emit_local_read_with_capture(elab, local, ty, range), ty))
         }
+        OwnedExprKind::PostLambdaBody(body) => {
+            elaborate_closure_expr(exec, elab, file, None, None, *body, expected, span)
+        }
+        OwnedExprKind::TyPlaceholder => Err(ElabError::Failed(elab.emit_error(
+            span,
+            Some(2202),
+            "placeholder `_` cannot supply a value",
+        ))),
+        OwnedExprKind::TyClosureEnvironment(_) => Err(ElabError::Failed(elab.emit_error(
+            span,
+            Some(2202),
+            "a closure environment requires a closure signature",
+        ))),
+        OwnedExprKind::TakeIntrinsic(_) => Err(ElabError::Failed(elab.emit_error(
+            span,
+            Some(2202),
+            "an intrinsic must be called to produce a value",
+        ))),
+        OwnedExprKind::ResolvedLoopLabel(..) => Err(ElabError::Failed(elab.emit_error(
+            span,
+            Some(2202),
+            "a loop label cannot supply a value",
+        ))),
+        OwnedExprKind::Invalid => Err(ElabError::Failed(elab.emit_error(
+            span,
+            Some(2202),
+            "invalid expression in value position",
+        ))),
     }
 }
 
@@ -6819,6 +6869,7 @@ fn elaborate_as_async_thunk(
         captured_locals: Vec::new(),
         pending_returns: Vec::new(),
         pending_propagations: Vec::new(),
+        tactic_params: Vec::new(),
     });
     elab.locals.push_scope();
     if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
@@ -6858,6 +6909,7 @@ fn elaborate_as_async_thunk(
         captured_locals: Vec::new(),
         pending_returns: Vec::new(),
         pending_propagations: Vec::new(),
+        tactic_params: Vec::new(),
     });
     let (raw_body_e, raw_body_ty) = body_res?;
     let (body_e, val_ty) = finish_closure_result(
@@ -20124,21 +20176,33 @@ fn elaborate_closure_expr(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
-    params: &[crate::hir_repr::OwnedClosureParam],
+    params: Option<&[crate::hir_repr::OwnedClosureParam]>,
     ret_ty_opt: Option<OwnedExprId>,
     body_id: OwnedBodyId,
     expected: Option<TypeRef>,
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
     let range = UnitElab::to_range(span);
-    let expected_sig = expected.map(|e| extract_callable_sig(elab.pool(), e.core));
+    let expected_sig = expected.and_then(|e| try_extract_callable_sig(elab.pool(), e.core).ok());
 
+    // A trailing do body has implicit positional parameters. An explicit
+    // zero-argument lambda keeps its declared arity even in the same context.
+    let implicit = params.is_none();
+    let params = params.unwrap_or_default();
+    if implicit && expected_sig.is_none() {
+        return Err(ElabError::Failed(elab.emit_error(
+            span,
+            Some(2202),
+            "trailing do body requires a callable parameter type",
+        )));
+    }
     let outer_cutoff = elab.locals.len();
     elab.captures.push(CaptureFrame {
         outer_local_cutoff: outer_cutoff,
         captured_locals: Vec::new(),
         pending_returns: Vec::new(),
         pending_propagations: Vec::new(),
+        tactic_params: Vec::new(),
     });
     elab.locals.push_scope();
 
@@ -20154,6 +20218,23 @@ fn elaborate_closure_expr(
             Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
         )
         && !elab.undo.in_speculative_probe();
+    if implicit && let Some((inputs, _)) = &expected_sig {
+        for &core in inputs {
+            let ty = compact_projected_type_ref(elab.pool(), elab.tid(), core, exp_env);
+            let local = elab.alloc_local(
+                ty,
+                LocalSlotFlags::IMMUTABLE,
+                crate::locals::NO_HIR_LOCAL,
+                OptSymId::NONE,
+            );
+            elab.captures.last_mut().unwrap().tactic_params.push(local);
+            param_locals.push(local);
+            param_specs.push(semantic_pool::ParamSpec {
+                ty: core,
+                sort: Sort::Runtime,
+            });
+        }
+    }
     for (idx, p) in params.iter().enumerate() {
         let pty = if let Some(ty_e) = p.ty {
             let evaluated = eval_type_expr_to_type_ref(exec, elab, file, ty_e, &scope)?;
@@ -20255,6 +20336,7 @@ fn elaborate_closure_expr(
         captured_locals: Vec::new(),
         pending_returns: Vec::new(),
         pending_propagations: Vec::new(),
+        tactic_params: Vec::new(),
     });
 
     let (body_e, body_ty) = body_res?;
@@ -31605,6 +31687,13 @@ fn extract_callable_sig(
     pool: &semantic_pool::SemanticPool,
     sig: TermId,
 ) -> (SmallVec<[TermId; 8]>, TermId) {
+    try_extract_callable_sig(pool, sig).unwrap_or_else(|cur| (SmallVec::new(), cur))
+}
+
+fn try_extract_callable_sig(
+    pool: &semantic_pool::SemanticPool,
+    sig: TermId,
+) -> Result<(SmallVec<[TermId; 8]>, TermId), TermId> {
     let mut cur = sig;
     loop {
         match pool.view(cur) {
@@ -31617,9 +31706,9 @@ fn extract_callable_sig(
                 cur = signature
             }
             TermData::Function { params, result } => {
-                return (params.iter().map(|p| p.ty).collect(), result);
+                return Ok((params.iter().map(|p| p.ty).collect(), result));
             }
-            _ => return (SmallVec::new(), cur),
+            _ => return Err(cur),
         }
     }
 }

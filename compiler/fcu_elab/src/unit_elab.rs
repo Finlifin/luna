@@ -63,6 +63,8 @@ pub struct EffectFrame {
 #[derive(Clone, Debug)]
 pub struct CaptureFrame {
     pub outer_local_cutoff: usize,
+    /// Positional parameters belong only to the innermost tactic lambda.
+    pub tactic_params: Vec<LocalIdx>,
     pub captured_locals: Vec<(LocalIdx, LocalIdx, TypeRef)>,
     /// Explicit returns belonging to this result inference boundary.
     pub pending_returns: Vec<(body_ir::ExprId, SourceSpan)>,

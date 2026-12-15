@@ -1290,3 +1290,68 @@ fn main() -> i32 { select(true, 17i32) + select(false, 25i32) }
         assert_eq!(build_and_run_opt("or_splices", src, opt), 42);
     }
 }
+
+#[test]
+fn issue_0344_type_expressions_do_not_supply_contextual_values() {
+    for (name, expression) in [
+        ("placeholder", "_"),
+        ("closure_type", "%{} fn() -> i32"),
+        ("code_type", "< x: i32 |- i32 >"),
+        ("pattern_type", "< i32 -| x: i32 >"),
+    ] {
+        assert_check_rejects(
+            name,
+            &format!("pub fn bad() -> i32 {{ let n: i32 = {expression}; n }}"),
+            &["E2202"],
+        );
+    }
+    assert_check_rejects(
+        "untyped_placeholder",
+        "pub fn bad() { let x = _; }",
+        &["E2202", "placeholder"],
+    );
+    assert_check_rejects(
+        "placeholder_argument",
+        "fn take(b: bool) -> bool { b } pub fn bad() -> bool { take(_) }",
+        &["E2202", "placeholder"],
+    );
+    let src = r#"
+pure comptime fn Callback() -> Type { %{} fn() -> i32 }
+pure comptime fn ExprCode() -> Type { < x: i32 |- i32 > }
+pure comptime fn PatCode() -> Type { < i32 -| x: i32 > }
+pub fn main() -> i32 {
+    let f: Callback() = || -> i32 { 42i32 };
+    f()
+}
+"#;
+    let (count, diagnostics) = check_source("contextual_types", src);
+    assert_eq!(count, 0, "{diagnostics}");
+}
+
+#[test]
+fn issue_0344_trailing_body_is_a_checked_closure() {
+    let src = r#"
+fn apply(lambda action: fn(i32) -> i32) -> i32 { action(40i32) }
+fn run(lambda action: fn() -> i32) -> i32 { action() }
+pub fn main() -> i32 {
+    let x = apply() do { _0 + 1i32 };
+    let y = run() do { 1i32 };
+    x + y
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("trailing_body", src, opt), 42);
+    }
+    for bad in ["_1", "run() do { _0 }"] {
+        assert_check_rejects(
+            "bad_trailing_parameter",
+            &src.replace("_0 + 1i32", bad),
+            &["E2202"],
+        );
+    }
+    assert_check_rejects(
+        "bad_trailing_result",
+        &src.replace("_0 + 1i32", "true"),
+        &["E2202"],
+    );
+}
