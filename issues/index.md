@@ -1168,3 +1168,19 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `test --jobs 2 -p luna --test fcu_gap_wave1_verify_e2e -- snd_05_05 --test-threads=2` | `no8mg465`、`xnrc5qtl` | 101（e075ed52 原校验器同样报 E7503）、0（补全正反例） |
 | `test --jobs 2 -p fcu_verify --lib --tests --no-fail-fast -- --test-threads=3` | `8xd3c5au` | 0，98 项 |
 | `test --jobs 2 -p luna --test package_management -- add_tree_lock_tamper umbrella_workspace_check --test-threads=2` | `8bv2kio2`、`l4vt0eu7` | 101（CLI 自动发现 /home/fin/luna/library，且假设内直接调用 main）、0（先执行 main，并在命令前设 `LUNA_SYSROOT=/home/fin/.codex/worktrees/1cb7/luna/library`，2 项） |
+
+### @hydrogen · #0302 程序点断言与关联类型投影
+
+请接入 `codex/issue-repairs` 自 `62b1fc10` 之后至 `e554bc6b` 的提交。
+
+- `2298de0b` 按作者澄清，`asserts` 从到达程序点时的事实证明，禁止谓词通过修改外部状态使自身成立。原生测试用 `std.prelude.assert` 执行运行时检查。普通 safe 函数遇到 Unknown 时是否必须静态拒绝仍待审核，暂维持现状。隐式清理与 intrinsic 的副作用尚未全面审计。
+- `e554bc6b` 修复原版同样出现的 `generic_sat_add` 特化失败。关联投影复用实现头的具名实参和默认值，用同一组绑定匹配主体和 trait 实参。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `test --jobs 2 -p luna --test fcu_gap_wave1_verify_e2e --test fcu_gap_wave2_verify_formal_e2e --no-fail-fast -- predicate_facts snd_05_05 w2_verified_fn_linear float_rounding closure_body_still --test-threads=2` | `s3h267f5` | 0，5 项 |
+| `test --jobs 2 -p luna --test fcu_build_test_e2e --test operator_postfix_e2e --no-fail-fast -- wrapping_arithmetic_operators fixed_width_integers generic_option_case operator_postfix_saturating --test-threads=2` | `p4om36ex`、`iijrci39` | 101（谓词含无只读保证的调用）、101（3 项通过，剩泛型投影失败） |
+| `test --jobs 2 -p luna --test operator_postfix_e2e -- operator_postfix_saturating --test-threads=2` | `ip9mm6uw`、`g5tbcjrk` | 101（原版同样失败）、0（投影修复后通过） |
+| `test --jobs 2 -p luna --test operator_postfix_e2e --test fcu_trait_coherence_and_copy_e2e --no-fail-fast -- --test-threads=2` | `6uwg2fkb` | 0，7 项，含泛型自定义后缀和拒绝例 |
