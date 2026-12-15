@@ -3184,27 +3184,50 @@ fn div_05_04_global_static_decl_id_zero_and_mutability_distinction() {
         Some(diag_code::PURE_VIOLATION)
     );
 
-    // 3. Reading initialized immutable non-volatile static in `pure fn` MUST succeed (P4/P5).
-    let ok_pure_imm = alloc_fn_decl(
+    // 3. Issue 0182: Flurry's initialized non-volatile `static` storage is still writable in safe
+    //    code (`G = ...` / `G.ref.* = ...`) regardless of `StaticData.is_mut`; reading it inside
+    //    `pure fn` MUST fail with E7501 until a genuinely non-writable static form exists (`DR-0016`).
+    let bad_pure_init_static = alloc_fn_decl(
         &fcu,
         ModuleId(0),
-        "ok_pure_imm_static",
+        "bad_pure_init_static",
         ContractBoundary::Private,
         DeclFlags::IS_PURE,
     );
-    let mut b = new_builder(ok_pure_imm, ContractBoundary::Private);
+    let mut b = new_builder(bad_pure_init_static, ContractBoundary::Private);
     b.header.flags |= BodyFlags::PURE;
     let addr = b.emit_static_address(imm_static_decl, tr(i32_ptr), SPAN);
     let load = b.emit_read_ptr(addr, tr(TermId::I32), SPAN);
-    attach_body(&fcu, ok_pure_imm, b.finish(load));
+    attach_body(&fcu, bad_pure_init_static, b.finish(load));
 
-    let sid_imm = verify_unit(&mut pt, VerifyKey::Decl(ok_pure_imm), &provider)
-        .expect("DIV-05-04: pure fn reading immutable non-volatile static must pass");
-    let sum_imm = fcu.summaries.get(sid_imm).unwrap();
+    let err_init = verify_unit(&mut pt, VerifyKey::Decl(bad_pure_init_static), &provider)
+        .expect_err("Issue 0182: pure fn reading writable initialized static must fail E7501");
+    assert_eq!(
+        fcu.diags.get(err_init).unwrap().code,
+        Some(diag_code::PURE_VIOLATION)
+    );
+
+    // 4. Reading immutable `MemoryRootKind::Constant` (rodata / `const`) in `pure fn` STILL passes (>= P4).
+    let ok_pure_const_root = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "ok_pure_const_root",
+        ContractBoundary::Private,
+        DeclFlags::IS_PURE,
+    );
+    let mut b = new_builder(ok_pure_const_root, ContractBoundary::Private);
+    b.header.flags |= BodyFlags::PURE;
+    let root = b.emit_memory_view_root(body_ir::MemoryRootKind::Constant, tr(i32_ptr), SPAN);
+    let load = b.emit_read_ptr(root, tr(TermId::I32), SPAN);
+    attach_body(&fcu, ok_pure_const_root, b.finish(load));
+
+    let sid_const = verify_unit(&mut pt, VerifyKey::Decl(ok_pure_const_root), &provider)
+        .expect("pure fn reading MemoryRootKind::Constant must pass");
+    let sum_const = fcu.summaries.get(sid_const).unwrap();
     assert!(
-        (sum_imm.purity_tier as u8) >= (PurityTier::P4 as u8),
-        "immutable static read must achieve >= P4, got {:?}",
-        sum_imm.purity_tier
+        (sum_const.purity_tier as u8) >= (PurityTier::P4 as u8),
+        "MemoryRootKind::Constant read must achieve >= P4, got {:?}",
+        sum_const.purity_tier
     );
 }
 

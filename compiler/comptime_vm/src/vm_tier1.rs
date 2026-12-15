@@ -1234,18 +1234,26 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .ok_or(VmError::UnsupportedOp(RawOp::UNARY_CONV))?;
                 let ty = TermId(bc.wide_descs[d + 1]);
                 let v = self.materialize_val(regs[src1])?;
-                let target = self.host.target_data();
-                regs[dst] = eval_unary_conv_val(
-                    &mut self.arena,
-                    self.host.pool(),
-                    tid,
-                    target,
-                    &mut self.budget,
-                    &mut self.target_sensitive,
-                    conv,
-                    v,
-                    ty,
-                )?;
+                if matches!(conv, UnaryConvOp::TakeBits | UnaryConvOp::BitConvert)
+                    && let TermData::Primitive(semantic_pool::Primitive::BitVec(width)) =
+                        self.host.pool().view(ty)
+                    && let Some(packed_term) = self.try_pack_val_to_bitvec(v, width)?
+                {
+                    regs[dst] = ComptimeVal::term(packed_term);
+                } else {
+                    let target = self.host.target_data();
+                    regs[dst] = eval_unary_conv_val(
+                        &mut self.arena,
+                        self.host.pool(),
+                        tid,
+                        target,
+                        &mut self.budget,
+                        &mut self.target_sensitive,
+                        conv,
+                        v,
+                        ty,
+                    )?;
+                }
             }
 
             // ── Fields, Lists, BitVec Slices, Pattern Testing ───────────────

@@ -428,8 +428,9 @@ pub fn main() -> i32 {
 
 #[test]
 fn div_05_04_static_purity_distinguishes_immutable_vs_uninit_volatile_and_write() {
-    // 1. Initialized non-volatile static read is permitted in `pure fn` (P4).
-    let ok_imm_static = r#"
+    // 1a. Issue 0182: Flurry `static` declarations are writable in safe code (`G = ...` / `G.ref.* = ...`),
+    // so reading a `static` inside a `pure fn` (P4) MUST fail with `E7501`.
+    let bad_read_static = r#"
 static TABLE_VAL: i32 = 17i32;
 
 pure fn read_table() -> i32 {
@@ -440,13 +441,28 @@ pub fn main() -> i32 {
     read_table()
 }
 "#;
-    let rep = check_source("div_05_04_ok_imm", ok_imm_static);
+    let rep = check_source("div_05_04_bad_read_static", bad_read_static);
+    assert_has_error_code(&rep, 7501, "pure fn reading writable static");
+
+    // 1b. Compile-time `const` reads remain permitted in `pure fn` (P4/P5).
+    let ok_const = r#"
+comptime const TABLE_VAL: i32 = 17i32;
+
+pure fn read_table() -> i32 {
+    TABLE_VAL
+}
+
+pub fn main() -> i32 {
+    read_table()
+}
+"#;
+    let rep = check_source("div_05_04_ok_const", ok_const);
     assert_eq!(
         rep.error_count, 0,
-        "reading initialized non-volatile static in pure fn should pass: {:?}",
+        "reading comptime const in pure fn should pass: {:?}",
         rep.diagnostics
     );
-    let out = build_and_run("div_05_04_ok_imm_run", ok_imm_static, OptimizationLevel::O0);
+    let out = build_and_run("div_05_04_ok_const_run", ok_const, OptimizationLevel::O0);
     assert_eq!(out.status.code(), Some(17));
 
     // 2. Writing a static in `pure fn` MUST fail with `E7501`.

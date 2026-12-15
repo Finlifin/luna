@@ -408,6 +408,8 @@ struct UnitLowerer<'a> {
     drop_flags: FxHashMap<(u32, Option<u32>), LocalIdx>,
     dispatch_hasher: Sha256,
     unsafe_depth: u32,
+    closure_depth: u32,
+    in_postcond_check: bool,
     pending_stmt_temp_drops: Vec<(LocalIdx, TypeRef)>,
 
     // Output unit being constructed
@@ -575,6 +577,8 @@ impl<'a> UnitLowerer<'a> {
             drop_flags: FxHashMap::default(),
             dispatch_hasher,
             unsafe_depth: initial_unsafe_depth,
+            closure_depth: 0,
+            in_postcond_check: false,
             pending_stmt_temp_drops: Vec::new(),
             unit,
         }
@@ -746,7 +750,12 @@ impl<'a> UnitLowerer<'a> {
 
         // 6. Lower expression DAG rooted at `body.root`.
         if self.body.root.is_some() {
-            let root_iir = self.lower_expr(self.body.root)?;
+            let mut root_iir = self.lower_expr(self.body.root)?;
+            let root_ty_core = self.unit.tys[root_iir.index()].core;
+            if root_ty_core != TermId::NEVER {
+                root_iir =
+                    self.emit_postcondition_guards(root_iir, self.body.span(self.body.root))?;
+            }
             self.unit.root = root_iir;
             let mut ret_ty = self.unit.tys[root_iir.index()];
             if let Some(sig_ret) = self.concrete_sig_return_type() {
@@ -2772,6 +2781,241 @@ impl<'a> UnitLowerer<'a> {
         idx
     }
 
+    fn ensure_temp_drop_glue(&mut self, ty: TypeRef) {
+        if self.is_comptime_erased_type(ty.core)
+            || !self.term_needs_drop_lower(ty.core)
+            || crate::unit::trait_object_interface(self.fcu, ty.core).is_some()
+        {
+            return;
+        }
+        let drop_env_shape = if max_runtime_hole_index(&self.fcu.pool, ty.core, 0).is_some() {
+            self.infer_env_shape_for_type(ty)
+        } else {
+            RuntimeEnvShapeId::EMPTY
+        };
+        let _ = self.register_drop_glue(DropGlueRoot::new(ty.core, drop_env_shape));
+    }
+
+    fn alloc_osdc_hoisted_temp(&mut self, ty: TypeRef) -> LocalIdx {
+        self.ensure_temp_drop_glue(ty);
+        let idx = LocalIdx(self.unit.locals.len() as u32);
+        self.unit.locals.push(IirLocalMeta {
+            ty,
+            name: fcu::OptSymId::NONE,
+            flags: body_ir::LocalFlags::empty(),
+            scope_depth: crate::unit::OSDC_HOISTED_TEMP_DEPTH,
+        });
+        idx
+    }
+
+    fn iir_inst_may_suspend(&self, root: IirId) -> bool {
+        let mut stack = vec![root];
+        let mut visited: FxHashSet<IirId> = FxHashSet::default();
+        while let Some(id) = stack.pop() {
+            if id.is_none() || !visited.insert(id) {
+                continue;
+            }
+            let Some(view) = self.unit.inst_view(id) else {
+                continue;
+            };
+            match view {
+                IirInstView::EffectRequest { .. }
+                | IirInstView::EffectRun { .. }
+                | IirInstView::EffectResume(_)
+                | IirInstView::EffectHandle { .. }
+                | IirInstView::CallDirect { .. }
+                | IirInstView::CallIndirect { .. }
+                | IirInstView::DynCall { .. }
+                | IirInstView::DropCall { .. }
+                | IirInstView::DropCallPtr { .. }
+                | IirInstView::DropTraitObject { .. } => return true,
+                IirInstView::Block { stmts, result } => {
+                    stack.extend(stmts);
+                    stack.push(result);
+                }
+                IirInstView::CleanupScope { body, drops, .. } => {
+                    stack.push(body);
+                    stack.extend(drops);
+                }
+                IirInstView::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    stack.push(cond);
+                    stack.push(then_br);
+                    stack.push(else_br);
+                }
+                IirInstView::Match { value, arms, .. }
+                | IirInstView::ErrorElim { value, arms, .. } => {
+                    stack.push(value);
+                    for a in arms {
+                        stack.push(a.guard);
+                        stack.push(a.body);
+                    }
+                }
+                IirInstView::LetPattern {
+                    value,
+                    guard,
+                    otherwise,
+                    ..
+                } => {
+                    stack.push(value);
+                    stack.push(guard);
+                    stack.push(otherwise);
+                }
+                IirInstView::Let { value, .. }
+                | IirInstView::AssignLocal { value, .. }
+                | IirInstView::AssignPlace { value, .. }
+                | IirInstView::Discard(value)
+                | IirInstView::UnsafeScope(value)
+                | IirInstView::Return(value)
+                | IirInstView::Loop { body: value, .. }
+                | IirInstView::IntNeg(value)
+                | IirInstView::FloatNeg(value)
+                | IirInstView::Not(value)
+                | IirInstView::UnaryConv { operand: value, .. }
+                | IirInstView::AddressOf(value)
+                | IirInstView::ReadPtr(value)
+                | IirInstView::Field { value, .. }
+                | IirInstView::AnonField { value, .. }
+                | IirInstView::PtrField { pointer: value, .. }
+                | IirInstView::PtrAnonField { pointer: value, .. }
+                | IirInstView::OptionalPresent(value)
+                | IirInstView::ErrorWrap { value, .. }
+                | IirInstView::EffectComputation { body: value, .. }
+                | IirInstView::BitSlice { value, .. }
+                | IirInstView::BitAssign { value, .. }
+                | IirInstView::BitUpdate { value, .. }
+                | IirInstView::ConstAddr { value, .. }
+                | IirInstView::RuntimeCheck { condition: value } => stack.push(value),
+                IirInstView::DynCast {
+                    value, env_args, ..
+                } => {
+                    stack.push(value);
+                    stack.extend(env_args);
+                }
+                IirInstView::BitWindow { value, start, end } => {
+                    stack.push(value);
+                    stack.push(start);
+                    stack.push(end);
+                }
+                IirInstView::WritePtr { pointer, value }
+                | IirInstView::PtrElem {
+                    pointer,
+                    index: value,
+                }
+                | IirInstView::BitWritePtr { pointer, value, .. }
+                | IirInstView::IntBinary {
+                    left: pointer,
+                    right: value,
+                    ..
+                }
+                | IirInstView::FloatBinary {
+                    left: pointer,
+                    right: value,
+                    ..
+                }
+                | IirInstView::ScalarCmp {
+                    left: pointer,
+                    right: value,
+                    ..
+                }
+                | IirInstView::BitEq(pointer, value)
+                | IirInstView::And(pointer, value)
+                | IirInstView::Or(pointer, value)
+                | IirInstView::BitIndex(pointer, value)
+                | IirInstView::BitConcat(pointer, value) => {
+                    stack.push(pointer);
+                    stack.push(value);
+                }
+                IirInstView::Tuple(items)
+                | IirInstView::Array(items)
+                | IirInstView::AnonRecord(items)
+                | IirInstView::Record { fields: items, .. }
+                | IirInstView::Variant { fields: items, .. }
+                | IirInstView::Intrinsic { inputs: items, .. } => {
+                    stack.extend(items);
+                }
+                IirInstView::Closure { captures, .. } => {
+                    for c in captures {
+                        stack.push(c.initializer);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Issue 0181: Whenever an earlier operand `operands[i]` produces a `Drop` value AND a later
+    /// sibling operand `operands[j]` (`j > i`) may suspend/abort via a capturing effect, hoist
+    /// `operands[0..=last_susp]` into temp locals in strict left-to-right evaluation order, marking
+    /// each earlier `Drop` temp `osdc_hoisted = true` so OSDCU drops it if any later sibling aborts.
+    fn hoist_drop_operands_before_suspend(
+        &mut self,
+        operands: &mut [IirId],
+        span: SourceRange,
+    ) -> SmallVec<[IirId; 4]> {
+        if operands.len() < 2 {
+            return SmallVec::new();
+        }
+        let Some(last_susp) = (1..operands.len())
+            .rev()
+            .find(|&idx| self.iir_inst_may_suspend(operands[idx]))
+        else {
+            return SmallVec::new();
+        };
+        let has_earlier_drop = (0..last_susp).any(|i| {
+            let op_ty = self.unit.tys[operands[i].index()];
+            !self.is_comptime_erased_type(op_ty.core) && self.term_needs_drop_lower(op_ty.core)
+        });
+        if !has_earlier_drop {
+            return SmallVec::new();
+        }
+        let mut stmts: SmallVec<[IirId; 4]> = SmallVec::with_capacity(last_susp + 1);
+        for i in 0..=last_susp {
+            let op = operands[i];
+            let op_ty = self.unit.tys[op.index()];
+            let is_hoisted_drop = i < last_susp
+                && !self.is_comptime_erased_type(op_ty.core)
+                && self.term_needs_drop_lower(op_ty.core);
+            let tmp = if is_hoisted_drop {
+                self.alloc_osdc_hoisted_temp(op_ty)
+            } else {
+                self.alloc_temp_local(op_ty)
+            };
+            let let_id = self.unit.push_inst(
+                IirOp::Let,
+                pack2(tmp.0, op.0),
+                TypeRef::from_closed(TermId::VOID),
+                span,
+            );
+            stmts.push(let_id);
+            operands[i] = self.unit.push_inst(IirOp::Local, tmp.0 as u64, op_ty, span);
+        }
+        stmts
+    }
+
+    fn wrap_with_hoisted_stmts(
+        &mut self,
+        stmts: SmallVec<[IirId; 4]>,
+        result: IirId,
+        ty: TypeRef,
+        span: SourceRange,
+    ) -> IirId {
+        if stmts.is_empty() {
+            return result;
+        }
+        let extra_idx = self.unit.extra.len() as u32;
+        self.unit.extra.push(stmts.len() as u32);
+        for s in stmts {
+            self.unit.extra.push(s.0);
+        }
+        self.unit
+            .push_inst(IirOp::Block, pack2(result.0, extra_idx), ty, span)
+    }
+
     fn emit_temp_local_drop(&mut self, local: LocalIdx, ty: TypeRef, span: SourceRange) -> IirId {
         if let Some(iface) = crate::unit::trait_object_interface(self.fcu, ty.core) {
             return self.unit.push_inst(
@@ -3857,7 +4101,8 @@ impl<'a> UnitLowerer<'a> {
                     let ret_id = if val.is_none() {
                         let unit_ty = TypeRef::from_closed(TermId::VOID);
                         let unit_id = self.unit.push_inst(IirOp::Unit, 0, unit_ty, span);
-                        let scoped_u = self.wrap_cleanup_scope(unit_id, unit_ty, &sites, span);
+                        let checked_u = self.emit_postcondition_guards(unit_id, span)?;
+                        let scoped_u = self.wrap_cleanup_scope(checked_u, unit_ty, &sites, span);
                         let r_id =
                             self.unit
                                 .push_inst(IirOp::Return, IirId::NONE.0 as u64, ret_ty, span);
@@ -3868,8 +4113,9 @@ impl<'a> UnitLowerer<'a> {
                             .push_inst(IirOp::Block, pack2(r_id.0, stmts_extra), ret_ty, span)
                     } else {
                         let v = self.lower_expr(val)?;
-                        let v_ty = self.unit.tys[v.index()];
-                        let scoped_v = self.wrap_cleanup_scope(v, v_ty, &sites, span);
+                        let checked_v = self.emit_postcondition_guards(v, span)?;
+                        let v_ty = self.unit.tys[checked_v.index()];
+                        let scoped_v = self.wrap_cleanup_scope(checked_v, v_ty, &sites, span);
                         self.unit
                             .push_inst(IirOp::Return, scoped_v.0 as u64, ret_ty, span)
                     };
@@ -4658,6 +4904,7 @@ impl<'a> UnitLowerer<'a> {
                 for a in arguments.iter() {
                     lowered_args.push(self.lower_expr(a)?);
                 }
+                let hoisted = self.hoist_drop_operands_before_suspend(&mut lowered_args, span);
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.extend_from_slice(&[
                     operation.declaration.0,
@@ -4671,7 +4918,8 @@ impl<'a> UnitLowerer<'a> {
                     self.unit.extra.push(a.0);
                 }
                 let data = pack_flags24(abi as u8, allowed_index & 0x00FF_FFFF, extra_idx);
-                Ok(self.unit.push_inst(IirOp::EffectRequest, data, ty, span))
+                let req_id = self.unit.push_inst(IirOp::EffectRequest, data, ty, span);
+                Ok(self.wrap_with_hoisted_stmts(hoisted, req_id, ty, span))
             }
             ExprView::EffectHandle {
                 computation,
@@ -4967,9 +5215,10 @@ impl<'a> UnitLowerer<'a> {
                 //   AND refutable moving `let (_, x2)? = opt else { ... };`), register wildcard
                 //   drop glues and mark `drop_wilds = true` so `_` fields never leak or deadlock!
                 let is_user_local_scrut = matches!(self.body.expr_view(value), ExprView::Local(_));
-                let drop_temp_let_pat = otherwise.is_some()
+                let drop_temp_let_pat = (otherwise.is_some() || g.is_some())
                     && !is_user_local_scrut
-                    && !matches!(self.body.pat_view(pattern), PatView::Binding { .. })
+                    && (!matches!(self.body.pat_view(pattern), PatView::Binding { .. })
+                        || g.is_some())
                     && !self.is_comptime_erased_type(v_ty.core)
                     && self.term_needs_drop_lower(v_ty.core);
                 let pat_moves = self.pat_moves_non_copy(pattern);
@@ -4978,6 +5227,7 @@ impl<'a> UnitLowerer<'a> {
                     self.register_pat_wild_drop_glues(pattern, v_ty, false);
                 }
                 if drop_temp_let_pat {
+                    self.ensure_temp_drop_glue(v_ty);
                     let tmp = self.alloc_temp_local(v_ty);
                     let let_id = self.unit.push_inst(
                         IirOp::Let,
@@ -5130,14 +5380,16 @@ impl<'a> UnitLowerer<'a> {
                     lowered_arms.push((arm.pattern, g, b, arm_moves));
                 }
                 let all_arms_bind_whole = !lowered_arms.is_empty() && all_arms_bind_whole;
-                // Issue 0113 & 0164: include `ErrorResult` (`is_error_elim`) and mixed
-                // whole-binding/wildcard temporary scrutinees so non-moving arms and early
-                // exits drop discarded `Drop` payloads cleanly.
-                let drop_temp_scrutinee = !all_arms_bind_whole
+                let any_arm_has_guard = lowered_arms.iter().any(|(_, g, _, _)| g.is_some());
+                // Issue 0113, 0164 & 0181: include `ErrorResult` (`is_error_elim`), mixed
+                // whole-binding/wildcard temporary scrutinees, and guarded matches so non-moving
+                // arms and guard continuation aborts drop temporary `Drop` scrutinees cleanly.
+                let drop_temp_scrutinee = (!all_arms_bind_whole || any_arm_has_guard)
                     && !matches!(self.body.expr_view(value), ExprView::Local(_))
                     && !self.is_comptime_erased_type(scrutinee_core)
                     && self.term_needs_drop_lower(scrutinee_core);
                 let (scrut_iir, temp_scrut) = if drop_temp_scrutinee {
+                    self.ensure_temp_drop_glue(v_ty);
                     let tmp = self.alloc_temp_local(v_ty);
                     let let_id = self.unit.push_inst(
                         IirOp::Let,
@@ -5240,8 +5492,30 @@ impl<'a> UnitLowerer<'a> {
                     .push_inst(IirOp::Continue, label.0 as u64, ty, span))
             }
             ExprView::Return(val) => {
-                let v = self.lower_expr(val)?;
-                Ok(self.unit.push_inst(IirOp::Return, v.0 as u64, ty, span))
+                if val.is_none() {
+                    let unit_ty = TypeRef::from_closed(TermId::VOID);
+                    let unit_id = self.unit.push_inst(IirOp::Unit, 0, unit_ty, span);
+                    let checked_u = self.emit_postcondition_guards(unit_id, span)?;
+                    let r_id =
+                        self.unit
+                            .push_inst(IirOp::Return, IirId::NONE.0 as u64, ty, span);
+                    if checked_u == unit_id {
+                        Ok(r_id)
+                    } else {
+                        let stmts_extra = self.unit.extra.len() as u32;
+                        self.unit.extra.push(1);
+                        self.unit.extra.push(checked_u.0);
+                        Ok(self
+                            .unit
+                            .push_inst(IirOp::Block, pack2(r_id.0, stmts_extra), ty, span))
+                    }
+                } else {
+                    let v = self.lower_expr(val)?;
+                    let checked_v = self.emit_postcondition_guards(v, span)?;
+                    Ok(self
+                        .unit
+                        .push_inst(IirOp::Return, checked_v.0 as u64, ty, span))
+                }
             }
             ExprView::Discard(e) => {
                 let v = self.lower_expr(e)?;
@@ -5854,6 +6128,8 @@ impl<'a> UnitLowerer<'a> {
                 // sites against the trait method's executable `requires` preconditions, binding
                 // non-literal arguments once so side effects are not duplicated.
                 let mut guard_prep: SmallVec<[IirId; 8]> = SmallVec::new();
+                let hoisted_args = self.hoist_drop_operands_before_suspend(&mut args, span);
+                guard_prep.extend(hoisted_args);
                 if self.body.header.safety() != Some(body_ir::SafetyLevel::Verified)
                     && self.body.header.safety() != Some(body_ir::SafetyLevel::Unsafe)
                     && self.unsafe_depth == 0
@@ -5994,6 +6270,7 @@ impl<'a> UnitLowerer<'a> {
                 for f in fields.iter() {
                     lowered.push(self.lower_expr(f)?);
                 }
+                let hoisted = self.hoist_drop_operands_before_suspend(&mut lowered, span);
                 if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
                     && self.term_has_runtime_hole(ty.core, 0)
                 {
@@ -6010,12 +6287,13 @@ impl<'a> UnitLowerer<'a> {
                 for f in lowered {
                     self.unit.extra.push(f.0);
                 }
-                Ok(self.unit.push_inst(
+                let rec_id = self.unit.push_inst(
                     IirOp::Record,
                     pack2(declaration.0, extra_idx),
                     ty,
                     span,
-                ))
+                );
+                Ok(self.wrap_with_hoisted_stmts(hoisted, rec_id, ty, span))
             }
             ExprView::VariantUnit { declaration, index } => {
                 self.register_nominal(ty.core);
@@ -6033,6 +6311,7 @@ impl<'a> UnitLowerer<'a> {
                 for f in fields.iter() {
                     lowered.push(self.lower_expr(f)?);
                 }
+                let hoisted = self.hoist_drop_operands_before_suspend(&mut lowered, span);
                 if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
                     && self.term_has_runtime_hole(ty.core, 0)
                 {
@@ -6050,12 +6329,13 @@ impl<'a> UnitLowerer<'a> {
                 for f in lowered {
                     self.unit.extra.push(f.0);
                 }
-                Ok(self.unit.push_inst(
+                let var_id = self.unit.push_inst(
                     IirOp::Variant,
                     pack2(declaration.0, extra_idx),
                     ty,
                     span,
-                ))
+                );
+                Ok(self.wrap_with_hoisted_stmts(hoisted, var_id, ty, span))
             }
             ExprView::Field { .. } | ExprView::AnonField { .. } => {
                 self.lower_field_projection_chain(expr_id, ty, span)
@@ -6118,7 +6398,10 @@ impl<'a> UnitLowerer<'a> {
                         ty.env = merged_env;
                     }
                 }
-                let b = self.lower_expr(body)?;
+                self.closure_depth += 1;
+                let b_res = self.lower_expr(body);
+                self.closure_depth -= 1;
+                let b = b_res?;
                 let extra_idx = self.unit.extra.len() as u32;
                 let is_oneshot = self.oneshot_closure_exprs.contains(&expr_id.0);
                 let clen_word = (lowered_caps.len() as u32)
@@ -7823,6 +8106,8 @@ impl<'a> UnitLowerer<'a> {
             let callee_idx = self.register_callee(callee_key);
             let mut guard_prep: SmallVec<[IirId; 8]> = SmallVec::new();
             let mut final_args = args;
+            let hoisted_args = self.hoist_drop_operands_before_suspend(&mut final_args, span);
+            guard_prep.extend(hoisted_args);
             if self.body.header.safety() != Some(body_ir::SafetyLevel::Verified)
                 && self.body.header.safety() != Some(body_ir::SafetyLevel::Unsafe)
                 && self.unsafe_depth == 0
@@ -7868,23 +8153,31 @@ impl<'a> UnitLowerer<'a> {
                     .push_inst(IirOp::Block, pack2(call_inst.0, blk_extra), call_ty, span))
             }
         } else {
-            let callee_iir = self.lower_expr(callee_expr)?;
+            let mut all_ops: SmallVec<[IirId; 8]> = SmallVec::with_capacity(1 + args.len());
+            all_ops.push(self.lower_expr(callee_expr)?);
+            all_ops.extend(args);
+            let hoisted = self.hoist_drop_operands_before_suspend(&mut all_ops, span);
+            let callee_iir = all_ops[0];
+            let hoisted_args = &all_ops[1..];
             let extra_idx = self.unit.extra.len() as u32;
-            self.unit
-                .extra
-                .extend_from_slice(&[args.len() as u32, env_args.len() as u32, cs_idx]);
-            for a in args {
+            self.unit.extra.extend_from_slice(&[
+                hoisted_args.len() as u32,
+                env_args.len() as u32,
+                cs_idx,
+            ]);
+            for &a in hoisted_args {
                 self.unit.extra.push(a.0);
             }
             for e in env_args {
                 self.unit.extra.push(e.0);
             }
-            Ok(self.unit.push_inst(
+            let call_id = self.unit.push_inst(
                 IirOp::CallIndirect,
                 pack2(callee_iir.0, extra_idx),
                 ty,
                 span,
-            ))
+            );
+            Ok(self.wrap_with_hoisted_stmts(hoisted, call_id, ty, span))
         }
     }
 
@@ -7900,6 +8193,7 @@ impl<'a> UnitLowerer<'a> {
         for it in items {
             lowered.push(self.lower_expr(it)?);
         }
+        let hoisted = self.hoist_drop_operands_before_suspend(&mut lowered, span);
         if (ty.env.is_empty() || self.body.ty(expr_id).env.is_empty())
             && self.term_has_runtime_hole(ty.core, 0)
         {
@@ -7936,9 +8230,474 @@ impl<'a> UnitLowerer<'a> {
         for it in &lowered {
             self.unit.extra.push(it.0);
         }
+        let seq_id = self
+            .unit
+            .push_inst(op, pack2(lowered.len() as u32, extra_idx), ty, span);
+        Ok(self.wrap_with_hoisted_stmts(hoisted, seq_id, ty, span))
+    }
+
+    fn resolve_impl_trait_member(&self) -> Option<DeclId> {
+        let meta = self.fcu.decls.meta(self.key.decl)?;
+        let parent_decl = meta.parent.get()?;
+        let impl_hdr = self.fcu.decls.impls.get(parent_decl.0)?;
+        let trait_hdr = self.fcu.decls.traits.get(impl_hdr.trait_decl.0)?;
+        for &raw_m in self.fcu.pool.extra_slice(trait_hdr.members) {
+            let tm = DeclId(raw_m);
+            if self.fcu.decls.meta(tm).is_some_and(|m| m.name == meta.name) {
+                return Some(tm);
+            }
+        }
+        None
+    }
+
+    fn is_executable_postcond(&self, body: BodyIrRef<'_>, expr: ExprId, depth: u32) -> bool {
+        if depth > 24 || expr.is_none() || expr.index() >= body.node_count() {
+            return false;
+        }
+        if body.ops[expr.index()].is_spec_op() {
+            return false;
+        }
+        match body.expr_view(expr) {
+            ExprView::Predicate { condition, .. } => {
+                self.is_executable_postcond(body, condition, depth + 1)
+            }
+            ExprView::Local(l) => body.locals.get(l.index()).is_some_and(|m| {
+                !self.is_comptime_erased_type(self.subst_term_concrete(m.ty.core))
+            }),
+            ExprView::Function(d)
+            | ExprView::FunctionInstance { declaration: d, .. }
+            | ExprView::TraitMethod { member: d, .. } => self
+                .fcu
+                .decls
+                .meta(d)
+                .is_none_or(|m| !m.flags.contains(DeclFlags::IS_SPEC)),
+            ExprView::Unit
+            | ExprView::LitBool(_)
+            | ExprView::LitChar(_)
+            | ExprView::LitF16(_)
+            | ExprView::LitBf16(_)
+            | ExprView::LitF32(_)
+            | ExprView::LitF64(_)
+            | ExprView::LitI64(_)
+            | ExprView::LitU64(_)
+            | ExprView::LitStr(_)
+            | ExprView::LitSym(_)
+            | ExprView::LitTerm(_)
+            | ExprView::LitPendingNum { .. }
+            | ExprView::OptionalAbsent
+            | ExprView::VariantUnit { .. } => true,
+            ExprView::IntNeg(e)
+            | ExprView::FloatNeg(e)
+            | ExprView::Not(e)
+            | ExprView::ReadPtr(e)
+            | ExprView::AddressOf(e)
+            | ExprView::OptionalPresent(e)
+            | ExprView::Field { value: e, .. }
+            | ExprView::AnonField { value: e, .. }
+            | ExprView::NamedField { value: e, .. }
+            | ExprView::PtrField { pointer: e, .. }
+            | ExprView::PtrAnonField { pointer: e, .. }
+            | ExprView::UnaryConv { operand: e, .. } => {
+                self.is_executable_postcond(body, e, depth + 1)
+            }
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::FloatBinary { left, right, .. }
+            | ExprView::ScalarEq(left, right)
+            | ExprView::ScalarLt(left, right)
+            | ExprView::ScalarLe(left, right)
+            | ExprView::ScalarGt(left, right)
+            | ExprView::ScalarGe(left, right)
+            | ExprView::BitEq(left, right)
+            | ExprView::And(left, right)
+            | ExprView::Or(left, right) => {
+                self.is_executable_postcond(body, left, depth + 1)
+                    && self.is_executable_postcond(body, right, depth + 1)
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                self.is_executable_postcond(body, callee, depth + 1)
+                    && arguments
+                        .iter()
+                        .all(|a| self.is_executable_postcond(body, a, depth + 1))
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } => {
+                self.is_executable_postcond(body, callee, depth + 1)
+                    && arguments
+                        .iter()
+                        .all(|a| self.is_executable_postcond(body, a.value, depth + 1))
+            }
+            ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.is_executable_postcond(body, condition, depth + 1)
+                    && self.is_executable_postcond(body, then_branch, depth + 1)
+                    && (else_branch.is_none()
+                        || self.is_executable_postcond(body, else_branch, depth + 1))
+            }
+            ExprView::Block { statements, result } => {
+                statements
+                    .iter()
+                    .all(|s| self.is_executable_postcond(body, s, depth + 1))
+                    && (result.is_none() || self.is_executable_postcond(body, result, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    fn collect_post_referenced_locals(
+        body: BodyIrRef<'_>,
+        expr: ExprId,
+        out: &mut SmallVec<[LocalIdx; 4]>,
+        depth: u32,
+    ) {
+        if depth > 24 || expr.is_none() || expr.index() >= body.node_count() {
+            return;
+        }
+        match body.expr_view(expr) {
+            ExprView::Local(l) => {
+                if !out.contains(&l) {
+                    out.push(l);
+                }
+            }
+            ExprView::Predicate { condition: e, .. }
+            | ExprView::IntNeg(e)
+            | ExprView::FloatNeg(e)
+            | ExprView::Not(e)
+            | ExprView::ReadPtr(e)
+            | ExprView::AddressOf(e)
+            | ExprView::OptionalPresent(e)
+            | ExprView::Field { value: e, .. }
+            | ExprView::AnonField { value: e, .. }
+            | ExprView::NamedField { value: e, .. }
+            | ExprView::PtrField { pointer: e, .. }
+            | ExprView::PtrAnonField { pointer: e, .. }
+            | ExprView::UnaryConv { operand: e, .. } => {
+                Self::collect_post_referenced_locals(body, e, out, depth + 1);
+            }
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::FloatBinary { left, right, .. }
+            | ExprView::ScalarEq(left, right)
+            | ExprView::ScalarLt(left, right)
+            | ExprView::ScalarLe(left, right)
+            | ExprView::ScalarGt(left, right)
+            | ExprView::ScalarGe(left, right)
+            | ExprView::BitEq(left, right)
+            | ExprView::And(left, right)
+            | ExprView::Or(left, right) => {
+                Self::collect_post_referenced_locals(body, left, out, depth + 1);
+                Self::collect_post_referenced_locals(body, right, out, depth + 1);
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                Self::collect_post_referenced_locals(body, callee, out, depth + 1);
+                for a in arguments.iter() {
+                    Self::collect_post_referenced_locals(body, a, out, depth + 1);
+                }
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } => {
+                Self::collect_post_referenced_locals(body, callee, out, depth + 1);
+                for a in arguments.iter() {
+                    Self::collect_post_referenced_locals(body, a.value, out, depth + 1);
+                }
+            }
+            ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                Self::collect_post_referenced_locals(body, condition, out, depth + 1);
+                Self::collect_post_referenced_locals(body, then_branch, out, depth + 1);
+                Self::collect_post_referenced_locals(body, else_branch, out, depth + 1);
+            }
+            ExprView::Block { statements, result } => {
+                for s in statements.iter() {
+                    Self::collect_post_referenced_locals(body, s, out, depth + 1);
+                }
+                Self::collect_post_referenced_locals(body, result, out, depth + 1);
+            }
+            _ => {}
+        }
+    }
+
+    /// Issue 0184 (`docs/resource-management/contracts-and-verification.md:62`,
+    /// `docs/program-verification/safety.md:55-61`):
+    /// Enforce unproven executable `ensures` postconditions (both own and inherited trait
+    /// postconditions) at runtime on `safe` functions and methods before returning `ret_val`,
+    /// binding `ret_val` once into `result_local` so side effects and `Drop` ownership are
+    /// preserved. Skips `verified` / `unsafe` functions and statically-proven (`NO_TRAP_OR_UNWIND`
+    /// or `flow_elisions`) postconditions with zero overhead.
+    fn emit_postcondition_guards(
+        &mut self,
+        ret_val: IirId,
+        span: SourceRange,
+    ) -> Result<IirId, DiagId> {
+        if self.closure_depth > 0
+            || self.in_postcond_check
+            || self.body.header.safety() == Some(body_ir::SafetyLevel::Verified)
+            || self.body.header.safety() == Some(body_ir::SafetyLevel::Unsafe)
+            || self
+                .summary
+                .flags
+                .contains(fcu::VerifyFlags::NO_TRAP_OR_UNWIND)
+        {
+            return Ok(ret_val);
+        }
+
+        let own_posts: SmallVec<[ExprId; 4]> = self
+            .body
+            .contracts
+            .postconditions_slice(self.body.extra)
+            .iter()
+            .filter(|&p| !is_flow_check_elided(self.flow_elisions, p.0))
+            .collect();
+
+        let tm_body_arc = self
+            .resolve_impl_trait_member()
+            .filter(|&tm| tm != self.key.decl)
+            .and_then(|tm| {
+                let bh = self.fcu.decls.bodies.get(tm.0);
+                if bh.is_live() {
+                    self.fcu.body_store.get(bh)
+                } else {
+                    None
+                }
+            });
+        let tm_posts: SmallVec<[ExprId; 4]> = tm_body_arc
+            .as_ref()
+            .map(|arc| {
+                let tb = (**arc).as_ref();
+                tb.contracts.postconditions_slice(tb.extra).iter().collect()
+            })
+            .unwrap_or_default();
+
+        if own_posts.is_empty() && tm_posts.is_empty() {
+            return Ok(ret_val);
+        }
+
+        let exec_own: SmallVec<[ExprId; 4]> = own_posts
+            .iter()
+            .copied()
+            .filter(|&p| self.is_executable_postcond(self.body, p, 0))
+            .collect();
+
+        if exec_own.is_empty() && tm_posts.is_empty() {
+            return Ok(ret_val);
+        }
+
+        let ret_ty = if ret_val.is_some() {
+            self.unit.tys[ret_val.index()]
+        } else {
+            TypeRef::from_closed(TermId::VOID)
+        };
+        let is_void_ret = ret_val.is_none()
+            || ret_ty.core == TermId::VOID
+            || self.is_comptime_erased_type(ret_ty.core);
+
+        // Identify the return-value binding local (`res`) to bind `ret_val` into once.
+        let param_count = (self.body.header.param_count as usize).min(self.body.locals.len());
+        let mut res_loc: Option<LocalIdx> = None;
+        if !is_void_ret {
+            if self.body.header.result_local.is_some()
+                && self.body.header.result_local.index() < self.unit.locals.len()
+            {
+                res_loc = Some(self.body.header.result_local);
+            } else {
+                for &p in &exec_own {
+                    let mut refs = SmallVec::new();
+                    Self::collect_post_referenced_locals(self.body, p, &mut refs, 0);
+                    for loc in refs {
+                        if loc.index() >= param_count
+                            && loc.index() < self.body.locals.len()
+                            && !self.body.locals[loc.index()]
+                                .flags
+                                .contains(LocalFlags::MUTABLE)
+                        {
+                            res_loc = Some(loc);
+                            break;
+                        }
+                    }
+                    if res_loc.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        let bound_res_loc = if is_void_ret {
+            None
+        } else {
+            let loc = res_loc.unwrap_or_else(|| self.alloc_temp_local(ret_ty));
+            if self.unit.locals[loc.index()].ty.core == TermId::ANY_TYPE
+                || (self.unit.locals[loc.index()].ty.env.is_empty() && !ret_ty.env.is_empty())
+            {
+                self.unit.locals[loc.index()].ty = ret_ty;
+            }
+            Some(loc)
+        };
+
+        let mut stmts: SmallVec<[IirId; 8]> = SmallVec::new();
+        if let Some(loc) = bound_res_loc {
+            let let_id = self.unit.push_inst(
+                IirOp::Let,
+                pack2(loc.0, ret_val.0),
+                TypeRef::from_closed(TermId::VOID),
+                span,
+            );
+            stmts.push(let_id);
+        } else if ret_val.is_some() {
+            stmts.push(ret_val);
+        }
+
+        let mut checks_emitted = 0usize;
+        self.in_postcond_check = true;
+        let check_res: Result<(), DiagId> = (|| {
+            for &post in &exec_own {
+                let mut cond_expr = post;
+                while let ExprView::Predicate { condition, .. } = self.body.expr_view(cond_expr) {
+                    cond_expr = condition;
+                }
+                // Temporarily swap `expr_map` so lowering `post` at multiple `return` sites
+                // produces fresh, locally-dominating IIR instructions per return path.
+                let saved_map = std::mem::take(&mut self.expr_map);
+                let lowered = self.lower_expr(cond_expr);
+                self.expr_map = saved_map;
+                let cond = lowered?;
+                if self.unit.tys[cond.index()].core == TermId::BOOL {
+                    if self.unit.ops[cond.index()].0 == IirOp::LitBool as u8
+                        && self.unit.data[cond.index()] != 0
+                    {
+                        continue;
+                    }
+                    let chk = self.unit.push_inst(
+                        IirOp::RuntimeCheck,
+                        cond.0 as u64,
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    stmts.push(chk);
+                    checks_emitted += 1;
+                }
+            }
+
+            // Inherited trait postconditions (Liskov behavioral subtyping when `impl` omits or
+            // weakens `ensures` declared on the trait method).
+            if let Some(ref arc) = tm_body_arc
+                && !tm_posts.is_empty()
+            {
+                let tm_body = (**arc).as_ref();
+                let tm_param_count =
+                    (tm_body.header.param_count as usize).min(tm_body.locals.len());
+                let mut arg_refs: SmallVec<[IirId; 8]> = SmallVec::new();
+                let mut bound_locals: SmallVec<[Option<LocalIdx>; 8]> = SmallVec::new();
+                let mut param_to_arg: SmallVec<[Option<usize>; 8]> =
+                    SmallVec::from_elem(None, tm_body.locals.len());
+                let mut rt_idx = 0usize;
+                for i in 0..tm_param_count {
+                    let tloc = tm_body.locals[i];
+                    if tloc.flags.contains(LocalFlags::COMPTIME_REF)
+                        || tloc.flags.contains(LocalFlags::ENV_PARAM)
+                        || self.is_comptime_erased_type(tloc.ty.core)
+                    {
+                        continue;
+                    }
+                    if let Some((up_local, up_ty)) =
+                        self.unit.params.get(rt_idx).map(|up| (up.local, up.ty))
+                    {
+                        let slot = arg_refs.len();
+                        let lref =
+                            self.unit
+                                .push_inst(IirOp::Local, up_local.0 as u64, up_ty, span);
+                        arg_refs.push(lref);
+                        bound_locals.push(Some(up_local));
+                        param_to_arg[i] = Some(slot);
+                        rt_idx += 1;
+                    }
+                }
+                if let Some(rloc) = bound_res_loc {
+                    let res_slot = arg_refs.len();
+                    let rref = self
+                        .unit
+                        .push_inst(IirOp::Local, rloc.0 as u64, ret_ty, span);
+                    arg_refs.push(rref);
+                    bound_locals.push(Some(rloc));
+                    if tm_body.header.result_local.is_some()
+                        && tm_body.header.result_local.index() < param_to_arg.len()
+                    {
+                        param_to_arg[tm_body.header.result_local.index()] = Some(res_slot);
+                    }
+                    for &tp in &tm_posts {
+                        let mut refs = SmallVec::new();
+                        Self::collect_post_referenced_locals(tm_body, tp, &mut refs, 0);
+                        for loc in refs {
+                            if loc.index() >= tm_param_count
+                                && loc.index() < param_to_arg.len()
+                                && !tm_body.locals[loc.index()]
+                                    .flags
+                                    .contains(LocalFlags::MUTABLE)
+                            {
+                                param_to_arg[loc.index()] = Some(res_slot);
+                            }
+                        }
+                    }
+                }
+                let ta_copy = self.type_args.clone();
+                for &tp in &tm_posts {
+                    if !self.is_executable_callee_precond(tm_body, tp, &param_to_arg, 0) {
+                        continue;
+                    }
+                    if let Some(cond) = self.lower_callee_precond_expr(
+                        tm_body,
+                        tp,
+                        &param_to_arg,
+                        &arg_refs,
+                        &bound_locals,
+                        &ta_copy,
+                        span,
+                        0,
+                    ) && self.unit.tys[cond.index()].core == TermId::BOOL
+                    {
+                        if self.unit.ops[cond.index()].0 == IirOp::LitBool as u8
+                            && self.unit.data[cond.index()] != 0
+                        {
+                            continue;
+                        }
+                        let chk = self.unit.push_inst(
+                            IirOp::RuntimeCheck,
+                            cond.0 as u64,
+                            TypeRef::from_closed(TermId::VOID),
+                            span,
+                        );
+                        stmts.push(chk);
+                        checks_emitted += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        self.in_postcond_check = false;
+        check_res?;
+
+        if checks_emitted == 0 {
+            return Ok(ret_val);
+        }
+        let final_val = if let Some(loc) = bound_res_loc {
+            self.unit
+                .push_inst(IirOp::Local, loc.0 as u64, ret_ty, span)
+        } else {
+            self.unit
+                .push_inst(IirOp::Unit, 0, TypeRef::from_closed(TermId::VOID), span)
+        };
+        let extra_idx = self.unit.extra.len() as u32;
+        self.unit.extra.push(stmts.len() as u32);
+        for s in stmts {
+            self.unit.extra.push(s.0);
+        }
         Ok(self
             .unit
-            .push_inst(op, pack2(lowered.len() as u32, extra_idx), ty, span))
+            .push_inst(IirOp::Block, pack2(final_val.0, extra_idx), ret_ty, span))
     }
 
     /// Issue 0140 (`docs/program-verification/safety.md:71-75`,

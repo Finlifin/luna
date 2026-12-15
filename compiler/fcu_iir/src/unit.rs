@@ -705,6 +705,11 @@ pub struct IirEnvParam {
     pub global_id: Option<GlobalRuntimeId>,
 }
 
+/// Sentinel `IirLocalMeta::scope_depth` tagging a synthetic unnamed `Drop` temporary local
+/// hoisted before a later potentially-suspending sibling operand (Issue 0181).
+/// Disjoint from drop-flag locals (`u16::MAX` on `bool`) and lexical depths (`0..u16::MAX-1`).
+pub const OSDC_HOISTED_TEMP_DEPTH: u16 = u16::MAX - 1;
+
 /// Concrete local metadata in an [`IirUnit`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct IirLocalMeta {
@@ -712,6 +717,15 @@ pub struct IirLocalMeta {
     pub name: OptSymId,
     pub flags: LocalFlags,
     pub scope_depth: u16,
+}
+
+impl IirLocalMeta {
+    /// Returns `true` iff this synthetic temp local holds a `Drop` operand hoisted before a
+    /// later potentially-suspending sibling operand (Issue 0181).
+    #[inline]
+    pub fn is_osdc_hoisted(&self) -> bool {
+        self.name.is_none() && self.scope_depth == OSDC_HOISTED_TEMP_DEPTH
+    }
 }
 
 // ── RuntimeEnvDeliveryPlan ───────────────────────────────────────────────────

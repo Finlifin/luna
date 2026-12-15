@@ -8223,6 +8223,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     TermData::Primitive(Primitive::I32 | Primitive::U32) => 32,
                     TermData::Primitive(Primitive::I64 | Primitive::U64) => 64,
                     TermData::Primitive(Primitive::I128 | Primitive::U128) => 128,
+                    TermData::Primitive(Primitive::Isize | Primitive::Usize) => {
+                        self.target_sensitive = true;
+                        self.host.target_data().pointer_bits() as u32
+                    }
                     TermData::Primitive(Primitive::BitVec(bw)) => bw,
                     TermData::Primitive(Primitive::SizedInt { width, .. }) => width.into(),
                     _ => return Ok(None),
@@ -8355,7 +8359,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
     }
 
-    fn try_pack_val_to_bitvec(
+    pub(crate) fn try_pack_val_to_bitvec(
         &mut self,
         val: ComptimeVal,
         target_width: u32,

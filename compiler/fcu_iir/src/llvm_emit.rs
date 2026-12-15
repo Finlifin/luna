@@ -2574,6 +2574,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             direct_resume: None,
             active_wild_drops: FxHashMap::default(),
             osdc_frame: None,
+            deferred_osdc_live_locals: None,
             pending_osdc_thunks: Vec::new(),
             pending_closures: Vec::new(),
             pending_effect_handlers: Vec::new(),
@@ -2766,6 +2767,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     direct_resume: None,
                     active_wild_drops: FxHashMap::default(),
                     osdc_frame: None,
+                    deferred_osdc_live_locals: None,
                     pending_osdc_thunks: Vec::new(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
@@ -2982,6 +2984,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }),
                     active_wild_drops: FxHashMap::default(),
                     osdc_frame: None,
+                    deferred_osdc_live_locals: None,
                     pending_osdc_thunks: Vec::new(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
@@ -3270,6 +3273,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     direct_resume: None,
                     active_wild_drops: FxHashMap::default(),
                     osdc_frame: None,
+                    deferred_osdc_live_locals: None,
                     pending_osdc_thunks: Vec::new(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
@@ -3481,6 +3485,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     direct_resume: None,
                     active_wild_drops: FxHashMap::default(),
                     osdc_frame: None,
+                    deferred_osdc_live_locals: None,
                     pending_osdc_thunks: Vec::new(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
@@ -5397,6 +5402,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.build_store(v, ctx.local_slots[binding.index()]);
                     }
                     if ctx.unit.op(id) == Some(crate::IirOp::Let) {
+                        if ctx.unit.locals[binding.index()].is_osdc_hoisted()
+                            && let Some(IirInstView::Local(src_loc)) = ctx.unit.inst_view(value)
+                        {
+                            self.emit_osdc_clear_all_local_live(ctx, src_loc);
+                        }
                         self.sink.debug_binding(
                             self.fcu,
                             ctx.unit,
@@ -5471,15 +5481,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
                 let mut used_fail = false;
-                self.emit_pattern_match(
+                let prev_deferred = ctx.deferred_osdc_live_locals.take();
+                if guard.is_some() {
+                    ctx.deferred_osdc_live_locals = Some(smallvec::SmallVec::new());
+                }
+                let pat_res = self.emit_pattern_match(
                     ctx,
                     pattern,
                     scrut_val,
                     scrut_ty_term,
                     fail_bb,
                     &mut used_fail,
-                )?;
+                );
+                let deferred_live = ctx.deferred_osdc_live_locals.take().unwrap_or_default();
+                ctx.deferred_osdc_live_locals = prev_deferred;
                 ctx.active_wild_drops = prev_wild_drops;
+                pat_res?;
                 let letpat_scrut_local = match ctx.unit.inst_view(value) {
                     Some(IirInstView::Local(loc)) if loc.index() < ctx.local_slots.len() => {
                         Some(loc)
@@ -5490,8 +5507,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if guard.is_some() && !ctx.terminated {
                     let gv = self.emit_inst(ctx, guard)?;
                     used_fail = true;
-                    let need_pass_bb =
-                        !wild_list.is_empty() || (letpat_moves && letpat_scrut_local.is_some());
+                    let need_pass_bb = !wild_list.is_empty()
+                        || !deferred_live.is_empty()
+                        || (letpat_moves && letpat_scrut_local.is_some());
                     if !need_pass_bb {
                         self.sink.build_cond_br(gv, ok_bb, fail_bb);
                     } else {
@@ -5503,6 +5521,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         if letpat_moves && let Some(src_loc) = letpat_scrut_local {
                             self.emit_osdc_clear_drop_live(ctx, src_loc, None);
                         }
+                        for loc in deferred_live {
+                            self.emit_osdc_set_local_live(ctx, loc);
+                        }
                         if !wild_list.is_empty() {
                             self.emit_wild_drop_cleanups(ctx, &wild_list)?;
                         }
@@ -5511,6 +5532,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } else if !ctx.terminated {
                     if letpat_moves && let Some(src_loc) = letpat_scrut_local {
                         self.emit_osdc_clear_drop_live(ctx, src_loc, None);
+                    }
+                    for loc in deferred_live {
+                        self.emit_osdc_set_local_live(ctx, loc);
                     }
                     if !wild_list.is_empty() {
                         self.emit_wild_drop_cleanups(ctx, &wild_list)?;
@@ -6159,15 +6183,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             }
                         }
                         let mut used_fail = false;
-                        self.emit_pattern_match(
+                        let prev_deferred = ctx.deferred_osdc_live_locals.take();
+                        if arm.guard.is_some() {
+                            ctx.deferred_osdc_live_locals = Some(smallvec::SmallVec::new());
+                        }
+                        let pat_res = self.emit_pattern_match(
                             ctx,
                             arm.pattern,
                             cur_scrut_val,
                             scrut_ty_term,
                             next_fail_bb,
                             &mut used_fail,
-                        )?;
+                        );
+                        let deferred_live =
+                            ctx.deferred_osdc_live_locals.take().unwrap_or_default();
+                        ctx.deferred_osdc_live_locals = prev_deferred;
                         ctx.active_wild_drops = prev_wild_drops;
+                        pat_res?;
                         if arm.guard.is_some() {
                             prev_arm_had_guard = true;
                         }
@@ -6192,10 +6224,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             && arm_moves
                             && let Some(src_loc) = scrut_reload_local
                         {
-                            // Issue 0173: Clear the scrutinee's whole-local OSDCU live bit once
-                            // a moving arm's pattern & guard succeed so continuation abort never
-                            // double-drops both the scrutinee and the moved-to binding.
+                            // Issue 0173 & 0181: Clear the scrutinee's whole-local OSDCU live bit
+                            // once a moving arm's pattern & guard succeed, THEN mark moved-to
+                            // bindings live so continuation abort never double-drops or leaks.
                             self.emit_osdc_clear_drop_live(ctx, src_loc, None);
+                        }
+                        if !ctx.terminated {
+                            for loc in deferred_live {
+                                self.emit_osdc_set_local_live(ctx, loc);
+                            }
                         }
                         if !ctx.terminated && !arm_wild_list.is_empty() {
                             self.emit_wild_drop_cleanups(ctx, &arm_wild_list)?;
@@ -6285,7 +6322,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if callee_is_c_abi {
                     arg_terms.reserve(args.len());
                 }
-                for a in args {
+                let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
+                for &a in &args_vec {
                     if callee_is_c_abi {
                         arg_terms.push(ctx.unit.tys[a.index()].core);
                     }
@@ -6293,6 +6331,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 for e in env_args {
                     call_vals.push(self.emit_inst(ctx, e)?);
+                }
+                if !ctx.terminated {
+                    self.emit_osdc_clear_hoisted_operands(ctx, &args_vec);
                 }
                 if !callee_ev_slots.is_empty() {
                     let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
@@ -6472,7 +6513,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if is_abi_c_call {
                     indirect_arg_terms.reserve(args.len());
                 }
-                for a in args {
+                let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
+                for &a in &args_vec {
                     if is_abi_c_call {
                         indirect_arg_terms.push(ctx.unit.tys[a.index()].core);
                     }
@@ -6480,6 +6522,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 for e in env_args {
                     call_vals.push(self.emit_inst(ctx, e)?);
+                }
+                if !ctx.terminated {
+                    self.emit_osdc_clear_hoisted_operands(ctx, &args_vec);
+                    self.emit_osdc_clear_hoisted_operands(ctx, &[callee]);
                 }
                 // Thread Evidence Passing ABI hidden `ptr` arguments for effectful indirect calls
                 // (function pointers `fn(T) -> #[eff] U` and effectful closures `%c fn(T) -> #[eff] U`).
@@ -7139,8 +7185,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     Vec::with_capacity(2 + args.len() + ev_count + usize::from(dyn_takes_ctx));
                 call_args.push(data_ptr);
                 call_args.push(env_ptr);
-                for a in args {
+                let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
+                for &a in &args_vec {
                     call_args.push(self.emit_inst(ctx, a)?);
+                }
+                if !ctx.terminated {
+                    self.emit_osdc_clear_hoisted_operands(ctx, &args_vec);
                 }
                 if !dyn_ev_slots.is_empty() {
                     let prefer_ctx_ev = ctx.exec_ctx.is_some() && ctx.may_abort_unwind;
@@ -7283,9 +7333,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     return Ok(opt_agg);
                 }
                 let mut agg = self.sink.const_undef(inst_ty);
-                for (fi, item) in items_vec.into_iter().enumerate() {
+                for (fi, &item) in items_vec.iter().enumerate() {
                     let v = self.emit_inst(ctx, item)?;
                     agg = self.sink.build_insert_value(agg, v, fi as u32, "agg_ins");
+                }
+                if !ctx.terminated {
+                    self.emit_osdc_clear_hoisted_operands(ctx, &items_vec);
                 }
                 Ok(agg)
             }
@@ -7334,14 +7387,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     _ => Vec::new(),
                 };
                 let repr = enum_physical_repr(self.fcu, declaration, &args);
-                let field_vals: Vec<(LlvmValId, LlvmTypeId)> = fields
-                    .into_iter()
-                    .map(|item| {
+                let fields_vec: smallvec::SmallVec<[IirId; 8]> = fields.into_iter().collect();
+                let field_vals: Vec<(LlvmValId, LlvmTypeId)> = fields_vec
+                    .iter()
+                    .map(|&item| {
                         let v = self.emit_inst(ctx, item)?;
                         let t = self.lower_type(ctx.unit.tys[item.index()].core);
                         Ok((v, t))
                     })
                     .collect::<Result<_, EmitError>>()?;
+                if !ctx.terminated {
+                    self.emit_osdc_clear_hoisted_operands(ctx, &fields_vec);
+                }
                 match repr {
                     EnumPhysicalRepr::ZeroSized => Ok(self.sink.const_null(inst_ty)),
                     EnumPhysicalRepr::UnitTag { .. } => {
@@ -8403,11 +8460,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 args,
                 ..
             } => {
-                let mut vals = Vec::with_capacity(args.len());
-                let mut arg_terms = Vec::with_capacity(args.len());
-                for a in args {
+                let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
+                let mut vals = Vec::with_capacity(args_vec.len());
+                let mut arg_terms = Vec::with_capacity(args_vec.len());
+                for &a in &args_vec {
                     arg_terms.push(ctx.unit.tys[a.index()].core);
                     vals.push(self.emit_inst(ctx, a)?);
+                }
+                if !ctx.terminated {
+                    self.emit_osdc_clear_hoisted_operands(ctx, &args_vec);
                 }
                 if !self.sink.supports_direct_effect_dispatch() {
                     return Ok(self
@@ -10656,7 +10717,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if local.index() < ctx.local_slots.len() {
                     self.sink
                         .build_store(scrut_val, ctx.local_slots[local.index()]);
-                    self.emit_osdc_set_local_live(ctx, local);
+                    if let Some(ref mut deferred) = ctx.deferred_osdc_live_locals {
+                        deferred.push(local);
+                    } else {
+                        self.emit_osdc_set_local_live(ctx, local);
+                    }
                 }
                 if inner.is_some() {
                     self.emit_pattern_match_inner(
@@ -13031,6 +13096,49 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
+    fn emit_osdc_clear_all_local_live(&mut self, ctx: &FnEmitCtx<'_>, local: LocalIdx) {
+        let Some(osdc) = &ctx.osdc_frame else {
+            return;
+        };
+        let Some(bits) = osdc.by_local.get(&local) else {
+            return;
+        };
+        for &bit_idx in bits {
+            self.emit_osdc_clear_bit(osdc, bit_idx);
+        }
+    }
+
+    fn emit_osdc_clear_hoisted_operands(&mut self, ctx: &FnEmitCtx<'_>, operands: &[IirId]) {
+        if ctx.osdc_frame.is_none() {
+            return;
+        }
+        for &op in operands.iter().rev() {
+            if let Some(IirInstView::Local(loc)) = ctx.unit.inst_view(op)
+                && ctx
+                    .unit
+                    .locals
+                    .get(loc.index())
+                    .is_some_and(|m| m.is_osdc_hoisted())
+            {
+                self.emit_osdc_clear_drop_live(ctx, loc, None);
+            }
+        }
+    }
+
+    fn find_local_osdc_drop(&self, unit: &IirUnit, local: LocalIdx) -> Option<RawOsdcDropKind> {
+        let meta = unit.locals.get(local.index())?;
+        let ty_core = meta.ty.core;
+        if crate::unit::trait_object_interface(self.fcu, ty_core).is_some() {
+            return Some(RawOsdcDropKind::DropTraitObject {
+                local_ty_core: ty_core,
+            });
+        }
+        let glue_idx = unit.drop_glues.iter().position(|g| g.ty == ty_core)? as u32;
+        Some(RawOsdcDropKind::DropCall {
+            drop_glue_idx: glue_idx,
+        })
+    }
+
     fn extract_partial_drop_target(unit: &IirUnit, ptr_inst: IirId) -> Option<(LocalIdx, u32)> {
         if let Some(IirInstView::PtrAnonField { pointer, index }) = unit.inst_view(ptr_inst) {
             if let Some(IirInstView::AddressOf(inner)) = unit.inst_view(pointer) {
@@ -13369,8 +13477,26 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 self.collect_raw_osdc_drops(unit, result, seen_insts, seen_keys, out);
             }
-            IirInstView::Let { value, .. }
-            | IirInstView::AssignLocal { value, .. }
+            IirInstView::Let { binding, value } => {
+                self.collect_raw_osdc_drops(unit, value, seen_insts, seen_keys, out);
+                if unit
+                    .locals
+                    .get(binding.index())
+                    .is_some_and(|m| m.is_osdc_hoisted())
+                    && !seen_keys.contains_key(&(binding, None))
+                    && let Some(kind) = self.find_local_osdc_drop(unit, binding)
+                {
+                    let idx = out.len();
+                    seen_keys.insert((binding, None), idx);
+                    out.push(RawOsdcDropEntry {
+                        local: binding,
+                        field_idx: None,
+                        cond_flag: None,
+                        kind,
+                    });
+                }
+            }
+            IirInstView::AssignLocal { value, .. }
             | IirInstView::AssignPlace { value, .. }
             | IirInstView::Discard(value)
             | IirInstView::UnsafeScope(value)
@@ -13419,6 +13545,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 ..
             } => {
                 self.collect_raw_osdc_drops(unit, value, seen_insts, seen_keys, out);
+                if let Some(IirInstView::Local(scrut_loc)) = unit.inst_view(value)
+                    && self.inst_may_unwind_or_suspend(unit, guard)
+                    && !seen_keys.contains_key(&(scrut_loc, None))
+                    && let Some(kind) = self.find_local_osdc_drop(unit, scrut_loc)
+                {
+                    let idx = out.len();
+                    seen_keys.insert((scrut_loc, None), idx);
+                    out.push(RawOsdcDropEntry {
+                        local: scrut_loc,
+                        field_idx: None,
+                        cond_flag: None,
+                        kind,
+                    });
+                }
                 self.collect_raw_osdc_drops(unit, guard, seen_insts, seen_keys, out);
                 self.collect_raw_osdc_drops(unit, otherwise, seen_insts, seen_keys, out);
             }
@@ -13433,6 +13573,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::Match { value, arms, .. } | IirInstView::ErrorElim { value, arms, .. } => {
                 self.collect_raw_osdc_drops(unit, value, seen_insts, seen_keys, out);
+                if let Some(IirInstView::Local(scrut_loc)) = unit.inst_view(value)
+                    && arms
+                        .iter()
+                        .any(|a| self.inst_may_unwind_or_suspend(unit, a.guard))
+                    && !seen_keys.contains_key(&(scrut_loc, None))
+                    && let Some(kind) = self.find_local_osdc_drop(unit, scrut_loc)
+                {
+                    let idx = out.len();
+                    seen_keys.insert((scrut_loc, None), idx);
+                    out.push(RawOsdcDropEntry {
+                        local: scrut_loc,
+                        field_idx: None,
+                        cond_flag: None,
+                        kind,
+                    });
+                }
                 for a in arms {
                     self.collect_raw_osdc_drops(unit, a.guard, seen_insts, seen_keys, out);
                     self.collect_raw_osdc_drops(unit, a.body, seen_insts, seen_keys, out);
@@ -15208,6 +15364,9 @@ struct FnEmitCtx<'a> {
     /// OSDCU intrusive `DropNode` + compact `DropFrame` (present ONLY when this function has
     /// at least one `Drop` spanning a potential unwind/suspend point).
     osdc_frame: Option<OsdcFrameCtx>,
+    /// Deferred pattern-binding locals waiting until a match/let-pattern guard passes before
+    /// setting their OSDCU live bits (so guard abort drops only the scrutinee, Issue 0181).
+    deferred_osdc_live_locals: Option<smallvec::SmallVec<[LocalIdx; 4]>>,
     pending_osdc_thunks: Vec<PendingOsdcThunk>,
     pending_closures: Vec<PendingClosure>,
     pending_effect_handlers: Vec<PendingEffectHandler>,

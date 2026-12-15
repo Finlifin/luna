@@ -1328,7 +1328,10 @@ struct MemoryVerifier<'a, 'fcu> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StaticReadKind {
-    Immutable,
+    /// Non-volatile Flurry `static` storage. Until `DR-0016` introduces a genuinely non-writable
+    /// read-only `static` form, all non-volatile Flurry `static` declarations are writable in safe
+    /// code (`G = ...` and `G.ref.* = ...`) and therefore MUST NOT be certified as `P4` immutable
+    /// constants (Issue 0182).
     Mutable,
     Volatile,
 }
@@ -2778,10 +2781,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.output.clears_no_sync = true;
                         self.output.memory_effect = MemoryEffect::Unknown;
                         self.output.purity_tier = PurityTier::P0;
-                    }
-                    StaticReadKind::Immutable => {
-                        self.output.memory_effect =
-                            join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
                     }
                     StaticReadKind::Mutable => {
                         self.output.memory_effect =
@@ -10151,19 +10150,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             return StaticReadKind::Volatile;
         }
-        let is_c_abi = self
-            .provider
-            .resolve_meta(self.pt.fcu, decl)
-            .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI));
-        if is_c_abi {
-            return StaticReadKind::Mutable;
-        }
-        match self.pt.fcu.decls.statics.get(decl.0) {
-            Some(st) if !st.is_mut && !st.volatile && st.init != TermId::ANY_TYPE => {
-                StaticReadKind::Immutable
-            }
-            _ => StaticReadKind::Mutable,
-        }
+        // Issue 0182: Flurry currently has a single `static id: T = init` syntax whose storage is
+        // writable in safe code (`G = ...` and `G.ref.* = ...`) regardless of `StaticData.is_mut`.
+        // Until `DR-0016` introduces a genuinely non-writable read-only `static` form, classify
+        // all non-volatile `static` reads as `Mutable` (at most `P3`, rejected in `pure fn`);
+        // compile-time `const` and `MemoryRootKind::Constant` remain `P4`/`P5` pure.
+        StaticReadKind::Mutable
     }
 
     /// Enforce `ContractBoundary` (`Private | Public | CaseDef | TraitMethod`), `pure fn`
@@ -10183,12 +10175,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if e.kind == FootprintKind::Read
                     && e.root_kind == FootprintRootKind::RootRegion
                     && e.slot == MemoryRootKind::Constant as u32
-                {
-                    return false;
-                }
-                if e.kind == FootprintKind::Read
-                    && e.root_kind == FootprintRootKind::GlobalStatic
-                    && self.classify_static_read(DeclId(e.slot)) == StaticReadKind::Immutable
                 {
                     return false;
                 }

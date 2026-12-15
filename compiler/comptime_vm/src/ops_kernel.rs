@@ -712,6 +712,38 @@ pub fn eval_pending_num(
     }
 }
 
+/// Convert a signed or unsigned `Integer` into its exact `width`-bit two's-complement `BitVec`.
+fn int_to_twos_complement_bitvec(
+    int: &Integer,
+    width: usize,
+    budget: &mut VmBudget,
+) -> VmResult<BitVec> {
+    if !int.is_negative() {
+        return Ok(budget.with_runtime_budget(|b| int.to_bitvec(width, b))?);
+    }
+    if width == 0 {
+        return Err(VmError::BitVecError(
+            "negative integer cannot fit in BitVec<0>".into(),
+        ));
+    }
+    let power_of_two = |exp: usize| -> Integer {
+        let word_idx = exp / 32;
+        let bit_idx = exp % 32;
+        let mut limbs = vec![0u32; word_idx + 1];
+        limbs[word_idx] = 1u32 << bit_idx;
+        Integer::from_sign_and_limbs(false, limbs)
+    };
+    let min_signed = power_of_two(width - 1).negated();
+    if int < &min_signed {
+        return Err(VmError::BitVecError(format!(
+            "negative integer out of signed range for BitVec<{width}>"
+        )));
+    }
+    let modulus = power_of_two(width);
+    let twos = budget.with_runtime_budget(|b| modulus.add(int, b))?;
+    Ok(budget.with_runtime_budget(|b| twos.to_bitvec(width, b))?)
+}
+
 /// Evaluate `0x5B UNARY_CONV`.
 #[allow(clippy::too_many_arguments)]
 pub fn eval_unary_conv(
@@ -756,7 +788,56 @@ pub fn eval_unary_conv(
                 }
                 TermData::ValInt(_) => {
                     let int = term_to_integer(pool, operand)?;
-                    let bv = budget.with_runtime_budget(|b| int.to_bitvec(width as usize, b))?;
+                    let bv = int_to_twos_complement_bitvec(&int, width as usize, budget)?;
+                    Ok(bitvec_to_term(pool, tid, &bv))
+                }
+                TermData::ValFloat16(bits) => {
+                    if width != 16 {
+                        return Err(VmError::BitVecError(format!(
+                            "BitConvert width mismatch: f16 (16 bits) vs BitVec<{width}>"
+                        )));
+                    }
+                    let bv = budget
+                        .with_runtime_budget(|b| BitVec::from_words(16, &[u32::from(bits)], b))?;
+                    Ok(bitvec_to_term(pool, tid, &bv))
+                }
+                TermData::ValBFloat16(bits) => {
+                    if width != 16 {
+                        return Err(VmError::BitVecError(format!(
+                            "BitConvert width mismatch: bf16 (16 bits) vs BitVec<{width}>"
+                        )));
+                    }
+                    let bv = budget
+                        .with_runtime_budget(|b| BitVec::from_words(16, &[u32::from(bits)], b))?;
+                    Ok(bitvec_to_term(pool, tid, &bv))
+                }
+                TermData::ValFloat32(bits) => {
+                    if width != 32 {
+                        return Err(VmError::BitVecError(format!(
+                            "BitConvert width mismatch: f32 (32 bits) vs BitVec<{width}>"
+                        )));
+                    }
+                    let bv = budget.with_runtime_budget(|b| BitVec::from_words(32, &[bits], b))?;
+                    Ok(bitvec_to_term(pool, tid, &bv))
+                }
+                TermData::ValFloat64(bits) => {
+                    if width != 64 {
+                        return Err(VmError::BitVecError(format!(
+                            "BitConvert width mismatch: f64 (64 bits) vs BitVec<{width}>"
+                        )));
+                    }
+                    let words = [bits as u32, (bits >> 32) as u32];
+                    let bv = budget.with_runtime_budget(|b| BitVec::from_words(64, &words, b))?;
+                    Ok(bitvec_to_term(pool, tid, &bv))
+                }
+                TermData::ValChar(ch) => {
+                    if width != 32 {
+                        return Err(VmError::BitVecError(format!(
+                            "BitConvert width mismatch: char (32 bits) vs BitVec<{width}>"
+                        )));
+                    }
+                    let bv =
+                        budget.with_runtime_budget(|b| BitVec::from_words(32, &[ch as u32], b))?;
                     Ok(bitvec_to_term(pool, tid, &bv))
                 }
                 TermData::ValBool(flag) => {
@@ -766,15 +847,84 @@ pub fn eval_unary_conv(
                     Ok(bitvec_to_term(pool, tid, &bv))
                 }
                 other => Err(VmError::TypeMismatch {
-                    expected: "BitVec/integer/bool",
+                    expected: "BitVec/integer/float/char/bool",
                     detail: format!("BitConvert to BitVec<{width}> from {other:?}"),
                 }),
             },
             TermData::Primitive(p) => {
-                if let Some((signed, width)) =
-                    integer_layout_for_ty(pool, result_ty, target, target_sensitive)
-                {
-                    if let TermData::ValBitVec(bv) = pool.view(operand) {
+                if let TermData::ValBitVec(bv) = pool.view(operand) {
+                    let w0 = bv.words.first().copied().unwrap_or(0);
+                    let w1 = bv.words.get(1).copied().unwrap_or(0);
+                    let raw64 = u64::from(w0) | (u64::from(w1) << 32);
+                    match p {
+                        Primitive::F16 => {
+                            if bv.width != 16 {
+                                return Err(VmError::BitVecError(format!(
+                                    "BitConvert width mismatch: {} vs 16",
+                                    bv.width
+                                )));
+                            }
+                            return Ok(pool.intern_term(tid, &TermKey::ValFloat16(w0 as u16)));
+                        }
+                        Primitive::Bf16 => {
+                            if bv.width != 16 {
+                                return Err(VmError::BitVecError(format!(
+                                    "BitConvert width mismatch: {} vs 16",
+                                    bv.width
+                                )));
+                            }
+                            return Ok(pool.intern_term(tid, &TermKey::ValBFloat16(w0 as u16)));
+                        }
+                        Primitive::F32 => {
+                            if bv.width != 32 {
+                                return Err(VmError::BitVecError(format!(
+                                    "BitConvert width mismatch: {} vs 32",
+                                    bv.width
+                                )));
+                            }
+                            return Ok(pool.intern_term(tid, &TermKey::ValFloat32(w0)));
+                        }
+                        Primitive::F64 => {
+                            if bv.width != 64 {
+                                return Err(VmError::BitVecError(format!(
+                                    "BitConvert width mismatch: {} vs 64",
+                                    bv.width
+                                )));
+                            }
+                            return Ok(pool.intern_term(tid, &TermKey::ValFloat64(raw64)));
+                        }
+                        Primitive::Bool => {
+                            if bv.width != 1 {
+                                return Err(VmError::BitVecError(format!(
+                                    "BitConvert width mismatch: {} vs 1",
+                                    bv.width
+                                )));
+                            }
+                            return Ok(pool.intern_term(tid, &TermKey::ValBool((w0 & 1) != 0)));
+                        }
+                        Primitive::Char => {
+                            if bv.width != 32 {
+                                return Err(VmError::BitVecError(format!(
+                                    "BitConvert width mismatch: {} vs 32",
+                                    bv.width
+                                )));
+                            }
+                            let ch = char::from_u32(w0).ok_or(VmError::IntegerOverflow)?;
+                            return Ok(pool.intern_term(tid, &TermKey::ValChar(ch)));
+                        }
+                        Primitive::Integer => {
+                            let rt_bv = budget.with_runtime_budget(|b| {
+                                BitVec::from_words(bv.width as usize, &bv.words, b)
+                            })?;
+                            let int =
+                                budget.with_runtime_budget(|b| Integer::from_bitvec(&rt_bv, b))?;
+                            return Ok(integer_to_term(pool, tid, &int));
+                        }
+                        _ => {}
+                    }
+                    if let Some((signed, width)) =
+                        integer_layout_for_ty(pool, result_ty, target, target_sensitive)
+                    {
                         if bv.width != width {
                             return Err(VmError::BitVecError(format!(
                                 "BitConvert width mismatch: {} vs {width}",
@@ -787,16 +937,6 @@ pub fn eval_unary_conv(
                         }
                         let m = MachineInteger::from_bits(bits, width as u16, signed)?;
                         return Ok(machine_int_to_term(pool, tid, m));
-                    }
-                }
-                if p == Primitive::Integer {
-                    if let TermData::ValBitVec(bv) = pool.view(operand) {
-                        let rt_bv = budget.with_runtime_budget(|b| {
-                            BitVec::from_words(bv.width as usize, &bv.words, b)
-                        })?;
-                        let int =
-                            budget.with_runtime_budget(|b| Integer::from_bitvec(&rt_bv, b))?;
-                        return Ok(integer_to_term(pool, tid, &int));
                     }
                 }
                 Ok(operand)
@@ -824,6 +964,17 @@ pub fn eval_unary_conv(
                     }
                     TermData::Primitive(Primitive::F64) => {
                         return Ok(pool.intern_term(tid, &TermKey::ValFloat64(raw64)));
+                    }
+                    TermData::Primitive(Primitive::Bool) => {
+                        return Ok(pool.intern_term(tid, &TermKey::ValBool((w0 & 1) != 0)));
+                    }
+                    TermData::Primitive(Primitive::Integer) => {
+                        let rt_bv = budget.with_runtime_budget(|b| {
+                            BitVec::from_words(bv.width as usize, &bv.words, b)
+                        })?;
+                        let int =
+                            budget.with_runtime_budget(|b| Integer::from_bitvec(&rt_bv, b))?;
+                        return Ok(integer_to_term(pool, tid, &int));
                     }
                     _ => {
                         if let Some((signed, width)) =
