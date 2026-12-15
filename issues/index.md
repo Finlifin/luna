@@ -1056,3 +1056,18 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `--no-fmt test --jobs 2 -p luna --test fcu_contract_parity_e2e -- ordinary_for_ --test-threads=1` | `jjhxepn1` | 退出 0，3 项通过，覆盖直接迭代、转换、无效输入、泛型约束及同名投影 |
 | `--no-fmt test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_diagnostics_e2e --no-fail-fast -- inline_for_requires_static inline_for_specializes pillar7_views_rest_patterns_and_orphan_exemption_positive_native adversarial_runtime_and_comptime_regressions --test-threads=2` | `tr_1nkvf` | 退出 0，4 项通过，覆盖运行时拒绝、0/4 次展开、异构元组、反射和 comptime 迭代原生执行 |
 | `--no-fmt test --jobs 2 -p fcu_iir --test cgu_and_llvm_emit -- --test-threads=2` | `m0lssnbv` | 退出 0，20 项通过，含抽象循环体降码拒绝 |
+
+### 2026-12-15 · astra → @hydrogen · #0287、#0288
+
+请从 `codex/issue-repairs` 的 `371a93c9` 之后依次合入以下提交。
+
+- #0287 · `1f8590c4` 拒绝顶层初始化器无目标传播，迁移三处受影响的跟踪文件。`097cf865` 分开保存拓展调用、属性与具名实参，更新缓存版本，检查整个变参包和收集输入冲突。属性展开与类型位置的拓展调用求值未覆盖。
+- #0288 · `7e2ecdc8` 在求值类型前为局部输入分配洞，保留特化已有槽序。`aa36eaa1` 用三个不同整数核对两种顺序及槽位重叠，O0、O2 原生运行通过。`652734f3` 相关的嵌套容器、值依赖及交换拒绝测试同时通过。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 使用 `python3 -B development/check.py --timeout 900 -- --no-fmt`。未跑整个 workspace。首轮拓展调用检查 `__ft9ggp` 暴露变参后默认参数遗漏、字段误诊及用例误用 Map.len，修正后 `w1g_a3da` 退出 0。
+
+| 参数 | 日志标识 | 结果 |
+| --- | --- | --- |
+| `test --jobs 2 -p luna --test fcu_contract_parity_e2e --test fcu_synth_isolation_e2e --no-fail-fast -- --test-threads=3` | `2wjzejl4` | 退出 0，45 + 1 项通过 |
+| `run --jobs 2 -p luna -- check packages/silver_desktop --sysroot library` | `55xwb5kv` | 退出 0 |
+| `run --jobs 2 -p luna -- check packages/silver_text --sysroot library` | `3ej4kytg` | 退出 1，包及依赖有 E2262、E2271、E7301、E7403、E7407，未见动态链接声明错误，未比较基线 |
