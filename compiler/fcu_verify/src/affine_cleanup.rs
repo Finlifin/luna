@@ -604,23 +604,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             semantic_pool::TermData::NormalForm { head, args, .. }
                 if self.pt.fcu.protocols.tuple_nf_decl == Some(head) =>
             {
-                let mut elems: SmallVec<[TermId; 8]> = SmallVec::new();
-                if args.len() == 1 {
-                    match self.pt.fcu.pool.view(args[0]) {
-                        semantic_pool::TermData::ValNominal {
-                            variant: None,
-                            fields,
-                            ..
-                        } => elems.extend(fields.into_iter()),
-                        semantic_pool::TermData::ValTuple(ts)
-                        | semantic_pool::TermData::ValListConcat { parts: ts, .. } => {
-                            elems.extend(ts.into_iter())
-                        }
-                        _ => elems.push(args[0]),
-                    }
-                } else {
-                    elems.extend(args.into_iter());
-                }
+                let (elems, _) = crate::provider::owned_nf_elements(self.pt.fcu, head, &args, None);
                 for e in elems {
                     field_tys.push((None, e));
                 }

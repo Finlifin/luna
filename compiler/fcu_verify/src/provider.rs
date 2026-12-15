@@ -1591,6 +1591,50 @@ fn error_row_term_needs_drop(
     }
 }
 
+/// Ownership is a property of the registered storage representation, not of
+/// every type mentioned by a normal-form application. Array multiplicity
+/// matters here only for zero length. Unknown lengths may be nonzero.
+pub(crate) fn owned_nf_elements<'a>(
+    fcu: &Fcu,
+    head: DeclId,
+    args: &[TermId],
+    env: Option<&'a BoundEnv<'a>>,
+) -> (SmallVec<[TermId; 8]>, Option<&'a BoundEnv<'a>>) {
+    let mut elements = SmallVec::new();
+    if fcu.protocols.array_nf_decl == Some(head) {
+        if let &[elem, count] = args {
+            let (count, _) = resolve_bound_in_env(fcu, count, env);
+            if !matches!(
+                semantic_pool::layout::extract_array_nf(&fcu.pool, &[elem, count]),
+                Some((_, 0))
+            ) {
+                elements.push(elem);
+            }
+        }
+    } else if fcu.protocols.tuple_nf_decl == Some(head) {
+        let resolved;
+        let (args, env) = if let &[arg] = args {
+            let (arg, outer) = resolve_bound_in_env(fcu, arg, env);
+            resolved = [arg];
+            (resolved.as_slice(), outer)
+        } else {
+            (args, env)
+        };
+        // Older body IR can carry a tuple of field types instead of a list.
+        if let &[arg] = args
+            && let TermData::ValTuple(items) = fcu.pool.view(arg)
+        {
+            elements.extend(items);
+        } else {
+            elements =
+                semantic_pool::layout::tuple_storage_fields(&mut PublishedLayoutWorld(fcu), args)
+                    .unwrap_or_else(|| SmallVec::from_slice(args));
+        }
+        return (elements, env);
+    }
+    (elements, env)
+}
+
 fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, depth: u32) -> bool {
     if depth > 32 {
         return true;
@@ -1701,50 +1745,10 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, dep
             }
         }
         TermData::NormalForm { head, args, .. } => {
-            let head_name = fcu
-                .decls
-                .meta(head)
-                .map(|m| fcu.pool.sym_str(m.name))
-                .unwrap_or("");
-            match head_name {
-                "ManuallyDropStorage" | "MaybeUninitStorage" | "SimdStorage" => false,
-                "Array" => {
-                    let len = args
-                        .get(1)
-                        .and_then(|&t| {
-                            let (t_res, _) = resolve_bound_in_env(fcu, t, env);
-                            match fcu.pool.view(t_res) {
-                                TermData::ValInt(bi) => bi.to_u64(),
-                                _ => None,
-                            }
-                        })
-                        .unwrap_or(1);
-                    len > 0
-                        && args
-                            .first()
-                            .is_some_and(|&elem| default_needs_drop_rec(fcu, elem, env, depth + 1))
-                }
-                "Tuple" => args.iter().any(|&a| {
-                    let (a_res, a_env) = resolve_bound_in_env(fcu, a, env);
-                    match fcu.pool.view(a_res) {
-                        TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
-                            .iter()
-                            .any(|&e| default_needs_drop_rec(fcu, e, a_env, depth + 1)),
-                        TermData::ValListConcat { parts, .. } => parts
-                            .iter()
-                            .any(|&e| default_needs_drop_rec(fcu, e, a_env, depth + 1)),
-                        TermData::ValNominal {
-                            variant: None,
-                            fields,
-                            ..
-                        } => fields
-                            .iter()
-                            .any(|&e| default_needs_drop_rec(fcu, e, a_env, depth + 1)),
-                        _ => default_needs_drop_rec(fcu, a_res, a_env, depth + 1),
-                    }
-                }),
-                _ => false,
-            }
+            let (elements, env) = owned_nf_elements(fcu, head, &args, env);
+            elements
+                .into_iter()
+                .any(|elem| default_needs_drop_rec(fcu, elem, env, depth + 1))
         }
         _ => true,
     }
@@ -1839,6 +1843,12 @@ pub(crate) fn cleanup_summary_types(pt: &PerThread<'_>, root: TermId) -> Option<
         }
         let mut add = |child| pending.push((child, depth + 1));
         match pt.fcu.pool.view(ty) {
+            TermData::NormalForm { head, args, .. } => {
+                owned_nf_elements(pt.fcu, head, &args, None)
+                    .0
+                    .into_iter()
+                    .for_each(add);
+            }
             TermData::Nominal { decl, args } => {
                 if let Some(fields) = nominal_owned_fields(pt, decl, &args) {
                     fields.into_iter().for_each(add);
@@ -1942,51 +1952,10 @@ fn default_needs_drop_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) ->
             }
         }
         TermData::NormalForm { head, args, .. } => {
-            let head_name = fcu
-                .decls
-                .meta(head)
-                .map(|m| fcu.pool.sym_str(m.name))
-                .unwrap_or("");
-            match head_name {
-                "ManuallyDropStorage" | "MaybeUninitStorage" | "SimdStorage" => false,
-                "Array" => {
-                    let len = args
-                        .get(1)
-                        .and_then(|&t| match fcu.pool.view(t) {
-                            TermData::ValInt(bi) => bi.to_u64(),
-                            _ => None,
-                        })
-                        .unwrap_or(1);
-                    let elem = args.first().copied();
-                    len > 0 && elem.is_some_and(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
-                }
-                "Tuple" => {
-                    let as_: SmallVec<[TermId; 8]> = args.iter().copied().collect();
-                    as_.into_iter().any(|a| match pt.fcu.pool.view(a) {
-                        TermData::ValTuple(elems) | TermData::Tuple(elems) => {
-                            let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
-                            es.into_iter()
-                                .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
-                        }
-                        TermData::ValListConcat { parts, .. } => {
-                            let ps: SmallVec<[TermId; 8]> = parts.iter().copied().collect();
-                            ps.into_iter()
-                                .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
-                        }
-                        TermData::ValNominal {
-                            variant: None,
-                            fields,
-                            ..
-                        } => {
-                            let fs: SmallVec<[TermId; 8]> = fields.iter().copied().collect();
-                            fs.into_iter()
-                                .any(|e| default_needs_drop_tid_rec(pt, e, depth + 1))
-                        }
-                        _ => default_needs_drop_tid_rec(pt, a, depth + 1),
-                    })
-                }
-                _ => false,
-            }
+            let (elements, _) = owned_nf_elements(fcu, head, &args, None);
+            elements
+                .into_iter()
+                .any(|elem| default_needs_drop_tid_rec(pt, elem, depth + 1))
         }
         _ => true,
     }
@@ -2151,8 +2120,18 @@ impl semantic_pool::LayoutWorld for PublishedLayoutWorld<'_> {
         semantic_pool::TargetData::new(self.0.target_pointer_bits).ok()
     }
 
-    fn normal_form_role(&mut self, _head: DeclId) -> Option<semantic_pool::NormalFormRole> {
-        None
+    fn normal_form_role(&mut self, head: DeclId) -> Option<semantic_pool::NormalFormRole> {
+        use semantic_pool::NormalFormRole;
+        let protocols = &self.0.protocols;
+        if protocols.list_nf_decl == Some(head) {
+            Some(NormalFormRole::List)
+        } else if protocols.tuple_nf_decl == Some(head) {
+            Some(NormalFormRole::Tuple)
+        } else if protocols.array_nf_decl == Some(head) {
+            Some(NormalFormRole::Array)
+        } else {
+            None
+        }
     }
 
     fn nominal_kind(&mut self, _decl: DeclId) -> Option<semantic_pool::NominalKind> {

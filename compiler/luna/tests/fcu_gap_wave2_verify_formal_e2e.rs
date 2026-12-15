@@ -1152,3 +1152,78 @@ fn nested_cleanup_checks_remaining_field_after_partial_move() {
         "remaining field writes p",
     );
 }
+
+#[test]
+fn nf_cleanup_checks_owned_elements() {
+    let template = DROPPING_GUARD.replace("-> i64\n{", "-> i64\nwhere outcomes read(p)\n{");
+    for (tag, binding) in [
+        ("array", "let owned: Array<Guard, 1> = [ITEM];"),
+        ("tuple", "let owned: Tuple<u32, Guard> = (1u32, ITEM);"),
+        (
+            "nested",
+            "let owned: Tuple<Array<Guard, 1>, u32> = ([ITEM], 1u32);",
+        ),
+    ] {
+        let item = "Guard { target: p, value: 77i64 }";
+        let source = template.replace(
+            "let guard = Guard { target: p, value: 77i64 };",
+            &binding.replace("ITEM", item),
+        );
+        let control = source.replace(
+            "self.target.*.* = self.value.*;",
+            "self.value.* = self.target.*.*;",
+        );
+        let report = check_source(tag, &control);
+        assert_eq!(report.error_count, 0, "{tag}: {:?}", report.diagnostics);
+        assert_has_error_code(&check_source(tag, &source), 7301, tag);
+    }
+}
+
+#[test]
+fn nf_cleanup_distinguishes_storage_from_initialized_elements() {
+    let template = r#"
+struct Guard { target: *i64 }
+impl Drop for Guard {
+    fn drop(*self) { self.target.*.* = 1i64; }
+}
+struct Token {}
+impl Drop for Token { fn drop(*self) {} }
+
+pub fn retire(owned: Tuple<Token, ITEM>)
+where outcomes empty_effect()
+{}
+
+pub fn main() -> i32 { 0 }
+"#;
+    for item in [
+        "Array<Guard, 0>",
+        "builtin.mem.ManuallyDrop<Guard>",
+        "builtin.mem.MaybeUninit<Guard>",
+    ] {
+        let report = check_source("inactive_storage", &template.replace("ITEM", item));
+        assert_eq!(report.error_count, 0, "{item}: {:?}", report.diagnostics);
+    }
+    assert_has_error_code(
+        &check_source(
+            "active_storage",
+            &template.replace("ITEM", "Array<Guard, 1>"),
+        ),
+        7301,
+        "initialized element",
+    );
+}
+
+#[test]
+fn nf_cleanup_preserves_native_writes() {
+    let src = DROPPING_GUARD.replace(
+        "let guard = Guard { target: p, value: 77i64 };",
+        "let owned: Tuple<Array<Guard, 1>, u32> = ([Guard { target: p, value: 77i64 }], 1u32);",
+    );
+    let ir = emit_llvm_ir("nested_writes", &src, OptimizationLevel::O0);
+    let header = extract_fn_define_line(&ir, "mutate_via_drop").unwrap();
+    assert!(!header.contains("readonly"), "{header}");
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("nested_writes", &src, opt);
+        assert_eq!(out.status.code(), Some(0), "{opt:?}");
+    }
+}

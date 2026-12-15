@@ -2227,9 +2227,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     TermData::TraitObject { .. }
                 ) || self.type_drop_derefs_stored_pointer_rec(context, depth + 1, visited)
             }
-            TermData::NormalForm { args, .. } => args
-                .iter()
-                .any(|&a| self.type_drop_derefs_stored_pointer_rec(a, depth + 1, visited)),
+            TermData::NormalForm { head, args, .. } => {
+                crate::provider::owned_nf_elements(self.pt.fcu, head, &args, None)
+                    .0
+                    .into_iter()
+                    .any(|a| self.type_drop_derefs_stored_pointer_rec(a, depth + 1, visited))
+            }
             TermData::Nominal { decl, args } => {
                 let mut found = false;
                 if let Some(drop_trait) = self.pt.fcu.protocols.drop_trait

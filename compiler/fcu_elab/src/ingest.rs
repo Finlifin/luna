@@ -1604,6 +1604,9 @@ pub(crate) fn register_protocol_if_match(
         ("std", "stack_pool_vtable_release", DeclKind::Function) => {
             fcu.protocols.stack_pool_vtable_release_fn = Some(decl);
         }
+        ("builtin", "Array", DeclKind::Const | DeclKind::NormalFormHead) => {
+            fcu.protocols.array_nf_decl = Some(decl);
+        }
         ("builtin", "Tuple", DeclKind::Const | DeclKind::NormalFormHead) => {
             fcu.protocols.tuple_nf_decl = Some(decl);
         }
