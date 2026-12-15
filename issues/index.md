@@ -1184,3 +1184,20 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `test --jobs 2 -p luna --test fcu_build_test_e2e --test operator_postfix_e2e --no-fail-fast -- wrapping_arithmetic_operators fixed_width_integers generic_option_case operator_postfix_saturating --test-threads=2` | `p4om36ex`、`iijrci39` | 101（谓词含无只读保证的调用）、101（3 项通过，剩泛型投影失败） |
 | `test --jobs 2 -p luna --test operator_postfix_e2e -- operator_postfix_saturating --test-threads=2` | `ip9mm6uw`、`g5tbcjrk` | 101（原版同样失败）、0（投影修复后通过） |
 | `test --jobs 2 -p luna --test operator_postfix_e2e --test fcu_trait_coherence_and_copy_e2e --no-fail-fast -- --test-threads=2` | `6uwg2fkb` | 0，7 项，含泛型自定义后缀和拒绝例 |
+
+### @hydrogen · #0314、#0313 编译期浮点比较和格式转换
+
+请接入 `codex/issue-repairs` 自 `17754899` 之后至 `79f85458` 的提交。
+
+- #0314 `75d0c2fb` 复合值相等逐项比较临时值和冻结常量。即便共享句柄也检查 NaN，保留按位比较，深层嵌套使用显式游标。
+- #0313 `79f85458` 四种机器浮点格式间按目标精度一次舍入，保留带符号零、无穷与 NaN 分类。格式转换保留可容纳的高位 NaN 载荷，跨格式时静默化。未改动精确 Float 与机器浮点之间的转换规则。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `test --jobs 2 -p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0314 --test-threads=2` | `20na27yi`、`my03kpug` | 101（原版 O0 返回 1）、0（O0、O2） |
+| `test --jobs 2 -p comptime_vm --test arena_and_bc_v2 --test jit_parity_and_perf --no-fail-fast -- --test-threads=2` | `zn0gvvfl` | 0，10 项 |
+| `test --jobs 2 -p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0313 --test-threads=2` | `8dfoxm5d` | 101（修复前中点舍入 O0 返回 1） |
+| `test --jobs 2 -p comptime_runtime -p comptime_vm -p luna --test ieee --test arena_and_bc_v2 --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0313 issue_0314 issue_0291 every_half scaling_ binary_conversions all_half --test-threads=2` | `a2i3wcm3` | 0，8 项，含两种 16 位格式的全部编码及 O0、O2 原生执行 |
+| `test --jobs 2 -p comptime_vm -p luna --test arena_and_bc_v2 --test fcu_gap_wave3_std_stm_net_e2e --no-fail-fast -- issue_0313 builtin_math_steps builtin_math_number --test-threads=2` | `i5akacjh` | 0，3 项，含临时值与冻结常量的位模式对照、内置 math |
