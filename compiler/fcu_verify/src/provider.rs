@@ -1775,6 +1775,105 @@ fn error_row_term_needs_drop_tid(pt: &mut PerThread<'_>, errors: TermId, depth: 
     }
 }
 
+/// Physical by-value fields, with the enclosing application's arguments
+/// substituted. A type argument alone does not imply ownership of its value.
+fn nominal_owned_fields(
+    pt: &PerThread<'_>,
+    decl: DeclId,
+    args: &[TermId],
+) -> Option<SmallVec<[TermId; 8]>> {
+    let header = pt.fcu.decls.nominals.get(decl.0)?;
+    let pool = &pt.fcu.pool;
+    let mut fields = SmallVec::new();
+    let mut append = |words: &[u32]| {
+        for pair in words.chunks_exact(2) {
+            let raw = TermId(pair[1]);
+            fields.push(if args.is_empty() {
+                raw
+            } else {
+                semantic_pool::subst_term(pool, pt.tid, raw, 0, args)
+            });
+        }
+    };
+    match header.kind {
+        DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+            append(pool.extra_slice(header.fields))
+        }
+        DeclKind::Enum | DeclKind::SyntheticEnum => {
+            let words = pool.extra_slice(header.variants);
+            if let Some((&count, mut rest)) = words.split_first() {
+                for _ in 0..count {
+                    let len = (*rest.get(2)? as usize).checked_mul(2)?;
+                    rest = rest.get(3..)?;
+                    append(rest.get(..len)?);
+                    rest = rest.get(len..)?;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(fields)
+}
+
+/// Enumerate potential user destructor dependencies, not runtime cleanup
+/// instructions. The runtime still selects the active payload and drops
+/// initialized fields in reverse order, after the enclosing destructor.
+pub(crate) fn cleanup_summary_types(pt: &PerThread<'_>, root: TermId) -> Option<Vec<TermId>> {
+    let mut types = vec![root];
+    if pt.fcu.protocols.drop_trait.is_none() {
+        return Some(types);
+    }
+    let mut pending = vec![(root, 0usize)];
+    let mut seen = FxHashSet::default();
+    while let Some((ty, depth)) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        if ty != root && nominal_drop_method(pt.fcu, ty, &[], &[]).is_some() {
+            types.push(ty);
+        }
+        // Malformed recursive instantiations can grow without repeating a term.
+        // Fail verification rather than certifying a truncated effect set.
+        if depth > 128 {
+            return None;
+        }
+        let mut add = |child| pending.push((child, depth + 1));
+        match pt.fcu.pool.view(ty) {
+            TermData::Nominal { decl, args } => {
+                if let Some(fields) = nominal_owned_fields(pt, decl, &args) {
+                    fields.into_iter().for_each(add);
+                }
+            }
+            TermData::Tuple(items)
+            | TermData::ClosureContextValue(items)
+            | TermData::Closure {
+                environment: items, ..
+            } => items.into_iter().for_each(add),
+            TermData::Record(fields) => fields.into_iter().for_each(|(_, ty)| add(ty)),
+            TermData::Optional(inner) | TermData::ContextualClosure { context: inner, .. } => {
+                add(inner)
+            }
+            TermData::ErrorResult { result, errors } => {
+                add(result);
+                errors.into_iter().for_each(add);
+            }
+            TermData::DeferredErrorResult { result, errors } => {
+                add(result);
+                add(errors);
+            }
+            TermData::ValTuple(items)
+            | TermData::ValListConcat { parts: items, .. }
+            | TermData::ValNominal {
+                variant: None,
+                fields: items,
+                ..
+            } => items.into_iter().for_each(add),
+            _ => {}
+        }
+    }
+    Some(types)
+}
+
 fn default_needs_drop_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) -> bool {
     if depth > 32 {
         return true;
@@ -1817,65 +1916,11 @@ fn default_needs_drop_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) ->
                     return true;
                 }
             }
-            let arg_vec: SmallVec<[TermId; 8]> = args.iter().copied().collect();
-            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
-                match nh.kind {
-                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
-                        let raw_fields: SmallVec<[TermId; 8]> = fcu
-                            .pool
-                            .extra_slice(nh.fields)
-                            .chunks_exact(2)
-                            .map(|c| TermId(c[1]))
-                            .collect();
-                        for raw_ft in raw_fields {
-                            let fty = if arg_vec.is_empty() {
-                                raw_ft
-                            } else {
-                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
-                            };
-                            if default_needs_drop_tid_rec(pt, fty, depth + 1) {
-                                return true;
-                            }
-                        }
-                        return false;
-                    }
-                    DeclKind::Enum | DeclKind::SyntheticEnum => {
-                        let words = fcu.pool.extra_slice(nh.variants);
-                        let mut raw_fields: SmallVec<[TermId; 8]> = SmallVec::new();
-                        if !words.is_empty() {
-                            let count = words[0] as usize;
-                            let mut cursor = 1usize;
-                            for _ in 0..count {
-                                if cursor + 3 > words.len() {
-                                    break;
-                                }
-                                let field_count = words[cursor + 2] as usize;
-                                cursor += 3;
-                                for _ in 0..field_count {
-                                    if cursor + 2 > words.len() {
-                                        break;
-                                    }
-                                    raw_fields.push(TermId(words[cursor + 1]));
-                                    cursor += 2;
-                                }
-                            }
-                        }
-                        for raw_ft in raw_fields {
-                            let fty = if arg_vec.is_empty() {
-                                raw_ft
-                            } else {
-                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
-                            };
-                            if default_needs_drop_tid_rec(pt, fty, depth + 1) {
-                                return true;
-                            }
-                        }
-                        return false;
-                    }
-                    _ => {}
-                }
-            }
-            true
+            nominal_owned_fields(pt, decl, &args).is_none_or(|fields| {
+                fields
+                    .into_iter()
+                    .any(|ft| default_needs_drop_tid_rec(pt, ft, depth + 1))
+            })
         }
         TermData::Closure { environment, .. } => {
             let env_es: SmallVec<[TermId; 8]> = environment.iter().copied().collect();

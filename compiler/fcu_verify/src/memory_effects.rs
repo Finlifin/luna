@@ -1257,7 +1257,7 @@ struct MemoryVerifier<'a, 'fcu> {
     drop_receivers: &'a FxHashMap<TermId, PointerParamAttrs>,
     param_captured: Vec<bool>,
     /// Set of `(exit_expr, local)` pairs where Sub-Verifier 1 scheduled a drop cleanup.
-    scheduled_drops: FxHashSet<(ExprId, LocalIdx)>,
+    scheduled_drops: FxHashMap<(ExprId, LocalIdx), SmallVec<[PointerParamAttrs; 2]>>,
     scheduled_drops_by_expr: FxHashMap<ExprId, SmallVec<[LocalIdx; 4]>>,
     /// Canonical memory-view protocol traits (`AsCell`, `MemoryView`, `AsRange`) cached for this pass.
     view_protocol_traits: SmallVec<[DeclId; 4]>,
@@ -1976,6 +1976,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let Some(&attrs) = self.drop_receivers.get(&ty) else {
             return;
         };
+        self.apply_receiver_effects(state, attrs, deps, site);
+    }
+
+    fn apply_receiver_effects(
+        &mut self,
+        state: &mut TwoGraphState,
+        attrs: PointerParamAttrs,
+        deps: &DepSet,
+        site: ExprId,
+    ) {
         for dep in deps {
             if dep.from_connect {
                 continue;
@@ -2050,7 +2060,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
         }
-        if self.drop_receivers.contains_key(&ty) {
+        if let Some(receivers) = self.scheduled_drops.get(&(site_expr, local)).cloned() {
+            let deps = state.local_deps[idx].clone();
+            for attrs in receivers {
+                self.apply_receiver_effects(state, attrs, &deps, site_expr);
+            }
+        } else if self.drop_receivers.contains_key(&ty) {
             let deps = state.local_deps[idx].clone();
             self.apply_drop_effects(state, ty, &deps, site_expr);
         }
@@ -2080,7 +2095,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let scoped_frame = state.scoped_nodes.pop().unwrap_or_default();
         for &local in frame.iter().rev() {
             let idx = local.index();
-            if self.scheduled_drops.contains(&(exit_expr, local)) {
+            if self.scheduled_drops.contains_key(&(exit_expr, local)) {
                 self.check_dropck_for_local(state, local, exit_expr);
             }
             if let Some(&nid) = state.local_nodes.get(idx) {
@@ -3614,7 +3629,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && value.index() < self.body.node_count()
                 {
                     if let ExprView::Local(src_loc) = self.body.expr_view(value) {
-                        if !self.scheduled_drops.contains(&(expr, src_loc)) {
+                        if !self.scheduled_drops.contains_key(&(expr, src_loc)) {
                             self.check_dropck_for_local(state, src_loc, expr);
                         }
                     } else {
@@ -4108,7 +4123,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && inner.index() < self.body.node_count()
                     && let ExprView::Local(src_loc) = self.body.expr_view(inner)
                 {
-                    if !self.scheduled_drops.contains(&(expr, src_loc)) {
+                    if !self.scheduled_drops.contains_key(&(expr, src_loc)) {
                         self.check_dropck_for_local(state, src_loc, expr);
                     }
                 } else if inner.is_some() {
@@ -10953,7 +10968,7 @@ pub fn verify_memory_effects(
     let sync_trait = find_std_sync_trait(pt.fcu);
     let mut state = TwoGraphState::new(pt.fcu, body, &view_protocol_traits);
 
-    let mut scheduled_drops = FxHashSet::default();
+    let mut scheduled_drops: FxHashMap<_, SmallVec<[PointerParamAttrs; 2]>> = FxHashMap::default();
     let mut scheduled_drops_by_expr: FxHashMap<ExprId, SmallVec<[LocalIdx; 4]>> =
         FxHashMap::default();
     for site in &affine.cleanup_sites {
@@ -10965,7 +10980,16 @@ pub fn verify_memory_effects(
                 | CleanupAction::DropPartialField
         ) {
             let site_expr = ExprId(site.expr_id);
-            scheduled_drops.insert((site_expr, site.local));
+            let receivers = scheduled_drops.entry((site_expr, site.local)).or_default();
+            let summaries =
+                if site.action == CleanupAction::DropPartialField && site.field_index.is_none() {
+                    &affine.direct_receivers
+                } else {
+                    &affine.drop_receivers
+                };
+            if let Some(&attrs) = summaries.get(&site.drop_ty) {
+                receivers.push(attrs);
+            }
             let entry = scheduled_drops_by_expr.entry(site_expr).or_default();
             if !entry.contains(&site.local) {
                 entry.push(site.local);
@@ -11156,7 +11180,7 @@ pub fn verify_memory_effects(
             // return cleanups before checking the returned views.
             for i in (0..param_count).rev() {
                 let local = LocalIdx::new(i as u32);
-                if verifier.scheduled_drops.contains(&(body.root, local)) {
+                if verifier.scheduled_drops.contains_key(&(body.root, local)) {
                     verifier.check_dropck_for_local(&mut state, local, body.root);
                 }
             }

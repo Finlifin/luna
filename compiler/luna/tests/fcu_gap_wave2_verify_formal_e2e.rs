@@ -794,6 +794,22 @@ pub fn main() -> i32 {
         "{:?}",
         rep.diagnostics
     );
+    let nested = src
+        .replace(
+            "pub struct Guard {}",
+            "pub struct Guard {}\nstruct Owner { guard: Guard }",
+        )
+        .replace(
+            "let guard = Guard {};",
+            "let owner = Owner { guard: Guard {} };",
+        );
+    let rep = check_source("nested_cleanup_cycle", &nested);
+    assert_has_error_code(&rep, 7501, "nested cleanup closes a public call cycle");
+    assert!(
+        !rep.diagnostics.iter().any(|d| d.contains("E9001")),
+        "{:?}",
+        rep.diagnostics
+    );
     let acyclic = src.replacen("let _ = through_guard();", "let _ = 1i64;", 1);
     let rep = check_source("drop_acyclic", &acyclic);
     assert_eq!(rep.error_count, 0, "{:?}", rep.diagnostics);
@@ -1087,4 +1103,52 @@ fn stored_pointer_drop_distinguishes_private_writes_from_pointee_writes() {
         );
     let report = check_source("drop_private_write", &source);
     assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+}
+
+#[test]
+fn nested_cleanup_checks_specialized_fields_after_outer_drop() {
+    let source = DROPPING_GUARD
+        .replace(
+            "struct Guard",
+            "struct Wrap where T { item: T }
+struct Outer { wrap: Wrap<Guard> }
+impl Drop for Outer { fn drop(*self) {} }
+struct Guard",
+        )
+        .replace("-> i64\n{", "-> i64\nwhere outcomes read(p)\n{")
+        .replace(
+            "let guard = Guard { target: p, value: 77i64 };",
+            "let outer = Outer { wrap: Wrap<Guard> { item: Guard { target: p, value: 77i64 } } };",
+        );
+    let control = source.replace(
+        "self.target.*.* = self.value.*;",
+        "self.value.* = self.target.*.*;",
+    );
+    let report = check_source("nested_read", &control);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    assert_has_error_code(
+        &check_source("nested_write", &source),
+        7301,
+        "nested drop writes p",
+    );
+}
+
+#[test]
+fn nested_cleanup_checks_remaining_field_after_partial_move() {
+    let source = DROPPING_GUARD
+        .replace("struct Guard", "struct Token {}\nimpl Drop for Token { fn drop(*self) {} }\nstruct Pair { token: Token, guard: Guard }\nstruct Guard")
+        .replace("-> i64\n{", "-> i64\nwhere outcomes read(p)\n{")
+        .replace("let guard = Guard { target: p, value: 77i64 };",
+            "let pair = Pair { token: Token {}, guard: Guard { target: p, value: 77i64 } };\n        let moved = pair.token;");
+    let control = source.replace(
+        "self.target.*.* = self.value.*;",
+        "self.value.* = self.target.*.*;",
+    );
+    let report = check_source("partial_read", &control);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    assert_has_error_code(
+        &check_source("partial_write", &source),
+        7301,
+        "remaining field writes p",
+    );
 }

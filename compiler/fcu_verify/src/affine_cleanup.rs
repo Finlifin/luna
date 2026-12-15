@@ -25,6 +25,9 @@ pub struct AffineCleanupOutput {
     pub drop_glue_roots: Vec<TermId>,
     /// Retain receiver effects from this iteration of the cleanup graph.
     pub drop_receivers: rustc_hash::FxHashMap<TermId, PointerParamAttrs>,
+    /// A partial parent cleanup invokes only the user method. Remaining
+    /// fields have their own independent cleanup sites.
+    pub direct_receivers: rustc_hash::FxHashMap<TermId, PointerParamAttrs>,
     /// Ordinary scope exit, early return and overwrite cleanup run on the
     /// caller's stack. Only abandoned continuations unwind on the outer stack.
     pub drop_stack_bound: fcu::StackBoundKind,
@@ -62,6 +65,7 @@ impl Default for AffineCleanupOutput {
             cleanup_sites: Vec::new(),
             drop_glue_roots: Vec::new(),
             drop_receivers: Default::default(),
+            direct_receivers: Default::default(),
             drop_stack_bound: fcu::StackBoundKind::ExactBounded,
             drop_max_stack_bytes: 0,
             param_contracts: Vec::new(),
@@ -343,6 +347,7 @@ struct AffineChecker<'a, 'fcu> {
     param_callable_multi: Vec<bool>,
     cleanup_sites: Vec<CleanupSite>,
     drop_glue_roots: Vec<TermId>,
+    full_roots: rustc_hash::FxHashSet<TermId>,
     loop_stack: Vec<LoopFrame>,
     active_handler_continuations: Vec<LocalIdx>,
     /// Minimum scope depth for `return` cleanup inside direct/async effect handler arms.
@@ -496,6 +501,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     }
 
     fn record_drop_root(&mut self, ty: TermId) {
+        self.full_roots.insert(ty);
         if !self.drop_glue_roots.contains(&ty) {
             self.drop_glue_roots.push(ty);
         }
@@ -533,7 +539,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 | CleanupAction::DropPartialField
                 | CleanupAction::ScopeExitDrop
         ) {
-            self.record_drop_root(ty);
+            if action == CleanupAction::DropPartialField && field_index.is_none() {
+                if !self.drop_glue_roots.contains(&ty) {
+                    self.drop_glue_roots.push(ty);
+                }
+            } else {
+                self.record_drop_root(ty);
+            }
         }
     }
 
@@ -5772,6 +5784,7 @@ pub fn verify_affine_and_cleanup(
         param_dispositions,
         param_callable_multi: vec![false; param_count],
         cleanup_sites: Vec::new(),
+        full_roots: Default::default(),
         drop_glue_roots: Vec::new(),
         loop_stack: Vec::new(),
         active_handler_continuations: Vec::new(),
@@ -5868,78 +5881,114 @@ pub fn verify_affine_and_cleanup(
                     }
                 })
             });
-        match checker.oracle.resolve_drop_glue(checker.pt, ty) {
-            Ok(drop_summary) => {
-                if let Some(receiver) = drop_summary.param_contracts.first() {
-                    out.drop_receivers.insert(ty, receiver.ptr_attrs);
-                }
-                out.drop_stack_bound = crate::codec::join_stack_bound_kind(
-                    out.drop_stack_bound,
-                    drop_summary.stack_bound_kind,
+        let components = if checker.full_roots.contains(&ty) {
+            crate::provider::cleanup_summary_types(checker.pt, ty)
+        } else {
+            Some(vec![ty])
+        };
+        let Some(components) = components else {
+            if !checker.oracle.suppress_diagnostics() {
+                let diag = checker.pt.fcu.diags.emit(
+                    unit,
+                    file,
+                    SourceSpan::new(body.header.body_span.start, body.header.body_span.end),
+                    Severity::Error,
+                    Some(diag_code::BUDGET_EXCEEDED),
+                    "structural cleanup exceeds the verification depth budget",
                 );
-                out.drop_max_stack_bytes = out.drop_max_stack_bytes.max(drop_summary.stack_bytes);
-                out.drop_memory_effect =
-                    join_memory_effect(out.drop_memory_effect, drop_summary.memory_effect);
-                out.drop_purity_tier =
-                    join_purity_tier(out.drop_purity_tier, drop_summary.purity_tier);
-                if (drop_summary.purity_tier as u8) < (PurityTier::P4 as u8)
-                    && out.impure_drop_site.is_none()
-                {
-                    out.impure_drop_site = Some((ty, drop_site));
-                }
-                if !drop_summary.flags.contains(VerifyFlags::NO_FREE) {
-                    out.drop_clears_no_free = true;
-                }
-                if !drop_summary.flags.contains(VerifyFlags::NO_SYNC) {
-                    out.drop_clears_no_sync = true;
-                }
-                if !drop_summary.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {
-                    out.drop_clears_no_trap = true;
-                }
-                if !drop_summary.flags.contains(VerifyFlags::TERMINATES) {
-                    out.drop_clears_terminates = true;
-                }
-                if drop_summary.flags.contains(VerifyFlags::MAY_ABORT_OOM) {
-                    out.drop_may_abort_oom = true;
-                }
-                if drop_summary
-                    .flags
-                    .contains(VerifyFlags::HAS_TEXT_PROVENANCE)
-                {
-                    out.drop_has_text_provenance = true;
-                }
-                for fp in drop_summary.footprint {
-                    // `Param(0)` of `Drop.drop(*self)` accesses the dropped local's own private
-                    // storage slot, NOT parameter 0 of the enclosing caller! Only non-param
-                    // footprints (`system()`, `alloc(.heap)`, global static accesses, etc.) escape.
-                    if fp.root_kind == crate::codec::FootprintRootKind::Param {
-                        continue;
-                    }
-                    out.drop_footprint_sources.push((fp.clone(), ty, drop_site));
-                    out.drop_footprints.push(fp);
-                }
+                out.first_error.get_or_insert(diag);
             }
-            Err(diag) => {
-                out.drop_stack_bound = fcu::StackBoundKind::Unbounded;
-                if !checker.oracle.suppress_diagnostics() {
-                    let span =
-                        SourceSpan::new(body.header.body_span.start, body.header.body_span.end);
-                    let missing = checker.pt.fcu.diags.emit(
-                        unit,
-                        file,
-                        span,
-                        Severity::Error,
-                        Some(diag_code::MISSING_CLEANUP),
-                        format!(
-                            "missing or invalid Drop cleanup obligation for type term {}",
-                            ty.0
-                        ),
-                    );
-                    if out.first_error.is_none() {
-                        out.first_error = Some(missing);
+            continue;
+        };
+        for component in components {
+            match checker.oracle.resolve_drop_glue(checker.pt, component) {
+                Ok(drop_summary) => {
+                    if let Some(receiver) = drop_summary.param_contracts.first() {
+                        if component == ty {
+                            out.direct_receivers.insert(ty, receiver.ptr_attrs);
+                        }
+                        out.drop_receivers
+                            .entry(ty)
+                            .and_modify(|attrs| {
+                                *attrs |= receiver.ptr_attrs & PointerParamAttrs::INDIRECT;
+                                if !receiver.ptr_attrs.contains(PointerParamAttrs::NOCAPTURE) {
+                                    attrs.remove(PointerParamAttrs::NOCAPTURE);
+                                }
+                            })
+                            .or_insert(
+                                receiver.ptr_attrs
+                                    & (PointerParamAttrs::INDIRECT | PointerParamAttrs::NOCAPTURE),
+                            );
                     }
-                } else if out.first_error.is_none() {
-                    out.first_error = Some(diag);
+                    out.drop_stack_bound = crate::codec::join_stack_bound_kind(
+                        out.drop_stack_bound,
+                        drop_summary.stack_bound_kind,
+                    );
+                    out.drop_max_stack_bytes =
+                        out.drop_max_stack_bytes.max(drop_summary.stack_bytes);
+                    out.drop_memory_effect =
+                        join_memory_effect(out.drop_memory_effect, drop_summary.memory_effect);
+                    out.drop_purity_tier =
+                        join_purity_tier(out.drop_purity_tier, drop_summary.purity_tier);
+                    if (drop_summary.purity_tier as u8) < (PurityTier::P4 as u8)
+                        && out.impure_drop_site.is_none()
+                    {
+                        out.impure_drop_site = Some((ty, drop_site));
+                    }
+                    if !drop_summary.flags.contains(VerifyFlags::NO_FREE) {
+                        out.drop_clears_no_free = true;
+                    }
+                    if !drop_summary.flags.contains(VerifyFlags::NO_SYNC) {
+                        out.drop_clears_no_sync = true;
+                    }
+                    if !drop_summary.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {
+                        out.drop_clears_no_trap = true;
+                    }
+                    if !drop_summary.flags.contains(VerifyFlags::TERMINATES) {
+                        out.drop_clears_terminates = true;
+                    }
+                    if drop_summary.flags.contains(VerifyFlags::MAY_ABORT_OOM) {
+                        out.drop_may_abort_oom = true;
+                    }
+                    if drop_summary
+                        .flags
+                        .contains(VerifyFlags::HAS_TEXT_PROVENANCE)
+                    {
+                        out.drop_has_text_provenance = true;
+                    }
+                    for fp in drop_summary.footprint {
+                        // `Param(0)` of `Drop.drop(*self)` accesses the dropped local's own private
+                        // storage slot, NOT parameter 0 of the enclosing caller! Only non-param
+                        // footprints (`system()`, `alloc(.heap)`, global static accesses, etc.) escape.
+                        if fp.root_kind == crate::codec::FootprintRootKind::Param {
+                            continue;
+                        }
+                        out.drop_footprint_sources.push((fp.clone(), ty, drop_site));
+                        out.drop_footprints.push(fp);
+                    }
+                }
+                Err(diag) => {
+                    out.drop_stack_bound = fcu::StackBoundKind::Unbounded;
+                    if !checker.oracle.suppress_diagnostics() {
+                        let span =
+                            SourceSpan::new(body.header.body_span.start, body.header.body_span.end);
+                        let missing = checker.pt.fcu.diags.emit(
+                            unit,
+                            file,
+                            span,
+                            Severity::Error,
+                            Some(diag_code::MISSING_CLEANUP),
+                            format!(
+                                "missing or invalid Drop cleanup obligation for type term {}",
+                                ty.0
+                            ),
+                        );
+                        if out.first_error.is_none() {
+                            out.first_error = Some(missing);
+                        }
+                    } else if out.first_error.is_none() {
+                        out.first_error = Some(diag);
+                    }
                 }
             }
         }
