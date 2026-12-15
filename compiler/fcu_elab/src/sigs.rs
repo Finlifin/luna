@@ -1026,7 +1026,12 @@ fn elaborate_fn_sig_data(
         .is_some_and(|pm| pm.kind == DeclKind::Trait);
     let is_bodyless_extern = matches!(item.kind, OwnedItemKind::FnDeclaration(_))
         && !parent_is_trait
-        && !fn_sig.modifiers.is_normal_form_head;
+        && !fn_sig.modifiers.is_normal_form_head
+        && !pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::HAS_CASE_BODY));
     if is_bodyless_extern && fn_sig.modifiers.is_pure {
         pt.fcu.diags.emit(
             sig_unit,

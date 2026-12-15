@@ -50,6 +50,30 @@ use crate::sigs::{
 };
 use crate::unit_elab::UnitElab;
 
+/// Keep arm ownership identical for the standalone body and the dispatch body.
+fn case_arm_of(fcu: &Fcu, head: &OwnedItem, arm: &OwnedItem) -> bool {
+    let (OwnedItemKind::FnDeclaration(sig), OwnedItemKind::Fn(branch, body)) =
+        (&head.kind, &arm.kind)
+    else {
+        return false;
+    };
+    head.name == arm.name
+        && head.parent_decl == arm.parent_decl
+        && sig.params.len() == branch.params.len()
+        && !body.is_none()
+        && branch
+            .params
+            .iter()
+            .any(|p| matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Case(_)))
+        && fcu.decls.meta(head.decl_id).is_some_and(|h| {
+            h.flags.contains(DeclFlags::HAS_CASE_BODY)
+                && fcu
+                    .decls
+                    .meta(arm.decl_id)
+                    .is_some_and(|a| a.module == h.module && a.file == h.file)
+        })
+}
+
 /// Production single-flight elaborator + comptime VM + verifier driver implementing [`UnitExecutor`].
 pub struct FcuElabExecutor {
     pub check_mode: bool,
@@ -936,10 +960,10 @@ impl FcuElabExecutor {
                     .iter()
                     .any(|p| matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Case(_)))
                 {
-                    let has_decl_head = file.items.iter().any(|other| {
-                        other.name == item.name
-                            && matches!(other.kind, OwnedItemKind::FnDeclaration(_))
-                    });
+                    let has_decl_head = file
+                        .items
+                        .iter()
+                        .any(|other| case_arm_of(pt.fcu, other, &item));
                     if has_decl_head {
                         return Ok(BodyIrHandle::NONE.0);
                     }
@@ -948,18 +972,17 @@ impl FcuElabExecutor {
             }
             OwnedItemKind::Case(s, b) => (s, *b),
             OwnedItemKind::FnDeclaration(fn_sig) => {
-                let case_handle = self.elaborate_case_arm_fn_declaration_body(
-                    pt,
-                    decl,
-                    unit,
-                    &file,
-                    &item,
-                    fn_sig,
-                    meta.as_ref(),
-                    sig_data,
-                )?;
-                if case_handle != BodyIrHandle::NONE.0 {
-                    return Ok(case_handle);
+                if meta.is_some_and(|m| m.flags.contains(DeclFlags::HAS_CASE_BODY)) {
+                    return self.elaborate_case_arm_fn_declaration_body(
+                        pt,
+                        decl,
+                        unit,
+                        &file,
+                        &item,
+                        fn_sig,
+                        meta.as_ref(),
+                        sig_data,
+                    );
                 }
                 let has_contract_pred = fn_sig.clause_constraints.iter().any(|c| {
                     matches!(
@@ -2244,7 +2267,6 @@ impl FcuElabExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn elaborate_case_arm_fn_declaration_body(
         &self,
         pt: &mut PerThread<'_>,
@@ -2256,31 +2278,23 @@ impl FcuElabExecutor {
         meta: Option<&fcu::DeclMeta>,
         sig_data: fcu::DeclSigData,
     ) -> ElabResult<u32> {
-        let case_arms: Vec<(
-            &crate::hir_repr::OwnedFnSig,
-            crate::hir_repr::OwnedBodyId,
-            fcu::SourceSpan,
-        )> =
-            file.items
-                .iter()
-                .filter_map(|other| {
-                    if other.name != item.name {
-                        return None;
-                    }
-                    if let OwnedItemKind::Fn(arm_sig, arm_body) = &other.kind
-                        && arm_sig.params.len() == fn_sig.params.len()
-                        && arm_sig.params.iter().any(|p| {
-                            matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Case(_))
-                        })
-                        && !arm_body.is_none()
-                    {
-                        return Some((arm_sig, *arm_body, other.span));
-                    }
-                    None
-                })
-                .collect();
+        let case_arms: Vec<_> = file
+            .items
+            .iter()
+            .filter(|other| case_arm_of(pt.fcu, item, other))
+            .filter_map(|other| match &other.kind {
+                OwnedItemKind::Fn(sig, body) => Some((sig, *body, other.span)),
+                _ => None,
+            })
+            .collect();
         if case_arms.is_empty() {
-            return Ok(BodyIrHandle::NONE.0);
+            return Err(crate::sigs::sig_error(
+                pt.fcu,
+                unit,
+                file.file_id,
+                item.span,
+                "pattern function has no matching case definitions",
+            ));
         }
 
         let phase = if fn_sig.modifiers.is_normal_form_head {

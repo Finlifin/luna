@@ -2871,12 +2871,13 @@ fn collect_primary_exported_fn_decls(
         if !is_exported {
             continue;
         }
-        let is_extern_decl = exec.load_decl_hir(fcu, decl).is_none_or(|(_, item)| {
-            matches!(
-                item.kind,
-                fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_)
-            )
-        });
+        let is_extern_decl = !meta.flags.contains(DeclFlags::HAS_CASE_BODY)
+            && exec.load_decl_hir(fcu, decl).is_none_or(|(_, item)| {
+                matches!(
+                    item.kind,
+                    fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_)
+                )
+            });
         if !is_extern_decl {
             out.push(decl);
         }
@@ -3206,6 +3207,7 @@ fn lower_reachable_mono_units(
             return Ok(None);
         }
         if meta.flags.contains(DeclFlags::C_ABI)
+            && !meta.flags.contains(DeclFlags::HAS_CASE_BODY)
             && exec
                 .load_decl_hir(fcu, target_decl)
                 .is_none_or(|(_, item)| {

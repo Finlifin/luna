@@ -646,3 +646,63 @@ fn good() -> i32 {
         true,
     );
 }
+
+#[test]
+fn case_function_safety_comes_from_the_head_and_checked_body() {
+    assert_accepted(
+        r#"
+pure fn select(v: bool) -> i32;
+fn select(case true) -> i32 { 1i32 }
+fn select(case false) -> i32 { 2i32 }
+fn call() -> i32 {
+    let f = select;
+    f(true)
+}
+"#,
+        false,
+    );
+    assert_rejected(
+        r#"
+unsafe fn select(v: bool) -> i32;
+fn select(case _) -> i32 { 1i32 }
+fn call() -> i32 { select(true) }
+"#,
+        Some(2262),
+        "cannot call `unsafe` function `select`",
+        false,
+    );
+    assert_rejected(
+        r#"
+fn external(v: bool) -> i32;
+mod nested {
+    fn external(v: bool) -> i32;
+    fn external(case _) -> i32 { 1i32 }
+}
+fn call() -> i32 { external(true) }
+"#,
+        Some(2262),
+        "cannot call `unsafe` function `external`",
+        false,
+    );
+    assert_rejected(
+        r#"
+fn external() -> i32;
+fn select(v: bool) -> i32;
+fn select(case _) -> i32 { external() }
+fn call() -> i32 { select(true) }
+"#,
+        Some(2262),
+        "cannot call `unsafe` function `external`",
+        false,
+    );
+    assert_rejected(
+        r#"
+fn select(v: bool) -> i32;
+fn select(case true) -> i32 { 1i32 }
+fn call() -> i32 { select(false) }
+"#,
+        Some(2301),
+        "non-exhaustive pattern function",
+        false,
+    );
+}

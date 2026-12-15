@@ -1684,3 +1684,24 @@ fn main() -> i32 {
         assert_eq!(build_and_run_exit_code("ct_fields", src, opt), 0, "{opt:?}");
     }
 }
+
+#[test]
+fn case_function_abi_exports_include_dispatch_bodies() {
+    let src = r#"
+^attrs.abi(.c)
+pub fn exported_case(x: i32) -> i32;
+fn exported_case(case 0) -> i32 { 41i32 }
+fn exported_case(case ..0) -> i32 { 42i32 }
+fn exported_case(case 1..) -> i32 { 43i32 }
+
+fn main() -> i32 { 0i32 }
+"#;
+    let ir = emit_llvm_ir_o0("case_export", src);
+    let dispatch = extract_fn_ir(&ir, "exported_case");
+    for value in ["41", "42", "43"] {
+        assert!(
+            dispatch.contains(value),
+            "missing arm result {value} in {dispatch}"
+        );
+    }
+}
