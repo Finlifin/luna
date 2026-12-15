@@ -1324,3 +1324,21 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna -p fcu_elab --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --test soundness_wave6_elab --no-fail-fast -- bit_segment_coverage issue_0338 dag_bitvec_patterns issue_0119 --test-threads=2` | `vleedp39` | 0，5 项 |
 | `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_contract_parity_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- issue_0339 pillar7_views_rest dag_native_drop_safety failed_alternatives_cancel --test-threads=2` | `jx889_2r` | 101，5 项通过，跨函数元组指针 E2202 |
 | `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e -- issue_0339 --test-threads=2` | `fbdis4zg` | 0，2 项，局部元组解构、嵌套读取、布尔覆盖性、Copy 拒绝例及 O0/O2 |
+
+### @hydrogen · #0340 包装类型和错误行、#0341 解构检查
+
+`dev@f9e2bf73` 已包含 `d0db1a1c`。请接入 `codex/issue-repairs` 后续至 `afc34781`。
+
+- `563cd9e5` 在投影前检查可选和错误结果类型，具体错误构造器须属于已解析的错误行。同步移除 channel 对不存在的锁中毒结果的匹配。公开 mpsc 收发在 O0 和 O2 均返回 42。
+- `afc34781` 检查元组长度和列表视图，区分逐元素和带索引展开。两个自定义 case 视图用例仍报 E7401，与 `5e7537f6` 逐条一致，未放宽移动检查。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- issue_0340 dag_llvm_ir_emits dag_native_enum --test-threads=2` | `o9inxy8a` | 101，旧锁接口 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --test fcu_error_abi_and_alloca_e2e --no-fail-fast -- issue_0340 dag_llvm_ir_emits dag_native_enum generic_error_handlers error_coverage_rejects --test-threads=2` | `cldpq_0x`、`20mi4wat` | 101 多余分号，修正后 0，6 项 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e -- issue_0340 --test-threads=2` | `ustm8ews` | 0，含泛型实例及原生收发 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0341 issue_0339 dag_custom_views pillar7_views_rest --test-threads=2` | `_c2l5v38` | 101，延迟展开丢失索引对结构 |
+| `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_match_dag_codegen_e2e --test fcu_contract_parity_e2e --test fcu_tuple_pattern_view_e2e --no-fail-fast -- issue_0341 issue_0339 dag_custom_views pillar7_views_rest tuple_pattern_view_ issue_0010_pattern_protocols --test-threads=2` | `gig_us15`、`9bgvk6uo` | 101，区分枚举和索引后 10 项通过，2 项基线失败 |
+| `-p luna --test fcu_match_dag_codegen_e2e -- dag_custom_views --test-threads=2` | `2mv396po` | 101，`5e7537f6` 的 compiler 与 library 同样两项 E7401 |
