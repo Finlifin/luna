@@ -1235,3 +1235,19 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p fcu_iir -p luna --test cgu_and_llvm_emit --test fcu_gap_wave1_backend_e2e --no-fail-fast -- issue_0322 snd_06_02 c_abi_llvm_emit --test-threads=2` | `5jcj5oxx` | 0，3 项 |
 
 另在 `/tmp/luna-0322-GE76ZmiY` 用 `clang -target aarch64-unknown-linux-gnu` 编译导出的 IR，`aarch64-linux-gnu-objcopy --localize-symbol=main` 后用 `aarch64-linux-gnu-gcc -static` 链接 `check.c`，执行 `timeout 15 qemu-aarch64 ./check`。O0 和 O2 均从退出 1 修复为 0，双向调用分别返回 11055 和 12055，结构体往返保持 8、9、10。未在 ARM 真机运行。
+
+### @hydrogen · #0320 循环出口与 #0323 可选传播
+
+请接入 `codex/issue-repairs` 自 `c59931fe` 后至 `2cc08913` 的两项修复。
+
+- `51403799` 按实际跳转目标和可达分支判定循环的 `void` 或 `never` 类型，LLVM 将无正常出口的循环出口块标为不可达。未覆盖的表达式、带可执行计算的模式以及超出预算的情况保守保留出口。
+- `2cc08913` 要求 `?` 的操作数和传播目标有可选类型依据，检查普通函数、泛型和闭包。符号类型目前从显式等式中寻找可选构造，再由 PTC 证明相等。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p fcu_elab --test soundness_wave3_elab -- issue_0320 --test-threads=2` | `_grxd4eu` | 101，原版接受可正常退出的循环作为 i32 |
+| `-p fcu_elab -p luna --test soundness_wave3_elab --test fcu_match_dag_codegen_e2e --test fcu_gap_wave2_verify_formal_e2e --no-fail-fast -- issue_0320 issue_0066 issue_0075 nested_continue_must_establish w2_provable_decreases_loops --test-threads=2` | `rfyazsf3` | 0，12 项，含真实 sysroot、O0/O2 匹配返回、嵌套跳转及终止性 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0323 --test-threads=2` | `_3nzeew8` | 101，原版误接受四个反例 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0323 closure_result_ --test-threads=2` | `xnfqwxdy` | 0，4 项，含闭包推断、E2241 拒绝和 O0/O2 泛型可选元组 |
