@@ -1078,7 +1078,7 @@ where
                 },
             };
             let box_addr = box_block.address();
-            self.children.push(pkt_addr) match {
+            self.children.try_push(pkt_addr) match {
                 _! => {},
                 error err => {
                     unsafe { alloc.deallocate(box_block) };
@@ -1196,7 +1196,7 @@ where
                 },
             };
             let box_addr = box_block.address();
-            self.children.push(pkt_addr) match {
+            self.children.try_push(pkt_addr) match {
                 _! => {},
                 error err => {
                     unsafe { alloc.deallocate(box_block) };
