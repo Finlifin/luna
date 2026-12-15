@@ -3,7 +3,7 @@ use mem.raw.{
     drop_in_place, ptr_add, ptr_cast, read, uninit_storage, write as raw_write, zeroed_storage,
 }
 use primitives.{Type, usize}
-use protocols.resources.{Clone, Copy}
+use protocols.resources.{Clone, Copy, Linear}
 
 pub use primitives.MaybeUninitStorage;
 
@@ -107,3 +107,15 @@ impl Clone for MaybeUninitStorage<T> where T :- Copy {
 impl Copy for MaybeUninitStorage<T> where T :- Copy {}
 
 impl Copy for MaybeUninit<T> where T :- Copy {}
+
+-- Move a linear resource into empty storage. The caller must take it
+-- exactly once before overwriting or freeing the slot.
+impl MaybeUninit<T>
+where
+    T,
+    requires T :- Linear,
+{
+    pub unsafe fn write_linear(*self, value: T) {
+        mem.raw.target.Memory.ptr_write'intrinsic(self.as_mut_ptr(), value)
+    }
+}

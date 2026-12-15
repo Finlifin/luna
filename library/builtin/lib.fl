@@ -47,6 +47,7 @@ pub use runtime_continuation.{
     AsyncScopeGuard,
     AsyncSlot,
     AsyncSlotHeader,
+    TaskSuspension,
     SelectGroup,
     SelectWaitEntry,
     SyncWaitNode,

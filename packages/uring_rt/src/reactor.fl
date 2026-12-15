@@ -972,7 +972,10 @@ impl IoReactor {
         during OSDCU cancellation so no dangling pointer to an unwound stack
         frame ever survives).
     -}
-    pub fn cancel_op(*self, node: *IoWaitNode) {
+    pub fn cancel_op(*self, node: *IoWaitNode)
+    where
+        outcomes modify(self) and modify(node) and read(.heap) and write(.heap) and kill(self.epoll.fd_interests.buffer()) and system(),
+    {
         let token = node.token.*;
         return while token == 0u64 or node.completed.*;
         node.token.* = 0u64;
@@ -1129,7 +1132,10 @@ impl IoReactor {
         woke
     }
 
-    pub fn poll_once(*self, max_wait_ns: u64) -> bool {
+    pub fn poll_once(*self, max_wait_ns: u64) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.epoll.fd_interests.buffer()) and system(),
+    {
         self.backend.* match {
             IoBackendKind.io_uring => self.poll_uring(max_wait_ns),
             IoBackendKind.epoll => self.poll_epoll(max_wait_ns),
