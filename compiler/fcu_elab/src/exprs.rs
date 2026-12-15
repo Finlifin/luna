@@ -20277,12 +20277,20 @@ fn elaborate_closure_expr(
     }
     let uninit_before_closure = elab.uninit_locals.clone();
     let saved_expected_return = std::mem::replace(&mut elab.expected_return_ty, ret_exp);
+    // Captured values cross the callable boundary, but loop targets, resumptions
+    // and the handler layers active at construction do not.
+    let outer_control = std::mem::take(&mut elab.control);
+    let outer_effects = std::mem::take(&mut elab.effects);
+    let outer_handlers = std::mem::take(&mut elab.handled_effect_ops);
     let body_res = if !body_id.is_none() {
         elaborate_expr(exec, elab, file, file.body(body_id).value, ret_exp)
     } else {
         let t = ret_exp.unwrap_or(TypeRef::from_closed(TermId::VOID));
         Ok((elab.body.emit_unit(t, range), t))
     };
+    elab.handled_effect_ops = outer_handlers;
+    elab.effects = outer_effects;
+    elab.control = outer_control;
     elab.expected_return_ty = saved_expected_return;
     elab.uninit_locals = uninit_before_closure;
 

@@ -1576,3 +1576,66 @@ where ensures p.*'old.id > 0i32
     let diagnostics = report.diagnostics.join("\n");
     assert!(diagnostics.contains("copyable entry load"), "{diagnostics}");
 }
+
+#[test]
+fn issue_0343_closures_cannot_target_outer_control_frames() {
+    for jump in ["break", "continue"] {
+        let source = format!(
+            r#"
+pub fn main() -> i32 {{
+    while true {{
+        let f = || -> void {{ {jump}; }};
+        f();
+        break;
+    }}
+    0i32
+}}
+"#
+        );
+        assert_has_error_code(&check_source(jump, &source), 2212, jump);
+    }
+    let source = r#"
+effect ask(x: i32, catch k: Continuation) -> i32;
+fn request() -> #ask i32 { ask(1i32)# }
+pub fn main() -> i32 {
+    request()# {
+        ask(x, _k) => {
+            let f = || -> i32 { resume x };
+            f()
+        }
+    }
+}
+"#;
+    assert_has_error_code(&check_source("outer_resume", source), 2244, "outer resume");
+}
+
+#[test]
+fn issue_0343_closure_local_loop_restores_outer_loop_and_handler() {
+    let src = r#"
+effect ask(x: i32, catch k: Continuation) -> i32;
+fn request() -> #ask i32 { ask(42i32)# }
+pub fn main() -> i32 {
+    request()# {
+        ask(x, _k) => {
+            while true {
+                let f = || -> i32 {
+                    while true { break; }
+                    0i32
+                };
+                let _ = f();
+                break;
+            }
+            resume x
+        }
+    }
+}
+"#;
+    let report = check_source("restore_control", src);
+    assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run("restore_control", src, opt).status.code(),
+            Some(42)
+        );
+    }
+}
