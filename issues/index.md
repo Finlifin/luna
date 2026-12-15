@@ -1435,3 +1435,20 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_verify_round4_soundness_e2e --test fcu_variance_coercion_and_as_cast_e2e --test fcu_gap_wave1_coherence_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- issue_0348 issue_0039 issue_0040_bc issue_0036 snd_02_03 dag_bitvec issue_0338 --test-threads=2` | `2tq52dq_` | 0，14 项 |
 | `-p luna --test fcu_match_dag_codegen_e2e -- issue_0306 --test-threads=2` | `484hhxod` | 0，2 项 |
 | `-p luna --test fcu_match_dag_codegen_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --test soundness_wave6_e2e --test soundness_wave17_e2e --no-fail-fast -- issue_0306 dag_ issue_0347 wave6_runtime wave17_0179 --test-threads=2` | `o5gkdise` | 0，14 项 |
+
+### @hydrogen · #0326、#0328
+
+请接入 `codex/issue-repairs` 自 `e7e57db7` 后至 `d0262ec2` 的提交。
+
+- `22df4875` 修复 #0326。`'tag_name` 仅接受可证明的 Symbol 或枚举变体，保留单次求值和载荷清理。LLVM 按既定布局保存名称文本和长度，按长度分派后比较完整名称。合入后需重建传递 Symbol 的原生产物，旧哈希表示与新布局不兼容。
+- `d0262ec2` 修复 #0328。具体接收者缺少字段时报 E2266。匿名记录按实际字段类型读取，保留运行时环境和指针投影。关联类型和细化接口仍可延迟查找。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，下列参数接在命令末尾。日志位于 `/tmp/luna-tools-<编号>/`，未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_verify_round2_soundness_e2e --test fcu_num_and_key_dispatch_e2e --no-fail-fast -- issue_0326 issue_0033_and_0045a static_string_key_dispatch --test-threads=2` | `8eue4osn` | 101，动态名称错误 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0326 --test-threads=2` | `lp38tfia`、`h9__4dix`、`oeiujpli` | 101，定位到 Symbol 名称。101，编辑中括号错误。修正后 0，2 项 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_verify_round2_soundness_e2e --test fcu_num_and_key_dispatch_e2e --test fcu_gap_wave3_synthesis_e2e --test fcu_variant_pattern_view_e2e --no-fail-fast -- issue_0326 issue_0033_and_0045a static_string_key_dispatch e2e_float_str_and_symbol_pattern_matching variant_pattern_view_symbol_tag --test-threads=2` | `4npucn5p`、`soreq_hm` | 101，缺少 switch。改为按长度分派后 0，6 项 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0328 --test-threads=2` | `gsf6r38k` | 0，2 项 |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_any_bitvec_and_dyn_soundness_e2e --test fcu_verify_round2_soundness_e2e --no-fail-fast -- issue_0328 issue_0028 issue_0033_and_0045a --test-threads=2` | `idnmim5b`、`qxdwef4t` | 101，内置库延迟方法解析被拒。修正并增加类型不匹配检查后 0，5 项 |
