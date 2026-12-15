@@ -21103,6 +21103,18 @@ enum AssignPlace {
 }
 
 impl AssignPlace {
+    /// An overwrite can initialize a local. Reading its previous value
+    /// or passing it to an indexing operation needs a live binding first.
+    fn check_read(&self, elab: &mut UnitElab<'_, '_, '_>, span: SourceSpan) -> ElabResult<()> {
+        match self {
+            Self::LocalPlace { root, .. } | Self::BitVecPlace { root, .. } => {
+                elab.check_local_initialized(*root, span)
+            }
+            // Pointer construction already checked the source binding.
+            Self::PtrPlace { .. } => Ok(()),
+        }
+    }
+
     fn expected_rhs_ty(&self) -> Option<TypeRef> {
         match self {
             Self::LocalPlace { target_ty, .. } => Some(*target_ty),
@@ -21520,6 +21532,9 @@ fn resolve_assign_place_inner(
                     .any(|c| local.index() < c.outer_local_cutoff);
             let is_ptr_projection_base =
                 is_projection_base && matches!(elab.pool().view(ty.core), TermData::Pointer(_));
+            if crosses_closure {
+                elab.check_local_initialized(local, lhs_span)?;
+            }
             if crosses_closure && !is_ptr_projection_base {
                 // Issue 0112: Assigning to an outer `var` local (or its fields) from inside a closure
                 // MUST capture the outer local by pointer (`*T`) and write through `WritePtr` rather
@@ -21808,6 +21823,7 @@ fn resolve_assign_place_inner(
                             );
                             return Err(ElabError::Failed(diag));
                         }
+                        elab.check_local_initialized(root, base_span)?;
                         let ptr_val =
                             emit_local_place_value(exec, elab, root, &fields, target_ty, range);
                         let Some((idx, owner, field_core, anon_sym)) =
@@ -21961,6 +21977,11 @@ fn resolve_assign_place_inner(
                 }
                 _ => None,
             };
+
+            // Check before the index itself can change definite initialization.
+            if let Some(base) = &base_place_opt {
+                base.check_read(elab, base_span)?;
+            }
 
             // Handle `BitVec<W>` bit / slice place assignment (`b[1] = 1`, `b[0..2] = 0b10`).
             if let Some(AssignPlace::LocalPlace {
@@ -24192,6 +24213,7 @@ fn elaborate_assign_op_expr(
     // `a[next_i()] += 1`, `get_ptr().x += 1`, `o.arr[i].x += 1`) are NEVER evaluated twice!
     let lhs_span = file.expr(lhs).span;
     let place = resolve_assign_place(exec, elab, file, lhs, lhs_span, range)?;
+    place.check_read(elab, lhs_span)?;
     let void_ty = TypeRef::from_closed(TermId::VOID);
 
     if let AssignPlace::PtrPlace { ptr_e, elem_ty } = place {

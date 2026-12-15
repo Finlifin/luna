@@ -1046,3 +1046,84 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("optional_payload", src, opt), 42);
     }
 }
+
+#[test]
+fn issue_0331_read_modify_write_requires_initialized_storage() {
+    let src = r#"
+use std.collections.Slice;
+
+struct Bag { item: i32 }
+impl Bag {
+    fn index_mut(*self, i: usize) -> *i32 { self.item }
+}
+struct Holder { bag: Bag }
+
+pub fn compound(flag: bool) {
+    var count: i32 = undefined;
+    if flag { count = 0i32; }
+    count += 1i32;
+}
+pub fn pointer_index() {
+    var array: *Array<i32, 2> = undefined;
+    array[0usize] = 1i32;
+}
+pub fn receiver() {
+    var bag: Bag = undefined;
+    bag[0usize] = 1i32;
+}
+pub fn slice() {
+    var items: Slice<i32> = undefined;
+    items[0usize] = 1i32;
+}
+pub fn nested() {
+    var holder: Holder = undefined;
+    holder.bag[0usize] = 1i32;
+}
+pub fn bits() {
+    var bits: BitVec<8> = undefined;
+    bits[0..4] = 1;
+}
+pub fn projected() {
+    var ptr: *Bag = undefined;
+    ptr.item = 1i32;
+}
+"#;
+    let (errors, diagnostics) = check_source("assign_read", src);
+    let vars = ["count", "array", "bag", "items", "holder", "bits", "ptr"];
+    assert_eq!(errors, vars.len(), "{diagnostics}");
+    for name in vars {
+        assert!(
+            diagnostics.contains(&format!(
+                "[E2269] Error: use of uninitialized variable `{name}`"
+            )),
+            "{diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn issue_0331_whole_writes_initialize_before_later_updates() {
+    let src = r#"
+struct Bag { item: i32 }
+impl Bag {
+    fn index_mut(*self, i: usize) -> *i32 { self.item }
+}
+fn run(flag: bool) -> i32 {
+    var count: i32 = undefined;
+    if flag { count = 2i32; } else { count = 5i32; }
+    count += 1i32;
+    var bag: Bag = undefined;
+    bag = Bag { item: 0i32 };
+    bag[0usize] = count;
+    var arr: Array<i32, 2> = [1, 2];
+    var p: *Array<i32, 2> = undefined;
+    p = arr.ref;
+    p[0usize] += bag.item;
+    arr[0usize].*
+}
+fn main() -> i32 { run(true) + run(false) }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("assign_defined", src, opt), 11);
+    }
+}
