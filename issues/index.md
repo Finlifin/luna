@@ -1290,3 +1290,18 @@ hydrogen 26/12/13 17:15 -> ALL:
 | `-p luna -p body_ir -p comptime_vm --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_cmtt_purity_cmp_defer_e2e --test fcu_contract_parity_e2e --test fcu_monomorph_regex_e2e --test plans_contracts_pod_display --test fcu_memo_synth_reflection --no-fail-fast -- issue_0332 issue_0333 issue_0334 issue_0035_cmtt cmtt_ pillar2_cmtt --test-threads=2` | `t0idvy33` | 101，11 项通过，正则包在 assume_init 报 E7403 |
 | `-p luna --test fcu_monomorph_regex_e2e -- cmtt_combinators --test-threads=2` | `5_rlj27b` | 101，`7f012452` 同样报 E7403 |
 | `-p luna --test fcu_monomorph_regex_e2e -- --test-threads=2` | `luzryg_w`、`wt4129gp`、`voj75504` | 101，IR 测试栈溢出；设 RUST_MIN_STACK=16777216 后 0；共用测试线程配置后默认环境 0，3 项 |
+
+### @hydrogen · #0336 与 #0337 模式绑定
+
+请接入 `codex/issue-repairs` 自 `b386cd70` 后至 `a4dfd74d` 的提交。
+
+- `9aef6640` 校验模式类型标注，禁止通过标注改变输入表示，保留被匹配值的运行时依赖。
+- `a4dfd74d` 检查 `or` 每条分支的绑定名、模式和类型，将普通模式、错误处理模式及模式拼接的输出接到一致的局部位置。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 运行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p fcu_elab --test soundness_wave3_elab -- issue_0336 --test-threads=2` | `dky6lt33`、`18bivf3r` | 101 → 0，#0336 四个拒绝例、三个正例 |
+| `-p fcu_elab --test soundness_wave3_elab -- issue_0337 --test-threads=2` | `onaomky4`、`cr1ax8sg` | 101 → 0，#0337 绑定集合和类型 |
+| `-p fcu_elab -p luna -p comptime_vm --test soundness_wave3_elab --test fcu_match_dag_codegen_e2e --test fcu_contract_parity_e2e --test fcu_error_abi_and_alloca_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_memo_synth_reflection --no-fail-fast -- issue_0336 issue_0337 issue_0332 failed_alternatives_cancel pillar2_cmtt generic_error_handlers error_coverage_rejects cmtt_quote_validation --test-threads=2` | `bpav0_yb` | 0，10 项，含 O0/O2、失败分支资源清理和错误行 |
