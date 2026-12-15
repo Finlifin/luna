@@ -1361,6 +1361,10 @@ impl Default for RefinementPool {
 /// Immutable language-item and protocol bindings resolved during `Fcu` initialization.
 #[derive(Clone, Debug, Default)]
 pub struct Protocols {
+    pub iterator_trait: Option<DeclId>,
+    pub into_iterator_trait: Option<DeclId>,
+    pub comptime_iterator_trait: Option<DeclId>,
+    pub comptime_into_iterator_trait: Option<DeclId>,
     pub copy_trait: Option<DeclId>,
     pub clone_trait: Option<DeclId>,
     pub drop_trait: Option<DeclId>,

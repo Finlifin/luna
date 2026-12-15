@@ -1472,6 +1472,16 @@ pub(crate) fn register_protocol_if_match(
     decl: DeclId,
 ) {
     match (pkg_name, name, kind) {
+        ("builtin", "Iterator", DeclKind::Trait) => fcu.protocols.iterator_trait = Some(decl),
+        ("builtin", "IntoIterator", DeclKind::Trait) => {
+            fcu.protocols.into_iterator_trait = Some(decl)
+        }
+        ("meta", "ComptimeIterator", DeclKind::Trait) => {
+            fcu.protocols.comptime_iterator_trait = Some(decl)
+        }
+        ("meta", "ComptimeIntoIterator", DeclKind::Trait) => {
+            fcu.protocols.comptime_into_iterator_trait = Some(decl)
+        }
         ("builtin", "Copy", DeclKind::Trait) => fcu.protocols.copy_trait = Some(decl),
         ("builtin", "Clone", DeclKind::Trait) => fcu.protocols.clone_trait = Some(decl),
         ("builtin", "Drop", DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),

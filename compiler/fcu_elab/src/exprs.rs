@@ -14228,6 +14228,33 @@ fn finish_decl_call_with_positionals(
                     }
                     dyn_dispatch_target = Some((dyn_if, dyn_if_args));
                 }
+                // A bare associated result of a selected trait method has a
+                // known owner. Keep that identity when passing the result to
+                // another trait query, even for a trait with no parameters.
+                if let TermData::FieldType { subject, field } = elab.pool().view(ret_ty)
+                    && subject == trait_self
+                    && let TermData::ValSymbol(name) = elab.pool().view(field)
+                    && let Ok(header) = elab.pt.ensure_trait_header(parent_trait, exec)
+                    && header.type_params.is_empty()
+                    && let Some(member) =
+                        decode_decl_slice(elab.pool(), header.members)
+                            .into_iter()
+                            .find(|&d| {
+                                elab.pt.fcu.decls.meta(d).is_some_and(|m| {
+                                    m.name == name && m.kind == DeclKind::AssocType
+                                })
+                            })
+                {
+                    ret_ty = elab.pool().intern_term(
+                        elab.tid(),
+                        &TermKey::AssociatedType {
+                            interface: parent_trait,
+                            member,
+                            subject,
+                            args: &[],
+                        },
+                    );
+                }
                 if trait_self != subj {
                     trait_self_subst = Some((trait_self, subj));
                     for p in &mut param_tys {
@@ -26440,6 +26467,91 @@ fn for_body_has_const_decl(file: &OwnedFileHir, expr_id: OwnedExprId, depth: u32
     }
 }
 
+fn iteration_error(
+    elab: &mut UnitElab<'_, '_, '_>,
+    span: SourceSpan,
+    ty: TypeRef,
+    reason: &str,
+) -> ElabError {
+    if elab.undo.in_speculative_probe() {
+        return ElabError::TransitiveFail;
+    }
+    let name = elab.format_type_ref(ty);
+    ElabError::Failed(elab.emit_error(
+        span,
+        Some(2237),
+        format!("cannot iterate over `{name}`: {reason}"),
+    ))
+}
+
+/// Only a missing witness permits a conversion. In particular, an ambiguous
+/// iterator implementation must not silently change the producer.
+fn iteration_method(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    ty: TypeRef,
+    protocol: Option<DeclId>,
+    method: &str,
+    span: SourceSpan,
+) -> ElabResult<Option<DeclId>> {
+    use fcu_tyres::{CapabilityOutcome, CapabilityWitness, TraitGoal};
+    let Some(trait_id) = protocol else {
+        return Ok(None);
+    };
+    let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+        QueryPhase::Comptime
+    } else {
+        QueryPhase::Runtime
+    };
+    let sym = elab.intern_sym(method);
+    let caps = build_lexical_capability_env(exec, elab, phase);
+    elab.pt
+        .ensure_trait_impl_headers_for_term(trait_id, ty.core, exec);
+    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let mut world = FcuPtcWorld::new(elab.pt.fcu);
+    let mut ptc = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+    let goal = TraitGoal::new(ty, trait_id, SmallVec::new(), phase);
+    let witness = match fcu_tyres::discharge_trait_goal(
+        elab.pt,
+        Some(exec),
+        &qctx,
+        &caps,
+        &goal,
+        &mut ptc,
+        &mut TyBudget::default(),
+    ) {
+        CapabilityOutcome::Unsatisfied => return Ok(None),
+        CapabilityOutcome::Satisfied(w) => w,
+        _ => {
+            return Err(iteration_error(
+                elab,
+                span,
+                ty,
+                "iteration protocol evidence is ambiguous or unresolved",
+            ));
+        }
+    };
+    if let CapabilityWitness::Impl { impl_decl, .. } = witness {
+        let hdr = elab.pt.ensure_impl_header(impl_decl, exec)?;
+        if let Some(member) = decode_decl_slice(elab.pool(), hdr.methods)
+            .into_iter()
+            .find(|&id| elab.pt.fcu.decls.meta(id).is_some_and(|m| m.name == sym))
+        {
+            return Ok(Some(member));
+        }
+    }
+    find_member_in_trait_hierarchy(exec, elab.pt, trait_id, sym, 0)
+        .map(Some)
+        .ok_or_else(|| {
+            iteration_error(
+                elab,
+                span,
+                ty,
+                &format!("iteration protocol lacks `{method}`"),
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn elaborate_for_impl(
     exec: &FcuElabExecutor,
@@ -26742,54 +26854,30 @@ fn elaborate_for_impl(
     // resolve `Iterator.iterate(self) -> #emit_item<Item> void` (directly or via `IntoIterator.into_iter(self)`),
     // install the direct inline effect handler, and wrap in an enclosing one-shot `Loop` so `break` exits
     // the producer (dropping remaining producer state via `inline_effects`) and `continue` advances to the next item.
-    let iterate_sym = elab.intern_sym("iterate");
-    let into_iter_sym = elab.intern_sym("into_iter");
-    let lookup_iter_method =
-        |elab: &mut UnitElab<'_, '_, '_>, ty: TypeRef, sym: fcu::SymId| -> Option<DeclId> {
-            let inf = elab.inf.frozen(ty);
-            if let Some(m) = find_trait_method_for_receiver(exec, elab, inf, sym) {
-                return Some(m);
-            }
-            if let Ok(owner_sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() {
-                let rigids: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
-                for cap in fcu_tyres::decode_clauses(elab.pool(), owner_sig.capabilities) {
-                    if let fcu_tyres::ClauseItem::TraitBound {
-                        subject, trait_id, ..
-                    } = cap
-                    {
-                        let inst_subj = if rigids.is_empty() {
-                            subject
-                        } else {
-                            subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
-                        };
-                        if inst_subj == ty.core
-                            && let Some(m) =
-                                find_member_in_trait_hierarchy(exec, elab.pt, trait_id, sym, 0)
-                        {
-                            return Some(m);
-                        }
-                    }
-                }
-            }
-            None
-        };
-
+    let comptime = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
+    let protocols = &elab.pt.fcu.protocols;
+    let (iterator, into_iterator, method) = if comptime {
+        (
+            protocols.comptime_iterator_trait,
+            protocols.comptime_into_iterator_trait,
+            "next",
+        )
+    } else {
+        (
+            protocols.iterator_trait,
+            protocols.into_iterator_trait,
+            "iterate",
+        )
+    };
+    let source_span = file.expr(iter_id).span;
     let mut prelude_stmts: SmallVec<[ExprId; 2]> = SmallVec::new();
     prelude_stmts.push(init_it);
     let mut active_it_loc = it_loc;
     let mut active_it_ty = iter_ty;
-    let mut iterate_decl = lookup_iter_method(elab, active_it_ty, iterate_sym);
+    let mut iterate_decl = iteration_method(exec, elab, iter_ty, iterator, method, source_span)?;
     if iterate_decl.is_none() {
-        let recv_inf = elab.inf.frozen(active_it_ty);
-        let into_cands = inherent_members(elab, recv_inf, into_iter_sym);
-        let into_m = select_inherent_member_matching_phase(
-            exec,
-            elab,
-            &into_cands,
-            active_it_ty.core,
-            span,
-        )?
-        .or_else(|| lookup_iter_method(elab, active_it_ty, into_iter_sym));
+        let into_m =
+            iteration_method(exec, elab, iter_ty, into_iterator, "into_iter", source_span)?;
         if let Some(into_decl) = into_m {
             let it_ref = elab.body.emit_local(active_it_loc, active_it_ty, range);
             let (adapted_recv, adapted_ty) = adapt_method_receiver_for_subject(
@@ -26818,11 +26906,20 @@ fn elaborate_for_impl(
             prelude_stmts.push(init_conv);
             active_it_loc = conv_loc;
             active_it_ty = conv_ty;
-            iterate_decl = lookup_iter_method(elab, active_it_ty, iterate_sym);
+            iterate_decl =
+                iteration_method(exec, elab, active_it_ty, iterator, method, source_span)?;
         }
     }
 
-    if let Some(iterate_m) = iterate_decl {
+    let Some(iterate_m) = iterate_decl else {
+        let reason = if comptime {
+            "expected ComptimeIterator or ComptimeIntoIterator with an iterable result"
+        } else {
+            "expected Iterator or IntoIterator with an Iterator result"
+        };
+        return Err(iteration_error(elab, source_span, active_it_ty, reason));
+    };
+    if !comptime {
         let prev_handled_len = elab.handled_effect_ops.len();
         if let Ok(iter_sig) = elab.pt.ensure_decl_sig(iterate_m, exec).copied() {
             let (_, raw_ret) = extract_callable_sig(elab.pool(), iter_sig.sig);
@@ -26856,16 +26953,11 @@ fn elaborate_for_impl(
         );
         elab.handled_effect_ops.truncate(prev_handled_len);
         let (comp_e, comp_ty) = iter_call_res?;
-        let mut eff_op_opt: Option<(DeclId, SmallVec<[TermId; 4]>)> = None;
-        if let TermData::Computation { effects, .. } = elab.pool().view(comp_ty.core) {
-            if let Some(op) = effects.into_iter().next() {
-                eff_op_opt = Some((op.decl, op.args.into_iter().collect()));
-            }
-        }
-        if let Some((op_decl, op_args)) = eff_op_opt
-            && let Ok(op_sig) = elab.pt.ensure_decl_sig(op_decl, exec).copied()
-        {
-            let (mut op_param_tys, _) =
+        let (result, ops, open) = collect_computation_effects_and_result(elab.pool(), comp_ty);
+        if !open && result.core == TermId::VOID && ops.len() == 1 {
+            let (op_decl, op_args) = ops.into_iter().next().unwrap();
+            let op_sig = elab.pt.ensure_decl_sig(op_decl, exec)?.to_owned();
+            let (mut op_param_tys, op_result) =
                 extract_effect_op_sig(elab.pool(), elab.tid(), op_sig.sig, &op_args);
             for pt_ty in &mut op_param_tys {
                 *pt_ty = crate::sigs::normalize_assoc_field_type(exec, elab.pt, *pt_ty);
@@ -26877,7 +26969,19 @@ fn elaborate_for_impl(
             };
             let op_abi = effect_op_abi(exec, elab, op_decl, inst_sig);
             let op_is_inline = effect_op_is_inline(exec, elab, op_decl);
-            let item_core = op_param_tys.first().copied().unwrap_or(TermId::ANY_TYPE);
+            if !op_is_inline
+                || op_abi != body_ir::EffectAbi::Direct
+                || op_result.core != TermId::VOID
+                || op_param_tys.len() != 1
+            {
+                return Err(iteration_error(
+                    elab,
+                    source_span,
+                    active_it_ty,
+                    "expected a direct inline operation delivering one item and returning void",
+                ));
+            }
+            let item_core = op_param_tys[0];
             let item_ty = TypeRef::new(item_core, active_it_ty.env);
             let step_label = elab.alloc_local(
                 void_ty,
@@ -26962,15 +27066,14 @@ fn elaborate_for_impl(
                 void_ty,
             ));
         }
-    }
-
-    let next_sym = elab.intern_sym("next");
-    let recv_inf = elab.inf.frozen(active_it_ty);
-    let candidates = inherent_members(elab, recv_inf, next_sym);
-    let next_decl = select_inherent_member(exec, elab, &candidates, active_it_ty.core, span)?
-        .or_else(|| find_trait_method_for_receiver(exec, elab, recv_inf, next_sym));
-
-    if let Some(next_m) = next_decl {
+        return Err(iteration_error(
+            elab,
+            source_span,
+            active_it_ty,
+            "Iterator.iterate must return void with a single item effect",
+        ));
+    } else {
+        let next_m = iterate_m;
         let it_ref = elab.body.emit_local(active_it_loc, active_it_ty, range);
         let (adapted_recv, adapted_ty) =
             adapt_method_receiver(exec, elab, next_m, it_ref, active_it_ty, range)?;
@@ -26987,7 +27090,14 @@ fn elaborate_for_impl(
         )?;
         let item_ty = match elab.pool().view(next_ret_ty.core) {
             TermData::Optional(inner) => TypeRef::new(inner, next_ret_ty.env),
-            _ => TypeRef::from_closed(TermId::ANY_TYPE),
+            _ => {
+                return Err(iteration_error(
+                    elab,
+                    source_span,
+                    active_it_ty,
+                    "ComptimeIterator.next must return an optional item",
+                ));
+            }
         };
         elab.locals.push_scope();
         let el_pat = elaborate_pattern(exec, elab, file, pat_id, item_ty, false)?;
@@ -27036,54 +27146,11 @@ fn elaborate_for_impl(
             range,
         );
         let loop_e = elab.body.emit_loop(label_local, match_e, void_ty, range);
-        return Ok((
+        Ok((
             elab.body.emit_block(&prelude_stmts, loop_e, void_ty, range),
             void_ty,
-        ));
+        ))
     }
-
-    // Fallback when iterator type is unresolved/parametric.
-    elab.locals.push_scope();
-    let el_pat = elaborate_pattern(
-        exec,
-        elab,
-        file,
-        pat_id,
-        TypeRef::from_closed(TermId::ANY_TYPE),
-        false,
-    )?;
-    let it_ref = elab.body.emit_local(active_it_loc, active_it_ty, range);
-    let bind_e = elab.body.emit_let_pattern(
-        el_pat.pat_id,
-        it_ref,
-        ExprId::NONE,
-        ExprId::NONE,
-        void_ty,
-        range,
-    );
-    elab.control.push(ControlFrame {
-        label: loop_label_sym,
-        hir_label: (body_local_id != u32::MAX).then_some(body_local_id),
-        loop_local: label_local,
-        continue_break_local: None,
-        expected_break_ty: Some(void_ty),
-        is_loop: true,
-    });
-    let body_res = elaborate_inline_for_body(exec, elab, file, body);
-    elab.control.pop();
-    elab.locals.pop_scope();
-    let (body_e, _) = body_res?;
-    let done_brk = elab
-        .body
-        .emit_break(label_local, TypeRef::from_closed(TermId::NEVER), range);
-    let loop_body = elab
-        .body
-        .emit_block(&[bind_e, body_e], done_brk, void_ty, range);
-    let loop_e = elab.body.emit_loop(label_local, loop_body, void_ty, range);
-    Ok((
-        elab.body.emit_block(&prelude_stmts, loop_e, void_ty, range),
-        void_ty,
-    ))
 }
 
 /// Record a type equality/inequality proposition into `elab.ptc`, and when equating a

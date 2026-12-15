@@ -5228,3 +5228,76 @@ pub fn main() -> i32 {
         "expected PayU64 to use `{{ i8, [1 x i64] }}` in LLVM IR"
     );
 }
+
+#[test]
+fn ordinary_for_requires_protocol_evidence() {
+    for (tag, source) in [
+        (
+            "missing_result_bound",
+            "fn bad(xs: I) where I :- IntoIterator { for _ in xs {} }",
+        ),
+        (
+            "unrelated_projection",
+            "trait Other { assoc Iter: Type; } fn bad(xs: I)\nwhere I :- IntoIterator, requires I :- Other, requires I.as(Other).Iter :- Iterator\n{ for _ in xs {} }",
+        ),
+        ("scalar", "fn bad() { for _ in 42u64 {} }"),
+        (
+            "record",
+            "struct Value { n: u64 } fn bad(v: Value) { for _ in v {} }",
+        ),
+        ("unbounded", "fn bad(v: T) where T { for _ in v {} }"),
+        (
+            "pull",
+            "struct Cursor {} impl Cursor { fn next(*self) -> ?u64 { null } } fn bad(v: Cursor) { for _ in v {} }",
+        ),
+        (
+            "fake_conversion",
+            "struct Bag {} impl Bag { fn into_iter(self) -> ?u64 { null } } fn bad(v: Bag) { for _ in v {} }",
+        ),
+        (
+            "wrong_trait",
+            "struct Bag {} trait Other { fn iterate(self); } impl Other for Bag { fn iterate(self) {} } fn bad(v: Bag) { for _ in v {} }",
+        ),
+        (
+            "non_iterator_result",
+            "struct Bag {} impl IntoIterator for Bag { assoc Iter: Type = u64; fn into_iter(self) -> u64 { 2u64 } } fn bad(v: Bag) { for _ in v {} }",
+        ),
+    ] {
+        assert_rejects_semantic(tag, source, &["E2237"]);
+    }
+}
+
+#[test]
+fn ordinary_for_preserves_declared_evidence() {
+    assert_check_ok(
+        "bounded_iteration",
+        r#"
+fn consume(it: I) where I :- Iterator {
+    for _ in it {}
+}
+fn convert(xs: I)
+where I :- IntoIterator, requires I.as(IntoIterator).Iter :- Iterator
+{
+    for _ in xs {}
+}
+"#,
+    );
+}
+
+#[test]
+fn ordinary_for_delivers_direct_and_converted_items() {
+    build_and_run_ok(
+        "for_protocols",
+        r#"
+fn main() -> i32 {
+    var total: i32 = 0;
+    for n in builtin.once(7i32) { total = total + n; }
+    let value: ?i32 = 5i32;
+    for n in value { total = total + n; }
+    let absent: ?i32 = null;
+    for n in absent { total = total + n; }
+    total - 12i32
+}
+"#,
+    );
+}
