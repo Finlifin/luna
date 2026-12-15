@@ -5928,3 +5928,61 @@ pub fn main() -> i32 {{
     );
     build_and_run_ok("reach_transitive", &src);
 }
+
+#[test]
+fn dr_0008_detached_threads_require_independent_arguments() {
+    for (tag, call) in [
+        (
+            "spawn_arg",
+            "thread.spawn_with(view, |s: str| -> usize { s.len() })",
+        ),
+        (
+            "builder_arg",
+            "ThreadBuilder.new().spawn_with(view, |s: str| -> usize { s.len() })",
+        ),
+        ("spawn_capture", "thread.spawn(|| -> usize { view.len() })"),
+        (
+            "builder_capture",
+            "ThreadBuilder.new().spawn(|| -> usize { view.len() })",
+        ),
+    ] {
+        let src = format!(
+            r#"
+use std.prelude.*;
+use std.sync.thread;
+use std.sync.thread.ThreadBuilder;
+pub fn main() -> i32 {{
+    var text = String.from_str("hello")!;
+    let view = text.as_str();
+    let _ = {call} match {{ h! => h.join(), error _ => return 1 }};
+    0
+}}
+"#
+        );
+        assert_rejects_semantic(tag, &src, &["cannot prove `reach_static`"]);
+    }
+}
+
+#[test]
+fn dr_0008_detached_threads_accept_owned_and_static_inputs() {
+    build_and_run_ok(
+        "detached_inputs",
+        r#"
+use std.prelude.*;
+use std.sync.thread;
+pub fn main() -> i32 {
+    let a = thread.spawn_with("hello", |s: str| -> usize { s.len() }) match {
+        h! => h,
+        error _ => return 1,
+    };
+    let b = thread.spawn(|| -> i32 { 42 }) match {
+        h! => h,
+        error _ => return 2,
+    };
+    let n = a.join() match { x! => x, error _ => return 3 };
+    let v = b.join() match { x! => x, error _ => return 4 };
+    if n == 5 and v == 42 { 0 } else { 5 }
+}
+"#,
+    );
+}

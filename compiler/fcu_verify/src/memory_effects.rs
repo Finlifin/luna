@@ -9267,8 +9267,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if deps.is_empty() {
                     // Missing provenance for a carrier is unknown, not the empty set.
                     return self.body.tys.cores.get(expr.index()).is_some_and(|&ty| {
+                        // Concrete closure environments are classified by their
+                        // captures, including the empty environment.
                         !type_may_carry_view(self.pt.fcu, ty, &self.view_protocol_traits)
-                            && !type_may_contain_closure(self.pt.fcu, ty, 0)
                             && !is_opaque_type_param(self.pt.fcu, ty)
                             && self
                                 .body
