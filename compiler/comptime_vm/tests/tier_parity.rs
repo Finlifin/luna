@@ -535,6 +535,19 @@ fn parity_optionals_error_results_and_match_plan_dag() {
             .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(34)),
     );
 
+    // A stale candidate for the absent arm must not be executed for
+    // a present value. Tier 0 must recover the same bindings as Tier 1.
+    let mut stale = body.as_ref().clone();
+    stale.match_plans[plan_idx.index()].dag_root = 1;
+    assert_tier_parity(
+        &fcu,
+        &exec,
+        &Arc::new(stale),
+        &[VmVal::term(present_7)],
+        fcu.pool
+            .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(34)),
+    );
+
     // Absent -> -1
     let absent = fcu.pool.intern_term(
         ThreadId::MAIN,

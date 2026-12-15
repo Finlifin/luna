@@ -15,7 +15,7 @@ use std::cmp::Ordering;
 use body_ir::{
     CompactDagNodeView, CompactMatchPlanRef, CompactPlaceStep, CompactSwitchView,
     CompactVariantTag, ErrorConversion, FloatOp, IntegerOp, PatId, PatInlineLit, PatView,
-    PatternStoreRef, RawOp, TypeUnaryOp, UnaryConvOp, decode_bindings,
+    PatternStoreRef, RawOp, TypeUnaryOp, UnaryConvOp,
 };
 use comptime_runtime::{
     Integer,
@@ -2082,79 +2082,31 @@ fn match_inline_lit(pool: &SemanticPool, lit: PatInlineLit, scrutinee: TermId) -
     }
 }
 
-/// Outcome of evaluating a flat [`CompactMatchPlanRef`] decision DAG.
-#[derive(Clone, Debug)]
-pub struct MatchDagOutcome {
-    pub arm_index: u32,
-    pub named_bindings: SmallVec<[(SymId, TermId); 8]>,
-}
-
-/// Evaluate a flat Maranget [`CompactMatchPlanRef`] decision DAG against `scrutinee`.
-///
-/// Supports `Bool`, `Optional`, `Error`, `Enum`, `Int`, `Char`, `ListLen`, `BitSlice`,
-/// `Bind`, `GuardCheck`, `Leaf`, and `Fail` nodes.
-pub fn eval_match_plan_dag<G, V>(
-    pool: &SemanticPool,
-    tid: ThreadId,
+/// Select a candidate arm for an unguarded match. A plan carries names,
+/// not lexical local indices. PatternStore owns all binding and guard work.
+/// Return None when a decision needs the sequential pattern interpreter.
+pub(crate) fn eval_match_plan_dag<H: crate::world::ComptimeHost + ?Sized>(
+    host: &mut H,
+    staged: &crate::synth::StagedSynthDefs,
     budget: &mut VmBudget,
     plan: CompactMatchPlanRef<'_>,
     scrutinee: TermId,
-    mut eval_guard: G,
-    mut resolve_variant_name: V,
-) -> VmResult<Option<MatchDagOutcome>>
-where
-    G: FnMut(u32, &[(SymId, TermId)]) -> VmResult<bool>,
-    V: FnMut(DeclId, u32) -> Option<SymId>,
-{
+) -> VmResult<Option<u32>> {
+    let tid = host.tid();
     let mut node_idx = plan.dag_root;
-    let mut named_bindings: SmallVec<[(SymId, TermId); 8]> = SmallVec::new();
-
     loop {
         budget.charge(1)?;
         match plan.node_view(node_idx) {
-            CompactDagNodeView::Fail => return Ok(None),
-            CompactDagNodeView::Leaf {
-                arm_index,
-                bindings_raw,
-            } => {
-                for b in decode_bindings(bindings_raw) {
-                    let val = project_dag_place(pool, tid, budget, plan, b.place_extra, scrutinee)?;
-                    named_bindings.push((b.name, val));
-                }
-                return Ok(Some(MatchDagOutcome {
-                    arm_index,
-                    named_bindings,
-                }));
-            }
-            CompactDagNodeView::Bind {
-                next, bindings_raw, ..
-            } => {
-                for b in decode_bindings(bindings_raw) {
-                    let val = project_dag_place(pool, tid, budget, plan, b.place_extra, scrutinee)?;
-                    named_bindings.push((b.name, val));
-                }
-                node_idx = next;
-            }
-            CompactDagNodeView::GuardCheck {
-                guard_id,
-                on_pass,
-                on_fail,
-                bindings_raw,
-            } => {
-                let mark = named_bindings.len();
-                for b in decode_bindings(bindings_raw) {
-                    let val = project_dag_place(pool, tid, budget, plan, b.place_extra, scrutinee)?;
-                    named_bindings.push((b.name, val));
-                }
-                if eval_guard(guard_id, &named_bindings)? {
-                    node_idx = on_pass;
-                } else {
-                    named_bindings.truncate(mark);
-                    node_idx = on_fail;
-                }
-            }
+            CompactDagNodeView::Fail | CompactDagNodeView::GuardCheck { .. } => return Ok(None),
+            CompactDagNodeView::Leaf { arm_index, .. } => return Ok(Some(arm_index)),
+            CompactDagNodeView::Bind { next, .. } => node_idx = next,
             CompactDagNodeView::Switch { place_extra, kind } => {
-                let val = project_dag_place(pool, tid, budget, plan, place_extra, scrutinee)?;
+                let Some(val) =
+                    project_dag_place(host, staged, budget, plan, place_extra, scrutinee)?
+                else {
+                    return Ok(None);
+                };
+                let pool = host.pool();
                 let next = match kind {
                     CompactSwitchView::Bool { on_false, on_true } => match pool.view(val) {
                         TermData::ValBool(true) => Some(on_true),
@@ -2199,26 +2151,57 @@ where
                             variant: Some(v_idx),
                             ..
                         } => {
-                            let v_sym = match pool.view(ty) {
-                                TermData::Nominal { decl, .. } => resolve_variant_name(decl, v_idx),
-                                _ => None,
+                            let TermData::Nominal { decl, .. } = pool.view(ty) else {
+                                return Ok(None);
+                            };
+                            let Some(cases) = kind.enum_cases() else {
+                                return Ok(None);
+                            };
+                            let name = if cases
+                                .clone()
+                                .any(|(tag, _)| matches!(tag, CompactVariantTag::Named(_)))
+                            {
+                                let variants =
+                                    crate::reflection::resolve_enum_variants(host, staged, decl)?;
+                                let Some(variant) = variants.get(v_idx as usize) else {
+                                    return Ok(None);
+                                };
+                                Some(variant.name)
+                            } else {
+                                None
                             };
                             let mut found = None;
-                            if let Some(cases) = kind.enum_cases() {
-                                for (tag, target) in cases {
-                                    let hit = match tag {
-                                        CompactVariantTag::Named(s) => v_sym == Some(s),
-                                        CompactVariantTag::Discrete(d) => d == i128::from(v_idx),
-                                    };
-                                    if hit {
-                                        found = Some(target);
-                                        break;
+                            for (tag, target) in cases {
+                                let hit = match tag {
+                                    CompactVariantTag::Discrete(d) => d == i128::from(v_idx),
+                                    CompactVariantTag::Named(sym) => {
+                                        let Some(actual) = name else { return Ok(None) };
+                                        let pool = host.pool();
+                                        if let Some((owner, member)) =
+                                            pool.sym_str(sym).rsplit_once('.')
+                                        {
+                                            let Some(path) = host.decl_path(decl) else {
+                                                return Ok(None);
+                                            };
+                                            if path != owner
+                                                && path.rsplit('.').next() != Some(owner)
+                                            {
+                                                return Ok(None);
+                                            }
+                                            member == pool.sym_str(actual)
+                                        } else {
+                                            sym == actual
+                                        }
                                     }
+                                };
+                                if hit {
+                                    found = Some(target);
+                                    break;
                                 }
                             }
                             found.or(default)
                         }
-                        _ => default,
+                        _ => None,
                     },
                     CompactSwitchView::Int {
                         cases_raw, default, ..
@@ -2297,7 +2280,7 @@ where
                         }
                         found.or(default)
                     }
-                    CompactSwitchView::Case { on_miss, .. } => Some(on_miss),
+                    CompactSwitchView::Case { .. } => None,
                     CompactSwitchView::Unknown(_) => None,
                 };
                 match next {
@@ -2310,18 +2293,42 @@ where
     }
 }
 
-fn project_dag_place(
-    pool: &SemanticPool,
-    tid: ThreadId,
+fn project_dag_place<H: crate::world::ComptimeHost + ?Sized>(
+    host: &mut H,
+    staged: &crate::synth::StagedSynthDefs,
     budget: &mut VmBudget,
     plan: CompactMatchPlanRef<'_>,
     place_extra: body_ir::ExtraIdx,
     mut cur: TermId,
-) -> VmResult<TermId> {
+) -> VmResult<Option<TermId>> {
+    let tid = host.tid();
     for step in plan.place_steps(place_extra) {
+        let pool = host.pool();
         cur = match step {
             CompactPlaceStep::TupleField(idx) => eval_field_read(pool, cur, idx, None)?,
-            CompactPlaceStep::RecordField(sym) => eval_named_field_read(pool, cur, sym, None)?,
+            CompactPlaceStep::RecordField(field)
+            | CompactPlaceStep::VariantRecordField { field, .. } => match pool.view(cur) {
+                TermData::ValNominal { ty, variant, .. } => {
+                    let names: SmallVec<[SymId; 8]> = if let Some(index) = variant {
+                        let TermData::Nominal { decl, .. } = pool.view(ty) else {
+                            return Ok(None);
+                        };
+                        let variants =
+                            crate::reflection::resolve_enum_variants(host, staged, decl)?;
+                        let Some(variant) = variants.get(index as usize) else {
+                            return Ok(None);
+                        };
+                        variant.fields.iter().map(|f| f.name).collect()
+                    } else {
+                        crate::reflection::nominal_or_record_fields(host, staged, ty)?
+                            .into_iter()
+                            .map(|f| f.name)
+                            .collect()
+                    };
+                    eval_named_field_read(host.pool(), cur, field, Some(&names))?
+                }
+                _ => eval_named_field_read(pool, cur, field, None)?,
+            },
             CompactPlaceStep::OptionalInner => match pool.view(cur) {
                 TermData::ValOptional { value: Some(v), .. } => v,
                 _ => return Err(VmError::NonExhaustiveMatch),
@@ -2345,9 +2352,6 @@ fn project_dag_place(
             },
             CompactPlaceStep::VariantTupleField { index, .. } => {
                 eval_field_read(pool, cur, index, None)?
-            }
-            CompactPlaceStep::VariantRecordField { field, .. } => {
-                eval_named_field_read(pool, cur, field, None)?
             }
             CompactPlaceStep::ListElem(idx) => {
                 let mut flat = Vec::new();
@@ -2378,10 +2382,10 @@ fn project_dag_place(
             CompactPlaceStep::BitSlice { lo, hi } => {
                 eval_bit_slice(pool, tid, budget, cur, lo, hi)?
             }
-            CompactPlaceStep::CasePayload(_) => cur,
+            CompactPlaceStep::CasePayload(_) => return Ok(None),
         };
     }
-    Ok(cur)
+    Ok(Some(cur))
 }
 
 fn decode_compact_finite_int(w: &[u32]) -> Integer {
