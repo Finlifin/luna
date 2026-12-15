@@ -43,20 +43,25 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// v29 preserves extended calls and property arguments in owned HIR.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4973; // "FCU_FLIs"
+/// v30 persists `nominal_field_flags` (`FSM7`) and per-file demand-paged HIR directory (`FHF2`).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4974; // "FCU_FLIt"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
-/// full semantic metadata table (`FSM4`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
+/// full semantic metadata table (`FSM7`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
 const PKG_SEMANTIC_META_BLOB_KEY: u32 = u32::MAX - 1;
 
-/// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying demand-paged
-/// per-file `OwnedFileHir` payloads (`FHF1`) for upstream `build`/`test` monomorphization.
+/// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the compact `FHF2`
+/// per-file HIR directory (`DeclId -> file_idx`) for demand-paged upstream monomorphization.
 const PKG_HIR_FILES_BLOB_KEY: u32 = u32::MAX - 2;
 
-const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM6";
+/// Base `local_decl` key for individual demand-paged `OwnedFileHir` blobs in `SectionId::BodyIndexAndIr`.
+/// File `i` is stored under `PKG_HIR_FILE_BASE_KEY - i`, so faulting in one file only BLAKE3-verifies
+/// and decodes that single file's 64 KiB chunks.
+const PKG_HIR_FILE_BASE_KEY: u32 = u32::MAX - 16;
 
-const PKG_HIR_FILES_MAGIC: [u8; 4] = *b"FHF1";
+const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM7";
+
+const PKG_HIR_FILES_MAGIC: [u8; 4] = *b"FHF2";
 
 const PRES_SIG_EXTRAS: u16 = 1 << 0;
 
@@ -1997,6 +2002,7 @@ struct RawNominalRec {
     variants: Vec<(u32, u8, Vec<(u32, u32)>)>,
     is_volatile: bool,
     volatile_fields: Vec<u32>,
+    field_flags: Vec<u8>,
 }
 
 struct RawLayoutRec {
@@ -2215,6 +2221,7 @@ fn decode_semantic_meta_blob(
                 variants,
                 is_volatile: r.get_u8()? != 0,
                 volatile_fields: r.get_u32_vec()?,
+                field_flags: r.get_u8_vec()?,
             })
         } else {
             None
@@ -2602,6 +2609,29 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
     pkg_def_base: Option<u32>,
     include_bodies: bool,
 ) -> FlimgBuilder {
+    export_package_to_flimg_with_exec(
+        fcu,
+        pkg_id,
+        merkle_key,
+        decl_to_def,
+        pkg_def_base,
+        include_bodies,
+        None,
+    )
+}
+
+/// Same as [`export_package_to_flimg_with_options`], additionally reusing already-decoded
+/// [`crate::hir_repr::OwnedFileHir`] files cached in `exec` when embedding `FHF2` HIR payloads
+/// so export never re-decodes every file in the package.
+pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
+    fcu: &Fcu,
+    pkg_id: PackageId,
+    merkle_key: [u8; 32],
+    decl_to_def: &std::collections::HashMap<DeclId, (u32, u32), S>,
+    pkg_def_base: Option<u32>,
+    include_bodies: bool,
+    exec: Option<&crate::FcuElabExecutor>,
+) -> FlimgBuilder {
     let semantic_id = fcu.packages.package_semantic_id(pkg_id).unwrap_or(0);
     let mut builder = FlimgBuilder::new(semantic_id, FLIMG_COMPILER_ABI_HASH);
     builder.target_pointer_bits = fcu.target_pointer_bits;
@@ -2806,6 +2836,9 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                     .copied()
                     .unwrap_or(ExtraSlice::EMPTY);
                 meta_blob.put_raw_u32_slice(&fcu.pool, vfields);
+                let fflags = fcu.decls.nominal_field_flags_slice(decl).unwrap_or(&[]);
+                meta_blob.put_u32(fflags.len() as u32);
+                meta_blob.buf.extend_from_slice(fflags);
             }
             if let Some(l) = layout_opt {
                 meta_blob.put_u64(l.size_bytes);
@@ -2956,12 +2989,14 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
             }
         }
 
-        // If `include_bodies`, embed compact per-file `OwnedFileHir` payloads + DeclId remap table
-        // under `PKG_HIR_FILES_BLOB_KEY` (`FHF1`) for demand-paged upstream monomorphization!
+        // If `include_bodies`, embed a compact `FHF2` per-file directory under
+        // `PKG_HIR_FILES_BLOB_KEY` plus one `BodyIndexAndIr` blob per file under
+        // `PKG_HIR_FILE_BASE_KEY - file_idx` for O(1) demand-paged upstream monomorphization!
         if include_bodies {
-            let mut hir_blob = BlobWriter::new();
-            hir_blob.buf.extend_from_slice(&PKG_HIR_FILES_MAGIC);
-            let mut pkg_file_payloads: Vec<(Vec<u8>, Vec<(u32, u32)>)> = Vec::new();
+            let mut dir_blob = BlobWriter::new();
+            dir_blob.buf.extend_from_slice(&PKG_HIR_FILES_MAGIC);
+            let mut dir_entries: Vec<Vec<u32>> = Vec::new();
+            let mut file_blobs: Vec<(u32, Vec<u8>)> = Vec::new();
             for raw_fid in 0..fcu.hir.file_count() {
                 let fid = FileId(raw_fid as u32);
                 let Some(fh) = fcu.hir.file(fid) else {
@@ -2974,34 +3009,65 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                     if raw_payload.is_empty() {
                         continue;
                     }
-                    if let Ok(decoded) = crate::hir_repr::decode_owned_file_hir(raw_payload) {
-                        let mut refs = rustc_hash::FxHashSet::default();
-                        decoded.collect_referenced_decls(&mut refs);
-                        let mut sorted_refs: Vec<DeclId> = refs.into_iter().collect();
-                        sorted_refs.sort_by_key(|d| d.0);
-                        let mut remaps = Vec::with_capacity(sorted_refs.len());
-                        for orig_decl in sorted_refs {
-                            let disk_decl = encoder.encode_decl_ref(orig_decl);
-                            remaps.push((orig_decl.0, disk_decl));
-                        }
-                        pkg_file_payloads.push((raw_payload.as_ref().to_vec(), remaps));
+                    // Reuse already-decoded `OwnedFileHir` from `exec` when available to avoid
+                    // decoding every file in the package a second time during `.flimg` export!
+                    let cached_arc = exec.and_then(|e| e.cached_file_hir(fid));
+                    let owned_fallback;
+                    let decoded: &crate::hir_repr::OwnedFileHir = match cached_arc.as_deref() {
+                        Some(d) => d,
+                        None => match crate::hir_repr::decode_owned_file_hir(raw_payload) {
+                            Ok(d) => {
+                                owned_fallback = d;
+                                &owned_fallback
+                            }
+                            Err(_) => continue,
+                        },
+                    };
+                    let mut refs = rustc_hash::FxHashSet::default();
+                    decoded.collect_referenced_decls(&mut refs);
+                    let mut sorted_refs: Vec<DeclId> = refs.into_iter().collect();
+                    sorted_refs.sort_by_key(|d| d.0);
+                    let mut own_decls: Vec<DeclId> = decoded.decl_to_item.keys().copied().collect();
+                    own_decls.sort_by_key(|d| d.0);
+                    let mut own_disk_decls = Vec::with_capacity(own_decls.len());
+                    for own_decl in own_decls {
+                        own_disk_decls.push(encoder.encode_decl_ref(own_decl));
                     }
+
+                    let file_idx = dir_entries.len() as u32;
+                    let mut file_blob = BlobWriter::new();
+                    file_blob
+                        .buf
+                        .reserve(4 + raw_payload.len() + 4 + sorted_refs.len() * 8);
+                    file_blob.put_u32(raw_payload.len() as u32);
+                    file_blob.buf.extend_from_slice(raw_payload);
+                    file_blob.put_u32(sorted_refs.len() as u32);
+                    for orig_decl in sorted_refs {
+                        let disk_decl = encoder.encode_decl_ref(orig_decl);
+                        file_blob.put_u32(orig_decl.0);
+                        file_blob.put_u32(disk_decl);
+                    }
+                    dir_entries.push(own_disk_decls);
+                    file_blobs.push((PKG_HIR_FILE_BASE_KEY - file_idx, file_blob.buf));
                 }
             }
-            hir_blob.put_u32(pkg_file_payloads.len() as u32);
-            for (payload, remaps) in pkg_file_payloads {
-                hir_blob.put_u32(payload.len() as u32);
-                hir_blob.buf.extend_from_slice(&payload);
-                hir_blob.put_u32(remaps.len() as u32);
-                for (orig, disk) in remaps {
-                    hir_blob.put_u32(orig);
-                    hir_blob.put_u32(disk);
+            dir_blob.put_u32(dir_entries.len() as u32);
+            for own_disk_decls in dir_entries {
+                dir_blob.put_u32(own_disk_decls.len() as u32);
+                for d in own_disk_decls {
+                    dir_blob.put_u32(d);
                 }
             }
             encoder
                 .builder
                 .body_blobs
-                .push((PKG_HIR_FILES_BLOB_KEY, 0, 0, hir_blob.buf));
+                .push((PKG_HIR_FILES_BLOB_KEY, 0, 0, dir_blob.buf));
+            for (blob_key, blob_bytes) in file_blobs {
+                encoder
+                    .builder
+                    .body_blobs
+                    .push((blob_key, 0, 0, blob_bytes));
+            }
         }
     }
 
@@ -3065,7 +3131,10 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
         }
     }
 
-    builder.dep_snapshot = Some(fcu.deps.export_csr_snapshot(fcu.units.len() as usize));
+    // Upstream `.flimg` snapshots are content-addressed by package Merkle keys and never mount
+    // global session-wide CSR dependency graphs; avoid serializing every session unit's edges
+    // redundantly into every exported upstream package!
+    builder.dep_snapshot = None;
     builder
 }
 
@@ -3439,6 +3508,11 @@ pub fn mount_upstream_flimg(
                     fcu.decls
                         .nominal_volatile_fields
                         .publish(decl_id.0, vf_slice);
+                }
+                if !n.field_flags.is_empty() {
+                    fcu.decls
+                        .nominal_field_flags
+                        .publish(decl_id.0, n.field_flags.clone().into_boxed_slice());
                 }
             }
             if let Some(l) = &rec.layout {
@@ -3926,6 +4000,93 @@ pub fn mount_upstream_flimg(
     Ok(pkg_id)
 }
 
+/// Parsed `FHF2` per-file directory for a mounted `.flimg` package: maps each resolved
+/// session `DeclId` to its `file_idx` without decoding or BLAKE3-verifying any file HIR blob.
+pub struct FlimgHirIndex {
+    pub file_count: u32,
+    pub decl_to_file_idx: FxHashMap<DeclId, u32>,
+}
+
+/// Load ONLY the compact `FHF2` directory for a mounted `.flimg` package (zero `OwnedFileHir`
+/// decoding and zero cold blob verification).
+pub fn load_flimg_hir_index(flimg: &MappedFlimg) -> Option<FlimgHirIndex> {
+    if (flimg.header().flags & fcu::FLIMG_FLAG_HAS_BODIES) == 0 {
+        return None;
+    }
+    let bytes = flimg.body_ir_bytes(PKG_HIR_FILES_BLOB_KEY).ok()??;
+    if bytes.len() < 8 || &bytes[0..4] != &PKG_HIR_FILES_MAGIC {
+        return None;
+    }
+    let mut r = BlobReader::new(&bytes[4..]);
+    let file_count = r.get_u32().ok()?;
+    let mut decl_to_file_idx: FxHashMap<DeclId, u32> = FxHashMap::default();
+    for file_idx in 0..file_count {
+        let decl_count = r.get_u32().ok()? as usize;
+        for _ in 0..decl_count {
+            let disk_decl = r.get_u32().ok()?;
+            let resolved = flimg.resolve_disk_decl(disk_decl);
+            decl_to_file_idx.insert(resolved, file_idx);
+        }
+    }
+    Some(FlimgHirIndex {
+        file_count,
+        decl_to_file_idx,
+    })
+}
+
+/// Demand-load and remap ONE individual `OwnedFileHir` (`file_idx`) from a mounted `.flimg`
+/// package carrying `FHF2`, BLAKE3-verifying and decoding ONLY that single file's blob!
+pub fn load_single_hir_file_from_flimg(
+    fcu: &Fcu,
+    pkg_id: PackageId,
+    flimg: &MappedFlimg,
+    file_id: FileId,
+    file_idx: u32,
+) -> Option<Arc<crate::hir_repr::OwnedFileHir>> {
+    if (flimg.header().flags & fcu::FLIMG_FLAG_HAS_BODIES) == 0 {
+        return None;
+    }
+    let blob_key = PKG_HIR_FILE_BASE_KEY.checked_sub(file_idx)?;
+    let bytes = flimg.body_ir_bytes(blob_key).ok()??;
+    let root_mod = fcu
+        .hir
+        .file(file_id)
+        .map(|f| f.module)
+        .unwrap_or(fcu::ModuleId(0));
+    let mut r = BlobReader::new(bytes);
+    let payload_len = r.get_u32().ok()? as usize;
+    if r.pos + payload_len > r.bytes.len() {
+        return None;
+    }
+    let payload = &r.bytes[r.pos..r.pos + payload_len];
+    r.pos += payload_len;
+    let remap_len = r.get_u32().ok()? as usize;
+    let mut remap = FxHashMap::with_capacity_and_hasher(remap_len, Default::default());
+    for _ in 0..remap_len {
+        let orig = r.get_u32().ok()?;
+        let disk = r.get_u32().ok()?;
+        let resolved = flimg.resolve_disk_decl(disk);
+        remap.insert(DeclId(orig), resolved);
+    }
+    let mut decoded = crate::hir_repr::decode_owned_file_hir(payload).ok()?;
+    decoded.remap_decls(pkg_id, file_id, root_mod, &remap);
+    Some(Arc::new(decoded))
+}
+
+/// Cold-path helper: locate and decode the single `OwnedFileHir` containing `decl` directly
+/// from a mounted `.flimg` (used only for rare cold error diagnostics without an executor handle).
+pub fn load_decl_file_from_flimg(
+    fcu: &Fcu,
+    pkg_id: PackageId,
+    flimg: &MappedFlimg,
+    file_id: FileId,
+    decl: DeclId,
+) -> Option<Arc<crate::hir_repr::OwnedFileHir>> {
+    let idx = load_flimg_hir_index(flimg)?;
+    let &file_idx = idx.decl_to_file_idx.get(&decl)?;
+    load_single_hir_file_from_flimg(fcu, pkg_id, flimg, file_id, file_idx)
+}
+
 /// Demand-load and remap every embedded per-file [`crate::hir_repr::OwnedFileHir`] from a
 /// mounted `.flimg` package carrying [`fcu::FLIMG_FLAG_HAS_BODIES`], returning a map from
 /// current-session `DeclId` -> `Arc<OwnedFileHir>`.
@@ -3935,40 +4096,11 @@ pub fn load_package_hir_files_from_flimg(
     flimg: &MappedFlimg,
     file_id: FileId,
 ) -> Option<FxHashMap<DeclId, Arc<crate::hir_repr::OwnedFileHir>>> {
-    if (flimg.header().flags & fcu::FLIMG_FLAG_HAS_BODIES) == 0 {
-        return None;
-    }
-    let bytes = flimg.body_ir_bytes(PKG_HIR_FILES_BLOB_KEY).ok()??;
-    if bytes.len() < 8 || &bytes[0..4] != &PKG_HIR_FILES_MAGIC {
-        return None;
-    }
-    let root_mod = fcu
-        .hir
-        .file(file_id)
-        .map(|f| f.module)
-        .unwrap_or(fcu::ModuleId(0));
-    let mut r = BlobReader::new(&bytes[4..]);
-    let file_count = r.get_u32().ok()? as usize;
+    let idx = load_flimg_hir_index(flimg)?;
     let mut decl_to_file: FxHashMap<DeclId, Arc<crate::hir_repr::OwnedFileHir>> =
         FxHashMap::default();
-    for _ in 0..file_count {
-        let payload_len = r.get_u32().ok()? as usize;
-        if r.pos + payload_len > r.bytes.len() {
-            return None;
-        }
-        let payload = &r.bytes[r.pos..r.pos + payload_len];
-        r.pos += payload_len;
-        let remap_len = r.get_u32().ok()? as usize;
-        let mut remap = FxHashMap::with_capacity_and_hasher(remap_len, Default::default());
-        for _ in 0..remap_len {
-            let orig = r.get_u32().ok()?;
-            let disk = r.get_u32().ok()?;
-            let resolved = flimg.resolve_disk_decl(disk);
-            remap.insert(DeclId(orig), resolved);
-        }
-        let mut decoded = crate::hir_repr::decode_owned_file_hir(payload).ok()?;
-        decoded.remap_decls(pkg_id, file_id, root_mod, &remap);
-        let arc = Arc::new(decoded);
+    for file_idx in 0..idx.file_count {
+        let arc = load_single_hir_file_from_flimg(fcu, pkg_id, flimg, file_id, file_idx)?;
         for &d in arc.decl_to_item.keys() {
             decl_to_file.insert(d, Arc::clone(&arc));
         }

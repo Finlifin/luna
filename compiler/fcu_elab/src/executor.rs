@@ -56,7 +56,8 @@ pub struct FcuElabExecutor {
     pub comptime_services: ComptimeServices,
     pending_nf_roles: RwLock<Vec<(DeclId, NormalFormRole)>>,
     decoded_files: RwLock<FxHashMap<FileId, Arc<OwnedFileHir>>>,
-    flimg_pkg_files: RwLock<FxHashMap<PackageId, Arc<FxHashMap<DeclId, Arc<OwnedFileHir>>>>>,
+    flimg_pkg_indices: RwLock<FxHashMap<PackageId, Option<Arc<crate::flimg_codec::FlimgHirIndex>>>>,
+    flimg_decoded_files: RwLock<FxHashMap<(PackageId, u32), Arc<OwnedFileHir>>>,
     open_instance_bodies: RwLock<FxHashMap<OpenInstanceId, BodyIrHandle>>,
 }
 
@@ -73,7 +74,8 @@ impl FcuElabExecutor {
             comptime_services: ComptimeServices::new(),
             pending_nf_roles: RwLock::new(Vec::new()),
             decoded_files: RwLock::new(FxHashMap::default()),
-            flimg_pkg_files: RwLock::new(FxHashMap::default()),
+            flimg_pkg_indices: RwLock::new(FxHashMap::default()),
+            flimg_decoded_files: RwLock::new(FxHashMap::default()),
             open_instance_bodies: RwLock::new(FxHashMap::default()),
         }
     }
@@ -158,6 +160,16 @@ impl FcuElabExecutor {
             .copied()
     }
 
+    /// Return an already-decoded [`OwnedFileHir`] for `file_id` if present in the executor cache
+    /// (zero-work reuse during `.flimg` export).
+    pub fn cached_file_hir(&self, file_id: FileId) -> Option<Arc<OwnedFileHir>> {
+        self.decoded_files
+            .read()
+            .expect("decoded_files lock poisoned")
+            .get(&file_id)
+            .cloned()
+    }
+
     /// Lazily decode (once per `FileId`) and cache the immutable [`OwnedFileHir`] from `fcu.hir`.
     pub fn load_file_hir(&self, fcu: &Fcu, file_id: FileId) -> Option<Arc<OwnedFileHir>> {
         if let Some(cached) = self
@@ -186,44 +198,80 @@ impl FcuElabExecutor {
         Some(Arc::clone(entry))
     }
 
-    /// Load the `(OwnedFileHir, OwnedItem)` pair for `decl` in O(1) after per-file decode,
-    /// transparently demand-paging embedded `OwnedFileHir`s from mounted `.flimg` images carrying
-    /// `FLIMG_FLAG_HAS_BODIES` when needed for downstream `build`/`test` monomorphization!
-    pub fn load_decl_hir(&self, fcu: &Fcu, decl: DeclId) -> Option<(Arc<OwnedFileHir>, OwnedItem)> {
+    /// Load the immutable `Arc<OwnedFileHir>` containing `decl` in O(1) after per-file decode,
+    /// transparently demand-paging ONLY the single embedded `OwnedFileHir` owning `decl` from a
+    /// mounted `FHF2` `.flimg` image when needed (never decoding unrelated files in the package!).
+    pub fn load_decl_file_hir(&self, fcu: &Fcu, decl: DeclId) -> Option<Arc<OwnedFileHir>> {
         let meta = fcu.decls.meta(decl)?;
         if let Some(file) = self.load_file_hir(fcu, meta.file) {
-            let item = file.item_for_decl(decl)?.clone();
-            return Some((file, item));
+            return Some(file);
         }
-        // Demand-page from mounted `.flimg` if this declaration lives in a body-bearing `.flimg`!
+        // Demand-page ONLY the single file containing `decl` from mounted `FHF2` `.flimg`!
         let file_hir = fcu.hir.file(meta.file)?;
         if let FileHirBacking::MappedFlimg { flimg, .. } = &file_hir.backing {
-            let pkg_map = {
+            let pkg_index = {
                 let r = self
-                    .flimg_pkg_files
+                    .flimg_pkg_indices
                     .read()
-                    .expect("flimg_pkg_files lock poisoned");
+                    .expect("flimg_pkg_indices lock poisoned");
                 r.get(&meta.pkg).cloned()
             };
-            let pkg_map = match pkg_map {
-                Some(m) => m,
+            let pkg_index = match pkg_index {
+                Some(idx_opt) => idx_opt?,
                 None => {
-                    let loaded = crate::flimg_codec::load_package_hir_files_from_flimg(
-                        fcu, meta.pkg, flimg, meta.file,
-                    )?;
-                    let arc = Arc::new(loaded);
+                    let loaded = crate::flimg_codec::load_flimg_hir_index(flimg).map(Arc::new);
                     let mut w = self
-                        .flimg_pkg_files
+                        .flimg_pkg_indices
                         .write()
-                        .expect("flimg_pkg_files lock poisoned");
-                    Arc::clone(w.entry(meta.pkg).or_insert_with(|| Arc::clone(&arc)))
+                        .expect("flimg_pkg_indices lock poisoned");
+                    let entry = w.entry(meta.pkg).or_insert_with(|| loaded.clone());
+                    entry.clone()?
                 }
             };
-            let file = pkg_map.get(&decl)?.clone();
-            let item = file.item_for_decl(decl)?.clone();
-            return Some((file, item));
+            let &file_idx = pkg_index.decl_to_file_idx.get(&decl)?;
+            if let Some(cached) = self
+                .flimg_decoded_files
+                .read()
+                .expect("flimg_decoded_files lock poisoned")
+                .get(&(meta.pkg, file_idx))
+            {
+                return Some(Arc::clone(cached));
+            }
+            let decoded = crate::flimg_codec::load_single_hir_file_from_flimg(
+                fcu, meta.pkg, flimg, meta.file, file_idx,
+            )?;
+            let mut w = self
+                .flimg_decoded_files
+                .write()
+                .expect("flimg_decoded_files lock poisoned");
+            let entry = w
+                .entry((meta.pkg, file_idx))
+                .or_insert_with(|| Arc::clone(&decoded));
+            return Some(Arc::clone(entry));
         }
         None
+    }
+
+    /// Borrow `(&Arc<OwnedFileHir>, &OwnedItem)` for `decl` without cloning [`OwnedItem`].
+    #[inline]
+    pub fn with_decl_hir<R>(
+        &self,
+        fcu: &Fcu,
+        decl: DeclId,
+        f: impl FnOnce(&Arc<OwnedFileHir>, &OwnedItem) -> R,
+    ) -> Option<R> {
+        let file = self.load_decl_file_hir(fcu, decl)?;
+        let item = file.item_for_decl(decl)?;
+        Some(f(&file, item))
+    }
+
+    /// Load the `(OwnedFileHir, OwnedItem)` pair for `decl` in O(1) after per-file decode,
+    /// transparently demand-paging ONLY the single file containing `decl` from mounted `.flimg`
+    /// images carrying `FLIMG_FLAG_HAS_BODIES`.
+    pub fn load_decl_hir(&self, fcu: &Fcu, decl: DeclId) -> Option<(Arc<OwnedFileHir>, OwnedItem)> {
+        let file = self.load_decl_file_hir(fcu, decl)?;
+        let item = file.item_for_decl(decl)?.clone();
+        Some((file, item))
     }
 
     /// Clear cached decoded file HIR after an incremental edit replaces `file_id`.

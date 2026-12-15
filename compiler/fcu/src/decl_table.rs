@@ -7,7 +7,7 @@
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use bitflags::bitflags;
 use parking_lot::RwLock;
@@ -122,6 +122,7 @@ impl<T> OnceChunk<T> {
 /// Fixed-size chunked append-only slab guaranteeing pointer stability for lock-free concurrent reads.
 pub struct ChunkedOnceSlab<T> {
     chunks: Box<[AtomicPtr<OnceChunk<T>>; MAX_SLAB_CHUNKS]>,
+    publish_count: AtomicU64,
 }
 
 // SAFETY: Slots are synchronized via Acquire/Release `state`; chunks are freed only in `Drop`.
@@ -139,7 +140,15 @@ impl<T> ChunkedOnceSlab<T> {
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!("exact MAX_SLAB_CHUNKS"));
-        Self { chunks }
+        Self {
+            chunks,
+            publish_count: AtomicU64::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn publish_count(&self) -> u64 {
+        self.publish_count.load(Ordering::Acquire)
     }
 
     #[inline(always)]
@@ -166,7 +175,9 @@ impl<T> ChunkedOnceSlab<T> {
         );
         let chunk_ptr = self.ensure_chunk(chunk_idx);
         // SAFETY: Chunk pointer is valid until `ChunkedOnceSlab::drop`.
-        unsafe { (*chunk_ptr).slots[offset].publish(value) }
+        let slot = unsafe { (*chunk_ptr).slots[offset].publish(value) };
+        self.publish_count.fetch_add(1, Ordering::Release);
+        slot
     }
 
     fn ensure_chunk(&self, chunk_idx: usize) -> *mut OnceChunk<T> {
@@ -465,6 +476,18 @@ bitflags! {
         const PURITY_P4       = 1 << 17;
         const PURITY_P5       = 1 << 18;
         const PIPELINE        = 1 << 19;
+        /// Callable signature has at least one variadic ordinary parameter (`...x`).
+        const HAS_VARIADIC_PARAM = 1 << 20;
+        /// Callable signature has at least one optional (`.x = ...`) or implicit parameter.
+        const HAS_OPTIONAL_OR_IMPLICIT_PARAM = 1 << 21;
+        /// Callable signature has at least one variadic clause parameter (`...Ts`).
+        const HAS_VARIADIC_CLAUSE = 1 << 22;
+        /// Callable declaration carries the `quote` modifier (`quote fn`).
+        const IS_QUOTE_FN = 1 << 23;
+        /// Callable declaration has a non-empty HIR body (not a pure `extern`/abstract declaration).
+        const HAS_HIR_BODY = 1 << 24;
+        /// Sentinel indicating signature-shape summary bits (`1 << 20..24`) were populated.
+        const HAS_SIG_SHAPE_BITS = 1 << 25;
     }
 }
 
@@ -776,6 +799,10 @@ pub struct DenseDeclTable {
     pub nominal_volatile: ChunkedOnceSlab<bool>,
     /// Field indices (`ExtraSlice` of `u32`) on a `struct` carrying field-level `^attrs.mem.volatile`.
     pub nominal_volatile_fields: ChunkedOnceSlab<ExtraSlice>,
+    /// Per-field compact flags for `struct` and `union` nominals:
+    /// bits `0..=1` store field visibility (`0 = package`, `1 = pub`, `2 = private`, `3 = protected`),
+    /// bit `2` (`0x04`) records whether the field declares a default value.
+    pub nominal_field_flags: ChunkedOnceSlab<Box<[u8]>>,
     pub layouts: ChunkedOnceSlab<NominalLayoutData>,
     pub traits: ChunkedOnceSlab<TraitHeaderData>,
     pub impls: ChunkedOnceSlab<ImplHeaderData>,
@@ -811,6 +838,7 @@ impl DenseDeclTable {
             nominals: ChunkedOnceSlab::new(),
             nominal_volatile: ChunkedOnceSlab::new(),
             nominal_volatile_fields: ChunkedOnceSlab::new(),
+            nominal_field_flags: ChunkedOnceSlab::new(),
             layouts: ChunkedOnceSlab::new(),
             traits: ChunkedOnceSlab::new(),
             impls: ChunkedOnceSlab::new(),
@@ -890,6 +918,29 @@ impl DenseDeclTable {
         self.nominal_volatile_fields
             .get(decl.0)
             .is_some_and(|sl| !pool.extra_slice(*sl).is_empty())
+    }
+
+    /// Returns the packed per-field flag slice for `struct`/`union` nominal `decl`, if recorded.
+    #[inline]
+    pub fn nominal_field_flags_slice(&self, decl: DeclId) -> Option<&[u8]> {
+        self.nominal_field_flags.get(decl.0).map(|b| &**b)
+    }
+
+    /// Returns the visibility code (`0 = package`, `1 = pub`, `2 = private`, `3 = protected`)
+    /// for field `field_idx` of `struct`/`union` nominal `decl`, if recorded.
+    #[inline]
+    pub fn field_visibility(&self, decl: DeclId, field_idx: usize) -> Option<u8> {
+        self.nominal_field_flags
+            .get(decl.0)
+            .and_then(|flags| flags.get(field_idx).map(|&b| b & 0x03))
+    }
+
+    /// Returns whether field `field_idx` of `struct`/`union` nominal `decl` has a default value.
+    #[inline]
+    pub fn field_has_default(&self, decl: DeclId, field_idx: usize) -> Option<bool> {
+        self.nominal_field_flags
+            .get(decl.0)
+            .and_then(|flags| flags.get(field_idx).map(|&b| (b & 0x04) != 0))
     }
 
     /// Returns `true` if `static` declaration `decl` is marked `^attrs.mem.volatile`.

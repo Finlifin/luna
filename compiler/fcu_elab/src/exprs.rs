@@ -6995,17 +6995,17 @@ fn effect_op_abi(
         return body_ir::EffectAbi::Async;
     }
     let mut is_direct_passing = false;
-    if let Some((op_file, op_item)) = exec.load_decl_hir(elab.pt.fcu, op_decl) {
+    if let Some(early) = exec.with_decl_hir(elab.pt.fcu, op_decl, |op_file, op_item| {
         if let crate::hir_repr::OwnedItemKind::Effect(fn_sig, mods) = &op_item.kind {
             if mods.is_async {
-                return body_ir::EffectAbi::Async;
+                return Some(body_ir::EffectAbi::Async);
             }
             if fn_sig
                 .params
                 .last()
                 .is_some_and(|p| p.ty.flags & hir::common::TPARAM_CATCH != 0)
             {
-                return body_ir::EffectAbi::Capturing;
+                return Some(body_ir::EffectAbi::Capturing);
             }
             is_direct_passing = mods.is_direct_passing;
         }
@@ -7021,6 +7021,10 @@ fn effect_op_abi(
                 });
             }
         }
+        None
+    }) && let Some(abi) = early
+    {
+        return abi;
     }
     // Also inspect the canonical signature term (works even for mounted `.flimg` effect decls).
     let mut cur = sig_term;
@@ -7066,12 +7070,13 @@ fn effect_op_is_inline(
     {
         return true;
     }
-    if let Some((_, op_item)) = exec.load_decl_hir(elab.pt.fcu, op_decl)
-        && let crate::hir_repr::OwnedItemKind::Effect(_, mods) = &op_item.kind
-    {
-        return mods.is_inline;
-    }
-    false
+    exec.with_decl_hir(elab.pt.fcu, op_decl, |_, op_item| {
+        matches!(
+            &op_item.kind,
+            crate::hir_repr::OwnedItemKind::Effect(_, mods) if mods.is_inline
+        )
+    })
+    .unwrap_or(false)
 }
 
 fn effect_arg_compatible(fcu: &fcu::Fcu, a: TermId, b: TermId, depth: u8) -> bool {
@@ -10836,8 +10841,7 @@ fn elaborate_call_expr(
         && let OwnedExprKind::Application(inner_callee, inner_args) = &file.expr(callee_id).kind
         && let Some(inner_decl) = resolve_expr_to_decl(elab.pt, file, *inner_callee)
         && exec
-            .load_decl_hir(elab.pt.fcu, inner_decl)
-            .is_some_and(|(_, item)| match &item.kind {
+            .with_decl_hir(elab.pt.fcu, inner_decl, |_, item| match &item.kind {
                 crate::hir_repr::OwnedItemKind::Fn(s, _)
                 | crate::hir_repr::OwnedItemKind::Case(s, _)
                 | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => s
@@ -10846,6 +10850,7 @@ fn elaborate_call_expr(
                     .any(|p| matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))),
                 _ => false,
             })
+            .unwrap_or(false)
     {
         let mut combined_args: SmallVec<[OwnedArg; 8]> =
             SmallVec::with_capacity(inner_args.len() + args.len());
@@ -11031,8 +11036,8 @@ fn elaborate_call_expr(
                                                     .meta(tm)
                                                     .is_some_and(|m| m.name == method_sym)
                                                     && exec
-                                                        .load_decl_hir(elab.pt.fcu, tm)
-                                                        .is_some_and(|(tm_file, _)| {
+                                                        .load_decl_file_hir(elab.pt.fcu, tm)
+                                                        .is_some_and(|tm_file| {
                                                             tm_file
                                                                 .decl_to_item
                                                                 .get(&tm)
@@ -13094,15 +13099,20 @@ fn elaborate_call_expr(
                             .meta(nom_decl)
                             .map(|m| elab.pool().sym_str(m.name).to_string())
                             .unwrap_or_else(|| format!("struct#{}", nom_decl.0));
-                        let struct_hir_defaults: SmallVec<[bool; 8]> = exec
-                            .load_decl_hir(elab.pt.fcu, nom_decl)
-                            .and_then(|(_, item)| match &item.kind {
+                        let struct_hir_defaults: SmallVec<[bool; 8]> = if let Some(flags) =
+                            elab.pt.fcu.decls.nominal_field_flags_slice(nom_decl)
+                        {
+                            flags.iter().map(|&b| (b & 0x04) != 0).collect()
+                        } else {
+                            exec.with_decl_hir(elab.pt.fcu, nom_decl, |_, item| match &item.kind {
                                 crate::hir_repr::OwnedItemKind::Struct(s) => {
                                     Some(s.fields.iter().map(|f| f.default.is_some()).collect())
                                 }
                                 _ => None,
                             })
-                            .unwrap_or_default();
+                            .flatten()
+                            .unwrap_or_default()
+                        };
                         let mut eff_args: SmallVec<[TermId; 4]> = nom_args;
                         if hdr.kind == DeclKind::Struct {
                             for (fi, f) in fields.iter().enumerate() {
@@ -14351,9 +14361,15 @@ fn finish_decl_call_with_positionals(
         && explicit_clause_terms.len() > type_param_decls.len()
         && !elab.undo.in_speculative_probe()
     {
-        let has_variadic_clause = exec
-            .load_decl_hir(elab.pt.fcu, decl)
-            .is_some_and(|(_, item)| match &item.kind {
+        let has_variadic_clause = if sig_data
+            .attrs
+            .contains(fcu::DeclAttrBits::HAS_SIG_SHAPE_BITS)
+        {
+            sig_data
+                .attrs
+                .contains(fcu::DeclAttrBits::HAS_VARIADIC_CLAUSE)
+        } else {
+            exec.with_decl_hir(elab.pt.fcu, decl, |_, item| match &item.kind {
                 crate::hir_repr::OwnedItemKind::Fn(fsig, _)
                 | crate::hir_repr::OwnedItemKind::FnDeclaration(fsig) => {
                     fsig.clause_params.iter().any(|cp| {
@@ -14361,7 +14377,9 @@ fn finish_decl_call_with_positionals(
                     })
                 }
                 _ => false,
-            });
+            })
+            .unwrap_or(false)
+        };
         if !has_variadic_clause {
             let fn_name = meta
                 .map(|m| elab.pool().sym_str(m.name).to_string())
@@ -14639,14 +14657,20 @@ fn finish_decl_call_with_positionals(
     // both explicit `~<...>` splices and implicit `quote fn` applications count toward the
     // `<= 1` code insertion point limit per quote (`docs/functions/inline-and-quote.md`).
     if elab.modal.contains(UnitModalFlags::IN_QUOTE) {
-        let callee_is_quote_fn = exec
-            .load_decl_hir(elab.pt.fcu, decl)
-            .is_some_and(|(_, item)| match &item.kind {
+        let callee_is_quote_fn = if sig_data
+            .attrs
+            .contains(fcu::DeclAttrBits::HAS_SIG_SHAPE_BITS)
+        {
+            sig_data.attrs.contains(fcu::DeclAttrBits::IS_QUOTE_FN)
+        } else {
+            exec.with_decl_hir(elab.pt.fcu, decl, |_, item| match &item.kind {
                 crate::hir_repr::OwnedItemKind::Fn(s, _)
                 | crate::hir_repr::OwnedItemKind::Case(s, _)
                 | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => s.modifiers.is_quote,
                 _ => false,
-            });
+            })
+            .unwrap_or(false)
+        };
         if callee_is_quote_fn {
             elab.record_quote_hole(span, "implicit `quote fn` application")?;
         }
@@ -14939,8 +14963,7 @@ fn finish_decl_call_with_positionals(
         } else {
             // Ordinary named optional value parameter (e.g. `.format = field_fmt`, `.max_depth = 64usize`, `.align = 1`).
             let named_exp = exec
-                .load_decl_hir(elab.pt.fcu, decl)
-                .and_then(|(_, item)| {
+                .with_decl_hir(elab.pt.fcu, decl, |_, item| {
                     let csig = match &item.kind {
                         crate::hir_repr::OwnedItemKind::Fn(s, _)
                         | crate::hir_repr::OwnedItemKind::Case(s, _)
@@ -14971,6 +14994,7 @@ fn finish_decl_call_with_positionals(
                         crate::sigs::normalize_deferred_error_result(exec, elab.pt, raw_tr.core);
                     (norm_core != TermId::ANY_TYPE).then_some(TypeRef::from_closed(norm_core))
                 })
+                .flatten()
                 .or_else(|| {
                     let sm = elab.pt.fcu.decls.synth_methods.read().get(&decl).cloned()?;
                     let p_idx = sm
@@ -15019,18 +15043,26 @@ fn finish_decl_call_with_positionals(
         }
     }
 
-    let variadic_param_idx: Option<usize> =
-        exec.load_decl_hir(elab.pt.fcu, decl)
-            .and_then(|(_, item)| match &item.kind {
-                crate::hir_repr::OwnedItemKind::Fn(s, _)
-                | crate::hir_repr::OwnedItemKind::Case(s, _)
-                | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => {
-                    s.params.iter().position(|p| {
-                        matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))
-                    })
-                }
-                _ => None,
-            });
+    let variadic_param_idx: Option<usize> = if sig_data
+        .attrs
+        .contains(fcu::DeclAttrBits::HAS_SIG_SHAPE_BITS)
+        && !sig_data
+            .attrs
+            .contains(fcu::DeclAttrBits::HAS_VARIADIC_PARAM)
+    {
+        None
+    } else {
+        exec.with_decl_hir(elab.pt.fcu, decl, |_, item| match &item.kind {
+            crate::hir_repr::OwnedItemKind::Fn(s, _)
+            | crate::hir_repr::OwnedItemKind::Case(s, _)
+            | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => s
+                .params
+                .iter()
+                .position(|p| matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))),
+            _ => None,
+        })
+        .flatten()
+    };
 
     let variadic_is_collector = |pool: &semantic_pool::SemanticPool, pt: TermId| -> bool {
         matches!(
@@ -15142,37 +15174,10 @@ fn finish_decl_call_with_positionals(
         let param_exp =
             compute_param_expected(elab, param_idx, allow_partial_clauses, dep_vals, *has_dep);
         let prev_call_ctx = if !elab.undo.in_speculative_probe() {
-            let callee_name = meta
-                .map(|m| elab.pool().sym_str(m.name).to_string())
-                .unwrap_or_else(|| "function".to_string());
-            let (param_name, param_span, callee_file) =
-                if let Some((_, callee_item)) = exec.load_decl_hir(elab.pt.fcu, decl) {
-                    let f_id = meta.map_or(elab.file, |m| m.file);
-                    let fallback_span = callee_item.span;
-                    match &callee_item.kind {
-                        crate::hir_repr::OwnedItemKind::Fn(s, _)
-                        | crate::hir_repr::OwnedItemKind::FnDeclaration(s)
-                        | crate::hir_repr::OwnedItemKind::Case(s, _)
-                        | crate::hir_repr::OwnedItemKind::Effect(s, _) => {
-                            if let Some(p) = s.params.get(param_idx) {
-                                let p_name = (!p.name.is_empty()).then(|| p.name.clone());
-                                (p_name, p.span, f_id)
-                            } else {
-                                (None, fallback_span, f_id)
-                            }
-                        }
-                        _ => (None, fallback_span, f_id),
-                    }
-                } else {
-                    (None, SourceSpan::DUMMY, meta.map_or(elab.file, |m| m.file))
-                };
             elab.active_call_context
                 .replace(crate::unit_elab::CallArgDiagContext {
-                    callee_name,
-                    param_name,
+                    callee_decl: decl,
                     param_index: param_idx,
-                    callee_span: param_span,
-                    callee_file,
                 })
         } else {
             None
@@ -15816,7 +15821,27 @@ fn finish_decl_call_with_positionals(
             }
         }
         handled_positional_interleave = true;
-    } else if let Some((callee_file, callee_item)) = exec.load_decl_hir(elab.pt.fcu, decl) {
+    } else if sig_data
+        .attrs
+        .contains(fcu::DeclAttrBits::HAS_SIG_SHAPE_BITS)
+        && !sig_data
+            .attrs
+            .contains(fcu::DeclAttrBits::HAS_OPTIONAL_OR_IMPLICIT_PARAM)
+        && !sig_data
+            .attrs
+            .contains(fcu::DeclAttrBits::HAS_VARIADIC_PARAM)
+        && named_ord_args.is_empty()
+        && ext_named_args.is_empty()
+        && recv_count + pos_pairs.len() == param_tys.len()
+    {
+        // Fast path for ordinary fixed-arity calls with no optional, implicit, variadic, or
+        // named arguments: avoids loading or cloning callee HIR (and avoids faulting upstream
+        // `.flimg` HIR blobs altogether!).
+        pre_args.extend(pos_pairs.iter().copied());
+        handled_positional_interleave = true;
+    } else if let Some(callee_file) = exec.load_decl_file_hir(elab.pt.fcu, decl)
+        && let Some(callee_item) = callee_file.item_for_decl(decl)
+    {
         let callee_sig = match &callee_item.kind {
             crate::hir_repr::OwnedItemKind::Fn(s, _)
             | crate::hir_repr::OwnedItemKind::Case(s, _)
@@ -17484,16 +17509,22 @@ fn finish_decl_call_with_positionals(
     let has_any_ret = inst_ret_core == TermId::ANY_TYPE;
     let is_gradual_any_fn = (has_any_param || has_any_ret)
         && meta.is_some_and(|m| matches!(m.kind, DeclKind::Function | DeclKind::Method))
-        && exec
-            .load_decl_hir(elab.pt.fcu, decl)
-            .is_some_and(|(_, it)| {
+        && if sig_data
+            .attrs
+            .contains(fcu::DeclAttrBits::HAS_SIG_SHAPE_BITS)
+        {
+            sig_data.attrs.contains(fcu::DeclAttrBits::HAS_HIR_BODY)
+        } else {
+            exec.with_decl_hir(elab.pt.fcu, decl, |_, it| {
                 matches!(
                     it.kind,
                     crate::hir_repr::OwnedItemKind::Fn(_, b)
                         | crate::hir_repr::OwnedItemKind::Case(_, b)
                         if !b.is_none()
                 )
-            });
+            })
+            .unwrap_or(false)
+        };
     let mut ordinary_inputs: SmallVec<[Option<TypeRef>; 8]> = if is_gradual_any_fn && has_any_param
     {
         param_tys
@@ -19163,7 +19194,10 @@ fn try_eval_variadic_comptime_call(
         }
         vm_args.push(comptime_vm::VmVal::term(t));
     }
-    let Some((_, callee_item)) = exec.load_decl_hir(elab.pt.fcu, decl) else {
+    let Some(callee_file) = exec.load_decl_file_hir(elab.pt.fcu, decl) else {
+        return Ok(None);
+    };
+    let Some(callee_item) = callee_file.item_for_decl(decl) else {
         return Ok(None);
     };
     let (crate::hir_repr::OwnedItemKind::Fn(csig, _)
@@ -20542,11 +20576,14 @@ fn elaborate_callee_default_arg(
 ) -> ElabResult<(ExprId, TypeRef)> {
     // 1. Collect clause `def_id`s from parent impl/trait + callee fn so `ResolvedClauseParam`
     //    matches by `def_id` as well as by name.
-    let parent_hir = callee_meta
-        .and_then(|m| m.parent.get())
-        .and_then(|pdecl| exec.load_decl_hir(elab.pt.fcu, pdecl));
+    let parent_decl_and_file = callee_meta.and_then(|m| m.parent.get()).and_then(|pdecl| {
+        exec.load_decl_file_hir(elab.pt.fcu, pdecl)
+            .map(|pfile| (pdecl, pfile))
+    });
     let mut clause_def_ids: SmallVec<[(&str, Option<(u32, u32)>); 8]> = SmallVec::new();
-    if let Some((_, ref p_item)) = parent_hir {
+    if let Some((pdecl, ref pfile)) = parent_decl_and_file
+        && let Some(p_item) = pfile.item_for_decl(pdecl)
+    {
         let parent_cps = match &p_item.kind {
             crate::hir_repr::OwnedItemKind::Impl(imp) => Some(imp.clause_params.as_slice()),
             crate::hir_repr::OwnedItemKind::Trait(tr) => Some(tr.clause_params.as_slice()),
@@ -21026,14 +21063,20 @@ pub(crate) fn check_struct_field_visibility(
     let Some(meta) = elab.pt.fcu.decls.meta(struct_decl).copied() else {
         return Ok(());
     };
-    let field_vis = exec
-        .load_decl_hir(elab.pt.fcu, struct_decl)
-        .and_then(|(_, item)| match &item.kind {
-            crate::hir_repr::OwnedItemKind::Struct(s)
-            | crate::hir_repr::OwnedItemKind::Union(s) => {
-                s.fields.get(field_idx).map(|f| f.visibility)
-            }
-            _ => None,
+    let field_vis = elab
+        .pt
+        .fcu
+        .decls
+        .field_visibility(struct_decl, field_idx)
+        .or_else(|| {
+            exec.with_decl_hir(elab.pt.fcu, struct_decl, |_, item| match &item.kind {
+                crate::hir_repr::OwnedItemKind::Struct(s)
+                | crate::hir_repr::OwnedItemKind::Union(s) => {
+                    s.fields.get(field_idx).map(|f| f.visibility)
+                }
+                _ => None,
+            })
+            .flatten()
         });
     let message = match field_vis {
         Some(0) => {
@@ -29063,21 +29106,65 @@ fn unify_expected_inner(
                 let mut notes: Vec<fcu::DiagNote> = Vec::new();
 
                 // 1. Call-site parameter context (`expected `u32` for parameter `x` of `accept_u32``).
-                if let Some(ref call_ctx) = elab.active_call_context {
-                    let msg = match &call_ctx.param_name {
-                        Some(p) => format!(
-                            "parameter `{p}` of `{}` expects `{exp_str}`",
-                            call_ctx.callee_name
-                        ),
+                //    Resolved lazily here on the cold error path so the hot call loop never loads HIR or allocates strings!
+                if let Some(call_ctx) = elab.active_call_context {
+                    let cmeta = elab.pt.fcu.decls.meta(call_ctx.callee_decl).copied();
+                    let callee_name = cmeta
+                        .map(|m| elab.pool().sym_str(m.name).to_string())
+                        .unwrap_or_else(|| "function".to_string());
+                    let callee_file = cmeta.map_or(elab.file, |m| m.file);
+                    let (param_name, callee_span) = cmeta
+                        .and_then(|m| {
+                            let fh = elab.pt.fcu.hir.file(m.file)?;
+                            let decoded_file = match &fh.backing {
+                                fcu::FileHirBacking::InMemory { raw_payload, .. } => {
+                                    if raw_payload.is_empty() {
+                                        return None;
+                                    }
+                                    std::sync::Arc::new(
+                                        crate::hir_repr::decode_owned_file_hir(raw_payload).ok()?,
+                                    )
+                                }
+                                fcu::FileHirBacking::MappedFlimg { flimg, .. } => {
+                                    crate::flimg_codec::load_decl_file_from_flimg(
+                                        elab.pt.fcu,
+                                        m.pkg,
+                                        flimg,
+                                        m.file,
+                                        call_ctx.callee_decl,
+                                    )?
+                                }
+                            };
+                            let callee_item = decoded_file.item_for_decl(call_ctx.callee_decl)?;
+                            let fallback_span = callee_item.span;
+                            match &callee_item.kind {
+                                crate::hir_repr::OwnedItemKind::Fn(s, _)
+                                | crate::hir_repr::OwnedItemKind::FnDeclaration(s)
+                                | crate::hir_repr::OwnedItemKind::Case(s, _)
+                                | crate::hir_repr::OwnedItemKind::Effect(s, _) => {
+                                    if let Some(p) = s.params.get(call_ctx.param_index) {
+                                        let p_name = (!p.name.is_empty()).then(|| p.name.clone());
+                                        Some((p_name, p.span))
+                                    } else {
+                                        Some((None, fallback_span))
+                                    }
+                                }
+                                _ => Some((None, fallback_span)),
+                            }
+                        })
+                        .unwrap_or((None, SourceSpan::DUMMY));
+                    let msg = match &param_name {
+                        Some(p) => {
+                            format!("parameter `{p}` of `{callee_name}` expects `{exp_str}`")
+                        }
                         None => format!(
-                            "argument #{} of `{}` expects `{exp_str}`",
+                            "argument #{} of `{callee_name}` expects `{exp_str}`",
                             call_ctx.param_index + 1,
-                            call_ctx.callee_name
                         ),
                     };
                     notes.push(fcu::DiagNote {
-                        file: call_ctx.callee_file,
-                        span: call_ctx.callee_span,
+                        file: callee_file,
+                        span: callee_span,
                         message: msg,
                     });
                 }

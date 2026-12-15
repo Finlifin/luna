@@ -35,8 +35,8 @@ pub use cmtt_elab::{bind_local_code_handle, elaborate_code_quote, elaborate_code
 pub use executor::FcuElabExecutor;
 pub use exprs::{decide_alloc_err_for_call, elaborate_body_in_unit, elaborate_expr};
 pub use flimg_codec::{
-    FLIMG_COMPILER_ABI_HASH, export_package_to_flimg, export_package_to_flimg_with_options,
-    load_package_hir_files_from_flimg, mount_upstream_flimg,
+    FLIMG_COMPILER_ABI_HASH, export_package_to_flimg, export_package_to_flimg_with_exec,
+    export_package_to_flimg_with_options, load_package_hir_files_from_flimg, mount_upstream_flimg,
 };
 pub use hir_repr::{
     OWNED_FILE_HIR_MAGIC, OWNED_FILE_HIR_VERSION, OwnedBodyId, OwnedExprId, OwnedFileHir,

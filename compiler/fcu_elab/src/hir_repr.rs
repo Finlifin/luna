@@ -979,11 +979,19 @@ pub enum OwnedPatternKind {
 
 pub(crate) struct FileHirLowerer<'a, 'hir> {
     pkg_hir: &'a hir::Package<'hir>,
+    global_def_to_decl: &'a FxHashMap<(u32, u32), DeclId>,
     out: OwnedFileHir,
     body_map: FxHashMap<hir::BodyId, OwnedBodyId>,
 }
 
 impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
+    #[inline]
+    fn record_def(&mut self, key: (u32, u32)) {
+        if let Some(&decl) = self.global_def_to_decl.get(&key) {
+            self.out.def_to_decl.insert(key, decl);
+        }
+    }
+
     pub fn lower(
         file_id: FileId,
         pkg: PackageId,
@@ -991,7 +999,7 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
         file_path: String,
         pkg_hir: &'a hir::Package<'hir>,
         ordered_owners: &[(hir::OwnerId, DeclId, Option<DeclId>)],
-        global_def_to_decl: &FxHashMap<(u32, u32), DeclId>,
+        global_def_to_decl: &'a FxHashMap<(u32, u32), DeclId>,
     ) -> OwnedFileHir {
         let mut owner_to_decl = FxHashMap::default();
         for &(owner, decl, _) in ordered_owners {
@@ -1000,14 +1008,17 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
 
         let mut statement_labels = FxHashMap::default();
         for (&hir_id, ident) in &pkg_hir.statement_labels {
-            statement_labels.insert(
-                (hir_id.owner.def_id.raw(), hir_id.local_id.raw()),
-                ident.name.to_string(),
-            );
+            if owner_to_decl.contains_key(&hir_id.owner.def_id.raw()) {
+                statement_labels.insert(
+                    (hir_id.owner.def_id.raw(), hir_id.local_id.raw()),
+                    ident.name.to_string(),
+                );
+            }
         }
 
         let mut lowerer = Self {
             pkg_hir,
+            global_def_to_decl,
             out: OwnedFileHir {
                 file_id,
                 pkg,
@@ -1017,7 +1028,7 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 bodies: Vec::new(),
                 exprs: Vec::new(),
                 pats: Vec::new(),
-                def_to_decl: global_def_to_decl.clone(),
+                def_to_decl: FxHashMap::default(),
                 owner_to_decl,
                 decl_to_item: FxHashMap::default(),
                 named_impls: FxHashMap::default(),
@@ -1033,6 +1044,9 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 continue;
             };
             let def_id = pkg_hir.owner_definition(owner).map(|d| (d.pkg, d.index));
+            if let Some(dk) = def_id {
+                lowerer.record_def(dk);
+            }
             let is_public = pkg_hir.is_public(owner);
             let kind = lowerer.lower_item_kind(&item.kind);
             let item_idx = lowerer.out.items.len() as u32;
@@ -1256,9 +1270,18 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             hir::ItemKind::Mod(m) => OwnedItemKind::Mod {
                 items: m.items.iter().filter_map(|o| self.owner_decl(*o)).collect(),
             },
-            hir::ItemKind::ImplUse(iu) => OwnedItemKind::ImplUse {
-                targets: iu.targets.iter().map(|(d, _)| (d.pkg, d.index)).collect(),
-            },
+            hir::ItemKind::ImplUse(iu) => {
+                let targets: Vec<(u32, u32)> = iu
+                    .targets
+                    .iter()
+                    .map(|(d, _)| {
+                        let k = (d.pkg, d.index);
+                        self.record_def(k);
+                        k
+                    })
+                    .collect();
+                OwnedItemKind::ImplUse { targets }
+            }
             hir::ItemKind::Deriver(d) => OwnedItemKind::Deriver {
                 params: d
                     .parameters
@@ -1378,9 +1401,13 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                     }
                     hir::ClauseParamKind::Quote(_) => unreachable!("unquoted"),
                 };
+                let def_id = cp.definition.map(|d| (d.pkg, d.index));
+                if let Some(dk) = def_id {
+                    self.record_def(dk);
+                }
                 OwnedClauseParam {
                     local_id: cp.hir_id.local_id.raw(),
-                    def_id: cp.definition.map(|d| (d.pkg, d.index)),
+                    def_id,
                     name: cp.name.name.to_string(),
                     is_quote,
                     kind,
@@ -1572,31 +1599,43 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 OwnedExprKind::ResolvedFnParam(sym.to_string(), hid.local_id.raw())
             }
             hir::ExprKind::ResolvedClauseParam(sym, did) => {
-                OwnedExprKind::ResolvedClauseParam(sym.to_string(), (did.pkg, did.index))
+                let dk = (did.pkg, did.index);
+                self.record_def(dk);
+                OwnedExprKind::ResolvedClauseParam(sym.to_string(), dk)
             }
             hir::ExprKind::ResolvedDef {
                 name,
                 has_clause_param,
                 def_id,
-            } => OwnedExprKind::ResolvedDef {
-                name: name.to_string(),
-                has_clause_param: *has_clause_param,
-                def_id: (def_id.pkg, def_id.index),
-            },
+            } => {
+                let dk = (def_id.pkg, def_id.index);
+                self.record_def(dk);
+                OwnedExprKind::ResolvedDef {
+                    name: name.to_string(),
+                    has_clause_param: *has_clause_param,
+                    def_id: dk,
+                }
+            }
             hir::ExprKind::ResolvedLoopLabel(sym, hid) => {
                 OwnedExprKind::ResolvedLoopLabel(sym.to_string(), hid.local_id.raw())
             }
-            hir::ExprKind::Path(p) => OwnedExprKind::Path {
-                segments: p
-                    .segments
-                    .iter()
-                    .map(|s| OwnedPathSegment {
-                        name: s.ident.name.to_string(),
-                        args: self.lower_args(s.args),
-                    })
-                    .collect(),
-                res: p.res.map(|d| (d.pkg, d.index)),
-            },
+            hir::ExprKind::Path(p) => {
+                let res = p.res.map(|d| (d.pkg, d.index));
+                if let Some(dk) = res {
+                    self.record_def(dk);
+                }
+                OwnedExprKind::Path {
+                    segments: p
+                        .segments
+                        .iter()
+                        .map(|s| OwnedPathSegment {
+                            name: s.ident.name.to_string(),
+                            args: self.lower_args(s.args),
+                        })
+                        .collect(),
+                    res,
+                }
+            }
             hir::ExprKind::SelfValue => OwnedExprKind::SelfValue,
             hir::ExprKind::Projection(base, id) => {
                 OwnedExprKind::Projection(self.lower_expr(base), id.name.to_string())

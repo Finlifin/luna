@@ -92,13 +92,13 @@ pub struct RefinementOrigin {
 
 /// Active call-argument context while checking a function/method argument so type-mismatch
 /// diagnostics can identify the callee and parameter cleanly.
-#[derive(Clone, Debug)]
+///
+/// Kept `Copy` and zero-allocation on the hot call-checking path; parameter name and span are
+/// resolved lazily only when a type-mismatch diagnostic is actually emitted.
+#[derive(Clone, Copy, Debug)]
 pub struct CallArgDiagContext {
-    pub callee_name: String,
-    pub param_name: Option<String>,
+    pub callee_decl: DeclId,
     pub param_index: usize,
-    pub callee_span: SourceSpan,
-    pub callee_file: FileId,
 }
 
 /// One effect operation layer authorized by an enclosing `# { ... }` handler or synthetic scope.

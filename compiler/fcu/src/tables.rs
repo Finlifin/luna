@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use bitflags::bitflags;
 use body_ir::{BodyIr, BodyIrBudget};
@@ -725,6 +725,7 @@ pub struct FrozenImplIndex {
     frozen_decls: RwLock<Box<[DeclId]>>,
     /// Per-trait blanket impl lists.
     blankets: RwLock<FxHashMap<DeclId, Box<[DeclId]>>>,
+    publish_count: AtomicU64,
 }
 
 impl FrozenImplIndex {
@@ -736,7 +737,13 @@ impl FrozenImplIndex {
             frozen_table: RwLock::new(FrozenSwissTable::empty()),
             frozen_decls: RwLock::new(Box::new([])),
             blankets: RwLock::new(FxHashMap::default()),
+            publish_count: AtomicU64::new(0),
         }
+    }
+
+    #[inline(always)]
+    pub fn publish_count(&self) -> u64 {
+        self.publish_count.load(Ordering::Acquire)
     }
 
     pub fn get_or_alloc_bucket_id(&self, trait_id: DeclId, head: TypeHeadKey) -> BucketId {
@@ -767,12 +774,14 @@ impl FrozenImplIndex {
         self.dynamic_buckets
             .write()
             .insert(key, impls.into_boxed_slice());
+        self.publish_count.fetch_add(1, Ordering::Release);
     }
 
     pub fn publish_blankets(&self, trait_id: DeclId, impls: Vec<DeclId>) {
         self.blankets
             .write()
             .insert(trait_id, impls.into_boxed_slice());
+        self.publish_count.fetch_add(1, Ordering::Release);
     }
 
     /// Freeze all currently published buckets into a fixed-seed SwissTable for zero-lock fast lookup.

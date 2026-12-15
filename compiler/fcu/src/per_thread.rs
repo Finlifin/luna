@@ -615,17 +615,55 @@ impl<'fcu> PerThread<'fcu> {
         ty: TermId,
         exec: &E,
     ) {
+        if let Some(deps) = self.fcu.lookup_ensured_trait(trait_id, ty) {
+            if !self.dep_sink.is_null() {
+                for dep in deps {
+                    self.record_dep(dep);
+                }
+            }
+            return;
+        }
+        let prev_sink = self.dep_sink;
+        let mut local_sink = LocalDepSink::new();
+        self.dep_sink = &mut local_sink;
         let mut visited = smallvec::SmallVec::<[(DeclId, TermId); 16]>::new();
         self.ensure_trait_impl_headers_rec(trait_id, ty, exec, 0, &mut visited);
+        self.dep_sink = prev_sink;
+        let deps: smallvec::SmallVec<[Dependee; 4]> = local_sink.iter().collect();
+        if !prev_sink.is_null() {
+            for &dep in &deps {
+                self.record_dep(dep);
+            }
+        }
+        self.fcu.record_ensured_trait(trait_id, ty, deps);
     }
 
     /// Ensure `ImplHeader`s and concrete `COMPTIME_PRED` evaluations for `Copy`, `Linear`,
     /// `Drop`, and `OptionCase` (and their `where` constraint traits) are published for every
     /// nominal type occurring inside `ty`.
     pub fn ensure_protocol_impl_headers_for_term<E: UnitExecutor>(&mut self, ty: TermId, exec: &E) {
+        if let Some(deps) = self.fcu.lookup_ensured_protocol(ty) {
+            if !self.dep_sink.is_null() {
+                for dep in deps {
+                    self.record_dep(dep);
+                }
+            }
+            return;
+        }
+        let prev_sink = self.dep_sink;
+        let mut local_sink = LocalDepSink::new();
+        self.dep_sink = &mut local_sink;
         let mut visited_terms = smallvec::SmallVec::<[TermId; 16]>::new();
         let mut visited_pairs = smallvec::SmallVec::<[(DeclId, TermId); 16]>::new();
         self.ensure_protocol_impl_headers_rec(ty, exec, 0, &mut visited_terms, &mut visited_pairs);
+        self.dep_sink = prev_sink;
+        let deps: smallvec::SmallVec<[Dependee; 4]> = local_sink.iter().collect();
+        if !prev_sink.is_null() {
+            for &dep in &deps {
+                self.record_dep(dep);
+            }
+        }
+        self.fcu.record_ensured_protocol(ty, deps);
     }
 
     fn ensure_protocol_impl_headers_rec<E: UnitExecutor>(

@@ -3,13 +3,14 @@
 //! (`02-fcu-and-concurrency.md` §2.2 & `04-downstream-no-package.md` §1).
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 use semantic_pool::{DeclId, SemanticPool, TermId};
 
 use crate::decl_table::DenseDeclTable;
-use crate::dep_graph::DepGraph;
+use crate::dep_graph::{DepGraph, Dependee};
 use crate::diagnostics::DiagnosticStore;
 use crate::handles::{MAX_THREADS, ThreadId, TypeHeadKey};
 use crate::per_thread::{PerThread, UnitExecutor};
@@ -316,6 +317,41 @@ pub struct Fcu {
     pub comptime_pred_cache: parking_lot::RwLock<
         rustc_hash::FxHashMap<(DeclId, TermId, smallvec::SmallVec<[TermId; 4]>), bool>,
     >,
+    comptime_pred_epoch: AtomicU64,
+    trait_sat_cache: parking_lot::RwLock<(
+        (u64, u64, u64, u64),
+        rustc_hash::FxHashMap<(DeclId, TermId), bool>,
+    )>,
+    trait_match_cache: parking_lot::RwLock<(
+        (u64, u64, u64, u64),
+        rustc_hash::FxHashMap<(DeclId, TermId), Option<DeclId>>,
+    )>,
+    ensured_protocol_cache: parking_lot::RwLock<(
+        (u64, u64, u64, u64),
+        rustc_hash::FxHashMap<TermId, smallvec::SmallVec<[Dependee; 4]>>,
+    )>,
+    ensured_trait_cache: parking_lot::RwLock<(
+        (u64, u64, u64, u64),
+        rustc_hash::FxHashMap<(DeclId, TermId), smallvec::SmallVec<[Dependee; 4]>>,
+    )>,
+    /// Epoch-invalidated per-`TermId` cache for `Copy` / `Linear` / `NeedsDrop` structural
+    /// type queries in `fcu_verify`. Packed bits per `TermId`:
+    /// - bit 0/1: `Copy` known/value
+    /// - bit 2/3: `Linear` known/value (when `proven_linear_rigids` is empty)
+    /// - bit 4/5: `NeedsDrop` known/value
+    type_props_cache: parking_lot::RwLock<(
+        (
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            Option<DeclId>,
+            Option<DeclId>,
+            Option<DeclId>,
+        ),
+        rustc_hash::FxHashMap<TermId, u8>,
+    )>,
     pub runtime_origins: GlobalRuntimeOrigins,
     pub refinements: RefinementPool,
     pub pattern_enums:
@@ -373,6 +409,27 @@ impl Fcu {
             open_instances: OpenInstanceTable::new(),
             comptime_memo: ComptimeMemoTable::new(),
             comptime_pred_cache: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
+            comptime_pred_epoch: AtomicU64::new(0),
+            trait_sat_cache: parking_lot::RwLock::new((
+                (0, 0, 0, 0),
+                rustc_hash::FxHashMap::default(),
+            )),
+            trait_match_cache: parking_lot::RwLock::new((
+                (0, 0, 0, 0),
+                rustc_hash::FxHashMap::default(),
+            )),
+            ensured_protocol_cache: parking_lot::RwLock::new((
+                (0, 0, 0, 0),
+                rustc_hash::FxHashMap::default(),
+            )),
+            ensured_trait_cache: parking_lot::RwLock::new((
+                (0, 0, 0, 0),
+                rustc_hash::FxHashMap::default(),
+            )),
+            type_props_cache: parking_lot::RwLock::new((
+                (0, 0, 0, 0, 0, None, None, None),
+                rustc_hash::FxHashMap::default(),
+            )),
             runtime_origins: GlobalRuntimeOrigins::new(),
             refinements: RefinementPool::new(),
             pattern_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
@@ -406,6 +463,128 @@ impl Fcu {
         }
     }
 
+    #[inline]
+    pub(crate) fn trait_resolution_epoch(&self) -> (u64, u64, u64, u64) {
+        (
+            self.decls.impls.publish_count(),
+            self.decls.nominals.publish_count(),
+            self.impl_index.publish_count(),
+            self.comptime_pred_epoch.load(Ordering::Acquire),
+        )
+    }
+
+    #[inline]
+    fn type_props_epoch(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        Option<DeclId>,
+        Option<DeclId>,
+        Option<DeclId>,
+    ) {
+        let (a, b, c, d) = self.trait_resolution_epoch();
+        (
+            a,
+            b,
+            c,
+            d,
+            self.decls.nominals.publish_count(),
+            self.protocols.copy_trait,
+            self.protocols.linear_trait,
+            self.protocols.drop_trait,
+        )
+    }
+
+    #[inline]
+    pub fn cached_type_prop(&self, ty: TermId, known_mask: u8, val_mask: u8) -> Option<bool> {
+        let epoch = self.type_props_epoch();
+        let guard = self.type_props_cache.read();
+        if guard.0 == epoch {
+            let bits = *guard.1.get(&ty)?;
+            if (bits & known_mask) != 0 {
+                return Some((bits & val_mask) != 0);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn cache_type_prop(&self, ty: TermId, known_mask: u8, val_mask: u8, val: bool) {
+        let epoch = self.type_props_epoch();
+        let mut guard = self.type_props_cache.write();
+        if guard.0 != epoch {
+            guard.0 = epoch;
+            guard.1.clear();
+        }
+        let entry = guard.1.entry(ty).or_insert(0);
+        *entry |= known_mask;
+        if val {
+            *entry |= val_mask;
+        } else {
+            *entry &= !val_mask;
+        }
+    }
+
+    pub(crate) fn lookup_ensured_protocol(
+        &self,
+        ty: TermId,
+    ) -> Option<smallvec::SmallVec<[Dependee; 4]>> {
+        let epoch = self.trait_resolution_epoch();
+        let guard = self.ensured_protocol_cache.read();
+        if guard.0 == epoch {
+            guard.1.get(&ty).cloned()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn record_ensured_protocol(
+        &self,
+        ty: TermId,
+        deps: smallvec::SmallVec<[Dependee; 4]>,
+    ) {
+        let epoch = self.trait_resolution_epoch();
+        let mut guard = self.ensured_protocol_cache.write();
+        if guard.0 != epoch {
+            guard.0 = epoch;
+            guard.1.clear();
+        }
+        guard.1.insert(ty, deps);
+    }
+
+    pub(crate) fn lookup_ensured_trait(
+        &self,
+        trait_id: DeclId,
+        ty: TermId,
+    ) -> Option<smallvec::SmallVec<[Dependee; 4]>> {
+        let epoch = self.trait_resolution_epoch();
+        let guard = self.ensured_trait_cache.read();
+        if guard.0 == epoch {
+            guard.1.get(&(trait_id, ty)).cloned()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn record_ensured_trait(
+        &self,
+        trait_id: DeclId,
+        ty: TermId,
+        deps: smallvec::SmallVec<[Dependee; 4]>,
+    ) {
+        let epoch = self.trait_resolution_epoch();
+        let mut guard = self.ensured_trait_cache.write();
+        if guard.0 != epoch {
+            guard.0 = epoch;
+            guard.1.clear();
+        }
+        guard.1.insert((trait_id, ty), deps);
+    }
+
     /// Cache the evaluated boolean value of a `COMPTIME_PRED` clause on `impl_decl` under
     /// ground substitution `subst`.
     pub fn cache_comptime_pred(
@@ -418,6 +597,7 @@ impl Fcu {
         self.comptime_pred_cache
             .write()
             .insert((impl_decl, pred_expr, subst), value);
+        self.comptime_pred_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Look up a cached `COMPTIME_PRED` evaluation for `(impl_decl, pred_expr, subst)`.
@@ -475,17 +655,40 @@ impl Fcu {
         proven_copy_rigids: &[TermId],
         proven_linear_rigids: &[TermId],
     ) -> Option<DeclId> {
+        let cacheable = proven_copy_rigids.is_empty() && proven_linear_rigids.is_empty();
+        let epoch = if cacheable {
+            let e = self.trait_resolution_epoch();
+            let guard = self.trait_match_cache.read();
+            if guard.0 == e
+                && let Some(&cached) = guard.1.get(&(trait_decl, ty))
+            {
+                return cached;
+            }
+            e
+        } else {
+            (0, 0, 0, 0)
+        };
         let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
-        self.resolve_trait_impl_rec(
-            trait_decl,
-            EnvBinding::Closed(ty),
-            &[],
-            proven_copy_rigids,
-            proven_linear_rigids,
-            0,
-            &mut visited,
-        )
-        .map(|(decl, _)| decl)
+        let res = self
+            .resolve_trait_impl_rec(
+                trait_decl,
+                EnvBinding::Closed(ty),
+                &[],
+                proven_copy_rigids,
+                proven_linear_rigids,
+                0,
+                &mut visited,
+            )
+            .map(|(decl, _)| decl);
+        if cacheable && self.trait_resolution_epoch() == epoch {
+            let mut guard = self.trait_match_cache.write();
+            if guard.0 != epoch {
+                guard.0 = epoch;
+                guard.1.clear();
+            }
+            guard.1.insert((trait_decl, ty), res);
+        }
+        res
     }
 
     /// Returns `true` iff concrete type `ty` satisfies `trait_decl` (with zero trait args),
@@ -493,8 +696,17 @@ impl Fcu {
     /// builtin `Copy` / `Linear` base cases when `trait_decl` matches `protocols.copy_trait` /
     /// `protocols.linear_trait`.
     pub fn type_satisfies_trait_impl(&self, trait_decl: DeclId, ty: TermId) -> bool {
+        let epoch = self.trait_resolution_epoch();
+        {
+            let guard = self.trait_sat_cache.read();
+            if guard.0 == epoch
+                && let Some(&cached) = guard.1.get(&(trait_decl, ty))
+            {
+                return cached;
+            }
+        }
         let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
-        self.satisfies_trait_rec(
+        let res = self.satisfies_trait_rec(
             trait_decl,
             EnvBinding::Closed(ty),
             &[],
@@ -502,7 +714,16 @@ impl Fcu {
             &[],
             0,
             &mut visited,
-        )
+        );
+        if self.trait_resolution_epoch() == epoch {
+            let mut guard = self.trait_sat_cache.write();
+            if guard.0 != epoch {
+                guard.0 = epoch;
+                guard.1.clear();
+            }
+            guard.1.insert((trait_decl, ty), res);
+        }
+        res
     }
 
     /// Same as [`Self::type_satisfies_trait_impl`], resolving `TermData::Bound { index, .. }` in
@@ -513,6 +734,9 @@ impl Fcu {
         ty: TermId,
         env: &[TermId],
     ) -> bool {
+        if env.is_empty() {
+            return self.type_satisfies_trait_impl(trait_decl, ty);
+        }
         let env_bindings: smallvec::SmallVec<[EnvBinding<'_>; 8]> =
             env.iter().copied().map(EnvBinding::Closed).collect();
         let target = if env_bindings.is_empty() {
@@ -617,17 +841,8 @@ impl Fcu {
         if term_has_symbolic_binder_shallow(&self.pool, ty, 0) {
             return false;
         }
-        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
-        self.resolve_trait_impl_rec(
-            opt_tr,
-            EnvBinding::Closed(ty),
-            &[],
-            &[],
-            &[],
-            0,
-            &mut visited,
-        )
-        .is_some()
+        self.find_matching_trait_impl(opt_tr, ty, &[], &[])
+            .is_some()
     }
 
     fn satisfies_trait_rec<'a>(

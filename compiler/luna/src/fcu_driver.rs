@@ -32,8 +32,8 @@ use fcu::{
 use fcu_elab::{
     FLIMG_COMPILER_ABI_HASH, FcuElabExecutor, HirFileInput, IngestReport, PackageInput,
     PackageSource, collect_package_check_roots, default_package_flags,
-    elaborate_and_check_fcu_with_executor, export_package_to_flimg_with_options,
-    ingest_packages_into, mount_upstream_flimg,
+    elaborate_and_check_fcu_with_executor, export_package_to_flimg_with_exec, ingest_packages_into,
+    mount_upstream_flimg,
 };
 use fcu_iir::{
     BehaviorAttributes, CallConv, DropGlueRoot, EnvSlotDeliveryKind, FunctionLinkAttrs,
@@ -1654,13 +1654,14 @@ fn prepare_fcu_session_once(
             let mut builder = {
                 let _t = crate::timings::phase("fcu.flimg_export");
                 let pkg_def_base = pkg_def_base_for(graph.packages[pkg_idx].resolution_id);
-                export_package_to_flimg_with_options(
+                export_package_to_flimg_with_exec(
                     &fcu,
                     fcu_pkg_id,
                     pkg_merkles[pkg_idx],
                     &decl_to_def,
                     pkg_def_base,
                     true,
+                    Some(&exec),
                 )
             };
             let (obj_path, _digest) = {
@@ -2871,12 +2872,14 @@ fn collect_primary_exported_fn_decls(
         if !is_exported {
             continue;
         }
-        let is_extern_decl = exec.load_decl_hir(fcu, decl).is_none_or(|(_, item)| {
-            matches!(
-                item.kind,
-                fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_)
-            )
-        });
+        let is_extern_decl = exec
+            .with_decl_hir(fcu, decl, |_, item| {
+                matches!(
+                    item.kind,
+                    fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_)
+                )
+            })
+            .unwrap_or(true);
         if !is_extern_decl {
             out.push(decl);
         }
@@ -3207,13 +3210,13 @@ fn lower_reachable_mono_units(
         }
         if meta.flags.contains(DeclFlags::C_ABI)
             && exec
-                .load_decl_hir(fcu, target_decl)
-                .is_none_or(|(_, item)| {
+                .with_decl_hir(fcu, target_decl, |_, item| {
                     matches!(
                         item.kind,
                         fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_)
                     )
                 })
+                .unwrap_or(true)
         {
             return Ok(None);
         }

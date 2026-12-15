@@ -384,6 +384,7 @@ pub struct FlimgBuilder {
     pub imported_pkgs: Vec<ImportedPkgEntry>,
     pub imported_decls: Vec<ImportedDeclEntry>,
     pub strings: Vec<String>,
+    string_index: rustc_hash::FxHashMap<String, u32>,
     pub term_tags: Vec<RawTag>,
     pub term_data: Vec<u32>,
     pub term_extra: Vec<u32>,
@@ -405,6 +406,8 @@ pub struct FlimgBuilder {
 
 impl FlimgBuilder {
     pub fn new(package_identity: u64, compiler_abi_hash: u64) -> Self {
+        let mut string_index = rustc_hash::FxHashMap::default();
+        string_index.insert(String::new(), 0);
         Self {
             compiler_abi_hash,
             package_identity,
@@ -414,6 +417,7 @@ impl FlimgBuilder {
             imported_pkgs: Vec::new(),
             imported_decls: Vec::new(),
             strings: vec![String::new()], // index 0 = ""
+            string_index,
             term_tags: Vec::new(),
             term_data: Vec::new(),
             term_extra: Vec::new(),
@@ -432,13 +436,24 @@ impl FlimgBuilder {
         }
     }
 
-    pub fn intern_string(&mut self, s: &str) -> u32 {
-        if let Some(pos) = self.strings.iter().position(|x| x == s) {
-            return pos as u32;
+    #[inline]
+    fn intern_string_in(
+        strings: &mut Vec<String>,
+        string_index: &mut rustc_hash::FxHashMap<String, u32>,
+        s: &str,
+    ) -> u32 {
+        if let Some(&pos) = string_index.get(s) {
+            return pos;
         }
-        let idx = self.strings.len() as u32;
-        self.strings.push(s.to_owned());
+        let idx = strings.len() as u32;
+        let owned = s.to_owned();
+        strings.push(owned.clone());
+        string_index.insert(owned, idx);
         idx
+    }
+
+    pub fn intern_string(&mut self, s: &str) -> u32 {
+        Self::intern_string_in(&mut self.strings, &mut self.string_index, s)
     }
 
     /// Encode and attach a `BodyIr` to the cold Section 10 using `body_ir`'s Pod serializer.
@@ -454,10 +469,9 @@ impl FlimgBuilder {
     pub fn build_bytes(&mut self) -> Vec<u8> {
         // Intern export names and cold decl paths into StringPool before encoding Section 3.
         let mut export_entries = Vec::with_capacity(self.exports.len());
-        let exports_cloned = self.exports.clone();
-        for (mod_local, name, decl_disk_id, flags) in exports_cloned {
-            let str_idx = self.intern_string(&name);
-            let h = hash_export_key(mod_local, &name);
+        for &(mod_local, ref name, decl_disk_id, flags) in &self.exports {
+            let str_idx = Self::intern_string_in(&mut self.strings, &mut self.string_index, name);
+            let h = hash_export_key(mod_local, name);
             export_entries.push((
                 h,
                 ExportSlotPod {
@@ -468,11 +482,14 @@ impl FlimgBuilder {
                 },
             ));
         }
-        let cold_paths_cloned = self.cold_decl_paths.clone();
-        let mut cold_path_indices = Vec::with_capacity(cold_paths_cloned.len());
-        for opt_path in cold_paths_cloned {
+        let mut cold_path_indices = Vec::with_capacity(self.cold_decl_paths.len());
+        for opt_path in &self.cold_decl_paths {
             match opt_path {
-                Some(p) => cold_path_indices.push(self.intern_string(&p)),
+                Some(p) => cold_path_indices.push(Self::intern_string_in(
+                    &mut self.strings,
+                    &mut self.string_index,
+                    p,
+                )),
                 None => cold_path_indices.push(u32::MAX),
             }
         }

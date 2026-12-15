@@ -1247,7 +1247,35 @@ fn elaborate_fn_sig_data(
         None
     };
 
-    let _ = item;
+    attrs |= DeclAttrBits::HAS_SIG_SHAPE_BITS;
+    if fn_sig
+        .params
+        .iter()
+        .any(|p| matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..)))
+    {
+        attrs |= DeclAttrBits::HAS_VARIADIC_PARAM;
+    }
+    if fn_sig.params.iter().any(|p| {
+        matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Optional(..)) || p.ty.is_implicit()
+    }) {
+        attrs |= DeclAttrBits::HAS_OPTIONAL_OR_IMPLICIT_PARAM;
+    }
+    if fn_sig
+        .clause_params
+        .iter()
+        .any(|cp| matches!(cp.kind, crate::hir_repr::OwnedClauseParamKind::Variadic(_)))
+    {
+        attrs |= DeclAttrBits::HAS_VARIADIC_CLAUSE;
+    }
+    if fn_sig.modifiers.is_quote {
+        attrs |= DeclAttrBits::IS_QUOTE_FN;
+    }
+    if matches!(
+        item.kind,
+        OwnedItemKind::Fn(_, b) | OwnedItemKind::Case(_, b) if !b.is_none()
+    ) {
+        attrs |= DeclAttrBits::HAS_HIR_BODY;
+    }
     let sig_data = DeclSigData {
         sig: sig_term,
         type_params: encode_param_decls(&pt.fcu.pool, pt.tid, &type_params),

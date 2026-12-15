@@ -997,17 +997,46 @@ impl VerifyBodyProvider for FcuVerifyProvider {
 
 // ── SemanticPool & Fcu Type / Signature Inspection Helpers ──────────────────
 
+const TYPE_PROP_COPY_KNOWN: u8 = 1 << 0;
+const TYPE_PROP_COPY_VAL: u8 = 1 << 1;
+const TYPE_PROP_LINEAR_KNOWN: u8 = 1 << 2;
+const TYPE_PROP_LINEAR_VAL: u8 = 1 << 3;
+const TYPE_PROP_NEEDS_DROP_KNOWN: u8 = 1 << 4;
+const TYPE_PROP_NEEDS_DROP_VAL: u8 = 1 << 5;
+
 /// Default `Copy` classification directly over `SemanticPool` + `Fcu::impl_index`.
 ///
 /// Every non-`Copy` type is affine (`Once`) by default (`AGENTS.md` §5: `impl Once for T where T {}`).
 pub fn default_is_copy_type(fcu: &Fcu, ty: TermId) -> bool {
+    match fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => return false,
+        TermData::Primitive(_) | TermData::Pointer(_) => return true,
+        _ => {}
+    }
+    if let Some(cached) = fcu.cached_type_prop(ty, TYPE_PROP_COPY_KNOWN, TYPE_PROP_COPY_VAL) {
+        return cached;
+    }
     default_is_copy_rec(fcu, ty, None, 0)
 }
 
 /// Full-substitution `Copy` classification using `PerThread::tid` so arbitrary nested generic
 /// wrapper fields instantiate cleanly before trait-impl lookup (Issue 0157).
 pub fn default_is_copy_type_with_tid(pt: &mut PerThread<'_>, ty: TermId) -> bool {
-    default_is_copy_tid_rec(pt, ty, 0)
+    match pt.fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => return false,
+        TermData::Primitive(_) | TermData::Pointer(_) => return true,
+        _ => {}
+    }
+    if let Some(cached) = pt
+        .fcu
+        .cached_type_prop(ty, TYPE_PROP_COPY_KNOWN, TYPE_PROP_COPY_VAL)
+    {
+        return cached;
+    }
+    let res = default_is_copy_tid_rec(pt, ty, 0);
+    pt.fcu
+        .cache_type_prop(ty, TYPE_PROP_COPY_KNOWN, TYPE_PROP_COPY_VAL, res);
+    res
 }
 
 fn default_is_copy_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, depth: u32) -> bool {
@@ -1166,7 +1195,7 @@ fn default_is_copy_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) -> bo
                     .all(|e| default_is_copy_tid_rec(pt, e, depth + 1))
         }
         TermData::Nominal { .. } => {
-            if default_is_linear_tid_rec(pt, ty, &[], depth + 1) {
+            if default_is_linear_type_with_tid(pt, ty, &[]) {
                 return false;
             }
             if let Some(copy_trait) = pt.fcu.protocols.copy_trait {
@@ -1224,6 +1253,15 @@ fn default_is_copy_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) -> bo
 /// contains a linear field/element/payload (struct, enum, newtype, tuple,
 /// record, optional, error result, or fixed array).
 pub fn default_is_linear_type(fcu: &Fcu, ty: TermId) -> bool {
+    if matches!(
+        fcu.pool.view(ty),
+        TermData::Primitive(_) | TermData::Pointer(_)
+    ) {
+        return false;
+    }
+    if let Some(cached) = fcu.cached_type_prop(ty, TYPE_PROP_LINEAR_KNOWN, TYPE_PROP_LINEAR_VAL) {
+        return cached;
+    }
     default_is_linear_rec(fcu, ty, None, 0)
 }
 
@@ -1235,6 +1273,24 @@ pub fn default_is_linear_type_with_tid(
     ty: TermId,
     proven_linear_rigids: &[TermId],
 ) -> bool {
+    if proven_linear_rigids.is_empty() {
+        if matches!(
+            pt.fcu.pool.view(ty),
+            TermData::Primitive(_) | TermData::Pointer(_)
+        ) {
+            return false;
+        }
+        if let Some(cached) =
+            pt.fcu
+                .cached_type_prop(ty, TYPE_PROP_LINEAR_KNOWN, TYPE_PROP_LINEAR_VAL)
+        {
+            return cached;
+        }
+        let res = default_is_linear_tid_rec(pt, ty, proven_linear_rigids, 0);
+        pt.fcu
+            .cache_type_prop(ty, TYPE_PROP_LINEAR_KNOWN, TYPE_PROP_LINEAR_VAL, res);
+        return res;
+    }
     default_is_linear_tid_rec(pt, ty, proven_linear_rigids, 0)
 }
 
@@ -1556,6 +1612,16 @@ fn default_is_linear_tid_rec(
 
 /// Default `needs_drop` classification over `SemanticPool` + `Fcu::impl_index`.
 pub fn default_needs_drop_type(fcu: &Fcu, ty: TermId) -> bool {
+    match fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => return true,
+        TermData::Primitive(_) | TermData::Pointer(_) => return false,
+        _ => {}
+    }
+    if let Some(cached) =
+        fcu.cached_type_prop(ty, TYPE_PROP_NEEDS_DROP_KNOWN, TYPE_PROP_NEEDS_DROP_VAL)
+    {
+        return cached;
+    }
     default_needs_drop_rec(fcu, ty, None, 0)
 }
 
@@ -1563,7 +1629,25 @@ pub fn default_needs_drop_type(fcu: &Fcu, ty: TermId) -> bool {
 /// generic wrapper fields (`BinaryHeap<T>`, `HoldOpt<MutexGuard<T>>`, `GenHolder<Vec<T, A, a>>`,
 /// `BoxWrap<T>`, `Outer<Mid<T>>`) instantiate recursively before `Drop` lookup (Issue 0157).
 pub fn default_needs_drop_type_with_tid(pt: &mut PerThread<'_>, ty: TermId) -> bool {
-    default_needs_drop_tid_rec(pt, ty, 0)
+    match pt.fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Continuation) => return true,
+        TermData::Primitive(_) | TermData::Pointer(_) => return false,
+        _ => {}
+    }
+    if let Some(cached) =
+        pt.fcu
+            .cached_type_prop(ty, TYPE_PROP_NEEDS_DROP_KNOWN, TYPE_PROP_NEEDS_DROP_VAL)
+    {
+        return cached;
+    }
+    let res = default_needs_drop_tid_rec(pt, ty, 0);
+    pt.fcu.cache_type_prop(
+        ty,
+        TYPE_PROP_NEEDS_DROP_KNOWN,
+        TYPE_PROP_NEEDS_DROP_VAL,
+        res,
+    );
+    res
 }
 
 fn error_row_term_needs_drop(

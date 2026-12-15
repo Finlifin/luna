@@ -182,6 +182,15 @@ pub fn elaborate_nominal_header(
                 fields.push(SynthFieldSpec { name, ty });
             }
             let fields_slice = encode_synth_fields(&pt.fcu.pool, pt.tid, &fields);
+            let field_flags: Box<[u8]> = s
+                .fields
+                .iter()
+                .map(|f| (f.visibility & 0x03) | if f.default.is_some() { 0x04 } else { 0 })
+                .collect();
+            pt.fcu
+                .decls
+                .nominal_field_flags
+                .publish(decl.0, field_flags);
 
             // Register `DefaultAllocator` global runtime singleton identity if this is it!
             if pt.fcu.protocols.default_allocator_decl == Some(decl)
@@ -257,6 +266,15 @@ pub fn elaborate_nominal_header(
                 fields.push(SynthFieldSpec { name, ty });
             }
             let fields_slice = encode_synth_fields(&pt.fcu.pool, pt.tid, &fields);
+            let field_flags: Box<[u8]> = u
+                .fields
+                .iter()
+                .map(|f| (f.visibility & 0x03) | if f.default.is_some() { 0x04 } else { 0 })
+                .collect();
+            pt.fcu
+                .decls
+                .nominal_field_flags
+                .publish(decl.0, field_flags);
 
             NominalHeaderData {
                 kind: DeclKind::Union,
