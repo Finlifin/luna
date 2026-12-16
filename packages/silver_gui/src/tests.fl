@@ -1670,3 +1670,63 @@ test mounted_projection_lifetime_and_coalescing {
     bindings.flush(counts.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
     check(counts[129usize].* == 2u32);
 }
+
+fn keyed_children(first: u64, second: u64) -> #[theme_ctx] UiNode {
+    hbox {
+        dsl.each(2usize, |i| if i == 0usize { first } else { second }, |i| {
+            let id = if i == 0usize { first.as(u32) } else { second.as(u32) }
+            button { "item", tag: id, binding: id, width: 60px, height: 28px }#
+        })#,
+    }
+}
+
+test keyed_child_identity_and_duplicate_rollback {
+    let cfg = window_config { title: "Keys", width: 160u32, height: 64u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    let initial = keyed_children(1u64, 2u64)# { theme_ctx() => theme, }
+    let _ = app.render_tree(initial, null)! { _ => builtin.control.runtime_abort(), }
+    let a? = app.bindings.get(1u64) else { builtin.control.runtime_abort(); }
+    let b? = app.bindings.get(2u64) else { builtin.control.runtime_abort(); }
+    app.focus_tag(1u32);
+    let moved = keyed_children(2u64, 1u64)# { theme_ctx() => theme, }
+    let _ = app.render_tree(moved, null)! { _ => builtin.control.runtime_abort(), }
+    check(app.bindings.get(1u64).contains(a) and app.bindings.get(2u64).contains(b));
+    check(app.hit_test_tag(Vec2.new(20.0f32, 15.0f32)).contains(2u32));
+    check(app.focused_tag().contains(1u32));
+    let invalid = keyed_children(3u64, 3u64)# { theme_ctx() => theme, }
+    check(app.render_tree(invalid, null) matches error GuiErr.DuplicateKey(3u64));
+    check(app.bindings.get(1u64).contains(a) and app.bindings.get(2u64).contains(b));
+    let replaced = keyed_children(3u64, 2u64)# { theme_ctx() => theme, }
+    let _ = app.render_tree(replaced, null)! { _ => builtin.control.runtime_abort(), }
+    check(app.bindings.get(1u64) matches null);
+    check(app.focused_tag() matches null);
+    check(app.bindings.get(2u64).contains(b) and app.allocated_slots() == 3usize);
+}
+
+fn conditional_row(active: bool, calls: *u32) -> #[theme_ctx] UiNode {
+    hbox {
+        dsl.branch(active, || {
+            calls.* += 1u32;
+            button { "yes", tag: 1u32, watch: 2u8 }#
+        }, || {
+            calls.* += 10u32;
+            button { "no", tag: 2u32, watch: 2u8 }#
+        })#,
+    }
+}
+
+test branch_is_lazy_and_retires_previous_scope {
+    let cfg = window_config { title: "Branches", width: 160u32, height: 64u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var calls = 0u32;
+    let initial = conditional_row(true, calls.ref)# { theme_ctx() => theme, }
+    let _ = app.render_tree(initial, null)! { _ => builtin.control.runtime_abort(), }
+    check(calls == 1u32);
+    app.focus_tag(1u32);
+    let other = conditional_row(false, calls.ref)# { theme_ctx() => theme, }
+    let _ = app.render_tree(other, null)! { _ => builtin.control.runtime_abort(), }
+    check(calls == 11u32 and app.focused_tag() matches null);
+    check(app.retired_watches.is_dirty(2u8) and app.allocated_slots() == 2usize);
+}

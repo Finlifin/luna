@@ -17,6 +17,7 @@ use std.thread;
 
 fn report(stage: str, err: GuiErr) -> i32 {
     let reason = err match {
+        .DuplicateKey(_) => "duplicate child key",
         .MissingBinding(_) => "binding is not mounted",
         .InvalidBinding(_) => "invalid label binding",
         .NotMounted => "scene is not mounted",
@@ -279,10 +280,14 @@ where
             if app.subscriptions_changed.* {
                 app.collect_subscriptions(routes.bits.ref, routes.targets.ref);
                 for i in 0usize..64usize {
-                    if not (driver.owners[i].* matches null) and not routes.bits.contains(i.as(u64)) {
+                    if app.retired_watches.is_dirty(i.as(u8)) {
+                        if queue.list(routes.children).slot(i.as(u64)) is old? do { queue.unmount(old); }
+                        driver.retire_watch(i)#;
+                    } else if not (driver.owners[i].* matches null) and not routes.bits.contains(i.as(u64)) {
                         driver.retire_watch(i)#;
                     }
                 }
+                app.retired_watches.clear();
                 let synced =
                     queue
                         .reconcile(
@@ -382,6 +387,7 @@ where
                     .mouse_down(x, y, b) => {
                         if b.* == 1u8 {
                             capture = app.surface_hit(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            app.focus_tag(capture);
                             hover = capture;
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.press_tag(capture));
                         }

@@ -18,7 +18,7 @@
     - Sibling lists reconcile by position. Detached slots are reused on insertion.
 -}
 use control_chain.SpringState;
-use dsl.{Animator, Component, DirtyMask, UiNode, UiNodeKind, UiProps, Visual}
+use dsl.{Identity, Animator, Component, DirtyMask, UiNode, UiNodeKind, UiProps, Visual}
 use raster_port.RasterPort;
 use silver_draw.{BackendKind, DualRenderBackend, FrameSubmission, PresentationState, LayerFlags, PrimitiveStream, QuadPrimitive, RenderErr, ShadowPrimitive, SpringTrack}
 use silver_i18n.Direction;
@@ -52,6 +52,7 @@ pub enum GuiErr {
     FontFailed(FontErr),
     RenderFailed(RenderErr),
     NotMounted,
+    DuplicateKey(u64),
     MissingBinding(u32),
     InvalidBinding(u32),
 }
@@ -251,6 +252,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
 
 -- ── Retained Node Metadata & SilverApp ───────────────────────────────────────
 struct MountedNodeMeta {
+    identity: Identity,
     projection: ?u64,
     group: ?u32,
     animation: ?silver_draw.Motion,
@@ -306,6 +308,8 @@ pub struct SilverApp {
     widths: Vec<WidthTrack>,
     frame_budget: u64,
     subscriptions_changed: bool,
+    retired_watches: DirtyMask,
+    focused: ?NodeId,
     motion_dirty: bool,
     visibility_dirty: bool,
     motion_nodes: Vec<usize>,
@@ -378,6 +382,7 @@ impl SilverApp {
             raster: RasterPort.new(),
             frame_budget: 1000000u64 / cfg.target_hz.max(1u32).as(u64),
             subscriptions_changed: true,
+            retired_watches: DirtyMask.empty(), focused: null,
             motion_dirty: true, visibility_dirty: true, motion_nodes: Vec<usize>.new(),
             bindings: HashMap<u64, NodeId>.new(),
             pending_damage: null,
@@ -644,6 +649,19 @@ impl SilverApp {
           changed, and skipping both layout & repaint on static clean frames).
         - Direction or viewport changes mount a fresh `LayoutScene`.
     -}
+    -- Validate the entire incoming subtree before touching any sibling list.
+    fn validate_keys(node: *UiNode) -> !GuiErr void {
+        return while node.children.len() == 0usize;
+        var keys = HashMap<u64, bool>.new();
+        for i in 0usize..node.children.len() {
+            if node.children[i].identity() is .keyed(key) do {
+                return error GuiErr.DuplicateKey(key) while keys.contains_key(key);
+                let _ = keys.insert(key, true);
+            }
+            Self.validate_keys(node.children[i])!;
+        }
+    }
+
     pub fn render_tree(*self, root_ui: UiNode, damage: ?Rect) -> !GuiErr FrameSubmission
     where
         outcomes
@@ -663,6 +681,7 @@ impl SilverApp {
                 and kill(.heap)
                 and system(),
     {
+        Self.validate_keys(root_ui.ref)!;
         let metrics = self.windows.window_metrics_of(self.window_id.*)! {
             e => return error GuiErr.WindowFailed(e),
         }
@@ -718,7 +737,11 @@ impl SilverApp {
         self.scene.set_direction(self.direction.*);
         self.scene.set_scale_factor(metrics.scale_factor);
         self.widths.clear();
-        for i in 0usize..self.mounted.len() { self.release_motion(i); }
+        self.focused.* = null;
+        for i in 0usize..self.mounted.len() {
+            if self.mounted[i].props.watch.* is bit? do { self.retired_watches.mark(bit); }
+            self.release_motion(i);
+        }
         self.mounted.clear();
         self.free_nodes.clear();
         self.bindings.clear();
@@ -949,6 +972,7 @@ impl SilverApp {
     }
 
     fn patch_node(*self, id: NodeId, patch: UiNode) -> !GuiErr void {
+        Self.validate_keys(patch.ref)!;
         let (layout, paint) = self.patch_ui_node(patch, id)!;
         if layout {
             self.pending_layout.* = true;
@@ -1117,11 +1141,39 @@ impl SilverApp {
         }
     }
 
+    -- A shared watch outlives individual leaves, but a replacement with the
+    -- same bit must not inherit the last owner's suspended stack.
+    fn retire_leaf(*self, idx: usize) {
+        let bit? = self.mounted[idx].props.watch.* else { return; }
+        for i in 0usize..self.mounted.len() {
+            return while i != idx and self.mounted[i].props.watch.*.contains(bit);
+        }
+        self.retired_watches.mark(bit);
+    }
+
+    pub fn focus_tag(*self, tag: ?u32) {
+        self.focused.* = null;
+        let target? = tag else { return; }
+        for i in 0usize..self.mounted.len() {
+            if self.mounted[i].props.tag.*.contains(target) {
+                self.focused.* = self.mounted[i].layout_id.*;
+                return;
+            }
+        }
+    }
+
+    pub fn focused_tag(*self) -> ?u32 {
+        let id? = self.focused.* else { return null; }
+        self.mounted[id.index()].props.tag.*
+    }
+
     fn unmount(*self, id: NodeId) {
+        if self.focused.*.contains(id) { self.focused.* = null; }
         self.release_motion(id.index());
         while self.scene.first_child(id) is child? do {
             self.unmount(child);
         }
+        self.retire_leaf(id.index());
         if not self.scene.detach_leaf(id) {
             builtin.control.runtime_abort();
         }
@@ -1134,24 +1186,86 @@ impl SilverApp {
         self.free_nodes.push(id);
     }
 
-    fn patch_ui_node(*self, node: UiNode, nid: NodeId) -> !GuiErr Tuple<bool, bool> {
+    -- Plan first, release removed scopes, then append in target order.
+    -- The layout scene detaches a moved child without losing its subtree.
+    fn reconcile_children(*self, parent: NodeId, incoming: Vec<UiNode>) -> !GuiErr void {
+        var keyed = HashMap<u64, NodeId>.new();
+        var positional = Vec<NodeId>.new();
+        var cursor = self.scene.first_child(parent);
+        while cursor is id? do {
+            self.mounted[id.index()].identity.* match {
+                .keyed(key) => { let _ = keyed.insert(key, id); },
+                _ => positional.push(id),
+            }
+            cursor = self.scene.next_sibling(id);
+        }
+        var plan = Vec<?NodeId>.with_capacity(incoming.len());
+        var keep = HashMap<usize, bool>.new();
+        var next = 0usize;
+        for i in 0usize..incoming.len() {
+            let child = incoming[i];
+            let candidate: ?NodeId = child.identity() match {
+                .keyed(key) => keyed.get(key),
+                _ => {
+                    let j = next;
+                    next += 1usize;
+                    if j < positional.len() { positional[j].* } else { null }
+                },
+            }
+            if candidate is id? do {
+                let old = self.mounted[id.index()];
+                if old.identity.* == child.identity() and old.kind.* == child.kind.* {
+                    let _ = keep.insert(id.index(), true);
+                    plan.push(id);
+                    continue;
+                }
+            }
+            plan.push(null);
+        }
+        cursor = self.scene.first_child(parent);
+        while cursor is id? do {
+            cursor = self.scene.next_sibling(id);
+            if not keep.contains_key(id.index()) { self.unmount(id); }
+        }
+        var children = incoming;
+        children.reverse();
+        for i in 0usize..plan.len() {
+            let child? = children.pop() else { builtin.control.runtime_abort(); }
+            let id = plan[i].* match {
+                old? => {
+                    let _ = self.patch_ui_node(child, old)!;
+                    old
+                },
+                null => self.flatten_ui_node(child)!,
+            }
+            self.scene.append_child(parent, id)! { e => return error GuiErr.LayoutFailed(e), }
+        }
+    }
+
+    fn patch_properties(*self, node: UiNode, nid: NodeId) -> !GuiErr Tuple<bool, bool, Vec<UiNode>> {
         let idx = nid.index();
         let kind_changed = self.mounted[idx].kind.* != node.kind;
         self.mounted[idx].kind.* = node.kind;
+        let identity = node.identity();
+        self.mounted[idx].identity.* = identity;
         var needs_layout = kind_changed;
         var needs_paint = kind_changed;
         let old_props = self.mounted[idx].props.*;
-        let animation: ?silver_draw.Motion = node.animation match {
-            config? => config.into_inner(),
+        let animation: ?silver_draw.Motion = node.decoration match {
+            config? => config.into_inner().animation,
             null => null,
         }
         if self.mounted[idx].animation.* != animation { needs_paint = true; }
         self.mounted[idx].animation.* = animation;
         if kind_changed or (animation matches null) or not opt_u32_eq(old_props.binding, node.props.binding)
-            or not opt_u32_eq(old_props.tag, node.props.tag) {
+            or (not (identity matches .keyed(_)) and not opt_u32_eq(old_props.tag, node.props.tag)) {
             self.release_motion(idx);
         }
         if not opt_u32_eq(old_props.motion_slot, node.props.motion_slot) { self.motion_dirty.* = true; }
+        if kind_changed or old_props.watch != node.props.watch {
+            self.retire_leaf(idx);
+            self.subscriptions_changed.* = true;
+        }
         if old_props.watch.unwrap_or(255u8) != node.props.watch.unwrap_or(255u8) or not opt_u32_eq(old_props.tag, node.props.tag) {
             self.subscriptions_changed.* = true;
             self.motion_dirty.* = true;
@@ -1230,8 +1344,32 @@ impl SilverApp {
         }
         self.mounted[idx].props.* = node.props;
 
+        (needs_layout, needs_paint, node.children)
+    }
+
+    fn patch_ui_node(*self, node: UiNode, nid: NodeId) -> !GuiErr Tuple<bool, bool> {
+        let (layout_changed, paint_changed, incoming) = self.patch_properties(node, nid)!;
+        var needs_layout = layout_changed;
+        var needs_paint = paint_changed;
         var cursor = self.scene.first_child(nid);
-        var children = node.children;
+        -- Unchanged order stays on the allocation-free positional fast path.
+        var scan = cursor;
+        var reorder = false;
+        for j in 0usize..incoming.len() {
+            let old? = scan else { break; }
+            let identity = incoming[j].identity();
+            if identity != self.mounted[old.index()].identity.*
+                or ((identity matches .keyed(_)) and incoming[j].kind.* != self.mounted[old.index()].kind.*) {
+                reorder = true;
+                break;
+            }
+            scan = self.scene.next_sibling(old);
+        }
+        if reorder {
+            self.reconcile_children(nid, incoming)!;
+            return (true, true);
+        }
+        var children = incoming;
         children.reverse();
         while cursor is existing? do {
             let child? = children.pop() else { break; }
@@ -1296,14 +1434,15 @@ impl SilverApp {
         if node.props.binding is name? do {
             let _ = self.bindings.insert(name.as(u64), nid);
         }
-        let animation: ?silver_draw.Motion = node.animation match {
-            config? => config.into_inner(),
+        let identity = node.identity();
+        let animation: ?silver_draw.Motion = node.decoration match {
+            config? => config.into_inner().animation,
             null => null,
         }
         if node.projection is token? do { let _ = self.bindings.insert(token, nid); }
-        let meta_node = MountedNodeMeta { projection: node.projection, animation: animation, group: null, layout_id: nid, kind: node.kind, props: node.props, text: node.text }
+        let meta_node = MountedNodeMeta { identity: identity, projection: node.projection, animation: animation, group: null, layout_id: nid, kind: node.kind, props: node.props, text: node.text }
         if nid.index() == self.mounted.len() {
-            self.mounted.push(MountedNodeMeta { projection: null, animation: null, group: null, layout_id: nid, kind: node.kind, props: UiProps.default(), text: String.new() });
+            self.mounted.push(MountedNodeMeta { identity: Identity.position, projection: null, animation: null, group: null, layout_id: nid, kind: node.kind, props: UiProps.default(), text: String.new() });
         }
         self.mounted[nid.index()].* = meta_node;
 

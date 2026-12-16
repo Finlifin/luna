@@ -8,7 +8,7 @@ use keys.{KEY_COUNT, KeyButton, KeySpec}
 use model.{Action, Calc, number}
 use silver_gui.{Animator, BindingSet, MountedState, MountableView}
 use silver_gui.style.linear_rgb;
-use silver_gui.{Appearance, Component, LogicalInsets, SilverApp, Theme, repeat, UiNode, Vec2, grid, hbox, label, theme_ctx, vbox, window_config}
+use silver_gui.{Appearance, Component, LogicalInsets, SilverApp, Theme, branch, each, repeat, spacer, UiNode, Vec2, grid, hbox, label, theme_ctx, vbox, window_config}
 use std.prelude.*;
 use styles.{KeyStyles, Palette}
 
@@ -122,7 +122,10 @@ impl Orbit {
     fn history(*self, index: usize) -> #[theme_ctx] UiNode {
         hbox {
             width: 440px, height: 38px, gap: 4.0f32,
-            repeat(self.calc.count.*, |i| self.history_item(i)#)#,
+            branch(self.calc.count.* > 0usize, || hbox {
+                width: 440px, height: 38px, gap: 4.0f32,
+                each(self.calc.count.*, |i| self.calc.history_version.* - i.as(u64), |i| self.history_item(i)#)#,
+            }, || spacer())#,
         }
     }
 

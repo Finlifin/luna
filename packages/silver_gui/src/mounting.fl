@@ -121,10 +121,12 @@ where M, S :- Copy + Eq, A :- Copy,
         if node.projection.* is i? do {
             let entry = self.entries[i.as(usize)];
             let id = entry.id.*;
+            let identity = node.identity();
             entry.projection match {
                 .view(build) => node.* = build.*(model, entry.index.*)#,
                 .width(target) => node.props.style.width.* = silver_layout.Dimension.px(target.*(model)),
             }
+            if identity != dsl.Identity.position { node.identify(identity); }
             node.projection.* = id;
         }
         for j in 0usize..node.children.len() { self.resolve(model, node.children[j])#; }
@@ -173,6 +175,8 @@ where M, S :- Copy + Eq, A :- Copy,
                 entry.projection match {
                     .view(build) => {
                         var node = build.*(model, entry.index.*)# { theme_ctx() => theme, }
+                        let identity = app.mounted[target_node.index()].identity.*;
+                        if identity != dsl.Identity.position { node.identify(identity); }
                         node.projection = id;
                         app.patch_node(target_node, node)!;
                     },

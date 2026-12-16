@@ -437,9 +437,21 @@ impl ExtendedVariadicCollector for UiProps {
     }
 }
 
+enum Identity {
+    position,
+    branch(bool),
+    keyed(u64),
+}
+derive Clone, Copy, Eq for Identity;
+
+struct Decoration {
+    identity: Identity,
+    animation: ?Motion,
+}
+
 pub struct UiNode {
     projection: ?u64,
-    animation: ?Box<Motion>,
+    decoration: ?Box<Decoration>,
     kind: UiNodeKind,
     props: UiProps,
     text: String,
@@ -447,10 +459,24 @@ pub struct UiNode {
 }
 
 impl UiNode {
+    fn identity(*self) -> Identity {
+        self.decoration match {
+            item? => item.as_ptr().identity.*,
+            null => Identity.position,
+        }
+    }
+
+    fn identify(*self, id: Identity) {
+        self.decoration match {
+            item? => item.as_ptr().identity.* = id,
+            null => self.decoration.* = Box<Decoration>.new(Decoration { identity: id, animation: null }),
+        }
+    }
+
     -- Keep the common, non-animated node small even in deep DSL expressions.
     pub fn motion(self, config: Motion) -> &self Self {
         var node = self;
-        node.animation = Box<Motion>.new(config);
+        node.decoration = Box<Decoration>.new(Decoration { identity: node.identity(), animation: config });
         node
     }
 
@@ -529,6 +555,28 @@ impl UiChildren {
     }
 }
 
+-- The unselected builder never runs. Branch identity is local to its position.
+pub fn branch(condition: bool, yes: %a fn() -> #[theme_ctx] UiNode, no: %b fn() -> #[theme_ctx] UiNode) -> #[theme_ctx] UiNode
+where a: Type.vars.Closure, b: Type.vars.Closure,
+{
+    var child = if condition { yes()# } else { no()# }
+    child.identify(Identity.branch(condition));
+    child
+}
+
+pub fn each(count: usize, key: %k fn(usize) -> u64, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren
+where k: Type.vars.Closure, c: Type.vars.Closure,
+{
+    var items = Vec<UiNode>.with_capacity(count);
+    for i in 0usize..count {
+        let id = key(i);
+        var child = build(i)#;
+        child.identify(Identity.keyed(id));
+        items.push(child);
+    }
+    UiChildren { items: items }
+}
+
 pub fn repeat(count: usize, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren where c: Type.vars.Closure {
     var items = Vec<UiNode>.with_capacity(count);
     for index in 0usize..count {
@@ -582,7 +630,7 @@ pub fn vbox(...children: UiChildren, ...props: UiProps) -> &children UiNode {
     s.mode = LayoutMode.flex;
     s.direction = FlexDirection.column;
     p.style = s;
-    UiNode { projection: null, animation: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
 pub fn hbox(...children: UiChildren, ...props: UiProps) -> &children UiNode {
@@ -591,7 +639,7 @@ pub fn hbox(...children: UiChildren, ...props: UiProps) -> &children UiNode {
     s.mode = LayoutMode.flex;
     s.direction = FlexDirection.row;
     p.style = s;
-    UiNode { projection: null, animation: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
 pub fn grid(...children: UiChildren, ...props: UiProps) -> &children UiNode {
@@ -602,7 +650,7 @@ pub fn grid(...children: UiChildren, ...props: UiProps) -> &children UiNode {
         s.grid_cols = 2u16;
     }
     p.style = s;
-    UiNode { projection: null, animation: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.container, props: p, text: String.new(), children: children.items }
 }
 
 pub fn panel(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &children UiNode {
@@ -621,7 +669,7 @@ pub fn panel(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &childr
     if p.squircle matches null {
         p.squircle = t.use_squircle;
     }
-    UiNode { projection: null, animation: null, kind: UiNodeKind.card, props: p, text: String.new(), children: children.items }
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.card, props: p, text: String.new(), children: children.items }
 }
 
 pub fn card(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &children UiNode {
@@ -647,7 +695,7 @@ pub fn card(...children: UiChildren, ...props: UiProps) -> #[theme_ctx] &childre
     if p.squircle matches null {
         p.squircle = t.use_squircle;
     }
-    UiNode { projection: null, animation: null, kind: UiNodeKind.card, props: p, text: String.new(), children: children.items }
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.card, props: p, text: String.new(), children: children.items }
 }
 
 pub fn label(content: str, ...props: UiProps) -> #[theme_ctx] UiNode {
@@ -656,7 +704,7 @@ pub fn label(content: str, ...props: UiProps) -> #[theme_ctx] UiNode {
     if p.text_color matches null {
         p.text_color = t.text_primary;
     }
-    UiNode { projection: null, animation: null, kind: UiNodeKind.label, props: p, text: owned_text(content), children: Vec<UiNode>.new() }
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.label, props: p, text: owned_text(content), children: Vec<UiNode>.new() }
 }
 
 pub fn button(title: str, ...props: UiProps) -> #[theme_ctx] UiNode {
@@ -682,7 +730,7 @@ pub fn button(title: str, ...props: UiProps) -> #[theme_ctx] UiNode {
         s.padding = LogicalInsets.symmetric(14.0f32, 8.0f32);
     }
     p.style = s;
-    UiNode { projection: null, animation: null, kind: UiNodeKind.button, props: p, text: owned_text(title), children: Vec<UiNode>.new() }
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.button, props: p, text: owned_text(title), children: Vec<UiNode>.new() }
 }
 
 pub fn progress(ratio: f32, ...props: UiProps) -> #[theme_ctx] UiNode {
@@ -697,7 +745,7 @@ pub fn progress(ratio: f32, ...props: UiProps) -> #[theme_ctx] UiNode {
         s.height = 10px;
     }
     p.style = s;
-    UiNode { projection: null, animation: null, kind: UiNodeKind.progress, props: p, text: String.new(), children: Vec<UiNode>.new() }
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.progress, props: p, text: String.new(), children: Vec<UiNode>.new() }
 }
 
 pub fn spacer() -> UiNode {
@@ -705,7 +753,7 @@ pub fn spacer() -> UiNode {
     var s = p.style;
     s.flex_grow = 1.0f32;
     p.style = s;
-    UiNode { projection: null, animation: null, kind: UiNodeKind.spacer, props: p, text: String.new(), children: Vec<UiNode>.new() }
+    UiNode { projection: null, decoration: null, kind: UiNodeKind.spacer, props: p, text: String.new(), children: Vec<UiNode>.new() }
 }
 
 pub fn show_if(cond: bool, node: UiNode) -> &node ?UiNode {
