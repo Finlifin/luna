@@ -25,7 +25,7 @@ fn exercise() -> !LlvmErr void {
     expect(module.verify() matches error LlvmErr.Malformed);
     let x = f.parameter(0u32)!;
     let y = f.parameter(1u32)!;
-    let scaled = b.mul(x, f.constant(3u64))!;
+    let scaled = b.mul(x, f.constant(3u64)!)!;
     let sum = b.add(scaled, y)!;
     b.ret(sum)!;
     expect(b.ret(sum) matches error LlvmErr.Terminated);
@@ -89,7 +89,15 @@ test reject_mismatched_owners {
         _ => fail(),
     }
     let builder = f.entry().builder();
-    expect(builder.ret(g.constant(1u64)) matches error LlvmErr.FunctionMismatch);
+    expect(
+        builder
+            .ret(
+                g.constant(1u64)! {
+                    _ => fail(),
+                },
+            )
+            matches error LlvmErr.FunctionMismatch,
+    );
 }
 
 -- Destroy the builder before the caller consumes its instructions.
@@ -156,7 +164,7 @@ fn direct_calls() -> !LlvmErr void {
     let wide_zero = m.function("wide_zero", ctx.integer(64u32)!, 0u32)!;
     let empty = Vec<Value>.new();
     let wider = b.call(wide_zero, empty.as_slice())!;
-    expect(b.add(wider, f.constant(1u64)) matches error LlvmErr.Width);
+    expect(b.add(wider, f.constant(1u64)!) matches error LlvmErr.Width);
     expect(b.ret(wider) matches error LlvmErr.Width);
     let result = b.call(g, args.as_slice())!;
     b.ret(result)!;
@@ -185,12 +193,13 @@ fn control_flow() -> !LlvmErr void {
     let join = f.block();
     let b = f.entry().builder();
     let x = f.parameter(0u32)!;
-    let zero = f.constant(0u64);
+    let zero = f.constant(0u64)!;
     let less = b.compare(.slt, x, zero)!;
     expect(b.compare(.eq, x, less) matches error LlvmErr.Width);
     expect(b.cond_branch(x, negative, positive) matches error LlvmErr.Width);
     expect(b.branch(g.entry()) matches error LlvmErr.FunctionMismatch);
-    g.entry().builder().ret(g.constant(0u64))!;
+    let other_zero = g.constant(0u64)!;
+    g.entry().builder().ret(other_zero)!;
     let condition = b.compare(.eq, less, f.boolean(true))!;
     b.cond_branch(condition, negative, positive)!;
     expect(b.branch(join) matches error LlvmErr.Terminated);
@@ -230,7 +239,8 @@ fn local_storage() -> !LlvmErr void {
     let b = f.entry().builder();
     let x = f.parameter(0u32)!;
     expect(b.store(slot, f.boolean(true)) matches error LlvmErr.Width);
-    expect(b.store(slot, g.constant(0u64)) matches error LlvmErr.FunctionMismatch);
+    let other_zero = g.constant(0u64)!;
+    expect(b.store(slot, other_zero) matches error LlvmErr.FunctionMismatch);
     b.store(slot, x)!;
     let next = f.block();
     b.branch(next)!;
@@ -240,7 +250,7 @@ fn local_storage() -> !LlvmErr void {
     finish.ret(finish.load(slot)!)!;
     let other_builder = g.entry().builder();
     expect(other_builder.load(slot) matches error LlvmErr.FunctionMismatch);
-    other_builder.ret(g.constant(0u64))!;
+    other_builder.ret(other_zero)!;
     m.verify()!;
 }
 
@@ -265,9 +275,9 @@ fn mixed_signature() -> !LlvmErr void {
     let f = m.function("caller", word, 0u32)!;
     let b = f.entry().builder();
     expect(f.constant_of(foreign[0usize].*, 0u64) matches error LlvmErr.ContextMismatch);
-    let wrong = [f.constant(9u64), f.boolean(true)];
+    let wrong = [f.constant(9u64)!, f.boolean(true)];
     expect(b.call(callee, wrong.as_slice()) matches error LlvmErr.Width);
-    let args = [f.constant_of(flag, 1u64)!, f.constant(9u64)];
+    let args = [f.constant_of(flag, 1u64)!, f.constant(9u64)!];
     let result = b.call(callee, args.as_slice())!;
     let wide = m.function("many", word, 33u32)!;
     let many = Array<Value, 33>.from_repeat(result);
@@ -277,6 +287,45 @@ fn mixed_signature() -> !LlvmErr void {
 
 test mixed_signature_and_large_arity {
     mixed_signature()! {
+        _ => fail(),
+    };
+}
+
+fn aggregates() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let m = ctx.module("aggregate")!;
+    let word = ctx.integer(64u32)!;
+    let fields = [ctx.pointer(), word];
+    let foreign = [other.pointer(), word];
+    expect(ctx.structure(foreign.as_slice()) matches error LlvmErr.ContextMismatch);
+    let pair = ctx.structure(fields.as_slice())!;
+    let f = m.function("make", pair, 0u32)!;
+    expect(f.constant(0u64) matches error LlvmErr.Width);
+    let data = f.global_bytes("a\0é");
+    let parts = [data, f.constant_of(word, 4u64)!];
+    let literal = f.constant_struct(parts.as_slice())!;
+    let b = f.entry().builder();
+    expect(b.add(literal, literal) matches error LlvmErr.Width);
+    expect(b.compare(.eq, data, data) matches error LlvmErr.Width);
+    expect(b.extract(literal, 2u32) matches error LlvmErr.Parameter);
+    b.ret(literal)!;
+    let inputs = [pair];
+    let g = m.declare("size", word, inputs.as_slice())!;
+    let arg = g.parameter(0u32)!;
+    let nonconstant = [arg];
+    expect(g.constant_struct(nonconstant.as_slice()) matches error LlvmErr.Parameter);
+    let builder = g.entry().builder();
+    builder.ret(builder.extract(arg, 1u32)!)!;
+    m.verify()!;
+    let ir = m.ir();
+    expect(ir.as_str()!.contains("private unnamed_addr constant [5 x i8]"));
+}
+
+test checked_aggregates {
+    aggregates()! {
         _ => fail(),
     };
 }

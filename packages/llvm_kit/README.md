@@ -1,6 +1,6 @@
 # llvm_kit
 
-An LLVM-C backend for integer functions with control flow. `Llvm.system_library()`
+An LLVM-C backend for typed functions with control flow. `Llvm.system_library()`
 uses the trusted Linux loader search path for `libLLVM.so`. This package was
 exercised on x86-64 Linux with LLVM 23.1.5. A caller can also open a trusted
 versioned library with `dynlib.Library.open` and pass it to `Llvm.load`.
@@ -15,7 +15,13 @@ Builders, printed messages, target machines and output buffers have their own
 disposers. Keep operations on the same context serialized. Do not alter raw
 handles or mutate the module through foreign calls while using safe wrappers.
 
-`Context.integer` supports widths 1–64. `Module.function` accepts
+`Context.integer` supports widths 1–64. `Context.pointer` and
+`Context.structure` create opaque pointers and unpacked literal structures.
+`Function.global_bytes` copies UTF-8 bytes including embedded zeros into a
+private constant and appends a terminator. `Function.constant_struct` groups
+constants. `Builder.extract` checks the structure and field index.
+`Function.constant` now returns `!LlvmErr Value` because the function result
+can be noninteger. `Module.function` accepts
 parameters with a common result and argument type. `Module.declare` accepts
 a slice of individual parameter types and a separate result type. `Function.entry` reopens
 the same block. `Builder` checks both operands against the current module and
@@ -27,8 +33,8 @@ closes the block for all builders.
 The API supports integer constants, addition, subtraction,
 multiplication, direct calls and return. `Builder.call` accepts a function
 from the same module and a slice of caller values matching the callee's
-arity and per-parameter integer widths. The result belongs to the caller and retains
-the callee's return width. Arithmetic and returns check widths separately.
+arity and per-parameter LLVM types. The result belongs to the caller and retains
+the callee's return type. Arithmetic and returns check types separately.
 `Module.function` defaults to the C calling convention. Pass `.convention = .fast`
 to select LLVM fastcc for the declaration and every direct call.
 Verification reports malformed IR through `LlvmErr`. `TargetMachine.host` registers x86, and `emit` verifies and clones

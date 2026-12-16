@@ -59,6 +59,22 @@ impl Context {
         LlvmType { context: self, raw: raw }
     }
 
+    pub fn pointer(*self) -> &self LlvmType {
+        let raw = unsafe { self.api.*.LLVMPointerTypeInContext.get()(self.raw.*, 0u32) }
+        LlvmType { context: self, raw: raw }
+    }
+
+    pub fn structure(*self, fields: Slice<LlvmType>) -> &self !LlvmErr LlvmType {
+        return error LlvmErr.Parameter while fields.len() > 4294967295usize;
+        let types = Vec<Handle>.with_capacity(fields.len());
+        for i in 0usize..fields.len() {
+            return error LlvmErr.ContextMismatch while fields[i].context.*.raw.* != self.raw.*;
+            types.push(fields[i].raw.*);
+        }
+        let raw = unsafe { self.api.*.LLVMStructTypeInContext.get()(self.raw.*, types.as_ptr(), fields.len().as(u32), 0i32) }
+        LlvmType { context: self, raw: raw }
+    }
+
     pub fn module(*self, name: str) -> &self !LlvmErr Module {
         return error LlvmErr.InvalidName while name.is_empty();
 
@@ -113,7 +129,7 @@ impl Module {
         unsafe { Message.take(self.context.*.api.*, self.context.*.api.*.LLVMPrintModuleToString.get()(self.raw.*)) }
     }
 
-    -- The integer signature uses the same type for each parameter and result.
+    -- The homogeneous signature uses the same type for each parameter and result.
     pub fn function(*self, name: str, ty: LlvmType, arity: u32, .convention: CallingConvention = .c) -> &(self, ty) !LlvmErr Function {
         let inputs = Vec<LlvmType>.with_capacity(arity.as(usize));
         for i in 0u32..arity {
@@ -151,6 +167,7 @@ impl Module {
             _ => return error LlvmErr.InvalidName,
         }
         let handle? = raw else { return error LlvmErr.Duplicate; }
+
         -- Set the convention before publishing a callable handle.
         unsafe { self.context.*.api.*.LLVMSetFunctionCallConv.get()(handle, convention.code()) }
         Function { module: self, raw: handle, arity: arity, ty: ty.raw, convention: convention }
@@ -194,6 +211,12 @@ impl AsCell for Value {
     spec fn as_cell(self) -> builtin.MemoryView = self.module;
 }
 
+-- LLVMTypeKind values from llvm-c/Core.h.
+fn require_integer(api: *Llvm, ty: Handle) -> !LlvmErr void {
+    let kind = unsafe { api.LLVMGetTypeKind.get()(ty) }
+    return error LlvmErr.Width while kind != 8i32;
+}
+
 impl Function {
     pub fn parameter(self, index: u32) -> &self !LlvmErr Value {
         return error LlvmErr.Parameter while index >= self.arity;
@@ -215,22 +238,51 @@ impl Function {
 
     pub fn constant_of(self, ty: LlvmType, bits: u64) -> &self !LlvmErr Value {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
+        require_integer(self.module.context.*.api.*, ty.raw)!;
         let raw = unsafe { self.module.context.*.api.*.LLVMConstInt.get()(ty.raw, bits, 0i32) }
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
-    pub fn constant(self, bits: u64) -> &self Value {
-        -- LLVM truncates the supplied bit pattern to the function integer width.
-        let raw = unsafe { self.module.context.*.api.*.LLVMConstInt.get()(self.ty, bits, 0i32) }
+    pub fn constant(self, bits: u64) -> &self !LlvmErr Value {
+        self.constant_of(LlvmType { context: self.module.context.*, raw: self.ty }, bits)!
+    }
+
+    -- LLVM copies exactly text.len() bytes and appends one trailing zero.
+    pub fn global_bytes(self, text: str) -> &self Value {
+        let ctx = self.module.context.*;
+        let api = ctx.api.*;
+        let raw = unsafe {
+            let data = api.LLVMConstStringInContext2.get()(ctx.raw.*, text.ptr(), text.len(), 0i32);
+            let global = api.LLVMAddGlobal.get()(self.module.raw.*, api.LLVMTypeOf.get()(data), "bytes\0".ptr());
+            api.LLVMSetInitializer.get()(global, data);
+            api.LLVMSetGlobalConstant.get()(global, 1i32);
+            api.LLVMSetLinkage.get()(global, 9i32); -- LLVMPrivateLinkage
+            api.LLVMSetUnnamedAddress.get()(global, 2i32); -- LLVMGlobalUnnamedAddr
+            global
+        }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+
+    pub fn constant_struct(self, fields: Slice<Value>) -> &self !LlvmErr Value {
+        return error LlvmErr.Parameter while fields.len() > 4294967295usize;
+        let ctx = self.module.context.*;
+        let api = ctx.api.*;
+        let values = Vec<Handle>.with_capacity(fields.len());
+        for i in 0usize..fields.len() {
+            let field = fields[i].*;
+            return error LlvmErr.FunctionMismatch while field.function != self.raw;
+            let constant = unsafe { api.LLVMIsConstant.get()(field.raw) }
+            return error LlvmErr.Parameter while constant == 0i32;
+            values.push(field.raw);
+        }
+        let raw = unsafe { api.LLVMConstStructInContext.get()(ctx.raw.*, values.as_ptr(), fields.len().as(u32), 0i32) }
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
     pub fn block(self) -> &self BasicBlock {
         -- A successor created before entry() must never become the entry block.
         let entry_block = self.entry();
-        let raw = unsafe {
-            self.module.context.*.api.*.LLVMAppendBasicBlockInContext.get()(self.module.context.*.raw.*, self.raw, "\0".ptr())
-        }
+        let raw = unsafe { self.module.context.*.api.*.LLVMAppendBasicBlockInContext.get()(self.module.context.*.raw.*, self.raw, "\0".ptr()) }
         BasicBlock { module: self.module, function: self.raw, result: self.ty, raw: raw }
     }
 
@@ -295,7 +347,7 @@ impl Builder {
         return error LlvmErr.Parameter while args.len() != callee.arity.as(usize);
 
         -- Function creation bounds the arity. Check every argument before
-        -- LLVM sees the call, including the integer width across functions.
+        -- LLVM sees the call, including type identity across functions.
         let api = caller.module.context.*.api.*;
         let params = Vec<Handle>.with_capacity(args.len());
         for i in 0usize..args.len() {
@@ -319,7 +371,7 @@ impl Builder {
         self.check(lhs)!;
         self.check(rhs)!;
 
-        -- Calls may produce another integer width within the same function.
+        -- Calls may produce another type within the same function.
         let api = lhs.module.context.*.api.*;
         let same = unsafe { api.LLVMTypeOf.get()(lhs.raw) == api.LLVMTypeOf.get()(rhs.raw) }
         return error LlvmErr.Width while not same;
@@ -327,6 +379,8 @@ impl Builder {
 
     fn binary(*self, op: Op, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
         self.check_pair(lhs, rhs)!;
+        let api = lhs.module.context.*.api.*;
+        require_integer(api, unsafe { api.LLVMTypeOf.get()(lhs.raw) })!;
         let raw = unsafe {
             op match {
                 .add => self.block.*.module.context.*.api.*.LLVMBuildAdd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
@@ -393,10 +447,22 @@ impl Builder {
 
     pub fn compare(*self, pred: IntPredicate, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
         self.check_pair(lhs, rhs)!;
-        let raw = unsafe {
-            lhs.module.context.*.api.*.LLVMBuildICmp.get()(self.raw.*, pred.code(), lhs.raw, rhs.raw, "\0".ptr())
-        }
+        let api = lhs.module.context.*.api.*;
+        require_integer(api, unsafe { api.LLVMTypeOf.get()(lhs.raw) })!;
+        let raw = unsafe { lhs.module.context.*.api.*.LLVMBuildICmp.get()(self.raw.*, pred.code(), lhs.raw, rhs.raw, "\0".ptr()) }
         Value { module: lhs.module, function: lhs.function, raw: raw }
+    }
+
+    pub fn extract(*self, value: Value, index: u32) -> &value !LlvmErr Value {
+        self.check(value)!;
+        let api = value.module.context.*.api.*;
+        let ty = unsafe { api.LLVMTypeOf.get()(value.raw) }
+        let kind = unsafe { api.LLVMGetTypeKind.get()(ty) }
+        return error LlvmErr.Parameter while kind != 10i32;
+        let count = unsafe { api.LLVMCountStructElementTypes.get()(ty) }
+        return error LlvmErr.Parameter while index >= count;
+        let raw = unsafe { api.LLVMBuildExtractValue.get()(self.raw.*, value.raw, index, "\0".ptr()) }
+        Value { module: value.module, function: value.function, raw: raw }
     }
 
     pub fn branch(*self, target: BasicBlock) -> !LlvmErr void {
@@ -409,6 +475,7 @@ impl Builder {
         self.check_block(yes)!;
         self.check_block(no)!;
         let api = condition.module.context.*.api.*;
+        require_integer(api, unsafe { api.LLVMTypeOf.get()(condition.raw) })!;
         let width = unsafe { api.LLVMGetIntTypeWidth.get()(api.LLVMTypeOf.get()(condition.raw)) }
         return error LlvmErr.Width while width != 1u32;
         let _ = unsafe { api.LLVMBuildCondBr.get()(self.raw.*, condition.raw, yes.raw, no.raw) }
@@ -431,7 +498,7 @@ impl Builder {
     }
 }
 
--- A local address is distinct from an integer SSA value. Its element type
+-- A local address is distinct from an SSA value. Its element type
 -- remains available for opaque-pointer LLVM loads and checked stores.
 pub struct StackSlot {
     module: *Module,
@@ -451,9 +518,7 @@ impl Function {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
         let builder = self.entry().builder();
         builder.check_open()!;
-        let raw = unsafe {
-            self.module.context.*.api.*.LLVMBuildAlloca.get()(builder.raw, ty.raw, "\0".ptr())
-        }
+        let raw = unsafe { self.module.context.*.api.*.LLVMBuildAlloca.get()(builder.raw, ty.raw, "\0".ptr()) }
         StackSlot { module: self.module, function: self.raw, ty: ty.raw, raw: raw }
     }
 }
@@ -466,9 +531,7 @@ impl Builder {
 
     pub fn load(*self, slot: StackSlot) -> &slot !LlvmErr Value {
         self.check_slot(slot)!;
-        let raw = unsafe {
-            slot.module.context.*.api.*.LLVMBuildLoad2.get()(self.raw.*, slot.ty, slot.raw, "\0".ptr())
-        }
+        let raw = unsafe { slot.module.context.*.api.*.LLVMBuildLoad2.get()(self.raw.*, slot.ty, slot.raw, "\0".ptr()) }
         Value { module: slot.module, function: slot.function, raw: raw }
     }
 
