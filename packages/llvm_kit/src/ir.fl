@@ -187,6 +187,37 @@ impl Module {
     }
 }
 
+pub struct Global {
+    module: *Module,
+    raw: Handle,
+}
+
+derive Clone, Copy for Global;
+
+impl AsCell for Global {
+    spec fn as_cell(self) -> builtin.MemoryView = self.module;
+}
+
+impl Module {
+    -- A source-level constant can have observable identity. Keep its
+    -- address significant even when the initializer is shared.
+    pub fn global_constant(*self, initializer: Value) -> &self !LlvmErr Global {
+        return error LlvmErr.FunctionMismatch while initializer.module != self;
+        let api = self.context.*.api.*;
+        let constant = unsafe { api.LLVMIsConstant.get()(initializer.raw) }
+        return error LlvmErr.Parameter while constant == 0i32;
+        let raw = unsafe {
+            let ty = api.LLVMTypeOf.get()(initializer.raw);
+            let global = api.LLVMAddGlobal.get()(self.raw.*, ty, "constant\0".ptr());
+            api.LLVMSetInitializer.get()(global, initializer.raw);
+            api.LLVMSetGlobalConstant.get()(global, 1i32);
+            api.LLVMSetLinkage.get()(global, 9i32); -- LLVMPrivateLinkage
+            global
+        }
+        Global { module: self, raw: raw }
+    }
+}
+
 pub struct Function {
     module: *Module,
     raw: Handle,
@@ -231,6 +262,11 @@ fn require_integer(api: *Llvm, ty: Handle) -> !LlvmErr void {
 }
 
 impl Function {
+    pub fn global_address(self, global: Global) -> &self !LlvmErr Value {
+        return error LlvmErr.FunctionMismatch while self.module != global.module;
+        Value { module: self.module, function: self.raw, raw: global.raw }
+    }
+
     pub fn function_address(self, target: Function) -> &self !LlvmErr Value {
         return error LlvmErr.FunctionMismatch while self.module != target.module;
         Value { module: self.module, function: self.raw, raw: target.raw }

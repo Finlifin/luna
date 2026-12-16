@@ -18,7 +18,10 @@ handles or mutate the module through foreign calls while using safe wrappers.
 `Context.integer` supports widths 1–64. `Context.pointer` and
 `Context.structure` create opaque pointers and unpacked literal structures.
 `Function.global_bytes` copies UTF-8 bytes including embedded zeros into a
-private constant and appends a terminator. `Function.constant_struct` groups
+private constant and appends a terminator. `Module.global_constant` gives a
+same-module constant initializer distinct, address-significant storage.
+Use `Function.global_address` in each function that refers to that global.
+`Function.constant_struct` groups
 constants. `Builder.aggregate` validates all runtime fields before emitting
 insertions in layout order. `Builder.extract` checks the structure and field index.
 `Function.constant` now returns `!LlvmErr Value` because the function result

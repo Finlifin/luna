@@ -351,6 +351,41 @@ test checked_aggregates {
     };
 }
 
+fn static_storage() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let module = ctx.module("storage")!;
+    let foreign = ctx.module("foreign")!;
+    let word = ctx.integer(32u32)!;
+    let f = module.function("first", word, 1u32)!;
+    let g = module.function("second", word, 0u32)!;
+    let other = foreign.function("other", word, 0u32)!;
+    let value = f.constant(42u64)!;
+    expect(foreign.global_constant(value) matches error LlvmErr.FunctionMismatch);
+    expect(module.global_constant(f.parameter(0u32)!) matches error LlvmErr.Parameter);
+    let global = module.global_constant(value)!;
+    expect(other.global_address(global) matches error LlvmErr.FunctionMismatch);
+    for function in [f, g] {
+        let b = function.entry().builder();
+        let address = function.global_address(global)!;
+
+        -- The initializer fixes the pointee type and the load is read-only.
+        let source = unsafe { b.indirect(address, word) }!;
+        b.ret(b.load(source)!)!;
+    }
+    module.verify()!;
+    let ir = module.ir();
+    expect(ir.as_str()!.contains("@constant = private constant i32 42"));
+    expect(ir.as_str()!.contains("load i32, ptr @constant"));
+}
+
+test shared_read_only_storage {
+    static_storage()! {
+        _ => fail(),
+    };
+}
+
 fn address_projection() -> !LlvmErr void {
     let lib = Llvm.system_library()!;
     let api = unsafe { Llvm.load(lib.ref) }!;
