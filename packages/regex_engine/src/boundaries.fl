@@ -6,19 +6,19 @@ test regex_bounded_repeat_preserves_endpoints {
     let re = Regex.compile("^a{0,2}b{1,2}?$")! {
         _ => std.process.abort(),
     }
-    assumes re.ref.is_match("b");
-    assumes re.ref.is_match("aabb");
-    assumes not re.ref.is_match("aaab");
-    assumes not re.ref.is_match("aabbb");
-    assumes not re.ref.is_match("");
+    std.panic.assert(re.ref.is_match("b"));
+    std.panic.assert(re.ref.is_match("aabb"));
+    std.panic.assert(not re.ref.is_match("aaab"));
+    std.panic.assert(not re.ref.is_match("aabbb"));
+    std.panic.assert(not re.ref.is_match(""));
 }
 
 test regex_empty_repetition_stops_emitting {
     let re = Regex.compile("(?:(?:(?:){1024}){1024}){1024}xyz")! {
         _ => std.process.abort(),
     }
-    assumes re.ref.is_match("xyz");
-    assumes not re.ref.is_match("xy");
+    std.panic.assert(re.ref.is_match("xyz"));
+    std.panic.assert(not re.ref.is_match("xy"));
 }
 
 test regex_rejects_excessive_nesting {
@@ -26,17 +26,17 @@ test regex_rejects_excessive_nesting {
     assumes groups matches error .CompiledTooBig;
     let repeats = Regex.compile("a*****************************************************************");
     assumes repeats matches error .CompiledTooBig;
-    assumes Regex.compile("a{1025}") matches error .QuantifierTooLarge;
+    std.panic.assert(Regex.compile("a{1025}") matches error .QuantifierTooLarge);
 }
 
 test regex_escaped_literals_and_range_endpoints {
     let re = Regex.compile("^[]a-]+[\\d\\s]\\t$")! {
         _ => std.process.abort(),
     }
-    assumes re.ref.is_match("]a-3\t");
-    assumes not re.ref.is_match("aX\t");
-    assumes Regex.compile("[a-\\d]") matches error .InvalidCharRange;
-    assumes Regex.compile("[a-") matches error .UnclosedCharClass;
+    std.panic.assert(re.ref.is_match("]a-3\t"));
+    std.panic.assert(not re.ref.is_match("aX\t"));
+    std.panic.assert(Regex.compile("[a-\\d]") matches error .InvalidCharRange);
+    std.panic.assert(Regex.compile("[a-") matches error .UnclosedCharClass);
 }
 
 test regex_restart_after_partial_and_empty_paths {

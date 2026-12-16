@@ -60,7 +60,9 @@ where
         self.slots.len() / 2
     }
 
-    pub fn span(*self, index: usize) -> ?MatchSpan {
+    pub fn span(*self, index: usize) -> ?MatchSpan
+    where outcomes builtin.read(self) and system()
+    {
         let s_idx = index * 2;
         let e_idx = s_idx + 1;
         if e_idx >= self.slots.len() {
@@ -80,7 +82,9 @@ where
         MatchSpan.new(s'bitvec.as(usize), e'bitvec.as(usize))
     }
 
-    pub fn get_str(*self, index: usize, text: str) -> &text ?str {
+    pub fn get_str(*self, index: usize, text: str) -> &text ?str
+    where outcomes builtin.read(self, text) and system()
+    {
         self.span(index) match {
             sp? => text.slice(sp.start().as(u64), sp.end().as(u64)),
             null => null,
@@ -160,6 +164,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(text, caps, replacement, .heap)
+        and builtin.write(.heap) and kill(out.buffer()) and kill(.heap) and system(),
 {
     if not expand_captures {
         out.push_str(replacement)!;
@@ -395,7 +401,11 @@ where
         deliver_alloc<alloc>(self.find_all_raw(text))
     }
 
-    fn replace_all_raw(*self, text: str, replacement: str, expand_captures: bool) -> !AllocErr String<.A = A, .allocator = alloc> {
+    fn replace_all_raw(*self, text: str, replacement: str, expand_captures: bool) -> !AllocErr String<.A = A, .allocator = alloc>
+    where
+        outcomes modify(A.as(Allocator).alloc_state_view(alloc)) and builtin.read(self, text, replacement, .heap)
+            and builtin.write(.heap) and kill(.heap) and system(),
+    {
         var out = String<.A = A, .allocator = alloc>.new();
         let text_len = text.len();
         var search_pos: usize = 0;
