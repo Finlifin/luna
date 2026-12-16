@@ -101,7 +101,20 @@ EVENTS = "enum Event { off, a.{ on, inner.{ data(i32), done }, }, ab.{ on }, } "
 
 PLUS = "fn plus(n: i32) -> i32 = n + 2; "
 
+CELL = "struct Cell where T { value: T } "
+CELL_GET = CELL + "impl Cell<T> where T { fn get(self) -> T = self.value; } "
+
 CASES = {
+    "impl_get": (CELL_GET + "fn main() -> i32 { let c = Cell<i32> { value: 42 } c.get() }", 42),
+    "impl_static": (CELL + "impl Cell<T> where T { fn new(x: T) -> Self = Cell<T> { value: x }; } fn main() -> i32 = Cell<i32>.new(42).value;", 42),
+    "impl_repeated": (CELL_GET + "fn main() -> i32 { let b = Cell<bool> { value: true } let c = Cell<i32> { value: 42 } if b.get() { c.get() } else { 0 } }", 42),
+    "impl_pair": ("struct Pair where A, B { a: A, b: B } impl Pair<X, Y> where X, Y { fn last(self) -> Y = self.b; } fn main() -> i32 { let p = Pair<bool, i32> { a: true, b: 42 } p.last() }", 42),
+    "impl_value": ("struct Tag where N: i32 {} impl Tag<K> where K: i32 { fn get(self) -> i32 = K; } fn main() -> i32 { let c = Tag<42> {} c.get() }", 42),
+    "impl_forward": (CELL_GET + "fn read(x: Cell<U>) -> U where U = x.get(); fn main() -> i32 = read(Cell<i32> { value: 42 });", 42),
+    "impl_bound": ("trait Read { fn get(self) -> i32; } struct N { v: i32 } impl Read for N { fn get(self) -> i32 = self.v; } " + CELL + "impl Cell<T> where T :- Read { fn read(self) -> i32 = self.value.get(); } fn main() -> i32 { let c = Cell<N> { value: N { v: 42 } } c.read() }", 42),
+    "impl_missing": ("trait Read { fn get(self) -> i32; } " + CELL + "impl Cell<T> where T :- Read { fn read(self) -> i32 = self.value.get(); } fn main() -> i32 { let c = Cell<i32> { value: 42 } c.read() }", None),
+    "impl_bad_result": (CELL + "impl Cell<T> where T { fn read(self) -> bool = self.value; } fn main() -> i32 = 42;", None),
+    "impl_bad_arg": (CELL + "impl Cell<T> where T { fn replace(self, x: T) -> T = x; } fn main() -> i32 { let c = Cell<i32> { value: 42 } c.replace(false) }", None),
     "callback": (PLUS + "fn apply(f: fn(i32) -> i32, n: i32) -> i32 = f(n); fn main() -> i32 = apply(plus, 40);", 42),
     "callback_local": (PLUS + "fn main() -> i32 { let f = plus; f(40) }", 42),
     "callback_result": (PLUS + "fn get() -> fn(i32) -> i32 = plus; fn main() -> i32 = get()(40);", 42),

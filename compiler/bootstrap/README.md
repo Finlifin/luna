@@ -132,16 +132,21 @@ FL3 terms and layout. Supported operations include contextual injection,
 null, payload and null match arms, let-else binding and propagation to
 optional function results. Pointer niches and full patterns are still open.
 
-Inherent implementations on concrete nominal types support Self,
+Inherent implementations on nominal types support Self,
 associated functions, value and pointer receivers and method calls.
-Method symbols encode the declaring implementation. Runtime pointers
+Generic implementations match the receiver or explicit nominal type
+against the declared pattern. Type and value parameters substitute into
+the subject, method signatures and bodies. FL3 records the open
+implementation header separately from the concrete arguments.
+Runtime pointers
 support address formation, field addresses and explicit Copy reads.
 Direct loans prevent conflicting moves and overwrites through argument
 evaluation and local binding scopes. Pointer results propagate parameter dependencies
 through calls and recursive groups. A single named return view can name
 a parameter or self. Returning a local address is rejected. Storage and
 aggregate dependencies are conservative. Full view expressions, pointer
-writes and generic impls remain open.
+writes, generic trait implementations and methods with a second set
+of generic parameters inside a generic implementation remain open.
 
 Runtime traits support required methods on concrete nominal subjects.
 The compiler checks ownership, overlap, receiver, parameters, result and

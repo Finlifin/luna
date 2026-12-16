@@ -715,6 +715,7 @@ impl Interface {
 }
 
 struct Method {
+    clause: ?usize,
     interface: ?usize,
     owner: usize,
     access: Access,
@@ -1670,8 +1671,22 @@ impl Namespace {
         }
     }
 
+    fn match_subject(*self, pattern: usize, actual: usize, clause: ?usize) -> ?Vec<?Argument> {
+        let bindings = Vec<?Argument>.new();
+        let header? = clause else {
+            return bindings while pattern == actual;
+            return null;
+        }
+        for j in 0usize..self.generic_count(header) {
+            bindings.push(null);
+        }
+        return null while not self.unify(.nominal(pattern), .nominal(actual), bindings.as_slice());
+        bindings
+    }
+
     fn register_method(
         *self,
+        clause: ?usize,
         interface: ?usize,
         files: Slice<Source>,
         owner: usize,
@@ -1684,7 +1699,8 @@ impl Namespace {
     ) {
         for i in 0usize..self.methods.len() {
             let m = self.methods[i];
-            if m.subject.* == subject and m.interface.* == interface and m.name.as_str() == name {
+            continue while m.interface.* != interface or m.name.as_str() != name;
+            if self.match_subject(m.subject.*, subject, m.clause.*).is_some() or self.match_subject(subject, m.subject.*, clause).is_some() {
                 files[owner].input().reject(pos, "duplicate method");
             }
         }
@@ -1692,6 +1708,7 @@ impl Namespace {
             .methods
             .push(
                 Method {
+                    clause: clause,
                     interface: interface,
                     owner: owner,
                     subject: subject,
@@ -1708,7 +1725,8 @@ impl Namespace {
         var ambiguous = false;
         for i in 0usize..self.methods.len() {
             let m = self.methods[i];
-            continue while m.subject.* != subject or m.name.as_str() != name;
+            continue while m.name.as_str() != name;
+            continue while self.match_subject(m.subject.*, subject, m.clause.*).is_none();
             continue while view.is_some() and m.interface.* != view;
             m.interface.* match {
                 id? => {

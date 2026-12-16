@@ -444,6 +444,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         let subject = String.new();
         let specialization = Vec<fl3.Digest>.new();
         var arguments = String.from_str("G0_");
+        let base = program.decls.len() - program.requests.len();
         d.subject match {
             id? => {
                 d.strategy match {
@@ -456,14 +457,21 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                         arguments = fl3.arguments(program.scope, files, packages, id);
                     },
                     null => {
-                        method = fl3.implementation(program.scope, files, packages, id, d.interface);
+                        let source = if instance.function.* >= base {
+                            program.requests[instance.function.* - base].source.*
+                        } else {
+                            instance.function.*
+                        }
+                        let original = program.decls[source].*;
+                        let pattern = original.subject.unwrap();
+                        let header: ?usize = if program.scope.open_definition(pattern) { original.clause } else { null }
+                        method = fl3.implementation(program.scope, files, packages, pattern, d.interface, header);
                         subject.push_str(program.scope.declaration(id).name.as_str());
                     },
                 }
             },
             null => {},
         }
-        let base = program.decls.len() - program.requests.len();
         if instance.function.* >= base {
             let clauses = program.requests[instance.function.* - base].inputs;
             arguments = std.fmt.format("G{}_", clauses.len() + instance.operands.len() - types.len());

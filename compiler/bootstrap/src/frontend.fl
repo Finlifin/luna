@@ -214,6 +214,7 @@ struct Signature {
 }
 
 struct Implementation {
+    clause: ?usize,
     owner: usize,
     pos: usize,
     subject: TypeUse,
@@ -226,13 +227,26 @@ fn bind_implementations(scope: *Namespace, files: Slice<Source>, pending: Slice<
         let item = pending[i];
         let owner = item.owner.*;
         let s = files[owner].input();
-        let subject = item.subject.resolve(scope, files, owner) match {
+        let variables = scope.variables(item.clause.*);
+        let subject = item.subject.resolve_in(scope, files, owner, item.clause.*, variables.as_slice(), null) match {
             .nominal(index) => index,
             _ => s.reject(item.pos.*, "expected nominal implementation subject"),
         }
         let interface: ?usize = item.contract match {
             head? => head.interface(scope, files, owner),
             null => null,
+        }
+        if item.clause.*.is_some() {
+            if interface.is_some() {
+                s.reject(item.pos.*, "generic trait implementations are unsupported");
+            }
+            let bindings = scope.match_subject(subject, subject, item.clause.*);
+            let inferred? = bindings else { s.reject(item.pos.*, "invalid implementation subject"); }
+            for j in 0usize..inferred.len() {
+                if inferred[j].*.is_none() {
+                    s.reject(item.pos.*, "unconstrained implementation parameter");
+                }
+            }
         }
         register(scope, files, instances.ref, owner, item.pos.*, subject, interface, null);
     }
@@ -365,11 +379,20 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 implementation = implementations.len();
                 let pos = p;
                 let head = TypeUse.parse(s, p.ref);
-                if take(s, p.ref, "for") {
-                    let ty = TypeUse.parse(s, p.ref);
-                    implementations.push(Implementation { pos: pos, owner: owner, subject: ty, contract: head });
-                } else {
-                    implementations.push(Implementation { pos: pos, owner: owner, subject: head, contract: null });
+                let trait_impl = take(s, p.ref, "for");
+                var target: ?TypeUse = null;
+                if trait_impl {
+                    target = TypeUse.parse(s, p.ref);
+                }
+                var clause: ?usize = null;
+                if take(s, p.ref, "where") {
+                    let (id, end) = scope.clauses(s, p, owner);
+                    clause = id;
+                    p = end;
+                }
+                target match {
+                    ty? => implementations.push(Implementation { clause: clause, pos: pos, owner: owner, subject: ty, contract: head }),
+                    null => implementations.push(Implementation { clause: clause, pos: pos, owner: owner, subject: head, contract: null }),
                 }
                 expect(s, p.ref, "{");
                 continue;
@@ -551,8 +574,14 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             if explicit and not take(s, p.ref, "void") {
                 result = TypeUse.parse(s, p.ref);
             }
-            var clause: ?usize = null;
+            var clause: ?usize = implementation match {
+                index? => implementations[index].clause.*,
+                null => null,
+            }
             if not is_test and take(s, p.ref, "where") {
+                if clause.is_some() {
+                    s.reject(p, "nested generic method clauses are unsupported");
+                }
                 if contract.is_some() or strategy.is_some() {
                     s.reject(p, "generic trait method clauses are unsupported");
                 }
@@ -665,7 +694,8 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 let id = instances[index].subject.*;
                 interface = instances[index].interface.*;
                 strategy = instances[index].strategy.*;
-                scope.register_method(interface, files, sig.owner.*, id, name, sig.access.*, sig.receiver.*, i, sig.start.*);
+                let header: ?usize = if index < implementations.len() { implementations[index].clause.* } else { null }
+                scope.register_method(header, interface, files, sig.owner.*, id, name, sig.access.*, sig.receiver.*, i, sig.start.*);
                 subject = id;
             },
             null => {},
@@ -754,6 +784,15 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             var concrete = original;
             concrete.first = params.len();
             let s = files[original.owner].input();
+            original.subject match {
+                id? => {
+                    let .nominal(index)? = scope.substitute(files, .nominal(id), bindings.as_slice()) else {
+                        s.reject(original.start, "unresolved implementation subject");
+                    }
+                    concrete.subject = index;
+                },
+                null => {},
+            }
             for j in 0usize..original.count {
                 let t = params[original.first + j].*;
                 let ty? = scope.substitute(files, t, bindings.as_slice()) else { s.reject(original.start, "unresolved parameter"); }
@@ -1398,6 +1437,12 @@ impl Resolver {
         self.body.emit(.requirement(interface, member, start, count, view, result))
     }
 
+    fn method_inputs(*self, s: Input, d: Declaration, subject: usize) -> Vec<?Argument> {
+        let id? = d.subject else { s.reject(self.p.*, "missing implementation subject"); }
+        let bindings? = self.scope.*.match_subject(id, subject, d.clause) else { s.reject(self.p.*, "implementation mismatch"); }
+        bindings
+    }
+
     fn function_value(*self, s: Input, decls: Slice<Declaration>, target: usize) -> usize {
         let d = decls[target].*;
         if d.clause.is_some() or d.view.is_some() {
@@ -1778,8 +1823,16 @@ impl Resolver {
                                             .nominal(index) => index,
                                             _ => s.reject(start, "expected nominal type"),
                                         }
-                                        expect(s, self.p, "{");
-                                        self.construct(s, decls, id, depth + 1usize)
+                                        if take(s, self.p, ".") {
+                                            let name = identifier(s, self.p);
+                                            expect(s, self.p, "(");
+                                            let target = self.scope.*.method(self.files.*, self.owner.*, id, name, start, false);
+                                            let bindings = self.method_inputs(s, decls[target].*, id);
+                                            self.invoke(s, decls, target, null, depth, bindings)
+                                        } else {
+                                            expect(s, self.p, "{");
+                                            self.construct(s, decls, id, depth + 1usize)
+                                        }
                                     },
                                 }
                             } else if take(s, self.p, "{") {
@@ -1864,14 +1917,16 @@ impl Resolver {
                     }
                     let target = self.scope.*.method(self.files.*, self.owner.*, id, name, self.p.*, true, .view = view);
                     self.p.* = look;
-                    let formal = self.params[decls[target].first.*].*;
+                    let bindings = self.method_inputs(s, decls[target].*, id);
+                    let ty = self.params[decls[target].first.*].*;
+                    let formal? = self.scope.*.substitute(self.files.*, ty, bindings.as_slice()) else { s.reject(look, "unresolved receiver"); }
                     if actual != formal and actual == subject {
                         lhs = self.reference(s, lhs);
                     }
                     if self.body.types[lhs].* != formal {
                         s.reject(self.p.*, "receiver type mismatch");
                     }
-                    lhs = self.invoke(s, decls, target, lhs, depth, Vec<?Argument>.new());
+                    lhs = self.invoke(s, decls, target, lhs, depth, bindings);
                 } else if view.is_some() {
                     s.reject(look, "expected trait method call");
                 } else {
