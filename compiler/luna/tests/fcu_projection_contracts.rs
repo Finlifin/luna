@@ -130,6 +130,16 @@ impl Leaf {
     pub spec fn value_view(*self) -> MemoryView { self.n'refcell }
 }
 "#;
+    let value_view = named_view
+        .replace("value_view(*self)", "value_view(self)")
+        .replace("self.n'refcell", "self.n'cell");
+    check("value_view", &value_view, 0, &[]);
+    check(
+        "value_view_sibling",
+        &value_view.replace("self.n.*", "self.m.*"),
+        1,
+        &["[E7301]", "read(self.m)"],
+    );
     check("named_view", named_view, 0, &[]);
     check(
         "named_view_sibling",

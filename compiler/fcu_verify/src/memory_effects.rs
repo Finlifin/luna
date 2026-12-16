@@ -11125,10 +11125,27 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         memo: &mut FxHashMap<DeclId, Option<(usize, Projection)>>,
     ) -> Option<(usize, Projection)> {
         let mut fields = SmallVec::<[u32; 4]>::new();
+        let mut cell = false;
         while e.is_some() {
             match body.expr_view(e) {
                 ExprView::Block { statements, result } if statements.is_empty() => e = result,
                 ExprView::Return(value) => e = value,
+                // A value field is structural only for a view of its own
+                // storage. Reading a pointer field and following its target
+                // must not grant access to that target via the field slot.
+                ExprView::MemSpecUnary {
+                    op: MemSpecUnaryOp::CellView,
+                    operand,
+                } => {
+                    cell = true;
+                    e = operand;
+                }
+                ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. }
+                    if cell =>
+                {
+                    fields.push(index);
+                    e = value;
+                }
                 ExprView::MemRefCellView { target, range } if range.is_none() => e = target,
                 ExprView::PtrField { pointer, index, .. }
                 | ExprView::PtrAnonField { pointer, index, .. } => {
