@@ -26176,8 +26176,8 @@ fn try_elaborate_comptime_clause_call(
         return Ok(None);
     }
 
-    // Only engage this dynamic source-order path when there are non-Type clause parameters
-    // (value/variadic clause inputs) OR side-effectful/named clause arguments.
+    // A Type-valued local can still depend on the current VM frame. Reading
+    // it as a static type term would leak a rigid parameter into the result.
     let has_value_clause = type_param_decls.iter().any(|pd| pd.domain != TermId::TYPE);
     let has_dynamic_clause_arg = explicit_clause_hir.iter().any(|a| {
         let ae = match a {
@@ -26188,7 +26188,9 @@ fn try_elaborate_comptime_clause_call(
             | OwnedArg::Implicit(e)
             | OwnedArg::PostLambda(e) => *e,
         };
-        matches!(a, OwnedArg::Named(..)) || expr_has_comptime_side_effects(file, ae, 0)
+        matches!(a, OwnedArg::Named(..))
+            || lookup_local_from_expr(elab, file, ae).is_some()
+            || expr_has_comptime_side_effects(file, ae, 0)
     });
     if !has_value_clause && !has_dynamic_clause_arg {
         return Ok(None);

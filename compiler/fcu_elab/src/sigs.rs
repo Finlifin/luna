@@ -2918,6 +2918,7 @@ pub fn eval_type_expr(
                 } else {
                     *head
                 };
+            let clause_count = raw_args.len();
             for a in args {
                 match a {
                     OwnedArg::Property(_, e) => {
@@ -2971,6 +2972,20 @@ pub fn eval_type_expr(
                 }
             }
             if let Some(decl) = resolve_expr_to_decl(pt, file, effective_head) {
+                if matches!(expr.kind, OwnedExprKind::Application(..)) {
+                    let (clauses, ordinary) = raw_args.split_at(clause_count);
+                    if let Some(value) = eval_applied_comptime_fn(
+                        exec,
+                        pt,
+                        decl,
+                        clauses,
+                        ordinary,
+                        file.file_id,
+                        expr.span,
+                    )? {
+                        return Ok(value);
+                    }
+                }
                 return resolve_decl_as_type_with_raw_args(
                     exec,
                     pt,
@@ -4460,8 +4475,12 @@ fn bind_type_inputs(
 ) -> ElabResult<SmallVec<[TermId; 8]>> {
     let pool = &pt.fcu.pool;
     let tid = pt.tid;
-    let allow_trailing = kind != DeclKind::TypeAlias;
-    let kind = if allow_trailing { "nominal" } else { "alias" };
+    let kind = match kind {
+        DeclKind::TypeAlias => "alias",
+        DeclKind::Function => "comptime function",
+        _ => "nominal",
+    };
+    let allow_trailing = kind == "nominal";
     // Bind in source order. A named input reserves its formal
     // slot before the next positional input is considered.
     let mut slots: SmallVec<[Option<TermId>; 8]> = smallvec::smallvec![None; tparams.len()];
@@ -4525,6 +4544,112 @@ fn bind_type_inputs(
         }
     }
     Ok(full_args)
+}
+
+// Type expressions retain two argument lists. A free comptime body with
+// ordinary parameters receives its clause inputs by specialization, while
+// a clause-only body exposes those inputs as VM parameters.
+fn eval_applied_comptime_fn(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    clauses: &[RawTypeArg],
+    ordinary: &[RawTypeArg],
+    file: fcu::FileId,
+    span: SourceSpan,
+) -> ElabResult<Option<TermId>> {
+    let Some(meta) = pt.fcu.decls.meta(decl).copied() else {
+        return Ok(None);
+    };
+    if meta.kind != DeclKind::Function
+        || !meta.flags.contains(DeclFlags::IS_COMPTIME)
+        || meta.parent.get().is_some()
+    {
+        return Ok(None);
+    }
+    let Some((_, item)) = exec.load_decl_hir(pt.fcu, decl) else {
+        return Ok(None);
+    };
+    let OwnedItemKind::Fn(sig, _) = &item.kind else {
+        return Ok(None);
+    };
+    if sig.clause_params.is_empty()
+        || sig
+            .clause_params
+            .iter()
+            .any(|p| matches!(p.kind, crate::hir_repr::OwnedClauseParamKind::Variadic(_)))
+    {
+        return Ok(None);
+    }
+    let data = *pt.ensure_decl_sig(decl, exec)?;
+    let pool = &pt.fcu.pool;
+    let params = fcu_tyres::decode_param_decls(pool, data.type_params);
+    let bound = bind_type_inputs(
+        pt,
+        &params,
+        clauses,
+        file,
+        span,
+        pool.sym_str(meta.name),
+        meta.kind,
+    )?;
+    for (i, param) in params.iter().enumerate() {
+        let domain = semantic_pool::subst_term(pool, pt.tid, param.domain, 0, &bound[..i]);
+        validate_term_matches_domain(pt, file, span, pt.active_unit, bound[i], domain)?;
+    }
+    let domains = pool.term_slice(data.param_domains);
+    let formals: SmallVec<[ParamDecl; 8]> = sig
+        .params
+        .iter()
+        .zip(domains)
+        .map(|(p, domain)| ParamDecl {
+            name: fcu::OptSymId::some(pool.intern_sym(pt.tid, &p.name)),
+            domain,
+            ..ParamDecl::ty()
+        })
+        .collect();
+    let inputs = bind_type_inputs(
+        pt,
+        &formals,
+        ordinary,
+        file,
+        span,
+        pool.sym_str(meta.name),
+        meta.kind,
+    )?;
+    for (i, p) in formals.iter().enumerate() {
+        let domain = semantic_pool::subst_term(pool, pt.tid, p.domain, 1, &bound);
+        let domain = semantic_pool::subst_term(pool, pt.tid, domain, 0, &inputs[..i]);
+        validate_term_matches_domain(pt, file, span, pt.active_unit, inputs[i], domain)?;
+    }
+    if bound
+        .iter()
+        .chain(&inputs)
+        .any(|&arg| term_contains_any_marker(pool, arg, 0) || term_contains_symbolic(pool, arg, 0))
+    {
+        return Ok(None);
+    }
+    if !data.capabilities.is_empty() {
+        let mut all = bound.clone();
+        all.extend_from_slice(&inputs);
+        check_nominal_formation(exec, pt, data.capabilities, &all)
+            .map_err(|msg| sig_error(pt.fcu, pt.active_unit, file, span, msg))?;
+    }
+    let args = if inputs.is_empty() { &bound } else { &inputs };
+    let vm_args: SmallVec<[_; 8]> = args.iter().copied().map(comptime_vm::VmVal::term).collect();
+    if inputs.is_empty() {
+        return exec.eval_comptime_call(pt, decl, &vm_args).map(Some);
+    }
+    let Some(body) = exec.elaborate_specialized_fn_body(pt, decl, &bound, false)? else {
+        return Err(sig_error(
+            pt.fcu,
+            pt.active_unit,
+            file,
+            span,
+            "missing specialized comptime body",
+        ));
+    };
+    exec.eval_comptime_body(pt, decl, &body, &vm_args).map(Some)
 }
 
 #[allow(clippy::too_many_arguments)]

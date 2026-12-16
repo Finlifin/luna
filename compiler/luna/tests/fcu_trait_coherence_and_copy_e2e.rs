@@ -905,3 +905,36 @@ fn main() -> i32 { apply(add, 41) }
         );
     }
 }
+
+#[test]
+fn staged_clause_groups_bind_before_signature_evaluation() {
+    let src = r#"
+pure comptime fn Choose(t: Type) -> Type where V: Type { V }
+pure comptime fn Default() -> Type where .V: Type = i32 { V }
+fn read(x: Choose<i32>(bool)) -> Default() { x }
+fn main() -> i32 { read(42) }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("staged_groups", src, OptimizationLevel::O0),
+        42
+    );
+    for bad in [
+        "Choose<i32>()",
+        "Choose<i32>(1)",
+        "Choose<.Missing = i32>(bool)",
+    ] {
+        let report = check_source("bad_group", &src.replace("Choose<i32>(bool)", bad));
+        assert!(report.error_count > 0, "{bad}");
+    }
+    let report = check_source(
+        "bad_bound",
+        r#"
+trait Flag {}
+struct A {}
+pure comptime fn Choose() -> Type where V :- Flag { i32 }
+fn read(x: Choose<A>()) -> i32 { x }
+fn main() -> i32 { read(42) }
+"#,
+    );
+    assert!(report.error_count > 0);
+}
