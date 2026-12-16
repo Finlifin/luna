@@ -2,6 +2,7 @@ use scheduler.VirtualWindow;
 use std.prelude.*;
 
 pub struct GridCell {
+    generation: u64,
     pub slot: usize,
     pub row: usize,
     pub column: usize,
@@ -12,6 +13,7 @@ derive Clone, Copy, Eq for GridCell;
 -- Slots are local to the visible rectangle. A scroll invalidates their
 -- contents, not their identity. No storage scales with the backing table.
 pub struct VirtualGrid {
+    generation: u64,
     rows: usize,
     columns: usize,
     top: usize,
@@ -28,7 +30,7 @@ impl VirtualGrid {
         var links = Vec<usize>.with_capacity(count);
         for _ in 0usize..count { links.push(usize.MAX); }
         VirtualGrid {
-            rows: rows, columns: columns, top: 0usize, left: 0usize,
+            generation: 0u64, rows: rows, columns: columns, top: 0usize, left: 0usize,
             links: links, head: count, cursor: count,
         }
     }
@@ -41,10 +43,13 @@ impl VirtualGrid {
     pub fn cell(*self, slot: usize) -> ?GridCell {
         return null while slot >= self.links.len();
         GridCell {
-            slot: slot, row: self.top.* + slot / self.columns.*,
+            generation: self.generation.*, slot: slot, row: self.top.* + slot / self.columns.*,
             column: self.left.* + slot % self.columns.*,
         }
     }
+
+    -- Rebinding away and back must still reject late results for the old slot.
+    pub fn current(*self, address: GridCell) -> bool = self.cell(address.slot).contains(address);
 
     pub fn slot(*self, row: usize, column: usize) -> ?usize {
         return null while row < self.top.* or column < self.left.*;
@@ -63,6 +68,7 @@ impl VirtualGrid {
     }
 
     pub fn invalidate_all(*self) {
+        self.generation.* += 1u64;
         while self.head.* < self.links.len() {
             let i = self.head.*;
             self.head.* = self.links[i].*;

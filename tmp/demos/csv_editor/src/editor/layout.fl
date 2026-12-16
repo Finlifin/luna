@@ -1,6 +1,8 @@
 use data.{COLS, ROWS, column_name, preview}
-use editor.Editor;
+use editor.{Editor, Mode}
+use editor.bindings.{Scope, Change, actions}
 use silver_gui.style.linear_rgb;
+use silver_gui.CellEffect;
 use silver_gui.{
     Animator,
     Motion,
@@ -22,7 +24,7 @@ use silver_gui.{
     window_config,
 }
 use std.prelude.*;
-use styles.{BAR, DIM, LINE, MINT, MUTED, NIGHT, PAPER, TEAL, WHITE, chip, stripe}
+use styles.{BAR, DIM, LINE, MINT, MUTED, NIGHT, PAPER, TEAL, WHITE, chip}
 
 const W: u32 = 1120u32;
 const H: u32 = 736u32;
@@ -36,15 +38,7 @@ const NEXT: u32 = 7u32;
 const EDIT: u32 = 8u32;
 const FIELD: u32 = 9u32;
 const STATUS: u32 = 10u32;
-const ADDRESS: u32 = 11u32;
-const RANGE: u32 = 12u32;
-const DIRTY: u32 = 13u32;
 const INSPECT: u32 = 14u32;
-const POSITION: u32 = 15u32;
-const ROW: u32 = 20u32;
-const HEAD: u32 = 40u32;
-const DETAIL: u32 = 60u32;
-const CAPTION: u32 = 70u32;
 const CELL: u32 = 100u32;
 
 fn mount() -> SilverApp {
@@ -57,10 +51,9 @@ fn mount() -> SilverApp {
     }
 }
 
-fn line(value: str, id: u32, width: f32, height: f32, size: u16, color: u32) -> #[theme_ctx] UiNode =
+fn line(value: str, width: f32, height: f32, size: u16, color: u32) -> #[theme_ctx] UiNode =
     label {
         value,
-        binding: id,
         width: Dimension.px(width),
         height: Dimension.px(height),
         color: linear_rgb(color),
@@ -80,7 +73,6 @@ impl Editor {
         }
         button {
             title,
-            binding: id,
             tag: id,
             motion_slot: id,
             visual: self.sample(id),
@@ -96,7 +88,8 @@ impl Editor {
         ).stagger(order, 0.028f32))
     }
 
-    fn toolbar(*self) -> #[theme_ctx] UiNode {
+    fn toolbar(*self, index: usize) -> #[theme_ctx] UiNode {
+        let state = if self.sheet.edited() { "Edited" } else if self.sheet.saved.* == 0u64 { "Original" } else { "Saved" }
         let name = preview(self.name.as_str(), 32usize);
         hbox {
             height: 68px,
@@ -107,7 +100,7 @@ impl Editor {
             label { "▦", width: 34px, height: 34px, appearance: chip(MINT, NIGHT), font_px: 20u16, single_line: true, text_align: 0.5f32 }#,
             label { "Ledger", width: 88px, height: 34px, color: linear_rgb(WHITE), font_px: 23u16, single_line: true }#,
             label { name.as_str(), width: 224px, height: 34px, color: linear_rgb(DIM), font_px: 14u16, single_line: true }#,
-            line("Original", DIRTY, 92.0f32, 34.0f32, 12u16, MINT)#,
+            line(state, 92.0f32, 34.0f32, 12u16, MINT)#,
             hbox { width: 0px, flex_grow: 1.0f32 },
             self.tool("↶  Undo", UNDO, 86.0f32, 0usize)#,
             self.tool("↷  Redo", REDO, 86.0f32, 1usize)#,
@@ -122,9 +115,10 @@ impl Editor {
         std.fmt.format("{}{}", col.as_str(), self.sheet.row.* + 1usize)
     }
 
-    fn formula(*self) -> #[theme_ctx] UiNode {
-        let coord = self.address();
-        let value = preview(self.sheet.current(), 92usize);
+    fn formula(*self, index: usize) -> #[theme_ctx] UiNode {
+        let coord = if self.mode.* == Mode.jump { String.from_str("Go to row") } else { self.address() }
+        let browsing = self.mode.* == Mode.browse;
+        let value = if browsing { preview(self.sheet.current(), 92usize) } else { self.draft.visible() }
         hbox {
             width: 1080px,
             height: 64px,
@@ -132,7 +126,6 @@ impl Editor {
             gap: 8.0f32,
             label {
                 coord.as_str(),
-                binding: ADDRESS,
                 width: 90px,
                 height: 34px,
                 appearance: chip(NIGHT, WHITE),
@@ -141,7 +134,6 @@ impl Editor {
             }#,
             label {
                 value.as_str(),
-                binding: FIELD,
                 tag: FIELD,
                 motion_slot: FIELD,
                 visual: self.sample(FIELD),
@@ -152,7 +144,7 @@ impl Editor {
                 single_line: true,
                 text_align: 0.02f32,
             }#,
-            self.tool("Edit   F2", EDIT, 92.0f32, 0usize)#,
+            self.tool(if browsing { "Edit   F2" } else { "Apply" }, EDIT, 92.0f32, 0usize)#,
         }
     }
 
@@ -160,7 +152,6 @@ impl Editor {
         let col = column_name(self.sheet.viewport.left() + j);
         label {
             col.as_str(),
-            binding: HEAD + j.as(u32),
             width: 0px,
             flex_grow: 1.0f32,
             height: 32px,
@@ -171,59 +162,61 @@ impl Editor {
         }#
     }
 
-    fn cell_view(*self, slot: usize) -> #[theme_ctx] UiNode {
+    fn cell_text(*self, slot: usize) -> String {
         let cell = self.sheet.viewport.cell(slot).unwrap();
+        preview(self.sheet.table.get(cell.row, cell.column).unwrap_or(""), 18usize)
+    }
+
+    fn cell_effect(*self, slot: usize) -> CellEffect {
         let id = CELL + slot.as(u32);
-        let value = preview(self.sheet.table.get(cell.row, cell.column).unwrap_or(""), 18usize);
+        let selected = self.sheet.viewport.slot(self.sheet.row.*, self.sheet.col.*).contains(slot);
+        CellEffect { visual: self.sample(id), motion_slot: if selected { id } else { null } }
+    }
+
+    fn cell_view(scope: *Scope, slot: usize) -> #[theme_ctx] UiNode {
+        let node = label {
+            "", tag: CELL + slot.as(u32), width: 0px, height: 31px, flex_grow: 1.0f32,
+            font_px: 13u16, single_line: true, text_align: 0.5f32, color: linear_rgb(NIGHT),
+            bg: linear_rgb(WHITE),
+        }#;
+        scope.cell(slot, node, Editor.cell_text, Editor.cell_effect)
+    }
+
+    fn row_number(*self, i: usize) -> #[theme_ctx] UiNode {
+        let r = self.sheet.viewport.top() + i;
+        let number = if r < self.sheet.table.row_count() { std.fmt.format("{}", r + 1usize) } else { String.new() }
         label {
-            value.as_str(),
-            binding: id,
-            tag: id,
-            motion_slot: id,
-            visual: self.sample(id),
-            width: 0px,
+            number.as_str(),
+            width: 61px,
             height: 31px,
-            flex_grow: 1.0f32,
-            font_px: 13u16,
+            font_px: 12u16,
+            bg: linear_rgb(PAPER),
+            color: linear_rgb(MUTED),
             single_line: true,
             text_align: 0.5f32,
-            color: linear_rgb(NIGHT),
-            bg: linear_rgb(stripe(cell.row)),
         }#
     }
 
-    fn row_view(*self, i: usize) -> #[theme_ctx] UiNode {
-        let r = self.sheet.viewport.top() + i;
-        let number = if r < self.sheet.table.row_count() { std.fmt.format("{}", r + 1usize) } else { String.new() }
+    fn row_view(scope: *Scope, i: usize) -> #[theme_ctx] UiNode {
         hbox {
             width: 100pct,
             height: 32px,
             gap: 1.0f32,
             bg: linear_rgb(LINE),
-            label {
-                number.as_str(),
-                binding: ROW + i.as(u32),
-                width: 61px,
-                height: 31px,
-                font_px: 12u16,
-                bg: linear_rgb(PAPER),
-                color: linear_rgb(MUTED),
-                single_line: true,
-                text_align: 0.5f32,
-            }#,
-            repeat(COLS, |j| self.cell_view(i * COLS + j)#)#,
+            scope.bind(Change.window, Editor.row_number, .index = i),
+            repeat(COLS, |j| Editor.cell_view(scope, i * COLS + j)#)#,
         }
     }
 
-    fn table_rows(*self) -> #[theme_ctx] UiNode {
+    fn table_rows(scope: *Scope) -> #[theme_ctx] UiNode {
         vbox {
             width: 0px, flex_grow: 1.0f32, height: 544px,
             hbox {
                 width: 100pct, height: 32px, bg: linear_rgb(0xe0e8ebu32),
                 label { "#", width: 62px, height: 32px, single_line: true, text_align: 0.5f32, color: linear_rgb(MUTED) }#,
-                repeat(COLS, |j| self.heading(j)#)#,
+                repeat(COLS, |j| scope.bind(Change.window, Editor.heading, .index = j))#,
             },
-            repeat(ROWS, |i| self.row_view(i)#)#,
+            repeat(ROWS, |i| Editor.row_view(scope, i)#)#,
         }
     }
 
@@ -234,35 +227,39 @@ impl Editor {
         vbox {
             width: 204px,
             height: 67px,
-            line(key.as_str(), CAPTION + j.as(u32), 204.0f32, 23.0f32, 12u16, TEAL)#,
-            line(value.as_str(), DETAIL + j.as(u32), 204.0f32, 30.0f32, 16u16, NIGHT)#,
+            line(key.as_str(), 204.0f32, 23.0f32, 12u16, TEAL)#,
+            line(value.as_str(), 204.0f32, 30.0f32, 16u16, NIGHT)#,
             hbox { width: 204px, height: 1px, bg: linear_rgb(LINE) },
         }
     }
 
-    fn inspector(*self) -> #[theme_ctx] UiNode {
+    fn panel_width(*self) -> f32 = if self.panel.* { 248.0f32 } else { 0.0f32 }
+
+    fn inspector(scope: *Scope) -> UiNode {
+        let panel = vbox {
+            binding: INSPECT, height: 544px, clip: true,
+            scope.bind(Change.selection, Editor.details),
+        }
+        scope.width(Change.inspector, panel, Editor.panel_width)
+    }
+
+    fn details(*self, index: usize) -> #[theme_ctx] UiNode {
         let position = std.fmt.format("Row  {}   /   {}", self.sheet.row.* + 1usize, self.sheet.table.row_count());
-        vbox {
+        hbox {
             width: 248px,
-            binding: INSPECT,
             height: 544px,
-            clip: true,
-            hbox {
-                width: 248px,
+            hbox { width: 12px, height: 544px },
+            vbox {
+                width: 236px,
                 height: 544px,
-                hbox { width: 12px, height: 544px },
-                vbox {
-                    width: 236px,
-                    height: 544px,
-                    padding: 16.0f32,
-                    bg: linear_rgb(WHITE),
-                    radius: 12.0f32,
-                    label { "ROW INSPECTOR", width: 204px, height: 28px, font_px: 12u16, color: linear_rgb(MUTED), single_line: true }#,
-                    line(position.as_str(), POSITION, 204.0f32, 44.0f32, 19u16, NIGHT)#,
-                    hbox { height: 9px },
-                    repeat(COLS, |j| self.detail(j)#)#,
-                    label { "Ctrl G   Jump to a row", width: 204px, height: 26px, font_px: 12u16, color: linear_rgb(MUTED), single_line: true }#,
-                },
+                padding: 16.0f32,
+                bg: linear_rgb(WHITE),
+                radius: 12.0f32,
+                label { "ROW INSPECTOR", width: 204px, height: 28px, font_px: 12u16, color: linear_rgb(MUTED), single_line: true }#,
+                line(position.as_str(), 204.0f32, 44.0f32, 19u16, NIGHT)#,
+                hbox { height: 9px },
+                repeat(COLS, |j| self.detail(j)#)#,
+                label { "Ctrl G   Jump to a row", width: 204px, height: 26px, font_px: 12u16, color: linear_rgb(MUTED), single_line: true }#,
             },
         }
     }
@@ -274,18 +271,24 @@ impl Editor {
             .format("{} – {}   /   {} rows    ·    {} columns", window.start + 1usize, window.end, self.sheet.table.row_count(), self.sheet.columns.*)
     }
 
-    fn footer(*self) -> #[theme_ctx] UiNode {
+    fn footer(*self, index: usize) -> #[theme_ctx] UiNode {
         let range = self.range_label();
+        let hint = if self.notice.len() > 0usize {
+            self.notice.as_str()
+        } else if self.mode.* == Mode.browse {
+            "Type to replace    ·    Enter to edit    ·    Ctrl S to save a copy"
+        } else {
+            "Enter to apply    ·    Esc to cancel"
+        }
         hbox {
             width: 1080px,
             height: 60px,
             padding: LogicalInsets.symmetric(0.0f32, 13.0f32),
             gap: 8.0f32,
             label {
-                "Type to replace    ·    Enter to edit    ·    Ctrl S to save a copy",
+                hint,
                 width: 638px,
                 height: 34px,
-                binding: STATUS,
                 motion_slot: STATUS,
                 font_px: 13u16,
                 color: linear_rgb(MUTED),
@@ -295,7 +298,6 @@ impl Editor {
                 range.as_str(),
                 width: 310px,
                 height: 34px,
-                binding: RANGE,
                 font_px: 13u16,
                 color: linear_rgb(MUTED),
                 single_line: true,
@@ -307,21 +309,32 @@ impl Editor {
     }
 }
 
-impl Component for Editor {
-    fn view(*self) -> #[theme_ctx] UiNode {
+impl Editor {
+    fn tree(scope: *Scope) -> #[theme_ctx] UiNode {
+        actions(scope);
+        let footer = scope.bind(Change.status, Editor.footer);
+        scope.also(Change.window);
         vbox {
             width: 1120px,
             height: 736px,
             bg: linear_rgb(PAPER),
-            self.toolbar()#,
+            scope.bind(Change.revision, Editor.toolbar),
             vbox {
                 width: 1120px,
                 height: 668px,
                 padding: LogicalInsets.symmetric(20.0f32, 0.0f32),
-                self.formula()#,
-                hbox { width: 1080px, height: 544px, self.table_rows()#, self.inspector()# },
-                self.footer()#,
+                scope.bind(Change.formula, Editor.formula),
+                hbox { width: 1080px, height: 544px, Editor.table_rows(scope)#, Editor.inspector(scope) },
+                footer,
             },
         }
+    }
+}
+
+impl Component for Editor {
+    fn view(*self) -> #[theme_ctx] UiNode {
+        var scope = Scope.new();
+        let tree = Editor.tree(scope.ref)#;
+        scope.mount(self, tree)#
     }
 }

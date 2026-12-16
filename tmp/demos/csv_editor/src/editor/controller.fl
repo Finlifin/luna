@@ -1,12 +1,11 @@
-use editor.bindings.{CONTENT, REFLOW, SELECTION}
+use editor.bindings.{Change, Command, Scope}
 use data.ROWS;
+use editor.layout.CELL;
 use editor.{Editor, Mode}
-use editor.layout.{BACK, CELL, EDIT, FIELD, JUMP, NEXT, PANEL, REDO, SAVE, UNDO}
 use silver_desktop.{DesktopKey, DesktopWindow, KeyMod}
-use silver_gui.{DesktopController, DirtyMask, GuiErr, SilverApp, WidgetEvent}
+use silver_gui.{MountableView, WidgetEvent, UiNode, theme_ctx}
 use std.prelude.*;
 
-const BAR_UPDATE: u8 = 3u8;
 
 impl Editor {
     fn history(*self, forward: bool) {
@@ -26,32 +25,25 @@ impl Editor {
         }
     }
 
-    fn activate(*self, tag: u32) {
-        if tag >= CELL {
-            self.select_slot((tag - CELL).as(usize));
-        } else if tag == PANEL {
-            self.panel.* = not self.panel.*;
-        } else if tag == SAVE {
-            self.save();
-        } else if tag == JUMP {
-            if self.finish() {
-                self.jump();
-            }
-        } else if tag == UNDO or tag == REDO {
-            self.history(tag == REDO);
-        } else if tag == BACK or tag == NEXT {
-            self.scroll((tag == BACK).select(-ROWS.as(i32), ROWS.as(i32)));
-        } else if tag == EDIT {
-            self.toggle_edit();
-        } else if tag == FIELD and self.mode.* == Mode.browse {
-            self.begin(true);
+    fn activate(*self, command: Command) {
+        command match {
+            .select(slot) => self.select_slot(slot),
+            .toggle => self.panel.* = not self.panel.*,
+            .save => self.save(),
+            .jump => { if self.finish() { self.jump(); } },
+            .undo => self.history(false),
+            .redo => self.history(true),
+            .previous => self.scroll(-ROWS.as(i32)),
+            .next => self.scroll(ROWS.as(i32)),
+            .edit => self.toggle_edit(),
+            .field => { if self.mode.* == Mode.browse { self.begin(true); } },
         }
     }
 
     fn shortcut(*self, code: u8, win: *DesktopWindow) {
         code.as(char) match {
             's' => self.save(),
-            'g' => self.activate(JUMP),
+            'g' => self.activate(Command.jump),
             'z' => self.history(false),
             'y' => self.history(true),
             'c' => {
@@ -135,19 +127,30 @@ impl Editor {
     }
 }
 
-impl DesktopController for Editor {
-    fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool {
+fn invalidate_pointer(scope: *Scope, tag: ?u32) {
+    let id? = tag else { return; }
+    if id >= CELL { scope.invalidate_effect((id - CELL).as(usize)); }
+}
+
+impl MountableView<Change, Command> for Editor {
+    fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode = Editor.tree(scope)#;
+
+    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, pending: *Scope) -> bool {
         event match {
             .hover_tag(tag) => {
+                invalidate_pointer(pending, self.motion.hover.*);
+                invalidate_pointer(pending, tag);
                 self.motion.hover.* = tag;
                 return true;
             },
             .press_tag(tag) => {
+                invalidate_pointer(pending, self.motion.pressed.*);
+                invalidate_pointer(pending, tag);
                 self.motion.pressed.* = tag;
                 return true;
             },
             .close_requested => {
-                pending.mark(BAR_UPDATE);
+                pending.publish(Change.status);
                 return self.request_close();
             },
             _ => {},
@@ -155,11 +158,12 @@ impl DesktopController for Editor {
         let row = self.sheet.row.*;
         let col = self.sheet.col.*;
         let panel = self.panel.*;
+        let saved = self.sheet.saved.*;
         self.notice.clear();
         self.closing.* = false;
         event match {
             .desktop_key(k, m) => self.key(k, m, win),
-            .action(tag) => self.activate(tag),
+            .action(tag) => { if pending.message(tag) is command? do { self.activate(command); } },
             .wheel(n) => self.scroll(-n * 3i32),
             .text_char(ch) => {
                 if self.mode.* == Mode.browse {
@@ -169,20 +173,20 @@ impl DesktopController for Editor {
             },
             _ => return true,
         }
-        if self.sheet.viewport.pending() { pending.mark(CONTENT); }
+        if saved != self.sheet.saved.* { pending.publish(Change.revision); }
+        self.publish_sheet(pending);
+        pending.publish(Change.formula);
         if row != self.sheet.row.* or col != self.sheet.col.* {
-            pending.mark(SELECTION);
+            pending.invalidate_effect(self.sheet.viewport.slot(row, col));
+            pending.invalidate_effect(self.sheet.viewport.slot(self.sheet.row.*, self.sheet.col.*));
+            pending.publish(Change.selection);
         }
         if panel != self.panel.* {
-            pending.mark(REFLOW);
+            pending.publish(Change.inspector);
         }
-        pending.mark(BAR_UPDATE);
+        pending.publish(Change.status);
         true
     }
 
     fn tick(*self, dt: f32) -> bool = self.motion.tick(dt);
-
-    fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {
-        self.refresh(app, mask)!;
-    }
 }

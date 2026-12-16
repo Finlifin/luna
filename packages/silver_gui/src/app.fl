@@ -948,6 +948,29 @@ impl SilverApp {
         self.pending_damage.* = self.damage_for(id, props, props.visual, self.pending_damage.*);
     }
 
+    fn update_cell_text(*self, id: NodeId, text: String) -> !GuiErr void {
+        let idx = id.index();
+        let props = self.mounted[idx].props.*;
+        if not props.single_line or not props.style.width.is_definite() or not props.style.height.is_definite() {
+            return error GuiErr.InvalidBinding(props.tag.unwrap_or(0u32));
+        }
+        return while self.mounted[idx].text.equals_str(text.as_str());
+        self.mounted[idx].text.* = text;
+        self.incremental_patches.* += 1u64;
+        self.pending_damage.* = self.damage_for(id, props, props.visual, self.pending_damage.*);
+    }
+
+    fn update_cell_effect(*self, id: NodeId, fx: mounting.CellEffect) {
+        let props = self.mounted[id.index()].props.*;
+        if not opt_u32_eq(props.motion_slot, fx.motion_slot) {
+            self.mounted[id.index()].props.motion_slot.* = fx.motion_slot;
+            self.motion_dirty.* = true;
+        }
+        return while same_visual(props.visual, fx.visual);
+        self.pending_damage.* = self.damage_for(id, props, fx.visual, self.pending_damage.*);
+        self.mounted[id.index()].props.visual.* = fx.visual;
+    }
+
     pub fn patch_binding(*self, binding: u32, node: UiNode) -> !GuiErr void
     where
         outcomes
@@ -1298,7 +1321,11 @@ impl SilverApp {
         {
             self.mounted[idx].text.clear();
             self.mounted[idx].text.push_str(node.text.as_str());
-            needs_paint = true;
+            if not font_changed and old_props.single_line and node.props.single_line {
+                self.pending_damage.* = self.damage_for(nid, old_props, node.props.visual, self.pending_damage.*);
+            } else {
+                needs_paint = true;
+            }
         } else if text_changed or font_changed or (not layout_style_eq(old_props.style, node.props.style)) {
             let text_ref = node.text.as_str();
             if text_ref.len() > 0usize {

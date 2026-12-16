@@ -26,12 +26,19 @@ pub trait MountableView where S, A {
     fn tick(*self, dt: f32) -> bool;
 }
 
+pub struct CellEffect {
+    pub visual: Visual,
+    pub motion_slot: ?u32,
+}
+
 enum Projection where M {
+    cell(fn(*M, usize) -> String, fn(*M, usize) -> CellEffect),
     view(fn(*M, usize) -> #[theme_ctx] UiNode),
     width(fn(*M) -> f32),
 }
 
 struct Entry where M {
+    content_dirty: bool,
     projection: Projection<M>,
     index: usize,
     id: u64,
@@ -51,6 +58,8 @@ pub struct BindingSet where M, S, A {
     root: u64,
     rebuild: bool,
     pending: bool,
+    cell_updates: u64,
+    effect_updates: u64,
 }
 
 impl BindingSet<M, S, A>
@@ -60,7 +69,7 @@ where M, S :- Copy + Eq, A :- Copy,
         BindingSet<M, S, A> {
             entries: Vec<Entry<M>>.new(), inputs: Vec<Subscription<S>>.new(),
             actions: HashMap<u32, A>.new(), dirty: Vec<DirtyMask>.new(),
-            cells: Vec<usize>.new(), root: fresh_token(), rebuild: false, pending: false,
+            cells: Vec<usize>.new(), root: fresh_token(), rebuild: false, pending: false, cell_updates: 0u64, effect_updates: 0u64,
         }
     }
 
@@ -80,7 +89,7 @@ where M, S :- Copy + Eq, A :- Copy,
         var mounted = node;
         let id = fresh_token();
         mounted.projection = output.as(u64);
-        self.entries.push(Entry<M> { projection: projection, id: id, index: index });
+        self.entries.push(Entry<M> { content_dirty: false, projection: projection, id: id, index: index });
         mounted
     }
 
@@ -108,13 +117,17 @@ where M, S :- Copy + Eq, A :- Copy,
         self.attach(panel, 0usize, Projection<M>.width(project))
     }
 
-    pub fn cell(*self, slot: usize, project: fn(*M, usize) -> #[theme_ctx] UiNode) -> UiNode
+    pub fn cell_updates(*self) -> u64 = self.cell_updates.*;
+    pub fn effect_updates(*self) -> u64 = self.effect_updates.*;
+
+    pub fn cell(*self, slot: usize, template_node: UiNode, content: fn(*M, usize) -> String,
+        effect_of: fn(*M, usize) -> CellEffect) -> &template_node UiNode
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and modify(next_projection) and kill(self.cells.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
     {
         assert(slot == self.cells.len());
         self.cells.push(self.entries.len());
-        self.attach(dsl.spacer(), slot, Projection<M>.view(project))
+        self.attach(template_node, slot, Projection<M>.cell(content, effect_of))
     }
 
     fn resolve(*self, model: *M, node: *UiNode) -> #[theme_ctx] void {
@@ -122,8 +135,16 @@ where M, S :- Copy + Eq, A :- Copy,
             let entry = self.entries[i.as(usize)];
             let id = entry.id.*;
             let identity = node.identity();
+            let index = entry.index.*;
             entry.projection match {
-                .view(build) => node.* = build.*(model, entry.index.*)#,
+                .cell(content, effect_of) => {
+                    let get_effect = effect_of.*;
+                    node.text.* = content.*(model, index);
+                    let fx = get_effect(model, index);
+                    node.props.visual.* = fx.visual;
+                    node.props.motion_slot.* = fx.motion_slot;
+                },
+                .view(build) => node.* = build.*(model, index)#,
                 .width(target) => node.props.style.width.* = silver_layout.Dimension.px(target.*(model)),
             }
             if identity != dsl.Identity.position { node.identify(identity); }
@@ -148,9 +169,16 @@ where M, S :- Copy + Eq, A :- Copy,
         self.pending.* = true;
     }
 
+    pub fn invalidate_effect(*self, slot: ?usize) {
+        let i? = slot else { return; }
+        if i < self.cells.len() { self.invalidate(self.cells[i].*); }
+    }
+
     pub fn virtual_grid(*self, viewport: *VirtualGrid) {
         while viewport.next_dirty() is cell? do {
-            self.invalidate(self.cells[cell.slot].*);
+            let output = self.cells[cell.slot].*;
+            self.entries[output].content_dirty.* = true;
+            self.invalidate(output);
         }
     }
 
@@ -169,10 +197,23 @@ where M, S :- Copy + Eq, A :- Copy,
             continue while not self.dirty[block].any_dirty();
             for bit in 0u8..64u8 {
                 continue while not self.dirty[block].is_dirty(bit);
-                let entry = self.entries[block * 64usize + bit.as(usize)];
+                let output = block * 64usize + bit.as(usize);
+                let entry = self.entries[output];
                 let id = entry.id.*;
                 let target_node? = app.bindings.get(id) else { continue; }
                 entry.projection match {
+                    .cell(content, effect_of) => {
+                        let get_effect = effect_of.*;
+                        let slot = entry.index.*;
+                        if entry.content_dirty.* {
+                            let text = content.*(model, slot);
+                            app.update_cell_text(target_node, text)!;
+                            self.entries[output].content_dirty.* = false;
+                            self.cell_updates.* += 1u64;
+                        }
+                        app.update_cell_effect(target_node, get_effect(model, slot));
+                        self.effect_updates.* += 1u64;
+                    },
                     .view(build) => {
                         var node = build.*(model, entry.index.*)# { theme_ctx() => theme, }
                         let identity = app.mounted[target_node.index()].identity.*;

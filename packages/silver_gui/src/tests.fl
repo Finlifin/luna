@@ -1605,6 +1605,7 @@ test layout_text_tracks_fractional_width_through_settle {
 
 test virtual_grid_coalesces_edits_and_rebinds_after_scroll {
     var grid = virtual_grid.VirtualGrid.new(100usize, 6usize);
+    let stale = grid.cell(0usize).unwrap();
     grid.invalidate(99usize, 5usize);
     grid.invalidate(99usize, 5usize);
     grid.invalidate(100usize, 0usize);
@@ -1625,6 +1626,7 @@ test virtual_grid_coalesces_edits_and_rebinds_after_scroll {
     check(grid.next_dirty().unwrap().slot == 0usize);
     check(not grid.pending());
     grid.scroll_to(0usize, 0usize, 2usize, 2usize);
+    check(not grid.current(stale) and grid.current(grid.cell(0usize).unwrap()));
     grid.scroll_to(10usize, 1usize, 200usize, 10usize);
     check(grid.next_dirty().unwrap().row == 10usize);
 }

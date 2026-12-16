@@ -1,71 +1,41 @@
-use data.{COLS, ROWS, column_name, preview}
-use editor.{Editor, Mode}
-use editor.layout.{ADDRESS, CAPTION, CELL, DETAIL, DIRTY, EDIT, FIELD, HEAD, INSPECT, POSITION, RANGE, ROW, STATUS}
-use silver_gui.style.linear_rgb;
-use silver_gui.{DirtyMask, GuiErr, SilverApp}
+use editor.Editor;
+use editor.layout.{BACK, CELL, EDIT, FIELD, JUMP, NEXT, PANEL, REDO, SAVE, UNDO}
+use data.{ROWS, COLS}
+use silver_gui.{BindingSet, MountedState}
 use std.prelude.*;
-use styles.{MINT, MUTED, NIGHT, TEAL, WHITE}
 
-const CONTENT: u8 = 0u8;
-const SELECTION: u8 = 1u8;
-const REFLOW: u8 = 2u8;
+enum Change { formula, status, revision, window, selection, inspector }
+derive Clone, Copy, Eq for Change;
+
+enum Command { select(usize), toggle, save, jump, undo, redo, previous, next, edit, field }
+derive Clone, Copy for Command;
+
+typealias Scope = BindingSet<Editor, Change, Command>;
+typealias Mounted = MountedState<Editor, Change, Command>;
+
+fn actions(scope: *Scope) {
+    let _ = scope.action(PANEL, Command.toggle);
+    let _ = scope.action(SAVE, Command.save);
+    let _ = scope.action(JUMP, Command.jump);
+    let _ = scope.action(UNDO, Command.undo);
+    let _ = scope.action(REDO, Command.redo);
+    let _ = scope.action(BACK, Command.previous);
+    let _ = scope.action(NEXT, Command.next);
+    let _ = scope.action(EDIT, Command.edit);
+    let _ = scope.action(FIELD, Command.field);
+    for i in 0usize..ROWS * COLS {
+        let _ = scope.action(CELL + i.as(u32), Command.select(i));
+    }
+}
 
 impl Editor {
-    fn update_table(*self, app: *SilverApp) -> !GuiErr void {
-        if self.sheet.viewport.rebinding() {
-            for i in 0usize..ROWS {
-                let r = self.sheet.viewport.top() + i;
-                let number = if r < self.sheet.table.row_count() { std.fmt.format("{}", r + 1usize) } else { String.new() }
-                app.set_label(ROW + i.as(u32), number.as_str(), linear_rgb(MUTED))!;
-            }
-            let range = self.range_label();
-            app.set_label(RANGE, range.as_str(), linear_rgb(MUTED))!;
+    fn publish_sheet(*self, scope: *Scope) {
+        if self.sheet.viewport.rebinding() { scope.publish(Change.window); }
+        if self.sheet.viewport.pending() {
+            scope.publish(Change.selection);
+            scope.publish(Change.formula);
+            scope.publish(Change.revision);
+            scope.virtual_grid(self.sheet.viewport);
         }
-        while self.sheet.viewport.next_dirty() is cell? do {
-            let value = preview(self.sheet.table.get(cell.row, cell.column).unwrap_or(""), 18usize);
-            app.set_label(CELL + cell.slot.as(u32), value.as_str(), linear_rgb(NIGHT))!;
-        }
-    }
-
-    fn refresh(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {
-        if mask.is_dirty(REFLOW) {
-            app.transition_width(INSPECT, self.panel.*.select(248.0f32, 0.0f32))!;
-        }
-        if mask.is_dirty(CONTENT) {
-            self.update_table(app)!;
-        }
-        if mask.is_dirty(SELECTION) or mask.is_dirty(CONTENT) {
-            let position = std.fmt.format("Row  {}   /   {}", self.sheet.row.* + 1usize, self.sheet.table.row_count());
-            app.set_label(POSITION, position.as_str(), linear_rgb(NIGHT))!;
-            for j in 0usize..COLS {
-                let key = column_name(self.sheet.viewport.left() + j);
-                let value = preview(self.sheet.table.get(self.sheet.row.*, self.sheet.viewport.left() + j).unwrap_or(""), 24usize);
-                app.set_label(HEAD + j.as(u32), key.as_str(), linear_rgb(MUTED))!;
-                app.set_label(CAPTION + j.as(u32), key.as_str(), linear_rgb(TEAL))!;
-                app.set_label(DETAIL + j.as(u32), value.as_str(), linear_rgb(NIGHT))!;
-            }
-        }
-        let coord = if self.mode.* == Mode.jump { String.from_str("Go to row") } else { self.address() }
-        let browsing = self.mode.* == Mode.browse;
-        let value = if browsing { preview(self.sheet.current(), 92usize) } else { self.draft.visible() }
-        app.set_label(ADDRESS, coord.as_str(), linear_rgb(WHITE))!;
-        app.set_label(FIELD, value.as_str(), linear_rgb(NIGHT))!;
-        app.set_label(EDIT, if browsing { "Edit   F2" } else { "Apply" }, linear_rgb(TEAL))!;
-        let state = if self.sheet.edited() {
-            "Edited"
-        } else if self.sheet.saved.* == 0u64 {
-            "Original"
-        } else {
-            "Saved"
-        }
-        app.set_label(DIRTY, state, linear_rgb(MINT))!;
-        let hint = if self.notice.len() > 0usize {
-            self.notice.as_str()
-        } else if browsing {
-            "Type to replace    ·    Enter to edit    ·    Ctrl S to save a copy"
-        } else {
-            "Enter to apply    ·    Esc to cancel"
-        }
-        app.set_label(STATUS, hint, linear_rgb(MUTED))!;
     }
 }

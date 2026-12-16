@@ -8,6 +8,7 @@ mod tests;
 
 use data.{Sheet, sample}
 use editor.Editor;
+use editor.bindings.Mounted;
 use editor.layout.mount;
 
 mod bench;
@@ -46,7 +47,7 @@ pub fn main() -> i32 {
     let win = DesktopWindow.open("Ledger  /  CSV", W, H)! {
         _ => return fail("Cannot open Wayland window. Start with run.sh in a Wayland session."),
     }
-    var session = DesktopSession<Editor>.new(win, mount(), Editor.new(sheet, name));
+    var session = DesktopSession<Mounted>.new(win, mount(), Mounted.new(Editor.new(sheet, name)));
     session.handle_close_requests();
     session.run()
 }
