@@ -727,3 +727,54 @@ fn main() -> i32 = read(Count { n: 42 });
         42
     );
 }
+
+#[test]
+fn associated_equations_reject_cycles_before_use() {
+    let used = r#"
+trait Source {
+    assoc Item: Type;
+    fn get(*self) -> Self.Item;
+}
+struct Data { n: i32 }
+impl Source for Data {
+    assoc Item: Type = Self.Item;
+    fn get(*self) -> i32 { self.n.* }
+}
+fn fetch(p: *A) -> A.Item
+where A :- Source
+{ p.get() }
+fn main() -> i32 { let d = Data { n: 42 } fetch(d.ref) }
+"#;
+    let report = check_source("used_cycle", used);
+    assert!(
+        report
+            .diagnostics
+            .join("\n")
+            .contains("cyclic associated type"),
+        "{:?}",
+        report.diagnostics
+    );
+
+    for equation in ["Self.Item", "Self.Other"] {
+        let src = format!(
+            r#"
+trait Source {{ assoc Item: Type; assoc Other: Type; }}
+struct Data {{}}
+impl Source for Data {{
+    assoc Item: Type = {equation};
+    assoc Other: Type = ?Self.Item;
+}}
+fn main() -> i32 = 0;
+"#
+        );
+        let report = check_source("assoc_cycle", &src);
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("cyclic associated type"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+}

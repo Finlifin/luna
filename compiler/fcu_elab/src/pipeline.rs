@@ -832,6 +832,83 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             }
         }
 
+        // Collect dependencies on this implementation's own associated
+        // types, including projections nested beneath type constructors.
+        let mut dependencies = HashMap::new();
+        for &ad in &assoc_decls {
+            let Some(meta) = fcu.decls.meta(ad) else {
+                continue;
+            };
+            if meta.kind != DeclKind::AssocType {
+                continue;
+            }
+            let Some(&root) = assoc_map.get(&meta.name) else {
+                continue;
+            };
+            let mut work = vec![(root, 0)];
+            let mut seen = HashSet::new();
+            let mut names = HashSet::new();
+            while let Some((term, depth)) = work.pop() {
+                if !seen.insert((term, depth)) {
+                    continue;
+                }
+                let same_subject = |base| {
+                    base == semantic_pool::shift_bound(&fcu.pool, pt.tid, subject, depth as i32, 0)
+                };
+                match fcu.pool.view(term) {
+                    TermData::FieldType {
+                        subject: base,
+                        field,
+                    } if same_subject(base) => {
+                        if let TermData::ValSymbol(name) = fcu.pool.view(field) {
+                            names.insert(name);
+                        }
+                    }
+                    TermData::AssociatedType {
+                        interface,
+                        member,
+                        subject: base,
+                        args,
+                    } if interface == trait_decl && same_subject(base) && args.is_empty() => {
+                        if let Some(m) = fcu.decls.meta(member) {
+                            names.insert(m.name);
+                        }
+                    }
+                    _ => {}
+                }
+                semantic_pool::runtime_env::map_term_children(
+                    &fcu.pool,
+                    pt.tid,
+                    term,
+                    |child, extra| {
+                        work.push((child, depth + extra));
+                        child
+                    },
+                );
+            }
+            dependencies.insert(meta.name, names);
+        }
+        // Remove leaves until only cycles and their dependants remain.
+        loop {
+            let old = dependencies.len();
+            let keys: HashSet<_> = dependencies.keys().copied().collect();
+            dependencies.retain(|_, edges| edges.iter().any(|m| keys.contains(m)));
+            if dependencies.len() == old {
+                break;
+            }
+        }
+        if !dependencies.is_empty() {
+            fcu.diags.emit(
+                unit,
+                impl_file,
+                impl_span,
+                Severity::Error,
+                Some(2202),
+                format!("cyclic associated type equations in impl of `{trait_name}`"),
+            );
+            continue;
+        }
+
         // 4. Trait impl method signature conformance (arity, receiver, parameter types, return type).
         let trait_members = decode_decl_slice(&fcu.pool, trait_hdr.members);
         let impl_methods = decode_decl_slice(&fcu.pool, impl_hdr.methods);

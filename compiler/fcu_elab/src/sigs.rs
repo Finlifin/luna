@@ -5554,7 +5554,7 @@ pub(crate) fn normalize_error_result_rec(
                 ty
             }
         }
-        TermData::FieldType { .. } => normalize_assoc_field_type(exec, pt, ty),
+        TermData::FieldType { .. } => normalize_field_at_depth(exec, pt, ty, depth),
         TermData::AssociatedType {
             interface,
             member,
@@ -5566,8 +5566,10 @@ pub(crate) fn normalize_error_result_rec(
             for a in args {
                 norm_args.push(normalize_error_result_rec(exec, pt, a, depth + 1));
             }
-            normalize_associated_type_term(exec, pt, interface, member, norm_subj, &norm_args)
-                .unwrap_or(ty)
+            normalize_associated_type_term(
+                exec, pt, interface, member, norm_subj, &norm_args, depth,
+            )
+            .unwrap_or(ty)
         }
         _ => ty,
     }
@@ -5641,6 +5643,7 @@ fn normalize_associated_type_term(
     member: DeclId,
     subject: TermId,
     trait_args: &[TermId],
+    depth: u32,
 ) -> Option<TermId> {
     let member_name = pt.fcu.decls.meta(member)?.name;
     let subj_inner = match pt.fcu.pool.view(subject) {
@@ -5742,7 +5745,7 @@ fn normalize_associated_type_term(
                             );
                         }
                         if val != TermId::ANY_TYPE {
-                            return Some(normalize_error_result_rec(exec, pt, val, 0));
+                            return Some(normalize_error_result_rec(exec, pt, val, depth + 1));
                         }
                     }
                 }
@@ -5760,13 +5763,22 @@ pub(crate) fn normalize_assoc_field_type(
     pt: &mut PerThread<'_>,
     elem: TermId,
 ) -> TermId {
+    normalize_field_at_depth(exec, pt, elem, 0)
+}
+
+fn normalize_field_at_depth(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    elem: TermId,
+    depth: u32,
+) -> TermId {
     let TermData::FieldType { subject, field } = pt.fcu.pool.view(elem) else {
         return elem;
     };
     let TermData::ValSymbol(field_sym) = pt.fcu.pool.view(field) else {
         return elem;
     };
-    let subject = normalize_error_result_rec(exec, pt, subject, 0);
+    let subject = normalize_error_result_rec(exec, pt, subject, depth + 1);
     let subj_inner = match pt.fcu.pool.view(subject) {
         TermData::Pointer(inner) => inner,
         _ => subject,
@@ -5847,7 +5859,12 @@ pub(crate) fn normalize_assoc_field_type(
                                         );
                                     }
                                     if val != TermId::ANY_TYPE {
-                                        return normalize_error_result_rec(exec, pt, val, 0);
+                                        return normalize_error_result_rec(
+                                            exec,
+                                            pt,
+                                            val,
+                                            depth + 1,
+                                        );
                                     }
                                 }
                             }
@@ -5867,7 +5884,7 @@ pub(crate) fn normalize_assoc_field_type(
     {
         if let Some(val) = eval_inherent_comptime_method_call(exec, pt, subj_inner, field_sym, &[])
         {
-            return normalize_error_result_rec(exec, pt, val, 0);
+            return normalize_error_result_rec(exec, pt, val, depth + 1);
         }
     }
     elem
@@ -9392,7 +9409,7 @@ fn storage_receiver(
                         .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "Output")
                 })?;
             (
-                normalize_associated_type_term(exec, pt, tr, member, ty, &[TermId::USIZE])?,
+                normalize_associated_type_term(exec, pt, tr, member, ty, &[TermId::USIZE], 0)?,
                 true,
             )
         }
