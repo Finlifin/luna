@@ -70,6 +70,7 @@ struct Formal {
 derive Clone, Copy for Formal;
 
 struct Definition {
+    parent: ?usize,
     name: usize,
     owner: usize,
     callable: bool,
@@ -160,11 +161,11 @@ impl Table {
         self.attachments.push(Attachment { owner: owner, pos: pos, site: site });
     }
 
-    fn declare(*self, scope: *Namespace, s: Input, start: usize, owner: usize, access: Access, callable: bool) -> usize {
+    fn declare(*self, scope: *Namespace, s: Input, start: usize, owner: usize, access: Access, callable: bool, .parent: ?usize = null) -> usize {
         var cursor = start;
         let p = cursor.ref;
         let name = identifier(s, p);
-        scope.insert(owner, name, Target.staged(self.definitions.len()), access, start);
+        scope.insert(owner, name, Target.staged(self.definitions.len()), access, start, .parent = parent);
         let params = Vec<Formal>.new();
         var result: ?usize = null;
         if callable {
@@ -211,7 +212,9 @@ impl Table {
                 s.reject(end, "expected ';'");
             }
         }
-        self.definitions.push(Definition { name: start, owner: owner, callable: callable, params: params, result: result, body: body, end: end });
+        self
+            .definitions
+            .push(Definition { parent: parent, name: start, owner: owner, callable: callable, params: params, result: result, body: body, end: end });
         cursor
     }
 }
@@ -281,7 +284,15 @@ impl Eval {
         p = def.body.*;
         let name = path(s, p.ref);
         let path_name? = name.as_str().strip_suffix(".ref") else { s.reject(p, "expected address initializer"); }
-        let .staged(index) = self.scope.target(self.files, owner, path_name, p) else { s.reject(p, "expected constant"); }
+        let associated = def.parent.* match {
+            parent? => self.scope.associated(self.files, owner, parent, path_name, p),
+            null => null,
+        }
+        let binding = associated match {
+            i? => self.scope.entries[i].target.*,
+            null => self.scope.target(self.files, owner, path_name, p),
+        }
+        let .staged(index) = binding else { s.reject(p, "expected constant"); }
         let target = self.definitions[index];
         let annotation? = target.result.* else { s.reject(p, "expected typed storage"); }
         let (actual, nullable) = self.domain(target.owner.*, annotation);
@@ -289,7 +300,7 @@ impl Eval {
             s.reject(p, "incompatible address initializer");
         }
         let ty = ValueType.pointer(self.scope.wrapper(.pointer, scalar));
-        Constant { owner: owner, name: def.name.*, ty: ty, bits: index.as(u64) }
+        Constant { parent: def.parent.*, owner: owner, name: def.name.*, ty: ty, bits: index.as(u64) }
     }
 
     fn invoke(self, records: *Vec<Vec<Property>>, id: usize, inputs: Slice<Actual>, open: bool, depth: usize) -> Value {
@@ -558,7 +569,7 @@ impl Table {
                 let value = evaluator.invoke(records.ref, i, args.as_slice(), def.callable.*, 0usize);
                 if not def.callable.* and not value.optional and def.result.*.is_some() {
                     value.kind.scalar() match {
-                        t? => entry = Constant { owner: def.owner.*, name: def.name.*, ty: t, bits: value.bits },
+                        t? => entry = Constant { parent: def.parent.*, owner: def.owner.*, name: def.name.*, ty: t, bits: value.bits },
                         null => {},
                     }
                 }

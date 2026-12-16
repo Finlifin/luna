@@ -468,7 +468,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 pos? => {
                     expect(s, p.ref, "enum");
                     stage.attach(owner, pos, .enumeration(scope.templates.len()));
-                    p = scope.definition(s, p, owner, access, false);
+                    p = scope.definition(stage.ref, s, p, owner, access, false);
                     continue;
                 },
                 null => {},
@@ -511,7 +511,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             }
             let record = not nested and take(s, p.ref, "struct");
             if record or (not nested and take(s, p.ref, "enum")) {
-                p = scope.definition(s, p, owner, access, record);
+                p = scope.definition(stage.ref, s, p, owner, access, record);
                 continue;
             }
             let is_test = not nested and take(s, p.ref, "test");
@@ -2044,6 +2044,7 @@ impl Resolver {
                                         break;
                                     },
                                     .module(_)? => {},
+                                    .type_head(_)? => {},
                                     _ => {
                                         while take(s, self.p, ".") {
                                             path.push_str(".");

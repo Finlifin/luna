@@ -25,7 +25,9 @@ Typed module constants with integer and boolean initializers are available
 to runtime expressions. A pointer constant can refer to one of these
 declarations via `N.ref`. The compiler keeps this binding outside the
 comptime value domain. Reachable address uses share a read-only LLVM
-global named after the referent. Associated storage, aggregate initializers
+global named after the referent. Constants can also belong to a
+non-generic record or enum, including
+through a transparent alias. Aggregate initializers
 and mutable statics are still pending in this frontend.
 
 A `quote p: lift *T` clause can bind a local address or immutable
@@ -33,7 +35,8 @@ pointer. The caller tracks identity in nominal type arguments and loans.
 Specializations use numbered holes and receive pointers after the ordinary
 runtime arguments. This preserves record layout and shares code across
 different local owners. The FL3 environment uses erased pointer slots and
-the delivery signature retains the concrete pointee. A global pointer constant also works as a quote or nominal default.
+the delivery signature retains the concrete pointee. A global pointer
+constant also works as a quote or nominal default.
 Its target declaration supplies identity, including for aliases. It needs
 no hidden parameter. Free function clause defaults can use earlier inputs
 after inference. By-value quotes and runtime environments nested in

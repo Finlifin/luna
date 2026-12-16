@@ -137,7 +137,25 @@ impl Ticket<p> where quote p: lift *i32 {
 """
 
 
+STORAGE = """struct Values {
+    const N: i32 = 42;
+    pub const ptr: *i32 = N.ref;
+}
+"""
+
+
 CASES = {
+    "associated_read": (STORAGE + "fn main() -> i32 = Values.ptr.*;", 42),
+    "associated_alias": (STORAGE + "typealias Other = Values; fn main() -> i32 = Other.ptr.*;", 42),
+    "associated_default": (STORAGE + """struct Key where quote .p: lift *i32 = Values.ptr {}
+impl Key<p> where quote p: lift *i32 {
+    fn get(self) -> i32 = p.*;
+}
+fn main() -> i32 { let k = Key {} k.get() }
+""", 42),
+    "associated_distinct": (STORAGE + "struct Other { const N: i32 = 2; pub const ptr: *i32 = N.ref; } fn main() -> i32 = Values.ptr.* + Other.ptr.* - 2;", 42),
+    "associated_scope": (STORAGE + "fn main() -> i32 = N;", None),
+    "associated_shadow": (STORAGE + "const N: i32 = 2; fn main() -> i32 = Values.ptr.*;", 42),
     "global_quote_default": (GLOBAL_QUOTE + "fn main() -> i32 { let x = Ticket { n: 2 } x.get() }", 42),
     "global_quote_override": (GLOBAL_QUOTE + "fn main() -> i32 { let a = 20; let x = Ticket<.p = a.ref> { n: 2 } let y = Ticket { n: 0 } x.get() + y.get() - 20 }", 42),
     "global_quote_explicit": (GLOBAL_QUOTE + "fn main() -> i32 { let x = Ticket<.p = P> { n: 2 } x.get() }", 42),

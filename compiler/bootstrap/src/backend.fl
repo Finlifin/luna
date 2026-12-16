@@ -563,7 +563,19 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
             let pkg = packages[file.unit.*];
             var cursor = item.name;
             let name = identifier(file.input(), cursor.ref);
-            let symbol = fl3.storage(pkg.name.as_str(), pkg.version.as_str(), pkg.sysroot.*, file.path.as_str(), name, item.ty, nominal.as_slice());
+            let symbol =
+                fl3
+                    .storage(
+                        program.scope,
+                        item.parent,
+                        pkg.name.as_str(),
+                        pkg.version.as_str(),
+                        pkg.sysroot.*,
+                        file.path.as_str(),
+                        name,
+                        item.ty,
+                        nominal.as_slice(),
+                    );
             let initializer = main.constant_of(layout.get(item.ty), item.bits)!;
             globals[id].* = module.global_constant(initializer, .symbol = symbol.as_str())!;
         }

@@ -1,6 +1,7 @@
 use body.{IntegerKind, ValueType}
 use lexer.{Input, expect, fail, identifier, next, number, take}
 use sources.{Source, qualify}
+use staging;
 use std.prelude.*;
 
 pub enum Access {
@@ -24,6 +25,7 @@ pub enum Target {
 derive Clone, Copy, Eq for Target;
 
 struct Entry {
+    parent: ?usize,
     owner: usize,
     name: String,
     target: Target,
@@ -688,7 +690,7 @@ impl Header {
 impl Template {
     -- Depth-first declaration order assigns one index per leaf. A group
     -- records a half-open interval and contributes no value or tag.
-    fn read_members(*self, s: Input, offset: usize, prefix: str, depth: usize) -> usize {
+    fn read_members(*self, stage: *staging.Table, scope: *Namespace, s: Input, offset: usize, prefix: str, depth: usize) -> usize {
         var cursor = offset;
         let p = cursor.ref;
         if depth > 128usize {
@@ -696,6 +698,23 @@ impl Template {
         }
         expect(s, p, "{");
         while not take(s, p, "}") {
+            if depth == 0usize {
+                var probe = p.*;
+                let access = if take(s, probe.ref, "pub") {
+                    Access.public
+                } else if take(s, probe.ref, "private") {
+                    Access.local
+                } else {
+                    Access.package_scope
+                }
+                if take(s, probe.ref, "const") {
+                    if scope.generic_count(self.header.*) != 0usize {
+                        s.reject(probe, "generic associated constants are unsupported");
+                    }
+                    p.* = stage.declare(scope, s, probe, self.owner.*, access, false, .parent = scope.templates.len());
+                    continue;
+                }
+            }
             let path = qualify(prefix, identifier(s, p));
             for i in 0usize..self.members.len() {
                 if self.members[i].as_str() == path.as_str() {
@@ -707,7 +726,7 @@ impl Template {
             }
             if not self.record.* and take(s, p, ".") {
                 let first = self.members.len();
-                p.* = self.read_members(s, p.*, path.as_str(), depth + 1usize);
+                p.* = self.read_members(stage, scope, s, p.*, path.as_str(), depth + 1usize);
                 self.groups.push(VariantGroup { path: path, first: first, end: self.members.len() });
             } else {
                 self.members.push(path);
@@ -858,6 +877,7 @@ struct Selection {
 derive Clone, Copy for Selection;
 
 pub struct Constant {
+    parent: ?usize,
     owner: usize,
     name: usize,
     ty: ValueType,
@@ -1198,7 +1218,7 @@ impl Namespace {
         p
     }
 
-    fn definition(*self, s: Input, offset: usize, owner: usize, access: Access, record: bool) -> usize {
+    fn definition(*self, stage: *staging.Table, s: Input, offset: usize, owner: usize, access: Access, record: bool) -> usize {
         var cursor = offset;
         let p = cursor.ref;
         let start = p.*;
@@ -1225,7 +1245,7 @@ impl Namespace {
             name: String.from_str(name),
             members: Vec<String>.new(),
         }
-        p.* = decl.read_members(s, p.*, "", 0usize);
+        p.* = decl.read_members(stage, self, s, p.*, "", 0usize);
         if not record and decl.members.is_empty() {
             s.reject(start, "empty enum has no tag layout");
         }
@@ -1766,10 +1786,10 @@ impl Namespace {
         }
     }
 
-    fn insert(*self, owner: usize, name: str, target: Target, access: Access, pos: usize) {
+    fn insert(*self, owner: usize, name: str, target: Target, access: Access, pos: usize, .parent: ?usize = null) {
         for i in 0usize..self.entries.len() {
             let e = self.entries[i];
-            if e.owner.* == owner and e.name.as_str() == name {
+            if e.owner.* == owner and e.parent.* == parent and e.name.as_str() == name {
                 if e.target.* != target {
                     fail(pos, "duplicate name");
                 }
@@ -1779,7 +1799,7 @@ impl Namespace {
                 return;
             }
         }
-        self.entries.push(Entry { owner: owner, name: String.from_str(name), target: target, access: access });
+        self.entries.push(Entry { parent: parent, owner: owner, name: String.from_str(name), target: target, access: access });
     }
 
     fn import_path(*self, s: Input, pos: usize, owner: usize, prefix: str, access: Access, depth: usize, .up: usize = 0usize) -> usize {
@@ -1828,7 +1848,7 @@ impl Namespace {
         -- A definite entry shadows all wildcard sources at this scope.
         for i in 0usize..self.entries.len() {
             let e = self.entries[i];
-            continue while e.owner.* != scope or e.name.as_str() != part;
+            continue while e.parent.*.is_some() or e.owner.* != scope or e.name.as_str() != part;
             if not visible(files, e.access.*, scope, caller) {
                 files[caller].input().reject(pos, "private name");
             }
@@ -1851,7 +1871,7 @@ impl Namespace {
                 var definite = false;
                 for i in 0usize..self.entries.len() {
                     let e = self.entries[i];
-                    continue while e.owner.* != glob.target or e.name.as_str() != part;
+                    continue while e.parent.*.is_some() or e.owner.* != glob.target or e.name.as_str() != part;
                     definite = true;
                     continue while not visible(files, e.access.*, glob.target, current) or not visible(files, e.access.*, glob.target, caller);
                     result match {
@@ -1871,6 +1891,18 @@ impl Namespace {
         result
     }
 
+    fn associated(*self, files: Slice<Source>, caller: usize, parent: usize, name: str, pos: usize) -> ?usize {
+        for i in 0usize..self.entries.len() {
+            let e = self.entries[i];
+            continue while e.parent.* != parent or e.name.as_str() != name;
+            if not visible(files, e.access.*, e.owner.*, caller) {
+                files[caller].input().reject(pos, "private associated constant");
+            }
+            return i;
+        }
+        null
+    }
+
     fn find(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> ?Target {
         let index? = self.lookup(files, owner, path, pos) else { return null; }
         self.entries[index].target.*
@@ -1881,7 +1913,31 @@ impl Namespace {
         self.entries[index].target.*
     }
 
-    fn lookup(*self, files: Slice<Source>, owner: usize, path: str, pos: usize, .up: usize = 0usize) -> ?usize {
+    -- Follow transparent, non-applied aliases without instantiating a
+    -- layout during import binding. Each target has its own module scope.
+    fn associated_parent(*self, files: Slice<Source>, initial: usize) -> ?usize {
+        var header = initial;
+        for i in 0usize..self.headers.len() {
+            self.headers[header].body.* match {
+                .nominal(index) => return index,
+                .callable => return null,
+                .alias(index) => {
+                    return null while self.generic_count(header) != 0usize;
+                    let use_site = self.aliases[index];
+                    return null while use_site.nodes.len() != 1usize;
+                    let node = use_site.nodes[0usize];
+                    return null while node.prefix.* != Prefix.plain;
+                    let owner = self.headers[header].owner.*;
+                    let entry? = self.lookup(files, owner, node.path.as_str(), node.pos.*, .modules_only = true) else { return null; }
+                    let .type_head(next_header) = self.entries[entry].target.* else { return null; }
+                    header = next_header;
+                },
+            }
+        }
+        null
+    }
+
+    fn lookup(*self, files: Slice<Source>, owner: usize, path: str, pos: usize, .up: usize = 0usize, .modules_only: bool = false) -> ?usize {
         var scope = owner;
         for i in 0usize..up {
             let parent? = files[scope].parent.* else { files[owner].input().reject(pos, "path above package root"); }
@@ -1894,6 +1950,12 @@ impl Namespace {
                 let index? = found else { return null; }
                 scope = self.entries[index].target.* match {
                     .module(id) => id,
+                    .type_head(header) => {
+                        return null while modules_only;
+                        let parent? = self.associated_parent(files, header) else { return null; }
+                        found = self.associated(files, owner, parent, part, pos);
+                        continue;
+                    },
                     _ => files[owner].input().reject(pos, "expected module"),
                 }
             }

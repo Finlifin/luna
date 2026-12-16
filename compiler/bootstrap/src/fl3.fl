@@ -103,7 +103,16 @@ pub fn representation(scope: *Namespace, files: Slice<Source>, packages: Slice<P
     node("repr", [h.finalize(), physical])
 }
 
-fn declaration(h: *Sha256, files: Slice<Source>, packages: Slice<Package>, owner: usize, name: str, kind: u8) {
+fn declaration(
+    h: *Sha256,
+    scope: *Namespace,
+    files: Slice<Source>,
+    packages: Slice<Package>,
+    owner: usize,
+    name: str,
+    kind: u8,
+    .parent: ?usize = null,
+) {
     let file = files[owner];
     let package = packages[file.unit.*];
     let pkg = package.name.as_str();
@@ -128,6 +137,15 @@ fn declaration(h: *Sha256, files: Slice<Source>, packages: Slice<Package>, owner
     byte(h, 1u8);
     byte(h, kind);
     canonical_text(h, name);
+    parent match {
+        id? => {
+            let decl = scope.templates[id];
+            byte(h, 1u8);
+            byte(h, if decl.record.* { 3u8 } else { 4u8 });
+            canonical_text(h, decl.name.as_str());
+        },
+        null => {},
+    }
     byte(h, 0u8);
 }
 
@@ -186,7 +204,7 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
     }
     let decl = scope.declaration(id);
     byte(h, 10u8);
-    declaration(h, files, packages, decl.owner.*, decl.name.as_str(), if decl.record.* { 3u8 } else { 4u8 });
+    declaration(h, scope, files, packages, decl.owner.*, decl.name.as_str(), if decl.record.* { 3u8 } else { 4u8 });
     let actual = scope.definitions[id].arguments;
     let count = actual.len().as(u32).to_le_bytes();
     h.update(count.as_slice());
@@ -207,7 +225,7 @@ fn argument_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: 
             let name = identifier(files[item.owner].input(), p.ref);
             byte(h, 31u8);
             byte(h, 3u8);
-            declaration(h, files, packages, item.owner, name, 11u8);
+            declaration(h, scope, files, packages, item.owner, name, 11u8, .parent = item.parent);
             type_term(h, scope, files, packages, ty);
         },
         .runtime(.hole(index), _) => primitive(h, 36u8, 131072u32 + index.as(u32)),
@@ -471,7 +489,7 @@ fn impl_header(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>
         let id = req.contract.interface(scope, files, scope.headers[index].owner.*);
         let t = scope.interfaces[id];
         let key = Sha256.new();
-        declaration(key.ref, files, packages, t.owner.*, t.name.as_str(), 7u8);
+        declaration(key.ref, scope, files, packages, t.owner.*, t.name.as_str(), 7u8);
         let subject = Sha256.new();
         bound(subject.ref, req.slot.*, 0u32);
         clauses.push(node("trait-bound", [subject.finalize(), key.finalize(), unit("args")]));
@@ -488,7 +506,7 @@ pub fn implementation(scope: *Namespace, files: Slice<Source>, packages: Slice<P
         index? => {
             let t = scope.interfaces[index];
             let key = Sha256.new();
-            declaration(key.ref, files, packages, t.owner.*, t.name.as_str(), 7u8);
+            declaration(key.ref, scope, files, packages, t.owner.*, t.name.as_str(), 7u8);
             key.finalize()
         },
         null => unit("inherent"),
@@ -671,11 +689,31 @@ fn contract(
     link_digest(root)
 }
 
-pub fn storage(pkg: str, version: str, sysroot: bool, path: str, name: str, ty: ValueType, nominal: Slice<?Digest>) -> String {
+pub fn storage(
+    scope: *Namespace,
+    parent: ?usize,
+    pkg: str,
+    version: str,
+    sysroot: bool,
+    path: str,
+    name: str,
+    ty: ValueType,
+    nominal: Slice<?Digest>,
+) -> String {
     let parts = owner_parts(pkg, version, sysroot, path);
+    let owner = owner_path(pkg, path);
+    parent match {
+        id? => {
+            let decl = scope.templates[id];
+            let label = decl.name.as_str();
+            parts.push(node("type", [atom(label), atom(if decl.record.* { "\x{3}" } else { "\x{4}" })]));
+            owner.push_str(segment("T", label).as_str());
+        },
+        null => {},
+    }
     parts.push(node("static", [atom(name)]));
-    let root = node("link", [link_target(), hash_owner(parts.as_slice()), direct(ty, nominal), atom(" ")]);
-    finish("_FL3S", owner_path(pkg, path).as_str(), name, "G0_", link_digest(root))
+    let root = node("link", [link_target(), hash_owner(parts.as_slice()), direct(ty, nominal), atom("\0")]);
+    finish("_FL3S", owner.as_str(), name, "G0_", link_digest(root))
 }
 
 fn plain(text: str) -> bool {
