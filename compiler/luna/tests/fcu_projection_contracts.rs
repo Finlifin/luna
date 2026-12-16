@@ -27,6 +27,23 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let helper = r#"
+struct Data { n: i32, m: i32 }
+spec fn project(p: *Data) -> &p *i32 { p.n }
+impl Data {
+    pub spec fn region(*self) -> MemoryView { project(self)'refcell }
+    pub fn get(*self) -> i32 where outcomes read(self.region()) { self.n.* }
+}
+fn main() -> i32 { let d = Data { n: 42, m: 0 } d.get() }
+"#;
+    check("pointer_projection", helper, 0, &[]);
+    check(
+        "pointer_projection_sibling",
+        &helper.replace("self.n.*", "self.m.*"),
+        1,
+        &["[E7301]", "read(self.m)"],
+    );
+
     let trait_view = r#"
 trait State {
     spec fn region(*self) -> MemoryView { self }

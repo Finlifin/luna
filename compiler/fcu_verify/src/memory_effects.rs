@@ -11079,14 +11079,29 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     // A local spec may expose a structural view. Only follow checked
     // projections of an input, never a pointer loaded from that input.
     fn spec_projection(&mut self, callee: ExprId) -> Option<(usize, Projection)> {
-        let decl = match self.body.expr_view(callee) {
+        self.local_spec_projection(self.body, callee, &mut FxHashMap::default())
+    }
+
+    fn local_spec_projection(
+        &mut self,
+        caller: BodyIrRef<'_>,
+        callee: ExprId,
+        memo: &mut FxHashMap<DeclId, Option<(usize, Projection)>>,
+    ) -> Option<(usize, Projection)> {
+        // A trait method may be overridden. Only follow statically selected bodies.
+        let decl = match caller.expr_view(callee) {
             ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => d,
             _ => return None,
         };
-        self.local_spec_projection(decl)
-    }
-
-    fn local_spec_projection(&mut self, decl: DeclId) -> Option<(usize, Projection)> {
+        if let Some(known) = memo.get(&decl) {
+            return known.clone();
+        }
+        // Bound the work of a single expansion. Recursive or opaque calls
+        // retain the same conservative treatment as other unknown views.
+        if memo.len() >= 128 {
+            return None;
+        }
+        memo.insert(decl, None);
         let meta = self.pt.fcu.decls.meta(decl)?;
         if meta.module != self.caller_module
             || !meta.flags.contains(DeclFlags::IS_SPEC)
@@ -11098,10 +11113,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .provider
             .body_for(self.pt, VerifyKey::Decl(decl))
             .ok()??;
-        Self::input_projection(body.as_ref().as_ref(), body.root)
+        let projection = self.input_projection(body.as_ref().as_ref(), body.root, memo);
+        memo.insert(decl, projection.clone());
+        projection
     }
 
-    fn input_projection(body: BodyIrRef<'_>, mut e: ExprId) -> Option<(usize, Projection)> {
+    fn input_projection(
+        &mut self,
+        body: BodyIrRef<'_>,
+        mut e: ExprId,
+        memo: &mut FxHashMap<DeclId, Option<(usize, Projection)>>,
+    ) -> Option<(usize, Projection)> {
         let mut fields = SmallVec::<[u32; 4]>::new();
         while e.is_some() {
             match body.expr_view(e) {
@@ -11112,6 +11134,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 | ExprView::PtrAnonField { pointer, index, .. } => {
                     fields.push(index);
                     e = pointer;
+                }
+                ExprView::CallSimple {
+                    callee, arguments, ..
+                } => {
+                    let (slot, path) = self.local_spec_projection(body, callee, memo)?;
+                    fields.extend(path.indices()?.iter().rev().copied());
+                    e = arguments.iter().nth(slot)?;
+                }
+                ExprView::Call {
+                    callee, arguments, ..
+                } => {
+                    let (slot, path) = self.local_spec_projection(body, callee, memo)?;
+                    fields.extend(path.indices()?.iter().rev().copied());
+                    e = arguments
+                        .iter()
+                        .find(|a| a.parameter as usize == slot)?
+                        .value;
                 }
                 ExprView::Local(slot) if slot.index() < body.header.param_count as usize => {
                     fields.reverse();
@@ -11447,7 +11486,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     result.push(entry);
                 }
                 _ => {
-                    let (0, projection) = Self::input_projection(body, e)? else {
+                    let (0, projection) =
+                        self.input_projection(body, e, &mut FxHashMap::default())?
+                    else {
                         return None;
                     };
                     entry.field_or_target = projection;
