@@ -14,7 +14,7 @@ pub struct Declaration {
     member: ?usize,
     logical: usize,
     boundary: bool,
-    effect_bound: ?u8,
+    effect_bound: ?u32,
     is_unsafe: bool,
     is_pure: bool,
     is_test: bool,
@@ -225,7 +225,7 @@ fn prepare_default(
 struct Signature {
     quote_effects: Vec<usize>,
     returns: Vec<ReturnInput>,
-    effect_bound: ?u8,
+    effect_bound: ?u32,
     is_unsafe: bool,
     is_pure: bool,
     is_test: bool,
@@ -765,7 +765,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 null => null,
             }
             let quote_effects = Vec<usize>.new();
-            var effect_bound: ?u8 = null;
+            var effect_bound: ?u32 = null;
             if not is_test and take(s, p.ref, "where") {
                 if strategy.is_some() {
                     s.reject(p, "generic generated methods are unsupported");
@@ -4082,13 +4082,44 @@ fn check_views(
     }
 }
 
--- Per-parameter and heap masks share the three access bits. System and
--- unknown effects belong to the function as a whole.
+-- Keep a separate read/write/kill mask for every memory root. The
+-- external bound subsumes matching accesses on all roots, including
+-- formal inputs. It never grants system effects.
 const READ: u8 = 1;
 const WRITE: u8 = 2;
 const KILL: u8 = 4;
-const SYSTEM: u8 = 8;
-const UNKNOWN: u8 = 16;
+const SYSTEM: u32 = 262144;
+const UNKNOWN: u32 = 524288;
+
+fn root_access(s: Input, pos: usize, name: str, mask: u8) -> u32 {
+    let shift = if name == "constant" {
+        0u32
+    } else if name == "heap" {
+        3u32
+    } else if name == "local" {
+        6u32
+    } else if name == "global" {
+        9u32
+    } else if name == "tls" {
+        12u32
+    } else if name == "external" {
+        15u32
+    } else {
+        s.reject(pos, "unknown memory root")
+    }
+    mask.as(u32).wrapping_shl(shift)
+}
+
+fn external_access(limit: u32) -> u8 = builtin.math.bit_and(limit.wrapping_shr(15u32), 7u32).as(u8);
+
+fn covers_ambient(limit: u32, actual: u32) -> bool {
+    var allowed = limit;
+    let mask = external_access(limit).as(u32);
+    for i in 0usize..5usize {
+        allowed = builtin.math.bit_or(allowed, mask.wrapping_shl(i.as(u32) * 3u32));
+    }
+    builtin.math.bit_or(allowed, actual) == allowed
+}
 
 fn qualified_view(s: Input, start: usize) -> bool {
     var p = start;
@@ -4105,10 +4136,10 @@ fn parse_outcomes(
     clause: ?usize,
     quotes: Slice<usize>,
     in_trait: bool,
-) -> Tuple<u8, usize> {
+) -> Tuple<u32, usize> {
     var cursor = offset;
     let p = cursor.ref;
-    var effects = 0u8;
+    var effects = 0u32;
     while true {
         let pos = p.*;
         let op = identifier(s, p);
@@ -4132,8 +4163,8 @@ fn parse_outcomes(
             }
             while true {
                 if take(s, p, ".") {
-                    expect(s, p, "heap");
-                    effects = builtin.math.bit_or(effects, mask);
+                    let root = root_access(s, pos, identifier(s, p), mask);
+                    effects = builtin.math.bit_or(effects, root);
                 } else {
                     var start = p.*;
                     var selection: ?QualifiedView = null;
@@ -4190,7 +4221,7 @@ fn parse_outcomes(
     (effects, cursor)
 }
 
-fn merge_effects(slot: *u8, mask: u8) -> bool {
+fn merge_effects(slot: *u32, mask: u32) -> bool {
     let old = slot.*;
     slot.* = builtin.math.bit_or(old, mask);
     slot.* != old
@@ -4205,13 +4236,13 @@ fn check_outcomes(
     paths: *Paths,
     contracts: Slice<Vec<Signature>>,
 ) {
-    let ambient = Vec<u8>.new();
+    let ambient = Vec<u32>.new();
     let write_access = paths.add_access(0usize, 0usize, WRITE);
     let read_access = paths.add_access(0usize, 0usize, READ);
     let modify_access = paths.add_access(0usize, 0usize, builtin.math.bit_or(READ, WRITE));
     let inputs = Vec<usize>.new();
     for i in 0usize..decls.len() {
-        ambient.push(0u8);
+        ambient.push(0u32);
         for k in 0usize..decls[i].count.* + decls[i].logical.* {
             inputs.push(0usize);
         }
@@ -4368,23 +4399,24 @@ fn check_outcomes(
             let req = contracts[d.interface.unwrap()][d.member.unwrap()];
             if req.effect_bound.*.is_some() {
                 let limit = req.effect_bound.*.unwrap();
-                if builtin.math.bit_or(limit, ambient[i].*) != limit {
+                if not covers_ambient(limit, ambient[i].*) {
                     s.reject(d.start, "external effects exceed trait outcomes");
                 }
                 for j in 0usize..req.count.* {
                     let allowed = paths.instantiate_bound(scope, files, d, paths.bounds[req.first.* + j].*);
-                    if not paths.includes(allowed, inputs[d.first + j].*) {
+                    let full = paths.add_access(allowed, 0usize, external_access(limit));
+                    if not paths.includes(full, inputs[d.first + j].*) {
                         s.reject(d.start, "parameter access exceeds trait outcomes");
                     }
                 }
             }
         }
         let bound? = d.effect_bound else { continue; }
-        if builtin.math.bit_or(bound, ambient[i].*) != bound {
+        if not covers_ambient(bound, ambient[i].*) {
             s.reject(d.start, "external effects exceed outcomes");
         }
         for k in d.first..d.first + d.count + d.logical {
-            let allowed = parameters[k].effects.*;
+            let allowed = paths.add_access(parameters[k].effects.*, 0usize, external_access(bound));
             if not paths.includes(allowed, inputs[k].*) {
                 s.reject(parameters[k].name.*, "parameter access exceeds outcomes");
             }

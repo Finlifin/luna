@@ -101,8 +101,10 @@ safety context. The bootstrap still applies its ordinary move and view
 checks inside unsafe blocks.
 
 Explicit outcomes can bound access to pointer parameters, quoted pointers,
-nested fields and the heap with read, write, modify and kill, combined
-with system or empty_effect.
+nested fields and the constant, heap, local, global, TLS and external
+roots with read, write, modify and kill. The external root covers the
+same accesses on parameters and other roots. System effects require a
+separate grant.
 The checker tracks dereferences and propagates call effects to argument
 roots until recursive summaries stabilize. Each open quote has a distinct
 logical input even when a concrete global needs no ABI slot. Public calls use signature
