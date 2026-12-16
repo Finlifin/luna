@@ -85,6 +85,43 @@ def optional_call(actual, fallback="2"):
 
 
 CASES = {
+    "generic_identity": (
+        "fn id(x: T) -> T where T = x; "
+        "fn main() -> i32 = if id(true) { id<i32>(42) } else { 0 };", 42),
+    "generic_named": (
+        "fn second(a: A, b: B) -> B where A, B = b; "
+        "fn main() -> i32 = second<.B = i32, .A = bool>(true, 42);", 42),
+    "generic_nested": (
+        "struct Cell where T { item: T } fn read(x: Cell<T>) -> T where T = x.item; "
+        "fn make(x: T) -> Cell<T> where T = Cell<T> { item: x }; "
+        "fn main() -> i32 = read(make(42));", 42),
+    "generic_default": (
+        "fn choose(x: T, .other: ?T = null) -> T where T { other match { y? => y, null => x } } "
+        "fn main() -> i32 = choose(40) + choose(0, .other = 2);", 42),
+    "generic_comptime": (
+        "fn select(a: T, b: T, comptime flag: bool) -> T where T { if flag { a } else { b } } "
+        "fn main() -> i32 = select(42, 1, true);", 42),
+    "generic_method": (
+        "struct List { n: i32 } impl List { fn pick(self, x: T) -> T where T = x; } "
+        "fn main() -> i32 = List { n: 1 }.pick(42);", 42),
+    "generic_optional": (
+        "fn wrap(x: T) -> ?T where T = x; fn main() -> i32 { "
+        "wrap(42) match { n? => n, null => 0 } }", 42),
+    "generic_reuse": (
+        "fn id(x: T) -> T where T = x; fn pass(x: A) -> A where A = id<A>(x); "
+        "fn main() -> i32 = id(20) + pass(22);", 42),
+    "generic_forward_type": (
+        "struct Item { n: i32 } fn pass(x: T) -> T where T { let tmp: T = x; tmp } "
+        "fn main() -> i32 = pass(Item { n: 42 }).n;", 42),
+    "generic_recursive": (
+        "fn looped(n: i32, x: T) -> T where T { if n == 0 { x } else { looped(n - 1, x) } } "
+        "fn main() -> i32 = looped(3, 42);", 42),
+    "generic_conflict": (
+        "fn first(x: T, y: T) -> T where T = x; fn main() -> i32 = first(42, false);", None),
+    "generic_explicit_mismatch": (
+        "fn id(x: T) -> T where T = x; fn main() -> i32 = id<i32>(false);", None),
+    "generic_unused_invalid": (
+        "fn bad(x: T) -> bool where T = x; fn main() -> i32 = 0;", None),
     "alias_scalar": (
         "typealias Number = i32; typealias Alias = Number; "
         "fn read(n: Alias) -> Number = n; fn main() -> i32 = read(42);", 42),

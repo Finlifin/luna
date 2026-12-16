@@ -343,7 +343,8 @@ impl TypeUse {
         depth: usize,
         subject: ?usize,
     ) -> Argument {
-        TypeUse.evaluate_nodes(self.nodes.as_slice(), scope, files, owner, parent, args, depth, subject)
+        let values = TypeUse.evaluate_nodes(self.nodes.as_slice(), scope, files, owner, parent, args, depth, subject);
+        values[0usize].*
     }
 
     fn evaluate_nodes(
@@ -355,7 +356,7 @@ impl TypeUse {
         args: Slice<Argument>,
         depth: usize,
         subject: ?usize,
-    ) -> Argument {
+    ) -> Vec<Argument> {
         let stack = Vec<Argument>.new();
         let s = files[owner].input();
         for i in 0usize..nodes.len() {
@@ -411,7 +412,38 @@ impl TypeUse {
             stack.truncate(base);
             stack.push(ty);
         }
-        stack[0usize].*
+        stack
+    }
+
+    fn resolve_in(*self, scope: *Namespace, files: Slice<Source>, owner: usize, parent: ?usize, args: Slice<Argument>, subject: ?usize) -> ValueType {
+        let start = self.nodes[0usize].pos.*;
+        self.evaluate(scope, files, owner, parent, args, 0usize, subject).as_type(files[owner].input(), start)
+    }
+
+    fn explicit(
+        *self,
+        scope: *Namespace,
+        files: Slice<Source>,
+        owner: usize,
+        parent: ?usize,
+        args: Slice<Argument>,
+        subject: ?usize,
+        callee: usize,
+    ) -> Vec<?ValueType> {
+        let last = self.nodes.len() - 1usize;
+        let root = self.nodes[last];
+        let s = files[owner].input();
+        let pos = root.pos.*;
+        let order = scope.headers[callee].order(s, pos, root.labels.as_slice());
+        let nodes = self.nodes.as_slice();
+        let children? = nodes.slice(0usize, last) else { std.process.abort(); }
+        let actual = TypeUse.evaluate_nodes(children, scope, files, owner, parent, args, 0usize, subject);
+        let values = Vec<?ValueType>.new();
+        for i in 0usize..order.len() {
+            let j? = order[i].* else { s.reject(pos, "missing type input"); }
+            values.push(actual[j].*.as_type(s, pos));
+        }
+        values
     }
 }
 
@@ -455,6 +487,7 @@ pub struct Definition {
 }
 
 enum TypeBody {
+    callable,
     alias(usize),
     nominal(usize),
 }
@@ -617,6 +650,42 @@ impl Namespace {
         params
     }
 
+    fn clauses(*self, s: Input, p: *usize, owner: usize) -> usize {
+        let id = self.headers.len();
+        let params = Namespace.parameters(s, p);
+        for i in 0usize..params.len() {
+            params[i].domain.* match {
+                .type_value => {},
+                _ => s.reject(p.*, "unsupported function parameter domain"),
+            }
+            params[i].fallback match {
+                _? => s.reject(p.*, "function clause defaults are unsupported"),
+                null => {},
+            }
+        }
+        self.headers.push(Header { owner: owner, params: params, body: .callable });
+        id
+    }
+
+    fn variables(*self, clause: ?usize) -> Vec<Argument> {
+        let values = Vec<Argument>.new();
+        let header? = clause else { return values; }
+        for i in 0usize..self.headers[header].params.len() {
+            values.push(.type_value(.variable(header, i)));
+        }
+        values
+    }
+
+    fn generic_count(*self, header: usize) -> usize = self.headers[header].params.len();
+
+    fn function_path(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> ?usize {
+        let item? = self.lookup(files, owner, path, pos) else { return null; }
+        self.entries[item].target.* match {
+            .function(id) => id,
+            _ => null,
+        }
+    }
+
     fn type_alias(*self, s: Input, offset: usize, owner: usize, access: Access) -> usize {
         var p = offset;
         let name = identifier(s, p.ref);
@@ -699,6 +768,7 @@ impl Namespace {
         return while marks[id].* == 2u8;
         let owner = self.headers[id].owner.*;
         self.headers[id].body.* match {
+            .callable => return,
             .nominal(_) => return,
             .alias(index) => {
                 let target = self.aliases[index];
@@ -785,6 +855,7 @@ impl Namespace {
             values.push(value);
         }
         self.headers[head].body.* match {
+            .callable => s.reject(pos, "expected type"),
             .nominal(index) => ValueType.nominal(self.instantiate(files, index, values.as_slice(), depth)),
             .alias(index) => {
                 let start = self.aliases[index].nodes[0usize].pos.*;
@@ -919,6 +990,133 @@ impl Namespace {
         let id = self.definitions.len();
         self.definitions.push(Definition { arguments: Vec<Argument>.new(), origin: kind, args: args, fields: fields });
         id
+    }
+
+    fn open_type(*self, ty: ValueType) -> bool {
+        ty match {
+            .variable(_, _) => true,
+            .nominal(id) => self.open_definition(id),
+            .optional(id) => self.open_definition(id),
+            .pointer(id) => self.open_definition(id),
+            .fallible(id) => self.open_definition(id),
+            .product(id) => self.open_definition(id),
+            _ => false,
+        }
+    }
+
+    fn open_definition(*self, id: usize) -> bool {
+        let d = self.definitions[id];
+        for i in 0usize..d.arguments.len() {
+            d.arguments[i].* match {
+                .type_value(ty) => {
+                    return true while self.open_type(ty);
+                },
+                _ => {},
+            }
+        }
+        let children = if d.origin.* == Origin.product { d.fields } else { d.args }
+        for i in 0usize..children.len() {
+            return true while self.open_type(children[i].*);
+        }
+        false
+    }
+
+    fn unify(*self, formal: ValueType, actual: ValueType, bindings: Slice<?ValueType>) -> bool {
+        formal match {
+            .variable(_, index) => {
+                bindings[index].* match {
+                    ty? => return actual == ty,
+                    null => bindings[index].* = actual,
+                }
+                return true;
+            },
+            .nominal(id) => {
+                let other = actual match {
+                    .nominal(index) => index,
+                    _ => return false,
+                }
+                let left = self.definitions[id];
+                let right = self.definitions[other];
+                return false while left.origin.* != right.origin.*;
+                for j in 0usize..left.arguments.len() {
+                    let value = right.arguments[j].*;
+                    left.arguments[j].* match {
+                        .type_value(t) => {
+                            let u = value match {
+                                .type_value(ty) => ty,
+                                _ => return false,
+                            }
+                            return false while not self.unify(t, u, bindings);
+                        },
+                        arg => {
+                            return false while arg != value;
+                        },
+                    }
+                }
+                return true;
+            },
+            .optional(id) => {
+                let other = actual match {
+                    .optional(index) => index,
+                    _ => return false,
+                }
+                return self.unify(self.definitions[id].args[0usize].*, self.definitions[other].args[0usize].*, bindings);
+            },
+            .pointer(id) => {
+                let other = actual match {
+                    .pointer(index) => index,
+                    _ => return false,
+                }
+                return self.unify(self.definitions[id].args[0usize].*, self.definitions[other].args[0usize].*, bindings);
+            },
+            _ => formal == actual,
+        }
+    }
+
+    -- Return no contextual type until all variables in this term are bound.
+    fn substitute(*self, files: Slice<Source>, ty: ValueType, bindings: Slice<?ValueType>) -> ?ValueType {
+        return ty while not self.open_type(ty);
+        ty match {
+            .variable(_, index) => bindings[index].*,
+            .nominal(id) => {
+                let head = self.definitions[id].origin.* match {
+                    .declared(index) => index,
+                    _ => std.process.abort(),
+                }
+                let values = Vec<Argument>.new();
+                let count = self.definitions[id].arguments.len();
+                for j in 0usize..count {
+                    let arg = self.definitions[id].arguments[j].*;
+                    arg match {
+                        .type_value(t) => {
+                            let concrete? = self.substitute(files, t, bindings) else { return null; }
+                            values.push(.type_value(concrete));
+                        },
+                        _ => values.push(arg),
+                    }
+                }
+                ValueType.nominal(self.instantiate(files, head, values.as_slice(), 0usize))
+            },
+            .optional(id) => {
+                let inner? = self.substitute(files, self.definitions[id].args[0usize].*, bindings) else { return null; }
+                ValueType.optional(self.wrapper(.optional, inner))
+            },
+            .pointer(id) => {
+                let inner? = self.substitute(files, self.definitions[id].args[0usize].*, bindings) else { return null; }
+                ValueType.pointer(self.wrapper(.pointer, inner))
+            },
+            .fallible(id) => {
+                let count = self.definitions[id].args.len();
+                let ok? = self.substitute(files, self.definitions[id].args[0usize].*, bindings) else { return null; }
+                let members = Vec<ValueType>.new();
+                for j in 1usize..count {
+                    let member? = self.substitute(files, self.definitions[id].args[j].*, bindings) else { return null; }
+                    members.push(member);
+                }
+                self.fallible(members.as_slice(), ok)
+            },
+            _ => null,
+        }
     }
 
     fn tagged(*self, id: usize) -> bool {

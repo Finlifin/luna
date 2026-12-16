@@ -107,6 +107,7 @@ impl IntegerKind {
 }
 
 pub enum ValueType {
+    variable(usize, usize),
     product(usize),
     fallible(usize),
     unit,

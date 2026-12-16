@@ -40,8 +40,16 @@ A runtime function or inherent method can receive integer, bool and str
 comptime parameters from literals or earlier comptime inputs. Each reachable
 combination of values has one specialization, including recursive calls.
 LLVM signatures contain the remaining runtime inputs in declaration order.
-The FL3 argument digest includes the canonical comptime values. Evaluation
-of general comptime expressions and generic function clauses remains open.
+The FL3 argument digest includes the canonical comptime values. General
+comptime expression evaluation remains open.
+
+Functions and inherent methods support type clauses. Free functions accept
+explicit positional and named types, and calls can infer inputs from
+argument types, including nested records, pointers and optionals. Open
+bodies are checked with rigid variables. Concrete instances are checked
+again with substituted parameters and local annotations before lowering.
+Only closed layouts reach LLVM. Value clauses, general constraints,
+generic trait methods and result-directed inference remain open.
 
 It supports forward calls, UTF-8 string literals, parentheses,
 addition, subtraction, multiplication,

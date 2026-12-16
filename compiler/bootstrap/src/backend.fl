@@ -53,6 +53,7 @@ impl Layouts {
 
     fn get(*self, ty: ValueType) -> &self llvm_kit.Type {
         ty match {
+            .variable(_, _) => std.process.abort(),
             .product(id) => self.resolve(id),
             .fallible(id) => self.resolve(id),
             .pointer(id) => self.resolve(id),
@@ -269,7 +270,7 @@ pub fn compile(
         types.push(null);
         unions.push(null);
         tag_types.push(null);
-        if program.scope.definitions[i].origin.* == Origin.fallible {
+        if not program.scope.open_definition(i) and program.scope.definitions[i].origin.* == Origin.fallible {
             tags.push(fl3.error_tags(program.scope, files, packages, i));
         } else {
             let indices = Vec<u64>.new();
@@ -293,6 +294,7 @@ pub fn compile(
         text: ctx.structure(fields.as_slice())!,
     }
     for id in 0usize..program.scope.definitions.len() {
+        continue while program.scope.open_definition(id);
         let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
         let ty = if program.scope.tagged(id) {
@@ -365,6 +367,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         physical.push(null);
     }
     for id in 0usize..program.scope.definitions.len() {
+        continue while program.scope.open_definition(id);
         let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
         let shape = if program.scope.tagged(id) {
@@ -418,8 +421,20 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
             },
             null => {},
         }
-        if instance.operands.len() != types.len() {
+        let base = program.decls.len() - program.requests.len();
+        if instance.function.* >= base {
+            let clauses = program.requests[instance.function.* - base].types;
+            arguments = std.fmt.format("G{}_", clauses.len() + instance.operands.len() - types.len());
+            for k in 0usize..clauses.len() {
+                let ty = clauses[k].*;
+                specialization.push(fl3.type_argument(program.scope, files, packages, ty));
+                arguments.push_str("t");
+                arguments.push_str(fl3.preview(program.scope, files, packages, ty).as_str());
+            }
+        } else if instance.operands.len() != types.len() {
             arguments = std.fmt.format("G{}_", instance.operands.len() - types.len());
+        }
+        if instance.operands.len() != types.len() {
             for k in 0usize..instance.operands.len() {
                 let value = instance.operands[k].*;
                 value match {

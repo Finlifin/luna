@@ -1,12 +1,13 @@
 use body.{Body, IntegerKind, Op, Predicate, ValueType}
 use derivation.{Derivations, FunctionSource, Instance, register}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
-use namespace.{Access, Interface, Namespace, Origin, Target, TypeUse}
+use namespace.{Access, Argument, Interface, Namespace, Origin, Target, TypeUse}
 use sources.Project;
 use sources.Source;
 use std.prelude.*;
 
 pub struct Declaration {
+    clause: ?usize,
     strategy: ?usize,
     interface: ?usize,
     subject: ?usize,
@@ -81,7 +82,14 @@ fn parse_predicate(s: Input, op: str, pos: usize) -> Predicate {
     s.reject(pos, "expected comparison")
 }
 
+pub struct Request {
+    source: usize,
+    depth: usize,
+    types: Vec<ValueType>,
+}
+
 pub struct Program {
+    requests: Vec<Request>,
     parameters: Vec<Parameter>,
     scope: Namespace,
     decls: Vec<Declaration>,
@@ -92,7 +100,7 @@ pub struct Program {
 impl Program {
     pub fn entry(*self, files: Slice<Source>) -> usize {
         let index = self.scope.function(files, 0usize, "main", 0usize);
-        if self.decls[index].count.* != 0usize {
+        if self.decls[index].count.* != 0usize or self.decls[index].clause.*.is_some() {
             files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected main without parameters");
         }
         if self.decls[index].result.* != ValueType.integer(.signed32) and self.decls[index].result.* != ValueType.unit {
@@ -114,7 +122,7 @@ derive Clone, Copy for ParameterSource;
 -- supplies an override. A reference reads a previously prepared argument.
 enum DefaultValue {
     previous(usize),
-    absent(usize),
+    absent,
     integer(u64, IntegerKind),
     boolean(bool),
     text(usize),
@@ -143,7 +151,7 @@ fn prepare_default(
     let token = next(s, p.ref);
     if token == "null" {
         return ty match {
-            .optional(id) => DefaultValue.absent(id),
+            .optional(_) => DefaultValue.absent,
             _ => s.reject(pos, "null default requires an optional type"),
         }
     }
@@ -187,6 +195,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    clause: ?usize,
     receiver: bool,
     access: Access,
     owner: usize,
@@ -463,6 +472,13 @@ pub fn check(project: *Project) -> Program {
             if explicit and not take(s, p.ref, "void") {
                 result = TypeUse.parse(s, p.ref);
             }
+            var clause: ?usize = null;
+            if take(s, p.ref, "where") {
+                if contract.is_some() or strategy.is_some() {
+                    s.reject(p, "generic trait method clauses are unsupported");
+                }
+                clause = scope.clauses(s, p.ref, owner);
+            }
             let shorthand = contract.is_none() and take(s, p.ref, "=");
             if contract.is_some() {
                 expect(s, p.ref, ";");
@@ -474,6 +490,7 @@ pub fn check(project: *Project) -> Program {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                clause: clause,
                 view: view,
                 access: access,
                 receiver: receiver,
@@ -558,9 +575,13 @@ pub fn check(project: *Project) -> Program {
             },
             null => {},
         }
+        if interface.is_some() and sig.clause.*.is_some() {
+            files[sig.owner.*].input().reject(sig.start.*, "generic trait method clauses are unsupported");
+        }
+        let variables = scope.variables(sig.clause.*);
         let first = params.len();
         for j in sig.first.*..sig.first.* + sig.count.* {
-            let ty = types[j].resolve(scope.ref, files, sig.owner.*, .subject = subject);
+            let ty = types[j].resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject);
             let early = names[j].early.*;
             if early and ty != ValueType.boolean and ty != ValueType.text and ty.integer_kind().is_none() {
                 files[sig.owner.*].input().reject(names[j].name.*, "unsupported comptime domain");
@@ -584,12 +605,13 @@ pub fn check(project: *Project) -> Program {
             params.push(ty);
         }
         let result = sig.result match {
-            ty? => ty.resolve(scope.ref, files, sig.owner.*, .subject = subject),
+            ty? => ty.resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject),
             null => ValueType.unit,
         }
         decls
             .push(
                 Declaration {
+                    clause: sig.clause.*,
                     subject: subject,
                     strategy: strategy,
                     view: sig.view.*,
@@ -617,14 +639,50 @@ pub fn check(project: *Project) -> Program {
     );
     let bodies = Vec<Body>.new();
     let uses = Vec<Vec<Loan>>.new();
-    for i in 0usize..decls.len() {
-        let (body, loans) = resolve(files, scope.ref, decls.as_slice(), parameters.as_slice(), params.as_slice(), i);
+    let requests = Vec<Request>.new();
+    let base = decls.len();
+    var i = 0usize;
+    while i < base + requests.len() {
+        let env = Vec<Argument>.new();
+        var level = 0usize;
+        if i >= base {
+            let request = requests[i - base];
+            level = request.depth.*;
+            let original = decls[request.source.*].*;
+            let bindings = Vec<?ValueType>.new();
+            for k in 0usize..request.types.len() {
+                let ty = request.types[k].*;
+                bindings.push(ty);
+                env.push(.type_value(ty));
+            }
+            var concrete = original;
+            concrete.first = params.len();
+            let s = files[original.owner].input();
+            for j in 0usize..original.count {
+                let t = params[original.first + j].*;
+                let ty? = scope.substitute(files, t, bindings.as_slice()) else { s.reject(original.start, "unresolved parameter"); }
+                params.push(ty);
+                let param = parameters[original.first + j].*;
+                parameters.push(param);
+            }
+            let result? = scope.substitute(files, original.result, bindings.as_slice()) else { s.reject(original.start, "unresolved result"); }
+            concrete.result = result;
+            decls.push(concrete);
+        } else {
+            let variables = scope.variables(decls[i].clause.*);
+            for j in 0usize..variables.len() {
+                env.push(variables[j].*);
+            }
+        }
+        let (body, loans) =
+            resolve(files, scope.ref, decls.as_slice(), parameters.as_slice(), params.as_slice(), i, base, requests.ref, env.as_slice(), level);
         check_moves(files[decls[i].owner.*].input(), body.ref);
         uses.push(loans);
         bodies.push(body);
+        i += 1usize;
     }
     check_views(files, scope.ref, decls.as_slice(), bodies.as_slice(), uses.as_slice());
-    Program { parameters: parameters, scope: scope, params: params, decls: decls, bodies: bodies }
+    Program { requests: requests, parameters: parameters, scope: scope, params: params, decls: decls, bodies: bodies }
 }
 
 -- An address initially lasts for the expression that creates it. A
@@ -639,6 +697,12 @@ struct Loan {
 derive Clone, Copy for Loan;
 
 struct Resolver {
+    base: usize,
+    requests: *Vec<Request>,
+    clause: ?usize,
+    env: Slice<Argument>,
+    level: usize,
+    symbolic: bool,
     first: usize,
     parameters: Slice<Parameter>,
     loans: Vec<Loan>,
@@ -1125,8 +1189,47 @@ impl Resolver {
         self.expression(s, decls, 1usize, depth, .expected = expected)
     }
 
-    fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize) -> usize {
+    fn request(*self, s: Input, callee: usize, bindings: Slice<?ValueType>) -> usize {
+        let types = Vec<ValueType>.new();
+        for i in 0usize..bindings.len() {
+            let ty? = bindings[i].* else { s.reject(self.p.*, "cannot infer clause input"); }
+            types.push(ty);
+        }
+
+        -- An open body is checked but never lowered. Its calls are
+        -- resolved again when a concrete use instantiates the body.
+        return callee while self.symbolic.*;
+        for i in 0usize..self.requests.*.len() {
+            let request = self.requests.*[i];
+            continue while request.source.* != callee;
+            var same = true;
+            for j in 0usize..types.len() {
+                if request.types[j].* != types[j].* {
+                    same = false;
+                    break;
+                }
+            }
+            return self.base.* + i while same;
+        }
+        if self.level.* >= 128usize {
+            s.reject(self.p.*, "excessive function instantiation depth");
+        }
+        let index = self.base.* + self.requests.*.len();
+        self.requests.*.push(Request { source: callee, types: types, depth: self.level.* + 1usize });
+        index
+    }
+
+    fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize, bindings: Vec<?ValueType>) -> usize {
         let signature = decls[callee].*;
+        signature.clause match {
+            header? => {
+                let count = self.scope.*.generic_count(header);
+                while bindings.len() < count {
+                    bindings.push(null);
+                }
+            },
+            null => {},
+        }
         let slots = Vec<?usize>.new();
         for i in 0usize..signature.count {
             slots.push(null);
@@ -1176,9 +1279,15 @@ impl Resolver {
             if slots[slot].*.is_some() {
                 s.reject(self.p.*, "duplicate argument");
             }
-            let ty = self.params[signature.first + slot].*;
+            let formal = self.params[signature.first + slot].*;
+            let ty = self.scope.*.substitute(self.files.*, formal, bindings.as_slice());
             let arg = self.expression(s, decls, 1usize, depth + 1usize, .expected = ty);
-            if self.body.types[arg].* != ty {
+            let actual = self.body.types[arg].*;
+            let valid = ty match {
+                known? => actual == known,
+                null => self.scope.*.unify(formal, actual, bindings.as_slice()),
+            }
+            if not valid {
                 s.reject(self.p.*, "argument type mismatch");
             }
             slots[slot].* = arg;
@@ -1193,7 +1302,16 @@ impl Resolver {
                     let fallback? = self.parameters[signature.first + i].fallback.* else { s.reject(self.p.*, "missing argument"); }
                     fallback match {
                         .previous(index) => args[index].*,
-                        .absent(id) => self.body.emit(.absent(id)),
+                        .absent => {
+                            let formal = self.params[signature.first + i].*;
+                            let ty? = self.scope.*.substitute(self.files.*, formal, bindings.as_slice()) else {
+                                s.reject(self.p.*, "cannot infer default type");
+                            }
+                            ty match {
+                                .optional(id) => self.body.emit(.absent(id)),
+                                _ => s.reject(self.p.*, "expected optional parameter"),
+                            }
+                        },
                         .integer(bits, kind) => self.body.emit(.integer(bits, kind)),
                         .boolean(flag) => self.body.emit(.boolean(flag)),
                         .text(pos) => {
@@ -1220,7 +1338,14 @@ impl Resolver {
             self.retain(value, null);
             args.push(value);
         }
-        self.body.call(callee, args.as_slice(), signature.result)
+        if signature.clause.is_none() {
+            return self.body.call(callee, args.as_slice(), signature.result);
+        }
+        let target = self.request(s, callee, bindings.as_slice());
+        let result? = self.scope.*.substitute(self.files.*, signature.result, bindings.as_slice()) else {
+            s.reject(self.p.*, "unresolved call result");
+        }
+        self.body.call(target, args.as_slice(), result)
     }
 
     fn nominal(*self, s: Input, path: str, start: usize) -> usize {
@@ -1410,12 +1535,24 @@ impl Resolver {
                             if take(s, self.p, "<") {
                                 self.p.* = start;
                                 let ty = TypeUse.parse(s, self.p);
-                                let id = ty.resolve(self.scope.*, self.files.*, self.owner.*, .subject = self.subject.*) match {
-                                    .nominal(index) => index,
-                                    _ => s.reject(start, "expected nominal type"),
+                                self.scope.*.function_path(self.files.*, self.owner.*, path.as_str(), start) match {
+                                    callee? => {
+                                        let header? = decls[callee].clause.* else { s.reject(start, "unexpected function clause arguments"); }
+                                        let bindings =
+                                            ty.explicit(self.scope.*, self.files.*, self.owner.*, self.clause.*, self.env.*, self.subject.*, header);
+                                        expect(s, self.p, "(");
+                                        self.invoke(s, decls, callee, null, depth, bindings)
+                                    },
+                                    null => {
+                                        let id = ty
+                                            .resolve_in(self.scope.*, self.files.*, self.owner.*, self.clause.*, self.env.*, self.subject.*) match {
+                                            .nominal(index) => index,
+                                            _ => s.reject(start, "expected nominal type"),
+                                        }
+                                        expect(s, self.p, "{");
+                                        self.construct(s, decls, id, depth + 1usize)
+                                    },
                                 }
-                                expect(s, self.p, "{");
-                                self.construct(s, decls, id, depth + 1usize)
                             } else if take(s, self.p, "{") {
                                 let id = self.nominal(s, path.as_str(), start);
                                 self.construct(s, decls, id, depth + 1usize)
@@ -1426,7 +1563,7 @@ impl Resolver {
                                     null => {
                                         expect(s, self.p, "(");
                                         let callee = self.scope.*.callable(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
-                                        self.invoke(s, decls, callee, null, depth)
+                                        self.invoke(s, decls, callee, null, depth, Vec<?ValueType>.new())
                                     },
                                 }
                             }
@@ -1455,7 +1592,7 @@ impl Resolver {
                     expect(s, self.p, ")");
                     view = ty.as_interface(self.scope.*, self.files.*, self.owner.*);
                     if view.is_none() {
-                        let target = ty.resolve(self.scope.*, self.files.*, self.owner.*, .subject = self.subject.*);
+                        let target = ty.resolve_in(self.scope.*, self.files.*, self.owner.*, self.clause.*, self.env.*, self.subject.*);
                         let source = self.body.types[lhs].*;
                         continue while source == target;
                         let kind? = target.integer_kind() else { s.reject(look, "unsupported conversion target"); }
@@ -1488,7 +1625,7 @@ impl Resolver {
                     if self.body.types[lhs].* != formal {
                         s.reject(self.p.*, "receiver type mismatch");
                     }
-                    lhs = self.invoke(s, decls, target, lhs, depth);
+                    lhs = self.invoke(s, decls, target, lhs, depth, Vec<?ValueType>.new());
                 } else if view.is_some() {
                     s.reject(look, "expected trait method call");
                 } else {
@@ -1704,7 +1841,7 @@ impl Resolver {
                 var annotation: ?ValueType = null;
                 if take(s, self.p, ":") {
                     let ty = TypeUse.parse(s, self.p);
-                    annotation = ty.resolve(self.scope.*, self.files.*, self.owner.*, .subject = self.subject.*);
+                    annotation = ty.resolve_in(self.scope.*, self.files.*, self.owner.*, self.clause.*, self.env.*, self.subject.*);
                 }
                 expect(s, self.p, "=");
 
@@ -1771,6 +1908,10 @@ fn resolve(
     parameters: Slice<Parameter>,
     params: Slice<ValueType>,
     i: usize,
+    base: usize,
+    requests: *Vec<Request>,
+    env: Slice<Argument>,
+    level: usize,
 ) -> Tuple<Body, Vec<Loan>> {
     var body = Body.new();
     let entry = body.begin();
@@ -1784,6 +1925,12 @@ fn resolve(
         locals.push(Local { start: parameters[d.first + j].name.*, binding: binding });
     }
     var resolver = Resolver {
+        base: base,
+        requests: requests,
+        clause: d.clause,
+        env: env,
+        level: level,
+        symbolic: i < base and d.clause.is_some(),
         first: d.first,
         parameters: parameters,
         loans: Vec<Loan>.new(),
@@ -1852,6 +1999,7 @@ fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
 
 fn affine(scope: *Namespace, ty: ValueType) -> bool {
     ty match {
+        .variable(_, _) => true,
         .fallible(_) => true,
         .optional(id) => affine(scope, scope.definitions[id].args[0usize].*),
         .nominal(_) => true,

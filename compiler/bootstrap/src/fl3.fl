@@ -221,8 +221,15 @@ fn integer_id(kind: IntegerKind) -> u32 {
     }
 }
 
+pub fn type_argument(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) -> Digest {
+    let h = Sha256.new();
+    type_term(h.ref, scope, files, packages, ty);
+    h.finalize()
+}
+
 fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
     ty match {
+        .variable(_, _) => std.process.abort(),
         .product(child) => nominal_term(h, scope, files, packages, child),
         .fallible(child) => nominal_term(h, scope, files, packages, child),
         .pointer(child) => nominal_term(h, scope, files, packages, child),
@@ -324,6 +331,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
 
 pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
     ty match {
+        .variable(_, _) => std.process.abort(),
         .product(id) => layouts[id].*.unwrap(),
         .fallible(id) => layouts[id].*.unwrap(),
         .pointer(_) => unit("ptr"),
@@ -338,6 +346,7 @@ pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
 
 fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     let repr = ty match {
+        .variable(_, _) => std.process.abort(),
         .product(id) => nominal[id].*.unwrap(),
         .fallible(id) => nominal[id].*.unwrap(),
         .pointer(id) => nominal[id].*.unwrap(),
@@ -394,7 +403,7 @@ fn owner_path(pkg: str, path: str) -> String {
     package_part
 }
 
-fn preview(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) -> String {
+pub fn preview(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) -> String {
     let out = String.new();
     ty match {
         .pointer(id) => {
