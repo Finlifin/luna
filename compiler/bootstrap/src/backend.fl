@@ -490,6 +490,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                 let input = clauses[k].*;
                 specialization.push(fl3.argument(program.scope, files, packages, input));
                 input match {
+                    .global(_, _) => arguments.push_str("e"),
                     .runtime(_, _) => {
                         carriers.push(input);
                         arguments.push_str("e");

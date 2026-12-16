@@ -610,7 +610,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 if strategy.is_some() {
                     s.reject(p, "generic generated methods are unsupported");
                 }
-                let (head, end) = scope.clauses(s, p, owner, .parent = clause);
+                let (head, end) = scope.clauses(s, p, owner, .parent = clause, .defaults = not nested);
                 clause = head;
                 p = end;
             }
@@ -999,6 +999,10 @@ impl Resolver {
                     let t = self.body.types[value].*;
                     let .pointer(_) = t else { continue; }
                     let identity = self.body.ops[value].* match {
+                        .global(id, _) => {
+                            node.prefix.* = .captured(.global(id, t));
+                            continue;
+                        },
                         .address(slot, _, _) => Identity.place(self.function_index.*, slot),
                         .clause(j, _) => {
                             node.prefix.* = .captured(self.env[j].*);
@@ -1501,6 +1505,9 @@ impl Resolver {
     fn request(*self, s: Input, callee: usize, header: usize, bindings: Slice<?Argument>) -> usize {
         let types = Vec<Argument>.new();
         for i in 0usize..bindings.len() {
+            if bindings[i].*.is_none() {
+                bindings[i].* = self.scope.*.default_input(self.files.*, header, i, types.as_slice());
+            }
             let ty? = bindings[i].* else { s.reject(self.p.*, "cannot infer clause input"); }
             types.push(ty);
         }
@@ -2489,6 +2496,8 @@ fn resolve(
             for j in 0usize..env.len() {
                 let (pos, ty)? = scope.value_slot(header, j) else { continue; }
                 let value = env[j].* match {
+                    .global(id, .pointer(ptr)) => body.emit(.global(id, ptr)),
+                    .global(_, _) => s.reject(pos, "invalid global carrier"),
                     .runtime(_, _) => continue,
                     .variable(_, _, _) => body.emit(.clause(j, ty)),
                     .integer(n, negative) => {

@@ -128,7 +128,27 @@ impl Ticket<p> where quote p: lift *Owner {
 """
 
 
+GLOBAL_QUOTE = """const N: i32 = 40;
+const P: *i32 = N.ref;
+struct Ticket where quote .p: lift *i32 = P { n: i32 }
+impl Ticket<p> where quote p: lift *i32 {
+    fn get(self) -> i32 = p.* + self.n;
+}
+"""
+
+
 CASES = {
+    "global_quote_default": (GLOBAL_QUOTE + "fn main() -> i32 { let x = Ticket { n: 2 } x.get() }", 42),
+    "global_quote_override": (GLOBAL_QUOTE + "fn main() -> i32 { let a = 20; let x = Ticket<.p = a.ref> { n: 2 } let y = Ticket { n: 0 } x.get() + y.get() - 20 }", 42),
+    "global_quote_explicit": (GLOBAL_QUOTE + "fn main() -> i32 { let x = Ticket<.p = P> { n: 2 } x.get() }", 42),
+    "global_quote_parameter": ("const N: i32 = 42; const P: *i32 = N.ref; fn get() -> i32 where quote p: lift *i32 = p.*; fn main() -> i32 = get<P>();", 42),
+    "global_quote_fallback": ("const N: i32 = 42; const P: *i32 = N.ref; fn get() -> i32 where quote .p: lift *i32 = P { p.* } fn main() -> i32 = get();", 42),
+    "global_quote_relay": ("const N: i32 = 42; const P: *i32 = N.ref; fn get() -> i32 where quote p: lift *i32 = p.*; fn relay() -> i32 where quote q: lift *i32 = get<q>(); fn main() -> i32 = relay<P>();", 42),
+    "clause_fallback_value": ("fn ret() -> i32 where .n: i32 = 42 { n } fn main() -> i32 = ret();", 42),
+    "clause_fallback_type": ("fn ret(x: T) -> T where .T: Type = i32 { x } fn main() -> i32 = ret(42);", 42),
+    "clause_fallback_prefix": ("fn pick() -> i32 where n: i32, .m: i32 = n { m } fn main() -> i32 = pick<42>();", 42),
+    "global_quote_alias": (GLOBAL_QUOTE + "const Q: *i32 = N.ref; fn main() -> i32 { let x: Ticket<.p = P> = Ticket<.p = Q> { n: 2 } x.get() }", 42),
+    "global_quote_wrong": (GLOBAL_QUOTE + "const M: i32 = 40; const Q: *i32 = M.ref; fn main() -> i32 { let x: Ticket<.p = P> = Ticket<.p = Q> { n: 2 } x.get() }", None),
     "global_pointer": ("const N: i32 = 42; const P: *i32 = N.ref; fn read() -> *i32 = P; fn main() -> i32 = read().*;", 42),
     "global_forward": ("const P: *i32 = N.ref; const N: i32 = 21; fn read() -> i32 = P.*; fn main() -> i32 = read() + P.*;", 42),
     "global_unreferenced": ("const N: i32 = 21; const P: *i32 = N.ref; fn main() -> i32 = N + N;", 42),

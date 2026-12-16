@@ -78,6 +78,7 @@ pub enum Identity {
 derive Clone, Copy, Eq for Identity;
 
 pub enum Argument {
+    global(usize, ValueType),
     runtime(Identity, ValueType),
     variable(usize, usize, ValueType),
     type_value(ValueType),
@@ -117,6 +118,7 @@ impl Argument {
 
     fn check(self, s: Input, pos: usize, domain: Domain) {
         let valid = self match {
+            .global(_, ty) => domain.value_type() == ty,
             .runtime(_, ty) => domain.value_type() == ty,
             .variable(_, _, ty) => domain.value_type() == ty,
             .type_value(
@@ -218,6 +220,19 @@ impl TypeNode {
             }
             return .primitive(.boolean) while path == "bool";
             return .primitive(.text) while path == "str";
+        }
+        scope.find(files, owner, path, self.pos.*) match {
+            .staged(index)? => {
+                let item? = scope.constants[index].* else { files[owner].input().reject(self.pos.*, "expected a constant input"); }
+                if count != 0usize {
+                    files[owner].input().reject(self.pos.*, "constant is not callable");
+                }
+                return item.ty match {
+                    .pointer(_) => TypeHead.literal(.global(item.bits.as(usize), item.ty)),
+                    _ => files[owner].input().reject(self.pos.*, "unsupported constant input"),
+                }
+            },
+            _ => {},
         }
         let head = scope.head(files, owner, path, self.pos.*);
         let order = scope.headers[head].order(files[owner].input(), self.pos.*, self.labels.as_slice());
@@ -526,7 +541,10 @@ impl TypeUse {
         let actual = TypeUse.evaluate_nodes(children, scope, files, owner, parent, args, 0usize, TypeUse.self_type(subject));
         let values = Vec<?Argument>.new();
         for i in 0usize..order.len() {
-            let j? = order[i].* else { s.reject(pos, "missing type input"); }
+            let j? = order[i].* else {
+                values.push(null);
+                continue;
+            }
             let value = actual[j].*;
 
             let domain = scope.headers[callee].params[i].domain.*;
@@ -1058,17 +1076,26 @@ impl Namespace {
         null
     }
 
-    fn clauses(*self, s: Input, start: usize, owner: usize, .parent: ?usize = null) -> Tuple<usize, usize> {
+    fn clauses(*self, s: Input, start: usize, owner: usize, .parent: ?usize = null, .defaults: bool = false) -> Tuple<usize, usize> {
         let id = self.headers.len();
         let (params, end) = self.parameters(s, start, .header = id, .parent = parent);
         for i in 0usize..params.len() {
+            continue while defaults;
             params[i].fallback match {
-                _? => s.reject(start, "function clause defaults are unsupported"),
+                _? => s.reject(start, "implementation and trait clause defaults are unsupported"),
                 null => {},
             }
         }
         self.headers.push(Header { parent: parent, owner: owner, params: params, body: .callable });
         (id, end)
+    }
+
+    fn default_input(*self, files: Slice<Source>, header: usize, index: usize, earlier: Slice<Argument>) -> ?Argument {
+        let param = self.headers[header].params[index];
+        let fallback? = param.fallback else { return null; }
+        let owner = self.headers[header].owner.*;
+        let value = fallback.evaluate(self, files, owner, header, earlier, 0usize, null);
+        value
     }
 
     fn variables(*self, clause: ?usize) -> Vec<Argument> {

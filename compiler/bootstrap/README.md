@@ -18,7 +18,7 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at f38e5c8d or later for
+Use a Rust Luna build from this branch at 0b9b9053 or later for
 global constant storage and local quote carrier checks.
 
 Typed module constants with integer and boolean initializers are available
@@ -33,9 +33,11 @@ pointer. The caller tracks identity in nominal type arguments and loans.
 Specializations use numbered holes and receive pointers after the ordinary
 runtime arguments. This preserves record layout and shares code across
 different local owners. The FL3 environment uses erased pointer slots and
-the delivery signature retains the concrete pointee. Global defaults,
-by-value quotes and runtime environments nested in generic type arguments
-still need delivery support.
+the delivery signature retains the concrete pointee. A global pointer constant also works as a quote or nominal default.
+Its target declaration supplies identity, including for aliases. It needs
+no hidden parameter. Free function clause defaults can use earlier inputs
+after inference. By-value quotes and runtime environments nested in
+generic type arguments still need delivery support.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer

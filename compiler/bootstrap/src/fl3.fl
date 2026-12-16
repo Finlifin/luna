@@ -1,5 +1,6 @@
 use body.{IntegerKind, ValueType}
 use crypto_hash.Sha256;
+use lexer.identifier;
 use manifest.Package;
 use mono;
 use namespace.{Argument, Namespace, Origin}
@@ -200,6 +201,15 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
 
 fn argument_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, value: Argument) {
     value match {
+        .global(id, ty) => {
+            let item = scope.constants[id].*.unwrap();
+            var p = item.name;
+            let name = identifier(files[item.owner].input(), p.ref);
+            byte(h, 31u8);
+            byte(h, 3u8);
+            declaration(h, files, packages, item.owner, name, 11u8);
+            type_term(h, scope, files, packages, ty);
+        },
         .runtime(.hole(index), _) => primitive(h, 36u8, 131072u32 + index.as(u32)),
         .runtime(_, _) => std.process.abort(),
         .variable(_, slot, .pointer(_)) => bound(h, slot, 2u32),
@@ -538,6 +548,8 @@ pub fn preview(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>
                         out.push_str("t");
                         out.push_str(preview(scope, files, packages, ty).as_str());
                     },
+                    .global(_, _) => out.push_str("e"),
+                    .runtime(_, _) => out.push_str("e"),
                     _ => out.push_str("k"),
                 }
                 break while out.len() > 202usize;
