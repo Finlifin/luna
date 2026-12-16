@@ -4,8 +4,8 @@ use std.prelude.*;
 use text.Message;
 
 pub struct AbiLayout {
-    size: u64,
-    alignment: u32,
+    pub size: u64,
+    pub alignment: u32,
 }
 
 derive Clone, Copy for AbiLayout;
