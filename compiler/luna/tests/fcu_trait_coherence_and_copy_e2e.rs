@@ -843,3 +843,39 @@ fn pass(x: *T.Item) -> &x *T.Item where T :- Source { x }
         );
     }
 }
+
+#[test]
+fn projected_receiver_requires_a_stable_source() {
+    let src = r#"
+trait Source {
+    assoc Item: Type;
+    fn get(self) -> Self.Item;
+}
+trait Read { fn read(self) -> i32; }
+struct Entry { n: i32 }
+impl Read for Entry { fn read(self) -> i32 { self.n } }
+impl Entry { fn read(self) -> i32 { 1 } }
+struct Data { value: Entry }
+impl Source for Data {
+    assoc Item: Type = Entry;
+    fn get(self) -> Entry { self.value }
+}
+fn fetch(p: A) -> i32
+where A :- Source, requires A.Item :- Read
+{ p.get().read() }
+fn main() -> i32 { fetch(Data { value: Entry { n: 42 } }) }
+"#;
+    let report = check_source(
+        "missing_projected_bound",
+        &src.replace(", requires A.Item :- Read", ""),
+    );
+    assert!(
+        report.diagnostics.join("\n").contains("no field `read`"),
+        "{:?}",
+        report.diagnostics
+    );
+    assert_eq!(
+        build_and_run_exit_code("projected_bound", src, OptimizationLevel::O0),
+        42
+    );
+}

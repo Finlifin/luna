@@ -737,12 +737,12 @@ pub fn elaborate_decl_sig(
 // Keep the unqualified FieldType term for dependent equality constraints
 // and defer reduction until instantiation.
 // Value parameter fields belong to dependent expression elaboration.
-fn check_projection(
+fn resolve_projection(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     sym: fcu::SymId,
     mut pending: Vec<(DeclId, Vec<TermId>, Vec<DeclId>)>,
-) -> Result<(), String> {
+) -> Result<(DeclId, DeclId, Vec<TermId>), String> {
     let pool = &pt.fcu.pool;
     let mut seen = std::collections::HashSet::new();
     let mut selected = None;
@@ -765,7 +765,7 @@ fn check_projection(
                 })
             })
         {
-            let projection = (member, args);
+            let projection = (interface, member, args);
             if selected.as_ref().is_some_and(|old| *old != projection) {
                 return Err(format!(
                     "ambiguous associated member `{}`",
@@ -794,7 +794,7 @@ fn check_projection(
             }
         }
     }
-    selected.map(|_| ()).ok_or_else(|| {
+    selected.ok_or_else(|| {
         format!(
             "no trait bound supplies associated member `{}`",
             pool.sym_str(sym)
@@ -802,16 +802,16 @@ fn check_projection(
     })
 }
 
-fn check_signature_projections(
+fn projection_source(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     ty: TermId,
     capabilities: &[ClauseItem],
     depth: u32,
-) -> Result<(), String> {
+) -> Result<TermId, String> {
     let pool = &pt.fcu.pool;
     if ty.is_preinterned() || capabilities.is_empty() {
-        return Ok(());
+        return Ok(ty);
     }
     if let TermData::FieldType { subject, field } = pool.view(ty)
         && let TermData::Bound {
@@ -835,10 +835,38 @@ fn check_signature_projections(
             }
         }
         if pending.is_empty() {
-            return Ok(());
+            return Ok(ty);
         }
-        return check_projection(exec, pt, sym, pending);
+        let (interface, member, args) = resolve_projection(exec, pt, sym, pending)?;
+        let args: Vec<_> = args
+            .into_iter()
+            .map(|arg| semantic_pool::shift_bound(pool, pt.tid, arg, depth as i32, 0))
+            .collect();
+        return Ok(pool.intern_term(
+            pt.tid,
+            &TermKey::AssociatedType {
+                interface,
+                member,
+                subject,
+                args: &args,
+            },
+        ));
     }
+    Ok(ty)
+}
+
+fn check_signature_projections(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    capabilities: &[ClauseItem],
+    depth: u32,
+) -> Result<(), String> {
+    if ty.is_preinterned() || capabilities.is_empty() {
+        return Ok(());
+    }
+    projection_source(exec, pt, ty, capabilities, depth)?;
+    let pool = &pt.fcu.pool;
     let mut result = Ok(());
     semantic_pool::runtime_env::map_term_children(pool, pt.tid, ty, |child, extra| {
         if result.is_ok() {
@@ -1115,6 +1143,17 @@ fn elaborate_fn_sig_data(
         }
         None => TermId::VOID,
     };
+    // A projected capability describes a particular interface's member.
+    // Preserve that identity when matching method receivers in open bodies.
+    for i in 0..capabilities.len() {
+        if let ClauseItem::TraitBound { subject, .. } = capabilities[i] {
+            let bound = projection_source(exec, pt, subject, &capabilities, 0)
+                .map_err(|message| sig_error(pt.fcu, sig_unit, item_file, item.span, message))?;
+            if let ClauseItem::TraitBound { subject, .. } = &mut capabilities[i] {
+                *subject = bound;
+            }
+        }
+    }
     for (i, spec) in param_specs.iter().enumerate() {
         check_signature_projections(exec, pt, spec.ty, &capabilities, 1).map_err(|message| {
             sig_error(pt.fcu, sig_unit, item_file, fn_sig.params[i].span, message)

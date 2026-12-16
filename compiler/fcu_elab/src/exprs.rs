@@ -20156,9 +20156,7 @@ fn elaborate_projection_inner(
             TermData::Primitive(Primitive::Type | Primitive::Object | Primitive::Never)
             | TermData::DomainMarker(_)
             | TermData::RefinedTrait { .. }
-            | TermData::FieldType { .. }
             | TermData::VariantFieldType { .. }
-            | TermData::AssociatedType { .. }
             | TermData::AssociatedTypeCall { .. }
             | TermData::ComptimeCall { .. }
             | TermData::Hole { .. } => false,
@@ -20174,7 +20172,10 @@ fn elaborate_projection_inner(
                 .decls
                 .meta(head)
                 .is_some_and(|m| matches!(m.kind, DeclKind::NormalFormHead | DeclKind::Const)),
-            TermData::Bound { .. } | TermData::Rigid { .. } => {
+            TermData::Bound { .. }
+            | TermData::Rigid { .. }
+            | TermData::FieldType { .. }
+            | TermData::AssociatedType { .. } => {
                 let in_deriver = elab
                     .pt
                     .fcu
@@ -30007,6 +30008,12 @@ pub(crate) fn build_lexical_capability_env(
                 } else {
                     subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
                 };
+                let inst_subj =
+                    if matches!(elab.pool().view(inst_subj), TermData::AssociatedType { .. }) {
+                        crate::sigs::normalize_error_result_rec(exec, elab.pt, inst_subj, 0)
+                    } else {
+                        inst_subj
+                    };
                 let inst_args: SmallVec<[TermId; 4]> = trait_args
                     .iter()
                     .map(|&a| {
