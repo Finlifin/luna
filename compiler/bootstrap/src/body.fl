@@ -28,6 +28,7 @@ impl Predicate {
 }
 
 pub enum ValueType {
+    optional(usize),
     nominal(usize),
     text,
     signed32,
@@ -37,6 +38,8 @@ pub enum ValueType {
 derive Clone, Copy, Eq for ValueType;
 
 pub enum Op {
+    absent(usize),
+    present(usize, usize),
     aggregate(usize, usize, usize),
     field(usize, usize, ValueType),
     tag(usize, usize),
@@ -106,6 +109,8 @@ impl Body {
     fn emit(*self, op: Op) -> usize {
         let index = self.ops.len();
         let ty: ValueType = op match {
+            .absent(id) => .optional(id),
+            .present(id, _) => .optional(id),
             .aggregate(id, _, _) => .nominal(id),
             .field(_, _, ty) => ty,
             .tag(id, _) => .nominal(id),
@@ -162,6 +167,8 @@ impl Display for Body {
                     .add(a, b) => std.fmt.format("(add {} {})", a, b),
                     .sub(a, b) => std.fmt.format("(sub {} {})", a, b),
                     .mul(a, b) => std.fmt.format("(mul {} {})", a, b),
+                    .absent(id) => std.fmt.format("(null {})", id),
+                    .present(id, value) => std.fmt.format("(some {} {})", id, value),
                     .field(base, index, _) => std.fmt.format("(field {} {})", base, index),
                     .aggregate(id, first, count) => {
                         let out = std.fmt.format("(aggregate {}", id);

@@ -30,6 +30,7 @@ struct Layouts {
 impl Layouts {
     fn get(*self, ty: ValueType) -> &self llvm_kit.Type {
         ty match {
+            .optional(id) => self.types[id].*.unwrap(),
             .nominal(id) => self.types[id].*.unwrap(),
             .boolean => self.flag.*,
             .signed32 => self.word.*,
@@ -77,6 +78,11 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                 .sub(a, b) => builder.sub(values[a].*, values[b].*)!,
                 .mul(a, b) => builder.mul(values[a].*, values[b].*)!,
                 .field(base, index, _) => builder.extract(values[base].*, index.as(u32))!,
+                .absent(id) => f.zero(layout.types[id].*.unwrap())!,
+                .present(id, value) => {
+                    let parts = [f.boolean(true), values[value].*];
+                    builder.aggregate(f, layout.types[id].*.unwrap(), parts.as_slice())!
+                },
                 .aggregate(id, first, count) => {
                     let members = Vec<Value>.new();
                     for j in 0usize..count {
@@ -123,16 +129,16 @@ pub fn compile(
     }
     let layout = Layouts { types: types, word: ctx.integer(32u32)!, flag: ctx.integer(1u32)!, size: size, text: ctx.structure(fields.as_slice())! }
     for id in 0usize..program.scope.definitions.len() {
-        let decl = program.scope.declaration(id);
+        let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
-        let ty = if decl.record.* {
+        let ty = if width.is_none() {
             let members = Vec<llvm_kit.Type>.new();
             for j in 0usize..instance.fields.len() {
                 members.push(layout.get(instance.fields[j].*));
             }
             ctx.structure(members.as_slice())!
         } else {
-            ctx.integer(decl.width())!
+            ctx.integer(width.unwrap())!
         }
         layout.types[id].* = ty;
     }
@@ -153,9 +159,9 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         physical.push(null);
     }
     for id in 0usize..program.scope.definitions.len() {
-        let decl = program.scope.declaration(id);
+        let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
-        let shape = if decl.record.* { fl3.structure(instance.fields.as_slice(), physical.as_slice()) } else { fl3.tag_layout(decl.width()) }
+        let shape = if width.is_none() { fl3.structure(instance.fields.as_slice(), physical.as_slice()) } else { fl3.tag_layout(width.unwrap()) }
         physical[id].* = shape;
         nominal[id].* = fl3.representation(program.scope, files, packages, id, shape);
     }

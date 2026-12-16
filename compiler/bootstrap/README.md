@@ -66,3 +66,8 @@ Layout dependencies are resolved after imports. Defaults, field assignment,
 and custom layouts remain open. Generic structures support explicit
 positional type arguments, nested applications and field substitution.
 Named arguments, inferred arguments and non-type parameters remain open.
+
+Optional values retain each layer of presence and absence in their types,
+FL3 terms and layout. Supported operations include contextual injection,
+null, payload and null match arms, let-else binding and propagation to
+optional function results. Pointer niches and full patterns are still open.

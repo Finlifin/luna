@@ -38,6 +38,25 @@ def nested(expr):
 
 
 CASES = {
+    "nested_optional": (
+        "fn wrap(x: ?i32) -> ??i32 = x; "
+        "fn inspect(x: ??i32) -> i32 { x match { null => 1, inner? => inner match { null => 2, n? => n, }, } } "
+        "fn main() -> i32 = inspect(null) + inspect(wrap(null)) + inspect(wrap(39));", 42),
+    "optional_flow": (
+        "fn inc(x: ?i32) -> ?i32 { x? + 1 } "
+        "fn get(x: ?i32) -> i32 { let n? = inc(x) else { return 0; } n } "
+        "fn main() -> i32 = get(null) + get(41);", 42),
+    "optional_branch": (
+        "fn make(c: bool) -> ?i32 { if c { 42 } else { null } } "
+        "fn read(x: ?i32) -> i32 { x match { n? => n, null => 0, } } "
+        "fn main() -> i32 = read(make(false)) + read(make(true));", 42),
+    "optional_record": (
+        "struct Wrap where T { x: T } fn read(w: Wrap<?i32>) -> i32 { w.x match { v? => v, _ => 1 } } "
+        "fn main() -> i32 = read(Wrap<?i32> { x: null }) + read(Wrap<?i32> { x: 41 });", 42),
+    "missing_optional_arm": (
+        "fn read(x: ?i32) -> i32 { x match { n? => n } } fn main() -> i32 = read(1);", None),
+    "wrong_propagation": (
+        "fn read(x: ?i32) -> i32 = x?; fn main() -> i32 = read(1);", None),
     "nested_types": ({
         "main.fl": "use data.Wrap; fn get(x: Wrap<Wrap<i32>>) -> i32 = x.item.item; "
                    "fn main() -> i32 = get(Wrap<Wrap<i32>> { item: Wrap<i32> { item: 42 } });",

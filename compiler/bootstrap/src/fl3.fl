@@ -1,7 +1,7 @@
 use body.ValueType;
 use crypto_hash.Sha256;
 use manifest.Package;
-use namespace.Namespace;
+use namespace.{Namespace, Origin}
 use sources.Source;
 use std.prelude.*;
 
@@ -96,6 +96,12 @@ pub fn representation(scope: *Namespace, files: Slice<Source>, packages: Slice<P
 }
 
 fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
+    let args = scope.definitions[id].args;
+    if scope.definitions[id].origin.* == Origin.optional {
+        byte(h, 14u8);
+        type_term(h, scope, files, packages, args[0usize].*);
+        return;
+    }
     let decl = scope.declaration(id);
     let file = files[decl.owner.*];
     let package = packages[file.unit.*];
@@ -125,16 +131,20 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
     byte(h, if record { 3u8 } else { 4u8 }); -- DeclKind.Struct or Enum
     canonical_text(h, name);
     byte(h, 0u8);
-    let args = scope.definitions[id].args;
     let count = args.len().as(u32).to_le_bytes();
     h.update(count.as_slice());
     for i in 0usize..args.len() {
-        args[i].* match {
-            .nominal(child) => nominal_term(h, scope, files, packages, child),
-            .signed32 => primitive(h, 0u8, 16u32),
-            .boolean => primitive(h, 0u8, 2u32),
-            .text => primitive(h, 0u8, 4u32),
-        }
+        type_term(h, scope, files, packages, args[i].*);
+    }
+}
+
+fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
+    ty match {
+        .optional(child) => nominal_term(h, scope, files, packages, child),
+        .nominal(child) => nominal_term(h, scope, files, packages, child),
+        .signed32 => primitive(h, 0u8, 16u32),
+        .boolean => primitive(h, 0u8, 2u32),
+        .text => primitive(h, 0u8, 4u32),
     }
 }
 
@@ -152,6 +162,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
     let h = header("struct", fields.len());
     for i in 0usize..fields.len() {
         let field = fields[i].* match {
+            .optional(id) => layouts[id].*.unwrap(),
             .nominal(id) => layouts[id].*.unwrap(),
             .boolean => tag_layout(1u32),
             .signed32 => tag_layout(32u32),
@@ -164,6 +175,7 @@ pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
 
 fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     let repr = ty match {
+        .optional(id) => nominal[id].*.unwrap(),
         .nominal(id) => nominal[id].*.unwrap(),
         .text => node("repr", [inline_term(0u8, 4u32), text_layout()]),
         .signed32 => node("i", [atom("32")]),

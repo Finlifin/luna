@@ -61,9 +61,11 @@ struct TypeNode {
     pos: usize,
     path: String,
     arity: usize,
+    optional: bool,
 }
 
 enum TypeHead {
+    optional,
     primitive(ValueType),
     parameter(usize),
     declaration(usize),
@@ -71,6 +73,7 @@ enum TypeHead {
 
 impl TypeNode {
     fn bind(*self, scope: *Namespace, files: Slice<Source>, owner: usize, parent: ?usize) -> TypeHead {
+        return .optional while self.optional.*;
         let path = self.path.as_str();
         let count = self.arity.*;
         parent match {
@@ -116,6 +119,11 @@ impl TypeUse {
             s.reject(offset, "type nesting limit");
         }
         var p = offset;
+        if take(s, p.ref, "?") {
+            p = self.expression(s, p, depth + 1usize);
+            self.nodes.push(TypeNode { pos: offset, path: String.new(), arity: 1usize, optional: true });
+            return p;
+        }
         let name = identifier(s, p.ref);
         let pos = p - name.len();
         let path = String.from_str(name);
@@ -132,7 +140,7 @@ impl TypeUse {
                 expect(s, p.ref, ",");
             }
         }
-        self.nodes.push(TypeNode { pos: pos, path: path, arity: arity });
+        self.nodes.push(TypeNode { pos: pos, path: path, arity: arity, optional: false });
         p
     }
 
@@ -147,6 +155,7 @@ impl TypeUse {
             let node = self.nodes[i];
             let base = stack.len() - node.arity.*;
             let ty = node.bind(scope, files, owner, parent) match {
+                .optional => ValueType.optional(scope.optional_type(stack[base].*)),
                 .primitive(value) => value,
                 .parameter(j) => args[j].*,
                 .declaration(head) => {
@@ -172,8 +181,15 @@ pub struct Template {
     members: Vec<String>,
 }
 
+pub enum Origin {
+    declared(usize),
+    optional,
+}
+
+derive Clone, Copy, Eq for Origin;
+
 pub struct Definition {
-    head: usize,
+    origin: Origin,
     args: Vec<ValueType>,
     fields: Vec<ValueType>,
 }
@@ -296,7 +312,7 @@ impl Namespace {
         }
         for i in 0usize..self.definitions.len() {
             let d = self.definitions[i];
-            continue while d.head.* != head;
+            continue while d.origin.* != Origin.declared(head);
             var same = true;
             for j in 0usize..args.len() {
                 if d.args[j].* != args[j].* {
@@ -316,8 +332,29 @@ impl Namespace {
             values.push(args[i].*);
         }
         let id = self.definitions.len();
-        self.definitions.push(Definition { head: head, args: values, fields: fields });
+        self.definitions.push(Definition { origin: Origin.declared(head), args: values, fields: fields });
         id
+    }
+
+    fn optional_type(*self, inner: ValueType) -> usize {
+        for i in 0usize..self.definitions.len() {
+            let d = self.definitions[i];
+            return i while d.origin.* == Origin.optional and d.args[0usize].* == inner;
+        }
+        let args = Vec<ValueType>.new();
+        args.push(inner);
+        let fields = Vec<ValueType>.new();
+        fields.push(.boolean);
+        fields.push(inner);
+        let id = self.definitions.len();
+        self.definitions.push(Definition { origin: .optional, args: args, fields: fields });
+        id
+    }
+
+    fn tag_width(*self, id: usize) -> ?u32 {
+        return null while self.definitions[id].origin.* == Origin.optional;
+        let decl = self.declaration(id);
+        if decl.record.* { null } else { decl.width() }
     }
 
     fn nominal(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {
@@ -327,7 +364,11 @@ impl Namespace {
     }
 
     fn declaration(*self, id: usize) -> &self *Template {
-        self.templates[self.definitions[id].head.*]
+        let head = self.definitions[id].origin.* match {
+            .declared(index) => index,
+            .optional => std.process.abort(),
+        }
+        self.templates[head]
     }
 
     fn head(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {

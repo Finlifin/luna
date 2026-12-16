@@ -327,7 +327,7 @@ impl Resolver {
         let name = identifier(s, self.p);
         let index = decl.index(s, pos, name);
         let ty = self.scope.*.definitions[id].fields[index].*;
-        self.set_consumption(base, affine(ty));
+        self.set_consumption(base, affine(self.scope.*, ty));
         self.body.emit(.field(base, index, ty))
     }
 
@@ -345,7 +345,123 @@ impl Resolver {
         }
     }
 
+    -- Split before accessing the payload. Only the present edge continues.
+    fn unwrap_flow(*self, s: Input, decls: Slice<Declaration>, subject: usize, depth: usize, propagate: bool) -> usize {
+        let id = self.body.types[subject].* match {
+            .optional(index) => index,
+            _ => s.reject(self.p.*, "expected optional value"),
+        }
+        let inner = self.scope.*.definitions[id].args[0usize].*;
+        let origin = self.body.current();
+        let tag = self.body.emit(.field(subject, 0usize, .boolean));
+        let absent = self.body.begin();
+        if propagate {
+            let dest = self.result.* match {
+                .optional(index) => index,
+                _ => s.reject(self.p.*, "expected optional return type"),
+            }
+            let missing = self.body.emit(.absent(dest));
+            self.body.finish(absent, .ret(missing));
+        } else {
+            expect(s, self.p, "else");
+            expect(s, self.p, "{");
+            let mark = self.locals.len();
+            if not self.statements(s, decls, depth + 1usize) {
+                s.reject(self.p.*, "let else must exit");
+            }
+            expect(s, self.p, "}");
+            self.locals.truncate(mark);
+        }
+        let present = self.body.begin();
+        self.body.finish(origin, .branch(tag, present, absent));
+        self.body.emit(.field(subject, 1usize, inner))
+    }
+
+    fn optional_arm(
+        *self,
+        s: Input,
+        decls: Slice<Declaration>,
+        subject: usize,
+        inner: ValueType,
+        binding: ?usize,
+        depth: usize,
+        expected: ?ValueType,
+    ) -> ?usize {
+        let mark = self.locals.len();
+        binding match {
+            start? => {
+                let value = self.body.emit(.field(subject, 1usize, inner));
+                let local = bind_local(self.scope.*, self.body, value, false);
+                self.locals.push(Local { start: start, binding: local });
+            },
+            null => {},
+        }
+        let result = self.match_arm(s, decls, depth, expected);
+        self.locals.truncate(mark);
+        result
+    }
+
+    fn match_optional(*self, s: Input, decls: Slice<Declaration>, subject: usize, id: usize, depth: usize, expected: ?ValueType) -> usize {
+        expect(s, self.p, "{");
+        let inner = self.scope.*.definitions[id].args[0usize].*;
+        let origin = self.body.current();
+        let present = self.body.emit(.field(subject, 0usize, .boolean));
+        var first_some = false;
+        var left: ?usize = null;
+        var yes = origin;
+        var left_end = origin;
+        for i in 0usize..2usize {
+            let start = self.p.*;
+            let pattern = identifier(s, self.p);
+            let some = take(s, self.p, "?");
+            let wildcard = pattern == "_" and not some;
+            var binding: ?usize = null;
+            if some {
+                if pattern == "null" {
+                    s.reject(start, "invalid some pattern");
+                }
+                if pattern != "_" {
+                    binding = start;
+                }
+            } else if not wildcard and pattern != "null" {
+                s.reject(start, "expected optional pattern");
+            }
+            if i == 0usize and not wildcard {
+                first_some = some;
+                yes = self.body.begin();
+                left = self.optional_arm(s, decls, subject, inner, binding, depth, expected);
+                left_end = self.body.current();
+                expect(s, self.p, ",");
+                continue;
+            }
+            if not wildcard and first_some == some {
+                s.reject(start, "repeated optional pattern");
+            }
+            let no = if i == 0usize { origin } else { self.body.begin() }
+            let right = self.optional_arm(s, decls, subject, inner, binding, depth, expected);
+            let comma = take(s, self.p, ",");
+            expect(s, self.p, "}");
+            if i == 0usize {
+                let value? = right else { s.reject(start, "expected match result"); }
+                return value;
+            }
+            if first_some {
+                self.body.finish(origin, .branch(present, yes, no));
+            } else {
+                self.body.finish(origin, .branch(present, no, yes));
+            }
+            let right_end = self.body.current();
+            return self.merge(s, left_end, left, right_end, right);
+        }
+        s.reject(self.p.*, "incomplete match")
+    }
+
     fn match_value(*self, s: Input, decls: Slice<Declaration>, subject: usize, depth: usize, expected: ?ValueType) -> usize {
+        self.body.types[subject].* match {
+            .optional(id) => return self.match_optional(s, decls, subject, id, depth, expected),
+            _ => {},
+        }
+
         -- A unit pattern only inspects the discriminant.
         self.set_consumption(subject, false);
         let id = self.body.types[subject].* match {
@@ -419,7 +535,13 @@ impl Resolver {
         }
         let start = self.p.*;
         let token = next(s, self.p);
-        var lhs = if token == "." {
+        var lhs = if token == "null" {
+            let ty? = expected else { s.reject(start, "null requires an optional type"); }
+            ty match {
+                .optional(id) => self.body.emit(.absent(id)),
+                _ => s.reject(start, "expected optional type"),
+            }
+        } else if token == "." {
             let ty? = expected else { s.reject(start, "variant requires a type"); }
             let id = ty match {
                 .nominal(id) => id,
@@ -473,7 +595,7 @@ impl Resolver {
                             self.locals[index].binding.* match {
                                 .immutable(value) => value,
                                 .slot(id, _) => {
-                                    let consume = affine(self.body.slots[id].*);
+                                    let consume = affine(self.scope.*, self.body.slots[id].*);
                                     self.body.emit(.load(id, start, consume))
                                 },
                             },
@@ -536,6 +658,11 @@ impl Resolver {
                 lhs = self.project(s, lhs);
                 continue;
             }
+            if op == "?" {
+                self.p.* = look;
+                lhs = self.unwrap_flow(s, decls, lhs, depth, true);
+                continue;
+            }
             if op == "match" {
                 self.p.* = look;
                 lhs = self.match_value(s, decls, lhs, depth + 1usize, expected);
@@ -584,7 +711,21 @@ impl Resolver {
                 self.body.emit(.compare(parse_predicate(s, op, self.p.*), lhs, rhs))
             }
         }
-        lhs
+        let target? = expected else { return lhs; }
+        self.inject(target, lhs)
+    }
+
+    fn inject(*self, target: ValueType, value: usize) -> usize {
+        return value while self.body.types[value].* == target;
+        target match {
+            .optional(id) => {
+                let inner = self.scope.*.definitions[id].args[0usize].*;
+                let converted = self.inject(inner, value);
+                return value while self.body.types[converted].* != inner;
+                self.body.emit(.present(id, converted))
+            },
+            _ => value,
+        }
     }
 
     fn arm(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?ValueType) -> ?usize {
@@ -703,6 +844,7 @@ impl Resolver {
             if mutable or take(s, self.p, "let") {
                 let start = self.p.*;
                 let name = identifier(s, self.p);
+                let some = take(s, self.p, "?");
                 var annotation: ?ValueType = null;
                 if take(s, self.p, ":") {
                     let ty = TypeUse.parse(s, self.p);
@@ -711,17 +853,22 @@ impl Resolver {
                 expect(s, self.p, "=");
 
                 -- Install the new binding only after checking its initializer.
-                let value = self.expression(s, decls, 1usize, depth, .expected = annotation);
-                expect(s, self.p, ";");
+                let init = self.expression(s, decls, 1usize, depth, .expected = annotation);
+                let value = if some {
+                    self.unwrap_flow(s, decls, init, depth, false)
+                } else {
+                    expect(s, self.p, ";");
+                    init
+                }
                 annotation match {
                     ty? =>
-                        if ty != self.body.types[value].* {
+                        if ty != self.body.types[init].* {
                             s.reject(self.p.*, "initializer type mismatch");
                         },
                     null => {},
                 }
                 if name != "_" {
-                    let binding = bind_local(self.body, value, mutable);
+                    let binding = bind_local(self.scope.*, self.body, value, mutable);
                     self.locals.push(Local { start: start, binding: binding });
                 }
                 continue;
@@ -760,7 +907,7 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
     let locals = Vec<Local>.new();
     for j in 0usize..d.count {
         let arg = body.emit(.param(j, params[d.first + j].*));
-        locals.push(Local { start: names[d.first + j].*, binding: bind_local(body.ref, arg, false) });
+        locals.push(Local { start: names[d.first + j].*, binding: bind_local(scope, body.ref, arg, false) });
     }
     var resolver = Resolver {
         files: files,
@@ -792,16 +939,17 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
     resolver.body
 }
 
-fn affine(ty: ValueType) -> bool {
+fn affine(scope: *Namespace, ty: ValueType) -> bool {
     ty match {
+        .optional(id) => affine(scope, scope.definitions[id].args[0usize].*),
         .nominal(_) => true,
         _ => false,
     }
 }
 
-fn bind_local(body: *Body, value: usize, mutable: bool) -> Binding {
+fn bind_local(scope: *Namespace, body: *Body, value: usize, mutable: bool) -> Binding {
     let ty = body.types[value].*;
-    return .immutable(value) while not mutable and not affine(ty);
+    return .immutable(value) while not mutable and not affine(scope, ty);
     let slot = body.slots.len();
     body.slots.push(ty);
     let init = body.emit(.store(slot, value));
