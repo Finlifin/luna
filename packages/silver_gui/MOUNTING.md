@@ -19,6 +19,20 @@ scope.text(Change.display, label {
 - `scope.action(tag, message)` 登记交互目标，`scope.message(tag)` 返回业务枚举。标签属于窗口输入层。自动绑定有独立代次和命名空间，卸载后即使布局复用同一个槽，旧通知也不会调用投影。
 - `scope.refresh()` 重新执行整个声明，适合切换主题。主题上下文通过 direct passing 交付，读取主题不会隐式订阅。
 
+## 控件与消息
+
+[播放器](../../tmp/demos/player/src/main.fl)把定位命令和时间轴声明在一起。
+
+```flurry
+let timeline = slider { 0.0f32, width: 960px, height: 20px }#;
+scope.on(Command.scrub, scope.value(Change.position, timeline, Player.fraction))
+```
+
+- `scope.on(message, node)` 为没有 tag 的控件按本次挂载的登记顺序分配标签。通过 `scope.message(tag)` 取回命令。投影更新保留外层标签。需要跨重排保持身份的动态列表使用显式 `scope.action`，同一窗口内要避免与自动标签重复。
+- `scope.value(input, node, project)` 适用于 slider 和 progress。按模型投影出 0 到 1 的比例，裁剪后未变化则跳过更新。数值变化只标记绘制区域。
+- `slider` 用实际轨道映射指针，捕获后允许拖出边界，按下和拖动派发 `WidgetEvent.value_changed(tag, value)`，释放时补发尚未送达的最终值。模型决定是否接受，随后发布对应信号。聚焦时方向键调整 1%，Page Up 和 Page Down 调整 10%，Home 和 End 定位两端。RTL 下水平键位和轨道方向同步翻转。
+- `secondary_button` 默认使用卡片色。`toggle_button { title, selected, ... }` 根据模型选中状态切换主题颜色。两者都发送普通 action，显式外观优先。可独立追加 `.motion(...)`。静态句柄版本使用 `fixed.slider`、`fixed.secondary_button` 和 `fixed.toggle_button`。
+
 ## 固定子树与异构句柄
 
 当子组件种类和顺序已知时，用 `fixed` 声明元组。下例在提供 `theme_ctx` 的上下文中构建一个标签和一组横向排列的按钮、进度条。

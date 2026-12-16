@@ -119,6 +119,7 @@ pub enum UiNodeKind {
     label,
     button,
     progress,
+    slider,
     spacer,
 }
 
@@ -589,6 +590,37 @@ fn make_button(title: str, props: WidgetProps<.button>) -> #[theme_ctx] UiNode {
     }
     p.style = s;
     UiNode { projection: null, decoration: null, kind: UiNodeKind.button, props: p, text: owned_text(title), children: Vec<UiNode>.new() }
+}
+
+-- Selection changes the defaults. Explicit appearance always takes priority.
+pub fn toggle_button(title: str, selected: bool, ...props: WidgetProps<.button>) -> #[theme_ctx] UiNode {
+    make_toggle(title, selected, props)#
+}
+
+pub fn secondary_button(title: str, ...props: WidgetProps<.button>) -> #[theme_ctx] UiNode {
+    make_toggle(title, false, props)#
+}
+
+fn make_toggle(title: str, selected: bool, props: WidgetProps<.button>) -> #[theme_ctx] UiNode {
+    let t = theme_ctx()#;
+    var config = props;
+    if not selected {
+        if config.props.fill matches null { config.props.fill = FillStyle.solid(t.card); }
+        if config.props.text_color matches null { config.props.text_color = t.text_primary; }
+    }
+    make_button(title, config)#
+}
+
+pub fn slider(value: f32, ...props: WidgetProps<.slider>) -> #[theme_ctx] UiNode {
+    make_slider(value, props)#
+}
+
+fn make_slider(value: f32, props: WidgetProps<.slider>) -> #[theme_ctx] UiNode {
+    var p = props.props;
+    if not p.style.height.is_definite() { p.style.height = 20px; }
+    var node = make_progress(value, WidgetProps<.progress> { props: p })#;
+    node.kind = UiNodeKind.slider;
+    node
 }
 
 pub fn progress(ratio: f32, ...props: WidgetProps<.progress>) -> #[theme_ctx] UiNode {

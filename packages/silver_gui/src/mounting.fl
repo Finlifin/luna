@@ -89,6 +89,7 @@ pub struct CellEffect {
 
 enum Projection where M {
     surface,
+    value(fn(*M) -> f32),
     text(fn(*M) -> String, ?(fn(*M) -> LinearColor)),
     cell(fn(*M, usize) -> String, fn(*M, usize) -> CellEffect),
     view(fn(*M, usize) -> #[theme_ctx] UiNode),
@@ -98,6 +99,7 @@ enum Projection where M {
 struct Entry where M {
     content_dirty: bool,
     outer_motion: bool,
+    outer_tag: ?u32,
     projection: Projection<M>,
     index: usize,
     id: u64,
@@ -147,6 +149,20 @@ where M, S :- Copy + Eq, A :- Copy,
         tag
     }
 
+    -- Allocate in declaration order within the current mount. Use explicit
+    -- action tags instead for reorderable lists with persistent identities.
+    pub fn on(*self, message: A, node: UiNode) -> &node UiNode
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.actions.buffer()),
+    {
+        var tagged = node;
+        assert(tagged.props.tag matches null);
+        var tag = self.actions.len().as(u32) + 1u32;
+        while self.actions.get(tag) matches _? { tag += 1u32; }
+        tagged.props.tag = self.action(tag, message);
+        tagged
+    }
+
     pub fn message(*self, tag: u32) -> ?A = self.actions.get(tag);
 
     fn attach(*self, node: UiNode, index: usize, projection: Projection<M>) -> &node UiNode {
@@ -155,8 +171,19 @@ where M, S :- Copy + Eq, A :- Copy,
         var mounted = node;
         let id = fresh_token();
         mounted.projection = output.as(u64);
-        self.entries.push(Entry<M> { content_dirty: false, outer_motion: false, projection: projection, id: id, index: index });
+        self.entries.push(Entry<M> { content_dirty: false, outer_motion: false, outer_tag: null, projection: projection, id: id, index: index });
         mounted
+    }
+
+    -- Retain the node, its input capture and its animation across value updates.
+    pub fn value(*self, input: S, node: UiNode, project: fn(*M) -> f32) -> &node UiNode
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system()
+            and modify(next_projection) and kill(self.inputs.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
+    {
+        assert(node.kind() == dsl.UiNodeKind.slider or node.kind() == dsl.UiNodeKind.progress);
+        self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
+        self.attach(node, 0usize, Projection<M>.value(project))
     }
 
     pub fn surface(*self, input: S, node: UiNode) -> &node UiNode
@@ -229,6 +256,7 @@ where M, S :- Copy + Eq, A :- Copy,
             let index = entry.index.*;
             entry.projection match {
                 .surface => {},
+                .value(get) => node.props.progress_value.* = silver_layout.f32_clamp(get.*(model), 0.0f32, 1.0f32),
                 .text(content, color) => {
                     let paint = color.*;
                     node.text.* = content.*(model);
@@ -246,11 +274,14 @@ where M, S :- Copy + Eq, A :- Copy,
                         item? => item.as_ptr().animation.*,
                         null => null,
                     }
+                    let outer_tag = node.props.tag.*;
+                    entry.outer_tag.* = outer_tag;
                     entry.outer_motion.* = not (outer matches null);
                     let projected = build.*(model, index)#;
                     if outer is config? do {
                         node.* = projected.motion(config);
                     } else { node.* = projected; }
+                    if outer_tag is tag? do { node.props.tag.* = tag; }
                 },
                 .width(target) => node.props.style.width.* = silver_layout.Dimension.px(target.*(model)),
             }
@@ -358,6 +389,7 @@ where M, S :- Copy + Eq, A :- Copy,
                 let target_node? = app.bindings.get(id) else { continue; }
                 entry.projection match {
                     .surface => app.invalidate_surface(target_node),
+                    .value(get) => app.update_value(target_node, get.*(model)),
                     .text(content, color) => {
                         let paint = color.*;
                         let text = content.*(model);
@@ -379,11 +411,13 @@ where M, S :- Copy + Eq, A :- Copy,
                     },
                     .view(build) => {
                         let outer_motion = entry.outer_motion.*;
+                        let tag = entry.outer_tag.*;
                         var node = build.*(model, entry.index.*)# { theme_ctx() => theme, }
                         let mounted = app.mounted[target_node.index()];
                         if outer_motion {
                             if mounted.animation.* is config? do { node = node.motion(config); }
                         }
+                        if tag is target? do { node.props.tag = target; }
                         let identity = mounted.identity.*;
                         if identity != dsl.Identity.position { node.identify(identity); }
                         node.projection = id;

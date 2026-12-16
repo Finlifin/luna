@@ -1,0 +1,53 @@
+-- Horizontal controls share geometry between hit testing and paint.
+use silver_i18n.Direction;
+use silver_layout.{Rect, f32_clamp}
+use silver_window.native.DesktopKey;
+use std.prelude.*;
+
+struct SliderTrack {
+    rail: Rect,
+    diameter: f32,
+    rtl: bool,
+}
+
+derive Clone, Copy for SliderTrack;
+
+impl SliderTrack {
+    pure fn new(bounds: Rect, direction: Direction) -> Self {
+        let size = bounds.height.min(bounds.width * 0.5f32);
+        let thickness = size * 0.32f32;
+        SliderTrack {
+            rail: Rect.new(bounds.x + size * 0.5f32, bounds.y + (bounds.height - thickness) * 0.5f32,
+                bounds.width - size, thickness),
+            diameter: size, rtl: direction == Direction.rtl,
+        }
+    }
+
+    pure fn at(self, x: f32) -> ?f32 {
+        return null while self.rail.width <= 0.0f32;
+        let t = f32_clamp((x - self.rail.x) / self.rail.width, 0.0f32, 1.0f32);
+        if self.rtl { 1.0f32 - t } else { t }
+    }
+
+    pure fn thumb(self, value: f32) -> Rect {
+        let t = if self.rtl { 1.0f32 - value } else { value }
+        Rect.new(self.rail.x + self.rail.width * t - self.diameter * 0.5f32,
+            self.rail.y + (self.rail.height - self.diameter) * 0.5f32, self.diameter, self.diameter)
+    }
+}
+
+pure fn adjust(value: f32, key: DesktopKey, direction: Direction) -> ?f32 {
+    let right = if direction == Direction.rtl { -0.01f32 } else { 0.01f32 }
+    let next = key match {
+        .home => 0.0f32,
+        .end => 1.0f32,
+        .left => value - right,
+        .right => value + right,
+        .up => value + 0.01f32,
+        .down => value - 0.01f32,
+        .page_up => value + 0.1f32,
+        .page_down => value - 0.1f32,
+        _ => return null,
+    }
+    f32_clamp(next, 0.0f32, 1.0f32)
+}

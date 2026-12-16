@@ -27,13 +27,25 @@ pub fn button(title: str, ...props: WidgetProps<.button>) -> #[theme_ctx] Child<
     Child<.button> { parts: (), node: dsl.make_button(title, props)# }
 }
 
+pub fn slider(value: f32, ...props: WidgetProps<.slider>) -> #[theme_ctx] Child<.slider> {
+    Child<.slider> { parts: (), node: dsl.make_slider(value, props)# }
+}
+
+pub fn secondary_button(title: str, ...props: WidgetProps<.button>) -> #[theme_ctx] Child<.button> {
+    Child<.button> { parts: (), node: dsl.make_toggle(title, false, props)# }
+}
+
+pub fn toggle_button(title: str, selected: bool, ...props: WidgetProps<.button>) -> #[theme_ctx] Child<.button> {
+    Child<.button> { parts: (), node: dsl.make_toggle(title, selected, props)# }
+}
+
 pub fn progress(ratio: f32, ...props: WidgetProps<.progress>) -> #[theme_ctx] Child<.progress> {
     Child<.progress> { parts: (), node: dsl.make_progress(ratio, props)# }
 }
 
 -- A named subtree can contain arbitrary dynamic descendants.
 pub fn subtree(node: UiNode) -> &node Child<K> where K: Symbol {
-    inline if K == .label or K == .button or K == .progress or K == .group {
+    inline if K == .label or K == .button or K == .progress or K == .slider or K == .group {
         meta.compilation.err("use the typed widget builder for a built-in slot")
     }
     Child<K> { parts: (), node: node }

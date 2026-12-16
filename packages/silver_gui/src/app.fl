@@ -1001,6 +1001,13 @@ impl SilverApp {
         }
     }
 
+    fn update_value(*self, id: NodeId, value: f32) {
+        let next = f32_clamp(value, 0.0f32, 1.0f32);
+        return while self.mounted[id.index()].props.progress_value.* == next;
+        self.mounted[id.index()].props.progress_value.* = next;
+        self.invalidate_surface(id);
+    }
+
     fn invalidate_surface(*self, id: NodeId) {
         let props = self.mounted[id.index()].props.*;
         self.pending_damage.* = self.damage_for(id, props, props.visual, self.pending_damage.*);
@@ -1647,7 +1654,10 @@ impl SilverApp {
                 );
         }
 
-        if kind == UiNodeKind.progress {
+        if kind == UiNodeKind.progress or kind == UiNodeKind.slider {
+            let slider = kind == UiNodeKind.slider;
+            let track = controls.SliderTrack.new(rect, self.direction.*);
+            let rail = if slider { track.rail } else { rect }
             -- Track background + active progress bar
             var track_flags = LayerFlags.standard();
             track_flags.use_squircle = squircle;
@@ -1655,8 +1665,8 @@ impl SilverApp {
                 .stream
                 .emit_quad(
                     QuadPrimitive {
-                        bounds: rect,
-                        radii: CornerRadii.uniform(rect.height * 0.5f32),
+                        bounds: rail,
+                        radii: CornerRadii.uniform(rail.height * 0.5f32),
                         fill: FillStyle.solid(t.border),
                         border_width: 0.0f32,
                         border_color: LinearColor.transparent(),
@@ -1665,7 +1675,8 @@ impl SilverApp {
                     },
                 );
             let ratio = f32_clamp(props.progress_value, 0.0f32, 1.0f32);
-            let fill_w = rect.width * ratio;
+            let fill_w = rail.width * ratio;
+            let start = if self.direction.* == Direction.rtl { rail.right() - fill_w } else { rail.x }
             if fill_w > 0.5f32 {
                 let fill_style = props.fill match {
                     f? => f,
@@ -1675,8 +1686,8 @@ impl SilverApp {
                     .stream
                     .emit_quad(
                         QuadPrimitive {
-                            bounds: Rect.new(rect.x, rect.y, fill_w, rect.height),
-                            radii: CornerRadii.uniform(rect.height * 0.5f32),
+                            bounds: Rect.new(start, rail.y, fill_w, rail.height),
+                            radii: CornerRadii.uniform(rail.height * 0.5f32),
                             fill: fill_style,
                             border_width: 0.0f32,
                             border_color: LinearColor.transparent(),
@@ -1684,6 +1695,19 @@ impl SilverApp {
                             spring_slot: local,
                         },
                     );
+            }
+            if slider {
+                var thumb_flags = LayerFlags.standard();
+                thumb_flags.has_border = true;
+                self.stream.emit_quad(QuadPrimitive {
+                    bounds: track.thumb(ratio),
+                    radii: CornerRadii.uniform(track.diameter * 0.5f32),
+                    fill: props.fill.unwrap_or(FillStyle.solid(t.accent.to_linear())),
+                    border_width: 1.5f32 * scale,
+                    border_color: t.surface,
+                    flags: thumb_flags,
+                    spring_slot: local,
+                });
             }
         } else {
             props.fill match {
@@ -1804,9 +1828,36 @@ impl SilverApp {
         null
     }
 
-    fn hit_presented(*self, id: NodeId, point: Vec2) -> ?NodeId {
-        let flags? = self.scene.flags(id) else { return null; }
-        return null while not flags.visible or flags.occluded;
+    fn focused_slider(*self, tag: u32) -> ?NodeId {
+        let id? = self.focused.* else { return null; }
+        let node = self.mounted[id.index()];
+        return null while node.kind.* != UiNodeKind.slider or not node.props.tag.*.contains(tag);
+        id
+    }
+
+    fn slider_key(*self, tag: u32, key: silver_window.native.DesktopKey) -> ?f32 {
+        let id? = self.focused_slider(tag) else { return null; }
+        controls.adjust(self.mounted[id.index()].props.progress_value.*, key, self.direction.*)
+    }
+
+    -- During capture the pointer can leave the control. Unproject the whole
+    -- ancestor chain without applying hit-test clipping a second time.
+    fn local_point(*self, id: NodeId, point: Vec2) -> ?Tuple<Rect, Vec2> {
+        var local = point;
+        if self.scene.parent_of(id) is parent? do {
+            let (_, p)? = self.local_point(parent, point) else { return null; }
+            local = p;
+        }
+        self.unproject_node(id, local)
+    }
+
+    fn slider_at(*self, tag: u32, point: Vec2) -> ?f32 {
+        let id? = self.focused_slider(tag) else { return null; }
+        let (rect, pos)? = self.local_point(id, point) else { return null; }
+        controls.SliderTrack.new(rect, self.direction.*).at(pos.x)
+    }
+
+    fn unproject_node(*self, id: NodeId, point: Vec2) -> ?Tuple<Rect, Vec2> {
         let bounds? = self.scene.computed_rect(id) else { return null; }
         let props = self.mounted[id.index()].props.*;
         let inset = props.visual.inset;
@@ -1821,6 +1872,14 @@ impl SilverApp {
             let p? = self.presentation(slot).unproject(rect, local) else { return null; }
             local = p;
         }
+        (rect, local)
+    }
+
+    fn hit_presented(*self, id: NodeId, point: Vec2) -> ?NodeId {
+        let flags? = self.scene.flags(id) else { return null; }
+        return null while not flags.visible or flags.occluded;
+        let (rect, local)? = self.unproject_node(id, point) else { return null; }
+        let props = self.mounted[id.index()].props.*;
         return null while props.clip_children and not rect.contains(local);
         var best: ?NodeId = null;
         var cur = self.scene.first_child(id);

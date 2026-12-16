@@ -2,7 +2,7 @@ use std.prelude.*;
 use std.ffi.c.DynamicLink;
 use std.ffi.with_cstr;
 use silver_desktop.DesktopWindow;
-use silver_gui.{Animator, Appearance, BindingSet, DesktopSession, Motion, MountableView, MountedState, Pose, SilverApp, Theme, UiNode, Visual, WidgetEvent, button, framebuffer, hbox, label, progress, theme_ctx, vbox, window_config}
+use silver_gui.{Animator, Appearance, BindingSet, DesktopSession, Motion, MountableView, MountedState, Pose, SilverApp, Theme, UiNode, Visual, WidgetEvent, button, framebuffer, hbox, label, secondary_button, slider, toggle_button, theme_ctx, vbox, window_config}
 use silver_gui.style.linear_rgb;
 
 const Decoder: Type = DynamicLink {
@@ -20,7 +20,7 @@ const Decoder: Type = DynamicLink {
     error _ => builtin.compiler.compile_error("invalid decoder ABI"),
 };
 
-enum Change { clock, controls }
+enum Change { position, clock, playback, mute }
 enum Command { play, back, forward, mute, scrub, restart }
 derive Clone, Copy, Eq for Change;
 derive Clone, Copy, Eq for Command;
@@ -42,7 +42,6 @@ struct Player {
     position: u64,
     state: i32,
     muted: bool,
-    dragging: bool,
 }
 
 fn timecode(ms: u64) -> String {
@@ -51,25 +50,28 @@ fn timecode(ms: u64) -> String {
     std.fmt.format("{}:{}{}", seconds / 60u64, rest / 10u64, rest % 10u64)
 }
 
-fn seek_position(x: f32, length: u64) -> u64 {
-    let t = ((x - 20.0f32) / 960.0f32).max(0.0f32).min(1.0f32);
-    (length.as(f64) * t.as(f64)).as(u64)
+fn seek_position(fraction: f32, length: u64) -> u64 {
+    return length while fraction >= 1.0f32;
+    (length.as(f64) * fraction.max(0.0f32).as(f64)).as(u64)
 }
 
-fn control(title: str, tag: u32, primary: bool) -> #[theme_ctx] UiNode {
-    let fill = if primary { ACCENT } else { 0x262D36u32 }
-    let color = if primary { INK } else { WHITE }
-    button {
-        title, tag: tag, width: 104px, height: 42px, font_px: 15u16,
-        appearance: Appearance.empty().fill(fill).ink(color).rounded(21.0f32),
-    }#.motion(Motion.new(.hover = Pose.new(.scale = 1.04f32), .press = Pose.new(.scale = 0.93f32)))
+fn transport_style(selected: bool) -> Appearance {
+    let shape = Appearance.empty().rounded(21.0f32).type_size(15u16);
+    if selected { shape.fill(ACCENT).ink(INK) } else { shape }
+}
+
+fn transport_motion() -> Motion {
+    Motion.new(.hover = Pose.new(.scale = 1.04f32), .press = Pose.new(.scale = 0.93f32))
+}
+
+fn transport(title: str) -> #[theme_ctx] UiNode {
+    secondary_button {
+        title, width: 104px, height: 42px, appearance: transport_style(false),
+    }#.motion(transport_motion())
 }
 
 impl Player {
-    fn timeline(*self, index: usize) -> #[theme_ctx] UiNode {
-        let ratio = self.position.*.as(f32) / self.duration.*.max(1u64).as(f32);
-        progress { ratio, width: 960px, height: 10px, tag: 2u32, bg: linear_rgb(ACCENT) }#
-    }
+    fn fraction(*self) -> f32 = self.position.*.as(f32) / self.duration.*.max(1u64).as(f32);
 
     fn clock(*self) -> String {
         let pos = timecode(self.position.*);
@@ -77,20 +79,19 @@ impl Player {
         std.fmt.format("{}   /   {}", pos.as_str(), end.as_str())
     }
 
-    fn controls(*self, index: usize) -> #[theme_ctx] UiNode {
-        let play = when {
+    fn play_title(*self) -> String {
+        String.from_str(when {
             self.state.* == 2i32 => "Replay",
             self.state.* == 1i32 => "Play",
             else => "Pause",
-        }
-        hbox {
-            width: 564px, height: 42px, gap: 11.0f32,
-            control("Start", 3u32, false)#,
-            control("− 10 s", 4u32, false)#,
-            control(play, 5u32, true)#,
-            control("+ 10 s", 6u32, false)#,
-            control(if self.muted.* { "Unmute" } else { "Mute" }, 7u32, false)#,
-        }
+        })
+    }
+
+    fn mute_button(*self, index: usize) -> #[theme_ctx] UiNode {
+        toggle_button {
+            if self.muted.* { "Unmute" } else { "Mute" }, self.muted.*,
+            width: 104px, height: 42px, appearance: transport_style(self.muted.*),
+        }#
     }
 
     fn seek(*self, ms: u64) {
@@ -108,7 +109,7 @@ impl Player {
                 self.muted.* = not self.muted.*;
                 let flag = if self.muted.* { 1i32 } else { 0i32 }
                 unsafe { self.api.*.player_mute(h, flag); }
-                scope.publish(Change.controls);
+                scope.publish(Change.mute);
             },
             .scrub => {},
         }
@@ -122,13 +123,11 @@ impl Animator for Player {
 impl MountableView<Change, Command> for Player {
     fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode {
         let title = String.from_str(self.title.as_str());
-        let _ = scope.action(1u32, Command.play);
-        let _ = scope.action(2u32, Command.scrub);
-        let _ = scope.action(3u32, Command.restart);
-        let _ = scope.action(4u32, Command.back);
-        let _ = scope.action(5u32, Command.play);
-        let _ = scope.action(6u32, Command.forward);
-        let _ = scope.action(7u32, Command.mute);
+        let play = button {
+            "", width: 104px, height: 42px, single_line: true, text_align: 0.5f32,
+            appearance: transport_style(true),
+        }#.motion(transport_motion());
+        let timeline = slider { 0.0f32, width: 960px, height: 20px, bg: linear_rgb(ACCENT) }#;
         vbox {
             width: 1000px, height: 720px, padding: 20.0f32, gap: 16.0f32, bg: linear_rgb(INK),
             hbox {
@@ -137,12 +136,19 @@ impl MountableView<Change, Command> for Player {
                 label { title.as_str(), width: 540px, height: 26px, font_px: 16u16, color: linear_rgb(WHITE), single_line: true, text_align: 0.5f32 }#,
                 label { "DMA-BUF   •   Vulkan", width: 210px, height: 26px, font_px: 14u16, color: linear_rgb(MUTED), single_line: true, text_align: 1.0f32 }#,
             },
-            framebuffer { width: 960px, height: 540px, radius: 12.0f32, tag: 1u32 },
-            scope.bind(Change.clock, Player.timeline),
+            scope.on(Command.play, framebuffer { width: 960px, height: 540px, radius: 12.0f32 }),
+            scope.on(Command.scrub, scope.value(Change.position, timeline, Player.fraction)),
             hbox {
                 width: 960px, height: 42px,
                 scope.text(Change.clock, label { "", width: 198px, height: 42px, single_line: true, font_px: 16u16, color: linear_rgb(WHITE) }#, Player.clock),
-                scope.bind(Change.controls, Player.controls),
+                hbox {
+                    width: 564px, height: 42px, gap: 11.0f32,
+                    scope.on(Command.restart, transport("Start")#),
+                    scope.on(Command.back, transport("− 10 s")#),
+                    scope.on(Command.play, scope.text(Change.playback, play, Player.play_title)),
+                    scope.on(Command.forward, transport("+ 10 s")#),
+                    scope.on(Command.mute, scope.bind(Change.mute, Player.mute_button).motion(transport_motion())),
+                },
                 label { "Space   /   ←  →", width: 198px, height: 42px, single_line: true, font_px: 14u16, color: linear_rgb(MUTED), text_align: 1.0f32 }#,
             },
         }
@@ -151,8 +157,9 @@ impl MountableView<Change, Command> for Player {
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
         event match {
             .action(tag) => if scope.message(tag) is cmd? do { self.command(cmd, scope); },
-            .press_tag(tag) => self.dragging.* = tag.contains(2u32),
-            .pointer_down(pos) or .pointer_move(pos) => if self.dragging.* { self.seek(seek_position(pos.x, self.duration.*)); },
+            .value_changed(tag, value) => if scope.message(tag).contains(Command.scrub) {
+                self.seek(seek_position(value, self.duration.*));
+            },
             .desktop_key(key, _) => key match {
                 .left => self.command(Command.back, scope),
                 .right => self.command(Command.forward, scope),
@@ -178,11 +185,12 @@ impl MountableView<Change, Command> for Player {
         let pos = unsafe { self.api.*.player_position(h) }
         if state != self.state.* {
             self.state.* = state;
-            scope.publish(Change.controls);
+            scope.publish(Change.playback);
         }
-        if pos / 100u64 != self.position.* / 100u64 or (state != 0i32 and pos != self.position.*) {
+        if pos != self.position.* {
+            if pos / 1000u64 != self.position.* / 1000u64 { scope.publish(Change.clock); }
             self.position.* = pos;
-            scope.publish(Change.clock);
+            scope.publish(Change.position);
         }
         false
     }
@@ -203,7 +211,7 @@ fn play(api: *Decoder, handle: usize, path: str) -> i32 {
     let name = std.path.Path.new(path).file_name().unwrap_or(path);
     let model = Player {
         api: api, handle: handle, title: String.from_str(name), duration: unsafe { api.player_length(handle) },
-        position: 0u64, state: 0i32, muted: false, dragging: false,
+        position: 0u64, state: 0i32, muted: false,
     }
     var session = DesktopSession<Mounted>.new(win, app, Mounted.new(model));
     session.run()
@@ -228,6 +236,6 @@ pub fn main() -> i32 {
 test media_time_and_scrub {
     assert(timecode(125000u64).equals_str("2:05"));
     assert(seek_position(-90.0f32, 7000u64) == 0u64);
-    assert(seek_position(500.0f32, 7000u64) == 3500u64);
-    assert(seek_position(1020.0f32, 7000u64) == 7000u64);
+    assert(seek_position(0.5f32, 7000u64) == 3500u64);
+    assert(seek_position(1.0f32, 7000u64) == 7000u64);
 }

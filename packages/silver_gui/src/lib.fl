@@ -27,6 +27,7 @@ pub mod scheduler;
 pub mod virtual_grid;
 pub use virtual_grid.{GridCell, VirtualGrid}
 mod raster_port;
+mod controls;
 pub mod desktop;
 
 pub use desktop.{DesktopController, DesktopSession}
@@ -81,6 +82,9 @@ pub use dsl.{
     label,
     panel,
     progress,
+    slider,
+    secondary_button,
+    toggle_button,
     repeat,
     show_if,
     spacer,

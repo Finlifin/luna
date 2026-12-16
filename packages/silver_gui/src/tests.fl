@@ -1,5 +1,5 @@
 use silver_draw.{Motion, Pose, Transition, Ease}
-use app.{SilverApp, GuiErr}
+use app.{SilverApp, GuiErr, color_eq}
 use async_rt.{LocalRuntime, sleep_ns, yield_now}
 use control_chain.{
     DebouncedSearchState,
@@ -1820,4 +1820,79 @@ test external_surface_invalidates_only_paint {
     app.feed_dirty = true;
     let stale = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
     check(stale.frame_number == removed.frame_number and app.surfaces.len() == 0usize);
+}
+
+fn selected_control(value: *f32, index: usize) -> #[theme_ctx] UiNode {
+    dsl.toggle_button { "Repeat", value.* > 0.5f32, width: 120px, height: 30px }#
+}
+
+fn fraction(value: *f32) -> f32 = value.*;
+
+test retained_slider_capture_keyboard_and_actions {
+    let cfg = window_config { title: "Controls", width: 240u32, height: 100u32 }
+    let theme = Theme.silver_dark();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    app.fit_surface(500u32, 200u32)! { _ => builtin.control.runtime_abort(), }
+    var model = 0.25f32;
+    var scope = mounting.BindingSet<f32, bool, bool>.new();
+    let slider = dsl.slider { 0.0f32, width: 200px, height: 20px }# { theme_ctx() => theme, }
+    let tree = vbox {
+        width: 240px, height: 100px, padding: 20.0f32,
+        scope.on(true, scope.value(true, slider, fraction)),
+        scope.on(false, scope.bind(false, selected_control)),
+    }
+    let root = scope.mount(model.ref, tree)# { theme_ctx() => theme, }
+    let initial = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    let layouts = app.layout_passes();
+    let center = Vec2.new(250.0f32, 60.0f32);
+    let tag? = app.surface_hit(center) else { builtin.control.runtime_abort(); }
+    let other? = app.surface_hit(Vec2.new(130.0f32, 120.0f32)) else { builtin.control.runtime_abort(); }
+    check(scope.message(tag).contains(true) and scope.message(other).contains(false));
+    app.focus_tag(tag);
+    check(app.slider_at(tag, app.surface_point(center)).unwrap_or(-1.0f32) == 0.5f32);
+    check(app.slider_at(tag, Vec2.new(-20.0f32, 400.0f32)).unwrap_or(-1.0f32) == 0.0f32);
+    check(app.slider_at(tag, Vec2.new(300.0f32, -20.0f32)).unwrap_or(-1.0f32) == 1.0f32);
+    check(app.slider_key(tag, .home).unwrap_or(-1.0f32) == 0.0f32);
+    check(app.slider_key(tag, .end).unwrap_or(-1.0f32) == 1.0f32);
+    check(app.slider_key(tag, .escape) matches null);
+    check(app.slider_key(other, .left) matches null);
+    model = 1.5f32;
+    scope.publish(true);
+    scope.publish(false);
+    scope.flush(model.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
+    var motion = TestMotion { y: 0.0f32 }
+    let next = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    check(next.frame_number == initial.frame_number + 1u64 and app.layout_passes() == layouts);
+    check(app.slider_key(tag, .left).unwrap_or(-1.0f32) == 0.99f32);
+    check(app.surface_hit(Vec2.new(130.0f32, 120.0f32)).contains(other));
+    scope.publish(true);
+    scope.flush(model.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
+    let same = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    check(same.frame_number == next.frame_number);
+    app.set_direction(Direction.rtl);
+    check(app.slider_at(tag, Vec2.new(20.0f32, 30.0f32)).unwrap_or(-1.0f32) == 1.0f32);
+    check(app.slider_key(tag, .right).unwrap_or(-1.0f32) == 0.99f32);
+    app.focus_tag(null);
+    check(app.slider_at(tag, center) matches null);
+}
+
+test fixed_controls_share_slider_and_button_contracts {
+    let cfg = window_config { title: "Fixed controls", width: 200u32, height: 120u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var model = false;
+    var scope = mounting.BindingSet<bool, bool, bool>.new();
+    var slots = (mounting.Handle<.slider>.new(), mounting.Handle<.button>.new(), mounting.Handle<.button>.new());
+    let meter = fixed.slider { 0.5f32, width: 180px, tag: 3u32 }# { theme_ctx() => theme, }
+    let selected = fixed.toggle_button { "Repeat", true, width: 100px }# { theme_ctx() => theme, }
+    let other = fixed.secondary_button { "Skip", width: 100px }# { theme_ctx() => theme, }
+    let _ = scope.present_fixed(model.ref, app.ref, slots.ref, vbox {}, (meter, selected, other))! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let id = slots.elem_ptr(0usize).current(app.ref).unwrap();
+    check(app.mounted[id.index()].kind.* == UiNodeKind.slider);
+    let first = slots.elem_ptr(1usize).current(app.ref).unwrap();
+    let second = slots.elem_ptr(2usize).current(app.ref).unwrap();
+    check(color_eq(app.mounted[first.index()].props.text_color.*.unwrap(), theme.on_accent));
+    check(color_eq(app.mounted[second.index()].props.text_color.*.unwrap(), theme.text_primary));
 }
