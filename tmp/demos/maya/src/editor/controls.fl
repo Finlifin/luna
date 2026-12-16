@@ -59,7 +59,7 @@ impl Editor {
     }
 
     fn pick(*self, c: *Canvas, x: i32, y: i32) -> bool {
-        let h? = c.hits[c.at(x, y)].* else { return false; }
+        let h? = c.hit_at(x, y) else { return false; }
         return false while h.mesh >= self.scene.items.len();
         self.scene.active.* = h.mesh;
         self.reset_selection();

@@ -24,9 +24,8 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     c.triangle(b, b.add(v(0.0, 16.0, 0.0)), d, 0x0000ff, Hit { mesh: 1, face: 3 });
     c.triangle(a.add(v(0.0, 0.0, 1.0)), a.add(v(6.0, 0.0, 1.0)), a.add(v(0.0, 6.0, 1.0)), 0xff00, Hit { mesh: 2, face: 4 });
     c.resolve(false);
-    let front = c.at(x + 1, y + 1);
-    let hit? = c.hits[front].* else { return 42; }
-    return 43 while c.rgb[k].* != 0x800080u32 or hit.mesh != 2usize or hit.face != 4usize or c.depth[front].* != 2.0;
+    let hit? = c.hit_at(x + 1, y + 1) else { return 42; }
+    return 43 while c.rgb[k].* != 0x800080u32 or hit.mesh != 2usize or hit.face != 4usize or c.depth_at(x + 1, y + 1) != 2.0;
     app.draw(c);
     return 28 while c.rgb.len() != 358400usize or not app.layout.compact.*;
     app.press(c, 515, app.layout.bar.* + 14, 1, false, false);
@@ -57,7 +56,7 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     app.resize(c, 2720, 1700, 2.0);
     app.draw(c);
     return 32 while app.cam.zoom.* != before_zoom or c.rgb.len() != 4624000usize;
-    return 33 while c.depth.len() != c.rgb.len() or c.hits.len() != c.rgb.len();
+    return 33 while c.pixels.len() != (c.view_width.* * c.view_height.*).as(usize) or c.view_width.* != (app.layout.right.* - app.layout.left.*) * 2;
     app.press(c, 100, app.layout.bar.* + 112, 1, false, false);
     return 34 while app.scene.active.unwrap_or(99usize) != 1usize;
     app.press(c, 1160, app.layout.bar.* + 545, 1, false, false);
@@ -152,5 +151,40 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     c.bracket(10, 10, 40, 32);
     return 50 while c.rgb[c.at(30, 13)].* != 0x303030u32 or c.rgb[c.at(30, 38)].* != 0x303030u32;
     app.draw(c);
+    0
+}
+
+-- Raw timings in ns. Exclude startup, output and warm-up frames.
+fn profile(app: *Editor, c: *Canvas) -> i32 {
+    for phase in 0..3 {
+        let w = if phase == 2 { 2560i32 } else { 1440i32 }
+        app.resize(c, w, w * 5 / 8, 1.0);
+        let l = app.layout.*;
+        if phase == 1 {
+            app.scene.key_at(0usize, 1);
+            app.scene.items[0usize].pos.x.* += 0.5;
+            app.scene.key_at(0usize, 120);
+            app.press(c, 10, l.bottom + 12, 1, false, false);
+        } else {
+            app.press(c, 500, 300, 1, true, false);
+        }
+        for i in 0..110 {
+            let start = std.time.Instant.now();
+            if phase == 1 {
+                app.motion(l.frame_x(i + 1), l.bottom + 12);
+            } else {
+                app.motion(500 + i * 3, 300 + i / 2);
+            }
+            app.draw(c);
+            let total = start.elapsed().as_nanos().as(u64);
+            return 7 while not c.renderer.used_gpu();
+            if i >= 10 {
+                std.fmt.eprintln("{} {} {} {} {}", phase, total, c.view_ns.*, c.raster_ns.*, c.compose_ns.*)! {
+                    _ => return 8,
+                }
+            }
+        }
+        app.release(app.x.*, app.y.*);
+    }
     0
 }

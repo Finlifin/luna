@@ -9,7 +9,7 @@ case "${1:-}" in
     *) packages/silver_draw/native/mesh.sh "$out" ;;
 esac
 case "${1:-}" in
-    --*preview|--*test|--radial|--classic) ;;
+    --profile|--*preview|--*test|--radial|--classic) ;;
     *)
     packages/silver_window/native/build.sh
     install -m755 packages/silver_window/target/native/libsilver_window.so "$out/libsilver_window.so"

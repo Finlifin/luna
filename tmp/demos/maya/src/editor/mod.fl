@@ -121,9 +121,12 @@ impl Editor {
                 let m = self.scene.items[i];
                 let selected = self.scene.active.unwrap_or(usize.MAX) == i;
                 if pass == 0 or selected or self.overlay.* or self.wire.* {
+                    var world = Vec<V>.with_capacity(m.pts.len());
                     var projected = Vec<V>.with_capacity(m.pts.len());
                     for j in 0usize..m.pts.len() {
-                        projected.push(cam.project(m.world(m.pts[j].*)));
+                        let point = m.world(m.pts[j].*);
+                        world.push(point);
+                        projected.push(cam.project(point));
                     }
                     for j in 0usize..m.faces.len() {
                         let f = m.faces[j].*;
@@ -133,8 +136,8 @@ impl Editor {
                         let q = projected[f.d].*;
                         let chosen = selected and self.face.unwrap_or(usize.MAX) == j;
                         if pass == 0 {
-                            let o = m.world(m.pts[f.a].*);
-                            let normal = m.world(m.pts[f.b].*).sub(o).cross(m.world(m.pts[f.c].*).sub(o)).unit();
+                            let o = world[f.a].*;
+                            let normal = world[f.b].*.sub(o).cross(world[f.c].*.sub(o)).unit();
                             let diffuse = (normal.y * 0.76 + normal.z * 0.49 - normal.x * 0.43).max(0.0);
                             let shine = (normal.y * 0.55 + normal.z * 0.83 + normal.x * 0.05).max(0.0);
                             let s = shine * shine * shine * shine;
@@ -153,7 +156,7 @@ impl Editor {
                                 let marked = chosen and self.corner.* == k;
                                 c.stroke(u, w, if marked and self.mode.* == Mode.edge { GOLD } else { color }, true);
                                 if selected and self.mode.* == Mode.vertex and self.layout.inside(u.x.as(i32), u.y.as(i32)) {
-                                    if u.z >= c.depth[c.at(u.x.as(i32), u.y.as(i32))].* - 0.04 {
+                                    if u.z >= c.depth_at((u.x * c.dpi.*).round().as(i32), (u.y * c.dpi.*).round().as(i32)) - 0.04 {
                                         c.rect(u.x.as(i32) - 2, u.y.as(i32) - 2, 5, 5, if marked { GOLD } else { 0xeb82ffu32 });
                                     }
                                 }

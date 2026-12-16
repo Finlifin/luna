@@ -99,6 +99,9 @@ pub fn main() -> i32 {
             return 7 while arg == "--gpu-test" and not c.renderer.used_gpu();
             return 0;
         }
+        if arg == "--profile" {
+            return checks.profile(app.ref, c.ref);
+        }
         if arg == "--smoke" {
             return window(app.ref, c.ref, true);
         }

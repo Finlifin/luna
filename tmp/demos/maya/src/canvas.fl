@@ -25,6 +25,9 @@ struct Hit {
 derive Clone, Copy for Hit;
 
 struct Canvas {
+    raster_ns: u64,
+    compose_ns: u64,
+    view_ns: u64,
     width: i32,
     height: i32,
     dpi: f32,
@@ -34,29 +37,38 @@ struct Canvas {
     triangles: Vec<Triangle>,
     owners: Vec<Hit>,
     pixels: Vec<Pixel>,
+    view_left: i32,
+    view_top: i32,
+    view_width: i32,
+    view_height: i32,
+    resolved: bool,
     gui: SilverApp,
 
     rgb: Vec<u32>,
-    depth: Vec<f32>,
-    hits: Vec<?Hit>,
     font: GlyphAtlas,
 }
 
 impl Canvas {
     fn new(font: GlyphAtlas, allow_gpu: bool) -> Self =
         Canvas {
+            raster_ns: 0,
+            compose_ns: 0,
+            view_ns: 0,
             renderer: MeshRenderer.new(allow_gpu),
             triangles: Vec<Triangle>.new(),
             owners: Vec<Hit>.new(),
             pixels: Vec<Pixel>.new(),
+            view_left: 0,
+            view_top: 0,
+            view_width: 0,
+            view_height: 0,
+            resolved: false,
             width: 0,
             height: 0,
             dpi: 1.0,
             layout: Layout.new(1, 1),
             gui: make_gui(574),
             rgb: Vec<u32>.new(),
-            depth: Vec<f32>.new(),
-            hits: Vec<?Hit>.new(),
             font: font,
         }
 
@@ -73,6 +85,11 @@ impl Canvas {
             }
         }
         self.layout.* = l;
+        self.resolved.* = false;
+        self.view_left.* = px(l.left, dpi);
+        self.view_top.* = px(l.top, dpi);
+        self.view_width.* = (px(l.right, dpi).min(width) - self.view_left.*).max(0);
+        self.view_height.* = (px(l.bottom, dpi).min(height) - self.view_top.*).max(0);
         self.width.* = width;
         self.height.* = height;
         self.dpi.* = dpi;
@@ -80,16 +97,10 @@ impl Canvas {
         let old = self.rgb.len();
         if n < old {
             self.rgb.truncate(n);
-            self.depth.truncate(n);
-            self.hits.truncate(n);
         } else if n > old {
             self.rgb.reserve(n - old);
-            self.depth.reserve(n - old);
-            self.hits.reserve(n - old);
             for i in old..n {
                 self.rgb.push(0u32);
-                self.depth.push(-10000.0);
-                self.hits.push(null);
             }
         }
     }
@@ -190,7 +201,21 @@ impl Canvas {
         let n = delta.x.abs().max(delta.y.abs()).ceil().max(1.0).min((self.width.* + self.height.*).as(f32) * 4.0).as(i32);
         let horizontal = delta.x.abs() >= delta.y.abs();
         let weight = if clip { 1 } else { self.dpi.*.round().as(i32) }
-        for i in 0..(n + 1) {
+
+        -- Restrict iteration to the visible interval on the major axis.
+        let origin = if horizontal { a.x } else { a.y }
+        let extent = if horizontal { delta.x } else { delta.y }
+        let limit = if horizontal { self.width.* } else { self.height.* }
+        var first = 0;
+        var end = n + 1;
+        if extent.abs() > 1.0 {
+            let step = n.as(f32) / extent;
+            let lo = (-1.0f32 - origin) * step;
+            let hi = (limit.as(f32) - origin) * step;
+            first = lo.min(hi).max(0.0).min(n.as(f32)).as(i32);
+            end = hi.max(lo).max(0.0).min(n.as(f32)).as(i32) + 1;
+        }
+        for i in first..end {
             let p = a.add(delta.mul(i.as(f32) / n.as(f32)));
             let u = if horizontal { p.y } else { p.x }
             let base = u.floor().as(i32);
@@ -206,7 +231,7 @@ impl Canvas {
                 let y = if horizontal { base + j } else { p.y.round().as(i32) }
                 continue while x < 0 or x >= self.width.* or y < 0 or y >= self.height.*;
                 let k = self.index(x, y);
-                if not clip or (self.layout.inside(logical(x, self.dpi.*), logical(y, self.dpi.*)) and p.z >= self.depth[k].* - 0.025) {
+                if not clip or (self.layout.inside(logical(x, self.dpi.*), logical(y, self.dpi.*)) and p.z >= self.depth_at(x, y) - 0.025) {
                     self.rgb[k].* = mix(self.rgb[k].*, col, alpha);
                 }
             }
@@ -224,30 +249,53 @@ impl Canvas {
         self.owners.push(hit);
     }
 
+    fn sample(*self, x: i32, y: i32) -> ?Pixel {
+        let u = x - self.view_left.*;
+        let t = y - self.view_top.*;
+        return null while not self.resolved.* or u < 0 or t < 0 or u >= self.view_width.* or t >= self.view_height.*;
+        self.pixels[(t * self.view_width.* + u).as(usize)].*
+    }
+
+    fn depth_at(*self, x: i32, y: i32) -> f32 {
+        let p? = self.sample(x, y) else { return -10000.0; }
+        p.depth
+    }
+
+    fn hit_at(*self, x: i32, y: i32) -> ?Hit {
+        let p? = self.sample(px(x, self.dpi.*), px(y, self.dpi.*)) else { return null; }
+        return null while p.source == 0u32 or p.source.as(usize) > self.owners.len();
+        self.owners[(p.source - 1u32).as(usize)].*
+    }
+
     fn resolve(*self, wire: bool) {
-        let l = self.layout.*;
-        let dpi = self.dpi.*;
-        let left = px(l.left, dpi);
-        let top = px(l.top, dpi);
-        let w = px(l.right, dpi).min(self.width.*) - left;
-        let h = px(l.bottom, dpi).min(self.height.*) - top;
+        let left = self.view_left.*;
+        let top = self.view_top.*;
+        let w = self.view_width.*;
+        let h = self.view_height.*;
         return while w <= 0 or h <= 0;
+        let start = std.time.Instant.now();
         self.renderer.render_into(w.as(u32), h.as(u32), self.triangles, self.pixels);
+        self.resolved.* = true;
+        self.raster_ns.* = start.elapsed().as_nanos().as(u64);
+        self.compose_ns.* = 0;
+        return while wire;
         for y in 0..h {
             for x in 0..w {
                 let p = self.pixels[(y * w + x).as(usize)].*;
-                continue while p.source == 0u32 or p.source.as(usize) > self.owners.len();
+                continue while p.coverage == 0u32;
                 let k = self.index(x + left, y + top);
-                self.depth[k].* = p.depth;
-                self.hits[k].* = self.owners[(p.source - 1u32).as(usize)].*;
-                if not wire {
+                if p.coverage == 8u32 {
+                    self.rgb[k].* = p.color;
+                } else {
                     self.rgb[k].* = mix(self.rgb[k].*, p.color, (p.coverage * 255u32 + 4u32) / 8u32);
                 }
             }
         }
+        self.compose_ns.* = start.elapsed().as_nanos().as(u64) - self.raster_ns.*;
     }
 
     fn clear(*self, cam: View, grid: bool) {
+        self.resolved.* = false;
         self.triangles.clear();
         self.owners.clear();
         let top = px(self.layout.top.*, self.dpi.*);
@@ -257,8 +305,6 @@ impl Canvas {
             let col = if y < top or y >= bottom { DARK } else { mix(0x28292b, 0x616265, t.as(u32)) }
             for x in 0..self.width.* {
                 let k = self.index(x, y);
-                self.depth[k].* = -10000.0;
-                self.hits[k].* = null;
                 self.rgb[k].* = col;
             }
         }

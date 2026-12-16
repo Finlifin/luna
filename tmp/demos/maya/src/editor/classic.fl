@@ -177,7 +177,9 @@ impl Editor {
 
     fn draw(*self, c: *Canvas) {
         let l = self.layout.*;
+        let start = std.time.Instant.now();
         self.render(c);
+        c.view_ns.* = start.elapsed().as_nanos().as(u64);
         self.draw_axes(c);
         self.panels(c);
         self.footer(c);
