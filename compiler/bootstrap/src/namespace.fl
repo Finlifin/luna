@@ -28,18 +28,38 @@ struct Import {
     owner: usize,
     pos: usize,
     path: String,
-    alias: String,
+    alias: ?String,
+    parents: usize,
     access: Access,
     bound: bool,
 }
 
+struct Glob {
+    owner: usize,
+    target: usize,
+    access: Access,
+}
+
+derive Clone, Copy for Glob;
+
+fn visible(files: Slice<Source>, access: Access, owner: usize, caller: usize) -> bool {
+    return true while access != Access.local;
+    var current = caller;
+    while current != owner {
+        let parent? = files[current].parent.* else { return false; }
+        current = parent;
+    }
+    true
+}
+
 pub struct Namespace {
+    globs: Vec<Glob>,
     entries: Vec<Entry>,
     imports: Vec<Import>,
 }
 
 impl Namespace {
-    fn new() -> Self = Namespace { entries: Vec<Entry>.new(), imports: Vec<Import>.new() }
+    fn new() -> Self = Namespace { globs: Vec<Glob>.new(), entries: Vec<Entry>.new(), imports: Vec<Import>.new() }
 
     fn insert(*self, owner: usize, name: str, target: Target, access: Access, pos: usize) {
         for i in 0usize..self.entries.len() {
@@ -57,33 +77,101 @@ impl Namespace {
         self.entries.push(Entry { owner: owner, name: String.from_str(name), target: target, access: access });
     }
 
-    fn import_path(*self, s: str, pos: usize, owner: usize, prefix: str, access: Access, depth: usize) -> usize {
+    fn import_path(*self, s: str, pos: usize, owner: usize, prefix: str, access: Access, depth: usize, .up: usize = 0usize) -> usize {
         var p = pos;
         if depth >= 128usize {
             fail(p, "import nesting limit");
         }
 
+        var parents = up;
+        if depth == 0usize {
+            while take(s, p.ref, ".") {
+                parents += 1usize;
+            }
+        }
+        if not prefix.is_empty() and take(s, p.ref, "*") {
+            if access == Access.public {
+                fail(pos, "public wildcard re-export");
+            }
+            self
+                .imports
+                .push(Import { owner: owner, pos: pos, path: String.from_str(prefix), alias: null, parents: parents, access: access, bound: false });
+            return p;
+        }
         let name = identifier(s, p.ref);
         let path = qualify(prefix, name);
         if take(s, p.ref, ".") {
             if take(s, p.ref, "{") {
                 while not take(s, p.ref, "}") {
-                    p = self.import_path(s, p, owner, path.as_str(), access, depth + 1usize);
+                    p = self.import_path(s, p, owner, path.as_str(), access, depth + 1usize, .up = parents);
                     break while take(s, p.ref, "}");
                     expect(s, p.ref, ",");
                 }
                 return p;
             }
-            p = self.import_path(s, p, owner, path.as_str(), access, depth + 1usize);
+            p = self.import_path(s, p, owner, path.as_str(), access, depth + 1usize, .up = parents);
             return p;
         }
         let alias = if take(s, p.ref, "as") { identifier(s, p.ref) } else { name }
-        self.imports.push(Import { owner: owner, pos: pos, path: path, alias: String.from_str(alias), access: access, bound: false });
+        self
+            .imports
+            .push(Import { owner: owner, pos: pos, path: path, alias: String.from_str(alias), parents: parents, access: access, bound: false });
         p
     }
 
-    fn lookup(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> ?usize {
+    fn member(*self, files: Slice<Source>, scope: usize, part: str, caller: usize, pos: usize) -> ?usize {
+        -- A definite entry shadows all wildcard sources at this scope.
+        for i in 0usize..self.entries.len() {
+            let e = self.entries[i];
+            continue while e.owner.* != scope or e.name.as_str() != part;
+            if not visible(files, e.access.*, scope, caller) {
+                fail(pos, "private name");
+            }
+            return i;
+        }
+        var result: ?usize = null;
+        let work = Vec<usize>.new();
+        let seen = Vec<bool>.new();
+        for i in 0usize..files.len() {
+            seen.push(false);
+        }
+        work.push(scope);
+        while not work.is_empty() {
+            let current? = work.pop() else { break; }
+            continue while seen[current].*;
+            seen[current].* = true;
+            for j in 0usize..self.globs.len() {
+                let glob = self.globs[j].*;
+                continue while glob.owner != current or not visible(files, glob.access, current, caller);
+                var definite = false;
+                for i in 0usize..self.entries.len() {
+                    let e = self.entries[i];
+                    continue while e.owner.* != glob.target or e.name.as_str() != part;
+                    definite = true;
+                    continue while not visible(files, e.access.*, glob.target, current) or not visible(files, e.access.*, glob.target, caller);
+                    result match {
+                        previous? =>
+                            if self.entries[previous].target.* != e.target.* {
+                                fail(pos, "ambiguous wildcard import");
+                            },
+                        null => {},
+                    }
+                    result = i;
+                }
+                if not definite {
+                    work.push(glob.target);
+                }
+            }
+        }
+        result
+    }
+
+    fn lookup(*self, files: Slice<Source>, owner: usize, path: str, pos: usize, .up: usize = 0usize) -> ?usize {
         var scope = owner;
+        for i in 0usize..up {
+            let parent? = files[scope].parent.* else { fail(pos, "path above package root"); }
+            scope = parent;
+        }
         var first = true;
         var found: ?usize = null;
         for part in path.split(".") {
@@ -94,22 +182,9 @@ impl Namespace {
                     .function(_) => fail(pos, "expected module"),
                 }
             }
-            found = null;
             while true {
-                for i in 0usize..self.entries.len() {
-                    let e = self.entries[i];
-                    continue while e.owner.* != scope or e.name.as_str() != part;
-                    if e.access.* == Access.local {
-                        var caller = owner;
-                        while caller != scope {
-                            let parent? = files[caller].parent.* else { fail(pos, "private name"); }
-                            caller = parent;
-                        }
-                    }
-                    found = i;
-                    break;
-                }
-                break while found.is_some() or not first;
+                found = self.member(files, scope, part, owner, pos);
+                break while found.is_some() or not first or up > 0usize;
                 let parent? = files[scope].parent.* else { break; }
                 scope = parent;
             }
@@ -127,8 +202,18 @@ impl Namespace {
                 let imp = self.imports[i];
                 continue while imp.bound.*;
                 pos = imp.pos.*;
-                let index? = self.lookup(files, imp.owner.*, imp.path.as_str(), pos) else { continue; }
+                let index? = self.lookup(files, imp.owner.*, imp.path.as_str(), pos, .up = imp.parents.*) else { continue; }
                 let e = self.entries[index];
+                let alias? = imp.alias.as_ref() else {
+                    let target = e.target.* match {
+                        .module(id) => id,
+                        .function(_) => fail(pos, "expected wildcard module"),
+                    }
+                    imp.bound.* = true;
+                    self.globs.push(Glob { owner: imp.owner.*, target: target, access: imp.access.* });
+                    remaining -= 1usize;
+                    continue;
+                }
                 if imp.access.* == Access.public and e.access.* != Access.public {
                     fail(pos, "cannot re-export non-public item");
                 }
@@ -136,7 +221,7 @@ impl Namespace {
                     fail(pos, "cannot widen private item");
                 }
                 imp.bound.* = true;
-                self.insert(imp.owner.*, imp.alias.as_str(), e.target.*, imp.access.*, pos);
+                self.insert(imp.owner.*, alias.as_str(), e.target.*, imp.access.*, pos);
                 remaining -= 1usize;
             }
             if before == remaining {

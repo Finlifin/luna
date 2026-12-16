@@ -9,6 +9,29 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    "wildcard": ({
+        "main.fl": "use a.*; use b.*; fn main() -> i32 { answer() }",
+        "a.fl": "pub fn answer() -> i32 = 42; pub fn unused() -> i32 = 0;",
+        "b.fl": "pub use a.answer; pub fn unused() -> i32 = 1;",
+    }, 42),
+    "glob_precedence": ({
+        "main.fl": "use a.*; use b.answer; fn main() -> i32 { answer() }",
+        "a.fl": "pub fn answer() -> i32 = 0;",
+        "b.fl": "pub fn answer() -> i32 = 42;",
+    }, 42),
+    "ambiguous": ({
+        "main.fl": "use a.*; use b.*; fn main() -> i32 { answer() }",
+        "a.fl": "pub fn answer() -> i32 = 0;",
+        "b.fl": "pub fn answer() -> i32 = 1;",
+    }, None),
+    "public_glob": ({
+        "main.fl": "pub use a.*; fn main() -> i32 = 0;",
+        "a.fl": "pub fn foo() -> i32 = 1;",
+    }, None),
+    "parent_import": ({
+        "main.fl": "fn main() -> i32 = logic.answer(); fn value() -> i32 = 21;",
+        "logic.fl": "use .value; fn answer() -> i32 = value() * 2;",
+    }, 42),
     "modules": ({
         "main.fl": "use api.{double as twice}\nfn main() -> i32 { twice(20) + logic.inc(1) }",
         "unused.fl": "pub fn unused() -> i32 = 11;",

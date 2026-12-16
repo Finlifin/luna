@@ -40,4 +40,6 @@ For manifest-free source trees pass the root main.fl or lib.fl. Discovery
 includes siblings, directory modules and their mod.fl bodies. Explicit use
 paths, groups, aliases and re-exports resolve to their original declaration.
 All modules are checked, then native emission follows calls from main.
-Wildcard imports, inline modules and external package dependencies remain open.
+Wildcard imports deduplicate declaration identities and defer ambiguity to
+use sites. Leading dots select parent scopes. Inline modules and external
+package dependencies remain open.
