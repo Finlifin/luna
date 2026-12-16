@@ -145,6 +145,21 @@ STORAGE = """struct Values {
 
 
 CASES = {
+    "associated_alias_default": ("""struct Owner {
+    const STORAGE: Owner = Owner { amount: 40 }
+    pub const default: *Owner = STORAGE.ref;
+    amount: i32,
+}
+typealias Provider = Owner;
+struct Ticket where quote .p: lift *Owner = Provider.default { n: i32 }
+impl Ticket<p> where quote p: lift *Owner {
+    fn get(self) -> i32 = p.amount.* + self.n;
+}
+fn main() -> i32 {
+    let x = Ticket { n: 2 }
+    x.get()
+}
+""", 42),
     "record_storage": ("""struct Values {
     const N: Values = Values { n: 42 }
     pub const ptr: *Values = N.ref;

@@ -18,7 +18,7 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 0b9b9053 or later for
+Use a Rust Luna build from this branch at 270d033c or later for
 global constant storage and local quote carrier checks.
 
 Typed module constants with integer, boolean and nested record values are available
