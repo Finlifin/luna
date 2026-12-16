@@ -2719,7 +2719,9 @@ mod imp {
                 (CguArtifactKind::Flbc, LtoMode::ThinLto, FcuOptLevel::O1) => {
                     c"thinlto-pre-link<O1>"
                 }
-                (_, _, FcuOptLevel::O0) => c"default<O0>",
+                // Outlined closures inherit the unit-wide local table. Unused
+                // slots must not consume the bounded stack of a suspended task.
+                (_, _, FcuOptLevel::O0) => c"default<O0>,function(dce)",
                 (_, _, FcuOptLevel::O1) => c"default<O1>",
                 (_, _, FcuOptLevel::O2) => c"default<O2>",
                 (_, _, FcuOptLevel::O3) => c"default<O3>",

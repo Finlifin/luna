@@ -204,3 +204,40 @@ fn synchronous_drops_reach_the_driver_stack_and_return_to_the_exact_frame() {
         );
     }
 }
+
+#[test]
+fn debug_codegen_elides_unused_stack_slots_in_outlined_functions() {
+    let cfg = FcuCodegenConfig::fast_debug(1);
+    let engine = LlvmBuilderEngine::load_for_toolchain(&cfg.toolchain).unwrap();
+    let target = engine
+        .probe_layout(&engine.default_target_triple().unwrap())
+        .unwrap();
+    let opts = LlvmBuilderOptions::new(target.clone(), OptimizationLevel::O0, LtoMode::None);
+    let mut sink = LlvmCapiBuilderSink::new(engine, opts);
+    sink.begin_module("stack_slots", &target.triple);
+    let void = sink.define_type(LlvmTypeDesc::Void);
+    let ptr = sink.define_type(LlvmTypeDesc::Ptr);
+    let byte = sink.define_type(LlvmTypeDesc::Int(8));
+    let large = sink.define_type(LlvmTypeDesc::Array {
+        elem: byte,
+        len: 32768,
+    });
+    let observe = sink.declare_external_fn("observe", CallConv::C, &[ptr], void);
+    let closure = sink.define_fn("outlined", CallConv::FlurryFast, &[], void);
+    let entry = sink.append_block(closure, "entry");
+    sink.position_at_end(entry);
+    sink.build_alloca(large, "unused_outer");
+    let live = sink.build_alloca(byte, "live");
+    sink.build_call(observe, &[live], void, "");
+    sink.build_ret_void();
+    sink.end_module();
+    assert!(
+        sink.print_module_ir_for_inspection()
+            .unwrap()
+            .contains("32768 x i8")
+    );
+    sink.emit_artifact(CguArtifactKind::Flobj).unwrap();
+    let ir = sink.print_module_ir_for_inspection().unwrap();
+    assert!(!ir.contains("32768 x i8"), "{ir}");
+    assert!(ir.contains("alloca i8"), "{ir}");
+}
