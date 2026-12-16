@@ -828,3 +828,81 @@ pub fn main() -> i32 {
     );
     assert_has_error_code(&bad, 7306, "stored borrow survives the move");
 }
+
+#[test]
+fn direct_request_payload_is_checked_with_its_concrete_shape() {
+    let source = r#"
+use builtin.emit_item;
+fn keep(comptime T: Type, value: T) -> ?T {
+    var result: ?T = null;
+    do { emit_item(value)#; }# {
+        emit_item(candidate) => { result = candidate; }
+    };
+    result
+}
+pub fn main() -> i32 {
+    let n = 5i32;
+    keep(i32, n).unwrap()
+}
+"#;
+    let good = check_source("owned_request", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let bad = check_source(
+        "borrowed_request",
+        &source.replace("keep(i32, n).unwrap()", "keep(*i32, n.ref).unwrap().*"),
+    );
+    assert_has_error_code(&bad, 7306, "borrowed request must not escape its arm");
+}
+
+#[test]
+fn private_pointer_writes_distinguish_data_from_captures() {
+    let source = r#"
+struct Pair { p: *i32, value: i32 }
+fn copy(dst: *Pair, src: *i32) {
+    dst.value.* = src.*;
+}
+fn fill(dst: *Pair) {
+    let local = 42i32;
+    copy(dst, local.ref);
+}
+pub fn main() -> i32 {
+    let n = 0i32;
+    var out = Pair { p: n.ref, value: n }
+    fill(out.ref);
+    out.value
+}
+"#;
+    let good = check_source("private_copy", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let bad = check_source(
+        "private_capture",
+        &source.replace("dst.value.* = src.*", "dst.p.* = src"),
+    );
+    assert_has_error_code(&bad, 7306, "a stored stack pointer must still be rejected");
+}
+
+#[test]
+fn reacquiring_a_guard_does_not_revive_prior_views() {
+    let source = r#"
+use std.sync.{Condvar, Mutex}
+fn inspect(m: *Mutex<i32>, c: *Condvar) -> i32 {
+    let guard = m.lock();
+    let renewed = c.wait_while(guard, |x| false);
+    renewed.as_ptr().*
+}
+pub fn main() -> i32 {
+    let m = Mutex<i32>.new(42i32);
+    let c = Condvar.new();
+    inspect(m.ref, c.ref)
+}
+"#;
+    let good = check_source("renewed_guard", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let bad = check_source(
+        "expired_guard_view",
+        &source
+            .replace("let renewed =", "let old = guard.as_ptr(); let renewed =")
+            .replace("renewed.as_ptr().*", "old.*"),
+    );
+    assert_has_error_code(&bad, 7302, "sibling view must remain invalidated");
+}

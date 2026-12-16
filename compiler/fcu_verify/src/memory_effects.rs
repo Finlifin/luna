@@ -6269,7 +6269,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             semantic_pool::Primitive::Continuation
                                         )
                                     ));
+                            // Direct handlers take ownership of by-value requests. A rigid
+                            // payload's shape is checked when the body is specialized.
+                            let open_direct_payload = h.abi == EffectAbi::Direct
+                                && matches!(
+                                    self.pt.fcu.pool.view(pty),
+                                    semantic_pool::TermData::Rigid { .. }
+                                );
                             if !is_cont_param
+                                && !open_direct_payload
                                 && (type_can_hold_pointer_or_view(
                                     self.pt.fcu,
                                     pty,
@@ -9066,7 +9074,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     other_arg_ty,
                     &self.view_protocol_traits,
                 );
-                if store_kind == ContainerStoreKind::None {
+                // A private body summary already relocates each concrete
+                // parameter connection above. A write is not a capture.
+                if store_kind == ContainerStoreKind::None
+                    || (store_kind == ContainerStoreKind::ConcreteView
+                        && !contract.from_interface_only)
+                {
                     continue;
                 }
                 // When a destination can contain the pointee but not the
@@ -9439,6 +9452,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 .map(|ae| self.body.ty(ae).core)
                                 .filter(|&ty| type_is_pointer(self.pt.fcu, ty));
                             let arg_is_ptr = ptr_ty.is_some();
+                            // Consuming a guard can revoke outstanding interior views and
+                            // return the owner with a fresh lease. Do not refresh sibling
+                            // aliases, connected payloads or views invalidated earlier.
+                            if !arg_is_ptr
+                                && !adep.from_connect
+                                && edge.field_index == Projection::Whole
+                                && let Some(actual) = actual
+                                && self.body.ty(actual).core == call_ret_ty
+                                && !self.provider.is_copy_type(self.pt, call_ret_ty)
+                                && has_owned_storage(self.pt.fcu, call_ret_ty, 0)
+                                && let Some(node) = state.nodes.get(adep.node.0 as usize)
+                                && node.interior_gen_bump_expr == call_expr
+                                && SignatureGuarantee::decode(guarantees).any(|g| {
+                                    matches!(g, SignatureGuarantee::KillInterior(slot) if slot == edge.param_slot)
+                                })
+                            {
+                                propagated.interior_generation = Some(node.view_generation(adep));
+                            }
                             let addr_root_local =
                                 actual.and_then(|ae| match self.body.expr_view(ae) {
                                     ExprView::AddressOf(inner) => {
@@ -10002,9 +10033,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             | ResourceOrigin::GlobalStatic(_),
                         ),
                         Some(ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)),
-                    ) if both_direct => {
-                        // Direct stack-local / stack-temporary storage is always disjoint from
-                        // direct caller params, quote env params, and static globals.
+                    ) if both_direct
+                        || matches!(l_orig, Some(ResourceOrigin::Local(_)))
+                            && !ld.indirect_deref
+                            && !ld.loaded_ptr
+                            && matches!(r_orig, Some(ResourceOrigin::Param(_)))
+                        || matches!(r_orig, Some(ResourceOrigin::Local(_)))
+                            && !rd.indirect_deref
+                            && !rd.loaded_ptr
+                            && matches!(l_orig, Some(ResourceOrigin::Param(_))) =>
+                    {
+                        // A caller cannot initially point into a fresh stack local.
+                        // Publishing its address through a parameter is itself an
+                        // escape error. This also covers loads from caller storage,
+                        // but never a pointer loaded from the local itself.
                     }
                     (Some(ResourceOrigin::Param(a)), Some(ResourceOrigin::Param(b))) => {
                         if a == b {
@@ -10291,6 +10333,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     state.declare_local(local, site);
                 }
                 let mut deps: DepSet = scrutinee_deps.iter().cloned().collect();
+                // A scalar moved out by a value pattern cannot carry a sibling's
+                // pointer. The address of the binding still tracks its slot below.
+                if !scrutinee_is_ptr
+                    && !is_observe
+                    && let Some(ty) = self.body.locals.get(local.index()).map(|m| m.ty.core)
+                    && !is_opaque_type_param(self.pt.fcu, ty)
+                    && !type_may_carry_view(self.pt.fcu, ty, &self.view_protocol_traits)
+                    && !type_may_contain_closure(self.pt.fcu, ty, 0)
+                {
+                    deps.clear();
+                }
                 let mut slot_layout_deps = DepSet::new();
                 // Any pattern binding inside an enum variant has an in-place address tied to the
                 // enclosing enum node's `LayoutStable` epoch (`n.ref` -> `E7303` on enum overwrite).
