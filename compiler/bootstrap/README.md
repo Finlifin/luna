@@ -88,7 +88,9 @@ includes siblings, directory modules and their mod.fl bodies. Explicit use
 paths, groups, aliases and re-exports resolve to their original declaration.
 All modules are checked, then native emission follows calls from main.
 Wildcard imports deduplicate declaration identities and defer ambiguity to
-use sites. Leading dots select parent scopes. Inline modules remain open.
+use sites. Leading dots select parent scopes. Inline modules share source
+positions with their defining file. An explicit `pub mod name;` exports
+a discovered child. Duplicate and missing modules are rejected.
 
 Ordinary enums support unit variants and positional payloads, including
 generic fields. Single variants use the payload representation directly.

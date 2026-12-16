@@ -68,13 +68,13 @@ pub fn main() -> i32 {
     let project = sources.load(pkg, sysroot)! {
         _ => return report("cannot read source\n"),
     }
-    let program = frontend.check(project.ref);
+    let (modules, program) = frontend.check(project.ref);
     return 0i32 while checking;
     let output: native.Output = output_index match {
         index? => if object { native.Output.object(args[index].as_str()) } else { native.Output.executable(args[index].as_str()) },
         null => .run,
     }
-    backend.compile(project.files.as_slice(), program.ref, project.packages.as_slice(), output)! {
+    backend.compile(modules.as_slice(), program.ref, project.packages.as_slice(), output)! {
         native.LinkErr.Failed => return report("linker failed\n"),
         _ => return report("native build or execution failed\n"),
     }

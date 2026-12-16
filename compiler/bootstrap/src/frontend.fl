@@ -3,7 +3,7 @@ use derivation.{Derivations, FunctionSource, Instance, register}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
 use namespace.{Access, Argument, Interface, Namespace, Origin, Target, TypeUse}
 use sources.Project;
-use sources.Source;
+use sources.{Source, qualify}
 use std.prelude.*;
 
 pub struct Declaration {
@@ -298,7 +298,8 @@ fn verify_contracts(
     }
 }
 
-pub fn check(project: *Project) -> Program {
+pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
+    let modules = project.modules();
     let files = project.files.as_slice();
     let implementations = Vec<Implementation>.new();
     let functions = Vec<FunctionSource>.new();
@@ -316,8 +317,13 @@ pub fn check(project: *Project) -> Program {
             scope.insert(project.roots[i].*, deps[j].alias.as_str(), Target.module(project.roots[id].*), Access.package_scope, 0usize);
         }
     }
-    for owner in 0usize..files.len() {
-        let s = files[owner].input();
+    let visibility = Vec<?Access>.new();
+    for i in 0usize..files.len() {
+        visibility.push(null);
+    }
+    for root in 0usize..files.len() {
+        var owner = root;
+        let s = files[root].input();
         if files[owner].parent.*.is_some() {
             let parent? = files[owner].parent.* else { fail(0usize, "missing parent"); }
             let path = files[owner].path.as_str();
@@ -325,7 +331,11 @@ pub fn check(project: *Project) -> Program {
                 (_, leaf)? => leaf,
                 null => path,
             }
-            scope.insert(parent, name, Target.module(owner), Access.package_scope, 0usize);
+            let access = visibility[root].* match {
+                explicit? => explicit,
+                null => Access.package_scope,
+            }
+            scope.insert(parent, name, Target.module(root), access, 0usize);
         }
         var p = 0usize;
         var implementation: ?usize = null;
@@ -337,6 +347,11 @@ pub fn check(project: *Project) -> Program {
                 implementation = null;
                 contract = null;
                 strategy = null;
+                continue;
+            }
+            if not nested and owner != root and take(s, p.ref, "}") {
+                let parent? = modules[owner].parent.* else { s.reject(p, "missing module parent"); }
+                owner = parent;
                 continue;
             }
             if not nested and take(s, p.ref, "impl") {
@@ -390,6 +405,33 @@ pub fn check(project: *Project) -> Program {
             }
             if automatic {
                 s.reject(p, "expected derivation strategy");
+            }
+            if not nested and take(s, p.ref, "mod") {
+                let pos = p;
+                let name = identifier(s, p.ref);
+                let path = qualify(modules[owner].path.as_str(), name);
+                if take(s, p.ref, ";") {
+                    var found = false;
+                    for j in root + 1usize..files.len() {
+                        continue while files[j].parent.* != owner or files[j].path.as_str() != path.as_str();
+                        if visibility[j].*.is_some() {
+                            s.reject(pos, "duplicate module declaration");
+                        }
+                        visibility[j].* = access;
+                        found = true;
+                        break;
+                    }
+                    if not found {
+                        s.reject(pos, "module not found");
+                    }
+                } else {
+                    expect(s, p.ref, "{");
+                    let id = modules.len();
+                    scope.insert(owner, name, Target.module(id), access, pos);
+                    modules.push(Source { source: s, unit: files[root].unit.*, path: path, parent: owner });
+                    owner = id;
+                }
+                continue;
             }
             if not nested and take(s, p.ref, "use") {
                 p = scope.import_path(s, p, owner, "", access, 0usize);
@@ -561,10 +603,14 @@ pub fn check(project: *Project) -> Program {
                 }
             }
         }
+        if owner != root {
+            s.reject(p, "unclosed module");
+        }
         if implementation.is_some() or contract.is_some() or strategy.is_some() {
             s.reject(p, "unclosed implementation or trait");
         }
     }
+    let files = modules.as_slice();
     scope.bind(files);
     scope.resolve_fields(files);
     let instances = bind_implementations(scope.ref, files, implementations.as_slice());
@@ -710,7 +756,7 @@ pub fn check(project: *Project) -> Program {
         i += 1usize;
     }
     check_views(files, scope.ref, decls.as_slice(), bodies.as_slice(), uses.as_slice());
-    Program { requests: requests, parameters: parameters, scope: scope, params: params, decls: decls, bodies: bodies }
+    (modules, Program { requests: requests, parameters: parameters, scope: scope, params: params, decls: decls, bodies: bodies })
 }
 
 -- An address initially lasts for the expression that creates it. A

@@ -5,7 +5,7 @@ use std.io.IoErr;
 use std.path.Path;
 use std.prelude.*;
 
-pub struct Source {
+pub struct PhysicalFile {
     file: String,
     unit: usize,
     path: String,
@@ -13,9 +13,33 @@ pub struct Source {
     parent: ?usize,
 }
 
-impl Source {
+impl PhysicalFile {
     pub fn input(*self) -> &self Input {
         Input { file: self.file.as_str(), text: self.text.as_str() }
+    }
+}
+
+-- Logical modules share the defining file's input and byte offsets.
+-- Physical modules occupy the initial indices reserved by discovery.
+pub struct Source {
+    source: Input,
+    unit: usize,
+    path: String,
+    parent: ?usize,
+}
+
+impl Source {
+    pub fn input(*self) -> &self Input = self.source.*;
+}
+
+impl Project {
+    pub fn modules(*self) -> &self Vec<Source> {
+        let result = Vec<Source>.new();
+        for i in 0usize..self.files.len() {
+            let file = self.files[i];
+            result.push(Source { source: file.input(), unit: file.unit.*, path: String.from_str(file.path.as_str()), parent: file.parent.* });
+        }
+        result
     }
 }
 
@@ -33,7 +57,7 @@ fn compare_names(a: str, b: str) -> Order {
     if a.len() == b.len() { .equal } else { .less }
 }
 
-fn discover(files: *Vec<Source>, root: str, entry: str, parent: usize, depth: usize) -> ![IoErr, std.mem.AllocErr, std.string.Utf8Err] void {
+fn discover(files: *Vec<PhysicalFile>, root: str, entry: str, parent: usize, depth: usize) -> ![IoErr, std.mem.AllocErr, std.string.Utf8Err] void {
     if depth > 128usize {
         fail(0usize, "source tree too deep");
     }
@@ -64,19 +88,19 @@ fn discover(files: *Vec<Source>, root: str, entry: str, parent: usize, depth: us
         }
         let index = files.len();
         let unit = files[parent].unit.*;
-        files.push(Source { file: module_file.into_string(), unit: unit, path: path, text: text, parent: parent });
+        files.push(PhysicalFile { file: module_file.into_string(), unit: unit, path: path, text: text, parent: parent });
         if dir {
             discover(files, filename.as_str(), entry, index, depth + 1usize)!;
         }
     }
 }
 
-fn append(files: *Vec<Source>, unit: usize, input: str) -> ![IoErr, std.mem.AllocErr, std.string.Utf8Err] void {
+fn append(files: *Vec<PhysicalFile>, unit: usize, input: str) -> ![IoErr, std.mem.AllocErr, std.string.Utf8Err] void {
     let start = files.len();
     let root = Path.new(input);
     let name? = root.file_name() else { fail(0usize, "missing source name"); }
     let text = std.fs.read_to_string(input)!;
-    files.push(Source { file: String.from_str(input), unit: unit, path: String.new(), text: text, parent: null });
+    files.push(PhysicalFile { file: String.from_str(input), unit: unit, path: String.new(), text: text, parent: null });
     if name == "main.fl" or name == "lib.fl" {
         let dir = root.parent() match {
             parent? => if parent.as_str().is_empty() { "." } else { parent.as_str() },
@@ -89,7 +113,7 @@ fn append(files: *Vec<Source>, unit: usize, input: str) -> ![IoErr, std.mem.Allo
 pub struct Project {
     packages: Vec<Package>,
     roots: Vec<usize>,
-    files: Vec<Source>,
+    files: Vec<PhysicalFile>,
 }
 
 struct Identity {
@@ -181,7 +205,7 @@ pub fn load(root: Package, sysroot: str) -> ![IoErr, std.mem.AllocErr, std.strin
         i += 1usize;
     }
     check_cycles(packages.as_slice());
-    let files = Vec<Source>.new();
+    let files = Vec<PhysicalFile>.new();
     let roots = Vec<usize>.new();
     for unit in 0usize..packages.len() {
         roots.push(files.len());

@@ -97,6 +97,14 @@ OTHER = "trait Other { fn get(*self) -> i32; } impl Other for Count { fn get(*se
 
 
 CASES = {
+    "inline_module": ("mod code { pub fn answer() -> i32 = 42; } fn main() -> i32 = code.answer();", 42),
+    "nested_module": ("mod a { pub mod b { pub fn value() -> i32 = 42; } pub use b.value; } fn main() -> i32 = a.value();",42),
+    "external_module": ({"main.fl":"pub mod a; fn main() -> i32 = a.value();","a.fl":"pub fn value() -> i32 = 42;"},42),
+    "module_collision": ({"main.fl":"mod a {} fn main() -> i32 = 42;","a.fl":"fn value() -> i32 = 1;"},None),
+    "module_missing": ("mod absent; fn main() -> i32 = 42;", None),
+    "module_duplicate": ({"main.fl":"mod a; mod a; fn main() -> i32 = 42;","a.fl":""},None),
+    "inline_duplicate": ("mod a {} mod a {} fn main() -> i32 = 42;",None),
+    "inline_unclosed": ("fn main() -> i32 = 42; mod a {", None),
     "value_comptime": (
         "fn take(comptime value: i32) -> i32 = value; fn via() -> i32 where N: i32 = take(N); "
         "fn main() -> i32 = 45 + via<-3>();", 42,
