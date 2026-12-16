@@ -114,6 +114,9 @@ impl Editor {
         let cam = self.cam.*;
         c.clear(cam, self.grid.*);
         for pass in 0..2 {
+            if pass == 1 {
+                c.resolve(self.wire.*);
+            }
             for i in 0usize..self.scene.items.len() {
                 let m = self.scene.items[i];
                 let selected = self.scene.active.unwrap_or(usize.MAX) == i;
@@ -138,9 +141,9 @@ impl Editor {
                             let lit = tint(m.color.*, 0.56 + diffuse * 0.56 + s * s * s * s * 0.64);
                             let col = if chosen and self.mode.* == Mode.face { mix(lit, GOLD, 170) } else { lit }
                             let hit = Hit { mesh: i, face: j }
-                            c.triangle(a, b, p, col, hit, self.wire.*);
+                            c.triangle(a, b, p, col, hit);
                             if f.c != f.d {
-                                c.triangle(a, p, q, col, hit, self.wire.*);
+                                c.triangle(a, p, q, col, hit);
                             }
                         } else {
                             let color = if selected { MINT } else { 0x161616u32 }

@@ -1,4 +1,5 @@
 use editor.panels.make_gui;
+use silver_draw.mesh.{MeshRenderer, Pixel, Point, Triangle}
 
 use mesh_kit.{Face, Mesh, V, View, v}
 
@@ -29,6 +30,10 @@ struct Canvas {
     dpi: f32,
     layout: Layout,
 
+    renderer: MeshRenderer,
+    triangles: Vec<Triangle>,
+    owners: Vec<Hit>,
+    pixels: Vec<Pixel>,
     gui: SilverApp,
 
     rgb: Vec<u32>,
@@ -38,8 +43,12 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(font: GlyphAtlas) -> Self =
+    fn new(font: GlyphAtlas, allow_gpu: bool) -> Self =
         Canvas {
+            renderer: MeshRenderer.new(allow_gpu),
+            triangles: Vec<Triangle>.new(),
+            owners: Vec<Hit>.new(),
+            pixels: Vec<Pixel>.new(),
             width: 0,
             height: 0,
             dpi: 1.0,
@@ -164,7 +173,6 @@ const DIM: u32 = 0xbababa;
 const BLUE: u32 = 0x535353;
 const DARK: u32 = 0x131313;
 const GOLD: u32 = 0xf4af53;
-fn cross2(a: V, b: V) -> f32 = a.x * b.y - a.y * b.x;
 
 fn tint(c: u32, t: f32) -> u32 {
     if t > 1.0 { mix(c, 0xffffff, ((t - 1.0) * 155.0).min(255.0).as(u32)) } else { mix(0, c, (t.max(0.0) * 255.0).as(u32)) }
@@ -205,39 +213,43 @@ impl Canvas {
         }
     }
 
-    fn triangle(*self, p0: V, p1: V, p2: V, color: u32, hit: Hit, wire: bool) {
-        let a = self.screen(p0);
-        let b = self.screen(p1);
-        let c = self.screen(p2);
-        let u = b.sub(a);
-        let w = c.sub(a);
-        let area = cross2(u, w);
-        return while area.abs() < 0.001;
-        let x0 = a.x.min(b.x).min(c.x).floor().as(i32).max(px(self.layout.left.*, self.dpi.*));
-        let x1 = (a.x.max(b.x).max(c.x).ceil().as(i32) + 1).min(px(self.layout.right.*, self.dpi.*));
-        let y0 = a.y.min(b.y).min(c.y).floor().as(i32).max(px(self.layout.top.*, self.dpi.*));
-        let y1 = (a.y.max(b.y).max(c.y).ceil().as(i32) + 1).min(px(self.layout.bottom.*, self.dpi.*));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let p = v(x.as(f32) - a.x, y.as(f32) - a.y, 0.0);
-                let s = cross2(p, w) / area;
-                let t = cross2(u, p) / area;
-                if s >= -0.0001 and t >= -0.0001 and s + t <= 1.0001 {
-                    let z = a.z + s * u.z + t * w.z;
-                    let k = self.index(x, y);
-                    if z > self.depth[k].* {
-                        self.depth[k].* = z;
-                        self.hits[k].* = hit;
-                        if not wire {
-                            self.rgb[k].* = color;
-                        }
-                    }
+    fn point(*self, p: V) -> Point {
+        let dpi = self.dpi.*;
+        Point { x: p.x * dpi - px(self.layout.left.*, dpi).as(f32), y: p.y * dpi - px(self.layout.top.*, dpi).as(f32), z: p.z }
+    }
+
+    fn triangle(*self, a: V, b: V, c: V, color: u32, hit: Hit) {
+        let t = Triangle { a: self.point(a), b: self.point(b), c: self.point(c), color: color }
+        self.triangles.push(t);
+        self.owners.push(hit);
+    }
+
+    fn resolve(*self, wire: bool) {
+        let l = self.layout.*;
+        let dpi = self.dpi.*;
+        let left = px(l.left, dpi);
+        let top = px(l.top, dpi);
+        let w = px(l.right, dpi).min(self.width.*) - left;
+        let h = px(l.bottom, dpi).min(self.height.*) - top;
+        return while w <= 0 or h <= 0;
+        self.renderer.render_into(w.as(u32), h.as(u32), self.triangles, self.pixels);
+        for y in 0..h {
+            for x in 0..w {
+                let p = self.pixels[(y * w + x).as(usize)].*;
+                continue while p.source == 0u32 or p.source.as(usize) > self.owners.len();
+                let k = self.index(x + left, y + top);
+                self.depth[k].* = p.depth;
+                self.hits[k].* = self.owners[(p.source - 1u32).as(usize)].*;
+                if not wire {
+                    self.rgb[k].* = mix(self.rgb[k].*, p.color, (p.coverage * 255u32 + 4u32) / 8u32);
                 }
             }
         }
     }
 
     fn clear(*self, cam: View, grid: bool) {
+        self.triangles.clear();
+        self.owners.clear();
         let top = px(self.layout.top.*, self.dpi.*);
         let bottom = px(self.layout.bottom.*, self.dpi.*);
         for y in 0..self.height.* {

@@ -1,0 +1,360 @@
+use std.collections.Vec;
+use std.ffi.c.DynamicLink;
+use std.prelude.*;
+
+-- Input positions are in pixels relative to the viewport. Larger Z wins.
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+derive Clone, Copy for Point;
+
+pub struct Triangle {
+    pub a: Point,
+    pub b: Point,
+    pub c: Point,
+    pub color: u32,
+}
+
+derive Clone, Copy for Triangle;
+
+-- Matches the std430 layout in native/mesh.comp. source is one-based.
+^attrs.packed.byte
+pub struct Pixel {
+    pub color: u32,
+    pub depth: f32,
+    pub source: u32,
+    pub coverage: u32,
+}
+
+derive Clone, Copy for Pixel;
+
+^attrs.packed.byte
+struct Plane {
+    x: f32,
+    y: f32,
+    z: f32,
+    pad: f32,
+    ux: f32,
+    uy: f32,
+    uz: f32,
+    pad1: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
+    pad2: f32,
+    color: u32,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+}
+
+derive Clone, Copy for Plane;
+
+struct Bounds {
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+}
+
+derive Clone, Copy for Bounds;
+
+impl Triangle {
+    fn setup(self, w: usize, h: usize) -> Tuple<Plane, Bounds> {
+        let a = self.a;
+        let b = self.b;
+        let c = self.c;
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        let valid = area.abs() > 0.000001;
+        let inv = if valid { 1.0f32 / area } else { 0.0f32 }
+        let p = Plane {
+            x: a.x,
+            y: a.y,
+            z: a.z,
+            pad: 0.0,
+            ux: (c.y - a.y) * inv,
+            uy: (a.x - c.x) * inv,
+            uz: b.z - a.z,
+            pad1: 0.0,
+            vx: (a.y - b.y) * inv,
+            vy: (b.x - a.x) * inv,
+            vz: c.z - a.z,
+            pad2: 0.0,
+            color: self.color % 16777216u32,
+            r0: 0,
+            r1: 0,
+            r2: 0,
+        }
+        let x0 = a.x.min(b.x).min(c.x).max(0.0).min(w.as(f32)).as(usize);
+        let y0 = a.y.min(b.y).min(c.y).max(0.0).min(h.as(f32)).as(usize);
+        let x1 = a.x.max(b.x).max(c.x).ceil().max(0.0).min(w.as(f32)).as(usize);
+        let y1 = a.y.max(b.y).max(c.y).ceil().max(0.0).min(h.as(f32)).as(usize);
+        let bounds = Bounds {
+            x0: x0 / 8usize,
+            x1: if valid { (x1 + 1usize).min(w).div_ceil(8usize) } else { 0usize },
+            y0: y0 / 8usize,
+            y1: (y1 + 1usize).min(h).div_ceil(8usize),
+        }
+        return (p, bounds);
+    }
+}
+
+struct Batch {
+    planes: Vec<Plane>,
+    offsets: Vec<u32>,
+    ids: Vec<u32>,
+}
+
+impl Batch {
+    fn build(w: usize, h: usize, tris: *Vec<Triangle>) -> Self {
+        let cols = w.div_ceil(8usize);
+        let n = cols * h.div_ceil(8usize);
+        var offsets = Vec<u32>.with_capacity(n + 1usize);
+        for i in 0usize..(n + 1usize) {
+            offsets.push(0u32);
+        }
+        var planes = Vec<Plane>.with_capacity(tris.len());
+        var boxes = Vec<Bounds>.with_capacity(tris.len());
+        for i in 0usize..tris.len() {
+            let (p, b) = tris[i].*.setup(w, h);
+            planes.push(p);
+            boxes.push(b);
+            for y in b.y0..b.y1 {
+                for x in b.x0..b.x1 {
+                    offsets[y * cols + x].* += 1u32;
+                }
+            }
+        }
+        var total = 0u32;
+        for i in 0usize..n {
+            total += offsets[i].*;
+            offsets[i].* = total;
+        }
+        offsets[n].* = total;
+        var ids = Vec<u32>.with_capacity(total.as(usize));
+        for i in 0u32..total {
+            ids.push(0u32);
+        }
+
+        -- Fill backwards so equal-depth fragments retain submission order.
+        var j = boxes.len();
+        while j > 0usize {
+            j -= 1usize;
+            let b = boxes[j].*;
+            for y in b.y0..b.y1 {
+                for x in b.x0..b.x1 {
+                    let tile = y * cols + x;
+                    offsets[tile].* -= 1u32;
+                    ids[offsets[tile].*.as(usize)].* = j.as(u32);
+                }
+            }
+        }
+        Batch { planes: planes, offsets: offsets, ids: ids }
+    }
+}
+
+const Native: Type = DynamicLink {
+    mesh_open: fn() -> usize,
+    mesh_close: fn(usize) -> void,
+    mesh_dispatch: fn(usize, u32, u32, usize, usize, usize, usize, usize, usize, usize, usize) -> i32,
+} match {
+    t! => t,
+    error _ => builtin.compiler.compile_error("invalid Silver mesh descriptor"),
+}
+
+struct Device {
+    api: Native,
+    handle: usize,
+}
+
+impl Device {
+    fn open() -> ?Self {
+        let api = Native.instantiate("\$ORIGIN/libsilver_mesh.so")! {
+            _ => return null,
+        }
+        let handle = unsafe { api.mesh_open() }
+        return null while handle == 0usize;
+        Device { api: api, handle: handle }
+    }
+
+    fn submit(*self, w: u32, h: u32, b: *Batch, out: *Vec<Pixel>) -> bool {
+        -- All four spans are live until the Vulkan fence signals and the
+        -- native call copies the complete resolved image back to out.
+        unsafe {
+            self
+                .api
+                .mesh_dispatch(
+                    self.handle.*,
+                    w,
+                    h,
+                    b.planes.as_addr(),
+                    b.planes.len(),
+                    b.offsets.as_addr(),
+                    b.offsets.len(),
+                    b.ids.as_addr(),
+                    b.ids.len(),
+                    out.as_addr(),
+                    out.len(),
+                )
+        }
+            != 0
+    }
+}
+
+impl Drop for Device {
+    fn drop(*self) {
+        unsafe {
+            self.api.mesh_close(self.handle.*);
+        }
+    }
+}
+
+pub struct MeshRenderer {
+    device: ?Device,
+    active: bool,
+}
+
+impl MeshRenderer {
+    pub fn new(allow_gpu: bool) -> Self = MeshRenderer { device: if allow_gpu { Device.open() } else { null }, active: false }
+    pub fn used_gpu(*self) -> bool = self.active.*;
+
+    pub fn render(*self, width: u32, height: u32, tris: *Vec<Triangle>) -> Vec<Pixel> {
+        var out = Vec<Pixel>.new();
+        self.render_into(width, height, tris, out.ref);
+        out
+    }
+
+    -- Reuse storage across frames. A successful dispatch overwrites every
+    -- pixel, including empty tiles. Software draws only occupied tiles.
+    pub fn render_into(*self, width: u32, height: u32, tris: *Vec<Triangle>, out: *Vec<Pixel>)
+    where
+        outcomes modify(self) and modify(out) and read(.external) and write(.external) and kill(out.buffer()) and kill(.external) and system(),
+    {
+        let w = width.as(usize);
+        let h = height.as(usize);
+        let n = w * h;
+        if out.len() > n {
+            out.truncate(n);
+        } else if out.len() < n {
+            let extra = n - out.len();
+            out.reserve(extra);
+            for i in 0usize..extra {
+                out.push(empty());
+            }
+        }
+        var b = Batch.build(w, h, tris);
+        self.active.* =
+            b.ids.len() > 0usize
+                and (self.device match {
+                    gpu? => gpu.submit(width, height, b.ref, out),
+                    _ => false,
+                });
+        if not self.active.* {
+            for i in 0usize..n {
+                out[i].* = empty();
+            }
+            b.cpu(w, h, out);
+        }
+    }
+}
+
+fn empty() -> Pixel = Pixel { color: 0, depth: -3.402823e38f32, source: 0, coverage: 0 }
+fn tap(i: usize) -> Tuple<f32, f32> =
+    i match {
+        0 => (1.0, -3.0),
+        1 => (-1.0, 3.0),
+        2 => (5.0, 1.0),
+        3 => (-5.0, -1.0),
+        4 => (-3.0, -7.0),
+        5 => (-7.0, 5.0),
+        6 => (3.0, 7.0),
+        _ => (7.0, -5.0),
+    }
+
+impl Batch {
+    fn cpu(*self, w: usize, h: usize, out: *Vec<Pixel>) {
+        let cols = w.div_ceil(8usize);
+        for tile in 0usize..(self.offsets.len() - 1usize) {
+            let first = self.offsets[tile].*.as(usize);
+            let end = self.offsets[tile + 1usize].*.as(usize);
+            continue while first == end;
+            let left = tile % cols * 8usize;
+            let top = tile / cols * 8usize;
+            for y in top..(top + 8usize).min(h) {
+                for x in left..(left + 8usize).min(w) {
+                    var pixel = empty();
+                    var r = 0u32;
+                    var g = 0u32;
+                    var b = 0u32;
+                    for s in 0usize..8usize {
+                        let (dx, dy) = tap(s);
+                        var z = -3.402823e38f32;
+                        var source = 0u32;
+                        var color = 0u32;
+                        for i in first..end {
+                            let id = self.ids[i].*;
+                            let p = self.planes[id.as(usize)].*;
+                            let u = x.as(f32) - p.x + dx / 16.0;
+                            let v = y.as(f32) - p.y + dy / 16.0;
+                            let a = u * p.ux + v * p.uy;
+                            let t = u * p.vx + v * p.vy;
+                            let depth = p.z + a * p.uz + t * p.vz;
+                            if a >= -0.000001 and t >= -0.000001 and a + t <= 1.000001 and depth > z {
+                                z = depth;
+                                source = id + 1u32;
+                                color = p.color;
+                            }
+                        }
+                        if source != 0u32 {
+                            pixel.coverage += 1u32;
+                            if z > pixel.depth {
+                                pixel.depth = z;
+                                pixel.source = source;
+                            }
+                            r += color / 65536u32;
+                            g += color / 256u32 % 256u32;
+                            b += color % 256u32;
+                        }
+                    }
+                    let n = pixel.coverage;
+                    if n > 0u32 {
+                        pixel.color = (r + n / 2u32) / n * 65536u32 + (g + n / 2u32) / n * 256u32 + (b + n / 2u32) / n;
+                        out[y * w + x].* = pixel;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn point(x: f32, y: f32, z: f32) -> Point = Point { x: x, y: y, z: z }
+
+test mesh_coverage_depth_and_shared_edges {
+    assumes Type.size_of(Plane) == 64usize and Type.size_of(Pixel) == 16usize;
+    var r = MeshRenderer.new(false);
+    var tris = Vec<Triangle>.new();
+    let a = point(0.0, 0.0, 1.0);
+    let b = point(16.0, 0.0, 1.0);
+    let c = point(0.0, 16.0, 1.0);
+    tris.push(Triangle { a: a, b: b, c: c, color: 0xff0000 });
+    var edge = r.render(17, 17, tris.ref);
+    let boundary = edge[8usize * 17usize + 8usize].*;
+    assumes boundary.coverage == 4u32 and boundary.source == 1u32;
+    let clear = edge[16usize * 17usize + 16usize].*;
+    assumes clear.coverage == 0u32 and clear.source == 0u32;
+    tris.push(Triangle { a: b, b: point(16.0, 16.0, 1.0), c: c, color: 0x0000ff });
+    tris.push(Triangle { a: point(0.0, 0.0, 2.0), b: point(6.0, 0.0, 2.0), c: point(0.0, 6.0, 2.0), color: 0x00ff00 });
+    tris.push(Triangle { a: a, b: a, c: a, color: 0xffffff });
+    var joined = r.render(17, 17, tris.ref);
+    let seam = joined[8usize * 17usize + 8usize].*;
+    let front = joined[18usize].*;
+    assumes seam.coverage == 8u32 and seam.color == 0x800080u32;
+    tris.clear();
+    r.render_into(17, 17, tris.ref, joined.ref);
+    let cleared = joined[18usize].source.* == 0u32 and not r.used_gpu();
+    assumes cleared;
+    assumes front.depth == 2.0 and front.color == 0x00ff00u32 and front.source == 3u32;
+}

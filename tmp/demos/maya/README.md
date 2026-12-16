@@ -31,7 +31,9 @@
 
 这是单选的三角面、四边面编辑器。没有 Maya 工程读写、通用布尔、NURBS、UV、绑定、动画播放或完整的 Maya 工具集。OBJ 仅导出几何。删除点或边会移除关联面，保留未引用顶点。拉出内部边可能形成非流形网格。细分为线性细分，单次最多接受 4096 个输入面。
 
-`mesh_kit` 提供索引网格、拓扑和投影。Silver GUI 与 Silver Widgets 渲染 Outliner、通道、颜色选项和工具按钮。Flurry 软件光栅器负责深度缓冲、拾取、视口及自绘控件。
+`mesh_kit` 提供索引网格、拓扑和投影。Silver GUI 与 Silver Widgets 渲染 Outliner、通道、颜色选项和工具按钮。Silver Draw 的 mesh 模块通过系统 Vulkan 1.1 计算着色器对每像素 8 个采样点做深度测试，合成颜色并返回拾取编号。投影、分块、线框和界面合成仍在 CPU 上执行。视口左上角显示实际使用的后端。无可用设备时自动走 Flurry 软件路径。
+
+默认构建沿用 Silver 的 glslc、C 编译器和 Vulkan 开发环境。`--cpu`、`--cpu-test`、`--cpu-preview` 可跳过网格着色器构建。`--gpu-test` 和 `--gpu-preview` 要求实际 GPU 提交成功，否则返回 7。
 
 ```sh
 tmp/demos/maya/run.sh --test

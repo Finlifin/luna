@@ -8,6 +8,7 @@
     - See `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod backend;
+pub mod mesh;
 pub mod primitives;
 pub mod sdf_pipeline;
 mod tests;

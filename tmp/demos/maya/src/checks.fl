@@ -1,11 +1,32 @@
-use canvas.Canvas;
+use canvas.{Canvas, Hit}
 use editor.{Editor, Mode, camera}
+use mesh_kit.v;
 use silver_window.native.DesktopKey;
 use std.prelude.*;
 
 fn exercise(app: *Editor, c: *Canvas) -> i32 {
     -- Enter the same object through a compact drawer and a docked panel.
     app.resize(c, 640, 560, 1.0);
+
+    -- Exercise the actual viewport dispatch, including background blending
+    -- and the triangle-to-face mapping on a shared diagonal.
+    c.clear(app.cam.*, false);
+    let x = app.layout.left.* + 10;
+    let y = app.layout.top.* + 10;
+    let a = v(x.as(f32), y.as(f32), 1.0);
+    let b = a.add(v(16.0, 0.0, 0.0));
+    let d = a.add(v(0.0, 16.0, 0.0));
+    let k = c.at(x + 8, y + 8);
+    let bg = c.rgb[k].*;
+    c.triangle(a, b, d, 0xff0000, Hit { mesh: 1, face: 2 });
+    c.resolve(false);
+    return 41 while c.rgb[k].* != canvas.mix(bg, 0xff0000, 128);
+    c.triangle(b, b.add(v(0.0, 16.0, 0.0)), d, 0x0000ff, Hit { mesh: 1, face: 3 });
+    c.triangle(a.add(v(0.0, 0.0, 1.0)), a.add(v(6.0, 0.0, 1.0)), a.add(v(0.0, 6.0, 1.0)), 0xff00, Hit { mesh: 2, face: 4 });
+    c.resolve(false);
+    let front = c.at(x + 1, y + 1);
+    let hit? = c.hits[front].* else { return 42; }
+    return 43 while c.rgb[k].* != 0x800080u32 or hit.mesh != 2usize or hit.face != 4usize or c.depth[front].* != 2.0;
     app.draw(c);
     return 28 while c.rgb.len() != 358400usize or not app.layout.compact.*;
     app.press(c, 515, 130, 1, false, false);

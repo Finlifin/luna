@@ -9,6 +9,7 @@ pub const PACKAGE = {
         mesh_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/mesh_kit" },
         silver_window: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_window" },
         silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_text" },
+        silver_draw: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_draw" },
         silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_gui" },
         silver_widgets: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_widgets" },
     },
