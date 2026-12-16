@@ -686,6 +686,8 @@ bitflags! {
         const QUOTE_INITIALIZES = 1 << 11;
         /// A write can invalidate caller refinements even on a single path.
         const QUOTE_MAY_WRITE = 1 << 12;
+        /// Storage initialized inside call preparation and owned by the enclosing scope.
+        const LEXICAL_STORAGE = 1 << 13;
     }
 }
 

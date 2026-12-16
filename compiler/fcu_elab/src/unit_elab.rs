@@ -467,6 +467,9 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         if flags.contains(LocalSlotFlags::PATTERN_OBSERVE) {
             body_flags |= LocalFlags::PATTERN_OBSERVE;
         }
+        if flags.contains(LocalSlotFlags::LEXICAL_STORAGE) {
+            body_flags |= LocalFlags::LEXICAL_STORAGE;
+        }
         if flags.contains(LocalSlotFlags::STACK_POOL_GUARD) {
             body_flags |= LocalFlags::STACK_POOL_GUARD;
         }

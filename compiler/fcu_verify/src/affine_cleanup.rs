@@ -249,6 +249,7 @@ struct ScopeFrame {
 struct FlowState {
     locals: Vec<LocalTrack>,
     scopes: Vec<ScopeFrame>,
+    prep_scopes: SmallVec<[usize; 4]>,
     /// Affine/linear consumption state of active non-`Copy` `DirectPassing` effect slots
     /// (Issue 0034). Each entry tracks whether the installed slot is still `Live` or has been
     /// consumed (`Moved` / `MaybeMoved`).
@@ -260,6 +261,7 @@ impl FlowState {
     fn new(local_count: usize) -> Self {
         Self {
             locals: vec![LocalTrack::default(); local_count],
+            prep_scopes: SmallVec::new(),
             scopes: vec![ScopeFrame {
                 locals: SmallVec::new(),
             }],
@@ -304,7 +306,15 @@ impl FlowState {
     }
 
     fn declare_in_scope(&mut self, local: LocalIdx) {
-        if let Some(top) = self.scopes.last_mut() {
+        self.declare_at(local, false);
+    }
+
+    fn declare_at(&mut self, local: LocalIdx, lexical: bool) {
+        let mut depth = self.scopes.len();
+        while lexical && depth > 1 && self.prep_scopes.contains(&depth) {
+            depth -= 1;
+        }
+        if let Some(top) = self.scopes[..depth].last_mut() {
             if !top.locals.contains(&local) {
                 top.locals.push(local);
             }
@@ -761,6 +771,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             // ── Block & CallPrep (lexical scope + reverse-order exit cleanup)
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
                 state.push_scope();
+                if matches!(self.body.expr_view(expr), ExprView::CallPrep { .. }) {
+                    state.prep_scopes.push(state.scopes.len());
+                }
                 for stmt in statements.iter() {
                     if let Some(bt) = self.check_expr(state, stmt) {
                         state.release_borrow_target(bt);
@@ -835,7 +848,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if state.diverged {
                     return None;
                 }
-                state.declare_in_scope(binding);
+                state.declare_at(
+                    binding,
+                    self.body.locals[binding.index()]
+                        .flags
+                        .contains(body_ir::LocalFlags::LEXICAL_STORAGE),
+                );
                 if let Some(track) = state.locals.get_mut(binding.index()) {
                     track.state = InitState::Live;
                     track.init_expr = Some(expr);
@@ -4645,6 +4663,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     }
 
     fn exit_top_scope(&mut self, state: &mut FlowState, exit_expr: ExprId) {
+        if state.prep_scopes.last() == Some(&state.scopes.len()) {
+            state.prep_scopes.pop();
+        }
         let Some(frame) = state.scopes.pop() else {
             return;
         };

@@ -831,6 +831,7 @@ struct TwoGraphState {
     local_callable_borrows: Vec<SmallVec<[u32; 4]>>,
     /// Lexical scope stack tracking locals declared in each block (for scope-exit kills).
     scopes: Vec<SmallVec<[LocalIdx; 8]>>,
+    prep_scopes: SmallVec<[usize; 4]>,
     /// Parallel scope stack tracking block/loop-iteration-scoped synthetic stack nodes
     /// (e.g., by-value `x.dyn(Trait)` backing slots) killed at scope exit after local dropck.
     scoped_nodes: Vec<SmallVec<[ResourceNodeId; 4]>>,
@@ -1009,6 +1010,7 @@ impl TwoGraphState {
             local_deps,
             local_slot_layout_deps,
             local_callable_borrows: vec![SmallVec::new(); body.locals.len()],
+            prep_scopes: SmallVec::new(),
             scopes: vec![SmallVec::new()],
             scoped_nodes: vec![SmallVec::new()],
             local_nodes,
@@ -1259,7 +1261,15 @@ impl TwoGraphState {
     }
 
     fn declare_local(&mut self, local: LocalIdx, decl_expr: ExprId) {
-        if let Some(top) = self.scopes.last_mut() {
+        self.declare_at(local, decl_expr, false);
+    }
+
+    fn declare_at(&mut self, local: LocalIdx, decl_expr: ExprId, lexical: bool) {
+        let mut depth = self.scopes.len();
+        while lexical && depth > 1 && self.prep_scopes.contains(&depth) {
+            depth -= 1;
+        }
+        if let Some(top) = self.scopes[..depth].last_mut() {
             if !top.contains(&local) {
                 top.push(local);
             }
@@ -2292,6 +2302,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     /// `RuntimeAtom` referenced in the local's `TypeRef.env`; Issue 0023) still target live
     /// storage, then kill the local's resource node.
     fn exit_top_scope_with_dropck(&mut self, state: &mut TwoGraphState, exit_expr: ExprId) {
+        if state.prep_scopes.last() == Some(&state.scopes.len()) {
+            state.prep_scopes.pop();
+        }
         let Some(frame) = state.scopes.pop() else {
             return;
         };
@@ -4039,6 +4052,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             // ── Control flow & blocks ───────────────────────────────────────
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
                 state.push_scope();
+                if matches!(self.body.expr_view(expr), ExprView::CallPrep { .. }) {
+                    state.prep_scopes.push(state.scopes.len());
+                }
                 let saved_temps = std::mem::take(&mut state.stmt_temps);
                 for stmt in statements.iter() {
                     self.eval_expr(state, stmt);
@@ -4061,7 +4077,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::Let { binding, value } => {
                 let val_deps = self.eval_expr(state, value);
                 if !state.diverged {
-                    state.declare_local(binding, expr);
+                    state.declare_at(
+                        binding,
+                        expr,
+                        self.body.locals[binding.index()]
+                            .flags
+                            .contains(body_ir::LocalFlags::LEXICAL_STORAGE),
+                    );
                     let dst_depth = Self::local_scope_depth(state, binding);
                     let dst_desc = self.describe_resource(ResourceOrigin::Local(binding));
                     self.check_scoped_stack_escape(state, &val_deps, dst_depth, expr, &dst_desc);
@@ -12113,8 +12135,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
-        // 3. Public / CaseDef / TraitMethod `&r T` return reachability check (`reachability.md`).
-        if self.boundary != ContractBoundary::Private {
+        // 3. Private bodies infer omitted reachability, but explicit targets
+        // constrain them just as they constrain public declarations.
+        if self.boundary != ContractBoundary::Private
+            || !self.body.contracts.result_reachability.is_empty()
+        {
             let mut declared: Vec<(u32, Projection)> = Vec::new();
             let mut existing_reach_spans: SmallVec<[body_ir::SourceRange; 4]> = SmallVec::new();
             // Custom `case` pattern views implicitly project views out of `*self` (param 0).
@@ -12161,7 +12186,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                         _ => None,
                     };
+                    // A signature can conservatively export a whole slot for
+                    // an opaque call. Do not erase a precise local projection
+                    // when checking the implementation of that same contract.
                     if let Some((slot, path)) = entry
+                        && !(path == Projection::Whole && declared.iter().any(|(s, _)| *s == slot))
                         && !declared.iter().any(|(s, p)| *s == slot && *p == path)
                     {
                         declared.push((slot, path));

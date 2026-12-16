@@ -18546,7 +18546,7 @@ fn invoke_runtime_variadic_collector(
     };
     let tmp_loc = elab.alloc_local(
         eff_init_ty,
-        LocalSlotFlags::SYNTHETIC,
+        LocalSlotFlags::SYNTHETIC | LocalSlotFlags::LEXICAL_STORAGE,
         crate::locals::NO_HIR_LOCAL,
         OptSymId::NONE,
     );
@@ -18574,7 +18574,9 @@ fn invoke_runtime_variadic_collector(
         None,
         span,
     )?;
-    let blk = elab.body.emit_block(&[let_tmp], coll_e, coll_ty, range);
+    // Initialize at the argument's evaluation point. A collector may lend
+    // this storage to the result, so its lifetime spans the caller's block.
+    let blk = elab.body.emit_call_prep(&[let_tmp], coll_e, coll_ty, range);
     Ok(Some((blk, coll_ty)))
 }
 

@@ -27,6 +27,39 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let storage = r#"use std.prelude.*;
+pub fn pack(...xs: Slice<i32>) -> &xs Slice<i32> { xs }
+fn main() -> i32 { let xs = pack(1, 2); xs.len().as(i32) }
+"#;
+    check("variadic_storage", storage, 0, &[]);
+    check(
+        "variadic_storage_escape",
+        &format!("{storage}fn escape() -> Slice<i32> {{ pack(1, 2) }}"),
+        1,
+        &["cannot return"],
+    );
+
+    let qualified = r#"
+trait State {
+    spec fn region(*self) -> MemoryView { self }
+    fn ptr(*self) -> &Self.as(State).region(self) *i32;
+}
+struct Data { n: i32, m: i32 }
+impl State for Data {
+    spec fn region(*self) -> MemoryView { self.n'refcell }
+    fn ptr(*self) -> &Self.as(State).region(self) *i32 { self.m }
+}
+pub fn fetch(p: *A) -> &A.as(State).region(p) *i32 where A :- State { p.ptr() }
+fn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref).* }
+"#;
+    check("qualified_return", qualified, 1, &["self.m"]);
+    check(
+        "qualified_return_ok",
+        &qualified.replace("{ self.m }", "{ self.n }"),
+        0,
+        &[],
+    );
+
     let capacity = r#"
 struct Buffer { len: usize, cap: usize }
 impl Buffer {
