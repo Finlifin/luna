@@ -14897,6 +14897,9 @@ fn finish_decl_call_with_positionals(
             }
         } else {
             // Ordinary named optional value parameter (e.g. `.format = field_fmt`, `.max_depth = 64usize`, `.align = 1`).
+            // Stage depends on the parameter slot even if its dependent
+            // type cannot supply a contextual type yet.
+            let mut named_slot = None;
             let named_exp = exec
                 .with_decl_hir(elab.pt.fcu, decl, |_, item| {
                     let csig = match &item.kind {
@@ -14906,6 +14909,7 @@ fn finish_decl_call_with_positionals(
                         _ => return None,
                     };
                     let p_idx = csig.params.iter().position(|p| p.name.as_str() == name)?;
+                    named_slot = Some(p_idx);
                     let &pt = param_tys.get(p_idx)?;
                     if pt == TermId::ANY_TYPE {
                         return None;
@@ -14936,11 +14940,11 @@ fn finish_decl_call_with_positionals(
                         .params
                         .iter()
                         .position(|&(psym, _)| elab.pool().sym_str(psym) == name)?;
+                    named_slot = Some(p_idx);
                     let pt = sm.params[p_idx].1;
                     (pt != TermId::ANY_TYPE).then_some(TypeRef::from_closed(pt))
                 });
-            if check_call_stage
-                && callee_is_comptime_fn
+            if named_slot.map_or(check_call_stage && callee_is_comptime_fn, requires_constant)
                 && expr_uses_runtime_local(elab, file, expr_id)
             {
                 return Err(stage_error(elab, file.expr(expr_id).span));
