@@ -302,16 +302,44 @@ pub fn parse_number(comptime T: Type, text: str) -> !NumParseErr T {
 
     -- The string owns the entire readable range for this call. The raw
     -- parser does not retain pointers or require padding past the end.
-    let parsed: !NumParseErr Tuple<T, *u8> = unsafe {
+    let parsed: !NumParseErr Tuple<T, usize> = unsafe {
         inline if T is do {
-            'f32 => parse_f32_ptr(start, end),
-            'f64 => parse_f64_ptr(start, end),
-            _ => parse_int_ptr(T, start, end),
+            'f32 => parse_prefix_as(f32, start, end),
+            'f64 => parse_prefix_as(f64, start, end),
+            _ => parse_int_prefix(T, start, end),
         }
     }
-    let (number, next) = parsed!;
-    return error NumParseErr.SyntaxError while unsafe { end.byte_diff(next) } != 0usize;
+    let (number, used) = parsed!;
+    return error NumParseErr.SyntaxError while used != text.len();
     number
+}
+
+-- The readable range [start, end) must remain valid for this call.
+-- Return the byte count with the scalar so neither borrows the cursor.
+pub unsafe fn parse_int_prefix(comptime T: Type, start: *u8, end: *u8) -> !NumParseErr Tuple<T, usize> {
+    inline if T is do {
+        'u8 => parse_prefix_as(u8, start, end),
+        'u16 => parse_prefix_as(u16, start, end),
+        'u32 => parse_prefix_as(u32, start, end),
+        'u64 => parse_prefix_as(u64, start, end),
+        'usize => parse_prefix_as(usize, start, end),
+        'i8 => parse_prefix_as(i8, start, end),
+        'i16 => parse_prefix_as(i16, start, end),
+        'i32 => parse_prefix_as(i32, start, end),
+        'i64 => parse_prefix_as(i64, start, end),
+        'isize => parse_prefix_as(isize, start, end),
+        _ => error NumParseErr.TypeMismatch,
+    }
+}
+
+unsafe fn parse_prefix_as(comptime T: Type, start: *u8, end: *u8) -> !NumParseErr Tuple<T, usize> {
+    let parsed: !NumParseErr Tuple<T, *u8> = inline if T is do {
+        'f32 => parse_f32_ptr(start, end),
+        'f64 => parse_f64_ptr(start, end),
+        _ => parse_int_ptr(T, start, end),
+    }
+    let (number, next) = parsed!;
+    (number, next.byte_diff(start))
 }
 
 ^inline_always
