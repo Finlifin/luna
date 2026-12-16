@@ -126,6 +126,7 @@ derive Clone, Copy for ParameterSource;
 -- Default values are prepared in declaration scope even if every call
 -- supplies an override. A reference reads a previously prepared argument.
 enum DefaultValue {
+    variant(usize),
     contextual,
     previous(usize),
     absent,
@@ -155,6 +156,16 @@ fn prepare_default(
 ) -> DefaultValue {
     var p = pos;
     let token = next(s, p.ref);
+    if token == "." {
+        let .nominal(id) = ty else { s.reject(pos, "expected an enum parameter"); }
+        let decl = scope.declaration(id);
+        let name = decl.member_path(s, p.ref);
+        let tag = decl.variant(s, pos, name.as_str());
+        if decl.arities[tag].* != 0usize {
+            s.reject(pos, "expected a unit variant");
+        }
+        return .variant(tag);
+    }
     if token == "null" {
         return ty match {
             .optional(_) => DefaultValue.absent,
@@ -556,7 +567,14 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         if optional {
                             expect(s, p.ref, "=");
                             fallback = p;
-                            let _ = next(s, p.ref);
+                            if take(s, p.ref, ".") {
+                                let _ = identifier(s, p.ref);
+                                while take(s, p.ref, ".") {
+                                    let _ = identifier(s, p.ref);
+                                }
+                            } else {
+                                let _ = next(s, p.ref);
+                            }
                         }
                     }
                     names.push(ParameterSource { contextual: contextual, early: early, name: param_start, fallback: fallback });
@@ -1758,6 +1776,13 @@ impl Resolver {
                     let fallback? = self.parameters[signature.first + i].fallback.* else { s.reject(self.p.*, "missing argument"); }
                     fallback match {
                         .contextual => s.reject(self.p.*, "no implicit argument provider"),
+                        .variant(tag) => {
+                            let formal = self.params[signature.first + i].*;
+                            let .nominal(id)? = self.scope.*.substitute(self.files.*, formal, bindings.as_slice()) else {
+                                s.reject(self.p.*, "cannot infer enum default type");
+                            }
+                            self.variant_value(s, decls, id, tag, depth)
+                        },
                         .previous(index) => args[index].*,
                         .absent => {
                             let formal = self.params[signature.first + i].*;

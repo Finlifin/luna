@@ -129,6 +129,8 @@ impl Ticket<p> where quote p: lift *Owner {
 
 
 CASES = {
+    "default_variant": ("enum Mode { read, write } fn pick(.mode: Mode = .read) -> i32 { mode match { .read => 40, .write => 2 } } fn main() -> i32 = pick() + pick(.mode = .write);", 42),
+    "default_variant_invalid": ("enum Mode { read, write } fn pick(.mode: Mode = .invalid) -> i32 = 42; fn main() -> i32 = pick(.mode = .read);", None),
     "quote_record": (TICKET + "fn main() -> i32 { let a = Owner { n: 40 } let b = Ticket<a.ref> { bias: 2 } b.get() }", 42),
     "quote_distinct": (TICKET + "fn main() -> i32 { let a = Owner { n: 30 } let b = Owner { n: 9 } let x = Ticket<a.ref> { bias: 1 } let y = Ticket<b.ref> { bias: 2 } x.get() + y.get() }", 42),
     "quote_wrong_owner": (TICKET + "fn main() -> i32 { let a = Owner { n: 30 } let b = Owner { n: 9 } let x: Ticket<a.ref> = Ticket<b.ref> { bias: 1 } x.get() }", None),

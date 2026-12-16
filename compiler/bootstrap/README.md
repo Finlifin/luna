@@ -41,7 +41,7 @@ integer and boolean inputs for conversion to an integer type.
 Functions and inherent methods accept optional runtime parameters. Callers
 supply overrides by name. Explicit inputs are evaluated in source order
 before missing defaults are supplied in declaration order. Supported
-defaults are integer, boolean and string literals, null and references to
+defaults are integer, boolean and string literals, null, unit enum variants and references to
 earlier copyable scalar inputs. General default expressions and trait
 defaults remain open. Explicit named arguments can supply implicit
 parameters, including comptime inputs. Implicit provider lookup is pending.
