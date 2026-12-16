@@ -59,3 +59,8 @@ Unit variants of ordinary enums use nominal declaration identities and
 wildcard. Checking follows moves through branches, loops and reassignment.
 Inspecting a tag leaves its place available. Payloads, custom encodings,
 derived Copy, general patterns and full resource analysis remain open.
+
+Ordinary structures support named initializers evaluated in declaration
+order, nested by-value layouts, field projections and partial moves.
+Layout dependencies are resolved after imports. Defaults, field assignment,
+custom layouts and generic type applications remain open.

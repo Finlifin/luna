@@ -49,7 +49,7 @@ impl Input {
     }
 }
 
-fn skip(s: Input, p: *usize) -> void {
+pub fn skip(s: Input, p: *usize) -> void {
     while true {
         let c: usize = at(s.text, p.*);
         if c == 32 or c == 9 or c == 10 or c == 13 {

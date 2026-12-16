@@ -1,3 +1,4 @@
+use body.ValueType;
 use lexer.{Input, expect, fail, identifier, take}
 use sources.{Source, qualify}
 use std.prelude.*;
@@ -54,61 +55,167 @@ fn visible(files: Slice<Source>, access: Access, owner: usize, caller: usize) ->
     true
 }
 
-pub struct Enumeration {
-    owner: usize,
-    name: String,
-    variants: Vec<String>,
+pub struct TypeUse {
+    pos: usize,
+    path: String,
 }
 
-impl Enumeration {
+impl TypeUse {
+    fn parse(s: Input, p: *usize) -> Self {
+        let name = identifier(s, p);
+        let pos = p.* - name.len();
+        let path = String.from_str(name);
+        while take(s, p, ".") {
+            path.push_str(".");
+            path.push_str(identifier(s, p));
+        }
+        TypeUse { pos: pos, path: path }
+    }
+
+    fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize) -> ValueType {
+        let path = self.path.as_str();
+        return .text while path == "str";
+        return .boolean while path == "bool";
+        return .signed32 while path == "i32";
+        .nominal(scope.nominal(files, owner, path, self.pos.*))
+    }
+}
+
+pub struct Definition {
+    record: bool,
+    pos: usize,
+    pending: Vec<TypeUse>,
+    fields: Vec<ValueType>,
+    owner: usize,
+    name: String,
+    members: Vec<String>,
+}
+
+impl Definition {
     pub fn width(*self) -> u32 {
-        return 8u32 while self.variants.len() <= 256usize;
-        return 16u32 while self.variants.len() <= 65536usize;
+        return 8u32 while self.members.len() <= 256usize;
+        return 16u32 while self.members.len() <= 65536usize;
         32u32
     }
 
-    fn index(*self, s: Input, pos: usize, name: str) -> usize {
-        for i in 0usize..self.variants.len() {
-            return i while self.variants[i].as_str() == name;
+    fn variant(*self, s: Input, pos: usize, name: str) -> usize {
+        if self.record.* {
+            s.reject(pos, "expected enum");
         }
-        s.reject(pos, "unknown enum variant")
+        self.index(s, pos, name)
+    }
+
+    fn index(*self, s: Input, pos: usize, name: str) -> usize {
+        for i in 0usize..self.members.len() {
+            return i while self.members[i].as_str() == name;
+        }
+        s.reject(pos, "unknown field or variant")
     }
 }
 
 pub struct Namespace {
-    enums: Vec<Enumeration>,
+    order: Vec<usize>,
+    definitions: Vec<Definition>,
     globs: Vec<Glob>,
     entries: Vec<Entry>,
     imports: Vec<Import>,
 }
 
 impl Namespace {
-    fn new() -> Self = Namespace { enums: Vec<Enumeration>.new(), globs: Vec<Glob>.new(), entries: Vec<Entry>.new(), imports: Vec<Import>.new() }
+    fn new() -> Self =
+        Namespace {
+            order: Vec<usize>.new(),
+            definitions: Vec<Definition>.new(),
+            globs: Vec<Glob>.new(),
+            entries: Vec<Entry>.new(),
+            imports: Vec<Import>.new(),
+        }
 
-    fn enumeration(*self, s: Input, offset: usize, owner: usize, access: Access) -> usize {
+    fn definition(*self, s: Input, offset: usize, owner: usize, access: Access, record: bool) -> usize {
         var cursor = offset;
         let p = cursor.ref;
         let start = p.*;
         let name = identifier(s, p);
-        self.insert(owner, name, Target.nominal(self.enums.len()), access, start);
+        self.insert(owner, name, Target.nominal(self.definitions.len()), access, start);
         expect(s, p, "{");
-        let variants = Vec<String>.new();
+        let members = Vec<String>.new();
+        let types = Vec<TypeUse>.new();
         while not take(s, p, "}") {
             let variant = identifier(s, p);
-            for i in 0usize..variants.len() {
-                if variants[i].as_str() == variant {
-                    s.reject(p.*, "duplicate enum variant");
+            for i in 0usize..members.len() {
+                if members[i].as_str() == variant {
+                    s.reject(p.*, "duplicate member");
                 }
             }
-            variants.push(String.from_str(variant));
+            members.push(String.from_str(variant));
+            if record {
+                expect(s, p, ":");
+                types.push(TypeUse.parse(s, p));
+            }
             break while take(s, p, "}");
             expect(s, p, ",");
         }
-        if variants.is_empty() {
+        if not record and members.is_empty() {
             s.reject(start, "empty enum has no tag layout");
         }
-        self.enums.push(Enumeration { owner: owner, name: String.from_str(name), variants: variants });
+        self
+            .definitions
+            .push(
+                Definition {
+                    pos: start,
+                    record: record,
+                    pending: types,
+                    fields: Vec<ValueType>.new(),
+                    owner: owner,
+                    name: String.from_str(name),
+                    members: members,
+                },
+            );
         cursor
+    }
+
+    fn resolve_fields(*self, files: Slice<Source>) {
+        let ready = Vec<bool>.new();
+        for i in 0usize..self.definitions.len() {
+            ready.push(false);
+            let owner = self.definitions[i].owner.*;
+            for j in 0usize..self.definitions[i].pending.len() {
+                let ty = self.definitions[i].pending[j].resolve(self, files, owner);
+                self.definitions[i].fields.push(ty);
+            }
+        }
+
+        -- Only by-value fields impose layout dependencies.
+        while self.order.len() < self.definitions.len() {
+            let before = self.order.len();
+            var blocked = 0usize;
+            for i in 0usize..self.definitions.len() {
+                continue while ready[i].*;
+                let fields = self.definitions[i].fields;
+                var complete = true;
+                for j in 0usize..fields.len() {
+                    fields[j].* match {
+                        .nominal(
+                            id,
+                        ) =>
+                            if not ready[id].* {
+                                complete = false;
+                            },
+                        _ => {},
+                    }
+                }
+                if complete {
+                    self.order.push(i);
+                    ready[i].* = true;
+                } else {
+                    blocked = i;
+                }
+            }
+            if before == self.order.len() {
+                let d = self.definitions[blocked];
+                files[d.owner.*].input().reject(d.pos.*, "recursive value layout");
+            }
+        }
     }
 
     fn nominal(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {

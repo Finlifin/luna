@@ -28,7 +28,35 @@ def affine(body):
     )
 
 
+def nested(expr):
+    return (
+        "struct Pair { a: Leaf, b: Leaf } struct Leaf { n: i32 } "
+        "fn read(x: Leaf) -> i32 = x.n; "
+        "fn sum(p: Pair) -> i32 = " + expr + "; "
+        "fn main() -> i32 = sum(Pair { b: Leaf { n: 2 }, a: Leaf { n: 40 } });"
+    )
+
+
 CASES = {
+    "record_text": (
+        'struct Boxed { text: str, flag: bool } fn f(x: Boxed) -> i32 { if x.flag { 9 } else { 1 } } '
+        'fn main() -> i32 = f(Boxed { flag: true, text: "ok" {- data -} });', 9),
+    "record": (
+        "struct Pair { a: i32, b: bool, c: i32, } "
+        "fn sum(p: Pair) -> i32 { if p.b { p.a + p.c } else { p.c } } "
+        "fn make(x: i32) -> Pair { Pair { c: x, b: true, a: 1 } } "
+        "fn main() -> i32 = sum(make(41));", 42),
+    "sibling_move": (nested("read(p.a) + read(p.b)"), 42),
+    "read_nested": (nested("p.a.n + p.a.n + p.b.n"), 82),
+    "repeated_move": (nested("read(p.a) + read(p.a)"), None),
+    "after_move": (nested("read(p.a) + p.a.n"), None),
+    "missing_field": (
+        "struct A { a: i32, b: i32 } fn main() -> i32 { let x = A { a: 1 }; x.a }", None),
+    "duplicate_field": (
+        "struct A { a: i32 } fn main() -> i32 { let x = A { a: 1, a: 2 }; x.a }", None),
+    "struct_identity": (
+        "struct A { a: i32 } struct B { a: i32 } fn f(x: A) -> i32 = x.a; "
+        "fn main() -> i32 = f(B { a: 1 });", None),
     "enum_move": (affine("f(x) + f(x)"), None),
     "enum_inspect": (affine("let a = x match { .a => 1, .b => 2 }; a + f(x)"), 2),
     "enum_branch": (affine("if c { f(x) } else { f(x) }"), 1),

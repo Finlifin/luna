@@ -1,4 +1,4 @@
-use body.{Body, Predicate, Scalar}
+use body.{Body, Predicate, ValueType}
 use fl3;
 use frontend.Program;
 use lexer.identifier;
@@ -20,7 +20,7 @@ fn signed(pred: Predicate) -> IntPredicate {
 }
 
 struct Layouts {
-    enums: Vec<llvm_kit.Type>,
+    types: Vec<?llvm_kit.Type>,
     word: llvm_kit.Type,
     flag: llvm_kit.Type,
     size: llvm_kit.Type,
@@ -28,9 +28,9 @@ struct Layouts {
 }
 
 impl Layouts {
-    fn get(*self, ty: Scalar) -> &self llvm_kit.Type {
+    fn get(*self, ty: ValueType) -> &self llvm_kit.Type {
         ty match {
-            .nominal(id) => self.enums[id].*,
+            .nominal(id) => self.types[id].*.unwrap(),
             .boolean => self.flag.*,
             .signed32 => self.word.*,
             .text => self.text.*,
@@ -57,7 +57,7 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
         let end = if id + 1usize == blocks.len() { body.ops.len() } else { body.blocks[id + 1usize].first.* }
         for i in block.first..end {
             let value = body.ops[i].* match {
-                .tag(id, tag) => f.constant_of(layout.enums[id].*, tag.as(u64))!,
+                .tag(id, tag) => f.constant_of(layout.types[id].*.unwrap(), tag.as(u64))!,
                 .boolean(bit) => f.boolean(bit),
                 .load(slot, _, _) => builder.load(slots[slot].*)!,
                 .store(slot, value) => {
@@ -76,6 +76,14 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                 .add(a, b) => builder.add(values[a].*, values[b].*)!,
                 .sub(a, b) => builder.sub(values[a].*, values[b].*)!,
                 .mul(a, b) => builder.mul(values[a].*, values[b].*)!,
+                .field(base, index, _) => builder.extract(values[base].*, index.as(u32))!,
+                .aggregate(id, first, count) => {
+                    let members = Vec<Value>.new();
+                    for j in 0usize..count {
+                        members.push(values[body.args[first + j].*].*);
+                    }
+                    builder.aggregate(f, layout.types[id].*.unwrap(), members.as_slice())!
+                },
                 .call(target, first, count, _) => {
                     let args = Vec<Value>.new();
                     for j in 0usize..count {
@@ -109,11 +117,25 @@ pub fn compile(
     let width = inline if build.target.is_64_bit() { 64u32 } else { 32u32 }
     let size = ctx.integer(width)!;
     let fields = [ctx.pointer(), size];
-    let enums = Vec<llvm_kit.Type>.new();
-    for i in 0usize..program.scope.enums.len() {
-        enums.push(ctx.integer(program.scope.enums[i].width())!);
+    let types = Vec<?llvm_kit.Type>.new();
+    for i in 0usize..program.scope.definitions.len() {
+        types.push(null);
     }
-    let layout = Layouts { enums: enums, word: ctx.integer(32u32)!, flag: ctx.integer(1u32)!, size: size, text: ctx.structure(fields.as_slice())! }
+    let layout = Layouts { types: types, word: ctx.integer(32u32)!, flag: ctx.integer(1u32)!, size: size, text: ctx.structure(fields.as_slice())! }
+    for i in 0usize..program.scope.order.len() {
+        let id = program.scope.order[i].*;
+        let decl = program.scope.definitions[id];
+        let ty = if decl.record.* {
+            let members = Vec<llvm_kit.Type>.new();
+            for j in 0usize..decl.fields.len() {
+                members.push(layout.get(decl.fields[j].*));
+            }
+            ctx.structure(members.as_slice())!
+        } else {
+            ctx.integer(decl.width())!
+        }
+        layout.types[id].* = ty;
+    }
     let module = ctx.module("luna")!;
     emit(files, program, packages, module.ref, layout.ref)!;
     module.verify()!;
@@ -124,12 +146,21 @@ pub fn compile(
 
 fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, module: *llvm_kit.Module, layout: *Layouts) -> !LlvmErr void {
     let entry = program.entry(files);
-    let nominal = Vec<fl3.Digest>.new();
-    for i in 0usize..program.scope.enums.len() {
-        let decl = program.scope.enums[i];
+    let nominal = Vec<?fl3.Digest>.new();
+    let physical = Vec<?fl3.Digest>.new();
+    for i in 0usize..program.scope.definitions.len() {
+        nominal.push(null);
+        physical.push(null);
+    }
+    for i in 0usize..program.scope.order.len() {
+        let id = program.scope.order[i].*;
+        let decl = program.scope.definitions[id];
         let file = files[decl.owner.*];
         let package = packages[file.unit.*];
-        nominal.push(fl3.enumeration(package.name.as_str(), package.version.as_str(), file.path.as_str(), decl.name.as_str(), decl.width()));
+        let shape = if decl.record.* { fl3.structure(decl.fields.as_slice(), physical.as_slice()) } else { fl3.tag_layout(decl.width()) }
+        physical[id].* = shape;
+        nominal[id].* =
+            fl3.representation(package.name.as_str(), package.version.as_str(), file.path.as_str(), decl.name.as_str(), decl.record.*, shape);
     }
     let functions = Vec<?Function>.new();
     let pending = Vec<usize>.new();

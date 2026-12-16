@@ -27,16 +27,18 @@ impl Predicate {
     }
 }
 
-pub enum Scalar {
+pub enum ValueType {
     nominal(usize),
     text,
     signed32,
     boolean,
 }
 
-derive Clone, Copy, Eq for Scalar;
+derive Clone, Copy, Eq for ValueType;
 
 pub enum Op {
+    aggregate(usize, usize, usize),
+    field(usize, usize, ValueType),
     tag(usize, usize),
     literal(usize),
     load(usize, usize, bool),
@@ -44,12 +46,12 @@ pub enum Op {
     boolean(bool),
     compare(Predicate, usize, usize),
     phi(usize, usize, usize, usize),
-    param(usize, Scalar),
+    param(usize, ValueType),
     integer(u64),
     add(usize, usize),
     sub(usize, usize),
     mul(usize, usize),
-    call(usize, usize, usize, Scalar),
+    call(usize, usize, usize, ValueType),
 }
 
 derive Clone, Copy for Op;
@@ -74,16 +76,16 @@ pub struct Body {
     blocks: Vec<Block>,
     ops: Vec<Op>,
     args: Vec<usize>,
-    types: Vec<Scalar>,
-    slots: Vec<Scalar>,
+    types: Vec<ValueType>,
+    slots: Vec<ValueType>,
 }
 
 impl Body {
     pub fn new() -> Self =
         Body {
             strings: Vec<String>.new(),
-            slots: Vec<Scalar>.new(),
-            types: Vec<Scalar>.new(),
+            slots: Vec<ValueType>.new(),
+            types: Vec<ValueType>.new(),
             ops: Vec<Op>.new(),
             args: Vec<usize>.new(),
             blocks: Vec<Block>.new(),
@@ -103,7 +105,9 @@ impl Body {
 
     fn emit(*self, op: Op) -> usize {
         let index = self.ops.len();
-        let ty: Scalar = op match {
+        let ty: ValueType = op match {
+            .aggregate(id, _, _) => .nominal(id),
+            .field(_, _, ty) => ty,
             .tag(id, _) => .nominal(id),
             .literal(_) => .text,
             .param(_, t) => t,
@@ -120,7 +124,7 @@ impl Body {
         index
     }
 
-    fn call(*self, callee: usize, args: Slice<usize>, ty: Scalar) -> usize {
+    fn call(*self, callee: usize, args: Slice<usize>, ty: ValueType) -> usize {
         let start = self.args.len();
         for i in 0usize..args.len() {
             self.args.push(args[i].*);
@@ -158,6 +162,15 @@ impl Display for Body {
                     .add(a, b) => std.fmt.format("(add {} {})", a, b),
                     .sub(a, b) => std.fmt.format("(sub {} {})", a, b),
                     .mul(a, b) => std.fmt.format("(mul {} {})", a, b),
+                    .field(base, index, _) => std.fmt.format("(field {} {})", base, index),
+                    .aggregate(id, first, count) => {
+                        let out = std.fmt.format("(aggregate {}", id);
+                        for j in 0usize..count {
+                            out.push_str(std.fmt.format(" {}", self.args[first + j].*).as_str());
+                        }
+                        out.push_str(")");
+                        out
+                    },
                     .call(target, first, count, _) => {
                         let call = std.fmt.format("(call {}", target);
                         for j in 0usize..count {

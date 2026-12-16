@@ -1,6 +1,6 @@
-use body.{Body, Op, Predicate, Scalar}
-use lexer.{Input, expect, fail, identifier, next, number, string_literal, take}
-use namespace.{Access, Namespace, Target}
+use body.{Body, Op, Predicate, ValueType}
+use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
+use namespace.{Access, Namespace, Target, TypeUse}
 use sources.Project;
 use sources.Source;
 use std.prelude.*;
@@ -10,7 +10,7 @@ pub struct Declaration {
     start: usize,
     first: usize,
     count: usize,
-    result: Scalar,
+    result: ValueType,
     body: usize,
     shorthand: bool,
 }
@@ -63,7 +63,7 @@ fn parse_predicate(s: Input, op: str, pos: usize) -> Predicate {
 pub struct Program {
     scope: Namespace,
     decls: Vec<Declaration>,
-    params: Vec<Scalar>,
+    params: Vec<ValueType>,
     bodies: Vec<Body>,
 }
 
@@ -73,36 +73,10 @@ impl Program {
         if self.decls[index].count.* != 0usize {
             files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected main without parameters");
         }
-        if self.decls[index].result.* != Scalar.signed32 {
+        if self.decls[index].result.* != ValueType.signed32 {
             files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected i32 entry result");
         }
         index
-    }
-}
-
-struct TypeUse {
-    pos: usize,
-    path: String,
-}
-
-impl TypeUse {
-    fn parse(s: Input, p: *usize) -> Self {
-        let name = identifier(s, p);
-        let pos = p.* - name.len();
-        let path = String.from_str(name);
-        while take(s, p, ".") {
-            path.push_str(".");
-            path.push_str(identifier(s, p));
-        }
-        TypeUse { pos: pos, path: path }
-    }
-
-    fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize) -> Scalar {
-        let path = self.path.as_str();
-        return .text while path == "str";
-        return .boolean while path == "bool";
-        return .signed32 while path == "i32";
-        .nominal(scope.nominal(files, owner, path, self.pos.*))
     }
 }
 
@@ -121,7 +95,7 @@ pub fn check(project: *Project) -> Program {
     let signatures = Vec<Signature>.new();
     let types = Vec<TypeUse>.new();
     let names = Vec<usize>.new();
-    let params = Vec<Scalar>.new();
+    let params = Vec<ValueType>.new();
     let scope = Namespace.new();
     for i in 0usize..project.packages.len() {
         let deps = project.packages[i].deps;
@@ -155,8 +129,9 @@ pub fn check(project: *Project) -> Program {
                 let separated = take(s, p.ref, ";");
                 continue;
             }
-            if take(s, p.ref, "enum") {
-                p = scope.enumeration(s, p, owner, access);
+            let record = take(s, p.ref, "struct");
+            if record or take(s, p.ref, "enum") {
+                p = scope.definition(s, p, owner, access, record);
                 continue;
             }
             expect(s, p.ref, "fn");
@@ -210,6 +185,7 @@ pub fn check(project: *Project) -> Program {
         }
     }
     scope.bind(files);
+    scope.resolve_fields(files);
     let decls = Vec<Declaration>.new();
     for i in 0usize..signatures.len() {
         let sig = signatures[i];
@@ -243,8 +219,8 @@ struct Resolver {
     files: Slice<Source>,
     scope: *Namespace,
     owner: usize,
-    params: Slice<Scalar>,
-    result: Scalar,
+    params: Slice<ValueType>,
+    result: ValueType,
     p: usize,
     locals: Vec<Local>,
     body: Body,
@@ -259,20 +235,129 @@ struct Alternative {
 
 derive Clone, Copy for Alternative;
 
-impl Resolver {
-    fn match_value(*self, s: Input, decls: Slice<Declaration>, subject: usize, depth: usize, expected: ?Scalar) -> usize {
-        -- A unit pattern only inspects the discriminant.
-        self.body.ops[subject].* match {
-            .load(slot, pos, _) => self.body.ops[subject].* = Op.load(slot, pos, false),
-            _ => {},
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+derive Clone, Copy for Span;
+
+-- Find a field boundary without evaluating any initializer. The expression
+-- parser will validate each span in declaration order.
+fn initializer(s: Input, start: usize) -> Span {
+    var p = start;
+    let stack = Vec<u8>.new();
+    while true {
+        let end = p;
+        let token = next(s, p.ref);
+        if stack.is_empty() and (token == "," or token == "}") {
+            return Span { start: start, end: p - token.len() }
         }
+        if token == "{" {
+            stack.push(125u8);
+        } else if token == "(" {
+            stack.push(41u8);
+        } else if token == "[" {
+            stack.push(93u8);
+        } else if token == "}" or token == ")" or token == "]" {
+            let close? = stack.pop() else { s.reject(end, "unexpected delimiter"); }
+            if close != token.byte(0u64).unwrap() {
+                s.reject(end, "mismatched delimiter");
+            }
+        }
+    }
+    s.reject(start, "missing field boundary")
+}
+
+impl Resolver {
+    fn construct(*self, s: Input, decls: Slice<Declaration>, id: usize, depth: usize) -> usize {
+        let decl = self.scope.*.definitions[id];
+        if not decl.record.* {
+            s.reject(self.p.*, "expected struct");
+        }
+        let spans = Vec<?Span>.new();
+        for i in 0usize..decl.fields.len() {
+            spans.push(null);
+        }
+        while not take(s, self.p, "}") {
+            let pos = self.p.*;
+            let name = identifier(s, self.p);
+            let index = decl.index(s, pos, name);
+            if spans[index].*.is_some() {
+                s.reject(pos, "duplicate field initializer");
+            }
+            expect(s, self.p, ":");
+            let span = initializer(s, self.p.*);
+            spans[index].* = span;
+            self.p.* = span.end;
+            break while take(s, self.p, "}");
+            expect(s, self.p, ",");
+        }
+        let end = self.p.*;
+        let values = Vec<usize>.new();
+        for i in 0usize..spans.len() {
+            let span? = spans[i].* else { s.reject(end, "missing field initializer"); }
+            self.p.* = span.start;
+            let ty = self.scope.*.definitions[id].fields[i].*;
+            let value = self.expression(s, decls, 1usize, depth, .expected = ty);
+            skip(s, self.p);
+            if self.p.* != span.end or self.body.types[value].* != ty {
+                s.reject(span.start, "invalid field initializer");
+            }
+            values.push(value);
+        }
+        self.p.* = end;
+        let first = self.body.args.len();
+        for i in 0usize..values.len() {
+            self.body.args.push(values[i].*);
+        }
+        self.body.emit(.aggregate(id, first, values.len()))
+    }
+
+    fn project(*self, s: Input, base: usize) -> usize {
+        let pos = self.p.*;
+        let id = self.body.types[base].* match {
+            .nominal(id) => id,
+            _ => s.reject(pos, "expected struct"),
+        }
+        let decl = self.scope.*.definitions[id];
+        if not decl.record.* {
+            s.reject(pos, "expected struct");
+        }
+        let name = identifier(s, self.p);
+        let index = decl.index(s, pos, name);
+        let ty = decl.fields[index].*;
+        self.set_consumption(base, affine(ty));
+        self.body.emit(.field(base, index, ty))
+    }
+
+    fn set_consumption(*self, value: usize, consume: bool) {
+        var current = value;
+        while true {
+            self.body.ops[current].* match {
+                .field(base, _, _) => current = base,
+                .load(slot, start, _) => {
+                    self.body.ops[current].* = Op.load(slot, start, consume);
+                    return;
+                },
+                _ => return,
+            }
+        }
+    }
+
+    fn match_value(*self, s: Input, decls: Slice<Declaration>, subject: usize, depth: usize, expected: ?ValueType) -> usize {
+        -- A unit pattern only inspects the discriminant.
+        self.set_consumption(subject, false);
         let id = self.body.types[subject].* match {
             .nominal(index) => index,
             _ => s.reject(self.p.*, "expected enum subject"),
         }
+        if self.scope.*.definitions[id].record.* {
+            s.reject(self.p.*, "expected enum subject");
+        }
         expect(s, self.p, "{");
         let covered = Vec<bool>.new();
-        for i in 0usize..self.scope.*.enums[id].variants.len() {
+        for i in 0usize..self.scope.*.definitions[id].members.len() {
             covered.push(false);
         }
         let pending = Vec<Alternative>.new();
@@ -289,7 +374,7 @@ impl Resolver {
                 expect(s, self.p, ".");
                 let start = self.p.*;
                 let name = identifier(s, self.p);
-                let tag = self.scope.*.enums[id].index(s, start, name);
+                let tag = self.scope.*.definitions[id].variant(s, start, name);
                 if covered[tag].* {
                     s.reject(start, "repeated variant");
                 }
@@ -320,7 +405,7 @@ impl Resolver {
         value
     }
 
-    fn match_arm(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?Scalar) -> ?usize {
+    fn match_arm(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?ValueType) -> ?usize {
         expect(s, self.p, "=>");
         if take(s, self.p, "{") {
             return self.arm(s, decls, depth, expected);
@@ -328,7 +413,7 @@ impl Resolver {
         self.expression(s, decls, 1usize, depth, .expected = expected)
     }
 
-    fn expression(*self, s: Input, decls: Slice<Declaration>, min_prec: usize, depth: usize, .expected: ?Scalar = null) -> usize {
+    fn expression(*self, s: Input, decls: Slice<Declaration>, min_prec: usize, depth: usize, .expected: ?ValueType = null) -> usize {
         if depth > 256usize {
             s.reject(self.p.*, "expression nesting limit");
         }
@@ -341,7 +426,7 @@ impl Resolver {
                 _ => s.reject(start, "expected enum type"),
             }
             let name = identifier(s, self.p);
-            let tag = self.scope.*.enums[id].index(s, start, name);
+            let tag = self.scope.*.definitions[id].variant(s, start, name);
             self.body.emit(.tag(id, tag))
         } else if token.starts_with("\"") {
             self.p.* = start;
@@ -351,14 +436,14 @@ impl Resolver {
             self.body.emit(.literal(index))
         } else if token == "not" {
             let arg = self.expression(s, decls, 90usize, depth + 1usize);
-            if self.body.types[arg].* != Scalar.boolean {
+            if self.body.types[arg].* != ValueType.boolean {
                 s.reject(self.p.*, "expected boolean operand");
             }
             let zero = self.body.emit(.boolean(false));
             self.body.emit(.compare(.eq, arg, zero))
         } else if token == "if" {
             let cond = self.expression(s, decls, 1usize, depth + 1usize);
-            if self.body.types[cond].* != Scalar.boolean {
+            if self.body.types[cond].* != ValueType.boolean {
                 s.reject(self.p.*, "expected bool condition");
             }
             let origin = self.body.current();
@@ -398,10 +483,13 @@ impl Resolver {
                                 path.push_str(".");
                                 path.push_str(identifier(s, self.p));
                             }
-                            if not take(s, self.p, "(") {
+                            if take(s, self.p, "{") {
+                                let id = self.scope.*.nominal(self.files.*, self.owner.*, path.as_str(), start);
+                                self.construct(s, decls, id, depth + 1usize)
+                            } else if not take(s, self.p, "(") {
                                 let (prefix, variant)? = path.as_str().rsplit_once(".") else { s.reject(start, "unknown value"); }
                                 let id = self.scope.*.nominal(self.files.*, self.owner.*, prefix, start);
-                                let tag = self.scope.*.enums[id].index(s, start, variant);
+                                let tag = self.scope.*.definitions[id].variant(s, start, variant);
                                 self.body.emit(.tag(id, tag))
                             } else {
                                 let callee = self.scope.*.function(self.files.*, self.owner.*, path.as_str(), self.p.*);
@@ -434,6 +522,11 @@ impl Resolver {
         while true {
             var look = self.p.*;
             let op = next(s, look.ref);
+            if op == "." {
+                self.p.* = look;
+                lhs = self.project(s, lhs);
+                continue;
+            }
             if op == "match" {
                 self.p.* = look;
                 lhs = self.match_value(s, decls, lhs, depth + 1usize, expected);
@@ -443,13 +536,13 @@ impl Resolver {
             break while prec < min_prec;
             self.p.* = look;
             if op == "and" or op == "or" {
-                if self.body.types[lhs].* != Scalar.boolean {
+                if self.body.types[lhs].* != ValueType.boolean {
                     s.reject(self.p.*, "expected boolean operand");
                 }
                 let origin = self.body.current();
                 let evaluate = self.body.begin();
                 let rhs = self.expression(s, decls, prec + 1usize, depth + 1usize);
-                if self.body.types[rhs].* != Scalar.boolean {
+                if self.body.types[rhs].* != ValueType.boolean {
                     s.reject(self.p.*, "expected boolean operand");
                 }
                 let end = self.body.current();
@@ -466,9 +559,9 @@ impl Resolver {
             let rhs = self.expression(s, decls, prec + 1usize, depth + 1usize);
             let ty = self.body.types[lhs].*;
             if
-                (ty != Scalar.signed32 and ty != Scalar.boolean)
+                (ty != ValueType.signed32 and ty != ValueType.boolean)
                     or ty != self.body.types[rhs].*
-                    or (ty == Scalar.boolean and op != "==" and op != "!=")
+                    or (ty == ValueType.boolean and op != "==" and op != "!=")
             {
                 s.reject(self.p.*, "incompatible operands");
             }
@@ -485,7 +578,7 @@ impl Resolver {
         lhs
     }
 
-    fn arm(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?Scalar) -> ?usize {
+    fn arm(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?ValueType) -> ?usize {
         let mark = self.locals.len();
         let terminated = self.statements(s, decls, depth);
         var result: ?usize = null;
@@ -543,7 +636,7 @@ impl Resolver {
         let guard = self.body.begin();
         self.body.finish(origin, .jump(guard));
         let condition = self.expression(s, decls, 1usize, depth);
-        if self.body.types[condition].* != Scalar.boolean {
+        if self.body.types[condition].* != ValueType.boolean {
             s.reject(self.p.*, "expected bool guard");
         }
         expect(s, self.p, ";");
@@ -572,7 +665,7 @@ impl Resolver {
                 let header = self.body.begin();
                 self.body.finish(before, .jump(header));
                 let condition = self.expression(s, decls, 1usize, depth + 1usize);
-                if self.body.types[condition].* != Scalar.boolean {
+                if self.body.types[condition].* != ValueType.boolean {
                     s.reject(self.p.*, "expected bool condition");
                 }
                 let test_exit = self.body.current();
@@ -601,7 +694,7 @@ impl Resolver {
             if mutable or take(s, self.p, "let") {
                 let start = self.p.*;
                 let name = identifier(s, self.p);
-                var annotation: ?Scalar = null;
+                var annotation: ?ValueType = null;
                 if take(s, self.p, ":") {
                     let ty = TypeUse.parse(s, self.p);
                     annotation = ty.resolve(self.scope.*, self.files.*, self.owner.*);
@@ -649,7 +742,7 @@ impl Resolver {
     }
 }
 
-fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, names: Slice<usize>, params: Slice<Scalar>, i: usize) -> Body {
+fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, names: Slice<usize>, params: Slice<ValueType>, i: usize) -> Body {
     var body = Body.new();
     let entry = body.begin();
     let d = decls[i].*;
@@ -690,7 +783,7 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
     resolver.body
 }
 
-fn affine(ty: Scalar) -> bool {
+fn affine(ty: ValueType) -> bool {
     ty match {
         .nominal(_) => true,
         _ => false,
@@ -713,18 +806,55 @@ struct State {
 
 derive Clone, Copy for State;
 
--- Explore both availability states at joins. Each block is visited at most
--- twice per affine place, including loop backedges and guarded exits.
+-- A move conflicts with reads of an ancestor or a descendant, but not
+-- with a sibling projection. Each load denotes one use of a source place.
+fn overlaps(body: *Body, projection: Slice<?usize>, left: usize, right: usize) -> bool {
+    var l = left;
+    var r = right;
+    while true {
+        let a? = projection[l].* else { return true; }
+        let b? = projection[r].* else { return true; }
+        let li = body.ops[a].* match {
+            .field(_, i, _) => i,
+            _ => std.process.abort(),
+        }
+        let ri = body.ops[b].* match {
+            .field(_, i, _) => i,
+            _ => std.process.abort(),
+        }
+        return false while li != ri;
+        l = a;
+        r = b;
+    }
+    true
+}
+
+-- Propagate each move independently until reinitialization, checking
+-- both paths through joins and loop backedges.
 fn check_moves(s: Input, body: *Body) {
-    for slot in 0usize..body.slots.len() {
-        continue while not affine(body.slots[slot].*);
+    let projection = Vec<?usize>.new();
+    for i in 0usize..body.ops.len() {
+        projection.push(null);
+        body.ops[i].* match {
+            .field(base, _, _) => projection[base].* = i,
+            _ => {},
+        }
+    }
+    for source in 0usize..body.ops.len() {
+        let slot = body.ops[source].* match {
+            .load(id, _, consume) => {
+                continue while not consume;
+                id
+            },
+            _ => continue,
+        }
         let seen = Vec<bool>.new();
         for i in 0usize..body.blocks.len() {
             seen.push(false);
             seen.push(false);
         }
         let work = Vec<State>.new();
-        work.push(State { block: 0usize, moved: true });
+        work.push(State { block: 0usize, moved: false });
         while not work.is_empty() {
             let state? = work.pop() else { break; }
             let id = state.block;
@@ -743,12 +873,12 @@ fn check_moves(s: Input, body: *Body) {
                         if place == slot {
                             moved = false;
                         },
-                    .load(place, pos, consume) => {
-                        if place == slot {
-                            if moved {
-                                s.reject(pos, "use of moved affine local");
-                            }
-                            moved = consume;
+                    .load(place, pos, _) => {
+                        if moved and place == slot and overlaps(body, projection.as_slice(), source, i) {
+                            s.reject(pos, "use of moved affine local");
+                        }
+                        if i == source {
+                            moved = true;
                         }
                     },
                     _ => {},

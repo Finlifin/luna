@@ -1,4 +1,4 @@
-use body.Scalar;
+use body.ValueType;
 use crypto_hash.Sha256;
 use std.prelude.*;
 
@@ -82,7 +82,7 @@ fn canonical_text(h: *Sha256, text: str) {
 
 -- Mirror hash_term_canonical for a top-level nominal declaration with
 -- no generic arguments. The declaring module is independent of imports.
-pub fn enumeration(pkg: str, version: str, path: str, name: str, width: u32) -> Digest {
+pub fn representation(pkg: str, version: str, path: str, name: str, record: bool, physical: Digest) -> Digest {
     let h = Sha256.new();
     byte(h.ref, 10u8); -- Nominal
     byte(h.ref, 3u8); -- package-qualified declaration
@@ -102,22 +102,42 @@ pub fn enumeration(pkg: str, version: str, path: str, name: str, width: u32) -> 
         }
     }
     byte(h.ref, 1u8);
-    byte(h.ref, 4u8); -- DeclKind.Enum
+    byte(h.ref, if record { 3u8 } else { 4u8 }); -- DeclKind.Struct or Enum
     canonical_text(h.ref, name);
     byte(h.ref, 0u8);
     let args = 0u32.to_le_bytes();
     h.update(args.as_slice());
-    let bits = std.fmt.format("{}", width);
-    node("repr", [h.finalize(), node("int", [atom(bits.as_str())])])
+    node("repr", [h.finalize(), physical])
 }
 
-fn direct(ty: Scalar, nominal: Slice<Digest>) -> Digest {
+pub fn tag_layout(width: u32) -> Digest {
+    let bits = std.fmt.format("{}", width);
+    node("int", [atom(bits.as_str())])
+}
+
+fn text_layout() -> Digest {
+    let width = inline if build.target.is_64_bit() { "64" } else { "32" }
+    node("struct", [unit("ptr"), node("int", [atom(width)])])
+}
+
+pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
+    let h = header("struct", fields.len());
+    for i in 0usize..fields.len() {
+        let field = fields[i].* match {
+            .nominal(id) => layouts[id].*.unwrap(),
+            .boolean => tag_layout(1u32),
+            .signed32 => tag_layout(32u32),
+            .text => text_layout(),
+        }
+        h.update(field.as_slice());
+    }
+    h.finalize()
+}
+
+fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     let repr = ty match {
-        .nominal(id) => nominal[id].*,
-        .text => {
-            let width = inline if build.target.is_64_bit() { "64" } else { "32" }
-            node("repr", [inline_term(0u8, 4u32), node("struct", [unit("ptr"), node("int", [atom(width)])])])
-        },
+        .nominal(id) => nominal[id].*.unwrap(),
+        .text => node("repr", [inline_term(0u8, 4u32), text_layout()]),
         .signed32 => node("i", [atom("32")]),
         -- RawTag.PRIMITIVE and Primitive.Bool's canonical fixed id.
         .boolean => node("repr", [inline_term(0u8, 2u32), node("int", [atom("1")])]),
@@ -125,7 +145,16 @@ fn direct(ty: Scalar, nominal: Slice<Digest>) -> Digest {
     node("direct", [repr])
 }
 
-fn contract(pkg: str, version: str, sysroot: bool, path: str, name: str, inputs: Slice<Scalar>, result: Scalar, nominal: Slice<Digest>) -> Digest {
+fn contract(
+    pkg: str,
+    version: str,
+    sysroot: bool,
+    path: str,
+    name: str,
+    inputs: Slice<ValueType>,
+    result: ValueType,
+    nominal: Slice<?Digest>,
+) -> Digest {
     let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
     let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
     let target = node("target", [atom(build.target.triple()), atom(endian), atom(pointer_bits), atom("flurry-1")]);
@@ -206,9 +235,9 @@ pub fn function(
     sysroot: bool,
     path: str,
     name: str,
-    inputs: Slice<Scalar>,
-    result: Scalar,
-    nominal: Slice<Digest>,
+    inputs: Slice<ValueType>,
+    result: ValueType,
+    nominal: Slice<?Digest>,
 ) -> String {
     let digest = contract(pkg, version, sysroot, path, name, inputs, result, nominal);
     let package_part = segment("P", pkg);
