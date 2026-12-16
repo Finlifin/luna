@@ -383,7 +383,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         let subject = String.new();
         d.subject match {
             id? => {
-                method = fl3.inherent(program.scope, files, packages, id);
+                method = fl3.implementation(program.scope, files, packages, id, d.interface);
                 subject.push_str(program.scope.declaration(id).name.as_str());
             },
             null => {},

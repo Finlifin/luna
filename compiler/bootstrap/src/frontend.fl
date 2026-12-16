@@ -1,11 +1,12 @@
 use body.{Body, IntegerKind, Op, Predicate, ValueType}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
-use namespace.{Access, Namespace, Origin, Target, TypeUse}
+use namespace.{Access, Interface, Namespace, Origin, Target, TypeUse}
 use sources.Project;
 use sources.Source;
 use std.prelude.*;
 
 pub struct Declaration {
+    interface: ?usize,
     subject: ?usize,
     owner: usize,
     start: usize,
@@ -112,9 +113,122 @@ struct Signature {
     shorthand: bool,
 }
 
+struct Implementation {
+    owner: usize,
+    pos: usize,
+    subject: TypeUse,
+    contract: ?TypeUse,
+}
+
+struct Instance {
+    subject: usize,
+    interface: ?usize,
+}
+
+derive Clone, Copy for Instance;
+
+fn bind_implementations(scope: *Namespace, files: Slice<Source>, pending: Slice<Implementation>) -> Vec<Instance> {
+    let instances = Vec<Instance>.new();
+    for i in 0usize..pending.len() {
+        let item = pending[i];
+        let owner = item.owner.*;
+        let s = files[owner].input();
+        let subject = item.subject.resolve(scope, files, owner) match {
+            .nominal(index) => index,
+            _ => s.reject(item.pos.*, "expected nominal implementation subject"),
+        }
+        let unit = files[owner].unit.*;
+        let local = files[scope.declaration(subject).owner.*].unit.* == unit;
+        var interface: ?usize = null;
+        item.contract match {
+            head? => {
+                let id = head.interface(scope, files, owner);
+                if not local and files[scope.interfaces[id].owner.*].unit.* != unit {
+                    s.reject(item.pos.*, "foreign trait and subject");
+                }
+                for j in 0usize..instances.len() {
+                    if instances[j].subject.* == subject and instances[j].interface.* == id {
+                        s.reject(item.pos.*, "overlapping implementations");
+                    }
+                }
+                interface = id;
+            },
+            null => {
+                if not local {
+                    s.reject(item.pos.*, "foreign inherent implementation");
+                }
+            },
+        }
+        instances.push(Instance { subject: subject, interface: interface });
+    }
+    instances
+}
+
+fn verify_contracts(
+    scope: *Namespace,
+    files: Slice<Source>,
+    contracts: Slice<Vec<Signature>>,
+    types: Slice<TypeUse>,
+    instances: Slice<Instance>,
+    signatures: Slice<Signature>,
+    decls: Slice<Declaration>,
+    params: Slice<ValueType>,
+) {
+    for id in 0usize..contracts.len() {
+        let requirements = contracts[id];
+        let owner = scope.interfaces[id].owner.*;
+        let s = files[owner].input();
+        for j in 0usize..requirements.len() {
+            let req = requirements[j];
+            for i in req.first.*..req.first.* + req.count.* {
+                types[i].check_contract(scope, files, owner);
+            }
+            req.result match {
+                ty? => ty.check_contract(scope, files, owner),
+                null => {},
+            }
+        }
+        for i in 0usize..instances.len() {
+            let instance = instances[i].*;
+            continue while instance.interface != id;
+            var provided = 0usize;
+            for k in 0usize..signatures.len() {
+                let sig = signatures[k];
+                continue while sig.implementation.* != i;
+                let actual = decls[k].*;
+                let source = files[actual.owner].input();
+                var pos = actual.start;
+                let name = identifier(source, pos.ref);
+
+                -- Extra definitions have bodies to check but supply no trait member.
+                let index? = scope.interfaces[id].member(name) else { continue; }
+                let req = requirements[index];
+                let result = req.result match {
+                    ty? => ty.resolve(scope, files, owner, .subject = instance.subject),
+                    null => ValueType.unit,
+                }
+                if actual.count != req.count.* or actual.result != result or actual.view != req.view.* or sig.receiver.* != req.receiver.* {
+                    source.reject(actual.start, "incompatible trait method");
+                }
+                for n in 0usize..actual.count {
+                    let formal = types[req.first.* + n].resolve(scope, files, owner, .subject = instance.subject);
+                    if params[actual.first + n].* != formal {
+                        source.reject(actual.start, "incompatible trait parameter");
+                    }
+                }
+                provided += 1usize;
+            }
+            if provided != requirements.len() {
+                s.reject(requirements[0usize].start.*, "missing required trait method");
+            }
+        }
+    }
+}
+
 pub fn check(project: *Project) -> Program {
     let files = project.files.as_slice();
-    let implementations = Vec<TypeUse>.new();
+    let implementations = Vec<Implementation>.new();
+    let contracts = Vec<Vec<Signature>>.new();
     let signatures = Vec<Signature>.new();
     let types = Vec<TypeUse>.new();
     let names = Vec<usize>.new();
@@ -140,14 +254,24 @@ pub fn check(project: *Project) -> Program {
         }
         var p = 0usize;
         var implementation: ?usize = null;
+        var contract: ?usize = null;
         while not take(s, p.ref, "") {
-            if implementation.is_some() and take(s, p.ref, "}") {
+            let nested = implementation.is_some() or contract.is_some();
+            if nested and take(s, p.ref, "}") {
                 implementation = null;
+                contract = null;
                 continue;
             }
-            if implementation.is_none() and take(s, p.ref, "impl") {
+            if not nested and take(s, p.ref, "impl") {
                 implementation = implementations.len();
-                implementations.push(TypeUse.parse(s, p.ref));
+                let pos = p;
+                let head = TypeUse.parse(s, p.ref);
+                if take(s, p.ref, "for") {
+                    let ty = TypeUse.parse(s, p.ref);
+                    implementations.push(Implementation { pos: pos, owner: owner, subject: ty, contract: head });
+                } else {
+                    implementations.push(Implementation { pos: pos, owner: owner, subject: head, contract: null });
+                }
                 expect(s, p.ref, "{");
                 continue;
             }
@@ -158,20 +282,30 @@ pub fn check(project: *Project) -> Program {
             } else {
                 Access.package_scope
             }
-            if implementation.is_none() and take(s, p.ref, "use") {
+            if not nested and take(s, p.ref, "trait") {
+                let pos = p;
+                let name = identifier(s, p.ref);
+                contract = contracts.len();
+                scope.insert(owner, name, Target.interface(contracts.len()), access, pos);
+                scope.interfaces.push(Interface { owner: owner, access: access, name: String.from_str(name), members: Vec<String>.new() });
+                contracts.push(Vec<Signature>.new());
+                expect(s, p.ref, "{");
+                continue;
+            }
+            if not nested and take(s, p.ref, "use") {
                 p = scope.import_path(s, p, owner, "", access, 0usize);
                 let separated = take(s, p.ref, ";");
                 continue;
             }
-            let record = implementation.is_none() and take(s, p.ref, "struct");
-            if record or (implementation.is_none() and take(s, p.ref, "enum")) {
+            let record = not nested and take(s, p.ref, "struct");
+            if record or (not nested and take(s, p.ref, "enum")) {
                 p = scope.definition(s, p, owner, access, record);
                 continue;
             }
             expect(s, p.ref, "fn");
             let start = p;
             let name = identifier(s, p.ref);
-            if implementation.is_none() {
+            if not nested {
                 scope.insert(owner, name, Target.function(signatures.len()), access, start);
             }
             var receiver = false;
@@ -190,7 +324,7 @@ pub fn check(project: *Project) -> Program {
                     }
                     names.push(param_start);
                     if param == "self" {
-                        if implementation.is_none() or first + 1usize != names.len() {
+                        if not nested or first + 1usize != names.len() {
                             s.reject(param_start, "invalid receiver");
                         }
                         receiver = true;
@@ -226,30 +360,41 @@ pub fn check(project: *Project) -> Program {
             if explicit and not take(s, p.ref, "void") {
                 result = TypeUse.parse(s, p.ref);
             }
-            let shorthand = take(s, p.ref, "=");
-            if not shorthand {
+            let shorthand = contract.is_none() and take(s, p.ref, "=");
+            if contract.is_some() {
+                expect(s, p.ref, ";");
+            } else if not shorthand {
                 expect(s, p.ref, "{");
             }
             let count = names.len() - first;
             if count > 4294967295usize {
                 s.reject(p, "too many parameters");
             }
-            signatures
-                .push(
-                    Signature {
-                        implementation: implementation,
-                        view: view,
-                        access: access,
-                        receiver: receiver,
-                        owner: owner,
-                        start: start,
-                        first: first,
-                        count: count,
-                        result: result,
-                        body: p,
-                        shorthand: shorthand,
-                    },
-                );
+            let signature = Signature {
+                implementation: implementation,
+                view: view,
+                access: access,
+                receiver: receiver,
+                owner: owner,
+                start: start,
+                first: first,
+                count: count,
+                result: result,
+                body: p,
+                shorthand: shorthand,
+            }
+            contract match {
+                id? => {
+                    let members = contracts[id];
+                    if scope.interfaces[id].member(name).is_some() {
+                        s.reject(start, "duplicate trait method");
+                    }
+                    scope.interfaces[id].members.push(String.from_str(name));
+                    members.push(signature);
+                    continue;
+                },
+                null => signatures.push(signature),
+            }
             let end = if shorthand { ";" } else { "}" }
             var depth = 0usize;
             while true {
@@ -277,31 +422,34 @@ pub fn check(project: *Project) -> Program {
                 }
             }
         }
-        if implementation.is_some() {
-            s.reject(p, "unclosed implementation");
+        if implementation.is_some() or contract.is_some() {
+            s.reject(p, "unclosed implementation or trait");
         }
     }
     scope.bind(files);
     scope.resolve_fields(files);
+    let instances = bind_implementations(scope.ref, files, implementations.as_slice());
+    let parameter_names = Vec<usize>.new();
     let decls = Vec<Declaration>.new();
     for i in 0usize..signatures.len() {
         let sig = signatures[i];
         var subject: ?usize = null;
+        var interface: ?usize = null;
         sig.implementation.* match {
             index? => {
                 let s = files[sig.owner.*].input();
                 var start = sig.start.*;
                 let name = identifier(s, start.ref);
-                let id = implementations[index].resolve(scope.ref, files, sig.owner.*) match {
-                    .nominal(id) => id,
-                    _ => s.reject(start, "expected nominal implementation subject"),
-                }
-                scope.register_method(files, sig.owner.*, id, name, sig.access.*, sig.receiver.*, i, sig.start.*);
+                let id = instances[index].subject.*;
+                interface = instances[index].interface.*;
+                scope.register_method(interface, files, sig.owner.*, id, name, sig.access.*, sig.receiver.*, i, sig.start.*);
                 subject = id;
             },
             null => {},
         }
+        let first = params.len();
         for j in sig.first.*..sig.first.* + sig.count.* {
+            parameter_names.push(names[j].*);
             params.push(types[j].resolve(scope.ref, files, sig.owner.*, .subject = subject));
         }
         let result = sig.result match {
@@ -315,7 +463,8 @@ pub fn check(project: *Project) -> Program {
                     view: sig.view.*,
                     owner: sig.owner.*,
                     start: sig.start.*,
-                    first: sig.first.*,
+                    first: first,
+                    interface: interface,
                     count: sig.count.*,
                     result: result,
                     body: sig.body.*,
@@ -323,10 +472,20 @@ pub fn check(project: *Project) -> Program {
                 },
             );
     }
+    verify_contracts(
+        scope.ref,
+        files,
+        contracts.as_slice(),
+        types.as_slice(),
+        instances.as_slice(),
+        signatures.as_slice(),
+        decls.as_slice(),
+        params.as_slice(),
+    );
     let bodies = Vec<Body>.new();
     let uses = Vec<Vec<Loan>>.new();
     for i in 0usize..decls.len() {
-        let (body, loans) = resolve(files, scope.ref, decls.as_slice(), names.as_slice(), params.as_slice(), i);
+        let (body, loans) = resolve(files, scope.ref, decls.as_slice(), parameter_names.as_slice(), params.as_slice(), i);
         check_moves(files[decls[i].owner.*].input(), body.ref);
         uses.push(loans);
         bodies.push(body);

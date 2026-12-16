@@ -95,6 +95,34 @@ pub fn representation(scope: *Namespace, files: Slice<Source>, packages: Slice<P
     node("repr", [h.finalize(), physical])
 }
 
+fn declaration(h: *Sha256, files: Slice<Source>, packages: Slice<Package>, owner: usize, name: str, kind: u8) {
+    let file = files[owner];
+    let package = packages[file.unit.*];
+    let pkg = package.name.as_str();
+    let version = package.version.as_str();
+    let path = file.path.as_str();
+    byte(h, 3u8); -- package-qualified declaration
+    canonical_text(h, pkg);
+    canonical_text(h, version);
+    var count = 0u32;
+    if not path.is_empty() {
+        for part in path.split(".") {
+            count += 1u32;
+        }
+    }
+    let n = count.to_le_bytes();
+    h.update(n.as_slice());
+    if count != 0u32 {
+        for part in path.split(".") {
+            canonical_text(h, part);
+        }
+    }
+    byte(h, 1u8);
+    byte(h, kind);
+    canonical_text(h, name);
+    byte(h, 0u8);
+}
+
 fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
     let args = scope.definitions[id].args;
     if scope.definitions[id].origin.* == Origin.product {
@@ -129,34 +157,8 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
         return;
     }
     let decl = scope.declaration(id);
-    let file = files[decl.owner.*];
-    let package = packages[file.unit.*];
-    let pkg = package.name.as_str();
-    let version = package.version.as_str();
-    let path = file.path.as_str();
-    let record = decl.record.*;
-    let name = decl.name.as_str();
-    byte(h, 10u8); -- Nominal
-    byte(h, 3u8); -- package-qualified declaration
-    canonical_text(h, pkg);
-    canonical_text(h, version);
-    var count = 0u32;
-    if not path.is_empty() {
-        for part in path.split(".") {
-            count += 1u32;
-        }
-    }
-    let n = count.to_le_bytes();
-    h.update(n.as_slice());
-    if count != 0u32 {
-        for part in path.split(".") {
-            canonical_text(h, part);
-        }
-    }
-    byte(h, 1u8);
-    byte(h, if record { 3u8 } else { 4u8 }); -- DeclKind.Struct or Enum
-    canonical_text(h, name);
-    byte(h, 0u8);
+    byte(h, 10u8);
+    declaration(h, files, packages, decl.owner.*, decl.name.as_str(), if decl.record.* { 3u8 } else { 4u8 });
     let count = args.len().as(u32).to_le_bytes();
     h.update(count.as_slice());
     for i in 0usize..args.len() {
@@ -318,10 +320,19 @@ fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     node("direct", [repr])
 }
 
-pub fn inherent(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> Digest {
+pub fn implementation(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize, interface: ?usize) -> Digest {
+    let origin = interface match {
+        index? => {
+            let t = scope.interfaces[index];
+            let key = Sha256.new();
+            declaration(key.ref, files, packages, t.owner.*, t.name.as_str(), 7u8);
+            key.finalize()
+        },
+        null => unit("inherent"),
+    }
     let h = Sha256.new();
     nominal_term(h.ref, scope, files, packages, id);
-    node("impl", [atom("<impl>"), h.finalize(), unit("inherent"), atom("\0"), unit("anonymous"), unit("params"), unit("clauses")])
+    node("impl", [atom("<impl>"), h.finalize(), origin, atom("\0"), unit("anonymous"), unit("params"), unit("clauses")])
 }
 
 fn contract(

@@ -12,6 +12,7 @@ pub enum Access {
 derive Clone, Copy, Eq for Access;
 
 pub enum Target {
+    interface(usize),
     nominal(usize),
     module(usize),
     function(usize),
@@ -126,6 +127,29 @@ pub struct TypeUse {
 }
 
 impl TypeUse {
+    fn interface(*self, scope: *Namespace, files: Slice<Source>, owner: usize) -> usize {
+        let head = self.nodes[0usize];
+        let s = files[owner].input();
+        if self.nodes.len() != 1usize or head.prefix.* != Prefix.plain {
+            s.reject(head.pos.*, "expected trait name");
+        }
+        let index? = scope.lookup(files, owner, head.path.as_str(), head.pos.*) else { s.reject(head.pos.*, "unknown trait"); }
+        scope.entries[index].target.* match {
+            .interface(id) => id,
+            _ => s.reject(head.pos.*, "expected trait"),
+        }
+    }
+
+    -- Bind names even in traits with no implementation. Self is supplied
+    -- when the signature is checked against an implementation.
+    fn check_contract(*self, scope: *Namespace, files: Slice<Source>, owner: usize) {
+        for i in 0usize..self.nodes.len() {
+            let node = self.nodes[i];
+            continue while node.path.as_str() == "Self" and node.arity.* == 0usize;
+            let _ = node.bind(scope, files, owner, null);
+        }
+    }
+
     fn parse(s: Input, p: *usize) -> Self {
         let ty = TypeUse { nodes: Vec<TypeNode>.new() }
         p.* = ty.expression(s, p.*, 0usize);
@@ -316,7 +340,24 @@ impl Template {
     }
 }
 
+pub struct Interface {
+    members: Vec<String>,
+    owner: usize,
+    access: Access,
+    name: String,
+}
+
+impl Interface {
+    fn member(*self, name: str) -> ?usize {
+        for i in 0usize..self.members.len() {
+            return i while self.members[i].as_str() == name;
+        }
+        null
+    }
+}
+
 struct Method {
+    interface: ?usize,
     owner: usize,
     access: Access,
     subject: usize,
@@ -326,6 +367,7 @@ struct Method {
 }
 
 pub struct Namespace {
+    interfaces: Vec<Interface>,
     methods: Vec<Method>,
     templates: Vec<Template>,
     definitions: Vec<Definition>,
@@ -337,6 +379,7 @@ pub struct Namespace {
 impl Namespace {
     fn new() -> Self =
         Namespace {
+            interfaces: Vec<Interface>.new(),
             methods: Vec<Method>.new(),
             templates: Vec<Template>.new(),
             definitions: Vec<Definition>.new(),
@@ -769,6 +812,7 @@ impl Namespace {
 
     fn register_method(
         *self,
+        interface: ?usize,
         files: Slice<Source>,
         owner: usize,
         subject: usize,
@@ -778,31 +822,59 @@ impl Namespace {
         target: usize,
         pos: usize,
     ) {
-        if files[self.declaration(subject).owner.*].unit.* != files[owner].unit.* {
-            files[owner].input().reject(pos, "foreign inherent implementation");
-        }
         for i in 0usize..self.methods.len() {
             let m = self.methods[i];
-            if m.subject.* == subject and m.name.as_str() == name {
-                files[owner].input().reject(pos, "duplicate inherent method");
+            if m.subject.* == subject and m.interface.* == interface and m.name.as_str() == name {
+                files[owner].input().reject(pos, "duplicate method");
             }
         }
-        self.methods.push(Method { owner: owner, subject: subject, access: access, name: String.from_str(name), receiver: receiver, target: target });
+        self
+            .methods
+            .push(
+                Method {
+                    interface: interface,
+                    owner: owner,
+                    subject: subject,
+                    access: access,
+                    name: String.from_str(name),
+                    receiver: receiver,
+                    target: target,
+                },
+            );
     }
 
     fn method(*self, files: Slice<Source>, owner: usize, subject: usize, name: str, pos: usize, receiver: bool) -> usize {
+        var chosen: ?usize = null;
+        var ambiguous = false;
         for i in 0usize..self.methods.len() {
             let m = self.methods[i];
             continue while m.subject.* != subject or m.name.as_str() != name;
-            if not visible(files, m.access.*, m.owner.*, owner) {
-                files[owner].input().reject(pos, "private method");
+            m.interface.* match {
+                id? => {
+                    let contract = self.interfaces[id];
+                    continue while not visible(files, contract.access.*, contract.owner.*, owner) or contract.member(name).is_none();
+                    ambiguous = chosen.is_some();
+                    chosen = i;
+                },
+                null => {
+                    if not visible(files, m.access.*, m.owner.*, owner) {
+                        files[owner].input().reject(pos, "private method");
+                    }
+                    chosen = i;
+                    ambiguous = false;
+                    break;
+                },
             }
-            if receiver and not m.receiver.* {
-                files[owner].input().reject(pos, "method has no receiver");
-            }
-            return m.target.*;
         }
-        files[owner].input().reject(pos, "unknown method")
+        let index? = chosen else { files[owner].input().reject(pos, "unknown method"); }
+        if ambiguous {
+            files[owner].input().reject(pos, "ambiguous method");
+        }
+        let method = self.methods[index];
+        if receiver and not method.receiver.* {
+            files[owner].input().reject(pos, "method has no receiver");
+        }
+        method.target.*
     }
 
     fn variant_path(*self, files: Slice<Source>, owner: usize, path: str, pos: usize, subject: ?usize) -> ?Tuple<usize, usize> {

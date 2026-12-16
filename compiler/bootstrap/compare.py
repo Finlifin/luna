@@ -37,7 +37,31 @@ def nested(expr):
     )
 
 
+def reader(method, call="42"):
+    return (
+        "trait Read { fn get(*self) -> i32; } struct Count { n: i32 } "
+        "impl Read for Count { " + method + " } "
+        "fn main() -> i32 { let a = Count { n: 42 } " + call + " }"
+    )
+
+
 CASES = {
+    "trait_pointer": (reader("fn get(*self) -> i32 = self.n.*;", "a.get()"), 42),
+    "trait_value": (
+        "trait Compute { fn add(self, n: i32) -> i32; } struct Count { n: i32 } "
+        "impl Compute for Count { fn add(self, n: i32) -> i32 = self.n + n; } "
+        "fn main() -> i32 { let x = Count { n: 40 } x.add(2) }", 42),
+    "trait_static": (
+        "trait Factory { fn build(n: i32) -> Self; } struct Count { n: i32 } "
+        "impl Factory for Count { fn build(n: i32) -> Self = Count { n: n }; } "
+        "fn main() -> i32 { Count.build(42).n }", 42),
+    "trait_missing": (reader(""), None),
+    "trait_return": (reader("fn get(*self) -> bool = false;"), None),
+    "trait_extra": (reader("fn get(*self) -> i32 = self.n.*; fn extra(self) -> i32 = 0;", "a.extra()"), None),
+    "trait_unknown_type": ("trait Read { fn get(*self) -> Bad; } fn main() -> i32 = 42;", None),
+    "trait_overlap": (
+        "trait Marker {} struct Count { n: i32 } impl Marker for Count {} "
+        "impl Marker for Count {} fn main() -> i32 = 42;", None),
     "cast_signed": (
         "fn conv(x: i8) -> i32 = x.as(i32); fn main() -> i32 = conv(255u8.as(i8)) + 43;", 42),
     "cast_unsigned": (
