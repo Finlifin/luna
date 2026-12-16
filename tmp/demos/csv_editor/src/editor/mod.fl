@@ -3,7 +3,7 @@ mod controller;
 mod effects;
 mod layout;
 
-use data.{COLS, ROWS, Sheet, preview}
+use data.{Sheet, preview}
 use motion.Motion;
 use std.prelude.*;
 
@@ -179,15 +179,15 @@ impl Editor {
 
     fn scroll(*self, amount: i32) {
         return while not self.finish();
-        let next = (self.sheet.top.*.as(i64) + amount.as(i64)).max(0i64);
+        let next = (self.sheet.viewport.top().as(i64) + amount.as(i64)).max(0i64);
         self.sheet.scroll(next.as(usize));
         self.motion.flash();
     }
 
     fn select_slot(*self, index: usize) {
-        return while index >= ROWS * COLS;
-        let row = self.sheet.top.* + index / COLS;
-        let col = self.sheet.left.* + index % COLS;
+        let cell? = self.sheet.viewport.cell(index) else { return; }
+        let row = cell.row;
+        let col = cell.column;
         return while self.sheet.table.get(row, col) matches null;
         if row == self.sheet.row.* and col == self.sheet.col.* and self.mode.* == Mode.browse {
             self.begin(true);

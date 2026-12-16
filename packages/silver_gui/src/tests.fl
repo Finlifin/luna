@@ -1572,3 +1572,29 @@ test layout_text_tracks_fractional_width_through_settle {
         check(settled);
     }
 }
+
+test virtual_grid_coalesces_edits_and_rebinds_after_scroll {
+    var grid = virtual_grid.VirtualGrid.new(100usize, 6usize);
+    grid.invalidate(99usize, 5usize);
+    grid.invalidate(99usize, 5usize);
+    grid.invalidate(100usize, 0usize);
+    check(grid.next_dirty().unwrap().slot == 599usize);
+    check(not grid.pending());
+    grid.invalidate(1usize, 0usize);
+    grid.reveal(49999usize, 8usize, 50000usize, 9usize);
+    check(grid.top() == 49900usize and grid.left() == 3usize);
+    check(grid.slot(1usize, 0usize) matches null);
+    check(grid.cell(600usize) matches null);
+    check(grid.next_dirty().unwrap().row == 49900usize);
+    grid.invalidate(49900usize, 3usize);
+    grid.invalidate(49999usize, 8usize);
+    for i in 1usize..600usize {
+        let cell = grid.next_dirty().unwrap();
+        check(cell.slot == i and grid.slot(cell.row, cell.column).contains(i));
+    }
+    check(grid.next_dirty().unwrap().slot == 0usize);
+    check(not grid.pending());
+    grid.scroll_to(0usize, 0usize, 2usize, 2usize);
+    grid.scroll_to(10usize, 1usize, 200usize, 10usize);
+    check(grid.next_dirty().unwrap().row == 10usize);
+}

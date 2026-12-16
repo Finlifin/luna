@@ -1,4 +1,4 @@
-use editor.bindings.{CONTENT, REFLOW, SELECTION, row_signal}
+use editor.bindings.{CONTENT, REFLOW, SELECTION}
 use data.ROWS;
 use editor.{Editor, Mode}
 use editor.layout.{BACK, CELL, EDIT, FIELD, JUMP, NEXT, PANEL, REDO, SAVE, UNDO}
@@ -152,9 +152,6 @@ impl DesktopController for Editor {
             },
             _ => {},
         }
-        let top = self.sheet.top.*;
-        let left = self.sheet.left.*;
-        let revision = self.sheet.revision.*;
         let row = self.sheet.row.*;
         let col = self.sheet.col.*;
         let panel = self.panel.*;
@@ -172,14 +169,7 @@ impl DesktopController for Editor {
             },
             _ => return true,
         }
-        if top != self.sheet.top.* or left != self.sheet.left.* {
-            pending.mark(CONTENT);
-        } else if revision != self.sheet.revision.* {
-            -- Applying a draft may move away. Undo/redo may move to another row.
-            pending.mark(row_signal(row - top));
-            pending.mark(row_signal(self.sheet.row.* - top));
-            pending.mark(SELECTION);
-        }
+        if self.sheet.viewport.pending() { pending.mark(CONTENT); }
         if row != self.sheet.row.* or col != self.sheet.col.* {
             pending.mark(SELECTION);
         }

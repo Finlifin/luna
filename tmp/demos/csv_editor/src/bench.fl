@@ -1,4 +1,4 @@
-use editor.bindings.{CONTENT, SELECTION, row_signal}
+use editor.bindings.CONTENT;
 use data.{Sheet, sample}
 use editor.Editor;
 use editor.layout.{H, INSPECT, W, mount}
@@ -19,12 +19,7 @@ fn run() -> !GuiErr void {
     let layouts = app.layout_passes();
     for pass in 0usize..2usize {
         mask.clear();
-        if pass == 0usize {
-            mask.mark(CONTENT);
-        } else {
-            mask.mark(SELECTION);
-            mask.mark(row_signal(model.sheet.row - model.sheet.top));
-        }
+        mask.mark(CONTENT);
         for i in 0usize..120usize {
             let start = std.time.Instant.now();
             if pass == 0usize {

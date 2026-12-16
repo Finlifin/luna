@@ -1,3 +1,4 @@
+use silver_gui.VirtualGrid;
 use csv_kit.{CsvTable, parse_csv}
 use std.prelude.*;
 
@@ -15,8 +16,7 @@ struct Sheet {
     table: CsvTable,
     row: usize,
     col: usize,
-    top: usize,
-    left: usize,
+    viewport: VirtualGrid,
     columns: usize,
     undo: Vec<Change>,
     redo: Vec<Change>,
@@ -40,8 +40,7 @@ impl Sheet {
             table: table,
             row: 0usize,
             col: 0usize,
-            top: 0usize,
-            left: 0usize,
+            viewport: VirtualGrid.new(ROWS, COLS),
             columns: width,
             undo: Vec<Change>.new(),
             redo: Vec<Change>.new(),
@@ -63,13 +62,12 @@ impl Sheet {
         let c = col.min(len.saturating_sub(1usize));
         self.row.* = r;
         self.col.* = c;
-        self.top.* = self.top.*.min(r).max((r + 1usize).saturating_sub(ROWS));
-        self.left.* = self.left.*.min(c).max((c + 1usize).saturating_sub(COLS));
+        self.viewport.reveal(r, c, self.table.row_count(), self.columns.*);
     }
 
     fn scroll(*self, first: usize) {
-        let top = first.min(self.table.row_count().saturating_sub(ROWS));
-        self.top.* = top;
+        self.viewport.scroll_to(first, self.viewport.left(), self.table.row_count(), self.columns.*);
+        let top = self.viewport.top();
         self.select(self.row.*.max(top).min(top + ROWS - 1usize), self.col.*);
     }
 
@@ -80,6 +78,7 @@ impl Sheet {
             _ => return false,
         }
         return false while not ok;
+        self.viewport.invalidate(self.row.*, self.col.*);
         self.undo.push(Change { row: self.row.*, col: self.col.*, value: old, revision: self.revision.* });
         self.redo.clear();
         self.serial.* += 1u64;
@@ -99,6 +98,7 @@ impl Sheet {
             _ => return false,
         }
         return false while not ok;
+        self.viewport.invalidate(r, c);
         dest.push(Change { row: r, col: c, value: old, revision: self.revision.* });
         self.revision.* = source[i].revision.*;
         let _ = source.pop();

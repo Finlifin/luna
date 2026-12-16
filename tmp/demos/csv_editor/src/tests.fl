@@ -80,7 +80,7 @@ test cursor_and_jump {
     assert(not model.finish());
     model.draft.reset("100");
     assert(model.finish());
-    assert(model.sheet.top == 84usize);
+    assert(model.sheet.viewport.top() == 84usize);
     model.begin(false);
     model.draft.reset("甲乙");
     model.draft.backward();
@@ -118,14 +118,14 @@ test wide_and_long {
     var model = Editor.new(sheet, String.from_str("Wide"));
     model.move_by(0i32, 7i32);
     assert(model.address().equals_str("H1"));
-    assert(model.sheet.left == 2usize);
+    assert(model.sheet.viewport.left() == 2usize);
     model.begin(false);
     model.draft.reset("甲乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁x");
     let view = model.draft.visible();
     assert(view.equals_str("…乙丙丁甲乙丙丁甲乙丙丁甲乙丙丁x│"));
     model.move_by(1i32, 0i32);
     assert(model.address().equals_str("B2"));
-    assert(model.sheet.left == 1usize);
+    assert(model.sheet.viewport.left() == 1usize);
     model.history(false);
     assert(model.address().equals_str("H1"));
 }

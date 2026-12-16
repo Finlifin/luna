@@ -6,43 +6,40 @@ use silver_gui.{DirtyMask, GuiErr, SilverApp}
 use std.prelude.*;
 use styles.{MINT, MUTED, NIGHT, TEAL, WHITE}
 
--- Row signals are coalesced across all events arriving before presentation.
-fn row_signal(index: usize) -> u8 = 4u8 + index.as(u8);
-
 const CONTENT: u8 = 0u8;
 const SELECTION: u8 = 1u8;
 const REFLOW: u8 = 2u8;
 
 impl Editor {
-    fn update_table(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {
-        for i in 0usize..ROWS {
-            continue while not mask.is_dirty(CONTENT) and not mask.is_dirty(row_signal(i));
-            let r = self.sheet.top.* + i;
-            let number = if r < self.sheet.table.row_count() { std.fmt.format("{}", r + 1usize) } else { String.new() }
-            app.set_label(ROW + i.as(u32), number.as_str(), linear_rgb(MUTED))!;
-            for j in 0usize..COLS {
-                let value = preview(self.sheet.table.get(r, self.sheet.left.* + j).unwrap_or(""), 18usize);
-                app.set_label(CELL + (i * COLS + j).as(u32), value.as_str(), linear_rgb(NIGHT))!;
+    fn update_table(*self, app: *SilverApp) -> !GuiErr void {
+        if self.sheet.viewport.rebinding() {
+            for i in 0usize..ROWS {
+                let r = self.sheet.viewport.top() + i;
+                let number = if r < self.sheet.table.row_count() { std.fmt.format("{}", r + 1usize) } else { String.new() }
+                app.set_label(ROW + i.as(u32), number.as_str(), linear_rgb(MUTED))!;
             }
+            let range = self.range_label();
+            app.set_label(RANGE, range.as_str(), linear_rgb(MUTED))!;
         }
-        return while not mask.is_dirty(CONTENT);
-        let range = self.range_label();
-        app.set_label(RANGE, range.as_str(), linear_rgb(MUTED))!;
+        while self.sheet.viewport.next_dirty() is cell? do {
+            let value = preview(self.sheet.table.get(cell.row, cell.column).unwrap_or(""), 18usize);
+            app.set_label(CELL + cell.slot.as(u32), value.as_str(), linear_rgb(NIGHT))!;
+        }
     }
 
     fn refresh(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {
         if mask.is_dirty(REFLOW) {
             app.transition_width(INSPECT, self.panel.*.select(248.0f32, 0.0f32))!;
         }
-        if mask.is_dirty(CONTENT) or mask.is_dirty(SELECTION) {
-            self.update_table(app, mask)!;
+        if mask.is_dirty(CONTENT) {
+            self.update_table(app)!;
         }
         if mask.is_dirty(SELECTION) or mask.is_dirty(CONTENT) {
             let position = std.fmt.format("Row  {}   /   {}", self.sheet.row.* + 1usize, self.sheet.table.row_count());
             app.set_label(POSITION, position.as_str(), linear_rgb(NIGHT))!;
             for j in 0usize..COLS {
-                let key = column_name(self.sheet.left.* + j);
-                let value = preview(self.sheet.table.get(self.sheet.row.*, self.sheet.left.* + j).unwrap_or(""), 24usize);
+                let key = column_name(self.sheet.viewport.left() + j);
+                let value = preview(self.sheet.table.get(self.sheet.row.*, self.sheet.viewport.left() + j).unwrap_or(""), 24usize);
                 app.set_label(HEAD + j.as(u32), key.as_str(), linear_rgb(MUTED))!;
                 app.set_label(CAPTION + j.as(u32), key.as_str(), linear_rgb(TEAL))!;
                 app.set_label(DETAIL + j.as(u32), value.as_str(), linear_rgb(NIGHT))!;

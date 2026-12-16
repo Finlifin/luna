@@ -1,0 +1,101 @@
+use scheduler.VirtualWindow;
+use std.prelude.*;
+
+pub struct GridCell {
+    pub slot: usize,
+    pub row: usize,
+    pub column: usize,
+}
+
+derive Clone, Copy, Eq for GridCell;
+
+-- Slots are local to the visible rectangle. A scroll invalidates their
+-- contents, not their identity. No storage scales with the backing table.
+pub struct VirtualGrid {
+    rows: usize,
+    columns: usize,
+    top: usize,
+    left: usize,
+    links: Vec<usize>,
+    head: usize,
+    cursor: usize,
+}
+
+impl VirtualGrid {
+    pub fn new(rows: usize, columns: usize) -> Self {
+        assert(rows > 0usize and columns > 0usize and rows <= usize.MAX / columns);
+        let count = rows * columns;
+        var links = Vec<usize>.with_capacity(count);
+        for _ in 0usize..count { links.push(usize.MAX); }
+        VirtualGrid {
+            rows: rows, columns: columns, top: 0usize, left: 0usize,
+            links: links, head: count, cursor: count,
+        }
+    }
+
+    pub fn top(*self) -> usize = self.top.*;
+    pub fn left(*self) -> usize = self.left.*;
+    pub fn rebinding(*self) -> bool = self.cursor.* < self.links.len();
+    pub fn pending(*self) -> bool = self.rebinding() or self.head.* < self.links.len();
+
+    pub fn cell(*self, slot: usize) -> ?GridCell {
+        return null while slot >= self.links.len();
+        GridCell {
+            slot: slot, row: self.top.* + slot / self.columns.*,
+            column: self.left.* + slot % self.columns.*,
+        }
+    }
+
+    pub fn slot(*self, row: usize, column: usize) -> ?usize {
+        return null while row < self.top.* or column < self.left.*;
+        let r = row - self.top.*;
+        let c = column - self.left.*;
+        return null while r >= self.rows.* or c >= self.columns.*;
+        r * self.columns.* + c
+    }
+
+    pub fn invalidate(*self, row: usize, column: usize) {
+        let i? = self.slot(row, column) else { return; }
+        -- MAX denotes a clean slot. The viewport length terminates the list.
+        return while i >= self.cursor.* or self.links[i].* != usize.MAX;
+        self.links[i].* = self.head.*;
+        self.head.* = i;
+    }
+
+    pub fn invalidate_all(*self) {
+        while self.head.* < self.links.len() {
+            let i = self.head.*;
+            self.head.* = self.links[i].*;
+            self.links[i].* = usize.MAX;
+        }
+        self.cursor.* = 0usize;
+    }
+
+    pub fn scroll_to(*self, row: usize, column: usize, total_rows: usize, total_columns: usize) {
+        let top = VirtualWindow.fit(total_rows, row, self.rows.*, 0usize).start;
+        let left = VirtualWindow.fit(total_columns, column, self.columns.*, 0usize).start;
+        return while top == self.top.* and left == self.left.*;
+        self.top.* = top;
+        self.left.* = left;
+        self.invalidate_all();
+    }
+
+    pub fn reveal(*self, row: usize, column: usize, total_rows: usize, total_columns: usize) {
+        let top = self.top.*.min(row).max(row.saturating_sub(self.rows.* - 1usize));
+        let left = self.left.*.min(column).max(column.saturating_sub(self.columns.* - 1usize));
+        self.scroll_to(top, left, total_rows, total_columns);
+    }
+
+    pub fn next_dirty(*self) -> ?GridCell {
+        if self.rebinding() {
+            let i = self.cursor.*;
+            self.cursor.* += 1usize;
+            return self.cell(i);
+        }
+        let i = self.head.*;
+        return null while i >= self.links.len();
+        self.head.* = self.links[i].*;
+        self.links[i].* = usize.MAX;
+        self.cell(i)
+    }
+}

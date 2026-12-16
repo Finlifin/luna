@@ -154,7 +154,7 @@ impl Editor {
         var rows = UiChildren.with_capacity(ROWS + 1usize);
         var headings = UiChildren.with_capacity(COLS);
         for j in 0usize..COLS {
-            let col = column_name(self.sheet.left.* + j);
+            let col = column_name(self.sheet.viewport.left() + j);
             headings
                 .push(
                     label {
@@ -181,12 +181,12 @@ impl Editor {
                 },
             );
         for i in 0usize..ROWS {
-            let r = self.sheet.top.* + i;
+            let r = self.sheet.viewport.top() + i;
             let number = if r < self.sheet.table.row_count() { std.fmt.format("{}", r + 1usize) } else { String.new() }
             var cells = UiChildren.with_capacity(COLS);
             for j in 0usize..COLS {
                 let id = CELL + (i * COLS + j).as(u32);
-                let value = preview(self.sheet.table.get(r, self.sheet.left.* + j).unwrap_or(""), 18usize);
+                let value = preview(self.sheet.table.get(r, self.sheet.viewport.left() + j).unwrap_or(""), 18usize);
                 cells
                     .push(
                         label {
@@ -234,8 +234,8 @@ impl Editor {
     fn inspector(*self) -> #[theme_ctx] UiNode {
         var fields = UiChildren.with_capacity(COLS);
         for j in 0usize..COLS {
-            let key = column_name(self.sheet.left.* + j);
-            let value = preview(self.sheet.table.get(self.sheet.row.*, self.sheet.left.* + j).unwrap_or(""), 24usize);
+            let key = column_name(self.sheet.viewport.left() + j);
+            let value = preview(self.sheet.table.get(self.sheet.row.*, self.sheet.viewport.left() + j).unwrap_or(""), 24usize);
             fields
                 .push(
                     vbox {
@@ -274,7 +274,7 @@ impl Editor {
     }
 
     fn range_label(*self) -> String {
-        let window = VirtualWindow.fit(self.sheet.table.row_count(), self.sheet.top.*, ROWS, 0usize);
+        let window = VirtualWindow.fit(self.sheet.table.row_count(), self.sheet.viewport.top(), ROWS, 0usize);
         std
             .fmt
             .format("{} – {}   /   {} rows    ·    {} columns", window.start + 1usize, window.end, self.sheet.table.row_count(), self.sheet.columns.*)
