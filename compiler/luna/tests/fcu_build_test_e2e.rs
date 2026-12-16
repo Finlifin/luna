@@ -950,3 +950,39 @@ pub fn main() -> i32 = get<P>() + relay<P>();
     .expect("build global quote");
     assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn global_address_default_resolves_through_a_type_alias() {
+    let work = fresh_temp_dir("alias_global_quote");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    fs::write(
+        &entry,
+        r#"
+struct Owner {
+    const STORAGE: Owner = Owner { amount: 40 }
+    pub const default: *Owner = STORAGE.ref;
+    amount: i32,
+}
+typealias Provider = Owner;
+struct Ticket where quote .p: lift *Owner = Provider.default { n: i32 }
+impl Ticket<p> where quote p: lift *Owner {
+    fn get(self) -> i32 = p.amount.* + self.n;
+}
+fn main() -> i32 {
+    let x = Ticket { n: 2 }
+    x.get()
+}
+"#,
+    )
+    .unwrap();
+    build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        &work.join("cache"),
+        &exe,
+        FcuBuildOptions::default(),
+    )
+    .expect("resolve the associated constant after alias expansion");
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
+}

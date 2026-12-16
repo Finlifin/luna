@@ -3132,13 +3132,16 @@ pub fn eval_type_expr(
                     pt.fcu.decls.meta(cd).is_some_and(|m| {
                         m.parent.get() == Some(parent_decl)
                             && m.name == sym
-                            && matches!(
+                            && (matches!(
                                 m.kind,
                                 DeclKind::Struct
                                     | DeclKind::Enum
                                     | DeclKind::Newtype
                                     | DeclKind::TypeAlias
-                            )
+                            ) || (pargs.is_empty()
+                                && m.kind == DeclKind::Const
+                                && (m.flags.contains(DeclFlags::IS_PUBLIC)
+                                    || m.module == file.module)))
                     })
                 });
                 if let Some(child_decl) = nested_child {
