@@ -1,0 +1,189 @@
+use ecs_core.{Entities, Entity}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub enum JobErr {
+    Reserved,
+    InvalidTarget,
+}
+
+pub struct JobId {
+    key: Entity,
+}
+
+derive Copy, Clone, Eq for JobId;
+
+struct Job where T {
+    target: Entity,
+    priority: u32,
+    worker: ?Entity,
+    payload: T,
+}
+
+-- Posting reserves the target until completion or cancellation.
+pub struct Board
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    jobs: Entities<Job<T>, .A = A, .allocator = allocator>,
+}
+
+impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self { jobs: Entities<Job<T>, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub spec fn buffer(*self) -> MemoryView = self.jobs.buffer();
+
+    pub fn len(*self) -> usize = self.jobs.len();
+
+    pub fn post(
+        *self,
+        targets: *Entities<Q, .A = D, .allocator = d>,
+        target: Entity,
+        priority: u32,
+        payload: T,
+    ) -> !DecideAllocErr(alloc) !JobErr JobId
+    where
+        Q,
+        D :- Allocator,
+        quote d: lift *D,
+        outcomes
+            read(targets)
+                and modify(self, A.as(Allocator).alloc_state_view(alloc), payload'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(payload'cell, self)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        return error JobErr.InvalidTarget while not targets.contains(target);
+        let rows = self.jobs.entries_slice();
+        for i in 0usize..rows.len() {
+            return error JobErr.Reserved while rows[i].value_ptr().target.* == target;
+        }
+        let job = Job<T> { target: target, priority: priority, worker: null, payload: payload }
+        let key = deliver_alloc<alloc>(self.jobs.try_insert(job))!;
+        JobId { key: key }
+    }
+
+    -- Highest priority first. Packed job identity breaks ties across swap removal.
+    pub fn claim(*self, worker: Entity, workers: *Entities<P, .A = B, .allocator = b>, targets: *Entities<Q, .A = D, .allocator = d>) -> ?JobId
+    where
+        Q,
+        D :- Allocator,
+        quote d: lift *D,
+        P,
+        B :- Allocator,
+        quote b: lift *B,
+        requires separated(self, workers),
+        requires separated(self, targets),
+    {
+        return null while not workers.contains(worker);
+        let rows = self.jobs.entries_slice();
+        var best: ?usize = null;
+        for i in 0usize..rows.len() {
+            let job = rows[i].value_ptr();
+            continue while not targets.contains(job.target.*);
+            if job.worker.* is owner? do {
+                return null while owner == worker;
+                continue while workers.contains(owner);
+            }
+            if best is old? do {
+                let prior = rows[old].value_ptr().priority.*;
+                continue while prior > job.priority.*;
+                continue while prior == job.priority.* and rows[old].key().to_bits() < rows[i].key().to_bits();
+            }
+            best = i;
+        }
+        let index? = best else { return null; }
+        rows[index].value_ptr().worker.* = worker;
+        JobId { key: rows[index].key() }
+    }
+
+    pub fn target(*self, id: JobId) -> ?Entity
+    where
+        outcomes modify(self) and builtin.read(.external) and builtin.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+    {
+        self.jobs.with_ref(id.key, |job| job.target.*)
+    }
+
+    pub fn release(*self, id: JobId, worker: Entity) -> bool
+    where
+        outcomes modify(self) and builtin.read(.external) and builtin.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+    {
+        self
+            .jobs
+            .with_ref(
+                id.key,
+                |job| {
+                    return false while not job.worker.*.contains(worker);
+                    job.worker.* = null;
+                    true
+                },
+            )
+            .contains(true)
+    }
+
+    pub fn cancel(*self, id: JobId) -> ?T
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let job? = self.jobs.remove(id.key) else { return null; }
+        job.payload
+    }
+
+    pub fn finish(
+        *self,
+        id: JobId,
+        worker: Entity,
+        workers: *Entities<P, .A = B, .allocator = b>,
+        targets: *Entities<Q, .A = D, .allocator = d>,
+    ) -> ?T
+    where
+        Q,
+        D :- Allocator,
+        quote d: lift *D,
+        P,
+        B :- Allocator,
+        quote b: lift *B,
+        requires separated(self, workers),
+        requires separated(self, targets),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(self.buffer())
+                and kill(.external)
+                and system(),
+    {
+        let target? = self.target(id) else { return null; }
+        return null while not workers.contains(worker) or not targets.contains(target);
+        return null while not self.release(id, worker);
+        self.cancel(id)
+    }
+}
+
+impl Board<T, .A = A, .allocator = alloc>
+where
+    T :- Copy,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn payload(*self, id: JobId) -> ?T
+    where
+        outcomes modify(self) and builtin.read(.external) and builtin.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+    {
+        self.jobs.with_ref(id.key, |job| job.payload.*)
+    }
+}

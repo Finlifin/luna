@@ -338,6 +338,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecs_jobs"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "ecs_jobs"
+entry = "src/lib.fl"
+checksum = "sha256:6d02c699abfc8e114a45226e069cc6ae24f7a4fa409af5972d514a45a9177b2a"
+dependencies = [
+  "ecs_core = ecs_core 0.1.0 (ecs_core)",
+  "std = std (sysroot)",
+]
+
+[[package]]
 name = "ecs_path"
 namespace = "lang.flurry.packages"
 version = "0.1.0"
