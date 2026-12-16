@@ -77,5 +77,8 @@ associated functions, value and pointer receivers and method calls.
 Method symbols encode the declaring implementation. Runtime pointers
 support address formation, field addresses and explicit Copy reads.
 Direct loans prevent conflicting moves and overwrites through argument
-evaluation and local binding scopes. Full alias tracking, pointer writes,
-pointer results, trait selection and generic impls remain open.
+evaluation and local binding scopes. Pointer results propagate parameter dependencies
+through calls and recursive groups. A single named return view can name
+a parameter or self. Returning a local address is rejected. Storage and
+aggregate dependencies are conservative. Full view expressions, pointer
+writes, trait selection and generic impls remain open.

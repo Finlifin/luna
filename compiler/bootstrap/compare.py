@@ -38,6 +38,21 @@ def nested(expr):
 
 
 CASES = {
+    "receiver_view": (
+        "struct S { n: i32 } impl S { fn address(*self) -> &self *i32 = self.n; } "
+        "fn main() -> i32 { let x = S { n: 42 } x.address().* }", 42),
+    "recursive_view": (
+        "fn pick(p: *i32, n: i32) -> *i32 { if n == 0 { p } else { pick(p, n - 1) } } "
+        "fn main() -> i32 { let x = 42; pick(x.ref, 2).* }", 42),
+    "forward_escape": (
+        "fn bad() -> *i32 { let x = 42; pass(x.ref) } "
+        "fn pass(p: *i32) -> *i32 = p; fn main() -> i32 = bad().*;", None),
+    "unknown_view": (
+        "fn pass(p: *i32) -> &other *i32 = p; fn main() -> i32 = 0;", None),
+    "receiver_view_move": (
+        "struct S { n: i32 } impl S { fn address(*self) -> &self *i32 = self.n; } "
+        "fn read(s: S) -> i32 = s.n; "
+        "fn main() -> i32 { let x = S { n: 21 } let p = x.address(); read(x) + p.* }", None),
     "brace_separator": (
         "struct S { n: i32 } fn make() -> S = S { n: 42 } "
         "fn main() -> i32 { let x = make(); x.n }", 42),

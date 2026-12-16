@@ -11,6 +11,7 @@ pub struct Declaration {
     start: usize,
     first: usize,
     count: usize,
+    view: ?usize,
     result: ValueType,
     body: usize,
     shorthand: bool,
@@ -105,6 +106,7 @@ struct Signature {
     start: usize,
     first: usize,
     count: usize,
+    view: ?usize,
     result: TypeUse,
     body: usize,
     shorthand: bool,
@@ -205,6 +207,20 @@ pub fn check(project: *Project) -> Program {
                 }
             }
             expect(s, p.ref, "->");
+            var view: ?usize = null;
+            if take(s, p.ref, "&") {
+                let pos = p;
+                let root = identifier(s, p.ref);
+                for i in first..names.len() {
+                    var at = names[i].*;
+                    if identifier(s, at.ref) == root {
+                        view = i - first;
+                    }
+                }
+                if view.is_none() {
+                    s.reject(pos, "unknown return view parameter");
+                }
+            }
             let result = TypeUse.parse(s, p.ref);
             let shorthand = take(s, p.ref, "=");
             if not shorthand {
@@ -218,6 +234,7 @@ pub fn check(project: *Project) -> Program {
                 .push(
                     Signature {
                         implementation: implementation,
+                        view: view,
                         access: access,
                         receiver: receiver,
                         owner: owner,
@@ -278,13 +295,11 @@ pub fn check(project: *Project) -> Program {
             params.push(types[j].resolve(scope.ref, files, sig.owner.*, .subject = subject));
         }
         let result = sig.result.resolve(scope.ref, files, sig.owner.*, .subject = subject);
-        if contains_pointer(scope.ref, result) {
-            files[sig.owner.*].input().reject(sig.start.*, "pointer result requires a checked lifetime");
-        }
         decls
             .push(
                 Declaration {
                     subject: subject,
+                    view: sig.view.*,
                     owner: sig.owner.*,
                     start: sig.start.*,
                     first: sig.first.*,
@@ -296,19 +311,22 @@ pub fn check(project: *Project) -> Program {
             );
     }
     let bodies = Vec<Body>.new();
+    let uses = Vec<Vec<Loan>>.new();
     for i in 0usize..decls.len() {
-        let body = resolve(files, scope.ref, decls.as_slice(), names.as_slice(), params.as_slice(), i);
+        let (body, loans) = resolve(files, scope.ref, decls.as_slice(), names.as_slice(), params.as_slice(), i);
         check_moves(files[decls[i].owner.*].input(), body.ref);
+        uses.push(loans);
         bodies.push(body);
     }
+    check_views(files, scope.ref, decls.as_slice(), bodies.as_slice(), uses.as_slice());
     Program { scope: scope, params: params, decls: decls, bodies: bodies }
 }
 
 -- An address initially lasts for the expression that creates it. A
 -- binding extends its lifetime to scope exit, a call through its last argument.
 struct Loan {
-    address: usize,
-    source: usize,
+    value: usize,
+    pos: usize,
     owner: ?usize,
     end: usize,
 }
@@ -387,64 +405,7 @@ impl Resolver {
         if not contains_pointer(self.scope.*, self.body.types[value].*) {
             return;
         }
-        self.body.ops[value].* match {
-            .address(_, _) => {
-                for i in 0usize..self.loans.len() {
-                    continue while self.loans[i].address.* != value;
-                    owner match {
-                        index? => {
-                            let old = self.loans[i].owner.*;
-                            old match {
-                                prior? => self.loans[i].owner.* = if prior < index { prior } else { index },
-                                null => self.loans[i].owner.* = index,
-                            }
-                        },
-                        null => self.loans[i].end.* = self.body.ops.len(),
-                    }
-                    return;
-                }
-            },
-            .field_address(base, _, _, _) => self.retain(base, owner),
-            .field(base, _, _) => self.retain(base, owner),
-            .present(_, base) => self.retain(base, owner),
-            .aggregate(_, first, count) => {
-                for i in first..first + count {
-                    self.retain(self.body.args[i].*, owner);
-                }
-            },
-            .phi(_, left, _, right) => {
-                self.retain(left, owner);
-                self.retain(right, owner);
-            },
-            _ => {},
-        }
-    }
-
-    fn check_loans(*self, s: Input) {
-        self.leave(0usize);
-        let projection = projections(self.body);
-        for i in 0usize..self.loans.len() {
-            let loan = self.loans[i].*;
-            let slot = self.body.ops[loan.source].* match {
-                .load(id, _, _) => id,
-                _ => std.process.abort(),
-            }
-            for j in loan.address..loan.end {
-                self.body.ops[j].* match {
-                    .load(id, pos, consume) => {
-                        if consume and id == slot and overlaps(self.body, projection.as_slice(), loan.source, j) {
-                            s.reject(pos, "cannot move a borrowed local");
-                        }
-                    },
-                    .store(id, _) => {
-                        if id == slot {
-                            s.reject(self.p.*, "cannot overwrite a borrowed local");
-                        }
-                    },
-                    _ => {},
-                }
-            }
-        }
+        self.loans.push(Loan { value: value, pos: self.p.*, owner: owner, end: self.body.ops.len() });
     }
 
     fn construct(*self, s: Input, decls: Slice<Declaration>, id: usize, depth: usize) -> usize {
@@ -496,11 +457,7 @@ impl Resolver {
         let pointer = self.scope.*.wrapper(Origin.pointer, ty);
         self.set_consumption(value, false);
         self.body.ops[value].* match {
-            .load(slot, _, _) => {
-                let index = self.body.emit(.address(slot, pointer));
-                self.loans.push(Loan { address: index, source: value, owner: null, end: index });
-                index
-            },
+            .load(slot, _, _) => { self.body.emit(.address(slot, pointer, value)) },
             .deref(base, _) => base,
             .field(base, index, _) => {
                 let parent = self.body.types[base].*;
@@ -511,7 +468,7 @@ impl Resolver {
                 let slot = self.body.slots.len();
                 self.body.slots.push(ty);
                 let init = self.body.emit(.store(slot, value));
-                self.body.emit(.address(slot, pointer))
+                self.body.emit(.address(slot, pointer, null))
             },
         }
     }
@@ -1176,7 +1133,14 @@ impl Resolver {
     }
 }
 
-fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, names: Slice<usize>, params: Slice<ValueType>, i: usize) -> Body {
+fn resolve(
+    files: Slice<Source>,
+    scope: *Namespace,
+    decls: Slice<Declaration>,
+    names: Slice<usize>,
+    params: Slice<ValueType>,
+    i: usize,
+) -> Tuple<Body, Vec<Loan>> {
     var body = Body.new();
     let entry = body.begin();
     let d = decls[i].*;
@@ -1203,8 +1167,8 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
     }
     if not d.shorthand and resolver.statements(s, decls, 0usize) {
         expect(s, resolver.p.ref, "}");
-        resolver.check_loans(s);
-        return resolver.body;
+        resolver.leave(0usize);
+        return (resolver.body, resolver.loans);
     }
     let result = resolver.expression(s, decls, 1usize, 0usize, .expected = d.result);
     if d.shorthand {
@@ -1217,8 +1181,8 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
         s.reject(resolver.p, "return type mismatch");
     }
     resolver.body.finish(resolver.body.current(), .ret(result));
-    resolver.check_loans(s);
-    resolver.body
+    resolver.leave(0usize);
+    (resolver.body, resolver.loans)
 }
 
 fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
@@ -1359,6 +1323,144 @@ fn check_moves(s: Input, body: *Body) {
                 },
                 .jump(dest) => work.push(State { block: dest, moved: moved }),
                 .ret(_) => {},
+            }
+        }
+    }
+}
+
+-- Follow the value graph backwards. Callee parameter dependencies map
+-- back to the corresponding arguments, never to the callee's own slots.
+fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies: Slice<bool>, value: usize) -> Vec<usize> {
+    let origins = Vec<usize>.new();
+    let seen = Vec<bool>.new();
+    for i in 0usize..body.ops.len() {
+        seen.push(false);
+    }
+    let work = Vec<usize>.new();
+    work.push(value);
+    while not work.is_empty() {
+        let id? = work.pop() else { break; }
+        continue while seen[id].*;
+        seen[id].* = true;
+        body.ops[id].* match {
+            .address(_, _, _) => origins.push(id),
+            .param(_, _) => origins.push(id),
+            .field_address(base, _, _, _) => work.push(base),
+            .field(base, _, _) => work.push(base),
+            .deref(base, _) => work.push(base),
+            .present(_, base) => work.push(base),
+            .aggregate(_, first, count) => {
+                for i in first..first + count {
+                    let arg = body.args[i].*;
+                    if contains_pointer(scope, body.types[arg].*) {
+                        work.push(arg);
+                    }
+                }
+            },
+            .phi(_, left, _, right) => {
+                work.push(left);
+                work.push(right);
+            },
+            .call(callee, first, count, _) => {
+                for i in 0usize..count {
+                    if dependencies[decls[callee].first.* + i].* {
+                        work.push(body.args[first + i].*);
+                    }
+                }
+            },
+            .load(slot, _, _) => {
+                -- Include stores from backedges as well as the initializer.
+                for j in 0usize..body.ops.len() {
+                    body.ops[j].* match {
+                        .store(place, source) => {
+                            if place == slot {
+                                work.push(source);
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    origins
+}
+
+fn check_views(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, bodies: Slice<Body>, uses: Slice<Vec<Loan>>) {
+    let dependencies = Vec<bool>.new();
+    for i in 0usize..decls.len() {
+        let d = decls[i].*;
+        for j in 0usize..d.count {
+            dependencies
+                .push(
+                    d.view match {
+                        root? => root == j,
+                        null => false,
+                    },
+                );
+        }
+    }
+
+    -- A recursive group may reveal further input dependencies on later passes.
+    var changed = true;
+    while changed {
+        changed = false;
+        for i in 0usize..decls.len() {
+            let d = decls[i].*;
+            continue while not contains_pointer(scope, d.result);
+            let body = bodies[i];
+            for j in 0usize..body.blocks.len() {
+                let exit? = body.blocks[j].exit.* else { std.process.abort(); }
+                let result = exit match {
+                    .ret(v) => v,
+                    _ => continue,
+                }
+                let sources = roots(scope, body, decls, dependencies.as_slice(), result);
+                for k in 0usize..sources.len() {
+                    body.ops[sources[k].*].* match {
+                        .param(index, _) => {
+                            if not dependencies[d.first + index].* {
+                                dependencies[d.first + index].* = true;
+                                changed = true;
+                            }
+                        },
+                        .address(_, _, _) => files[d.owner].input().reject(d.start, "local address escapes function"),
+                        _ => std.process.abort(),
+                    }
+                }
+            }
+        }
+    }
+    for i in 0usize..decls.len() {
+        let s = files[decls[i].owner.*].input();
+        let body = bodies[i];
+        let projection = projections(body);
+        for j in 0usize..uses[i].len() {
+            let loan = uses[i][j].*;
+            let sources = roots(scope, body, decls, dependencies.as_slice(), loan.value);
+            for k in 0usize..sources.len() {
+                let address = sources[k].*;
+                let (slot, source) = body.ops[address].* match {
+                    .address(slot, _, source) => (slot, source),
+                    _ => continue,
+                }
+                let place? = source else { continue; }
+                for n in address..loan.end {
+                    body.ops[n].* match {
+                        .load(id, pos, consume) => {
+                            if consume and id == slot and overlaps(body, projection.as_slice(), place, n) {
+                                s.reject(pos, "cannot move a borrowed local");
+                            }
+                        },
+                        .store(id, _) => {
+                            if id == slot {
+                                s.reject(loan.pos, "cannot overwrite a borrowed local");
+                            }
+                        },
+                        _ => {},
+                    }
+                }
             }
         }
     }

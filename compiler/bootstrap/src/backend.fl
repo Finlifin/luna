@@ -80,7 +80,7 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                 .sub(a, b) => builder.sub(values[a].*, values[b].*)!,
                 .mul(a, b) => builder.mul(values[a].*, values[b].*)!,
                 .field(base, index, _) => builder.extract(values[base].*, index.as(u32))!,
-                .address(slot, _) => slots[slot].address(),
+                .address(slot, _, _) => slots[slot].address(),
                 .field_address(base, index, ty, _) => {
                     -- The checked place records its concrete enclosing layout.
                     let slot = unsafe { builder.indirect(values[base].*, layout.get(ty)) }!;
