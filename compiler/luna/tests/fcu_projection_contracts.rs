@@ -27,6 +27,27 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let scalar = r#"
+struct Size { n: usize }
+impl Size {
+    spec fn length(*self) -> usize { self.n.* }
+    pub fn get(*self) -> usize where outcomes read(self, self.length()) { self.n.* }
+}
+"#;
+    check("scalar_spec", scalar, 1, &["[E2202]", "AsCell"]);
+    check(
+        "field_view",
+        &scalar.replace("self.length()", "self.n"),
+        0,
+        &[],
+    );
+    check(
+        "generic_view",
+        "pub fn f(x: T) where T :- AsCell, outcomes read(x) {}",
+        0,
+        &[],
+    );
+
     let helper = r#"
 struct Data { n: i32, m: i32 }
 spec fn project(p: *Data) -> &p *i32 { p.n }

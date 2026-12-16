@@ -1524,6 +1524,7 @@ pub(crate) fn register_protocol_if_match(
         ("meta", "ComptimeIntoIterator", DeclKind::Trait) => {
             fcu.protocols.comptime_into_iterator_trait = Some(decl)
         }
+        ("builtin", "AsCell", DeclKind::Trait) => fcu.protocols.as_cell_trait = Some(decl),
         ("builtin", "Copy", DeclKind::Trait) => fcu.protocols.copy_trait = Some(decl),
         ("builtin", "Clone", DeclKind::Trait) => fcu.protocols.clone_trait = Some(decl),
         ("builtin", "Drop", DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),

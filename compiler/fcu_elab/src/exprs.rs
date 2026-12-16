@@ -15044,7 +15044,10 @@ fn finish_decl_call_with_positionals(
         } else {
             (pt, 1u32)
         };
-        if is_variadic_slot && variadic_is_collector(elab.pool(), pt_dep) {
+        // A view argument keeps its own type until AsCell selection.
+        if is_variadic_slot
+            && (pt_dep == TermId::MEMORY_VIEW || variadic_is_collector(elab.pool(), pt_dep))
+        {
             return None;
         }
         let raw_tr = if clause_metas.is_empty() {
@@ -16281,6 +16284,21 @@ fn finish_decl_call_with_positionals(
                      -> ElabResult<(ExprId, TypeRef)> {
                         let target_ty_opt =
                             resolve_var_param_ty(elab, v_idx, &dep_param_vals, has_dep_param_val);
+                        // The packed tuple is checked as a collector below. A
+                        // MemoryView target applies to each input before packing.
+                        if target_ty_opt == Some(TermId::MEMORY_VIEW) {
+                            for &(expr, ty) in pos_tail {
+                                if let body_ir::ExprView::LitSym(sym) = elab.body.expr_view(expr)
+                                    && body_ir::MemoryRootKind::from_symbol(
+                                        elab.pool().sym_str(sym),
+                                    )
+                                    .is_some()
+                                {
+                                    continue;
+                                }
+                                check_view_argument(exec, elab, ty, span)?;
+                            }
+                        }
                         let tail_exprs: SmallVec<[ExprId; 8]> =
                             pos_tail.iter().map(|&(e, _)| e).collect();
                         let tail_tys: SmallVec<[TermId; 8]> =
@@ -28302,6 +28320,43 @@ pub(crate) fn unify_binding_type(
     span: SourceSpan,
 ) -> ElabResult<()> {
     unify_expected_inner(elab, found, expected, span, false)
+}
+
+fn check_view_argument(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    ty: TypeRef,
+    span: fcu::SourceSpan,
+) -> ElabResult<()> {
+    if ty.core == TermId::MEMORY_VIEW {
+        return Ok(());
+    }
+    if let Some(protocol) = elab.pt.fcu.protocols.as_cell_trait {
+        let caps = build_lexical_capability_env(exec, elab, QueryPhase::Runtime);
+        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let mut world = FcuPtcWorld::new(elab.pt.fcu);
+        let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+        let goal = fcu_tyres::TraitGoal::new(ty, protocol, SmallVec::new(), QueryPhase::Runtime);
+        if matches!(
+            fcu_tyres::discharge_trait_goal(
+                elab.pt,
+                Some(exec),
+                &qctx,
+                &caps,
+                &goal,
+                &mut adapter,
+                &mut TyBudget::default(),
+            ),
+            fcu_tyres::CapabilityOutcome::Satisfied(_)
+        ) {
+            return Ok(());
+        }
+    }
+    Err(ElabError::Failed(elab.emit_error(
+        span,
+        Some(2202),
+        "expected MemoryView or an AsCell implementation; use 'cell for a storage slot",
+    )))
 }
 
 fn unify_expected_inner(
