@@ -1984,6 +1984,23 @@ impl FcuElabExecutor {
         let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
 
         let body_ir = elab.body.finish(root_expr);
+        if let Some(requirement) = file.context_requirement(item.owner_raw) {
+            let _ = requirement.set(body_ir.ops.iter().enumerate().any(|(i, op)| {
+                if *op != body_ir::RawOp::INTRINSIC {
+                    return false;
+                }
+                let body_ir::ExprView::Intrinsic { variant, .. } =
+                    body_ir.expr_view(ExprId(i as u32))
+                else {
+                    return false;
+                };
+                elab.pt
+                    .fcu
+                    .pool
+                    .try_sym_str(fcu::SymId(variant))
+                    .is_some_and(fcu_iir::unit::intrinsic_requires_exec_ctx)
+            }));
+        }
         if body_id.is_none()
             && body_ir.contracts.preconditions.is_empty()
             && body_ir.contracts.postconditions.is_empty()

@@ -83,6 +83,9 @@ pub fn span_to_source_span(span: Span) -> SourceSpan {
 /// Strictly `Send + Sync` with zero arena lifetimes or global package coupling.
 #[derive(Clone, Debug)]
 pub struct OwnedFileHir {
+    // Derived from expressions after decoding. Owner IDs are file-local and
+    // remain stable when package declaration IDs are remapped.
+    context_owners: std::sync::OnceLock<FxHashMap<u32, std::sync::OnceLock<bool>>>,
     pub file_id: FileId,
     pub pkg: PackageId,
     pub module: ModuleId,
@@ -108,6 +111,26 @@ pub struct OwnedFileHir {
 }
 
 impl OwnedFileHir {
+    /// HIR identifies candidates only. The frozen body determines whether the
+    /// operation survived elaboration, even after streaming releases the body.
+    pub(crate) fn context_requirement(&self, owner: u32) -> Option<&std::sync::OnceLock<bool>> {
+        self.context_owners
+            .get_or_init(|| {
+                self.exprs
+                    .iter()
+                    .filter_map(|expr| {
+                        let OwnedExprKind::TakeIntrinsic(inner) = expr.kind else {
+                            return None;
+                        };
+                        let name = crate::exprs::resolve_intrinsic_canonical_name(self, inner)?;
+                        fcu_iir::unit::intrinsic_requires_exec_ctx(&name)
+                            .then(|| (expr.owner_raw, std::sync::OnceLock::new()))
+                    })
+                    .collect()
+            })
+            .get(&owner)
+    }
+
     pub fn item_for_decl(&self, decl: DeclId) -> Option<&OwnedItem> {
         let &idx = self.decl_to_item.get(&decl)?;
         self.items.get(idx as usize)
@@ -1037,6 +1060,7 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             pkg_hir,
             global_def_to_decl,
             out: OwnedFileHir {
+                context_owners: Default::default(),
                 file_id,
                 pkg,
                 module,
@@ -3267,6 +3291,7 @@ pub fn decode_owned_file_hir(bytes: &[u8]) -> Result<OwnedFileHir, String> {
     }
 
     Ok(OwnedFileHir {
+        context_owners: Default::default(),
         file_id,
         pkg,
         module,

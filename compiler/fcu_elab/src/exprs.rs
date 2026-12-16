@@ -21088,6 +21088,38 @@ fn elaborate_ident_ref(
     Err(ElabError::TransitiveFail)
 }
 
+/// Avoid demand-elaborating unrelated bodies (including mutually recursive
+/// callers) just to check a function value. The owner index also works for
+/// declarations loaded from a package image.
+fn requires_hidden_context(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    decl: DeclId,
+    sig: TermId,
+) -> ElabResult<bool> {
+    elab.pt.record_dep(fcu::Dependee::SrcBodyHash(decl));
+    let fcu = elab.pt.fcu;
+    let Some(file) = exec.load_decl_file_hir(fcu, decl) else {
+        return Ok(false);
+    };
+    let Some(requirement) = file
+        .item_for_decl(decl)
+        .and_then(|item| file.context_requirement(item.owner_raw))
+    else {
+        return Ok(false);
+    };
+    if fcu_iir::unit::signature_takes_exec_ctx(fcu, sig)
+        || matches!(fcu.pool.view(sig), TermData::AbiFunction { abi, .. }
+            if fcu_iir::CallConv::from_abi_kind(abi) != fcu_iir::CallConv::FlurryFast)
+    {
+        return Ok(false);
+    }
+    if requirement.get().is_none() && decl != elab.owner_decl {
+        elab.pt.ensure_fn_body(decl, exec)?;
+    }
+    Ok(requirement.get().copied().unwrap_or(true))
+}
+
 fn elaborate_decl_ref(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -21241,6 +21273,23 @@ fn elaborate_decl_ref(
                         "cannot use gradual `Any` function `{sig_str}` as a runtime function pointer; call it directly or specify concrete types"
                     ),
                 );
+                return Err(ElabError::Failed(diag));
+            }
+            if matches!(
+                kind,
+                DeclKind::Function | DeclKind::Method | DeclKind::OpenFn
+            ) && requires_hidden_context(exec, elab, decl, sig)?
+            {
+                let name = elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .map(|m| elab.pool().sym_str(m.name))
+                    .unwrap_or("<function>");
+                let diag = elab.emit_error(span, Some(2268), format!(
+                    "cannot use `{name}` as a function pointer: its type does not carry the required execution context. Call it directly"
+                ));
                 return Err(ElabError::Failed(diag));
             }
             // Per `docs/traits/declarations.md:74` & `docs/resource-management/contracts-and-verification.md:62`
