@@ -17004,6 +17004,15 @@ fn finish_decl_call_with_positionals(
                 TypeRef::from_closed(TermId::ANY_TYPE)
             }
         };
+        // Validate the solved value before specialization can truncate it
+        // to the runtime representation. This covers named, positional,
+        // inferred and defaulted inputs at the same binding boundary.
+        if pd.sort == Sort::ComptimeValue && !elab.undo.in_speculative_probe() {
+            let domain = subst_term(elab.pool(), elab.tid(), pd.domain, 0, &frozen_core_inputs);
+            crate::sigs::validate_term_matches_domain(
+                elab.pt, elab.file, span, elab.unit, tr.core, domain,
+            )?;
+        }
         frozen_decl_inputs.push(tr);
         frozen_core_inputs.push(tr.core);
     }

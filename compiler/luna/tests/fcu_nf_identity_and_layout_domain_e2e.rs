@@ -757,3 +757,23 @@ fn alias_application_binds_before_substitution() {
     let (errors, diagnostics) = check_source("named_alias", &source);
     assert_eq!(errors, 0, "{diagnostics}");
 }
+
+#[test]
+fn function_value_clauses_respect_their_integer_domain() {
+    for (domain, valid, invalid) in [
+        ("u8", "255", "256"),
+        ("i8", "-128", "-129"),
+        ("usize", "0", "-1"),
+    ] {
+        let source = |arg: &str| {
+            format!(
+                "fn value() -> {domain} where N: {domain} = N; fn main() -> i32 = value<{arg}>().as(i32);"
+            )
+        };
+        let (count, diagnostics) = check_source("clause_valid", &source(valid));
+        assert_eq!(count, 0, "{domain} {valid}: {diagnostics}");
+        for arg in [invalid.to_owned(), format!(".N = {invalid}")] {
+            assert_check_rejects("clause_invalid", &source(&arg), &["E2202", domain]);
+        }
+    }
+}
