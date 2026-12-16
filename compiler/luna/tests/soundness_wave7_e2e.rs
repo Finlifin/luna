@@ -613,3 +613,40 @@ pub fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn drop_uses_physical_witness_for_aliased_allocator_parameters() {
+    let cache = TempCase::new("drop_shared_env");
+    let source = r#"
+use std.mem.{Allocator, ArenaAllocator};
+use std.collections.Vec;
+
+struct Batch where A :- Allocator, quote alloc: lift *A {
+    items: Vec<i32, .A = A, .allocator = alloc>,
+}
+
+fn consume(first: *Batch<A, a>, other: Batch<B, b>) -> usize
+where A :- Allocator, quote a: lift *A, B :- Allocator, quote b: lift *B
+{
+    let items = other.items;
+    first.items.len() + items.len()
+}
+
+pub fn main() -> i32 {
+    var arena = ArenaAllocator.new();
+    var values = Vec<i32, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    values.push(42i32)! { _ => return 1i32 };
+    let left = Batch<ArenaAllocator, arena.ref> {
+        items: Vec<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(),
+    }
+    let right = Batch<ArenaAllocator, arena.ref> { items: values }
+    if consume(left.ref, right) == 1usize { 42 } else { 2 }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("drop_shared_env", source, opt, &cache.cache_dir()),
+            42
+        );
+    }
+}

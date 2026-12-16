@@ -699,6 +699,16 @@ impl<'a> UnitLowerer<'a> {
 
         // 3. Build RuntimeEnvDeliveryPlan & physical env_params.
         self.build_env_delivery_plan();
+        // Local and parameter types were materialized before we knew which
+        // logical witnesses share an ABI slot. Drop glue uses these types
+        // directly, without lowering a local expression for each witness.
+        for i in 0..self.unit.locals.len() {
+            let env = self.unit.locals[i].ty.env;
+            self.unit.locals[i].ty.env = self.subst_runtime_env(env);
+        }
+        for param in &mut self.unit.params {
+            param.ty.env = self.unit.locals[param.local.index()].ty.env;
+        }
         let expected = self.shape.physical_env_param_count() as usize;
         if expected != self.unit.env_params.len() {
             return Err(self.emit_lower_error(self.body.header.body_span, format!(
@@ -1478,6 +1488,16 @@ impl<'a> UnitLowerer<'a> {
                 } else {
                     atom
                 }
+            }
+            RuntimeAtomKind::Local { owner, slot } => {
+                if let Some(ep) = self.body.env_params.iter().find(|ep| ep.local.0 == slot)
+                    && let Some(entry) = self.unit.env_delivery_plan.find_by_hole(ep.hole_id)
+                    && let EnvDeliverySource::EnvParam(idx) = entry.source
+                    && let Some(physical) = self.unit.env_params.get(idx as usize)
+                {
+                    return RuntimeAtom::local(owner, physical.local.0);
+                }
+                atom
             }
             RuntimeAtomKind::Rigid(decl) => {
                 if let Some(ep) = self.body.env_params.iter().find(|e| e.decl == decl) {
