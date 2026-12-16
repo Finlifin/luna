@@ -99,11 +99,13 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
     let args = scope.definitions[id].args;
     if scope.definitions[id].origin.* == Origin.fallible {
         byte(h, 16u8);
-        let count = 1u32.to_le_bytes();
+        let order = ordered_members(scope, files, packages, id, false);
+        let count = order.len().as(u32).to_le_bytes();
         h.update(count.as_slice());
-        let member = error_member(scope, files, packages, id);
-        h.update(member.as_slice());
-        type_term(h, scope, files, packages, args[1usize].*);
+        for i in 0usize..order.len() {
+            h.update(order[i].hash.as_slice());
+        }
+        type_term(h, scope, files, packages, args[0usize].*);
         return;
     }
     if scope.definitions[id].origin.* == Origin.pointer {
@@ -165,15 +167,70 @@ fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slic
     }
 }
 
-pub fn error_member(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> Digest {
+struct Member {
+    index: usize,
+    hash: Digest,
+}
+
+derive Clone, Copy for Member;
+
+-- Type terms sort member digests as bytes. The runtime tag ABI sorts
+-- four little-endian words, starting with the low word of the digest.
+fn before(a: *Digest, b: *Digest, words: bool) -> bool {
+    for i in 0usize..32usize {
+        let j = if words { i / 8usize * 8usize + (7usize - i % 8usize) } else { i }
+        return a[j].* < b[j].* while a[j].* != b[j].*;
+    }
+    false
+}
+
+fn ordered_members(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize, words: bool) -> Vec<Member> {
+    let args = scope.definitions[id].args;
+    let order = Vec<Member>.new();
+    for i in 1usize..args.len() {
+        let h = Sha256.new();
+        type_term(h.ref, scope, files, packages, args[i].*);
+        let member = Member { index: i, hash: h.finalize() }
+        var j = order.len();
+        order.push(member);
+        while j > 0usize and before(member.hash.ref, order[j - 1usize].hash, words) {
+            order[j].* = order[j - 1usize].*;
+            j -= 1usize;
+        }
+        order[j].* = member;
+    }
+    order
+}
+
+pub fn error_tags(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> Vec<u64> {
+    let order = ordered_members(scope, files, packages, id, true);
+    let tags = Vec<u64>.new();
+    tags.push(0u64);
+    for i in 0usize..order.len() {
+        tags.push(0u64);
+    }
+    for i in 0usize..order.len() {
+        tags[order[i].index.*].* = i.as(u64) + 1u64;
+    }
+    tags
+}
+
+pub fn error_row(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> Digest {
+    let order = ordered_members(scope, files, packages, id, true);
+    return order[0usize].hash.* while order.len() == 1usize;
     let h = Sha256.new();
-    type_term(h.ref, scope, files, packages, scope.definitions[id].args[0usize].*);
+    byte(h.ref, 12u8);
+    let count = order.len().as(u32).to_le_bytes();
+    h.update(count.as_slice());
+    for i in 0usize..order.len() {
+        type_term(h.ref, scope, files, packages, scope.definitions[id].args[order[i].index.*].*);
+    }
     h.finalize()
 }
 
-pub fn error_layout(width: u32, count: u64) -> Digest {
+pub fn error_layout(tag: u32, width: u32, count: u64) -> Digest {
     let length = std.fmt.format("{}", count);
-    node("struct", [tag_layout(8u32), node("array", [atom(length.as_str()), tag_layout(width)])])
+    node("struct", [tag_layout(tag), node("array", [atom(length.as_str()), tag_layout(width)])])
 }
 
 pub fn pointer_layout() -> Digest = unit("ptr");

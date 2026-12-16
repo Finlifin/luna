@@ -41,8 +41,8 @@ pub enum ValueType {
 derive Clone, Copy, Eq for ValueType;
 
 pub enum Op {
-    pack(usize, bool, usize, usize),
-    failed(usize),
+    pack(usize, usize, usize, usize),
+    has_tag(usize, usize, usize),
     payload(usize, ValueType, usize),
     unit,
     address(usize, usize, ?usize),
@@ -120,7 +120,7 @@ impl Body {
         let index = self.ops.len();
         let ty: ValueType = op match {
             .pack(id, _, _, _) => .fallible(id),
-            .failed(_) => .boolean,
+            .has_tag(_, _, _) => .boolean,
             .payload(_, ty, _) => ty,
             .unit => .unit,
             .address(_, id, _) => .pointer(id),
@@ -165,8 +165,8 @@ impl Display for Body {
             for i in block.first..end {
                 output.write_str(std.fmt.format(" (value {} ", i).as_str())!;
                 let text = self.ops[i].* match {
-                    .pack(id, err, v, slot) => std.fmt.format("(pack {} (error {}) {} (slot {}))", id, err, v, slot),
-                    .failed(v) => std.fmt.format("(failed {})", v),
+                    .pack(id, err, v, slot) => std.fmt.format("(pack {} (member {}) {} (slot {}))", id, err, v, slot),
+                    .has_tag(v, id, index) => std.fmt.format("(has-tag {} {} {})", v, id, index),
                     .payload(v, _, slot) => std.fmt.format("(payload {} (slot {}))", v, slot),
                     .unit => String.from_str("(unit)"),
                     .address(slot, _, _) => std.fmt.format("(address {})", slot),

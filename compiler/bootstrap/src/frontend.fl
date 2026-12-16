@@ -204,6 +204,7 @@ pub fn check(project: *Project) -> Program {
                     }
                     break while take(s, p.ref, ")");
                     expect(s, p.ref, ",");
+                    break while take(s, p.ref, ")");
                 }
             }
             let explicit = take(s, p.ref, "->");
@@ -745,6 +746,7 @@ impl Resolver {
                 args.push(arg);
                 break while take(s, self.p, ")");
                 expect(s, self.p, ",");
+                break while take(s, self.p, ")");
             }
         }
         if args.len() != decls[callee].count.* {
@@ -764,10 +766,10 @@ impl Resolver {
         self.scope.*.nominal(self.files.*, self.owner.*, path, start)
     }
 
-    fn pack(*self, id: usize, failed: bool, value: usize) -> usize {
+    fn pack(*self, id: usize, index: usize, value: usize) -> usize {
         let slot = self.body.slots.len();
         self.body.slots.push(.fallible(id));
-        self.body.emit(.pack(id, failed, value, slot))
+        self.body.emit(.pack(id, index, value, slot))
     }
 
     fn payload(*self, value: usize, ty: ValueType) -> usize {
@@ -782,9 +784,8 @@ impl Resolver {
             .fallible(index) => index,
             _ => s.reject(self.p.*, "expected error result"),
         }
-        let err = self.scope.*.definitions[id].args[0usize].*;
-        let ok = self.scope.*.definitions[id].args[1usize].*;
-        let failed = self.body.emit(.failed(value));
+        let ok = self.scope.*.definitions[id].args[0usize].*;
+        let succeeded = self.body.emit(.has_tag(value, id, 0usize));
         let origin = self.body.current();
         let failure = self.body.begin();
         var alt: ?usize = null;
@@ -807,16 +808,32 @@ impl Resolver {
                 .fallible(index) => index,
                 _ => s.reject(self.p.*, "cannot propagate error from this function"),
             }
-            if self.scope.*.definitions[dest].args[0usize].* != err {
-                s.reject(self.p.*, "error outside function error row");
+            let count = self.scope.*.definitions[id].args.len();
+            for i in 1usize..count {
+                let err = self.scope.*.definitions[id].args[i].*;
+                let index? = self.scope.*.error_index(dest, err) else { s.reject(self.p.*, "error outside function error row"); }
+                let test_block = self.body.current();
+                var tag: ?usize = null;
+                if i + 1usize < count {
+                    tag = self.body.emit(.has_tag(value, id, i));
+                    let block = self.body.begin();
+                }
+                let action = self.body.current();
+                let error_value = self.payload(value, err);
+                let propagated = self.pack(dest, index, error_value);
+                self.body.finish(action, .ret(propagated));
+                tag match {
+                    condition? => {
+                        let next_test = self.body.begin();
+                        self.body.finish(test_block, .branch(condition, action, next_test));
+                    },
+                    null => {},
+                }
             }
-            let error_value = self.payload(value, err);
-            let propagated = self.pack(dest, true, error_value);
-            self.body.finish(failure, .ret(propagated));
         }
         let fail_exit = self.body.current();
         let success = self.body.begin();
-        self.body.finish(origin, .branch(failed, failure, success));
+        self.body.finish(origin, .branch(succeeded, success, failure));
         let result = self.payload(value, ok);
         return result while alt.is_none();
         self.merge(s, fail_exit, alt, success, result)
@@ -834,12 +851,13 @@ impl Resolver {
                 .fallible(id) => id,
                 _ => s.reject(start, "unexpected error value"),
             }
-            let err = self.scope.*.definitions[dest].args[0usize].*;
-            let detail = self.expression(s, decls, 90usize, depth + 1usize, .expected = err);
-            if self.body.types[detail].* != err {
-                s.reject(start, "unexpected error type");
+            var hint: ?ValueType = null;
+            if self.scope.*.definitions[dest].args.len() == 2usize {
+                hint = self.scope.*.definitions[dest].args[1usize].*;
             }
-            self.pack(dest, true, detail)
+            let detail = self.expression(s, decls, 90usize, depth + 1usize, .expected = hint);
+            let index? = self.scope.*.error_index(dest, self.body.types[detail].*) else { s.reject(start, "unexpected error type"); }
+            self.pack(dest, index, detail)
         } else if token == "null" {
             let ty? = expected else { s.reject(start, "null requires an optional type"); }
             ty match {
@@ -941,6 +959,7 @@ impl Resolver {
         }
         while true {
             var look = self.p.*;
+            break while take(s, look.ref, "");
             let op = next(s, look.ref);
             if op == "." {
                 self.p.* = look;
@@ -1044,10 +1063,10 @@ impl Resolver {
         return value while self.body.types[value].* == target;
         target match {
             .fallible(id) => {
-                let inner = self.scope.*.definitions[id].args[1usize].*;
+                let inner = self.scope.*.definitions[id].args[0usize].*;
                 let converted = self.inject(inner, value);
                 return value while self.body.types[converted].* != inner;
-                self.pack(id, false, converted)
+                self.pack(id, 0usize, converted)
             },
             .optional(id) => {
                 let inner = self.scope.*.definitions[id].args[0usize].*;
@@ -1302,9 +1321,13 @@ fn resolve(
 
 fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
     ty match {
-        .fallible(
-            id,
-        ) => contains_pointer(scope, scope.definitions[id].args[0usize].*) or contains_pointer(scope, scope.definitions[id].args[1usize].*),
+        .fallible(id) => {
+            let args = scope.definitions[id].args;
+            for i in 0usize..args.len() {
+                return true while contains_pointer(scope, args[i].*);
+            }
+            false
+        },
         .pointer(_) => true,
         .optional(id) => contains_pointer(scope, scope.definitions[id].args[0usize].*),
         .nominal(id) => {

@@ -135,17 +135,24 @@ impl TypeUse {
         }
         var p = offset;
         if take(s, p.ref, "!") {
-            let row = take(s, p.ref, "[");
-            p = self.expression(s, p, depth + 1usize);
-            if row {
-                expect(s, p.ref, "]");
+            var arity = 1usize;
+            if take(s, p.ref, "[") {
+                while not take(s, p.ref, "]") {
+                    p = self.expression(s, p, depth + 1usize);
+                    arity += 1usize;
+                    break while take(s, p.ref, "]");
+                    expect(s, p.ref, ",");
+                }
+            } else {
+                p = self.expression(s, p, depth + 1usize);
+                arity += 1usize;
             }
             if take(s, p.ref, "void") {
                 self.nodes.push(TypeNode { pos: p, path: String.new(), arity: 0usize, prefix: .unit });
             } else {
                 p = self.expression(s, p, depth + 1usize);
             }
-            self.nodes.push(TypeNode { pos: offset, path: String.new(), arity: 2usize, prefix: .fallible });
+            self.nodes.push(TypeNode { pos: offset, path: String.new(), arity: arity, prefix: .fallible });
             return p;
         }
         let address = take(s, p.ref, "*");
@@ -211,29 +218,29 @@ impl TypeUse {
             let base = stack.len() - node.arity.*;
             let ty = node.bind(scope, files, owner, parent) match {
                 .fallible => {
-                    let err = stack[base].*;
-                    let ok = stack[base + 1usize].*;
-                    let index = err match {
-                        .nominal(id) => id,
-                        _ => files[owner].input().reject(node.pos.*, "expected error type"),
-                    }
-                    let decl = scope.declaration(index);
-                    let name = decl.name.as_str();
-                    if not name.ends_with("Err") or not pascal(name) {
-                        files[owner].input().reject(node.pos.*, "invalid error type name");
-                    }
-                    if not decl.record.* {
-                        for i in 0usize..decl.members.len() {
-                            if not pascal(decl.members[i].as_str()) {
-                                files[owner].input().reject(node.pos.*, "invalid error variant");
+                    let last = stack.len() - 1usize;
+                    for j in base..last {
+                        let err = stack[j].*;
+                        let index = err match {
+                            .nominal(id) => id,
+                            _ => files[owner].input().reject(node.pos.*, "expected error type"),
+                        }
+                        let decl = scope.declaration(index);
+                        let name = decl.name.as_str();
+                        if not name.ends_with("Err") or not pascal(name) {
+                            files[owner].input().reject(node.pos.*, "invalid error type name");
+                        }
+                        if not decl.record.* {
+                            for i in 0usize..decl.members.len() {
+                                if not pascal(decl.members[i].as_str()) {
+                                    files[owner].input().reject(node.pos.*, "invalid error variant");
+                                }
                             }
                         }
                     }
-                    ok match {
-                        .fallible(_) => files[owner].input().reject(node.pos.*, "multiple error types not supported"),
-                        _ => {},
-                    }
-                    ValueType.fallible(scope.fallible(err, ok))
+                    let all = stack.as_slice();
+                    let members? = all.slice(base, last) else { std.process.abort(); }
+                    scope.fallible(members, stack[last].*)
                 },
                 .optional => ValueType.optional(scope.wrapper(Origin.optional, stack[base].*)),
                 .pointer => ValueType.pointer(scope.wrapper(Origin.pointer, stack[base].*)),
@@ -435,17 +442,55 @@ impl Namespace {
         id
     }
 
-    fn fallible(*self, err: ValueType, ok: ValueType) -> usize {
+    -- Position zero is the success payload. Semantic row identity is a
+    -- set of types. Native tag numbers are assigned from canonical hashes.
+    fn fallible(*self, members: Slice<ValueType>, ok: ValueType) -> ValueType {
+        return ok while members.is_empty();
+        let args = Vec<ValueType>.new();
+        ok match {
+            .fallible(id) => {
+                for i in 0usize..self.definitions[id].args.len() {
+                    args.push(self.definitions[id].args[i].*);
+                }
+            },
+            _ => args.push(ok),
+        }
+        for i in 0usize..members.len() {
+            let member = members[i].*;
+            var duplicate = false;
+            for j in 1usize..args.len() {
+                if args[j].* == member {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if not duplicate {
+                args.push(member);
+            }
+        }
         for i in 0usize..self.definitions.len() {
             let d = self.definitions[i];
-            return i while d.origin.* == Origin.fallible and d.args[0usize].* == err and d.args[1usize].* == ok;
+            continue while d.origin.* != Origin.fallible or d.args.len() != args.len() or d.args[0usize].* != args[0usize].*;
+            var same = true;
+            for j in 1usize..args.len() {
+                if self.error_index(i, args[j].*).is_none() {
+                    same = false;
+                    break;
+                }
+            }
+            return .fallible(i) while same;
         }
-        let args = Vec<ValueType>.new();
-        args.push(err);
-        args.push(ok);
         let id = self.definitions.len();
         self.definitions.push(Definition { origin: .fallible, args: args, fields: Vec<ValueType>.new() });
-        id
+        .fallible(id)
+    }
+
+    fn error_index(*self, id: usize, member: ValueType) -> ?usize {
+        let args = self.definitions[id].args;
+        for i in 1usize..args.len() {
+            return i while args[i].* == member;
+        }
+        null
     }
 
     fn wrapper(*self, kind: Origin, inner: ValueType) -> usize {

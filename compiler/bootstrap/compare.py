@@ -38,6 +38,22 @@ def nested(expr):
 
 
 CASES = {
+    "multiple_errors": (
+        "enum ReadErr { Empty, Invalid } enum WriteErr { Full, Lost } enum IoErr { Failed, Blocked } "
+        "fn read(c: bool,) -> ![ReadErr, WriteErr] i32 { "
+        "return error ReadErr.Invalid while c; return error WriteErr.Full; } "
+        "fn verify(c: bool) -> ![IoErr, WriteErr, ReadErr] void { let _ = read(c,)!; } "
+        "fn main() -> i32 { verify(false)! { _ => return 42, } 0 }", 42),
+    "error_reorder": (
+        "enum AErr { Empty, Invalid } enum BErr { Full, Lost } "
+        "fn read() -> ![AErr, BErr] i32 = 42; "
+        "fn verify() -> ![BErr, AErr] i32 = read(); "
+        "fn main() -> i32 = verify()! { _ => 0, }", 42),
+    "empty_error_row": ("fn get() -> ![] i32 = 42; fn main() -> i32 = get();", 42),
+    "error_narrowing": (
+        "enum ReadErr { Empty, Invalid } enum WriteErr { Full, Lost } "
+        "fn get() -> ![ReadErr, WriteErr] i32 = 1; "
+        "fn read() -> !ReadErr i32 = get()!; fn main() -> i32 = 0;", None),
     "error_success": (
         "enum ReadErr { Empty, Invalid } "
         "fn get(c: bool) -> !ReadErr i32 { return error ReadErr.Empty while c; 41 } "

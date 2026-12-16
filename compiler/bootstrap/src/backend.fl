@@ -22,7 +22,8 @@ fn signed(pred: Predicate) -> IntPredicate {
 
 struct Layouts {
     unions: Vec<?fl3.Digest>,
-    tag: llvm_kit.Type,
+    tags: Vec<Vec<u64>>,
+    tag_types: Vec<?llvm_kit.Type>,
     types: Vec<?llvm_kit.Type>,
     word: llvm_kit.Type,
     flag: llvm_kit.Type,
@@ -64,15 +65,20 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
         let end = if id + 1usize == blocks.len() { body.ops.len() } else { body.blocks[id + 1usize].first.* }
         for i in block.first..end {
             let value = body.ops[i].* match {
-                .failed(base) => {
+                .has_tag(base, index, member) => {
                     let tag = builder.extract(values[base].*.unwrap(), 0u32)!;
-                    builder.compare(.ne, tag, f.zero(layout.tag.*)!)!
+                    let expected = f.constant_of(layout.tag_types[index].*.unwrap(), layout.tags[index][member].*)!;
+                    builder.compare(.eq, tag, expected)!
                 },
-                .pack(index, failed, value, storage) => {
+                .pack(index, member, value, storage) => {
                     let slot = slots[storage].*;
                     builder.store(slot, f.zero(layout.types[index].*.unwrap())!)!;
-                    if failed {
-                        builder.store(builder.field_address(slot, 0u32)!, f.constant_of(layout.tag.*, 1u64)!)!;
+                    if member != 0usize {
+                        builder
+                            .store(
+                                builder.field_address(slot, 0u32)!,
+                                f.constant_of(layout.tag_types[index].*.unwrap(), layout.tags[index][member].*)!,
+                            )!;
                     }
 
                     -- The aligned union field can hold either payload. Initialize
@@ -184,15 +190,24 @@ pub fn compile(
     let size = ctx.integer(width)!;
     let fields = [ctx.pointer(), size];
     let types = Vec<?llvm_kit.Type>.new();
+    let tags = Vec<Vec<u64>>.new();
+    let tag_types = Vec<?llvm_kit.Type>.new();
     let unions = Vec<?fl3.Digest>.new();
     for i in 0usize..program.scope.definitions.len() {
         types.push(null);
         unions.push(null);
+        tag_types.push(null);
+        if program.scope.definitions[i].origin.* == Origin.fallible {
+            tags.push(fl3.error_tags(program.scope, files, packages, i));
+        } else {
+            tags.push(Vec<u64>.new());
+        }
     }
     let machine = TargetMachine.host(api.ref)!;
     let layout = Layouts {
         unions: unions,
-        tag: ctx.integer(8u32)!,
+        tags: tags,
+        tag_types: tag_types,
         types: types,
         word: ctx.integer(32u32)!,
         flag: ctx.integer(1u32)!,
@@ -220,8 +235,18 @@ pub fn compile(
             let count = (bytes - 1u64) / alignment.as(u64) + 1u64;
             let bits = alignment * 8u32;
             let storage = ctx.array(ctx.integer(bits)!, count)!;
-            let pair = [layout.tag, storage];
-            layout.unions[id].* = fl3.error_layout(bits, count);
+            let total = instance.args.len();
+            let tag_width = if total <= 256usize {
+                8u32
+            } else if total <= 65536usize {
+                16u32
+            } else {
+                32u32
+            }
+            let tag_type = ctx.integer(tag_width)!;
+            layout.tag_types[id].* = tag_type;
+            let pair = [tag_type, storage];
+            layout.unions[id].* = fl3.error_layout(tag_width, bits, count);
             ctx.structure(pair.as_slice())!
         } else if instance.origin.* == Origin.pointer {
             ctx.pointer()
@@ -297,7 +322,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         }
         var errors: ?fl3.Digest = null;
         d.result match {
-            .fallible(id) => errors = fl3.error_member(program.scope, files, packages, id),
+            .fallible(id) => errors = fl3.error_row(program.scope, files, packages, id),
             _ => {},
         }
         let symbol =
