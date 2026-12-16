@@ -653,6 +653,99 @@ impl Resolver {
         s.reject(self.p.*, "incomplete match")
     }
 
+    fn variant_value(*self, s: Input, decls: Slice<Declaration>, id: usize, tag: usize, depth: usize) -> usize {
+        let count = self.scope.*.declaration(id).arities[tag].*;
+        let ty = self.scope.*.definitions[id].fields[tag].*;
+        let single = self.scope.*.declaration(id).members.len() == 1usize;
+        if count == 0usize and not single and not self.scope.*.tagged(id) {
+            return self.body.emit(.tag(id, tag));
+        }
+        let value = if count == 0usize {
+            self.body.emit(.unit)
+        } else {
+            expect(s, self.p, "(");
+            let parts = Vec<usize>.new();
+            for i in 0usize..count {
+                if i > 0usize {
+                    expect(s, self.p, ",");
+                }
+                let field = ty match {
+                    .product(index) => self.scope.*.definitions[index].fields[i].*,
+                    _ => ty,
+                }
+                let v = self.expression(s, decls, 1usize, depth + 1usize, .expected = field);
+                if self.body.types[v].* != field {
+                    s.reject(self.p.*, "variant argument type mismatch");
+                }
+                parts.push(v);
+            }
+            let comma = take(s, self.p, ",");
+            expect(s, self.p, ")");
+            ty match {
+                .product(index) => {
+                    let first = self.body.args.len();
+                    for j in 0usize..count {
+                        self.body.args.push(parts[j].*);
+                    }
+                    self.body.emit(.product(index, first, count))
+                },
+                _ => parts[0usize].*,
+            }
+        }
+        if single {
+            return self.body.emit(.retype(value, .nominal(id)));
+        }
+        let slot = self.body.slots.len();
+        self.body.slots.push(.nominal(id));
+        self.body.emit(.pack(id, tag, value, slot))
+    }
+
+    fn variant_arm(*self, s: Input, decls: Slice<Declaration>, subject: usize, id: usize, tag: usize, depth: usize, expected: ?ValueType) -> ?usize {
+        let mark = self.locals.len();
+        let count = self.scope.*.declaration(id).arities[tag].*;
+        if count > 0usize {
+            let ty = self.scope.*.definitions[id].fields[tag].*;
+            let payload = if self.scope.*.declaration(id).members.len() == 1usize {
+                self.body.emit(.retype(subject, ty))
+            } else {
+                self.payload(subject, ty)
+            }
+            expect(s, self.p, "(");
+            for i in 0usize..count {
+                if i > 0usize {
+                    expect(s, self.p, ",");
+                }
+                let pos = self.p.*;
+                let name = identifier(s, self.p);
+                continue while name == "_";
+                for j in mark..self.locals.len() {
+                    var at = self.locals[j].start.*;
+                    if identifier(s, at.ref) == name {
+                        s.reject(pos, "duplicate pattern binding");
+                    }
+                }
+                let field = ty match {
+                    .product(index) => {
+                        let item = self.scope.*.definitions[index].fields[i].*;
+                        self.body.emit(.field(payload, i, item))
+                    },
+                    _ => payload,
+                }
+                if affine(self.scope.*, self.body.types[field].*) {
+                    self.set_consumption(subject, true);
+                }
+                self.retain(field, self.locals.len());
+                let binding = bind_local(self.body, field, false);
+                self.locals.push(Local { start: pos, binding: binding });
+            }
+            let comma = take(s, self.p, ",");
+            expect(s, self.p, ")");
+        }
+        let result = self.match_arm(s, decls, depth, expected);
+        self.leave(mark);
+        result
+    }
+
     fn match_value(*self, s: Input, decls: Slice<Declaration>, subject: usize, depth: usize, expected: ?ValueType) -> usize {
         self.body.types[subject].* match {
             .optional(id) => return self.match_optional(s, decls, subject, id, depth, expected),
@@ -694,16 +787,22 @@ impl Resolver {
                 covered[tag].* = true;
                 remaining -= 1usize;
                 if remaining > 0usize {
-                    let value = self.body.emit(.tag(id, tag));
-                    let cond = self.body.emit(.compare(.eq, subject, value));
+                    let cond = if self.scope.*.tagged(id) {
+                        self.body.emit(.has_tag(subject, id, tag))
+                    } else {
+                        let value = self.body.emit(.tag(id, tag));
+                        self.body.emit(.compare(.eq, subject, value))
+                    }
                     let yes = self.body.begin();
-                    let left = self.match_arm(s, decls, depth, expected);
+                    let left = self.variant_arm(s, decls, subject, id, tag, depth, expected);
                     pending.push(Alternative { block: self.body.current(), value: left });
                     let no = self.body.begin();
                     self.body.finish(origin, .branch(cond, yes, no));
                     expect(s, self.p, ",");
                     continue;
                 }
+                result = self.variant_arm(s, decls, subject, id, tag, depth, expected);
+                continue;
             }
             result = self.match_arm(s, decls, depth, expected);
         }
@@ -872,7 +971,7 @@ impl Resolver {
             }
             let name = identifier(s, self.p);
             let tag = self.scope.*.declaration(id).variant(s, start, name);
-            self.body.emit(.tag(id, tag))
+            self.variant_value(s, decls, id, tag, depth)
         } else if token.starts_with("\"") {
             self.p.* = start;
             let literal = string_literal(s, self.p);
@@ -944,14 +1043,16 @@ impl Resolver {
                             } else if take(s, self.p, "{") {
                                 let id = self.nominal(s, path.as_str(), start);
                                 self.construct(s, decls, id, depth + 1usize)
-                            } else if not take(s, self.p, "(") {
-                                let (prefix, variant)? = path.as_str().rsplit_once(".") else { s.reject(start, "unknown value"); }
-                                let id = self.nominal(s, prefix, start);
-                                let tag = self.scope.*.declaration(id).variant(s, start, variant);
-                                self.body.emit(.tag(id, tag))
                             } else {
-                                let callee = self.scope.*.callable(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
-                                self.invoke(s, decls, callee, null, depth)
+                                let variant = self.scope.*.variant_path(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
+                                variant match {
+                                    (id, tag)? => self.variant_value(s, decls, id, tag, depth),
+                                    null => {
+                                        expect(s, self.p, "(");
+                                        let callee = self.scope.*.callable(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
+                                        self.invoke(s, decls, callee, null, depth)
+                                    },
+                                }
                             }
                         },
                     },
@@ -1328,6 +1429,13 @@ fn contains_pointer(scope: *Namespace, ty: ValueType) -> bool {
             }
             false
         },
+        .product(id) => {
+            let fields = scope.definitions[id].fields;
+            for i in 0usize..fields.len() {
+                return true while contains_pointer(scope, fields[i].*);
+            }
+            false
+        },
         .pointer(_) => true,
         .optional(id) => contains_pointer(scope, scope.definitions[id].args[0usize].*),
         .nominal(id) => {
@@ -1491,6 +1599,15 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies
             .field_address(base, _, _, _) => work.push(base),
             .field(base, _, _) => work.push(base),
             .deref(base, _) => work.push(base),
+            .retype(base, _) => work.push(base),
+            .product(_, first, count) => {
+                for i in first..first + count {
+                    let arg = body.args[i].*;
+                    if contains_pointer(scope, body.types[arg].*) {
+                        work.push(arg);
+                    }
+                }
+            },
             .pack(_, _, base, _) => work.push(base),
             .payload(base, _, _) => work.push(base),
             .present(_, base) => work.push(base),

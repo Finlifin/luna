@@ -97,6 +97,16 @@ pub fn representation(scope: *Namespace, files: Slice<Source>, packages: Slice<P
 
 fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
     let args = scope.definitions[id].args;
+    if scope.definitions[id].origin.* == Origin.product {
+        let fields = scope.definitions[id].fields;
+        byte(h, 12u8);
+        let count = fields.len().as(u32).to_le_bytes();
+        h.update(count.as_slice());
+        for i in 0usize..fields.len() {
+            type_term(h, scope, files, packages, fields[i].*);
+        }
+        return;
+    }
     if scope.definitions[id].origin.* == Origin.fallible {
         byte(h, 16u8);
         let order = ordered_members(scope, files, packages, id, false);
@@ -156,6 +166,7 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
 
 fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
     ty match {
+        .product(child) => nominal_term(h, scope, files, packages, child),
         .fallible(child) => nominal_term(h, scope, files, packages, child),
         .pointer(child) => nominal_term(h, scope, files, packages, child),
         .optional(child) => nominal_term(h, scope, files, packages, child),
@@ -228,7 +239,7 @@ pub fn error_row(scope: *Namespace, files: Slice<Source>, packages: Slice<Packag
     h.finalize()
 }
 
-pub fn error_layout(tag: u32, width: u32, count: u64) -> Digest {
+pub fn union_layout(tag: u32, width: u32, count: u64) -> Digest {
     let length = std.fmt.format("{}", count);
     node("struct", [tag_layout(tag), node("array", [atom(length.as_str()), tag_layout(width)])])
 }
@@ -248,23 +259,29 @@ fn text_layout() -> Digest {
 pub fn structure(fields: Slice<ValueType>, layouts: Slice<?Digest>) -> Digest {
     let h = header("struct", fields.len());
     for i in 0usize..fields.len() {
-        let field = fields[i].* match {
-            .fallible(id) => layouts[id].*.unwrap(),
-            .pointer(_) => unit("ptr"),
-            .optional(id) => layouts[id].*.unwrap(),
-            .nominal(id) => layouts[id].*.unwrap(),
-            .boolean => tag_layout(1u32),
-            .unit => std.process.abort(),
-            .signed32 => tag_layout(32u32),
-            .text => text_layout(),
-        }
+        let field = physical(fields[i].*, layouts);
         h.update(field.as_slice());
     }
     h.finalize()
 }
 
+pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
+    ty match {
+        .product(id) => layouts[id].*.unwrap(),
+        .fallible(id) => layouts[id].*.unwrap(),
+        .pointer(_) => unit("ptr"),
+        .optional(id) => layouts[id].*.unwrap(),
+        .nominal(id) => layouts[id].*.unwrap(),
+        .boolean => tag_layout(1u32),
+        .unit => unit("struct"),
+        .signed32 => tag_layout(32u32),
+        .text => text_layout(),
+    }
+}
+
 fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
     let repr = ty match {
+        .product(id) => nominal[id].*.unwrap(),
         .fallible(id) => nominal[id].*.unwrap(),
         .pointer(id) => nominal[id].*.unwrap(),
         .optional(id) => nominal[id].*.unwrap(),

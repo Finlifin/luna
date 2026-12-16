@@ -28,6 +28,7 @@ impl Predicate {
 }
 
 pub enum ValueType {
+    product(usize),
     fallible(usize),
     unit,
     pointer(usize),
@@ -41,6 +42,8 @@ pub enum ValueType {
 derive Clone, Copy, Eq for ValueType;
 
 pub enum Op {
+    retype(usize, ValueType),
+    product(usize, usize, usize),
     pack(usize, usize, usize, usize),
     has_tag(usize, usize, usize),
     payload(usize, ValueType, usize),
@@ -94,6 +97,15 @@ pub struct Body {
 }
 
 impl Body {
+    fn operands(*self, name: str, id: usize, first: usize, count: usize) -> String {
+        let out = std.fmt.format("({} {}", name, id);
+        for j in 0usize..count {
+            out.push_str(std.fmt.format(" {}", self.args[first + j].*).as_str());
+        }
+        out.push_str(")");
+        out
+    }
+
     pub fn new() -> Self =
         Body {
             strings: Vec<String>.new(),
@@ -119,7 +131,9 @@ impl Body {
     fn emit(*self, op: Op) -> usize {
         let index = self.ops.len();
         let ty: ValueType = op match {
-            .pack(id, _, _, _) => .fallible(id),
+            .retype(_, ty) => ty,
+            .product(id, _, _) => .product(id),
+            .pack(_, _, _, slot) => self.slots[slot].*,
             .has_tag(_, _, _) => .boolean,
             .payload(_, ty, _) => ty,
             .unit => .unit,
@@ -165,6 +179,8 @@ impl Display for Body {
             for i in block.first..end {
                 output.write_str(std.fmt.format(" (value {} ", i).as_str())!;
                 let text = self.ops[i].* match {
+                    .retype(value, _) => std.fmt.format("(retype {})", value),
+                    .product(id, first, count) => self.operands("product", id, first, count),
                     .pack(id, err, v, slot) => std.fmt.format("(pack {} (member {}) {} (slot {}))", id, err, v, slot),
                     .has_tag(v, id, index) => std.fmt.format("(has-tag {} {} {})", v, id, index),
                     .payload(v, _, slot) => std.fmt.format("(payload {} (slot {}))", v, slot),
@@ -194,22 +210,8 @@ impl Display for Body {
                     .absent(id) => std.fmt.format("(null {})", id),
                     .present(id, value) => std.fmt.format("(some {} {})", id, value),
                     .field(base, index, _) => std.fmt.format("(field {} {})", base, index),
-                    .aggregate(id, first, count) => {
-                        let out = std.fmt.format("(aggregate {}", id);
-                        for j in 0usize..count {
-                            out.push_str(std.fmt.format(" {}", self.args[first + j].*).as_str());
-                        }
-                        out.push_str(")");
-                        out
-                    },
-                    .call(target, first, count, _) => {
-                        let call = std.fmt.format("(call {}", target);
-                        for j in 0usize..count {
-                            call.push_str(std.fmt.format(" {}", self.args[first + j].*).as_str());
-                        }
-                        call.push_str(")");
-                        call
-                    },
+                    .aggregate(id, first, count) => self.operands("aggregate", id, first, count),
+                    .call(target, first, count, _) => self.operands("call", target, first, count),
                 }
                 output.write_str(text.as_str())!;
                 output.write_str(")")!;

@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build containing db39cbbb and aca5b0c1
-for Unicode escape and type argument validation.
+Use a Rust Luna build containing db39cbbb, aca5b0c1 and e07b293b
+for Unicode escape, type argument and enum payload validation.
 
 This frontend currently handles i32, bool and str signatures, forward calls,
 UTF-8 string literals, decimal literals, parentheses, addition, subtraction, multiplication,
@@ -57,11 +57,14 @@ All modules are checked, then native emission follows calls from main.
 Wildcard imports deduplicate declaration identities and defer ambiguity to
 use sites. Leading dots select parent scopes. Inline modules remain open.
 
-Unit variants of ordinary enums use nominal declaration identities and
-8, 16 or 32 bit tags. Match expressions support unit patterns and a final
-wildcard. Checking follows moves through branches, loops and reassignment.
-Inspecting a tag leaves its place available. Payloads, custom encodings,
-derived Copy, general patterns and full resource analysis remain open.
+Ordinary enums support unit variants and positional payloads, including
+generic fields. Single variants use the payload representation directly.
+Multi-variant values use 8, 16 or 32 bit tags and aligned payload storage.
+Match arms support positional bindings, ignored fields and a final wildcard.
+Inspecting a tag leaves its place available. Binding an affine payload
+consumes the subject. Checking follows moves through branches, loops and
+reassignment. Named payloads, custom encodings, derived Copy, general
+patterns and full resource analysis remain open.
 
 Ordinary structures support named initializers evaluated in declaration
 order, nested by-value layouts, field projections and partial moves.

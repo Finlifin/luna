@@ -20,11 +20,18 @@ fn signed(pred: Predicate) -> IntPredicate {
     }
 }
 
+enum Representation {
+    direct(llvm_kit.Type),
+    transparent(ValueType),
+}
+
+derive Clone, Copy for Representation;
+
 struct Layouts {
     unions: Vec<?fl3.Digest>,
     tags: Vec<Vec<u64>>,
     tag_types: Vec<?llvm_kit.Type>,
-    types: Vec<?llvm_kit.Type>,
+    types: Vec<?Representation>,
     word: llvm_kit.Type,
     flag: llvm_kit.Type,
     size: llvm_kit.Type,
@@ -32,12 +39,20 @@ struct Layouts {
 }
 
 impl Layouts {
+    fn resolve(*self, id: usize) -> &self llvm_kit.Type {
+        self.types[id].*.unwrap() match {
+            .direct(ty) => ty,
+            .transparent(inner) => self.get(inner),
+        }
+    }
+
     fn get(*self, ty: ValueType) -> &self llvm_kit.Type {
         ty match {
-            .fallible(id) => self.types[id].*.unwrap(),
-            .pointer(id) => self.types[id].*.unwrap(),
-            .optional(id) => self.types[id].*.unwrap(),
-            .nominal(id) => self.types[id].*.unwrap(),
+            .product(id) => self.resolve(id),
+            .fallible(id) => self.resolve(id),
+            .pointer(id) => self.resolve(id),
+            .optional(id) => self.resolve(id),
+            .nominal(id) => self.resolve(id),
             .boolean => self.flag.*,
             .unit => std.process.abort(),
             .signed32 => self.word.*,
@@ -65,6 +80,21 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
         let end = if id + 1usize == blocks.len() { body.ops.len() } else { body.blocks[id + 1usize].first.* }
         for i in block.first..end {
             let value = body.ops[i].* match {
+                .retype(
+                    base,
+                    ty,
+                ) =>
+                    values[base].* match {
+                        v? => v,
+                        null => f.zero(layout.get(ty))!,
+                    },
+                .product(id, first, count) => {
+                    let parts = Vec<Value>.new();
+                    for j in 0usize..count {
+                        parts.push(values[body.args[first + j].*].*.unwrap());
+                    }
+                    builder.aggregate(f, layout.resolve(id), parts.as_slice())!
+                },
                 .has_tag(base, index, member) => {
                     let tag = builder.extract(values[base].*.unwrap(), 0u32)!;
                     let expected = f.constant_of(layout.tag_types[index].*.unwrap(), layout.tags[index][member].*)!;
@@ -72,7 +102,7 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                 },
                 .pack(index, member, value, storage) => {
                     let slot = slots[storage].*;
-                    builder.store(slot, f.zero(layout.types[index].*.unwrap())!)!;
+                    builder.store(slot, f.zero(layout.resolve(index))!)!;
                     if member != 0usize {
                         builder
                             .store(
@@ -96,7 +126,7 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                     builder.store(slot, values[base].*.unwrap())!;
                     let data = builder.field_address(slot, 1u32)!;
 
-                    -- The branch on the error tag dominates this projection.
+                    -- The branch on the discriminant dominates this projection.
                     let source = unsafe { builder.indirect(data.address(), layout.get(ty)) }!;
                     builder.load(source)!
                 },
@@ -104,7 +134,7 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                     values.push(null);
                     continue;
                 },
-                .tag(id, tag) => f.constant_of(layout.types[id].*.unwrap(), tag.as(u64))!,
+                .tag(id, tag) => f.constant_of(layout.resolve(id), tag.as(u64))!,
                 .boolean(bit) => f.boolean(bit),
                 .load(slot, _, _) => builder.load(slots[slot].*)!,
                 .store(slot, value) => {
@@ -134,17 +164,17 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                     let slot = unsafe { builder.indirect(values[base].*.unwrap(), layout.get(ty)) }!;
                     builder.load(slot)!
                 },
-                .absent(id) => f.zero(layout.types[id].*.unwrap())!,
+                .absent(id) => f.zero(layout.resolve(id))!,
                 .present(id, value) => {
                     let parts = [f.boolean(true), values[value].*.unwrap()];
-                    builder.aggregate(f, layout.types[id].*.unwrap(), parts.as_slice())!
+                    builder.aggregate(f, layout.resolve(id), parts.as_slice())!
                 },
                 .aggregate(id, first, count) => {
                     let members = Vec<Value>.new();
                     for j in 0usize..count {
                         members.push(values[body.args[first + j].*].*.unwrap());
                     }
-                    builder.aggregate(f, layout.types[id].*.unwrap(), members.as_slice())!
+                    builder.aggregate(f, layout.resolve(id), members.as_slice())!
                 },
                 .call(target, first, count, result) => {
                     let args = Vec<Value>.new();
@@ -189,7 +219,7 @@ pub fn compile(
     let width = inline if build.target.is_64_bit() { 64u32 } else { 32u32 }
     let size = ctx.integer(width)!;
     let fields = [ctx.pointer(), size];
-    let types = Vec<?llvm_kit.Type>.new();
+    let types = Vec<?Representation>.new();
     let tags = Vec<Vec<u64>>.new();
     let tag_types = Vec<?llvm_kit.Type>.new();
     let unions = Vec<?fl3.Digest>.new();
@@ -200,7 +230,13 @@ pub fn compile(
         if program.scope.definitions[i].origin.* == Origin.fallible {
             tags.push(fl3.error_tags(program.scope, files, packages, i));
         } else {
-            tags.push(Vec<u64>.new());
+            let indices = Vec<u64>.new();
+            if program.scope.tagged(i) {
+                for j in 0usize..program.scope.definitions[i].fields.len() {
+                    indices.push(j.as(u64));
+                }
+            }
+            tags.push(indices);
         }
     }
     let machine = TargetMachine.host(api.ref)!;
@@ -217,11 +253,12 @@ pub fn compile(
     for id in 0usize..program.scope.definitions.len() {
         let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
-        let ty = if instance.origin.* == Origin.fallible {
+        let ty = if program.scope.tagged(id) {
+            let members = if instance.origin.* == Origin.fallible { instance.args } else { instance.fields }
             var bytes = 0u64;
             var alignment = 1u32;
-            for j in 0usize..instance.args.len() {
-                let member = instance.args[j].*;
+            for j in 0usize..members.len() {
+                let member = members[j].*;
                 continue while member == ValueType.unit;
                 let abi = machine.layout(layout.get(member))!;
                 if abi.size > bytes {
@@ -235,7 +272,7 @@ pub fn compile(
             let count = (bytes - 1u64) / alignment.as(u64) + 1u64;
             let bits = alignment * 8u32;
             let storage = ctx.array(ctx.integer(bits)!, count)!;
-            let total = instance.args.len();
+            let total = members.len();
             let tag_width = if total <= 256usize {
                 8u32
             } else if total <= 65536usize {
@@ -246,7 +283,7 @@ pub fn compile(
             let tag_type = ctx.integer(tag_width)!;
             layout.tag_types[id].* = tag_type;
             let pair = [tag_type, storage];
-            layout.unions[id].* = fl3.error_layout(tag_width, bits, count);
+            layout.unions[id].* = fl3.union_layout(tag_width, bits, count);
             ctx.structure(pair.as_slice())!
         } else if instance.origin.* == Origin.pointer {
             ctx.pointer()
@@ -256,10 +293,19 @@ pub fn compile(
                 members.push(layout.get(instance.fields[j].*));
             }
             ctx.structure(members.as_slice())!
+        } else if instance.fields.len() == 1usize {
+            let ty = instance.fields[0usize].*;
+            if ty == ValueType.unit {
+                let empty = Vec<llvm_kit.Type>.new();
+                ctx.structure(empty.as_slice())!
+            } else {
+                layout.types[id].* = Representation.transparent(ty);
+                continue;
+            }
         } else {
             ctx.integer(width.unwrap())!
         }
-        layout.types[id].* = ty;
+        layout.types[id].* = Representation.direct(ty);
     }
     let module = ctx.module("luna")!;
     emit(files, program, packages, module.ref, layout.ref)!;
@@ -279,12 +325,14 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
     for id in 0usize..program.scope.definitions.len() {
         let width = program.scope.tag_width(id);
         let instance = program.scope.definitions[id];
-        let shape = if instance.origin.* == Origin.fallible {
+        let shape = if program.scope.tagged(id) {
             layout.unions[id].*.unwrap()
         } else if instance.origin.* == Origin.pointer {
             fl3.pointer_layout()
         } else if width.is_none() {
             fl3.structure(instance.fields.as_slice(), physical.as_slice())
+        } else if instance.fields.len() == 1usize {
+            fl3.physical(instance.fields[0usize].*, physical.as_slice())
         } else {
             fl3.tag_layout(width.unwrap())
         }

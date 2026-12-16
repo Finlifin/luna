@@ -38,6 +38,37 @@ def nested(expr):
 
 
 CASES = {
+    "payload_match": (
+        "enum Action { idle, inc(i32), add(i32, i32) } "
+        "fn apply(a: Action) -> i32 { a match { .idle => 0, .inc(x) => x + 1, .add(x, y) => x + y } } "
+        "fn main() -> i32 { apply(.idle) + apply(.inc(1)) + apply(Action.add(19, 21)) }", 42),
+    "payload_generic": (
+        "enum Item where T { empty, some(T) } struct Pair { a: i32, b: i32 } "
+        "fn get(x: Item<Pair>) -> i32 { x match { .some(p) => p.a + p.b, .empty => 0 } } "
+        "fn main() -> i32 = get(.some(Pair { a: 19, b: 23 }));", 42),
+    "payload_single": (
+        "enum One { only(i32) } enum Unit { just } "
+        "fn get(x: One, y: Unit) -> i32 { x match { .only(a) => a } } "
+        "fn main() -> i32 = get(.only(42), .just);", 42),
+    "payload_order": (
+        "enum X { nil, both(bool, i32) } "
+        "fn get(x: X) -> i32 { x match { .both(ok, n) => if ok { n } else { 0 }, _ => 1 } } "
+        "fn main() -> i32 = get(.both(true, 42));", 42),
+    "payload_wrong_type": (
+        "enum X { nil, some(i32) } fn f(x: X) -> i32 = 0; "
+        "fn main() -> i32 = f(.some(false));", None),
+    "payload_wrong_qualified": (
+        "enum X { nil, some(i32) } fn f(x: X) -> i32 = 0; "
+        "fn main() -> i32 = f(X.some(false));", None),
+    "payload_missing": (
+        "enum X { nil, some(i32) } fn f(x: X) -> i32 = 0; "
+        "fn main() -> i32 = f(.some);", None),
+    "payload_extra": (
+        "enum X { nil, some(i32) } fn f(x: X) -> i32 = 0; "
+        "fn main() -> i32 = f(X.some(1, 2));", None),
+    "payload_wrong_count": (
+        "enum X { nil, both(i32, i32) } fn f(x: X) -> i32 { x match { .both(n) => n, .nil => 0 } } "
+        "fn main() -> i32 = f(.nil);", None),
     "multiple_errors": (
         "enum ReadErr { Empty, Invalid } enum WriteErr { Full, Lost } enum IoErr { Failed, Blocked } "
         "fn read(c: bool,) -> ![ReadErr, WriteErr] i32 { "

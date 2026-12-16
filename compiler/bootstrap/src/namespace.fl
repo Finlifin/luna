@@ -260,6 +260,7 @@ impl TypeUse {
 }
 
 pub struct Template {
+    arities: Vec<usize>,
     record: bool,
     pos: usize,
     params: Vec<String>,
@@ -275,6 +276,7 @@ fn pascal(name: str) -> bool {
 }
 
 pub enum Origin {
+    product,
     fallible,
     pointer,
     declared(usize),
@@ -365,6 +367,7 @@ impl Namespace {
         expect(s, p, "{");
         let members = Vec<String>.new();
         let types = Vec<TypeUse>.new();
+        let arities = Vec<usize>.new();
         while not take(s, p, "}") {
             let variant = identifier(s, p);
             for i in 0usize..members.len() {
@@ -373,10 +376,19 @@ impl Namespace {
                 }
             }
             members.push(String.from_str(variant));
+            let first = types.len();
             if record {
                 expect(s, p, ":");
                 types.push(TypeUse.parse(s, p));
+            } else if take(s, p, "(") {
+                while true {
+                    types.push(TypeUse.parse(s, p));
+                    break while take(s, p, ")");
+                    expect(s, p, ",");
+                    break while take(s, p, ")");
+                }
             }
+            arities.push(types.len() - first);
             break while take(s, p, "}");
             expect(s, p, ",");
         }
@@ -386,7 +398,16 @@ impl Namespace {
         self
             .templates
             .push(
-                Template { pos: start, record: record, pending: types, params: params, owner: owner, name: String.from_str(name), members: members },
+                Template {
+                    arities: arities,
+                    pos: start,
+                    record: record,
+                    pending: types,
+                    params: params,
+                    owner: owner,
+                    name: String.from_str(name),
+                    members: members,
+                },
             );
         cursor
     }
@@ -429,9 +450,28 @@ impl Namespace {
             return i while same;
         }
         let fields = Vec<ValueType>.new();
-        for j in 0usize..self.templates[head].pending.len() {
-            let field = self.templates[head].pending[j].evaluate(self, files, owner, head, args, depth + 1usize, null);
-            fields.push(field);
+        var first = 0usize;
+        for i in 0usize..self.templates[head].arities.len() {
+            let arity = self.templates[head].arities[i].*;
+            let parts = Vec<ValueType>.new();
+            for j in first..first + arity {
+                let field = self.templates[head].pending[j].evaluate(self, files, owner, head, args, depth + 1usize, null);
+                if field == ValueType.unit {
+                    files[owner].input().reject(pos, "void field is not supported");
+                }
+                parts.push(field);
+            }
+            first += arity;
+            if arity == 0usize {
+                fields.push(.unit);
+            } else if arity == 1usize {
+                fields.push(parts[0usize].*);
+            } else {
+                -- A variant with several fields carries one product value.
+                let index = self.definitions.len();
+                self.definitions.push(Definition { origin: .product, args: Vec<ValueType>.new(), fields: parts });
+                fields.push(.product(index));
+            }
         }
         let values = Vec<ValueType>.new();
         for i in 0usize..args.len() {
@@ -508,6 +548,15 @@ impl Namespace {
         let id = self.definitions.len();
         self.definitions.push(Definition { origin: kind, args: args, fields: fields });
         id
+    }
+
+    fn tagged(*self, id: usize) -> bool {
+        let def = self.definitions[id];
+        def.origin.* match {
+            .fallible => true,
+            .declared(head) => not self.templates[head].record.* and def.fields.len() > 1usize and not self.templates[head].pending.is_empty(),
+            _ => false,
+        }
     }
 
     fn tag_width(*self, id: usize) -> ?u32 {
@@ -751,6 +800,26 @@ impl Namespace {
             return m.target.*;
         }
         files[owner].input().reject(pos, "unknown method")
+    }
+
+    fn variant_path(*self, files: Slice<Source>, owner: usize, path: str, pos: usize, subject: ?usize) -> ?Tuple<usize, usize> {
+        let (prefix, name)? = path.rsplit_once(".") else { return null; }
+        let id = if prefix == "Self" {
+            let id? = subject else { return null; }
+            id
+        } else {
+            let index? = self.lookup(files, owner, prefix, pos) else { return null; }
+            self.entries[index].target.* match {
+                .nominal(_) => self.nominal(files, owner, prefix, pos),
+                _ => return null,
+            }
+        }
+        let decl = self.declaration(id);
+        return null while decl.record.*;
+        for i in 0usize..decl.members.len() {
+            return (id, i) while decl.members[i].as_str() == name;
+        }
+        null
     }
 
     fn callable(*self, files: Slice<Source>, owner: usize, path: str, pos: usize, subject: ?usize) -> usize {
