@@ -142,7 +142,7 @@ fn direct_calls() -> !LlvmErr void {
     let other = ctx.module("other")!;
     let word = ctx.integer(32u32)!;
     let f = m.function("caller", word, 1u32)!;
-    let g = m.function("callee", word, 1u32)!;
+    let g = m.function("callee", word, 1u32, .convention = .fast)!;
     let wide = m.function("wide", ctx.integer(64u32)!, 1u32)!;
     let foreign = other.function("callee", word, 1u32)!;
     let zero = m.function("zero", word, 0u32)!;
@@ -163,7 +163,7 @@ fn direct_calls() -> !LlvmErr void {
     expect(b.call(g, args.as_slice()) matches error LlvmErr.Terminated);
     m.verify()!;
     let message = m.ir();
-    expect(message.as_str()!.contains("call i32 @callee"));
+    expect(message.as_str()!.contains("call fastcc i32 @callee"));
 }
 
 test checked_direct_calls {

@@ -82,6 +82,22 @@ impl Drop for Module {
     }
 }
 
+pub enum CallingConvention {
+    c,
+    fast,
+}
+
+derive Clone, Copy for CallingConvention;
+
+impl CallingConvention {
+    fn code(self) -> u32 {
+        self match {
+            .c => 0u32,
+            .fast => 8u32,
+        }
+    }
+}
+
 impl Module {
     pub fn verify(*self) -> !LlvmErr void {
         var message: ?MessagePtr = null;
@@ -98,7 +114,7 @@ impl Module {
     }
 
     -- The integer signature uses the same type for each parameter and result.
-    pub fn function(*self, name: str, ty: LlvmType, arity: u32) -> &(self, ty) !LlvmErr Function {
+    pub fn function(*self, name: str, ty: LlvmType, arity: u32, .convention: CallingConvention = .c) -> &(self, ty) !LlvmErr Function {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.context.*.raw.*;
         return error LlvmErr.InvalidName while name.is_empty();
         return error LlvmErr.Parameter while arity > 32u32;
@@ -121,13 +137,16 @@ impl Module {
             _ => return error LlvmErr.InvalidName,
         }
         let handle? = raw else { return error LlvmErr.Duplicate; }
-        Function { module: self, raw: handle, arity: arity, ty: ty.raw }
+        -- Set the convention before publishing a callable handle.
+        unsafe { self.context.*.api.*.LLVMSetFunctionCallConv.get()(handle, convention.code()) }
+        Function { module: self, raw: handle, arity: arity, ty: ty.raw, convention: convention }
     }
 }
 
 pub struct Function {
     module: *Module,
     raw: Handle,
+    convention: CallingConvention,
     arity: u32,
     ty: Handle,
 }
@@ -250,7 +269,9 @@ impl Builder {
         }
         let raw = unsafe {
             let sig = api.LLVMGlobalGetValueType.get()(callee.raw);
-            api.LLVMBuildCall2.get()(self.raw.*, sig, callee.raw, params.as_mut_ptr(), callee.arity, "\0".ptr())
+            let call = api.LLVMBuildCall2.get()(self.raw.*, sig, callee.raw, params.as_mut_ptr(), callee.arity, "\0".ptr());
+            api.LLVMSetInstructionCallConv.get()(call, callee.convention.code());
+            call
         }
         Value { module: callee.module, function: caller.function, raw: raw }
     }
