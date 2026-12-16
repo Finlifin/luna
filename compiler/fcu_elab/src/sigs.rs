@@ -3070,6 +3070,7 @@ pub fn eval_type_expr(
                 }
                 if matches!(expr.kind, OwnedExprKind::Application(..)) {
                     let (clauses, ordinary) = raw_args.split_at(clause_count);
+                    check_symbolic_call_domains(exec, pt, scope, decl, ordinary, file.file_id)?;
                     if let Some(value) = eval_applied_comptime_fn(
                         exec,
                         pt,
@@ -4638,6 +4639,90 @@ fn bind_type_inputs(
         }
     }
     Ok(full_args)
+}
+
+// A suspended type computation still has to accept its lexical inputs.
+// Check disjoint scalar domains now, leaving value-dependent range checks
+// and unresolved projections for instantiation.
+fn check_symbolic_call_domains(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    scope: &TypeEvalScope,
+    decl: DeclId,
+    args: &[RawTypeArg],
+    file: fcu::FileId,
+) -> ElabResult<()> {
+    let pool = &pt.fcu.pool;
+    if !pt.fcu.decls.meta(decl).is_some_and(|m| {
+        m.kind == DeclKind::Function && m.flags.contains(DeclFlags::IS_COMPTIME)
+    }) || !args.iter().any(|a| {
+        matches!(*a, RawTypeArg::Positional(t, _) if matches!(pool.view(t), TermData::Bound { .. } | TermData::Rigid { .. }))
+    }) {
+        return Ok(());
+    }
+    let sig = *pt.ensure_decl_sig(decl, exec)?;
+    if sig
+        .attrs
+        .intersects(DeclAttrBits::HAS_VARIADIC_PARAM | DeclAttrBits::HAS_OPTIONAL_OR_IMPLICIT_PARAM)
+    {
+        return Ok(());
+    }
+    let domains = pool.term_slice(sig.param_domains);
+    for (arg, expected) in args.iter().zip(domains) {
+        let RawTypeArg::Positional(term, span) = *arg else {
+            break;
+        };
+        if !matches!(
+            pool.view(term),
+            TermData::Bound { .. } | TermData::Rigid { .. }
+        ) {
+            continue;
+        }
+        let Some(&(_, _, _, actual, _)) = scope.params.iter().rev().find(|p| p.2 == term) else {
+            continue;
+        };
+        let (TermData::Primitive(want), TermData::Primitive(have)) =
+            (pool.view(expected), pool.view(actual))
+        else {
+            continue;
+        };
+        let scalar = |p: Primitive| {
+            matches!(
+                p,
+                Primitive::Bool | Primitive::Str | Primitive::Char | Primitive::Symbol
+            )
+        };
+        let numeric = |p: Primitive| {
+            p.fixed_integer_layout().is_some()
+                || matches!(
+                    p,
+                    Primitive::Isize
+                        | Primitive::Usize
+                        | Primitive::Integer
+                        | Primitive::Float
+                        | Primitive::F16
+                        | Primitive::Bf16
+                        | Primitive::F32
+                        | Primitive::F64
+                )
+        };
+        if want != have
+            && ((scalar(want) && (numeric(have) || scalar(have)))
+                || (numeric(want) && scalar(have)))
+        {
+            let exp = crate::type_display::format_term(pt.fcu, expected);
+            let got = crate::type_display::format_term(pt.fcu, actual);
+            return Err(ElabError::Failed(pt.fcu.diags.emit(
+                pt.active_unit,
+                file,
+                span,
+                Severity::Error,
+                Some(2202),
+                format!("type mismatch in comptime argument: expected `{exp}`, found `{got}`"),
+            )));
+        }
+    }
+    Ok(())
 }
 
 // Type expressions retain two argument lists. A free comptime body with

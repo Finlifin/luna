@@ -700,6 +700,17 @@ fn nominal_application_checks_direct_signature_and_constructor_slots() {
 }
 
 #[test]
+fn deferred_calls_reject_incompatible_symbolic_domains_before_use() {
+    for (formal, input) in [("bool", "i32"), ("u32", "bool"), ("str", "char")] {
+        let src = format!(
+            "pure comptime fn Select(flag: {formal}) -> Type {{ i32 }}\n\
+             fn keep(v: defer Select(x)) where x: {input} {{}}"
+        );
+        assert_check_rejects("symbolic_domain", &src, &["E2202"]);
+    }
+}
+
+#[test]
 fn named_variadic_packs_use_instantiated_parameter_types() {
     for (case, args) in [
         ("wrong_pack", ".args = true"),
