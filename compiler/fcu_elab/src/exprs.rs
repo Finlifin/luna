@@ -10262,6 +10262,40 @@ pub(crate) fn resolve_variant_owner_type(
     };
 
     let (head, variant) = match &file.pat(pat_id).kind {
+        OwnedPatternKind::Struct { head, .. } | OwnedPatternKind::AppStruct(head, _)
+            if !head.is_none() =>
+        {
+            if let Some(applied) = eval_pattern_head_type(exec, elab, file, *head) {
+                return Ok(Some(applied));
+            }
+            let decl = match &file.pat(*head).kind {
+                OwnedPatternKind::Binding { name, .. } => lookup(elab, name),
+                OwnedPatternKind::Const(e) => resolve_expr_to_decl(elab.pt, file, *e),
+                _ => None,
+            };
+            if let Some(d) = decl
+                && let Some(meta) = elab.pt.fcu.decls.meta(d)
+            {
+                if meta.kind == DeclKind::Struct {
+                    let mut candidates = scrut_errors.iter().copied().filter(|&ty|
+                        matches!(elab.pool().view(ty), TermData::Nominal {decl, ..} if decl == d));
+                    let first = candidates.next();
+                    return Ok(first.filter(|_| candidates.next().is_none()));
+                }
+                if meta.kind == DeclKind::TypeAlias {
+                    let scope = current_type_scope(elab);
+                    return crate::sigs::resolve_decl_as_type_in_scope(
+                        exec,
+                        elab.pt,
+                        d,
+                        &[],
+                        scope.self_ty,
+                    )
+                    .map(Some);
+                }
+            }
+            return resolve_variant_owner_type(exec, elab, file, *head, scrut_errors);
+        }
         OwnedPatternKind::ErrorErr(inner)
         | OwnedPatternKind::Binding {
             sub: Some(inner), ..

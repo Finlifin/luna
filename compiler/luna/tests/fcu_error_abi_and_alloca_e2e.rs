@@ -393,3 +393,45 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn struct_error_patterns_select_a_nominal_member_of_a_mixed_row() {
+    let dir = temp_case_dir("struct_error_patterns");
+    let src = dir.join("main.fl");
+    let source = r#"struct RejectErr {}
+struct OtherErr {}
+struct ForeignErr {}
+fn make(flag: bool) -> ![OtherErr, RejectErr] void {
+    if flag { return error RejectErr {}; }
+    error OtherErr {}
+}
+fn main() -> i32 {
+    make(true) match {
+        error RejectErr {} => 1i32,
+        _ => 0i32,
+    }
+}
+"#;
+    for (name, valid) in [
+        ("RejectErr", true),
+        ("OtherErr", true),
+        ("ForeignErr", false),
+    ] {
+        fs::write(
+            &src,
+            source.replace("error RejectErr {} =>", &format!("error {name} {{}} =>")),
+        )
+        .unwrap();
+        let report =
+            luna::fcu_driver::check_path_fcu(&src, &sysroot_dir(), shared_cache_dir(), 2).unwrap();
+        if valid {
+            assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+        } else {
+            assert!(
+                report.diagnostics.join("\n").contains("E2243"),
+                "{:?}",
+                report.diagnostics
+            );
+        }
+    }
+}
