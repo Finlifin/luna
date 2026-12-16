@@ -1,0 +1,76 @@
+use control_chain.SpringState;
+use std.prelude.*;
+
+struct Pressure {
+    spring: SpringState,
+    next: usize,
+}
+
+-- One group per repeated control. Only moving slots are linked. A held
+-- control can stay at its target without keeping a frame subscription alive.
+pub struct InteractionSprings {
+    slots: Vec<Pressure>,
+    head: usize,
+    hover: ?usize,
+    held: ?usize,
+    hover_value: f32,
+    stiffness: f32,
+    damping: f32,
+}
+
+impl InteractionSprings {
+    pub fn new(count: usize, .hover_value: f32 = 0.3f32, .stiffness: f32 = 300.0f32, .damping: f32 = 26.0f32) -> Self {
+        var slots = Vec<Pressure>.with_capacity(count);
+        for _ in 0usize..count {
+            slots.push(Pressure { spring: SpringState.at_rest(0.0f32), next: usize.MAX });
+        }
+        InteractionSprings {
+            slots: slots, head: count, hover: null, held: null,
+            hover_value: hover_value, stiffness: stiffness, damping: damping,
+        }
+    }
+
+    pub fn value(*self, index: usize) -> f32 = self.slots[index].spring.pos();
+    pub fn running(*self) -> bool = self.head.* < self.slots.len();
+
+    fn wake(*self, slot: ?usize) {
+        let i? = slot else { return; }
+        return while self.slots[i].next.* != usize.MAX;
+        self.slots[i].next.* = self.head.*;
+        self.head.* = i;
+    }
+
+    pub fn impulse(*self, index: usize, state: SpringState) {
+        self.slots[index].spring.* = state;
+        self.wake(index);
+    }
+
+    pub fn advance(*self, dt: f32, hover: ?usize, held: ?usize, .reduced: bool = false) -> bool {
+        let over = if reduced { null } else { hover }
+        let down = if reduced { null } else { held }
+        if self.hover.* != over {
+            self.wake(self.hover.*);
+            self.wake(over);
+            self.hover.* = over;
+        }
+        if self.held.* != down {
+            self.wake(self.held.*);
+            self.wake(down);
+            self.held.* = down;
+        }
+        var i = self.head.*;
+        self.head.* = self.slots.len();
+        while i < self.slots.len() {
+            let next = self.slots[i].next.*;
+            self.slots[i].next.* = usize.MAX;
+            let target = if down.contains(i) { 1.0f32 } else if over.contains(i) { self.hover_value.* } else { 0.0f32 }
+            if reduced {
+                self.slots[i].spring.* = SpringState.at_rest(0.0f32);
+            } else if self.slots[i].spring.advance(target, self.stiffness.*, self.damping.*, dt) {
+                self.wake(i);
+            }
+            i = next;
+        }
+        self.running()
+    }
+}

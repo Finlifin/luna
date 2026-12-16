@@ -1598,3 +1598,15 @@ test virtual_grid_coalesces_edits_and_rebinds_after_scroll {
     grid.scroll_to(10usize, 1usize, 200usize, 10usize);
     check(grid.next_dirty().unwrap().row == 10usize);
 }
+
+test interaction_springs_sleep_while_held_and_retarget {
+    var springs = motion.InteractionSprings.new(1024usize, .hover_value = 0.4f32);
+    for _ in 0usize..160usize { let _ = springs.advance(0.01f32, 990usize, 990usize); }
+    check(not springs.running() and springs.value(990usize) == 1.0f32);
+    check(springs.advance(0.01f32, 990usize, 3usize));
+    for _ in 0usize..160usize { let _ = springs.advance(0.01f32, 990usize, 3usize); }
+    check(springs.value(990usize) == 0.4f32 and springs.value(3usize) == 1.0f32);
+    springs.impulse(1usize, SpringState.new(1.0f32, 2.0f32));
+    check(not springs.advance(0.01f32, 3usize, null, .reduced = true));
+    check(springs.value(990usize) == 0.0f32 and springs.value(3usize) == 0.0f32 and springs.value(1usize) == 0.0f32);
+}

@@ -1,10 +1,17 @@
 use interaction.{Interaction, Target}
 use keys.KEY_COUNT;
-use silver_gui.SpringState;
+use silver_gui.{InteractionSprings, SpringState}
 use std.prelude.*;
 
+fn key_index(target: ?Target) -> ?usize {
+    target match {
+        .key(i)? => i,
+        _ => null,
+    }
+}
+
 struct Motion {
-    keys: Array<SpringState, KEY_COUNT>,
+    keys: InteractionSprings,
     intro: SpringState,
     roll: SpringState,
     reduced: bool,
@@ -13,7 +20,7 @@ struct Motion {
 impl Motion {
     fn new() -> Self {
         Motion {
-            keys: Array<SpringState, KEY_COUNT>.from_repeat(SpringState.at_rest(0.0f32)),
+            keys: InteractionSprings.new(KEY_COUNT, .hover_value = 0.32f32, .stiffness = 385.0f32, .damping = 25.0f32),
             intro: SpringState.at_rest(1.0f32),
             roll: SpringState.at_rest(0.0f32),
             reduced: false,
@@ -21,33 +28,20 @@ impl Motion {
     }
 
     fn tick(*self, dt: f32, input: Interaction) -> bool {
+        let keys = self.keys.advance(dt, key_index(input.hover), key_index(input.held), .reduced = self.reduced.*);
         if self.reduced.* {
             self.intro.* = SpringState.at_rest(0.0f32);
             self.roll.* = SpringState.at_rest(0.0f32);
-            self.keys.* = Array<SpringState, KEY_COUNT>.from_repeat(SpringState.at_rest(0.0f32));
             return false;
         }
         let opening = self.intro.advance(0.0f32, 124.0f32, 18.0f32, dt);
         let moving = self.roll.advance(0.0f32, 265.0f32, 23.0f32, dt);
-        var active = opening or moving;
-        for i in 0usize..KEY_COUNT {
-            let target = if input.pressed(Target.key(i)) {
-                1.0f32
-            } else if input.hovered(Target.key(i)) {
-                0.32f32
-            } else {
-                0.0f32
-            }
-            if self.keys[i].advance(target, 385.0f32, 25.0f32, dt) {
-                active = true;
-            }
-        }
-        active
+        opening or moving or keys
     }
 
     fn impulse(*self, target: Target) {
         self.roll.* = SpringState.new(1.0f32, -1.0f32);
         let .key(slot) = target else { return; }
-        self.keys[slot].* = SpringState.new(1.0f32, 2.0f32);
+        self.keys.impulse(slot, SpringState.new(1.0f32, 2.0f32));
     }
 }

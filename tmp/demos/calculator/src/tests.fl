@@ -70,14 +70,14 @@ test keypad_geometry_and_motion {
     for _ in 0usize..12usize {
         let _ = m.tick(0.016f32, input);
     }
-    if m.keys[23].*.pos() < 0.8f32 {
+    if m.keys.value(23usize) < 0.8f32 {
         builtin.control.runtime_abort();
     }
     input.held = null;
     for _ in 0usize..120usize {
         let _ = m.tick(0.016f32, input);
     }
-    if m.tick(0.016f32, input) or m.keys[23].*.pos() != 0.0f32 {
+    if m.tick(0.016f32, input) or m.keys.value(23usize) != 0.0f32 {
         builtin.control.runtime_abort();
     }
 }
@@ -197,7 +197,7 @@ test orbit_render {
     orbit.motion.reduced = true;
     orbit.motion.impulse(Target.key(32usize));
     assert(not orbit.motion.tick(0.016f32, Interaction.default()));
-    assert(orbit.motion.keys[32usize].*.pos() == 0.0f32);
+    assert(orbit.motion.keys.value(32usize) == 0.0f32);
     app.fit_surface(726u32, 1092u32)! {
         _ => builtin.control.runtime_abort(),
     }

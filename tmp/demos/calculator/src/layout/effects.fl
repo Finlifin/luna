@@ -10,7 +10,7 @@ const SATELLITE: u32 = RESULT + 1u32;
 
 impl Orbit {
     fn key_effect(*self, i: usize, style: Appearance) -> Visual {
-        let pressure = self.motion.keys[i].*.pos();
+        let pressure = self.motion.keys.value(i);
         let intro = self.motion.intro.*.pos();
         let tint = self.palette.*.text;
         let color = linear_rgb(style.background.unwrap_or(tint));
