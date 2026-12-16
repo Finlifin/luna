@@ -1,0 +1,49 @@
+use binary_kit.Cursor;
+use hash_kit.crc32c;
+use std.prelude.*;
+
+pub enum SnapshotErr {
+    Size,
+    Format,
+    Schema,
+    Checksum,
+    Timeline,
+}
+
+-- Little-endian ECS1, schema, tick, byte count, canonical state bytes, CRC32C.
+const MAGIC: u64 = 0x31534345u64;
+const HEADER: usize = 24usize;
+const TRAILER: usize = 4usize;
+
+pub fn save(out: Slice<u8>, schema: u32, tick: u64, state: Slice<u8>) -> !SnapshotErr usize {
+    let body? = HEADER.checked_add(state.len()) else { return error SnapshotErr.Size; }
+    let total? = body.checked_add(TRAILER) else { return error SnapshotErr.Size; }
+    return error SnapshotErr.Size while out.len() < total;
+
+    -- Move the payload first so state may already occupy the output buffer.
+    out.slice(HEADER, body).unwrap().copy_from_slice(state).unwrap();
+    var cursor = Cursor.new(out);
+    cursor.write_at(0usize, 4usize, MAGIC).unwrap();
+    cursor.write_at(4usize, 4usize, schema.as(u64)).unwrap();
+    cursor.write_at(8usize, 8usize, tick).unwrap();
+    cursor.write_at(16usize, 8usize, state.len().as(u64)).unwrap();
+    let checksum = crc32c(out.slice(0usize, body).unwrap());
+    cursor.write_at(body, TRAILER, checksum.as(u64)).unwrap();
+    total
+}
+
+-- Validate the entire frame before touching the destination.
+pub fn restore(frame: Slice<u8>, schema: u32, state: Slice<u8>) -> !SnapshotErr u64 {
+    return error SnapshotErr.Size while frame.len() < HEADER + TRAILER;
+    let body = frame.len() - TRAILER;
+    return error SnapshotErr.Size while body - HEADER != state.len();
+    var cursor = Cursor.new(frame);
+    return error SnapshotErr.Format while cursor.read(4usize).unwrap() != MAGIC;
+    return error SnapshotErr.Schema while cursor.read(4usize).unwrap() != schema.as(u64);
+    let tick = cursor.read(8usize).unwrap();
+    return error SnapshotErr.Size while cursor.read(8usize).unwrap() != state.len().as(u64);
+    let checksum = crc32c(frame.slice(0usize, body).unwrap());
+    return error SnapshotErr.Checksum while cursor.read_at(body, TRAILER).unwrap() != checksum.as(u64);
+    state.copy_from_slice(frame.slice(HEADER, body).unwrap()).unwrap();
+    tick
+}

@@ -1,0 +1,32 @@
+use archive.SnapshotErr;
+use std.prelude.*;
+
+pub struct Input where T {
+    pub tick: u64,
+    pub value: T,
+}
+
+derive Copy, Clone for Input<T> where T :- Copy;
+
+{- Replay (after, through] in tick order, including ticks without input.
+   Reject malformed timelines before the first step. Equal ticks retain
+   their source order. Keep the input log immutable throughout replay. -}
+pub fn replay(after: u64, through: u64, log: Slice<Input<T>>, step: %c fn(u64, Slice<Input<T>>)) -> !SnapshotErr void where T, c: Type.vars.Closure {
+    return error SnapshotErr.Timeline while through < after;
+    var previous = after;
+    for i in 0usize..log.len() {
+        let t = log[i].tick.*;
+        return error SnapshotErr.Timeline while t <= after or t < previous or t > through;
+        previous = t;
+    }
+    var tick = after;
+    var end = 0usize;
+    while tick < through {
+        tick += 1u64;
+        let start = end;
+        while end < log.len() and log[end].tick.* == tick {
+            end += 1usize;
+        }
+        step(tick, log.slice(start, end).unwrap());
+    }
+}

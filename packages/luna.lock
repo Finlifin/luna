@@ -374,6 +374,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecs_snapshot"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "ecs_snapshot"
+entry = "src/lib.fl"
+checksum = "sha256:ebfcd82dcdb0b525a036c94cb24590b735586d70d1200e661cb1d40ac06f1b18"
+dependencies = [
+  "binary_kit = binary_kit 0.1.0 (binary_kit)",
+  "hash_kit = hash_kit 0.1.0 (hash_kit)",
+  "std = std (sysroot)",
+]
+
+[[package]]
 name = "ecs_time"
 namespace = "lang.flurry.packages"
 version = "0.1.0"
