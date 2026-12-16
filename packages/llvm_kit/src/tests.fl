@@ -365,6 +365,11 @@ fn static_storage() -> !LlvmErr void {
     expect(foreign.global_constant(value) matches error LlvmErr.FunctionMismatch);
     expect(module.global_constant(f.parameter(0u32)!) matches error LlvmErr.Parameter);
     let global = module.global_constant(value)!;
+    let shared = module.global_constant(value, .symbol = "shared")!;
+    expect(module.global_constant(value, .symbol = "shared") matches error LlvmErr.Duplicate);
+    expect(module.global_constant(value, .symbol = "first") matches error LlvmErr.Duplicate);
+    expect(module.global_constant(value, .symbol = "bad\0name") matches error LlvmErr.InvalidName);
+    expect(module.function("shared", word, 0u32) matches error LlvmErr.Duplicate);
     expect(other.global_address(global) matches error LlvmErr.FunctionMismatch);
     for function in [f, g] {
         let b = function.entry().builder();
@@ -376,6 +381,7 @@ fn static_storage() -> !LlvmErr void {
     }
     module.verify()!;
     let ir = module.ir();
+    expect(ir.as_str()!.contains("@shared = weak_odr constant i32 42"));
     expect(ir.as_str()!.contains("@constant = private constant i32 42"));
     expect(ir.as_str()!.contains("load i32, ptr @constant"));
 }
