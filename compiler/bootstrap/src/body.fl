@@ -28,6 +28,7 @@ impl Predicate {
 }
 
 pub enum Scalar {
+    nominal(usize),
     text,
     signed32,
     boolean,
@@ -36,8 +37,9 @@ pub enum Scalar {
 derive Clone, Copy, Eq for Scalar;
 
 pub enum Op {
+    tag(usize, usize),
     literal(usize),
-    load(usize),
+    load(usize, usize, bool),
     store(usize, usize),
     boolean(bool),
     compare(Predicate, usize, usize),
@@ -102,10 +104,11 @@ impl Body {
     fn emit(*self, op: Op) -> usize {
         let index = self.ops.len();
         let ty: Scalar = op match {
+            .tag(id, _) => .nominal(id),
             .literal(_) => .text,
             .param(_, t) => t,
             .call(_, _, _, t) => t,
-            .load(slot) => self.slots[slot].*,
+            .load(slot, _, _) => self.slots[slot].*,
             .store(slot, _) => self.slots[slot].*,
             .compare(_, _, _) => .boolean,
             .boolean(_) => .boolean,
@@ -136,8 +139,9 @@ impl Display for Body {
             for i in block.first..end {
                 output.write_str(std.fmt.format(" (value {} ", i).as_str())!;
                 let text = self.ops[i].* match {
-                    .load(slot) => std.fmt.format("(load {})", slot),
+                    .load(slot, _, consume) => if consume { std.fmt.format("(move {})", slot) } else { std.fmt.format("(load {})", slot) },
                     .store(slot, value) => std.fmt.format("(store {} {})", slot, value),
+                    .tag(id, value) => std.fmt.format("(tag {} {})", id, value),
                     .literal(index) => {
                         let bytes = String.from_str("(utf8");
                         for byte in self.strings[index].as_str().bytes() {

@@ -2,7 +2,7 @@ use body.Scalar;
 use crypto_hash.Sha256;
 use std.prelude.*;
 
-typealias Digest = Array<u8, 32>;
+pub typealias Digest = Array<u8, 32>;
 
 fn byte(h: *Sha256, value: u8) {
     let buf: Array<u8, 1> = [value];
@@ -74,8 +74,46 @@ fn inline_term(tag: u8, data: u32) -> Digest {
     h.finalize()
 }
 
-fn direct(ty: Scalar) -> Digest {
+fn canonical_text(h: *Sha256, text: str) {
+    let size = text.len().as(u64).to_le_bytes();
+    h.update(size.as_slice());
+    h.update_str(text);
+}
+
+-- Mirror hash_term_canonical for a top-level nominal declaration with
+-- no generic arguments. The declaring module is independent of imports.
+pub fn enumeration(pkg: str, version: str, path: str, name: str, width: u32) -> Digest {
+    let h = Sha256.new();
+    byte(h.ref, 10u8); -- Nominal
+    byte(h.ref, 3u8); -- package-qualified declaration
+    canonical_text(h.ref, pkg);
+    canonical_text(h.ref, version);
+    var count = 0u32;
+    if not path.is_empty() {
+        for part in path.split(".") {
+            count += 1u32;
+        }
+    }
+    let n = count.to_le_bytes();
+    h.update(n.as_slice());
+    if count != 0u32 {
+        for part in path.split(".") {
+            canonical_text(h.ref, part);
+        }
+    }
+    byte(h.ref, 1u8);
+    byte(h.ref, 4u8); -- DeclKind.Enum
+    canonical_text(h.ref, name);
+    byte(h.ref, 0u8);
+    let args = 0u32.to_le_bytes();
+    h.update(args.as_slice());
+    let bits = std.fmt.format("{}", width);
+    node("repr", [h.finalize(), node("int", [atom(bits.as_str())])])
+}
+
+fn direct(ty: Scalar, nominal: Slice<Digest>) -> Digest {
     let repr = ty match {
+        .nominal(id) => nominal[id].*,
         .text => {
             let width = inline if build.target.is_64_bit() { "64" } else { "32" }
             node("repr", [inline_term(0u8, 4u32), node("struct", [unit("ptr"), node("int", [atom(width)])])])
@@ -87,7 +125,7 @@ fn direct(ty: Scalar) -> Digest {
     node("direct", [repr])
 }
 
-fn contract(pkg: str, version: str, sysroot: bool, path: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> Digest {
+fn contract(pkg: str, version: str, sysroot: bool, path: str, name: str, inputs: Slice<Scalar>, result: Scalar, nominal: Slice<Digest>) -> Digest {
     let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
     let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
     let target = node("target", [atom(build.target.triple()), atom(endian), atom(pointer_bits), atom("flurry-1")]);
@@ -108,7 +146,7 @@ fn contract(pkg: str, version: str, sysroot: bool, path: str, name: str, inputs:
     let owner = owner_hash.finalize();
     let params = header("params", inputs.len());
     for i in 0usize..inputs.len() {
-        let ty = direct(inputs[i].*);
+        let ty = direct(inputs[i].*, nominal);
         params.update(ty.as_slice());
     }
     let call =
@@ -118,7 +156,7 @@ fn contract(pkg: str, version: str, sysroot: bool, path: str, name: str, inputs:
                 unit("fast"),
                 unit("fixed"),
                 params.finalize(),
-                node("result", [direct(result)]),
+                node("result", [direct(result, nominal)]),
                 unit("env"),
                 unit("errors"),
                 unit("effects"),
@@ -162,8 +200,17 @@ fn suffix(out: *String, digest: Digest) {
     }
 }
 
-pub fn function(pkg: str, version: str, sysroot: bool, path: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> String {
-    let digest = contract(pkg, version, sysroot, path, name, inputs, result);
+pub fn function(
+    pkg: str,
+    version: str,
+    sysroot: bool,
+    path: str,
+    name: str,
+    inputs: Slice<Scalar>,
+    result: Scalar,
+    nominal: Slice<Digest>,
+) -> String {
+    let digest = contract(pkg, version, sysroot, path, name, inputs, result, nominal);
     let package_part = segment("P", pkg);
     if not path.is_empty() {
         for part in path.split(".") {

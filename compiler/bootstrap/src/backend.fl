@@ -20,25 +20,25 @@ fn signed(pred: Predicate) -> IntPredicate {
 }
 
 struct Layouts {
+    enums: Vec<llvm_kit.Type>,
     word: llvm_kit.Type,
     flag: llvm_kit.Type,
     size: llvm_kit.Type,
     text: llvm_kit.Type,
 }
 
-derive Clone, Copy for Layouts;
-
 impl Layouts {
-    fn get(self, ty: Scalar) -> &self llvm_kit.Type {
+    fn get(*self, ty: Scalar) -> &self llvm_kit.Type {
         ty match {
-            .boolean => self.flag,
-            .signed32 => self.word,
-            .text => self.text,
+            .nominal(id) => self.enums[id].*,
+            .boolean => self.flag.*,
+            .signed32 => self.word.*,
+            .text => self.text.*,
         }
     }
 }
 
-fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: Layouts) -> !LlvmErr void {
+fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layouts) -> !LlvmErr void {
     let f? = functions[index].* else { return error LlvmErr.Malformed; }
     let blocks = Vec<BasicBlock>.new();
     blocks.push(f.entry());
@@ -57,8 +57,9 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: Layouts
         let end = if id + 1usize == blocks.len() { body.ops.len() } else { body.blocks[id + 1usize].first.* }
         for i in block.first..end {
             let value = body.ops[i].* match {
+                .tag(id, tag) => f.constant_of(layout.enums[id].*, tag.as(u64))!,
                 .boolean(bit) => f.boolean(bit),
-                .load(slot) => builder.load(slots[slot].*)!,
+                .load(slot, _, _) => builder.load(slots[slot].*)!,
                 .store(slot, value) => {
                     builder.store(slots[slot].*, values[value].*)!;
                     values[value].*
@@ -66,10 +67,10 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: Layouts
                 .compare(pred, a, b) => builder.compare(signed(pred), values[a].*, values[b].*)!,
                 .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*, blocks[r].*, values[b].*)!,
                 .param(j, _) => f.parameter(j.as(u32))!,
-                .integer(bits) => f.constant_of(layout.word, bits)!,
+                .integer(bits) => f.constant_of(layout.word.*, bits)!,
                 .literal(id) => {
                     let text = body.strings[id].as_str();
-                    let fields = [f.global_bytes(text), f.constant_of(layout.size, text.len().as(u64))!];
+                    let fields = [f.global_bytes(text), f.constant_of(layout.size.*, text.len().as(u64))!];
                     f.constant_struct(fields.as_slice())!
                 },
                 .add(a, b) => builder.add(values[a].*, values[b].*)!,
@@ -105,20 +106,31 @@ pub fn compile(
     let lib = Llvm.system_library()!;
     let api = unsafe { Llvm.load(lib.ref) }!;
     let ctx = Context.new(api.ref);
-    let module = ctx.module("luna")!;
     let width = inline if build.target.is_64_bit() { 64u32 } else { 32u32 }
     let size = ctx.integer(width)!;
     let fields = [ctx.pointer(), size];
-    let layout = Layouts { word: ctx.integer(32u32)!, flag: ctx.integer(1u32)!, size: size, text: ctx.structure(fields.as_slice())! }
-    emit(files, program, packages, module.ref, layout)!;
+    let enums = Vec<llvm_kit.Type>.new();
+    for i in 0usize..program.scope.enums.len() {
+        enums.push(ctx.integer(program.scope.enums[i].width())!);
+    }
+    let layout = Layouts { enums: enums, word: ctx.integer(32u32)!, flag: ctx.integer(1u32)!, size: size, text: ctx.structure(fields.as_slice())! }
+    let module = ctx.module("luna")!;
+    emit(files, program, packages, module.ref, layout.ref)!;
     module.verify()!;
     let machine = TargetMachine.host(api.ref)!;
     let object = machine.emit(module.ref)!;
     native.deliver(object.ref, output)!
 }
 
-fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, module: *llvm_kit.Module, layout: Layouts) -> !LlvmErr void {
+fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, module: *llvm_kit.Module, layout: *Layouts) -> !LlvmErr void {
     let entry = program.entry(files);
+    let nominal = Vec<fl3.Digest>.new();
+    for i in 0usize..program.scope.enums.len() {
+        let decl = program.scope.enums[i];
+        let file = files[decl.owner.*];
+        let package = packages[file.unit.*];
+        nominal.push(fl3.enumeration(package.name.as_str(), package.version.as_str(), file.path.as_str(), decl.name.as_str(), decl.width()));
+    }
     let functions = Vec<?Function>.new();
     let pending = Vec<usize>.new();
     for i in 0usize..program.decls.len() {
@@ -139,7 +151,18 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         }
         let result = layout.get(d.result);
         let pkg = packages[files[d.owner].unit.*];
-        let symbol = fl3.function(pkg.name.as_str(), pkg.version.as_str(), pkg.sysroot.*, files[d.owner].path.as_str(), name, types, d.result);
+        let symbol =
+            fl3
+                .function(
+                    pkg.name.as_str(),
+                    pkg.version.as_str(),
+                    pkg.sysroot.*,
+                    files[d.owner].path.as_str(),
+                    name,
+                    types,
+                    d.result,
+                    nominal.as_slice(),
+                );
         let f = module.declare(symbol.as_str(), result, inputs.as_slice(), .convention = .fast)!;
         functions[i].* = f;
         let body = program.bodies[i];
@@ -155,7 +178,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         lower(functions.as_slice(), i, program.bodies[i], layout)!;
     }
     let main? = functions[entry].* else { return error LlvmErr.Malformed; }
-    let wrapper = module.function("main", layout.word, 0u32)!;
+    let wrapper = module.function("main", layout.word.*, 0u32)!;
     let builder = wrapper.entry().builder();
     let args = Vec<Value>.new();
     let status = builder.call(main, args.as_slice())!;

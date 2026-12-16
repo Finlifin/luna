@@ -112,7 +112,7 @@ fn token_end(s: Input, start: usize) -> usize {
         }
     } else if (c == 61 or c == 33 or c == 60 or c == 62) and at(s.text, end) == 61 {
         end = end + 1;
-    } else if c == 45 and at(s.text, end) == 62 {
+    } else if (c == 45 or c == 61) and at(s.text, end) == 62 {
         end = end + 1;
     }
     return end;

@@ -53,3 +53,9 @@ paths, groups, aliases and re-exports resolve to their original declaration.
 All modules are checked, then native emission follows calls from main.
 Wildcard imports deduplicate declaration identities and defer ambiguity to
 use sites. Leading dots select parent scopes. Inline modules remain open.
+
+Unit variants of ordinary enums use nominal declaration identities and
+8, 16 or 32 bit tags. Match expressions support unit patterns and a final
+wildcard. Checking follows moves through branches, loops and reassignment.
+Inspecting a tag leaves its place available. Payloads, custom encodings,
+derived Copy, general patterns and full resource analysis remain open.

@@ -11,6 +11,7 @@ pub enum Access {
 derive Clone, Copy, Eq for Access;
 
 pub enum Target {
+    nominal(usize),
     module(usize),
     function(usize),
 }
@@ -53,14 +54,73 @@ fn visible(files: Slice<Source>, access: Access, owner: usize, caller: usize) ->
     true
 }
 
+pub struct Enumeration {
+    owner: usize,
+    name: String,
+    variants: Vec<String>,
+}
+
+impl Enumeration {
+    pub fn width(*self) -> u32 {
+        return 8u32 while self.variants.len() <= 256usize;
+        return 16u32 while self.variants.len() <= 65536usize;
+        32u32
+    }
+
+    fn index(*self, s: Input, pos: usize, name: str) -> usize {
+        for i in 0usize..self.variants.len() {
+            return i while self.variants[i].as_str() == name;
+        }
+        s.reject(pos, "unknown enum variant")
+    }
+}
+
 pub struct Namespace {
+    enums: Vec<Enumeration>,
     globs: Vec<Glob>,
     entries: Vec<Entry>,
     imports: Vec<Import>,
 }
 
 impl Namespace {
-    fn new() -> Self = Namespace { globs: Vec<Glob>.new(), entries: Vec<Entry>.new(), imports: Vec<Import>.new() }
+    fn new() -> Self = Namespace { enums: Vec<Enumeration>.new(), globs: Vec<Glob>.new(), entries: Vec<Entry>.new(), imports: Vec<Import>.new() }
+
+    fn enumeration(*self, s: Input, offset: usize, owner: usize, access: Access) -> usize {
+        var cursor = offset;
+        let p = cursor.ref;
+        let start = p.*;
+        let name = identifier(s, p);
+        self.insert(owner, name, Target.nominal(self.enums.len()), access, start);
+        expect(s, p, "{");
+        let variants = Vec<String>.new();
+        while not take(s, p, "}") {
+            let variant = identifier(s, p);
+            for i in 0usize..variants.len() {
+                if variants[i].as_str() == variant {
+                    s.reject(p.*, "duplicate enum variant");
+                }
+            }
+            variants.push(String.from_str(variant));
+            break while take(s, p, "}");
+            expect(s, p, ",");
+        }
+        if variants.is_empty() {
+            s.reject(start, "empty enum has no tag layout");
+        }
+        self.enums.push(Enumeration { owner: owner, name: String.from_str(name), variants: variants });
+        cursor
+    }
+
+    fn nominal(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {
+        let index? = self.lookup(files, owner, path, pos) else {
+            let message = std.fmt.format("unknown or unsupported type '{}'", path);
+            files[owner].input().reject(pos, message.as_str())
+        }
+        self.entries[index].target.* match {
+            .nominal(id) => id,
+            _ => files[owner].input().reject(pos, "expected type"),
+        }
+    }
 
     fn insert(*self, owner: usize, name: str, target: Target, access: Access, pos: usize) {
         for i in 0usize..self.entries.len() {
@@ -180,7 +240,7 @@ impl Namespace {
                 let index? = found else { return null; }
                 scope = self.entries[index].target.* match {
                     .module(id) => id,
-                    .function(_) => files[owner].input().reject(pos, "expected module"),
+                    _ => files[owner].input().reject(pos, "expected module"),
                 }
             }
             while true {
@@ -210,7 +270,7 @@ impl Namespace {
                 let alias? = imp.alias.as_ref() else {
                     let target = e.target.* match {
                         .module(id) => id,
-                        .function(_) => files[owner].input().reject(pos, "expected wildcard module"),
+                        _ => files[owner].input().reject(pos, "expected wildcard module"),
                     }
                     imp.bound.* = true;
                     self.globs.push(Glob { owner: imp.owner.*, target: target, access: imp.access.* });
@@ -237,7 +297,7 @@ impl Namespace {
         let index? = self.lookup(files, owner, path, pos) else { files[owner].input().reject(pos, "unknown function"); }
         self.entries[index].target.* match {
             .function(id) => id,
-            .module(_) => files[owner].input().reject(pos, "expected function"),
+            _ => files[owner].input().reject(pos, "expected function"),
         }
     }
 }

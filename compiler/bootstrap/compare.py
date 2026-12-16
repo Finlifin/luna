@@ -19,7 +19,38 @@ def dependency(body, version="^1.0.0"):
     }
 
 
+def affine(body):
+    return (
+        "enum Tag { a, b } "
+        "fn f(t: Tag) -> i32 { t match { .a => 1, .b => 2 } } "
+        "fn twice(x: Tag, c: bool) -> i32 { " + body + " } "
+        "fn main() -> i32 = twice(.a, true);"
+    )
+
+
 CASES = {
+    "enum_move": (affine("f(x) + f(x)"), None),
+    "enum_inspect": (affine("let a = x match { .a => 1, .b => 2 }; a + f(x)"), 2),
+    "enum_branch": (affine("if c { f(x) } else { f(x) }"), 1),
+    "enum_join": (affine("let n = if c { f(x) } else { 0 }; n + f(x)"), None),
+    "enum_reset": (affine("var t = x; let n = f(t); t = .b; n + f(t)"), 3),
+    "enum_loop": (affine("var n = 0; while n < 2 { n = n + f(x); } n"), None),
+    "variant": ({
+        "main.fl": "use model.Tag as T; fn main() -> i32 = select(reverse(T.first)); "
+                   "fn select(t: T) -> i32 { t match { .first => 9, .second => 42, .third => 1, } } "
+                   "fn reverse(t: T) -> T { t match { .first => .second, _ => .first } }",
+        "model.fl": "pub enum Tag { first, second, third, }",
+    }, 42),
+    "wide_tags": (
+        "fn main() -> i32 = choose(.v256); enum Code { "
+        + ", ".join(f"v{i}" for i in range(257))
+        + " } fn choose(x: Code) -> i32 { x match { .v0 => 0, .v256 => 42, _ => 1 } }", 42),
+    "missing_arm": (
+        "enum Tag { a, b } fn f(t: Tag) -> i32 { t match { .a => 1 } } fn main() -> i32 = f(.a);", None),
+    "wrong_enum": (
+        "enum A { a, b } enum B { a, b } fn f(t: A) -> i32 = 0; fn main() -> i32 = f(B.a);", None),
+    "bad_variant": (
+        "enum A { a, b } fn f(t: A) -> i32 = 0; fn main() -> i32 = f(.c);", None),
     "string_call": (
         'fn identity(s: str) -> str = s; fn consume(s: str) -> i32 = 42; '
         'fn main() -> i32 = consume(identity("é\\0🌲"));', 42),

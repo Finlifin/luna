@@ -1,4 +1,4 @@
-use body.{Body, Predicate, Scalar}
+use body.{Body, Op, Predicate, Scalar}
 use lexer.{Input, expect, fail, identifier, next, number, string_literal, take}
 use namespace.{Access, Namespace, Target}
 use sources.Project;
@@ -28,7 +28,7 @@ fn precedence(token: str) -> usize {
 
 enum Binding {
     immutable(usize),
-    slot(usize),
+    slot(usize, bool),
 }
 
 derive Clone, Copy for Binding;
@@ -80,19 +80,46 @@ impl Program {
     }
 }
 
-fn scalar(s: Input, p: *usize) -> Scalar {
-    return .text while take(s, p, "str");
-    return .boolean while take(s, p, "bool");
-    return .signed32 while take(s, p, "i32");
-    let start = p.*;
-    let token = next(s, p);
-    let message = std.fmt.format("unknown or unsupported type '{}'", token);
-    s.reject(start, message.as_str())
+struct TypeUse {
+    pos: usize,
+    path: String,
+}
+
+impl TypeUse {
+    fn parse(s: Input, p: *usize) -> Self {
+        let name = identifier(s, p);
+        let pos = p.* - name.len();
+        let path = String.from_str(name);
+        while take(s, p, ".") {
+            path.push_str(".");
+            path.push_str(identifier(s, p));
+        }
+        TypeUse { pos: pos, path: path }
+    }
+
+    fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize) -> Scalar {
+        let path = self.path.as_str();
+        return .text while path == "str";
+        return .boolean while path == "bool";
+        return .signed32 while path == "i32";
+        .nominal(scope.nominal(files, owner, path, self.pos.*))
+    }
+}
+
+struct Signature {
+    owner: usize,
+    start: usize,
+    first: usize,
+    count: usize,
+    result: TypeUse,
+    body: usize,
+    shorthand: bool,
 }
 
 pub fn check(project: *Project) -> Program {
     let files = project.files.as_slice();
-    let decls = Vec<Declaration>.new();
+    let signatures = Vec<Signature>.new();
+    let types = Vec<TypeUse>.new();
     let names = Vec<usize>.new();
     let params = Vec<Scalar>.new();
     let scope = Namespace.new();
@@ -128,10 +155,14 @@ pub fn check(project: *Project) -> Program {
                 let separated = take(s, p.ref, ";");
                 continue;
             }
+            if take(s, p.ref, "enum") {
+                p = scope.enumeration(s, p, owner, access);
+                continue;
+            }
             expect(s, p.ref, "fn");
             let start = p;
             let name = identifier(s, p.ref);
-            scope.insert(owner, name, Target.function(decls.len()), access, start);
+            scope.insert(owner, name, Target.function(signatures.len()), access, start);
             expect(s, p.ref, "(");
             let first = names.len();
             if not take(s, p.ref, ")") {
@@ -146,13 +177,13 @@ pub fn check(project: *Project) -> Program {
                     }
                     names.push(param_start);
                     expect(s, p.ref, ":");
-                    params.push(scalar(s, p.ref));
+                    types.push(TypeUse.parse(s, p.ref));
                     break while take(s, p.ref, ")");
                     expect(s, p.ref, ",");
                 }
             }
             expect(s, p.ref, "->");
-            let result = scalar(s, p.ref);
+            let result = TypeUse.parse(s, p.ref);
             let shorthand = take(s, p.ref, "=");
             if not shorthand {
                 expect(s, p.ref, "{");
@@ -161,7 +192,7 @@ pub fn check(project: *Project) -> Program {
             if count > 4294967295usize {
                 s.reject(p, "too many parameters");
             }
-            decls.push(Declaration { owner: owner, start: start, first: first, count: count, result: result, body: p, shorthand: shorthand });
+            signatures.push(Signature { owner: owner, start: start, first: first, count: count, result: result, body: p, shorthand: shorthand });
             let end = if shorthand { ";" } else { "}" }
             var depth = 0usize;
             while true {
@@ -179,9 +210,31 @@ pub fn check(project: *Project) -> Program {
         }
     }
     scope.bind(files);
+    let decls = Vec<Declaration>.new();
+    for i in 0usize..signatures.len() {
+        let sig = signatures[i];
+        for j in sig.first.*..sig.first.* + sig.count.* {
+            params.push(types[j].resolve(scope.ref, files, sig.owner.*));
+        }
+        let result = sig.result.resolve(scope.ref, files, sig.owner.*);
+        decls
+            .push(
+                Declaration {
+                    owner: sig.owner.*,
+                    start: sig.start.*,
+                    first: sig.first.*,
+                    count: sig.count.*,
+                    result: result,
+                    body: sig.body.*,
+                    shorthand: sig.shorthand.*,
+                },
+            );
+    }
     let bodies = Vec<Body>.new();
     for i in 0usize..decls.len() {
-        bodies.push(resolve(files, scope.ref, decls.as_slice(), names.as_slice(), params.as_slice(), i));
+        let body = resolve(files, scope.ref, decls.as_slice(), names.as_slice(), params.as_slice(), i);
+        check_moves(files[decls[i].owner.*].input(), body.ref);
+        bodies.push(body);
     }
     Program { scope: scope, params: params, decls: decls, bodies: bodies }
 }
@@ -199,14 +252,98 @@ struct Resolver {
     breaks: Vec<usize>,
 }
 
+struct Alternative {
+    block: usize,
+    value: ?usize,
+}
+
+derive Clone, Copy for Alternative;
+
 impl Resolver {
-    fn expression(*self, s: Input, decls: Slice<Declaration>, min_prec: usize, depth: usize) -> usize {
+    fn match_value(*self, s: Input, decls: Slice<Declaration>, subject: usize, depth: usize, expected: ?Scalar) -> usize {
+        -- A unit pattern only inspects the discriminant.
+        self.body.ops[subject].* match {
+            .load(slot, pos, _) => self.body.ops[subject].* = Op.load(slot, pos, false),
+            _ => {},
+        }
+        let id = self.body.types[subject].* match {
+            .nominal(index) => index,
+            _ => s.reject(self.p.*, "expected enum subject"),
+        }
+        expect(s, self.p, "{");
+        let covered = Vec<bool>.new();
+        for i in 0usize..self.scope.*.enums[id].variants.len() {
+            covered.push(false);
+        }
+        let pending = Vec<Alternative>.new();
+        var remaining = covered.len();
+        var result: ?usize = null;
+        while remaining > 0usize {
+            if take(s, self.p, "}") {
+                s.reject(self.p.*, "non-exhaustive match");
+            }
+            let origin = self.body.current();
+            if take(s, self.p, "_") {
+                remaining = 0usize;
+            } else {
+                expect(s, self.p, ".");
+                let start = self.p.*;
+                let name = identifier(s, self.p);
+                let tag = self.scope.*.enums[id].index(s, start, name);
+                if covered[tag].* {
+                    s.reject(start, "repeated variant");
+                }
+                covered[tag].* = true;
+                remaining -= 1usize;
+                if remaining > 0usize {
+                    let value = self.body.emit(.tag(id, tag));
+                    let cond = self.body.emit(.compare(.eq, subject, value));
+                    let yes = self.body.begin();
+                    let left = self.match_arm(s, decls, depth, expected);
+                    pending.push(Alternative { block: self.body.current(), value: left });
+                    let no = self.body.begin();
+                    self.body.finish(origin, .branch(cond, yes, no));
+                    expect(s, self.p, ",");
+                    continue;
+                }
+            }
+            result = self.match_arm(s, decls, depth, expected);
+        }
+        let comma = take(s, self.p, ",");
+        expect(s, self.p, "}");
+        while not pending.is_empty() {
+            let alt? = pending.pop() else { break; }
+            let right = self.body.current();
+            result = self.merge(s, alt.block, alt.value, right, result);
+        }
+        let value? = result else { s.reject(self.p.*, "expected match result"); }
+        value
+    }
+
+    fn match_arm(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?Scalar) -> ?usize {
+        expect(s, self.p, "=>");
+        if take(s, self.p, "{") {
+            return self.arm(s, decls, depth, expected);
+        }
+        self.expression(s, decls, 1usize, depth, .expected = expected)
+    }
+
+    fn expression(*self, s: Input, decls: Slice<Declaration>, min_prec: usize, depth: usize, .expected: ?Scalar = null) -> usize {
         if depth > 256usize {
             s.reject(self.p.*, "expression nesting limit");
         }
         let start = self.p.*;
         let token = next(s, self.p);
-        var lhs = if token.starts_with("\"") {
+        var lhs = if token == "." {
+            let ty? = expected else { s.reject(start, "variant requires a type"); }
+            let id = ty match {
+                .nominal(id) => id,
+                _ => s.reject(start, "expected enum type"),
+            }
+            let name = identifier(s, self.p);
+            let tag = self.scope.*.enums[id].index(s, start, name);
+            self.body.emit(.tag(id, tag))
+        } else if token.starts_with("\"") {
             self.p.* = start;
             let literal = string_literal(s, self.p);
             let index = self.body.strings.len();
@@ -227,19 +364,19 @@ impl Resolver {
             let origin = self.body.current();
             expect(s, self.p, "{");
             let yes = self.body.begin();
-            let left = self.arm(s, decls, depth + 1usize);
+            let left = self.arm(s, decls, depth + 1usize, expected);
             let left_exit = self.body.current();
             expect(s, self.p, "else");
             expect(s, self.p, "{");
             let no = self.body.begin();
-            let right = self.arm(s, decls, depth + 1usize);
+            let right = self.arm(s, decls, depth + 1usize, expected);
             let right_exit = self.body.current();
             self.body.finish(origin, .branch(cond, yes, no));
             self.merge(s, left_exit, left, right_exit, right)
         } else if token == "true" or token == "false" {
             self.body.emit(.boolean(token == "true"))
         } else if token == "(" {
-            let nested = self.expression(s, decls, 1usize, depth + 1usize);
+            let nested = self.expression(s, decls, 1usize, depth + 1usize, .expected = expected);
             expect(s, self.p, ")");
             nested
         } else {
@@ -250,7 +387,10 @@ impl Resolver {
                         index? =>
                             self.locals[index].binding.* match {
                                 .immutable(value) => value,
-                                .slot(id) => self.body.emit(.load(id)),
+                                .slot(id, _) => {
+                                    let consume = affine(self.body.slots[id].*);
+                                    self.body.emit(.load(id, start, consume))
+                                },
                             },
                         null => {
                             let path = String.from_str(token);
@@ -259,26 +399,34 @@ impl Resolver {
                                 path.push_str(identifier(s, self.p));
                             }
                             if not take(s, self.p, "(") {
-                                s.reject(self.p.*, "unknown value");
-                            }
-                            let callee = self.scope.*.function(self.files.*, self.owner.*, path.as_str(), self.p.*);
-                            let args = Vec<usize>.new();
-                            if not take(s, self.p, ")") {
-                                while true {
-                                    let arg = self.expression(s, decls, 1usize, depth + 1usize);
-                                    let signature = decls[callee].*;
-                                    if args.len() >= signature.count or self.body.types[arg].* != self.params[signature.first + args.len()].* {
-                                        s.reject(self.p.*, "argument type or arity mismatch");
+                                let (prefix, variant)? = path.as_str().rsplit_once(".") else { s.reject(start, "unknown value"); }
+                                let id = self.scope.*.nominal(self.files.*, self.owner.*, prefix, start);
+                                let tag = self.scope.*.enums[id].index(s, start, variant);
+                                self.body.emit(.tag(id, tag))
+                            } else {
+                                let callee = self.scope.*.function(self.files.*, self.owner.*, path.as_str(), self.p.*);
+                                let args = Vec<usize>.new();
+                                if not take(s, self.p, ")") {
+                                    while true {
+                                        let signature = decls[callee].*;
+                                        if args.len() >= signature.count {
+                                            s.reject(self.p.*, "too many arguments");
+                                        }
+                                        let ty = self.params[signature.first + args.len()].*;
+                                        let arg = self.expression(s, decls, 1usize, depth + 1usize, .expected = ty);
+                                        if self.body.types[arg].* != ty {
+                                            s.reject(self.p.*, "argument type or arity mismatch");
+                                        }
+                                        args.push(arg);
+                                        break while take(s, self.p, ")");
+                                        expect(s, self.p, ",");
                                     }
-                                    args.push(arg);
-                                    break while take(s, self.p, ")");
-                                    expect(s, self.p, ",");
                                 }
+                                if args.len() != decls[callee].count.* {
+                                    s.reject(self.p.*, "incorrect argument count");
+                                }
+                                self.body.call(callee, args.as_slice(), decls[callee].result.*)
                             }
-                            if args.len() != decls[callee].count.* {
-                                s.reject(self.p.*, "incorrect argument count");
-                            }
-                            self.body.call(callee, args.as_slice(), decls[callee].result.*)
                         },
                     },
             }
@@ -286,6 +434,11 @@ impl Resolver {
         while true {
             var look = self.p.*;
             let op = next(s, look.ref);
+            if op == "match" {
+                self.p.* = look;
+                lhs = self.match_value(s, decls, lhs, depth + 1usize, expected);
+                continue;
+            }
             let prec = precedence(op);
             break while prec < min_prec;
             self.p.* = look;
@@ -312,7 +465,11 @@ impl Resolver {
             }
             let rhs = self.expression(s, decls, prec + 1usize, depth + 1usize);
             let ty = self.body.types[lhs].*;
-            if ty == Scalar.text or ty != self.body.types[rhs].* or (ty == Scalar.boolean and op != "==" and op != "!=") {
+            if
+                (ty != Scalar.signed32 and ty != Scalar.boolean)
+                    or ty != self.body.types[rhs].*
+                    or (ty == Scalar.boolean and op != "==" and op != "!=")
+            {
                 s.reject(self.p.*, "incompatible operands");
             }
             lhs = if op == "+" {
@@ -328,12 +485,12 @@ impl Resolver {
         lhs
     }
 
-    fn arm(*self, s: Input, decls: Slice<Declaration>, depth: usize) -> ?usize {
+    fn arm(*self, s: Input, decls: Slice<Declaration>, depth: usize, expected: ?Scalar) -> ?usize {
         let mark = self.locals.len();
         let terminated = self.statements(s, decls, depth);
         var result: ?usize = null;
         if not terminated {
-            result = self.expression(s, decls, 1usize, depth);
+            result = self.expression(s, decls, 1usize, depth, .expected = expected);
         }
         self.locals.truncate(mark);
         expect(s, self.p, "}");
@@ -365,7 +522,7 @@ impl Resolver {
         let origin = self.body.current();
         let action = self.body.begin();
         if kind == "return" {
-            let value = self.expression(s, decls, 1usize, depth);
+            let value = self.expression(s, decls, 1usize, depth, .expected = self.result.*);
             if self.body.types[value].* != self.result.* {
                 s.reject(self.p.*, "return type mismatch");
             }
@@ -446,12 +603,13 @@ impl Resolver {
                 let name = identifier(s, self.p);
                 var annotation: ?Scalar = null;
                 if take(s, self.p, ":") {
-                    annotation = scalar(s, self.p);
+                    let ty = TypeUse.parse(s, self.p);
+                    annotation = ty.resolve(self.scope.*, self.files.*, self.owner.*);
                 }
                 expect(s, self.p, "=");
 
                 -- Install the new binding only after checking its initializer.
-                let value = self.expression(s, decls, 1usize, depth);
+                let value = self.expression(s, decls, 1usize, depth, .expected = annotation);
                 expect(s, self.p, ";");
                 annotation match {
                     ty? =>
@@ -461,14 +619,7 @@ impl Resolver {
                     null => {},
                 }
                 if name != "_" {
-                    let binding: Binding = if mutable {
-                        let slot = self.body.slots.len();
-                        self.body.slots.push(self.body.types[value].*);
-                        let stored = self.body.emit(.store(slot, value));
-                        Binding.slot(slot)
-                    } else {
-                        Binding.immutable(value)
-                    }
+                    let binding = bind_local(self.body, value, mutable);
                     self.locals.push(Local { start: start, binding: binding });
                 }
                 continue;
@@ -479,10 +630,15 @@ impl Resolver {
             let index? = lookup(s, self.locals.as_slice(), name) else { s.reject(self.p.*, "unknown assignment target"); }
             let slot = self.locals[index].binding.* match {
                 .immutable(_) => s.reject(self.p.*, "cannot reassign immutable binding"),
-                .slot(id) => id,
+                .slot(id, mutable) => {
+                    if not mutable {
+                        s.reject(self.p.*, "cannot reassign immutable binding");
+                    }
+                    id
+                },
             }
             self.p.* = look;
-            let value = self.expression(s, decls, 1usize, depth);
+            let value = self.expression(s, decls, 1usize, depth, .expected = self.body.slots[slot].*);
             expect(s, self.p, ";");
             if self.body.slots[slot].* != self.body.types[value].* {
                 s.reject(self.p.*, "assignment type mismatch");
@@ -502,7 +658,7 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
     let locals = Vec<Local>.new();
     for j in 0usize..d.count {
         let arg = body.emit(.param(j, params[d.first + j].*));
-        locals.push(Local { start: names[d.first + j].*, binding: .immutable(arg) });
+        locals.push(Local { start: names[d.first + j].*, binding: bind_local(body.ref, arg, false) });
     }
     var resolver = Resolver {
         files: files,
@@ -520,7 +676,7 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
         expect(s, resolver.p.ref, "}");
         return resolver.body;
     }
-    let result = resolver.expression(s, decls, 1usize, 0usize);
+    let result = resolver.expression(s, decls, 1usize, 0usize, .expected = d.result);
     if d.shorthand {
         expect(s, resolver.p.ref, ";");
     }
@@ -532,4 +688,81 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
     }
     resolver.body.finish(resolver.body.current(), .ret(result));
     resolver.body
+}
+
+fn affine(ty: Scalar) -> bool {
+    ty match {
+        .nominal(_) => true,
+        _ => false,
+    }
+}
+
+fn bind_local(body: *Body, value: usize, mutable: bool) -> Binding {
+    let ty = body.types[value].*;
+    return .immutable(value) while not mutable and not affine(ty);
+    let slot = body.slots.len();
+    body.slots.push(ty);
+    let init = body.emit(.store(slot, value));
+    .slot(slot, mutable)
+}
+
+struct State {
+    block: usize,
+    moved: bool,
+}
+
+derive Clone, Copy for State;
+
+-- Explore both availability states at joins. Each block is visited at most
+-- twice per affine place, including loop backedges and guarded exits.
+fn check_moves(s: Input, body: *Body) {
+    for slot in 0usize..body.slots.len() {
+        continue while not affine(body.slots[slot].*);
+        let seen = Vec<bool>.new();
+        for i in 0usize..body.blocks.len() {
+            seen.push(false);
+            seen.push(false);
+        }
+        let work = Vec<State>.new();
+        work.push(State { block: 0usize, moved: true });
+        while not work.is_empty() {
+            let state? = work.pop() else { break; }
+            let id = state.block;
+            var moved = state.moved;
+            let index = id * 2usize + (if moved { 1usize } else { 0usize });
+            continue while seen[index].*;
+            seen[index].* = true;
+            let block = body.blocks[id].*;
+            let end = if id + 1usize == body.blocks.len() { body.ops.len() } else { body.blocks[id + 1usize].first.* }
+            for i in block.first..end {
+                body.ops[i].* match {
+                    .store(
+                        place,
+                        _,
+                    ) =>
+                        if place == slot {
+                            moved = false;
+                        },
+                    .load(place, pos, consume) => {
+                        if place == slot {
+                            if moved {
+                                s.reject(pos, "use of moved affine local");
+                            }
+                            moved = consume;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            let exit? = block.exit else { s.reject(0usize, "unterminated block"); }
+            exit match {
+                .branch(_, yes, no) => {
+                    work.push(State { block: yes, moved: moved });
+                    work.push(State { block: no, moved: moved });
+                },
+                .jump(dest) => work.push(State { block: dest, moved: moved }),
+                .ret(_) => {},
+            }
+        }
+    }
 }
