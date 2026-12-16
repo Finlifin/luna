@@ -27,6 +27,38 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let method = r#"
+trait Inspect {
+    fn inspect(*self, other: *i32) -> i32 where outcomes read(self) and write(other);
+}
+struct Data { n: i32 }
+impl Inspect for Data {
+    fn inspect(*self, dst: *i32) -> i32 { dst.* = 1; self.n.* }
+}
+fn main() -> i32 { let d = Data { n: 42 } let x = 0; d.inspect(x.ref) }
+"#;
+    check("trait_access", method, 0, &[]);
+    check(
+        "trait_access_write",
+        &method.replace("dst.* = 1", "self.n.* = 1"),
+        1,
+        &["[E7308]", "write(self.n)", "revise the trait method"],
+    );
+    check(
+        "trait_access_read",
+        &method.replace("self.n.*", "dst.*"),
+        1,
+        &["[E7308]", "read(dst)"],
+    );
+    check(
+        "trait_empty",
+        &method
+            .replace("read(self) and write(other)", "empty_effect()")
+            .replace("dst.* = 1; ", ""),
+        1,
+        &["[E7308]", "read(self.n)"],
+    );
+
     let named_view = r#"
 struct Leaf { n: i32, m: i32 }
 impl Leaf {

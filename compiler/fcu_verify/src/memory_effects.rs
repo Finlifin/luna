@@ -27,6 +27,17 @@ use crate::provider::{
     type_is_enum, type_is_pointer,
 };
 
+fn footprint_subsumed(actual: &FootprintEntry, allowed: &[FootprintEntry]) -> bool {
+    allowed.iter().any(|a| {
+        a.kind == actual.kind
+            && ((a.root_kind == actual.root_kind
+                && a.slot == actual.slot
+                && a.field_or_target.covers(&actual.field_or_target))
+                || (a.root_kind == FootprintRootKind::RootRegion
+                    && a.slot == MemoryRootKind::External as u32))
+    })
+}
+
 /// Output produced by Sub-Verifier 2 (`memory_effects`).
 #[derive(Clone, Debug)]
 pub struct MemoryEffectOutput {
@@ -11322,7 +11333,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             let cname = self.decl_short_name(callee);
             self.push_help(&mut notes, format!("callee `{cname}` requires `{fp_text}`"));
         }
-        if site.drop_local.is_some() {
+        if code == diag_code::TRAIT_CONTRACT_VIOLATION {
+            self.push_help(
+                &mut notes,
+                format!("help: avoid `{fp_text}` or revise the trait method's `outcomes` bound"),
+            );
+        } else if site.drop_local.is_some() {
             self.push_help(
                 &mut notes,
                 format!(
@@ -11357,6 +11373,63 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // all non-volatile `static` reads as `Mutable` (at most `P3`, rejected in `pure fn`);
         // compile-time `const` and `MemoryRootKind::Constant` remain `P4`/`P5` pure.
         StaticReadKind::Mutable
+    }
+
+    // A method's own outcomes do not replace the guarantees visible to
+    // generic callers. Use parameter slots, not implementation names.
+    fn check_trait_accesses(&mut self) {
+        let Some(member) =
+            crate::flow_behavior::resolve_impl_trait_member(self.pt.fcu, self.body.header.decl)
+        else {
+            return;
+        };
+        let Some(sig) = self.provider.resolve_decl_sig(self.pt, member) else {
+            return;
+        };
+        let Some(contract) = self.provider.resolve_contract(self.pt, member) else {
+            return;
+        };
+        if contract.outcomes.is_empty() {
+            return;
+        }
+        let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
+        let empty =
+            SignatureGuarantee::decode(words).any(|g| matches!(g, SignatureGuarantee::Empty));
+        let system =
+            SignatureGuarantee::decode(words).any(|g| matches!(g, SignatureGuarantee::System));
+        let allowed: Vec<_> = SignatureGuarantee::decode(words)
+            .filter_map(FootprintEntry::from_guarantee)
+            .collect();
+        // Opaque spec calls have no complete signature access list.
+        if !empty
+            && !allowed
+                .iter()
+                .any(|e| matches!(e.kind, FootprintKind::Read | FootprintKind::Write))
+        {
+            return;
+        }
+        for actual in self.output.footprint.clone() {
+            if actual.kind == FootprintKind::Read
+                && actual.root_kind == FootprintRootKind::RootRegion
+                && actual.slot == MemoryRootKind::Constant as u32
+            {
+                continue;
+            }
+            let covered = match actual.kind {
+                FootprintKind::Read | FootprintKind::Write => footprint_subsumed(&actual, &allowed),
+                FootprintKind::System => system,
+                // Kill and connect may have only partial signature projections.
+                _ => !empty,
+            };
+            if !covered {
+                self.emit_outcome_violation(
+                    diag_code::TRAIT_CONTRACT_VIOLATION,
+                    actual,
+                    body_ir::SourceRange { start: 0, end: 0 },
+                    None,
+                );
+            }
+        }
     }
 
     /// Enforce `ContractBoundary` (`Private | Public | CaseDef | TraitMethod`), `pure fn`
@@ -11503,19 +11576,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
+        self.check_trait_accesses();
         // 2. Explicit `outcomes` upper-bound check (enforced on ALL boundaries when present!).
         if let Some(outcomes) = self.body.contracts.outcomes {
-            let footprint_subsumed =
-                |actual: &FootprintEntry, allowed: &[FootprintEntry]| -> bool {
-                    allowed.iter().any(|a| {
-                        a.kind == actual.kind
-                            && ((a.root_kind == actual.root_kind
-                                && a.slot == actual.slot
-                                && a.field_or_target.covers(&actual.field_or_target))
-                                || (a.root_kind == FootprintRootKind::RootRegion
-                                    && a.slot == MemoryRootKind::External as u32))
-                    })
-                };
             let code = if self.boundary == ContractBoundary::TraitMethod {
                 diag_code::TRAIT_CONTRACT_VIOLATION
             } else {
