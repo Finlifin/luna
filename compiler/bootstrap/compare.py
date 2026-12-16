@@ -490,6 +490,13 @@ fn main() -> i32 {
 }
 """
 
+def ensured(query, ty):
+    return (
+        f"pure comptime fn Select() -> R: Type where ensures Type.predicates.{query}(R), {{ {ty} }} "
+        "fn consume(v: Select()) {} fn main() -> i32 { 42 }"
+    )
+
+
 PICK_TYPE = """pure comptime fn Pick(flag: bool) -> Type {
     if flag { bool } else { i32 }
 }
@@ -1379,6 +1386,18 @@ fn main() -> i32 { take(42, .flag = false) }
         "comptime fn f(x: i8) -> i8 { x } const N: i8 = f(-129); fn main() -> i32 { N.as(i32) }", None),
     "ct_ordinary_wrong": (
         "comptime fn f(comptime x: i32) -> i32 { x } const N: i32 = f(false); fn main() -> i32 { N }", None),
+    "ct_post_value": (
+        "comptime fn f(x: bool) -> ok: bool where ensures ok { x } "
+        "const A: bool = f(true); fn main() -> i32 { if A { 42 } else { 0 } }", 42),
+    "ct_post_value_false": (
+        "comptime fn f(x: bool) -> ok: bool where ensures ok { x } "
+        "const A: bool = f(false); fn main() -> i32 { if A { 42 } else { 0 } }", None),
+    "ct_post_multiple": (ensured("is_integer", "i32").replace(", {", ", ensures Type.predicates.is_unsigned(R), {"), None),
+    "ct_post_bool": (ensured("is_bool", "bool"), 42),
+    "ct_post_integer": (ensured("is_signed_integer", "i32"), 42),
+    "ct_post_false": (ensured("is_unsigned_integer", "i32"), None),
+    "ct_post_tuple_false": (ensured("is_tuple", "i32"), None),
+    "ct_post_unknown": (ensured("is_invalid", "i32"), None),
     "ct_if_type": (PICK_TYPE + "fn take(n: Pick(false)) -> i32 { n } fn main() -> i32 { take(42) }", 42),
     "ct_if_type_wrong": (PICK_TYPE + "fn take(n: Pick(true)) -> i32 { n } fn main() -> i32 { take(42) }", None),
     "ct_if_nested": (

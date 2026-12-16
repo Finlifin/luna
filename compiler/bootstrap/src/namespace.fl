@@ -1220,7 +1220,7 @@ impl Namespace {
         while true {
             if not params.is_empty() {
                 var look = p.*;
-                break while function and take(s, look.ref, "outcomes");
+                break while function and (take(s, look.ref, "outcomes") or take(s, look.ref, "ensures"));
                 break while take(s, look.ref, "{") or take(s, look.ref, "=") or take(s, look.ref, ">");
             }
             if take(s, p, "requires") {

@@ -102,6 +102,8 @@ struct Formal {
 derive Clone, Copy for Formal;
 
 pub struct Definition {
+    result_name: ?usize,
+    guarantees: Vec<usize>,
     clause: ?usize,
     parent: ?usize,
     name: usize,
@@ -254,6 +256,8 @@ impl Table {
         }
         let params = Vec<Formal>.new();
         var result: ?usize = null;
+        var result_name: ?usize = null;
+        let guarantees = Vec<usize>.new();
         if callable {
             expect(s, p, "(");
             while not take(s, p, ")") {
@@ -292,23 +296,38 @@ impl Table {
                 expect(s, p, ",");
             }
             expect(s, p, "->");
+            var probe = p.*;
+            let _ = next(s, probe.ref);
+            if take(s, probe.ref, ":") {
+                result_name = p.*;
+                let _ = identifier(s, p);
+                expect(s, p, ":");
+            }
             result = annotation(s, p);
         } else if take(s, p, ":") {
             result = annotation(s, p);
         }
         var clause: ?usize = null;
         if callable and take(s, p, "where") {
-            let (header, after) = scope.clauses(s, p.*, owner, .function = true, .defaults = true);
-            clause = header;
-            p.* = after;
-            for i in 0usize..scope.generic_count(header) {
-                let item = scope.headers[header].params[i];
-                for j in 0usize..params.len() {
-                    var at = params[j].name.*;
-                    if identifier(s, at.ref) == item.name.as_str() {
-                        s.reject(item.pos.*, "duplicate comptime parameter");
+            var look = p.*;
+            if not take(s, look.ref, "ensures") {
+                let (header, after) = scope.clauses(s, p.*, owner, .function = true, .defaults = true);
+                clause = header;
+                p.* = after;
+                for i in 0usize..scope.generic_count(header) {
+                    let item = scope.headers[header].params[i];
+                    for j in 0usize..params.len() {
+                        var at = params[j].name.*;
+                        if identifier(s, at.ref) == item.name.as_str() {
+                            s.reject(item.pos.*, "duplicate comptime parameter");
+                        }
                     }
                 }
+            }
+            while take(s, p, "ensures") {
+                guarantees.push(p.*);
+                scan(s, p, .guard = true);
+                break while not take(s, p, ",");
             }
         }
         var body = p.*;
@@ -330,6 +349,8 @@ impl Table {
             .staged
             .push(
                 Definition {
+                    guarantees: guarantees,
+                    result_name: result_name,
                     clause: clause,
                     parent: parent,
                     name: start,
@@ -348,6 +369,35 @@ impl Table {
 struct Actual {
     label: ?String,
     value: Value,
+}
+
+fn classify(scope: *Namespace, s: Input, pos: usize, query: str, ty: ValueType) -> bool {
+    return ty == ValueType.boolean while query == "is_bool" or query == "is_boolean";
+    let kind = ty.integer_kind();
+    return kind.is_some() while query == "is_int" or query == "is_integer";
+    if query == "is_signed" or query == "is_signed_int" or query == "is_signed_integer" {
+        return kind.is_some() and kind.unwrap().signed();
+    }
+    if query == "is_unsigned" or query == "is_unsigned_int" or query == "is_unsigned_integer" {
+        return kind.is_some() and not kind.unwrap().signed();
+    }
+    if query == "is_struct" or query == "is_enum" {
+        let .nominal(id) = ty else { return false; }
+        return scope.declaration(id).record.* == (query == "is_struct");
+    }
+    if query == "is_pointer" {
+        let .pointer(_) = ty else { return false; }
+        return true;
+    }
+    if query == "is_tuple" {
+        let .product(_) = ty else { return false; }
+        return true;
+    }
+    if query == "is_function" or query == "is_fn" {
+        let .function(_) = ty else { return false; }
+        return true;
+    }
+    s.reject(pos, "unsupported type predicate")
 }
 
 struct Eval {
@@ -604,6 +654,7 @@ impl Eval {
             self.active[id].* = false;
             return Value.new(kind, owner, pos);
         }
+        let formal_count = locals.len();
         var p = def.body.*;
         while take(s, p.ref, "let") {
             let start = p;
@@ -634,14 +685,32 @@ impl Eval {
         if p != def.end.* {
             s.reject(p, "unexpected comptime expression suffix");
         }
-        self.active[id].* = false;
-        def.result.* match {
+        let output = def.result.* match {
             offset? => {
                 let (kind, optional) = self.domain(owner, offset);
                 self.convert(s, offset, result, kind, optional)
             },
             null => result,
         }
+
+        -- Body-local names do not escape to the postcondition scope.
+        locals.truncate(formal_count);
+        def.result_name.* match {
+            pos? => locals.push(Local { pos: pos, value: output }),
+            null => {},
+        }
+        for i in 0usize..def.guarantees.len() {
+            let start = def.guarantees[i].*;
+            let (condition, _) = self.expression(records, owner, start, locals.as_slice(), open, depth + 1usize);
+            if condition.kind != Kind.boolean or condition.optional {
+                s.reject(start, "expected boolean postcondition");
+            }
+            if not open and condition.bits == 0u64 {
+                s.reject(start, "comptime postcondition violated");
+            }
+        }
+        self.active[id].* = false;
+        output
     }
 
     -- Evaluate in source order, then store the operands in layout order.
@@ -927,6 +996,24 @@ impl Eval {
         }
         p.* = start;
         let name = path(s, p);
+        name.as_str().strip_prefix("Type.predicates.") match {
+            query? => {
+                expect(s, p, "(");
+                let (operand, end) = self.expression(records, owner, p.*, locals, open, depth + 1usize);
+                p.* = end;
+                expect(s, p, ")");
+                let subject? = operand.represented else { s.reject(start, "expected type predicate operand"); }
+                if operand.optional {
+                    s.reject(start, "expected type predicate operand");
+                }
+                let answer = classify(self.scope, s, start, query, subject);
+                if not open and self.scope.open_type(subject) {
+                    s.reject(start, "unresolved type predicate operand");
+                }
+                return (Value.new(.boolean, owner, start, .bits = answer.as(u64)), cursor);
+            },
+            null => {},
+        }
         if take(s, p, "{") {
             let id = self.scope.nominal(self.files, owner, name.as_str(), start);
             if not self.scope.declaration(id).record.* {
