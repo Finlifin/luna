@@ -83,6 +83,21 @@ where
         self.cells.get(idx)?.slice_from(self.text_slab.as_str())
     }
 
+    -- Keep existing records and field indexes stable. Append the replacement
+    -- before publishing its span, leaving the old cell intact on allocation failure.
+    pub fn replace_cell(*self, row: usize, col: usize, value: str) -> !AllocErr bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(value) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
+        let record? = self.rows.get(row) else { return false; }
+        return false while col >= record.cell_count();
+        let index = record.start_cell() + col;
+        let start = self.text_slab.len();
+        self.text_slab.try_push_str(value)!;
+        self.cells[index].* = CsvSpan.new(start, value.len());
+        true
+    }
+
     pub fn get_by_name(*self, row: usize, col_name: str) -> &self.text_slab.buffer() ?str {
         self.get(row, self.column_index(col_name)?)
     }
