@@ -8,6 +8,9 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    -- Open bodies use one analysis slot per logical quote. Concrete
+    -- instances include only actual runtime deliveries in count.
+    logical: usize,
     projection: usize,
     boundary: bool,
     effect_bound: ?u8,
@@ -218,6 +221,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    quote_effects: Vec<usize>,
     projection: ?usize,
     effect_bound: ?u8,
     is_unsafe: bool,
@@ -656,6 +660,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 index? => implementations[index].clause.*,
                 null => null,
             }
+            let quote_effects = Vec<usize>.new();
             var effect_bound: ?u8 = null;
             if not is_test and take(s, p.ref, "where") {
                 if strategy.is_some() {
@@ -671,7 +676,15 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     if contract.is_some() or is_pure {
                         s.reject(p, "unsupported outcomes on trait or pure function");
                     }
-                    let (mask, after) = parse_outcomes(s, p, names.as_slice(), first, pending.ref);
+                    clause match {
+                        id? => {
+                            for k in 0usize..scope.generic_count(id) {
+                                quote_effects.push(0usize);
+                            }
+                        },
+                        null => {},
+                    }
+                    let (mask, after) = parse_outcomes(s, p, names.as_slice(), first, pending.ref, scope.ref, clause, quote_effects.as_slice());
                     p = after;
                     effect_bound = mask;
                     let _ = take(s, p.ref, ",");
@@ -688,6 +701,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                quote_effects: quote_effects,
                 projection: projection,
                 effect_bound: effect_bound,
                 is_unsafe: is_unsafe,
@@ -824,14 +838,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let first = params.len();
         for j in sig.first.*..sig.first.* + sig.count.* {
             let ty = types[j].resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject);
-            var source = names[j].effects.*;
-            var effects = 0usize;
-            while source != 0usize {
-                let item = pending[source - 1usize].*;
-                let path = paths.resolve(scope.ref, files, sig.owner.*, item.path, ty);
-                effects = paths.add_access(effects, path, item.mask);
-                source = item.next_node;
-            }
+            let effects = paths.bind_effects(scope.ref, files, sig.owner.*, ty, pending.as_slice(), names[j].effects.*);
             let early = names[j].early.*;
             if early and ty != ValueType.boolean and ty != ValueType.text and ty.integer_kind().is_none() {
                 files[sig.owner.*].input().reject(names[j].name.*, "unsupported comptime domain");
@@ -854,6 +861,16 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             parameters.push(Parameter { effects: effects, early: early, name: names[j].name.*, fallback: fallback });
             params.push(ty);
         }
+        var logical = 0usize;
+        for j in 0usize..variables.len() {
+            let .variable(_, _, .pointer(_)) = variables[j].* else { continue; }
+            let (pos, ty) = scope.value_slot(sig.clause.*.unwrap(), j).unwrap();
+            let head = if sig.quote_effects.is_empty() { 0usize } else { sig.quote_effects[j].* }
+            let effects = paths.bind_effects(scope.ref, files, sig.owner.*, ty, pending.as_slice(), head);
+            params.push(ty);
+            parameters.push(Parameter { effects: effects, early: false, name: pos, fallback: null });
+            logical += 1usize;
+        }
         let result = sig.result match {
             ty? => ty.resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject),
             null => ValueType.unit,
@@ -868,6 +885,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         decls
             .push(
                 Declaration {
+                    logical: logical,
                     projection: projection,
                     boundary: sig.access.* == Access.public,
                     effect_bound: sig.effect_bound.*,
@@ -920,6 +938,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             }
             var concrete = original;
             concrete.first = params.len();
+            concrete.logical = 0usize;
             let s = files[original.owner].input();
             original.subject match {
                 id? => {
@@ -941,7 +960,15 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 let .runtime(_, ty) = env[j].* else { continue; }
                 let (pos, _) = scope.value_slot(original.clause.unwrap(), j).unwrap();
                 params.push(ty);
-                parameters.push(Parameter { effects: 0usize, early: false, name: pos, fallback: null });
+                var slot = original.first + original.count;
+                while slot < original.first + original.count + original.logical and parameters[slot].name.* != pos {
+                    slot += 1usize;
+                }
+                if slot == original.first + original.count + original.logical {
+                    s.reject(pos, "missing logical quote");
+                }
+                let param = parameters[slot].*;
+                parameters.push(param);
                 concrete.count += 1usize;
             }
             let result? = scope.substitute(files, original.result, bindings.as_slice()) else { s.reject(original.start, "unresolved result"); }
@@ -1131,10 +1158,9 @@ impl Resolver {
                                 continue;
                             }
                             for k in 0usize..self.env.*.len() {
-                                let .runtime(origin, _) = self.env[k].* else { continue; }
-                                let (pos, _) = self.scope.*.value_slot(header, k).unwrap();
+                                let (pos, _)? = self.scope.*.value_slot(header, k) else { continue; }
                                 if pos == self.parameters[self.first.* + j].name.* {
-                                    node.prefix.* = .captured(.runtime(origin, t));
+                                    node.prefix.* = .captured(self.env[k].*);
                                 }
                             }
                             continue while node.prefix.* != Prefix.plain;
@@ -1148,6 +1174,16 @@ impl Resolver {
             node.prefix.* = .captured(a);
         }
         ty
+    }
+
+    fn quote_parameter(*self, s: Input, slot: usize) -> usize {
+        let header = self.clause.*.unwrap();
+        let (pos, _) = self.scope.*.value_slot(header, slot).unwrap();
+        for j in 0usize..self.body.ops.len() {
+            let .param(k, _) = self.body.ops[j].* else { continue; }
+            return j while self.parameters[self.first.* + k].name.* == pos;
+        }
+        s.reject(pos, "missing runtime delivery")
     }
 
     fn deliver(*self, s: Input, identity: Identity, ty: ValueType) -> usize {
@@ -1166,8 +1202,7 @@ impl Resolver {
                 }
                 value
             },
-            .hole(index) => {
-                let header = self.clause.*.unwrap();
+            .hole(_) => {
                 var slot = 0usize;
                 while slot < self.env.*.len() and self.env[slot].* != Argument.runtime(identity, ty) {
                     slot += 1usize;
@@ -1175,12 +1210,7 @@ impl Resolver {
                 if slot == self.env.*.len() {
                     s.reject(self.p.*, "unknown runtime slot");
                 }
-                let (pos, _) = self.scope.*.value_slot(header, slot).unwrap();
-                for j in 0usize..self.body.ops.len() {
-                    let .param(k, _) = self.body.ops[j].* else { continue; }
-                    return j while self.parameters[self.first.* + k].name.* == pos;
-                }
-                s.reject(self.p.*, "missing runtime delivery")
+                self.quote_parameter(s, slot)
             },
         }
     }
@@ -1953,13 +1983,18 @@ impl Resolver {
         let result? = self.scope.*.substitute(self.files.*, signature.result, bindings.as_slice()) else {
             s.reject(self.p.*, "unresolved call result");
         }
-        if not self.symbolic.* {
-            for j in 0usize..bindings.len() {
-                let .runtime(identity, ty)? = bindings[j].* else { continue; }
-                let delivery = self.deliver(s, identity, ty);
-                self.retain(delivery, null);
-                args.push(delivery);
+        for j in 0usize..bindings.len() {
+            let delivery = bindings[j].* match {
+                .runtime(identity, ty)? => self.deliver(s, identity, ty),
+                .global(id, .pointer(ptr))? => {
+                    continue while not self.symbolic.*;
+                    self.body.emit(.global(id, ptr))
+                },
+                .variable(_, slot, .pointer(_))? => self.quote_parameter(s, slot),
+                _ => continue,
             }
+            self.retain(delivery, null);
+            args.push(delivery);
         }
         self.body.call(target, args.as_slice(), result)
     }
@@ -2644,6 +2679,7 @@ fn resolve(
                     },
                     .global(_, _) => s.reject(pos, "invalid global carrier"),
                     .runtime(_, _) => continue,
+                    .variable(_, _, .pointer(_)) => continue,
                     .variable(_, _, _) => body.emit(.clause(j, ty)),
                     .integer(n, negative) => {
                         let kind? = ty.integer_kind() else { s.reject(pos, "expected integer clause"); }
@@ -2657,7 +2693,7 @@ fn resolve(
         },
         null => {},
     }
-    for j in 0usize..d.count {
+    for j in 0usize..d.count + d.logical {
         let arg = body.emit(.param(j, params[d.first + j].*));
         let binding = if parameters[d.first + j].early.* { Binding.immutable(arg) } else { bind_local(body.ref, arg, false) }
         locals.push(Local { start: parameters[d.first + j].name.*, binding: binding });
@@ -2955,6 +2991,18 @@ impl Paths {
         builtin.math.bit_or(allowed, mask) == allowed
     }
 
+    fn bind_effects(*self, scope: *Namespace, files: Slice<Source>, owner: usize, ty: ValueType, pending: Slice<AccessNode>, head: usize) -> usize {
+        var source = head;
+        var effects = 0usize;
+        while source != 0usize {
+            let item = pending[source - 1usize].*;
+            let path = self.resolve(scope, files, owner, item.path, ty);
+            effects = self.add_access(effects, path, item.mask);
+            source = item.next_node;
+        }
+        effects
+    }
+
     fn add_access(*self, head: usize, path: usize, mask: u8) -> usize {
         return head while self.covers(head, path, mask);
         self.accesses.push(AccessNode { path: path, mask: mask, next_node: head });
@@ -3067,11 +3115,6 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, paths: *Path
                     origins.push(Root { source: id, path: path });
                 } else {
                     work.push(Root { source: base, path: path });
-                }
-            },
-            .clause(_, .pointer(_)) => {
-                if access {
-                    origins.push(Root { source: id, path: path });
                 }
             },
             .global(_, _) => origins.push(Root { source: id, path: path }),
@@ -3227,7 +3270,7 @@ fn check_views(
     for i in 0usize..decls.len() {
         let d = decls[i].*;
         paths.constant_result.push(false);
-        for j in 0usize..d.count {
+        for j in 0usize..d.count + d.logical {
             let visible: ?usize = d.view match {
                 root? => if root == j and (d.boundary or d.interface.is_some()) { d.projection } else { null },
                 null => null,
@@ -3330,7 +3373,16 @@ const KILL: u8 = 4;
 const SYSTEM: u8 = 8;
 const UNKNOWN: u8 = 16;
 
-fn parse_outcomes(s: Input, offset: usize, params: Slice<ParameterSource>, first: usize, pending: *Vec<AccessNode>) -> Tuple<u8, usize> {
+fn parse_outcomes(
+    s: Input,
+    offset: usize,
+    params: Slice<ParameterSource>,
+    first: usize,
+    pending: *Vec<AccessNode>,
+    scope: *Namespace,
+    clause: ?usize,
+    quotes: Slice<usize>,
+) -> Tuple<u8, usize> {
     var cursor = offset;
     let p = cursor.ref;
     var effects = 0u8;
@@ -3367,13 +3419,17 @@ fn parse_outcomes(s: Input, offset: usize, params: Slice<ParameterSource>, first
                         break while identifier(s, at.ref) == key;
                         i += 1usize;
                     }
-                    if i == params.len() {
-                        s.reject(pos, "unknown memory view");
+                    let slot = if i < params.len() {
+                        params[i].effects
+                    } else {
+                        let id? = clause else { s.reject(pos, "unknown memory view"); }
+                        let index? = scope.quote_index(id, key) else { s.reject(pos, "unknown memory view"); }
+                        quotes[index]
                     }
                     let start = p.*;
                     let _ = view_suffix(s, p);
-                    pending.push(AccessNode { path: start, mask: mask, next_node: params[i].effects.* });
-                    params[i].effects.* = pending.len();
+                    pending.push(AccessNode { path: start, mask: mask, next_node: slot.* });
+                    slot.* = pending.len();
                 }
                 break while take(s, p, ")");
                 expect(s, p, ",");
@@ -3406,7 +3462,7 @@ fn check_outcomes(
     let inputs = Vec<usize>.new();
     for i in 0usize..decls.len() {
         ambient.push(0u8);
-        for k in 0usize..decls[i].count.* {
+        for k in 0usize..decls[i].count.* + decls[i].logical.* {
             inputs.push(0usize);
         }
     }
@@ -3515,9 +3571,6 @@ fn check_outcomes(
                                     }
                                 },
                                 .address(_, _, _) => {},
-                                -- Open quotes are external. The concrete body
-                                -- resolves them to a parameter or a global.
-                                .clause(_, _) => changed = merge_effects(ambient[i], UNKNOWN) or changed,
                                 .global(_, _) => {
                                     if writing {
                                         files[d.owner].input().reject(d.start, "write to constant storage");
@@ -3551,7 +3604,7 @@ fn check_outcomes(
         if builtin.math.bit_or(bound, ambient[i].*) != bound {
             s.reject(d.start, "external effects exceed outcomes");
         }
-        for k in d.first..d.first + d.count {
+        for k in d.first..d.first + d.count + d.logical {
             let allowed = parameters[k].effects.*;
             var cursor = inputs[k].*;
             while cursor != 0usize {

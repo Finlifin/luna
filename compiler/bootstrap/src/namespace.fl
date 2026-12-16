@@ -1225,6 +1225,16 @@ impl Namespace {
         inputs
     }
 
+    fn quote_index(*self, header: usize, name: str) -> ?usize {
+        for i in 0usize..self.headers[header].params.len() {
+            let param = self.headers[header].params[i];
+            continue while param.name.as_str() != name;
+            let .runtime(_) = param.domain.* else { return null; }
+            return i;
+        }
+        null
+    }
+
     fn value_slot(*self, header: usize, index: usize) -> ?Tuple<usize, ValueType> {
         let param = self.headers[header].params[index];
         let ty? = param.domain.*.value_type() else { return null; }

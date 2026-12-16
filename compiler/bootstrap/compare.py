@@ -217,7 +217,24 @@ fn main() -> i32 { let a = Leaf { n: 42, m: 3 } a.get() }
 """
 
 
+def quote_effect(bound, body="b.* = 17;", helper=""):
+    return (
+        helper + "fn relay()\n"
+        f"where quote a: lift *i32, quote b: lift *i32, outcomes {bound}\n"
+        "{ " + body + " } "
+        "fn main() -> i32 { let x = 1; let y = 0; relay<x.ref, y.ref>(); y }"
+    )
+
+
 CASES = {
+    "quote_effect_mixed": (CONST_POINTER + quote_effect("write(b)", "set<b>();", SET_QUOTE).replace("relay<x.ref, y.ref>", "relay<P, y.ref>"), 17),
+    "quote_effect_mixed_wrong": (CONST_POINTER + quote_effect("write(b)", "set<b>();", SET_QUOTE).replace("relay<x.ref, y.ref>", "relay<x.ref, P>"), None),
+    "quote_effect_write": (quote_effect("write(b)"), 17),
+    "quote_effect_wrong": (quote_effect("write(a)"), None),
+    "quote_effect_read": (quote_effect("write(b) and read(a)", "b.* = a.* + 16;"), 17),
+    "quote_effect_forward": (quote_effect("write(b)", "set<b>();", SET_QUOTE), 17),
+    "quote_effect_forward_wrong": (quote_effect("write(a)", "set<b>();", SET_QUOTE), None),
+    "quote_effect_unknown": (quote_effect("write(c)"), None),
     "spec_view_read": (SPEC_VIEW, 42),
     "spec_view_sibling": (SPEC_VIEW.replace("self.n.*", "self.m.*"), None),
     "spec_view_bad_field": (SPEC_VIEW.replace("self.n'refcell", "self.z'refcell"), None),
