@@ -614,3 +614,37 @@ fn unqualified_member_requires_a_unique_trait_source() {
         );
     }
 }
+
+#[test]
+fn derivation_requires_a_registered_strategy_and_complete_output() {
+    let source = r#"
+trait Read { fn get(*self) -> i32; }
+struct Count { n: i32 }
+derive fn by_field for Read { fn get(*self) -> i32 = self.n.*; }
+derive Read for Count;
+pub fn main() -> i32 = 0;
+"#;
+    let explicit = source.replace("derive Read for", "derive Read.use(by_field) for");
+    let valid = check_source("explicit", &explicit);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    for (label, src, message) in [
+        ("unmarked", source.to_owned(), "no default derivation"),
+        (
+            "empty",
+            explicit.replace("fn get(*self) -> i32 = self.n.*;", ""),
+            "missing required member",
+        ),
+        (
+            "marker",
+            "trait Marker {} struct Count {} derive Marker for Count;".to_owned(),
+            "no default derivation",
+        ),
+    ] {
+        let report = check_source(label, &src);
+        assert!(
+            report.diagnostics.join("\n").contains(message),
+            "{label}: {:?}",
+            report.diagnostics
+        );
+    }
+}

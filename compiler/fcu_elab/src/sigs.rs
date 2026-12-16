@@ -6965,101 +6965,6 @@ pub fn elaborate_impl_header(
             }
         }
     }
-    // Enforce `spec fn` trait method modifier parity AND completeness of explicit `impl Trait for Type`.
-    if trait_decl != DeclId(u32::MAX) && matches!(item.kind, OwnedItemKind::Impl(_)) {
-        if let Ok(th) = pt.ensure_trait_header(trait_decl, exec) {
-            let trait_members = fcu_tyres::decode_decl_slice(&pt.fcu.pool, th.members);
-            for &m_decl in &methods {
-                let Some(m_meta) = pt.fcu.decls.meta(m_decl) else {
-                    continue;
-                };
-                if !m_meta.flags.contains(DeclFlags::IS_SPEC) {
-                    let matching_spec_trait_member = trait_members.iter().any(|&tm| {
-                        pt.fcu.decls.meta(tm).is_some_and(|tmm| {
-                            tmm.name == m_meta.name && tmm.flags.contains(DeclFlags::IS_SPEC)
-                        })
-                    });
-                    if matching_spec_trait_member {
-                        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-                        let m_span = file
-                            .decl_to_item
-                            .get(&m_decl)
-                            .and_then(|&idx| file.items.get(idx as usize))
-                            .map_or(item.span, |it| it.span);
-                        return Err(sig_error(
-                            pt.fcu,
-                            AnalUnit::impl_header(decl),
-                            impl_file,
-                            m_span,
-                            format!(
-                                "trait method `{}` is declared `spec` and must be implemented as `spec fn`",
-                                pt.fcu.pool.sym_str(m_meta.name)
-                            ),
-                        ));
-                    }
-                }
-            }
-            let trait_is_comptime_only = pt
-                .fcu
-                .decls
-                .meta(trait_decl)
-                .is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME));
-            let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-            let trait_name = pt
-                .fcu
-                .decls
-                .meta(trait_decl)
-                .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
-                .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
-            for &tm in &trait_members {
-                let Some(tm_meta) = pt.fcu.decls.meta(tm).copied() else {
-                    continue;
-                };
-                let Some((tm_file, tm_item)) = exec.load_decl_hir(pt.fcu, tm) else {
-                    continue;
-                };
-                let member_is_comptime_phase = tm_file
-                    .decl_to_item
-                    .get(&tm)
-                    .and_then(|item_idx| tm_file.item_attrs.get(item_idx))
-                    .is_some_and(|attrs| {
-                        attrs.iter().any(|a| {
-                            a.expression.contains("comptime_phase")
-                                || a.config_key.as_deref() == Some("comptime_phase")
-                        })
-                    });
-                if !trait_is_comptime_only && member_is_comptime_phase != is_comptime_phase {
-                    continue;
-                }
-                let is_required = match &tm_item.kind {
-                    OwnedItemKind::FnDeclaration(_) => true,
-                    OwnedItemKind::Associated(a) => a.default.is_none(),
-                    _ => false,
-                };
-                if !is_required {
-                    continue;
-                }
-                let implemented = methods.iter().chain(assoc_recipes.iter()).any(|&m| {
-                    pt.fcu
-                        .decls
-                        .meta(m)
-                        .is_some_and(|mm| mm.name == tm_meta.name)
-                });
-                if !implemented {
-                    let mname = pt.fcu.pool.sym_str(tm_meta.name).to_string();
-                    return Err(sig_error(
-                        pt.fcu,
-                        AnalUnit::impl_header(decl),
-                        impl_file,
-                        item.span,
-                        format!(
-                            "missing required member `{mname}` in implementation of trait `{trait_name}`"
-                        ),
-                    ));
-                }
-            }
-        }
-    }
     // For `derive Trait.use(strategy) for Type` AND default `derive Trait for Type`, link the
     // matching `Deriver`'s generated methods directly into `ImplHeaderData.methods` so calls
     // resolve to the deriver's real method implementations rather than bodiless trait declarations!
@@ -7193,10 +7098,8 @@ pub fn elaborate_impl_header(
             // Default deriver lookup (`derive SoaRecord for Particle;` / `derive FormatLabel<.json> for Tagged;`):
             // locate all matching `DeclKind::CodeGenerator` targeting `trait_decl` with compatible
             // trait arguments, checking for ambiguity and unmatched parametric targets!
-            let trait_pkg = pt.fcu.decls.meta(trait_decl).map(|m| m.pkg);
             let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-            let mut best_score = 0u8;
-            let mut best_cands: SmallVec<[DeclId; 4]> = SmallVec::new();
+            let mut defaults: SmallVec<[DeclId; 4]> = SmallVec::new();
             for raw_id in 0..pt.fcu.decls.decl_count() {
                 let cand = DeclId(raw_id);
                 let Some(m) = pt.fcu.decls.meta(cand).copied() else {
@@ -7208,17 +7111,16 @@ pub fn elaborate_impl_header(
                 let Ok(csig) = pt.ensure_decl_sig(cand, exec) else {
                     continue;
                 };
-                let (targets_trait, args_match, exact_args) = match pt.fcu.pool.view(csig.sig) {
+                let args_match = match pt.fcu.pool.view(csig.sig) {
                     TermData::TraitObject {
                         interface: td,
                         args: cand_args,
                     } if td == trait_decl => {
                         let cvec: SmallVec<[TermId; 4]> = cand_args.into_iter().collect();
                         if cvec.len() != derive_trait_args.len() {
-                            (true, false, false)
+                            false
                         } else {
                             let mut all_ok = true;
-                            let mut all_exact = true;
                             for (&ca, &da) in cvec.iter().zip(derive_trait_args.iter()) {
                                 if ca == da {
                                     continue;
@@ -7228,71 +7130,43 @@ pub fn elaborate_impl_header(
                                     TermData::Bound { .. } | TermData::Rigid { .. }
                                 ) || ca == TermId::ANY_TYPE
                                 {
-                                    all_exact = false;
+                                    continue;
                                 } else {
                                     all_ok = false;
                                     break;
                                 }
                             }
-                            (true, all_ok, all_exact)
+                            all_ok
                         }
                     }
-                    _ => (false, false, false),
+                    _ => false,
                 };
-                if !targets_trait || !args_match {
+                if !args_match {
                     continue;
                 }
                 let is_default_marked = csig.attrs.contains(fcu::DeclAttrBits::DERIVE_STRATEGY)
                     || pt
                         .ensure_decl_attrs(cand, exec)
                         .is_ok_and(|bits| bits.contains(fcu::DeclAttrBits::DERIVE_STRATEGY));
-                // Only `^attrs.derivation.default` strategies (or same-package strategies when
-                // no default marker exists) participate in default derivation.
-                if !is_default_marked && trait_pkg != Some(m.pkg) {
-                    continue;
-                }
-                let mut score = 1u8;
-                if trait_pkg == Some(m.pkg) {
-                    score += 1;
-                }
                 if is_default_marked {
-                    score += 2;
-                }
-                if exact_args && !derive_trait_args.is_empty() {
-                    score += 2;
-                }
-                if score > best_score {
-                    best_score = score;
-                    best_cands.clear();
-                    best_cands.push(cand);
-                } else if score == best_score {
-                    best_cands.push(cand);
+                    defaults.push(cand);
                 }
             }
-            if best_cands.len() > 1 {
+            let message = match defaults.len() {
+                0 => Some("no default derivation strategy matches trait"),
+                1 => None,
+                _ => Some("ambiguous default derivation strategies for trait"),
+            };
+            if let Some(message) = message {
                 return Err(sig_error(
                     pt.fcu,
                     AnalUnit::impl_header(decl),
                     impl_file,
                     item.span,
-                    "ambiguous default derivation strategies for trait",
+                    message,
                 ));
             }
-            if best_cands.is_empty() {
-                let trait_has_members = pt
-                    .ensure_trait_header(trait_decl, exec)
-                    .is_ok_and(|th| !th.members.is_empty());
-                if trait_has_members {
-                    return Err(sig_error(
-                        pt.fcu,
-                        AnalUnit::impl_header(decl),
-                        impl_file,
-                        item.span,
-                        "no default derivation strategy matches trait",
-                    ));
-                }
-            }
-            best_cands.first().copied()
+            defaults.first().copied()
         } else {
             None
         };
@@ -7449,6 +7323,101 @@ pub fn elaborate_impl_header(
         }
     }
 
+    // Enforce `spec fn` trait method modifier parity AND completeness after attaching generated methods.
+    if trait_decl != DeclId(u32::MAX) {
+        if let Ok(th) = pt.ensure_trait_header(trait_decl, exec) {
+            let trait_members = fcu_tyres::decode_decl_slice(&pt.fcu.pool, th.members);
+            for &m_decl in &methods {
+                let Some(m_meta) = pt.fcu.decls.meta(m_decl) else {
+                    continue;
+                };
+                if !m_meta.flags.contains(DeclFlags::IS_SPEC) {
+                    let matching_spec_trait_member = trait_members.iter().any(|&tm| {
+                        pt.fcu.decls.meta(tm).is_some_and(|tmm| {
+                            tmm.name == m_meta.name && tmm.flags.contains(DeclFlags::IS_SPEC)
+                        })
+                    });
+                    if matching_spec_trait_member {
+                        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+                        let m_span = file
+                            .decl_to_item
+                            .get(&m_decl)
+                            .and_then(|&idx| file.items.get(idx as usize))
+                            .map_or(item.span, |it| it.span);
+                        return Err(sig_error(
+                            pt.fcu,
+                            AnalUnit::impl_header(decl),
+                            impl_file,
+                            m_span,
+                            format!(
+                                "trait method `{}` is declared `spec` and must be implemented as `spec fn`",
+                                pt.fcu.pool.sym_str(m_meta.name)
+                            ),
+                        ));
+                    }
+                }
+            }
+            let trait_is_comptime_only = pt
+                .fcu
+                .decls
+                .meta(trait_decl)
+                .is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME));
+            let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+            let trait_name = pt
+                .fcu
+                .decls
+                .meta(trait_decl)
+                .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
+            for &tm in &trait_members {
+                let Some(tm_meta) = pt.fcu.decls.meta(tm).copied() else {
+                    continue;
+                };
+                let Some((tm_file, tm_item)) = exec.load_decl_hir(pt.fcu, tm) else {
+                    continue;
+                };
+                let member_is_comptime_phase = tm_file
+                    .decl_to_item
+                    .get(&tm)
+                    .and_then(|item_idx| tm_file.item_attrs.get(item_idx))
+                    .is_some_and(|attrs| {
+                        attrs.iter().any(|a| {
+                            a.expression.contains("comptime_phase")
+                                || a.config_key.as_deref() == Some("comptime_phase")
+                        })
+                    });
+                if !trait_is_comptime_only && member_is_comptime_phase != is_comptime_phase {
+                    continue;
+                }
+                let is_required = match &tm_item.kind {
+                    OwnedItemKind::FnDeclaration(_) => true,
+                    OwnedItemKind::Associated(a) => a.default.is_none(),
+                    _ => false,
+                };
+                if !is_required {
+                    continue;
+                }
+                let implemented = methods.iter().chain(assoc_recipes.iter()).any(|&m| {
+                    pt.fcu
+                        .decls
+                        .meta(m)
+                        .is_some_and(|mm| mm.name == tm_meta.name)
+                });
+                if !implemented {
+                    let mname = pt.fcu.pool.sym_str(tm_meta.name).to_string();
+                    return Err(sig_error(
+                        pt.fcu,
+                        AnalUnit::impl_header(decl),
+                        impl_file,
+                        item.span,
+                        format!(
+                            "missing required member `{mname}` in implementation of trait `{trait_name}`"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
     let phase = if is_comptime_phase {
         ImplPhase::Comptime
     } else {
