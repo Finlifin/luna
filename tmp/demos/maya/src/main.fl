@@ -9,32 +9,64 @@ mod checks;
 
 use canvas.Canvas;
 use checks.exercise;
-use editor.Editor;
+use editor.{Editor, Tool}
 use layout.logical;
 use silver_text.GlyphAtlas;
 use silver_window.native.{DesktopEvent, DesktopKey, DesktopWindow}
 
-fn window(app: *Editor, c: *Canvas, smoke: bool) -> i32 {
+fn window(app: *Editor, c: *Canvas, smoke: bool, direct: bool, profile: bool, measure: bool) -> i32 {
     var win = DesktopWindow.open("Flurry  |  Polygon Modeling", 1280u32, 800u32)! {
         _ => return 3,
     }
 
+    c.direct.* = direct and win.open_viewport();
+    return 7 while profile and not c.direct.*;
+    var frames = 0;
     var dirty = true;
+    var navigation = false;
     while true {
         let (pw, ph) = win.physical_size();
         let dpi = win.dpi_scale().max(1.0);
-        if dirty {
+        if dirty and win.frame_ready() {
+            c.reuse.* =
+                c.direct.*
+                    and navigation
+                    and c.generation.* > 0u64
+                    and app.tool.* == Tool.select
+                    and app.drawer.* == 0
+                    and app.menu.* == 0
+                    and not app.radial.*
+                    and app.layout.w.* >= 600
+                    and app.layout.h.* >= 480;
             app.resize(c, pw.max(1u32).as(i32), ph.max(1u32).as(i32), dpi);
+            let start = win.now_ns();
+            if profile {
+                if frames == 0 or app.drag.* != 1 {
+                    app.press(c, 500, 300, 1, true, false);
+                }
+                app.motion(500 + frames * 3, 300 + frames / 3);
+            }
             app.draw(c);
-            let shown = win.present_xrgb(c.rgb, pw, ph);
+            let ready = win.now_ns();
+            let shown = c.present(win.ref, app.wire.*, measure);
+            return 9 while not shown and c.direct.*;
+            if profile {
+                std.fmt.eprintln("orbit {} {} {} {} {} {}", frames, pw, ph, ready - start, win.last_present_ns(), win.refresh_ns())! {
+                    _ => return 8,
+                }
+                frames += 1;
+                if frames == 6 {
+                    win.maximize();
+                }
+                return 0 while frames >= 540;
+            }
             if shown and smoke {
                 return 0;
             }
-            dirty = not shown;
+            dirty = not shown or profile;
+            navigation = true;
         }
-        if dirty {
-            win.delay_ms(8u32);
-        } else {
+        if not dirty or not win.frame_ready() {
             win.wait_event();
         }
         while true {
@@ -43,35 +75,53 @@ fn window(app: *Editor, c: *Canvas, smoke: bool) -> i32 {
                 .quit => return 0,
                 .backend_failed => return 4,
                 .resized(_, _) => {
+                    navigation = false;
                     dirty = true;
                     break;
                 },
-                .exposed => dirty = true,
+                .exposed => {
+                    navigation = false;
+                    dirty = true;
+                },
                 .mouse_move(x, y) => {
                     let previous = app.layout.shelf_at(app.x.*, app.y.*);
                     app.motion(logical(x, dpi), logical(y, dpi));
                     if app.drag.* != 0 or app.radial.* or app.layout.shelf_at(app.x.*, app.y.*) != previous {
+                        if app.drag.* < 1 or app.drag.* > 3 {
+                            navigation = false;
+                        }
                         dirty = true;
                     }
                 },
                 .mouse_down(x, y, b) => {
                     let mods = win.button_modifiers();
                     app.press(c, logical(x, dpi), logical(y, dpi), b, mods.alt, mods.shift);
+                    if app.drag.* < 1 or app.drag.* > 3 {
+                        navigation = false;
+                    }
                     dirty = true;
                 },
                 .mouse_up(x, y, _) => {
+                    if app.drag.* < 1 or app.drag.* > 3 {
+                        navigation = false;
+                    }
                     app.release(logical(x, dpi), logical(y, dpi));
                     dirty = true;
                 },
                 .mouse_wheel(n) => {
+                    if not app.layout.inside(app.x.*, app.y.*) or app.drawer.* != 0 {
+                        navigation = false;
+                    }
                     app.wheel(n);
                     dirty = true;
                 },
                 .key_down(k, mods) => {
+                    navigation = false;
                     app.key(k, mods.ctrl, mods.shift);
                     dirty = true;
                 },
                 .focus_lost => {
+                    navigation = false;
                     app.key(DesktopKey.escape, false, false);
                     dirty = true;
                 },
@@ -102,8 +152,8 @@ pub fn main() -> i32 {
         if arg == "--profile" {
             return checks.profile(app.ref, c.ref);
         }
-        if arg == "--smoke" {
-            return window(app.ref, c.ref, true);
+        if arg == "--smoke" or arg == "--profile-window" or arg == "--profile-fence" {
+            return window(app.ref, c.ref, arg == "--smoke", true, arg != "--smoke", arg == "--profile-fence");
         }
         if arg == "--gpu-preview" or arg == "--cpu-preview" or arg == "--preview" or arg == "--radial" or arg == "--classic" {
             var w = 1280i32;
@@ -130,7 +180,7 @@ pub fn main() -> i32 {
         }
         return 5;
     }
-    window(app.ref, c.ref, false)
+    window(app.ref, c.ref, false, arg != "--cpu", false, false)
 }
 
 fn dimension(s: str) -> i32 {

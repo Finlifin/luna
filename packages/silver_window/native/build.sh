@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 out=$(realpath -m "${1:-../target/native}")
 mkdir -p "$out"
 for stage in vert frag; do
+  glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O -mfmt=c "../../silver_draw/native/viewport.$stage" -o "$out/viewport.$stage.inc"
   glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O -mfmt=c "../../silver_draw/native/silver.$stage" -o "$out/silver.$stage.inc"
 done
 glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O -mfmt=c -DSILVER_VIDEO ../../silver_draw/native/silver.frag -o "$out/silver.video.inc"

@@ -465,6 +465,47 @@ int sw_gpu_present(Gpu *g) {
   }
   return wl_display_flush(g->display) >= 0 || errno == EAGAIN;
 }
+void sw_maximize(Window *w) {
+  xdg_toplevel_set_maximized(w->top);
+  wl_surface_commit(w->surface);
+  wl_display_roundtrip(w->display);
+}
+
+int sw_viewport_open(Window *w) {
+  if (w->gpu || w->frame)
+    return 0;
+  Gpu *g = sw_gpu_open(w);
+  return g && viewport_init(g);
+}
+
+// UI-thread path. FIFO image acquisition provides back pressure. Request
+// feedback on the default queue so input and timing share one event pump.
+int sw_viewport(Window *w, const ViewportFrame *v, uint32_t width,
+                uint32_t height, int measure) {
+  Gpu *g = w->gpu;
+  if (w->frame || !g || !g->viewport[4] || !v || width != (uint32_t)sw_width(w) ||
+      height != (uint32_t)sw_height(w))
+    return 0;
+  GpuFrame frame = {.width = width, .height = height};
+  uint64_t start = measure ? sw_now_ns() : 0;
+  if (!draw_frame(g, &frame, v))
+    return 0;
+  if (measure && vkWaitForFences(g->device, 1, &g->flights[g->slot].fence,
+                                 VK_TRUE, 2000000000ull) != VK_SUCCESS)
+    return 0;
+  if (measure)
+    fprintf(stderr, "viewport fence %llu acquire %llu\n",
+            (unsigned long long)(sw_now_ns() - start - g->acquire_ns),
+            (unsigned long long)g->acquire_ns);
+  w->frame = wl_surface_frame(w->surface);
+  if (!w->frame)
+    return 0;
+  wl_callback_add_listener(w->frame, &frame_listener, w);
+  if (w->monotonic)
+    observe_frame(&w->clock, w->timing, w->surface);
+  return gpu_present(g) && (wl_display_flush(w->display) >= 0 || errno == EAGAIN);
+}
+
 static uint32_t swap_rb(uint32_t c) {
   return (c & 0xff00) | ((c & 255) << 16) | ((c >> 16) & 255);
 }

@@ -34,7 +34,7 @@ typedef struct {
   VkDescriptorSet set;
   Upload data[4];
   DmaImage dma;
-  uint64_t commit;
+  uint64_t commit, overlay;
   uint32_t generation, entries;
 } Flight;
 typedef struct {
@@ -42,6 +42,11 @@ typedef struct {
   VkImageView view;
   VkSemaphore finished;
 } Target;
+typedef struct {
+  VkImage image;
+  VkImageView view;
+  VkDeviceMemory memory;
+} Attachment;
 typedef struct {
   VkInstance instance;
   VkSurfaceKHR surface;
@@ -58,6 +63,8 @@ typedef struct {
   VkDescriptorPool descriptors;
   VkPipelineLayout layout;
   VkPipeline pipeline, video;
+  VkPipeline viewport[5];
+  Attachment color, depth;
   VkSampler sampler;
   SilverDmaSource *source;
   PFN_vkGetMemoryFdPropertiesKHR fd_props;
@@ -76,7 +83,7 @@ typedef struct {
   struct wp_presentation *timing;
   struct PresentationClock *clock;
   int interrupt_fd;
-  uint64_t frames;
+  uint64_t frames, acquire_ns;
 } Gpu;
 
 #define CHECK(call)                                                            \
@@ -97,7 +104,15 @@ static void release_upload(Gpu *g, Upload *b) {
   vkFreeMemory(g->device, b->memory, NULL);
   *b = (Upload){0};
 }
+static void drop_attachment(Gpu *g, Attachment *a) {
+  vkDestroyImageView(g->device, a->view, NULL);
+  vkDestroyImage(g->device, a->image, NULL);
+  vkFreeMemory(g->device, a->memory, NULL);
+  *a = (Attachment){0};
+}
 static void drop_swap(Gpu *g) {
+  drop_attachment(g, &g->color);
+  drop_attachment(g, &g->depth);
   for (uint32_t i = 0; i < g->n; i++) {
     vkDestroyImageView(g->device, g->targets[i].view, NULL);
     vkDestroySemaphore(g->device, g->targets[i].finished, NULL);
@@ -130,6 +145,8 @@ static void gpu_drop(Gpu *g) {
     vkDestroyCommandPool(g->device, g->pool, NULL);
     vkDestroyPipeline(g->device, g->pipeline, NULL);
     vkDestroyPipeline(g->device, g->video, NULL);
+    for (unsigned i = 0; i < 5; i++)
+      vkDestroyPipeline(g->device, g->viewport[i], NULL);
     vkDestroySampler(g->device, g->sampler, NULL);
     vkDestroyPipelineLayout(g->device, g->layout, NULL);
     vkDestroyDescriptorPool(g->device, g->descriptors, NULL);
@@ -188,6 +205,77 @@ static bool select_device(Gpu *g, VkPhysicalDevice device) {
     }
   }
   return false;
+}
+
+static bool make_pipeline(Gpu *g, VkPipelineShaderStageCreateInfo *stages,
+                          int mode, VkPipeline *result) {
+  VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+  VkPipelineViewportStateCreateInfo vp = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1,
+      .scissorCount = 1};
+  VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .lineWidth = 1};
+  VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+  VkPipelineColorBlendAttachmentState blend = {
+      .blendEnable = 1,
+      .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+      .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+      .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      .colorWriteMask = 15};
+  VkPipelineColorBlendStateCreateInfo cb = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1,
+      .pAttachments = &blend};
+  VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT,
+                              VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo dyn = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 2,
+      .pDynamicStates = dynamic};
+  VkPipelineRenderingCreateInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &g->format};
+  VkGraphicsPipelineCreateInfo pipeline = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &rendering,
+      .stageCount = 2,
+      .pStages = stages,
+      .pVertexInputState = &vi,
+      .pInputAssemblyState = &ia,
+      .pViewportState = &vp,
+      .pRasterizationState = &rs,
+      .pMultisampleState = &ms,
+      .pColorBlendState = &cb,
+      .pDynamicState = &dyn,
+      .layout = g->layout};
+  VkPipelineDepthStencilStateCreateInfo z = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = mode == 1 || mode == 2 || mode == 4,
+      .depthWriteEnable = mode == 1 || mode == 4,
+      .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL};
+  if (mode >= 0) {
+    rendering.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+    pipeline.pDepthStencilState = &z;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_8_BIT;
+    if (mode == 2)
+      ia.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+    blend.blendEnable = mode == 3;
+    if (mode == 4)
+      blend.colorWriteMask = 0;
+  }
+  CHECK(vkCreateGraphicsPipelines(g->device, VK_NULL_HANDLE, 1, &pipeline, NULL,
+                                  result));
+  return true;
 }
 
 static bool gpu_init(Gpu *g, struct wl_display *display,
@@ -327,57 +415,8 @@ static bool gpu_init(Gpu *g, struct wl_display *display,
         .module = g->shaders[i],
         .pName = "main"};
   }
-  VkPipelineVertexInputStateCreateInfo vi = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-  VkPipelineInputAssemblyStateCreateInfo ia = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
-  VkPipelineViewportStateCreateInfo vp = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-      .viewportCount = 1,
-      .scissorCount = 1};
-  VkPipelineRasterizationStateCreateInfo rs = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-      .lineWidth = 1};
-  VkPipelineMultisampleStateCreateInfo ms = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
-  VkPipelineColorBlendAttachmentState blend = {
-      .blendEnable = 1,
-      .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
-      .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-      .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
-      .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-      .colorWriteMask = 15};
-  VkPipelineColorBlendStateCreateInfo cb = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-      .attachmentCount = 1,
-      .pAttachments = &blend};
-  VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT,
-                              VK_DYNAMIC_STATE_SCISSOR};
-  VkPipelineDynamicStateCreateInfo dyn = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-      .dynamicStateCount = 2,
-      .pDynamicStates = dynamic};
-  VkPipelineRenderingCreateInfo rendering = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-      .colorAttachmentCount = 1,
-      .pColorAttachmentFormats = &g->format};
-  VkGraphicsPipelineCreateInfo pipeline = {
-      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-      .pNext = &rendering,
-      .stageCount = 2,
-      .pStages = stages,
-      .pVertexInputState = &vi,
-      .pInputAssemblyState = &ia,
-      .pViewportState = &vp,
-      .pRasterizationState = &rs,
-      .pMultisampleState = &ms,
-      .pColorBlendState = &cb,
-      .pDynamicState = &dyn,
-      .layout = g->layout};
-  CHECK(vkCreateGraphicsPipelines(g->device, VK_NULL_HANDLE, 1, &pipeline, NULL,
-                                  &g->pipeline));
+  if (!make_pipeline(g, stages, -1, &g->pipeline))
+    return false;
   if (dma) {
     VkSamplerCreateInfo sampler = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
@@ -391,10 +430,10 @@ static bool gpu_init(Gpu *g, struct wl_display *display,
         .codeSize = sizeof video_code,
         .pCode = video_code};
     CHECK(vkCreateShaderModule(g->device, &module, NULL, &stages[1].module));
-    VkResult result = vkCreateGraphicsPipelines(g->device, VK_NULL_HANDLE, 1,
-                                                &pipeline, NULL, &g->video);
+    bool ok = make_pipeline(g, stages, -1, &g->video);
     vkDestroyShaderModule(g->device, stages[1].module, NULL);
-    CHECK(result);
+    if (!ok)
+      return false;
   }
   return true;
 }
@@ -518,10 +557,13 @@ static void barrier(VkCommandBuffer cmd, VkImage image, bool present) {
   vkCmdPipelineBarrier2(cmd, &info);
 }
 
+#include "viewport.h"
+uint64_t sw_now_ns(void);
 int sw_gpu_wait(Gpu *g);
 
-// Called only on the raster thread, after acquiring the frame mailbox.
-int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
+// Exclusive submission by either the compositor or the UI viewport owner.
+static int draw_frame(Gpu *g, const GpuFrame *frame,
+                      const ViewportFrame *mesh) {
   if (!g || !frame || g->pending)
     return 0;
   if (g->web) {
@@ -534,30 +576,41 @@ int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
       g->size.height != frame->height)
     if (!create_swap(g, frame->width, frame->height))
       return 0;
-  // Two fence-backed slots each upload the immutable scene once per commit.
-  if (!frame->commit || f->commit != frame->commit) {
-    if (!upload(g, f, 0, frame->instances, (size_t)frame->count * 144))
+  bool video = false;
+  if (mesh) {
+    if (!viewport_upload(g, f, mesh))
       return 0;
-    f->commit = frame->commit;
-  }
-  if (!upload(g, f, 3, frame->layers, (size_t)frame->layer_count * 48))
-    return 0;
-  // The window owns one append-only atlas. Reset increments generation.
-  // Each fence-protected slot uploads a new atlas version exactly once.
-  if (!f->data[1].buffer || f->generation != frame->generation ||
-      f->entries != frame->entries) {
-    if (!upload(g, f, 1, frame->mask, (size_t)frame->mask_w * frame->mask_h) ||
-        !upload(g, f, 2, frame->color,
-                (size_t)frame->color_w * frame->color_h * 4))
+    f->commit = 0;
+    f->generation = f->entries = 0;
+  } else {
+    f->overlay = 0;
+    // Two fence-backed slots each upload the immutable scene once per commit.
+    if (!frame->commit || f->commit != frame->commit) {
+      if (!upload(g, f, 0, frame->instances, (size_t)frame->count * 144))
+        return 0;
+      f->commit = frame->commit;
+    }
+    if (!upload(g, f, 3, frame->layers, (size_t)frame->layer_count * 48))
       return 0;
-    f->generation = frame->generation;
-    f->entries = frame->entries;
+    // The window owns one append-only atlas. Reset increments generation.
+    // Each fence-protected slot uploads a new atlas version exactly once.
+    if (!f->data[1].buffer || f->generation != frame->generation ||
+        f->entries != frame->entries) {
+      if (!upload(g, f, 1, frame->mask,
+                  (size_t)frame->mask_w * frame->mask_h) ||
+          !upload(g, f, 2, frame->color,
+                  (size_t)frame->color_w * frame->color_h * 4))
+        return 0;
+      f->generation = frame->generation;
+      f->entries = frame->entries;
+    }
+    if (g->source && !dma_update(g, f))
+      return 0;
+    video = f->dma.frame.serial != 0;
   }
-  if (g->source && !dma_update(g, f))
-    return 0;
-  bool video = f->dma.frame.serial != 0;
   // Pre-render only into an immediately available image. When occluded,
   // stay in the interruptible callback wait instead of blocking in WSI.
+  uint64_t acquire_start = mesh ? sw_now_ns() : 0;
   VkResult r =
       vkAcquireNextImageKHR(g->device, g->swap, g->tick ? 0 : 2000000000ull,
                             f->available, VK_NULL_HANDLE, &g->image);
@@ -573,7 +626,11 @@ int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
     r = vkAcquireNextImageKHR(g->device, g->swap, 2000000000ull, f->available,
                               VK_NULL_HANDLE, &g->image);
   }
+  if (mesh)
+    g->acquire_ns = sw_now_ns() - acquire_start;
   if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
+    return 0;
+  if (mesh && !viewport_targets(g))
     return 0;
   Target *t = &g->targets[g->image];
   VkCommandBuffer cmd = f->cmd;
@@ -585,61 +642,66 @@ int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
   if (video)
     dma_barrier(g, f, true);
   barrier(cmd, t->image, false);
-  VkRenderingAttachmentInfo att = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = t->view,
-      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-      .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-  memcpy(att.clearValue.color.float32, frame->clear, sizeof(frame->clear));
-  VkRect2D area = {{0, 0}, g->size};
-  VkRenderingInfo rendering = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                               .renderArea = area,
-                               .layerCount = 1,
-                               .colorAttachmentCount = 1,
-                               .pColorAttachments = &att};
-  vkCmdBeginRendering(cmd, &rendering);
-  VkViewport vp = {0, 0, g->size.width, g->size.height, 0, 1};
-  vkCmdSetViewport(cmd, 0, 1, &vp);
-  vkCmdSetScissor(cmd, 0, 1, &area);
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipeline);
-  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->layout, 0, 1,
-                          &f->set, 0, NULL);
-  struct {
-    float width, height;
-    uint32_t mw, cw;
-  } push = {frame->width, frame->height, frame->mask_w, frame->color_w};
-  vkCmdPushConstants(cmd, g->layout,
-                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                     0, sizeof push, &push);
-  uint32_t first = 0;
-  if (video) {
-    SilverDmaFrame *v = &f->dma.frame;
-    float params[4] = {(float)v->visible_w / v->width,
-                       (float)v->visible_h / v->height, v->aspect,
-                       (float)((v->bt709 ? 1 : 0) | (v->full_range ? 2 : 0) |
-                               (v->bits == 10 ? 4 : 0))};
+  if (mesh) {
+    viewport_record(g, f, t, mesh);
+  } else {
+    VkRenderingAttachmentInfo att = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = t->view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    memcpy(att.clearValue.color.float32, frame->clear, sizeof(frame->clear));
+    VkRect2D area = {{0, 0}, g->size};
+    VkRenderingInfo rendering = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                 .renderArea = area,
+                                 .layerCount = 1,
+                                 .colorAttachmentCount = 1,
+                                 .pColorAttachments = &att};
+    vkCmdBeginRendering(cmd, &rendering);
+    VkViewport vp = {0, 0, g->size.width, g->size.height, 0, 1};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &area);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->layout, 0,
+                            1, &f->set, 0, NULL);
+    struct {
+      float width, height;
+      uint32_t mw, cw;
+    } push = {frame->width, frame->height, frame->mask_w, frame->color_w};
     vkCmdPushConstants(cmd, g->layout,
                        VK_SHADER_STAGE_VERTEX_BIT |
                            VK_SHADER_STAGE_FRAGMENT_BIT,
-                       16, sizeof params, params);
-    for (uint32_t i = 0; i < frame->count; i++) {
-      uint32_t kind;
-      memcpy(&kind, (const char *)frame->instances + 144ull * i + 128,
-             sizeof kind);
-      if (kind != 5)
-        continue;
-      if (i > first)
-        vkCmdDraw(cmd, 6, i - first, 0, first);
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->video);
-      vkCmdDraw(cmd, 6, 1, 0, i);
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipeline);
-      first = i + 1;
+                       0, sizeof push, &push);
+    uint32_t first = 0;
+    if (video) {
+      SilverDmaFrame *v = &f->dma.frame;
+      float params[4] = {(float)v->visible_w / v->width,
+                         (float)v->visible_h / v->height, v->aspect,
+                         (float)((v->bt709 ? 1 : 0) | (v->full_range ? 2 : 0) |
+                                 (v->bits == 10 ? 4 : 0))};
+      vkCmdPushConstants(cmd, g->layout,
+                         VK_SHADER_STAGE_VERTEX_BIT |
+                             VK_SHADER_STAGE_FRAGMENT_BIT,
+                         16, sizeof params, params);
+      for (uint32_t i = 0; i < frame->count; i++) {
+        uint32_t kind;
+        memcpy(&kind, (const char *)frame->instances + 144ull * i + 128,
+               sizeof kind);
+        if (kind != 5)
+          continue;
+        if (i > first)
+          vkCmdDraw(cmd, 6, i - first, 0, first);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->video);
+        vkCmdDraw(cmd, 6, 1, 0, i);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipeline);
+        first = i + 1;
+      }
     }
+    if (first < frame->count)
+      vkCmdDraw(cmd, 6, frame->count - first, 0, first);
+    vkCmdEndRendering(cmd);
   }
-  if (first < frame->count)
-    vkCmdDraw(cmd, 6, frame->count - first, 0, first);
-  vkCmdEndRendering(cmd);
   if (video)
     dma_barrier(g, f, false);
   barrier(cmd, t->image, true);
@@ -665,10 +727,13 @@ int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
   CHECK(vkResetFences(g->device, 1, &f->fence));
   CHECK(vkQueueSubmit2(g->queue, 1, &submit, f->fence));
   g->pending = true;
-  if (!g->frames++ && getenv("SILVER_TRACE"))
+  if (!g->frames++ && !mesh && getenv("SILVER_TRACE"))
     fprintf(stderr, "Silver Vulkan vkQueueSubmit2: %ux%u, %u SDF instances\n",
             frame->width, frame->height, frame->count);
   return 1;
+}
+int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
+  return draw_frame(g, frame, NULL);
 }
 static bool gpu_present(Gpu *g) {
   if (g->web) {

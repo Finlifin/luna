@@ -3,6 +3,7 @@ use std.ffi.c.DynamicLink;
 use std.prelude.*;
 
 -- Input positions are in pixels relative to the viewport. Larger Z wins.
+^attrs.packed.byte
 pub struct Point {
     pub x: f32,
     pub y: f32,
@@ -11,6 +12,7 @@ pub struct Point {
 
 derive Clone, Copy for Point;
 
+^attrs.packed.byte
 pub struct Triangle {
     pub a: Point,
     pub b: Point,
@@ -63,6 +65,35 @@ struct Bounds {
 derive Clone, Copy for Bounds;
 
 impl Triangle {
+    -- Query only the requested physical pixel, without transferring an
+    -- entire depth/ID attachment to the host on every camera movement.
+    pub fn pick(tris: *Vec<Triangle>, x: f32, y: f32) -> ?usize {
+        var best = -3.402823e38f32;
+        var result: ?usize = null;
+        for i in 0usize..tris.len() {
+            let t = tris[i].*;
+            continue while x + 0.5 < t.a.x.min(t.b.x).min(t.c.x)
+                or x - 0.5 > t.a.x.max(t.b.x).max(t.c.x)
+                or y + 0.5 < t.a.y.min(t.b.y).min(t.c.y)
+                or y - 0.5 > t.a.y.max(t.b.y).max(t.c.y);
+            let (p, b) = t.setup(1usize, 1usize);
+            continue while b.x1 == 0usize;
+            for j in 0usize..8usize {
+                let (dx, dy) = tap(j);
+                let u = x - p.x + dx / 16.0;
+                let v = y - p.y + dy / 16.0;
+                let a = u * p.ux + v * p.uy;
+                let c = u * p.vx + v * p.vy;
+                let depth = p.z + a * p.uz + c * p.vz;
+                if a >= -0.000001 and c >= -0.000001 and a + c <= 1.000001 and depth > best {
+                    best = depth;
+                    result = i;
+                }
+            }
+        }
+        result
+    }
+
     fn setup(self, w: usize, h: usize) -> Tuple<Plane, Bounds> {
         let a = self.a;
         let b = self.b;
@@ -352,6 +383,11 @@ test mesh_coverage_depth_and_shared_edges {
     let seam = joined[8usize * 17usize + 8usize].*;
     let front = joined[18usize].*;
     assumes seam.coverage == 8u32 and seam.color == 0x800080u32;
+    let picked = Triangle.pick(tris.ref, 1.0, 1.0);
+    let missed = Triangle.pick(tris.ref, 30.0, 20.0);
+    let ok = picked.unwrap_or(99usize) == 2usize and missed.unwrap_or(99usize) == 99usize;
+    assumes ok;
+    assumes Type.size_of(Triangle) == 40usize;
     tris.clear();
     r.render_into(17, 17, tris.ref, joined.ref);
     let cleared = joined[18usize].source.* == 0u32 and not r.used_gpu();

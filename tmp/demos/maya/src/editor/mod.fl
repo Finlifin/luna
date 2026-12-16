@@ -156,7 +156,13 @@ impl Editor {
                                 let marked = chosen and self.corner.* == k;
                                 c.stroke(u, w, if marked and self.mode.* == Mode.edge { GOLD } else { color }, true);
                                 if selected and self.mode.* == Mode.vertex and self.layout.inside(u.x.as(i32), u.y.as(i32)) {
-                                    if u.z >= c.depth_at((u.x * c.dpi.*).round().as(i32), (u.y * c.dpi.*).round().as(i32)) - 0.04 {
+                                    if c.direct.* {
+                                        let radius = (2.5f32 * c.dpi.*).round().as(i32);
+                                        for dy in -radius..(radius + 1) {
+                                            let t = dy.as(f32) / c.dpi.*;
+                                            c.stroke(u.add(v(-2.5, t, 0.0)), u.add(v(2.5, t, 0.0)), if marked { GOLD } else { 0xeb82ffu32 }, true);
+                                        }
+                                    } else if u.z >= c.depth_at((u.x * c.dpi.*).round().as(i32), (u.y * c.dpi.*).round().as(i32)) - 0.04 {
                                         c.rect(u.x.as(i32) - 2, u.y.as(i32) - 2, 5, 5, if marked { GOLD } else { 0xeb82ffu32 });
                                     }
                                 }

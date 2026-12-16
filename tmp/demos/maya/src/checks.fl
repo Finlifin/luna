@@ -26,6 +26,18 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     c.resolve(false);
     let hit? = c.hit_at(x + 1, y + 1) else { return 42; }
     return 43 while c.rgb[k].* != 0x800080u32 or hit.mesh != 2usize or hit.face != 4usize or c.depth_at(x + 1, y + 1) != 2.0;
+    c.direct.* = true;
+    let direct_hit? = c.hit_at(x + 1, y + 1) else { return 51; }
+    return 52 while direct_hit.mesh != hit.mesh or direct_hit.face != hit.face;
+    app.draw(c);
+    let generation = c.generation.*;
+    let pixel = c.rgb[c.at(80, 60)].*;
+    c.reuse.* = true;
+    app.motion(420, 320);
+    app.draw(c);
+    return 53 while c.lines.len() == 0usize or c.generation.* != generation or c.rgb[c.at(80, 60)].* != pixel;
+    c.reuse.* = false;
+    c.direct.* = false;
     app.draw(c);
     return 28 while c.rgb.len() != 358400usize or not app.layout.compact.*;
     app.press(c, 515, app.layout.bar.* + 14, 1, false, false);

@@ -100,6 +100,9 @@ const Native: Type = DynamicLink {
     sw_attach_feed: fn(usize, usize) -> i32,
     sw_take_feed: fn(usize) -> i32,
     sw_gpu_dma_source: fn(usize, usize) -> i32,
+    sw_maximize: fn(usize) -> void,
+    sw_viewport_open: fn(usize) -> i32,
+    sw_viewport: fn(usize, usize, u32, u32, i32) -> i32,
     sw_gpu_active: fn(usize) -> i32,
     sw_gpu_draw: fn(usize, usize) -> i32,
     sw_gpu_interrupt: fn(usize) -> void,
@@ -234,6 +237,20 @@ impl DesktopWindow {
     }
 
     pub fn take_feed_update(*self) -> bool = unsafe { self.lib.sw_take_feed(self.handle.*) } != 0i32;
+
+    pub fn maximize(*self) {
+        unsafe {
+            self.lib.sw_maximize(self.handle.*);
+        }
+    }
+
+    -- Exclusive UI-thread rendering. Do not share this window with a
+    -- compositor queue or software presenter while the viewport is active.
+    pub fn open_viewport(*self) -> bool = unsafe { self.lib.sw_viewport_open(self.handle.*) } != 0i32;
+
+    -- The caller supplies a live ViewportFrame and its spans for this call.
+    pub unsafe fn present_viewport(*self, frame: usize, width: u32, height: u32, measure: bool) -> bool =
+        self.lib.sw_viewport(self.handle.*, frame, width, height, if measure { 1 } else { 0 }) != 0i32;
 
     pub fn is_vulkan(*self) -> bool = unsafe { self.lib.sw_gpu_active(self.handle.*) } != 0i32;
     pub fn now_ns(*self) -> u64 = unsafe { self.lib.sw_now_ns() }
@@ -383,8 +400,7 @@ impl Drop for DesktopWindow {
     }
 }
 
-fn button_state(detail: i32) -> Tuple<u8, KeyMod> =
-    (detail'bitvec[0..8].as(u8), KeyMod.from_xkb(detail'bitvec[8..24].as(u16)));
+fn button_state(detail: i32) -> Tuple<u8, KeyMod> = (detail'bitvec[0..8].as(u8), KeyMod.from_xkb(detail'bitvec[8..24].as(u16)));
 
 test pointer_button_modifier_snapshot {
     let (b, m) = button_state(0x0503);

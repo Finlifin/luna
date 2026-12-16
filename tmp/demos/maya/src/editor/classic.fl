@@ -180,16 +180,6 @@ impl Editor {
         let start = std.time.Instant.now();
         self.render(c);
         c.view_ns.* = start.elapsed().as_nanos().as(u64);
-        self.draw_axes(c);
-        self.panels(c);
-        self.footer(c);
-        let cx = l.right - 44;
-        c.cube(cx, l.top + 43, 24, 0xd6d6d6);
-        c.text(cx - 15, l.top + 56, "F", DARK);
-        c.text(cx + 7, l.top + 56, "R", DARK);
-        c.text(cx - 4, l.top + 35, "T", DARK);
-        c.text(l.left + 14, l.top + 24, if self.cam.perspective.* { "persp" } else { "ortho" }, TXT);
-        c.text(l.left + 72, l.top + 24, if c.renderer.used_gpu() { "Vulkan 8x" } else { "CPU 8x" }, TXT);
         for i in 0..3 {
             let p = self.cam.project(self.cam.eye.*.add(vector(i))).sub(self.cam.center.*).mul(31.0 / self.cam.zoom.*);
             let x = l.left + 46;
@@ -207,6 +197,17 @@ impl Editor {
                     axis_color(i),
                 );
         }
+        return while c.reuse.*;
+        self.draw_axes(c);
+        self.panels(c);
+        self.footer(c);
+        let cx = l.right - 44;
+        c.cube(cx, l.top + 43, 24, 0xd6d6d6);
+        c.text(cx - 15, l.top + 56, "F", DARK);
+        c.text(cx + 7, l.top + 56, "R", DARK);
+        c.text(cx - 4, l.top + 35, "T", DARK);
+        c.text(l.left + 14, l.top + 24, if self.cam.perspective.* { "persp" } else { "ortho" }, TXT);
+        c.text(l.left + 72, l.top + 24, if c.direct.* or c.renderer.used_gpu() { "Vulkan 8x" } else { "CPU 8x" }, TXT);
         if not l.compact or self.drawer.* != 0 {
             self.docks(c);
         }

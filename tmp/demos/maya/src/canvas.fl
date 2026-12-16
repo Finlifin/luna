@@ -1,5 +1,6 @@
 use editor.panels.make_gui;
 use silver_draw.mesh.{MeshRenderer, Pixel, Point, Triangle}
+use silver_window.native.DesktopWindow;
 
 use mesh_kit.{Face, Mesh, V, View, v}
 
@@ -12,6 +13,17 @@ use layout.{Layout, logical, px}
 
 fn mix(a: u32, b: u32, t: u32) -> u32 {
     let s = 255u32 - t;
+    if a >= 0x1000000u32 {
+        -- Inverted alpha keeps all existing 24-bit colors opaque.
+        let remaining = a / 0x1000000u32 * s / 255u32;
+        return a while remaining == 255u32;
+        let old = a % 0x1000000u32;
+        let opacity = t * 255u32 / (255u32 - remaining);
+        let original = 255u32 - opacity;
+        let red = (old / 65536u32 * original + b / 65536u32 * opacity) / 255u32;
+        let green = (old / 256u32 % 256u32 * original + b / 256u32 % 256u32 * opacity) / 255u32;
+        return remaining * 0x1000000u32 + red * 65536u32 + green * 256u32 + (old % 256u32 * original + b % 256u32 * opacity) / 255u32;
+    }
     let r = (a / 65536u32 * s + b / 65536u32 * t) / 255u32;
     let g = (a / 256u32 % 256u32 * s + b / 256u32 % 256u32 * t) / 255u32;
     r * 65536u32 + g * 256u32 + (a % 256u32 * s + b % 256u32 * t) / 255u32
@@ -24,7 +36,31 @@ struct Hit {
 
 derive Clone, Copy for Hit;
 
+-- Native spans remain owned by Canvas until the flight upload completes.
+^attrs.packed.byte
+struct ViewportFrame {
+    faces: usize,
+    lines: usize,
+    pixels: usize,
+    generation: u64,
+    count: u32,
+    segments: u32,
+    left: u32,
+    top: u32,
+    width: u32,
+    height: u32,
+    wire: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
 struct Canvas {
+    direct: bool,
+    reuse: bool,
+    generation: u64,
+    lines: Vec<Triangle>,
     raster_ns: u64,
     compose_ns: u64,
     view_ns: u64,
@@ -51,6 +87,10 @@ struct Canvas {
 impl Canvas {
     fn new(font: GlyphAtlas, allow_gpu: bool) -> Self =
         Canvas {
+            direct: false,
+            reuse: false,
+            generation: 0,
+            lines: Vec<Triangle>.new(),
             raster_ns: 0,
             compose_ns: 0,
             view_ns: 0,
@@ -74,6 +114,7 @@ impl Canvas {
 
     fn resize(*self, width: i32, height: i32, dpi: f32) {
         return while self.width.* == width and self.height.* == height and self.dpi.* == dpi;
+        self.reuse.* = false;
         let l = Layout.new(logical(width, dpi), logical(height, dpi));
         if self.dpi.* != dpi {
             self.font.reset();
@@ -195,6 +236,12 @@ impl Canvas {
     }
 
     fn stroke(*self, start: V, end: V, col: u32, clip: bool) {
+        if self.direct.* and clip {
+            let a = self.point(start);
+            let b = self.point(end);
+            self.lines.push(Triangle { a: a, b: b, c: b, color: col });
+            return;
+        }
         let a = self.screen(start);
         let b = self.screen(end);
         let delta = b.sub(a);
@@ -262,12 +309,49 @@ impl Canvas {
     }
 
     fn hit_at(*self, x: i32, y: i32) -> ?Hit {
+        if self.direct.* {
+            let u = px(x, self.dpi.*) - self.view_left.*;
+            let t = px(y, self.dpi.*) - self.view_top.*;
+            let id? = Triangle.pick(self.triangles, u.as(f32), t.as(f32)) else { return null; }
+            return self.owners[id].*;
+        }
         let p? = self.sample(px(x, self.dpi.*), px(y, self.dpi.*)) else { return null; }
         return null while p.source == 0u32 or p.source.as(usize) > self.owners.len();
         self.owners[(p.source - 1u32).as(usize)].*
     }
 
+    fn present(*self, win: *DesktopWindow, wire: bool, measure: bool) -> bool {
+        let w = self.width.*.as(u32);
+        let h = self.height.*.as(u32);
+        if not self.direct.* {
+            return win.present_xrgb(self.rgb, w, h);
+        }
+        let left = self.view_left.*.min(self.width.*);
+        let top = self.view_top.*.min(self.height.*);
+        let side = px(110, self.dpi.*);
+        let patch = side.min(self.view_height.*);
+        let frame = ViewportFrame {
+            faces: self.triangles.as_addr(),
+            lines: self.lines.as_addr(),
+            pixels: self.rgb.as_addr(),
+            generation: self.generation.*,
+            count: self.triangles.len().as(u32),
+            segments: self.lines.len().as(u32),
+            left: left.as(u32),
+            top: top.as(u32),
+            width: self.view_width.*.as(u32),
+            height: self.view_height.*.as(u32),
+            wire: if wire { 1 } else { 0 },
+            x: left.as(u32),
+            y: (top + self.view_height.* - patch).as(u32),
+            w: side.min(self.view_width.*).as(u32),
+            h: patch.as(u32),
+        }
+        unsafe { win.present_viewport(builtin.mem.ptr_addr(frame.ref), w, h, measure) }
+    }
+
     fn resolve(*self, wire: bool) {
+        return while self.direct.*;
         let left = self.view_left.*;
         let top = self.view_top.*;
         let w = self.view_width.*;
@@ -294,26 +378,42 @@ impl Canvas {
         self.compose_ns.* = start.elapsed().as_nanos().as(u64) - self.raster_ns.*;
     }
 
+    fn grid_line(*self, a: V, b: V, col: u32) {
+        self.stroke(v(a.x, a.y, -8000.0), v(b.x, b.y, -8000.0), col, true);
+    }
+
     fn clear(*self, cam: View, grid: bool) {
         self.resolved.* = false;
         self.triangles.clear();
         self.owners.clear();
-        let top = px(self.layout.top.*, self.dpi.*);
-        let bottom = px(self.layout.bottom.*, self.dpi.*);
-        for y in 0..self.height.* {
-            let t = ((y - top) * 255 / (bottom - top).max(1)).max(0).min(255);
-            let col = if y < top or y >= bottom { DARK } else { mix(0x28292b, 0x616265, t.as(u32)) }
-            for x in 0..self.width.* {
-                let k = self.index(x, y);
-                self.rgb[k].* = col;
+        self.lines.clear();
+        if self.direct.* {
+            if self.reuse.* {
+                self.rect(self.layout.left.*, self.layout.bottom.* - 108, 108, 108, 0xff000000);
+            } else {
+                self.generation.* += 1u64;
+                for i in 0usize..self.rgb.len() {
+                    self.rgb[i].* = 0xff000000u32;
+                }
+            }
+        } else {
+            let top = px(self.layout.top.*, self.dpi.*);
+            let bottom = px(self.layout.bottom.*, self.dpi.*);
+            for y in 0..self.height.* {
+                let t = ((y - top) * 255 / (bottom - top).max(1)).max(0).min(255);
+                let col = if y < top or y >= bottom { DARK } else { mix(0x28292b, 0x616265, t.as(u32)) }
+                for x in 0..self.width.* {
+                    let k = self.index(x, y);
+                    self.rgb[k].* = col;
+                }
             }
         }
         if grid {
             for i in -16i32..17i32 {
                 let col = if i == 0 { 0x242527u32 } else { 0x3a3b3du32 }
                 let t = i.as(f32);
-                self.stroke(cam.project(v(t, 0.0, -16.0)), cam.project(v(t, 0.0, 16.0)), col, true);
-                self.stroke(cam.project(v(-16.0, 0.0, t)), cam.project(v(16.0, 0.0, t)), col, true);
+                self.grid_line(cam.project(v(t, 0.0, -16.0)), cam.project(v(t, 0.0, 16.0)), col);
+                self.grid_line(cam.project(v(-16.0, 0.0, t)), cam.project(v(16.0, 0.0, t)), col);
             }
         }
     }
