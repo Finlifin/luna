@@ -7,6 +7,7 @@ use sources.Source;
 use std.prelude.*;
 
 pub struct Declaration {
+    is_test: bool,
     clause: ?usize,
     strategy: ?usize,
     interface: ?usize,
@@ -195,6 +196,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    is_test: bool,
     clause: ?usize,
     receiver: bool,
     access: Access,
@@ -403,16 +405,25 @@ pub fn check(project: *Project) -> Program {
                 p = scope.definition(s, p, owner, access, record);
                 continue;
             }
-            expect(s, p.ref, "fn");
+            let is_test = not nested and take(s, p.ref, "test");
+            if not is_test {
+                expect(s, p.ref, "fn");
+            }
             let start = p;
-            let name = identifier(s, p.ref);
-            if not nested {
+            var look = p;
+            let name = if is_test and take(s, look.ref, "{") { "" } else { identifier(s, p.ref) }
+
+            -- Test names are labels. Their bodies are checked in this
+            -- module, but ordinary calls cannot reach them by name.
+            if not nested and not is_test {
                 scope.insert(owner, name, Target.function(functions.len()), access, start);
             }
             var receiver = false;
-            expect(s, p.ref, "(");
+            if not is_test {
+                expect(s, p.ref, "(");
+            }
             let first = names.len();
-            if not take(s, p.ref, ")") {
+            if not is_test and not take(s, p.ref, ")") {
                 while true {
                     let early = take(s, p.ref, "comptime");
                     let optional = take(s, p.ref, ".");
@@ -453,7 +464,7 @@ pub fn check(project: *Project) -> Program {
                     break while take(s, p.ref, ")");
                 }
             }
-            let explicit = take(s, p.ref, "->");
+            let explicit = not is_test and take(s, p.ref, "->");
             var view: ?usize = null;
             if explicit and take(s, p.ref, "&") {
                 let pos = p;
@@ -473,7 +484,7 @@ pub fn check(project: *Project) -> Program {
                 result = TypeUse.parse(s, p.ref);
             }
             var clause: ?usize = null;
-            if take(s, p.ref, "where") {
+            if not is_test and take(s, p.ref, "where") {
                 if contract.is_some() or strategy.is_some() {
                     s.reject(p, "generic trait method clauses are unsupported");
                 }
@@ -481,7 +492,7 @@ pub fn check(project: *Project) -> Program {
                 clause = head;
                 p = end;
             }
-            let shorthand = contract.is_none() and take(s, p.ref, "=");
+            let shorthand = not is_test and contract.is_none() and take(s, p.ref, "=");
             if contract.is_some() {
                 expect(s, p.ref, ";");
             } else if not shorthand {
@@ -492,6 +503,7 @@ pub fn check(project: *Project) -> Program {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                is_test: is_test,
                 clause: clause,
                 view: view,
                 access: access,
@@ -613,6 +625,7 @@ pub fn check(project: *Project) -> Program {
         decls
             .push(
                 Declaration {
+                    is_test: sig.is_test.*,
                     clause: sig.clause.*,
                     subject: subject,
                     strategy: strategy,
@@ -2036,12 +2049,13 @@ fn resolve(
         tail = resolver.expression(s, decls, 1usize, 0usize, .expected = d.result);
         separator(s, d.body, resolver.p.ref);
     } else {
-        tail = resolver.statements(s, decls, 0usize, d.result);
+        let expected: ?ValueType = if d.is_test { null } else { d.result }
+        tail = resolver.statements(s, decls, 0usize, expected);
         expect(s, resolver.p.ref, "}");
     }
     tail match {
         result? => {
-            let delivered = resolver.inject(d.result, result);
+            let delivered = if d.is_test { resolver.body.emit(.unit) } else { resolver.inject(d.result, result) }
             if resolver.body.types[delivered].* != d.result {
                 s.reject(resolver.p, "return type mismatch");
             }

@@ -159,3 +159,7 @@ holds an error tag and an aligned union of the possible payloads. Target
 ABI queries determine storage size and alignment. Each propagated
 member is mapped to its destination tag by type. Empty rows reduce to
 the success type. Typed recovery arms, catch and open rows remain open.
+
+Named and anonymous test bodies are checked in their defining module.
+Labels do not introduce callable names. Ordinary builds omit test roots.
+A test runner for the bootstrap CLI remains open.

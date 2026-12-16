@@ -97,6 +97,11 @@ OTHER = "trait Other { fn get(*self) -> i32; } impl Other for Count { fn get(*se
 
 
 CASES = {
+    "test_label": ("test pick { pick() } fn pick() -> i32 = 42; fn main() -> i32 = pick();", 42),
+    "test_anonymous": ("test { let x = 40; x + 2 } fn main() -> i32 = 42;", 42),
+    "test_unknown": ("test missing { unknown(); } fn main() -> i32 = 42;", None),
+    "test_return": ("test invalid { return 42; } fn main() -> i32 = 42;", None),
+    "test_scope": ("test probe {} fn main() { probe(); }", None),
     "bound_basic": (bounded(), 42),
     "bound_requires": (bounded(clause="T, requires T :- Read"), 42),
     "bound_shadow": (bounded(extra="impl Count { fn get(*self) -> i32 = 0; }"), 42),
