@@ -55,6 +55,12 @@ the runtime literal types. FL3 symbols use the mathematical values.
 Only closed layouts reach LLVM. Clause defaults, general constraints,
 generic trait methods and result-directed inference remain open.
 
+Runtime function values support positional inputs, including generic
+callback signatures, and value or void results. Taking a function address
+keeps its definition reachable. Indirect calls use LLVM fastcc after
+checking arity and types. Closures and taking addresses of functions
+with open clauses, defaults or explicit return views remain open.
+
 It supports forward calls, UTF-8 string literals, parentheses,
 addition, subtraction, multiplication,
 expression bodies, sequential let and var bindings, reassignment, boolean

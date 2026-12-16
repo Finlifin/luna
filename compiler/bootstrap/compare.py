@@ -99,7 +99,19 @@ OTHER = "trait Other { fn get(*self) -> i32; } impl Other for Count { fn get(*se
 
 EVENTS = "enum Event { off, a.{ on, inner.{ data(i32), done }, }, ab.{ on }, } "
 
+PLUS = "fn plus(n: i32) -> i32 = n + 2; "
+
 CASES = {
+    "callback": (PLUS + "fn apply(f: fn(i32) -> i32, n: i32) -> i32 = f(n); fn main() -> i32 = apply(plus, 40);", 42),
+    "callback_local": (PLUS + "fn main() -> i32 { let f = plus; f(40) }", 42),
+    "callback_result": (PLUS + "fn get() -> fn(i32) -> i32 = plus; fn main() -> i32 = get()(40);", 42),
+    "callback_generic": (PLUS + "fn apply(f: fn(T) -> T, x: T) -> T where T = f(x); fn main() -> i32 = apply(plus, 40);", 42),
+    "callback_void": ("fn sink(x: i32) {} fn apply(f: fn(i32)) { f(2); } fn main() -> i32 { apply(sink); 42 }", 42),
+    "callback_nullary": ("fn answer() -> i32 = 42; fn apply(f: fn() -> i32) -> i32 = f(); fn main() -> i32 = apply(answer);", 42),
+    "callback_arity": ("fn apply(f: fn(i32) -> i32) -> i32 = f(); fn main() -> i32 = 42;", None),
+    "callback_type": ("fn apply(f: fn(i32) -> i32) -> i32 = f(true); fn main() -> i32 = 42;", None),
+    "callback_signature": (PLUS + "fn apply(f: fn(bool) -> i32) -> i32 = f(true); fn main() -> i32 = apply(plus);", None),
+    "callback_invalid": ("fn main() -> i32 { let n = 42; n() }", None),
     "trailing_type": ("fn id(x: T) -> T where T: Type, { x } fn main() -> i32 = id(42);",42),
     "trailing_record": ("struct Boxed where T: Type, { x: T } fn main() -> i32 { let a = Boxed<i32> { x: 42 } a.x }",42),
     "trailing_bound": (bounded(clause="T: Type, requires T :- Read,").replace(", = x.get();",", { x.get() }"),42),

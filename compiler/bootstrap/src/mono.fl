@@ -70,6 +70,14 @@ impl Plan {
             let body = program.bodies[plan.instances[current].function.*];
             for i in 0usize..body.ops.len() {
                 body.ops[i].* match {
+                    .function(target, _) => {
+                        let operands = Vec<Operand>.new();
+                        for j in 0usize..program.decls[target].count.* {
+                            operands.push(.runtime(j));
+                        }
+                        let target_id = plan.intern(program, target, operands);
+                        plan.instances[current].calls.push(target_id);
+                    },
                     .call(target, first, count, _) => {
                         let operands = Vec<Operand>.new();
                         var runtime = 0usize;

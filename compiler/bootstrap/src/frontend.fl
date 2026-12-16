@@ -1398,6 +1398,53 @@ impl Resolver {
         self.body.emit(.requirement(interface, member, start, count, view, result))
     }
 
+    fn function_value(*self, s: Input, decls: Slice<Declaration>, target: usize) -> usize {
+        let d = decls[target].*;
+        if d.clause.is_some() or d.view.is_some() {
+            s.reject(self.p.*, "function value requires a closed signature without return views");
+        }
+        let types = Vec<ValueType>.new();
+        for j in 0usize..d.count {
+            let param = self.parameters[d.first + j].*;
+            if param.early or param.fallback.is_some() {
+                s.reject(self.p.*, "expected positional runtime parameters");
+            }
+            types.push(self.params[d.first + j].*);
+        }
+        types.push(d.result);
+        let ty = self.scope.*.function_type(types);
+        let .function(id) = ty else { std.process.abort(); }
+        self.body.emit(.function(target, id))
+    }
+
+    fn indirect(*self, s: Input, decls: Slice<Declaration>, value: usize, depth: usize) -> usize {
+        let .function(id) = self.body.types[value].* else { s.reject(self.p.*, "expected a function value"); }
+        let count = self.scope.*.definitions[id].args.len() - 1usize;
+        let args = Vec<usize>.new();
+        while not take(s, self.p, ")") {
+            if args.len() == count {
+                s.reject(self.p.*, "too many arguments");
+            }
+            let formal = self.scope.*.definitions[id].args[args.len()].*;
+            let arg = self.expression(s, decls, 1usize, depth + 1usize, .expected = formal);
+            if self.body.types[arg].* != formal {
+                s.reject(self.p.*, "argument type mismatch");
+            }
+            self.retain(arg, null);
+            args.push(arg);
+            break while take(s, self.p, ")");
+            expect(s, self.p, ",");
+        }
+        if args.len() != count {
+            s.reject(self.p.*, "missing argument");
+        }
+        let first = self.body.args.len();
+        for j in 0usize..count {
+            self.body.args.push(args[j].*);
+        }
+        self.body.emit(.indirect(value, first, count, self.scope.*.definitions[id].args[count].*))
+    }
+
     fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize, bindings: Vec<?Argument>) -> usize {
         let signature = decls[callee].*;
         signature.clause match {
@@ -1743,9 +1790,12 @@ impl Resolver {
                                 variant match {
                                     (id, tag)? => self.variant_value(s, decls, id, tag, depth),
                                     null => {
-                                        expect(s, self.p, "(");
                                         let callee = self.scope.*.callable(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
-                                        self.invoke(s, decls, callee, null, depth, Vec<?Argument>.new())
+                                        if take(s, self.p, "(") {
+                                            self.invoke(s, decls, callee, null, depth, Vec<?Argument>.new())
+                                        } else {
+                                            self.function_value(s, decls, callee)
+                                        }
                                     },
                                 }
                             }
@@ -1757,6 +1807,11 @@ impl Resolver {
             var look = self.p.*;
             break while take(s, look.ref, "");
             let op = next(s, look.ref);
+            if op == "(" {
+                self.p.* = look;
+                lhs = self.indirect(s, decls, lhs, depth);
+                continue;
+            }
             if op == "." {
                 self.p.* = look;
                 if take(s, self.p, "*") {
@@ -2390,6 +2445,11 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies
                 view match {
                     index? => work.push(body.args[first + index].*),
                     null => {},
+                }
+            },
+            .indirect(_, first, count, _) => {
+                for i in 0usize..count {
+                    work.push(body.args[first + i].*);
                 }
             },
             .call(callee, first, count, _) => {

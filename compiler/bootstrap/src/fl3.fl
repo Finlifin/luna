@@ -132,6 +132,18 @@ fn declaration(h: *Sha256, files: Slice<Source>, packages: Slice<Package>, owner
 
 fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
     let args = scope.definitions[id].args;
+    if scope.definitions[id].origin.* == Origin.function {
+        byte(h, 28u8);
+        let n = args.len() - 1usize;
+        let count = n.as(u32).to_le_bytes();
+        h.update(count.as_slice());
+        for i in 0usize..n {
+            byte(h, 2u8); -- Runtime sort
+            type_term(h, scope, files, packages, args[i].*);
+        }
+        type_term(h, scope, files, packages, args[n].*);
+        return;
+    }
     if scope.definitions[id].origin.* == Origin.product {
         let fields = scope.definitions[id].fields;
         byte(h, 12u8);
@@ -243,6 +255,7 @@ fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slic
         .variable(_, _) => std.process.abort(),
         .product(child) => nominal_term(h, scope, files, packages, child),
         .fallible(child) => nominal_term(h, scope, files, packages, child),
+        .function(child) => nominal_term(h, scope, files, packages, child),
         .pointer(child) => nominal_term(h, scope, files, packages, child),
         .optional(child) => nominal_term(h, scope, files, packages, child),
         .nominal(child) => nominal_term(h, scope, files, packages, child),
@@ -345,6 +358,7 @@ pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
         .variable(_, _) => std.process.abort(),
         .product(id) => layouts[id].*.unwrap(),
         .fallible(id) => layouts[id].*.unwrap(),
+        .function(_) => unit("fnptr"),
         .pointer(_) => unit("ptr"),
         .optional(id) => layouts[id].*.unwrap(),
         .nominal(id) => layouts[id].*.unwrap(),
@@ -360,6 +374,7 @@ fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
         .variable(_, _) => std.process.abort(),
         .product(id) => nominal[id].*.unwrap(),
         .fallible(id) => nominal[id].*.unwrap(),
+        .function(id) => nominal[id].*.unwrap(),
         .pointer(id) => nominal[id].*.unwrap(),
         .optional(id) => nominal[id].*.unwrap(),
         .nominal(id) => nominal[id].*.unwrap(),

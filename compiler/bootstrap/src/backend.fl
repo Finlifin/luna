@@ -56,6 +56,7 @@ impl Layouts {
             .variable(_, _) => std.process.abort(),
             .product(id) => self.resolve(id),
             .fallible(id) => self.resolve(id),
+            .function(id) => self.resolve(id),
             .pointer(id) => self.resolve(id),
             .optional(id) => self.resolve(id),
             .nominal(id) => self.resolve(id),
@@ -231,6 +232,27 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body, layout: *Layouts
                     builder.aggregate(f, layout.resolve(id), members.as_slice())!
                 },
                 .requirement(_, _, _, _, _, _) => return error LlvmErr.Malformed,
+                .function(_, _) => {
+                    let target = instance.calls[call_index].*;
+                    call_index += 1usize;
+                    f.function_address(functions[target].*)!
+                },
+                .indirect(index, first, count, result) => {
+                    let ptr = values[index].*.unwrap();
+                    let args = Vec<Value>.new();
+                    for j in 0usize..count {
+                        args.push(values[body.args[first + j].*].*.unwrap());
+                    }
+
+                    -- The resolver checked each operand against the function type.
+                    -- All first-class targets use the same runtime fastcc ABI.
+                    if result == ValueType.unit {
+                        unsafe { builder.call_indirect_void(ptr, args.as_slice(), .fast) }!;
+                        values.push(null);
+                        continue;
+                    }
+                    unsafe { builder.call_indirect(ptr, args.as_slice(), layout.get(result), .fast) }!
+                },
                 .call(_, first, count, result) => {
                     let target = instance.calls[call_index].*;
                     call_index += 1usize;
@@ -347,7 +369,7 @@ pub fn compile(
             let pair = [tag_type, storage];
             layout.unions[id].* = fl3.union_layout(tag_width, bits, count);
             ctx.structure(pair.as_slice())!
-        } else if instance.origin.* == Origin.pointer {
+        } else if instance.origin.* == Origin.pointer or instance.origin.* == Origin.function {
             ctx.pointer()
         } else if width.is_none() {
             let members = Vec<llvm_kit.Type>.new();
@@ -392,6 +414,8 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
             layout.unions[id].*.unwrap()
         } else if instance.origin.* == Origin.pointer {
             fl3.pointer_layout()
+        } else if instance.origin.* == Origin.function {
+            fl3.physical(ValueType.function(id), physical.as_slice())
         } else if width.is_none() {
             fl3.structure(instance.fields.as_slice(), physical.as_slice())
         } else if instance.fields.len() == 1usize {

@@ -108,6 +108,7 @@ impl IntegerKind {
 
 pub enum ValueType {
     variable(usize, usize),
+    function(usize),
     product(usize),
     fallible(usize),
     unit,
@@ -160,6 +161,8 @@ pub enum Op {
     sub(usize, usize),
     mul(usize, usize),
     requirement(usize, usize, usize, usize, ?usize, ValueType),
+    function(usize, usize),
+    indirect(usize, usize, usize, ValueType),
     call(usize, usize, usize, ValueType),
 }
 
@@ -243,6 +246,8 @@ impl Body {
             .clause(_, t) => t,
             .param(_, t) => t,
             .requirement(_, _, _, _, _, t) => t,
+            .function(_, id) => .function(id),
+            .indirect(_, _, _, result) => result,
             .call(_, _, _, t) => t,
             .load(slot, _, _) => self.slots[slot].*,
             .store(slot, _) => self.slots[slot].*,
@@ -322,6 +327,8 @@ impl Display for Body {
                         _,
                         _,
                     ) => self.operands(std.fmt.format("requirement {}", interface).as_str(), member, first, count),
+                    .function(target, _) => self.operands("function", target, 0usize, 0usize),
+                    .indirect(value, first, count, _) => self.operands("indirect", value, first, count),
                     .call(target, first, count, _) => self.operands("call", target, first, count),
                 }
                 output.write_str(text.as_str())!;
