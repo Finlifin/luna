@@ -1241,19 +1241,25 @@ impl Resolver {
                     lhs = self.reference(s, lhs);
                     continue;
                 }
+                var view: ?usize = null;
                 if take(s, self.p, "as") {
                     expect(s, self.p, "(");
                     let ty = TypeUse.parse(s, self.p);
-                    let target = ty.resolve(self.scope.*, self.files.*, self.owner.*, .subject = self.subject.*);
                     expect(s, self.p, ")");
-                    let source = self.body.types[lhs].*;
-                    continue while source == target;
-                    let kind? = target.integer_kind() else { s.reject(look, "unsupported conversion target"); }
-                    if source.integer_kind() == null and source != ValueType.boolean {
-                        s.reject(look, "invalid integer conversion");
+                    view = ty.as_interface(self.scope.*, self.files.*, self.owner.*);
+                    if view.is_none() {
+                        let target = ty.resolve(self.scope.*, self.files.*, self.owner.*, .subject = self.subject.*);
+                        let source = self.body.types[lhs].*;
+                        continue while source == target;
+                        let kind? = target.integer_kind() else { s.reject(look, "unsupported conversion target"); }
+                        if source.integer_kind() == null and source != ValueType.boolean {
+                            s.reject(look, "invalid integer conversion");
+                        }
+                        lhs = self.body.emit(.integer_cast(lhs, kind));
+                        continue;
                     }
-                    lhs = self.body.emit(.integer_cast(lhs, kind));
-                    continue;
+                    expect(s, self.p, ".");
+                    look = self.p.*;
                 }
                 let name = identifier(s, look.ref);
                 if take(s, look.ref, "(") {
@@ -1266,7 +1272,7 @@ impl Resolver {
                         .nominal(id) => id,
                         _ => s.reject(self.p.*, "expected method receiver"),
                     }
-                    let target = self.scope.*.method(self.files.*, self.owner.*, id, name, self.p.*, true);
+                    let target = self.scope.*.method(self.files.*, self.owner.*, id, name, self.p.*, true, .view = view);
                     self.p.* = look;
                     let formal = self.params[decls[target].first.*].*;
                     if actual != formal and actual == subject {
@@ -1276,6 +1282,8 @@ impl Resolver {
                         s.reject(self.p.*, "receiver type mismatch");
                     }
                     lhs = self.invoke(s, decls, target, lhs, depth);
+                } else if view.is_some() {
+                    s.reject(look, "expected trait method call");
                 } else {
                     lhs = self.project(s, lhs);
                 }

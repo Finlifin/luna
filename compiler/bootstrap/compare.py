@@ -45,7 +45,16 @@ def reader(method, call="42"):
     )
 
 
+def competing(call):
+    return reader("fn get(*self) -> i32 = self.n.*;", call) + (
+        " trait Alt { fn get(*self) -> i32; } impl Alt for Count { fn get(*self) -> i32 = 1; }"
+    )
+
+
 CASES = {
+    "trait_ambiguous": (competing("a.get()"), None),
+    "trait_explicit": (competing("a.as(Read).get()"), 42),
+    "trait_other": (competing("a.as(Alt).get()"), 1),
     "trait_pointer": (reader("fn get(*self) -> i32 = self.n.*;", "a.get()"), 42),
     "trait_value": (
         "trait Compute { fn add(self, n: i32) -> i32; } struct Count { n: i32 } "

@@ -18,9 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 839e4c46 or later. The
-implementation lookup uses optional equality with a nonoptional operand,
-which requires the wrapper injection fix in that commit.
+Use a Rust Luna build from this branch at 4f0c4fbc or later for optional
+equality and trait member disambiguation.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer
@@ -102,10 +101,9 @@ Runtime traits support required methods on concrete nominal subjects.
 The compiler checks ownership, overlap, receiver, parameters, result and
 return view before checking bodies. Trait identity contributes to the
 method symbol. Same-priority trait candidates are ambiguous under
-[member projection](../../docs/type/member-projection.md). Rust Luna
-currently accepts some such calls by selecting the first method.
-Default bodies, generic requirements, explicit trait views and derived
-implementations remain open.
+[member projection](../../docs/type/member-projection.md). Use
+`value.as(Trait).method()` to select a particular source. Default bodies,
+generic requirements and derived implementations remain open.
 
 Closed error rows support success injection, explicit error
 construction, postfix propagation and wildcard recovery. The native result

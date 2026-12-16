@@ -128,15 +128,17 @@ pub struct TypeUse {
 
 impl TypeUse {
     fn interface(*self, scope: *Namespace, files: Slice<Source>, owner: usize) -> usize {
+        let id? = self.as_interface(scope, files, owner) else { files[owner].input().reject(self.nodes[0usize].pos.*, "expected trait"); }
+        id
+    }
+
+    fn as_interface(*self, scope: *Namespace, files: Slice<Source>, owner: usize) -> ?usize {
         let head = self.nodes[0usize];
-        let s = files[owner].input();
-        if self.nodes.len() != 1usize or head.prefix.* != Prefix.plain {
-            s.reject(head.pos.*, "expected trait name");
-        }
-        let index? = scope.lookup(files, owner, head.path.as_str(), head.pos.*) else { s.reject(head.pos.*, "unknown trait"); }
+        return null while self.nodes.len() != 1usize or head.prefix.* != Prefix.plain;
+        let index? = scope.lookup(files, owner, head.path.as_str(), head.pos.*) else { return null; }
         scope.entries[index].target.* match {
             .interface(id) => id,
-            _ => s.reject(head.pos.*, "expected trait"),
+            _ => null,
         }
     }
 
@@ -843,12 +845,13 @@ impl Namespace {
             );
     }
 
-    fn method(*self, files: Slice<Source>, owner: usize, subject: usize, name: str, pos: usize, receiver: bool) -> usize {
+    fn method(*self, files: Slice<Source>, owner: usize, subject: usize, name: str, pos: usize, receiver: bool, .view: ?usize = null) -> usize {
         var chosen: ?usize = null;
         var ambiguous = false;
         for i in 0usize..self.methods.len() {
             let m = self.methods[i];
             continue while m.subject.* != subject or m.name.as_str() != name;
+            continue while view.is_some() and m.interface.* != view;
             m.interface.* match {
                 id? => {
                     let contract = self.interfaces[id];
