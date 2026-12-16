@@ -921,6 +921,8 @@ struct Method {
 }
 
 struct Requirement {
+    projection: ?usize,
+    member: ?usize,
     header: usize,
     slot: usize,
     contract: TypeUse,
@@ -958,6 +960,7 @@ pub struct Namespace {
     constants: Vec<?Constant>,
     requirements: Vec<Requirement>,
     evidence: Vec<Evidence>,
+    proving: Vec<Tuple<usize, usize>>,
     selections: Vec<Selection>,
     interfaces: Vec<Interface>,
     methods: Vec<Method>,
@@ -980,6 +983,7 @@ impl Namespace {
             constants: Vec<?Constant>.new(),
             requirements: Vec<Requirement>.new(),
             evidence: Vec<Evidence>.new(),
+            proving: Vec<Tuple<usize, usize>>.new(),
             selections: Vec<Selection>.new(),
             interfaces: Vec<Interface>.new(),
             methods: Vec<Method>.new(),
@@ -1037,9 +1041,14 @@ impl Namespace {
                 if slot == params.len() {
                     s.reject(p.*, "unknown requirement subject");
                 }
+                var projection: ?usize = null;
+                if take(s, p, ".") {
+                    projection = p.*;
+                    let _ = identifier(s, p);
+                }
                 expect(s, p, ":");
                 expect(s, p, "-");
-                p.* = self.bounds(s, p.*, header, slot);
+                p.* = self.bounds(s, p.*, header, slot, projection);
                 break while not take(s, p, ",");
                 continue;
             }
@@ -1061,7 +1070,7 @@ impl Namespace {
             } else if not take(s, p, ":") or take(s, p, "Type") {
                 Domain.type_value
             } else if take(s, p, "-") {
-                p.* = self.bounds(s, p.*, header, params.len());
+                p.* = self.bounds(s, p.*, header, params.len(), null);
                 Domain.type_value
             } else if take(s, p, "bool") {
                 Domain.boolean
@@ -1080,13 +1089,13 @@ impl Namespace {
         (params, cursor)
     }
 
-    fn bounds(*self, s: Input, start: usize, header: ?usize, slot: usize) -> usize {
+    fn bounds(*self, s: Input, start: usize, header: ?usize, slot: usize, projection: ?usize) -> usize {
         var cursor = start;
         let p = cursor.ref;
         let id? = header else { s.reject(p.*, "expected function clause"); }
         while true {
             let contract = TypeUse.parse(s, p);
-            self.requirements.push(Requirement { header: id, slot: slot, contract: contract });
+            self.requirements.push(Requirement { projection: projection, member: null, header: id, slot: slot, contract: contract });
             break while not take(s, p, "+");
         }
         cursor
@@ -1094,6 +1103,15 @@ impl Namespace {
 
     fn witness(*self, subject: usize, interface: usize, clause: ?usize) {
         self.evidence.push(Evidence { clause: clause, subject: subject, interface: interface });
+    }
+
+    fn has_requirement(*self, files: Slice<Source>, header: usize, slot: usize, member: ?usize, interface: usize) -> bool {
+        for i in 0usize..self.requirements.len() {
+            let item = self.requirements[i];
+            continue while item.header.* != header or item.slot.* != slot or item.member.* != member;
+            return true while item.contract.interface(self, files, self.headers[header].owner.*) == interface;
+        }
+        false
     }
 
     fn satisfies(*self, files: Slice<Source>, ty: ValueType, interface: usize) -> bool {
@@ -1105,13 +1123,8 @@ impl Namespace {
                     return true while self.applicable(files, item.subject.*, id, item.clause.*);
                 }
             },
-            .variable(header, slot) => {
-                for i in 0usize..self.requirements.len() {
-                    let item = self.requirements[i];
-                    continue while item.header.* != header or item.slot.* != slot;
-                    return true while item.contract.interface(self, files, self.headers[header].owner.*) == interface;
-                }
-            },
+            .variable(header, slot) => return self.has_requirement(files, header, slot, null, interface),
+            .associated(header, slot, member) => return self.has_requirement(files, header, slot, member, interface),
             _ => {},
         }
         false
@@ -1141,7 +1154,12 @@ impl Namespace {
             let item = self.requirements[i];
             continue while item.header.* != header and self.headers[header].parent.* != item.header.*;
             let interface = item.contract.interface(self, files, self.headers[header].owner.*);
-            if not self.satisfies(files, types[item.slot.*].*.as_type(s, pos), interface) {
+            let root = types[item.slot.*].*.as_type(s, pos);
+            let subject = item.member.* match {
+                id? => self.items.project(self, files, root, id),
+                null => root,
+            }
+            if not self.satisfies(files, subject, interface) {
                 s.reject(pos, "trait bound not satisfied");
             }
         }
@@ -1153,7 +1171,9 @@ impl Namespace {
         var selected: ?usize = null;
         for i in 0usize..self.requirements.len() {
             let item = self.requirements[i];
-            continue while item.slot.* != slot or (item.header.* != header and self.headers[header].parent.* != item.header.*);
+            continue while item.projection.*.is_some()
+                or item.slot.* != slot
+                or (item.header.* != header and self.headers[header].parent.* != item.header.*);
             let api = item.contract.interface(self, files, owner);
             let member? = self.items.find(api, name) else { continue; }
             if selected.is_some() and selected != member {
@@ -1165,13 +1185,13 @@ impl Namespace {
         id
     }
 
-    fn required(*self, files: Slice<Source>, header: usize, slot: usize, pos: usize, name: str, view: ?usize) -> usize {
+    fn required(*self, files: Slice<Source>, header: usize, slot: usize, member: ?usize, pos: usize, name: str, view: ?usize) -> usize {
         let owner = self.headers[header].owner.*;
         let s = files[owner].input();
         var chosen: ?usize = null;
         for i in 0usize..self.requirements.len() {
             let item = self.requirements[i];
-            continue while item.header.* != header or item.slot.* != slot;
+            continue while item.header.* != header or item.slot.* != slot or item.member.* != member;
             let id = item.contract.interface(self, files, owner);
             continue while view.is_some() and view != id;
             continue while self.interfaces[id].member(name).is_none();
@@ -1281,7 +1301,7 @@ impl Namespace {
             let req = self.requirements[j];
             continue while req.header.* != header;
             let id = req.contract.interface(self, files, self.headers[header].owner.*);
-            if req.slot.* < offset or not self.satisfies(files, .variable(required.unwrap(), req.slot.* - offset), id) {
+            if req.slot.* < offset or not self.has_requirement(files, required.unwrap(), req.slot.* - offset, req.member.*, id) {
                 s.reject(pos, "additional method requirement");
             }
         }
@@ -1426,7 +1446,12 @@ impl Namespace {
         }
         for i in 0usize..self.requirements.len() {
             let item = self.requirements[i];
-            let _ = item.contract.interface(self, files, self.headers[item.header.*].owner.*);
+            let owner = self.headers[item.header.*].owner.*;
+            let _ = item.contract.interface(self, files, owner);
+            let pos? = item.projection.* else { continue; }
+            var p = pos;
+            let name = identifier(files[owner].input(), p.ref);
+            item.member.* = self.associated_member(files, item.header.*, item.slot.*, pos, name);
         }
         let empty = Vec<Argument>.new();
         let marks = Vec<u8>.new();
@@ -2161,17 +2186,33 @@ impl Namespace {
         bindings
     }
 
-    -- Every constrained variable occurs in the nominal subject. Recursive
-    -- evidence queries therefore descend into strict subterms.
+    -- A projected type may lead back to an enclosing instance. A proof
+    -- cannot rely on its own conclusion to discharge a requirement.
     fn applicable(*self, files: Slice<Source>, pattern: usize, actual: usize, clause: ?usize) -> bool {
         let bindings? = self.match_subject(pattern, actual, clause) else { return false; }
         let header? = clause else { return true; }
+        for i in 0usize..self.proving.len() {
+            let (outer, arg) = self.proving[i].*;
+            return false while outer == header and arg == actual;
+        }
+        return false while self.proving.len() >= 128usize;
+        self.proving.push((header, actual));
+        let valid = self.prove_bounds(files, header, bindings.as_slice());
+        let _ = self.proving.pop();
+        valid
+    }
+
+    fn prove_bounds(*self, files: Slice<Source>, header: usize, bindings: Slice<?Argument>) -> bool {
         for j in 0usize..self.requirements.len() {
             let requirement = self.requirements[j];
             continue while requirement.header.* != header;
             let interface = requirement.contract.interface(self, files, self.headers[header].owner.*);
             let .type_value(ty)? = bindings[requirement.slot.*].* else { return false; }
-            return false while not self.satisfies(files, ty, interface);
+            let subject = requirement.member.* match {
+                member? => self.items.project(self, files, ty, member),
+                null => ty,
+            }
+            return false while not self.satisfies(files, subject, interface);
         }
         true
     }
@@ -2311,9 +2352,10 @@ impl Namespace {
         var chosen: ?usize = null;
         var ambiguous = false;
         for i in 0usize..self.methods.len() {
+            let candidate = self.methods[i];
+            continue while candidate.name.as_str() != name;
+            continue while not self.applicable(files, candidate.subject.*, subject, candidate.clause.*);
             let m = self.methods[i];
-            continue while m.name.as_str() != name;
-            continue while not self.applicable(files, m.subject.*, subject, m.clause.*);
             continue while view.is_some() and m.interface.* != view;
             m.interface.* match {
                 id? => {

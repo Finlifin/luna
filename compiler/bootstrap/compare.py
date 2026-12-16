@@ -247,6 +247,24 @@ where A :- Source
 fn main() -> i32 { let d = Data<i32> { n: 42 } fetch(d) }
 """
 
+PROJECTED = """trait Source {
+    assoc Item: Type;
+    fn get(self) -> Self.Item;
+}
+trait Read { fn read(self) -> i32; }
+struct Entry { n: i32 }
+impl Read for Entry { fn read(self) -> i32 { self.n } }
+struct Data { value: Entry }
+impl Source for Data {
+    assoc Item: Type = Entry;
+    fn get(self) -> Entry { self.value }
+}
+fn fetch(p: A) -> i32
+where A :- Source, requires A.Item :- Read
+{ p.get().read() }
+fn main() -> i32 { fetch(Data { value: Entry { n: 42 } }) }
+"""
+
 SPEC_POINTER = """struct Data { n: i32, m: i32 }
 spec fn project(p: *Data) -> &p *i32 { p.n }
 impl Data {
@@ -323,6 +341,12 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
 
 
 CASES = {
+    "projected_bound": (PROJECTED, 42),
+    "projected_shadow": (PROJECTED + "impl Entry { fn read(self) -> i32 { 1 } }", 42),
+    "projected_forward": (PROJECTED.replace("fn main", "fn relay(p: B) -> i32 where B :- Source, requires B.Item :- Read { fetch(p) }\nfn main").replace("fetch(Data", "relay(Data"), 42),
+    "projected_missing": (PROJECTED.replace(", requires A.Item :- Read", ""), None),
+    "projected_wrong_receiver": (PROJECTED.replace("p.get().read()", "p.read()"), None),
+    "projected_unsatisfied": (PROJECTED.replace("impl Read for Entry { fn read(self) -> i32 { self.n } }", ""), None),
     "assoc_type_basic": (ASSOC, 42),
     "assoc_type_generic": (ASSOC_GENERIC, 42),
     "assoc_type_default": (ASSOC_DEFAULT, 42),

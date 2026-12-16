@@ -2567,7 +2567,13 @@ impl Resolver {
                     }
                     let id = subject match {
                         .variable(header, slot) => {
-                            let interface = self.scope.*.required(self.files.*, header, slot, look, name, view);
+                            let interface = self.scope.*.required(self.files.*, header, slot, null, look, name, view);
+                            self.p.* = look;
+                            lhs = self.obligation(s, decls, lhs, subject, interface, name, depth);
+                            continue;
+                        },
+                        .associated(header, slot, member) => {
+                            let interface = self.scope.*.required(self.files.*, header, slot, member, look, name, view);
                             self.p.* = look;
                             lhs = self.obligation(s, decls, lhs, subject, interface, name, depth);
                             continue;

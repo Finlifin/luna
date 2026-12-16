@@ -248,6 +248,8 @@ Associated types support required declarations, defaults and explicit
 equations in nominal implementations. The compiler checks missing and
 cyclic equations and resolves `Self.Item` relative to the declaring trait.
 A bounded `T.Item` retains the selected member until substitution.
+A constraint such as `requires T.Item :- Read` supplies methods on that
+projection only. Forwarding and concrete calls must prove the constraint.
 Associated values, higher-kinded members, default methods, supertraits
 and parameterized traits remain open.
 
