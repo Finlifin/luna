@@ -504,7 +504,9 @@ impl *T where T: Type {
         self,
         comptime Dst: Type,
         comptime .align: usize = Type.align_of(Dst),
-    ) -> &self *Dst {
+    ) -> &self *Dst
+    where outcomes empty_effect()
+    {
         let _align = align;
         let addr = target.Memory.ptr_addr'intrinsic(self).as(usize);
         target.Memory.raw_ptr'intrinsic(addr).as(*Dst)

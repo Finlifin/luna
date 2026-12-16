@@ -14,11 +14,15 @@ pure fn bnot(a: u64) -> u64 {
 }
 
 -- ── Typed-Pointer & SIMD Byte Helpers ────────────────────────────────────────
-pub unsafe fn read_byte_ptr(ptr: *u8, idx: usize) -> u8 {
+pub unsafe fn read_byte_ptr(ptr: *u8, idx: usize) -> u8
+where outcomes read(ptr)
+{
     builtin.mem.read(ptr.padding_add(idx))
 }
 
-pub unsafe fn bytes_eq_ptr(a: *u8, b: *u8, len: usize) -> bool {
+pub unsafe fn bytes_eq_ptr(a: *u8, b: *u8, len: usize) -> bool
+where outcomes read(a, b)
+{
     var i: usize = 0;
 
     -- The start of a substring has no word alignment guarantee.
@@ -39,7 +43,9 @@ pub unsafe fn bytes_eq_ptr(a: *u8, b: *u8, len: usize) -> bool {
     true
 }
 
-pub fn find_byte_from_simd(ptr: *u8, len: usize, start: usize, needle: u8) -> usize {
+pub fn find_byte_from_simd(ptr: *u8, len: usize, start: usize, needle: u8) -> usize
+where outcomes read(ptr) and system()
+{
     if start >= len {
         return len;
     }
@@ -48,7 +54,9 @@ pub fn find_byte_from_simd(ptr: *u8, len: usize, start: usize, needle: u8) -> us
     start + off
 }
 
-pub fn has_slash_in_range(ptr: *u8, start: usize, end: usize) -> bool {
+pub fn has_slash_in_range(ptr: *u8, start: usize, end: usize) -> bool
+where outcomes read(ptr) and system()
+{
     if start >= end {
         return false;
     }
