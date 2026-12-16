@@ -12,6 +12,7 @@ pub enum Access {
 derive Clone, Copy, Eq for Access;
 
 pub enum Target {
+    strategy(usize),
     interface(usize),
     nominal(usize),
     module(usize),
@@ -744,6 +745,11 @@ impl Namespace {
             }
         }
         result
+    }
+
+    fn target(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> Target {
+        let index? = self.lookup(files, owner, path, pos) else { files[owner].input().reject(pos, "unknown declaration"); }
+        self.entries[index].target.*
     }
 
     fn lookup(*self, files: Slice<Source>, owner: usize, path: str, pos: usize, .up: usize = 0usize) -> ?usize {

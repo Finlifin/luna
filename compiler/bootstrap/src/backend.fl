@@ -381,10 +381,24 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         let pkg = packages[files[d.owner].unit.*];
         var method: ?fl3.Digest = null;
         let subject = String.new();
+        var specialization: ?fl3.Digest = null;
+        var arguments = String.from_str("G0_");
         d.subject match {
             id? => {
-                method = fl3.implementation(program.scope, files, packages, id, d.interface);
-                subject.push_str(program.scope.declaration(id).name.as_str());
+                d.strategy match {
+                    start? => {
+                        var at = start;
+                        let strategy = identifier(files[d.owner].input(), at.ref);
+                        subject.push_str(strategy);
+                        method = fl3.generator(strategy);
+                        specialization = fl3.specialization(program.scope, files, packages, id);
+                        arguments = fl3.arguments(program.scope, files, packages, id);
+                    },
+                    null => {
+                        method = fl3.implementation(program.scope, files, packages, id, d.interface);
+                        subject.push_str(program.scope.declaration(id).name.as_str());
+                    },
+                }
             },
             null => {},
         }
@@ -407,6 +421,8 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                     errors,
                     method,
                     subject.as_str(),
+                    specialization,
+                    arguments.as_str(),
                 );
         let f = if d.result == ValueType.unit {
             module.procedure(symbol.as_str(), inputs.as_slice(), .convention = .fast)!

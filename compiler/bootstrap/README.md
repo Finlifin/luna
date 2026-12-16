@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 4f0c4fbc or later for optional
-equality and trait member disambiguation.
+Use a Rust Luna build from this branch at 73d921f0 or later for trait
+member disambiguation and generated signature checks.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer
@@ -102,8 +102,18 @@ The compiler checks ownership, overlap, receiver, parameters, result and
 return view before checking bodies. Trait identity contributes to the
 method symbol. Same-priority trait candidates are ambiguous under
 [member projection](../../docs/type/member-projection.md). Use
-`value.as(Trait).method()` to select a particular source. Default bodies,
-generic requirements and derived implementations remain open.
+`value.as(Trait).method()` to select a particular source. Default method
+bodies and generic requirements remain open.
+
+Concrete runtime traits can use parameterless method-generating strategies.
+An explicit `.use(strategy)` selects the strategy by declaration identity.
+Otherwise exactly one visible strategy marked `^attrs.derivation.default`
+must match. Each trait in a multi-target request produces a separate
+implementation. Generated bodies use the strategy's lexical scope and
+the application’s Self. Calls use the specialized FL3 method symbols.
+Strategy inputs, constraints, reflection and compile-time generation of
+method bodies remain open. In particular, parsing a request for Clone
+or Copy does not implement the standard library's derivation strategies.
 
 Closed error rows support success injection, explicit error
 construction, postfix propagation and wildcard recovery. The native result

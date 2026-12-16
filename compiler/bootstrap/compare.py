@@ -51,7 +51,34 @@ def competing(call):
     )
 
 
+def derived(request, *, default=False, method="fn get(*self) -> i32 = self.n.*;", call="a.get()"):
+    return (
+        "trait Read { fn get(*self) -> i32; } struct Count { n: i32 } "
+        + ("^attrs.derivation.default " if default else "")
+        + "derive fn by_field for Read { " + method + " } "
+        + request + " fn main() -> i32 { let a = Count { n: 42 } " + call + " }"
+    )
+
+
 CASES = {
+    "derive_explicit": (derived("derive Read.use(by_field) for Count;"), 42),
+    "derive_default": (derived("derive Read for Count;", default=True), 42),
+    "derive_two": (derived(
+        "struct Second { n: i32 } derive Read.use(by_field) for Second; derive Read.use(by_field) for Count;",
+        call="let b = Second { n: 1 } a.get() + b.get() - 1"), 42),
+    "derive_multiple": (derived(
+        "trait Zero { fn zero(self) -> i32; } derive fn make_zero for Zero { fn zero(self) -> i32 = 0; } "
+        "derive Read, Zero.use(make_zero) for Count;", default=True, call="a.get() + a.zero()"), 42),
+    "derive_wrong_trait": (derived("trait Other {} derive Other.use(by_field) for Count;", call="42"), None),
+    "derive_unmarked": (derived("derive Read for Count;", call="42"), None),
+    "derive_bad_result": (derived(
+        "derive Read.use(by_field) for Count;", method="fn get(*self) -> bool = false;", call="42"), None),
+    "derive_ambiguous": (derived(
+        "^attrs.derivation.default derive fn other for Read { fn get(*self) -> i32 = 0; } "
+        "derive Read for Count;", default=True, call="42"), None),
+    "derive_incomplete": (derived("derive Read.use(by_field) for Count;", method="", call="42"), None),
+    "derive_overlap": (derived(
+        "derive Read for Count; impl Read for Count { fn get(*self) -> i32 = 0; }", default=True), None),
     "trait_ambiguous": (competing("a.get()"), None),
     "trait_explicit": (competing("a.as(Read).get()"), 42),
     "trait_other": (competing("a.as(Alt).get()"), 1),

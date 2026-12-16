@@ -1,4 +1,5 @@
 use body.{Body, IntegerKind, Op, Predicate, ValueType}
+use derivation.{Derivations, FunctionSource, Instance, register}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
 use namespace.{Access, Interface, Namespace, Origin, Target, TypeUse}
 use sources.Project;
@@ -6,6 +7,7 @@ use sources.Source;
 use std.prelude.*;
 
 pub struct Declaration {
+    strategy: ?usize,
     interface: ?usize,
     subject: ?usize,
     owner: usize,
@@ -100,7 +102,6 @@ impl Program {
 }
 
 struct Signature {
-    implementation: ?usize,
     receiver: bool,
     access: Access,
     owner: usize,
@@ -120,13 +121,6 @@ struct Implementation {
     contract: ?TypeUse,
 }
 
-struct Instance {
-    subject: usize,
-    interface: ?usize,
-}
-
-derive Clone, Copy for Instance;
-
 fn bind_implementations(scope: *Namespace, files: Slice<Source>, pending: Slice<Implementation>) -> Vec<Instance> {
     let instances = Vec<Instance>.new();
     for i in 0usize..pending.len() {
@@ -137,29 +131,11 @@ fn bind_implementations(scope: *Namespace, files: Slice<Source>, pending: Slice<
             .nominal(index) => index,
             _ => s.reject(item.pos.*, "expected nominal implementation subject"),
         }
-        let unit = files[owner].unit.*;
-        let local = files[scope.declaration(subject).owner.*].unit.* == unit;
-        var interface: ?usize = null;
-        item.contract match {
-            head? => {
-                let id = head.interface(scope, files, owner);
-                if not local and files[scope.interfaces[id].owner.*].unit.* != unit {
-                    s.reject(item.pos.*, "foreign trait and subject");
-                }
-                for j in 0usize..instances.len() {
-                    if instances[j].subject.* == subject and instances[j].interface.* == id {
-                        s.reject(item.pos.*, "overlapping implementations");
-                    }
-                }
-                interface = id;
-            },
-            null => {
-                if not local {
-                    s.reject(item.pos.*, "foreign inherent implementation");
-                }
-            },
+        let interface: ?usize = item.contract match {
+            head? => head.interface(scope, files, owner),
+            null => null,
         }
-        instances.push(Instance { subject: subject, interface: interface });
+        register(scope, files, instances.ref, owner, item.pos.*, subject, interface, null);
     }
     instances
 }
@@ -171,6 +147,7 @@ fn verify_contracts(
     types: Slice<TypeUse>,
     instances: Slice<Instance>,
     signatures: Slice<Signature>,
+    functions: Slice<FunctionSource>,
     decls: Slice<Declaration>,
     params: Slice<ValueType>,
 ) {
@@ -192,9 +169,9 @@ fn verify_contracts(
             let instance = instances[i].*;
             continue while instance.interface != id;
             var provided = 0usize;
-            for k in 0usize..signatures.len() {
-                let sig = signatures[k];
-                continue while sig.implementation.* != i;
+            for k in 0usize..functions.len() {
+                continue while functions[k].implementation.* != i;
+                let sig = signatures[functions[k].signature.*];
                 let actual = decls[k].*;
                 let source = files[actual.owner].input();
                 var pos = actual.start;
@@ -228,6 +205,8 @@ fn verify_contracts(
 pub fn check(project: *Project) -> Program {
     let files = project.files.as_slice();
     let implementations = Vec<Implementation>.new();
+    let functions = Vec<FunctionSource>.new();
+    let derivations = Derivations.new();
     let contracts = Vec<Vec<Signature>>.new();
     let signatures = Vec<Signature>.new();
     let types = Vec<TypeUse>.new();
@@ -255,11 +234,13 @@ pub fn check(project: *Project) -> Program {
         var p = 0usize;
         var implementation: ?usize = null;
         var contract: ?usize = null;
+        var strategy: ?usize = null;
         while not take(s, p.ref, "") {
-            let nested = implementation.is_some() or contract.is_some();
+            let nested = implementation.is_some() or contract.is_some() or strategy.is_some();
             if nested and take(s, p.ref, "}") {
                 implementation = null;
                 contract = null;
+                strategy = null;
                 continue;
             }
             if not nested and take(s, p.ref, "impl") {
@@ -274,6 +255,14 @@ pub fn check(project: *Project) -> Program {
                 }
                 expect(s, p.ref, "{");
                 continue;
+            }
+            let automatic = not nested and take(s, p.ref, "^");
+            if automatic {
+                expect(s, p.ref, "attrs");
+                expect(s, p.ref, ".");
+                expect(s, p.ref, "derivation");
+                expect(s, p.ref, ".");
+                expect(s, p.ref, "default");
             }
             let access: Access = if take(s, p.ref, "pub") {
                 Access.public
@@ -292,6 +281,20 @@ pub fn check(project: *Project) -> Program {
                 expect(s, p.ref, "{");
                 continue;
             }
+            if not nested and take(s, p.ref, "derive") {
+                if take(s, p.ref, "fn") {
+                    strategy = derivations.declare_strategy(scope.ref, s, owner, p.ref, access, automatic);
+                } else {
+                    if automatic {
+                        s.reject(p, "expected derivation strategy");
+                    }
+                    derivations.request(s, owner, p.ref);
+                }
+                continue;
+            }
+            if automatic {
+                s.reject(p, "expected derivation strategy");
+            }
             if not nested and take(s, p.ref, "use") {
                 p = scope.import_path(s, p, owner, "", access, 0usize);
                 let separated = take(s, p.ref, ";");
@@ -306,7 +309,7 @@ pub fn check(project: *Project) -> Program {
             let start = p;
             let name = identifier(s, p.ref);
             if not nested {
-                scope.insert(owner, name, Target.function(signatures.len()), access, start);
+                scope.insert(owner, name, Target.function(functions.len()), access, start);
             }
             var receiver = false;
             expect(s, p.ref, "(");
@@ -371,7 +374,6 @@ pub fn check(project: *Project) -> Program {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
-                implementation: implementation,
                 view: view,
                 access: access,
                 receiver: receiver,
@@ -393,7 +395,13 @@ pub fn check(project: *Project) -> Program {
                     members.push(signature);
                     continue;
                 },
-                null => signatures.push(signature),
+                null => {
+                    strategy match {
+                        id? => derivations.method(id, signatures.len()),
+                        null => functions.push(FunctionSource { signature: signatures.len(), implementation: implementation }),
+                    }
+                    signatures.push(signature);
+                },
             }
             let end = if shorthand { ";" } else { "}" }
             var depth = 0usize;
@@ -422,26 +430,29 @@ pub fn check(project: *Project) -> Program {
                 }
             }
         }
-        if implementation.is_some() or contract.is_some() {
+        if implementation.is_some() or contract.is_some() or strategy.is_some() {
             s.reject(p, "unclosed implementation or trait");
         }
     }
     scope.bind(files);
     scope.resolve_fields(files);
     let instances = bind_implementations(scope.ref, files, implementations.as_slice());
+    derivations.expand(scope.ref, files, instances.ref, functions.ref);
     let parameter_names = Vec<usize>.new();
     let decls = Vec<Declaration>.new();
-    for i in 0usize..signatures.len() {
-        let sig = signatures[i];
+    for i in 0usize..functions.len() {
+        let sig = signatures[functions[i].signature.*];
+        var strategy: ?usize = null;
         var subject: ?usize = null;
         var interface: ?usize = null;
-        sig.implementation.* match {
+        functions[i].implementation.* match {
             index? => {
                 let s = files[sig.owner.*].input();
                 var start = sig.start.*;
                 let name = identifier(s, start.ref);
                 let id = instances[index].subject.*;
                 interface = instances[index].interface.*;
+                strategy = instances[index].strategy.*;
                 scope.register_method(interface, files, sig.owner.*, id, name, sig.access.*, sig.receiver.*, i, sig.start.*);
                 subject = id;
             },
@@ -460,6 +471,7 @@ pub fn check(project: *Project) -> Program {
             .push(
                 Declaration {
                     subject: subject,
+                    strategy: strategy,
                     view: sig.view.*,
                     owner: sig.owner.*,
                     start: sig.start.*,
@@ -479,6 +491,7 @@ pub fn check(project: *Project) -> Program {
         types.as_slice(),
         instances.as_slice(),
         signatures.as_slice(),
+        functions.as_slice(),
         decls.as_slice(),
         params.as_slice(),
     );

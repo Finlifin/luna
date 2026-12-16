@@ -335,6 +335,74 @@ pub fn implementation(scope: *Namespace, files: Slice<Source>, packages: Slice<P
     node("impl", [atom("<impl>"), h.finalize(), origin, atom("\0"), unit("anonymous"), unit("params"), unit("clauses")])
 }
 
+-- Generated methods belong to the strategy declaration. Their Self
+-- specialization is a type argument, independent of the strategy name.
+pub fn generator(name: str) -> Digest = node("type", [atom(name), atom("\x{10}")]);
+
+pub fn specialization(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> Digest {
+    let h = Sha256.new();
+    nominal_term(h.ref, scope, files, packages, id);
+    h.finalize()
+}
+
+fn owner_path(pkg: str, path: str) -> String {
+    let package_part = segment("P", pkg);
+    if not path.is_empty() {
+        for part in path.split(".") {
+            package_part.push_str(segment("M", part).as_str());
+        }
+    }
+    package_part
+}
+
+fn preview(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) -> String {
+    let out = String.new();
+    ty match {
+        .pointer(id) => {
+            out.push_str("p");
+            out.push_str(preview(scope, files, packages, scope.definitions[id].args[0usize].*).as_str());
+        },
+        .optional(id) => {
+            out.push_str("q");
+            out.push_str(preview(scope, files, packages, scope.definitions[id].args[0usize].*).as_str());
+        },
+        .nominal(id) => {
+            let decl = scope.declaration(id);
+            let file = files[decl.owner.*];
+            out.push_str("d");
+            let path = owner_path(packages[file.unit.*].name.as_str(), file.path.as_str());
+            out.push_str(path.as_str());
+            out.push_str(segment("N", decl.name.as_str()).as_str());
+            let args = scope.definitions[id].args;
+            out.push_str(std.fmt.format("G{}_", args.len()).as_str());
+            for i in 0usize..args.len() {
+                out.push_str("t");
+                out.push_str(preview(scope, files, packages, args[i].*).as_str());
+                break while out.len() > 202usize;
+            }
+        },
+        .integer(kind) => {
+            if kind.native() {
+                out.push_str(if kind.signed() { "j" } else { "w" });
+            } else {
+                out.push_str(kind.name());
+                out.push_str("_");
+            }
+        },
+        .boolean => out.push_str("b"),
+        .text => out.push_str("s"),
+        .unit => out.push_str("v"),
+        _ => out.push_str("x"),
+    }
+    out
+}
+
+fn arguments(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) -> String {
+    let out = String.from_str("G1_t");
+    out.push_str(preview(scope, files, packages, .nominal(id)).as_str());
+    out
+}
+
 fn contract(
     pkg: str,
     version: str,
@@ -346,6 +414,7 @@ fn contract(
     nominal: Slice<?Digest>,
     errors: ?Digest,
     method: ?Digest,
+    specialization: ?Digest,
 ) -> Digest {
     let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
     let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
@@ -393,7 +462,11 @@ fn contract(
                 unit("hidden"),
             ],
         );
-    let root = node("link", [target, if method.is_some() { unit("method") } else { unit("fn") }, owner, unit("args"), call, unit("choices")]);
+    let args = specialization match {
+        digest? => node("args", [digest]),
+        null => unit("args"),
+    }
+    let root = node("link", [target, if method.is_some() { unit("method") } else { unit("fn") }, owner, args, call, unit("choices")]);
     let h = Sha256.new();
     h.update_str("flurry.link.v3\0");
     h.update(root.as_slice());
@@ -442,16 +515,13 @@ pub fn function(
     errors: ?Digest,
     method: ?Digest,
     subject: str,
+    specialization: ?Digest,
+    arguments: str,
 ) -> String {
-    let digest = contract(pkg, version, sysroot, path, name, inputs, result, nominal, errors, method);
-    let package_part = segment("P", pkg);
-    if not path.is_empty() {
-        for part in path.split(".") {
-            package_part.push_str(segment("M", part).as_str());
-        }
-    }
+    let digest = contract(pkg, version, sysroot, path, name, inputs, result, nominal, errors, method, specialization);
+    let package_part = owner_path(pkg, path);
     if method.is_some() {
-        package_part.push_str(segment("I", subject).as_str());
+        package_part.push_str(segment(if specialization.is_some() { "T" } else { "I" }, subject).as_str());
     }
     let leaf = segment("N", name);
     let out = String.new();
@@ -466,7 +536,7 @@ pub fn function(
     } else {
         out.push_str(package_part.as_str());
         out.push_str(leaf.as_str());
-        out.push_str(if size + 3usize > 202usize { "X" } else { "G0_" });
+        out.push_str(if size + arguments.len() > 202usize { "X" } else { arguments });
     }
     out.push_str("H");
     suffix(out.ref, digest);
