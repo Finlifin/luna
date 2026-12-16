@@ -22,7 +22,8 @@ pub trait ListPatternView {
     }
 
     fn list_pattern_view_get_len(*self) -> usize;
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> Element;
+    -- Requires index < the current length of this view.
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> Element;
 
     fn list_pattern_view_rest(*self, comptime start: usize) -> &Self.as(ListPatternView).rest_view(self) Rest;
 
@@ -45,7 +46,7 @@ pub trait ListPatternView {
     are referentially stable across match arms without side effects, authorizing
     single-observation decision DAGs and length-interval exhaustiveness proofs.
 -}
-pub trait StableListPatternView :- ListPatternView {}
+pub unsafe trait StableListPatternView :- ListPatternView {}
 
 {-
     Endless sequence (stream, generator, lazy sequence) pattern view.
@@ -81,7 +82,7 @@ pub trait ListPatternViewEndless {
     referentially stable across match arms without side effects, authorizing
     single-observation decision DAGs and prefix exhaustiveness proofs.
 -}
-pub trait StableListPatternViewEndless :- ListPatternViewEndless {}
+pub unsafe trait StableListPatternViewEndless :- ListPatternViewEndless {}
 
 {-
     Unified range endpoint descriptor used by `RangePatternView` to cover all
@@ -127,7 +128,7 @@ pub trait RangePatternView {
     authorizing decision-DAG deduplication when endpoints are static
     constants.
 -}
-pub trait StableRangePatternView :- RangePatternView {}
+pub unsafe trait StableRangePatternView :- RangePatternView {}
 
 {-
     Sequence concatenation (`++`) pattern view. Supports prefix and suffix
@@ -159,7 +160,7 @@ pub trait ConcatPatternView {
     Marker protocol guaranteeing that concat prefix/suffix splitting is
     referentially stable without side effects.
 -}
-pub trait StableConcatPatternView :- ConcatPatternView {}
+pub unsafe trait StableConcatPatternView :- ConcatPatternView {}
 
 pure comptime fn comptime_matches_bytes_at(
     haystack: str,
@@ -224,7 +225,7 @@ impl ConcatPatternView for str {
     }
 }
 
-impl StableConcatPatternView for str {}
+unsafe impl StableConcatPatternView for str {}
 
 comptime impl ConcatPatternView for str {
     assoc PartComptime: Type = str;
@@ -253,7 +254,7 @@ comptime impl ConcatPatternView for str {
     }
 }
 
-comptime impl StableConcatPatternView for str {}
+comptime unsafe impl StableConcatPatternView for str {}
 
 {-
     Open/dynamic key-value map pattern view.
@@ -281,7 +282,7 @@ pub trait MapPatternView {
     Marker protocol guaranteeing that map key lookups are referentially stable
     across match arms without side effects.
 -}
-pub trait StableMapPatternView :- MapPatternView {}
+pub unsafe trait StableMapPatternView :- MapPatternView {}
 
 {-
     Fixed-schema structure pattern view where every valid field is guaranteed
@@ -306,7 +307,7 @@ pub trait StructPatternView {
     Marker protocol guaranteeing that struct view field reads are referentially
     stable across match arms without side effects.
 -}
-pub trait StableStructPatternView :- StructPatternView {}
+pub unsafe trait StableStructPatternView :- StructPatternView {}
 
 {-
     Tagged / virtual-variant pattern view protocol (single-trait two-phase).
@@ -350,7 +351,7 @@ pub trait VariantPatternView {
     authorizing single-observation tag `switch` decision DAGs and closed-`Tag`
     exhaustiveness proofs.
 -}
-pub trait StableVariantPatternView :- VariantPatternView {}
+pub unsafe trait StableVariantPatternView :- VariantPatternView {}
 
 {-
     Zero-overhead optional niche protocol (`OptionCase`).

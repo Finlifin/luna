@@ -633,3 +633,129 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0308_indirect_error_result_preserves_direct_evidence() {
+    let src = r#"
+enum ReadErr { Empty, }
+effect enum Offset { amount() -> i32, }
+
+trait Reader {
+    fn read(*self) -> !ReadErr #Offset i32;
+}
+struct Input { value: i32, }
+impl Reader for Input {
+    fn read(*self) -> !ReadErr #Offset i32 {
+        return self.*.value + Offset.amount();
+    }
+}
+
+^attrs.compilation.inline_never
+fn read_dynamic(input: dyn Reader) -> !ReadErr #Offset i32 {
+    return input.read();
+}
+
+^attrs.compilation.inline_never
+fn adjust(x: i32) -> !ReadErr #Offset i32 {
+    if x < 0 { return error ReadErr.Empty; }
+    return x + Offset.amount();
+}
+
+^attrs.compilation.inline_never
+fn apply(f: fn(i32) -> !ReadErr #Offset i32, x: i32) -> !ReadErr #Offset i32 {
+    return f(x);
+}
+
+fn main() -> i32 {
+    let f: fn(i32) -> !ReadErr #Offset i32 = adjust;
+    let value = (apply(f, 12)! { ReadErr.Empty => 0, })# { Offset.amount() => 25, };
+    let fallback = (apply(f, -1)! { ReadErr.Empty => 5, })# { Offset.amount() => 90, };
+    let input = Input { value: 12 };
+    let reader: dyn Reader = input.dyn(Reader);
+    let dynamic = (read_dynamic(reader)! { ReadErr.Empty => 0, })# { Offset.amount() => 25, };
+    if dynamic != value { return 1; }
+    return value + fallback;
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("indirect_error_evidence", src, opt),
+            42
+        );
+    }
+}
+
+#[test]
+fn issue_0318_dyn_error_result_preserves_capture_context() {
+    let src = r#"
+enum StepErr { Empty, }
+effect enum Adjust { change(x: i32, catch k: Continuation) -> i32, }
+trait Step {
+    fn step(*self, x: i32) -> !StepErr #Adjust i32;
+}
+struct Counter { base: i32, }
+impl Step for Counter {
+    fn step(*self, x: i32) -> !StepErr #Adjust i32 {
+        if x < 0 { return error StepErr.Empty; }
+        let changed = Adjust.change(x + self.*.base);
+        return changed + 2;
+    }
+}
+^attrs.compilation.inline_never
+fn advance(s: dyn Step, x: i32) -> !StepErr #Adjust i32 {
+    return s.step(x);
+}
+fn main() -> i32 {
+    let counter = Counter { base: 9 };
+    let s: dyn Step = counter.dyn(Step);
+    return (advance(s, 7)! { StepErr.Empty => 0, })# {
+        Adjust.change(v, k) => resume (v + 24),
+    };
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("dyn_error_context", src, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0310_nested_continuation_retains_outer_handler() {
+    let src = r#"
+use builtin.Continuation;
+
+struct Inner where U { value: U, }
+struct Outer where T { nested: Inner<T>, }
+
+effect enum Pause { pause(catch k: Continuation) -> i32, }
+effect enum Bonus { amount() -> i32, }
+
+fn compute() -> #[Pause, Bonus] i32 {
+    let resumed = Pause.pause();
+    return resumed + Bonus.amount();
+}
+
+^attrs.compilation.inline_never
+fn continue_with(w: Outer<Continuation>) -> i32 {
+    let k = w.nested.value;
+    var input: i32 = 17;
+    var output: i32 = 0;
+    let _ = unsafe {
+        k.resume_raw(builtin.mem.ptr_addr(input.ref), builtin.mem.ptr_addr(output.ref))
+    };
+    output
+}
+
+fn main() -> i32 {
+    (compute()# {
+        Pause.pause(k) => continue_with(Outer<Continuation> {
+            nested: Inner<Continuation> { value: k },
+        }),
+    })# {
+        Bonus.amount() => 25,
+    }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("nested_continuation", src, opt), 42);
+    }
+}

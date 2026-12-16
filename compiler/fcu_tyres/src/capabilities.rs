@@ -39,6 +39,78 @@ impl TraitGoal {
             phase,
         }
     }
+
+    /// Check a premise without allowing the implementation under validation
+    /// to supply its own evidence through another impl's where clauses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn discharge_requirement<E: UnitExecutor>(
+        &self,
+        pt: &mut PerThread<'_>,
+        exec: Option<&E>,
+        qctx: &ImplQueryContext<'_>,
+        caps: &CapabilityEnv,
+        requirement: &TraitGoal,
+        ptc: &mut dyn PtcOracle,
+        budget: &mut Budget,
+    ) -> CapabilityOutcome {
+        let mut active = vec![self.clone()];
+        discharge_trait_goal_inner(pt, exec, qctx, caps, requirement, &mut active, ptc, budget)
+    }
+
+    /// Instantiate the positive requirements of this trait application.
+    /// Self has its own rigid identity. Declared parameters start at Bound(0, 0).
+    pub fn direct_requirements(
+        &self,
+        pt: &PerThread<'_>,
+        hdr: &fcu::TraitHeaderData,
+    ) -> Vec<TraitGoal> {
+        if hdr.super_capabilities.is_empty() {
+            return Vec::new();
+        }
+        let pool = &pt.fcu.pool;
+        let mut args = self.trait_args.clone();
+        for (i, pd) in crate::codec::decode_param_decls(pool, hdr.type_params)
+            .iter()
+            .enumerate()
+        {
+            if args.get(i).is_none_or(|&a| a == TermId::ANY_TYPE) {
+                let default = subst_term(pool, pt.tid, pd.default_val, 0, &args);
+                if i == args.len() {
+                    args.push(default);
+                } else {
+                    args[i] = default;
+                }
+            }
+        }
+        let instantiate = |term| {
+            if term == hdr.self_param {
+                return self.subject.core;
+            }
+            let term = subst_term(pool, pt.tid, term, 0, &args);
+            semantic_pool::subst_rigids(pool, pt.tid, term, &mut |decl, _| {
+                (decl == self.trait_id).then_some(self.subject.core)
+            })
+        };
+        decode_clauses(pool, hdr.super_capabilities)
+            .into_iter()
+            .filter_map(|clause| {
+                let ClauseItem::TraitBound {
+                    subject,
+                    trait_id,
+                    trait_args,
+                } = clause
+                else {
+                    return None;
+                };
+                Some(TraitGoal::new(
+                    TypeRef::new(instantiate(subject), self.subject.env),
+                    trait_id,
+                    trait_args.into_iter().map(instantiate).collect(),
+                    self.phase,
+                ))
+            })
+            .collect()
+    }
 }
 
 /// Lexical capability assumption environment (e.g. `where T, requires T :- Clone`).
@@ -83,7 +155,6 @@ impl CapabilityEnv {
         &self,
         pt: &PerThread<'_>,
     ) -> Vec<(usize, TraitGoal, Option<DeclId>)> {
-        let pool = &pt.fcu.pool;
         let mut expanded: Vec<(usize, TraitGoal, Option<DeclId>)> = Vec::new();
         let mut worklist: Vec<(usize, TraitGoal, Option<DeclId>)> = self
             .assumptions
@@ -105,50 +176,9 @@ impl CapabilityEnv {
 
             // Read super-capabilities from `fcu.decls.traits`.
             if let Some(trait_hdr) = pt.fcu.decls.traits.get(goal.trait_id.0) {
-                // Build substitution frame: [Self, trait_arg_0, trait_arg_1, ...]
-                let mut subst_frame: SmallVec<[TermId; 4]> =
-                    SmallVec::with_capacity(1 + goal.trait_args.len());
-                subst_frame.push(goal.subject.core);
-                subst_frame.extend_from_slice(&goal.trait_args);
-
-                for clause in decode_clauses(pool, trait_hdr.super_capabilities) {
-                    if let ClauseItem::TraitBound {
-                        subject,
-                        trait_id: super_trait,
-                        trait_args: super_args,
-                    } = clause
-                    {
-                        let raw_subj = if matches!(
-                            pool.view(subject),
-                            TermData::Rigid { decl, .. } if decl == goal.trait_id
-                        ) {
-                            goal.subject.core
-                        } else {
-                            subst_term(pool, pt.tid, subject, 0, &subst_frame)
-                        };
-                        let inst_subj = raw_subj;
-                        let inst_args: SmallVec<[TermId; 4]> = super_args
-                            .iter()
-                            .map(|&a| {
-                                if matches!(
-                                    pool.view(a),
-                                    TermData::Rigid { decl, .. } if decl == goal.trait_id
-                                ) {
-                                    goal.subject.core
-                                } else {
-                                    subst_term(pool, pt.tid, a, 0, &subst_frame)
-                                }
-                            })
-                            .collect();
-                        let super_goal = TraitGoal {
-                            subject: TypeRef::new(inst_subj, goal.subject.env),
-                            trait_id: super_trait,
-                            trait_args: inst_args,
-                            phase: goal.phase,
-                        };
-                        if !expanded.iter().any(|(_, g, _)| g == &super_goal) {
-                            worklist.push((orig_idx, super_goal, Some(goal.trait_id)));
-                        }
+                for super_goal in goal.direct_requirements(pt, trait_hdr) {
+                    if !expanded.iter().any(|(_, g, _)| g == &super_goal) {
+                        worklist.push((orig_idx, super_goal, Some(goal.trait_id)));
                     }
                 }
             }

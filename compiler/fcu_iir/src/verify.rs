@@ -2485,6 +2485,76 @@ mod capturing_tests {
     }
 
     #[test]
+    fn error_wrapped_evidence_substitutes_nested_arguments_and_stops_at_functions() {
+        use crate::unit::{
+            callable_effect_row, collect_evidence_slots, collect_evidence_slots_with_args,
+        };
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let op = reg_decl(&fcu, "offset", DeclKind::EffectOp);
+        let bound = fcu.pool.intern_term(
+            tid,
+            &TermKey::Bound {
+                depth: 0,
+                index: 0,
+                sort: semantic_pool::Sort::Type,
+            },
+        );
+        let wrapped = |ty| {
+            let pair = fcu
+                .pool
+                .intern_term(tid, &TermKey::Tuple(&[ty, TermId::U32]));
+            let row = fcu.pool.intern_term(
+                tid,
+                &TermKey::Computation {
+                    effects: &[EffectOpRef {
+                        decl: op,
+                        args: &[pair],
+                    }],
+                    result: TermId::I32,
+                },
+            );
+            fcu.pool.intern_term(
+                tid,
+                &TermKey::ErrorResult {
+                    errors: &[TermId::U8],
+                    result: row,
+                },
+            )
+        };
+        let generic = wrapped(bound);
+        let concrete = wrapped(TermId::I64);
+        let expected = collect_evidence_slots(&fcu, concrete);
+        assert_eq!(expected.len(), 1);
+        assert_eq!(
+            collect_evidence_slots_with_args(&fcu, generic, &[TermId::I64]),
+            expected
+        );
+        assert_ne!(
+            collect_evidence_slots_with_args(&fcu, generic, &[TermId::F64]),
+            expected
+        );
+        let function = |result| {
+            fcu.pool.intern_term(
+                tid,
+                &TermKey::Function {
+                    params: &[],
+                    result,
+                },
+            )
+        };
+        let inner = function(concrete);
+        assert_eq!(
+            collect_evidence_slots(&fcu, callable_effect_row(&fcu, inner)),
+            expected
+        );
+        assert_eq!(
+            callable_effect_row(&fcu, function(inner)),
+            TermId::EMPTY_ROW
+        );
+    }
+
+    #[test]
     fn capturing_handle_accepts_with_non_direct_flag_and_rejects_without() {
         let fcu = Fcu::new(1);
         let op_decl = reg_decl(&fcu, "ask_cap", DeclKind::EffectOp);
@@ -3050,6 +3120,88 @@ mod capturing_tests {
             )),
             "unexpected errors: {errs:?}"
         );
+    }
+
+    #[test]
+    fn issue_0307_aapcs64_union_hfa_signatures() {
+        use crate::c_abi::{CAbiClass, classify_c_abi_signature};
+        use crate::llvm_emit::PhysicalLlvmType as Phys;
+        use crate::unit::CallConv;
+        use semantic_pool::Sort;
+
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let aggregate = |name: &str, kind, fields: &[TermId], args: &[TermId]| {
+            let decl = reg_decl(&fcu, name, kind);
+            let words: Vec<_> = fields
+                .iter()
+                .enumerate()
+                .flat_map(|(i, t)| [fcu.pool.intern_sym(tid, &format!("f{i}")).0, t.0])
+                .collect();
+            fcu.decls.nominals.publish(
+                decl.0,
+                fcu::NominalHeaderData {
+                    kind,
+                    packed_mode: 0,
+                    is_sized: true,
+                    is_comptime_only: false,
+                    align_override: 0,
+                    type_params: ExtraSlice::EMPTY,
+                    fields: fcu.pool.alloc_extra(tid, &words),
+                    variants: ExtraSlice::EMPTY,
+                    nf_result_ty: fcu::OptTermId::NONE,
+                },
+            );
+            fcu.pool.intern_term(tid, &TermKey::Nominal { decl, args })
+        };
+        let signature =
+            |ty| classify_c_abi_signature(&fcu, "aarch64-linux-gnu", CallConv::C, &[ty], ty);
+        let expect = |ty, elem, len, width| {
+            let class = CAbiClass::Coerced {
+                parts: smallvec::smallvec![Phys::Array {
+                    elem: Box::new(elem),
+                    len
+                }],
+                size: len * width,
+                align: width,
+            };
+            assert_eq!(signature(ty), (class.clone(), vec![class]));
+        };
+        let f = TermId::F32;
+        let d = TermId::F64;
+        let u = aggregate("Aliases", DeclKind::Union, &[f; 6], &[]);
+        expect(u, Phys::Float32, 1, 4);
+        let wrapper = aggregate("Wrapper", DeclKind::Struct, &[u], &[]);
+        expect(wrapper, Phys::Float32, 1, 4);
+        let pair = aggregate("Pair", DeclKind::Struct, &[u, f], &[]);
+        expect(pair, Phys::Float32, 2, 4);
+        let nested = aggregate("Nested", DeclKind::Union, &[u, pair], &[]);
+        expect(nested, Phys::Float32, 2, 4);
+        let bound = fcu.pool.intern_term(
+            tid,
+            &TermKey::Bound {
+                depth: 0,
+                index: 0,
+                sort: Sort::Type,
+            },
+        );
+        let generic = aggregate("Four", DeclKind::Struct, &[bound; 4], &[bound]);
+        let wide = aggregate("Wide", DeclKind::Union, &[generic, bound], &[d]);
+        expect(wide, Phys::Float64, 4, 8);
+        for (name, other) in [("MixedFloat", d), ("MixedInteger", TermId::U64)] {
+            let mixed = aggregate(name, DeclKind::Union, &[u, other], &[]);
+            let (ret, params) = signature(mixed);
+            assert_eq!(params, vec![ret.clone()]);
+            assert!(
+                matches!(ret,CAbiClass::Coerced{parts,..} if parts.as_slice()==[Phys::Int(64)])
+            );
+        }
+        let five = aggregate("Five", DeclKind::Struct, &[d; 5], &[]);
+        let oversized = aggregate("TooLarge", DeclKind::Union, &[five, d], &[]);
+        assert!(matches!(
+            signature(oversized).0,
+            CAbiClass::Indirect { size: 40, .. }
+        ));
     }
 
     #[test]

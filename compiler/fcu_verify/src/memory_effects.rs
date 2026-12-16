@@ -644,7 +644,7 @@ struct ViewDep {
     /// or reallocating the container's interior buffer never kills element-connected views' own
     /// backing allocations (Issue 0163).
     from_connect: bool,
-    /// `true` iff this dependency came from reading a pointer/view value stored inside a by-value
+    /// `true` for a loaded or opaque target, including a pointer/view stored inside a by-value
     /// struct/tuple field (e.g. `pr.a` on `pr: Pair { a: *i32, b: *i32 }`), rather than taking a
     /// direct sub-field address (`pt.x.ref` or `p.x` on `p: *Point`). Disjoint container fields
     /// do NOT imply disjoint target pointees in `verify_separated` (Issue 0178).
@@ -1316,6 +1316,38 @@ struct SeparatedCallContext {
     arg_b_expr: ExprId,
 }
 
+#[derive(Default)]
+struct ReachFacts {
+    writable: FxHashSet<u32>,
+    read_only: FxHashSet<u32>,
+    alignment: FxHashMap<u32, u32>,
+    static_params: FxHashSet<u32>,
+    subset: FxHashSet<(u32, u32)>,
+}
+
+impl ReachFacts {
+    // Reflexive transitive closure on parameter roots. A cycle by itself
+    // never proves independence from the calling frame.
+    fn entails(&self, from: u32, bound: Option<u32>) -> bool {
+        let mut todo = vec![from];
+        let mut seen = FxHashSet::default();
+        while let Some(x) = todo.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if bound.map_or_else(|| self.static_params.contains(&x), |b| x == b) {
+                return true;
+            }
+            todo.extend(
+                self.subset
+                    .iter()
+                    .filter_map(|&(a, b)| (a == x).then_some(b)),
+            );
+        }
+        false
+    }
+}
+
 struct MemoryVerifier<'a, 'fcu> {
     pt: &'a mut PerThread<'fcu>,
     unit: AnalUnit,
@@ -1326,6 +1358,7 @@ struct MemoryVerifier<'a, 'fcu> {
     provider: &'a dyn VerifyBodyProvider,
     oracle: &'a mut dyn CalleeOracle,
     output: MemoryEffectOutput,
+    reach_facts: ReachFacts,
     assumed_separated: FxHashSet<SeparatedPair>,
     param_read: Vec<bool>,
     param_written: Vec<bool>,
@@ -1427,6 +1460,7 @@ struct LoopFixpointSnapshot {
             bool,
             bool,
             bool,
+            bool,
         )>,
     >,
     local_slot_layout_deps: Vec<
@@ -1434,6 +1468,7 @@ struct LoopFixpointSnapshot {
             ResourceOrigin,
             Projection,
             DepStrength,
+            bool,
             bool,
             bool,
             bool,
@@ -1485,6 +1520,7 @@ impl LoopFixpointSnapshot {
                                 int_stale,
                                 lay_stale,
                                 d.indirect_deref,
+                                d.loaded_ptr,
                             ))
                         })
                         .collect();
@@ -3003,6 +3039,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let Some(node) = state.nodes.get(dep.node.0 as usize) else {
             return;
         };
+        if matches!(
+            kind,
+            FootprintKind::Write | FootprintKind::Kill | FootprintKind::Move
+        ) && let ResourceOrigin::Param(slot) = node.origin
+            && self.reach_facts.read_only.contains(&slot)
+            && self.try_mark_reported(diag_code::LOCAL_REACHABILITY_VIOLATION, site_expr, slot)
+        {
+            self.emit_error_with_notes(
+                site_expr,
+                None,
+                diag_code::LOCAL_REACHABILITY_VIOLATION,
+                "cannot mutate a read-only view (`ghost.mutability`)",
+                Vec::new(),
+            );
+        }
         let site = FootprintSite {
             expr: site_expr,
             callee,
@@ -4499,6 +4550,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         } else {
                             let mut propagated = dep.clone();
                             propagated.indirect_deref = true;
+                            propagated.loaded_ptr = true;
                             insert_dep(&mut loaded_deps, propagated);
                         }
                     }
@@ -5025,6 +5077,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     arg_deps.push(adeps);
                 }
                 self.mark_comp_may_suspend();
+                self.verify_reach_requirements(
+                    state,
+                    expr,
+                    member,
+                    &arg_deps,
+                    &arg_exprs,
+                    Some((&recv_all_deps, receiver)),
+                );
                 let member_meta = self.provider.resolve_meta(self.pt.fcu, member);
                 let member_sig = self.provider.resolve_decl_sig(self.pt, member);
 
@@ -5348,6 +5408,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             dep.layout_epoch = node.layout_epoch;
                         }
                         dep.indirect_deref = true;
+                        dep.loaded_ptr = true;
                     }
                     ret_deps
                 } else {
@@ -7791,6 +7852,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         dep.layout_epoch = node.layout_epoch;
                     }
                     dep.indirect_deref = true;
+                    dep.loaded_ptr = true;
                 }
                 return ret_deps;
             }
@@ -8011,6 +8073,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
         }
+
+        self.verify_reach_requirements(state, call_expr, callee_decl, arg_deps, arg_exprs, None);
 
         // Enforce callee `requires separated(a, b)` disjointness obligations at the call site (`E7307`).
         for pair in &contract.separated_pairs {
@@ -9119,6 +9183,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if edge.strength == DepStrength::LayoutStable {
                                 propagated.strength = DepStrength::LayoutStable;
                             }
+                            // A whole-slot reborrow inherits the source permission.
+                            // LLVM argmem classification below also accounts for the
+                            // callee's effects and cannot serve as a permission bit.
+                            propagated.loaded_ptr |= is_parametric
+                                || edge.field_index != ReachabilityEdge::WHOLE_SLOT
+                                || !arg_is_ptr;
                             if contract.memory_effect != MemoryEffect::None
                                 || edge.field_index.is_deref_value()
                                 || is_parametric
@@ -9198,6 +9268,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if contract.memory_effect != MemoryEffect::None
                                 || edge.field_index.is_deref_value()
                             {
+                                propagated.loaded_ptr = true;
                                 propagated.indirect_deref = true;
                             }
                             insert_dep(&mut ret_deps, propagated);
@@ -9233,6 +9304,192 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
         ret_deps
+    }
+
+    // An observation is valid at a join only when every possible origin
+    // proves it. Loading an unrelated pointer loses the base's permissions.
+    fn proves_ghost_fact(
+        &mut self,
+        state: &TwoGraphState,
+        d: &ViewDep,
+        fact: SignatureGuarantee<'_>,
+    ) -> bool {
+        if d.loaded_ptr || d.from_connect {
+            return false;
+        }
+        let Some(node) = state.nodes.get(d.node.0 as usize) else {
+            return false;
+        };
+        match fact {
+            SignatureGuarantee::GhostWritable(_) => match node.origin {
+                ResourceOrigin::Param(a) => self.reach_facts.writable.contains(&a),
+                ResourceOrigin::Local(l) => self
+                    .body
+                    .locals
+                    .get(l.index())
+                    .is_some_and(|m| m.flags.contains(body_ir::LocalFlags::MUTABLE)),
+                ResourceOrigin::GlobalStatic(_) => true,
+                _ => false,
+            },
+            SignatureGuarantee::GhostReadOnly(_) => match node.origin {
+                ResourceOrigin::Param(a) => self.reach_facts.read_only.contains(&a),
+                ResourceOrigin::Constant => true,
+                ResourceOrigin::Local(l) => self
+                    .body
+                    .locals
+                    .get(l.index())
+                    .is_some_and(|m| !m.flags.contains(body_ir::LocalFlags::MUTABLE)),
+                _ => false,
+            },
+            SignatureGuarantee::GhostAlignment(_, n)
+                if !d.indirect_deref
+                    && d.interior_generation.is_none()
+                    && d.field == FootprintEntry::WHOLE_SLOT =>
+            {
+                match node.origin {
+                    ResourceOrigin::Param(a) => {
+                        self.reach_facts.alignment.get(&a).is_some_and(|&v| v >= n)
+                    }
+                    ResourceOrigin::Local(l) => self
+                        .body
+                        .locals
+                        .get(l.index())
+                        .and_then(|m| self.provider.stack_layout(self.pt, m.ty.core))
+                        .is_some_and(|layout| layout.align >= u64::from(n)),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn verify_reach_requirements(
+        &mut self,
+        state: &TwoGraphState,
+        call: ExprId,
+        decl: DeclId,
+        args: &[DepSet],
+        expressions: &[ExprId],
+        receiver: Option<(&DepSet, ExprId)>,
+    ) {
+        let Some(sig) = self.provider.resolve_decl_sig(self.pt, decl) else {
+            return;
+        };
+        if sig.result_guarantees.is_empty() {
+            return;
+        }
+        let get = |slot: u32| {
+            if slot == 0 && receiver.is_some() {
+                return receiver;
+            }
+            let index = slot as usize - usize::from(receiver.is_some());
+            Some((args.get(index)?, *expressions.get(index)?))
+        };
+        let pool = &self.pt.fcu.pool;
+        for g in SignatureGuarantee::decode(pool.extra_slice(sig.result_guarantees)) {
+            if let SignatureGuarantee::GhostWritable(slot)
+            | SignatureGuarantee::GhostReadOnly(slot)
+            | SignatureGuarantee::GhostAlignment(slot, _) = g
+            {
+                let proved = get(slot).is_some_and(|(deps, _)| {
+                    !deps.is_empty() && deps.iter().all(|d| self.proves_ghost_fact(state, d, g))
+                });
+                if !proved
+                    && self.try_mark_reported(diag_code::LOCAL_REACHABILITY_VIOLATION, call, slot)
+                {
+                    let field = if matches!(g, SignatureGuarantee::GhostAlignment(..)) {
+                        "alignment"
+                    } else {
+                        "mutability"
+                    };
+                    self.emit_error_with_notes(
+                        call,
+                        None,
+                        diag_code::LOCAL_REACHABILITY_VIOLATION,
+                        format!(
+                            "cannot prove `ghost.{field}` for argument {} of `{}`",
+                            slot + 1,
+                            self.decl_short_name(decl)
+                        ),
+                        Vec::new(),
+                    );
+                }
+                continue;
+            }
+            let (slot, bound, name) = match g {
+                SignatureGuarantee::ReachStatic(a) => (a, None, "reach_static"),
+                SignatureGuarantee::ReachSubset(a, b) => (a, Some(b), "reach_subset"),
+                _ => continue,
+            };
+            let proved = get(slot).is_some_and(|(deps, expr)| {
+                if bound == Some(slot) {
+                    return true;
+                }
+                if deps.is_empty() {
+                    // Missing provenance for a carrier is unknown, not the empty set.
+                    return self.body.tys.cores.get(expr.index()).is_some_and(|&ty| {
+                        // Concrete closure environments are classified by their
+                        // captures, including the empty environment.
+                        !type_may_carry_view(self.pt.fcu, ty, &self.view_protocol_traits)
+                            && !is_opaque_type_param(self.pt.fcu, ty)
+                            && self
+                                .body
+                                .tys
+                                .envs
+                                .get(expr.index())
+                                .is_none_or(|env| *env == semantic_pool::RuntimeEnvId::EMPTY)
+                    });
+                }
+                // A may-union on the right does not prove that every alternative
+                // is present. Only a single definite root can witness containment.
+                let rhs = bound.and_then(get).and_then(|(ds, _)| match ds.as_slice() {
+                    [d] if !d.loaded_ptr && !d.indirect_deref => Some(d.node),
+                    _ => None,
+                });
+                deps.iter().all(|d| {
+                    if d.loaded_ptr || d.indirect_deref {
+                        return false;
+                    }
+                    let Some(node) = state.nodes.get(d.node.0 as usize) else {
+                        return false;
+                    };
+                    match bound {
+                        None => match node.origin {
+                            ResourceOrigin::Constant | ResourceOrigin::GlobalStatic(_) => true,
+                            ResourceOrigin::Param(a) => self.reach_facts.entails(a, None),
+                            _ => false,
+                        },
+                        Some(_) => rhs.is_some_and(|root| {
+                            if d.node == root {
+                                return true;
+                            }
+                            match (
+                                node.origin,
+                                state.nodes.get(root.0 as usize).map(|n| n.origin),
+                            ) {
+                                (ResourceOrigin::Param(a), Some(ResourceOrigin::Param(b))) => {
+                                    self.reach_facts.entails(a, Some(b))
+                                }
+                                _ => false,
+                            }
+                        }),
+                    }
+                })
+            });
+            if !proved && self.try_mark_reported(diag_code::LOCAL_ADDRESS_ESCAPE, call, slot) {
+                self.emit_error_with_notes(
+                    call,
+                    None,
+                    diag_code::LOCAL_ADDRESS_ESCAPE,
+                    format!(
+                        "cannot prove `{name}` for argument {} of `{}`",
+                        slot + 1,
+                        self.decl_short_name(decl)
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
     }
 
     fn verify_separated(
@@ -11139,6 +11396,7 @@ pub fn verify_memory_effects(
         provider,
         oracle,
         output: MemoryEffectOutput::default(),
+        reach_facts: ReachFacts::default(),
         assumed_separated: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
@@ -11233,6 +11491,22 @@ pub fn verify_memory_effects(
     let param_count = body.header.param_count as usize;
     for g in SignatureGuarantee::decode(words) {
         match g {
+            SignatureGuarantee::GhostWritable(a) => {
+                verifier.reach_facts.writable.insert(a);
+            }
+            SignatureGuarantee::GhostReadOnly(a) => {
+                verifier.reach_facts.read_only.insert(a);
+            }
+            SignatureGuarantee::GhostAlignment(a, n) => {
+                let align = verifier.reach_facts.alignment.entry(a).or_default();
+                *align = (*align).max(n);
+            }
+            SignatureGuarantee::ReachStatic(a) => {
+                verifier.reach_facts.static_params.insert(a);
+            }
+            SignatureGuarantee::ReachSubset(a, b) => {
+                verifier.reach_facts.subset.insert((a, b));
+            }
             SignatureGuarantee::System => {
                 verifier.record_footprint(FootprintEntry {
                     kind: FootprintKind::System,

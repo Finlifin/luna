@@ -77,4 +77,4 @@ comptime impl ConcatPatternView for List<T> where T :- ComptimeEq {
     }
 }
 
-comptime impl StableConcatPatternView for List<T> where T :- ComptimeEq {}
+comptime unsafe impl StableConcatPatternView for List<T> where T :- ComptimeEq {}

@@ -305,7 +305,7 @@ comptime impl MapPatternView for Map<Symbol, V> where V {
     }
 }
 
-comptime impl StableMapPatternView for Map<Symbol, V> where V {}
+comptime unsafe impl StableMapPatternView for Map<Symbol, V> where V {}
 
 comptime impl ExtendedVariadicCollector for Map<Symbol, V> where V {
     comptime fn comptime_extended_variadic_collect(properties: Ps) -> Map<Symbol, V> where Ps {

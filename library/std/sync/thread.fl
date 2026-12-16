@@ -734,6 +734,7 @@ where
         requires T :- Send,
         c: Type.vars.Closure,
         requires (%c fn() -> T) :- Send,
+        requires:lasting reach_static(body),
         outcomes
             modify(
                 self'cell,
@@ -765,6 +766,7 @@ where
         requires Arg :- Send,
         T: Type,
         requires T :- Send,
+        requires:lasting reach_static(arg),
         outcomes
             modify(
                 self'cell,
@@ -1076,7 +1078,7 @@ where
                 },
             };
             let box_addr = box_block.address();
-            self.children.push(pkt_addr) match {
+            self.children.try_push(pkt_addr) match {
                 _! => {},
                 error err => {
                     unsafe { alloc.deallocate(box_block) };
@@ -1194,7 +1196,7 @@ where
                 },
             };
             let box_addr = box_block.address();
-            self.children.push(pkt_addr) match {
+            self.children.try_push(pkt_addr) match {
                 _! => {},
                 error err => {
                     unsafe { alloc.deallocate(box_block) };
@@ -1309,6 +1311,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
+    requires:lasting reach_static(body),
     outcomes
         modify(
             next_thread_id_seq'cell,
@@ -1337,6 +1340,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
+    requires:lasting reach_static(arg),
     outcomes
         modify(
             next_thread_id_seq'cell,

@@ -15,6 +15,8 @@ use bindings.{
     mem_kill,
     mem_move,
     mem_read,
+    mem_reach_static,
+    mem_reach_subset,
     mem_separated,
     mem_str_view,
     mem_system,
@@ -103,6 +105,16 @@ pub spec fn union_view(...views: MemoryView) -> MemoryView {
 
 pub spec fn modify(...views: MemoryView) -> MemoryEffect {
     read(views) and write(views)
+}
+
+-- All external dependencies of value must survive the current stack.
+pub spec fn reach_static(value: T) -> bool where T {
+    mem_reach_static(value)
+}
+
+-- The external roots required by value are covered by those of bound.
+pub spec fn reach_subset(value: T, bound: U) -> bool where T, U {
+    mem_reach_subset(value, bound)
 }
 
 pub spec fn separated(a: MemoryView, b: MemoryView) -> bool {

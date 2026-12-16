@@ -5,7 +5,7 @@ pub trait ListView {
     assoc Element: Type;
 
     fn list_pattern_view_get_len(*self) -> Size;
-    fn list_pattern_view_get_element(*self, comptime index: Size) -> Element;
+    unsafe fn list_pattern_view_get_element(*self, comptime index: Size) -> Element;
 }
 
 struct Repeated {
@@ -20,7 +20,7 @@ impl ListView for Repeated {
         self.length.*
     }
 
-    fn list_pattern_view_get_element(*self, comptime index: Size) -> bool {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: Size) -> bool {
         self.value.*
     }
 }

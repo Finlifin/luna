@@ -1110,7 +1110,7 @@ fn elaborate_fn_sig_data(
     let mut outcome_words = Vec::new();
     let mut guarantee_words: Vec<u32> = Vec::new();
     let param_names: SmallVec<[&str; 8]> = fn_sig.params.iter().map(|p| p.name.as_str()).collect();
-    let mut collect_accesses = |expr| {
+    let mut collect_accesses = |pt: &mut PerThread<'_>, expr| {
         if let Some(words) = &mut accesses
             && !collect_sig_accesses(exec, pt, file, expr, &param_names, &param_domains, words)
         {
@@ -1126,12 +1126,28 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::Requires(e) => {
                 pre_words.push(ci as u32);
                 collect_sig_separated_pairs(file, *e, &param_names, &mut guarantee_words);
+                if let Err(bad) = collect_reach_requirements(
+                    pt,
+                    file,
+                    *e,
+                    &param_names,
+                    &param_domains,
+                    &mut guarantee_words,
+                ) {
+                    return Err(sig_error(
+                        pt.fcu,
+                        sig_unit,
+                        item_file,
+                        file.expr(bad).span,
+                        "invalid resource predicate on a parameter. Use whole arguments for reachability, pointer or Slice ghost.mutability == .read_only or .writable, or pointer ghost.alignment >= a power of two",
+                    ));
+                }
             }
             OwnedClauseConstraintKind::Ensures(_) => post_words.push(ci as u32),
             OwnedClauseConstraintKind::Decreases(_) => dec_words.push(ci as u32),
             OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
                 outcome_words.push(ci as u32);
-                collect_accesses(*e);
+                collect_accesses(pt, *e);
                 collect_sig_outcome_guarantees(
                     file,
                     *e,
@@ -1146,7 +1162,7 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::OutcomeCases(cases) => {
                 outcome_words.push(ci as u32);
                 for oc in cases {
-                    collect_accesses(oc.effect);
+                    collect_accesses(pt, oc.effect);
                     collect_sig_outcome_guarantees(
                         file,
                         oc.effect,
@@ -1432,6 +1448,7 @@ fn extract_type_clauses(
         return Ok(());
     }
     match &file.expr(expr_id).kind {
+        OwnedExprKind::Binary(_, l, _) if ghost_projection(file, *l).is_some() => {}
         OwnedExprKind::TraitBound(subj_expr, trait_expr) => {
             let subject = eval_type_expr(exec, pt, file, *subj_expr, scope)?;
             collect_super_traits(exec, pt, file, *trait_expr, subject, scope, out)?;
@@ -2774,28 +2791,8 @@ pub fn eval_type_expr(
             if *inclusive && start.is_some() && end.is_some() {
                 fields.push(pool.intern_term(tid, &TermKey::ValBool(false)));
             }
-            let range_name = match (start.is_some(), end.is_some(), *inclusive) {
-                (true, true, false) => "Range",
-                (true, true, true) => "RangeInclusive",
-                (true, false, _) => "RangeFrom",
-                (false, true, false) => "RangeTo",
-                (false, true, true) => "RangeToInclusive",
-                (false, false, _) => "RangeFull",
-            };
-            let range_sym = pool.intern_sym(tid, range_name);
-            let builtin_sym = pool.intern_sym(tid, "builtin");
-            let range_decl = pt
-                .fcu
-                .packages
-                .find_by_name(builtin_sym)
-                .and_then(|(_, root)| pt.fcu.modules.lookup_export(root, range_sym))
-                .and_then(|d| {
-                    pt.fcu
-                        .decls
-                        .meta(d)
-                        .is_some_and(|m| m.kind == DeclKind::Struct)
-                        .then_some(d)
-                });
+            let range_decl =
+                lookup_builtin_range_decl(pt.fcu, tid, start.is_some(), end.is_some(), *inclusive);
             if let Some(decl) = range_decl {
                 let range_ty = if fields.is_empty() {
                     pool.intern_term(tid, &TermKey::Nominal { decl, args: &[] })
@@ -4903,7 +4900,18 @@ pub(crate) fn term_contains_symbolic(
     }
 }
 
-fn extract_fn_ret_ty(pool: &semantic_pool::SemanticPool, mut sig: TermId) -> TermId {
+fn extract_fn_ret_ty(pool: &semantic_pool::SemanticPool, sig: TermId) -> TermId {
+    function_result(pool, sig).unwrap_or(TermId::TYPE)
+}
+
+/// HIR classifies associated declarations by their parameters. The domain
+/// distinguishes value initializers from type equations and constructors.
+pub(crate) fn is_assoc_value(pool: &semantic_pool::SemanticPool, sig: TermId) -> bool {
+    !matches!(sig, TermId::TYPE | TermId::ANY_TYPE)
+        && function_result(pool, sig) != Some(TermId::TYPE)
+}
+
+fn function_result(pool: &semantic_pool::SemanticPool, mut sig: TermId) -> Option<TermId> {
     loop {
         match pool.view(sig) {
             TermData::ComptimeFunction(i)
@@ -4911,8 +4919,8 @@ fn extract_fn_ret_ty(pool: &semantic_pool::SemanticPool, mut sig: TermId) -> Ter
             | TermData::UnsafeFunction(i)
             | TermData::AbiFunction { inner: i, .. }
             | TermData::NormalFormFunction { inner: i, .. } => sig = i,
-            TermData::Function { result, .. } => return result,
-            _ => return TermId::TYPE,
+            TermData::Function { result, .. } => return Some(result),
+            _ => return None,
         }
     }
 }
@@ -5671,6 +5679,38 @@ pub(crate) fn normalize_assoc_field_type(
         }
     }
     elem
+}
+
+/// Range syntax names the same builtin declaration in type and value contexts.
+pub(crate) fn lookup_builtin_range_decl(
+    fcu: &Fcu,
+    tid: ThreadId,
+    start: bool,
+    end: bool,
+    inclusive: bool,
+) -> Option<DeclId> {
+    let name = match (start, end, inclusive) {
+        (true, true, false) => "Range",
+        (true, true, true) => "RangeInclusive",
+        (true, false, _) => "RangeFrom",
+        (false, true, false) => "RangeTo",
+        (false, true, true) => "RangeToInclusive",
+        (false, false, _) => "RangeFull",
+    };
+    let sym = fcu.pool.intern_sym(tid, name);
+    let (pkg, root) = fcu
+        .packages
+        .find_by_name(fcu.pool.intern_sym(tid, "builtin"))?;
+    let matches_range = |&d: &DeclId| {
+        fcu.decls
+            .meta(d)
+            .is_some_and(|m| m.pkg == pkg && m.name == sym && m.kind == DeclKind::Struct)
+    };
+    // The re-export may still be pending during cold builtin elaboration.
+    fcu.modules
+        .lookup_export(root, sym)
+        .filter(matches_range)
+        .or_else(|| (0..fcu.decls.decl_count()).map(DeclId).find(matches_range))
 }
 
 /// Lookup the `builtin.Tuple` declaration head (if loaded in the current `Fcu`).
@@ -6582,6 +6622,27 @@ pub fn elaborate_impl_header(
                     format!("expected a trait in `impl`, found non-trait `{target_name}`"),
                 ));
             }
+            // An unsafe trait places an obligation on the implementation.
+            // Its individual methods retain their own call-site safety.
+            if let Some(tr) = pt.fcu.decls.meta(tid_decl)
+                && let Some(imp) = pt.fcu.decls.meta(decl)
+                && tr.flags.contains(DeclFlags::IS_UNSAFE)
+                    != imp.flags.contains(DeclFlags::IS_UNSAFE)
+            {
+                let name = pt.fcu.pool.sym_str(tr.name);
+                let msg = if tr.flags.contains(DeclFlags::IS_UNSAFE) {
+                    format!("unsafe trait `{name}` requires an explicit `unsafe impl`")
+                } else {
+                    format!("`unsafe impl` requires an unsafe trait, but `{name}` is safe")
+                };
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    imp.file,
+                    item.span,
+                    msg,
+                ));
+            }
             // `pure comptime trait` has only a comptime phase; ordinary `impl` / `derive`
             // cannot implement it (`docs/comptime/the-comptime-phases-of-traits.md`).
             let trait_is_pure_comptime = fcu_tyres::is_pure_comptime_trait(pt, tid_decl)
@@ -6636,19 +6697,18 @@ pub fn elaborate_impl_header(
     // Enforce orphan rules, blanket inherent impl prohibition (`impl T where T`), closure-subject
     // prohibition, ordered local identity, and 6-package builtin impl exemption (`AGENTS.md` §3)
     // through the single authoritative `fcu_tyres::coherence` engine.
-    if named_impl.is_none()
-        && (subject != TermId::ANY_TYPE
-            || matches!(file.expr(self_ty_expr).kind, OwnedExprKind::TyAny))
-    {
+    let resolved_subject =
+        subject != TermId::ANY_TYPE || matches!(file.expr(self_ty_expr).kind, OwnedExprKind::TyAny);
+    if resolved_subject && (trait_ref_opt.is_none() || trait_decl != DeclId(u32::MAX)) {
         let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
         let ownership_res = if trait_ref_opt.is_none() {
             fcu_tyres::check_inherent_ownership(pt.fcu, decl, subject)
-        } else if trait_decl != DeclId(u32::MAX) {
-            fcu_tyres::check_impl_ownership(pt.fcu, decl, trait_decl, subject, &derive_trait_args)
         } else {
-            Ok(fcu_tyres::OwnershipResult::LocalTrait(trait_decl))
+            fcu_tyres::check_impl_ownership(pt.fcu, decl, trait_decl, subject, &derive_trait_args)
         };
-        if let Err(err) = ownership_res {
+        if let Err(err) =
+            ownership_res.and_then(|owner| owner.check_locality(pt.fcu, decl, trait_decl, subject))
+        {
             return Err(sig_error(
                 pt.fcu,
                 AnalUnit::impl_header(decl),
@@ -6657,7 +6717,10 @@ pub fn elaborate_impl_header(
                 format_ownership_error(pt.fcu, err, trait_decl, subject),
             ));
         }
+    }
 
+    if named_impl.is_none() && resolved_subject {
+        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
         // Enforce `Copy`/`Drop` and `Linear` vs `Copy`/`Clone`/`Drop` mutual exclusion.
         if let TermData::Nominal {
             decl: subj_decl, ..
@@ -8377,6 +8440,157 @@ fn sig_expr_root_param(file: &OwnedFileHir, mut expr: OwnedExprId, params: &[&st
             _ => return None,
         }
     }
+}
+
+fn ghost_projection(file: &OwnedFileHir, expr: OwnedExprId) -> Option<(OwnedExprId, &str)> {
+    let OwnedExprKind::Projection(base, field) = &file.expr(expr).kind else {
+        return None;
+    };
+    let OwnedExprKind::Projection(owner, ghost) = &file.expr(*base).kind else {
+        return None;
+    };
+    (ghost == "ghost").then_some((*owner, field.as_str()))
+}
+
+/// The signature collector validates and encodes every ghost conjunct.
+/// Preserve ordinary predicate subtrees intact for body elaboration.
+pub(crate) fn runtime_preconditions(
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    out: &mut Vec<OwnedExprId>,
+) {
+    fn split(file: &OwnedFileHir, id: OwnedExprId, out: &mut Vec<OwnedExprId>) -> bool {
+        match file.expr(id).kind {
+            OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+                let start = out.len();
+                let left = split(file, l, out);
+                let right = split(file, r, out);
+                if left || right {
+                    return true;
+                }
+                out.truncate(start);
+            }
+            OwnedExprKind::Binary(_, l, _) if ghost_projection(file, l).is_some() => return true,
+            _ => {}
+        }
+        out.push(id);
+        false
+    }
+    split(file, expr, out);
+}
+
+// Keep these obligations in the signature so a caller does not need
+// the callee body. Never turn a projected field into its entire owner.
+fn collect_reach_requirements(
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    params: &[&str],
+    domains: &[TermId],
+    out: &mut Vec<u32>,
+) -> Result<(), OwnedExprId> {
+    if expr.is_none() {
+        return Ok(());
+    }
+    match &file.expr(expr).kind {
+        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+            collect_reach_requirements(pt, file, *l, params, domains, out)?;
+            collect_reach_requirements(pt, file, *r, params, domains, out)?;
+        }
+        OwnedExprKind::Binary(op, left, right) => {
+            use crate::hir_repr::OwnedBinOp;
+            let Some((owner, field)) = ghost_projection(file, *left) else {
+                return Ok(());
+            };
+            let slot = sig_expr_root_param(file, owner, params).ok_or(owner)?;
+            if !matches!(
+                file.expr(owner).kind,
+                OwnedExprKind::SelfValue
+                    | OwnedExprKind::ResolvedFnParam(..)
+                    | OwnedExprKind::ResolvedLocal(..)
+                    | OwnedExprKind::UnresolvedIdent(_)
+                    | OwnedExprKind::ResolvedDef { .. }
+            ) {
+                return Err(owner);
+            }
+            let is_pointer = match pt.fcu.pool.view(*domains.get(slot as usize).ok_or(owner)?) {
+                TermData::Pointer(_) => true,
+                TermData::Nominal { decl, .. }
+                    if pt
+                        .fcu
+                        .packages
+                        .find_by_name(pt.fcu.pool.intern_sym(pt.tid, "builtin"))
+                        .and_then(|(_, root)| {
+                            pt.fcu
+                                .modules
+                                .lookup_export(root, pt.fcu.pool.intern_sym(pt.tid, "Slice"))
+                        })
+                        == Some(decl) =>
+                {
+                    false
+                }
+                _ => return Err(owner),
+            };
+            let fact = match (field, op, &file.expr(*right).kind) {
+                ("mutability", OwnedBinOp::Eq, OwnedExprKind::Lit(OwnedLit::Symbol(mode))) => {
+                    match mode.as_str() {
+                        "writable" => SignatureGuarantee::GhostWritable(slot),
+                        "read_only" => SignatureGuarantee::GhostReadOnly(slot),
+                        _ => return Err(*right),
+                    }
+                }
+                ("alignment", OwnedBinOp::Ge, OwnedExprKind::Lit(OwnedLit::Integer(n)))
+                    if is_pointer =>
+                {
+                    let alignment = n.replace('_', "").parse::<u32>().map_err(|_| *right)?;
+                    if !alignment.is_power_of_two() {
+                        return Err(*right);
+                    }
+                    SignatureGuarantee::GhostAlignment(slot, alignment)
+                }
+                _ => return Err(expr),
+            };
+            fact.encode(out);
+        }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
+            let Some(decl) = resolve_expr_to_decl(pt, file, *head) else {
+                return Ok(());
+            };
+            if !crate::ptc_bridge::is_builtin_package_decl(pt.fcu, decl) {
+                return Ok(());
+            }
+            let Some(meta) = pt.fcu.decls.meta(decl) else {
+                return Ok(());
+            };
+            let name = pt.fcu.pool.sym_str(meta.name);
+            let slot = |arg: &OwnedArg| {
+                let OwnedArg::Positional(id) = arg else {
+                    return Err(expr);
+                };
+                match &file.expr(*id).kind {
+                    OwnedExprKind::ResolvedFnParam(..)
+                    | OwnedExprKind::SelfValue
+                    | OwnedExprKind::UnresolvedIdent(_)
+                    | OwnedExprKind::ResolvedLocal(..)
+                    | OwnedExprKind::ResolvedDef { .. }
+                    | OwnedExprKind::Path { .. } => {
+                        sig_expr_root_param(file, *id, params).ok_or(*id)
+                    }
+                    _ => Err(*id),
+                }
+            };
+            match (name, args.as_slice()) {
+                ("reach_static", [a]) => SignatureGuarantee::ReachStatic(slot(a)?).encode(out),
+                ("reach_subset", [a, b]) => {
+                    SignatureGuarantee::ReachSubset(slot(a)?, slot(b)?).encode(out)
+                }
+                ("reach_static" | "reach_subset", _) => return Err(expr),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn collect_sig_separated_pairs(

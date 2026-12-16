@@ -618,44 +618,265 @@ fn direct_self_recursion_proven_vs_unproven_decreases() {
     );
 }
 
+struct DummyOracle;
+impl fcu_verify::CalleeOracle for DummyOracle {
+    fn resolve_callee(
+        &mut self,
+        pt: &mut fcu::PerThread<'_>,
+        _caller_module: ModuleId,
+        callee: DeclId,
+    ) -> Result<fcu_verify::CalleeContractView, fcu::DiagId> {
+        let meta = pt.fcu.decls.meta(callee);
+        let sig = pt.fcu.decls.sigs.get(callee.0).copied();
+        Ok(fcu_verify::CalleeContractView::from_interface_signature(
+            pt.fcu,
+            meta.copied(),
+            sig,
+            None,
+        ))
+    }
+    fn resolve_drop_glue(
+        &mut self,
+        pt: &mut fcu::PerThread<'_>,
+        _ty: TermId,
+    ) -> Result<fcu_verify::CalleeContractView, fcu::DiagId> {
+        Ok(fcu_verify::CalleeContractView::from_interface_signature(
+            pt.fcu, None, None, None,
+        ))
+    }
+    fn suppress_diagnostics(&self) -> bool {
+        false
+    }
+    fn is_in_cyclic_scc(&self) -> bool {
+        false
+    }
+}
+
+fn extract_test_body(fcu: &Fcu, decl: DeclId, body: body_ir::BodyIr) -> fcu_verify::OslCertificate {
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let mut oracle = DummyOracle;
+    let provider = FcuVerifyProvider::new();
+    let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
+    let body = body.as_ref();
+    let affine = verify_affine_and_cleanup(&mut pt, unit, FileId(0), body, &provider, &mut oracle);
+    let mem = verify_memory_effects(
+        &mut pt,
+        unit,
+        FileId(0),
+        ModuleId(0),
+        ContractBoundary::Private,
+        false,
+        body,
+        &affine,
+        &provider,
+        &mut oracle,
+    );
+    let (draft, _) = verify_flow_and_certify_summary(
+        &mut pt,
+        unit,
+        FileId(0),
+        ContractBoundary::Private,
+        SafetyLevel::Safe,
+        false,
+        false,
+        None,
+        body,
+        affine.clone(),
+        mem.clone(),
+        &provider,
+        &oracle,
+    );
+    extract_osl_certificate(fcu, decl, body, &affine, &mem, &draft)
+}
+
+#[test]
+fn formal_osl_binds_dynamic_writes_and_skips_dead_branches() {
+    let fcu = Fcu::new(1);
+    let decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "copy_cell",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(decl, BodySafety::Safe, BodyBoundary::Private);
+    let ty = tr(intern_ptr(&fcu, TermId::U32));
+    let p = b.push_param(ty, OptSymId::NONE, false);
+    let ptr = b.emit_local(p, ty, SPAN);
+    let read = b.emit_read_ptr(ptr, tr(TermId::U32), SPAN);
+    let dead = b.emit_unsafe_scope(read, tr(TermId::U32), SPAN);
+    let boolean = tr(TermId::BOOL);
+    let yes = b.emit_lit_bool(true, boolean, SPAN);
+    let skipped = b.emit_unsafe_scope(yes, boolean, SPAN);
+    let cond = b.emit_binary(body_ir::RawOp::OR, yes, skipped, boolean, SPAN);
+    let value = b.emit_if(cond, read, dead, tr(TermId::U32), SPAN);
+    let root = b.emit_write_ptr(ptr, value, tr(TermId::VOID), SPAN);
+    let cert = extract_test_body(&fcu, decl, b.finish(root));
+    assert!(cert.is_complete(), "{cert}");
+    let OslCmd::Bind { var, first, next } = &cert.cmd else {
+        panic!("{cert}")
+    };
+    assert!(matches!(**first, OslCmd::Read { slot: 0, .. }));
+    assert!(matches!(next.as_ref(), OslCmd::WriteVar { slot: 0, var: v, .. } if v == var));
+    assert!(cert.obligations.contains(&OslObligation::WritePermission {
+        slot: 0,
+        generation: 0
+    }));
+    assert!(
+        cert.render_lean4()
+            .contains(&format!(".write ⟨0, c0.generation⟩ {var}"))
+    );
+    check_generated_lean(&cert);
+}
+
+fn check_generated_lean(cert: &fcu_verify::OslCertificate) {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../formal");
+    let result = check_certificate_with_lean4(cert, &dir);
+    eprintln!("Lean check for {} {result}", cert.module_name);
+    assert!(
+        !matches!(result, Lean4CheckResult::Failed { .. }),
+        "{result}"
+    );
+}
+
+#[test]
+fn formal_osl_tracks_each_evaluated_child_in_source_order() {
+    use body_ir::{
+        EffectAbi, EffectHandlerInput, EffectOp, FieldOwner, MatchArmRef, MatchPlanIdx, PlaceField,
+    };
+    let fcu = Fcu::new(1);
+    let decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "nested_checks",
+        ContractBoundary::Private,
+        DeclFlags::empty(),
+    );
+    let mut b = new_builder(decl, BodySafety::Safe, BodyBoundary::Private);
+    let boolean = tr(TermId::BOOL);
+    let void = tr(TermId::VOID);
+    let ty = tr(intern_ptr(&fcu, TermId::BOOL));
+    let loc = b.push_param(ty, OptSymId::NONE, false);
+    let pair_ty = tr(fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Tuple(&[TermId::BOOL, TermId::BOOL]),
+    ));
+    let pair = b.push_param(pair_ty, OptSymId::NONE, true);
+    let ptr = b.emit_local(loc, ty, SPAN);
+    let yes = b.emit_lit_bool(true, boolean, SPAN);
+    let no = b.emit_lit_bool(false, boolean, SPAN);
+    let [
+        condition,
+        predicate,
+        scrutinee,
+        guard,
+        provider_guard,
+        provider_body,
+        rhs,
+        item,
+        field,
+    ] = std::array::from_fn(|_| b.emit_unsafe_scope(yes, boolean, SPAN));
+    let branch = b.emit_if(condition, yes, no, boolean, SPAN);
+    let check = b.emit_predicate(
+        PredicateKind::Check,
+        Some(PredicateRole::Assert),
+        predicate,
+        void,
+        SPAN,
+    );
+    let wild = b.pat_wild(SPAN);
+    let fallback = MatchArmRef {
+        pattern: wild,
+        guard: ExprId::NONE,
+        body: no,
+    };
+    let select = b.emit_match(
+        scrutinee,
+        MatchPlanIdx::NONE,
+        &[
+            MatchArmRef {
+                pattern: wild,
+                guard,
+                body: yes,
+            },
+            fallback,
+        ],
+        boolean,
+        SPAN,
+    );
+    let handler = EffectHandlerInput {
+        operation: EffectOp {
+            declaration: decl,
+            arguments: ExtraSlice::EMPTY,
+        },
+        abi: EffectAbi::DirectPassing,
+        is_inline: false,
+        fallback: None,
+        signature: boolean,
+        arms: &[
+            MatchArmRef {
+                pattern: wild,
+                guard: provider_guard,
+                body: provider_body,
+            },
+            fallback,
+        ],
+    };
+    let effect = b.emit_effect_handle(yes, &[handler], &[], boolean, SPAN);
+    let write = b.emit_write_ptr(ptr, rhs, void, SPAN);
+    let tuple = b.emit_tuple(&[item, no], pair_ty, SPAN);
+    let assign = b.emit_assign(
+        pair,
+        &[PlaceField {
+            owner: FieldOwner::Anonymous,
+            index: 0,
+        }],
+        field,
+        void,
+        SPAN,
+    );
+    let root = b.emit_block(
+        &[branch, check, select, effect, write, tuple, assign],
+        yes,
+        boolean,
+        SPAN,
+    );
+    let cert = extract_test_body(&fcu, decl, b.finish(root));
+    assert!(!cert.is_complete());
+    let ids: Vec<_> = cert
+        .gaps
+        .iter()
+        .filter(|g| g.construct == "UnsafeScope")
+        .map(|g| g.expr_id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            condition,
+            predicate,
+            scrutinee,
+            guard,
+            provider_guard,
+            provider_body,
+            rhs,
+            item,
+            field
+        ]
+        .map(|e| e.0)
+    );
+    assert!(cert.gaps.iter().any(|g| g.construct == "AssignPlace"));
+    assert!(cert.gaps.iter().any(|g| g.construct == "Aggregate"));
+    let cmd = cert.cmd.to_string();
+    assert!(cmd.contains("(install "));
+    assert!(cmd.find(&format!(":expr {} ", predicate.0)).unwrap() < cmd.find("(check ").unwrap());
+    assert!(cmd.contains("(if-zero "));
+    check_generated_lean(&cert);
+}
+
 #[test]
 fn formal_osl_certificate_exports_aligned_lean4_and_reports_gaps() {
     let fcu = Fcu::new(1);
     let provider = FcuVerifyProvider::new();
-
-    struct DummyOracle;
-    impl fcu_verify::CalleeOracle for DummyOracle {
-        fn resolve_callee(
-            &mut self,
-            pt: &mut fcu::PerThread<'_>,
-            _caller_module: ModuleId,
-            callee: DeclId,
-        ) -> Result<fcu_verify::CalleeContractView, fcu::DiagId> {
-            let meta = pt.fcu.decls.meta(callee);
-            let sig = pt.fcu.decls.sigs.get(callee.0).copied();
-            Ok(fcu_verify::CalleeContractView::from_interface_signature(
-                pt.fcu,
-                meta.copied(),
-                sig,
-                None,
-            ))
-        }
-        fn resolve_drop_glue(
-            &mut self,
-            pt: &mut fcu::PerThread<'_>,
-            _ty: TermId,
-        ) -> Result<fcu_verify::CalleeContractView, fcu::DiagId> {
-            Ok(fcu_verify::CalleeContractView::from_interface_signature(
-                pt.fcu, None, None, None,
-            ))
-        }
-        fn suppress_diagnostics(&self) -> bool {
-            false
-        }
-        fn is_in_cyclic_scc(&self) -> bool {
-            false
-        }
-    }
 
     // Case A: single read-only `*u32` parameter -> `Half` share, `Read`, `read_rule`, complete fragment!
     let ptr_u32 = intern_ptr(&fcu, TermId::U32);

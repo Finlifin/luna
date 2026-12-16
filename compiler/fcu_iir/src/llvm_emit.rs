@@ -1197,6 +1197,21 @@ fn lower_term_with_subst(
     subst: &[SubstTerm],
     depth: u32,
 ) -> PhysicalLlvmType {
+    lower_layout::<false>(fcu, raw_term, subst, depth)
+}
+
+/// Classification only. Preserve overlapping homogeneous alternatives through
+/// the same substitutions and layout rules used for ordinary integer storage.
+pub(crate) fn aapcs64_classification_layout(fcu: &Fcu, term: TermId) -> PhysicalLlvmType {
+    lower_layout::<true>(fcu, term, &[], 0)
+}
+
+fn lower_layout<const HFA: bool>(
+    fcu: &Fcu,
+    raw_term: TermId,
+    subst: &[SubstTerm],
+    depth: u32,
+) -> PhysicalLlvmType {
     let ptr_bits = fcu.target_pointer_bits;
     if depth > 24 {
         return PhysicalLlvmType::Ptr;
@@ -1229,7 +1244,7 @@ fn lower_term_with_subst(
             _ => PhysicalLlvmType::Int(ptr_bits),
         },
         TermData::Pointer(_) => PhysicalLlvmType::Ptr,
-        TermData::Lift(inner) => lower_term_with_subst(fcu, inner, cur_env, depth + 1),
+        TermData::Lift(inner) => lower_layout::<HFA>(fcu, inner, cur_env, depth + 1),
         TermData::Optional(inner) => {
             if inner == TermId::NEVER {
                 return PhysicalLlvmType::Struct {
@@ -1237,7 +1252,7 @@ fn lower_term_with_subst(
                     packed: false,
                 };
             }
-            let inner_phys = lower_term_with_subst(fcu, inner, cur_env, depth + 1);
+            let inner_phys = lower_layout::<HFA>(fcu, inner, cur_env, depth + 1);
             if has_option_case_in_env(fcu, inner, cur_env) {
                 return inner_phys;
             }
@@ -1248,7 +1263,7 @@ fn lower_term_with_subst(
         }
         TermData::ErrorResult { errors, result } => {
             if errors.is_empty() {
-                return lower_term_with_subst(fcu, result, cur_env, depth + 1);
+                return lower_layout::<HFA>(fcu, result, cur_env, depth + 1);
             }
             let tag_repr = semantic_pool::error_row_tag_repr(&fcu.pool, &errors)
                 .unwrap_or(semantic_pool::ErrorTagRepr::LocalCompact { bits: 32 });
@@ -1259,10 +1274,10 @@ fn lower_term_with_subst(
                     len: 2,
                 },
             };
-            let res_phys = lower_term_with_subst(fcu, result, cur_env, depth + 1);
+            let res_phys = lower_layout::<HFA>(fcu, result, cur_env, depth + 1);
             let (mut max_bytes, mut max_align) = physical_type_size_align(&res_phys, ptr_bits);
             for err_t in errors {
-                let ep = lower_term_with_subst(fcu, err_t, cur_env, depth + 1);
+                let ep = lower_layout::<HFA>(fcu, err_t, cur_env, depth + 1);
                 let (eb, ea) = physical_type_size_align(&ep, ptr_bits);
                 if eb > max_bytes {
                     max_bytes = eb;
@@ -1278,19 +1293,19 @@ fn lower_term_with_subst(
             }
         }
         TermData::DeferredErrorResult { result, .. } | TermData::Computation { result, .. } => {
-            lower_term_with_subst(fcu, result, cur_env, depth + 1)
+            lower_layout::<HFA>(fcu, result, cur_env, depth + 1)
         }
         TermData::Tuple(elems) => PhysicalLlvmType::Struct {
             fields: elems
                 .into_iter()
-                .map(|e| lower_term_with_subst(fcu, e, cur_env, depth + 1))
+                .map(|e| lower_layout::<HFA>(fcu, e, cur_env, depth + 1))
                 .collect(),
             packed: false,
         },
         TermData::Record(fields) => PhysicalLlvmType::Struct {
             fields: fields
                 .into_iter()
-                .map(|(_, t)| lower_term_with_subst(fcu, t, cur_env, depth + 1))
+                .map(|(_, t)| lower_layout::<HFA>(fcu, t, cur_env, depth + 1))
                 .collect(),
             packed: false,
         },
@@ -1315,7 +1330,7 @@ fn lower_term_with_subst(
                         let mut fields: Vec<_> = words
                             .chunks_exact(2)
                             .map(|w| {
-                                lower_term_with_subst(fcu, TermId(w[1]), &resolved_args, depth + 1)
+                                lower_layout::<HFA>(fcu, TermId(w[1]), &resolved_args, depth + 1)
                             })
                             .collect();
                         // LLVM struct types cannot declare an explicit alignment.
@@ -1338,12 +1353,16 @@ fn lower_term_with_subst(
                     }
                     DeclKind::Union => {
                         let words = fcu.pool.extra_slice(hdr.fields);
+                        let mut members = Vec::new();
                         let mut max_bytes = 0u64;
                         let mut max_align = u64::from(hdr.align_override).max(1);
                         for w in words.chunks_exact(2) {
                             let fphys =
-                                lower_term_with_subst(fcu, TermId(w[1]), &resolved_args, depth + 1);
+                                lower_layout::<HFA>(fcu, TermId(w[1]), &resolved_args, depth + 1);
                             let (fb, fa) = physical_type_size_align(&fphys, ptr_bits);
+                            if HFA && fb != 0 {
+                                members.push(fphys);
+                            }
                             if fb > max_bytes {
                                 max_bytes = fb;
                             }
@@ -1351,12 +1370,17 @@ fn lower_term_with_subst(
                                 max_align = fa;
                             }
                         }
-                        return union_payload_physical_type(max_bytes, max_align);
+                        let storage = union_payload_physical_type(max_bytes, max_align);
+                        if HFA && let Some(view) = crate::c_abi::union_hfa_view(&members, &storage)
+                        {
+                            return view;
+                        }
+                        return storage;
                     }
                     DeclKind::Newtype => {
                         let words = fcu.pool.extra_slice(hdr.fields);
                         if let Some(w) = words.chunks_exact(2).next() {
-                            return lower_term_with_subst(
+                            return lower_layout::<HFA>(
                                 fcu,
                                 TermId(w[1]),
                                 &resolved_args,
@@ -1461,7 +1485,7 @@ fn lower_term_with_subst(
                     }
                     let fields = elems
                         .into_iter()
-                        .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
+                        .map(|st| lower_layout::<HFA>(fcu, st.term, &st.env, depth + 1))
                         .collect();
                     PhysicalLlvmType::Struct {
                         fields,
@@ -1471,7 +1495,7 @@ fn lower_term_with_subst(
                 Some(crate::lower::BuiltinNfLayoutKind::Array) => {
                     let elem = resolved_args
                         .first()
-                        .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
+                        .map(|st| lower_layout::<HFA>(fcu, st.term, &st.env, depth + 1))
                         .unwrap_or(PhysicalLlvmType::Int(8));
                     let len = resolved_args
                         .get(1)
@@ -1490,7 +1514,7 @@ fn lower_term_with_subst(
                     | crate::lower::BuiltinNfLayoutKind::ManuallyDropStorage,
                 ) => resolved_args
                     .first()
-                    .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
+                    .map(|st| lower_layout::<HFA>(fcu, st.term, &st.env, depth + 1))
                     .unwrap_or(PhysicalLlvmType::Struct {
                         fields: Vec::new(),
                         packed: false,
@@ -1498,7 +1522,7 @@ fn lower_term_with_subst(
                 Some(crate::lower::BuiltinNfLayoutKind::SimdStorage) => {
                     let elem = resolved_args
                         .first()
-                        .map(|st| lower_term_with_subst(fcu, st.term, &st.env, depth + 1))
+                        .map(|st| lower_layout::<HFA>(fcu, st.term, &st.env, depth + 1))
                         .unwrap_or(PhysicalLlvmType::Int(8));
                     let len = resolved_args
                         .get(1)
@@ -1528,7 +1552,7 @@ fn lower_term_with_subst(
                 let mut fields = Vec::with_capacity(1 + environment.len());
                 fields.push(PhysicalLlvmType::FnPtr);
                 for cap in environment {
-                    fields.push(lower_term_with_subst(fcu, cap, cur_env, depth + 1));
+                    fields.push(lower_layout::<HFA>(fcu, cap, cur_env, depth + 1));
                 }
                 PhysicalLlvmType::Struct {
                     fields,
@@ -1553,22 +1577,12 @@ fn lower_term_with_subst(
                 | TermData::Tuple(env)
                 | TermData::ValTuple(env) => {
                     for cap in env {
-                        fields.push(lower_term_with_subst(
-                            fcu,
-                            cap,
-                            &resolved_ctx.env,
-                            depth + 1,
-                        ));
+                        fields.push(lower_layout::<HFA>(fcu, cap, &resolved_ctx.env, depth + 1));
                     }
                 }
                 TermData::Record(env) => {
                     for (_, cap) in env {
-                        fields.push(lower_term_with_subst(
-                            fcu,
-                            cap,
-                            &resolved_ctx.env,
-                            depth + 1,
-                        ));
+                        fields.push(lower_layout::<HFA>(fcu, cap, &resolved_ctx.env, depth + 1));
                     }
                 }
                 _ => {}
@@ -4853,27 +4867,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         Ok(self.sink.build_load(dst_ty, dst_slot, "emb_ok_val"))
     }
 
-    fn callable_result(&self, mut ty: TermId) -> Option<TermId> {
-        loop {
-            match self.fcu.pool.view(ty) {
-                TermData::Function { result, .. } => return Some(result),
-                TermData::PureFunction(inner)
-                | TermData::UnsafeFunction(inner)
-                | TermData::ComptimeFunction(inner)
-                | TermData::NormalFormFunction { inner, .. }
-                | TermData::Lift(inner)
-                | TermData::AbiFunction { inner, .. } => ty = inner,
-                TermData::Closure { signature, .. }
-                | TermData::ContextualClosure { signature, .. } => ty = signature,
-                _ => return None,
-            }
-        }
-    }
-
-    fn callable_effect_row(&self, ty: TermId) -> TermId {
-        crate::unit::callable_effect_row(self.fcu, ty)
-    }
-
     fn is_void_term(&self, term: TermId) -> bool {
         match self.fcu.pool.view(term) {
             TermData::Primitive(Primitive::Void | Primitive::Unit | Primitive::Never) => true,
@@ -6553,7 +6546,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 // Thread Evidence Passing ABI hidden `ptr` arguments for effectful indirect calls
                 // (function pointers `fn(T) -> #[eff] U` and effectful closures `%c fn(T) -> #[eff] U`).
-                let indirect_eff_row = self.callable_effect_row(callee_ty);
+                let indirect_eff_row = crate::unit::callable_effect_row(self.fcu, callee_ty);
                 let indirect_ev_slots =
                     crate::unit::collect_evidence_slots(self.fcu, indirect_eff_row);
                 let indirect_takes_ctx = crate::unit::callable_type_takes_exec_ctx(
@@ -7606,7 +7599,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .map_or(TermId::U64, |l| l.ty.core);
                     cl_param_tys.push(self.lower_type(p_term));
                 }
-                let cl_eff_row = self.callable_effect_row(inst_ty_term);
+                let cl_eff_row = crate::unit::callable_effect_row(self.fcu, inst_ty_term);
                 let cl_ev_slots = crate::unit::collect_evidence_slots(self.fcu, cl_eff_row);
                 let cl_takes_ctx =
                     crate::unit::callable_type_takes_exec_ctx(self.fcu, inst_ty_term, cl_eff_row);
@@ -7620,9 +7613,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 // A body ending in an explicit return diverges locally. The
                 // lifted function still delivers the signature's result.
-                let mut ret_term = self.callable_result(inst_ty_term).ok_or_else(|| {
-                    EmitError::MalformedUnit("closure has no callable signature".into())
-                })?;
+                let mut ret_term = crate::unit::callable_result(self.fcu, inst_ty_term)
+                    .ok_or_else(|| {
+                        EmitError::MalformedUnit("closure has no callable signature".into())
+                    })?;
                 while let TermData::Computation { result, .. } = self.fcu.pool.view(ret_term) {
                     ret_term = result;
                 }

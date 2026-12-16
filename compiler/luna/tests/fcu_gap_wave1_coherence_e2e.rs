@@ -958,3 +958,414 @@ pub fn main() -> i32 {
 "#,
     );
 }
+
+#[test]
+fn issue_0354_trait_methods_require_the_promised_purity_tier() {
+    for (required, implementation, actual) in [
+        ("p1", "", "P0"),
+        ("p2", "", "P0"),
+        ("p3", "", "P0"),
+        ("p4", "", "P0"),
+        ("p5", "", "P0"),
+        ("p5", "pure", "P4"),
+        ("p5", "^attrs.purity.p4", "P4"),
+        ("p3", "^attrs.purity.p2", "P2"),
+    ] {
+        let src = format!(
+            r#"
+trait Query {{
+    ^attrs.purity.{required}
+    fn read(*self) -> i32;
+}}
+struct Reader {{}}
+impl Query for Reader {{
+    {implementation}
+    fn read(*self) -> i32 {{ 7 }}
+}}
+"#
+        );
+        let expected = format!("expected `{}`, found `{actual}`", required.to_uppercase());
+        assert_check_rejects("insufficient_purity", &src, &[&expected]);
+    }
+}
+
+#[test]
+fn issue_0354_equal_and_stronger_purity_satisfy_the_interface() {
+    assert_check_ok(
+        "sufficient_purity",
+        r#"
+trait Query {
+    fn ordinary(*self) -> i32;
+    ^attrs.purity.p3
+    fn stable(*self) -> i32;
+    ^attrs.purity.p4
+    fn value(*self) -> i32;
+    ^attrs.purity.p5
+    fn total(*self) -> i32;
+    pure fn declared(*self) -> i32;
+}
+struct Reader {}
+impl Query for Reader {
+    fn ordinary(*self) -> i32 { 0 }
+    pure fn stable(*self) -> i32 { 3 }
+    pure fn value(*self) -> i32 { 4 }
+    ^attrs.purity.p5
+    fn total(*self) -> i32 { 5 }
+    ^attrs.purity.p5
+    fn declared(*self) -> i32 { 5 }
+}
+"#,
+    );
+}
+
+#[test]
+fn issue_0352_supertraits_require_evidence_for_every_instance() {
+    for (tag, src) in [
+        (
+            "blanket",
+            "trait Base {} trait Child :- Base {} impl Child for T where T {}",
+        ),
+        (
+            "absent",
+            "trait Base where U {} trait Child :- Base<U> where U {} struct A {} impl Child<i32> for A {}",
+        ),
+        (
+            "different",
+            "trait Base where U {} trait Child :- Base<U> where U {} struct A {} impl Base<bool> for A {} impl Child<i32> for A {}",
+        ),
+        (
+            "unbounded",
+            "trait Base {} trait Child :- Base {} struct Boxed where T { x: T } impl Base for Boxed<T> where T, requires T :- Base {} impl Child for Boxed<T> where T {}",
+        ),
+        (
+            "conjunction",
+            "trait First {} trait Base {} trait Child :- First + Base {} struct A {} impl First for A {} impl Child for A {}",
+        ),
+        (
+            "cycle",
+            "trait Base {} trait Child :- Base {} struct A {} impl Base for T where T, requires T :- Child {} impl Child for A {}",
+        ),
+        (
+            "wrong_order",
+            "trait Base where U, V {} trait Child :- Base<V, U> where U, V {} struct A {} impl Base<i32, bool> for A {} impl Child<i32, bool> for A {}",
+        ),
+    ] {
+        assert_check_rejects(tag, src, &["required supertrait `Base`"]);
+    }
+}
+
+#[test]
+fn issue_0352_supertraits_use_lexical_and_specialized_evidence() {
+    assert_check_ok(
+        "nested_super_arguments",
+        r#"
+trait Base where U, V {}
+trait Child :- Base<?V, U> where U, V {}
+struct A {}
+impl Base<?bool, i32> for A {}
+impl Child<i32, bool> for A {}
+"#,
+    );
+    assert_check_ok(
+        "default_super_argument",
+        r#"
+trait Base where U {}
+trait Child :- Base<U> where .U: Type = Self {}
+struct A {}
+impl Base<A> for A {}
+impl Child for A {}
+"#,
+    );
+    assert_check_ok(
+        "super_arguments",
+        r#"
+trait Base where U {}
+trait Child :- Base<U> where U {}
+struct A {}
+impl Base<i32> for A {}
+impl Child<i32> for A {}
+struct Boxed where T { x: T }
+impl Base<U> for Boxed<T> where T, U, requires T :- Base<U> {}
+impl Child<U> for Boxed<T> where T, U, requires T :- Child<U> {}
+"#,
+    );
+    assert_check_ok(
+        "super_blanket",
+        r#"
+trait Base {}
+trait Child :- Base {}
+impl Child for T where T, requires T :- Base {}
+"#,
+    );
+}
+
+#[test]
+fn issue_0353_methods_check_function_types_and_universal_parameters() {
+    for (tag, signature, implementation, diagnostic) in [
+        (
+            "callback_result",
+            "fn value(*self) -> fn() -> i32;",
+            "fn value(*self) -> i32 { 1 }",
+            "return type of method",
+        ),
+        (
+            "callback_input",
+            "fn value(*self, f: fn() -> i32) -> i32;",
+            "fn value(*self, f: i32) -> i32 { f }",
+            "parameter 2 of method",
+        ),
+        (
+            "generic_result",
+            "fn value(self) -> i32;",
+            "fn value(self) -> T { self.item }",
+            "return type of method",
+        ),
+        (
+            "generic_input",
+            "fn value(self, f: i32) -> i32;",
+            "fn value(self, f: T) -> i32 { 1 }",
+            "parameter 2 of method",
+        ),
+        (
+            "phase",
+            "fn value(self, n: i32) -> i32;",
+            "fn value(self, comptime n: i32) -> i32 { n }",
+            "incompatible evaluation phase",
+        ),
+        (
+            "arity",
+            "fn value(self) -> i32;",
+            "fn value(self) -> i32 where X { 0 }",
+            "incompatible generic parameters",
+        ),
+        (
+            "nested",
+            "fn value(self) -> ?i32;",
+            "fn value(self) -> ?T { null }",
+            "return type of method",
+        ),
+        (
+            "domain",
+            "fn value(self) -> i32 where N: i32;",
+            "fn value(self) -> i32 where N: bool { 0 }",
+            "incompatible generic parameters",
+        ),
+    ] {
+        let src = format!(
+            "trait Query {{ {signature} }} struct Data where T {{ item: T }} impl Query for Data<T> where T {{ {implementation} }}"
+        );
+        assert_check_rejects(tag, &src, &[diagnostic]);
+    }
+}
+
+#[test]
+fn issue_0353_methods_substitute_trait_arguments_and_rename_binders() {
+    assert_check_ok(
+        "rebase_method",
+        r#"
+trait Read where U {
+    fn run(*self, f: fn(U) -> U, x: X) -> X where X;
+}
+struct Reader {}
+impl Read<i32> for Reader {
+    fn run(*self, f: fn(i32) -> i32, x: Y) -> Y where Y { x }
+}
+"#,
+    );
+    assert_check_ok(
+        "proven_equality",
+        r#"
+trait Read { fn read(self) -> i32; }
+struct Reader where T { value: T }
+impl Read for Reader<T>
+where T, requires T == i32
+{
+    fn read(self) -> T { self.value }
+}
+"#,
+    );
+    assert_check_ok(
+        "method_arguments",
+        r#"
+trait Query where U {
+    fn read(self) -> U;
+    fn forward(*self, x: X) -> X where X;
+    fn callback(*self, f: fn() -> i32) -> i32;
+}
+struct Data where T { item: T }
+impl Query<T> for Data<T> where T {
+    fn read(self) -> T { self.item }
+    fn forward(*self, x: Y) -> Y where Y { x }
+    fn callback(*self, f: fn() -> i32) -> i32 { f() }
+}
+"#,
+    );
+}
+
+#[test]
+fn issue_0353_compatible_callback_survives_dynamic_dispatch() {
+    build_and_run_zero(
+        "dyn_callback",
+        r#"
+trait Apply {
+    fn apply(*self, f: fn(i32) -> i32) -> i32;
+}
+struct Data where T { item: T }
+impl Apply for Data<i32> {
+    fn apply(*self, f: fn(i32) -> i32) -> i32 { f(self.item.*) }
+}
+fn twice(x: i32) -> i32 { x + x }
+pub fn main() -> i32 {
+    let data = Data<i32> { item: 21 };
+    let view: dyn Apply = data.ref.dyn(Apply);
+    if view.apply(twice) == 42 { 0 } else { 1 }
+}
+"#,
+    );
+}
+
+#[test]
+fn issue_0355_anonymous_impls_stay_in_their_defining_subtree() {
+    assert_check_rejects(
+        "named_foreign",
+        "impl:foreign i32 { fn extra(self) -> i32 { self } }",
+        &["orphan inherent impl"],
+    );
+    for (name, src) in [
+        (
+            "sibling",
+            "mod a { pub struct A {} } mod b { use @.a.A; impl A {} }",
+        ),
+        ("root_child", "struct A {} mod child { use @.A; impl A {} }"),
+        (
+            "sibling_trait",
+            "mod a { pub struct A {} } mod b { use @.a.A; impl Clone for A { fn clone(*self) -> A { A {} } } }",
+        ),
+        (
+            "blanket",
+            "trait Tag {} mod child { use @.Tag; impl Tag for T where T {} }",
+        ),
+        (
+            "derive",
+            "mod a { pub struct A {} } mod b { use @.a.A; derive Clone for A; }",
+        ),
+    ] {
+        assert_check_rejects(name, src, &["module subtree"]);
+    }
+}
+
+#[test]
+fn issue_0355_anonymous_impls_accept_either_nonroot_anchor() {
+    assert_check_ok(
+        "descendant",
+        r#"
+mod model {
+    pub struct Item {}
+    mod ops {
+        use @.model.Item;
+        impl Item { fn score(*self) -> i32 { 1 } }
+    }
+}
+mod protocol {
+    pub trait Score { fn score(*self) -> i32; }
+    mod ops {
+        use @.model.Item;
+        use @.protocol.Score;
+        impl Score for Item { fn score(*self) -> i32 { 2 } }
+    }
+}
+mod other {
+    use @.model.Item;
+    impl:alt Item { fn other(*self) -> i32 { 3 } }
+}
+"#,
+    );
+}
+
+#[test]
+fn issue_0355_assoc_checks_unused_value_expressions() {
+    for (tag, expr) in [
+        ("name", "BAD"),
+        ("call", "bad()"),
+        ("object", "{ BAD }"),
+        ("block", "do { BAD }"),
+        ("literal", "true"),
+    ] {
+        assert_check_rejects(
+            tag,
+            &format!(
+                r#"
+use std.prelude.*;
+trait HasCap {{ assoc CAP: i32; }}
+const BAD: str = "hello";
+pure comptime fn bad() -> str {{ BAD }}
+struct S {{}}
+impl HasCap for S {{ assoc CAP: i32 = {expr}; }}
+fn main() -> i32 {{ 0 }}
+"#
+            ),
+            &["type mismatch"],
+        );
+    }
+}
+
+#[test]
+fn issue_0355_assoc_rejects_invalid_value_at_use() {
+    assert_check_rejects(
+        "assoc_used",
+        r#"
+use std.prelude.*;
+trait HasCap { assoc CAP: i32; }
+const BAD: str = "hello";
+struct S {}
+impl HasCap for S { assoc CAP: i32 = BAD; }
+fn main() -> i32 { S.CAP }
+"#,
+        &["E2202"],
+    );
+}
+
+#[test]
+fn issue_0355_assoc_value_reaches_native_code() {
+    build_and_run_zero(
+        "assoc_value",
+        r#"
+use std.prelude.*;
+trait HasCap { assoc CAP: i32; }
+const BASE: i32 = 40;
+pure comptime fn cap() -> i32 { BASE + 2 }
+struct S {}
+impl HasCap for S { assoc CAP: i32 = do { cap() }; }
+struct Other {}
+impl HasCap for Other { assoc CAP: i32 = BASE; }
+fn main() -> i32 { if S.CAP == 42 and Other.CAP == 40 { 0 } else { 1 } }
+"#,
+    );
+}
+
+#[test]
+fn unsafe_trait_contract_is_checked_at_the_impl() {
+    for header in ["impl", "impl:plain", "comptime impl"] {
+        assert_check_rejects(
+            "missing_unsafe",
+            &format!("unsafe trait Stable {{}} struct S {{}} {header} Stable for S {{}}"),
+            &["requires an explicit `unsafe impl`"],
+        );
+    }
+    assert_check_rejects(
+        "extra_unsafe",
+        "trait Ordinary {} struct S {} unsafe impl Ordinary for S {}",
+        &["requires an unsafe trait"],
+    );
+    assert_check_ok(
+        "marked_impl",
+        r#"
+unsafe trait Stable { fn value(*self) -> i32; }
+struct S {}
+unsafe impl Stable for S { fn value(*self) -> i32 { 42 } }
+unsafe trait Marker {}
+comptime unsafe impl Marker for S {}
+pub fn main() -> i32 { let s = S {}; s.value() - 42 }
+"#,
+    );
+}

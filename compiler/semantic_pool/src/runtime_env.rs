@@ -451,6 +451,17 @@ pub fn shift_type_ref_bound(
 
 // ── Generic Structural Child Mapper (All 62 Variants) ────────────────────────
 
+/// Transform the immediate children of a term, reporting the number of
+/// additional binders enclosing each child. Preserve unmodified identities.
+pub fn map_term_children(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    term: TermId,
+    f: impl FnMut(TermId, u32) -> TermId,
+) -> TermId {
+    map_children(pool, tid, term, pool.view(term), f)
+}
+
 /// Map direct child `TermId`s of `data`. The callback receives `(child, extra_binders)`
 /// where `extra_binders == 1` for bodies inside `Function` and `TypeCore` telescopes.
 /// Returns `orig` unchanged (without re-interning) if no child changed.

@@ -375,6 +375,7 @@ pub enum ImplementationPhase {
 /// Definition body of an `impl` block (inherent or trait implementation).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDef<'hir> {
+    pub is_unsafe: bool,
     /// Strategy applicability is checked against the full requested interface.
     pub generation_trait: Option<&'hir Expr<'hir>>,
     pub phase: ImplementationPhase,
@@ -388,6 +389,7 @@ pub struct ImplDef<'hir> {
 /// Definition body of a `trait` item.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitDef<'hir> {
+    pub is_unsafe: bool,
     /// Interface membership is exclusively comptime; not function purity.
     pub comptime_only: bool,
     pub super_traits: Option<&'hir Expr<'hir>>,

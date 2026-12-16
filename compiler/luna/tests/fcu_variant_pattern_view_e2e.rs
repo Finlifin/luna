@@ -201,7 +201,7 @@ impl StructPatternView for FunctionView<ir> where quote ir: lift *IR {
     }
 }
 
-impl StableStructPatternView for FunctionView<ir> where quote ir: lift *IR {}
+unsafe impl StableStructPatternView for FunctionView<ir> where quote ir: lift *IR {}
 
 struct EffectView where quote ir: lift *IR {
     raw: usize,
@@ -232,7 +232,7 @@ impl StructPatternView for EffectView<ir> where quote ir: lift *IR {
     }
 }
 
-impl StableStructPatternView for EffectView<ir> where quote ir: lift *IR {}
+unsafe impl StableStructPatternView for EffectView<ir> where quote ir: lift *IR {}
 
 pure comptime fn node_view_type(tag: Symbol) -> Type where quote ir: lift *IR {
     tag match {
@@ -267,7 +267,7 @@ impl VariantPatternView for NodeIndex<ir> where quote ir: lift *IR {
     }
 }
 
-impl StableVariantPatternView for NodeIndex<ir> where quote ir: lift *IR {}
+unsafe impl StableVariantPatternView for NodeIndex<ir> where quote ir: lift *IR {}
 
 -- Exhaustive closed-Tag match with NO `_` wildcard arm!
 -- Covers extended application (`.function { ... }`, `.eff_decl { ... }`),
@@ -427,7 +427,7 @@ impl VariantPatternView for DynEvent {
     }
 }
 
-impl StableVariantPatternView for DynEvent {}
+unsafe impl StableVariantPatternView for DynEvent {}
 
 comptime impl VariantPatternView for DynEvent {
     assoc TagComptime: Type = Symbol;
@@ -633,7 +633,7 @@ impl VariantPatternView for Node {
         }
     }
 }
-impl StableVariantPatternView for Node {}
+unsafe impl StableVariantPatternView for Node {}
 "#;
 
     // 1. Non-exhaustive closed-Tag match (missing `.nop`).
@@ -730,7 +730,7 @@ impl VariantPatternView for OpenBox {
     fn variant_pattern_view_tag(*self) -> Symbol { self.tag.* }
     fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) { self.v.* }
 }
-impl StableVariantPatternView for OpenBox {}
+unsafe impl StableVariantPatternView for OpenBox {}
 fn f(b: OpenBox) -> i32 {
     if b is do {
         .a(x) => x,

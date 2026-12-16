@@ -435,9 +435,8 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
         Budget as TyBudget, CapabilityEnv, ClauseItem, CoherenceConflict, FcuPtcAdapter,
         ImplQueryContext, LocalImplOverlay, MountedNamedImpls, QueryPhase, TraitGoal,
         check_bucket_coherence, decode_clauses, decode_decl_slice, decode_param_decls,
-        discharge_trait_goal,
     };
-    use semantic_pool::{Primitive, TermData, TermKey};
+    use semantic_pool::{TermData, TermKey};
     use std::collections::{HashMap, HashSet};
 
     let mut pt = fcu.per_thread(ThreadId::MAIN);
@@ -585,86 +584,102 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             .map(|m| fcu.pool.sym_str(m.name).to_string())
             .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
 
-        // 2. Supertrait requirement check on concrete trait impl subjects.
+        // Check the impl universally. Its parameters are rigid, not candidate
+        // inference variables, and only its own premises are available.
         let subject = impl_hdr.subject;
-        let is_concrete_subj = subject != TermId::ANY_TYPE
-            && !crate::sigs::term_contains_any_marker(&fcu.pool, subject, 0)
-            && !matches!(
-                fcu.pool.view(subject),
-                TermData::Bound { .. } | TermData::Rigid { .. }
-            )
-            && decode_param_decls(&fcu.pool, impl_hdr.type_params).is_empty();
-        if is_concrete_subj && !trait_hdr.super_capabilities.is_empty() {
-            let phase = match impl_hdr.phase {
-                fcu::ImplPhase::Comptime => QueryPhase::Comptime,
-                fcu::ImplPhase::Runtime | fcu::ImplPhase::Both => QueryPhase::Runtime,
-            };
-            let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
-            let mut lex_caps = CapabilityEnv::new();
-            for clause in decode_clauses(&fcu.pool, impl_hdr.clauses) {
-                if let ClauseItem::TraitBound {
-                    subject: cs,
-                    trait_id: ct,
-                    trait_args: ca,
-                } = clause
-                {
-                    let ca4: smallvec::SmallVec<[TermId; 4]> = ca.into_iter().collect();
-                    lex_caps.push(TraitGoal::new(TypeRef::from_closed(cs), ct, ca4, phase));
-                }
-            }
-            for sup in decode_clauses(&fcu.pool, trait_hdr.super_capabilities) {
-                if let ClauseItem::TraitBound {
-                    trait_id: super_id,
+        let impl_params = decode_param_decls(&fcu.pool, impl_hdr.type_params);
+        let mut impl_rigids: smallvec::SmallVec<[TermId; 4]> =
+            smallvec::SmallVec::with_capacity(impl_params.len());
+        for (idx, pd) in impl_params.iter().enumerate() {
+            let r = fcu.pool.intern_term(
+                pt.tid,
+                &TermKey::Rigid {
+                    decl: DeclId(0x7F00_0000 | (idx as u32)),
+                    sort: pd.sort,
+                },
+            );
+            impl_rigids.push(r);
+        }
+        let inst_subject = if impl_rigids.is_empty() {
+            subject
+        } else {
+            semantic_pool::subst_term(&fcu.pool, pt.tid, subject, 0, &impl_rigids)
+        };
+        let phase = match impl_hdr.phase {
+            fcu::ImplPhase::Comptime => QueryPhase::Comptime,
+            fcu::ImplPhase::Runtime | fcu::ImplPhase::Both => QueryPhase::Runtime,
+        };
+        let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
+        let mut lex_caps = CapabilityEnv::new();
+        let impl_clauses = fcu_tyres::decode_impl_clauses(&fcu.pool, impl_hdr.clauses);
+        let instantiate = |t| semantic_pool::subst_term(&fcu.pool, pt.tid, t, 0, &impl_rigids);
+        let mut ptc_stack = LocalPtcStack::new();
+        for clause in &impl_clauses.requirements {
+            let ty = |t| TypeRef::from_closed(instantiate(t));
+            match clause {
+                ClauseItem::TraitBound {
+                    subject,
+                    trait_id,
                     trait_args,
-                    ..
-                } = sup
-                {
-                    if super_id == trait_decl {
-                        continue;
-                    }
-                    let super_args_closed = trait_args.iter().all(|&a| {
-                        a != TermId::ANY_TYPE
-                            && !matches!(
-                                fcu.pool.view(a),
-                                TermData::Bound { .. } | TermData::Rigid { .. }
-                            )
-                    });
-                    if !super_args_closed {
-                        continue;
-                    }
-                    let ptc_stack = LocalPtcStack::new();
-                    let mut world = FcuPtcWorld::new(fcu);
-                    let mut adapter = FcuPtcAdapter::new(&ptc_stack, &mut world, pt.tid);
-                    let mut budget = TyBudget::default();
-                    let ta4: smallvec::SmallVec<[TermId; 4]> = trait_args.into_iter().collect();
-                    let goal = TraitGoal::new(TypeRef::from_closed(subject), super_id, ta4, phase);
-                    let outcome = discharge_trait_goal(
-                        &mut pt,
-                        Some(exec),
-                        &qctx,
-                        &lex_caps,
-                        &goal,
-                        &mut adapter,
-                        &mut budget,
+                } => {
+                    lex_caps.push(TraitGoal::new(
+                        ty(*subject),
+                        *trait_id,
+                        trait_args.iter().copied().map(instantiate).collect(),
+                        phase,
+                    ));
+                }
+                ClauseItem::TypeEq { left, right } => {
+                    ptc_stack.assume_type_eq(ty(*left), ty(*right))
+                }
+                ClauseItem::TypeNeq { left, right } => {
+                    ptc_stack.assume_type_neq(ty(*left), ty(*right))
+                }
+                ClauseItem::Subtype { sub, sup } => ptc_stack.assume_subtype(ty(*sub), ty(*sup)),
+                _ => {}
+            }
+        }
+        if !trait_hdr.super_capabilities.is_empty() {
+            let implemented = TraitGoal::new(
+                TypeRef::from_closed(inst_subject),
+                trait_decl,
+                impl_clauses
+                    .trait_args
+                    .iter()
+                    .copied()
+                    .map(instantiate)
+                    .collect(),
+                phase,
+            );
+            for goal in implemented.direct_requirements(&pt, &trait_hdr) {
+                let mut world = FcuPtcWorld::new(fcu);
+                let mut adapter = FcuPtcAdapter::new(&ptc_stack, &mut world, pt.tid);
+                let outcome = implemented.discharge_requirement(
+                    &mut pt,
+                    Some(exec),
+                    &qctx,
+                    &lex_caps,
+                    &goal,
+                    &mut adapter,
+                    &mut TyBudget::default(),
+                );
+                if !matches!(outcome, fcu_tyres::CapabilityOutcome::Satisfied(_)) {
+                    let super_name = fcu
+                        .decls
+                        .meta(goal.trait_id)
+                        .map(|m| fcu.pool.sym_str(m.name).to_string())
+                        .unwrap_or_else(|| "<unknown>".into());
+                    let subj_str = crate::type_display::format_term(fcu, subject);
+                    fcu.diags.emit(
+                        unit,
+                        impl_file,
+                        impl_span,
+                        Severity::Error,
+                        Some(2237),
+                        format!(
+                            "cannot implement `{trait_name}` for `{subj_str}`: required supertrait `{super_name}` is not proven"
+                        ),
                     );
-                    if matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
-                        let super_name = fcu
-                            .decls
-                            .meta(super_id)
-                            .map(|m| fcu.pool.sym_str(m.name).to_string())
-                            .unwrap_or_else(|| format!("trait#{}", super_id.0));
-                        let subj_str = crate::type_display::format_term(fcu, subject);
-                        fcu.diags.emit(
-                            unit,
-                            impl_file,
-                            impl_span,
-                            Severity::Error,
-                            Some(2237),
-                            format!(
-                                "cannot implement `{trait_name}` for `{subj_str}`: required supertrait `{super_name}` is not implemented"
-                            ),
-                        );
-                    }
                 }
             }
         }
@@ -688,66 +703,11 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                 )
             });
         if (is_copy_impl || is_default_derive_clone) && subject != TermId::ANY_TYPE {
-            let impl_params = decode_param_decls(&fcu.pool, impl_hdr.type_params);
-            let mut impl_rigids: smallvec::SmallVec<[TermId; 4]> =
-                smallvec::SmallVec::with_capacity(impl_params.len());
-            for (idx, pd) in impl_params.iter().enumerate() {
-                let r = fcu.pool.intern_term(
-                    pt.tid,
-                    &TermKey::Rigid {
-                        decl: DeclId(0x7F00_0000 | (idx as u32)),
-                        sort: pd.sort,
-                    },
-                );
-                impl_rigids.push(r);
-            }
-            let inst_subject = if impl_rigids.is_empty() {
-                subject
-            } else {
-                semantic_pool::subst_term(&fcu.pool, pt.tid, subject, 0, &impl_rigids)
-            };
             if let TermData::Nominal {
                 decl: subj_decl,
                 args: subj_args,
             } = fcu.pool.view(inst_subject)
             {
-                let phase = match impl_hdr.phase {
-                    fcu::ImplPhase::Comptime => QueryPhase::Comptime,
-                    fcu::ImplPhase::Runtime | fcu::ImplPhase::Both => QueryPhase::Runtime,
-                };
-                let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
-                let mut lex_caps = CapabilityEnv::new();
-                for clause in decode_clauses(&fcu.pool, impl_hdr.clauses) {
-                    if let ClauseItem::TraitBound {
-                        subject: cs,
-                        trait_id: ct,
-                        trait_args: ca,
-                    } = clause
-                    {
-                        let inst_cs = if impl_rigids.is_empty() {
-                            cs
-                        } else {
-                            semantic_pool::subst_term(&fcu.pool, pt.tid, cs, 0, &impl_rigids)
-                        };
-                        let inst_ca: smallvec::SmallVec<[TermId; 4]> = ca
-                            .into_iter()
-                            .map(|a| {
-                                if impl_rigids.is_empty() {
-                                    a
-                                } else {
-                                    semantic_pool::subst_term(&fcu.pool, pt.tid, a, 0, &impl_rigids)
-                                }
-                            })
-                            .collect();
-                        lex_caps.push(TraitGoal::new(
-                            TypeRef::from_closed(inst_cs),
-                            ct,
-                            inst_ca,
-                            phase,
-                        ));
-                    }
-                }
-
                 let subj_str = crate::type_display::format_term(fcu, subject);
                 let mut direct_drop_conflict = false;
                 if is_copy_impl
@@ -860,85 +820,15 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             {
                 assoc_map.insert(ameta.name, TermId(rec.equation_term.0));
             }
-            if let Some((afile, aitem)) = exec.load_decl_hir(fcu, ad)
+            // Check unused values as eagerly as used ones. Type equations and
+            // type constructors are reduced through the associated recipe.
+            if let Some((_, aitem)) = exec.load_decl_hir(fcu, ad)
                 && let crate::hir_repr::OwnedItemKind::Associated(assoc) = &aitem.kind
-                && let Some(def_expr) = assoc.default
-                && let Some(asig) = fcu
-                    .decls
-                    .sigs
-                    .get(ad.0)
-                    .copied()
-                    .or_else(|| pt.ensure_decl_sig(ad, exec).ok().copied())
-                && asig.sig != TermId::TYPE
-                && asig.sig != TermId::ANY_TYPE
+                && assoc.default.is_some()
+                && let Ok(asig) = pt.ensure_decl_sig(ad, exec)
+                && crate::sigs::is_assoc_value(&fcu.pool, asig.sig)
             {
-                let lit_ty_opt = match &afile.expr(def_expr).kind {
-                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Bool(_)) => {
-                        Some(TermId::BOOL)
-                    }
-                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::String(_)) => {
-                        Some(TermId::STR)
-                    }
-                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Char(_)) => {
-                        Some(TermId::CHAR)
-                    }
-                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(_)) => {
-                        Some(TermId::INTEGER)
-                    }
-                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Float(_)) => {
-                        Some(TermId::FLOAT)
-                    }
-                    _ => None,
-                };
-                if let Some(lt) = lit_ty_opt {
-                    let ok = lt == asig.sig
-                        || (lt == TermId::INTEGER
-                            && matches!(
-                                fcu.pool.view(asig.sig),
-                                TermData::Primitive(
-                                    Primitive::I8
-                                        | Primitive::I16
-                                        | Primitive::I32
-                                        | Primitive::I64
-                                        | Primitive::I128
-                                        | Primitive::Isize
-                                        | Primitive::U8
-                                        | Primitive::U16
-                                        | Primitive::U32
-                                        | Primitive::U64
-                                        | Primitive::U128
-                                        | Primitive::SizedInt { .. }
-                                        | Primitive::Usize
-                                        | Primitive::Integer
-                                )
-                            ))
-                        || (lt == TermId::FLOAT
-                            && matches!(
-                                fcu.pool.view(asig.sig),
-                                TermData::Primitive(
-                                    Primitive::F16
-                                        | Primitive::Bf16
-                                        | Primitive::F32
-                                        | Primitive::F64
-                                        | Primitive::Float
-                                )
-                            ));
-                    if !ok {
-                        let exp_s = crate::type_display::format_term(fcu, asig.sig);
-                        let got_s = crate::type_display::format_term(fcu, lt);
-                        let aname = fcu.pool.sym_str(ameta.name).to_string();
-                        fcu.diags.emit(
-                            unit,
-                            ameta.file,
-                            aitem.span,
-                            Severity::Error,
-                            Some(2202),
-                            format!(
-                                "type mismatch in associated item `{aname}`: expected `{exp_s}`, found `{got_s}`"
-                            ),
-                        );
-                    }
-                }
+                let _ = pt.ensure_const_val(ad, exec);
             }
         }
 
@@ -955,7 +845,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
         fn unwrap_fn_sig(
             pool: &semantic_pool::SemanticPool,
             mut t: TermId,
-        ) -> Option<(smallvec::SmallVec<[TermId; 8]>, TermId)> {
+        ) -> Option<(smallvec::SmallVec<[semantic_pool::ParamSpec; 4]>, TermId)> {
             for _ in 0..8 {
                 match pool.view(t) {
                     TermData::PureFunction(inner)
@@ -964,7 +854,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     | TermData::AbiFunction { inner, .. }
                     | TermData::NormalFormFunction { inner, .. } => t = inner,
                     TermData::Function { params, result, .. } => {
-                        return Some((params.iter().map(|p| p.ty).collect(), result));
+                        return Some((params, result));
                     }
                     _ => return None,
                 }
@@ -972,272 +862,16 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             None
         }
 
-        fn subst_trait_self_and_assoc(
-            fcu: &Fcu,
-            tid: ThreadId,
-            term: TermId,
-            trait_decl: DeclId,
-            subject: TermId,
-            assoc_map: &HashMap<fcu::SymId, TermId>,
-            depth: u32,
-        ) -> TermId {
-            if depth > 16 {
-                return term;
-            }
-            match fcu.pool.view(term) {
-                TermData::Rigid { decl, .. } if decl == trait_decl => subject,
-                TermData::FieldType { subject: fs, field } => {
-                    let s2 = subst_trait_self_and_assoc(
-                        fcu,
-                        tid,
-                        fs,
-                        trait_decl,
-                        subject,
-                        assoc_map,
-                        depth + 1,
-                    );
-                    if s2 == subject
-                        && let TermData::ValSymbol(sym) = fcu.pool.view(field)
-                        && let Some(&bound_ty) = assoc_map.get(&sym)
-                    {
-                        return bound_ty;
-                    }
-                    term
-                }
-                TermData::AssociatedType {
-                    member,
-                    subject: asubj,
-                    ..
-                } => {
-                    let s2 = subst_trait_self_and_assoc(
-                        fcu,
-                        tid,
-                        asubj,
-                        trait_decl,
-                        subject,
-                        assoc_map,
-                        depth + 1,
-                    );
-                    if s2 == subject
-                        && let Some(mmeta) = fcu.decls.meta(member)
-                        && let Some(&bound_ty) = assoc_map.get(&mmeta.name)
-                    {
-                        return bound_ty;
-                    }
-                    term
-                }
-                TermData::Pointer(inner) => {
-                    let i2 = subst_trait_self_and_assoc(
-                        fcu,
-                        tid,
-                        inner,
-                        trait_decl,
-                        subject,
-                        assoc_map,
-                        depth + 1,
-                    );
-                    if i2 == inner {
-                        term
-                    } else {
-                        fcu.pool.intern_term(tid, &TermKey::Pointer(i2))
-                    }
-                }
-                TermData::Optional(inner) => {
-                    let i2 = subst_trait_self_and_assoc(
-                        fcu,
-                        tid,
-                        inner,
-                        trait_decl,
-                        subject,
-                        assoc_map,
-                        depth + 1,
-                    );
-                    if i2 == inner {
-                        term
-                    } else {
-                        fcu.pool.intern_term(tid, &TermKey::Optional(i2))
-                    }
-                }
-                TermData::Tuple(elems) => {
-                    let mapped: smallvec::SmallVec<[TermId; 8]> = elems
-                        .into_iter()
-                        .map(|e| {
-                            subst_trait_self_and_assoc(
-                                fcu,
-                                tid,
-                                e,
-                                trait_decl,
-                                subject,
-                                assoc_map,
-                                depth + 1,
-                            )
-                        })
-                        .collect();
-                    fcu.pool.intern_term(tid, &TermKey::Tuple(&mapped))
-                }
-                TermData::Nominal { decl, args } => {
-                    let mapped: smallvec::SmallVec<[TermId; 8]> = args
-                        .into_iter()
-                        .map(|a| {
-                            subst_trait_self_and_assoc(
-                                fcu,
-                                tid,
-                                a,
-                                trait_decl,
-                                subject,
-                                assoc_map,
-                                depth + 1,
-                            )
-                        })
-                        .collect();
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::Nominal {
-                            decl,
-                            args: &mapped,
-                        },
-                    )
-                }
-                TermData::ErrorResult { errors, result } => {
-                    let mapped_errs: smallvec::SmallVec<[TermId; 4]> = errors
-                        .into_iter()
-                        .map(|e| {
-                            subst_trait_self_and_assoc(
-                                fcu,
-                                tid,
-                                e,
-                                trait_decl,
-                                subject,
-                                assoc_map,
-                                depth + 1,
-                            )
-                        })
-                        .collect();
-                    let r2 = subst_trait_self_and_assoc(
-                        fcu,
-                        tid,
-                        result,
-                        trait_decl,
-                        subject,
-                        assoc_map,
-                        depth + 1,
-                    );
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::ErrorResult {
-                            errors: &mapped_errs,
-                            result: r2,
-                        },
-                    )
-                }
-                TermData::Computation { effects, result } => {
-                    let mapped_ops: smallvec::SmallVec<
-                        [(DeclId, smallvec::SmallVec<[TermId; 4]>); 4],
-                    > = effects
-                        .into_iter()
-                        .map(|op| {
-                            let args2: smallvec::SmallVec<[TermId; 4]> = op
-                                .args
-                                .iter()
-                                .map(|&a| {
-                                    subst_trait_self_and_assoc(
-                                        fcu,
-                                        tid,
-                                        a,
-                                        trait_decl,
-                                        subject,
-                                        assoc_map,
-                                        depth + 1,
-                                    )
-                                })
-                                .collect();
-                            (op.decl, args2)
-                        })
-                        .collect();
-                    let op_refs: smallvec::SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> =
-                        mapped_ops
-                            .iter()
-                            .map(|(decl, args)| semantic_pool::EffectOpRef { decl: *decl, args })
-                            .collect();
-                    let r2 = subst_trait_self_and_assoc(
-                        fcu,
-                        tid,
-                        result,
-                        trait_decl,
-                        subject,
-                        assoc_map,
-                        depth + 1,
-                    );
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::Computation {
-                            effects: &op_refs,
-                            result: r2,
-                        },
-                    )
-                }
-                _ => term,
-            }
-        }
-
-        fn is_strictly_concrete_for_conformance(
-            pool: &semantic_pool::SemanticPool,
-            t: TermId,
-            depth: u32,
-        ) -> bool {
-            if depth > 12 || t == TermId::ANY_TYPE {
-                return false;
-            }
-            match pool.view(t) {
-                TermData::Bound { .. }
-                | TermData::Rigid { .. }
-                | TermData::Hole { .. }
-                | TermData::Lift(_)
-                | TermData::NormalForm { .. }
-                | TermData::AssociatedType { .. }
-                | TermData::FieldType { .. }
-                | TermData::ComptimeCall { .. }
-                | TermData::DomainMarker(_)
-                | TermData::DeferredErrorResult { .. } => false,
-                TermData::Pointer(i) | TermData::Optional(i) => {
-                    is_strictly_concrete_for_conformance(pool, i, depth + 1)
-                }
-                TermData::Tuple(es) => es
-                    .into_iter()
-                    .all(|e| is_strictly_concrete_for_conformance(pool, e, depth + 1)),
-                TermData::Nominal { args, .. } => args
-                    .into_iter()
-                    .all(|a| is_strictly_concrete_for_conformance(pool, a, depth + 1)),
-                TermData::ErrorResult { errors, result } => {
-                    is_strictly_concrete_for_conformance(pool, result, depth + 1)
-                        && errors
-                            .into_iter()
-                            .all(|e| is_strictly_concrete_for_conformance(pool, e, depth + 1))
-                }
-                TermData::Computation { effects, result } => {
-                    is_strictly_concrete_for_conformance(pool, result, depth + 1)
-                        && effects.into_iter().all(|op| {
-                            op.args
-                                .iter()
-                                .all(|&a| is_strictly_concrete_for_conformance(pool, a, depth + 1))
-                        })
-                }
-                TermData::Primitive(_) => true,
-                _ => false,
-            }
-        }
-
         fn fn_sig_safety_and_purity(
             pool: &semantic_pool::SemanticPool,
             meta: Option<&fcu::DeclMeta>,
             sig: &fcu::DeclSigData,
-        ) -> (bool, bool, Option<fcu::PurityTier>) {
+        ) -> (bool, fcu::PurityTier) {
             let mut is_unsafe = sig.safety_level == fcu::SafetyLevel::Unsafe
                 || meta.is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_UNSAFE));
             let declared_tier = sig.attrs.declared_purity_tier();
             let mut is_pure = meta.is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_PURE))
-                || sig.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME)
-                || declared_tier.is_some_and(|t| (t as u8) >= (fcu::PurityTier::P4 as u8));
+                || sig.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME);
             let mut cur = sig.sig;
             for _ in 0..8 {
                 match pool.view(cur) {
@@ -1257,334 +891,104 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     _ => break,
                 }
             }
-            (is_unsafe, is_pure, declared_tier)
+            // A method promises both the signature and the attribute minimum.
+            // Body verification checks these guarantees independently.
+            let tier = declared_tier.unwrap_or(fcu::PurityTier::P0);
+            let effective = if is_pure && (tier as u8) < (fcu::PurityTier::P4 as u8) {
+                fcu::PurityTier::P4
+            } else {
+                tier
+            };
+            (is_unsafe, effective)
         }
 
-        #[allow(clippy::too_many_arguments)]
-        fn subst_tm_clause_term(
-            fcu: &Fcu,
+        struct TraitSubstitution<'a> {
+            fcu: &'a Fcu,
             tid: ThreadId,
-            term: TermId,
             trait_decl: DeclId,
             subject: TermId,
-            assoc_map: &HashMap<fcu::SymId, TermId>,
-            trait_args: &[TermId],
-            trait_tp_count: u32,
-            impl_tp_count: u32,
-            binder_depth: u32,
-            depth: u32,
-        ) -> TermId {
-            if depth > 16 {
-                return term;
-            }
-            let rec = |t: TermId, bd: u32| {
-                subst_tm_clause_term(
-                    fcu,
-                    tid,
-                    t,
-                    trait_decl,
-                    subject,
-                    assoc_map,
-                    trait_args,
-                    trait_tp_count,
-                    impl_tp_count,
-                    bd,
-                    depth + 1,
-                )
-            };
-            match fcu.pool.view(term) {
-                TermData::Rigid { decl, .. } if decl == trait_decl => subject,
-                TermData::Bound {
-                    depth: bdepth,
-                    index,
-                    sort,
-                } if bdepth == binder_depth => {
-                    if index < trait_tp_count {
-                        trait_args
-                            .get(index as usize)
-                            .copied()
-                            .filter(|&t| t != TermId::ANY_TYPE)
-                            .unwrap_or(term)
-                    } else {
-                        let shifted = index - trait_tp_count + impl_tp_count;
-                        fcu.pool.intern_term(
-                            tid,
+            assoc_map: &'a HashMap<fcu::SymId, TermId>,
+            recipes: &'a [DeclId],
+            args: &'a [TermId],
+            impl_params: u32,
+        }
+
+        impl TraitSubstitution<'_> {
+            fn apply(&self, term: TermId, depth: u32) -> TermId {
+                let pool = &self.fcu.pool;
+                let lift = |t| semantic_pool::shift_bound(pool, self.tid, t, depth as i32, 0);
+                match pool.view(term) {
+                    TermData::Rigid { decl, .. } if decl == self.trait_decl => {
+                        return lift(self.subject);
+                    }
+                    TermData::Bound {
+                        depth: d,
+                        index,
+                        sort,
+                    } if d == depth => {
+                        if let Some(&arg) = self.args.get(index as usize) {
+                            return lift(arg);
+                        }
+                        return pool.intern_term(
+                            self.tid,
                             &TermKey::Bound {
-                                depth: bdepth,
-                                index: shifted,
+                                depth,
+                                index: index - self.args.len() as u32 + self.impl_params,
                                 sort,
                             },
-                        )
+                        );
                     }
+                    _ => {}
                 }
-                TermData::FieldType { subject: fs, field } => {
-                    let s2 = rec(fs, binder_depth);
-                    let f2 = rec(field, binder_depth);
-                    if s2 == subject
-                        && let TermData::ValSymbol(sym) = fcu.pool.view(f2)
-                        && let Some(&bound_ty) = assoc_map.get(&sym)
-                    {
-                        return bound_ty;
+                let mapped = semantic_pool::runtime_env::map_term_children(
+                    pool,
+                    self.tid,
+                    term,
+                    |child, extra| self.apply(child, depth + extra),
+                );
+                let member = match pool.view(mapped) {
+                    TermData::FieldType {
+                        subject: base,
+                        field,
+                    } if base == lift(self.subject) => match pool.view(field) {
+                        TermData::ValSymbol(name) => Some(name),
+                        _ => None,
+                    },
+                    TermData::AssociatedType {
+                        subject: base,
+                        interface,
+                        member,
+                        ..
+                    } if interface == self.trait_decl && base == lift(self.subject) => {
+                        self.fcu.decls.meta(member).map(|m| m.name)
                     }
-                    if s2 == fs && f2 == field {
-                        term
-                    } else {
-                        fcu.pool.intern_term(
-                            tid,
-                            &TermKey::FieldType {
-                                subject: s2,
-                                field: f2,
-                            },
-                        )
+                    TermData::Nominal { decl, args } => {
+                        if let Some(meta) = self.fcu.decls.meta(decl)
+                            && meta.kind == DeclKind::AssocType
+                            && meta.parent.get() == Some(self.trait_decl)
+                            && let Some(&recipe) = self.recipes.iter().find(|id| {
+                                self.fcu
+                                    .decls
+                                    .meta(**id)
+                                    .is_some_and(|m| m.name == meta.name)
+                            })
+                        {
+                            return pool.intern_term(
+                                self.tid,
+                                &TermKey::Nominal {
+                                    decl: recipe,
+                                    args: &args,
+                                },
+                            );
+                        }
+                        None
                     }
-                }
-                TermData::AssociatedType {
-                    interface,
-                    member,
-                    subject: asubj,
-                    args,
-                } => {
-                    let s2 = rec(asubj, binder_depth);
-                    let na: smallvec::SmallVec<[TermId; 4]> =
-                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
-                    if s2 == subject
-                        && interface == trait_decl
-                        && let Some(mmeta) = fcu.decls.meta(member)
-                        && let Some(&bound_ty) = assoc_map.get(&mmeta.name)
-                    {
-                        return bound_ty;
-                    }
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::AssociatedType {
-                            interface,
-                            member,
-                            subject: s2,
-                            args: &na,
-                        },
-                    )
-                }
-                TermData::AssociatedValue {
-                    interface,
-                    member,
-                    subject: asubj,
-                    args,
-                } => {
-                    let s2 = rec(asubj, binder_depth);
-                    let na: smallvec::SmallVec<[TermId; 4]> =
-                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::AssociatedValue {
-                            interface,
-                            member,
-                            subject: s2,
-                            args: &na,
-                        },
-                    )
-                }
-                TermData::Nominal { decl, args } => {
-                    let na: smallvec::SmallVec<[TermId; 4]> =
-                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
-                    fcu.pool
-                        .intern_term(tid, &TermKey::Nominal { decl, args: &na })
-                }
-                TermData::TraitObject { interface, args } => {
-                    let na: smallvec::SmallVec<[TermId; 4]> =
-                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::TraitObject {
-                            interface,
-                            args: &na,
-                        },
-                    )
-                }
-                TermData::RefinedTrait {
-                    base,
-                    interface,
-                    args,
-                } => {
-                    let b2 = rec(base, binder_depth);
-                    let na: smallvec::SmallVec<[TermId; 2]> =
-                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::RefinedTrait {
-                            base: b2,
-                            interface,
-                            args: &na,
-                        },
-                    )
-                }
-                TermData::NormalForm { head, sort, args } => {
-                    let na: smallvec::SmallVec<[TermId; 4]> =
-                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::NormalForm {
-                            head,
-                            sort,
-                            args: &na,
-                        },
-                    )
-                }
-                TermData::Pointer(inner) => {
-                    let i2 = rec(inner, binder_depth);
-                    fcu.pool.intern_term(tid, &TermKey::Pointer(i2))
-                }
-                TermData::Optional(inner) => {
-                    let i2 = rec(inner, binder_depth);
-                    fcu.pool.intern_term(tid, &TermKey::Optional(i2))
-                }
-                TermData::Lift(inner) => {
-                    let i2 = rec(inner, binder_depth);
-                    fcu.pool.intern_term(tid, &TermKey::Lift(i2))
-                }
-                TermData::PureFunction(inner) => {
-                    let i2 = rec(inner, binder_depth);
-                    fcu.pool.intern_term(tid, &TermKey::PureFunction(i2))
-                }
-                TermData::UnsafeFunction(inner) => {
-                    let i2 = rec(inner, binder_depth);
-                    fcu.pool.intern_term(tid, &TermKey::UnsafeFunction(i2))
-                }
-                TermData::ComptimeFunction(inner) => {
-                    let i2 = rec(inner, binder_depth);
-                    fcu.pool.intern_term(tid, &TermKey::ComptimeFunction(i2))
-                }
-                TermData::AbiFunction {
-                    abi,
-                    variadic,
-                    inner,
-                } => {
-                    let i2 = rec(inner, binder_depth);
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::AbiFunction {
-                            abi,
-                            variadic,
-                            inner: i2,
-                        },
-                    )
-                }
-                TermData::NormalFormFunction {
-                    inner,
-                    collector_index,
-                } => {
-                    let i2 = rec(inner, binder_depth);
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::NormalFormFunction {
-                            inner: i2,
-                            collector_index,
-                        },
-                    )
-                }
-                TermData::Function { params, result } => {
-                    let np: smallvec::SmallVec<[semantic_pool::ParamSpec; 4]> = params
-                        .into_iter()
-                        .map(|p| semantic_pool::ParamSpec {
-                            ty: rec(p.ty, binder_depth + 1),
-                            sort: p.sort,
-                        })
-                        .collect();
-                    let r2 = rec(result, binder_depth + 1);
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::Function {
-                            params: &np,
-                            result: r2,
-                        },
-                    )
-                }
-                TermData::ErrorResult { errors, result } => {
-                    let ne: smallvec::SmallVec<[TermId; 4]> =
-                        errors.into_iter().map(|e| rec(e, binder_depth)).collect();
-                    let r2 = rec(result, binder_depth);
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::ErrorResult {
-                            errors: &ne,
-                            result: r2,
-                        },
-                    )
-                }
-                TermData::DeferredErrorResult { errors, result } => {
-                    let e2 = rec(errors, binder_depth);
-                    let r2 = rec(result, binder_depth);
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::DeferredErrorResult {
-                            errors: e2,
-                            result: r2,
-                        },
-                    )
-                }
-                TermData::ContextualClosure { context, signature } => {
-                    let c2 = rec(context, binder_depth);
-                    let s2 = rec(signature, binder_depth);
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::ContextualClosure {
-                            context: c2,
-                            signature: s2,
-                        },
-                    )
-                }
-                TermData::Closure {
-                    environment,
-                    signature,
-                } => {
-                    let ne: smallvec::SmallVec<[TermId; 4]> = environment
-                        .into_iter()
-                        .map(|e| rec(e, binder_depth))
-                        .collect();
-                    let s2 = rec(signature, binder_depth);
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::Closure {
-                            environment: &ne,
-                            signature: s2,
-                        },
-                    )
-                }
-                TermData::Tuple(es) => {
-                    let ne: smallvec::SmallVec<[TermId; 4]> =
-                        es.into_iter().map(|e| rec(e, binder_depth)).collect();
-                    fcu.pool.intern_term(tid, &TermKey::Tuple(&ne))
-                }
-                TermData::Record(fields) => {
-                    let nf: smallvec::SmallVec<[(fcu::SymId, TermId); 4]> = fields
-                        .into_iter()
-                        .map(|(k, v)| (k, rec(v, binder_depth)))
-                        .collect();
-                    fcu.pool.intern_term(tid, &TermKey::Record(&nf))
-                }
-                TermData::ComptimeCall {
-                    decl,
-                    ty,
-                    type_args,
-                    args,
-                } => {
-                    let ty2 = rec(ty, binder_depth);
-                    let nta: smallvec::SmallVec<[TermId; 2]> = type_args
-                        .into_iter()
-                        .map(|a| rec(a, binder_depth))
-                        .collect();
-                    let na: smallvec::SmallVec<[TermId; 4]> =
-                        args.into_iter().map(|a| rec(a, binder_depth)).collect();
-                    fcu.pool.intern_term(
-                        tid,
-                        &TermKey::ComptimeCall {
-                            decl,
-                            ty: ty2,
-                            type_args: &nta,
-                            args: &na,
-                        },
-                    )
-                }
-                _ => term,
+                    _ => None,
+                };
+                member
+                    .and_then(|name| self.assoc_map.get(&name).copied())
+                    .map(lift)
+                    .unwrap_or(mapped)
             }
         }
 
@@ -1697,39 +1101,39 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
         }
 
         let trait_tparams = fcu_tyres::decode_param_decls(&fcu.pool, trait_hdr.type_params);
-        let trait_tp_count = trait_tparams.len() as u32;
-        let impl_tp_count =
-            fcu_tyres::decode_param_decls(&fcu.pool, impl_hdr.type_params).len() as u32;
-        let decoded_impl_clauses = fcu_tyres::decode_impl_clauses(&fcu.pool, impl_hdr.clauses);
-        let mut effective_trait_args: smallvec::SmallVec<[TermId; 4]> =
-            smallvec::SmallVec::with_capacity(trait_tparams.len());
+        let impl_subst = TraitSubstitution {
+            fcu,
+            tid: pt.tid,
+            trait_decl,
+            subject,
+            assoc_map: &assoc_map,
+            recipes: &assoc_decls,
+            args: &[],
+            impl_params: 0,
+        };
+        let mut effective_trait_args = smallvec::SmallVec::<[TermId; 4]>::new();
         for (i, pd) in trait_tparams.iter().enumerate() {
-            if let Some(&arg) = decoded_impl_clauses.trait_args.get(i)
-                && arg != TermId::ANY_TYPE
-            {
-                let arg = subst_trait_self_and_assoc(
-                    fcu, pt.tid, arg, trait_decl, subject, &assoc_map, 0,
-                );
-                effective_trait_args.push(arg);
-            } else if pd.default_val != TermId::ANY_TYPE {
-                let mut def = subst_trait_self_and_assoc(
-                    fcu,
-                    pt.tid,
-                    pd.default_val,
-                    trait_decl,
-                    subject,
-                    &assoc_map,
-                    0,
-                );
-                if !effective_trait_args.is_empty() {
-                    def =
-                        semantic_pool::subst_term(&fcu.pool, pt.tid, def, 0, &effective_trait_args);
-                }
-                effective_trait_args.push(def);
-            } else {
-                effective_trait_args.push(TermId::ANY_TYPE);
-            }
+            let arg = impl_clauses
+                .trait_args
+                .get(i)
+                .copied()
+                .filter(|&arg| arg != TermId::ANY_TYPE)
+                .unwrap_or_else(|| {
+                    semantic_pool::subst_term(
+                        &fcu.pool,
+                        pt.tid,
+                        pd.default_val,
+                        0,
+                        &effective_trait_args,
+                    )
+                });
+            effective_trait_args.push(impl_subst.apply(arg, 0));
         }
+        let trait_subst = TraitSubstitution {
+            args: &effective_trait_args,
+            impl_params: impl_params.len() as u32,
+            ..impl_subst
+        };
 
         for &im in &impl_methods {
             let Some(im_meta) = fcu.decls.meta(im) else {
@@ -1773,10 +1177,9 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             //      callers invoke `unsafe` code without an `unsafe` block).
             //    - Non-`pure` `fn` cannot implement a `pure fn` trait method (would let generic
             //      `pure fn` callers perform side effects / static mutation).
-            let (im_is_unsafe, im_is_pure, im_tier) =
+            let (im_is_unsafe, im_tier) =
                 fn_sig_safety_and_purity(&fcu.pool, Some(im_meta), im_sig);
-            let (tm_is_unsafe, tm_is_pure, tm_tier) =
-                fn_sig_safety_and_purity(&fcu.pool, tm_meta, tm_sig);
+            let (tm_is_unsafe, tm_tier) = fn_sig_safety_and_purity(&fcu.pool, tm_meta, tm_sig);
             if im_is_unsafe && !tm_is_unsafe {
                 fcu.diags.emit(
                     unit,
@@ -1803,7 +1206,12 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     ),
                 );
             }
-            if tm_is_pure && !im_is_pure {
+            if (im_tier as u8) < (tm_tier as u8) {
+                let requirement = if tm_tier == fcu::PurityTier::P4 {
+                    "must be declared `pure` or provide an equivalent purity guarantee"
+                } else {
+                    "has a lower purity tier than required"
+                };
                 fcu.diags.emit(
                     unit,
                     im_meta.file,
@@ -1811,20 +1219,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     Severity::Error,
                     Some(2202),
                     format!(
-                        "method `{mname}` in `impl {trait_name}` must be declared `pure` to satisfy trait `{trait_name}`"
-                    ),
-                );
-            } else if let (Some(req_t), Some(got_t)) = (tm_tier, im_tier)
-                && (got_t as u8) < (req_t as u8)
-            {
-                fcu.diags.emit(
-                    unit,
-                    im_meta.file,
-                    mspan,
-                    Severity::Error,
-                    Some(2202),
-                    format!(
-                        "method `{mname}` in `impl {trait_name}` has lower purity tier than required by trait `{trait_name}`"
+                        "method `{mname}` in `impl {trait_name}` {requirement} (expected `{tm_tier:?}`, found `{im_tier:?}`)"
                     ),
                 );
             }
@@ -1839,21 +1234,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                         .filter(|c| !matches!(c, fcu_tyres::ClauseItem::TraitArg(_)))
                         .collect();
                 if !im_reqs.is_empty() {
-                    let subst_t = |t: TermId| {
-                        subst_tm_clause_term(
-                            fcu,
-                            pt.tid,
-                            t,
-                            trait_decl,
-                            subject,
-                            &assoc_map,
-                            &effective_trait_args,
-                            trait_tp_count,
-                            impl_tp_count,
-                            0,
-                            0,
-                        )
-                    };
+                    let subst_t = |t: TermId| trait_subst.apply(t, 0);
                     let tm_reqs_subst: smallvec::SmallVec<[fcu_tyres::ClauseItem; 4]> =
                         fcu_tyres::decode_clauses(&fcu.pool, tm_sig.capabilities)
                             .into_iter()
@@ -1904,7 +1285,7 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                             })
                             .collect();
                     for req in &im_reqs {
-                        if decoded_impl_clauses
+                        if impl_clauses
                             .requirements
                             .iter()
                             .any(|r| clause_equiv(fcu, req, r))
@@ -2003,15 +1384,80 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                 );
                 continue;
             }
-            for (pi, (&ip, &tp)) in im_params.iter().zip(tm_params.iter()).enumerate() {
-                let exp_p =
-                    subst_trait_self_and_assoc(fcu, pt.tid, tp, trait_decl, subject, &assoc_map, 0);
-                if is_strictly_concrete_for_conformance(&fcu.pool, exp_p, 0)
-                    && is_strictly_concrete_for_conformance(&fcu.pool, ip, 0)
-                    && exp_p != ip
-                {
+            let im_tparams = decode_param_decls(&fcu.pool, im_sig.type_params);
+            let tm_tparams = decode_param_decls(&fcu.pool, tm_sig.type_params);
+            if im_tparams
+                .iter()
+                .skip(impl_params.len())
+                .map(|p| (p.sort, impl_subst.apply(p.domain, 0)))
+                .ne(tm_tparams
+                    .iter()
+                    .skip(trait_tparams.len())
+                    .map(|p| (p.sort, trait_subst.apply(p.domain, 0))))
+            {
+                fcu.diags.emit(
+                    unit, im_meta.file, mspan, Severity::Error, Some(2202),
+                    format!("method `{mname}` in `impl {trait_name}` has incompatible generic parameters"),
+                );
+                continue;
+            }
+            // Rebase method binders after instantiating trait parameters.
+            // An impl binder is universally quantified, never a wildcard.
+            let mut signature_types = |required, provided| {
+                let expected = trait_subst.apply(required, 1);
+                let actual = impl_subst.apply(provided, 1);
+                if expected == actual {
+                    return (expected, actual);
+                }
+                (
+                    crate::sigs::normalize_error_result_rec(exec, &mut pt, expected, 0),
+                    crate::sigs::normalize_error_result_rec(exec, &mut pt, actual, 0),
+                )
+            };
+            let equivalent = |a, b| {
+                if a == b {
+                    return true;
+                }
+                if ptc_stack.assumptions().is_empty() {
+                    return false;
+                }
+                let rigid = |t| {
+                    TypeRef::from_closed(semantic_pool::subst_term(
+                        &fcu.pool,
+                        ThreadId::MAIN,
+                        t,
+                        1,
+                        &impl_rigids,
+                    ))
+                };
+                ptc_stack.prove_type_eq(
+                    &mut FcuPtcWorld::new(fcu),
+                    rigid(a),
+                    rigid(b),
+                    fcu_ptc::Budget::default(),
+                ) == fcu_ptc::QueryOutcome::Valid
+            };
+            for (pi, (ip, tp)) in im_params.iter().zip(&tm_params).enumerate() {
+                let (exp_p, actual) = signature_types(tp.ty, ip.ty);
+                // As in elaborate_ty_param, a domain instantiated to Type
+                // carries a type parameter even when Self was initially abstract.
+                let sort = |ty, declared| {
+                    if ty == TermId::TYPE {
+                        semantic_pool::Sort::Type
+                    } else {
+                        declared
+                    }
+                };
+                if sort(actual, ip.sort) != sort(exp_p, tp.sort) {
+                    fcu.diags.emit(
+                        unit, im_meta.file, mspan, Severity::Error, Some(2202),
+                        format!("parameter {} of method `{mname}` in `impl {trait_name}` has incompatible evaluation phase", pi + 1),
+                    );
+                    continue;
+                }
+                if !equivalent(exp_p, actual) {
                     let exp_s = crate::type_display::format_term(fcu, exp_p);
-                    let got_s = crate::type_display::format_term(fcu, ip);
+                    let got_s = crate::type_display::format_term(fcu, actual);
                     fcu.diags.emit(
                         unit,
                         im_meta.file,
@@ -2025,12 +1471,8 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     );
                 }
             }
-            let exp_ret =
-                subst_trait_self_and_assoc(fcu, pt.tid, tm_ret, trait_decl, subject, &assoc_map, 0);
-            if is_strictly_concrete_for_conformance(&fcu.pool, exp_ret, 0)
-                && is_strictly_concrete_for_conformance(&fcu.pool, im_ret, 0)
-                && exp_ret != im_ret
-            {
+            let (exp_ret, im_ret) = signature_types(tm_ret, im_ret);
+            if !equivalent(exp_ret, im_ret) {
                 let exp_s = crate::type_display::format_term(fcu, exp_ret);
                 let got_s = crate::type_display::format_term(fcu, im_ret);
                 fcu.diags.emit(

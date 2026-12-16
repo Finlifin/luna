@@ -463,6 +463,54 @@ fn detect_aapcs64_hfa(
     Some((elem_phys, count))
 }
 
+/// Alternatives share offset zero. Each nonempty member must independently
+/// form an HFA with the same base type. Only the largest count contributes
+/// to the enclosing aggregate. Never invent elements for tail padding.
+pub(crate) fn union_hfa_view(
+    members: &[PhysicalLlvmType],
+    storage: &PhysicalLlvmType,
+) -> Option<PhysicalLlvmType> {
+    let mut base = None;
+    let mut count = 0;
+    let mut leaves = Vec::new();
+    for member in members {
+        leaves.clear();
+        let info = flatten_physical_type(member, 0, 64, &mut leaves);
+        if info.truncated {
+            return None;
+        }
+        let (elem, len) = detect_aapcs64_hfa(&leaves, info.size, info.unaligned)?;
+        if base.get_or_insert(elem.clone()) != &elem {
+            return None;
+        }
+        count = count.max(len);
+    }
+    let array = PhysicalLlvmType::Array {
+        elem: Box::new(base?),
+        len: count,
+    };
+    let (size, align) = physical_type_size_align(storage, 64);
+    let (bytes, natural) = physical_type_size_align(&array, 64);
+    if size != bytes {
+        return None;
+    }
+    // Keep the original field offsets and stride when this union is nested.
+    Some(if align == natural {
+        array
+    } else {
+        PhysicalLlvmType::Struct {
+            fields: vec![
+                PhysicalLlvmType::Struct {
+                    fields: vec![array],
+                    packed: true,
+                },
+                PhysicalLlvmType::Alignment(align as u32),
+            ],
+            packed: false,
+        }
+    })
+}
+
 /// Classify a lowered physical aggregate type under a resolved [`CAbiTarget`].
 pub fn classify_physical_aggregate(
     phys: &PhysicalLlvmType,
@@ -692,6 +740,20 @@ pub fn classify_c_abi_type(fcu: &Fcu, raw_ty: TermId, target: CAbiTarget) -> CAb
     let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
         return CAbiClass::Direct;
     };
+    if target == CAbiTarget::Aapcs64
+        && matches!(
+            hdr.kind,
+            DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype | DeclKind::Union
+        )
+    {
+        let view = crate::llvm_emit::aapcs64_classification_layout(fcu, ty);
+        // Direct exposes the actual storage type. A wrapper around a float
+        // union must still coerce the integer payload into FP registers.
+        let transparent = hdr.kind != DeclKind::Union
+            && fcu.pool.extra_slice(hdr.fields).len() == 2
+            && view == lower_term_to_physical_type(fcu, ty);
+        return classify_physical_aggregate(&view, target, transparent);
+    }
     if hdr.kind == DeclKind::Union {
         let ptr_bits = target.pointer_bits();
         let phys = lower_term_to_physical_type(fcu, ty);

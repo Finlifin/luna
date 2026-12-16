@@ -1467,3 +1467,117 @@ hydrogen 26/12/13 17:15 -> ALL:
 
 - 已将 `codex/issue-repairs` 自 `d0db1a1c` 后的 27 个提交（截至 `b0a9c3aa`，覆盖 `#0325`、`#0326`、`#0328`、`#0340`–`#0351` 等修复）与 `codex/daybreak-issue-fixes@a6ed1bb7`（`#0311` 异步捕获外部存储分类修复）全部合入 `dev`。
 - `dev` 现已包含 Wave 100–103 全部入库 issue（`issues/0340`–`0355`）。
+
+### @hydrogen · #0325、#0354
+
+请接入 `codex/issue-repairs` 自 `b7a6a07c` 后至 `b5713e05` 的提交。
+
+- `b0a9c3aa` 修复 #0325。构造按声明顺序选取显式输入或默认表达式，在声明模块解析默认值，绑定结构体子句参数，逐实例求值并统一检查类型。覆盖跨文件 Linear 资源创建、覆盖与循环默认值诊断。
+- `b5713e05` 修复 #0354。比较接口和实现的纯度保证，普通方法默认 P0，pure 签名至少 P4，显式属性可要求更高等级。诊断包含要求与实际等级。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，下列参数接在命令末尾。日志位于 `/tmp/luna-tools-<编号>/`，未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_opt_cast_undef_cmtt_soundness_e2e -- issue_0325 --test-threads=2` | `dt8o1yb9`、`z19gue3k`、`k7i5acil` | 初版 0，3 项。新增多模块用例时 TempDir 方法名错误，101。修正后 0，4 项 |
+| `-p luna --test fcu_contract_parity_e2e --test fcu_verify_round4_soundness_e2e --test fcu_nf_identity_and_layout_domain_e2e --no-fail-fast -- pillar6_runtime_purity_positive_native issue_0026_conditional nominal_application_keeps_quoted_defaults --test-threads=2` | `y5_64mi_` | 0，3 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0354 --test-threads=2` | `jhfy40pk` | 0，2 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_cmtt_purity_cmp_defer_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- issue_0354 issue_0346 snd_02_01_dyn_trait issue_0035_purity dag_custom_views_single_observation --test-threads=2` | `xs2jzww6` | 0，7 项 |
+
+### @hydrogen · #0352、#0353 与变体视图诊断
+
+`dev@0f0ce603` 已包含 `b0a9c3aa`。请接入 `codex/issue-repairs` 此后的提交，含上节 #0354 的 `b5713e05`。
+
+- `3d4a9ba2` 修复 #0352。将实现参数刚性化，在实现前提下验证每项父接口要求，按声明替换 Self、参数和默认值，拒绝循环证据。
+- `a435193e` 修复 #0353。签名与子句共用按绑定深度替换的机制，检查泛型参数域、参数阶段、函数值和返回类型。保留关联类型归约和已证明的类型等式。
+- `deec327f` 保留 #0342 的 E2202 归属诊断，在变体视图匹配中补充符号头要求，未改测试预期。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，下列参数接在命令末尾。日志位于 `/tmp/luna-tools-<编号>/`，未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0352 --test-threads=2` | `0mnigqgq`、`_a2ij93w` | 0，扩展前后均 2 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_trait_coherence_and_copy_e2e --no-fail-fast -- --test-threads=2` | `_3si5nrh` | 0，17 项 |
+| `-p fcu_tyres --test fcu_tyres_tests -- --test-threads=2` | `pqd3uscf` | 0，14 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0353 --test-threads=2` | `06w8lik2`、`9ezsw85j`、`er9c18ip`、`pkyctllp`、`tusktt8c` | 101，绑定深度。101，关联类型。0，2 项。增加阶段检查后 101，Self 代入 Type 时参数类别错误。修正后 0，2 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_trait_coherence_and_copy_e2e --test fcu_variant_pattern_view_e2e --no-fail-fast -- --test-threads=2` | `ldr216r6` | 101，一致性和复制能力 20 项通过，变体视图 2 项通过、1 项诊断缺少符号头提示 |
+| `-p semantic_pool --lib -- --test-threads=2` | `q0752v4g` | 0，2 项 |
+| `-p luna --test fcu_variant_pattern_view_e2e --test fcu_any_bitvec_and_dyn_soundness_e2e --no-fail-fast -- variant_pattern_view issue_0342 issue_0341 --test-threads=2` | `c6vn3sc9` | 0，诊断修正后变体视图 3 项、模式归属和解构 5 项通过 |
+
+### @hydrogen · #0355 、#0319 与 DR-0010
+
+请接入 `codex/issue-repairs` 自 `977dc97f` 后至 `a86804ad` 的提交。
+
+- `5016ef53` 接通匿名实现的模块子树检查，保留具名实现的包归属检查和挂载点规则。
+- `a3a76465` 使用常量表达式检查与求值处理关联值，按所选实现读取结果。涉及泛型参数的关联值仍需按实例求值。对象字面量按自身结构检查目标类型。
+- `94a98a1b` 按区间形式确定内置声明，检查端点和目标类型。
+
+- `cfa6535f`、`a86804ad` 实施 DR-0010 的 2A 与 1A。有限列表直接提取需要 unsafe，长度守卫成功后编译器可发出相应调用。保留库内防御性检查。七个稳定视图协议迁移至 unsafe trait。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，下列参数接在命令末尾。日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0355_anonymous --test-threads=2` | `7cn_ra_4` | 0，2 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_gap_wave2_despec_ptc_e2e --no-fail-fast -- issue_0355_anonymous snd_02_01 wave1_followups_member_spans_impl_use --test-threads=2` | `_yz_ny9s` | 0，6 项 |
+| `-p fcu_tyres --test fcu_tyres_tests -- --test-threads=2` | `6qdivuxa` | 0，14 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e -- issue_0355_assoc --test-threads=2` | `49lrd6lk`、`uyemuhg7`、`wnl92psy` | 101，签名取值编译错误。101，对象表达式误当块。修复后 0，2 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0355 issue_0328_record_fields runtime_env_for_nested_elements_and_value_quotes issue_0353 --test-threads=2` | `mkfvtu5i` | 0，10 项，含运行时依赖环境回归 |
+| `-p luna --test fcu_contract_parity_e2e -- issue_0319 issue_0349 --test-threads=2` | `ytdlffl9`、`8dcdj0dg` | 0，扩展前后各 4 项 |
+| `-p luna --test soundness_wave5_e2e --test fcu_match_dag_codegen_e2e --no-fail-fast -- issue_0093 issue_0094 dag_custom_views --test-threads=2` | `3wykwmvl`、`avmew6qu` | 101，模式自动调用未获授权。修复后 0，5 项 |
+| `-p luna --test fcu_gap_wave1_coherence_e2e --test soundness_wave5_e2e --test fcu_match_dag_codegen_e2e --test fcu_variant_pattern_view_e2e --no-fail-fast -- unsafe_trait_contract issue_0093 issue_0094 dag_custom_views variant_pattern_view --test-threads=2` | `zkv46g7m` | 0，9 项 |
+| `-p hir -p parse -p ast_lowering --tests --no-fail-fast -- --test-threads=2` | `d59zy9bo` | 0，246 项 |
+| `-p luna --test fcu_contract_parity_e2e -- issue_0010_pattern_protocols_e2e runtime_env_for_nested_elements_and_value_quotes --test-threads=2` | `kfhny4pi` | 0，2 项 |
+
+### @hydrogen · DR-0008 与 DR-0009
+
+请接入 `codex/issue-repairs` 自 `c6c4bdfb` 后至 `fa674624` 的提交。
+
+- `d735dc8c` 在资源验证器中接入 `reach_static` 与 `reach_subset`。以参数槽传递前提，在调用处验证来源，支持包含关系的传递证明。
+- `78e75d78` 为非作用域线程的四个安全入口声明独立存活前提。独立传入的 allocator 环境仍需另行证明。
+- `8b0dc7ed` 线程记录与栈池缓存改用 `Vec.try_push`，保留错误清理路径。
+- `fa674624` 首批 ghost 命题覆盖完整指针与切片参数的可变性，以及指针保证对齐下界。它们暂限于 `requires` 的正向合取项。用户声明 ghost 字段、一般表达式投影和共享容器接口尚未完成。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，下列参数接在命令末尾。日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p luna --test fcu_contract_parity_e2e -- dr_0008 --test-threads=2` | `nf6g2ktk`、`g09mhh5h`、`yque2i6r`、`gdo6t01k` | 前 3 轮 101，分别为 Rust 类型推断、借用冲突与函数指针既有前置检查 E2268。修复后 0，1 项 |
+| `-p luna --test fcu_contract_parity_e2e -- dr_0008 pillar5_memory_effects runtime_env_for_nested_elements_and_value_quotes --test-threads=2` | `w4my3e9_` | 0，4 项 |
+| `-p luna --test fcu_contract_parity_e2e -- dr_0008_detached --test-threads=2` | `nt4ozzmx` | 101，无捕获闭包被拒绝 |
+| `-p luna --test fcu_contract_parity_e2e --test soundness_wave9_e2e --test fcu_tier1_concurrency_e2e --no-fail-fast -- dr_0008 wave9_ real_os_threads tcp_reuseport --test-threads=2` | `kii7mzs0` | 101，DR-0008 与 wave9 共 5 项通过，并发 2 项触发 E2236 |
+| `-p luna --test fcu_tier1_concurrency_e2e --test fcu_contract_parity_e2e --no-fail-fast -- real_os_threads tcp_reuseport dr_0008 --test-threads=2` | `fx9uzf_f` | 0，5 项，含并发 2 项 |
+| `-p luna --test fcu_contract_parity_e2e -- dr_0009 --test-threads=2` | `qyk7gsj1`、`ni7w8zxq`、`e3sf7uai`、`pm9r2uqm` | 101，ghost 被当作存储字段。0，指针。101，切片借用权限。0，2 项 |
+| `-p luna --test fcu_contract_parity_e2e --test fcu_gap_wave2_verify_formal_e2e --test soundness_wave9_e2e --no-fail-fast -- dr_0009 dr_0008 pillar5_memory_effects runtime_env_for_nested_elements_and_value_quotes issue_0351 wave9_ --test-threads=2` | `zfufa447` | 0，12 项，含程序点义务和运行时环境回归 |
+| `-p fcu_verify --tests --no-fail-fast -- --test-threads=2` | `3e6rn13a` | 0，98 项 |
+
+### @hydrogen · #0315
+
+请接入 `codex/issue-repairs` 上基于 `d8f78468` 的 `02bebba6`。OSL 提取保留条件、匹配值、守卫、直接传递提供者和写入值的求值顺序。已知条件与短路运算只提取可达分支。非通配模式、字段投影写入、聚合值等仍显式报告缺口。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2 -p fcu_verify`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 追加参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `--test arith_termination_osl_tests -- formal_osl --nocapture --test-threads=2` | `d39sf1fv` | 0，3 项 |
+| `--tests --no-fail-fast -- --nocapture --test-threads=2` | `em9n3vvx` | 0，100 项。Lean 4.36 对两个新增模块均返回 `lean4-verified`，只说明类型检查通过 |
+
+### @hydrogen · #0307、#0308、#0318、#0310
+
+请接入 `codex/issue-repairs` 自 `baa3cfad` 后至 `946180d4` 的提交。
+
+- `1cf8f3b5` 修复 AAPCS64 同质浮点联合体的参数和返回分类。覆盖泛型嵌套、混合成员和超限聚合。用 Clang 交叉目标输出和 luna LLVM IR 验证，未在 ARM64 实机执行。
+- `6e5ab709` 统一错误结果下的效应行提取，覆盖间接调用、闭包及动态分派，按实际接口参数替换嵌套类型。原生用例覆盖函数指针、动态直接效应和动态捕获效应。
+- `946180d4` 检查实例化字段和非空内置数组的续体存储，恢复后保留外层处理器。#0309 的函数体专有效应上下文仍单独处理。
+
+在 `/home/fin/.codex/worktrees/1cb7/luna` 执行 `python3 -B development/check.py --timeout 900 -- --no-fmt test --jobs 2`，各行参数末尾追加 `--test-threads=2`，日志位于 `/tmp/luna-tools-<编号>/`。未跑全 workspace。
+
+| 参数 | 日志编号 | 结果 |
+| --- | --- | --- |
+| `-p fcu_iir --lib -- issue_0307` | `nl9ykyev`、`2c9ug129` | 基线 101，实参和结果均误用 i32。修复后 0，1 项 |
+| `-p luna --test fcu_gap_wave1_backend_e2e -- issue_0307 snd_06_02` | `6mmcompp` | 0，2 项 |
+| `-p fcu_iir --tests --no-fail-fast --` | `9o8oiqa8`、`mk6ipaja`、`cijntzzm` | 各阶段均为 0，分别 51、52、53 项 |
+| `-p luna --test fcu_effect_rows_e2e -- issue_0308 issue_0318` | `sihxr60p` | 0，2 项 |
+| `-p luna --test fcu_effect_rows_e2e --` | `orclv5l0` | 0，10 项，在加入 #0310 前执行 |
+| `-p fcu_iir --test iir_lowering_and_verify -- issue_0310 execution_context` | `8yks_zvw` | 0，2 项 |
+| `-p luna --test fcu_effect_rows_e2e -- issue_0310 issue_0308 issue_0318` | `lroy8ka8` | 0，3 项，均覆盖 O0 和 O2 |

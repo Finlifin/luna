@@ -189,6 +189,25 @@ pub fn check_inherent_ownership(
     })
 }
 
+impl OwnershipResult {
+    /// The first covered local identity may occur in an explicit trait
+    /// argument, even when the subject contains no local declaration.
+    pub fn check_locality(
+        self,
+        fcu: &Fcu,
+        impl_decl: DeclId,
+        trait_id: DeclId,
+        subject: TermId,
+    ) -> Result<(), OwnershipError> {
+        let anchor = match self {
+            Self::LocalNominal(anchor) | Self::LocalNormalForm(anchor) => Some(anchor),
+            Self::BuiltinExempt(_) => return Ok(()),
+            Self::LocalTrait(_) => None,
+        };
+        check_impl_subtree(fcu, impl_decl, trait_id, subject, anchor)
+    }
+}
+
 /// Check non-root module-subtree locality for anonymous `impl` blocks (`02-fcu-and-concurrency.md` §2.2.3).
 ///
 /// Named `impl:name` blocks, block-local impls (`IS_LOCAL_IMPL`), and builtin-exempt packages on
@@ -199,6 +218,16 @@ pub fn check_anonymous_subtree_locality(
     impl_decl: DeclId,
     trait_id: DeclId,
     subject: TermId,
+) -> Result<(), OwnershipError> {
+    check_impl_subtree(fcu, impl_decl, trait_id, subject, None)
+}
+
+fn check_impl_subtree(
+    fcu: &Fcu,
+    impl_decl: DeclId,
+    trait_id: DeclId,
+    subject: TermId,
+    anchor: Option<DeclId>,
 ) -> Result<(), OwnershipError> {
     let Some(impl_meta) = fcu.decls.meta(impl_decl) else {
         return Ok(());
@@ -212,50 +241,28 @@ pub fn check_anonymous_subtree_locality(
         return Ok(());
     }
 
-    // Check trait module subtree.
-    if let Some(trait_meta) = fcu.decls.meta(trait_id) {
-        if trait_meta.pkg == impl_meta.pkg
-            && is_in_module_subtree(fcu, impl_meta.module, trait_meta.module)
-        {
-            return Ok(());
-        }
-    }
-
-    // Check authorizing local subject nominal/normal-form/trait-object module subtree
-    // (including local identities nested inside foreign wrappers like `Pair<Local, T>`).
-    let local_decl = match fcu.pool.view(subject) {
-        TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. }
-            if fcu.decls.meta(decl).is_some_and(|m| m.pkg == impl_meta.pkg) =>
-        {
-            Some(decl)
-        }
-        TermData::TraitObject { interface, .. }
-            if fcu
-                .decls
-                .meta(interface)
-                .is_some_and(|m| m.pkg == impl_meta.pkg) =>
-        {
-            Some(interface)
-        }
-        _ => match find_local_identity(fcu, subject, impl_meta.pkg) {
-            Ok(Some(
-                OwnershipResult::LocalNominal(d)
-                | OwnershipResult::LocalNormalForm(d)
-                | OwnershipResult::LocalTrait(d),
-            )) => Some(d),
-            _ => None,
-        },
+    let within = |id: DeclId| {
+        fcu.decls.meta(id).is_some_and(|m| {
+            m.pkg == impl_meta.pkg && is_in_module_subtree(fcu, impl_meta.module, m.module)
+        })
     };
-    if let Some(s_decl) = local_decl {
-        if let Some(s_meta) = fcu.decls.meta(s_decl) {
-            if s_meta.pkg == impl_meta.pkg
-                && is_in_module_subtree(fcu, impl_meta.module, s_meta.module)
-            {
-                return Ok(());
-            }
-        }
+    if trait_id != DeclId(u32::MAX) && within(trait_id) {
+        return Ok(());
     }
 
+    // A local trait authorizes the package independently of the subject.
+    // Its impl can also reside under the local subject's defining module.
+    let local = anchor.or_else(|| match find_local_identity(fcu, subject, impl_meta.pkg) {
+        Ok(Some(
+            OwnershipResult::LocalNominal(d)
+            | OwnershipResult::LocalNormalForm(d)
+            | OwnershipResult::LocalTrait(d),
+        )) => Some(d),
+        _ => None,
+    });
+    if local.is_some_and(within) {
+        return Ok(());
+    }
     Err(OwnershipError::AnonymousImplOutsideSubtree { impl_decl })
 }
 

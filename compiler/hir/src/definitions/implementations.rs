@@ -46,6 +46,7 @@ pub fn assemble_inherent_impl<'hir>(
         ident: name,
         span,
         kind: ItemKind::Impl(ImplDef {
+            is_unsafe: false,
             generation_trait: None,
             phase: ImplementationPhase::Runtime,
             self_ty,

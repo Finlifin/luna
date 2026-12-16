@@ -1321,3 +1321,79 @@ fn value_environment_rejects_missing_and_pointer_carriers_before_llvm() {
     let unit = lower(intern_runtime_env_shape(shape)).unwrap();
     assert_eq!(unit.env_params[0].ty, ty);
 }
+
+#[test]
+fn issue_0310_continuation_storage_follows_instantiated_fields_and_array_length() {
+    use fcu_iir::unit::type_carries_continuation;
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let decl = |name, path, kind| {
+        register_fn_decl(
+            &fcu,
+            PackageId(0),
+            ModuleId(0),
+            name,
+            path,
+            kind,
+            DeclAttrBits::empty(),
+        )
+    };
+    let field = |name, path, ty: TermId| {
+        let id = decl(name, path, DeclKind::Struct);
+        let fields = fcu
+            .pool
+            .alloc_extra(tid, &[fcu.pool.intern_sym(tid, "value").0, ty.0]);
+        fcu.decls.nominals.publish(
+            id.0,
+            fcu::NominalHeaderData {
+                kind: DeclKind::Struct,
+                packed_mode: 0,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: fcu::OptTermId::NONE,
+            },
+        );
+        id
+    };
+    let bound = fcu.pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let optional = fcu.pool.intern_term(tid, &TermKey::Optional(bound));
+    let inner = field("Inner", "app.Inner", optional);
+    let apply = |decl, arg| {
+        fcu.pool
+            .intern_term(tid, &TermKey::Nominal { decl, args: &[arg] })
+    };
+    let outer = field("Outer", "app.Outer", apply(inner, bound));
+    let carries = |ty| type_carries_continuation(&fcu, ty);
+    let k = TermId::CONTINUATION;
+    let ptr = fcu.pool.intern_term(tid, &TermKey::Pointer(k));
+    assert!(carries(apply(outer, k)));
+    assert!(!carries(apply(outer, ptr)));
+    assert!(!carries(apply(outer, TermId::U32)));
+    let array = |head, n| {
+        let len = fcu.pool.intern_term(tid, &TermKey::ValIntI32(n));
+        fcu.pool.intern_term(
+            tid,
+            &TermKey::NormalForm {
+                head,
+                sort: Sort::Type,
+                args: &[apply(outer, k), len],
+            },
+        )
+    };
+    let builtin = decl("Array", "builtin.Array", DeclKind::NormalFormHead);
+    let user = decl("Array", "app.Array", DeclKind::NormalFormHead);
+    assert!(carries(array(builtin, 2)));
+    assert!(!carries(array(builtin, 0)));
+    assert!(!carries(array(user, 2)));
+}

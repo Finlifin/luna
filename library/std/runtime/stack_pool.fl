@@ -738,7 +738,7 @@ where
             pool_id: slot.pool_id,
             token: slot.token,
         };
-        self.free_slots.push(slot) match {
+        self.free_slots.try_push(slot) match {
             _! => {},
             error _ => {
                 free_guarded_slot<A, alloc>(guard_bytes, backup);

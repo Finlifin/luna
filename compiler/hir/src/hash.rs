@@ -1150,6 +1150,7 @@ impl<'a> HashCtx<'a> {
     }
 
     fn hash_impl_header(&mut self, def: &ImplDef<'_>) {
+        self.bool(def.is_unsafe);
         self.hash_impl_phase(def.phase);
         self.hash_clause_params(def.clause_params);
         self.hash_clause_constraints(def.clause_constraints);
@@ -1159,6 +1160,7 @@ impl<'a> HashCtx<'a> {
     }
 
     fn hash_trait_header(&mut self, def: &TraitDef<'_>) {
+        self.bool(def.is_unsafe);
         self.bool(def.comptime_only);
         self.hash_clause_params(def.clause_params);
         self.hash_clause_constraints(def.clause_constraints);

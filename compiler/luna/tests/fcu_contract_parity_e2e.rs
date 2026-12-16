@@ -4233,7 +4233,7 @@ impl ListPatternViewEndless for CounterStream {
     }
 }
 
-impl StableListPatternViewEndless for CounterStream {}
+unsafe impl StableListPatternViewEndless for CounterStream {}
 
 -- 2. `RangePatternView` + `StableRangePatternView`
 struct Score {
@@ -4261,7 +4261,7 @@ impl RangePatternView for Score {
     }
 }
 
-impl StableRangePatternView for Score {}
+unsafe impl StableRangePatternView for Score {}
 
 fn classify_score(s: Score) -> i32 {
     s match {
@@ -4304,7 +4304,7 @@ impl StructPatternView for PackedPair {
     }
 }
 
-impl StableStructPatternView for PackedPair {}
+unsafe impl StableStructPatternView for PackedPair {}
 
 -- 4. Comptime `ConcatPatternView` on `str`, `ComptimeListPatternView` on `meta.List`,
 --    `MapPatternView` on `meta.Map<Symbol, Integer>`, and `TypePatternView`
@@ -5825,4 +5825,264 @@ pub fn main() -> i32 {
 "#;
     build_and_run_ok("inclusive_max_o0", src);
     build_and_run_at("inclusive_max_o2", src, OptimizationLevel::O2);
+}
+
+#[test]
+fn issue_0319_literal_shapes_must_match_the_target() {
+    for (tag, ty, expr) in [
+        ("record_scalar", "i32", "{ value: 12i32 }"),
+        ("record_nominal", "Item", "{ value: 12i32 }"),
+        ("range_scalar", "i32", "1..3"),
+        ("range_nominal", "Item", "1..3"),
+        ("range_inclusive", "Range<i32>", "1..=3"),
+        ("range_bound", "Range<u32>", "1i32..3i32"),
+        ("range_mixed", "Range<i32>", "1..true"),
+    ] {
+        let source = format!(
+            "use std.prelude.*; struct Item {{ value: i32, }} pub fn read() -> {ty} {{ {expr} }}"
+        );
+        assert_rejects_semantic(tag, &source, &["E2202"]);
+    }
+}
+
+#[test]
+fn issue_0319_ranges_retain_their_nominal_shape() {
+    let source = r#"
+use std.prelude.*;
+fn width(r: Range<i32>) -> i32 { r.end - r.start }
+fn main() -> i32 {
+    let bounded: Range<i32> = 2..5;
+    let inferred = 1..5i32;
+    let lower: RangeFrom<i32> = 2..;
+    let upper: RangeTo<i32> = ..5;
+    let closed: RangeInclusive<i32> = 2..=5;
+    let through: RangeToInclusive<i32> = ..=6;
+    let full: RangeFull = ..;
+    return 1 while width(bounded) != 3 or width(inferred) != 4;
+    return 2 while lower.start != 2 or upper.end != 5 or through.end != 6;
+    return 3 while closed.start().* != 2 or closed.end().* != 5;
+    0
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        build_and_run_at("range_values", source, opt);
+    }
+}
+
+#[test]
+fn dr_0008_reach_requirements_follow_argument_roots() {
+    let contracts = r#"
+fn keep(p: *i32) -> i32
+where requires:lasting reach_static(p)
+{
+    p.*
+}
+fn covered(p: *i32, q: *i32) -> i32
+where requires:roots reach_subset(p, q)
+{
+    p.*
+}
+"#;
+    for (tag, body) in [
+        ("local", "var x = 42i32; keep(x.ref)"),
+        (
+            "distinct",
+            "var x = 42i32; var y = 0i32; covered(x.ref, y.ref)",
+        ),
+    ] {
+        let source = format!("{contracts} pub fn main() -> i32 {{ {body} }}");
+        assert_rejects_semantic(tag, &source, &["E7306"]);
+    }
+    // Plain function-pointer coercion is rejected during elaboration,
+    // before the memory verifier sees any argument roots.
+    assert_rejects_semantic(
+        "erase",
+        &format!("{contracts} pub fn main() -> i32 {{ let f: fn(*i32) -> i32 = keep; 0 }}"),
+        &["E2268"],
+    );
+    assert_rejects_semantic(
+        "cycle",
+        &format!(
+            r#"{contracts}
+pub fn cycle(p: *i32, q: *i32) -> i32
+where requires:roots reach_subset(p, q) and reach_subset(q, p)
+{{
+    keep(p)
+}}
+"#
+        ),
+        &["E7306"],
+    );
+    let src = format!(
+        r#"{contracts}
+static G: i32 = 42;
+fn pass(p: *i32, q: *i32, r: *i32) -> i32
+where requires:roots reach_subset(p, q) and reach_subset(q, r) and reach_static(r)
+{{
+    keep(p) + covered(p, r)
+}}
+pub fn main() -> i32 {{
+    pass(G.ref, G.ref, G.ref) - 84
+}}
+"#
+    );
+    build_and_run_ok("reach_transitive", &src);
+}
+
+#[test]
+fn dr_0008_detached_threads_require_independent_arguments() {
+    for (tag, call) in [
+        (
+            "spawn_arg",
+            "thread.spawn_with(view, |s: str| -> usize { s.len() })",
+        ),
+        (
+            "builder_arg",
+            "ThreadBuilder.new().spawn_with(view, |s: str| -> usize { s.len() })",
+        ),
+        ("spawn_capture", "thread.spawn(|| -> usize { view.len() })"),
+        (
+            "builder_capture",
+            "ThreadBuilder.new().spawn(|| -> usize { view.len() })",
+        ),
+    ] {
+        let src = format!(
+            r#"
+use std.prelude.*;
+use std.sync.thread;
+use std.sync.thread.ThreadBuilder;
+pub fn main() -> i32 {{
+    var text = String.from_str("hello")!;
+    let view = text.as_str();
+    let _ = {call} match {{ h! => h.join(), error _ => return 1 }};
+    0
+}}
+"#
+        );
+        assert_rejects_semantic(tag, &src, &["cannot prove `reach_static`"]);
+    }
+}
+
+#[test]
+fn dr_0008_detached_threads_accept_owned_and_static_inputs() {
+    build_and_run_ok(
+        "detached_inputs",
+        r#"
+use std.prelude.*;
+use std.sync.thread;
+pub fn main() -> i32 {
+    let a = thread.spawn_with("hello", |s: str| -> usize { s.len() }) match {
+        h! => h,
+        error _ => return 1,
+    };
+    let b = thread.spawn(|| -> i32 { 42 }) match {
+        h! => h,
+        error _ => return 2,
+    };
+    let n = a.join() match { x! => x, error _ => return 3 };
+    let v = b.join() match { x! => x, error _ => return 4 };
+    if n == 5 and v == 42 { 0 } else { 5 }
+}
+"#,
+    );
+}
+
+#[test]
+fn dr_0009_pointer_ghost_facts_follow_the_storage() {
+    let contract = r#"
+fn write_value(p: *i32)
+where requires:permission p.ghost.mutability == .writable and p.ghost.alignment >= 4
+{
+    p.* = 42;
+}
+"#;
+    for (tag, src) in [
+        (
+            "immutable",
+            "pub fn main() -> i32 { let x = 0i32; write_value(x.ref); x }",
+        ),
+        ("unknown", "pub fn caller(p: *i32) { write_value(p); }"),
+        (
+            "alignment",
+            "pub fn caller(p: *i32)\nwhere requires:permission p.ghost.mutability == .writable and p.ghost.alignment >= 2\n{ write_value(p); }",
+        ),
+        (
+            "readonly",
+            "pub fn caller(p: *i32)\nwhere requires:permission p.ghost.mutability == .read_only\n{ p.* = 42; }",
+        ),
+    ] {
+        assert_rejects_semantic(tag, &format!("{contract} {src}"), &["E7305"]);
+    }
+    let src = format!(
+        r#"{contract}
+fn forward(p: *i32)
+where requires:permission p.ghost.mutability == .writable and p.ghost.alignment >= 4
+{{
+    write_value(p);
+}}
+pub fn main() -> i32 {{
+    var x = 0i32;
+    let alias = x.ref;
+    forward(alias);
+    x - 42
+}}
+"#
+    );
+    build_and_run_ok("ghost_forward", &src);
+}
+
+#[test]
+fn dr_0009_slice_permissions_and_ghost_domain_checks() {
+    let contract = r#"
+fn length(s: Slice<i32>) -> usize
+where requires:permission s.ghost.mutability == .writable
+{
+    s.len()
+}
+"#;
+    assert_rejects_semantic(
+        "readonly_slice",
+        &format!(
+            r#"{contract}
+pub fn main() -> i32 {{
+    let xs: Array<i32, 2> = [4, 5];
+    let _ = length(xs.as_slice());
+    0
+}}
+"#
+        ),
+        &["E7305"],
+    );
+    build_and_run_ok(
+        "writable_slice",
+        &format!(
+            r#"{contract}
+pub fn main() -> i32 {{
+    var xs: Array<i32, 2> = [4, 5];
+    if length(xs.as_slice()) == 2 {{ 0 }} else {{ 1 }}
+}}
+"#
+        ),
+    );
+    for (ty, atom) in [
+        ("i32", "p.ghost.mutability == .writable"),
+        ("Slice<i32>", "p.ghost.alignment >= 4"),
+        ("*i32", "p.ghost.alignment >= 3"),
+        ("*i32", "p.ghost.mutability == .other"),
+    ] {
+        assert_rejects_semantic(
+            "bad_ghost_domain",
+            &format!("pub fn invalid(p: {ty})\nwhere requires:permission {atom}\n{{}}"),
+            &["invalid resource predicate"],
+        );
+    }
+    assert_rejects_semantic(
+        "mixed_predicate",
+        r#"
+pub fn mixed(p: *i32, n: i32)
+where requires:permission p.ghost.mutability == .writable and n
+{}
+"#,
+        &["E2202"],
+    );
 }

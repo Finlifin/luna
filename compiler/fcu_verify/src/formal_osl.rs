@@ -189,6 +189,18 @@ pub enum OslCmd {
         generation: u32,
         value: u64,
     },
+    /// Write the result bound by an enclosing `Bind`.
+    WriteVar {
+        slot: u32,
+        generation: u32,
+        var: String,
+    },
+    /// Branch on a bound scalar. False is represented by zero.
+    IfZero {
+        var: String,
+        zero: Box<OslCmd>,
+        nonzero: Box<OslCmd>,
+    },
     /// `Cmd.step (.kill ⟨slot, gen⟩)`
     Kill { slot: u32, generation: u32 },
     /// `Cmd.step (.check label verdict)`
@@ -236,6 +248,12 @@ impl fmt::Display for OslCmd {
                 generation,
                 value,
             } => write!(f, "(write {slot} {generation} {value})"),
+            Self::WriteVar {
+                slot,
+                generation,
+                var,
+            } => write!(f, "(write {slot} {generation} {var})"),
+            Self::IfZero { var, zero, nonzero } => write!(f, "(if-zero {var} {zero} {nonzero})"),
             Self::Kill { slot, generation } => write!(f, "(kill {slot} {generation})"),
             Self::Check {
                 label,
@@ -655,6 +673,19 @@ fn render_lean_cmd(cmd: &OslCmd, slots: &[OslSlot], indent: usize) -> String {
             let g = slot_gen_expr(*slot, *generation, slots);
             format!("{pad}.bind (.step (.write ⟨{slot}, {g}⟩ {value})) fun _ => .ret 0")
         }
+        OslCmd::WriteVar {
+            slot,
+            generation,
+            var,
+        } => {
+            let g = slot_gen_expr(*slot, *generation, slots);
+            format!("{pad}.bind (.step (.write ⟨{slot}, {g}⟩ {var})) fun _ => .ret 0")
+        }
+        OslCmd::IfZero { var, zero, nonzero } => {
+            let z = render_lean_cmd(zero, slots, indent + 1);
+            let n = render_lean_cmd(nonzero, slots, indent + 1);
+            format!("{pad}if {var} = 0 then\n{z}\n{pad}else\n{n}")
+        }
         OslCmd::Kill { slot, generation } => {
             let g = slot_gen_expr(*slot, *generation, slots);
             format!("{pad}.bind (.step (.kill ⟨{slot}, {g}⟩)) fun _ => .ret 0")
@@ -672,12 +703,12 @@ fn render_lean_cmd(cmd: &OslCmd, slots: &[OslSlot], indent: usize) -> String {
         OslCmd::Bind { var, first, next } => {
             let f = render_lean_cmd(first, slots, indent + 1);
             let n = render_lean_cmd(next, slots, indent + 1);
-            format!("{pad}.bind\n{f}\n{pad}fun {var} =>\n{n}")
+            format!("{pad}.bind (\n{f}) (fun {var} =>\n{n})")
         }
         OslCmd::Choice { left, right } => {
             let l = render_lean_cmd(left, slots, indent + 1);
             let r = render_lean_cmd(right, slots, indent + 1);
-            format!("{pad}.choice\n{l}\n{r}")
+            format!("{pad}.choice (\n{l}) (\n{r})")
         }
         OslCmd::Scope { body, cleanups } => {
             let b = render_lean_cmd(body, slots, indent + 1);
@@ -692,12 +723,12 @@ fn render_lean_cmd(cmd: &OslCmd, slots: &[OslSlot], indent: usize) -> String {
                 })
                 .collect();
             let live_list = kills.join(", ");
-            format!("{pad}scope\n{b}\n{pad}[{live_list}]")
+            format!("{pad}scope (\n{b}) [{live_list}]")
         }
         OslCmd::Install { var, provide, body } => {
             let p = render_lean_cmd(provide, slots, indent + 1);
             let b = render_lean_cmd(body, slots, indent + 1);
-            format!("{pad}install\n{p}\n{pad}fun {var} =>\n{b}")
+            format!("{pad}install (\n{p}) (fun {var} =>\n{b})")
         }
         OslCmd::Gap { expr_id, construct } => {
             let esc = escape_lean_string(&format!("gap:{construct}#e{expr_id}"));
@@ -983,9 +1014,6 @@ impl OslExtractor<'_> {
         }
         match self.body.expr_view(expr) {
             ExprView::Local(l) => self.local_to_slot.get(&l).copied(),
-            ExprView::AddressOf(inner)
-            | ExprView::PtrField { pointer: inner, .. }
-            | ExprView::PtrAnonField { pointer: inner, .. } => self.resolve_slot(inner),
             _ => None,
         }
     }
@@ -1007,159 +1035,195 @@ impl OslExtractor<'_> {
         }
     }
 
+    fn sequence(&mut self, steps: Vec<OslCmd>, tail: OslCmd) -> OslCmd {
+        steps
+            .into_iter()
+            .rev()
+            .fold(tail, |next, first| OslCmd::Bind {
+                var: self.fresh_var(),
+                first: Box::new(first),
+                next: Box::new(next),
+            })
+    }
+
+    fn unsupported(
+        &mut self,
+        expr: ExprId,
+        name: &str,
+        children: impl IntoIterator<Item = ExprId>,
+    ) -> OslCmd {
+        let steps = children
+            .into_iter()
+            .map(|id| self.extract_expr(id))
+            .collect();
+        let gap = self.record_gap(
+            expr,
+            name,
+            "operation has no faithful scalar OSL representation",
+        );
+        self.sequence(steps, gap)
+    }
+
+    fn write(&mut self, slot: u32, value: ExprId) -> OslCmd {
+        let first = self.extract_expr(value);
+        self.obligations.push(OslObligation::WritePermission {
+            slot,
+            generation: 0,
+        });
+        let event = OslEventSpec::WriteSlot {
+            slot,
+            generation: 0,
+        };
+        if !self.allowed_events.contains(&event) {
+            self.allowed_events.push(event);
+        }
+        if let OslCmd::RetConst(value) = first {
+            return OslCmd::Write {
+                slot,
+                generation: 0,
+                value,
+            };
+        }
+        let var = self.fresh_var();
+        OslCmd::Bind {
+            var: var.clone(),
+            first: Box::new(first),
+            next: Box::new(OslCmd::WriteVar {
+                slot,
+                generation: 0,
+                var,
+            }),
+        }
+    }
+
+    fn branch(&mut self, condition: OslCmd, yes: OslCmd, no: OslCmd) -> OslCmd {
+        let var = self.fresh_var();
+        OslCmd::Bind {
+            var: var.clone(),
+            first: Box::new(condition),
+            next: Box::new(OslCmd::IfZero {
+                var,
+                zero: Box::new(no),
+                nonzero: Box::new(yes),
+            }),
+        }
+    }
+
+    fn arms(&mut self, expr: ExprId, arms: impl Iterator<Item = body_ir::MatchArmRef>) -> OslCmd {
+        // A failed guard falls through. Only wildcard dispatch needs no pattern model.
+        let mut guarded = Vec::new();
+        let mut tail = None;
+        for arm in arms {
+            let wild = arm.pattern.is_some()
+                && matches!(self.body.pat_view(arm.pattern), body_ir::PatView::Wild);
+            let pattern = (!wild)
+                .then(|| self.record_gap(expr, "Pattern", "pattern dispatch is not modeled"));
+            let guard = arm.guard.is_some().then(|| self.extract_expr(arm.guard));
+            if matches!(guard, Some(OslCmd::RetConst(0))) {
+                continue;
+            }
+            let body = self.extract_expr(arm.body);
+            if wild && matches!(guard, None | Some(OslCmd::RetConst(_))) {
+                tail = Some(body);
+                break;
+            }
+            guarded.push((pattern, guard, body));
+        }
+        let mut next = tail.unwrap_or_else(|| {
+            self.record_gap(expr, "ArmFallback", "no modeled unconditional arm")
+        });
+        for (pattern, guard, body) in guarded.into_iter().rev() {
+            if let Some(gap) = pattern {
+                // Preserve both possibilities for diagnostics on an incomplete certificate.
+                let arm = self.sequence(guard.into_iter().collect(), body);
+                next = self.sequence(
+                    vec![gap],
+                    OslCmd::Choice {
+                        left: Box::new(arm),
+                        right: Box::new(next),
+                    },
+                );
+            } else if let Some(cond) = guard {
+                next = self.branch(cond, body, next);
+            }
+        }
+        next
+    }
+
     fn extract_expr(&mut self, expr: ExprId) -> OslCmd {
         if expr.is_none() || expr.index() >= self.body.node_count() {
-            return OslCmd::RetConst(0);
+            return self.record_gap(expr, "Missing", "missing expression");
         }
         match self.body.expr_view(expr) {
-            ExprView::Unit | ExprView::OptionalAbsent | ExprView::VariantUnit { .. } => {
-                OslCmd::RetConst(0)
-            }
+            ExprView::Unit => OslCmd::RetConst(0),
             ExprView::LitBool(b) => OslCmd::RetConst(u64::from(b)),
             ExprView::LitChar(c) => OslCmd::RetConst(c as u64),
             ExprView::LitU64(u) => OslCmd::RetConst(u),
-            ExprView::LitI64(i) => OslCmd::RetConst(i.max(0) as u64),
-            ExprView::Local(l) => OslCmd::RetConst(l.0 as u64),
+            ExprView::LitI64(i) if i >= 0 => OslCmd::RetConst(i as u64),
 
             ExprView::ReadPtr(ptr) => {
                 if let Some(slot) = self.resolve_slot(ptr) {
-                    self.obligations.push(OslObligation::ReadPermission {
-                        slot,
-                        generation: 0,
-                    });
-                    let ev = OslEventSpec::ReadSlot {
-                        slot,
-                        generation: 0,
-                    };
+                    self.obligations.push(OslObligation::ReadPermission { slot, generation: 0 });
+                    let ev = OslEventSpec::ReadSlot { slot, generation: 0 };
                     if !self.allowed_events.contains(&ev) {
                         self.allowed_events.push(ev);
                     }
-                    OslCmd::Read {
-                        slot,
-                        generation: 0,
-                    }
+                    OslCmd::Read { slot, generation: 0 }
                 } else {
-                    self.record_gap(
-                        expr,
-                        "ReadPtr",
-                        "pointer target does not resolve to a tracked scalar slot",
-                    )
+                    self.unsupported(expr, "ReadPtr", [ptr])
                 }
             }
-
-            ExprView::WritePtr { pointer, value } => {
-                if let Some(slot) = self.resolve_slot(pointer) {
-                    let val = match self.body.expr_view(value) {
-                        ExprView::LitU64(u) => u,
-                        ExprView::LitI64(i) if i >= 0 => i as u64,
-                        _ => 0,
-                    };
-                    self.obligations.push(OslObligation::WritePermission {
-                        slot,
-                        generation: 0,
-                    });
-                    let ev = OslEventSpec::WriteSlot {
-                        slot,
-                        generation: 0,
-                    };
-                    if !self.allowed_events.contains(&ev) {
-                        self.allowed_events.push(ev);
-                    }
-                    OslCmd::Write {
-                        slot,
-                        generation: 0,
-                        value: val,
-                    }
-                } else {
-                    self.record_gap(
-                        expr,
-                        "WritePtr",
-                        "pointer write target does not resolve to a tracked scalar slot",
-                    )
-                }
-            }
-
+            ExprView::WritePtr { pointer, value } => match self.resolve_slot(pointer) {
+                Some(slot) => self.write(slot, value),
+                None => self.unsupported(expr, "WritePtr", [pointer, value]),
+            },
+            ExprView::AssignPlace { place, value } => match self.local_to_slot.get(&place.root) {
+                Some(&slot) if place.field_count() == 0 => self.write(slot, value),
+                _ => self.unsupported(expr, "AssignPlace", [value]),
+            },
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
-                let mut steps: Vec<OslCmd> = statements
-                    .iter()
-                    .map(|s| self.extract_expr(s))
-                    .collect();
-                let tail = if result.is_some() {
-                    self.extract_expr(result)
-                } else {
-                    OslCmd::RetConst(0)
-                };
-                steps.push(tail);
-                let mut iter = steps.into_iter().rev();
-                let mut acc = iter.next().unwrap_or(OslCmd::RetConst(0));
-                for step in iter {
-                    let var = self.fresh_var();
-                    acc = OslCmd::Bind {
-                        var,
-                        first: Box::new(step),
-                        next: Box::new(acc),
-                    };
-                }
-                acc
+                let steps = statements.iter().map(|s| self.extract_expr(s)).collect();
+                let tail = if result.is_some() { self.extract_expr(result) } else { OslCmd::RetConst(0) };
+                self.sequence(steps, tail)
             }
-
-            ExprView::Let { value, .. }
-            | ExprView::AssignLocal { value, .. }
-            | ExprView::AssignPlace { value, .. }
-            | ExprView::Discard(value)
-            | ExprView::Return(value)
-            | ExprView::OptionalPresent(value)
-            | ExprView::ErrorConvert { value, .. }
-            | ExprView::IntNeg(value)
-            | ExprView::Not(value)
-            | ExprView::UnaryConv { operand: value, .. }
-            | ExprView::Field { value, .. }
-            | ExprView::AnonField { value, .. }
-            | ExprView::NamedField { value, .. }
-            | ExprView::BitSlice { value, .. }
-            | ExprView::AssertReachability { value, .. } => self.extract_expr(value),
-
+            ExprView::Discard(value) => {
+                let first = self.extract_expr(value);
+                self.sequence(vec![first], OslCmd::RetConst(0))
+            }
+            ExprView::Let { value, .. } | ExprView::AssignLocal { value, .. } => self.unsupported(expr, "LocalBinding", [value]),
+            ExprView::Return(value) => self.unsupported(expr, "Return", [value]),
             ExprView::If {
+                condition,
                 then_branch,
                 else_branch,
-                ..
             } => {
-                let left = self.extract_expr(then_branch);
-                let right = if else_branch.is_some() {
-                    self.extract_expr(else_branch)
-                } else {
-                    OslCmd::RetConst(0)
-                };
-                OslCmd::Choice {
-                    left: Box::new(left),
-                    right: Box::new(right),
-                }
-            }
-
-            ExprView::Match { arms_raw, .. } => {
-                let arms: Vec<OslCmd> = ExprView::match_arms(arms_raw)
-                    .map(|arm| self.extract_expr(arm.body))
-                    .collect();
-                let mut iter = arms.into_iter().rev();
-                let mut acc = iter.next().unwrap_or(OslCmd::RetConst(0));
-                for arm in iter {
-                    acc = OslCmd::Choice {
-                        left: Box::new(arm),
-                        right: Box::new(acc),
+                let cond = self.extract_expr(condition);
+                if let OslCmd::RetConst(c) = cond {
+                    return if c != 0 {
+                        self.extract_expr(then_branch)
+                    } else if else_branch.is_some() {
+                        self.extract_expr(else_branch)
+                    } else {
+                        OslCmd::RetConst(0)
                     };
                 }
-                acc
+                let yes = self.extract_expr(then_branch);
+                let no = if else_branch.is_some() { self.extract_expr(else_branch) } else { OslCmd::RetConst(0) };
+                self.branch(cond, yes, no)
             }
-
-            ExprView::Predicate { kind, role, .. } => {
+            ExprView::Match { value, arms_raw, .. } => {
+                let first = self.extract_expr(value);
+                let dispatch = self.arms(expr, ExprView::match_arms(arms_raw));
+                self.sequence(vec![first], dispatch)
+            }
+            ExprView::Predicate { kind, role, condition } => {
+                let first = self.extract_expr(condition);
                 let site = match (kind, role) {
                     (_, Some(PredicateRole::Assume)) => OslGradualSite::DebugAssumes,
                     (_, Some(PredicateRole::Assert))
                     | (_, Some(PredicateRole::Invariant))
                     | (_, Some(PredicateRole::LoopDecreases))
-                    | (PredicateKind::Check | PredicateKind::Ensure | PredicateKind::Require, _) => {
-                        OslGradualSite::Asserts
-                    }
+                    | (PredicateKind::Check | PredicateKind::Ensure | PredicateKind::Require, _) => OslGradualSite::Asserts,
                 };
                 let status = if self.summary.flow_elisions.contains(expr.0) {
                     OslFindingStatus::Proved
@@ -1172,72 +1236,41 @@ impl OslExtractor<'_> {
                     site,
                     status,
                 });
-                let ev = OslEventSpec::Check {
-                    label: label.clone(),
-                };
+                let ev = OslEventSpec::Check { label: label.clone() };
                 if !self.allowed_events.contains(&ev) {
                     self.allowed_events.push(ev);
                 }
-                OslCmd::Check {
-                    label,
-                    site,
-                    status,
-                }
+                self.sequence(vec![first], OslCmd::Check { label, site, status })
             }
-
-            ExprView::IntBinary { left, right, .. }
-            | ExprView::ScalarEq(left, right)
-            | ExprView::ScalarLt(left, right)
-            | ExprView::ScalarLe(left, right)
-            | ExprView::ScalarGt(left, right)
-            | ExprView::ScalarGe(left, right)
-            | ExprView::And(left, right)
-            | ExprView::Or(left, right)
-            | ExprView::BitIndex(left, right)
-            | ExprView::BitConcat(left, right)
-            | ExprView::BitEq(left, right) => {
-                let l = self.extract_expr(left);
-                let r = self.extract_expr(right);
-                match (&l, &r) {
-                    (OslCmd::RetConst(_), OslCmd::RetConst(_)) => OslCmd::RetConst(0),
-                    _ => {
-                        let var = self.fresh_var();
-                        OslCmd::Bind {
-                            var,
-                            first: Box::new(l),
-                            next: Box::new(r),
-                        }
+            ExprView::And(left, right) | ExprView::Or(left, right) => {
+                let and = matches!(self.body.expr_view(expr), ExprView::And(..));
+                let cond = self.extract_expr(left);
+                let short = OslCmd::RetConst(u64::from(!and));
+                if let OslCmd::RetConst(c) = cond {
+                    return if (c != 0) == and { self.extract_expr(right) } else { short };
+                }
+                let rhs = self.extract_expr(right);
+                if and { self.branch(cond, rhs, short) } else { self.branch(cond, short, rhs) }
+            }
+            ExprView::EffectHandle { computation, handlers, .. } => {
+                let mut providers = Vec::new();
+                for handler in handlers.iter() {
+                    if handler.abi != body_ir::EffectAbi::DirectPassing {
+                        return self.record_gap(expr, "EffectHandle(Capturing)", "resumable handler");
                     }
+                    let provider = self.arms(expr, handler.arms());
+                    providers.push(provider);
                 }
-            }
-
-            ExprView::EffectHandle {
-                computation,
-                handlers,
-                ..
-            } => {
-                // Only direct-passing handlers map to `Flurry.install`; general resumable
-                // capturing effects MUST report an explicit extraction gap (`lean-osl.md` §2).
-                let all_direct = handlers
-                    .iter()
-                    .all(|h| h.abi == body_ir::EffectAbi::DirectPassing);
-                if all_direct {
-                    let var = self.fresh_var();
-                    let body_cmd = self.extract_expr(computation);
-                    OslCmd::Install {
-                        var,
-                        provide: Box::new(OslCmd::RetConst(0)),
-                        body: Box::new(body_cmd),
-                    }
-                } else {
-                    self.record_gap(
-                        expr,
-                        "EffectHandle(Capturing)",
-                        "general resumable algebraic effects are outside the finite scalar OSL fragment",
-                    )
+                let mut body = self.extract_expr(computation);
+                for provide in providers.into_iter().rev() {
+                    body = OslCmd::Install {
+                        var: self.fresh_var(),
+                        provide: Box::new(provide),
+                        body: Box::new(body),
+                    };
                 }
+                body
             }
-
             ExprView::Loop { .. } => self.record_gap(
                 expr,
                 "Loop",
@@ -1300,84 +1333,34 @@ impl OslExtractor<'_> {
                 "refutable let-pattern destructuring is not yet lowered to scalar OSL",
             ),
 
-            // Non-effectful literals, addresses, aggregates, and comptime/type nodes.
-            ExprView::LitStr(_)
-            | ExprView::LitSym(_)
-            | ExprView::LitTerm(_)
-            | ExprView::LitPendingNum { .. }
-            | ExprView::Function(_)
-            | ExprView::TypeValue(_)
-            | ExprView::ComptimeValue(_)
-            | ExprView::StagedValue(_)
-            | ExprView::Break(_)
-            | ExprView::Continue(_)
-            | ExprView::Tuple(_)
-            | ExprView::Array(_)
-            | ExprView::TypeList(_)
-            | ExprView::Record { .. }
-            | ExprView::AnonRecord(_)
-            | ExprView::Object(_)
-            | ExprView::Variant { .. }
-            | ExprView::FunctionInstance { .. }
-            | ExprView::TraitMethod { .. }
-            | ExprView::AssociatedValue { .. }
-            | ExprView::ComptimeFnInstance { .. }
-            | ExprView::PlannedFnInstance { .. }
-            | ExprView::BuildMetadata { .. }
-            | ExprView::TemplateEq(_, _)
-            | ExprView::AddressOf(_)
-            | ExprView::ConstAddress { .. }
-            | ExprView::StaticAddress(_)
-            | ExprView::PtrField { .. }
-            | ExprView::PtrAnonField { .. }
-            | ExprView::TypeUnary { .. }
-            | ExprView::TraitObjectType { .. }
-            | ExprView::ClosureType { .. }
-            | ExprView::FunctionType { .. }
-            | ExprView::FunctionResultType { .. }
-            | ExprView::NominalType { .. }
-            | ExprView::WithTypeInputs { .. }
-            | ExprView::CheckTypeAlias { .. }
-            | ExprView::NormalFormType { .. }
-            | ExprView::ApplyNormalForm { .. }
-            | ExprView::TypeEqual(_, _)
-            | ExprView::ReflectUnary { .. }
-            | ExprView::ImplicitQuery { .. }
-            | ExprView::EnumStructure { .. }
-            | ExprView::TypeKind { .. }
-            | ExprView::TypeQualified { .. }
-            | ExprView::TypeLayout { .. }
-            | ExprView::ObjectEdit { .. }
-            | ExprView::ObjectQuery { .. }
-            | ExprView::TextQuery { .. }
-            | ExprView::TypeListIndex(_, _)
-            | ExprView::ListConcat(_, _)
-            | ExprView::TupleAppend { .. }
-            | ExprView::TypeHasField { .. }
-            | ExprView::TypeFieldType { .. }
-            | ExprView::StructFieldType { .. }
-            | ExprView::FieldPtr { .. }
-            | ExprView::FieldValue { .. }
-            | ExprView::ConstructStruct { .. }
-            | ExprView::ConstructEnum { .. }
-            | ExprView::VariantFieldType { .. }
-            | ExprView::ComptimeFieldEntry { .. }
-            | ExprView::EnumVariantFieldPtr { .. }
-            | ExprView::CompileError(_)
-            | ExprView::EmitDiagnostic(_)
-            | ExprView::BuildNominal { .. }
-            | ExprView::PublishLocalDef { .. }
-            | ExprView::MemoryViewRoot(_)
-            | ExprView::MemoryViewEmpty
-            | ExprView::MemSpecUnary { .. }
-            | ExprView::MemRefCellView { .. }
-            | ExprView::MemViewUnion(_)
-            | ExprView::MemEffectAtomic { .. }
-            | ExprView::MemEffectJoin(_, _)
-            | ExprView::MemSeparated(_, _)
-            | ExprView::QuoteExpr { .. }
-            | ExprView::SpliceExpr { .. }
-            | ExprView::Unknown(_, _) => OslCmd::RetConst(0),
+            ExprView::Tuple(fields) | ExprView::Array(fields) | ExprView::AnonRecord(fields) | ExprView::Record { fields, .. } | ExprView::Variant { fields, .. } => {
+                self.unsupported(expr, "Aggregate", fields.iter())
+            }
+            ExprView::ConstructStruct { fields } => self.unsupported(expr, "ConstructStruct", [fields]),
+            ExprView::ConstructEnum { variant, fields } => self.unsupported(expr, "ConstructEnum", [variant, fields]),
+            ExprView::AddressOf(pointer) | ExprView::PtrField { pointer, .. } | ExprView::PtrAnonField { pointer, .. } => self.unsupported(expr, "Address", [pointer]),
+            ExprView::FieldPtr { pointer: value, field } | ExprView::FieldValue { value, field } => self.unsupported(expr, "Field", [value, field]),
+            ExprView::OptionalPresent(value)
+            | ExprView::ErrorConvert { value, .. }
+            | ExprView::IntNeg(value)
+            | ExprView::Not(value)
+            | ExprView::UnaryConv { operand: value, .. }
+            | ExprView::Field { value, .. }
+            | ExprView::AnonField { value, .. }
+            | ExprView::NamedField { value, .. }
+            | ExprView::BitSlice { value, .. }
+            | ExprView::AssertReachability { value, .. } => self.unsupported(expr, "Unary", [value]),
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::ScalarEq(left, right)
+            | ExprView::ScalarLt(left, right)
+            | ExprView::ScalarLe(left, right)
+            | ExprView::ScalarGt(left, right)
+            | ExprView::ScalarGe(left, right)
+            | ExprView::BitIndex(left, right)
+            | ExprView::BitConcat(left, right)
+            | ExprView::BitEq(left, right) => self.unsupported(expr, "Binary", [left, right]),
+            ExprView::Unknown(..) => self.record_gap(expr, "Unknown", "unknown body operation"),
+            _ => self.record_gap(expr, self.body.op(expr).mnemonic(), "no scalar OSL lowering for this expression"),
         }
     }
 }

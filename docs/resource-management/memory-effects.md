@@ -21,6 +21,22 @@ ensures_clause -> ensures (':' id)? expr
 
 为提供精确的诊断定位，`case`、`requires`、`ensures`、`asserts`、`assumes`、`invariant`、`decreases` 等验证与契约关键字均支持附加 `:label`（例如 `case:need_realloc`、`requires:in_bounds`、`ensures:preserved`）。
 
+## 资源规格中的 ghost 字段
+
+DR-0009 将指针和切片的访问能力表示为值上的逻辑事实。`p.ghost.mutability` 表示当前视图的访问权限，指针还提供 `p.ghost.alignment`，表示以字节计的保证对齐下界。这些事实不参与类型身份、布局或 ABI。指针变量自身可以重新绑定与否，和它是否允许改写目标是两个独立问题。
+
+~~~flurry
+fn set_value(p: *i32, value: i32)
+where requires:access p.ghost.mutability == .writable and p.ghost.alignment >= 4
+{
+    p.* = value;
+}
+~~~
+
+首批原子命题使用 `.writable`、`.read_only` 和大于等于正二次幂的对齐下界。当前支持在 `requires` 的正向合取项中引用完整指针参数或 `Slice` 参数。签名记录相应义务，调用点逐一证明，函数体使用这些前提。只读前提禁止通过对应资源执行写入、移动或终结。访问足迹和访问权限分别检查。
+
+直接取址的局部存储根据目标槽的可变性提供权限，完整槽的对齐取自编译目标布局。别名沿用资源来源。控制流汇合后，每个可能来源都满足的性质才可使用。间接加载的指针不能从保存该指针的槽继承目标权限。缺少来源证据时，调用点不能假设已有可写权限或足够的对齐。字段偏移的精细对齐推理和用户自定义 ghost 声明仍待接入。
+
 ## 正式定义
 
 ### 原子效果与 `spec fn` 抽象

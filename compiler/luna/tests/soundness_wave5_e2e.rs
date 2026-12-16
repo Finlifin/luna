@@ -105,15 +105,6 @@ fn build_and_run_exit_code(tag: &str, src: &str, opt_level: OptimizationLevel) -
     out.status.code().unwrap_or(-1)
 }
 
-fn assert_nonzero_or_abort(tag: &str, src: &str, opt_level: OptimizationLevel) {
-    let out = build_and_run_output(tag, src, opt_level);
-    assert!(
-        !out.status.success(),
-        "[{tag} {opt_level:?}] expected runtime panic/abort (non-zero/signal), got success status={:?}",
-        out.status
-    );
-}
-
 // ============================================================================
 // Issue 0094: Match Decision DAG mutating guards & NoReturn variant PHI
 // ============================================================================
@@ -135,7 +126,7 @@ impl ListPatternView for VecHandle {
     assoc Rest: Type = Slice<i32>;
 
     fn list_pattern_view_get_len(*self) -> usize { self.v.*.len() }
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
         self.v.*.as(ListPatternView).list_pattern_view_get_element(index)
     }
     fn list_pattern_view_rest(*self, comptime start: usize) -> &self.v.*.buffer() Slice<i32> {
@@ -143,7 +134,7 @@ impl ListPatternView for VecHandle {
     }
 }
 
-impl StableListPatternView for VecHandle {}
+unsafe impl StableListPatternView for VecHandle {}
 
 pub fn main() -> i32 {
     var v = Vec<i32>.new();
@@ -192,7 +183,7 @@ impl VariantPatternView for NodeHandle {
         inline if tag is do { .a => self.ir.*.x.*, _ => self.ir.*.x.* + 100 }
     }
 }
-impl StableVariantPatternView for NodeHandle {}
+unsafe impl StableVariantPatternView for NodeHandle {}
 
 pub fn main() -> i32 {
     var ir = IR { t: MyTag.a, x: 5 };
@@ -272,7 +263,7 @@ pub fn main() -> i32 {
 // ============================================================================
 
 #[test]
-fn issue_0091_0092_0093_0074_runtime_soundness_o0_and_o2() {
+fn issue_0091_0092_0074_runtime_soundness_o0_and_o2() {
     // Issue 0091 Repro C + Issue 0092 + Issue 0074 RawBlock.dangling ZST check
     let combined = r#"
 use builtin.Linear;
@@ -328,28 +319,47 @@ pub fn main() -> i32 {
         build_and_run_exit_code("0091_0092_0074_o2", combined, OptimizationLevel::O2),
         42
     );
+}
 
-    // Issue 0093 Part A: Direct OOB `list_pattern_view_get_element` panics/aborts cleanly at O0 & O2.
-    let oob_vec = r#"
+#[test]
+fn issue_0093_finite_list_element_requires_unsafe_even_for_valid_indices() {
+    for (tag, init) in [
+        ("vec", "var v = Vec<i32>.new(); v.push(42);"),
+        ("array", "let v: Array<i32, 2> = [42, 22];"),
+    ] {
+        let source = format!(
+            r#"
 use std.prelude.*;
 use builtin.ListPatternView;
-pub fn main() -> i32 {
-    let v = Vec<i32>.new();
+pub fn main() -> i32 {{
+    {init}
     v.as(ListPatternView).list_pattern_view_get_element(0usize)
-}
-"#;
-    assert_nonzero_or_abort("0093a_vec_o0", oob_vec, OptimizationLevel::O0);
-    assert_nonzero_or_abort("0093a_vec_o2", oob_vec, OptimizationLevel::O2);
-
-    let oob_arr = r#"
+}}
+"#
+        );
+        let case = TempCase::new(tag);
+        let entry = case.write("main.fl", &source);
+        let report = check_path_fcu(&entry, &sysroot_dir(), &case.cache_dir(), 2).unwrap();
+        assert!(
+            report.error_count > 0
+                && report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.contains("unsafe") && d.contains("list_pattern_view_get_element")),
+            "[{tag}] {:?}",
+            report.diagnostics
+        );
+    }
+    let src = r#"
 use builtin.ListPatternView;
 pub fn main() -> i32 {
-    var arr: Array<i32, 2> = [11, 22];
-    arr.as(ListPatternView).list_pattern_view_get_element(100000usize)
+    let v: Array<i32, 2> = [42, 22];
+    unsafe { v.as(ListPatternView).list_pattern_view_get_element(0usize) }
 }
 "#;
-    assert_nonzero_or_abort("0093a_arr_o0", oob_arr, OptimizationLevel::O0);
-    assert_nonzero_or_abort("0093a_arr_o2", oob_arr, OptimizationLevel::O2);
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_exit_code("checked_index", src, opt), 42);
+    }
 }
 
 // ============================================================================
@@ -604,7 +614,8 @@ pub fn main() -> i32 {
     let warm_report = check_path_fcu(&warm_entry, &sysroot_dir(), &shared_cache, 2)
         .unwrap_or_else(|e| panic!("[warm] check_path_fcu failed unexpectedly: {e}"));
     assert_eq!(
-        warm_report.error_count, 0,
+        warm_report.error_count,
+        0,
         "warm sysroot baseline had errors:\n{}",
         warm_report.diagnostics.join("\n")
     );
