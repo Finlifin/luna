@@ -1,3 +1,4 @@
+use body.Scalar;
 use crypto_hash.Sha256;
 use std.prelude.*;
 
@@ -44,21 +45,68 @@ fn node(tag: str, children: Array<Digest, N>) -> Digest where N: usize {
     h.finalize()
 }
 
--- The physical contract for fixed, homogeneous integer signatures.
-fn contract(pkg: str, name: str, count: usize, ty: Digest) -> Digest {
+-- Canonical inline terms use the semantic pool's fixed-seed word hash.
+fn mix(x: u64) -> u64 {
+    let a = builtin.math.bit_xor(x, x.wrapping_shr(30u32)).wrapping_mul(0xbf58476d1ce4e5b9u64);
+    let b = builtin.math.bit_xor(a, a.wrapping_shr(27u32)).wrapping_mul(0x94d049bb133111ebu64);
+    builtin.math.bit_xor(b, b.wrapping_shr(31u32))
+}
+
+fn fold(a: u64, b: u64) -> u64 {
+    let (low, high) = a.widening_mul(b);
+    builtin.math.bit_xor(low, high)
+}
+
+fn inline_term(tag: u8, data: u32) -> Digest {
+    let s0 = 0x2d358dccaa6c78a5u64;
+    let s1 = 0x8bb84b93962eacc9u64;
+    let s2 = 0x4b33a62ed433d4a3u64;
+    let s3 = 0x4d5a2da51de1aa47u64;
+    let domain = 0x5445524d0001u64;
+    let seed = builtin.math.bit_xor(0x9e3779b97f4a7c15u64, mix(builtin.math.bit_xor(domain, s0)));
+    let first = fold(builtin.math.bit_xor(seed, s1.wrapping_add(tag.as(u64))), builtin.math.bit_xor(s2, 1u64));
+    let second = fold(builtin.math.bit_xor(first, s1.wrapping_add(data.as(u64))), builtin.math.bit_xor(s2, 2u64));
+    let stable = fold(builtin.math.bit_xor(second, s3), builtin.math.bit_xor(2u64, s0));
+    let h = Sha256.new();
+    byte(h.ref, 1u8);
+    let bytes = stable.to_le_bytes();
+    h.update(bytes.as_slice());
+    h.finalize()
+}
+
+fn direct(ty: Scalar) -> Digest {
+    let repr = ty match {
+        .signed32 => node("i", [atom("32")]),
+        -- RawTag.PRIMITIVE and Primitive.Bool's canonical fixed id.
+        .boolean => node("repr", [inline_term(0u8, 2u32), node("int", [atom("1")])]),
+    }
+    node("direct", [repr])
+}
+
+fn contract(pkg: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> Digest {
     let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
     let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
     let target = node("target", [atom(build.target.triple()), atom(endian), atom(pointer_bits), atom("flurry-1")]);
     let owner_pkg = node("package", [atom(pkg), unit("unversioned"), unit("root"), unit("config")]);
     let owner = node("owner", [owner_pkg, node("function", [atom(name)])]);
-    let params = header("params", count);
-    for i in 0usize..count {
+    let params = header("params", inputs.len());
+    for i in 0usize..inputs.len() {
+        let ty = direct(inputs[i].*);
         params.update(ty.as_slice());
     }
     let call =
         node(
             "call",
-            [unit("fast"), unit("fixed"), params.finalize(), node("result", [ty]), unit("env"), unit("errors"), unit("effects"), unit("hidden")],
+            [
+                unit("fast"),
+                unit("fixed"),
+                params.finalize(),
+                node("result", [direct(result)]),
+                unit("env"),
+                unit("errors"),
+                unit("effects"),
+                unit("hidden"),
+            ],
         );
     let root = node("link", [target, unit("fn"), owner, unit("args"), call, unit("choices")]);
     let h = Sha256.new();
@@ -97,9 +145,8 @@ fn suffix(out: *String, digest: Digest) {
     }
 }
 
-pub fn function(pkg: str, name: str, count: usize) -> String {
-    let ty = node("direct", [node("i", [atom("32")])]);
-    let digest = contract(pkg, name, count, ty);
+pub fn function(pkg: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> String {
+    let digest = contract(pkg, name, inputs, result);
     let package_part = segment("P", pkg);
     let leaf = segment("N", name);
     let out = String.new();

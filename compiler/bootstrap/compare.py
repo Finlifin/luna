@@ -118,6 +118,19 @@ CASES = {
     """, 42),
     "bad_guard": ("fn main() -> i32 { return 1 while 2; 0 }", None),
     "no_loop": ("fn main() -> i32 { break; }", None),
+    "mixed": ("""
+        fn pick(flag: bool, x: i32, y: i32) -> i32 {
+            if flag { x } else { y }
+        }
+        fn positive(x: i32) -> bool { x > 0 }
+        fn main() -> i32 { pick(positive(3), 42, 0) }
+    """, 42),
+    "many": (
+        "fn many(" + ", ".join(f"x{i}: i32" for i in range(33)) + ") -> i32 = x32; "
+        "fn main() -> i32 { many(" + ", ".join(map(str, range(33))) + ") }",
+        32,
+    ),
+    "bad_bool_return": ("fn f(n: i32) -> bool = n; fn main() -> i32 = 0;", None),
     "condition": ("fn main() -> i32 { if 3 { 1 } else { 2 } }", None),
     "locals": ("""
         fn square(n: i32) -> i32 = n * n;

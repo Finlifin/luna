@@ -40,12 +40,12 @@ pub enum Op {
     boolean(bool),
     compare(Predicate, usize, usize),
     phi(usize, usize, usize, usize),
-    param(usize),
+    param(usize, Scalar),
     integer(u64),
     add(usize, usize),
     sub(usize, usize),
     mul(usize, usize),
-    call(usize, usize, usize),
+    call(usize, usize, usize, Scalar),
 }
 
 derive Clone, Copy for Op;
@@ -92,6 +92,8 @@ impl Body {
     fn emit(*self, op: Op) -> usize {
         let index = self.ops.len();
         let ty: Scalar = op match {
+            .param(_, t) => t,
+            .call(_, _, _, t) => t,
             .load(slot) => self.slots[slot].*,
             .store(slot, _) => self.slots[slot].*,
             .compare(_, _, _) => .boolean,
@@ -104,12 +106,12 @@ impl Body {
         index
     }
 
-    fn call(*self, callee: usize, args: Slice<usize>) -> usize {
+    fn call(*self, callee: usize, args: Slice<usize>, ty: Scalar) -> usize {
         let start = self.args.len();
         for i in 0usize..args.len() {
             self.args.push(args[i].*);
         }
-        self.emit(.call(callee, start, args.len()))
+        self.emit(.call(callee, start, args.len(), ty))
     }
 }
 
@@ -128,12 +130,12 @@ impl Display for Body {
                     .boolean(flag) => std.fmt.format("(boolean {})", flag),
                     .compare(pred, a, b) => std.fmt.format("(compare {} {} {})", pred.name(), a, b),
                     .phi(l, a, r, b) => std.fmt.format("(phi ({} {}) ({} {}))", l, a, r, b),
-                    .param(index) => std.fmt.format("(param {})", index),
+                    .param(index, _) => std.fmt.format("(param {})", index),
                     .integer(bits) => std.fmt.format("(integer {})", bits),
                     .add(a, b) => std.fmt.format("(add {} {})", a, b),
                     .sub(a, b) => std.fmt.format("(sub {} {})", a, b),
                     .mul(a, b) => std.fmt.format("(mul {} {})", a, b),
-                    .call(target, first, count) => {
+                    .call(target, first, count, _) => {
                         let call = std.fmt.format("(call {}", target);
                         for j in 0usize..count {
                             call.push_str(std.fmt.format(" {}", self.args[first + j].*).as_str());
@@ -163,10 +165,10 @@ impl Display for Body {
 test display_call_operands {
     var body = Body.new();
     let entry = body.begin();
-    let a = body.emit(.param(0usize));
+    let a = body.emit(.param(0usize, .signed32));
     let b = body.emit(.integer(3u64));
     let args: Array<usize, 2> = [b, a];
-    let result = body.call(4usize, args.as_slice());
+    let result = body.call(4usize, args.as_slice(), .signed32);
     body.finish(entry, .ret(result));
     let text = std.fmt.format("{}", body);
     if text.as_str() != "(body (block 0 (value 0 (param 0)) (value 1 (integer 3)) (value 2 (call 4 1 0)) (return 2)))" {

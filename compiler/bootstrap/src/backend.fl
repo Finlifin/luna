@@ -44,12 +44,12 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body, word: llvm_kit.T
                 },
                 .compare(pred, a, b) => builder.compare(signed(pred), values[a].*, values[b].*)!,
                 .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*, blocks[r].*, values[b].*)!,
-                .param(j) => f.parameter(j.as(u32))!,
-                .integer(bits) => f.constant(bits),
+                .param(j, _) => f.parameter(j.as(u32))!,
+                .integer(bits) => f.constant_of(word, bits)!,
                 .add(a, b) => builder.add(values[a].*, values[b].*)!,
                 .sub(a, b) => builder.sub(values[a].*, values[b].*)!,
                 .mul(a, b) => builder.mul(values[a].*, values[b].*)!,
-                .call(target, first, count) => {
+                .call(target, first, count, _) => {
                     let args = Vec<Value>.new();
                     for j in 0usize..count {
                         let arg = body.args[first + j].*;
@@ -88,9 +88,15 @@ fn emit(s: str, program: *Program, package_name: str, module: *llvm_kit.Module, 
         let d = program.decls[i].*;
         var pos = d.start;
         let name = identifier(s, pos.ref);
-        let count = d.count;
-        let symbol = fl3.function(package_name, name, count);
-        let f = module.function(symbol.as_str(), word, count.as(u32), .convention = .fast)!;
+        let params = program.params.as_slice();
+        let types? = params.slice(d.first, d.first + d.count) else { return error LlvmErr.Parameter; }
+        let inputs = Vec<llvm_kit.Type>.new();
+        for j in 0usize..types.len() {
+            inputs.push(if types[j].* == Scalar.boolean { flag } else { word });
+        }
+        let result = if d.result == Scalar.boolean { flag } else { word }
+        let symbol = fl3.function(package_name, name, types, d.result);
+        let f = module.declare(symbol.as_str(), result, inputs.as_slice(), .convention = .fast)!;
         functions.push(f);
     }
     for i in 0usize..program.bodies.len() {

@@ -6,6 +6,7 @@ pub struct Declaration {
     start: usize,
     first: usize,
     count: usize,
+    result: Scalar,
     body: usize,
     shorthand: bool,
 }
@@ -66,6 +67,7 @@ fn parse_predicate(op: str, pos: usize) -> Predicate {
 
 pub struct Program {
     decls: Vec<Declaration>,
+    params: Vec<Scalar>,
     bodies: Vec<Body>,
 }
 
@@ -75,13 +77,23 @@ impl Program {
         if self.decls[index].count.* != 0usize {
             fail(self.decls[index].start.*, "expected main without parameters");
         }
+        if self.decls[index].result.* != Scalar.signed32 {
+            fail(self.decls[index].start.*, "expected i32 entry result");
+        }
         index
     }
+}
+
+fn scalar(s: str, p: *usize) -> Scalar {
+    return .boolean while take(s, p, "bool");
+    expect(s, p, "i32");
+    .signed32
 }
 
 pub fn check(s: str) -> Program {
     let decls = Vec<Declaration>.new();
     let names = Vec<usize>.new();
+    let params = Vec<Scalar>.new();
     var p = 0usize;
     while not take(s, p.ref, "") {
         let exported = take(s, p.ref, "pub");
@@ -108,22 +120,22 @@ pub fn check(s: str) -> Program {
                 }
                 names.push(param_start);
                 expect(s, p.ref, ":");
-                expect(s, p.ref, "i32");
+                params.push(scalar(s, p.ref));
                 break while take(s, p.ref, ")");
                 expect(s, p.ref, ",");
             }
         }
         expect(s, p.ref, "->");
-        expect(s, p.ref, "i32");
+        let result = scalar(s, p.ref);
         let shorthand = take(s, p.ref, "=");
         if not shorthand {
             expect(s, p.ref, "{");
         }
         let count = names.len() - first;
-        if count > 32usize {
+        if count > 4294967295usize {
             fail(p, "too many parameters");
         }
-        decls.push(Declaration { start: start, first: first, count: count, body: p, shorthand: shorthand });
+        decls.push(Declaration { start: start, first: first, count: count, result: result, body: p, shorthand: shorthand });
         let end = if shorthand { ";" } else { "}" }
         var depth = 0usize;
         while true {
@@ -141,12 +153,14 @@ pub fn check(s: str) -> Program {
     }
     let bodies = Vec<Body>.new();
     for i in 0usize..decls.len() {
-        bodies.push(resolve(s, decls.as_slice(), names.as_slice(), i));
+        bodies.push(resolve(s, decls.as_slice(), names.as_slice(), params.as_slice(), i));
     }
-    Program { decls: decls, bodies: bodies }
+    Program { params: params, decls: decls, bodies: bodies }
 }
 
 struct Resolver {
+    params: Slice<Scalar>,
+    result: Scalar,
     p: usize,
     locals: Vec<Local>,
     body: Body,
@@ -209,8 +223,9 @@ impl Resolver {
                             if not take(s, self.p, ")") {
                                 while true {
                                     let arg = self.expression(s, decls, 1usize, depth + 1usize);
-                                    if self.body.types[arg].* != Scalar.signed32 {
-                                        fail(self.p.*, "expected i32 argument");
+                                    let signature = decls[callee].*;
+                                    if args.len() >= signature.count or self.body.types[arg].* != self.params[signature.first + args.len()].* {
+                                        fail(self.p.*, "argument type or arity mismatch");
                                     }
                                     args.push(arg);
                                     break while take(s, self.p, ")");
@@ -220,7 +235,7 @@ impl Resolver {
                             if args.len() != decls[callee].count.* {
                                 fail(self.p.*, "incorrect argument count");
                             }
-                            self.body.call(callee, args.as_slice())
+                            self.body.call(callee, args.as_slice(), decls[callee].result.*)
                         },
                     },
             }
@@ -308,8 +323,8 @@ impl Resolver {
         let action = self.body.begin();
         if kind == "return" {
             let value = self.expression(s, decls, 1usize, depth);
-            if self.body.types[value].* != Scalar.signed32 {
-                fail(self.p.*, "expected i32 result");
+            if self.body.types[value].* != self.result.* {
+                fail(self.p.*, "return type mismatch");
             }
             self.body.finish(self.body.current(), .ret(value));
         } else {
@@ -440,17 +455,17 @@ impl Resolver {
     }
 }
 
-fn resolve(s: str, decls: Slice<Declaration>, names: Slice<usize>, i: usize) -> Body {
+fn resolve(s: str, decls: Slice<Declaration>, names: Slice<usize>, params: Slice<Scalar>, i: usize) -> Body {
     var body = Body.new();
     let entry = body.begin();
     let d = decls[i].*;
     var p = d.body;
     let locals = Vec<Local>.new();
     for j in 0usize..d.count {
-        let arg = body.emit(.param(j));
+        let arg = body.emit(.param(j, params[d.first + j].*));
         locals.push(Local { start: names[d.first + j].*, binding: .immutable(arg) });
     }
-    var resolver = Resolver { p: p, locals: locals, body: body, header: null, breaks: Vec<usize>.new() }
+    var resolver = Resolver { params: params, result: d.result, p: p, locals: locals, body: body, header: null, breaks: Vec<usize>.new() }
     if not d.shorthand and resolver.statements(s, decls, 0usize) {
         expect(s, resolver.p.ref, "}");
         return resolver.body;
@@ -462,8 +477,8 @@ fn resolve(s: str, decls: Slice<Declaration>, names: Slice<usize>, i: usize) -> 
     if not d.shorthand {
         expect(s, resolver.p.ref, "}");
     }
-    if resolver.body.types[result].* != Scalar.signed32 {
-        fail(resolver.p, "expected i32 result");
+    if resolver.body.types[result].* != d.result {
+        fail(resolver.p, "return type mismatch");
     }
     resolver.body.finish(resolver.body.current(), .ret(result));
     resolver.body

@@ -18,7 +18,7 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-This frontend currently handles i32 functions, parameters, forward calls,
+This frontend currently handles i32 and bool signatures, forward calls,
 decimal literals, parentheses, addition, subtraction, multiplication,
 expression bodies, sequential let and var bindings, reassignment, boolean
 locals, comparisons, short-circuit logic, while loops, conditional expressions
@@ -26,7 +26,7 @@ with scoped bindings, guarded return, break and continue statements, and a
 tail expression or explicit return. The check command resolves bodies
 without loading LLVM. Object emission requires a zero-argument main.
 Internal functions use fastcc and FL3 symbols for unversioned root
-packages with fixed i32 signatures. Diagnostics report byte offsets. Package
+packages with fixed scalar signatures. Diagnostics report byte offsets. Package
 loading, the full type and resource system, other CLI modes and compiling
 this package with its own output remain open.
 
