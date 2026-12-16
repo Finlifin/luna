@@ -22,8 +22,8 @@ pub struct WidgetId {
 
 derive Clone, Copy, Eq, Debug for WidgetId;
 
-impl OptionCase for WidgetId {
-    fn option_case_is_some(*self) -> bool {
+unsafe impl OptionCase for WidgetId {
+    pure fn option_case_is_some(*self) -> bool {
         self.raw.* != 0u32
     }
 

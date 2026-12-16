@@ -1152,6 +1152,7 @@ impl<'a> HashCtx<'a> {
     fn hash_impl_header(&mut self, def: &ImplDef<'_>) {
         self.bool(def.is_unsafe);
         self.hash_impl_phase(def.phase);
+        self.bool(def.is_unsafe);
         self.hash_clause_params(def.clause_params);
         self.hash_clause_constraints(def.clause_constraints);
         self.opt(def.generation_trait, HashCtx::hash_expr);
@@ -1162,6 +1163,7 @@ impl<'a> HashCtx<'a> {
     fn hash_trait_header(&mut self, def: &TraitDef<'_>) {
         self.bool(def.is_unsafe);
         self.bool(def.comptime_only);
+        self.bool(def.is_unsafe);
         self.hash_clause_params(def.clause_params);
         self.hash_clause_constraints(def.clause_constraints);
         self.opt(def.super_traits, HashCtx::hash_expr);
@@ -1183,6 +1185,7 @@ impl<'a> HashCtx<'a> {
 
     fn hash_derive_request(&mut self, req: &DeriveRequest<'_>) {
         self.hash_impl_phase(req.phase);
+        self.bool(req.is_unsafe);
         self.hash_clause_params(req.clause_params);
         self.hash_clause_constraints(req.clause_constraints);
         self.u64(req.targets.len() as u64);

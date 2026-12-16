@@ -3646,28 +3646,6 @@ pub fn unit_takes_exec_ctx(fcu: &Fcu, unit: &IirUnit) -> bool {
             || unit.uses_ev_ctx_intrinsics(fcu))
 }
 
-pub(crate) fn callable_effect_row(fcu: &Fcu, mut ty: TermId) -> TermId {
-    loop {
-        match fcu.pool.view(ty) {
-            semantic_pool::TermData::Function { result, .. } => {
-                return match fcu.pool.view(result) {
-                    semantic_pool::TermData::Computation { .. } => result,
-                    _ => TermId::EMPTY_ROW,
-                };
-            }
-            semantic_pool::TermData::PureFunction(inner)
-            | semantic_pool::TermData::UnsafeFunction(inner)
-            | semantic_pool::TermData::ComptimeFunction(inner)
-            | semantic_pool::TermData::NormalFormFunction { inner, .. }
-            | semantic_pool::TermData::Lift(inner)
-            | semantic_pool::TermData::AbiFunction { inner, .. } => ty = inner,
-            semantic_pool::TermData::Closure { signature, .. }
-            | semantic_pool::TermData::ContextualClosure { signature, .. } => ty = signature,
-            _ => return TermId::EMPTY_ROW,
-        }
-    }
-}
-
 /// Canonical signature-only predicate for whether an indirect callable (`fn` / `%c fn`)
 /// receives the trailing hidden Zero-TLS execution context parameter `ptr %ctx`.
 pub fn callable_type_takes_exec_ctx(fcu: &Fcu, callee_ty: TermId, eff_row: TermId) -> bool {

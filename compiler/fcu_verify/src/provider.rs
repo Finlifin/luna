@@ -1093,7 +1093,7 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, depth:
                     .all(|&e| default_is_copy_rec(fcu, e, env, depth + 1))
         }
         TermData::Nominal { .. } => {
-            if default_is_linear_rec(fcu, ty, env, depth + 1) {
+            if default_is_linear_in_env(fcu, ty, env) {
                 return false;
             }
             if let Some(copy_trait) = fcu.protocols.copy_trait {
@@ -1248,11 +1248,7 @@ fn default_is_copy_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) -> bo
     }
 }
 
-/// Default `is_linear` classification over `SemanticPool` + `Fcu::impl_index`.
-///
-/// A type is linear if it directly implements `builtin.Linear` OR structurally
-/// contains a linear field/element/payload (struct, enum, newtype, tuple,
-/// record, optional, error result, or fixed array).
+/// Whether a concrete value must be consumed explicitly.
 pub fn default_is_linear_type(fcu: &Fcu, ty: TermId) -> bool {
     if matches!(
         fcu.pool.view(ty),
@@ -1263,358 +1259,59 @@ pub fn default_is_linear_type(fcu: &Fcu, ty: TermId) -> bool {
     if let Some(cached) = fcu.cached_type_prop(ty, TYPE_PROP_LINEAR_KNOWN, TYPE_PROP_LINEAR_VAL) {
         return cached;
     }
-    default_is_linear_rec(fcu, ty, None, 0)
+    let pre_epoch = fcu.type_props_epoch();
+    let res = fcu.requires_exact_use(ty, &[]);
+    fcu.cache_type_prop(
+        pre_epoch,
+        ty,
+        TYPE_PROP_LINEAR_KNOWN,
+        TYPE_PROP_LINEAR_VAL,
+        res,
+    );
+    res
+}
+
+fn default_is_linear_in_env(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>) -> bool {
+    let Some(frame) = env else {
+        return default_is_linear_type(fcu, ty);
+    };
+    fn build_and_eval(
+        fcu: &Fcu,
+        ty: TermId,
+        frames: &[&[TermId]],
+        parent: Option<&fcu::ExactUseArgs<'_>>,
+    ) -> bool {
+        match frames.split_last() {
+            None => fcu.requires_exact_use_with_args(ty, &[], parent),
+            Some((&outermost, rest)) => {
+                let node = fcu::ExactUseArgs {
+                    values: outermost,
+                    parent,
+                };
+                build_and_eval(fcu, ty, rest, Some(&node))
+            }
+        }
+    }
+    let mut frames: SmallVec<[&[TermId]; 8]> = SmallVec::new();
+    let mut cur = Some(frame);
+    while let Some(f) = cur {
+        frames.push(f.args);
+        cur = f.parent;
+    }
+    build_and_eval(fcu, ty, &frames, None)
 }
 
 /// Full-substitution `is_linear` classification using `PerThread::tid` so arbitrary nested
-/// generic wrapper fields (`OptWrap<Lin>`, `TupWrap<Lin>`, `EnumWrap<Lin>`, multi-level wrappers)
-/// instantiate recursively before `Linear` checking (Issue 0157).
+/// generic wrapper fields instantiate recursively before `Linear` checking (Issue 0157).
 pub fn default_is_linear_type_with_tid(
     pt: &mut PerThread<'_>,
     ty: TermId,
     proven_linear_rigids: &[TermId],
 ) -> bool {
     if proven_linear_rigids.is_empty() {
-        if matches!(
-            pt.fcu.pool.view(ty),
-            TermData::Primitive(_) | TermData::Pointer(_)
-        ) {
-            return false;
-        }
-        if let Some(cached) =
-            pt.fcu
-                .cached_type_prop(ty, TYPE_PROP_LINEAR_KNOWN, TYPE_PROP_LINEAR_VAL)
-        {
-            return cached;
-        }
-        let pre_epoch = pt.fcu.type_props_epoch();
-        let res = default_is_linear_tid_rec(pt, ty, proven_linear_rigids, 0);
-        pt.fcu.cache_type_prop(
-            pre_epoch,
-            ty,
-            TYPE_PROP_LINEAR_KNOWN,
-            TYPE_PROP_LINEAR_VAL,
-            res,
-        );
-        return res;
+        return default_is_linear_type(pt.fcu, ty);
     }
-    default_is_linear_tid_rec(pt, ty, proven_linear_rigids, 0)
-}
-
-fn error_row_term_is_linear(
-    fcu: &Fcu,
-    errors: TermId,
-    env: Option<&BoundEnv<'_>>,
-    depth: u32,
-) -> bool {
-    let (errors, env) = resolve_bound_in_env(fcu, errors, env);
-    match fcu.pool.view(errors) {
-        TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
-            .iter()
-            .any(|&e| default_is_linear_rec(fcu, e, env, depth + 1)),
-        TermData::ValListConcat { parts, .. } => parts
-            .iter()
-            .any(|&p| error_row_term_is_linear(fcu, p, env, depth + 1)),
-        TermData::ValNominal {
-            variant: None,
-            fields,
-            ..
-        } => fields
-            .iter()
-            .any(|&e| default_is_linear_rec(fcu, e, env, depth + 1)),
-        _ => false,
-    }
-}
-
-fn default_is_linear_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, depth: u32) -> bool {
-    if depth > 24 {
-        return false;
-    }
-    let (ty, env) = resolve_bound_in_env(fcu, ty, env);
-    match fcu.pool.view(ty) {
-        TermData::Primitive(_) | TermData::Pointer(_) => false,
-        TermData::Optional(inner) => default_is_linear_rec(fcu, inner, env, depth + 1),
-        TermData::Tuple(elems) => elems
-            .iter()
-            .any(|&e| default_is_linear_rec(fcu, e, env, depth + 1)),
-        TermData::Record(fields) => fields
-            .iter()
-            .any(|&(_, fty)| default_is_linear_rec(fcu, fty, env, depth + 1)),
-        TermData::ErrorResult { errors, result } => {
-            default_is_linear_rec(fcu, result, env, depth + 1)
-                || errors
-                    .iter()
-                    .any(|&e| default_is_linear_rec(fcu, e, env, depth + 1))
-        }
-        TermData::DeferredErrorResult { errors, result } => {
-            default_is_linear_rec(fcu, result, env, depth + 1)
-                || error_row_term_is_linear(fcu, errors, env, depth + 1)
-        }
-        TermData::Nominal { decl, args } => {
-            if let Some(linear_trait) = fcu.protocols.linear_trait {
-                if satisfies_trait_in_env(fcu, linear_trait, ty, env, &[], &[]) {
-                    return true;
-                }
-            }
-            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
-                let child_env = if args.is_empty() {
-                    None
-                } else {
-                    Some(BoundEnv {
-                        args: &args,
-                        parent: env,
-                    })
-                };
-                match nh.kind {
-                    DeclKind::Union => return false,
-                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
-                        let fw = fcu.pool.extra_slice(nh.fields);
-                        let mut i = 0;
-                        while i + 1 < fw.len() {
-                            let fty = TermId(fw[i + 1]);
-                            if default_is_linear_rec(fcu, fty, child_env.as_ref(), depth + 1) {
-                                return true;
-                            }
-                            i += 2;
-                        }
-                    }
-                    DeclKind::Enum | DeclKind::SyntheticEnum => {
-                        let words = fcu.pool.extra_slice(nh.variants);
-                        if !words.is_empty() {
-                            let count = words[0] as usize;
-                            let mut cursor = 1usize;
-                            for _ in 0..count {
-                                if cursor + 3 > words.len() {
-                                    break;
-                                }
-                                let field_count = words[cursor + 2] as usize;
-                                cursor += 3;
-                                for _ in 0..field_count {
-                                    if cursor + 2 > words.len() {
-                                        break;
-                                    }
-                                    let fty = TermId(words[cursor + 1]);
-                                    cursor += 2;
-                                    if default_is_linear_rec(
-                                        fcu,
-                                        fty,
-                                        child_env.as_ref(),
-                                        depth + 1,
-                                    ) {
-                                        return true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            false
-        }
-        TermData::NormalForm { args, .. } => {
-            if args.len() == 1 {
-                let (arg0, arg0_env) = resolve_bound_in_env(fcu, args[0], env);
-                match fcu.pool.view(arg0) {
-                    TermData::ValTuple(elems) => {
-                        return elems
-                            .iter()
-                            .any(|&e| default_is_linear_rec(fcu, e, arg0_env, depth + 1));
-                    }
-                    TermData::ValListConcat { parts, .. } => {
-                        return parts
-                            .iter()
-                            .any(|&e| default_is_linear_rec(fcu, e, arg0_env, depth + 1));
-                    }
-                    TermData::ValNominal {
-                        variant: None,
-                        fields,
-                        ..
-                    } => {
-                        return fields
-                            .iter()
-                            .any(|&e| default_is_linear_rec(fcu, e, arg0_env, depth + 1));
-                    }
-                    _ => {}
-                }
-            }
-            args.iter()
-                .any(|&e| default_is_linear_rec(fcu, e, env, depth + 1))
-        }
-        _ => false,
-    }
-}
-
-fn error_row_term_is_linear_tid(
-    pt: &mut PerThread<'_>,
-    errors: TermId,
-    proven_linear_rigids: &[TermId],
-    depth: u32,
-) -> bool {
-    match pt.fcu.pool.view(errors) {
-        TermData::ValTuple(elems) | TermData::Tuple(elems) => {
-            let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
-            es.into_iter()
-                .any(|e| default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1))
-        }
-        TermData::ValListConcat { parts, .. } => {
-            let ps: SmallVec<[TermId; 8]> = parts.iter().copied().collect();
-            ps.into_iter()
-                .any(|p| error_row_term_is_linear_tid(pt, p, proven_linear_rigids, depth + 1))
-        }
-        TermData::ValNominal {
-            variant: None,
-            fields,
-            ..
-        } => {
-            let fs: SmallVec<[TermId; 8]> = fields.iter().copied().collect();
-            fs.into_iter()
-                .any(|e| default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1))
-        }
-        _ => false,
-    }
-}
-
-fn default_is_linear_tid_rec(
-    pt: &mut PerThread<'_>,
-    ty: TermId,
-    proven_linear_rigids: &[TermId],
-    depth: u32,
-) -> bool {
-    if depth > 24 {
-        return false;
-    }
-    if proven_linear_rigids.contains(&ty) {
-        return true;
-    }
-    let fcu = pt.fcu;
-    match fcu.pool.view(ty) {
-        TermData::Primitive(_) | TermData::Pointer(_) => false,
-        TermData::Optional(inner) => {
-            default_is_linear_tid_rec(pt, inner, proven_linear_rigids, depth + 1)
-        }
-        TermData::Tuple(elems) => {
-            let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
-            es.into_iter()
-                .any(|e| default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1))
-        }
-        TermData::Record(fields) => {
-            let fts: SmallVec<[TermId; 8]> = fields.iter().map(|&(_, ft)| ft).collect();
-            fts.into_iter()
-                .any(|ft| default_is_linear_tid_rec(pt, ft, proven_linear_rigids, depth + 1))
-        }
-        TermData::ErrorResult { errors, result } => {
-            let errs: SmallVec<[TermId; 4]> = errors.iter().copied().collect();
-            default_is_linear_tid_rec(pt, result, proven_linear_rigids, depth + 1)
-                || errs
-                    .into_iter()
-                    .any(|e| default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1))
-        }
-        TermData::DeferredErrorResult { errors, result } => {
-            default_is_linear_tid_rec(pt, result, proven_linear_rigids, depth + 1)
-                || error_row_term_is_linear_tid(pt, errors, proven_linear_rigids, depth + 1)
-        }
-        TermData::Nominal { decl, args } => {
-            if let Some(linear_trait) = fcu.protocols.linear_trait {
-                if fcu
-                    .find_matching_trait_impl(linear_trait, ty, &[], proven_linear_rigids)
-                    .is_some()
-                {
-                    return true;
-                }
-            }
-            let arg_vec: SmallVec<[TermId; 8]> = args.iter().copied().collect();
-            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
-                match nh.kind {
-                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
-                        let raw_fields: SmallVec<[TermId; 8]> = fcu
-                            .pool
-                            .extra_slice(nh.fields)
-                            .chunks_exact(2)
-                            .map(|c| TermId(c[1]))
-                            .collect();
-                        for raw_ft in raw_fields {
-                            let fty = if arg_vec.is_empty() {
-                                raw_ft
-                            } else {
-                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
-                            };
-                            if default_is_linear_tid_rec(pt, fty, proven_linear_rigids, depth + 1) {
-                                return true;
-                            }
-                        }
-                    }
-                    DeclKind::Enum | DeclKind::SyntheticEnum => {
-                        let words = fcu.pool.extra_slice(nh.variants);
-                        let mut raw_fields: SmallVec<[TermId; 8]> = SmallVec::new();
-                        if !words.is_empty() {
-                            let count = words[0] as usize;
-                            let mut cursor = 1usize;
-                            for _ in 0..count {
-                                if cursor + 3 > words.len() {
-                                    break;
-                                }
-                                let field_count = words[cursor + 2] as usize;
-                                cursor += 3;
-                                for _ in 0..field_count {
-                                    if cursor + 2 > words.len() {
-                                        break;
-                                    }
-                                    raw_fields.push(TermId(words[cursor + 1]));
-                                    cursor += 2;
-                                }
-                            }
-                        }
-                        for raw_ft in raw_fields {
-                            let fty = if arg_vec.is_empty() {
-                                raw_ft
-                            } else {
-                                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
-                            };
-                            if default_is_linear_tid_rec(pt, fty, proven_linear_rigids, depth + 1) {
-                                return true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            false
-        }
-        TermData::NormalForm { args, .. } => {
-            if args.len() == 1 {
-                match fcu.pool.view(args[0]) {
-                    TermData::ValTuple(elems) => {
-                        let es: SmallVec<[TermId; 8]> = elems.iter().copied().collect();
-                        return es.into_iter().any(|e| {
-                            default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1)
-                        });
-                    }
-                    TermData::ValListConcat { parts, .. } => {
-                        let ps: SmallVec<[TermId; 8]> = parts.iter().copied().collect();
-                        return ps.into_iter().any(|e| {
-                            default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1)
-                        });
-                    }
-                    TermData::ValNominal {
-                        variant: None,
-                        fields,
-                        ..
-                    } => {
-                        let fs: SmallVec<[TermId; 8]> = fields.iter().copied().collect();
-                        return fs.into_iter().any(|e| {
-                            default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1)
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            let as_: SmallVec<[TermId; 8]> = args.iter().copied().collect();
-            as_.into_iter()
-                .any(|e| default_is_linear_tid_rec(pt, e, proven_linear_rigids, depth + 1))
-        }
-        _ => false,
-    }
+    pt.fcu.requires_exact_use(ty, proven_linear_rigids)
 }
 
 /// Default `needs_drop` classification over `SemanticPool` + `Fcu::impl_index`.

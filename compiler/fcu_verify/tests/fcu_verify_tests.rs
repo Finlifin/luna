@@ -2220,6 +2220,62 @@ fn issue_0021_closure_call_callee_deps_and_wrapped_closure_escape() {
 }
 
 #[test]
+fn value_receiver_summary_preserves_physical_read() {
+    let fcu = Fcu::new(1);
+    let provider = FcuVerifyProvider::new();
+    let receiver = intern_ptr(&fcu, TermId::I32);
+    let decl = alloc_fn_decl(
+        &fcu,
+        ModuleId(0),
+        "observe",
+        ContractBoundary::TraitMethod,
+        DeclFlags::IS_PURE,
+    );
+    let sig = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Function {
+            params: &[ParamSpec {
+                ty: receiver,
+                sort: Sort::Runtime,
+            }],
+            result: TermId::I32,
+        },
+    );
+    fcu.decls.sigs.publish(
+        decl.0,
+        DeclSigData {
+            sig,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs: DeclAttrBits::VALUE_RECEIVER,
+        },
+    );
+    let mut b = new_builder(decl, ContractBoundary::TraitMethod);
+    let param = b.push_param(tr(receiver), OptSymId::NONE, false);
+    let address = b.emit_local(param, tr(receiver), SPAN);
+    let read = b.emit_read_ptr(address, tr(TermId::I32), SPAN);
+    attach_body(&fcu, decl, b.finish(read));
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let sid = verify_unit(&mut pt, VerifyKey::Decl(decl), &provider).unwrap();
+    let summary = fcu.summaries.get(sid).unwrap();
+    assert!(summary.flags.contains(VerifyFlags::IS_PURE));
+    assert!(summary.purity_tier >= PurityTier::P4 as u8);
+    assert_eq!(summary.memory_effect_enum(), MemoryEffect::ArgMemRead);
+    let reads = decode_footprint(fcu.summaries.extra_slice(summary.footprint));
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].kind, FootprintKind::Read);
+    assert_eq!(reads[0].root_kind, FootprintRootKind::Param);
+    assert_eq!(reads[0].slot, 0);
+}
+
+#[test]
 fn issue_0032_nested_pointer_deref_and_issue_0037_abort_terminates() {
     let fcu = Fcu::new(1);
     let provider = FcuVerifyProvider::new();

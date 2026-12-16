@@ -45,7 +45,7 @@ variable {s : Slice} {data : Nat → Nat} {h : Heap} {i n : Nat}
 theorem load_trace (mode : Strategy) (live : s.live data h) (ok : i < s.size) :
     run (load mode s i) h = [⟨.ok (data i), h, events mode s i⟩] := by
   cases mode <;>
-    simp [load, checkedRead, debugBounds, bounds, protect, ok, run, advance, Prim.eval,
+    simp [load, checkedRead, checkedBounds, bounds, protect, ok, run, advance, Prim.eval,
       Slice.load live ok, Obs.prepend, events]
 
 private theorem skip {z : OptionalValue Nat} (nz : data i ≠ 0)

@@ -139,6 +139,31 @@ pub fn elaborate_decl_sig(
     let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
     validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
     let attrs = eval_item_attr_bits(exec, pt, &file, decl, item_idx);
+    if attrs.contains(DeclAttrBits::VALUE_RECEIVER) {
+        let trait_method = pt
+            .fcu
+            .decls
+            .meta(decl)
+            .and_then(|m| m.parent.get())
+            .and_then(|parent| pt.fcu.decls.meta(parent))
+            .is_some_and(|m| {
+                m.kind == DeclKind::Trait && !m.flags.contains(DeclFlags::IS_COMPTIME)
+            });
+        if !trait_method
+            || !matches!(
+                item.kind,
+                OwnedItemKind::Fn(..) | OwnedItemKind::FnDeclaration(_)
+            )
+        {
+            return Err(sig_error(
+                pt.fcu,
+                AnalUnit::decl_sig(decl),
+                file.file_id,
+                item.span,
+                "`^attrs.purity.value_receiver` is only valid on a runtime trait method",
+            ));
+        }
+    }
 
     let mut scope = TypeEvalScope::new();
     let mut parent_tparams: SmallVec<[ParamDecl; 4]> = SmallVec::new();
@@ -987,7 +1012,7 @@ fn elaborate_fn_sig_data(
             result_ty,
         )?;
     }
-    if is_effect_decl && eff_mods.is_async && is_type_linear(pt.fcu, result_ty, 0) {
+    if is_effect_decl && eff_mods.is_async && pt.fcu.requires_exact_use(result_ty, &[]) {
         let rt_str = crate::type_display::format_term(pt.fcu, result_ty);
         return Err(sig_error(
             pt.fcu,
@@ -1188,18 +1213,20 @@ fn elaborate_fn_sig_data(
             &mut guarantee_words,
         );
     }
-    // If this method belongs to a `trait` `impl`:
-    // - inherit `system()` outcome if the impl has no explicit `outcomes` of its own;
-    // - inherit return reachability guarantees (`&param...` / `&param.*`) from the trait method
-    //   if the impl method did not explicitly declare its own reachability.
+    // Use the same resolved trait member for handwritten implementations and
+    // deriver templates. Receiver input semantics cannot be added by an impl.
     if let Some(meta) = pt.fcu.decls.meta(decl)
-        && let Some(parent_impl) = meta.parent.get()
-        && let Some(&p_idx) = file.decl_to_item.get(&parent_impl)
-        && let OwnedItemKind::Impl(imp) = &file.items[p_idx as usize].kind
-        && let Some(tr_expr) = imp.trait_ref
+        && let Some(parent) = meta.parent.get()
+        && let Some(&p_idx) = file.decl_to_item.get(&parent)
+        && let Some(tr_expr) = match &file.items[p_idx as usize].kind {
+            OwnedItemKind::Impl(imp) => imp.trait_ref,
+            OwnedItemKind::Deriver { trait_ref, .. } => Some(*trait_ref),
+            _ => None,
+        }
         && let Some(tr_decl) = resolve_expr_to_decl(pt, file, tr_expr)
     {
-        if outcome_words.is_empty()
+        if let OwnedItemKind::Impl(imp) = &file.items[p_idx as usize].kind
+            && outcome_words.is_empty()
             && impl_method_inherits_trait_system_outcome(exec, pt, file, imp, tr_decl, meta.name)
         {
             has_explicit_system = true;
@@ -1211,7 +1238,7 @@ fn elaborate_fn_sig_data(
             )
         };
         let has_own_reach = SignatureGuarantee::decode(&guarantee_words).any(is_reach);
-        if !has_own_reach && let Ok(tr_hdr) = pt.ensure_trait_header(tr_decl, exec).copied() {
+        if let Ok(tr_hdr) = pt.ensure_trait_header(tr_decl, exec).copied() {
             for m_decl in fcu_tyres::decode_decl_slice(&pt.fcu.pool, tr_hdr.members) {
                 if pt
                     .fcu
@@ -1219,11 +1246,13 @@ fn elaborate_fn_sig_data(
                     .meta(m_decl)
                     .is_some_and(|m| m.name == meta.name)
                     && let Ok(tr_sig) = pt.ensure_decl_sig(m_decl, exec).copied()
-                    && !tr_sig.result_guarantees.is_empty()
                 {
-                    let words = pt.fcu.pool.extra_slice(tr_sig.result_guarantees);
-                    for g in SignatureGuarantee::decode(words) {
-                        if is_reach(g) {
+                    if !fn_sig.modifiers.is_comptime {
+                        attrs |= tr_sig.attrs & DeclAttrBits::VALUE_RECEIVER;
+                    }
+                    if !has_own_reach && !tr_sig.result_guarantees.is_empty() {
+                        let words = pt.fcu.pool.extra_slice(tr_sig.result_guarantees);
+                        for g in SignatureGuarantee::decode(words).filter(|g| is_reach(*g)) {
                             g.encode(&mut guarantee_words);
                         }
                     }
@@ -1231,6 +1260,25 @@ fn elaborate_fn_sig_data(
                 }
             }
         }
+    }
+    if attrs.contains(DeclAttrBits::VALUE_RECEIVER) {
+        if !fn_sig.modifiers.is_pure
+            || fn_sig.modifiers.is_comptime
+            || !fn_sig
+                .params
+                .first()
+                .is_some_and(|p| matches!(p.ty.kind, OwnedTyParamKind::Itself { is_ref: true }))
+        {
+            return Err(sig_error(
+                pt.fcu,
+                sig_unit,
+                item_file,
+                item.span,
+                "`^attrs.purity.value_receiver` requires a runtime `pure fn` with a leading `*self` receiver",
+            ));
+        }
+        // Keep the physical read visible across package and call boundaries.
+        SignatureGuarantee::Read(0, &[]).encode(&mut guarantee_words);
     }
     if has_explicit_system {
         SignatureGuarantee::System.encode(&mut guarantee_words);
@@ -5092,36 +5140,18 @@ pub(crate) fn normalize_error_result_rec(
         }
         TermData::Computation { effects, result } => {
             let norm_res = normalize_error_result_rec(exec, pt, result, depth + 1);
-            let mut changed = norm_res != result;
-            let mut norm_effects: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
-            for eff in effects {
-                let mut nargs: SmallVec<[TermId; 4]> = SmallVec::new();
-                for a in eff.args {
-                    let na = normalize_error_result_rec(exec, pt, a, depth + 1);
-                    if na != a {
-                        changed = true;
-                    }
-                    nargs.push(na);
+            let mut mapped = effects.clone();
+            for op in &mut mapped {
+                for arg in &mut op.args {
+                    *arg = normalize_error_result_rec(exec, pt, *arg, depth + 1);
                 }
-                norm_effects.push((eff.decl, nargs));
             }
-            if changed {
-                let eff_refs: SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> = norm_effects
-                    .iter()
-                    .map(|(decl, args)| semantic_pool::EffectOpRef {
-                        decl: *decl,
-                        args: args.as_slice(),
-                    })
-                    .collect();
-                pt.fcu.pool.intern_term(
-                    pt.tid,
-                    &TermKey::Computation {
-                        effects: &eff_refs,
-                        result: norm_res,
-                    },
-                )
-            } else {
+            if mapped == effects && norm_res == result {
                 ty
+            } else {
+                pt.fcu
+                    .pool
+                    .instantiate_effect_row(pt.tid, &effects, &mapped, norm_res)
             }
         }
         TermData::Tuple(elems) => {
@@ -6622,26 +6652,36 @@ pub fn elaborate_impl_header(
                     format!("expected a trait in `impl`, found non-trait `{target_name}`"),
                 ));
             }
-            // An unsafe trait places an obligation on the implementation.
-            // Its individual methods retain their own call-site safety.
-            if let Some(tr) = pt.fcu.decls.meta(tid_decl)
-                && let Some(imp) = pt.fcu.decls.meta(decl)
-                && tr.flags.contains(DeclFlags::IS_UNSAFE)
-                    != imp.flags.contains(DeclFlags::IS_UNSAFE)
-            {
-                let name = pt.fcu.pool.sym_str(tr.name);
-                let msg = if tr.flags.contains(DeclFlags::IS_UNSAFE) {
-                    format!("unsafe trait `{name}` requires an explicit `unsafe impl`")
-                } else {
-                    format!("`unsafe impl` requires an unsafe trait, but `{name}` is safe")
-                };
-                return Err(sig_error(
-                    pt.fcu,
-                    AnalUnit::impl_header(decl),
-                    imp.file,
-                    item.span,
-                    msg,
-                ));
+            // Safety belongs to the resolved interface, including imported and
+            // locally mounted impls. It does not make individual methods unsafe.
+            if let (Some(tr), Some(imp)) = (pt.fcu.decls.meta(tid_decl), pt.fcu.decls.meta(decl)) {
+                let requires_unsafe = tr.flags.contains(DeclFlags::IS_UNSAFE);
+                let marked_unsafe = imp.flags.contains(DeclFlags::IS_UNSAFE);
+                let derived = matches!(item.kind, OwnedItemKind::Derive { .. });
+                if requires_unsafe && !marked_unsafe {
+                    let keyword = if derived {
+                        "unsafe derive"
+                    } else {
+                        "unsafe impl"
+                    };
+                    let name = pt.fcu.pool.sym_str(tr.name);
+                    return Err(sig_error(
+                        pt.fcu,
+                        AnalUnit::impl_header(decl),
+                        imp.file,
+                        item.span,
+                        format!("implementation of unsafe trait `{name}` requires `{keyword}`"),
+                    ));
+                }
+                if marked_unsafe && !requires_unsafe && !derived {
+                    return Err(sig_error(
+                        pt.fcu,
+                        AnalUnit::impl_header(decl),
+                        imp.file,
+                        item.span,
+                        "only an unsafe trait can have an `unsafe impl`",
+                    ));
+                }
             }
             // `pure comptime trait` has only a comptime phase; ordinary `impl` / `derive`
             // cannot implement it (`docs/comptime/the-comptime-phases-of-traits.md`).
@@ -6772,7 +6812,7 @@ pub fn elaborate_impl_header(
             }
             let is_subj_linear = linear_tr == Some(trait_decl)
                 || has_overlapping_impl(pt, linear_tr)
-                || is_nominal_structurally_linear(pt.fcu, subj_decl, 0);
+                || pt.fcu.nominal_requires_exact_use(subj_decl);
             if is_subj_linear {
                 let forbidden_with_linear = if copy_tr == Some(trait_decl)
                     || (linear_tr == Some(trait_decl) && has_overlapping_impl(pt, copy_tr))
@@ -7304,6 +7344,86 @@ pub fn elaborate_impl_header(
         ImplPhase::Runtime
     };
 
+    // Only the selected phase contributes obligations. Check generated
+    // methods after resolving the strategy, before publishing any evidence.
+    if trait_decl != DeclId(u32::MAX) {
+        let th = *pt.ensure_trait_header(trait_decl, exec)?;
+        let members = fcu_tyres::decode_decl_slice(&pt.fcu.pool, th.members);
+        let phases = fcu_tyres::decode_phase_slice(&pt.fcu.pool, th.member_phases);
+        for (member, required_phase) in members.into_iter().zip(phases) {
+            if required_phase != ImplPhase::Both && required_phase != phase {
+                continue;
+            }
+            let Some(required) = pt.fcu.decls.meta(member) else {
+                continue;
+            };
+            for &method in &methods {
+                let Some(actual) = pt.fcu.decls.meta(method) else {
+                    continue;
+                };
+                if actual.name != required.name {
+                    continue;
+                }
+                let trait_name = pt
+                    .fcu
+                    .decls
+                    .meta(trait_decl)
+                    .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                    .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
+                let name = pt.fcu.pool.sym_str(actual.name).to_string();
+                let actual_is_pure = actual.flags.contains(DeclFlags::IS_PURE)
+                    || file.decl_to_item.get(&method).is_some_and(|&method_idx| {
+                        eval_item_attr_bits(exec, pt, &file, method, method_idx)
+                            .intersects(DeclAttrBits::PURITY_P4 | DeclAttrBits::PURITY_P5)
+                    });
+                let (code, msg) = if required.flags.contains(DeclFlags::IS_PURE) && !actual_is_pure
+                {
+                    (
+                        Some(2202),
+                        format!(
+                            "method `{name}` in `impl {trait_name}` must be declared `pure` to satisfy trait `{trait_name}` (must be implemented as `pure fn`)"
+                        ),
+                    )
+                } else if actual.flags.contains(DeclFlags::IS_UNSAFE)
+                    && !required.flags.contains(DeclFlags::IS_UNSAFE)
+                {
+                    (
+                        Some(2262),
+                        format!(
+                            "method `{name}` in `impl {trait_name}` is declared `unsafe`, but trait `{trait_name}` declares it as safe; must preserve the trait's `unsafe fn` boundary"
+                        ),
+                    )
+                } else if required.flags.contains(DeclFlags::IS_UNSAFE)
+                    && !actual.flags.contains(DeclFlags::IS_UNSAFE)
+                {
+                    (
+                        Some(2262),
+                        format!(
+                            "trait method `{name}` must preserve the trait's `unsafe fn` boundary"
+                        ),
+                    )
+                } else {
+                    continue;
+                };
+                let span = file
+                    .decl_to_item
+                    .get(&method)
+                    .and_then(|&idx| file.items.get(idx as usize))
+                    .map_or(item.span, |it| it.span);
+                let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+                let diag = pt.fcu.diags.emit(
+                    AnalUnit::impl_header(decl),
+                    impl_file,
+                    span,
+                    Severity::Error,
+                    code,
+                    msg,
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+    }
+
     let hdr = ImplHeaderData {
         trait_decl,
         subject,
@@ -7489,6 +7609,7 @@ const KNOWN_RESERVED_ATTR_KEYS: &[&str] = &[
     "__flurry_pipeline",
     "__flurry_pipeline_projection",
     "__flurry_purity",
+    "__flurry_value_receiver",
     "__flurry_quote_fn_template_allow_non_exhaustive_instance",
     "__flurry_quote_fn_template_for_match_arms",
     "__flurry_stable",
@@ -7593,6 +7714,15 @@ pub(crate) fn validate_item_attrs(
             _ => {}
         }
         if let Some(ref k) = attr.config_key {
+            if k == "__flurry_value_receiver" {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    attr.span,
+                    "use `^attrs.purity.value_receiver` on a trait method instead of a configuration key",
+                ));
+            }
             if k.starts_with("__flurry_") && !KNOWN_RESERVED_ATTR_KEYS.contains(&k.as_str()) {
                 return Err(sig_error(
                     pt.fcu,
@@ -7623,6 +7753,15 @@ pub(crate) fn validate_item_attrs(
                             file.file_id,
                             attr.span,
                             format!("unknown reserved attribute key `{k}`"),
+                        ));
+                    }
+                    if k == "__flurry_value_receiver" {
+                        return Err(sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            attr.span,
+                            "bare `__flurry_value_receiver` key is forbidden; use `^attrs.purity.value_receiver`",
                         ));
                     }
                     if !is_builtin_pkg && k == "__flurry_volatile" {
@@ -8018,6 +8157,11 @@ pub fn eval_item_attr_bits(
         let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();
         for (ksym, vterm) in pairs {
             match pt.fcu.pool.sym_str(ksym) {
+                "__flurry_value_receiver" => {
+                    if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
+                        bits |= DeclAttrBits::VALUE_RECEIVER;
+                    }
+                }
                 "__flurry_inline_always" => {
                     if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
                         bits |= DeclAttrBits::INLINE_ALWAYS;
@@ -9127,154 +9271,17 @@ fn subjects_can_overlap(
     }
 }
 
-/// Check whether a nominal declaration structurally contains an unconditionally `Linear`
-/// field / variant payload.
-pub fn is_nominal_structurally_linear(fcu: &Fcu, decl: DeclId, depth: u32) -> bool {
-    if depth > 24 {
-        return false;
-    }
-    let Some(nh) = fcu.decls.nominals.get(decl.0) else {
-        return false;
-    };
-    match nh.kind {
-        DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
-            let fw = fcu.pool.extra_slice(nh.fields);
-            let mut i = 0;
-            while i + 1 < fw.len() {
-                if is_type_linear(fcu, TermId(fw[i + 1]), depth + 1) {
-                    return true;
-                }
-                i += 2;
-            }
-        }
-        DeclKind::Enum | DeclKind::SyntheticEnum => {
-            let words = fcu.pool.extra_slice(nh.variants);
-            if !words.is_empty() {
-                let count = words[0] as usize;
-                let mut cursor = 1usize;
-                for _ in 0..count {
-                    if cursor + 3 > words.len() {
-                        break;
-                    }
-                    let field_count = words[cursor + 2] as usize;
-                    cursor += 3;
-                    for _ in 0..field_count {
-                        if cursor + 2 > words.len() {
-                            break;
-                        }
-                        let fty = TermId(words[cursor + 1]);
-                        cursor += 2;
-                        if is_type_linear(fcu, fty, depth + 1) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    false
-}
-
 /// Check whether a type term is `Linear` (directly via `impl Linear` or structurally
 /// containing a linear component).
-pub fn is_type_linear(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
-    if depth > 24 {
-        return false;
+pub fn is_type_linear(fcu: &Fcu, ty: TermId, _depth: u32) -> bool {
+    if matches!(
+        fcu.pool.view(ty),
+        TermData::Primitive(Primitive::Continuation)
+    ) {
+        return true;
     }
-    match fcu.pool.view(ty) {
-        TermData::Primitive(Primitive::Continuation) => true,
-        TermData::Primitive(_) | TermData::Pointer(_) => false,
-        TermData::Optional(inner) => is_type_linear(fcu, inner, depth + 1),
-        TermData::Tuple(elems) => elems.iter().any(|&e| is_type_linear(fcu, e, depth + 1)),
-        TermData::Record(fields) => fields
-            .iter()
-            .any(|&(_, fty)| is_type_linear(fcu, fty, depth + 1)),
-        TermData::ErrorResult { errors, result } => {
-            is_type_linear(fcu, result, depth + 1)
-                || errors.iter().any(|&e| is_type_linear(fcu, e, depth + 1))
-        }
-        TermData::Nominal { decl, args } => {
-            if let Some(linear_tr) = fcu.protocols.linear_trait
-                && fcu.type_satisfies_trait_impl(linear_tr, ty)
-            {
-                return true;
-            }
-            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
-                let resolve_field_ty = |fty: TermId| -> TermId {
-                    match fcu.pool.view(fty) {
-                        TermData::Bound { index, .. } => {
-                            args.get(index as usize).copied().unwrap_or(fty)
-                        }
-                        _ => fty,
-                    }
-                };
-                match nh.kind {
-                    DeclKind::Union => return false,
-                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
-                        let fw = fcu.pool.extra_slice(nh.fields);
-                        let mut i = 0;
-                        while i + 1 < fw.len() {
-                            if is_type_linear(fcu, resolve_field_ty(TermId(fw[i + 1])), depth + 1) {
-                                return true;
-                            }
-                            i += 2;
-                        }
-                    }
-                    DeclKind::Enum | DeclKind::SyntheticEnum => {
-                        let words = fcu.pool.extra_slice(nh.variants);
-                        if !words.is_empty() {
-                            let count = words[0] as usize;
-                            let mut cursor = 1usize;
-                            for _ in 0..count {
-                                if cursor + 3 > words.len() {
-                                    break;
-                                }
-                                let field_count = words[cursor + 2] as usize;
-                                cursor += 3;
-                                for _ in 0..field_count {
-                                    if cursor + 2 > words.len() {
-                                        break;
-                                    }
-                                    let fty = resolve_field_ty(TermId(words[cursor + 1]));
-                                    cursor += 2;
-                                    if is_type_linear(fcu, fty, depth + 1) {
-                                        return true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            false
-        }
-        TermData::NormalForm { args, .. } => {
-            if args.len() == 1 {
-                match fcu.pool.view(args[0]) {
-                    TermData::ValTuple(elems) => {
-                        return elems.iter().any(|&e| is_type_linear(fcu, e, depth + 1));
-                    }
-                    TermData::ValListConcat { parts, .. } => {
-                        return parts.iter().any(|&e| is_type_linear(fcu, e, depth + 1));
-                    }
-                    TermData::ValNominal {
-                        variant: None,
-                        fields,
-                        ..
-                    } => {
-                        return fields.iter().any(|&e| is_type_linear(fcu, e, depth + 1));
-                    }
-                    _ => {}
-                }
-            }
-            args.iter().any(|&e| is_type_linear(fcu, e, depth + 1))
-        }
-        _ => false,
-    }
+    fcu.requires_exact_use(ty, &[])
 }
-
 /// Extract an [`semantic_pool::AbiKind`] from a type-level attribute expression such as
 /// `attrs.abi(.c)`, `abi(.system)`, or `attrs.abi.c`.
 pub(crate) fn extract_type_abi_attr(
@@ -9423,7 +9430,8 @@ fn is_ffi_nullable_pointer_inner(
     pt: &mut PerThread<'_>,
     inner: TermId,
 ) -> bool {
-    if matches!(pt.fcu.pool.view(inner), TermData::Pointer(_))
+    if (matches!(pt.fcu.pool.view(inner), TermData::Pointer(_))
+        && pt.fcu.pool.borrowed_dyn_target(inner).is_none())
         || is_foreign_abi_fn_type(&pt.fcu.pool, inner)
     {
         return true;
@@ -9456,10 +9464,12 @@ fn is_ffi_nullable_pointer_inner(
                 } else {
                     semantic_pool::subst_term(&pt.fcu.pool, pt.tid, raw_fty, 0, &args)
                 };
-                return matches!(
-                    pt.fcu.pool.view(fty),
-                    TermData::Pointer(_) | TermData::Primitive(Primitive::Usize)
-                ) || is_foreign_abi_fn_type(&pt.fcu.pool, fty);
+                return pt.fcu.pool.borrowed_dyn_target(fty).is_none()
+                    && matches!(
+                        pt.fcu.pool.view(fty),
+                        TermData::Pointer(_) | TermData::Primitive(Primitive::Usize)
+                    )
+                    || is_foreign_abi_fn_type(&pt.fcu.pool, fty);
             }
         }
     }
@@ -9689,6 +9699,9 @@ fn check_foreign_abi_type(
             ),
             _ => reject(pt.fcu, "primitive type is not C ABI compatible"),
         },
+        TermData::Pointer(_) if pt.fcu.pool.borrowed_dyn_target(ty).is_some() => {
+            reject(pt.fcu, "a borrowed dynamic interface has no C pointer ABI")
+        }
         TermData::Pointer(_) => Ok(()),
         TermData::AbiFunction { .. } => Ok(()),
         TermData::PureFunction(_) | TermData::UnsafeFunction(_) => {

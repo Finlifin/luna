@@ -1360,6 +1360,7 @@ struct MemoryVerifier<'a, 'fcu> {
     output: MemoryEffectOutput,
     reach_facts: ReachFacts,
     assumed_separated: FxHashSet<SeparatedPair>,
+    value_receiver: bool,
     param_read: Vec<bool>,
     param_written: Vec<bool>,
     param_indirect: Vec<PointerParamAttrs>,
@@ -2878,6 +2879,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // Keep the physical read in the footprint. An indirect load is separately
+    // capped at P3 before its projection is merged into the summary.
+    fn is_receiver_read(&self, entry: &FootprintEntry) -> bool {
+        self.value_receiver
+            && entry.kind == FootprintKind::Read
+            && entry.root_kind == FootprintRootKind::Param
+            && entry.slot == 0
+            && matches!(
+                entry.field_or_target,
+                Projection::Whole | Projection::Field(_) | Projection::Path(_)
+            )
+    }
+
     fn record_footprint(&mut self, entry: FootprintEntry) {
         if !self.output.footprint.contains(&entry) {
             self.output.footprint.push(entry.clone());
@@ -2911,7 +2925,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     MemoryEffect::ReadOnly
                 };
                 self.output.memory_effect = join_memory_effect(self.output.memory_effect, eff);
-                self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                if !self.is_receiver_read(&entry) {
+                    self.output.purity_tier =
+                        join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                }
             }
             (FootprintKind::Write | FootprintKind::Kill, FootprintRootKind::Param) => {
                 if let Some(flag) = self.param_written.get_mut(entry.slot as usize) {
@@ -5422,24 +5439,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 binding,
                 inputs,
             } => {
-                let mut all_inp_deps = DepSet::new();
-                for inp in inputs.iter() {
-                    let deps = self.eval_expr(state, inp);
-                    for d in deps {
-                        insert_dep(&mut all_inp_deps, d);
-                    }
-                }
-                let mark_inputs_captured = |param_captured: &mut [bool]| {
-                    for dep in &all_inp_deps {
-                        if let Some(node) = state.nodes.get(dep.node.0 as usize)
-                            && let ResourceOrigin::Param(idx) = node.origin
-                            && let Some(cap) = param_captured.get_mut(idx as usize)
-                        {
-                            *cap = true;
-                        }
-                    }
-                };
-
                 let is_type_layout_query = family == DeclId(0) && (101..=108).contains(&variant);
                 let canon_name = if binding.is_some() || family == DeclId(0x4249_4C54) {
                     self.pt
@@ -5451,6 +5450,44 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     ""
                 };
                 let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
+
+                let mut all_inp_deps = DepSet::new();
+                let repr_byte = binding.is_some() && op_short == "representation_byte";
+                for (i, inp) in inputs.iter().enumerate() {
+                    let deps = self.eval_expr(state, inp);
+                    if repr_byte && i == 0 {
+                        // The offset is checked against the physical size of the pointee.
+                        self.output.clears_no_trap = true;
+                        if deps.is_empty() {
+                            self.output.memory_effect = join_memory_effect(
+                                self.output.memory_effect,
+                                MemoryEffect::ReadOnly,
+                            );
+                            self.output.purity_tier =
+                                join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                        }
+                        for dep in &deps {
+                            self.check_dep_valid(state, dep, expr);
+                            self.record_access_for_dep(state, dep, FootprintKind::Read, expr);
+                        }
+                    }
+                    for d in deps {
+                        insert_dep(&mut all_inp_deps, d);
+                    }
+                }
+                if repr_byte {
+                    return DepSet::new();
+                }
+                let mark_inputs_captured = |param_captured: &mut [bool]| {
+                    for dep in &all_inp_deps {
+                        if let Some(node) = state.nodes.get(dep.node.0 as usize)
+                            && let ResourceOrigin::Param(idx) = node.origin
+                            && let Some(cap) = param_captured.get_mut(idx as usize)
+                        {
+                            *cap = true;
+                        }
+                    }
+                };
 
                 let is_syscall = op_short.starts_with("syscall") && op_short.len() == 8;
                 let is_system_by_name = is_syscall
@@ -5823,6 +5860,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.output.memory_effect = MemoryEffect::Unknown;
                 }
                 if is_mem_write {
+                    // Raw stores have no checked place projection. An unsafe block
+                    // does not let the caller treat them as writes to private state.
+                    self.output.purity_tier =
+                        join_purity_tier(self.output.purity_tier, PurityTier::P1);
                     classified = true;
                     mark_inputs_captured(&mut self.param_captured);
                     self.output.memory_effect = MemoryEffect::Unknown;
@@ -5831,6 +5872,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.output.memory_effect =
                         join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
                 } else if is_mem_read {
+                    // Text and symbol bytes are part of their value inputs. Raw
+                    // addresses and unchecked ranges do not carry such evidence.
+                    if !matches!(op_short, "str_byte" | "symbol_byte") {
+                        self.output.purity_tier =
+                            join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                    }
                     classified = true;
                     self.output.memory_effect =
                         join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
@@ -7149,7 +7196,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 cap_deps
             }
 
-            ExprView::UnaryConv { operand: e, .. } => self.eval_expr(state, e),
+            ExprView::UnaryConv { operand: e, .. } => {
+                let mut deps = self.eval_expr(state, e);
+                if self.value_receiver && self.body.ty(e).core != self.body.ty(expr).core {
+                    // A reinterpreted address no longer proves a typed subobject.
+                    for dep in &mut deps {
+                        dep.indirect_deref = true;
+                    }
+                }
+                deps
+            }
 
             ExprView::DynCast {
                 value: e,
@@ -7161,6 +7217,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 for ea in env_arguments.iter() {
                     let edeps = self.eval_expr(state, ea);
                     union_deps(&mut deps, &edeps);
+                }
+                if self.value_receiver && self.body.ty(e).core != self.body.ty(expr).core {
+                    // A reinterpreted address no longer proves a typed subobject.
+                    for dep in &mut deps {
+                        dep.indirect_deref = true;
+                    }
                 }
                 // Issue 0061: by-value `x.dyn(Trait)` (`by_pointer == false`) packs a stack-allocated
                 // `dyn_box` slot whose lifetime is bounded by the enclosing lexical block/loop
@@ -8103,6 +8165,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // Apply all validity checks and access recordings FIRST, and defer generation/layout
         // invalidations (`Kill` / enum `Write`) until after the loop so a single call with both
         // `Kill(Param(0))` and `Read(Param(0))`/`Write(Param(0))` does not self-invalidate!
+        let receiver_callee = self
+            .provider
+            .resolve_decl_sig(self.pt, callee_decl)
+            .is_some_and(|s| s.attrs.contains(fcu::DeclAttrBits::VALUE_RECEIVER));
         let mut relocated_any_param_only = false;
         let mut written_param_slots: SmallVec<[u32; 4]> = SmallVec::new();
         let mut nodes_to_bump_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
@@ -8429,8 +8495,32 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     {
                         written_param_slots.push(fp.slot);
                     }
+                    if fp.kind == FootprintKind::Read
+                        && fp.slot == 0
+                        && receiver_callee
+                        && arg_deps.first().is_none_or(|deps| deps.is_empty())
+                    {
+                        // Unknown pointer provenance cannot discharge the value input.
+                        self.output.memory_effect =
+                            join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
+                        self.output.purity_tier =
+                            join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                    }
                     if let Some(actuals) = arg_deps.get(fp.slot as usize) {
                         for adep in actuals {
+                            if self.value_receiver
+                                && fp.kind == FootprintKind::Read
+                                && !(receiver_callee && fp.slot == 0)
+                                && state
+                                    .nodes
+                                    .get(adep.node.0 as usize)
+                                    .is_some_and(|n| n.origin == ResourceOrigin::Param(0))
+                            {
+                                // A pointer callee may follow a stored pointer even
+                                // when its footprint only names the argument root.
+                                self.output.purity_tier =
+                                    join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                            }
                             self.check_dep_valid(state, adep, call_expr);
                             let eff_field = adep.field.project(&fp.field_or_target);
                             if fp.kind == FootprintKind::Write {
@@ -9189,7 +9279,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             propagated.loaded_ptr |= is_parametric
                                 || edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 || !arg_is_ptr;
-                            if contract.memory_effect != MemoryEffect::None
+                            // Reachability alone cannot prove that a returned pointer
+                            // still lies within the input object's bounds.
+                            if self.value_receiver
+                                || contract.memory_effect != MemoryEffect::None
                                 || edge.field_index.is_deref_value()
                                 || is_parametric
                             {
@@ -9265,7 +9358,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if edge.strength == DepStrength::LayoutStable {
                                 propagated.strength = DepStrength::LayoutStable;
                             }
-                            if contract.memory_effect != MemoryEffect::None
+                            // Reachability alone cannot prove that a returned pointer
+                            // still lies within the input object's bounds.
+                            if self.value_receiver
+                                || contract.memory_effect != MemoryEffect::None
                                 || edge.field_index.is_deref_value()
                             {
                                 propagated.loaded_ptr = true;
@@ -10638,7 +10734,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     /// promises, explicit `outcomes` upper bounds, and `&r T` return reachability declarations.
     fn enforce_contract_boundaries(&mut self, state: &TwoGraphState, declared_pure: bool) {
         // 1. `pure fn` contract enforcement (P4 runtime purity): strictly forbids `system()`,
-        //    ANY external pointer read/write/kill (even on `Param` pointers and even inside `unsafe`),
+        //    external reads outside value inputs and all external writes/kills, even in `unsafe`,
         //    mutable/volatile global statics, impure calls, impure `Drop`, and dropping unconstrained generic `T`.
         if declared_pure {
             let system_fp = self
@@ -10648,6 +10744,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .cloned()
                 .find(|e| e.kind == FootprintKind::System);
             let external_fp = self.output.footprint.iter().cloned().find(|e| {
+                if self.is_receiver_read(e) {
+                    return false;
+                }
                 if e.kind == FootprintKind::Read
                     && e.root_kind == FootprintRootKind::RootRegion
                     && e.slot == MemoryRootKind::Constant as u32
@@ -11386,7 +11485,11 @@ pub fn verify_memory_effects(
         }
     }
 
+    let signature = provider.resolve_decl_sig(pt, body.header.decl);
+    let value_receiver =
+        signature.is_some_and(|sig| sig.attrs.contains(fcu::DeclAttrBits::VALUE_RECEIVER));
     let mut verifier = MemoryVerifier {
+        value_receiver,
         pt,
         unit,
         file,
@@ -11475,9 +11578,7 @@ pub fn verify_memory_effects(
 
     // 2b. Propagate inherited trait/interface `system()` outcome guarantees from `DeclSig`
     //     (e.g. open trait `outcomes Self.as(OpenEff).op_effect()` overridden to `system()`).
-    let sig_guarantees = verifier
-        .provider
-        .resolve_decl_sig(verifier.pt, body.header.decl)
+    let sig_guarantees = signature
         .filter(|sig| !sig.result_guarantees.is_empty())
         .map(|sig| {
             verifier

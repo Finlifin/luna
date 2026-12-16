@@ -1243,6 +1243,17 @@ fn lower_layout<const HFA: bool>(
             Primitive::Continuation => PhysicalLlvmType::Ptr,
             _ => PhysicalLlvmType::Int(ptr_bits),
         },
+        TermData::Pointer(inner)
+            if matches!(
+                fcu.pool.view(resolve_in_env(fcu, inner, cur_env).term),
+                TermData::TraitObject { .. }
+            ) =>
+        {
+            PhysicalLlvmType::Struct {
+                fields: vec![PhysicalLlvmType::Ptr, PhysicalLlvmType::Ptr],
+                packed: false,
+            }
+        }
         TermData::Pointer(_) => PhysicalLlvmType::Ptr,
         TermData::Lift(inner) => lower_layout::<HFA>(fcu, inner, cur_env, depth + 1),
         TermData::Optional(inner) => {
@@ -1562,10 +1573,11 @@ fn lower_layout<const HFA: bool>(
         }
         TermData::ContextualClosure { context, signature } => {
             let resolved_sig = resolve_in_env(fcu, signature, cur_env);
-            let is_trait_obj = matches!(
-                fcu.pool.view(resolved_sig.term),
-                TermData::TraitObject { .. }
-            );
+            let is_trait_obj = fcu.pool.borrowed_dyn_target(resolved_sig.term).is_some()
+                || matches!(
+                    fcu.pool.view(resolved_sig.term),
+                    TermData::TraitObject { .. }
+                );
             let mut fields = if is_trait_obj {
                 vec![PhysicalLlvmType::Ptr, PhysicalLlvmType::Ptr]
             } else {
@@ -3739,7 +3751,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 merge_callee_mem(&mut callee_mem, ub.memory_effect);
             }
-
             let mut local_handled_ops: smallvec::SmallVec<[DeclId; 4]> = smallvec::SmallVec::new();
             for idx in 0..unit.ops.len() {
                 if let Some(IirInstView::EffectHandle { handlers, .. }) =
@@ -3853,6 +3864,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 | "abort_raw"
                                 | "cont_drop_abort"
                                 | "trap"
+                                | "representation_byte"
                                 | "simd_div"
                                 | "simd_rem"
                         ) {
@@ -6908,6 +6920,54 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         "sp_restored",
                     );
                     return Ok(self.sink.const_undef(inst_ty));
+                }
+                if binding.is_some() && op_short == "representation_byte" {
+                    let [ptr, offset] = inputs.as_slice() else {
+                        return Err(EmitError::MalformedUnit(
+                            "representation_byte requires two operands".into(),
+                        ));
+                    };
+                    let TermData::Pointer(pointee) =
+                        self.fcu.pool.view(ctx.unit.tys[ptr.index()].core)
+                    else {
+                        return Err(EmitError::MalformedUnit(
+                            "representation_byte requires a typed pointer".into(),
+                        ));
+                    };
+                    let base = self.emit_inst(ctx, *ptr)?;
+                    let offset = self.emit_inst(ctx, *offset)?;
+                    let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+                    let size = if self.is_void_term(pointee) {
+                        self.sink.const_int(i64_ty, 0, false)
+                    } else {
+                        let slot_ty = self.lower_type(pointee);
+                        self.sink.build_sizeof(slot_ty, "repr_size")
+                    };
+                    let index = self.sink.build_conv_signedness(
+                        UnaryConvOp::PrimitiveConvert,
+                        offset,
+                        true,
+                        i64_ty,
+                        true,
+                        "repr_index",
+                    );
+                    let oob = self
+                        .sink
+                        .build_icmp(LlvmCmpPred::Uge, index, size, "repr_oob");
+                    let trap = self.sink.append_block(ctx.func, "repr_trap");
+                    let ok = self.sink.append_block(ctx.func, "repr_ok");
+                    self.sink.build_cond_br(oob, trap, ok);
+                    self.sink.position_at_end(trap);
+                    self.sink.build_trap();
+                    self.sink.build_unreachable();
+                    self.sink.position_at_end(ok);
+                    ctx.current_bb = ok;
+                    let byte = self.sink.build_gep(inst_ty, base, &[index], "repr_ptr");
+                    return Ok(if self.is_volatile_ptr(ctx.unit, *ptr) {
+                        self.sink.build_load_volatile(inst_ty, byte, "repr_byte")
+                    } else {
+                        self.sink.build_load(inst_ty, byte, "repr_byte")
+                    });
                 }
                 if family == DeclId(0x4249_4C54)
                     && canon_name == "enum_variant_index"

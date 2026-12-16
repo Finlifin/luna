@@ -16,8 +16,8 @@ struct Position {
 
 derive Copy, Clone, Eq for Position;
 
-impl OptionCase for Position {
-    fn option_case_is_some(*self) -> bool = self.index.* != FREE_LIST_END;
+unsafe impl OptionCase for Position {
+    pure fn option_case_is_some(*self) -> bool = self.index.* != FREE_LIST_END;
     unsafe fn option_case_null() -> Self = Position { index: FREE_LIST_END }
 }
 

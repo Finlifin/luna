@@ -8,6 +8,7 @@ bitflags = "2.9.4"
 body_ir = { path = "../body_ir" }
 comptime_runtime = { path = "../comptime_runtime" }
 fcu = { path = "../fcu" }
+fcu_tyres = { path = "../fcu_tyres" }
 flurry_hash = { workspace = true }
 rustc-hash = "1.1.0"
 semantic_pool = { path = "../semantic_pool" }

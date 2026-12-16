@@ -32,7 +32,7 @@ Type.size_of(usize)
 | option / error / effect 的传播与消除 | 后缀运算符 |
 | 模式匹配 | 后缀 `match`（类似 Scala） |
 | 类型转换 | `some_val.as(usize)` |
-| trait object | `some_val.dyn(TraitExpr)` |
+| borrowed dynamic interface | `some_val.ref.dyn(TraitExpr)` |
 
 `as` 与 `dyn` 是关键字，调用形态像函数。
 

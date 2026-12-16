@@ -659,7 +659,27 @@ impl GenericOp for Strict {
         false,
     );
 
-    // Positive: safe `fn` implementing `unsafe fn` trait method, `pure fn` implementing `pure fn`,
+    // 4. Safe `fn` implementing `unsafe fn` trait method must preserve the `unsafe fn` boundary (DR-0004).
+    assert_rejected(
+        r#"
+pub trait UnsafeOp {
+    unsafe fn run(*self) -> i32;
+}
+
+pub struct MissingUnsafe {}
+
+impl UnsafeOp for MissingUnsafe {
+    fn run(*self) -> i32 {
+        1
+    }
+}
+"#,
+        Some(2262),
+        "must preserve the trait's `unsafe fn` boundary",
+        false,
+    );
+
+    // Positive: `unsafe fn` implementing `unsafe fn` trait method, `pure fn` implementing `pure fn`,
     // and matching impl/trait bounds all succeed.
     assert_accepted(
         r#"
@@ -680,7 +700,7 @@ pub trait GenericOp {
 pub struct Good {}
 
 impl UnsafeOp for Good {
-    fn run(*self) -> i32 {
+    unsafe fn run(*self) -> i32 {
         1
     }
 }

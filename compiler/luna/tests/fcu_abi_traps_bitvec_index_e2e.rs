@@ -169,6 +169,83 @@ fn emit_llvm_ir(tag: &str, source: &str, opt: OptimizationLevel) -> String {
 }
 
 #[test]
+fn value_receiver_observes_each_call_and_checks_representation_bounds() {
+    let src = r#"
+trait Observe {
+    ^attrs.purity.value_receiver
+    pure fn observe(*self) -> u32;
+}
+struct Cell { value: u32 }
+impl Observe for Cell {
+    pure fn observe(*self) -> u32 { self.value.* }
+}
+
+struct Key { low: u32, high: u32 }
+unsafe derive OptionCase for Key;
+
+pub fn main() -> i32 {
+    var obj = Cell { value: 1u32 };
+    let p = obj.ref;
+    let before = p.observe();
+    p.value.* = 17u32;
+    if before != 1u32 or p.observe() != 17u32 { return 1i32; }
+    let missing: ?Key = null;
+    let present: ?Key = Key { low: 0u32, high: 0x80000000u32 };
+    if missing != null { return 2i32; }
+    if present matches null { return 3i32; }
+    0i32
+}
+"#;
+    assert_runs_with_code_o0_and_o2("value_receiver", src, 0);
+
+    let out_of_bounds = r#"
+use builtin.mem.target;
+pub fn main() -> i32 {
+    let value = 1u32;
+    let i = Type.size_of(u32);
+    let b = unsafe { target.Memory.representation_byte'intrinsic(value.ref, i) };
+    b.as(i32)
+}
+"#;
+    assert_traps_o0_and_o2("representation_byte_bounds", out_of_bounds);
+}
+
+#[test]
+fn checked_assumes_guard_the_success_path_at_every_optimization_level() {
+    for opt in [
+        OptimizationLevel::O0,
+        OptimizationLevel::O1,
+        OptimizationLevel::O2,
+        OptimizationLevel::O3,
+    ] {
+        for (arg, succeeds) in [(7, true), (9, false)] {
+            let src = format!(
+                r#"
+fn guarded(x: i32) -> i32 {{
+    assumes x == 7i32;
+    assumes x == 7i32;
+    0i32
+}}
+pub fn main() -> i32 {{ guarded({arg}i32) }}
+"#
+            );
+            let out = build_and_run("checked_assumes", &src, opt);
+            assert_eq!(
+                out.status.success(),
+                succeeds,
+                "{opt:?}, x={arg}: {:?}",
+                out.status
+            );
+            #[cfg(unix)]
+            if !succeeds {
+                use std::os::unix::process::ExitStatusExt;
+                assert!(out.status.signal().is_some(), "{opt:?}: {:?}", out.status);
+            }
+        }
+    }
+}
+
+#[test]
 fn issue_0037_traps_preserved_at_o2_and_div_rem_guards_e2e() {
     // 1. Shift overflow traps at BOTH O0 and O2, and O2 LLVM IR preserves `@llvm.trap`.
     let shift_ovf = r#"

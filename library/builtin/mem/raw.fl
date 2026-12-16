@@ -41,6 +41,8 @@ pub mod target {
         zeroed,
         manually_drop_wrap,
         manually_drop_unwrap,
+        -- Read one initialized byte within the pointed-to object's storage.
+        representation_byte,
     }
 }
 

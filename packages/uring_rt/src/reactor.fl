@@ -85,8 +85,8 @@ struct WaiterSlotId {
 
 derive Clone, Copy, Eq, Debug for WaiterSlotId;
 
-impl OptionCase for WaiterSlotId {
-    fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+unsafe impl OptionCase for WaiterSlotId {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
 
     unsafe fn option_case_null() -> Self {
         WaiterSlotId { raw: u32.MAX }

@@ -5,3 +5,6 @@ pub const p2 = { __flurry_purity: .p2 }
 pub const p3 = { __flurry_purity: .p3 }
 pub const p4 = { __flurry_purity: .p4 }
 pub const p5 = { __flurry_purity: .p5 }
+
+{- Include the direct, read-only contents of *self among a trait method's value inputs. -}
+pub const value_receiver = { __flurry_value_receiver: true }

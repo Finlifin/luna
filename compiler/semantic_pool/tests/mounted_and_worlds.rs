@@ -239,6 +239,80 @@ impl TypeIdWorld for MockWorld<'_> {
 }
 
 #[test]
+fn error_row_type_ids_use_canonical_paths_across_sessions() {
+    // Each invocation has its own pool and declaration numbering. The three
+    // nominal types are zero-sized so only their paths and arguments distinguish them.
+    fn session(names: [&str; 2], result: TermId) -> ([u128; 2], [u128; 2]) {
+        let pool = SemanticPool::new();
+        let tid = ThreadId::MAIN;
+        let package = PackageId(1);
+        let decls = [DeclId(10), DeclId(11), DeclId(12)];
+        let [first, second, envelope] = decls;
+        let nominal =
+            |decl, args: &[TermId]| pool.intern_term(tid, &TermKey::Nominal { decl, args });
+        let errors = [nominal(first, &[]), nominal(second, &[])];
+        let row = pool.intern_term(
+            tid,
+            &TermKey::ErrorResult {
+                errors: &errors,
+                result,
+            },
+        );
+        let wrapped = nominal(envelope, &[row]);
+        let mut world = MockWorld {
+            pool: &pool,
+            target: Some(TargetData::x86_64()),
+            nf_roles: Default::default(),
+            nominal_kinds: decls
+                .map(|decl| (decl, NominalKind::Struct))
+                .into_iter()
+                .collect(),
+            nominal_layouts: [errors[0], errors[1], wrapped]
+                .map(|ty| (ty, NominalLayoutIds::Struct(smallvec::smallvec![])))
+                .into_iter()
+                .collect(),
+            struct_infos: Default::default(),
+            field_indices: Default::default(),
+            packages: FxHashMap::from_iter([(
+                package,
+                PackageMetadata {
+                    name: "example".into(),
+                    version: "1.0.0".into(),
+                },
+            )]),
+            paths: decls
+                .into_iter()
+                .zip([names[0], names[1], "Envelope"])
+                .map(|(decl, name)| (decl, (package, vec![pool.intern_sym(tid, name)])))
+                .collect(),
+            global_digests: Default::default(),
+            drop_nominals: Default::default(),
+            option_case_types: Default::default(),
+        };
+        let mut fuel = 10_000;
+        let mut id = |ty| {
+            compute_type_id(&mut world, TypeRef::from_closed(ty), &mut fuel)
+                .unwrap()
+                .get()
+        };
+        (errors.map(&mut id), [row, wrapped].map(id))
+    }
+
+    let ([read, write], ids) = session(["ReadErr", "WriteErr"], TermId::U8);
+    assert_ne!(read, write);
+    let (leaves, renumbered) = session(["WriteErr", "ReadErr"], TermId::U8);
+    assert_eq!(leaves, [write, read]);
+    assert_eq!(ids, renumbered);
+
+    let (_, changed_label) = session(["ReadErr", "FlushErr"], TermId::U8);
+    let (_, changed_result) = session(["ReadErr", "WriteErr"], TermId::I8);
+    for i in 0..ids.len() {
+        assert_ne!(ids[i], changed_label[i]);
+        assert_ne!(ids[i], changed_result[i]);
+    }
+}
+
+#[test]
 fn layout_and_type_id_kernels_without_nir_package() {
     let pool = SemanticPool::new();
     let tid = ThreadId::MAIN;
@@ -633,7 +707,59 @@ fn layout_and_type_id_kernels_without_nir_package() {
     let id_vec = compute_type_id(&mut world, TypeRef::from_closed(vec_default), &mut fuel).unwrap();
     assert_ne!(id_vec, id_node);
 
-    // `type_id` STRICTLY REJECTS any non-empty `TypeRef.env` (local runtime dependency)!
+    // Equivalent runtime holes and closed origins must hash alike.
+    let runtime = |index| {
+        pool.intern_term(
+            tid,
+            &TermKey::Hole {
+                index,
+                sort: Sort::Runtime,
+            },
+        )
+    };
+    let of = |arg| {
+        pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: vec_decl,
+                args: &[TermId::U8, arg],
+            },
+        )
+    };
+    let projection = pool.intern_term(
+        tid,
+        &TermKey::RuntimeField {
+            base: default_alloc_term,
+            field_index: 3,
+        },
+    );
+    for ty in [of(runtime(0)), of(runtime(1)), of(projection)] {
+        world
+            .nominal_layouts
+            .insert(ty, world.nominal_layouts[&vec_default].clone());
+        world
+            .struct_infos
+            .insert(ty, world.struct_infos[&vec_default].clone());
+    }
+    let global = RuntimeAtom::global(default_alloc);
+    let global_env = pool.intern_env(tid, &[global]);
+    let field_env = pool.intern_env(tid, &[global, RuntimeAtom::field(0, 3)]);
+    let mut id = |ty, env| compute_type_id(&mut world, TypeRef::new(ty, env), &mut fuel);
+    assert_eq!(id(of(runtime(0)), global_env).unwrap(), id_vec);
+    let projected = id(of(runtime(1)), field_env).unwrap();
+    assert_eq!(projected, id(of(projection), RuntimeEnvId::EMPTY).unwrap());
+    assert_ne!(id_vec, projected);
+    assert!(matches!(
+        id(of(runtime(1)), global_env),
+        Err(TypeIdError::OpenGeneric(_))
+    ));
+    let mixed = pool.intern_env(tid, &[global, RuntimeAtom::local(1, 0)]);
+    assert_eq!(
+        id(of(runtime(1)), mixed),
+        Err(TypeIdError::NonGlobalRuntimeOrigin(mixed))
+    );
+
+    // A local identity cannot be exported even if the core is closed.
     let local_env = pool.intern_env(tid, &[RuntimeAtom::local(1, 0)]);
     let err = compute_type_id(&mut world, TypeRef::new(vec_default, local_env), &mut fuel);
     assert_eq!(err, Err(TypeIdError::NonGlobalRuntimeOrigin(local_env)));

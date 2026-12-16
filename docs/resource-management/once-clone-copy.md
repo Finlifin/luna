@@ -27,10 +27,11 @@ clone_call -> expr.clone()
 
 Once 的一次限制针对消耗，不限制消耗前满足契约的观察次数。通过指针观察不会凭空产生另一份 owner，而修改也仍需满足对象及方法契约。
 
-builtin 为所有类型提供默认 Once 实现：
+builtin 通过默认泛型约束为可隐式清理的类型提供 Once 实现。
 
 ~~~flurry
-pub trait Once {}
+pub trait Linear {}
+pub trait Once :- Linear {}
 impl Once for T where T {}
 
 fn forward(value: T) -> T where T :- Once { value }
@@ -88,27 +89,24 @@ Copy 提供合法的表示复制。当初始化、赋值、按值参数和返回
 | Copy | 保持可用 | 合法表示副本，保留依赖 | 不隐式执行用户克隆算法 |
 | Clone | 按实现契约保持合法 | 新值及其实际共享或独立责任 | 按实现计入读取、分配和管理状态变化 |
 
-### Linear（线性类型）与 Once / Clone / Copy / Drop 的关系
+### Linear 与 Once 的包含关系
 
-`Once` 描述默认**仿射（affine）**语义：值至多消耗一次，允许在离开作用域或经 `_` 丢弃时通过自动清理（`Drop`）结束责任。
-
-当某项资源要求**必须恰好显式消费一次**（例如必须提交或回滚的事务句柄、一次性协议令牌、必须显式处理关闭错误的文件句柄）时，通过显式实现 `builtin.Linear` 声明**线性类型**：
+所有值都可以恰好交付一次，所以都满足 `Linear`。声明 `where T :- Linear` 会撤销默认的 `Once` 假设。函数体需要在每条可返回的路径上恰好消费一次按值接收的 `T`。同一个函数既可以接收 `i32`，也可以接收必须显式结束的事务令牌。
 
 ~~~flurry
-pub trait Linear {}
+struct Token { id: u32 }
+impl Linear for Token {}
+
+fn transfer(value: T) -> T where T :- Linear { value }
 ~~~
 
-`Linear` 与仿射家族（`Copy :- Clone :- Once`）及 `Drop` 的正交边界：
+显式 `impl Linear for Token {}` 声明该资源必须显式消费，因而排除默认的 `Once` 实现，也排除 `Clone`、`Copy` 和 `Drop`。拥有此类字段、元素或载荷的结构体、枚举、元组、可选值、错误结果和按值捕获的闭包继承该责任。普通指针不拥有指向的值。
 
-| 协议关系 | 规则 | 原因 |
-|---|---|---|
-| `Linear` vs `Drop` | **互斥**（同时实现报错） | `Drop` 赋予作用域退出时自动清理的能力，与“禁止隐式丢弃、必须显式消费”矛盾 |
-| `Linear` vs `Copy` | **互斥**（同时实现报错） | 隐式按位复制会凭空制造未登记的线性副本，破坏恰好一次语义 |
-| `Linear` vs `Clone` | **互斥**（同时实现报错） | `Clone :- Once` 属于仿射可复制/可丢弃体系，线性令牌不允许通过 `Clone` 复制 |
-| `Linear` vs `Once` | **`Linear` 不满足 `T :- Once`** | 普通泛型参数 `where T` 默认具有仿射可丢弃语义；按值接收 `T` 的泛型函数须显式声明 `where T :- Linear` 才可接收线性实参（并在函数体内受线性消费检查） |
-| 结构传播 | **自动传播** | 包含 `Linear` 字段/元素的 `struct`、`enum`、`Tuple`、`?L`、`!E L`、以及按值捕获线性变量的闭包自动成为线性值 |
+`where T` 默认允许通过自动清理结束责任，等同于在资源使用上假设 `T :- Once`。因此不能把只知道 `T :- Linear` 的按值参数交给默认仿射泛型或擦除到 `Any`。已知 `Once` 或其子 trait 时，可以隐式清理。
 
 合法的线性消费方式包括：按值传参、返回、移入另一线性载体、或对线性结构体做完整字段解构（`let Token { id } = tok;`，将其拆解为非线性字段以终结线性义务）。未消费离开作用域、条件分支仅一侧消费、用 `_` 或 `...` 丢弃、表达式语句丢弃返回值、以及覆写存活线性变量均在编译期以 `E7409` 拒绝。
+
+持有尚未消费的线性值时，允许读取预先交付的 `direct_passing` 槽。可能中止或挂起的效应请求与调用必须先交付线性值，详见[效应 ABI](../algebraic-effect-and-delimited-continuation/effect-abi.md)。
 
 ## 常见示例
 

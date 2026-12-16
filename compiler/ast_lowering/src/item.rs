@@ -205,7 +205,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::TraitDef => self.lower_trait_def(node, false, false),
             NodeKind::DeriverDef => self.lower_callable(node, FnModifiers::default(), None),
             NodeKind::DeriveDef | NodeKind::NamedDeriveDef => {
-                self.lower_derive_request(node, ImplementationPhase::Runtime)
+                self.lower_derive_request(node, ImplementationPhase::Runtime, false)
             }
             NodeKind::ImplDef | NodeKind::NamedImplDef => {
                 self.lower_impl_def(node, ImplementationPhase::Runtime)
@@ -272,7 +272,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     }
                     cursor = parts[1];
                 }
-                if modifiers.is_unsafe
+                if (modifiers.is_comptime || modifiers.is_unsafe)
                     && !modifiers.is_quote
                     && !modifiers.is_pure
                     && !modifiers.is_spec
@@ -280,48 +280,35 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     && !effect_modifiers.is_async
                     && !effect_modifiers.is_inline
                 {
+                    let phase = if modifiers.is_comptime {
+                        ImplementationPhase::Comptime
+                    } else {
+                        ImplementationPhase::Runtime
+                    };
                     match self.ast.get_node_kind(cursor) {
-                        Some(NodeKind::TraitDef) if !modifiers.is_comptime => {
+                        Some(NodeKind::TraitDef)
+                            if modifiers.is_unsafe && !modifiers.is_comptime =>
+                        {
                             return self.lower_trait_def(cursor, false, true);
                         }
-                        Some(NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef) => {
-                            let phase = if modifiers.is_comptime {
-                                ImplementationPhase::Comptime
-                            } else {
-                                ImplementationPhase::Runtime
-                            };
-                            return self.lower_impl_trait_def(cursor, phase, true);
-                        }
-                        _ => {}
-                    }
-                }
-                if modifiers.is_comptime
-                    && !modifiers.is_quote
-                    && !modifiers.is_pure
-                    && !modifiers.is_unsafe
-                    && !modifiers.is_spec
-                    && !modifiers.is_verified
-                    && !effect_modifiers.is_async
-                    && !effect_modifiers.is_inline
-                {
-                    match self.ast.get_node_kind(cursor) {
                         Some(NodeKind::DeriveDef | NodeKind::NamedDeriveDef) => {
-                            return self
-                                .lower_derive_request(cursor, ImplementationPhase::Comptime);
+                            return self.lower_derive_request(cursor, phase, modifiers.is_unsafe);
                         }
                         Some(NodeKind::ImplDef | NodeKind::NamedImplDef) => {
-                            return self.lower_impl_def(cursor, ImplementationPhase::Comptime);
+                            if modifiers.is_unsafe {
+                                self.emit_malformed(
+                                    "only a trait implementation can be marked `unsafe`",
+                                    span,
+                                );
+                            }
+                            return self.lower_impl_def(cursor, phase);
                         }
                         Some(NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef) => {
-                            return self.lower_impl_trait_def(
-                                cursor,
-                                ImplementationPhase::Comptime,
-                                false,
-                            );
+                            return self.lower_impl_trait_def(cursor, phase, modifiers.is_unsafe);
                         }
                         Some(NodeKind::ImplUse) => {
                             self.emit_malformed(
-                                "`comptime` modifier is not allowed on `impl use`; it inherits the phase of the referenced named implementation",
+                                "`impl use` inherits safety and phase from the referenced named implementation",
                                 span,
                             );
                             return self.lower_impl_use(cursor);
@@ -2732,9 +2719,14 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         owner_id
     }
 
-    fn lower_derive_request(&mut self, node: NodeIndex, phase: ImplementationPhase) -> OwnerId {
+    fn lower_derive_request(
+        &mut self,
+        node: NodeIndex,
+        phase: ImplementationPhase,
+        is_unsafe: bool,
+    ) -> OwnerId {
         let request_scope = self.file_scope;
-        let owner_id = self.lower_derive_request_inner(node, phase);
+        let owner_id = self.lower_derive_request_inner(node, phase, is_unsafe);
         if matches!(
             self.package.item(owner_id).map(|item| &item.kind),
             Some(ItemKind::Derive(request)) if request.targets.iter().any(|t| t.strategy.is_none())
@@ -2751,6 +2743,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         &mut self,
         node: NodeIndex,
         phase: ImplementationPhase,
+        is_unsafe: bool,
     ) -> OwnerId {
         let Some((kind, span, children)) = self.ast.get_node(node) else {
             let fallback_span = self.ast.get_span(node).unwrap_or_default();
@@ -2819,6 +2812,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             ident: explicit_name.unwrap_or_else(|| Ident::new(Symbol::intern("<derive>"), span)),
             span,
             kind: ItemKind::Derive(hir::item::DeriveRequest {
+                is_unsafe,
                 phase,
                 targets: self.arena.alloc_derive_target_slice(targets),
                 self_ty: self.arena.alloc_expr(self_ty),

@@ -1148,3 +1148,49 @@ fn computation_effect_row_canonicalization_preserves_scoped_semantics() {
         comp(&[st_i32, st_t, op_a, op_b], TermId::I32)
     );
 }
+
+#[test]
+fn substituting_effect_parameters_joins_nearest_layers_only() {
+    let pool = SemanticPool::new();
+    let tid = ThreadId::MAIN;
+    let bound = |index| {
+        pool.intern_term(
+            tid,
+            &TermKey::Bound {
+                depth: 0,
+                index,
+                sort: Sort::Type,
+            },
+        )
+    };
+    let row = |params: &[TermId]| {
+        let ops: Vec<_> = params
+            .iter()
+            .map(|arg| EffectOpRef {
+                decl: DeclId(103),
+                args: std::slice::from_ref(arg),
+            })
+            .collect();
+        pool.intern_term(
+            tid,
+            &TermKey::Computation {
+                effects: &ops,
+                result: TermId::I32,
+            },
+        )
+    };
+    let t = bound(0);
+    let u = bound(1);
+    let x = TermId::I32;
+    let y = TermId::BOOL;
+    for (args, equal, distinct) in [
+        (vec![t, u], vec![x], vec![x, y]),
+        (vec![u, t, u], vec![x, x], vec![y, x, y]),
+        (vec![t, u, u, t], vec![x, x], vec![x, y, y, x]),
+        (vec![t, t, t, u], vec![x, x, x], vec![x, x, x, y]),
+    ] {
+        let source = row(&args);
+        assert_eq!(subst_term(&pool, tid, source, 0, &[x, x]), row(&equal));
+        assert_eq!(subst_term(&pool, tid, source, 0, &[x, y]), row(&distinct));
+    }
+}

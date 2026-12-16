@@ -11,6 +11,7 @@ pub mod flimg;
 pub mod handles;
 pub mod hash;
 pub mod per_thread;
+mod resources;
 pub mod runtime_env;
 pub mod scheduler;
 pub mod scratch;
@@ -56,6 +57,7 @@ pub use handles::{
     ThreadId, TypeHeadKey, TypeHeadKind, UnitSlotIdx,
 };
 pub use per_thread::{NominalInput, PerThread, UnitExecutor};
+pub use resources::ExactUseArgs;
 pub use scheduler::{
     ChaseLevDeque, MAX_STEAL_NESTING, StealOutcome, WeightedUnit, WorkStealingPool,
 };

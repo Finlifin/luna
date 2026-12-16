@@ -737,3 +737,65 @@ fn main() -> i32 {
         42
     );
 }
+
+#[test]
+fn quote_requires_stable_input_and_preserves_snapshot_for_drop() {
+    let dir = fresh_temp_dir("stable-quote");
+    let defs = r#"
+struct Env { id: i32, log: *i32 }
+struct Ticket where quote env: lift *Env { id: i32 }
+impl Ticket<env> where quote env: lift *Env {
+    fn read(*self) -> i32 { env.id.* }
+}
+impl Drop for Ticket<env> where quote env: lift *Env {
+    fn drop(*self) { env.log.*.* = env.log.*.* + self.id.*; }
+}
+fn read() -> i32 where quote env: lift *Env { env.id.* }
+"#;
+    for (name, use_site) in [
+        ("construct", "let t = Ticket<p> { id: 3 };"),
+        ("named", "let t = Ticket<.env = p> { id: 3 };"),
+        ("annotation", "let t: ?Ticket<p> = null;"),
+        ("call", "let _ = read<p>();"),
+        ("cancel_ref", "let _ = read<p.ref.*>();"),
+    ] {
+        let src = format!(
+            r#"{defs}
+fn main() -> i32 {{
+    var log: i32 = 0;
+    let a = Env {{ id: 7, log: log.ref }};
+    var p: *Env = a.ref;
+    {use_site}
+    0
+}}
+"#
+        );
+        let (errors, out) = check_case(&dir, name, &src);
+        assert!(
+            errors > 0 && out.contains("stable path") && out.contains("let snap = p;"),
+            "{name} should explain how to freeze p\n{out}"
+        );
+    }
+    let src = format!(
+        r#"{defs}
+fn main() -> i32 {{
+    var l1: i32 = 0;
+    var l2: i32 = 0;
+    var a = Env {{ id: 10, log: l1.ref }};
+    let b = Env {{ id: 20, log: l2.ref }};
+    var p: *Env = a.ref;
+    let value = do {{
+        let snap = p;
+        let t = Ticket<snap> {{ id: 3 }};
+        p = b.ref;
+        let next = p;
+        t.read() + read<next>() + read<a.ref>()
+    }};
+    value + l1 + 2i32 * l2
+}}
+"#
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_case(&dir, "snapshot", &src, opt), 43);
+    }
+}

@@ -18,7 +18,8 @@ pub struct MessageKey {
     raw: u32,
 }
 
-derive Clone, Copy, Eq, Debug, OptionCase for MessageKey;
+derive Clone, Copy, Eq, Debug for MessageKey;
+unsafe derive OptionCase for MessageKey;
 
 impl MessageKey {
     pub pure fn from_index(index: usize) -> Self {

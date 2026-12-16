@@ -1,18 +1,16 @@
 import Flurry.VC
 
 /-! Proof-carrying selection of checks for immutable observations. Dynamic
-    checks cannot create spatial permissions. A future synchronous boundary
-    is distinct from the existing debug-only assumes statement. -/
+    checks cannot create spatial permissions. Build modes do not supply proofs. -/
 namespace Flurry
 
 inductive Site where
   | asserts
-  | debugAssumes
-  | releaseAssumes
+  | assumes
   | synchronous
   deriving DecidableEq
 
-def Site.canCheck (s : Site) : Prop := s = .debugAssumes ∨ s = .synchronous
+def Site.canCheck (s : Site) : Prop := s = .assumes ∨ s = .synchronous
 
 variable {α β : Type}
 
@@ -46,7 +44,7 @@ def resolve (site : Site) (finding : Finding D F) (monitor : Option (Monitor D F
   | .refuted x hx no, _ => .refuted x hx no
   | .unknown, none => .missing
   | .unknown, some m =>
-    if h : site = .debugAssumes ∨ site = .synchronous then .ready (.residual h m)
+    if h : site = .assumes ∨ site = .synchronous then .ready (.residual h m)
     else .missing
 
 theorem static_only (no : ¬ s.canCheck) (p : Plan s D F) : ∀ x, D x → F x := by
@@ -54,9 +52,11 @@ theorem static_only (no : ¬ s.canCheck) (p : Plan s D F) : ∀ x, D x → F x :
   | proved pf => exact pf
   | residual h _ => exact (no h).elim
 
-theorem release_gap (m : Option (Monitor D F)) :
-    resolve .releaseAssumes .unknown m = .missing := by
-  cases m <;> rfl
+theorem assumes_checked (m : Monitor D F) :
+    resolve .assumes .unknown (some m) = .ready (.residual (.inl rfl) m) := rfl
+
+theorem assumes_missing :
+    resolve .assumes (.unknown (D := D) (F := F)) none = .missing := rfl
 
 theorem asserts_gap (m : Option (Monitor D F)) :
     resolve .asserts .unknown m = .missing := by

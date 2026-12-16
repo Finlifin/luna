@@ -651,7 +651,7 @@ impl Reader for Input {
 }
 
 ^attrs.compilation.inline_never
-fn read_dynamic(input: dyn Reader) -> !ReadErr #Offset i32 {
+fn read_dynamic(input: *dyn Reader) -> !ReadErr #Offset i32 {
     return input.read();
 }
 
@@ -671,7 +671,7 @@ fn main() -> i32 {
     let value = (apply(f, 12)! { ReadErr.Empty => 0, })# { Offset.amount() => 25, };
     let fallback = (apply(f, -1)! { ReadErr.Empty => 5, })# { Offset.amount() => 90, };
     let input = Input { value: 12 };
-    let reader: dyn Reader = input.dyn(Reader);
+    let reader: *dyn Reader = input.ref.dyn(Reader);
     let dynamic = (read_dynamic(reader)! { ReadErr.Empty => 0, })# { Offset.amount() => 25, };
     if dynamic != value { return 1; }
     return value + fallback;
@@ -702,12 +702,12 @@ impl Step for Counter {
     }
 }
 ^attrs.compilation.inline_never
-fn advance(s: dyn Step, x: i32) -> !StepErr #Adjust i32 {
+fn advance(s: *dyn Step, x: i32) -> !StepErr #Adjust i32 {
     return s.step(x);
 }
 fn main() -> i32 {
     let counter = Counter { base: 9 };
-    let s: dyn Step = counter.dyn(Step);
+    let s: *dyn Step = counter.ref.dyn(Step);
     return (advance(s, 7)! { StepErr.Empty => 0, })# {
         Adjust.change(v, k) => resume (v + 24),
     };
@@ -758,4 +758,40 @@ fn main() -> i32 {
     for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
         assert_eq!(build_and_run_exit_code("nested_continuation", src, opt), 42);
     }
+}
+
+#[test]
+fn parametric_effect_join_shares_one_layer_after_instantiation() {
+    let src = r#"
+effect ask() -> T where T: Type;
+
+fn both(f: fn() -> #[ask<T>] i32, g: fn() -> #[ask<U>] i32) -> #[ask<T>, ask<U>] i32
+where T: Type, U: Type
+{
+    let a = f()#;
+    let b = g()#;
+    a + b
+}
+fn together(f: fn() -> #[ask<i32>] i32) -> #[ask<i32>] i32 {
+    both<i32, i32>(f, f)#
+}
+fn main() -> i32 { 0i32 }
+"#;
+    let report = check_source("parametric_join_same", src);
+    assert_eq!(report.error_count, 0, "{}", report.diagnostics.join("\n"));
+    let distinct = src
+        .replace(
+            "together(f: fn() -> #[ask<i32>] i32)",
+            "together(f: fn() -> #[ask<i32>] i32, g: fn() -> #[ask<u32>] i32)",
+        )
+        .replace("both<i32, i32>(f, f)", "both<i32, u32>(f, g)");
+    let supplied = distinct.replace(") -> #[ask<i32>] i32 {", ") -> #[ask<i32>, ask<u32>] i32 {");
+    let report = check_source("parametric_join_both", &supplied);
+    assert_eq!(report.error_count, 0, "{}", report.diagnostics.join("\n"));
+    let report = check_source("parametric_join_distinct", &distinct);
+    assert!(
+        report.error_count > 0 && report.diagnostics.join("\n").contains("ask"),
+        "missing the distinct ask<u32> capability should fail: {:?}",
+        report.diagnostics
+    );
 }

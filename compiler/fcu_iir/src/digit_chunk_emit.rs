@@ -867,7 +867,6 @@ impl<'a, 'u> DigitLoopEval<'a, 'u> {
                             other => other,
                         }
                     }
-                    "assume" | "assumes" => DFlow::Normal(DVal::Unit),
                     "wrapping_add" | "add" => {
                         if ivals.len() == 2 {
                             self.eval_int_binop(

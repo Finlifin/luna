@@ -283,6 +283,7 @@ pub struct DeriveTarget<'hir> {
 /// An unevaluated generation request; it supplies no implementation evidence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeriveRequest<'hir> {
+    pub is_unsafe: bool,
     pub phase: ImplementationPhase,
     pub targets: &'hir [DeriveTarget<'hir>],
     pub self_ty: &'hir Expr<'hir>,

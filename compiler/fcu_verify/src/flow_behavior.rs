@@ -3054,7 +3054,24 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 }
             }
 
-            ExprView::Intrinsic { inputs, .. } => {
+            ExprView::Intrinsic {
+                variant,
+                binding,
+                inputs,
+                ..
+            } => {
+                if binding.is_some()
+                    && self
+                        .pt
+                        .fcu
+                        .pool
+                        .try_sym_str(semantic_pool::SymId(variant))
+                        .is_some_and(|s| s.rsplit('.').next() == Some("representation_byte"))
+                    && let Some(ptr) = inputs.iter().next()
+                {
+                    self.check_volatile_ptr_expr(ptr);
+                    self.clears_no_trap = true;
+                }
                 for inp in inputs.iter() {
                     self.walk_expr(env, inp);
                 }

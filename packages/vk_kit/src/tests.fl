@@ -53,6 +53,7 @@ test vk_handle_zero_niche_option_case {
     check(size_of(?VkImageView) == 8usize);
     let none_buf: ?VkBuffer = null;
     check(none_buf matches null);
+    check(VkBuffer.from_raw(0u64) matches null);
     let some_buf: ?VkBuffer = VkBuffer.from_raw(0x1234u64);
     let unwrapped? = some_buf else {
         check(false);
@@ -94,10 +95,12 @@ test vk_c_abi_struct_layouts_and_sync2_builders {
             );
     check(bar.src_stage_mask == VkPipelineStageFlags2.COMPUTE_SHADER);
 
+    let image? = VkImage.from_raw(99u64) else { check(false); return; }
+    let view? = VkImageView.from_raw(7u64) else { check(false); return; }
     let img_bar =
         VkImageMemoryBarrier2
             .transition(
-                VkImage.from_raw(99u64),
+                image,
                 VkPipelineStageFlags2.COLOR_ATTACHMENT_OUTPUT,
                 VkAccessFlags2.COLOR_ATTACHMENT_WRITE,
                 VkPipelineStageFlags2.COMPUTE_SHADER,
@@ -107,7 +110,7 @@ test vk_c_abi_struct_layouts_and_sync2_builders {
             );
     check(img_bar.image.raw_handle() == 99u64);
 
-    let att = VkRenderingAttachmentInfo.color_clear(VkImageView.from_raw(7u64), VkClearColorValue { r: 0.1f32, g: 0.2f32, b: 0.3f32, a: 1.0f32 });
+    let att = VkRenderingAttachmentInfo.color_clear(view, VkClearColorValue { r: 0.1f32, g: 0.2f32, b: 0.3f32, a: 1.0f32 });
     let ri =
         VkRenderingInfo
             .single_color(VkRect2D { offset: VkOffset2D { x: 0i32, y: 0i32 }, extent: VkExtent2D { width: 1920u32, height: 1080u32 } }, null);

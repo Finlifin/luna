@@ -490,6 +490,8 @@ bitflags! {
         const HAS_HIR_BODY = 1 << 24;
         /// Sentinel indicating signature-shape summary bits (`1 << 20..24`) were populated.
         const HAS_SIG_SHAPE_BITS = 1 << 25;
+        /// The direct pointee of runtime parameter zero is a read-only value input.
+        const VALUE_RECEIVER  = 1 << 26;
     }
 }
 

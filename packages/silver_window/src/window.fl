@@ -32,7 +32,8 @@ pub struct WindowId {
     raw: u32,
 }
 
-derive Clone, Copy, Eq, Debug, OptionCase for WindowId;
+derive Clone, Copy, Eq, Debug for WindowId;
+unsafe derive OptionCase for WindowId;
 
 impl WindowId {
     pub pure fn from_index(idx: usize) -> Self {

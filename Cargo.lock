@@ -372,6 +372,7 @@ dependencies = [
  "body_ir",
  "comptime_runtime",
  "fcu",
+ "fcu_tyres",
  "flurry_hash",
  "rustc-hash",
  "semantic_pool",

@@ -2795,6 +2795,8 @@ fn forward_linear(x: T) -> T where T :- Linear {
     x
 }
 
+fn discard_affine(x: T) where T :- Once {}
+
 fn observe_any_ptr(p: *T) -> bool where T {
     let _ = p;
     true
@@ -2810,6 +2812,8 @@ fn consume_branched(flag: bool, tok: Token) -> u32 {
 }
 
 pub fn main() -> i32 {
+    if forward_linear(42i32) != 42i32 { return 3i32; }
+    discard_affine(13i32);
     let t1 = Token.open(5u32);
     if t1.ref.peek() != 5u32 or not observe_any_ptr(t1.ref) {
         let _ = t1.finish();
@@ -2818,7 +2822,7 @@ pub fn main() -> i32 {
     let v1 = consume_branched(true, t1);
 
     let env = Envelope { tok: Token.open(7u32), tag: 2u32 };
-    let Envelope { tok, tag } = env;
+    let Envelope { tok, tag } = forward_linear(env);
     let v2 = consume_branched(false, tok) + tag;
 
     -- Linear closure capturing a Linear value MUST be invoked exactly once
@@ -3014,6 +3018,66 @@ fn bad() { take_once(Token { id: 1u32 }); }
 pub fn main() -> i32 { 0i32 }
 "#,
             &["Linear", "Once"],
+        );
+
+        assert_rejects_semantic(
+            "p10_abstract_linear_into_affine_generic",
+            r#"
+fn discard(x: T) where T {}
+fn loses(x: T) where T :- Linear { discard(x); }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E2237", "Linear", "affine"],
+        );
+
+        assert_rejects_semantic(
+            "p10_abstract_linear_into_any",
+            r#"
+fn discard(x: Any) {}
+fn loses(x: T) where T :- Linear { discard(x); }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E2237", "Linear", "Any"],
+        );
+
+        assert_rejects_semantic(
+            "p10_abstract_linear_live_at_request",
+            r#"
+effect ping() -> i32;
+fn bad(x: T) -> #[ping] T where T :- Linear {
+    let _ = ping()#;
+    x
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear"],
+        );
+
+        assert_rejects_semantic(
+            "p10_abstract_linear_live_at_call",
+            r#"
+effect ping() -> i32;
+fn indirect() -> #[ping] i32 { ping()# }
+fn bad(x: T) -> #[ping] T where T :- Linear {
+    let _ = indirect()#;
+    x
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "effect call"],
+        );
+
+        assert_rejects_semantic(
+            "p10_abstract_linear_live_at_callback",
+            r#"
+effect ping() -> i32;
+fn bad(x: T, f: fn() -> #[ping] i32) -> #[ping] T where T :- Linear {
+    let _ = f()#;
+    x
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "effect call"],
         );
 
         // 11. Generic `where T :- Linear` function MUST consume its parameter.
@@ -3872,6 +3936,78 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn unsafe_trait_evidence_and_member_contracts() {
+    assert_check_ok(
+        "unsafe_trait",
+        r#"
+pub unsafe trait Valid { pure fn valid(self) -> bool; }
+struct Id { raw: u32 }
+unsafe impl Valid for Id { pure fn valid(self) -> bool = self.raw != 0u32; }
+fn main() -> bool { let id = Id { raw: 1u32 } id.valid() }
+"#,
+    );
+    assert_rejects_semantic(
+        "missing_unsafe_impl",
+        r#"
+unsafe trait Valid {}
+struct Id {}
+impl Valid for Id {}
+fn main() {}
+"#,
+        &["requires `unsafe impl`"],
+    );
+    assert_rejects_semantic(
+        "unsafe_derive_tail",
+        r#"
+unsafe trait Valid {}
+struct Id { raw: u32 }
+derive Clone, Copy, Valid for Id;
+fn main() {}
+"#,
+        &["requires `unsafe derive`"],
+    );
+    assert_rejects_semantic(
+        "safe_trait_unsafe_impl",
+        r#"
+trait Valid {}
+struct Id {}
+unsafe impl Valid for Id {}
+fn main() {}
+"#,
+        &["only an unsafe trait"],
+    );
+    assert_rejects_semantic(
+        "impl_loses_purity",
+        r#"
+trait Valid { pure fn valid(self) -> bool; }
+struct Id { raw: u32 }
+impl Valid for Id { fn valid(self) -> bool = true; }
+fn main() {}
+"#,
+        &["must be implemented as `pure fn`"],
+    );
+    assert_rejects_semantic(
+        "unsafe_member_boundary",
+        r#"
+unsafe trait Valid { unsafe fn unchecked() -> Self; }
+struct Id {}
+unsafe impl Valid for Id { fn unchecked() -> Self { Id {} } }
+fn main() {}
+"#,
+        &["unsafe fn` boundary"],
+    );
+    assert_check_ok(
+        "unsafe_derived_marker",
+        r#"
+unsafe trait Valid {}
+struct Id { raw: u32 }
+unsafe derive Clone, Copy, Valid for Id;
+fn main() {}
+"#,
+    );
+}
+
+#[test]
 fn issue_0010_option_case_niche_and_trait_case_e2e() {
     let positive_source = r#"
 use std.prelude.*;
@@ -3885,8 +4021,8 @@ struct Handle {
 
 derive Clone, Copy, Eq for Handle;
 
-impl OptionCase for Handle {
-    fn option_case_is_some(*self) -> bool {
+unsafe impl OptionCase for Handle {
+    pure fn option_case_is_some(*self) -> bool {
         self.id.* != 0xFFFF_FFFFu32
     }
 
@@ -3900,7 +4036,8 @@ struct StrId {
     raw: u32,
 }
 
-derive Clone, Copy, Eq, OptionCase for StrId;
+derive Clone, Copy, Eq for StrId;
+unsafe derive OptionCase for StrId;
 
 -- 3. Abstract `case` member declaration inside a `trait` body
 trait TaggedView {
@@ -4840,8 +4977,8 @@ struct Handle {
     raw: u32,
 }
 
-impl OptionCase for Handle {
-    fn option_case_is_some(*self) -> bool {
+unsafe impl OptionCase for Handle {
+    pure fn option_case_is_some(*self) -> bool {
         self.raw.* != 0xFFFF_FFFFu32
     }
 
@@ -6085,4 +6222,165 @@ where requires:permission p.ghost.mutability == .writable and n
 "#,
         &["E2202"],
     );
+}
+
+#[test]
+fn trait_value_receiver_is_a_scoped_read_only_input() {
+    let source = r#"
+trait Inspect {
+    ^attrs.purity.value_receiver
+    pure fn inspect(*self, other: *u32) -> u32;
+}
+struct Inner { raw: u32 }
+struct Data { inner: Inner, link: *u32 }
+impl Inspect for Data {
+    pure fn inspect(*self, other: *u32) -> u32 {
+        let field = self.inner.raw;
+        field.*
+    }
+}
+fn main() -> u32 {
+    let n = 11u32;
+    let d = Data { inner: Inner { raw: 3u32 }, link: n.ref };
+    d.inspect(n.ref)
+}
+"#;
+    assert_check_ok("value_receiver_nested_field", source);
+    with_reject_batch("value_receiver", || {
+        for (name, body) in [
+            ("write", "field.* = 7u32; field.*"),
+            ("other_argument", "other.*"),
+            ("stored_pointer", "let p = self.link.*; p.*"),
+            (
+                "alias_write",
+                "let alias = self; alias.inner.raw.* = 1u32; field.*",
+            ),
+        ] {
+            assert_rejects_semantic(name, &source.replace("field.*", body), &["E7501", "P4"]);
+        }
+        assert_rejects_semantic(
+            "value_receiver_volatile",
+            &source.replace("Inner { raw: u32", "Inner { ^attrs.mem.volatile raw: u32"),
+            &["E7501", "P4"],
+        );
+        assert_rejects_semantic(
+            "value_receiver_raw_write",
+            &format!(
+                "use builtin.mem.target;\n{}",
+                source.replace(
+                    "field.*",
+                    "unsafe { target.Memory.ptr_write'intrinsic(field, 42u32); } field.*"
+                )
+            ),
+            &["E7501", "P4"],
+        );
+        assert_rejects_semantic(
+            "value_receiver_raw_address",
+            &format!(
+                "use builtin.mem.target;\n{}",
+                source.replace(
+                    "field.*",
+                    "unsafe { target.Memory.raw_read'intrinsic(0usize).as(u32) }"
+                )
+            ),
+            &["E7501", "P4"],
+        );
+        assert_rejects_semantic(
+            "unmarked_trait",
+            &source.replace("^attrs.purity.value_receiver", ""),
+            &["E7501", "P4"],
+        );
+        assert_rejects_semantic(
+            "value_receiver_free",
+            r#"
+^attrs.purity.value_receiver
+pure fn bad(p: *u32) -> u32 { p.* }
+fn main() {}
+"#,
+            &["only valid on a runtime trait method"],
+        );
+        assert_rejects_semantic(
+            "value_receiver_impl_only",
+            r#"
+trait Read { pure fn read(*self) -> u32; }
+struct Id { raw: u32 }
+impl Read for Id {
+    ^attrs.purity.value_receiver
+    pure fn read(*self) -> u32 { self.raw.* }
+}
+fn main() {}
+"#,
+            &["only valid on a runtime trait method"],
+        );
+        for declaration in ["pure fn read(self) -> u32;", "fn read(*self) -> u32;"] {
+            let bad = format!(
+                "trait Read {{ ^attrs.purity.value_receiver {declaration} }} fn main() {{}}"
+            );
+            assert_rejects_semantic("value_receiver_shape", &bad, &["leading `*self`"]);
+        }
+        let forward = source.replace(
+            "fn main()",
+            "pure fn forward(d: *Data, p: *u32) -> u32 { d.inspect(p) }\nfn main()",
+        );
+        assert_rejects_semantic(
+            "value_receiver_call_through_ordinary_pointer",
+            &forward,
+            &["E7501", "P4"],
+        );
+    });
+}
+
+#[test]
+fn option_case_requires_explicit_unsafe_evidence() {
+    let template = r#"
+struct Id { raw: u32 }
+unsafe impl OptionCase for Id {
+    pure fn option_case_is_some(*self) -> bool { self.raw.* != 0u32 }
+    unsafe fn option_case_null() -> Self { Id { raw: 0u32 } }
+}
+fn main() -> bool { let n: ?Id = null; n matches null }
+"#;
+    assert_check_ok("option_case_read_only", template);
+    assert_rejects_semantic(
+        "option_case_missing_pure",
+        &template.replace("pure fn", "fn"),
+        &["must be implemented as `pure fn`"],
+    );
+    assert_rejects_semantic(
+        "option_case_mutates_tag",
+        &template.replace("self.raw.* !=", "self.raw.* = 7u32; self.raw.* !="),
+        &["E7501", "P4"],
+    );
+    assert_rejects_semantic(
+        "option_case_safe_impl",
+        &template.replace("unsafe impl", "impl"),
+        &["requires `unsafe impl`"],
+    );
+    assert_rejects_semantic(
+        "option_case_safe_null",
+        &template.replace("unsafe fn", "fn"),
+        &["unsafe fn` boundary"],
+    );
+}
+
+#[test]
+fn option_case_external_handles() {
+    for name in ["vk_kit", "silver_window"] {
+        let case = TempCase::new(name);
+        let entry = repo_root().join("packages").join(name).join("src/lib.fl");
+        let report = luna::fcu_driver::test_path_fcu(
+            &entry,
+            &sysroot_dir(),
+            shared_cache_dir(),
+            &case.root,
+            FcuBuildOptions {
+                jobs: 2,
+                include_dev_dependencies: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(report.failed_tests, 0, "{name}: {:?}", report.cases);
+        assert!(report.passed_tests > 0, "{name}");
+    }
 }

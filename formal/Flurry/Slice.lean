@@ -34,16 +34,16 @@ def bounds (n : Nat) (available : Bool) : Monitor (fun _ => True) (fun i => i < 
     intro i _ no
     split at no <;> simp_all
 
-def debugBounds (n : Nat) (available : Bool) :
-    Plan .debugAssumes (fun _ => True) (fun i => i < n) :=
+def checkedBounds (n : Nat) (available : Bool) :
+    Plan .assumes (fun _ => True) (fun i => i < n) :=
   .residual (.inl rfl) (bounds n available)
 
 theorem bounds_resolution (n : Nat) (available : Bool) :
-    resolve .debugAssumes .unknown (some (bounds n available)) =
-      .ready (debugBounds n available) := rfl
+    resolve .assumes .unknown (some (bounds n available)) =
+      .ready (checkedBounds n available) := rfl
 
 def checkedRead (s : Slice) (i : Nat) (available := true) : Cmd Nat :=
-  protect (debugBounds s.size available) "in_bounds" i (.step (.read (s.refAt i)))
+  protect (checkedBounds s.size available) "in_bounds" i (.step (.read (s.refAt i)))
 
 theorem checked_read_safe (s : Slice) (i : Nat) (available : Bool)
     (data : Nat → Nat) (h : Heap) (live : s.live data h) :
@@ -70,10 +70,10 @@ theorem checked_read_split (s : Slice) (data : Nat → Nat) (nonempty : 0 < s.si
         o.trace = [.check "in_bounds" .reject])) := by
   rw [vc_split]
   intro h live
-  simp [checkedRead, protect, debugBounds, bounds, nonempty, vc, Demand.branch, Prim.eval,
+  simp [checkedRead, protect, checkedBounds, bounds, nonempty, vc, Demand.branch, Prim.eval,
     Slice.load live nonempty, Obs.prepend]
 
-/-- Erasing an unproved debug assumes would run an invalid read. -/
+/-- Erasing an unproved assumes would run an invalid read. -/
 theorem unguarded_empty_slice (base gen : Nat) :
     let s : Slice := ⟨base, gen, 0⟩
     run (checkedRead s 0) empty =
@@ -91,7 +91,7 @@ theorem absent_permission (s : Slice) (nonempty : 0 < s.size) :
     ¬ Triple emp (checkedRead s 0) (fun _ => True) := by
   intro t
   have invalid := (t _ rfl).1
-  simp [Safe, exec, support, checkedRead, protect, debugBounds, bounds, nonempty, run,
+  simp [Safe, exec, support, checkedRead, protect, checkedBounds, bounds, nonempty, run,
     advance, Prim.eval, inspect, empty, Obs.prepend] at invalid
 
 end Flurry

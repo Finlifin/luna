@@ -487,9 +487,11 @@ impl Display for ItemKind<'_> {
             Self::Mod(def) => form!(f, "mod", "items" => Owners(&def.items)),
             Self::Impl(def) => form!(f, "impl", "definition" => def),
             Self::Trait(def) => form!(f, "trait", "definition" => def),
-            Self::Derive(def) => form!(f, "derive-request", "phase" => def.phase,
+            Self::Derive(def) => {
+                form!(f, "derive-request", "unsafe" => def.is_unsafe, "phase" => def.phase,
                 "targets" => List(def.targets), "self-type" => def.self_ty,
-                "clause-params" => List(def.clause_params), "constraints" => List(def.clause_constraints)),
+                "clause-params" => List(def.clause_params), "constraints" => List(def.clause_constraints))
+            }
             Self::Deriver(def) => form!(f, "deriver", "parameters" => List(def.parameters),
                 "trait" => def.trait_ref, "clause-params" => List(def.clause_params),
                 "constraints" => List(def.clause_constraints), "body" => def.body),

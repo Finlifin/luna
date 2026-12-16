@@ -128,7 +128,6 @@ impl FcuCodegenConfig {
             },
             opt_level: self.opt_level,
             lto_mode: self.lto_mode,
-            emit_assumes: matches!(self.opt_level, FcuOptLevel::O2 | FcuOptLevel::O3),
             ..CguPlannerConfig::default()
         })
     }

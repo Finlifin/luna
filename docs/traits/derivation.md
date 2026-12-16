@@ -10,7 +10,7 @@
 
 ~~~text
 deriver_def -> derive fn id (parameter*)? for expr clauses? { (assoc_decl | definition | statement)* }
-derive_def -> comptime? derive (':' id)? expr (',' expr)* ','? for expr clauses?
+derive_def -> comptime? unsafe? derive (':' id)? expr (',' expr)* ','? for expr clauses?
 handler_application -> expr.use(expr)
 attr_def -> ^expr definition
 ~~~
@@ -62,6 +62,8 @@ derive EnabledFlag.use(enabled_only(true)) for Enabled;
 ### 与类型适配接合
 
 外部接口和外部主体不满足归属规则时，可以在本地名义类型上生成实现，再由显式接收者视角提供便捷调用。该视角不为底层外部类型注册全局实现。
+
+派生 [unsafe trait](declarations.md#实现者承担的不变量) 时，使用 `unsafe derive` 显式承担生成实现的不变量。每个目标单独检查，显式选择策略、默认策略及多目标请求遵守同一规则。策略本身的可用性和前置条件不能证明目标表示满足不变量。生成成员仍须满足接口声明的安全边界与纯度。
 
 `comptime derive` 选择生成 comptime phase 的实现；普通 derive 生成 runtime phase 实现。两者共享产物检查机制。
 
