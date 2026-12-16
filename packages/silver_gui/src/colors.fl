@@ -1,0 +1,168 @@
+-- Opaque sRGB at the styling boundary. Mix in OKLab and measure contrast
+-- in linear light. Resolve an entire scheme once per appearance change.
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+pub enum SchemeMode {
+    light,
+    dark,
+}
+
+pub enum Accent {
+    violet,
+    teal,
+    rose,
+    blue,
+    custom(u32),
+}
+
+derive Clone, Copy, Eq, Debug for SchemeMode;
+derive Clone, Copy, Eq, Debug for Accent;
+
+impl Accent {
+    pub pure fn resolve(self, mode: SchemeMode) -> u32 {
+        let dark = mode == SchemeMode.dark;
+        self match {
+            .violet => if dark { 0xB5A8FFu32 } else { 0x6050DBu32 },
+            .teal => if dark { 0x6BDBC3u32 } else { 0x057965u32 },
+            .rose => if dark { 0xFFA0B4u32 } else { 0xBE3A60u32 },
+            .blue => if dark { 0x8FBDFFu32 } else { 0x2462B9u32 },
+            .custom(rgb) => rgb'bitvec[0..24].as(u32),
+        }
+    }
+}
+
+pub pure fn packed(color: LinearColor) -> u32 {
+    let (r, g, b, _) = color.to_srgb_u8();
+    r.as(u32) * 65536u32 + g.as(u32) * 256u32 + b.as(u32)
+}
+
+pub pure fn mix(a: u32, b: u32, weight: f32) -> u32 {
+    packed(LinearColor.from_hex(a, 1.0f32).lerp_oklab(LinearColor.from_hex(b, 1.0f32), weight))
+}
+
+pure fn luminance(rgb: u32) -> f32 {
+    let c = LinearColor.from_hex(rgb, 1.0f32);
+    c.r * 0.2126f32 + c.g * 0.7152f32 + c.b * 0.0722f32
+}
+
+pub pure fn contrast(a: u32, b: u32) -> f32 {
+    let x = luminance(a);
+    let y = luminance(b);
+    (x.max(y) + 0.05f32) / (x.min(y) + 0.05f32)
+}
+
+pub pure fn foreground(fill: u32) -> u32 {
+    let white = 0xFFFFFFu32;
+    let black = 0x000000u32;
+    if contrast(fill, white) >= contrast(fill, black) { white } else { black }
+}
+
+-- Preserve the chosen hue where possible. Test quantized output so rounding
+-- at the styling boundary cannot push a passing color below the target.
+pub pure fn readable(ink: u32, background: u32) -> u32 {
+    return ink while contrast(ink, background) >= 4.5f32;
+    let target = foreground(background);
+    var lo = 0.0f32;
+    var hi = 1.0f32;
+    var best = target;
+    for _ in 0usize..9usize {
+        let t = (lo + hi) * 0.5f32;
+        let candidate = mix(ink, target, t);
+        if contrast(candidate, background) >= 4.5f32 {
+            best = candidate;
+            hi = t;
+        } else {
+            lo = t;
+        }
+    }
+    best
+}
+
+pub struct ColorScheme {
+    pub mode: SchemeMode,
+    pub canvas: u32,
+    pub surface: u32,
+    pub subtle: u32,
+    pub edge: u32,
+    pub ink: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub on_accent: u32,
+    pub tint: u32,
+    pub on_tint: u32,
+    pub positive: u32,
+    pub negative: u32,
+    pub caution: u32,
+    pub on_negative: u32,
+    pub negative_tint: u32,
+    pub caution_tint: u32,
+    pub hover: u32,
+    pub pressed: u32,
+    pub selected: u32,
+    pub stripe: u32,
+    pub inverse: u32,
+    pub on_inverse: u32,
+    pub inverse_muted: u32,
+    pub inverse_accent: u32,
+    pub inverse_hover: u32,
+}
+
+derive Clone, Copy, Debug, Eq for ColorScheme;
+
+impl ColorScheme {
+    pub pure fn new(mode: SchemeMode, .accent: Accent = .violet) -> Self {
+        let dark = mode == SchemeMode.dark;
+        let surface = if dark { 0x1D202Cu32 } else { 0xFFFFFFu32 }
+        let ink = if dark { 0xF4F4FFu32 } else { 0x202337u32 }
+        let subtle = if dark { 0x282C3Du32 } else { 0xF0F1F6u32 }
+        let inverse = if dark { 0xF5F6FAu32 } else { 0x202337u32 }
+        let opposite = if dark { SchemeMode.light } else { SchemeMode.dark }
+        let brand = readable(accent.resolve(mode), surface);
+        let tint = mix(surface, brand, if dark { 0.18f32 } else { 0.12f32 });
+        let negative = if dark { 0xFF8596u32 } else { 0xC23C54u32 }
+        let caution = if dark { 0xF8BD6Au32 } else { 0x976000u32 }
+        ColorScheme {
+            mode: mode,
+            canvas: if dark { 0x13151Eu32 } else { 0xF5F6FAu32 },
+            surface: surface,
+            subtle: subtle,
+            edge: if dark { 0x383C50u32 } else { 0xDFE2ECu32 },
+            ink: ink,
+            muted: if dark { 0xADB3CCu32 } else { 0x666C83u32 },
+            accent: brand,
+            on_accent: foreground(brand),
+            tint: tint,
+            on_tint: readable(brand, tint),
+            positive: if dark { 0x59D8B0u32 } else { 0x087C63u32 },
+            negative: negative,
+            caution: caution,
+            on_negative: foreground(negative),
+            negative_tint: mix(surface, negative, 0.17f32),
+            caution_tint: mix(surface, caution, 0.18f32),
+            hover: mix(surface, brand, 0.10f32),
+            pressed: mix(surface, brand, 0.24f32),
+            selected: mix(surface, brand, 0.30f32),
+            stripe: mix(surface, subtle, 0.45f32),
+            inverse: inverse,
+            on_inverse: surface,
+            inverse_muted: mix(inverse, surface, 0.71f32),
+            inverse_accent: readable(accent.resolve(opposite), inverse),
+            inverse_hover: mix(inverse, surface, 0.16f32),
+        }
+    }
+}
+
+test paired_roles_respect_contrast {
+    let accents = [Accent.violet, Accent.rose, Accent.blue, Accent.teal, Accent.custom(0xffffffu32), Accent.custom(0u32), Accent.custom(0x787878u32)];
+    for mode in [SchemeMode.light, SchemeMode.dark] {
+        for i in 0usize..7usize {
+            let p = ColorScheme.new(mode, .accent = accents[i].*);
+            assert(contrast(p.accent, p.surface) >= 4.5f32);
+            assert(contrast(p.on_accent, p.accent) >= 4.5f32);
+            assert(contrast(p.on_tint, p.tint) >= 4.5f32);
+            assert(contrast(p.on_negative, p.negative) >= 4.5f32);
+            assert(contrast(p.inverse_accent, p.inverse) >= 4.5f32);
+        }
+    }
+}

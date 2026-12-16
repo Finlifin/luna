@@ -1,3 +1,5 @@
+use silver_gui.ColorScheme;
+use silver_gui.colors.{foreground, readable}
 use silver_gui.style.linear_rgb;
 use silver_gui.{AlignItems, Appearance, JustifyContent, LogicalInsets, Motion, Pose, UiChildren, UiNode, button, hbox, label, theme_ctx, vbox}
 use silver_layout.Dimension;
@@ -56,6 +58,8 @@ pub struct Palette {
     pub accent: u32,
     pub tint: u32,
     pub on_accent: u32,
+    pub on_tint: u32,
+    pub on_negative: u32,
     pub positive: u32,
     pub negative: u32,
     pub caution: u32,
@@ -67,39 +71,31 @@ derive Clone, Copy for Palette;
 pub pure fn px(n: f32) -> Dimension = Dimension.px(n.max(0.0f32));
 
 impl Palette {
-    pub pure fn light() -> Self {
-        Palette {
-            canvas: 0xF5F6FAu32,
-            surface: 0xFFFFFFu32,
-            subtle: 0xF0F1F6u32,
-            edge: 0xDFE2ECu32,
-            ink: 0x202337u32,
-            muted: 0x666C83u32,
-            accent: 0x6050DBu32,
-            tint: 0xEEEBFFu32,
-            on_accent: 0xFFFFFFu32,
-            positive: 0x087C63u32,
-            negative: 0xC23C54u32,
-            caution: 0x976000u32,
-            metrics: Metrics {},
-        }
+    pub pure fn light() -> Self = Self.from_colors(ColorScheme.new(.light));
+    pub pure fn dark() -> Self = Self.from_colors(ColorScheme.new(.dark));
+
+    pub fn current() -> #[theme_ctx] Self {
+        let theme = theme_ctx()#;
+        Self.from_colors(theme.colors())
     }
 
-    pub pure fn dark() -> Self {
+    pub pure fn from_colors(p: ColorScheme, .metrics: Metrics = Metrics {}) -> Self {
         Palette {
-            canvas: 0x13151Eu32,
-            surface: 0x1D202Cu32,
-            subtle: 0x282C3Du32,
-            edge: 0x383C50u32,
-            ink: 0xF4F4FFu32,
-            muted: 0xADB3CCu32,
-            accent: 0xB5A8FFu32,
-            tint: 0x353053u32,
-            on_accent: 0x191633u32,
-            positive: 0x59D8B0u32,
-            negative: 0xFF8596u32,
-            caution: 0xF8BD6Au32,
-            metrics: Metrics {},
+            canvas: p.canvas,
+            surface: p.surface,
+            subtle: p.subtle,
+            edge: p.edge,
+            ink: p.ink,
+            muted: p.muted,
+            accent: p.accent,
+            tint: p.tint,
+            on_accent: p.on_accent,
+            on_tint: p.on_tint,
+            positive: p.positive,
+            negative: p.negative,
+            on_negative: p.on_negative,
+            caution: p.caution,
+            metrics: metrics,
         }
     }
 
@@ -141,10 +137,10 @@ impl Palette {
         let base = Appearance.empty().rounded(m.radius).type_size(m.font);
         let look = style match {
             .primary => base.fill(self.accent).ink(self.on_accent),
-            .secondary => base.fill(self.tint).ink(self.accent),
+            .secondary => base.fill(self.tint).ink(self.on_tint),
             .outline => base.fill(self.surface).ink(self.ink).border(self.edge, 1.0f32),
             .plain => base.fill(self.surface).ink(self.ink),
-            .danger => base.fill(self.negative).ink(self.on_accent),
+            .danger => base.fill(self.negative).ink(self.on_negative),
             .link => base.fill(self.surface).ink(self.accent),
         }
         button {
@@ -170,7 +166,7 @@ impl Palette {
             text_align: 0.5f32,
             single_line: true,
             bg: linear_rgb(bg),
-            color: linear_rgb(self.color(tone)),
+            color: linear_rgb(readable(self.color(tone), bg)),
             radius: 12.0f32,
         }#
     }
@@ -185,7 +181,7 @@ impl Palette {
             font_px: (size * 0.39f32).as(u16),
             radius: size * 0.5f32,
             bg: linear_rgb(color.unwrap_or(self.accent)),
-            color: linear_rgb(self.on_accent),
+            color: linear_rgb(foreground(color.unwrap_or(self.accent))),
         }#
     }
 
@@ -288,7 +284,7 @@ impl Palette {
     pub fn chip(self, title: str, selected: bool, width: f32) -> #[theme_ctx] UiNode {
         let fill = if selected { self.tint } else { self.surface }
         let edge = if selected { self.accent } else { self.edge }
-        let ink = if selected { self.accent } else { self.ink }
+        let ink = if selected { self.on_tint } else { self.ink }
         button {
             title,
             width: px(width),
@@ -449,7 +445,7 @@ impl Palette {
 
     pub fn nav_item(self, title: str, selected: bool, width: f32) -> #[theme_ctx] UiNode {
         let bg = if selected { self.tint } else { self.surface }
-        let ink = if selected { self.accent } else { self.muted }
+        let ink = if selected { self.on_tint } else { self.muted }
         hbox {
             width: px(width),
             height: 38px,

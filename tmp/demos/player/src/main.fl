@@ -67,10 +67,6 @@ typealias Mounted = MountedState<Player, Change, Command>;
 
 const W: u32 = 1000u32;
 const H: u32 = 720u32;
-const ACCENT: u32 = 0xA4F4CEu32;
-const INK: u32 = 0x11161Bu32;
-const WHITE: u32 = 0xF1F3F6u32;
-const MUTED: u32 = 0xA0AAB8u32;
 
 struct Player {
     api: *Decoder,
@@ -93,9 +89,10 @@ fn seek_position(fraction: f32, length: u64) -> u64 {
     (length.as(f64) * fraction.max(0.0f32).as(f64)).as(u64)
 }
 
-fn transport_style(selected: bool) -> Appearance {
+fn transport_style(selected: bool) -> #[theme_ctx] Appearance {
+    let colors = theme_ctx()#.colors();
     let shape = Appearance.empty().rounded(21.0f32).type_size(15u16);
-    if selected { shape.fill(ACCENT).ink(INK) } else { shape }
+    if selected { shape.fill(colors.accent).ink(colors.on_accent) } else { shape }
 }
 
 fn transport_motion() -> Motion {
@@ -103,7 +100,7 @@ fn transport_motion() -> Motion {
 }
 
 fn transport(title: str) -> #[theme_ctx] UiNode {
-    secondary_button { title, width: 104px, height: 42px, appearance: transport_style(false) }#.motion(transport_motion())
+    secondary_button { title, width: 104px, height: 42px, appearance: transport_style(false)# }#.motion(transport_motion())
 }
 
 impl Player {
@@ -132,7 +129,7 @@ impl Player {
             self.muted.*,
             width: 104px,
             height: 42px,
-            appearance: transport_style(self.muted.*),
+            appearance: transport_style(self.muted.*)#,
         }#
     }
 
@@ -171,27 +168,28 @@ impl Animator for Player {
 
 impl MountableView<Change, Command> for Player {
     fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode {
+        let colors = theme_ctx()#.colors();
         let title = String.from_str(self.title.as_str());
         let play =
-            button { "", width: 104px, height: 42px, single_line: true, text_align: 0.5f32, appearance: transport_style(true) }#
+            button { "", width: 104px, height: 42px, single_line: true, text_align: 0.5f32, appearance: transport_style(true)# }#
                 .motion(transport_motion());
-        let timeline = slider { 0.0f32, width: 960px, height: 20px, bg: linear_rgb(ACCENT) }#;
+        let timeline = slider { 0.0f32, width: 960px, height: 20px, bg: linear_rgb(colors.accent) }#;
         vbox {
             width: 1000px,
             height: 720px,
             padding: 20.0f32,
             gap: 16.0f32,
-            bg: linear_rgb(INK),
+            bg: linear_rgb(colors.canvas),
             hbox {
                 width: 960px,
                 height: 26px,
-                label { "S I L V E R   /   PLAY", width: 210px, height: 26px, font_px: 15u16, color: linear_rgb(ACCENT), single_line: true }#,
+                label { "S I L V E R   /   PLAY", width: 210px, height: 26px, font_px: 15u16, color: linear_rgb(colors.accent), single_line: true }#,
                 label {
                     title.as_str(),
                     width: 540px,
                     height: 26px,
                     font_px: 16u16,
-                    color: linear_rgb(WHITE),
+                    color: linear_rgb(colors.ink),
                     single_line: true,
                     text_align: 0.5f32,
                 }#,
@@ -200,7 +198,7 @@ impl MountableView<Change, Command> for Player {
                     width: 210px,
                     height: 26px,
                     font_px: 14u16,
-                    color: linear_rgb(MUTED),
+                    color: linear_rgb(colors.muted),
                     single_line: true,
                     text_align: 1.0f32,
                 }#,
@@ -213,7 +211,7 @@ impl MountableView<Change, Command> for Player {
                 scope
                     .text(
                         Change.clock,
-                        label { "", width: 198px, height: 42px, single_line: true, font_px: 16u16, color: linear_rgb(WHITE) }#,
+                        label { "", width: 198px, height: 42px, single_line: true, font_px: 16u16, color: linear_rgb(colors.ink) }#,
                         Player.clock,
                     ),
                 hbox {
@@ -232,7 +230,7 @@ impl MountableView<Change, Command> for Player {
                     height: 42px,
                     single_line: true,
                     font_px: 14u16,
-                    color: linear_rgb(MUTED),
+                    color: linear_rgb(colors.muted),
                     text_align: 1.0f32,
                 }#,
             },
@@ -316,7 +314,7 @@ fn play(api: *Decoder, handle: usize, path: str) -> i32 {
     let linked = unsafe { win.attach_dma_feed(api.player_feed(handle)) }
     return fail("Vulkan DMA-BUF import unavailable") while not linked;
     let cfg = window_config { title: "Silver Player", width: W, height: H, target_hz: 120u32 }
-    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! {
+    let app = SilverApp.new_wgpu_fallback(cfg, Theme.from_colors(silver_gui.ColorScheme.new(.dark, .accent = .teal)))! {
         _ => return fail("Cannot create scene"),
     }
     let name = std.path.Path.new(path).file_name().unwrap_or(path);

@@ -1,4 +1,4 @@
-use model.{Change, Command, Gallery, PAGES, Page, Scope}
+use model.{ACCENTS, Change, Command, Gallery, PAGES, Page, Scope}
 use silver_gui.style.linear_rgb;
 use silver_gui.{AlignItems, LogicalInsets, UiChildren, UiNode, hbox, label, slider, theme_ctx, vbox}
 use silver_widgets.widgets.press_motion;
@@ -35,7 +35,7 @@ impl Page {
             .typography => "p.heading(\"Silver Gallery\", width)#",
             .layout => "scope.width(Change.expansion, pane, Gallery.length)",
             .motion => "button { \"Press\" }#.motion(press_motion())",
-            .colors => "p.swatch(p.accent, true)",
+            .colors => "ColorScheme.new(.dark, .accent = .teal)",
         }
 
     fn subtitle(self) -> str =
@@ -51,32 +51,11 @@ impl Page {
             .typography => "Compare text sizes, colors and alignment.",
             .layout => "Resize the first pane and watch its neighbor move.",
             .motion => "Compare scale, translation and opacity on pointer events.",
-            .colors => "Inspect the active palette. Change the accent at right.",
+            .colors => "Text and background contrast. Change the accent or mode at right.",
         }
 }
 
 impl Gallery {
-    fn palette(*self) -> Palette {
-        let dark = self.dark.*;
-        var p = if dark { Palette.dark() } else { Palette.light() }
-        self.color.* match {
-            1 => {
-                p.accent = if dark { 0x6BDBC3u32 } else { 0x057965u32 }
-                p.tint = if dark { 0x143F3Bu32 } else { 0xDCF6EFu32 }
-            },
-            2 => {
-                p.accent = if dark { 0xFFA0B4u32 } else { 0xBE3A60u32 }
-                p.tint = if dark { 0x48283Bu32 } else { 0xFCE7EEu32 }
-            },
-            3 => {
-                p.accent = if dark { 0x8FBDFFu32 } else { 0x2462B9u32 }
-                p.tint = if dark { 0x213757u32 } else { 0xE1EDFFu32 }
-            },
-            _ => {},
-        }
-        p
-    }
-
     fn rail(*self, scope: *Scope, p: Palette) -> #[theme_ctx] UiNode {
         let page = self.page.*;
         let backend = p.status(self.backend.*, .positive, 188.0f32)#;
@@ -123,10 +102,11 @@ impl Gallery {
         let count = self.count.*;
         let dark = self.dark.*;
         let animate = self.animate.*;
-        let shades = [0x7261ECu32, 0x13977Du32, 0xDC527Bu32, 0x367AD9u32];
+        let theme = theme_ctx()#;
+        let mode = theme.colors().mode;
         var colors = UiChildren.new();
         for i in 0usize..4usize {
-            colors.push(scope.on(Command.color(i), p.swatch(shades[i].*, color == i)));
+            colors.push(scope.on(Command.color(i), p.swatch(ACCENTS[i].*.resolve(mode), color == i)));
         }
         let amount = slider { 0.0f32, width: 236px, height: 18px, bg: linear_rgb(p.accent) }#;
         let output = p.text("", 76.0f32, 24.0f32, .align = 1.0f32, .ink = p.accent)#;
@@ -160,7 +140,9 @@ impl Gallery {
     }
 
     fn shell(*self, scope: *Scope) -> #[theme_ctx] UiNode {
-        let p = self.palette();
+        let theme = theme_ctx()#;
+        let colors = theme.colors();
+        let p = Palette.from_colors(colors);
         let page = self.page.*;
         let title = std.fmt.format("{}/12", self.index() + 1usize);
         var local = scope.fresh();
@@ -216,16 +198,16 @@ impl Gallery {
                             padding: 24.0f32,
                             radius: 18.0f32,
                             gap: 14.0f32,
-                            bg: linear_rgb(0x202237u32),
+                            bg: linear_rgb(colors.inverse),
                             hbox {
                                 width: 552px,
                                 height: 36px,
                                 align_items: AlignItems.center,
-                                p.text("FLURRY", 456.0f32, 24.0f32, .size = 12u16, .ink = 0xBDC2E1u32)#,
-                                local.on(Command.copy, Palette.dark().action(if copied { "Copied" } else { "Copy" }, .secondary, 96.0f32)#),
+                                p.text("FLURRY", 456.0f32, 24.0f32, .size = 12u16, .ink = colors.inverse_muted)#,
+                                local.on(Command.copy, p.action(if copied { "Copied" } else { "Copy" }, .secondary, 96.0f32)#),
                             },
-                            p.text(page.example(), 552.0f32, 40.0f32, .size = 16u16, .ink = 0xC4F1E3u32)#,
-                            p.text("silver_widgets   /   silver_gui", 552.0f32, 20.0f32, .size = 12u16, .ink = 0xA7ADC7u32)#,
+                            p.text(page.example(), 552.0f32, 40.0f32, .size = 16u16, .ink = colors.inverse_accent)#,
+                            p.text("silver_widgets   /   silver_gui", 552.0f32, 20.0f32, .size = 12u16, .ink = colors.inverse_muted)#,
                         },
                     },
                     inspector,

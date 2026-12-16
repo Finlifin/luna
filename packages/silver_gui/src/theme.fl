@@ -2,11 +2,16 @@
     Perceptual OKLCH/LinearColor design tokens (`Theme`) and zero-overhead
     `^attrs.effects.direct_passing` `#theme_ctx` ambient context effect.
 -}
+use colors.{ColorScheme, mix}
 use silver_raster.OklchColor;
 use std.prelude.*;
+use style.linear_rgb;
 use wgpu_kit.LinearColor;
 
 pub struct Theme {
+    scheme: ColorScheme,
+    pub shadow: LinearColor,
+    pub selection: LinearColor,
     pub surface: LinearColor,
     pub panel: LinearColor,
     pub card: LinearColor,
@@ -24,41 +29,46 @@ pub struct Theme {
 
 derive Clone, Copy, Debug for Theme;
 
+pure fn polar(rgb: u32) -> OklchColor {
+    let c = linear_rgb(rgb).to_oklab();
+    let chroma = (c.a * c.a + c.b * c.b).sqrt();
+    let angle = c.b.atan2(c.a) * 57.29578f32;
+    OklchColor.new(c.l, chroma, if angle < 0.0f32 { angle + 360.0f32 } else { angle }, c.alpha)
+}
+
 impl Theme {
-    pub pure fn silver_dark() -> Self {
+    pub pure fn silver_dark() -> Self = Self.from_colors(ColorScheme.new(.dark));
+    pub pure fn silver_light() -> Self = Self.from_colors(ColorScheme.new(.light));
+
+    pub pure fn colors(self) -> ColorScheme = self.scheme;
+
+    pub pure fn from_colors(p: ColorScheme) -> Self {
         Theme {
-            surface: LinearColor.from_srgb_u8(15u8, 18u8, 26u8, 255u8),
-            panel: LinearColor.from_srgb_u8(24u8, 29u8, 42u8, 255u8),
-            card: LinearColor.from_srgb_u8(33u8, 40u8, 58u8, 255u8),
-            accent: OklchColor.new(0.66f32, 0.16f32, 235.0f32, 1.0f32),
-            accent_end: OklchColor.new(0.70f32, 0.17f32, 275.0f32, 1.0f32),
-            border: LinearColor.from_srgb_u8(78u8, 92u8, 124u8, 200u8),
-            text_primary: LinearColor.from_srgb_u8(242u8, 245u8, 252u8, 255u8),
-            text_secondary: LinearColor.from_srgb_u8(164u8, 176u8, 202u8, 255u8),
-            danger: LinearColor.from_srgb_u8(232u8, 86u8, 102u8, 255u8),
+            scheme: p,
+            surface: linear_rgb(p.canvas),
+            panel: linear_rgb(p.surface),
+            card: linear_rgb(p.subtle),
+            accent: polar(p.accent),
+            accent_end: polar(mix(p.accent, p.ink, 0.20f32)),
+            border: linear_rgb(p.edge),
+            text_primary: linear_rgb(p.ink),
+            text_secondary: linear_rgb(p.muted),
+            danger: linear_rgb(p.negative),
+            on_accent: linear_rgb(p.on_accent),
+            selection: linear_rgb(p.selected),
+            shadow: linear_rgb(0u32).with_alpha(0.35f32),
             radius: 12.0f32,
             button_radius: 8.0f32,
-            on_accent: LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
             use_squircle: true,
         }
     }
 
-    pub pure fn silver_light() -> Self {
-        Theme {
-            surface: LinearColor.from_srgb_u8(246u8, 248u8, 252u8, 255u8),
-            panel: LinearColor.from_srgb_u8(255u8, 255u8, 255u8, 255u8),
-            card: LinearColor.from_srgb_u8(240u8, 244u8, 250u8, 255u8),
-            accent: OklchColor.new(0.56f32, 0.17f32, 240.0f32, 1.0f32),
-            accent_end: OklchColor.new(0.62f32, 0.18f32, 275.0f32, 1.0f32),
-            border: LinearColor.from_srgb_u8(206u8, 214u8, 228u8, 255u8),
-            text_primary: LinearColor.from_srgb_u8(22u8, 28u8, 40u8, 255u8),
-            text_secondary: LinearColor.from_srgb_u8(94u8, 106u8, 130u8, 255u8),
-            danger: LinearColor.from_srgb_u8(212u8, 56u8, 72u8, 255u8),
-            radius: 12.0f32,
-            button_radius: 8.0f32,
-            on_accent: LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32),
-            use_squircle: true,
-        }
+    pub pure fn with_colors(self, p: ColorScheme) -> Self {
+        var next = Self.from_colors(p);
+        next.radius = self.radius;
+        next.button_radius = self.button_radius;
+        next.use_squircle = self.use_squircle;
+        next
     }
 }
 

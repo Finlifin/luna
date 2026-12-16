@@ -1,6 +1,6 @@
 # Silver Widgets
 
-`Palette.light()` 和 `Palette.dark()` 给出可复制的视觉参数。用 `metrics` 控制动作按钮尺寸。所有构建器返回 Silver 的普通 UiNode，接受主题上下文。通过 `scope.on` 或显式 tag 绑定动作，按需追加 motion。多目标组件使用连续标签，调用方负责登记互不重叠的范围。
+用 `Palette.current()#` 跟随主题，或用 `Palette.from_colors(colors)` 指定配色。`Palette.light()` 和 `Palette.dark()` 给出可复制的视觉参数。用 `metrics` 控制动作按钮尺寸。所有构建器返回 Silver 的普通 UiNode，接受主题上下文。通过 `scope.on` 或显式 tag 绑定动作，按需追加 motion。多目标组件使用连续标签，调用方负责登记互不重叠的范围。
 
 - `checkbox` 支持未选、混合、选中。`radio`、`switch_row`、`chip` 和 `segment` 接受受控状态。
 - `segments`、`pager`、`rating` 和 `Bars.plot` 的首个目标是 first_tag，随后以零为起点加上原始数据索引。日历以每月 1 日作为第一个目标。

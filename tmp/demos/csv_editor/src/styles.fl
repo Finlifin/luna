@@ -1,19 +1,6 @@
 use silver_gui.Appearance;
 use std.prelude.*;
 
-const PAPER: u32 = 0xf1f4f5u32;
-const WHITE: u32 = 0xffffffu32;
-const NIGHT: u32 = 0x132635u32;
-const MUTED: u32 = 0x556a79u32;
-const LINE: u32 = 0xdce4e7u32;
-const MINT: u32 = 0x5be1b3u32;
-const TEAL: u32 = 0x006c55u32;
-const ACTIVE: u32 = 0xacedd7u32;
-const HOVER: u32 = 0xe3f5f0u32;
-const DIM: u32 = 0xacc0ccu32;
-const BAR: u32 = 0x233e50u32;
-const STRIPE: u32 = 0xf8fafbu32;
-
-fn stripe(i: usize) -> u32 = (i % 2usize == 0usize).select(WHITE, STRIPE);
+fn colors() -> silver_gui.ColorScheme = silver_gui.ColorScheme.new(.light, .accent = .teal);
 
 fn chip(bg: u32, fg: u32) -> Appearance = Appearance.empty().fill(bg).ink(fg).rounded(8.0f32).type_size(13u16);

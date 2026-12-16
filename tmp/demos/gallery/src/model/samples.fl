@@ -33,7 +33,7 @@ impl Gallery {
     }
 
     fn check_view(*self, i: usize) -> #[theme_ctx] UiNode {
-        self.palette().checkbox("Tri-state", self.mark.*, 244.0f32)#
+        Palette.current()#.checkbox("Tri-state", self.mark.*, 244.0f32)#
     }
 
     fn selection(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
@@ -315,10 +315,16 @@ impl Gallery {
     }
 
     fn colors(*self, p: Palette) -> #[theme_ctx] UiNode {
-        let values = [p.accent, p.tint, p.ink, p.muted, p.positive, p.caution, p.negative];
-        let names = ["Accent", "Tint", "Ink", "Muted", "Success", "Warning", "Danger"];
+        let c = theme_ctx()#.colors();
+        let backgrounds = [c.accent, c.tint, c.surface, c.inverse, c.hover, c.pressed, c.negative];
+        let inks = [c.on_accent, c.on_tint, c.ink, c.inverse_accent, c.ink, c.ink, c.on_negative];
+        let names = ["Accent", "Tint", "Surface", "Inverse", "Hover", "Pressed", "Danger"];
         var items = UiChildren.new();
         for i in 0usize..7usize {
+            let bg = backgrounds[i].*;
+            let fg = inks[i].*;
+            let ratio = (silver_gui.colors.contrast(fg, bg) * 100.0f32).round().as(u32);
+            let value = std.fmt.format("{}.{}{} : 1", ratio / 100u32, ratio / 10u32 % 10u32, ratio % 10u32);
             items
                 .push(
                     hbox {
@@ -326,8 +332,19 @@ impl Gallery {
                         height: 36px,
                         gap: 18.0f32,
                         align_items: AlignItems.center,
-                        hbox { width: 132px, height: 32px, radius: 6.0f32, bg: linear_rgb(values[i].*) },
-                        p.text(names[i].*, 200.0f32, 32.0f32)#,
+                        label {
+                            "Aa  0123",
+                            width: 152px,
+                            height: 34px,
+                            color: linear_rgb(fg),
+                            bg: linear_rgb(bg),
+                            text_align: 0.5f32,
+                            single_line: true,
+                            font_px: 16u16,
+                            radius: 7.0f32,
+                        }#,
+                        p.text(names[i].*, 186.0f32, 32.0f32)#,
+                        p.text(value.as_str(), 148.0f32, 32.0f32, .align = 1.0f32, .ink = p.muted)#,
                     },
                 );
         }

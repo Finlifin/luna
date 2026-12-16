@@ -1748,7 +1748,7 @@ impl SilverApp {
             x = left + cursor;
             if editing.focused and not editing.placeholder and editing.anchor != editing.cursor {
                 let anchor = left + line.caret_rect(editing.anchor).x;
-                self.text_mark(Rect.new(x.min(anchor), top, f32_abs(x - anchor), height), accent.with_alpha(0.25f32), slot);
+                self.text_mark(Rect.new(x.min(anchor), top, f32_abs(x - anchor), height), self.theme.*.selection, slot);
             }
             if line.line_count() > 0usize {
                 let baseline = (rect.center().y + px.as(f32) * 0.36f32).round();
@@ -1846,7 +1846,7 @@ impl SilverApp {
                         offset: Vec2.new(0.0f32, 4.0f32 * scale),
                         blur_radius: 10.0f32 * scale,
                         spread: 0.0f32,
-                        color: LinearColor.new(0.0f32, 0.0f32, 0.0f32, 0.35f32),
+                        color: t.shadow,
                     },
                 );
         }

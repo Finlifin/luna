@@ -89,9 +89,7 @@ impl Appearance {
     }
 }
 
-pub pure fn linear_rgb(rgb: u32) -> LinearColor {
-    LinearColor.from_srgb_u8(rgb'bitvec[16..24].as(u8), rgb'bitvec[8..16].as(u8), rgb'bitvec[0..8].as(u8), 255u8)
-}
+pub pure fn linear_rgb(rgb: u32) -> LinearColor = LinearColor.from_hex(rgb, 1.0f32);
 
 pub struct Selector
 where

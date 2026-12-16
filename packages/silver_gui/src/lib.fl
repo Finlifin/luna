@@ -40,6 +40,7 @@ pub mod desktop;
 pub use desktop.{DesktopController, DesktopSession}
 pub use scheduler.{FrameScheduler, KeyedList, ListId, SlotId, VirtualWindow}
 
+pub mod colors;
 pub mod theme;
 pub mod style;
 
@@ -48,6 +49,7 @@ pub use style.{Appearance, StyleSheet}
 mod tests;
 
 pub use app.{GuiErr, SilverApp}
+pub use colors.{Accent, ColorScheme, SchemeMode}
 pub use control_chain.{
     ActiveAnimGuard,
     DebouncedSearchState,

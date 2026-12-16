@@ -3,16 +3,17 @@
 `Theme` 提供默认值。`StyleSheet` 把选择器和稀疏的 `Appearance` 补丁组合起来。用 `appearance` 传递给 DSL，或在自绘控件里使用同一份解析结果。
 
 ```flurry
-use silver_gui.{StyleSheet, Appearance};
-use silver_gui.style.{Selector, DISABLED, HOVER};
+use silver_gui.{Appearance, ColorScheme, StyleSheet}
+use silver_gui.style.{Selector, DISABLED, HOVER}
 
 enum Role { primary, secondary }
 derive Copy, Clone, Eq for Role;
 
+let colors = ColorScheme.new(.dark, .accent = .teal);
 var sheet = StyleSheet<Role>.new();
 let action = Selector<Role>.for_role(Role.primary);
-sheet.add(action, Appearance.empty().fill(0x17213au32).rounded(12.0f32));
-sheet.add(action.requiring(HOVER).excluding(DISABLED), Appearance.empty().border(0x76edc6u32, 1.0f32));
+sheet.add(action, Appearance.empty().fill(colors.surface).ink(colors.ink).rounded(12.0f32));
+sheet.add(action.requiring(HOVER).excluding(DISABLED), Appearance.empty().border(colors.accent, 1.0f32));
 let look = sheet.resolve(Role.primary, HOVER, Appearance.empty());
 ```
 
@@ -22,6 +23,14 @@ let look = sheet.resolve(Role.primary, HOVER, Appearance.empty());
 - 颜色以 sRGB 0xRRGGBB 编写，转换为 LinearColor 后绘制。字号改变会导致文字重新测量，纯颜色改变仅影响绘制。
 - 几何放在 LayoutStyle，时间由 SpringState 推进。特效读取动画采样和布局矩形。控件的按压效果不参与布局计算。
 - 分配策略支持运行时 allocator。需要自行恢复内存不足时使用 try_add。
+
+## 主题配色
+
+用 `Theme.from_colors(colors)` 初始化主题。组件通过 `theme_ctx()#.colors()` 读取当前配色。亮暗模式和强调色独立选择，品牌色可用 `.custom(rgb)`。颜色值为 sRGB 0xRRGGBB，框架转换为线性色供绘制使用。
+
+挂载后调用 `scope.set_colors(colors)`，下一次 flush 会先更新主题，再重建绑定视图。需要自行维护主题时，用 `theme.with_colors(colors)` 保留几何参数。显式指定的颜色仍然有效，依赖主题的样式表应在配色变化时重新生成。
+
+背景和前景配对使用，例如 `surface` 与 `ink`、`accent` 与 `on_accent`、`tint` 与 `on_tint`。自定义组合与叠加透明度后需重新检查对比度。
 
 ## 组件与动态子节点
 

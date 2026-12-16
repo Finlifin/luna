@@ -93,7 +93,7 @@ impl MountableView<Change, Target, .H = layout.Slots> for Orbit {
             .text_char(ch) => {
                 if ch == 't' {
                     self.set_light(not self.light.*);
-                    pending.refresh();
+                    pending.set_colors(styles.Palette.scheme(self.light.*));
                 } else if ch == 'm' {
                     self.motion.reduced.* = not self.motion.reduced.*;
                 } else if ch == 'q' {

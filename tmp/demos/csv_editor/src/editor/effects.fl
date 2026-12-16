@@ -3,10 +3,10 @@ use editor.{Editor, Mode}
 use silver_gui.style.linear_rgb;
 use silver_gui.{Animator, Visual}
 use std.prelude.*;
-use styles.{ACTIVE, HOVER, MINT, WHITE, stripe}
 
 impl Animator for Editor {
     fn sample(*self, slot: u32) -> Visual {
+        let p = self.colors.*;
         let over = self.motion.hover.*.contains(slot);
         let pressed = self.motion.pressed.*.contains(slot);
         let pulse = self.motion.pulse.*.pos();
@@ -20,14 +20,19 @@ impl Animator for Editor {
             let col = cell.column;
             let active = self.sheet.row.* == row and self.sheet.col.* == col;
             let base = if active {
-                if self.mode.* == Mode.edit { 0xffde91u32 } else { ACTIVE }
+                if self.mode.* == Mode.edit { p.caution_tint } else { p.selected }
             } else if over {
-                HOVER
+                p.hover
             } else {
-                stripe(row)
+                if row % 2usize == 0usize { p.surface } else { p.stripe }
             }
             let amount = if active { pulse * 0.65f32 } else { 0.0f32 }
-            return Visual { x: 0.0f32, y: 0.0f32, inset: pressed.select(2.0f32, 0.0f32), tint: linear_rgb(base).lerp_oklab(linear_rgb(MINT), amount) }
+            return Visual {
+                x: 0.0f32,
+                y: 0.0f32,
+                inset: pressed.select(2.0f32, 0.0f32),
+                tint: linear_rgb(base).lerp_oklab(linear_rgb(p.inverse_accent), amount),
+            }
         }
         var fx = Visual.offset(0.0f32, 0.0f32);
         if slot == FIELD {
@@ -35,11 +40,11 @@ impl Animator for Editor {
         }
         if slot == SAVE {
             fx.y = -3.0f32 * status;
-            fx.tint = linear_rgb(MINT).lerp_oklab(linear_rgb(WHITE), status * 0.5f32 + over.select(0.15f32, 0.0f32));
+            fx.tint = linear_rgb(p.inverse_accent).lerp_oklab(linear_rgb(p.surface), status * 0.5f32 + over.select(0.15f32, 0.0f32));
         } else if slot == FIELD {
-            fx.tint = linear_rgb(if self.mode.* == Mode.browse { WHITE } else { 0xfff4d8u32 });
+            fx.tint = linear_rgb(if self.mode.* == Mode.browse { p.surface } else { p.caution_tint });
         } else if over {
-            fx.tint = linear_rgb(if slot == BACK or slot == NEXT or slot == EDIT { HOVER } else { 0x35586fu32 });
+            fx.tint = linear_rgb(if slot == BACK or slot == NEXT or slot == EDIT { p.hover } else { p.inverse_hover });
         }
         fx
     }

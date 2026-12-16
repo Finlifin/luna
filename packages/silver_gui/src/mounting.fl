@@ -138,6 +138,7 @@ pub struct BindingSet where M, S, A {
     cells: Vec<usize>,
     root: u64,
     rebuild: bool,
+    next_colors: ?colors.ColorScheme,
     patch_target: ?silver_layout.NodeId,
     pending: bool,
     cell_updates: u64,
@@ -159,6 +160,7 @@ where
             cells: Vec<usize>.new(),
             root: fresh_token(),
             rebuild: false,
+            next_colors: null,
             patch_target: null,
             pending: false,
             cell_updates: 0u64,
@@ -494,6 +496,12 @@ where
         }
     }
 
+    -- Resolve defaults and bound children against the same theme in one flush.
+    pub fn set_colors(*self, scheme: colors.ColorScheme) {
+        self.next_colors.* = scheme;
+        self.refresh();
+    }
+
     pub fn refresh(*self) {
         self.rebuild.* = true;
     }
@@ -589,6 +597,10 @@ where
     {
         if self.scope.rebuild.* {
             let target? = app.bindings.get(self.scope.root.*) else { return error GuiErr.NotMounted; }
+            if self.scope.next_colors.* is scheme? do {
+                let next = app.theme().with_colors(scheme);
+                app.set_theme(next);
+            }
             self.scope.* = BindingSet<M, S, A>.new();
             self.scope.patch_target.* = target;
             let _ = self.model.present_view(self.scope, app, self.slots)!;

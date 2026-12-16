@@ -288,7 +288,8 @@ test static_sections_survive_history_and_refresh {
     assert(hit(app.ref, 90i32, 230i32) matches Target.history(0usize)?);
     assert(orbit.slots.elem_ptr(1usize).current(app.ref).expect("mounted section") == history);
     orbit.model.set_light(true);
-    orbit.scope.refresh();
+    let next = styles.Palette.scheme(true);
+    orbit.scope.set_colors(next);
     orbit.flush(app.ref)! {
         _ => builtin.control.runtime_abort(),
     }
@@ -299,4 +300,6 @@ test static_sections_survive_history_and_refresh {
     assert(orbit.slots.elem_ptr(1usize).current(app.ref).expect("mounted section") == history);
     assert(orbit.slots.elem_ptr(3usize).current(app.ref).expect("mounted section") == keypad);
     assert_eq(app.full_rebuilds(), 1u64);
+    assert(app.theme().colors() == next);
+    assert(not app.theme().use_squircle);
 }

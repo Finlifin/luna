@@ -49,7 +49,7 @@ const HISTORY_START: u32 = COPY_TAG + 1u32;
 
 fn mount() -> SilverApp {
     let cfg = window_config { title: "Orbit", width: W, height: H, scale_factor: 1.0f32, target_hz: 60u32 }
-    var theme = Theme.silver_dark();
+    var theme = Theme.from_colors(Palette.scheme(false));
     theme.use_squircle = false;
     SilverApp.new_wgpu_fallback(cfg, theme)! {
         _ => builtin.control.runtime_abort(),
