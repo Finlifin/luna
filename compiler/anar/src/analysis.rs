@@ -137,7 +137,7 @@ pub struct FcuImplLocation {
 #[derive(Debug, Clone)]
 pub enum LiteralImpl {
     Selected(PathBuf, u32),
-    Primitive(crate::index::LiteralSignature),
+    Indexed(crate::index::LiteralSignature),
 }
 
 /// Authoritative FCU semantic analysis result (`fcu_elab` + `fcu_verify`) for a package.
@@ -249,10 +249,13 @@ impl PackageSnapshot {
         }
         let (target, line) = match target.as_ref() {
             LiteralImpl::Selected(file, line) => (file, *line),
-            LiteralImpl::Primitive(sig) => {
-                let index = self.index.base.as_deref().unwrap_or(&self.index);
-                let key = index.literal_impls.get(sig)?;
-                return analyzer.symbol_location_json(index.symbol(*key)?);
+            LiteralImpl::Indexed(sig) => {
+                let key = self
+                    .index
+                    .literal_impls
+                    .get(sig)
+                    .or_else(|| self.index.base.as_ref()?.literal_impls.get(sig))?;
+                return analyzer.symbol_location_json(self.index.symbol(*key)?);
             }
         };
         let start = LspPosition::new(line, 0);

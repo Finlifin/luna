@@ -237,6 +237,7 @@ pub struct MemberEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LiteralSignature {
+    pub package: String,
     pub subject: String,
     pub suffix: String,
     pub result: String,
@@ -928,8 +929,8 @@ impl<'a> IndexBuilder<'a> {
 
             self.register_def_name(&display_name, def_id, pkg.is_user_pkg);
 
-            // Mounted sysroot images may omit declaration spans. Keep a source
-            // index for primitive conversions that bypass trait dispatch.
+            // Mounted dependency images can omit declaration spans. Index source
+            // implementations by package and signature for cached conversions.
             if let ItemKind::Impl(imp) = &item.kind
                 && let Some(tr) = imp.trait_ref
                 && let ExprKind::NFApplication(head, args) = &tr.kind
@@ -940,6 +941,7 @@ impl<'a> IndexBuilder<'a> {
             {
                 self.index.literal_impls.insert(
                     LiteralSignature {
+                        package: pkg.pkg_name.to_owned(),
                         subject: format_expr_compact(imp.self_ty, self.source_map),
                         suffix: suffix.as_str().to_owned(),
                         result: format_expr_compact(result, self.source_map),

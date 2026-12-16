@@ -600,3 +600,62 @@ pure comptime fn initial() -> i32 { 3i32 }
             .is_empty()
     );
 }
+
+#[test]
+fn literal_suffix_navigation_across_cached_demo_dependencies() {
+    use anar::analysis::WorkspaceAnalyzer;
+    use anar::position::LineIndex;
+
+    let root = repo_library_dir().parent().unwrap().to_owned();
+    let geometry = root.join("packages/silver_layout/src/geometry.fl");
+    let geometry_src = fs::read_to_string(&geometry).unwrap();
+    let uri = path_to_uri(&geometry);
+    let mut analyzer = WorkspaceAnalyzer::new(Some(repo_library_dir()));
+    analyzer.set_semantic_provider(Some(Arc::new(
+        LunaFcuSemanticProvider::new().with_cache_dir(shared_cache_dir().to_path_buf()),
+    )));
+
+    // Both demos import silver_layout transitively through silver_gui. Opening
+    // the second package exercises the already cached dependency on a cold run.
+    for (file, suffixes) in [
+        ("calculator/src/layout/mod.fl", &["px"][..]),
+        ("calculator/src/keys.fl", &["px"][..]),
+        ("csv_editor/src/editor/layout.fl", &["px", "pct"][..]),
+    ] {
+        let path = root.join("tmp/demos").join(file);
+        let src = fs::read_to_string(&path).unwrap();
+        analyzer.open_document(&path_to_uri(&path), 1, src.clone());
+        let lines = LineIndex::new(&src);
+        for &suffix in suffixes {
+            let header = format!("impl LiteralInto<.{suffix}, Dimension> for Integer {{");
+            let row = geometry_src
+                .lines()
+                .position(|line| line == header)
+                .unwrap();
+            let mut checked = 0;
+            for (offset, _) in src.match_indices(suffix) {
+                if !src[..offset].ends_with(|c: char| c.is_ascii_digit()) {
+                    continue;
+                }
+                let pos = lines.offset_to_position(&src, offset);
+                for locations in [
+                    analyzer.goto_definition(&path, pos),
+                    analyzer.implementations(&path, pos),
+                ] {
+                    assert_eq!(locations.len(), 1, "{file} {pos:?} {locations:?}");
+                    let loc = &locations[0];
+                    assert_eq!(loc.get_str("uri"), Some(uri.as_str()), "{file} {pos:?}");
+                    let line = loc
+                        .get("range")
+                        .unwrap()
+                        .get("start")
+                        .unwrap()
+                        .get_i64("line");
+                    assert_eq!(line, Some(row as i64), "{file} {pos:?}");
+                }
+                checked += 1;
+            }
+            assert!(checked > 0, "missing {suffix} literals in {file}");
+        }
+    }
+}

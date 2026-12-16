@@ -274,6 +274,32 @@ fn decl_file_and_line(
         })
 }
 
+/// Recover the selected impl from a mounted dependency without re-running
+/// overload resolution. Its header survives even when source spans do not.
+fn cached_literal_impl(fcu: &Fcu, decl: DeclId) -> Option<anar::analysis::LiteralImpl> {
+    use fcu_tyres::{ClauseItem, decode_clauses};
+    let meta = fcu.decls.meta(decl)?;
+    let package = fcu.packages.package_name(meta.pkg)?;
+    let imp = fcu.decls.impls.get(decl.0)?;
+    let clauses = decode_clauses(&fcu.pool, imp.clauses);
+    let mut args = clauses.iter().filter_map(|clause| match clause {
+        ClauseItem::TraitArg(t) => Some(*t),
+        _ => None,
+    });
+    let semantic_pool::TermData::ValSymbol(suffix) = fcu.pool.view(args.next()?) else {
+        return None;
+    };
+    Some(anar::analysis::LiteralImpl::Indexed(
+        anar::index::LiteralSignature {
+            package: fcu.pool.sym_str(package).to_owned(),
+            subject: format_term(fcu, imp.subject),
+            suffix: fcu.pool.sym_str(suffix).to_owned(),
+            result: format_term(fcu, args.next()?),
+            comptime: imp.phase == ImplPhase::Comptime,
+        },
+    ))
+}
+
 fn populate_fcu_symbol_semantics(
     fcu: &Fcu,
     primary_pkg: PackageId,
@@ -361,13 +387,16 @@ fn populate_fcu_symbol_semantics(
         for (&span, &target) in sites.read().iter() {
             let Some(loc) = targets.entry(target).or_insert_with(|| match target {
                 LiteralTarget::Selected(decl) => decl_file_and_line(fcu, decl, mat)
-                    .map(|(path, line)| Arc::new(LiteralImpl::Selected(path, line))),
+                    .map(|(path, line)| LiteralImpl::Selected(path, line))
+                    .or_else(|| cached_literal_impl(fcu, decl))
+                    .map(Arc::new),
                 LiteralTarget::Primitive {
                     subject,
                     suffix,
                     result,
                     comptime,
-                } => Some(Arc::new(LiteralImpl::Primitive(LiteralSignature {
+                } => Some(Arc::new(LiteralImpl::Indexed(LiteralSignature {
+                    package: "builtin".to_owned(),
                     subject: format_term(fcu, subject),
                     suffix: fcu.pool.sym_str(suffix).to_owned(),
                     result: format_term(fcu, result),
