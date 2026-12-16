@@ -1,0 +1,242 @@
+use std.prelude.*;
+use std.ffi.c.DynamicLink;
+use std.ffi.with_cstr;
+use silver_desktop.DesktopWindow;
+use silver_gui.{Animator, Appearance, BindingSet, DesktopSession, Motion, MountableView, MountedState, Pose, SilverApp, Theme, UiNode, Visual, WidgetEvent, button, framebuffer, hbox, label, progress, theme_ctx, vbox, window_config}
+use silver_gui.style.linear_rgb;
+
+const Decoder: Type = DynamicLink {
+    player_open: fn(usize) -> usize,
+    player_close: fn(usize) -> void,
+    player_source: fn(usize) -> usize,
+    player_position: fn(usize) -> u64,
+    player_length: fn(usize) -> u64,
+    player_waiting: fn(usize) -> i32,
+    player_state: fn(usize) -> i32,
+    player_serial: fn(usize) -> u64,
+    player_seek: fn(usize, u64) -> void,
+    player_toggle: fn(usize) -> void,
+    player_mute: fn(usize, i32) -> void,
+} match {
+    t! => t,
+    error _ => builtin.compiler.compile_error("invalid decoder ABI"),
+};
+
+enum Change { image, clock, controls }
+enum Command { play, back, forward, mute, scrub, restart }
+derive Clone, Copy, Eq for Change;
+derive Clone, Copy, Eq for Command;
+typealias Scope = BindingSet<Player, Change, Command>;
+typealias Mounted = MountedState<Player, Change, Command>;
+
+const W: u32 = 1000u32;
+const H: u32 = 720u32;
+const ACCENT: u32 = 0xA4F4CEu32;
+const INK: u32 = 0x11161Bu32;
+const WHITE: u32 = 0xF1F3F6u32;
+const MUTED: u32 = 0xA0AAB8u32;
+
+struct Player {
+    api: *Decoder,
+    handle: usize,
+    title: String,
+    duration: u64,
+    position: u64,
+    serial: u64,
+    state: i32,
+    muted: bool,
+    dragging: bool,
+}
+
+fn timecode(ms: u64) -> String {
+    let seconds = ms / 1000u64;
+    let rest = seconds % 60u64;
+    std.fmt.format("{}:{}{}", seconds / 60u64, rest / 10u64, rest % 10u64)
+}
+
+fn seek_position(x: f32, length: u64) -> u64 {
+    let t = ((x - 20.0f32) / 960.0f32).max(0.0f32).min(1.0f32);
+    (length.as(f64) * t.as(f64)).as(u64)
+}
+
+fn control(title: str, tag: u32, primary: bool) -> #[theme_ctx] UiNode {
+    let fill = if primary { ACCENT } else { 0x262D36u32 }
+    let color = if primary { INK } else { WHITE }
+    button {
+        title, tag: tag, width: 104px, height: 42px, font_px: 15u16,
+        appearance: Appearance.empty().fill(fill).ink(color).rounded(21.0f32),
+    }#.motion(Motion.new(.hover = Pose.new(.scale = 1.04f32), .press = Pose.new(.scale = 0.93f32)))
+}
+
+impl Player {
+    fn timeline(*self, index: usize) -> #[theme_ctx] UiNode {
+        let ratio = self.position.*.as(f32) / self.duration.*.max(1u64).as(f32);
+        progress { ratio, width: 960px, height: 10px, tag: 2u32, bg: linear_rgb(ACCENT) }#
+    }
+
+    fn clock(*self) -> String {
+        let pos = timecode(self.position.*);
+        let end = timecode(self.duration.*);
+        std.fmt.format("{}   /   {}", pos.as_str(), end.as_str())
+    }
+
+    fn controls(*self, index: usize) -> #[theme_ctx] UiNode {
+        let play = when {
+            self.state.* == 2i32 => "Replay",
+            self.state.* == 1i32 => "Play",
+            else => "Pause",
+        }
+        hbox {
+            width: 564px, height: 42px, gap: 11.0f32,
+            control("Start", 3u32, false)#,
+            control("− 10 s", 4u32, false)#,
+            control(play, 5u32, true)#,
+            control("+ 10 s", 6u32, false)#,
+            control(if self.muted.* { "Unmute" } else { "Mute" }, 7u32, false)#,
+        }
+    }
+
+    fn seek(*self, ms: u64) {
+        unsafe { self.api.*.player_seek(self.handle.*, ms); }
+    }
+
+    fn command(*self, cmd: Command, scope: *Scope) {
+        let h = self.handle.*;
+        cmd match {
+            .play => unsafe { self.api.*.player_toggle(h); },
+            .back => self.seek(self.position.*.saturating_sub(10000u64)),
+            .forward => self.seek(self.position.*.saturating_add(10000u64)),
+            .restart => self.seek(0u64),
+            .mute => {
+                self.muted.* = not self.muted.*;
+                let flag = if self.muted.* { 1i32 } else { 0i32 }
+                unsafe { self.api.*.player_mute(h, flag); }
+                scope.publish(Change.controls);
+            },
+            .scrub => {},
+        }
+    }
+}
+
+impl Animator for Player {
+    fn sample(*self, slot: u32) -> Visual = Visual.offset(0.0f32, 0.0f32);
+}
+
+impl MountableView<Change, Command> for Player {
+    fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode {
+        let title = String.from_str(self.title.as_str());
+        let _ = scope.action(1u32, Command.play);
+        let _ = scope.action(2u32, Command.scrub);
+        let _ = scope.action(3u32, Command.restart);
+        let _ = scope.action(4u32, Command.back);
+        let _ = scope.action(5u32, Command.play);
+        let _ = scope.action(6u32, Command.forward);
+        let _ = scope.action(7u32, Command.mute);
+        vbox {
+            width: 1000px, height: 720px, padding: 20.0f32, gap: 16.0f32, bg: linear_rgb(INK),
+            hbox {
+                width: 960px, height: 26px,
+                label { "S I L V E R   /   PLAY", width: 210px, height: 26px, font_px: 15u16, color: linear_rgb(ACCENT), single_line: true }#,
+                label { title.as_str(), width: 540px, height: 26px, font_px: 16u16, color: linear_rgb(WHITE), single_line: true, text_align: 0.5f32 }#,
+                label { "DMA-BUF   •   Vulkan", width: 210px, height: 26px, font_px: 14u16, color: linear_rgb(MUTED), single_line: true, text_align: 1.0f32 }#,
+            },
+            scope.surface(Change.image, framebuffer { width: 960px, height: 540px, radius: 12.0f32, tag: 1u32 }),
+            scope.bind(Change.clock, Player.timeline),
+            hbox {
+                width: 960px, height: 42px,
+                scope.text(Change.clock, label { "", width: 198px, height: 42px, single_line: true, font_px: 16u16, color: linear_rgb(WHITE) }#, Player.clock),
+                scope.bind(Change.controls, Player.controls),
+                label { "Space   /   ←  →", width: 198px, height: 42px, single_line: true, font_px: 14u16, color: linear_rgb(MUTED), text_align: 1.0f32 }#,
+            },
+        }
+    }
+
+    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
+        event match {
+            .action(tag) => if scope.message(tag) is cmd? do { self.command(cmd, scope); },
+            .press_tag(tag) => self.dragging.* = tag.contains(2u32),
+            .pointer_down(pos) or .pointer_move(pos) => if self.dragging.* { self.seek(seek_position(pos.x, self.duration.*)); },
+            .desktop_key(key, _) => key match {
+                .left => self.command(Command.back, scope),
+                .right => self.command(Command.forward, scope),
+                .home => self.command(Command.restart, scope),
+                .escape => return false,
+                _ => {},
+            },
+            .text_char(ch) => {
+                return false while ch == 'q';
+                if ch == ' ' { self.command(Command.play, scope); }
+                if ch == 'm' { self.command(Command.mute, scope); }
+            },
+            _ => {},
+        }
+        true
+    }
+
+    fn tick(*self, dt: f32) -> bool = false;
+
+    fn sample_inputs(*self, dt: f32, scope: *Scope) -> bool {
+        let h = self.handle.*;
+        let state = unsafe { self.api.*.player_state(h) }
+        let waiting = unsafe { self.api.*.player_waiting(h) } != 0i32;
+        let serial = unsafe { self.api.*.player_serial(h) }
+        let pos = unsafe { self.api.*.player_position(h) }
+        if serial != self.serial.* or state < 0i32 {
+            self.serial.* = serial;
+            scope.publish(Change.image);
+        }
+        if state != self.state.* {
+            self.state.* = state;
+            scope.publish(Change.controls);
+        }
+        if pos / 100u64 != self.position.* / 100u64 or (state != 0i32 and pos != self.position.*) {
+            self.position.* = pos;
+            scope.publish(Change.clock);
+        }
+        state == 0i32 or waiting
+    }
+}
+
+fn fail(message: str) -> i32 {
+    std.fmt.eprintln("Player: {}", message)! { _ => return 1i32, }
+    1i32
+}
+
+fn play(api: *Decoder, handle: usize, path: str) -> i32 {
+    var win = DesktopWindow.open("Silver  /  Player", W, H)! { _ => return fail("Cannot open Wayland"), }
+    -- The caller owns the decoder until this session and its GPU flights drop.
+    let linked = unsafe { win.attach_dma_source(api.player_source(handle)) }
+    return fail("Vulkan DMA-BUF import unavailable") while not linked;
+    let cfg = window_config { title: "Silver Player", width: W, height: H, target_hz: 120u32 }
+    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! { _ => return fail("Cannot create scene"), }
+    let name = std.path.Path.new(path).file_name().unwrap_or(path);
+    let model = Player {
+        api: api, handle: handle, title: String.from_str(name), duration: unsafe { api.player_length(handle) },
+        position: 0u64, serial: 0u64, state: 0i32, muted: false, dragging: false,
+    }
+    var session = DesktopSession<Mounted>.new(win, app, Mounted.new(model));
+    session.run()
+}
+
+fn open_decoder(api: *Decoder, path: str) -> usize {
+    with_cstr(path, |p| unsafe { api.player_open(p.addr()) })! { _ => return 0usize, }
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! { _ => return fail("Cannot read arguments"), }
+    return fail("Usage: player FILE") while args.len() != 2usize;
+    let path = args[1usize].as_str();
+    var api = Decoder.instantiate("\$ORIGIN/libsilver_player.so")! { _ => return fail("Run tmp/demos/player/run.sh"), }
+    let handle = open_decoder(api.ref, path);
+    return fail("Cannot open video or VA-API device") while handle == 0usize;
+    let status = play(api.ref, handle, path);
+    unsafe { api.player_close(handle); }
+    status
+}
+
+test media_time_and_scrub {
+    assert(timecode(125000u64).equals_str("2:05"));
+    assert(seek_position(-90.0f32, 7000u64) == 0u64);
+    assert(seek_position(500.0f32, 7000u64) == 3500u64);
+    assert(seek_position(1020.0f32, 7000u64) == 7000u64);
+}
