@@ -20,9 +20,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fcu::{CguId, Fcu, ModuleId, PackageId};
+use fcu::{CguId, Fcu, ModuleId, PackageId, TermId};
 use flurry_hash::{Sha256, hex_encode};
 use rustc_hash::{FxHashMap, FxHashSet};
+use semantic_pool::TermData;
 
 use crate::mono::MonoKey;
 use crate::unit::IirUnit;
@@ -210,7 +211,7 @@ pub struct CguDescriptor {
     pub defined_symbols: Vec<(String, [u8; 32])>,
     /// Sorted external callee ABI signatures referenced from OTHER CGUs.
     pub external_decls: Vec<ExternalSymbolAbi>,
-    /// SHA-256 digest of sorted static & vtable ownership in this CGU.
+    /// SHA-256 digest of static and vtable ownership and concrete layout dependencies.
     pub globals_hash: [u8; 32],
     /// Exact content-addressed SHA-256 cache key.
     pub cache_key: CguCacheKey,
@@ -411,6 +412,7 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
         }
     }
 
+    let mut layouts = FxHashMap::default();
     let mut cgus = Vec::with_capacity(raw_cgus.len());
     for (i, (kind, canonical_kind, name, artifact_kind, unit_indices)) in
         raw_cgus.into_iter().enumerate()
@@ -482,7 +484,8 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
         owned_vtables.dedup();
 
         let mut gh = Sha256::new();
-        gh.update(b"FLURRY_CGU_GLOBALS_V2");
+        gh.update(b"FLURRY_CGU_GLOBALS_V3");
+        hash_layout_dependencies(fcu, &unit_indices, units, &mut layouts, &mut gh);
         gh.update_u32(owned_statics.len() as u32);
         for st in &owned_statics {
             gh.update_str(st);
@@ -530,6 +533,61 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
         symbol_to_cgu,
         abi_shared_dedup_count,
         plan_hash,
+    }
+}
+
+// A nominal term names its declaration even when a field edit changes its
+// representation. Opaque pointers also hide the layout used by field GEPs.
+// Keep these dependencies local to the consuming CGU, outside the link ABI.
+fn hash_layout_dependencies(
+    fcu: &Fcu,
+    indices: &[usize],
+    units: &[IirUnit],
+    memo: &mut FxHashMap<TermId, [u8; 32]>,
+    hash: &mut Sha256,
+) {
+    let mut seen = FxHashSet::default();
+    let mut dependencies = Vec::new();
+    for &index in indices {
+        let unit = &units[index];
+        let types = unit
+            .params
+            .iter()
+            .map(|p| p.ty.core)
+            .chain(unit.env_params.iter().map(|p| p.ty.core))
+            .chain([unit.return_ty.core])
+            .chain(unit.locals.iter().map(|l| l.ty.core))
+            .chain(unit.tys.iter().map(|t| t.core))
+            .chain(unit.nominals.iter().copied());
+        for mut ty in types {
+            while seen.insert(ty) {
+                match fcu.pool.view(ty) {
+                    TermData::Pointer(inner)
+                    | TermData::Lift(inner)
+                    | TermData::Optional(inner) => {
+                        ty = inner;
+                    }
+                    TermData::Nominal { .. } | TermData::NormalForm { .. } | TermData::Tuple(_) => {
+                        dependencies.push(*memo.entry(ty).or_insert_with(|| {
+                            let mut h = Sha256::new();
+                            crate::mono::hash_term_canonical(fcu, ty, &mut h);
+                            h.update(&crate::symbol::layout(&crate::lower_term_to_physical_type(
+                                fcu, ty,
+                            )));
+                            h.finalize()
+                        }));
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    dependencies.sort_unstable();
+    dependencies.dedup();
+    hash.update_u32(dependencies.len() as u32);
+    for digest in dependencies {
+        hash.update(&digest);
     }
 }
 

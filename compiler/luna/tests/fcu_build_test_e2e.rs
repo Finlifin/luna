@@ -731,3 +731,56 @@ test generic_nonnull_niche_and_param_trait_impls {
         test_path_fcu(&source, &sysroot, &cache, &out, FcuBuildOptions::default()).unwrap();
     assert_eq!((report.passed_tests, report.failed_tests), (1, 0));
 }
+
+#[test]
+fn cached_field_reader_tracks_pointee_layout_across_modules() {
+    let work = fresh_temp_dir("pointee_layout");
+    let cache = work.join("cache");
+    let exe = work.join("app");
+    let entry = work.join("main.fl");
+    fs::write(
+        &entry,
+        r#"
+use reader;
+use model.Record;
+pub fn main() -> i32 {
+    let r = Record { prefix: 0, answer: 42, tail: 19 }
+    reader.get(r.ref)
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        work.join("reader.fl"),
+        r#"
+use model.Record;
+pub fn get(r: *Record) -> i32 { r.answer.* }
+"#,
+    )
+    .unwrap();
+
+    // The reader source and pointer ABI never change. The offset does.
+    for (prefix, reused) in [("i32", false), ("i64", false), ("i64", true), ("i32", true)] {
+        fs::write(
+            work.join("model.fl"),
+            format!("pub struct Record {{ prefix: {prefix}, answer: i32, tail: i32, }}"),
+        )
+        .unwrap();
+        let report = build_path_fcu(
+            &entry,
+            &sysroot_dir(),
+            &cache,
+            &exe,
+            FcuBuildOptions::default(),
+        )
+        .expect("build field reader");
+        assert_eq!(
+            Command::new(&exe).status().unwrap().code(),
+            Some(42),
+            "{prefix}"
+        );
+        if reused {
+            assert!(report.codegen.cache_hits >= report.cgu_count);
+        }
+    }
+}
