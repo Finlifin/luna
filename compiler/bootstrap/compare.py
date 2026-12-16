@@ -463,6 +463,19 @@ SPEC_GENERIC = SPEC_POINTER.replace("p: *Data) -> &p *i32 { p.n }", "p: *T) -> &
     "project(self)", "project<i32>(self.n)"
 )
 
+TRAIT_RETURN = """trait State {
+    spec fn region(*self) -> MemoryView { self }
+    fn ptr(*self) -> &Self.as(State).region(self) *i32;
+}
+struct Data { n: i32, m: i32 }
+impl State for Data {
+    spec fn region(*self) -> MemoryView { self.n'refcell }
+    fn ptr(*self) -> &Self.as(State).region(self) *i32 { self.n }
+}
+pub fn fetch(p: *A) -> &A.as(State).region(p) *i32 where A :- State { p.ptr() }
+fn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref).* }
+"""
+
 TRAIT_ACCESS = """trait State {
     spec fn region(*self) -> MemoryView { self }
     fn get(*self) -> i32 where outcomes read(self);
@@ -532,6 +545,13 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "qualified_return": (TRAIT_RETURN, 42),
+    "qualified_return_inherited": (TRAIT_RETURN.replace("&Self.as(State).region(self) *i32 {", "*i32 {"), 42),
+    "qualified_return_private": ("struct Pair { n: i32, m: i32 } fn ptr(p: *Pair) -> &p.n *i32 { p.m } fn main() -> i32 { 0 }", None),
+    "qualified_return_default": (TRAIT_RETURN.replace("spec fn region(*self) -> MemoryView { self.n'refcell }", ""), 42),
+    "qualified_return_missing": (TRAIT_RETURN.replace("A.as(State).region(p)", "A.as(State).other(p)"), None),
+    "qualified_return_param": (TRAIT_RETURN.replace("A.as(State).region(p)", "A.as(State).region(q)"), None),
+    "qualified_return_wrong": (TRAIT_RETURN.replace("{ self.n }", "{ self.m }"), None),
     "conditional_wrong_capacity": (CAPACITY.replace("{ 41 }", "{ self.cap.* = 0usize; 41 }"), None),
     "conditional_join": (CAPACITY.replace("if size + additional <= self.cap.* { 41 } else { self.cap.* = size + additional; 42 }", "let result = if size + additional <= self.cap.* { 41 } else { 42 } self.cap.* = size; result"), None),
     "conditional_capacity": (CAPACITY, 42),

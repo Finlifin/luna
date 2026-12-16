@@ -21,6 +21,7 @@ pub struct Declaration {
     member: ?usize,
     logical: usize,
     boundary: bool,
+    explicit_view: bool,
     effect_bound: ?u32,
     is_unsafe: bool,
     is_pure: bool,
@@ -358,6 +359,25 @@ fn verify_contracts(
                     paths.bounds[i].* = effects;
                 }
             }
+            for k in 0usize..req.returns.len() {
+                let input = req.returns[k].*;
+                let selection? = input.selection else { continue; }
+                let item = paths.selections[selection];
+                let pos = item.member.*;
+                let nodes = types[req.first.* + input.slot].nodes;
+                if
+                    item.receiver.nodes[0usize].path.as_str() != "Self"
+                        or item.contract.interface(scope, files, owner) != id
+                        or nodes.len() != 2usize
+                        or nodes[0usize].path.as_str() != "Self"
+                        or nodes[1usize].prefix.* != Prefix.pointer
+                {
+                    s.reject(pos, "expected a view on the declaring trait receiver");
+                }
+                var at = pos;
+                let path = paths.abstract_path(scope, files, owner, pos, id, identifier(s, at.ref));
+                req.view.* = paths.include_return(req.view.*, input.slot, path);
+            }
             req.result match {
                 ty? => {
                     scope.items.qualify(s, id, ty);
@@ -393,7 +413,11 @@ fn verify_contracts(
                     ty? => ty.resolve_in(scope, files, owner, req.clause.*, inputs.as_slice(), instance.subject),
                     null => ValueType.unit,
                 }
-                if actual.count != req.count.* or actual.result != result or actual.view != req.view.* or sig.receiver.* != req.receiver.* {
+                let required = paths.realize_returns(scope, files, actual, req.view.*);
+                if not actual.explicit_view {
+                    decls[k].view.* = required;
+                }
+                if actual.count != req.count.* or actual.result != result or decls[k].view.* != required or sig.receiver.* != req.receiver.* {
                     source.reject(actual.start, "incompatible trait method");
                 }
                 for n in 0usize..actual.count {
@@ -820,17 +844,30 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             while explicit and take(s, p.ref, "&") {
                 let pos = p;
                 let root = identifier(s, p.ref);
+                var selection: ?usize = null;
+                let key = if qualified_view(s, p) {
+                    let item = QualifiedView.parse(s, p.ref, root, pos);
+                    selection = paths.selections.len();
+                    paths.selections.push(item);
+                    let param = identifier(s, p.ref);
+                    expect(s, p.ref, ")");
+                    param
+                } else {
+                    root
+                }
                 var index: ?usize = null;
                 for i in first..names.len() {
                     var at = names[i].name.*;
-                    if identifier(s, at.ref) == root {
+                    if identifier(s, at.ref) == key {
                         index = i - first;
                     }
                 }
                 let slot? = index else { s.reject(pos, "unknown return view parameter"); }
                 let at = p;
                 var suffix: ?usize = null;
-                if view_suffix(s, p.ref) {
+                if selection.is_some() {
+                    suffix = pos;
+                } else if view_suffix(s, p.ref) {
                     if contract.is_some() {
                         s.reject(p, "projected trait views are unsupported");
                     }
@@ -838,7 +875,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 } else {
                     view = paths.include_return(view, slot, 0usize);
                 }
-                returns.push(ReturnInput { slot: slot, suffix: suffix });
+                returns.push(ReturnInput { selection: selection, slot: slot, suffix: suffix });
             }
             var row: ?TypeUse = null;
             if explicit and take(s, p.ref, "#") {
@@ -1267,15 +1304,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             ty? => ty.resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject),
             null => ValueType.unit,
         }
-        var view = sig.view.*;
-        for j in 0usize..sig.returns.len() {
-            let input = sig.returns[j].*;
-            let pos? = input.suffix else { continue; }
-            let items = paths.resolve(scope.ref, files, sig.owner.*, pos, params[first + input.slot].*, .inputs = indices.as_slice());
-            for k in 0usize..items.len() {
-                view = paths.include_return(view, input.slot, items[k].*);
-            }
-        }
+        let view = paths.bind_returns(scope.ref, files, sig, indices.as_slice(), variables.as_slice(), subject);
         decls
             .push(
                 Declaration {
@@ -1289,6 +1318,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     member: null,
                     logical: logical,
                     boundary: sig.access.* == Access.public,
+                    explicit_view: not sig.returns.is_empty(),
                     effect_bound: sig.effect_bound.*,
                     is_unsafe: sig.is_unsafe.*,
                     is_pure: sig.is_pure.*,
@@ -1346,6 +1376,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 callback.logical = 0usize;
                 callback.clause = null;
                 callback.boundary = false;
+                callback.explicit_view = false;
                 callback.effect_bound = null;
                 callback.cases = null;
                 callback.interface = null;
@@ -1436,6 +1467,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     concrete.count += 1usize;
                 }
                 let result? = scope.substitute(files, original.result, bindings.as_slice()) else { s.reject(original.start, "unresolved result"); }
+                let sig = signatures[functions[request.source.*].signature.*];
+                if original.explicit_view {
+                    concrete.view = paths.bind_returns(scope.ref, files, sig, indices.as_slice(), env.as_slice(), concrete.subject);
+                }
                 concrete.row = EffectSlot.apply(scope.ref, files, s, original.start, original.row, bindings.as_slice());
                 concrete.result = result;
                 decls.push(concrete);
@@ -3781,6 +3816,7 @@ enum ViewPart {
 derive Clone, Copy for ViewPart;
 
 struct ReturnInput {
+    selection: ?usize,
     slot: usize,
     suffix: ?usize,
 }
@@ -3857,6 +3893,65 @@ impl Paths {
         }
         self.returns.push(ReturnPath { slot: slot, path: path, rest: rest });
         self.returns.len() - 1usize
+    }
+
+    fn bind_returns(
+        *self,
+        scope: *Namespace,
+        files: Slice<Source>,
+        sig: *Signature,
+        inputs: Slice<IndexInput>,
+        args: Slice<Argument>,
+        subject: ?usize,
+    ) -> ?usize {
+        var view = sig.view.*;
+        let owner = sig.owner.*;
+        for j in 0usize..sig.returns.len() {
+            let input = sig.returns[j].*;
+            let pos? = input.suffix else { continue; }
+            let ty = inputs[input.slot].ty.*;
+            let items = input.selection match {
+                index? => {
+                    let item = self.selections[index];
+                    let api = item.contract.interface(scope, files, owner);
+                    let receiver = item.receiver.resolve_in(scope, files, owner, sig.clause.*, args, subject);
+                    var at = item.member.*;
+                    let name = identifier(files[owner].input(), at.ref);
+                    self.trait_paths(scope, files, owner, pos, api, name, receiver, ty, 0usize)
+                },
+                null => self.resolve(scope, files, owner, pos, ty, .inputs = inputs),
+            }
+            for k in 0usize..items.len() {
+                view = self.include_return(view, input.slot, items[k].*);
+            }
+        }
+        view
+    }
+
+    fn realize_returns(*self, scope: *Namespace, files: Slice<Source>, d: Declaration, head: ?usize) -> ?usize {
+        var cursor = head;
+        var view: ?usize = null;
+        while true {
+            let index? = cursor else { break; }
+            let item = self.returns[index].*;
+            cursor = item.rest;
+            if item.path == 0usize {
+                view = self.include_return(view, item.slot, 0usize);
+                continue;
+            }
+            let segment = self.nodes[item.path - 1usize].*;
+            let member = self.traits[segment.field].*;
+            let owner = scope.interfaces[member.interface].owner.*;
+            var p = member.pos;
+            let name = identifier(files[owner].input(), p.ref);
+            let receiver = ValueType.nominal(d.subject.unwrap());
+            let ty = ValueType.pointer(scope.wrapper(.pointer, receiver));
+            let paths = self.trait_paths(scope, files, d.owner, d.start, member.interface, name, receiver, ty, 0usize);
+            for j in 0usize..paths.len() {
+                view = self.include_return(view, item.slot, paths[j].*);
+            }
+        }
+        view
     }
 
     fn permits_return(*self, head: ?usize, slot: usize, path: usize) -> bool {
@@ -4887,7 +4982,7 @@ fn check_views(
                             let actual = sources[k].path.*;
                             let old = paths.dependencies[i].*;
                             continue while paths.permits_return(old, index, actual);
-                            if d.boundary or d.interface.is_some() {
+                            if d.boundary or d.interface.is_some() or (d.explicit_view and not paths.permits_return(d.view, index, actual)) {
                                 files[d.owner].input().reject(d.start, "return outside declared view");
                             }
                             let inferred = paths.include_return(old, index, if round > decls.len() { 0usize } else { actual });
