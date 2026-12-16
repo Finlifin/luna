@@ -61,6 +61,13 @@ keeps its definition reachable. Indirect calls use LLVM fastcc after
 checking arity and types. Closures and taking addresses of functions
 with open clauses, defaults or explicit return views remain open.
 
+Runtime pure functions check direct callees transitively, including
+recursive calls, and distinguish local addresses from external reads.
+Indirect calls in pure bodies require a pure function type. A pure
+function can supply an ordinary callback with an identical signature.
+The analysis conservatively rejects pointer-valued loads and lacks
+closure environments and value-receiver contracts.
+
 It supports forward calls, UTF-8 string literals, parentheses,
 addition, subtraction, multiplication,
 expression bodies, sequential let and var bindings, reassignment, boolean

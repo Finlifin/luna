@@ -132,7 +132,11 @@ fn declaration(h: *Sha256, files: Slice<Source>, packages: Slice<Package>, owner
 
 fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
     let args = scope.definitions[id].args;
-    if scope.definitions[id].origin.* == Origin.function {
+    let kind = scope.definitions[id].origin.*;
+    if kind == Origin.function or kind == Origin.pure_function {
+        if kind == Origin.pure_function {
+            byte(h, 29u8);
+        }
         byte(h, 28u8);
         let n = args.len() - 1usize;
         let count = n.as(u32).to_le_bytes();
@@ -418,6 +422,7 @@ fn impl_header(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>
             },
             null => inline_term(0u8, 0u32),
         }
+
         -- Missing defaults use DomainMarker.Any, independent of its pool index.
         let item = node("param", [sort, domain, inline_term(2u8, 4u32), name]);
         h.update(item.as_slice());

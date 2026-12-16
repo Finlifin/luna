@@ -8,6 +8,7 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    is_pure: bool,
     is_test: bool,
     clause: ?usize,
     strategy: ?usize,
@@ -199,6 +200,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    is_pure: bool,
     is_test: bool,
     clause: ?usize,
     receiver: bool,
@@ -293,6 +295,9 @@ fn verify_contracts(
                 -- Extra definitions have bodies to check but supply no trait member.
                 let index? = scope.interfaces[id].member(name) else { continue; }
                 let req = requirements[index];
+                if req.is_pure.* and not actual.is_pure {
+                    source.reject(actual.start, "trait requires a pure method");
+                }
                 let result = req.result match {
                     ty? => ty.resolve(scope, files, owner, .subject = instance.subject),
                     null => ValueType.unit,
@@ -496,6 +501,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 continue;
             }
             let is_test = not nested and take(s, p.ref, "test");
+            let is_pure = not is_test and take(s, p.ref, "pure");
             if not is_test {
                 expect(s, p.ref, "fn");
             }
@@ -600,6 +606,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                is_pure: is_pure,
                 is_test: is_test,
                 clause: clause,
                 view: view,
@@ -736,6 +743,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         decls
             .push(
                 Declaration {
+                    is_pure: sig.is_pure.*,
                     is_test: sig.is_test.*,
                     clause: sig.clause.*,
                     subject: subject,
@@ -829,7 +837,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         bodies.push(body);
         i += 1usize;
     }
-    check_views(files, scope.ref, decls.as_slice(), bodies.as_slice(), uses.as_slice());
+    check_views(files, scope.ref, decls.as_slice(), bodies.as_slice(), uses.as_slice(), contracts.as_slice());
     (modules, Program { requests: requests, parameters: parameters, scope: scope, params: params, decls: decls, bodies: bodies })
 }
 
@@ -1457,7 +1465,7 @@ impl Resolver {
             types.push(self.params[d.first + j].*);
         }
         types.push(d.result);
-        let ty = self.scope.*.function_type(types);
+        let ty = self.scope.*.function_type(types, d.is_pure);
         let .function(id) = ty else { std.process.abort(); }
         self.body.emit(.function(target, id))
     }
@@ -1999,6 +2007,17 @@ impl Resolver {
     fn inject(*self, target: ValueType, value: usize) -> usize {
         return value while self.body.types[value].* == target;
         target match {
+            .function(id) => {
+                let .function(actual) = self.body.types[value].* else { return value; }
+                let expected = self.scope.*.definitions[id];
+                let source = self.scope.*.definitions[actual];
+                return value while expected.origin.* != Origin.function or source.origin.* != Origin.pure_function;
+                return value while expected.args.len() != source.args.len();
+                for j in 0usize..expected.args.len() {
+                    return value while expected.args[j].* != source.args[j].*;
+                }
+                self.body.emit(.retype(value, target))
+            },
             .fallible(id) => {
                 let inner = self.scope.*.definitions[id].args[0usize].*;
                 let converted = self.inject(inner, value);
@@ -2533,7 +2552,75 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies
     origins
 }
 
-fn check_views(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, bodies: Slice<Body>, uses: Slice<Vec<Loan>>) {
+-- Follow calls from every pure obligation, including unused bodies.
+-- The declaration index distinguishes concrete type specializations.
+-- Within this IR all stores target private slots. A read must have
+-- positive evidence for every possible address reaching it.
+fn check_purity(
+    files: Slice<Source>,
+    scope: *Namespace,
+    decls: Slice<Declaration>,
+    bodies: Slice<Body>,
+    dependencies: Slice<bool>,
+    contracts: Slice<Vec<Signature>>,
+) {
+    let seen = Vec<bool>.new();
+    let work = Vec<usize>.new();
+    for i in 0usize..decls.len() {
+        seen.push(false);
+        if decls[i].is_pure.* {
+            work.push(i);
+        }
+    }
+    while not work.is_empty() {
+        let index? = work.pop() else { break; }
+        continue while seen[index].*;
+        seen[index].* = true;
+        let body = bodies[index];
+        let d = decls[index].*;
+        let s = files[d.owner].input();
+        for j in 0usize..body.ops.len() {
+            body.ops[j].* match {
+                .deref(ptr, ty) => {
+                    -- Reading an address out of local memory does not make
+                    -- its pointee private.
+                    if contains_pointer(scope, ty) {
+                        s.reject(d.start, "unproven pointer loaded from memory in pure function");
+                    }
+                    let sources = roots(scope, body, decls, dependencies, ptr);
+                    if sources.is_empty() {
+                        s.reject(d.start, "unknown pointer read in pure function");
+                    }
+                    for k in 0usize..sources.len() {
+                        let .address(_, _, _) = body.ops[sources[k].*].* else { s.reject(d.start, "external read in pure function"); }
+                    }
+                },
+                .call(target, _, _, _) => work.push(target),
+                .indirect(value, _, _, _) => {
+                    let .function(id) = body.types[value].* else { std.process.abort(); }
+                    if scope.definitions[id].origin.* != Origin.pure_function {
+                        s.reject(d.start, "indirect call lacks purity guarantee");
+                    }
+                },
+                .requirement(interface, member, _, _, _, _) => {
+                    if not contracts[interface][member].is_pure.* {
+                        s.reject(d.start, "trait method lacks purity guarantee");
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+fn check_views(
+    files: Slice<Source>,
+    scope: *Namespace,
+    decls: Slice<Declaration>,
+    bodies: Slice<Body>,
+    uses: Slice<Vec<Loan>>,
+    contracts: Slice<Vec<Signature>>,
+) {
     let dependencies = Vec<bool>.new();
     for i in 0usize..decls.len() {
         let d = decls[i].*;
@@ -2578,6 +2665,7 @@ fn check_views(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration
             }
         }
     }
+    check_purity(files, scope, decls, bodies, dependencies.as_slice(), contracts);
     for i in 0usize..decls.len() {
         let s = files[decls[i].owner.*].input();
         let body = bodies[i];

@@ -105,6 +105,21 @@ CELL = "struct Cell where T { value: T } "
 CELL_GET = CELL + "impl Cell<T> where T { fn get(self) -> T = self.value; } "
 
 CASES = {
+    "pure_fn_unqualified": (PLUS + "pure fn main() -> i32 { let f = plus; f(40) }", None),
+    "pure_fn_input": ("pure " + PLUS + "pure fn go(f: pure fn(i32) -> i32) -> i32 = f(40); fn main() -> i32 = go(plus);", 42),
+    "pure_fn_weaken": ("pure " + PLUS + "fn go(f: fn(i32) -> i32) -> i32 = f(40); fn main() -> i32 = go(plus);", 42),
+    "pure_fn_strengthen": (PLUS + "fn go(f: pure fn(i32) -> i32) -> i32 = f(40); fn main() -> i32 = go(plus);", None),
+    "pure_local_fn": ("pure " + PLUS + "pure fn main() -> i32 { let f = plus; f(40) }", 42),
+    "pure_multiple": ("fn read(p: *i32) -> i32 = p.*; fn other(p: *i32) -> i32 = 1; pure fn select(b: bool, p: *i32) -> i32 { let f = if b { read } else { other } f(p) } fn main() -> i32 = 42;", None),
+    "pure_read": ("pure fn read(p: *i32) -> i32 = p.*; fn main() -> i32 { let n = 42; read(n.ref) }", None),
+    "pure_unused": ("pure fn read(p: *i32) -> i32 = p.*; fn main() -> i32 = 42;", None),
+    "pure_wrap": ("fn read(p: *i32) -> i32 = p.*; pure fn wrap(p: *i32) -> i32 = read(p); fn main() -> i32 { let n = 42; wrap(n.ref) }", None),
+    "pure_private": ("pure fn main() -> i32 { let a = 42; let p = a.ref; p.* }", 42),
+    "pure_callback": ("pure fn apply(f: fn() -> i32) -> i32 = f(); fn main() -> i32 = 42;", None),
+    "pure_ordinary": ("fn id(n: i32) -> i32 = n; pure fn main() -> i32 = id(42);", 42),
+    "pure_trait": ("trait Foo { pure fn get(self) -> i32; } struct Cell { v: i32 } impl Foo for Cell { fn get(self) -> i32 = self.v; } fn main() -> i32 = 42;", None),
+    "pure_generic": (CELL + "impl Cell<T> where T { pub pure fn new(value: T) -> Self { Cell<T> { value: value } } pub pure fn take(self) -> T = self.value; } fn main() -> i32 = Cell<i32>.new(42).take();", 42),
+    "pure_recursive": ("pure fn f(n: i32) -> i32 { if n == 0 { 42 } else { f(n - 1) } } fn main() -> i32 = f(2);", 42),
     "impl_get": (CELL_GET + "fn main() -> i32 { let c = Cell<i32> { value: 42 } c.get() }", 42),
     "impl_static": (CELL + "impl Cell<T> where T { fn new(x: T) -> Self = Cell<T> { value: x }; } fn main() -> i32 = Cell<i32>.new(42).value;", 42),
     "impl_repeated": (CELL_GET + "fn main() -> i32 { let b = Cell<bool> { value: true } let c = Cell<i32> { value: 42 } if b.get() { c.get() } else { 0 } }", 42),

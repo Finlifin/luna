@@ -141,6 +141,7 @@ impl Argument {
 }
 
 enum Prefix {
+    pure_function,
     function,
     negative,
     literal,
@@ -154,7 +155,7 @@ enum Prefix {
 derive Clone, Copy, Eq for Prefix;
 
 enum TypeHead {
-    function,
+    function(bool),
     literal(Argument),
     fallible,
     pointer,
@@ -173,7 +174,8 @@ impl TypeNode {
             let (value, _) = pair;
             return .literal(.integer(value, value != 0u64 and self.prefix.* == Prefix.negative));
         }
-        return .function while self.prefix.* == Prefix.function;
+        return .function(false) while self.prefix.* == Prefix.function;
+        return .function(true) while self.prefix.* == Prefix.pure_function;
         return .fallible while self.prefix.* == Prefix.fallible;
         return .primitive(.unit) while self.prefix.* == Prefix.unit;
         return .optional while self.prefix.* == Prefix.optional;
@@ -249,7 +251,11 @@ impl TypeUse {
             s.reject(offset, "type nesting limit");
         }
         var p = offset;
-        if take(s, p.ref, "fn") {
+        let is_pure = take(s, p.ref, "pure");
+        if is_pure or take(s, p.ref, "fn") {
+            if is_pure {
+                expect(s, p.ref, "fn");
+            }
             expect(s, p.ref, "(");
             var arity = 1usize;
             while not take(s, p.ref, ")") {
@@ -263,7 +269,17 @@ impl TypeUse {
             } else {
                 self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: p, path: String.new(), arity: 0usize, prefix: .unit });
             }
-            self.nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: offset, path: String.new(), arity: arity, prefix: .function });
+            self
+                .nodes
+                .push(
+                    TypeNode {
+                        labels: Vec<?usize>.new(),
+                        pos: offset,
+                        path: String.new(),
+                        arity: arity,
+                        prefix: if is_pure { Prefix.pure_function } else { Prefix.function },
+                    },
+                );
             return p;
         }
         if take(s, p.ref, "!") {
@@ -441,12 +457,12 @@ impl TypeUse {
                     }
                     Argument.type_value(scope.fallible(members.as_slice(), stack[last].*.as_type(s, node.pos.*)))
                 },
-                .function => {
+                .function(is_pure) => {
                     let signature = Vec<ValueType>.new();
                     for j in base..stack.len() {
                         signature.push(stack[j].*.as_type(s, node.pos.*));
                     }
-                    Argument.type_value(scope.function_type(signature))
+                    Argument.type_value(scope.function_type(signature, is_pure))
                 },
                 .optional => Argument.type_value(.optional(scope.wrapper(Origin.optional, stack[base].*.as_type(s, node.pos.*)))),
                 .pointer => Argument.type_value(.pointer(scope.wrapper(Origin.pointer, stack[base].*.as_type(s, node.pos.*)))),
@@ -536,6 +552,7 @@ fn pascal(name: str) -> bool {
 }
 
 pub enum Origin {
+    pure_function,
     function,
     product,
     fallible,
@@ -1233,10 +1250,11 @@ impl Namespace {
     }
 
     -- Store inputs in order followed by the single result, including void.
-    fn function_type(*self, args: Vec<ValueType>) -> ValueType {
+    fn function_type(*self, args: Vec<ValueType>, is_pure: bool) -> ValueType {
+        let kind = if is_pure { Origin.pure_function } else { Origin.function }
         for i in 0usize..self.definitions.len() {
             let d = self.definitions[i];
-            continue while d.origin.* != Origin.function or d.args.len() != args.len();
+            continue while d.origin.* != kind or d.args.len() != args.len();
             var j = 0usize;
             while j < args.len() and d.args[j].* == args[j].* {
                 j += 1usize;
@@ -1244,7 +1262,7 @@ impl Namespace {
             return .function(i) while j == args.len();
         }
         let id = self.definitions.len();
-        self.definitions.push(Definition { arguments: Vec<Argument>.new(), origin: .function, args: args, fields: Vec<ValueType>.new() });
+        self.definitions.push(Definition { arguments: Vec<Argument>.new(), origin: kind, args: args, fields: Vec<ValueType>.new() });
         .function(id)
     }
 
@@ -1351,6 +1369,7 @@ impl Namespace {
                 }
                 let count = self.definitions[id].args.len();
                 return false while count != self.definitions[other].args.len();
+                return false while self.definitions[id].origin.* == Origin.pure_function and self.definitions[other].origin.* != Origin.pure_function;
                 for j in 0usize..count {
                     return false while not self.unify(self.definitions[id].args[j].*, self.definitions[other].args[j].*, bindings);
                 }
@@ -1413,7 +1432,7 @@ impl Namespace {
                     let ty? = self.substitute(files, self.definitions[id].args[j].*, bindings) else { return null; }
                     args.push(ty);
                 }
-                self.function_type(args)
+                self.function_type(args, self.definitions[id].origin.* == Origin.pure_function)
             },
             .pointer(id) => {
                 let inner? = self.substitute(files, self.definitions[id].args[0usize].*, bindings) else { return null; }
