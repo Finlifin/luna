@@ -99,3 +99,9 @@ emits a call or return. A void call produces no SSA value.
 `Context.array` creates a fixed-length LLVM array. `TargetMachine.layout`
 reports the ABI allocation size and alignment in bytes for a sized type
 using the same target data as native object emission.
+
+`Function.function_address` takes a same-module function address for use
+in the caller. Unsafe `Builder.call_indirect` and `call_indirect_void`
+check pointer kind and operand ownership. The caller must ensure the
+target is live and matches the supplied convention, argument types and
+result, since LLVM opaque pointers do not carry these details.

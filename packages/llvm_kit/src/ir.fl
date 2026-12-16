@@ -231,6 +231,11 @@ fn require_integer(api: *Llvm, ty: Handle) -> !LlvmErr void {
 }
 
 impl Function {
+    pub fn function_address(self, target: Function) -> &self !LlvmErr Value {
+        return error LlvmErr.FunctionMismatch while self.module != target.module;
+        Value { module: self.module, function: self.raw, raw: target.raw }
+    }
+
     pub fn parameter(self, index: u32) -> &self !LlvmErr Value {
         return error LlvmErr.Parameter while index >= self.arity;
 
@@ -366,6 +371,45 @@ impl Builder {
 
     pub fn call_void(*self, callee: Function, args: Slice<Value>) -> !LlvmErr void {
         let _ = self.emit_call(callee, args, true)!;
+    }
+
+    -- Opaque pointers carry no signature. The caller must guarantee target
+    -- lifetime, argument and result types and the calling convention.
+    pub unsafe fn call_indirect(
+        *self,
+        pointer: Value,
+        args: Slice<Value>,
+        result: LlvmType,
+        convention: CallingConvention,
+    ) -> &pointer !LlvmErr Value {
+        return error LlvmErr.ContextMismatch while pointer.module.context.*.raw.* != result.context.raw.*;
+        let raw = self.emit_indirect(pointer, args, result.raw, convention)!;
+        Value { module: pointer.module, function: pointer.function, raw: raw }
+    }
+
+    pub unsafe fn call_indirect_void(*self, pointer: Value, args: Slice<Value>, convention: CallingConvention) -> !LlvmErr void {
+        let ctx = pointer.module.context.*;
+        let _ = self.emit_indirect(pointer, args, ctx.api.*.LLVMVoidTypeInContext.get()(ctx.raw.*), convention)!;
+    }
+
+    unsafe fn emit_indirect(*self, pointer: Value, args: Slice<Value>, result: Handle, convention: CallingConvention) -> !LlvmErr Handle {
+        self.check(pointer)!;
+        let api = pointer.module.context.*.api.*;
+        return error LlvmErr.Parameter while api.LLVMGetTypeKind.get()(api.LLVMTypeOf.get()(pointer.raw)) != 12i32;
+        return error LlvmErr.Parameter while args.len() > 4294967295usize;
+        let types = Vec<Handle>.with_capacity(args.len());
+        let values = Vec<Handle>.with_capacity(args.len());
+        for i in 0usize..args.len() {
+            let arg = args[i].*;
+            self.check(arg)!;
+            types.push(api.LLVMTypeOf.get()(arg.raw));
+            values.push(arg.raw);
+        }
+        let count = args.len().as(u32);
+        let sig = api.LLVMFunctionType.get()(result, types.as_ptr(), count, 0i32);
+        let call = api.LLVMBuildCall2.get()(self.raw.*, sig, pointer.raw, values.as_ptr(), count, "\0".ptr());
+        api.LLVMSetInstructionCallConv.get()(call, convention.code());
+        call
     }
 
     fn emit_call(*self, callee: Function, args: Slice<Value>, discard: bool) -> !LlvmErr Handle {

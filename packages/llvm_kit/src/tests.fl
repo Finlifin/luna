@@ -158,6 +158,7 @@ fn direct_calls() -> !LlvmErr void {
     let bad: Array<Value, 1> = [g.parameter(0u32)!];
     let b = f.entry().builder();
     expect(b.call(g, bad.as_slice()) matches error LlvmErr.FunctionMismatch);
+    expect(f.function_address(foreign) matches error LlvmErr.FunctionMismatch);
     expect(b.call(foreign, args.as_slice()) matches error LlvmErr.FunctionMismatch);
     expect(b.call(wide, args.as_slice()) matches error LlvmErr.Width);
     expect(b.call(zero, args.as_slice()) matches error LlvmErr.Parameter);
@@ -166,12 +167,19 @@ fn direct_calls() -> !LlvmErr void {
     let wider = b.call(wide_zero, empty.as_slice())!;
     expect(b.add(wider, f.constant(1u64)!) matches error LlvmErr.Width);
     expect(b.ret(wider) matches error LlvmErr.Width);
+    let apply = m.declare("apply", word, [ctx.pointer(), word].as_slice())!;
+    let entry = apply.entry().builder();
+    let ptr = apply.parameter(0u32)!;
+    let inputs = [apply.parameter(1u32)!];
+    let output = unsafe { entry.call_indirect(ptr, inputs.as_slice(), word, .fast) }!;
+    entry.ret(output)!;
     let result = b.call(g, args.as_slice())!;
     b.ret(result)!;
     expect(b.call(g, args.as_slice()) matches error LlvmErr.Terminated);
     m.verify()!;
     let message = m.ir();
     expect(message.as_str()!.contains("call fastcc i32 @callee"));
+    expect(message.as_str()!.contains("call fastcc i32 %0(i32 %1)"));
 }
 
 test checked_direct_calls {
@@ -392,6 +400,11 @@ fn procedures() -> !LlvmErr void {
     expect(caller.call_void(f, [arg].as_slice()) matches error LlvmErr.Width);
     expect(caller.call_void(p, [f.boolean(false)].as_slice()) matches error LlvmErr.Width);
     caller.call_void(p, [arg].as_slice())!;
+    let address = f.function_address(p)!;
+    expect(unsafe { caller.call_indirect_void(arg, [arg].as_slice(), .fast) } matches error LlvmErr.Parameter);
+    let foreign = [p.parameter(0u32)!];
+    expect(unsafe { caller.call_indirect_void(address, foreign.as_slice(), .fast) } matches error LlvmErr.FunctionMismatch);
+    unsafe { caller.call_indirect_void(address, [arg].as_slice(), .fast) }!;
     caller.ret(arg)!;
     m.verify()!;
     let ir = m.ir();
