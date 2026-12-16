@@ -111,6 +111,7 @@ fn append(files: *Vec<PhysicalFile>, unit: usize, input: str) -> ![IoErr, std.me
 }
 
 pub struct Project {
+    attrs: usize,
     packages: Vec<Package>,
     roots: Vec<usize>,
     files: Vec<PhysicalFile>,
@@ -158,18 +159,23 @@ fn check_cycles(packages: Slice<Package>) {
     }
 }
 
+fn provider(name: str, sysroot: str) -> Package {
+    let entry = Path.new(sysroot).join(name).join("lib.fl");
+    return Package {
+        implicit_prelude: false,
+        name: String.from_str(name),
+        version: String.new(),
+        domain: String.from_str("lang.flurry"),
+        entry: entry.into_string(),
+        sysroot: true,
+        origin: Path.new(sysroot).join(name).into_string(),
+        deps: Vec<Dependency>.new(),
+    }
+}
+
 fn dependency(dep: *Dependency, sysroot: str) -> ![IoErr, std.mem.AllocErr, std.string.Utf8Err] Package {
     if dep.path.is_empty() {
-        let entry = Path.new(sysroot).join(dep.name.as_str()).join("lib.fl");
-        return Package {
-            name: String.from_str(dep.name.as_str()),
-            version: String.new(),
-            domain: String.from_str("lang.flurry"),
-            entry: entry.into_string(),
-            sysroot: true,
-            origin: Path.new(sysroot).join(dep.name.as_str()).into_string(),
-            deps: Vec<Dependency>.new(),
-        }
+        return provider(dep.name.as_str(), sysroot);
     }
     let info = std.fs.metadata(dep.path.as_str())!;
     if not info.is_dir() {
@@ -205,11 +211,13 @@ pub fn load(root: Package, sysroot: str) -> ![IoErr, std.mem.AllocErr, std.strin
         i += 1usize;
     }
     check_cycles(packages.as_slice());
+    let attrs = packages.len();
+    packages.push(provider("attrs", sysroot));
     let files = Vec<PhysicalFile>.new();
     let roots = Vec<usize>.new();
     for unit in 0usize..packages.len() {
         roots.push(files.len());
         append(files.ref, unit, packages[unit].entry.as_str())!;
     }
-    Project { packages: packages, roots: roots, files: files }
+    Project { attrs: attrs, packages: packages, roots: roots, files: files }
 }

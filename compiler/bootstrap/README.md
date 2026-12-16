@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 9d5b6683 or later for
-lexical trait selection, value clause domains and contextual enum paths.
+Use a Rust Luna build from this branch at f8008de5 or later for
+contextual enum paths and evaluated intrinsic marker validation.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer
@@ -148,6 +148,15 @@ records the selected interface. Specialization keeps that source even
 when the concrete type has an inherent method of the same name. Calls
 must establish every bound, including markers and forwarded bounds.
 Default methods, supertraits and parameterized traits remain open.
+
+The bootstrap CLI loads the attrs package from the selected sysroot,
+including its bindings, constructors, exports and prelude. Its prelude is
+omitted for the provider itself and packages with implicit_prelude disabled.
+The evaluator handles object constants and a subset of pure comptime
+functions with scalar arguments, local bindings and optional matches.
+It resolves the evaluated boolean keys for intrinsic enums and default
+derivation strategies. Target intrinsic execution, general comptime
+expressions and other official attribute consumers remain open.
 
 Concrete runtime traits can use parameterless method-generating strategies.
 An explicit `.use(strategy)` selects the strategy by declaration identity.

@@ -8,6 +8,7 @@ use manifest;
 use namespace;
 use native;
 use sources;
+use staging;
 use std.prelude.*;
 
 fn report(message: str) -> i32 {

@@ -12,6 +12,8 @@ pub enum Access {
 derive Clone, Copy, Eq for Access;
 
 pub enum Target {
+    binding(usize, usize),
+    staged(usize),
     strategy(usize),
     interface(usize),
     type_head(usize),
@@ -489,6 +491,7 @@ struct VariantGroup {
 }
 
 pub struct Template {
+    intrinsic: bool,
     groups: Vec<VariantGroup>,
     arities: Vec<usize>,
     record: bool,
@@ -914,9 +917,19 @@ impl Namespace {
         }
     }
 
-    fn type_alias(*self, s: Input, offset: usize, owner: usize, access: Access) -> usize {
+    fn type_alias(*self, s: Input, offset: usize, owner: usize, access: Access, internal: bool) -> usize {
         var p = offset;
         let name = identifier(s, p.ref);
+        var probe = p;
+        if internal and take(s, probe.ref, "=") and take(s, probe.ref, ".") {
+            let pos = probe;
+            let _ = identifier(s, probe.ref);
+            expect(s, probe.ref, "'");
+            expect(s, probe.ref, "builtin");
+            expect(s, probe.ref, ";");
+            self.insert(owner, name, Target.binding(owner, pos), access, offset);
+            return probe;
+        }
         self.insert(owner, name, Target.type_head(self.headers.len()), access, offset);
         let params = if take(s, p.ref, "<") {
             let (inputs, end) = self.parameters(s, p);
@@ -950,6 +963,7 @@ impl Namespace {
         }
         self.headers.push(Header { owner: owner, params: params, body: TypeBody.nominal(self.templates.len()) });
         let decl = Template {
+            intrinsic: false,
             groups: Vec<VariantGroup>.new(),
             arities: Vec<usize>.new(),
             pos: start,
@@ -1502,6 +1516,11 @@ impl Namespace {
         result
     }
 
+    fn find(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> ?Target {
+        let index? = self.lookup(files, owner, path, pos) else { return null; }
+        self.entries[index].target.*
+    }
+
     fn target(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> Target {
         let index? = self.lookup(files, owner, path, pos) else { files[owner].input().reject(pos, "unknown declaration"); }
         self.entries[index].target.*
@@ -1532,6 +1551,14 @@ impl Namespace {
             first = false;
         }
         found
+    }
+
+    fn prelude(*self, files: Slice<Source>, owner: usize, provider: usize) {
+        let module = self.target(files, provider, "prelude", 0usize) match {
+            .module(id) => id,
+            _ => files[provider].input().reject(0usize, "expected prelude module"),
+        }
+        self.globs.push(Glob { owner: owner, target: module, access: Access.package_scope });
     }
 
     fn bind(*self, files: Slice<Source>) {

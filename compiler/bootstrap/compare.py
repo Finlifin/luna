@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -99,6 +100,14 @@ OTHER = "trait Other { fn get(*self) -> i32; } impl Other for Count { fn get(*se
 EVENTS = "enum Event { off, a.{ on, inner.{ data(i32), done }, }, ab.{ on }, } "
 
 CASES = {
+    "attribute_alias": ("use attrs.compilation.intrinsic_enum as op; ^op enum Op { a, b } fn main() -> i32 = 42;",42),
+    "attribute_const": ("const marker = attrs.compilation.intrinsic_enum; ^marker enum Op { a, b } fn main() -> i32 = 42;",42),
+    "attribute_call": ("pure comptime fn tag(b: bool) -> Object = { __flurry_intrinsic_enum: b } ^tag(true) enum Op { a,b } fn main() -> i32 = 42;",42),
+    "attribute_object": ("^{ __flurry_intrinsic_enum: true } enum Op { a,b } fn main() -> i32 = 42;",42),
+    "attribute_place": ("^attrs.compilation.intrinsic_enum struct Bad { n: i32 } fn main() -> i32 = 42;",None),
+    "attribute_domain": ("^{ __flurry_intrinsic_enum: 1 } enum Bad { a,b } fn main() -> i32 = 42;",None),
+    "derive_alias": ("use attrs.derivation.default as marker; " + derived("derive Read for Count;", default=True).replace("^attrs.derivation.default","^marker"),42),
+    "derive_false": (derived("derive Read for Count;", default=True).replace("^attrs.derivation.default","^{ __flurry_derivation_default: false }"),None),
     "enum_group": (EVENTS + "fn read(e: Event) -> i32 = e match { .a => 42, .ab => 0, .off => 1 } fn main() -> i32 = read(Event.a.inner.data(2));",42),
     "enum_prefix": (EVENTS + "fn read(e: Event) -> i32 = e match { .a => 1, .ab => 42, .off => 0 } fn main() -> i32 = read(.ab.on);",42),
     "enum_leaf": (EVENTS + "fn read(e: Event) -> i32 = e match { .a.inner.data(n) => n, _ => 1 } fn main() -> i32 = read(.a.inner.data(42));",42),
@@ -879,6 +888,20 @@ def compare(reference, candidate, work):
         print(f"{name}: {'rejected' if expected is None else expected}")
 
 
+def check_provider(candidate, work):
+    # Keep the declaration path intact. Only the evaluated marker changes.
+    root = work / "sysroot"
+    shutil.copytree(ROOT / "library" / "attrs", root / "attrs")
+    source = work / "provider.fl"
+    source.write_text(derived("derive Read for Count;", default=True))
+    run(candidate, "check", source, "--sysroot", root).check_returncode()
+    provider = root / "attrs" / "derivation" / "mod.fl"
+    provider.write_text(provider.read_text().replace(": true", ": false"))
+    rejected = run(candidate, "check", source, "--sysroot", root)
+    if rejected.returncode != 1 or b"default" not in rejected.stderr:
+        raise RuntimeError(f"expected disabled derivation marker: {rejected}")
+
+
 def check_locations(candidate, work):
     tree = work / "diagnostics"
     tree.mkdir()
@@ -914,5 +937,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         compare(args.reference.resolve(), args.candidate.resolve(), Path(directory))
+        check_provider(args.candidate.resolve(), Path(directory))
         check_locations(args.candidate.resolve(), Path(directory))
         check_linking(args.candidate.resolve(), Path(directory))

@@ -14,6 +14,7 @@ pub struct Dependency {
 }
 
 pub struct Package {
+    implicit_prelude: bool,
     origin: String,
     deps: Vec<Dependency>,
     domain: String,
@@ -226,12 +227,14 @@ fn decode(root: Path, s: Input) -> !IoErr Package {
     }
     let package? = table.find(0usize, "PACKAGE") else { fail(0usize, "missing PACKAGE"); }
     let obj = table.resolve(package, Kind.object);
+    var with_prelude = true;
     for i in 0usize..table.fields.len() {
         let f = table.fields[i];
         continue while f.parent.* != obj;
         let key = f.name.as_str();
         if key == "implicit_prelude" {
             let flag = table.resolve(i + 1usize, Kind.boolean);
+            with_prelude = table.fields[flag - 1usize].value.as_str() == "true";
         } else if key == "dependencies" {
             continue;
         } else if
@@ -265,6 +268,7 @@ fn decode(root: Path, s: Input) -> !IoErr Package {
         binary
     }
     Package {
+        implicit_prelude: with_prelude,
         origin: String.from_str(root.as_str()),
         name: name,
         version: version,
@@ -288,6 +292,7 @@ pub fn load(input: str, object: bool) -> ![IoErr, std.mem.AllocErr, std.string.U
     }
     let name? = root.file_stem() else { fail(0usize, "invalid source name"); }
     Package {
+        implicit_prelude: true,
         origin: String.from_str(input),
         name: String.from_str(name),
         version: String.new(),

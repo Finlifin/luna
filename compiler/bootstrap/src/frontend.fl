@@ -4,6 +4,7 @@ use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, 
 use namespace.{Access, Argument, Interface, Namespace, Origin, Target, TypeUse}
 use sources.Project;
 use sources.{Source, qualify}
+use staging;
 use std.prelude.*;
 
 pub struct Declaration {
@@ -304,6 +305,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     let implementations = Vec<Implementation>.new();
     let functions = Vec<FunctionSource>.new();
     let derivations = Derivations.new();
+    let stage = staging.Table.new();
     let contracts = Vec<Vec<Signature>>.new();
     let signatures = Vec<Signature>.new();
     let types = Vec<TypeUse>.new();
@@ -311,6 +313,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     let params = Vec<ValueType>.new();
     let scope = Namespace.new();
     for i in 0usize..project.packages.len() {
+        if i != project.attrs.* {
+            scope.insert(project.roots[i].*, "attrs", Target.module(project.roots[project.attrs.*].*), Access.package_scope, 0usize);
+        }
         let deps = project.packages[i].deps;
         for j in 0usize..deps.len() {
             let id? = deps[j].target.* else { fail(0usize, "missing dependency"); }
@@ -367,13 +372,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 expect(s, p.ref, "{");
                 continue;
             }
-            let automatic = not nested and take(s, p.ref, "^");
-            if automatic {
-                expect(s, p.ref, "attrs");
-                expect(s, p.ref, ".");
-                expect(s, p.ref, "derivation");
-                expect(s, p.ref, ".");
-                expect(s, p.ref, "default");
+            var attribute: ?usize = null;
+            if not nested and take(s, p.ref, "^") {
+                attribute = p;
+                staging.scan(s, p.ref);
             }
             let access: Access = if take(s, p.ref, "pub") {
                 Access.public
@@ -382,7 +384,17 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             } else {
                 Access.package_scope
             }
-            if not nested and take(s, p.ref, "trait") {
+            if not nested and attribute.is_none() and take(s, p.ref, "const") {
+                p = stage.declare(scope.ref, s, p, owner, access, false);
+                continue;
+            }
+            var probe = p;
+            if not nested and attribute.is_none() and take(s, probe.ref, "pure") and take(s, probe.ref, "comptime") {
+                expect(s, probe.ref, "fn");
+                p = stage.declare(scope.ref, s, probe, owner, access, true);
+                continue;
+            }
+            if not nested and attribute.is_none() and take(s, p.ref, "trait") {
                 let pos = p;
                 let name = identifier(s, p.ref);
                 contract = contracts.len();
@@ -394,17 +406,28 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             }
             if not nested and take(s, p.ref, "derive") {
                 if take(s, p.ref, "fn") {
-                    strategy = derivations.declare_strategy(scope.ref, s, owner, p.ref, access, automatic);
+                    let id = derivations.declare_strategy(scope.ref, s, owner, p.ref, access);
+                    strategy = id;
+                    attribute match {
+                        pos? => stage.attach(owner, pos, .strategy(id)),
+                        null => {},
+                    }
                 } else {
-                    if automatic {
+                    if attribute.is_some() {
                         s.reject(p, "expected derivation strategy");
                     }
                     derivations.request(s, owner, p.ref);
                 }
                 continue;
             }
-            if automatic {
-                s.reject(p, "expected derivation strategy");
+            attribute match {
+                pos? => {
+                    expect(s, p.ref, "enum");
+                    stage.attach(owner, pos, .enumeration(scope.templates.len()));
+                    p = scope.definition(s, p, owner, access, false);
+                    continue;
+                },
+                null => {},
             }
             if not nested and take(s, p.ref, "mod") {
                 let pos = p;
@@ -439,7 +462,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 continue;
             }
             if not nested and take(s, p.ref, "typealias") {
-                p = scope.type_alias(s, p, owner, access);
+                p = scope.type_alias(s, p, owner, access, project.packages[files[root].unit.*].sysroot.*);
                 continue;
             }
             let record = not nested and take(s, p.ref, "struct");
@@ -611,7 +634,16 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         }
     }
     let files = modules.as_slice();
+    for i in 0usize..project.packages.len() {
+        if i != project.attrs.* and project.packages[i].implicit_prelude.* {
+            scope.prelude(files, project.roots[i].*, project.roots[project.attrs.*].*);
+        }
+    }
     scope.bind(files);
+    let defaults = stage.check(scope.ref, files);
+    for j in 0usize..defaults.len() {
+        derivations.strategies[defaults[j].*].automatic.* = true;
+    }
     scope.resolve_fields(files);
     let instances = bind_implementations(scope.ref, files, implementations.as_slice());
     derivations.expand(scope.ref, files, instances.ref, functions.ref);

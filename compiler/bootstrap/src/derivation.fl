@@ -83,7 +83,7 @@ pub struct Derivations {
 impl Derivations {
     fn new() -> Self = Self { strategies: Vec<Strategy>.new(), requests: Vec<Request>.new() }
 
-    fn declare_strategy(*self, scope: *Namespace, s: Input, owner: usize, p: *usize, access: Access, automatic: bool) -> usize {
+    fn declare_strategy(*self, scope: *Namespace, s: Input, owner: usize, p: *usize, access: Access) -> usize {
         let start = p.*;
         let name = identifier(s, p);
         let id = self.strategies.len();
@@ -93,7 +93,7 @@ impl Derivations {
         expect(s, p, "{");
         self
             .strategies
-            .push(Strategy { access: access, owner: owner, start: start, automatic: automatic, contract: contract, methods: Vec<usize>.new() });
+            .push(Strategy { access: access, owner: owner, start: start, automatic: false, contract: contract, methods: Vec<usize>.new() });
         id
     }
 
