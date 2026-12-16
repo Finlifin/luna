@@ -259,6 +259,12 @@ pub struct TypeUse {
 }
 
 impl TypeUse {
+    fn simple(name: str, pos: usize) -> Self {
+        let nodes = Vec<TypeNode>.new();
+        nodes.push(TypeNode { labels: Vec<?usize>.new(), pos: pos, path: String.from_str(name), arity: 0usize, prefix: Prefix.plain });
+        TypeUse { nodes: nodes }
+    }
+
     fn interface(*self, scope: *Namespace, files: Slice<Source>, owner: usize) -> usize {
         let id? = self.as_interface(scope, files, owner) else { files[owner].input().reject(self.nodes[0usize].pos.*, "expected trait"); }
         id
@@ -809,6 +815,7 @@ impl Template {
 }
 
 pub struct Interface {
+    views: Vec<String>,
     members: Vec<String>,
     owner: usize,
     access: Access,
@@ -816,6 +823,13 @@ pub struct Interface {
 }
 
 impl Interface {
+    fn view(*self, name: str) -> ?usize {
+        for i in 0usize..self.views.len() {
+            return i while self.views[i].as_str() == name;
+        }
+        null
+    }
+
     fn member(*self, name: str) -> ?usize {
         for i in 0usize..self.members.len() {
             return i while self.members[i].as_str() == name;
@@ -2249,7 +2263,8 @@ impl Namespace {
             m.interface.* match {
                 id? => {
                     let contract = self.interfaces[id];
-                    continue while not visible(files, contract.access.*, contract.owner.*, owner) or contract.member(name).is_none();
+                    continue while not visible(files, contract.access.*, contract.owner.*, owner)
+                        or (contract.member(name).is_none() and contract.view(name).is_none());
                     chosen match {
                         previous? => {
                             let prior = self.methods[previous];

@@ -106,8 +106,12 @@ bounds. Private calls use inferred effects. Unproven external reads and
 unknown callback effects fail explicit bounds. Pointer stores check the selected field and require write access.
 Nullary inherent spec methods returning MemoryView may project fields
 of a pointer receiver in the same module. They are checked separately
-from runtime code and contribute no LLVM functions. Indexed regions,
-abstract views, cleanup and trait outcome contracts remain open.
+from runtime code and contribute no LLVM functions. Traits can require
+such a method or default to the receiver. Qualified outcomes such as
+`read(A.as(State).region(p))` check the receiver and trait bound. Open
+and cross-module selections retain a symbolic view. Specialization
+resolves local implementations again before checking field accesses.
+Indexed regions, cleanup and outcomes on trait methods remain open.
 
 Runtime pure functions check direct callees transitively, including
 recursive calls, and distinguish local addresses from external reads.

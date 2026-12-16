@@ -217,6 +217,28 @@ fn main() -> i32 { let a = Leaf { n: 42, m: 3 } a.get() }
 """
 
 
+TRAIT_VIEW = """trait State {
+    spec fn region(*self) -> MemoryView { self }
+}
+struct Data { n: i32, m: i32 }
+impl State for Data {
+    spec fn region(*self) -> MemoryView { self.n'refcell }
+}
+fn fetch(p: *Data) -> i32
+where outcomes read(Data.as(State).region(p))
+{ p.n.* }
+fn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref) }
+"""
+DEFAULT_VIEW = TRAIT_VIEW.replace("    spec fn region(*self) -> MemoryView { self.n'refcell }", "")
+ABSTRACT_VIEW = TRAIT_VIEW.split("fn fetch")[0] + """
+fn touch()
+where A: Type, requires A :- State, quote addr: lift *A,
+      outcomes modify(A.as(State).region(addr))
+{}
+fn main() -> i32 { let d = Data { n: 42, m: 0 } touch<Data, d.ref>(); d.n }
+"""
+
+
 def quote_effect(bound, body="b.* = 17;", helper=""):
     return (
         helper + "fn relay()\n"
@@ -227,6 +249,14 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
 
 
 CASES = {
+    "trait_view_explicit": (TRAIT_VIEW, 42),
+    "trait_view_extra": (TRAIT_VIEW.replace("p.n.*", "p.m.*"), None),
+    "trait_view_required": (TRAIT_VIEW.replace("MemoryView { self }", "MemoryView;"), 42),
+    "trait_view_missing": (DEFAULT_VIEW.replace("MemoryView { self }", "MemoryView;"), None),
+    "trait_view_default": (DEFAULT_VIEW, 42),
+    "trait_view_unknown": (TRAIT_VIEW.replace(".region(p)", ".other(p)"), None),
+    "trait_view_bound": (ABSTRACT_VIEW, 42),
+    "trait_view_unbound": (ABSTRACT_VIEW.replace("requires A :- State,", ""), None),
     "quote_effect_mixed": (CONST_POINTER + quote_effect("write(b)", "set<b>();", SET_QUOTE).replace("relay<x.ref, y.ref>", "relay<P, y.ref>"), 17),
     "quote_effect_mixed_wrong": (CONST_POINTER + quote_effect("write(b)", "set<b>();", SET_QUOTE).replace("relay<x.ref, y.ref>", "relay<x.ref, P>"), None),
     "quote_effect_write": (quote_effect("write(b)"), 17),
