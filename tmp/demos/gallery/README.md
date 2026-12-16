@@ -16,7 +16,7 @@ tmp/demos/gallery/run.sh --cpu
 1200 × 800 逻辑画布。其他桌面和移动平台的原生窗口尚未接通。
 
 点击侧栏或用上下键切换示例。右侧调色、切换明暗或开关动效。
-输入页支持 Tab 切换、Shift 选择和 Ctrl+A/C/V/Z/Y。密码框禁止复制。
+输入页支持 Tab 切换、Shift 选择和 Ctrl+A/C/X/V/Z/Y、Ctrl+Shift+Z 以及 Ctrl+方向键按词移动。密码框禁止复制。
 列表只构建百万条合成数据中可见的五行。Layout 页切换宽度，Motion 页对比悬停和按下效果。
 Copy 复制关键调用片段，完整的组件组合和事件接线见 src/model。
 

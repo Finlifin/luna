@@ -1,10 +1,11 @@
 use std.prelude.*;
-use silver_gui.{UiNode, label, theme_ctx}
+use silver_window.native.{DesktopWindow, DesktopKey, KeyMod}
+use silver_gui.{WidgetEvent, UiNode, label, theme_ctx}
 use silver_gui.style.linear_rgb;
 use widgets.{Palette, px}
 
 pub enum FieldKind { text, search, password, digits }
-pub enum Edit { insert(char), backspace, delete, home, end, left, right, select_all, undo, redo }
+pub enum Edit { insert(char), backspace, delete, home, end, left, right, select_all, undo, redo, word_left, word_right, erase_left, erase_right }
 derive Clone, Copy, Eq for FieldKind;
 derive Clone, Copy for Edit;
 
@@ -51,6 +52,34 @@ impl EditBuffer {
         pos
     }
 
+    fn word_class(*self, i: usize) -> u8 {
+        let ch = self.now.text.byte(i).unwrap().as(char);
+        when {
+            ch == ' ' => 0u8,
+            ch >= 'a' and ch <= 'z' or ch >= 'A' and ch <= 'Z' or ch >= '0' and ch <= '9' or ch == '_' or ch.as(u32) >= 128u32 => 1u8,
+            else => 2u8,
+        }
+    }
+
+    fn word_start(*self, from: usize) -> usize {
+        var i = from;
+        while i > 0usize and self.word_class(self.previous(i)) == 0u8 { i = self.previous(i); }
+        return 0usize while i == 0usize;
+        let group = self.word_class(self.previous(i));
+        while i > 0usize and self.word_class(self.previous(i)) == group { i = self.previous(i); }
+        i
+    }
+
+    fn word_end(*self, from: usize) -> usize {
+        var i = from;
+        let n = self.now.text.len();
+        return n while i >= n;
+        let group = self.word_class(i);
+        while i < n and self.word_class(i) == group { i = self.next(i); }
+        while i < n and self.word_class(i) == 0u8 { i = self.next(i); }
+        i
+    }
+
     fn change(*self, lo: usize, hi: usize, replacement: str) -> bool {
         let n = self.now.text.len();
         let mut_text = self.text();
@@ -58,7 +87,13 @@ impl EditBuffer {
         joined.push_str(replacement);
         let cursor = joined.len();
         joined.push_str(mut_text.slice(hi.as(u64), n.as(u64)).unwrap());
-        return false while joined.len() > self.limit.* or joined.equals_str(mut_text);
+        return false while joined.len() > self.limit.*;
+        if joined.equals_str(mut_text) {
+            return false while lo == hi;
+            self.now.cursor.* = cursor;
+            self.now.anchor.* = cursor;
+            return true;
+        }
         if self.past.len() >= 64usize { let _ = self.past.remove(0usize); }
         self.past.push(self.snapshot());
         self.future.clear();
@@ -74,6 +109,7 @@ impl EditBuffer {
     where outcomes modify(self) and read(text) and read(.heap) and write(.heap) and kill(.heap) and system()
         and kill(self.past.buffer()) and kill(self.future.buffer()) and kill(self.now.text.buffer()),
     {
+        return false while text.len() == 0usize;
         for ch in text.chars() {
             return false while ch < ' ' or (self.kind.* == FieldKind.digits and (ch < '0' or ch > '9'));
         }
@@ -109,6 +145,10 @@ impl EditBuffer {
             .delete => return self.change(lo, if lo == hi { self.next(hi) } else { hi }, ""),
             .left => if lo != hi and not selecting { lo } else { self.previous(cursor) },
             .right => if lo != hi and not selecting { hi } else { self.next(cursor) },
+            .word_left => self.word_start(cursor),
+            .word_right => self.word_end(cursor),
+            .erase_left => return self.change(if lo == hi { self.word_start(cursor) } else { lo }, hi, ""),
+            .erase_right => return self.change(lo, if lo == hi { self.word_end(cursor) } else { hi }, ""),
             .home => 0usize,
             .end => self.now.text.len(),
             .select_all => {
@@ -122,36 +162,82 @@ impl EditBuffer {
         true
     }
 
-    pub fn display(*self, focused: bool) -> String {
-        var out = String.new();
-        var i = 0usize;
-        let start = self.now.anchor.*.min(self.now.cursor.*);
-        let end = self.now.anchor.*.max(self.now.cursor.*);
-        if self.kind.* == FieldKind.search { out.push_str("⌕   "); }
-        while true {
-            if focused {
-                if start != end and i == start { out.push_str("["); }
-                if start != end and i == end { out.push_str("]"); }
-                if i == self.now.cursor.* { out.push_str("│"); }
-            }
-            if i == self.now.text.len() { break; }
-            let next = self.next(i);
-            if self.kind.* == FieldKind.password { out.push_str("•"); }
-            else { out.push_str(self.text().slice(i.as(u64), next.as(u64)).unwrap()); }
-            i = next;
+    fn shortcut(*self, key: DesktopKey, mods: KeyMod) -> ?Edit {
+        if mods.ctrl {
+            return key match {
+                .left => Edit.word_left, .right => Edit.word_right,
+                .backspace => Edit.erase_left, .delete => Edit.erase_right,
+                .home => Edit.home, .end => Edit.end,
+                .char(code) => code.as(char) match {
+                    'a' or 'A' => Edit.select_all,
+                    'z' or 'Z' => if mods.shift { Edit.redo } else { Edit.undo },
+                    'y' or 'Y' => Edit.redo, _ => null,
+                },
+                _ => null,
+            };
         }
+        key match {
+            .backspace => Edit.backspace, .delete => Edit.delete, .home => Edit.home,
+            .end => Edit.end, .left => Edit.left, .right => Edit.right, _ => null,
+        }
+    }
+
+    pub fn input(*self, event: WidgetEvent, win: *DesktopWindow) -> bool
+    where outcomes modify(self) and modify(win) and read(.heap) and write(.heap) and kill(.heap) and system()
+        and kill(self.past.buffer()) and kill(self.future.buffer()) and kill(self.now.text.buffer()),
+    {
+        if event is .text_char(ch) do { return self.apply(.insert(ch)); }
+        let .desktop_key(key, mods) = event else { return false; }
+        return false while mods.alt;
+        if mods.ctrl {
+            if key is .char(code) do {
+                let letter = code.as(char);
+                if letter == 'v' or letter == 'V' {
+                    let text = win.get_clipboard();
+                    return self.paste(text.as_str());
+                }
+                let cut = letter == 'x' or letter == 'X';
+                if cut or letter == 'c' or letter == 'C' {
+                    return false while self.kind.* == FieldKind.password;
+                    let text = self.selected();
+                    return false while text.is_empty() or not win.set_clipboard(text.as_str());
+                    return cut and self.apply(.delete);
+                }
+            }
+        }
+        let edit? = self.shortcut(key, mods) else { return false; }
+        self.apply(edit, .selecting = mods.shift)
+    }
+
+    fn display_offset(*self, byte: usize) -> usize {
+        if self.kind.* == FieldKind.search { return "⌕   ".len().as(usize) + byte; }
+        return byte while self.kind.* != FieldKind.password;
+        var i = 0usize;
+        var n = 0usize;
+        while i < byte {
+            n += "•".len().as(usize);
+            i = self.next(i);
+        }
+        n
+    }
+
+    pub fn display(*self, focused: bool) -> String {
+        if self.kind.* == FieldKind.search { return std.fmt.format("⌕   {}", self.text()); }
+        return String.from_str(self.text()) while self.kind.* != FieldKind.password;
+        var out = String.new();
+        for ch in self.text().chars() { out.push_str("•"); }
         out
     }
 
     pub fn field(*self, p: Palette, placeholder: str, focused: bool, width: f32) -> #[theme_ctx] UiNode {
         let value = self.display(focused);
-        let empty = self.now.text.len() == 0usize and not focused;
+        let empty = value.is_empty();
         let body = if empty { placeholder } else { value.as_str() }
-        let line = std.fmt.format("   {}", body);
-        label { line.as_str(), width: px(width), height: 42px, radius: p.metrics.radius,
+        let node = label { body, width: px(width), height: 42px, radius: p.metrics.radius,
             bg: linear_rgb(p.surface), color: linear_rgb(if empty { p.muted } else { p.ink }),
             border_color: linear_rgb(if focused { p.accent } else { p.edge }),
-            border_width: if focused { 2.0f32 } else { 1.0f32 }, single_line: true, font_px: p.metrics.font }#
+            border_width: if focused { 2.0f32 } else { 1.0f32 }, single_line: true, font_px: p.metrics.font }#;
+        node.editable(self.display_offset(self.now.cursor.*), self.display_offset(self.now.anchor.*), focused, .placeholder = empty)
     }
 }
 
@@ -167,4 +253,30 @@ test unicode_selection_history {
     assert(edit.apply(.redo) and edit.text() == "açb");
     var pin = EditBuffer.new(.digits, .limit = 4usize);
     assert(pin.paste("1234") and not pin.paste("5") and not pin.paste("x"));
+}
+
+test editing_shortcuts_and_mask_offsets {
+    var field = EditBuffer.new(.text);
+    assert(field.paste("alpha  你好"));
+    assert(field.apply(.word_left, .selecting = true));
+    assert(field.selected().equals_str("你好"));
+    assert(field.display(true).equals_str("alpha  你好"));
+    assert(not field.paste(""));
+    assert(field.selected().equals_str("你好"));
+    assert(field.apply(.erase_left));
+    assert(field.text() == "alpha  ");
+    assert(field.apply(.undo));
+    assert(field.apply(.redo));
+    assert(field.apply(.home));
+    assert(field.apply(.word_right));
+    assert(field.apply(.erase_left));
+    assert(field.text() == "");
+    assert(field.shortcut(.char(65u8), KeyMod.from_xkb(2u16)) matches .select_all?);
+    assert(field.shortcut(.char(90u8), KeyMod.from_xkb(3u16)) matches .redo?);
+    assert(DesktopKey.from_xkb(0xFE20i32) == .tab);
+    var password = EditBuffer.new(.password);
+    assert(password.paste("a你"));
+    assert(password.display(true).equals_str("••"));
+    assert(password.display_offset(1usize) == 3usize);
+    assert(password.display_offset(4usize) == 6usize);
 }

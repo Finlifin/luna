@@ -1896,3 +1896,25 @@ test fixed_controls_share_slider_and_button_contracts {
     check(color_eq(app.mounted[first.index()].props.text_color.*.unwrap(), theme.on_accent));
     check(color_eq(app.mounted[second.index()].props.text_color.*.unwrap(), theme.text_primary));
 }
+
+test editable_line_scroll_keeps_font_and_blinks_without_layout {
+    let theme = Theme.silver_light();
+    let cfg = window_config { title: "Editor", width: 96u32, height: 44u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    let text = "abcdefghijklmnopqrstuvwxyz";
+    let label_node = label { text, width: 96px, height: 44px, font_px: 16u16 }# { theme_ctx() => theme, }
+    let _ = app.render_tree(label_node.editable(26usize, 26usize, true), null)! { _ => builtin.control.runtime_abort(), }
+    let id = app.caret_node.unwrap();
+    check(app.mounted[id.index()].scroll_x.* > 0.0f32);
+    check(app.stream.text_run_at(0usize).bounds().width > 96.0f32);
+    let passes = app.layout_passes();
+    let count = app.stream.command_count();
+    app.show_caret(false);
+    var motion = TestMotion { y: 0.0f32 }
+    let _ = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    check(app.layout_passes() == passes);
+    check(app.stream.command_count() + 1usize == count);
+    let start = label { text, width: 96px, height: 44px, font_px: 16u16 }# { theme_ctx() => theme, }
+    let _ = app.render_tree(start.editable(0usize, 1usize, true), null)! { _ => builtin.control.runtime_abort(), }
+    check(app.mounted[id.index()].scroll_x.* == 0.0f32);
+}

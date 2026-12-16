@@ -51,7 +51,7 @@ impl DesktopKey {
         when {
             sym == 0xFF0Di32 => DesktopKey.enter,
             sym == 0xFF08i32 => DesktopKey.backspace,
-            sym == 0xFF09i32 => DesktopKey.tab,
+            sym == 0xFF09i32 or sym == 0xFE20i32 => DesktopKey.tab,
             sym == 0xFF1Bi32 => DesktopKey.escape,
             sym == 0xFFFFi32 => DesktopKey.delete,
             sym == 0xFF52i32 => DesktopKey.up,

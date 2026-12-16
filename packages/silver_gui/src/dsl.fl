@@ -143,7 +143,17 @@ pub trait Animator {
     fn sample(*self, slot: u32) -> Visual;
 }
 
+-- Indices refer to byte boundaries in the displayed string, including masked text.
+struct Editing {
+    cursor: usize,
+    anchor: usize,
+    focused: bool,
+    placeholder: bool,
+}
+derive Clone, Copy, Debug, Eq for Editing;
+
 pub struct UiProps {
+    editing: ?Editing,
     watch: ?u8,
     binding: ?u32,
     motion_slot: ?u32,
@@ -170,6 +180,7 @@ derive Clone, Copy, Debug for UiProps;
 impl UiProps {
     pub pure fn default() -> Self {
         UiProps {
+            editing: null,
             style: LayoutStyle.default(),
             watch: null,
             binding: null,
@@ -322,6 +333,13 @@ impl UiNode {
     pub fn motion(self, config: Motion) -> &self Self {
         var node = self;
         node.decoration = Box<Decoration>.new(Decoration { identity: node.identity(), animation: config });
+        node
+    }
+
+    pub fn editable(self, cursor: usize, anchor: usize, focused: bool, .placeholder: bool = false) -> &self Self {
+        var node = self;
+        node.props.single_line = true;
+        node.props.editing = Editing { cursor: cursor, anchor: anchor, focused: focused, placeholder: placeholder }
         node
     }
 

@@ -242,6 +242,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and a.elevated == b.elevated
         and same_visual(a.visual, b.visual)
         and opt_u32_eq(a.motion_slot, b.motion_slot)
+        and a.editing == b.editing
         and a.single_line == b.single_line
         and a.text_align == b.text_align
         and a.font_px == b.font_px
@@ -253,6 +254,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
 
 -- ── Retained Node Metadata & SilverApp ───────────────────────────────────────
 struct MountedNodeMeta {
+    scroll_x: f32,
     identity: Identity,
     projection: ?u64,
     group: ?u32,
@@ -337,6 +339,8 @@ pub struct SilverApp {
     last_viewport_h: f32,
     last_scale_factor: f32,
     last_direction: Direction,
+    caret_node: ?NodeId,
+    caret_visible: bool,
     theme_dirty: bool,
     springs_dirty: bool,
     motion_hover: ?u32,
@@ -410,6 +414,7 @@ impl SilverApp {
             last_viewport_h: 0.0f32,
             last_scale_factor: 0.0f32,
             last_direction: Direction.ltr,
+            caret_node: null, caret_visible: true,
             theme_dirty: true,
             springs_dirty: false,
             motion_hover: null, motion_held: null, reduced_motion: false,
@@ -799,6 +804,7 @@ impl SilverApp {
     }
 
     fn record_scene(*self, root_id: NodeId, damage: ?Rect) -> !GuiErr void {
+        if self.raster.gpu.* or damage matches null { self.caret_node.* = null; }
         self.stream.clear_commands();
         self.stream.emit_clear(self.theme.*.surface);
 
@@ -1262,6 +1268,7 @@ impl SilverApp {
     }
 
     fn unmount(*self, id: NodeId) {
+        if self.caret_node.*.contains(id) { self.caret_node.* = null; }
         if self.focused.*.contains(id) { self.focused.* = null; }
         self.release_motion(id.index());
         while self.scene.first_child(id) is child? do {
@@ -1554,9 +1561,9 @@ impl SilverApp {
             null => null,
         }
         if node.projection is token? do { let _ = self.bindings.insert(token, nid); }
-        let meta_node = MountedNodeMeta { identity: identity, projection: node.projection, animation: animation, group: null, layout_id: nid, kind: node.kind, props: node.props, text: node.text }
+        let meta_node = MountedNodeMeta { scroll_x: 0.0f32, identity: identity, projection: node.projection, animation: animation, group: null, layout_id: nid, kind: node.kind, props: node.props, text: node.text }
         if nid.index() == self.mounted.len() {
-            self.mounted.push(MountedNodeMeta { identity: Identity.position, projection: null, animation: null, group: null, layout_id: nid, kind: node.kind, props: UiProps.default(), text: String.new() });
+            self.mounted.push(MountedNodeMeta { scroll_x: 0.0f32, identity: Identity.position, projection: null, animation: null, group: null, layout_id: nid, kind: node.kind, props: UiProps.default(), text: String.new() });
         }
         self.mounted[nid.index()].* = meta_node;
 
@@ -1570,6 +1577,67 @@ impl SilverApp {
             };
         }
         nid
+    }
+
+    fn show_caret(*self, visible: bool) {
+        return while self.caret_visible.* == visible;
+        self.caret_visible.* = visible;
+        if self.caret_node.* is id? do { self.invalidate_surface(id); }
+    }
+
+    fn text_mark(*self, bounds: Rect, color: LinearColor, slot: ?u32) {
+        self.stream.emit_quad(QuadPrimitive {
+            bounds: bounds, radii: CornerRadii.uniform(0.0f32), fill: FillStyle.solid(color),
+            border_width: 0.0f32, border_color: LinearColor.transparent(),
+            flags: LayerFlags.standard(), spring_slot: slot,
+        });
+    }
+
+    fn emit_editor(*self, id: NodeId, rect: Rect, props: UiProps, editing: dsl.Editing, slot: ?u32) -> !GuiErr void {
+        if not editing.focused and self.caret_node.*.contains(id) { self.caret_node.* = null; }
+        let idx = id.index();
+        let scale = self.surface_scale.*;
+        let px = (props.font_px.as(f32) * scale).round().as(u16).max(1u16);
+        let padding = 12.0f32 * scale;
+        let clip = Rect.new(rect.x + padding, rect.y, (rect.width - padding * 2.0f32).max(0.0f32), rect.height);
+        let stroke = scale.round().max(1.0f32);
+        let height = (px.as(f32) * 1.32f32).round();
+        let top = (rect.center().y - height * 0.5f32).round();
+        let accent = props.border_color.unwrap_or(self.theme.*.text_primary);
+        let ink = props.text_color.unwrap_or(self.theme.*.text_primary);
+        var x = clip.x;
+        self.stream.emit_push_clip(clip);
+        if self.mounted[idx].text.len() > 0usize {
+            let style = TextStyle.new(px).with_direction(self.direction.*);
+            var line = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), style, 0.0f32)! {
+                err => return error GuiErr.FontFailed(err),
+            }
+            let cursor = if editing.placeholder { 0.0f32 } else { line.caret_rect(editing.cursor).x }
+            let room = (clip.width - stroke).max(0.0f32);
+            let previous = self.mounted[idx].scroll_x.*;
+            let scroll = if editing.focused and not editing.placeholder {
+                previous.min(cursor).min(line.bounds().width - room).max(cursor - room).max(0.0f32)
+            } else { 0.0f32 }
+            self.mounted[idx].scroll_x.* = scroll;
+            let left = clip.x - scroll;
+            x = left + cursor;
+            if editing.focused and not editing.placeholder and editing.anchor != editing.cursor {
+                let anchor = left + line.caret_rect(editing.anchor).x;
+                self.text_mark(Rect.new(x.min(anchor), top, f32_abs(x - anchor), height), accent.with_alpha(0.25f32), slot);
+            }
+            if line.line_count() > 0usize {
+                let baseline = (rect.center().y + px.as(f32) * 0.36f32).round();
+                let origin = Vec2.new(left, baseline - line.line_at(0usize).baseline_y);
+                self.stream.emit_text(line, origin, ink);
+            }
+        }
+        if editing.focused {
+            self.caret_node.* = id;
+            if self.caret_visible.* {
+                self.text_mark(Rect.new(x.round(), top, stroke, height), accent, slot);
+            }
+        }
+        self.stream.emit_pop_clip();
     }
 
     fn emit_subtree_commands(*self, nid: NodeId, damage: ?Rect) -> !GuiErr void {
@@ -1748,7 +1816,9 @@ impl SilverApp {
         }
 
         let txt = self.mounted[idx].text.as_str();
-        if txt.len() > 0usize {
+        if props.editing is editing? do {
+            self.emit_editor(nid, rect, props, editing, local)!;
+        } else if txt.len() > 0usize {
             var px = (props.font_px.as(f32) * scale).round().as(u16).max(1u16);
             let tc = props.text_color match {
                 c? => c,
