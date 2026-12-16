@@ -11,9 +11,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "First-class LLVM <N x T> SIMD vectors, bitmasks, x86-64 ISA wrappers, and portable byte primitives",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" } },
 }

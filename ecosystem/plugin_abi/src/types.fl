@@ -36,13 +36,7 @@ derive Clone, Copy for AbiDescriptor;
 impl AbiDescriptor {
     pub pure comptime fn from_type(comptime T: Type, min_version: str) -> Self {
         let (lo, hi) = split_type_id(T.type_id());
-        AbiDescriptor {
-            type_id_lo: lo,
-            type_id_hi: hi,
-            min_version: min_version,
-            byte_size: Type.size_of(T),
-            byte_align: Type.align_of(T),
-        }
+        AbiDescriptor { type_id_lo: lo, type_id_hi: hi, min_version: min_version, byte_size: Type.size_of(T), byte_align: Type.align_of(T) }
     }
 
     pub pure fn matches_id_and_layout(self, other: Self) -> bool {
@@ -70,11 +64,7 @@ derive Clone, Copy, Eq for PluginHeader;
 impl PluginHeader {
     pub pure comptime fn for_api(comptime Api: Type) -> Self {
         let (lo, hi) = split_type_id(Api.type_id());
-        PluginHeader {
-            magic: PLUGIN_HEADER_MAGIC,
-            api_type_id_lo: lo,
-            api_type_id_hi: hi,
-        }
+        PluginHeader { magic: PLUGIN_HEADER_MAGIC, api_type_id_lo: lo, api_type_id_hi: hi }
     }
 
     pub pure fn has_valid_magic(self) -> bool {

@@ -65,9 +65,7 @@ fn variant(start: Byte, end: Byte) -> Byte {
 
 fn nested(start: Byte, end: Byte) -> Byte {
     assumes start <= end;
-    let holder = Holder {
-        item: Choice.tuple((start, end)),
-    }
+    let holder = Holder { item: Choice.tuple((start, end)) }
     holder.item match {
         .tuple((a, b)) => b - a,
         _ => 0,

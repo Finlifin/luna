@@ -274,19 +274,32 @@ test csv_utf8_boundaries_and_line_terminators {
 test csv_custom_allocator_failure {
     let layout = Layout.new(8u64, 8u64).unwrap();
     var backing = Array<u64, 1>.from_repeat(0u64);
-    var fixed = (unsafe {
-        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fixed =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     let result = parse_csv<.A = FixedBufferAllocator, .allocator = fixed.ref>("a,b\n1,2");
     assumes result matches error AllocErr.OutOfMemory;
 }
 
 test replace_cell_roundtrip {
-    var table = parse_csv("a,b\n1,2\n")! { _ => fail(), }
-    assert(table.replace_cell(0usize, 1usize, "x,y\nz")! { _ => fail(), });
-    assert(not table.replace_cell(1usize, 0usize, "outside")! { _ => fail(), });
+    var table = parse_csv("a,b\n1,2\n")! {
+        _ => fail(),
+    }
+    assert(
+        table.replace_cell(0usize, 1usize, "x,y\nz")! {
+            _ => fail(),
+        },
+    );
+    assert(
+        not table.replace_cell(1usize, 0usize, "outside")! {
+            _ => fail(),
+        },
+    );
     let encoded = table.to_csv_string();
-    var copy = parse_csv(encoded.as_str())! { _ => fail(), }
+    var copy = parse_csv(encoded.as_str())! {
+        _ => fail(),
+    }
     assert(copy.get(0usize, 1usize).contains("x,y\nz"));
 }

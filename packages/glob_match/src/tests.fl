@@ -1,18 +1,9 @@
-use std.prelude.*;
-use std.mem.ArenaAllocator;
 use errors.GlobErr;
-use gitignore.{RuleMatch, RuleSet};
-use glob.{Glob, expand_braces};
-use path.{
-    path_extension,
-    path_file_name,
-    path_is_absolute,
-    path_join,
-    path_normalize,
-    path_parent,
-    path_relative,
-    path_stem,
-};
+use gitignore.{RuleMatch, RuleSet}
+use glob.{Glob, expand_braces}
+use path.{path_extension, path_file_name, path_is_absolute, path_join, path_normalize, path_parent, path_relative, path_stem}
+use std.mem.ArenaAllocator;
+use std.prelude.*;
 
 fn check(cond: bool) {
     assumes cond;
@@ -100,15 +91,19 @@ test glob_nested_brace_expansion {
 
     -- Malformed brace errors
     let bad1 = Glob.compile("a/{b,c");
-    check(bad1 match {
-        error .UnclosedBrace => true,
-        _ => false,
-    });
+    check(
+        bad1 match {
+            error .UnclosedBrace => true,
+            _ => false,
+        },
+    );
     let bad2 = Glob.compile("a/b}");
-    check(bad2 match {
-        error .UnmatchedBrace => true,
-        _ => false,
-    });
+    check(
+        bad2 match {
+            error .UnmatchedBrace => true,
+            _ => false,
+        },
+    );
 }
 
 test glob_gitignore_ruleset {
@@ -127,10 +122,12 @@ test glob_gitignore_ruleset {
     check(rs.ref.is_ignored("a/b/error.log"));
     check(not rs.ref.is_ignored("important.log"));
     check(not rs.ref.is_ignored("sub/important.log"));
-    check(rs.ref.evaluate("sub/important.log") match {
-        .unignored(idx) => idx == 1,
-        _ => false,
-    });
+    check(
+        rs.ref.evaluate("sub/important.log") match {
+            .unignored(idx) => idx == 1,
+            _ => false,
+        },
+    );
 
     -- Directory-only build/ ignores directory and descendants, NOT a regular file named build
     check(rs.ref.is_ignored("build", .is_dir = true));
@@ -152,25 +149,105 @@ test glob_posix_path_toolkit {
     check(path_is_absolute("/usr/bin/luna"));
     check(not path_is_absolute("src/lib.fl"));
 
-    check(path_parent("/a/b/c.fl") match { s? => s == "/a/b", null => false });
-    check(path_parent("/a/b/") match { s? => s == "/a", null => false });
-    check(path_parent("/a") match { s? => s == "/", null => false });
-    check(path_parent("/") match { null => true, _? => false });
-    check(path_parent("foo") match { s? => s == "", null => false });
+    check(
+        path_parent("/a/b/c.fl") match {
+            s? => s == "/a/b",
+            null => false,
+        },
+    );
+    check(
+        path_parent("/a/b/") match {
+            s? => s == "/a",
+            null => false,
+        },
+    );
+    check(
+        path_parent("/a") match {
+            s? => s == "/",
+            null => false,
+        },
+    );
+    check(
+        path_parent("/") match {
+            null => true,
+            _? => false,
+        },
+    );
+    check(
+        path_parent("foo") match {
+            s? => s == "",
+            null => false,
+        },
+    );
 
-    check(path_file_name("/a/b/archive.tar.gz") match { s? => s == "archive.tar.gz", null => false });
-    check(path_file_name("/a/b/") match { s? => s == "b", null => false });
-    check(path_file_name("/") match { null => true, _? => false });
-    check(path_file_name("a/..") match { null => true, _? => false });
+    check(
+        path_file_name("/a/b/archive.tar.gz") match {
+            s? => s == "archive.tar.gz",
+            null => false,
+        },
+    );
+    check(
+        path_file_name("/a/b/") match {
+            s? => s == "b",
+            null => false,
+        },
+    );
+    check(
+        path_file_name("/") match {
+            null => true,
+            _? => false,
+        },
+    );
+    check(
+        path_file_name("a/..") match {
+            null => true,
+            _? => false,
+        },
+    );
 
-    check(path_extension("/a/b/archive.tar.gz") match { s? => s == "gz", null => false });
-    check(path_extension(".gitignore") match { null => true, _? => false });
-    check(path_extension(".config.toml") match { s? => s == "toml", null => false });
-    check(path_extension("README") match { null => true, _? => false });
+    check(
+        path_extension("/a/b/archive.tar.gz") match {
+            s? => s == "gz",
+            null => false,
+        },
+    );
+    check(
+        path_extension(".gitignore") match {
+            null => true,
+            _? => false,
+        },
+    );
+    check(
+        path_extension(".config.toml") match {
+            s? => s == "toml",
+            null => false,
+        },
+    );
+    check(
+        path_extension("README") match {
+            null => true,
+            _? => false,
+        },
+    );
 
-    check(path_stem("/a/b/archive.tar.gz") match { s? => s == "archive.tar", null => false });
-    check(path_stem(".gitignore") match { s? => s == ".gitignore", null => false });
-    check(path_stem(".config.toml") match { s? => s == ".config", null => false });
+    check(
+        path_stem("/a/b/archive.tar.gz") match {
+            s? => s == "archive.tar",
+            null => false,
+        },
+    );
+    check(
+        path_stem(".gitignore") match {
+            s? => s == ".gitignore",
+            null => false,
+        },
+    );
+    check(
+        path_stem(".config.toml") match {
+            s? => s == ".config",
+            null => false,
+        },
+    );
 
     -- Normalize
     let n1 = path_normalize("/a/b/../c/./d///e");
@@ -193,28 +270,39 @@ test glob_posix_path_toolkit {
     -- Relative path computation
     let rel1 = path_relative("/a/b/c/d.fl", "/a/x/y") match {
         s! => s,
-        error _ => { assumes false; String.new() },
+        error _ => {
+            assumes false;
+            String.new()
+        },
     }
     check(rel1.ref.as_str() == "../../b/c/d.fl");
 
     let rel_same = path_relative("/a/b/../c", "/a/c") match {
         s! => s,
-        error _ => { assumes false; String.new() },
+        error _ => {
+            assumes false;
+            String.new()
+        },
     }
     check(rel_same.ref.as_str() == ".");
 
     let rel_err = path_relative("/abs/path", "rel/path");
-    check(rel_err match {
-        error .IncompatiblePathRoots => true,
-        _ => false,
-    });
+    check(
+        rel_err match {
+            error .IncompatiblePathRoots => true,
+            _ => false,
+        },
+    );
 }
 
 test glob_custom_arena_allocator {
     var arena = ArenaAllocator.new();
     let g = Glob<.A = ArenaAllocator, .allocator = arena.ref>.compile("src/{a,b}/**/*.fl") match {
         ok! => ok,
-        error _ => { assumes false; std.process.abort() },
+        error _ => {
+            assumes false;
+            std.process.abort()
+        },
     }
     let m = g.ref.is_match("src/b/nested/mod.fl") match {
         ok! => ok,
@@ -223,7 +311,10 @@ test glob_custom_arena_allocator {
     check(m);
     let norm = path_normalize<.A = ArenaAllocator, .allocator = arena.ref>("/x/y/../z") match {
         ok! => ok,
-        error _ => { assumes false; String<.A = ArenaAllocator, .allocator = arena.ref>.new() },
+        error _ => {
+            assumes false;
+            String<.A = ArenaAllocator, .allocator = arena.ref>.new()
+        },
     }
     check(norm.ref.as_str() == "/x/z");
     check(arena.ref.total_allocated() > 0);
@@ -266,8 +357,10 @@ test glob_fast_paths_simd_and_long_patterns {
 
     -- Trailing escape error without braces
     let bad_esc = Glob.compile("abc\\");
-    check(bad_esc match {
-        error .TrailingEscape => true,
-        _ => false,
-    });
+    check(
+        bad_esc match {
+            error .TrailingEscape => true,
+            _ => false,
+        },
+    );
 }

@@ -42,10 +42,7 @@ impl Clone for CStr {
     }
 
     fn clone(*self) -> Self {
-        CStr {
-            raw_addr: self.raw_addr.*,
-            raw_len: self.raw_len.*,
-        }
+        CStr { raw_addr: self.raw_addr.*, raw_len: self.raw_len.* }
     }
 }
 
@@ -58,23 +55,20 @@ impl CStr {
             return error FromBytesWithNulErr.NotNulTerminated;
         }
         let base = bytes.as_addr();
-        let last = unsafe { builtin.mem.raw_read(u8, base +% (total - 1usize)) };
+        let last = unsafe { builtin.mem.raw_read(u8, base +% (total - 1usize)) }
         if last != 0u8 {
             return error FromBytesWithNulErr.NotNulTerminated;
         }
         var i: usize = 0usize;
         let payload_len = total - 1usize;
         while i < payload_len {
-            let b = unsafe { builtin.mem.raw_read(u8, base +% i) };
+            let b = unsafe { builtin.mem.raw_read(u8, base +% i) }
             if b == 0u8 {
-                return error FromBytesWithNulErr.InteriorNul { pos: i };
+                return error FromBytesWithNulErr.InteriorNul { pos: i }
             }
             i = i + 1usize;
         }
-        CStr {
-            raw_addr: base,
-            raw_len: payload_len,
-        }
+        CStr { raw_addr: base, raw_len: payload_len }
     }
 
     pub unsafe fn from_ptr(ptr: *u8) -> &ptr Self {
@@ -83,10 +77,7 @@ impl CStr {
         while builtin.mem.raw_read(u8, base +% n) != 0u8 {
             n = n + 1usize;
         }
-        CStr {
-            raw_addr: base,
-            raw_len: n,
-        }
+        CStr { raw_addr: base, raw_len: n }
     }
 
     pub pure fn len(self) -> usize {
@@ -140,12 +131,16 @@ where
 {
     pub fn try_new(text: str) -> ![AllocErr, NulErr] Self {
         let len = builtin.compiler.str_byte_length(text).as(usize);
-        let src = if len > 0usize { unsafe { str_data_addr(text) } } else { 0usize };
+        let src = if len > 0usize {
+            unsafe { str_data_addr(text) }
+        } else {
+            0usize
+        }
         var i: usize = 0usize;
         while i < len {
-            let b = unsafe { builtin.mem.raw_read(u8, src +% i) };
+            let b = unsafe { builtin.mem.raw_read(u8, src +% i) }
             if b == 0u8 {
-                return error NulErr.InteriorNul { pos: i };
+                return error NulErr.InteriorNul { pos: i }
             }
             i = i + 1usize;
         }
@@ -195,10 +190,7 @@ where
     }
 
     pub fn as_c_str(*self) -> &self.bytes.buffer() CStr {
-        CStr {
-            raw_addr: self.bytes.as_addr(),
-            raw_len: self.len(),
-        }
+        CStr { raw_addr: self.bytes.as_addr(), raw_len: self.len() }
     }
 
     pub fn as_bytes(*self) -> &self.bytes.buffer() Slice<u8> {
@@ -215,27 +207,27 @@ where
     Uses a zero-allocation 4096-byte stack buffer for short strings and falls
     back to `CString` for longer strings.
 -}
-pub fn with_cstr(text: str, f: %c fn(*u8) -> R) -> !NulErr R
-where
-    R: Type,
-    c: Type.vars.Closure,
-{
+pub fn with_cstr(text: str, f: %c fn(*u8) -> R) -> !NulErr R where R: Type, c: Type.vars.Closure {
     let len = builtin.compiler.str_byte_length(text).as(usize);
-    let src = if len > 0usize { unsafe { str_data_addr(text) } } else { 0usize };
+    let src = if len > 0usize {
+        unsafe { str_data_addr(text) }
+    } else {
+        0usize
+    }
     if len < 4096usize {
-        var stack_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let dst = unsafe { builtin.mem.ptr_addr(stack_buf.as_mut_ptr()) };
+        var stack_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let dst = unsafe { builtin.mem.ptr_addr(stack_buf.as_mut_ptr()) }
         var i: usize = 0usize;
         while i < len {
-            let b = unsafe { builtin.mem.raw_read(u8, src +% i) };
+            let b = unsafe { builtin.mem.raw_read(u8, src +% i) }
             if b == 0u8 {
-                return error NulErr.InteriorNul { pos: i };
+                return error NulErr.InteriorNul { pos: i }
             }
-            unsafe { builtin.mem.raw_write(dst +% i, b) };
+            unsafe { builtin.mem.raw_write(dst +% i, b) }
             i = i + 1usize;
         }
-        unsafe { builtin.mem.raw_write(dst +% len, 0u8) };
-        let ptr = unsafe { builtin.mem.raw_ptr(u8, dst) };
+        unsafe { builtin.mem.raw_write(dst +% len, 0u8) }
+        let ptr = unsafe { builtin.mem.raw_ptr(u8, dst) }
         return f(ptr);
     }
     let owned = CString.new(text)!;

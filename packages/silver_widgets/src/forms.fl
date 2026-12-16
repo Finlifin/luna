@@ -1,11 +1,33 @@
-use std.prelude.*;
-use silver_window.native.{DesktopWindow, DesktopKey, KeyMod}
-use silver_gui.{WidgetEvent, UiNode, label, theme_ctx}
 use silver_gui.style.linear_rgb;
+use silver_gui.{UiNode, WidgetEvent, label, theme_ctx}
+use silver_window.native.{DesktopKey, DesktopWindow, KeyMod}
+use std.prelude.*;
 use widgets.{Palette, px}
 
-pub enum FieldKind { text, search, password, digits }
-pub enum Edit { insert(char), backspace, delete, home, end, left, right, select_all, undo, redo, word_left, word_right, erase_left, erase_right }
+pub enum FieldKind {
+    text,
+    search,
+    password,
+    digits,
+}
+
+pub enum Edit {
+    insert(char),
+    backspace,
+    delete,
+    home,
+    end,
+    left,
+    right,
+    select_all,
+    undo,
+    redo,
+    word_left,
+    word_right,
+    erase_left,
+    erase_right,
+}
+
 derive Clone, Copy, Eq for FieldKind;
 derive Clone, Copy for Edit;
 
@@ -27,7 +49,10 @@ impl EditBuffer {
     pub fn new(kind: FieldKind, .limit: usize = 256usize) -> Self {
         EditBuffer {
             now: Snapshot { text: String.new(), cursor: 0usize, anchor: 0usize },
-            past: Vec<Snapshot>.new(), future: Vec<Snapshot>.new(), kind: kind, limit: limit,
+            past: Vec<Snapshot>.new(),
+            future: Vec<Snapshot>.new(),
+            kind: kind,
+            limit: limit,
         }
     }
 
@@ -41,14 +66,18 @@ impl EditBuffer {
 
     fn previous(*self, i: usize) -> usize {
         var pos = i.saturating_sub(1usize);
-        while pos > 0usize and not self.now.text.is_char_boundary(pos) { pos -= 1usize; }
+        while pos > 0usize and not self.now.text.is_char_boundary(pos) {
+            pos -= 1usize;
+        }
         pos
     }
 
     fn next(*self, i: usize) -> usize {
         let n = self.now.text.len();
         var pos = (i + 1usize).min(n);
-        while pos < n and not self.now.text.is_char_boundary(pos) { pos += 1usize; }
+        while pos < n and not self.now.text.is_char_boundary(pos) {
+            pos += 1usize;
+        }
         pos
     }
 
@@ -63,10 +92,14 @@ impl EditBuffer {
 
     fn word_start(*self, from: usize) -> usize {
         var i = from;
-        while i > 0usize and self.word_class(self.previous(i)) == 0u8 { i = self.previous(i); }
+        while i > 0usize and self.word_class(self.previous(i)) == 0u8 {
+            i = self.previous(i);
+        }
         return 0usize while i == 0usize;
         let group = self.word_class(self.previous(i));
-        while i > 0usize and self.word_class(self.previous(i)) == group { i = self.previous(i); }
+        while i > 0usize and self.word_class(self.previous(i)) == group {
+            i = self.previous(i);
+        }
         i
     }
 
@@ -75,8 +108,12 @@ impl EditBuffer {
         let n = self.now.text.len();
         return n while i >= n;
         let group = self.word_class(i);
-        while i < n and self.word_class(i) == group { i = self.next(i); }
-        while i < n and self.word_class(i) == 0u8 { i = self.next(i); }
+        while i < n and self.word_class(i) == group {
+            i = self.next(i);
+        }
+        while i < n and self.word_class(i) == 0u8 {
+            i = self.next(i);
+        }
         i
     }
 
@@ -94,7 +131,9 @@ impl EditBuffer {
             self.now.anchor.* = cursor;
             return true;
         }
-        if self.past.len() >= 64usize { let _ = self.past.remove(0usize); }
+        if self.past.len() >= 64usize {
+            let _ = self.past.remove(0usize);
+        }
         self.past.push(self.snapshot());
         self.future.clear();
         self.now.* = Snapshot { text: joined, cursor: cursor, anchor: cursor }
@@ -106,8 +145,17 @@ impl EditBuffer {
     }
 
     pub fn paste(*self, text: str) -> bool
-    where outcomes modify(self) and read(text) and read(.heap) and write(.heap) and kill(.heap) and system()
-        and kill(self.past.buffer()) and kill(self.future.buffer()) and kill(self.now.text.buffer()),
+    where
+        outcomes
+            modify(self)
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system()
+                and kill(self.past.buffer())
+                and kill(self.future.buffer())
+                and kill(self.now.text.buffer()),
     {
         return false while text.len() == 0usize;
         for ch in text.chars() {
@@ -117,8 +165,16 @@ impl EditBuffer {
     }
 
     pub fn apply(*self, edit: Edit, .selecting: bool = false) -> bool
-    where outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system()
-        and kill(self.past.buffer()) and kill(self.future.buffer()) and kill(self.now.text.buffer()),
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system()
+                and kill(self.past.buffer())
+                and kill(self.future.buffer())
+                and kill(self.now.text.buffer()),
     {
         let cursor = self.now.cursor.*;
         let lo = cursor.min(self.now.anchor.*);
@@ -158,35 +214,60 @@ impl EditBuffer {
             },
         }
         self.now.cursor.* = target;
-        if not selecting { self.now.anchor.* = target; }
+        if not selecting {
+            self.now.anchor.* = target;
+        }
         true
     }
 
     fn shortcut(*self, key: DesktopKey, mods: KeyMod) -> ?Edit {
         if mods.ctrl {
             return key match {
-                .left => Edit.word_left, .right => Edit.word_right,
-                .backspace => Edit.erase_left, .delete => Edit.erase_right,
-                .home => Edit.home, .end => Edit.end,
-                .char(code) => code.as(char) match {
-                    'a' or 'A' => Edit.select_all,
-                    'z' or 'Z' => if mods.shift { Edit.redo } else { Edit.undo },
-                    'y' or 'Y' => Edit.redo, _ => null,
-                },
+                .left => Edit.word_left,
+                .right => Edit.word_right,
+                .backspace => Edit.erase_left,
+                .delete => Edit.erase_right,
+                .home => Edit.home,
+                .end => Edit.end,
+                .char(
+                    code,
+                ) =>
+                    code.as(char) match {
+                        'a' or 'A' => Edit.select_all,
+                        'z' or 'Z' => if mods.shift { Edit.redo } else { Edit.undo },
+                        'y' or 'Y' => Edit.redo,
+                        _ => null,
+                    },
                 _ => null,
-            };
+            }
         }
         key match {
-            .backspace => Edit.backspace, .delete => Edit.delete, .home => Edit.home,
-            .end => Edit.end, .left => Edit.left, .right => Edit.right, _ => null,
+            .backspace => Edit.backspace,
+            .delete => Edit.delete,
+            .home => Edit.home,
+            .end => Edit.end,
+            .left => Edit.left,
+            .right => Edit.right,
+            _ => null,
         }
     }
 
     pub fn input(*self, event: WidgetEvent, win: *DesktopWindow) -> bool
-    where outcomes modify(self) and modify(win) and read(.heap) and write(.heap) and kill(.heap) and system()
-        and kill(self.past.buffer()) and kill(self.future.buffer()) and kill(self.now.text.buffer()),
+    where
+        outcomes
+            modify(self)
+                and modify(win)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system()
+                and kill(self.past.buffer())
+                and kill(self.future.buffer())
+                and kill(self.now.text.buffer()),
     {
-        if event is .text_char(ch) do { return self.apply(.insert(ch)); }
+        if event is .text_char(ch) do {
+            return self.apply(.insert(ch));
+        }
         let .desktop_key(key, mods) = event else { return false; }
         return false while mods.alt;
         if mods.ctrl {
@@ -210,7 +291,9 @@ impl EditBuffer {
     }
 
     fn display_offset(*self, byte: usize) -> usize {
-        if self.kind.* == FieldKind.search { return "⌕   ".len().as(usize) + byte; }
+        if self.kind.* == FieldKind.search {
+            return "⌕   ".len().as(usize) + byte;
+        }
         return byte while self.kind.* != FieldKind.password;
         var i = 0usize;
         var n = 0usize;
@@ -222,10 +305,14 @@ impl EditBuffer {
     }
 
     pub fn display(*self, focused: bool) -> String {
-        if self.kind.* == FieldKind.search { return std.fmt.format("⌕   {}", self.text()); }
+        if self.kind.* == FieldKind.search {
+            return std.fmt.format("⌕   {}", self.text());
+        }
         return String.from_str(self.text()) while self.kind.* != FieldKind.password;
         var out = String.new();
-        for ch in self.text().chars() { out.push_str("•"); }
+        for ch in self.text().chars() {
+            out.push_str("•");
+        }
         out
     }
 
@@ -233,10 +320,19 @@ impl EditBuffer {
         let value = self.display(focused);
         let empty = value.is_empty();
         let body = if empty { placeholder } else { value.as_str() }
-        let node = label { body, width: px(width), height: 42px, radius: p.metrics.radius,
-            bg: linear_rgb(p.surface), color: linear_rgb(if empty { p.muted } else { p.ink }),
-            border_color: linear_rgb(if focused { p.accent } else { p.edge }),
-            border_width: if focused { 2.0f32 } else { 1.0f32 }, single_line: true, font_px: p.metrics.font }#;
+        let node =
+            label {
+                body,
+                width: px(width),
+                height: 42px,
+                radius: p.metrics.radius,
+                bg: linear_rgb(p.surface),
+                color: linear_rgb(if empty { p.muted } else { p.ink }),
+                border_color: linear_rgb(if focused { p.accent } else { p.edge }),
+                border_width: if focused { 2.0f32 } else { 1.0f32 },
+                single_line: true,
+                font_px: p.metrics.font,
+            }#;
         node.editable(self.display_offset(self.now.cursor.*), self.display_offset(self.now.anchor.*), focused, .placeholder = empty)
     }
 }

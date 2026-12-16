@@ -18,11 +18,7 @@ impl Duplicate for Host {}
 
 impl Select for Host {
     fn select(self, comptime flag: bool, value: bool) -> bool {
-        if flag {
-            value == self.enabled
-        } else {
-            value != self.enabled
-        }
+        if flag { value == self.enabled } else { value != self.enabled }
     }
 }
 

@@ -12,23 +12,9 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Silver GUI 2D Rasterizer: analytic SDF shapes, OKLCH/linear-light color, soft shadows, Bezier strokes, and dual-channel glyph blitting",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        wgpu_kit: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../wgpu_kit",
-        },
-        silver_layout: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_layout",
-        },
-        silver_text: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_text",
-        },
+        std: { namespace: "lang.flurry" },
+        wgpu_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../wgpu_kit" },
+        silver_layout: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_layout" },
+        silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_text" },
     },
 }

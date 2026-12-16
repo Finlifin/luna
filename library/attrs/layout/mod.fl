@@ -1,4 +1,4 @@
-use bindings.{Object, Type, usize};
+use bindings.{Object, Type, usize}
 
 {- Byte-packed struct layout (`size = sum(field.size)`, `align = 1`). -}
 pub const byte = { __flurry_packed_mode: .byte }

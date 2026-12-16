@@ -44,17 +44,12 @@ where
     }
 
     pub fn try_with_capacity(capacity: usize, inner: R) -> !AllocErr Self {
-        let cap: usize = if capacity == 0usize { 1usize } else { capacity };
+        let cap: usize = if capacity == 0usize { 1usize } else { capacity }
         let buf = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
         if builtin.mem.checked_add_usize(buf.as_addr(), cap).is_none() {
             return error AllocErr.InvalidLayout;
         }
-        BufReader<R, .A = A, .allocator = alloc> {
-            inner: inner,
-            buf: buf,
-            pos: 0usize,
-            cap: cap,
-        }
+        BufReader<R, .A = A, .allocator = alloc> { inner: inner, buf: buf, pos: 0usize, cap: cap }
     }
 
     pub fn with_capacity(capacity: usize, inner: R) -> !DecideAllocErr(alloc) Self {
@@ -68,11 +63,7 @@ where
     pub fn buffered_len(*self) -> usize {
         let pos = self.pos.*;
         let filled = self.buf.len();
-        if pos >= filled {
-            0
-        } else {
-            filled - pos
-        }
+        if pos >= filled { 0 } else { filled - pos }
     }
 
     pub fn into_inner(self) -> R {
@@ -83,26 +74,14 @@ where
     where
         U,
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.inner)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.inner) and kill(.external) and system(),
     {
         f(self.inner)
     }
 
     pub fn refill(*self) -> !R.Err usize
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         let pos = self.pos.*;
         let filled = self.buf.len();
@@ -154,13 +133,7 @@ where
     {- Refill if empty and return a zero-copy borrowed slice of available bytes. -}
     pub fn fill_buf(*self) -> &self.buffer() !R.Err Slice<u8>
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         let avail = self.refill()!;
         if avail == 0 {
@@ -171,20 +144,12 @@ where
 
     pub fn peek_byte(*self) -> !R.Err ?u8
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
-            return unsafe {
-                builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos))
-            };
+            return unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos)) }
         }
         let avail = self.refill()!;
         if avail == 0 {
@@ -195,21 +160,13 @@ where
 
     pub fn read_byte(*self) -> !R.Err ?u8
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         -- Hot path: single comparison + raw byte load (avoids refill call on 99.98% of bytes)
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
-            let b = unsafe {
-                builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos))
-            };
+            let b = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos)) }
             self.pos.* = pos + 1;
             return b;
         }
@@ -217,16 +174,12 @@ where
         if avail == 0 {
             return null;
         }
-        let b = unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) };
+        let b = unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) }
         self.pos.* = 1;
         b
     }
 
-    pub fn read_until(
-        *self,
-        delim: u8,
-        out: *Vec<u8, .A = B, .allocator = b>,
-    ) -> ![R.Err, AllocErr] usize
+    pub fn read_until(*self, delim: u8, out: *Vec<u8, .A = B, .allocator = b>) -> ![R.Err, AllocErr] usize
     where
         B: Type,
         requires B :- Allocator,
@@ -253,15 +206,16 @@ where
             }
             let rem = filled - start;
             let src = builtin.math.wrapping_add(self.buf.as_addr(), start);
+
             -- SOTA SIMD (AVX-512BW / AVX2 / SSE2) + SWAR delimiter scan
-            let rel = unsafe { find_byte_fast(src, rem, delim) };
+            let rel = unsafe { find_byte_fast(src, rem, delim) }
             let found = rel < rem;
-            let chunk_len: usize = if found { rel + 1 } else { rem };
-            let next_total? = builtin.mem.checked_add_usize(total, chunk_len) else { return error AllocErr.InvalidLayout; };
+            let chunk_len: usize = if found { rel + 1 } else { rem }
+            let next_total? = builtin.mem.checked_add_usize(total, chunk_len) else { return error AllocErr.InvalidLayout; }
             if chunk_len > 0 {
                 out.try_reserve(chunk_len)!;
                 let old_len = out.len();
-                let next_out_len? = builtin.mem.checked_add_usize(old_len, chunk_len) else { return error AllocErr.InvalidLayout; };
+                let next_out_len? = builtin.mem.checked_add_usize(old_len, chunk_len) else { return error AllocErr.InvalidLayout; }
                 let dst = builtin.math.wrapping_add(out.as_addr(), old_len);
                 unsafe {
                     builtin.mem.copy_bytes_nonoverlapping(dst, src, chunk_len);
@@ -277,10 +231,7 @@ where
         total
     }
 
-    pub fn read_line(
-        *self,
-        out: *String<.A = B, .allocator = b>,
-    ) -> ![R.Err, AllocErr, Utf8Err] usize
+    pub fn read_line(*self, out: *String<.A = B, .allocator = b>) -> ![R.Err, AllocErr, Utf8Err] usize
     where
         B: Type,
         requires B :- Allocator,
@@ -370,9 +321,7 @@ where
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
-            let b = unsafe {
-                builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos))
-            };
+            let b = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos)) }
             self.pos.* = pos + 1;
             return b;
         }
@@ -380,7 +329,7 @@ where
         if avail == 0 {
             return null;
         }
-        let b = unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) };
+        let b = unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) }
         self.pos.* = 1;
         b
     }
@@ -421,16 +370,12 @@ where
     }
 
     pub fn try_with_capacity(capacity: usize, inner: W) -> !AllocErr Self {
-        let cap: usize = if capacity == 0usize { 1usize } else { capacity };
+        let cap: usize = if capacity == 0usize { 1usize } else { capacity }
         let buf = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
         if builtin.mem.checked_add_usize(buf.as_addr(), cap).is_none() {
             return error AllocErr.InvalidLayout;
         }
-        BufWriter<W, .A = A, .allocator = alloc> {
-            inner: inner,
-            buf: buf,
-            cap: cap,
-        }
+        BufWriter<W, .A = A, .allocator = alloc> { inner: inner, buf: buf, cap: cap }
     }
 
     pub fn with_capacity(capacity: usize, inner: W) -> !DecideAllocErr(alloc) Self {
@@ -449,26 +394,14 @@ where
     where
         R,
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.inner)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.inner) and kill(.external) and system(),
     {
         f(self.inner)
     }
 
     pub fn flush_buf(*self) -> !W.Err void
     where
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.buf.buffer())
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buf.buffer()) and kill(.external) and system(),
     {
         let len = self.buf.len();
         if len == 0 {
@@ -483,13 +416,7 @@ where
 
     pub fn flush(*self) -> !W.Err void
     where
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.buf.buffer())
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buf.buffer()) and kill(.external) and system(),
     {
         self.flush_buf()!;
         self.inner.as(Write).flush()
@@ -517,21 +444,12 @@ where
 
     pub fn write_byte(*self, byte: u8) -> !W.Err void
     where
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.buf.buffer())
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buf.buffer()) and kill(.external) and system(),
     {
         self.buffer_byte(byte)
     }
 
-    pub fn write_bytes(
-        *self,
-        bytes: *Vec<u8, .A = B, .allocator = b>,
-    ) -> !W.Err void
+    pub fn write_bytes(*self, bytes: *Vec<u8, .A = B, .allocator = b>) -> !W.Err void
     where
         B: Type,
         requires B :- Allocator,
@@ -541,9 +459,7 @@ where
         if len == 0 {
             return;
         }
-        unsafe {
-            self.as(Write).write_all_raw(bytes.as_addr(), len)
-        }
+        unsafe { self.as(Write).write_all_raw(bytes.as_addr(), len) }
     }
 
     pub fn write_slice(*self, data: Slice<u8>) -> !W.Err void {
@@ -551,15 +467,10 @@ where
         if len == 0 {
             return;
         }
-        unsafe {
-            self.as(Write).write_all_raw(data.as_addr(), len)
-        }
+        unsafe { self.as(Write).write_all_raw(data.as_addr(), len) }
     }
 
-    pub fn write_string(
-        *self,
-        text: *String<.A = B, .allocator = b>,
-    ) -> !W.Err void
+    pub fn write_string(*self, text: *String<.A = B, .allocator = b>) -> !W.Err void
     where
         B: Type,
         requires B :- Allocator,
@@ -569,9 +480,7 @@ where
         if len == 0 {
             return;
         }
-        unsafe {
-            self.as(Write).write_all_raw(text.as_bytes_addr(), len)
-        }
+        unsafe { self.as(Write).write_all_raw(text.as_bytes_addr(), len) }
     }
 }
 
@@ -611,11 +520,11 @@ where
             return self.inner.as(Write).write_raw(src, len);
         }
         let after_len = self.buf.len();
-        let new_len? = builtin.mem.checked_add_usize(after_len, len) else { return self.inner.as(Write).write_raw(src, len); };
+        let new_len? = builtin.mem.checked_add_usize(after_len, len) else { return self.inner.as(Write).write_raw(src, len); }
         if new_len > cap {
             return self.inner.as(Write).write_raw(src, len);
         }
-        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) else { return self.inner.as(Write).write_raw(src, len); };
+        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) else { return self.inner.as(Write).write_raw(src, len); }
         builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
         self.buf.set_len(new_len);
         len
@@ -634,11 +543,11 @@ where
             return self.inner.as(Write).write_all_raw(src, len);
         }
         let after_len = self.buf.len();
-        let new_len? = builtin.mem.checked_add_usize(after_len, len) else { return self.inner.as(Write).write_all_raw(src, len); };
+        let new_len? = builtin.mem.checked_add_usize(after_len, len) else { return self.inner.as(Write).write_all_raw(src, len); }
         if new_len > cap {
             return self.inner.as(Write).write_all_raw(src, len);
         }
-        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) else { return self.inner.as(Write).write_all_raw(src, len); };
+        let dst? = builtin.mem.checked_add_usize(self.buf.as_addr(), after_len) else { return self.inner.as(Write).write_all_raw(src, len); }
         builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
         self.buf.set_len(new_len);
     }
@@ -675,10 +584,8 @@ where
         let len = builtin.compiler.try_u64_to_usize(len_u64) match {
             v? => v,
             null => std.process.abort(),
-        };
-        let src = unsafe { str_data_addr(text) };
-        unsafe {
-            self.as(Write).write_all_raw(src, len)
         }
+        let src = unsafe { str_data_addr(text) }
+        unsafe { self.as(Write).write_all_raw(src, len) }
     }
 }

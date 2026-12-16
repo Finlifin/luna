@@ -1,6 +1,6 @@
-use reloc.Relocations;
 use bytes.{Bytes, Name, ObjectErr, Table}
 use formats.{read_coff, read_elf, read_mach}
+use reloc.Relocations;
 use std.prelude.*;
 
 pub enum Format {

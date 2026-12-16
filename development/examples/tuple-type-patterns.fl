@@ -73,9 +73,5 @@ comptime fn OtherType(value: Type) -> Type {
 }
 
 comptime fn boundaries() -> Tuple<bool, bool, bool> {
-    (
-        SwapType(Tuple<bool, Char, bool>) == Tuple<bool, Char, bool>,
-        OtherType(Tuple<bool, Char>) == Char,
-        OtherType(Tuple<Char, bool>) == Char,
-    )
+    (SwapType(Tuple<bool, Char, bool>) == Tuple<bool, Char, bool>, OtherType(Tuple<bool, Char>) == Char, OtherType(Tuple<Char, bool>) == Char)
 }

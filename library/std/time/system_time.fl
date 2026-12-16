@@ -29,12 +29,7 @@ pub struct SystemTime {
 
 pub const UNIX_EPOCH: SystemTime = SystemTime.UNIX_EPOCH;
 
-pure fn raw_diff(
-    later_secs: u64,
-    later_nanos: u32,
-    earlier_secs: u64,
-    earlier_nanos: u32,
-) -> ?Duration {
+pure fn raw_diff(later_secs: u64, later_nanos: u32, earlier_secs: u64, earlier_nanos: u32) -> ?Duration {
     let later_sub = later_nanos'bitvec.as(u64);
     let earlier_sub = earlier_nanos'bitvec.as(u64);
     if later_sub >= 1000000000 or earlier_sub >= 1000000000 {
@@ -65,18 +60,12 @@ impl SystemTime {
     pub fn now() -> SystemTime {
         let (secs, nanos) = sys.realtime_now();
         if secs != 0u64 or nanos != 0u32 {
-            return SystemTime {
-                raw_secs: secs,
-                raw_nanos: nanos,
-            };
+            return SystemTime { raw_secs: secs, raw_nanos: nanos }
         }
         let tick = wall_clock_nanos.fetch_add(1, AtomicOrdering.relaxed);
         let fb_secs = tick / 1000000000;
         let fb_nanos = tick % 1000000000;
-        SystemTime {
-            raw_secs: fb_secs,
-            raw_nanos: fb_nanos'bitvec[0..32].as(u32),
-        }
+        SystemTime { raw_secs: fb_secs, raw_nanos: fb_nanos'bitvec[0..32].as(u32) }
     }
 
     pub pure fn duration_since(self, earlier: SystemTime) -> !TimeErr Duration {
@@ -114,10 +103,7 @@ impl SystemTime {
         if add_secs > 18446744073709551615 - partial_secs {
             return null;
         }
-        SystemTime {
-            raw_secs: partial_secs + add_secs,
-            raw_nanos: rem_nanos'bitvec[0..32].as(u32),
-        }
+        SystemTime { raw_secs: partial_secs + add_secs, raw_nanos: rem_nanos'bitvec[0..32].as(u32) }
     }
 
     pub pure fn checked_sub(self, duration: Duration) -> ?SystemTime {
@@ -132,20 +118,14 @@ impl SystemTime {
             return null;
         }
         if lhs_nanos >= rhs_nanos {
-            SystemTime {
-                raw_secs: base_secs - sub_secs,
-                raw_nanos: (lhs_nanos - rhs_nanos)'bitvec[0..32].as(u32),
-            }
+            SystemTime { raw_secs: base_secs - sub_secs, raw_nanos: (lhs_nanos - rhs_nanos)'bitvec[0..32].as(u32) }
         } else {
             if base_secs == sub_secs {
                 return null;
             }
             let secs = base_secs - 1 - sub_secs;
             let nanos = lhs_nanos + 1000000000 - rhs_nanos;
-            SystemTime {
-                raw_secs: secs,
-                raw_nanos: nanos'bitvec[0..32].as(u32),
-            }
+            SystemTime { raw_secs: secs, raw_nanos: nanos'bitvec[0..32].as(u32) }
         }
     }
 }
@@ -158,10 +138,7 @@ impl Splice for SystemTime {
     assoc RuntimeTarget: Type = SystemTime;
 
     fn splice(comptime data: SystemTime) -> SystemTime {
-        SystemTime {
-            raw_secs: data.raw_secs,
-            raw_nanos: data.raw_nanos,
-        }
+        SystemTime { raw_secs: data.raw_secs, raw_nanos: data.raw_nanos }
     }
 }
 

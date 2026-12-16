@@ -189,7 +189,7 @@ fn park_on_queue(q: *IntrusiveWaitQueue, payload: usize) -> #AsyncRuntimeOps voi
     var waiter = SyncWaitNode.new(payload);
     let q_nn = unsafe { NonNull<IntrusiveWaitQueue>.new_unchecked(q) }
     let n_nn = unsafe { NonNull<SyncWaitNode>.new_unchecked(waiter.ref) }
-    unsafe { q.push_back(n_nn.addr()) };
+    unsafe { q.push_back(n_nn.addr()) }
     var guard = WaitQueueGuard { queue: q_nn, node: n_nn }
     AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(n_nn.addr()))#;
     guard.queue = null;
@@ -448,9 +448,7 @@ where
     - `capacity == 0`: unbuffered rendezvous channel with direct stack-to-stack
       handoff and zero heap allocation per transfer.
 -}
-pub fn try_channel(
-    capacity: usize,
-) -> !AllocErr Tuple<Sender<T, .A = A, .allocator = allocator>, Receiver<T, .A = A, .allocator = allocator>>
+pub fn try_channel(capacity: usize) -> !AllocErr Tuple<Sender<T, .A = A, .allocator = allocator>, Receiver<T, .A = A, .allocator = allocator>>
 where
     T,
     .A: Type = DefaultAllocator,
@@ -466,10 +464,7 @@ where
         recv_waiters: IntrusiveWaitQueue.new(),
     }
     let state_nn = try_alloc_box<ChannelState<T, .A = A, .allocator = allocator>, A, allocator>(st)!.cast<u8>();
-    (
-        Sender<T, .A = A, .allocator = allocator> { state: state_nn.addr() },
-        Receiver<T, .A = A, .allocator = allocator> { state: state_nn.addr() },
-    )
+    (Sender<T, .A = A, .allocator = allocator> { state: state_nn.addr() }, Receiver<T, .A = A, .allocator = allocator> { state: state_nn.addr() })
 }
 
 {-
@@ -570,7 +565,7 @@ where
             let q_nn = unsafe { NonNull<IntrusiveWaitQueue>.new_unchecked(st.send_waiters) }
             let n_nn = unsafe { NonNull<u8>.new_unchecked(snode.ref.cast_ptr(u8)) }
             let waiter_ptr = unsafe { snode.ref.cast_ptr(SyncWaitNode) }
-            unsafe { st.send_waiters.push_back(n_nn.addr()) };
+            unsafe { st.send_waiters.push_back(n_nn.addr()) }
             var guard = RendezvousSendGuard<T> { queue: q_nn, node: n_nn }
             AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(n_nn.addr()))#;
             guard.queue = null;
@@ -682,7 +677,7 @@ where
             let q_nn = unsafe { NonNull<IntrusiveWaitQueue>.new_unchecked(st.recv_waiters) }
             let n_nn = unsafe { NonNull<u8>.new_unchecked(rnode.ref.cast_ptr(u8)) }
             let waiter_ptr = unsafe { rnode.ref.cast_ptr(SyncWaitNode) }
-            unsafe { st.recv_waiters.push_back(n_nn.addr()) };
+            unsafe { st.recv_waiters.push_back(n_nn.addr()) }
             var guard = RendezvousRecvGuard<T> { queue: q_nn, node: n_nn }
             AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(n_nn.addr()))#;
             guard.queue = null;
@@ -747,7 +742,9 @@ impl AsyncMutex<T> where T {
         AsyncMutex<T> { locked: false, waiters: IntrusiveWaitQueue.new(), value: value }
     }
 
-    pub fn into_inner(self) -> T { self.value }
+    pub fn into_inner(self) -> T {
+        self.value
+    }
 
     pub fn try_lock(*self) -> &self ?AsyncMutexGuard<T> {
         if self.locked.* {

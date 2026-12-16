@@ -3,7 +3,6 @@
     ISA extensions are organized as Flurry subenums under `std.asm.X86`.
     All variants are host runtime-only intrinsics lowered directly by the LLVM backend.
 -}
-
 ^attrs.compilation.intrinsic_enum
 pub enum X86 {
     -- Linux x86-64 raw syscalls (nr in %rax; args in %rdi,%rsi,%rdx,%r10,%r8,%r9; returns i64 in %rax).

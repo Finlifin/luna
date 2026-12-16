@@ -517,6 +517,7 @@ where
         return true while len == 0usize;
         let left_addr = self.raw_addr.*;
         let right_addr = other.raw_addr.*;
+
         -- Element equality can be non-reflexive even for shared storage.
         let left_head = self.raw_head.*;
         let right_head = other.raw_head.*;

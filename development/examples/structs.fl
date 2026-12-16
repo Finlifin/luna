@@ -16,10 +16,7 @@ struct Panel {
 }
 
 fn run() -> Flag {
-    let panel = Panel {
-        secondary: Switch { enabled: false },
-        primary: Switch { fallback: false, enabled: true },
-    }
+    let panel = Panel { secondary: Switch { enabled: false }, primary: Switch { fallback: false, enabled: true } }
     panel.secondary.enabled = true;
     panel.primary.enabled and not panel.primary.fallback and panel.secondary.enabled
 }

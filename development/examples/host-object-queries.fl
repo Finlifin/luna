@@ -5,11 +5,7 @@
 use primitives.Type;
 
 comptime fn configured() -> < |- bool > {
-    let metadata = {
-        enabled: true,
-        .example,
-        enabled: false,
-    }
+    let metadata = { enabled: true, .example, enabled: false }
     let first = meta.Object.value<bool>(metadata, 0);
     let last = meta.Object.value<bool>(metadata, 2);
     let result =

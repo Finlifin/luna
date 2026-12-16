@@ -1,6 +1,5 @@
 use builtin.fmt.Debug;
 
-
 {-
     Unified domain error enumeration for runtime business/input validation.
     Strictly orthogonal to compiler PTC type propositions and formal program

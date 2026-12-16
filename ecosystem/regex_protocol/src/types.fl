@@ -18,11 +18,7 @@ impl RegexSpan {
     }
 
     pub fn len(self) -> usize {
-        if self.end >= self.start {
-            self.end - self.start
-        } else {
-            0usize
-        }
+        if self.end >= self.start { self.end - self.start } else { 0usize }
     }
 
     pub pure fn is_empty(self) -> bool {

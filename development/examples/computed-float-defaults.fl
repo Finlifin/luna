@@ -22,9 +22,5 @@ fn forward(comptime value: F64) -> F64 {
 }
 
 fn run() -> Tuple<F64, F64, F64> {
-    (
-        forward(2.0),
-        forward(2.0),
-        defaulted(F64, 2.0, .copy = 7.0),
-    )
+    (forward(2.0), forward(2.0), defaulted(F64, 2.0, .copy = 7.0))
 }

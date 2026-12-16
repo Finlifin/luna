@@ -95,8 +95,14 @@ test vk_c_abi_struct_layouts_and_sync2_builders {
             );
     check(bar.src_stage_mask == VkPipelineStageFlags2.COMPUTE_SHADER);
 
-    let image? = VkImage.from_raw(99u64) else { check(false); return; }
-    let view? = VkImageView.from_raw(7u64) else { check(false); return; }
+    let image? = VkImage.from_raw(99u64) else {
+        check(false);
+        return;
+    }
+    let view? = VkImageView.from_raw(7u64) else {
+        check(false);
+        return;
+    }
     let img_bar =
         VkImageMemoryBarrier2
             .transition(

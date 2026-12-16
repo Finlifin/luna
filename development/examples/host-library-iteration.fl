@@ -72,12 +72,7 @@ test collected {
 test searched {
     let first: ?bool = false;
     let second: ?bool = true;
-    let found =
-        first
-            .as(Iterator)
-            .chain(second)
-            .as(Iterator)
-            .find(|value| value.*);
+    let found = first.as(Iterator).chain(second).as(Iterator).find(|value| value.*);
     let matched = found match {
         value? => value,
         null => false,

@@ -15,23 +15,11 @@ use combinators.{
     sleep_ns,
     with_timeout,
     yield_now,
-};
-use runtime.{BoundedRuntime, LocalRuntime};
+}
+use runtime.{BoundedRuntime, LocalRuntime}
 use std.collections.Vec;
 use std.prelude.*;
-use sync.{
-    AsyncMutex,
-    AsyncRwLock,
-    Barrier,
-    BarrierErr,
-    ChannelErr,
-    OnceCell,
-    OneshotSender,
-    Semaphore,
-    Sender,
-    channel,
-    oneshot,
-};
+use sync.{AsyncMutex, AsyncRwLock, Barrier, BarrierErr, ChannelErr, OnceCell, OneshotSender, Semaphore, Sender, channel, oneshot}
 
 fn check(cond: bool) {
     if not cond {
@@ -94,21 +82,23 @@ test async_effect_double_concurrent_submit_then_await {
     var rt = LocalRuntime.new();
     let submitted_ptr = submitted.ref;
     let ran_ptr = ran_count.ref;
-    let total = (do {
-        let first = double(20u32)#;
-        let second = double(1u32)#;
-        submitted_ptr.* = true;
-        check_eq_u32(ran_ptr.*, 0u32);
-        let left = first.await;
-        let right = second.await;
-        left + right
-    }# {
-        async double(value) => {
-            check(submitted_ptr.*);
-            let _ = unsafe { builtin.atomics.atomic_fetch_add(ran_ptr, 1u32, 0u8) }
-            value * 2u32
-        },
-    }).use(rt);
+    let total =
+        (do {
+            let first = double(20u32)#;
+            let second = double(1u32)#;
+            submitted_ptr.* = true;
+            check_eq_u32(ran_ptr.*, 0u32);
+            let left = first.await;
+            let right = second.await;
+            left + right
+        }# {
+            async double(value) => {
+                check(submitted_ptr.*);
+                let _ = unsafe { builtin.atomics.atomic_fetch_add(ran_ptr, 1u32, 0u8) }
+                value * 2u32
+            },
+        })
+            .use(rt);
     check_eq_u32(total, 42u32);
     check_eq_u32(ran_count, 2u32);
     check_eq_u64(rt.tasks_spawned(), 2u64);
@@ -117,21 +107,19 @@ test async_effect_double_concurrent_submit_then_await {
 
 test async_effect_error_row_preserved {
     var rt = LocalRuntime.new();
-    let value = (do {
-        let pending = divide(12u32, 0u32)#;
-        let completed = pending.await;
-        completed! {
-            .Zero => 0u32,
-        }
-    }# {
-        async divide(numerator, denominator) => {
-            if denominator == 0u32 {
-                error DivideErr.Zero
-            } else {
-                numerator / denominator
+    let value =
+        (do {
+            let pending = divide(12u32, 0u32)#;
+            let completed = pending.await;
+            completed! {
+                .Zero => 0u32,
             }
-        },
-    }).use(rt);
+        }# {
+            async divide(numerator, denominator) => {
+                if denominator == 0u32 { error DivideErr.Zero } else { numerator / denominator }
+            },
+        })
+            .use(rt);
     check_eq_u32(value, 0u32);
 }
 
@@ -146,7 +134,8 @@ test async_effect_unawaited_handle_drains_at_scope_exit {
         async report(value) => {
             unsafe { builtin.atomics.atomic_store(obs_ptr, value, 2u8) };
         },
-    }).use(rt);
+    })
+        .use(rt);
     check_eq_u32(observed, 7u32);
 }
 
@@ -161,9 +150,11 @@ test cooperative_yield_interleaving_across_three_tasks {
         let _ = join3(a, b, c)#;
     }# {
         async ping_pong(id, rounds) => play_rounds(log_ptr, id, rounds)#,
-    }).use(rt);
+    })
+        .use(rt);
     let log = events.values;
     check_eq_u64(events.len.as(u64), 9u64);
+
     -- Round-robin interleaving: 1,2,3, 1,2,3, 1,2,3
     check_eq_u32(log[0].*, 1u32);
     check_eq_u32(log[1].*, 2u32);
@@ -191,7 +182,8 @@ test virtual_clock_sleep_deterministic_ordering {
             sleep_ns(delay_ns)#;
             record_event(order_ptr, tag);
         },
-    }).use(rt);
+    })
+        .use(rt);
     let order = events.values;
     check_eq_u64(events.len.as(u64), 3u64);
     check_eq_u32(order[0].*, 10u32);
@@ -204,23 +196,23 @@ test affine_drop_probes_across_await_and_unawaited_handles {
     var drops: u32 = 0u32;
     var rt = LocalRuntime.new();
     let drops_ptr = drops.ref;
-    let sum = (do {
-        let h1 = make_probe(10u32)#;
-        let h2 = make_probe(20u32)#;
-        let _unawaited = make_probe(99u32)#;
-        let p1 = h1.await;
-        let p2 = h2.await;
-        p1.id + p2.id
-    }# {
-        async make_probe(id) => {
-            yield_now()#;
-            DropProbe {
-                id: id,
-                drops_ptr: drops_ptr,
-            }
-        },
-    }).use(rt);
+    let sum =
+        (do {
+            let h1 = make_probe(10u32)#;
+            let h2 = make_probe(20u32)#;
+            let _unawaited = make_probe(99u32)#;
+            let p1 = h1.await;
+            let p2 = h2.await;
+            p1.id + p2.id
+        }# {
+            async make_probe(id) => {
+                yield_now()#;
+                DropProbe { id: id, drops_ptr: drops_ptr }
+            },
+        })
+            .use(rt);
     check_eq_u32(sum, 30u32);
+
     -- All 3 DropProbes (p1, p2, and the unawaited probe) must be dropped exactly once.
     check_eq_u32(drops, 3u32);
 }
@@ -235,7 +227,7 @@ fn early_return_body(done_ptr: *u32, drops_ptr: *u32) -> #AsyncRuntimeOps u32 {
         0u32
     }# {
         async report(v) => {
-            let _probe = DropProbe { id: v, drops_ptr: drops_ptr };
+            let _probe = DropProbe { id: v, drops_ptr: drops_ptr }
             sleep_ns(100_000_000u64)#;
             let _ = unsafe { builtin.atomics.atomic_fetch_add(done_ptr, v, 0u8) }
         },
@@ -248,10 +240,9 @@ test early_return_cancels_structured_scope_and_runs_osdc_drop {
     var rt = LocalRuntime.new_virtual();
     let done_ptr = done.ref;
     let drops_ptr = drops.ref;
-    let ret = (do {
-        early_return_body(done_ptr, drops_ptr)#
-    }).use(rt);
+    let ret = (do { early_return_body(done_ptr, drops_ptr)# }).use(rt);
     check_eq_u32(ret, 77u32);
+
     -- Early return must cancel `_bg` (never reaching `done += v`), run its OSDCU DropProbe,
     -- unlink its timer, and leave 0 active tasks.
     check_eq_u32(done, 0u32);
@@ -263,44 +254,54 @@ test early_return_cancels_structured_scope_and_runs_osdc_drop {
 
 test ready_and_join2_and_multi_scope_reuse {
     var rt = LocalRuntime.new();
-    let v1 = (do {
-        let r = ready(15u32);
-        r.await + 5u32
-    }).use(rt);
+    let v1 =
+        (do {
+            let r = ready(15u32);
+            r.await + 5u32
+        })
+            .use(rt);
     check_eq_u32(v1, 20u32);
 
-    let (a, b) = (do {
-        let f1 = double(6u32)#;
-        let f2 = double(9u32)#;
-        join2(f1, f2)#
-    }# {
-        async double(x) => x * 2u32,
-    }).use(rt);
+    let (a, b) =
+        (do {
+            let f1 = double(6u32)#;
+            let f2 = double(9u32)#;
+            join2(f1, f2)#
+        }# {
+            async double(x) => x * 2u32,
+        })
+            .use(rt);
     check_eq_u32(a, 12u32);
     check_eq_u32(b, 18u32);
 }
 
 test oneshot_send_and_closed_semantics {
     var rt = LocalRuntime.new();
-    let res = (do {
-        let (tx, rx) = oneshot<u32>()#;
-        let producer = produce_oneshot(tx)#;
-        let r1 = rx.await;
-        check(producer.await);
-        let val = r1.unwrap();
-        -- Also test dropped sender -> ChannelErr.Closed
-        let (tx2, rx2) = oneshot<u32>()#;
-        let _ = tx2;
-        let r2 = rx2.await;
-        let closed_val = r2! {
-            .Closed => 99u32,
-            _ => 0u32,
-        };
-        check_eq_u32(closed_val, 99u32);
-        val
-    }# {
-        async produce_oneshot(tx) => { send_once(tx)#; true },
-    }).use(rt);
+    let res =
+        (do {
+            let (tx, rx) = oneshot<u32>()#;
+            let producer = produce_oneshot(tx)#;
+            let r1 = rx.await;
+            check(producer.await);
+            let val = r1.unwrap();
+
+            -- Also test dropped sender -> ChannelErr.Closed
+            let (tx2, rx2) = oneshot<u32>()#;
+            let _ = tx2;
+            let r2 = rx2.await;
+            let closed_val = r2! {
+                .Closed => 99u32,
+                _ => 0u32,
+            }
+            check_eq_u32(closed_val, 99u32);
+            val
+        }# {
+            async produce_oneshot(tx) => {
+                send_once(tx)#;
+                true
+            },
+        })
+            .use(rt);
     check_eq_u32(res, 123u32);
 }
 
@@ -327,7 +328,9 @@ test bounded_channel_backpressure_and_fifo {
         check_eq_u32(count, 8u32);
     }# {
         async produce_channel(tx) => produce_numbers(tx, 8u32)#,
-    }).use(rt);
+    })
+        .use(rt);
+
     -- 0 + 1 + 2 + 3 + 4 + 5 + 6 + 7 = 28
     check_eq_u32(sum, 28u32);
 }
@@ -343,11 +346,14 @@ test async_mutex_contention_across_yields {
         let _ = join3(a, b, c)#;
     }# {
         async run_job(_) => increment_locked(mu_ptr)#,
-    }).use(rt);
-    let final_val = (do {
-        let g = mu_ptr.lock()#;
-        g.get().*
-    }).use(rt);
+    })
+        .use(rt);
+    let final_val =
+        (do {
+            let g = mu_ptr.lock()#;
+            g.get().*
+        })
+            .use(rt);
     check_eq_u32(final_val, 12u32);
 }
 
@@ -371,10 +377,12 @@ test cascading_nested_subtree_cancel_bottom_up_drop_order {
     let log_ptr = log.ref;
     (do {
         let p = parent_task()#;
+
         -- Let parent spawn child and both suspend on sleep_ns.
         yield_now()#;
         yield_now()#;
         yield_now()#;
+
         -- Cancel parent: child MUST unwind & drop strictly BEFORE parent!
         p.cancel()#;
         check_eq_u64(log_ptr.len.*.as(u64), 2u64);
@@ -389,12 +397,13 @@ test cascading_nested_subtree_cancel_bottom_up_drop_order {
                 sleep_ns(1_000_000_000u64)#;
             }# {
                 async child_task() => {
-                    let _c_drop = OrderedDrop { tag: 200u32, log_ptr: log_ptr };
+                    let _c_drop = OrderedDrop { tag: 200u32, log_ptr: log_ptr }
                     sleep_ns(1_000_000_000u64)#;
                 },
             }
         },
-    }).use(rt);
+    })
+        .use(rt);
     let snap = rt.snapshot();
     check_eq_u64(snap.active_tasks().as(u64), 0u64);
     check_eq_u64(snap.timers_active().as(u64), 0u64);
@@ -406,23 +415,26 @@ test select_group_await_first_and_loser_drop_convergence {
     var loser_drops: u32 = 0u32;
     var rt = LocalRuntime.new_virtual();
     let drops_ptr = loser_drops.ref;
-    let winner = (do {
-        let fast = timed_value(10_000_000u64, 11u32)#;
-        let slow = timed_value(90_000_000u64, 99u32)#;
-        let res = await_first<u32, u32>(fast, slow)#;
-        -- Loser MUST already be dropped & converged before `await_first` returns!
-        check_eq_u32(drops_ptr.*, 2u32);
-        res match {
-            .left(v) => v,
-            .right(v) => v,
-        }
-    }# {
-        async timed_value(delay_ns, val) => {
-            let _probe = DropProbe { id: val, drops_ptr: drops_ptr };
-            sleep_ns(delay_ns)#;
-            val
-        },
-    }).use(rt);
+    let winner =
+        (do {
+            let fast = timed_value(10_000_000u64, 11u32)#;
+            let slow = timed_value(90_000_000u64, 99u32)#;
+            let res = await_first<u32, u32>(fast, slow)#;
+
+            -- Loser MUST already be dropped & converged before `await_first` returns!
+            check_eq_u32(drops_ptr.*, 2u32);
+            res match {
+                .left(v) => v,
+                .right(v) => v,
+            }
+        }# {
+            async timed_value(delay_ns, val) => {
+                let _probe = DropProbe { id: val, drops_ptr: drops_ptr }
+                sleep_ns(delay_ns)#;
+                val
+            },
+        })
+            .use(rt);
     check_eq_u32(winner, 11u32);
     check_eq_u64(rt.now_ns(), 10_000_000u64);
     check_eq_u64(rt.snapshot().active_tasks().as(u64), 0u64);
@@ -435,53 +447,59 @@ test await_any_n_way_select_and_with_timeout {
     var rt = LocalRuntime.new_virtual();
     let drops_ptr = drops.ref;
 
-    let (win_idx, win_val) = (do {
-        var list = Vec<AsyncHandle<u32>>.new();
-        list.push(timed_value(50_000_000u64, 50u32)#);
-        list.push(timed_value(30_000_000u64, 30u32)#);
-        list.push(timed_value(15_000_000u64, 15u32)#);
-        list.push(timed_value(40_000_000u64, 40u32)#);
-        list.push(timed_value(25_000_000u64, 25u32)#);
-        await_any<u32>(list)#
-    }# {
-        async timed_value(delay_ns, val) => {
-            let _probe = DropProbe { id: val, drops_ptr: drops_ptr };
-            sleep_ns(delay_ns)#;
-            val
-        },
-    }).use(rt);
+    let (win_idx, win_val) =
+        (do {
+            var list = Vec<AsyncHandle<u32>>.new();
+            list.push(timed_value(50_000_000u64, 50u32)#);
+            list.push(timed_value(30_000_000u64, 30u32)#);
+            list.push(timed_value(15_000_000u64, 15u32)#);
+            list.push(timed_value(40_000_000u64, 40u32)#);
+            list.push(timed_value(25_000_000u64, 25u32)#);
+            await_any<u32>(list)#
+        }# {
+            async timed_value(delay_ns, val) => {
+                let _probe = DropProbe { id: val, drops_ptr: drops_ptr }
+                sleep_ns(delay_ns)#;
+                val
+            },
+        })
+            .use(rt);
     check_eq_u64(win_idx.as(u64), 2u64);
     check_eq_u32(win_val, 15u32);
     check_eq_u32(drops, 5u32);
 
     -- with_timeout: task completes in time -> ok
-    let ok_val = (do {
-        let h = timed_value(5_000_000u64, 42u32)#;
-        with_timeout<u32>(20_000_000u64, h)#! {
-            .Elapsed => 0u32,
-        }
-    }# {
-        async timed_value(delay_ns, val) => {
-            sleep_ns(delay_ns)#;
-            val
-        },
-    }).use(rt);
+    let ok_val =
+        (do {
+            let h = timed_value(5_000_000u64, 42u32)#;
+            with_timeout<u32>(20_000_000u64, h)#! {
+                .Elapsed => 0u32,
+            }
+        }# {
+            async timed_value(delay_ns, val) => {
+                sleep_ns(delay_ns)#;
+                val
+            },
+        })
+            .use(rt);
     check_eq_u32(ok_val, 42u32);
 
     -- with_timeout: timeout elapses -> loser cancelled + DropProbe converged + TimeoutErr.Elapsed
     let td_ptr = timeout_drops.ref;
-    let timed_out = (do {
-        let h = timed_value(100_000_000u64, 88u32)#;
-        with_timeout<u32>(10_000_000u64, h)#! {
-            .Elapsed => 999u32,
-        }
-    }# {
-        async timed_value(delay_ns, val) => {
-            let _p = DropProbe { id: val, drops_ptr: td_ptr };
-            sleep_ns(delay_ns)#;
-            val
-        },
-    }).use(rt);
+    let timed_out =
+        (do {
+            let h = timed_value(100_000_000u64, 88u32)#;
+            with_timeout<u32>(10_000_000u64, h)#! {
+                .Elapsed => 999u32,
+            }
+        }# {
+            async timed_value(delay_ns, val) => {
+                let _p = DropProbe { id: val, drops_ptr: td_ptr }
+                sleep_ns(delay_ns)#;
+                val
+            },
+        })
+            .use(rt);
     check_eq_u32(timed_out, 999u32);
     check_eq_u32(timeout_drops, 1u32);
     check_eq_u64(rt.snapshot().active_tasks().as(u64), 0u64);
@@ -490,7 +508,9 @@ test await_any_n_way_select_and_with_timeout {
 
 static rendezvous_drops: std.sync.AtomicU32 = std.sync.atomics.static_atomic_u32(0u32);
 
-struct RendezvousProbe { id: u32, }
+struct RendezvousProbe {
+    id: u32,
+}
 
 impl Drop for RendezvousProbe {
     fn drop(*self) {
@@ -510,7 +530,9 @@ test rendezvous_channel_zero_capacity_handoff_and_cancel {
         let prod = produce_channel(tx)#;
         var i: u32 = 0u32;
         while i < 6u32 {
-            let v = rx.recv()#! { _ => 0u32 };
+            let v = rx.recv()#! {
+                _ => 0u32,
+            }
             check_eq_u32(v, i);
             sum_ptr.* += v;
             i += 1u32;
@@ -518,12 +540,13 @@ test rendezvous_channel_zero_capacity_handoff_and_cancel {
         prod.await;
     }# {
         async produce_channel(tx) => produce_numbers(tx, 6u32)#,
-    }).use(rt);
+    })
+        .use(rt);
+
     -- 0+1+2+3+4+5 = 15
     check_eq_u32(sum, 15u32);
 
     -- Cancelled rendezvous sender must drop its undelivered DropProbe cleanly.
-
     (do {
         let (tx, _rx) = channel<RendezvousProbe>(0usize);
         let h = send_probe(tx, 7u32)#;
@@ -531,8 +554,12 @@ test rendezvous_channel_zero_capacity_handoff_and_cancel {
         h.cancel()#;
         let _ = h;
     }# {
-        async send_probe(tx, id) => { send_drop_probe(tx, id)#; true },
-    }).use(rt);
+        async send_probe(tx, id) => {
+            send_drop_probe(tx, id)#;
+            true
+        },
+    })
+        .use(rt);
     check_eq_u32(rendezvous_drops.load(std.sync.AtomicOrdering.relaxed), 1u32);
 }
 
@@ -555,31 +582,34 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
 
     -- 1. AsyncRwLock: concurrent readers + writer mutation
     let rw_ptr = rw.ref;
-    let rw_sum = (do {
-        let r1 = rw_reader(1u32)#;
-        let r2 = rw_reader(2u32)#;
-        let w1 = rw_writer(5u32)#;
-        let a = r1.await;
-        let b = r2.await;
-        w1.await;
-        let g = rw_ptr.read()#;
-        let after = g.get().*;
-        let _ = g;
-        a + b + after
-    }# {
-        async rw_reader(_) => {
+    let rw_sum =
+        (do {
+            let r1 = rw_reader(1u32)#;
+            let r2 = rw_reader(2u32)#;
+            let w1 = rw_writer(5u32)#;
+            let a = r1.await;
+            let b = r2.await;
+            w1.await;
             let g = rw_ptr.read()#;
-            yield_now()#;
-            let v = g.get().*;
+            let after = g.get().*;
             let _ = g;
-            v
-        },
-        async rw_writer(delta) => {
-            let g = rw_ptr.write()#;
-            let _ = unsafe { builtin.atomics.atomic_fetch_add(g.get(), delta, 0u8) }
-            let _ = g;
-        },
-    }).use(rt);
+            a + b + after
+        }# {
+            async rw_reader(_) => {
+                let g = rw_ptr.read()#;
+                yield_now()#;
+                let v = g.get().*;
+                let _ = g;
+                v
+            },
+            async rw_writer(delta) => {
+                let g = rw_ptr.write()#;
+                let _ = unsafe { builtin.atomics.atomic_fetch_add(g.get(), delta, 0u8) }
+                let _ = g;
+            },
+        })
+            .use(rt);
+
     -- r1=10, r2=10, after=15 => 35
     check_eq_u32(rw_sum, 35u32);
 
@@ -596,70 +626,84 @@ test async_rwlock_semaphore_barrier_broken_and_once_cell {
         let _ = await_all<void>(hs)#;
     }# {
         async sem_worker(_) => {
-            let permit = sem_ptr.acquire()#! { _ => builtin.control.runtime_abort() };
+            let permit = sem_ptr.acquire()#! {
+                _ => builtin.control.runtime_abort(),
+            }
             let prev = unsafe { builtin.atomics.atomic_fetch_add(act_ptr, 1u32, 0u8) }
             let _ = unsafe { builtin.atomics.atomic_fetch_max(max_ptr, prev + 1u32, 0u8) }
             yield_now()#;
             let _ = unsafe { builtin.atomics.atomic_fetch_sub(act_ptr, 1u32, 0u8) }
             let _ = permit;
         },
-    }).use(rt);
+    })
+        .use(rt);
     check_eq_u32(max_active, 2u32);
     check_eq_u64(sem.available_permits().as(u64), 2u64);
 
     -- 3. Barrier: normal 3-party sync + broken-barrier propagation on cancel!
     let bar_ok_ptr = bar_ok.ref;
-    let leaders = (do {
-        let a = barrier_worker(1u32)#;
-        let b = barrier_worker(2u32)#;
-        let c = barrier_worker(3u32)#;
-        let (ra, rb, rc) = join3(a, b, c)#;
-        ra + rb + rc
-    }# {
-        async barrier_worker(_) => {
-            let r = bar_ok_ptr.wait()#! { _ => builtin.control.runtime_abort() };
-            if r.is_leader() { 1u32 } else { 0u32 }
-        },
-    }).use(rt);
+    let leaders =
+        (do {
+            let a = barrier_worker(1u32)#;
+            let b = barrier_worker(2u32)#;
+            let c = barrier_worker(3u32)#;
+            let (ra, rb, rc) = join3(a, b, c)#;
+            ra + rb + rc
+        }# {
+            async barrier_worker(_) => {
+                let r = bar_ok_ptr.wait()#! {
+                    _ => builtin.control.runtime_abort(),
+                }
+                if r.is_leader() { 1u32 } else { 0u32 }
+            },
+        })
+            .use(rt);
     check_eq_u32(leaders, 1u32);
 
     let bb_ptr = bar_broken.ref;
-    let broken_obs = (do {
-        let w1 = barrier_worker(1u32)#;
-        let w2 = barrier_worker(2u32)#;
-        yield_now()#;
-        yield_now()#;
-        -- Cancel w1 while parked at barrier: w2 MUST wake with BarrierErr.Broken (no deadlock)!
-        w1.cancel()#;
-        let _ = w1;
-        w2.await
-    }# {
-        async barrier_worker(_) => {
-            bar_broken_wait(bb_ptr)#
-        },
-    }).use(rt);
+    let broken_obs =
+        (do {
+            let w1 = barrier_worker(1u32)#;
+            let w2 = barrier_worker(2u32)#;
+            yield_now()#;
+            yield_now()#;
+
+            -- Cancel w1 while parked at barrier: w2 MUST wake with BarrierErr.Broken (no deadlock)!
+            w1.cancel()#;
+            let _ = w1;
+            w2.await
+        }# {
+            async barrier_worker(_) => { bar_broken_wait(bb_ptr)# },
+        })
+            .use(rt);
     check_eq_u32(broken_obs, 777u32);
     check(bar_broken.is_broken());
 
     -- 4. OnceCell: 3 concurrent waiters run initializer exactly once
     let cell_ptr = cell.ref;
     let init_ptr = init_runs.ref;
-    let once_sum = (do {
-        let a = once_worker(1u32)#;
-        let b = once_worker(2u32)#;
-        let c = once_worker(3u32)#;
-        let (va, vb, vc) = join3(a, b, c)#;
-        va + vb + vc
-    }# {
-        async once_worker(_) => {
-            let p = cell_ptr.get_or_init(|| -> #AsyncRuntimeOps u32 {
-                yield_now()#;
-                let _ = unsafe { builtin.atomics.atomic_fetch_add(init_ptr, 1u32, 0u8) }
-                55u32
-            })#;
-            p.*
-        },
-    }).use(rt);
+    let once_sum =
+        (do {
+            let a = once_worker(1u32)#;
+            let b = once_worker(2u32)#;
+            let c = once_worker(3u32)#;
+            let (va, vb, vc) = join3(a, b, c)#;
+            va + vb + vc
+        }# {
+            async once_worker(_) => {
+                let p =
+                    cell_ptr
+                        .get_or_init(
+                            || -> #AsyncRuntimeOps u32 {
+                                yield_now()#;
+                                let _ = unsafe { builtin.atomics.atomic_fetch_add(init_ptr, 1u32, 0u8) }
+                                55u32
+                            },
+                        )#;
+                p.*
+            },
+        })
+            .use(rt);
     check_eq_u32(init_runs, 1u32);
     check_eq_u32(once_sum, 165u32);
 }
@@ -675,18 +719,23 @@ test par_map_and_bounded_runtime_zero_leak_reclamation {
     -- In unoptimized `-O0` dynamic-PLT test runs, `_dl_runtime_resolve` uses ~2 KiB;
     -- use 16 KiB slots here (AOT `-O2`/`-O3` benchmarks use 1024B/2048B slots).
     var rt = BoundedRuntime<16384usize>.new_virtual();
-    let out = (do {
-        var inputs = Vec<u32>.new();
-        var i: u32 = 1u32;
-        while i <= 64u32 {
-            inputs.push(i);
-            i += 1u32;
-        }
-        par_map<u32, u32>(inputs, |x: u32| -> #AsyncRuntimeOps u32 {
-            sleep_ns((x.as(u64) % 8u64) * 1_000_000u64)#;
-            x * 3u32
-        })#
-    }).use(rt);
+    let out =
+        (do {
+            var inputs = Vec<u32>.new();
+            var i: u32 = 1u32;
+            while i <= 64u32 {
+                inputs.push(i);
+                i += 1u32;
+            }
+            par_map<u32, u32>(
+                inputs,
+                |x: u32| -> #AsyncRuntimeOps u32 {
+                    sleep_ns(x.as(u64) % 8u64 * 1_000_000u64)#;
+                    x * 3u32
+                },
+            )#
+        })
+            .use(rt);
     check_eq_u64(out.len().as(u64), 64u64);
     var idx: usize = 0usize;
     while idx < 64usize {
@@ -714,7 +763,9 @@ fn play_rounds(events: *EventLog, id: u32, rounds: u32) -> #AsyncRuntimeOps void
 
 fn produce_numbers(tx: Sender<u32>, count: u32) -> #AsyncRuntimeOps void {
     for i in 0u32..count {
-        tx.send(i)#! { _ => builtin.control.runtime_abort(), };
+        tx.send(i)#! {
+            _ => builtin.control.runtime_abort(),
+        };
     }
 }
 
@@ -729,11 +780,15 @@ fn increment_locked(mu: *AsyncMutex<u32>) -> #AsyncRuntimeOps void {
 
 fn send_once(tx: OneshotSender<u32>) -> #AsyncRuntimeOps void {
     yield_now()#;
-    tx.send(123u32)! { _ => builtin.control.runtime_abort(), };
+    tx.send(123u32)! {
+        _ => builtin.control.runtime_abort(),
+    };
 }
 
 fn send_drop_probe(tx: Sender<RendezvousProbe>, id: u32) -> #AsyncRuntimeOps void {
-    tx.send(RendezvousProbe { id: id })#! { _ => {} };
+    tx.send(RendezvousProbe { id: id })#! {
+        _ => {},
+    };
 }
 
 struct EventLog {
@@ -760,10 +815,14 @@ test empty_io_poll_preserves_pending_timer {
     var count = 0usize;
     var rt = LocalRuntime.new();
     rt.set_io_poller(unsafe { count.ref.addr() }, early_empty_poll);
-    let result = rt.block_on<u32>(|| {
-        sleep_ns(10_000_000u64)#;
-        42u32
-    });
+    let result =
+        rt
+            .block_on<u32>(
+                || {
+                    sleep_ns(10_000_000u64)#;
+                    42u32
+                },
+            );
     check_eq_u32(result, 42u32);
     check(count >= 2usize);
     check(rt.active_tasks() == 0usize);

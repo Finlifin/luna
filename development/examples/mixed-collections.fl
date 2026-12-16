@@ -18,10 +18,6 @@ fn collect(...items: Tuple<bool, bool>, ...properties: T) -> Tuple<Tuple<bool, b
 }
 
 fn run() -> bool {
-    let ((first, second), options) = collect {
-        enabled: true,
-        ...packet(),
-        disabled: false,
-    }
+    let ((first, second), options) = collect { enabled: true, ...packet(), disabled: false }
     first and not second and options.enabled and not options.disabled
 }

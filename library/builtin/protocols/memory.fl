@@ -14,16 +14,16 @@ use bindings.{
     mem_empty_view,
     mem_kill,
     mem_move,
-    mem_read,
     mem_reach_static,
     mem_reach_subset,
+    mem_read,
     mem_separated,
     mem_str_view,
     mem_system,
     mem_union_view,
     mem_write,
-};
-use primitives.{MemoryEffect, MemoryView, bool, str, usize};
+}
+use primitives.{MemoryEffect, MemoryView, bool, str, usize}
 
 -- Determines the default specification-layer MemoryView for a type when an
 -- expression appears in a MemoryView target position (such as read(e),

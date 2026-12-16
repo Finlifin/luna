@@ -15,9 +15,7 @@ comptime fn recover(failure: u8) -> bool {
 
 {- Both protocols are available in these generic definitions. The expression
    stage selects the interface; instantiation keeps that selected identity. -}
-comptime fn staged_presence(
-    value: T,
-) -> bool where T :- OptionalOps<bool> + ComptimeOptionalOps<bool> {
+comptime fn staged_presence(value: T) -> bool where T :- OptionalOps<bool> + ComptimeOptionalOps<bool> {
     value.is_some()
 }
 
@@ -25,15 +23,11 @@ fn runtime_presence(value: T) -> bool where T :- OptionalOps<bool> + ComptimeOpt
     value.is_some()
 }
 
-comptime fn staged_success(
-    value: T,
-) -> bool where T :- ErrorResultOps<bool, u8> + ComptimeErrorResultOps<bool, u8> {
+comptime fn staged_success(value: T) -> bool where T :- ErrorResultOps<bool, u8> + ComptimeErrorResultOps<bool, u8> {
     value.is_ok()
 }
 
-fn runtime_success(
-    value: T,
-) -> bool where T :- ErrorResultOps<bool, u8> + ComptimeErrorResultOps<bool, u8> {
+fn runtime_success(value: T) -> bool where T :- ErrorResultOps<bool, u8> + ComptimeErrorResultOps<bool, u8> {
     value.is_ok()
 }
 

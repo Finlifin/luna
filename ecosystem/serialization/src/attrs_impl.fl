@@ -13,9 +13,7 @@ pub pure comptime fn rename(wire_name: str) -> Object {
 }
 
 pub const skip: Object = { serialization_skip: true }
-pub const skip_if_null: Object = {
-    serialization_skip_if_null: true,
-}
+pub const skip_if_null: Object = { serialization_skip_if_null: true }
 pub const flatten: Object = { serialization_flatten: true }
 pub const untagged: Object = { serialization_untagged: true }
 

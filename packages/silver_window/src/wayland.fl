@@ -132,9 +132,7 @@ impl WaylandClient {
             return active;
         }
         let f = self.connect_fn.*;
-        let d? = WlDisplay.from_raw(f(0usize)) else {
-            return error WindowErr.DisplayUnavailable;
-        }
+        let d? = WlDisplay.from_raw(f(0usize)) else { return error WindowErr.DisplayUnavailable; }
         self.display.* = d;
         d
     }

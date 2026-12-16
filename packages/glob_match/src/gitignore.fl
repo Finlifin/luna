@@ -25,7 +25,8 @@ where
 }
 
 fn trim_gitignore_line_end(ptr: *u8, len: usize) -> usize
-where outcomes read(ptr)
+where
+    outcomes read(ptr),
 {
     var end = len;
     if end > 0 and unsafe { read_byte_ptr(ptr, end - 1) } == 13 {
@@ -106,7 +107,13 @@ where
 
     fn add_rule_raw(*self, raw_line: str) -> ![AllocErr, GlobErr] bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(raw_line, .heap) and write(.heap) and kill(self.rules.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(raw_line, .heap)
+                and write(.heap)
+                and kill(self.rules.buffer())
+                and kill(.heap)
+                and system(),
     {
         let ptr = raw_line.ptr();
         let end = trim_gitignore_line_end(ptr, raw_line.len());
@@ -180,7 +187,13 @@ where
 
     pub fn add_rule(*self, raw_line: str) -> !DecideAllocErr(alloc) !GlobErr bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(raw_line, .heap) and write(.heap) and kill(self.rules.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(raw_line, .heap)
+                and write(.heap)
+                and kill(self.rules.buffer())
+                and kill(.heap)
+                and system(),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.add_rule_raw(raw_line)! {

@@ -188,7 +188,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     if value == 0 {
         out.push_str("0")!;

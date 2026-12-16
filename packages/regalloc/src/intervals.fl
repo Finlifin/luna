@@ -45,15 +45,29 @@ impl Intervals<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
     pub pure fn new() -> Self = Self { rows: IndexVec<Interval, Interval, .A = A, .allocator = alloc>.new() }
     pub fn len(*self) -> usize = self.rows.len();
     pub fn get(*self, id: VReg) -> ?Interval = self.rows.get(id);
+
     pub fn try_add(*self, span: Interval) -> !AllocErr VReg
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.rows.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.rows.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         self.rows.try_push(span)
     }
+
     pub fn add(*self, span: Interval) -> !DecideAllocErr(alloc) VReg
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.rows.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.rows.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         self.rows.push(span)
     }

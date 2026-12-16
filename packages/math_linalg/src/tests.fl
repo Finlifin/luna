@@ -1,8 +1,8 @@
 use builtin.math;
 use complex.Complex;
 use matrix.Matrix;
+use num_big.{BigInt, BigNat, BigRational, Rational}
 use numerics.{EuclideanDomain, Field, Group, Monoid, NumericErr, OrderedField, Ring}
-use num_big.{BigInt, BigNat, BigRational, Rational};
 use simd_kernels.dot_f64;
 use spectral.{TAU, fft, fft_real, ifft, magnitude_spectrum, mean, median, std_dev, variance}
 use std.collections.Vec;

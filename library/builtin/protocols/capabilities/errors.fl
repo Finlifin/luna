@@ -4,10 +4,6 @@
     sites without altering function signatures or turning error returns
     into delimited continuations.
 -}
-pub trait HandleError
-where
-    E,
-    R,
-{
+pub trait HandleError where E, R {
     fn handle_error(*self, value: E) -> R;
 }

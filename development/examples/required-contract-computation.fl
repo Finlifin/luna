@@ -6,11 +6,7 @@ comptime fn Byte() -> Type {
 }
 
 comptime fn Countdown(n: Int) -> Type {
-    if n == 0 {
-        .u8'builtin
-    } else {
-        Countdown(n - 1)
-    }
+    if n == 0 { .u8'builtin } else { Countdown(n - 1) }
 }
 
 comptime fn Even(n: Int) -> Type {

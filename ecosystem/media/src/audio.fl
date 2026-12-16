@@ -17,12 +17,7 @@ pub trait AudioCodec where fmt: Symbol {
     -- Returns Tuple<consumed_encoded_bytes, written_pcm_bytes>.
     fn decode_frames(*self, input: Slice<u8>, pcm_out: *Slice<u8>) -> !MediaErr Tuple<usize, usize>;
 
-    fn encode_frames(
-        *self,
-        desc: AudioDescriptor,
-        pcm_in: Slice<u8>,
-        out: *W,
-    ) -> ![MediaErr, W.Err] usize where W :- ByteWriter;
+    fn encode_frames(*self, desc: AudioDescriptor, pcm_in: Slice<u8>, out: *W) -> ![MediaErr, W.Err] usize where W :- ByteWriter;
 
     fn decode_frames_vec(
         *self,

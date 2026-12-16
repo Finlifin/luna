@@ -7,7 +7,6 @@ use types.tuple.Tuple;
   Provides trigonometric, hyperbolic, special functions, float bitcast helpers,
   and wrapping/overflowing/widening/carrying/saturating integer operations.
 -}
-
 pub pure fn tan(value: T) -> T
 where
     T,
@@ -709,7 +708,7 @@ where
 {
     let one: T = 1;
     let zero: T = 0;
-    let c: T = if carry { one } else { zero };
+    let c: T = if carry { one } else { zero }
     let ab = wrapping_add(a, b);
     let o1 = add_overflow(a, b);
     let sum = wrapping_add(ab, c);
@@ -724,7 +723,7 @@ where
 {
     let one: T = 1;
     let zero: T = 0;
-    let c: T = if borrow { one } else { zero };
+    let c: T = if borrow { one } else { zero }
     let ab = wrapping_sub(a, b);
     let o1 = sub_overflow(a, b);
     let diff = wrapping_sub(ab, c);

@@ -42,16 +42,7 @@ fn forward(failed: bool, continued: *bool) -> !InputErr Void {
     continued.* = true;
 }
 
-fn handle(
-    failed: bool,
-    stop: Byte,
-    continued: *bool,
-    released: *bool,
-    before: *bool,
-    arm: *bool,
-    after: *bool,
-    finished: *bool,
-) {
+fn handle(failed: bool, stop: Byte, continued: *bool, released: *bool, before: *bool, arm: *bool, after: *bool, finished: *bool) {
     let lease = Lease { released: released }
     forward(failed, continued)! {
         catch original => {
@@ -87,16 +78,7 @@ fn scenario(failed: bool, stop: Byte) -> bool {
     var arm = false;
     var after = false;
     var finished = false;
-    handle(
-        failed,
-        stop,
-        continued.ref,
-        released.ref,
-        before.ref,
-        arm.ref,
-        after.ref,
-        finished.ref,
-    );
+    handle(failed, stop, continued.ref, released.ref, before.ref, arm.ref, after.ref, finished.ref);
     released
         and continued == not failed
         and finished == (not failed or stop == 0)

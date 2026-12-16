@@ -30,7 +30,8 @@ pub pure fn prefix_xor(mask: u64) -> u64 {
 
 -- ── Byte Search (`find_byte`, `find_any_byte2`, `find_any_byte3`) ───────────
 pub unsafe fn find_byte_raw(ptr: *u8, len: usize, needle: u8) -> ?usize
-where outcomes read(ptr) and system()
+where
+    outcomes read(ptr) and system(),
 {
     let base = builtin.mem.ptr_addr(ptr);
     let nvec = Simd<u8, N>.splat(needle);

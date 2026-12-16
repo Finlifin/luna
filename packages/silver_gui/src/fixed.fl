@@ -1,6 +1,6 @@
 -- A declaration owns the temporary widget data. Only its typed handle
 -- survives presentation, so a static layout retains no child vector.
-use dsl.{WidgetProps, UiNode}
+use dsl.{UiNode, WidgetProps}
 use theme.theme_ctx;
 
 pub struct Child where K: Symbol, .Parts: Type = Tuple<> {
@@ -8,9 +8,7 @@ pub struct Child where K: Symbol, .Parts: Type = Tuple<> {
     node: UiNode,
 }
 
-impl Child<K, .Parts = T>
-where K: Symbol, T,
-{
+impl Child<K, .Parts = T> where K: Symbol, T {
     fn validate(*self) -> !app.GuiErr void {
         inline if K == .group {
             return error app.GuiErr.InvalidFixedContainer while not empty_container(self.node);
@@ -52,25 +50,32 @@ pub fn subtree(node: UiNode) -> &node Child<K> where K: Symbol {
 }
 
 pub fn group(container: UiNode, children: T) -> &container &children Child<.group, .Parts = T>
-where T, requires Type.predicates.is_tuple(T),
+where
+    T,
+    requires Type.predicates.is_tuple(T),
 {
     Child<.group, .Parts = T> { node: container, parts: children }
 }
 
 pub fn group_slots(slots: H) -> &slots mounting.Handle<.group, .Parts = H>
-where H, requires Type.predicates.is_tuple(H),
+where
+    H,
+    requires Type.predicates.is_tuple(H),
 {
     mounting.Handle<.group, .Parts = H> { token: null, parts: slots }
 }
 
 fn empty_container(node: *UiNode) -> bool {
     let kind = node.kind();
-    (kind == dsl.UiNodeKind.container or kind == dsl.UiNodeKind.card)
-        and node.child_count() == 0usize and (node.projection.* matches null)
+    (kind == dsl.UiNodeKind.container or kind == dsl.UiNodeKind.card) and node.child_count() == 0usize and (node.projection.* matches null)
 }
 
 fn connect(slots: *H, nodes: *T)
-where H: Type, T: Type, requires Type.predicates.is_tuple(H), requires Type.predicates.is_tuple(T),
+where
+    H: Type,
+    T: Type,
+    requires Type.predicates.is_tuple(H),
+    requires Type.predicates.is_tuple(T),
 {
     const count = T.arity();
     const capacity = H.arity();
@@ -85,9 +90,13 @@ where H: Type, T: Type, requires Type.predicates.is_tuple(H), requires Type.pred
 
 -- Bridge for an enclosing dynamic component that explicitly requests a UiNode.
 pub fn into_tree(container: UiNode, children: T) -> &container &children UiNode
-where T, requires Type.predicates.is_tuple(T),
+where
+    T,
+    requires Type.predicates.is_tuple(T),
 {
     var root = container;
-    inline for child in children'tuple_enumerate { root.children.push(into_tree(child.node, child.parts)); }
+    inline for child in children'tuple_enumerate {
+        root.children.push(into_tree(child.node, child.parts));
+    }
     root
 }

@@ -26,11 +26,7 @@ comptime fn Same(value: Type, expected: Type) -> bool {
 }
 
 comptime fn run() -> Tuple<bool, bool, bool> {
-    (
-        Same(bool, bool),
-        Same(bool, Char),
-        Same(SelectType(bool), Tuple<bool, bool>),
-    )
+    (Same(bool, bool), Same(bool, Char), Same(SelectType(bool), Tuple<bool, bool>))
 }
 
 typealias Selected = SelectType(Char);

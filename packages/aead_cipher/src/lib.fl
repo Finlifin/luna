@@ -9,25 +9,9 @@
     - XChaCha20-Poly1305: Scott Arciszewski (draft-irtf-cfrg-xchacha).
     - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
-pub use aead.{
-    AEAD_TAG_LEN,
-    CHACHA20_POLY1305_NONCE_LEN,
-    ChaCha20Poly1305,
-    NonceCounter,
-    NonceTicket,
-    XCHACHA20_POLY1305_NONCE_LEN,
-    XChaCha20Poly1305,
-};
-pub use chacha20.{
-    CHACHA20_BLOCK_LEN,
-    CHACHA20_NONCE_LEN,
-    ChaCha20,
-    HCHACHA20_NONCE_LEN,
-    chacha20_apply_keystream,
-    chacha20_block,
-    hchacha20,
-};
+pub use aead.{AEAD_TAG_LEN, CHACHA20_POLY1305_NONCE_LEN, ChaCha20Poly1305, NonceCounter, NonceTicket, XCHACHA20_POLY1305_NONCE_LEN, XChaCha20Poly1305}
+pub use chacha20.{CHACHA20_BLOCK_LEN, CHACHA20_NONCE_LEN, ChaCha20, HCHACHA20_NONCE_LEN, chacha20_apply_keystream, chacha20_block, hchacha20}
 pub use errors.AeadErr;
-pub use poly1305.{POLY1305_KEY_LEN, POLY1305_TAG_LEN, Poly1305, poly1305_mac};
-pub use secret.{KEY_LEN, SecretKey, zeroize_array, zeroize_slice};
+pub use poly1305.{POLY1305_KEY_LEN, POLY1305_TAG_LEN, Poly1305, poly1305_mac}
+pub use secret.{KEY_LEN, SecretKey, zeroize_array, zeroize_slice}
 use tests;

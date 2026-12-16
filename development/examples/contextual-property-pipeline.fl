@@ -60,8 +60,6 @@ fn inspect(flag: bool) -> Tuple<bool, bool, bool, bool> {
     (result.first, result.selected, result.last, state)
 }
 
-fn run() -> Tuple<
-    Tuple<bool, bool, bool, bool>,
-    Tuple<bool, bool, bool, bool>> {
+fn run() -> Tuple<Tuple<bool, bool, bool, bool>, Tuple<bool, bool, bool, bool>> {
     (inspect(true), inspect(false))
 }

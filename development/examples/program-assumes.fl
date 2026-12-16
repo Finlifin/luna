@@ -49,9 +49,5 @@ typealias Selected = Select(true);
 
 comptime fn run() -> Tuple<Selected, bool, bool> {
     assumes true or false;
-    (
-        checked_value(true, true),
-        count_checks() == 0,
-        captured(true),
-    )
+    (checked_value(true, true), count_checks() == 0, captured(true))
 }

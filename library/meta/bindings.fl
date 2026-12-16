@@ -1,5 +1,10 @@
 use List;
 use ast.span.SourceSpan;
+use builtin.compiler.{
+    bounded_stack_bytes as compiler_bounded_stack_bytes,
+    compile_error as compiler_compile_error,
+    emit_diagnostic as compiler_emit_diagnostic,
+}
 use builtin.{
     Any,
     CallDescription,
@@ -9,25 +14,20 @@ use builtin.{
     Tuple,
     Type,
     bool,
-    i8,
+    i128,
     i16,
     i32,
     i64,
-    i128,
+    i8,
     isize,
     str,
-    u8,
+    u128,
     u16,
     u32,
     u64,
-    u128,
+    u8,
     usize,
     void,
-}
-use builtin.compiler.{
-    bounded_stack_bytes as compiler_bounded_stack_bytes,
-    compile_error as compiler_compile_error,
-    emit_diagnostic as compiler_emit_diagnostic,
 }
 use numeric.bindings.{
     integer_div_trunc as compiler_comptime_integer_div_trunc,
@@ -38,91 +38,56 @@ use numeric.bindings.{
 
 pub use types.bindings.Object;
 
-pub const compiler_list_length: comptime fn(comptime T: Type, List<T>) -> Integer =
-    .list_length'builtin;
-pub const compiler_list_concat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> =
-    .list_concat'builtin;
+pub const compiler_list_length: comptime fn(comptime T: Type, List<T>) -> Integer = .list_length'builtin;
+pub const compiler_list_concat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> = .list_concat'builtin;
 pub const compiler_object_length: comptime fn(Object) -> Integer = .object_length'builtin;
 pub const compiler_object_key: comptime fn(Object, Integer) -> ?Symbol = .object_key'builtin;
-pub const CompilerObjectEntryType: comptime fn(Object, Integer) -> Type =
-    .object_entry_type'builtin;
-pub const compiler_object_value: comptime fn(comptime T: Type, Object, Integer) -> ?T =
-    .object_value'builtin;
-pub const compiler_object_get: comptime fn(comptime T: Type, Object, Symbol) -> ?T =
-    .object_get'builtin;
+pub const CompilerObjectEntryType: comptime fn(Object, Integer) -> Type = .object_entry_type'builtin;
+pub const compiler_object_value: comptime fn(comptime T: Type, Object, Integer) -> ?T = .object_value'builtin;
+pub const compiler_object_get: comptime fn(comptime T: Type, Object, Symbol) -> ?T = .object_get'builtin;
 pub const compiler_object_concat: comptime fn(Object, Object) -> Object = .object_concat'builtin;
-pub const compiler_object_append: comptime fn(comptime T: Type, Object, ?Symbol, T) -> Object =
-    .object_append'builtin;
-pub const compiler_object_replace: comptime fn(comptime T: Type, Object, Integer, T) -> Object =
-    .object_replace'builtin;
+pub const compiler_object_append: comptime fn(comptime T: Type, Object, ?Symbol, T) -> Object = .object_append'builtin;
+pub const compiler_object_replace: comptime fn(comptime T: Type, Object, Integer, T) -> Object = .object_replace'builtin;
 pub const compiler_object_remove: comptime fn(Object, Integer) -> Object = .object_remove'builtin;
-pub const compiler_object_slice: comptime fn(Object, Integer, Integer) -> Object =
-    .object_slice'builtin;
+pub const compiler_object_slice: comptime fn(Object, Integer, Integer) -> Object = .object_slice'builtin;
 
 const compiler_struct_field_types: comptime fn(Type) -> List<Type> = .struct_field_types'builtin;
 const compiler_struct_field_names: comptime fn(Type) -> List<Symbol> = .struct_field_names'builtin;
-const compiler_struct_field_attributes: comptime fn(Type) -> List<Object> =
-    .struct_field_attributes'builtin;
+const compiler_struct_field_attributes: comptime fn(Type) -> List<Object> = .struct_field_attributes'builtin;
 const compiler_record_field_types: comptime fn(Type) -> List<Type> = .record_field_types'builtin;
 const compiler_record_field_names: comptime fn(Type) -> List<Symbol> = .record_field_names'builtin;
 const compiler_reflect_callable: comptime fn(Type) -> Object = .reflect_callable'builtin;
 const compiler_type_id: comptime fn(Type) -> u128 = .type_id'builtin;
 const compiler_type_name: comptime fn(Type) -> str = .type_name'builtin;
-const compiler_enum_group_paths: comptime fn(Type) -> List<List<Symbol>> =
-    .enum_group_paths'builtin;
-const compiler_enum_variant_paths: comptime fn(Type) -> List<List<Symbol>> =
-    .enum_variant_paths'builtin;
-const compiler_enum_variant_shapes: comptime fn(Type) -> List<Symbol> =
-    .enum_variant_shapes'builtin;
-const compiler_enum_variant_attributes: comptime fn(Type) -> List<Object> =
-    .enum_variant_attributes'builtin;
-const compiler_enum_variant_field_names: comptime fn(Type) -> List<List<Symbol>> =
-    .enum_variant_field_names'builtin;
-const compiler_enum_variant_field_types: comptime fn(Type) -> List<List<Type>> =
-    .enum_variant_field_types'builtin;
+const compiler_enum_group_paths: comptime fn(Type) -> List<List<Symbol>> = .enum_group_paths'builtin;
+const compiler_enum_variant_paths: comptime fn(Type) -> List<List<Symbol>> = .enum_variant_paths'builtin;
+const compiler_enum_variant_shapes: comptime fn(Type) -> List<Symbol> = .enum_variant_shapes'builtin;
+const compiler_enum_variant_attributes: comptime fn(Type) -> List<Object> = .enum_variant_attributes'builtin;
+const compiler_enum_variant_field_names: comptime fn(Type) -> List<List<Symbol>> = .enum_variant_field_names'builtin;
+const compiler_enum_variant_field_types: comptime fn(Type) -> List<List<Type>> = .enum_variant_field_types'builtin;
 const compiler_enum_symbol_values: comptime fn(Type) -> List<Symbol> = .enum_symbol_values'builtin;
 const compiler_enum_bit_width: comptime fn(Type) -> Integer = .enum_bit_width'builtin;
 const compiler_enum_bit_base_type: comptime fn(Type) -> ?Type = .enum_bit_base_type'builtin;
 const compiler_enum_bit_masks: comptime fn(Type) -> List<Integer> = .enum_bit_masks'builtin;
 const compiler_enum_bit_values: comptime fn(Type) -> List<Integer> = .enum_bit_values'builtin;
-const compiler_enum_bit_offsets: comptime fn(Type) -> List<List<Integer>> =
-    .enum_bit_offsets'builtin;
+const compiler_enum_bit_offsets: comptime fn(Type) -> List<List<Integer>> = .enum_bit_offsets'builtin;
 const CompilerNewtypeRepresentation: comptime fn(Type) -> Type = .newtype_representation'builtin;
 const CompilerBuildNewtype: comptime fn(Symbol, Type) -> Type = .build_newtype'builtin;
-const CompilerBuildStruct: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type =
-    .build_struct'builtin;
-const CompilerBuildUnion: comptime fn(Symbol, List<Symbol>, List<Type>, bool) -> Type =
-    .build_union'builtin;
-const CompilerBuildTrait: comptime fn(Symbol, bool, List<Type>, Any, Any) -> Type =
-    .build_trait'builtin;
+const CompilerBuildStruct: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type = .build_struct'builtin;
+const CompilerBuildUnion: comptime fn(Symbol, List<Symbol>, List<Type>, bool) -> Type = .build_union'builtin;
+const CompilerBuildTrait: comptime fn(Symbol, bool, List<Type>, Any, Any) -> Type = .build_trait'builtin;
 const compiler_build_function: comptime fn(Any) -> ?List<Symbol> = .build_function'builtin;
-const compiler_build_type_alias: comptime fn(Symbol, Type, bool) -> ?List<Symbol> =
-    .build_type_alias'builtin;
-const compiler_build_module: comptime fn(
-    Symbol,
-    bool,
-    List<List<Symbol>>,
-    List<List<Symbol>>,
-) -> ?List<Symbol> =
-    .build_module'builtin;
+const compiler_build_type_alias: comptime fn(Symbol, Type, bool) -> ?List<Symbol> = .build_type_alias'builtin;
+const compiler_build_module: comptime fn(Symbol, bool, List<List<Symbol>>, List<List<Symbol>>) -> ?List<Symbol> = .build_module'builtin;
 const compiler_link_library: comptime fn(str) -> void = .link_library'builtin;
 const compiler_symbol_to_str: comptime fn(Symbol) -> str = .symbol_to_str'builtin;
 const compiler_str_to_symbol: comptime fn(str) -> Symbol = .str_to_symbol'builtin;
 const compiler_int_to_str: comptime fn(Integer) -> str = .int_to_str'builtin;
-const compiler_abi_fn_type: comptime fn(Type, List<Type>, Symbol, bool, bool) -> Type =
-    .abi_fn_type'builtin;
+const compiler_abi_fn_type: comptime fn(Type, List<Type>, Symbol, bool, bool) -> Type = .abi_fn_type'builtin;
 const compiler_value_type: comptime fn(Any) -> Type = .value_type'builtin;
 const compiler_build_impl: comptime fn(Type, Any) -> ?bool = .build_impl'builtin;
-const compiler_build_trait_impl: comptime fn(Type, Type, Object, Any) -> ?bool =
-    .build_trait_impl'builtin;
-const CompilerBuildEnumPaths: comptime fn(
-    Symbol,
-    List<List<Symbol>>,
-    List<List<Symbol>>,
-    List<Symbol>,
-    List<List<Symbol>>,
-    List<List<Type>>,
-)
+const compiler_build_trait_impl: comptime fn(Type, Type, Object, Any) -> ?bool = .build_trait_impl'builtin;
+const CompilerBuildEnumPaths: comptime fn(Symbol, List<List<Symbol>>, List<List<Symbol>>, List<Symbol>, List<List<Symbol>>, List<List<Type>>)
     -> Type =
     .build_enum_paths'builtin;
 const CompilerBuildSymbolEnumPaths: comptime fn(
@@ -229,37 +194,26 @@ pub comptime fn BuildStruct(name: Symbol, fields: List<Symbol>, types: List<Type
     CompilerBuildStruct(name, fields, types, 0usize, false)
 }
 
-pub const BuildStructWithLayout: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type =
-    CompilerBuildStruct;
+pub const BuildStructWithLayout: comptime fn(Symbol, List<Symbol>, List<Type>, usize, bool) -> Type = CompilerBuildStruct;
 
-pub const BuildUnion: comptime fn(Symbol, List<Symbol>, List<Type>, bool) -> Type =
-    CompilerBuildUnion;
+pub const BuildUnion: comptime fn(Symbol, List<Symbol>, List<Type>, bool) -> Type = CompilerBuildUnion;
 
-pub const BuildTrait: comptime fn(Symbol, bool, List<Type>, Any, Any) -> Type =
-    CompilerBuildTrait;
+pub const BuildTrait: comptime fn(Symbol, bool, List<Type>, Any, Any) -> Type = CompilerBuildTrait;
 
 -- null indicates a duplicate/conflicting or invalid standalone function draft.
 pub const TryBuildFunction: comptime fn(Any) -> ?List<Symbol> = compiler_build_function;
 
 -- null indicates a duplicate/conflicting type alias draft.
-pub const TryBuildTypeAlias: comptime fn(Symbol, Type, bool) -> ?List<Symbol> =
-    compiler_build_type_alias;
+pub const TryBuildTypeAlias: comptime fn(Symbol, Type, bool) -> ?List<Symbol> = compiler_build_type_alias;
 
 -- null indicates a duplicate/conflicting module draft.
-pub const TryBuildModule: comptime fn(
-    Symbol,
-    bool,
-    List<List<Symbol>>,
-    List<List<Symbol>>,
-) -> ?List<Symbol> =
-    compiler_build_module;
+pub const TryBuildModule: comptime fn(Symbol, bool, List<List<Symbol>>, List<List<Symbol>>) -> ?List<Symbol> = compiler_build_module;
 
 -- null indicates that the target is owned by another package.
 pub const TryBuildImpl: comptime fn(Type, Any) -> ?bool = compiler_build_impl;
 
 -- null indicates an orphan violation (neither trait nor target is owned by this package).
-pub const TryBuildTraitImpl: comptime fn(Type, Type, Object, Any) -> ?bool =
-    compiler_build_trait_impl;
+pub const TryBuildTraitImpl: comptime fn(Type, Type, Object, Any) -> ?bool = compiler_build_trait_impl;
 
 pub comptime fn BuildImpl(target_type: Type, methods: Any) -> bool {
     compiler_build_impl(target_type, methods) match {
@@ -284,13 +238,7 @@ pub pure comptime fn int_to_str(n: Integer) -> str {
     compiler_int_to_str(n)
 }
 
-pub pure comptime fn abi_fn_type(
-    ret_ty: Type,
-    arg_tys: List<Type>,
-    callconv: Symbol,
-    is_unsafe: bool,
-    is_variadic: bool,
-) -> Type {
+pub pure comptime fn abi_fn_type(ret_ty: Type, arg_tys: List<Type>, callconv: Symbol, is_unsafe: bool, is_variadic: bool) -> Type {
     compiler_abi_fn_type(ret_ty, arg_tys, callconv, is_unsafe, is_variadic)
 }
 
@@ -338,19 +286,7 @@ pub comptime fn BuildBitsEnum(
     values: List<Integer>,
     offsets: List<List<Integer>>,
 ) -> Type {
-    CompilerBuildBitsEnumPaths(
-        name,
-        groups,
-        paths,
-        shapes,
-        names,
-        types,
-        width,
-        base_type,
-        masks,
-        values,
-        offsets,
-    )
+    CompilerBuildBitsEnumPaths(name, groups, paths, shapes, names, types, width, base_type, masks, values, offsets)
 }
 
 pub pure comptime fn enum_symbol_values(subject: Type) -> List<Symbol> {
@@ -384,15 +320,11 @@ pub pure comptime fn NewtypeRepresentation(subject: Type) -> Type {
 }
 
 const compiler_implicit_src: comptime fn(CallDescription) -> SourceSpan = .implicit_src'builtin;
-const compiler_struct_field_spans: comptime fn(Type) -> List<SourceSpan> =
-    .struct_field_spans'builtin;
-const compiler_record_field_spans: comptime fn(Type) -> List<SourceSpan> =
-    .record_field_spans'builtin;
+const compiler_struct_field_spans: comptime fn(Type) -> List<SourceSpan> = .struct_field_spans'builtin;
+const compiler_record_field_spans: comptime fn(Type) -> List<SourceSpan> = .record_field_spans'builtin;
 const compiler_declaration_span: comptime fn(Type) -> SourceSpan = .declaration_span'builtin;
-const compiler_enum_variant_spans: comptime fn(Type) -> List<SourceSpan> =
-    .enum_variant_spans'builtin;
-const compiler_enum_variant_field_spans: comptime fn(Type) -> List<List<SourceSpan>> =
-    .enum_variant_field_spans'builtin;
+const compiler_enum_variant_spans: comptime fn(Type) -> List<SourceSpan> = .enum_variant_spans'builtin;
+const compiler_enum_variant_field_spans: comptime fn(Type) -> List<List<SourceSpan>> = .enum_variant_field_spans'builtin;
 
 pub pure comptime fn implicit_src(calling: CallDescription) -> SourceSpan {
     compiler_implicit_src(calling)
@@ -425,11 +357,7 @@ where
     .struct_field_type'builtin(S, name)
 }
 
-pub pure comptime fn VariantFieldType(
-    comptime E: Type,
-    comptime v: usize,
-    comptime f: usize,
-) -> Type {
+pub pure comptime fn VariantFieldType(comptime E: Type, comptime v: usize, comptime f: usize) -> Type {
     .variant_field_type'builtin(E, v, f)
 }
 
@@ -437,10 +365,7 @@ pub pure comptime fn TupleAppend(comptime T: Type, comptime E: Type) -> Type {
     .tuple_append_type'builtin(T, E)
 }
 
-pub pure fn field_ptr(
-    ptr: *S,
-    comptime name: Symbol,
-) -> &ptr *FieldType(S, name)
+pub pure fn field_ptr(ptr: *S, comptime name: Symbol) -> &ptr *FieldType(S, name)
 where
     S: Type,
     requires Type.predicates.has_field(S, name),
@@ -448,10 +373,7 @@ where
     .field_ptr'builtin(ptr, name)
 }
 
-pub pure comptime fn field_value(
-    value: S,
-    comptime name: Symbol,
-) -> FieldType(S, name)
+pub pure comptime fn field_value(value: S, comptime name: Symbol) -> FieldType(S, name)
 where
     S: Type,
     requires Type.predicates.has_field(S, name),
@@ -459,33 +381,19 @@ where
     .field_value'builtin(value, name)
 }
 
-pub fn tuple_append(tuple: T, element: E) -> TupleAppend(T, E)
-where
-    T: Type,
-    E: Type,
-{
+pub fn tuple_append(tuple: T, element: E) -> TupleAppend(T, E) where T: Type, E: Type {
     .tuple_append'builtin(tuple, element)
 }
 
-pub pure comptime fn comptime_tuple_append(tuple: T, element: E) -> TupleAppend(T, E)
-where
-    T: Type,
-    E: Type,
-{
+pub pure comptime fn comptime_tuple_append(tuple: T, element: E) -> TupleAppend(T, E) where T: Type, E: Type {
     .tuple_append'builtin(tuple, element)
 }
 
-pub fn construct_struct(comptime S: Type, fields: F) -> S
-where
-    F: Type,
-{
+pub fn construct_struct(comptime S: Type, fields: F) -> S where F: Type {
     .construct_struct'builtin(S, fields)
 }
 
-pub pure comptime fn runtime_encode_flat(value: T) -> List<u8>
-where
-    T: Type,
-{
+pub pure comptime fn runtime_encode_flat(value: T) -> List<u8> where T: Type {
     .meta_runtime_encode_flat'builtin(value)
 }
 
@@ -504,16 +412,8 @@ pub comptime fn runtime_invoke_command(
     allow_env: bool,
     max_output_bytes: Integer,
     timeout_ms: Integer,
-) -> builtin.Tuple<i32, isize, str, str>
-{
-    .meta_runtime_invoke_command'builtin(
-        program,
-        args,
-        allow_process,
-        allow_env,
-        max_output_bytes,
-        timeout_ms,
-    )
+) -> builtin.Tuple<i32, isize, str, str> {
+    .meta_runtime_invoke_command'builtin(program, args, allow_process, allow_env, max_output_bytes, timeout_ms)
 }
 
 pub comptime fn runtime_invoke_fn(
@@ -521,22 +421,11 @@ pub comptime fn runtime_invoke_fn(
     input: In,
     max_fuel: Integer,
     comptime Out: Type,
-) -> builtin.Tuple<i32, List<u8>, str>
-where
-    F: Type,
-    In: Type,
-{
+) -> builtin.Tuple<i32, List<u8>, str> where F: Type, In: Type {
     .meta_runtime_invoke_fn'builtin(target_fn, input, max_fuel, In, Out)
 }
 
-pub comptime fn runtime_invoke_pipeline(
-    target_fn: F,
-    handle_id: usize,
-    max_fuel: Integer,
-) -> builtin.Tuple<i32, isize, str, str>
-where
-    F: Type,
-{
+pub comptime fn runtime_invoke_pipeline(target_fn: F, handle_id: usize, max_fuel: Integer) -> builtin.Tuple<i32, isize, str, str> where F: Type {
     .meta_runtime_invoke_pipeline'builtin(target_fn, handle_id, max_fuel)
 }
 
@@ -548,17 +437,8 @@ pub comptime fn runtime_invoke_pipeline_tool(
     allow_env: bool,
     max_output_bytes: Integer,
     timeout_ms: Integer,
-) -> builtin.Tuple<i32, isize, str, str>
-{
-    .meta_runtime_invoke_pipeline_tool'builtin(
-        handle_id,
-        program,
-        args,
-        allow_process,
-        allow_env,
-        max_output_bytes,
-        timeout_ms,
-    )
+) -> builtin.Tuple<i32, isize, str, str> {
+    .meta_runtime_invoke_pipeline_tool'builtin(handle_id, program, args, allow_process, allow_env, max_output_bytes, timeout_ms)
 }
 
 pub pure comptime fn iir_verify_handle(handle_id: usize) -> bool {
@@ -593,74 +473,39 @@ pub pure comptime fn iir_func_body_sexpr(handle_id: usize) -> ?str {
     .iir_func_body_sexpr'builtin(handle_id)
 }
 
-pub comptime fn iir_emit_artifact(
-    handle_id: usize,
-    kind: str,
-    name: str,
-    content: str,
-) -> bool {
+pub comptime fn iir_emit_artifact(handle_id: usize, kind: str, name: str, content: str) -> bool {
     .iir_emit_artifact'builtin(handle_id, kind, name, content)
 }
 
-pub pure comptime fn comptime_construct_struct(comptime S: Type, fields: F) -> S
-where
-    F: Type,
-{
+pub pure comptime fn comptime_construct_struct(comptime S: Type, fields: F) -> S where F: Type {
     .construct_struct'builtin(S, fields)
 }
 
-pub pure fn enum_variant_index(ptr: *E) -> usize
-where
-    E: Type,
-{
+pub pure fn enum_variant_index(ptr: *E) -> usize where E: Type {
     .enum_variant_index'builtin(ptr)
 }
 
-pub pure fn enum_variant_field_ptr(
-    comptime E: Type,
-    ptr: *E,
-    comptime v: usize,
-    comptime f: usize,
-) -> &ptr ?*VariantFieldType(E, v, f) {
+pub pure fn enum_variant_field_ptr(comptime E: Type, ptr: *E, comptime v: usize, comptime f: usize) -> &ptr ?*VariantFieldType(E, v, f) {
     .enum_variant_field_ptr'builtin(E, ptr, v, f)
 }
 
-pub fn construct_enum(comptime E: Type, comptime v: usize, fields: F) -> E
-where
-    F: Type,
-{
+pub fn construct_enum(comptime E: Type, comptime v: usize, fields: F) -> E where F: Type {
     .construct_enum'builtin(E, v, fields)
 }
 
-pub pure comptime fn comptime_construct_enum(comptime E: Type, comptime v: usize, fields: F) -> E
-where
-    F: Type,
-{
+pub pure comptime fn comptime_construct_enum(comptime E: Type, comptime v: usize, fields: F) -> E where F: Type {
     .construct_enum'builtin(E, v, fields)
 }
 
-pub pure comptime fn comptime_enum_variant_index(value: E) -> Integer
-where
-    E: Type,
-{
+pub pure comptime fn comptime_enum_variant_index(value: E) -> Integer where E: Type {
     .comptime_enum_variant_index'builtin(value)
 }
 
-pub pure comptime fn comptime_enum_variant_field_values(value: E) -> Object
-where
-    E: Type,
-{
+pub pure comptime fn comptime_enum_variant_field_values(value: E) -> Object where E: Type {
     .comptime_enum_variant_field_values'builtin(value)
 }
 
-pub pure comptime fn comptime_field_entry(
-    value: S,
-    name: Symbol,
-    field_ty: Type,
-) -> Object
-where
-    S: Type,
-{
+pub pure comptime fn comptime_field_entry(value: S, name: Symbol, field_ty: Type) -> Object where S: Type {
     .comptime_field_entry'builtin(value, name, field_ty)
 }
 
@@ -668,13 +513,7 @@ pub comptime fn compile_error(message: str) -> NoReturn {
     compiler_compile_error(message)
 }
 
-pub comptime fn emit_diagnostic_raw(
-    level: u8,
-    message: str,
-    file: str,
-    line: usize,
-    column: usize,
-) -> void {
+pub comptime fn emit_diagnostic_raw(level: u8, message: str, file: str, line: usize, column: usize) -> void {
     compiler_emit_diagnostic(level, message, file, line, column)
 }
 
@@ -704,18 +543,11 @@ pub pure comptime fn code_bind_port_raw(
     .code_bind_port'builtin(expr_session, expr_handle, port, binding_session, binding_id)
 }
 
-pub pure comptime fn code_from_binding_raw(
-    binding_session: u64,
-    binding_id: u32,
-) -> Tuple<u64, u32, Type> {
+pub pure comptime fn code_from_binding_raw(binding_session: u64, binding_id: u32) -> Tuple<u64, u32, Type> {
     .code_from_binding'builtin(binding_session, binding_id)
 }
 
-pub pure comptime fn code_binding_tuple_elem_raw(
-    binding_session: u64,
-    binding_id: u32,
-    index: usize,
-) -> Tuple<u64, u32, Type> {
+pub pure comptime fn code_binding_tuple_elem_raw(binding_session: u64, binding_id: u32, index: usize) -> Tuple<u64, u32, Type> {
     .code_binding_tuple_elem'builtin(binding_session, binding_id, index)
 }
 
@@ -723,31 +555,18 @@ pub pure comptime fn code_binding_type_raw(binding_session: u64, binding_id: u32
     .code_binding_type'builtin(binding_session, binding_id)
 }
 
-pub pure comptime fn tuple_pat_prep_bind_raw(
-    expr_session: u64,
-    expr_handle: u32,
-) -> Tuple<u64, u32, u32> {
+pub pure comptime fn tuple_pat_prep_bind_raw(expr_session: u64, expr_handle: u32) -> Tuple<u64, u32, u32> {
     .tuple_pat_prep_bind'builtin(expr_session, expr_handle)
 }
 
-pub pure comptime fn tuple_pat_prep_try_bind_raw(
-    expr_session: u64,
-    expr_handle: u32,
-) -> Tuple<u64, u32, u32> {
+pub pure comptime fn tuple_pat_prep_try_bind_raw(expr_session: u64, expr_handle: u32) -> Tuple<u64, u32, u32> {
     .tuple_pat_prep_try_bind'builtin(expr_session, expr_handle)
 }
 
-pub pure comptime fn tuple_pat_prep_test_raw(
-    expr_session: u64,
-    expr_handle: u32,
-) -> Tuple<u64, u32> {
+pub pure comptime fn tuple_pat_prep_test_raw(expr_session: u64, expr_handle: u32) -> Tuple<u64, u32> {
     .tuple_pat_prep_test'builtin(expr_session, expr_handle)
 }
 
-pub pure comptime fn pattern_input_constant_as_raw(
-    comptime T: Type,
-    session_id: u64,
-    input_id: u32,
-) -> ?T {
+pub pure comptime fn pattern_input_constant_as_raw(comptime T: Type, session_id: u64, input_id: u32) -> ?T {
     .pattern_input_constant_as'builtin(T, session_id, input_id)
 }

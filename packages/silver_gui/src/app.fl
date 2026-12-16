@@ -18,9 +18,20 @@
     - Sibling lists reconcile by position. Detached slots are reused on insertion.
 -}
 use control_chain.SpringState;
-use dsl.{Identity, Animator, Component, DirtyMask, UiNode, UiNodeKind, UiProps, Visual}
+use dsl.{Animator, Component, DirtyMask, Identity, UiNode, UiNodeKind, UiProps, Visual}
 use raster_port.RasterPort;
-use silver_draw.{BackendKind, DualRenderBackend, FrameSubmission, PresentationState, LayerFlags, PrimitiveStream, QuadPrimitive, RenderErr, ShadowPrimitive, SpringTrack}
+use silver_draw.{
+    BackendKind,
+    DualRenderBackend,
+    FrameSubmission,
+    LayerFlags,
+    PresentationState,
+    PrimitiveStream,
+    QuadPrimitive,
+    RenderErr,
+    ShadowPrimitive,
+    SpringTrack,
+}
 use silver_i18n.Direction;
 use silver_layout.{
     CornerRadii,
@@ -292,6 +303,7 @@ impl WidthTrack {
         return false while not self.spring.advance(target, 310.0f32, 35.0f32, dt);
         let distance = target - self.spring.pos();
         let velocity = self.spring.vel();
+
         -- Match the spring's position and velocity at the start of a short
         -- constant-deceleration segment. Its integral is exactly the remaining
         -- distance. Leave fast crossings and motion away from the goal alone.
@@ -389,9 +401,13 @@ impl SilverApp {
             raster: RasterPort.new(),
             frame_budget: 1000000u64 / cfg.target_hz.max(1u32).as(u64),
             subscriptions_changed: true,
-            retired_watches: DirtyMask.empty(), focused: null,
-            motion_dirty: true, visibility_dirty: true, motion_nodes: Vec<usize>.new(),
-            surfaces: Vec<NodeId>.new(), feed_dirty: false,
+            retired_watches: DirtyMask.empty(),
+            focused: null,
+            motion_dirty: true,
+            visibility_dirty: true,
+            motion_nodes: Vec<usize>.new(),
+            surfaces: Vec<NodeId>.new(),
+            feed_dirty: false,
             bindings: HashMap<u64, NodeId>.new(),
             pending_damage: null,
             widths: Vec<WidthTrack>.new(),
@@ -414,10 +430,13 @@ impl SilverApp {
             last_viewport_h: 0.0f32,
             last_scale_factor: 0.0f32,
             last_direction: Direction.ltr,
-            caret_node: null, caret_visible: true,
+            caret_node: null,
+            caret_visible: true,
             theme_dirty: true,
             springs_dirty: false,
-            motion_hover: null, motion_held: null, reduced_motion: false,
+            motion_hover: null,
+            motion_held: null,
+            reduced_motion: false,
             last_submission: null,
             full_rebuilds: 0u64,
             incremental_patches: 0u64,
@@ -510,9 +529,13 @@ impl SilverApp {
     }
 
     pub fn backend_kind(*self) -> BackendKind {
-        if self.raster.webgpu.* { BackendKind.wgpu_native }
-        else if self.raster.gpu.* { BackendKind.vulkan_native }
-        else { self.backend.backend_kind() }
+        if self.raster.webgpu.* {
+            BackendKind.wgpu_native
+        } else if self.raster.gpu.* {
+            BackendKind.vulkan_native
+        } else {
+            self.backend.backend_kind()
+        }
     }
 
     pub fn window_id(*self) -> WindowId {
@@ -544,7 +567,9 @@ impl SilverApp {
 
     pub fn presentation(*self, slot: u32) -> PresentationState {
         if self.raster.gpu.* {
-            if self.raster.presentation(slot, self.stream.generation(slot)) is state? do { return state; }
+            if self.raster.presentation(slot, self.stream.generation(slot)) is state? do {
+                return state;
+            }
         }
         self.stream.presentation_for_slot(slot, 0u64)
     }
@@ -698,7 +723,9 @@ impl SilverApp {
     -- Only the dynamic path owns a vector of children. Tuple positions are
     -- expanded directly into the retained sibling list.
     fn render_parts(*self, root_ui: UiNode, children: T, damage: ?Rect) -> !GuiErr FrameSubmission
-    where T, requires Type.predicates.is_tuple(T),
+    where
+        T,
+        requires Type.predicates.is_tuple(T),
     {
         Self.validate_keys(root_ui.ref)!;
         let metrics = self.windows.window_metrics_of(self.window_id.*)! {
@@ -758,7 +785,9 @@ impl SilverApp {
         self.widths.clear();
         self.focused.* = null;
         for i in 0usize..self.mounted.len() {
-            if self.mounted[i].props.watch.* is bit? do { self.retired_watches.mark(bit); }
+            if self.mounted[i].props.watch.* is bit? do {
+                self.retired_watches.mark(bit);
+            }
             self.release_motion(i);
         }
         self.mounted.clear();
@@ -804,14 +833,18 @@ impl SilverApp {
     }
 
     fn record_scene(*self, root_id: NodeId, damage: ?Rect) -> !GuiErr void {
-        if self.raster.gpu.* or damage matches null { self.caret_node.* = null; }
+        if self.raster.gpu.* or damage matches null {
+            self.caret_node.* = null;
+        }
         self.stream.clear_commands();
         self.stream.emit_clear(self.theme.*.surface);
 
         -- Swapchain images have independent histories. Reuse shaped runs,
         -- but record all visible instances for each acquired image.
         self.emit_subtree_commands(root_id, if self.raster.gpu.* { null } else { damage })!;
-        if self.raster.gpu.* { self.raster.capture(self.stream, self.atlas, self.surface_scale.*); }
+        if self.raster.gpu.* {
+            self.raster.capture(self.stream, self.atlas, self.surface_scale.*);
+        }
         self.theme_dirty.* = false;
         self.springs_dirty.* = false;
 
@@ -823,7 +856,9 @@ impl SilverApp {
         for i in 0usize..self.mounted.len() {
             let bit? = self.mounted[i].props.watch.* else { continue; }
             let flags? = self.scene.flags(self.mounted[i].layout_id.*) else { continue; }
-            if flags.visible and not flags.occluded { visible.mark(bit); }
+            if flags.visible and not flags.occluded {
+                visible.mark(bit);
+            }
         }
         self.visibility_dirty.* = false;
         visible
@@ -852,7 +887,9 @@ impl SilverApp {
     -- can touch several bindings before the frame performs its one layout pass.
     fn forget_binding(*self, id: NodeId) {
         if self.mounted[id.index()].projection.* is token? do {
-            if self.bindings.get(token).contains(id) { let _ = self.bindings.remove(token); }
+            if self.bindings.get(token).contains(id) {
+                let _ = self.bindings.remove(token);
+            }
             self.mounted[id.index()].projection.* = null;
         }
         var i = self.widths.len();
@@ -907,10 +944,18 @@ impl SilverApp {
             }
         }
         if width != target {
-            self.widths.push(WidthTrack {
-                binding: binding, node: id, spring: SpringState.at_rest(width), target: target,
-                settle_secs: 0.0f32, deceleration: 0.0f32,
-            });
+            self
+                .widths
+                .push(
+                    WidthTrack {
+                        binding: binding,
+                        node: id,
+                        spring: SpringState.at_rest(width),
+                        target: target,
+                        settle_secs: 0.0f32,
+                        deceleration: 0.0f32,
+                    },
+                );
         }
     }
 
@@ -980,7 +1025,9 @@ impl SilverApp {
                 size = Size.new(size.width + 28.0f32, f32_max(32.0f32, size.height + 14.0f32));
             }
         }
-        self.scene.set_intrinsic_size(id, size)! { e => return error GuiErr.LayoutFailed(e), }
+        self.scene.set_intrinsic_size(id, size)! {
+            e => return error GuiErr.LayoutFailed(e),
+        }
     }
 
     fn update_text(*self, id: NodeId, text: String, color: ?LinearColor) -> !GuiErr void {
@@ -1147,7 +1194,9 @@ impl SilverApp {
         let plan = self.sample_frame(animator, sample_motion)!;
         if plan is .draw(root, region) do {
             self.record_scene(root, region)!;
-            if not self.raster.busy.* { self.raster.publish(region); }
+            if not self.raster.busy.* {
+                self.raster.publish(region);
+            }
         }
     }
 
@@ -1177,7 +1226,9 @@ impl SilverApp {
                 if self.mounted[i].kind.* == UiNodeKind.framebuffer {
                     self.surfaces.push(self.mounted[i].layout_id.*);
                 }
-                if self.mounted[i].props.motion_slot.* is slot? do { self.motion_nodes.push(i); }
+                if self.mounted[i].props.motion_slot.* is slot? do {
+                    self.motion_nodes.push(i);
+                }
             }
             self.motion_dirty.* = false;
         }
@@ -1268,8 +1319,12 @@ impl SilverApp {
     }
 
     fn unmount(*self, id: NodeId) {
-        if self.caret_node.*.contains(id) { self.caret_node.* = null; }
-        if self.focused.*.contains(id) { self.focused.* = null; }
+        if self.caret_node.*.contains(id) {
+            self.caret_node.* = null;
+        }
+        if self.focused.*.contains(id) {
+            self.focused.* = null;
+        }
         self.release_motion(id.index());
         while self.scene.first_child(id) is child? do {
             self.unmount(child);
@@ -1296,7 +1351,9 @@ impl SilverApp {
         var cursor = self.scene.first_child(parent);
         while cursor is id? do {
             self.mounted[id.index()].identity.* match {
-                .keyed(key) => { let _ = keyed.insert(key, id); },
+                .keyed(key) => {
+                    let _ = keyed.insert(key, id);
+                },
                 _ => positional.push(id),
             }
             cursor = self.scene.next_sibling(id);
@@ -1327,7 +1384,9 @@ impl SilverApp {
         cursor = self.scene.first_child(parent);
         while cursor is id? do {
             cursor = self.scene.next_sibling(id);
-            if not keep.contains_key(id.index()) { self.unmount(id); }
+            if not keep.contains_key(id.index()) {
+                self.unmount(id);
+            }
         }
         var children = incoming;
         children.reverse();
@@ -1340,7 +1399,9 @@ impl SilverApp {
                 },
                 null => self.flatten_ui_node(child)!,
             }
-            self.scene.append_child(parent, id)! { e => return error GuiErr.LayoutFailed(e), }
+            self.scene.append_child(parent, id)! {
+                e => return error GuiErr.LayoutFailed(e),
+            }
         }
     }
 
@@ -1357,14 +1418,24 @@ impl SilverApp {
             config? => config.into_inner().animation,
             null => null,
         }
-        if self.mounted[idx].animation.* != animation { needs_paint = true; }
+        if self.mounted[idx].animation.* != animation {
+            needs_paint = true;
+        }
         self.mounted[idx].animation.* = animation;
-        if kind_changed or (animation matches null) or not opt_u32_eq(old_props.binding, node.props.binding)
-            or (not (identity matches .keyed(_)) and not opt_u32_eq(old_props.tag, node.props.tag)) {
+        if
+            kind_changed
+                or (animation matches null)
+                or not opt_u32_eq(old_props.binding, node.props.binding)
+                or (not (identity matches .keyed(_)) and not opt_u32_eq(old_props.tag, node.props.tag))
+        {
             self.release_motion(idx);
         }
-        if not opt_u32_eq(old_props.motion_slot, node.props.motion_slot) { self.motion_dirty.* = true; }
-        if kind_changed { self.motion_dirty.* = true; }
+        if not opt_u32_eq(old_props.motion_slot, node.props.motion_slot) {
+            self.motion_dirty.* = true;
+        }
+        if kind_changed {
+            self.motion_dirty.* = true;
+        }
         if kind_changed or old_props.watch != node.props.watch {
             self.retire_leaf(idx);
             self.subscriptions_changed.* = true;
@@ -1376,7 +1447,9 @@ impl SilverApp {
         if not opt_u32_eq(old_props.binding, node.props.binding) or self.mounted[idx].projection.* != node.projection {
             self.forget_binding(nid);
             self.mounted[idx].projection.* = node.projection;
-            if node.projection is token? do { let _ = self.bindings.insert(token, nid); }
+            if node.projection is token? do {
+                let _ = self.bindings.insert(token, nid);
+            }
             if node.props.binding is name? do {
                 let _ = self.bindings.insert(name.as(u64), nid);
             }
@@ -1437,18 +1510,24 @@ impl SilverApp {
     }
 
     fn flatten_parts(*self, node: UiNode, children: T) -> !GuiErr NodeId
-    where T, requires Type.predicates.is_tuple(T),
+    where
+        T,
+        requires Type.predicates.is_tuple(T),
     {
         let parent = self.flatten_ui_node(node)!;
         inline for child in children'tuple_enumerate {
             let id = self.flatten_parts(child.node, child.parts)!;
-            self.scene.append_child(parent, id)! { e => return error GuiErr.LayoutFailed(e), }
+            self.scene.append_child(parent, id)! {
+                e => return error GuiErr.LayoutFailed(e),
+            }
         }
         parent
     }
 
     fn patch_parts(*self, node: UiNode, parent: NodeId, children: T) -> !GuiErr Tuple<bool, bool>
-    where T, requires Type.predicates.is_tuple(T),
+    where
+        T,
+        requires Type.predicates.is_tuple(T),
     {
         inline if T == Tuple<> {
             self.patch_ui_node(node, parent)
@@ -1466,7 +1545,9 @@ impl SilverApp {
                     redraw = redraw or p;
                 } else {
                     let id = self.flatten_parts(child, declaration.parts)!;
-                    self.scene.append_child(parent, id)! { e => return error GuiErr.LayoutFailed(e), }
+                    self.scene.append_child(parent, id)! {
+                        e => return error GuiErr.LayoutFailed(e),
+                    }
                     resize = true;
                 }
             }
@@ -1484,14 +1565,17 @@ impl SilverApp {
         var needs_layout = layout_changed;
         var needs_paint = paint_changed;
         var cursor = self.scene.first_child(nid);
+
         -- Unchanged order stays on the allocation-free positional fast path.
         var scan = cursor;
         var reorder = false;
         for j in 0usize..incoming.len() {
             let old? = scan else { break; }
             let identity = incoming[j].identity();
-            if identity != self.mounted[old.index()].identity.*
-                or ((identity matches .keyed(_)) and incoming[j].kind.* != self.mounted[old.index()].kind.*) {
+            if
+                identity != self.mounted[old.index()].identity.*
+                    or ((identity matches .keyed(_)) and incoming[j].kind.* != self.mounted[old.index()].kind.*)
+            {
                 reorder = true;
                 break;
             }
@@ -1542,6 +1626,7 @@ impl SilverApp {
         if text_ref.len() > 0usize and not (node.props.style.width.is_definite() and node.props.style.height.is_definite()) {
             self.measure_content(nid, node.kind, node.props.font_px, text_ref)!;
         }
+
         -- Both new and recycled nodes keep fractional geometry through
         -- layout, hit testing and paint, including the resting frame.
         let flags? = self.scene.flags(nid) else { return error GuiErr.LayoutFailed(LayoutErr.NodeNotFound(nid.raw_id())); }
@@ -1560,10 +1645,36 @@ impl SilverApp {
             config? => config.into_inner().animation,
             null => null,
         }
-        if node.projection is token? do { let _ = self.bindings.insert(token, nid); }
-        let meta_node = MountedNodeMeta { scroll_x: 0.0f32, identity: identity, projection: node.projection, animation: animation, group: null, layout_id: nid, kind: node.kind, props: node.props, text: node.text }
+        if node.projection is token? do {
+            let _ = self.bindings.insert(token, nid);
+        }
+        let meta_node = MountedNodeMeta {
+            scroll_x: 0.0f32,
+            identity: identity,
+            projection: node.projection,
+            animation: animation,
+            group: null,
+            layout_id: nid,
+            kind: node.kind,
+            props: node.props,
+            text: node.text,
+        }
         if nid.index() == self.mounted.len() {
-            self.mounted.push(MountedNodeMeta { scroll_x: 0.0f32, identity: Identity.position, projection: null, animation: null, group: null, layout_id: nid, kind: node.kind, props: UiProps.default(), text: String.new() });
+            self
+                .mounted
+                .push(
+                    MountedNodeMeta {
+                        scroll_x: 0.0f32,
+                        identity: Identity.position,
+                        projection: null,
+                        animation: null,
+                        group: null,
+                        layout_id: nid,
+                        kind: node.kind,
+                        props: UiProps.default(),
+                        text: String.new(),
+                    },
+                );
         }
         self.mounted[nid.index()].* = meta_node;
 
@@ -1582,19 +1693,31 @@ impl SilverApp {
     fn show_caret(*self, visible: bool) {
         return while self.caret_visible.* == visible;
         self.caret_visible.* = visible;
-        if self.caret_node.* is id? do { self.invalidate_surface(id); }
+        if self.caret_node.* is id? do {
+            self.invalidate_surface(id);
+        }
     }
 
     fn text_mark(*self, bounds: Rect, color: LinearColor, slot: ?u32) {
-        self.stream.emit_quad(QuadPrimitive {
-            bounds: bounds, radii: CornerRadii.uniform(0.0f32), fill: FillStyle.solid(color),
-            border_width: 0.0f32, border_color: LinearColor.transparent(),
-            flags: LayerFlags.standard(), spring_slot: slot,
-        });
+        self
+            .stream
+            .emit_quad(
+                QuadPrimitive {
+                    bounds: bounds,
+                    radii: CornerRadii.uniform(0.0f32),
+                    fill: FillStyle.solid(color),
+                    border_width: 0.0f32,
+                    border_color: LinearColor.transparent(),
+                    flags: LayerFlags.standard(),
+                    spring_slot: slot,
+                },
+            );
     }
 
     fn emit_editor(*self, id: NodeId, rect: Rect, props: UiProps, editing: dsl.Editing, slot: ?u32) -> !GuiErr void {
-        if not editing.focused and self.caret_node.*.contains(id) { self.caret_node.* = null; }
+        if not editing.focused and self.caret_node.*.contains(id) {
+            self.caret_node.* = null;
+        }
         let idx = id.index();
         let scale = self.surface_scale.*;
         let px = (props.font_px.as(f32) * scale).round().as(u16).max(1u16);
@@ -1617,7 +1740,9 @@ impl SilverApp {
             let previous = self.mounted[idx].scroll_x.*;
             let scroll = if editing.focused and not editing.placeholder {
                 previous.min(cursor).min(line.bounds().width - room).max(cursor - room).max(0.0f32)
-            } else { 0.0f32 }
+            } else {
+                0.0f32
+            }
             self.mounted[idx].scroll_x.* = scroll;
             let left = clip.x - scroll;
             x = left + cursor;
@@ -1701,7 +1826,9 @@ impl SilverApp {
                 self.stream.update_motion(base, target, transition, config.delay);
                 self.stream.begin_layer(base, rect);
             }
-            if props.spring_slot is slot? do { self.stream.begin_layer(slot, rect); }
+            if props.spring_slot is slot? do {
+                self.stream.begin_layer(slot, rect);
+            }
         }
         let radii = CornerRadii.uniform(radius * scale);
         let squircle = props.squircle match {
@@ -1728,6 +1855,7 @@ impl SilverApp {
             let slider = kind == UiNodeKind.slider;
             let track = controls.SliderTrack.new(rect, self.direction.*);
             let rail = if slider { track.rail } else { rect }
+
             -- Track background + active progress bar
             var track_flags = LayerFlags.standard();
             track_flags.use_squircle = squircle;
@@ -1769,15 +1897,19 @@ impl SilverApp {
             if slider {
                 var thumb_flags = LayerFlags.standard();
                 thumb_flags.has_border = true;
-                self.stream.emit_quad(QuadPrimitive {
-                    bounds: track.thumb(ratio),
-                    radii: CornerRadii.uniform(track.diameter * 0.5f32),
-                    fill: props.fill.unwrap_or(FillStyle.solid(t.accent.to_linear())),
-                    border_width: 1.5f32 * scale,
-                    border_color: t.surface,
-                    flags: thumb_flags,
-                    spring_slot: local,
-                });
+                self
+                    .stream
+                    .emit_quad(
+                        QuadPrimitive {
+                            bounds: track.thumb(ratio),
+                            radii: CornerRadii.uniform(track.diameter * 0.5f32),
+                            fill: props.fill.unwrap_or(FillStyle.solid(t.accent.to_linear())),
+                            border_width: 1.5f32 * scale,
+                            border_color: t.surface,
+                            flags: thumb_flags,
+                            spring_slot: local,
+                        },
+                    );
             }
         } else {
             props.fill match {
@@ -1880,8 +2012,12 @@ impl SilverApp {
             self.stream.emit_pop_clip();
         }
         if self.raster.gpu.* {
-            if not (props.spring_slot matches null) { self.stream.end_layer(); }
-            if not (self.mounted[idx].animation.* matches null) { self.stream.end_layer(); }
+            if not (props.spring_slot matches null) {
+                self.stream.end_layer();
+            }
+            if not (self.mounted[idx].animation.* matches null) {
+                self.stream.end_layer();
+            }
         }
     }
 
@@ -1933,8 +2069,14 @@ impl SilverApp {
         let bounds? = self.scene.computed_rect(id) else { return null; }
         let props = self.mounted[id.index()].props.*;
         let inset = props.visual.inset;
-        let rect = Rect.new(bounds.x + inset + props.visual.x, bounds.y + inset + props.visual.y,
-            f32_max(0.0f32, bounds.width - inset * 2.0f32), f32_max(0.0f32, bounds.height - inset * 2.0f32));
+        let rect =
+            Rect
+                .new(
+                    bounds.x + inset + props.visual.x,
+                    bounds.y + inset + props.visual.y,
+                    f32_max(0.0f32, bounds.width - inset * 2.0f32),
+                    f32_max(0.0f32, bounds.height - inset * 2.0f32),
+                );
         var local = point;
         if self.mounted[id.index()].group.* is base? do {
             let p? = self.presentation(base).unproject(rect, local) else { return null; }
@@ -1956,10 +2098,14 @@ impl SilverApp {
         var best: ?NodeId = null;
         var cur = self.scene.first_child(id);
         while cur is child? do {
-            if self.hit_presented(child, local) is hit? do { best = hit; }
+            if self.hit_presented(child, local) is hit? do {
+                best = hit;
+            }
             cur = self.scene.next_sibling(child);
         }
-        if (best matches null) and flags.hit_testable and rect.contains(local) { return id; }
+        if (best matches null) and flags.hit_testable and rect.contains(local) {
+            return id;
+        }
         best
     }
 
@@ -1970,7 +2116,9 @@ impl SilverApp {
         }
         let candidate = if self.raster.gpu.* and self.stream.spring_count() > 0usize {
             self.hit_presented(root, point)
-        } else { self.scene.hit_test(root, point) }
+        } else {
+            self.scene.hit_test(root, point)
+        }
         let hit = candidate match {
             id? => id,
             null => return null,

@@ -41,8 +41,8 @@ impl CursorAllocator {
 impl Allocator for CursorAllocator {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         let size = layout.byte_size().as(usize);
-        let align? = layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; };
-        let mask = if align > 1 { align.wrapping_sub(1) } else { 0 };
+        let align? = layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; }
+        let mask = if align > 1 { align.wrapping_sub(1) } else { 0 }
         let cur = self.pos.*;
         let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
         let aligned = builtin.math.bit_and(cur.wrapping_add(mask), inv_mask);
@@ -56,7 +56,9 @@ impl Allocator for CursorAllocator {
         let block = self.allocate(layout)!;
         let size = layout.byte_size().as(usize);
         if size > 0 {
-            unsafe { builtin.mem.set_bytes(block.address(), 0, size); }
+            unsafe {
+                builtin.mem.set_bytes(block.address(), 0, size);
+            }
         }
         block
     }
@@ -66,7 +68,7 @@ impl Allocator for CursorAllocator {
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
         let old_size = block.layout().byte_size().as(usize);
         let new_size = new_layout.byte_size().as(usize);
-        let new_align? = new_layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; };
+        let new_align? = new_layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; }
         let addr = block.address();
         if addr.wrapping_add(old_size) == self.pos.* and (new_align <= 1 or (addr % new_align) == 0) {
             let next = addr.wrapping_add(new_size);
@@ -76,7 +78,7 @@ impl Allocator for CursorAllocator {
             }
         }
         let fresh = self.allocate(new_layout)!;
-        let copy_len = if old_size < new_size { old_size } else { new_size };
+        let copy_len = if old_size < new_size { old_size } else { new_size }
         if copy_len > 0 {
             builtin.mem.copy_bytes_nonoverlapping(fresh.address(), addr, copy_len);
         }

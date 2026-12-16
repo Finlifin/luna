@@ -1,8 +1,8 @@
 -- UI-thread owner of suspended widget stacks. Queue entries carry a generation
 -- so an old event can never resume a different widget in a recycled slot.
+use control_chain.{FrameTick, SilverLoopDriver}
 use dsl.DirtyMask;
 use runtime.{StackInstance, Wake, WidgetEvent}
-use control_chain.{FrameTick, SilverLoopDriver}
 use std.collections.HashMap;
 use std.prelude.*;
 
@@ -81,7 +81,9 @@ impl FrameScheduler {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(self.slots.buffer())
+                and kill(self.frames.buffer())
+                and kill(self.idle.buffer())
+                and kill(self.slots.buffer())
                 and kill(self.spare.buffer())
                 and connect(stack'cell, self)
                 and kill(.heap)
@@ -163,7 +165,9 @@ impl FrameScheduler {
     fn import_completions(*self, driver: *SilverLoopDriver) {
         var batch = Vec<control_chain.Completion>.new();
         while driver.completions.* > 0usize {
-            let item = driver.completion_rx.try_recv()! { _ => break, }
+            let item = driver.completion_rx.try_recv()! {
+                _ => break,
+            }
             driver.completions.* -= 1usize;
             batch.push(item);
         }
@@ -211,7 +215,9 @@ impl FrameScheduler {
         let slot = self.slots[id.index];
         let first = not slot.pending.any_dirty() and slot.completions.len() == 0usize;
         slot.completions.push(token);
-        if first { self.queue_normal(id); }
+        if first {
+            self.queue_normal(id);
+        }
     }
 
     fn queue_normal(*self, id: SlotId) {
@@ -253,7 +259,8 @@ impl FrameScheduler {
 
     pub fn request_frame(*self, id: SlotId)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(.heap) and system(),
     {
         return while not self.active(id);
         self.slots[id.index].requested.* = true;
@@ -262,11 +269,14 @@ impl FrameScheduler {
 
     pub fn set_visible(*self, id: SlotId, visible: bool)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(.heap) and system(),
     {
         return while not self.active(id) or self.slots[id.index].visible.* == visible;
         self.slots[id.index].visible.* = visible;
-        if visible { self.arm(id); }
+        if visible {
+            self.arm(id);
+        }
     }
 
     fn activate(*self, id: SlotId) {
@@ -281,9 +291,9 @@ impl FrameScheduler {
     -- only for the next pulse. Hidden slots rejoin through set_visible.
     pub fn pulse(*self, tick: FrameTick)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.urgent.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self) and read(.heap) and write(.heap) and kill(self.frames.buffer()) and kill(self.urgent.buffer()) and kill(.heap) and system(),
     {
-
         for i in 0usize..self.frames.len() {
             let id = self.frames[i].*;
             continue while not self.active(id);
@@ -318,10 +328,16 @@ impl FrameScheduler {
                 let tail = slot.inbox[count - 1usize];
                 event match {
                     .pointer_sample(_, _) => {
-                        if tail.* matches .pointer_sample(_, _) { tail.* = event; return; }
+                        if tail.* matches .pointer_sample(_, _) {
+                            tail.* = event;
+                            return;
+                        }
                     },
                     .hover_tag(_) => {
-                        if tail.* matches .hover_tag(_) { tail.* = event; return; }
+                        if tail.* matches .hover_tag(_) {
+                            tail.* = event;
+                            return;
+                        }
                     },
                     .state_update(mask) => {
                         if tail.* is .state_update(old) do {
@@ -346,7 +362,9 @@ impl FrameScheduler {
             break while reason == Wake.frame or reason == Wake.idle;
             var cursor = 0usize;
             while cursor < self.slots[id.index].inbox.len() {
-                if Self.accepts(reason, self.slots[id.index].inbox[cursor].*) { break; }
+                if Self.accepts(reason, self.slots[id.index].inbox[cursor].*) {
+                    break;
+                }
                 cursor += 1usize;
             }
             break while cursor == self.slots[id.index].inbox.len();
@@ -367,7 +385,9 @@ impl FrameScheduler {
                 entry.event match {
                     .vsync(_) => {},
                     .frame_tick(_) => {},
-                    _ => { let _ = driver.push_event(entry.event); },
+                    _ => {
+                        let _ = driver.push_event(entry.event);
+                    },
                 }
             }
         }
@@ -376,7 +396,15 @@ impl FrameScheduler {
     pub fn drain_input(*self)
     where
         outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.urgent.buffer()) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(self.spare.buffer()) and kill(.heap) and system(),
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.urgent.buffer())
+                and kill(self.frames.buffer())
+                and kill(self.idle.buffer())
+                and kill(self.spare.buffer())
+                and kill(.heap)
+                and system(),
     {
         for i in 0usize..self.urgent.len() {
             let entry = self.urgent[i].*;
@@ -388,9 +416,16 @@ impl FrameScheduler {
     pub fn flush_updates(*self)
     where
         outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.normal.buffer()) and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(self.spare.buffer()) and kill(.heap) and system(),
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.normal.buffer())
+                and kill(self.frames.buffer())
+                and kill(self.idle.buffer())
+                and kill(self.spare.buffer())
+                and kill(.heap)
+                and system(),
     {
-
         for i in 0usize..self.normal.len() {
             let id = self.normal[i].*;
             continue while not self.active(id);
@@ -403,7 +438,9 @@ impl FrameScheduler {
                 self.deliver(id, WidgetEvent.external_event(token));
             }
             self.slots[id.index].completions.clear();
-            if mask.any_dirty() { self.deliver(id, WidgetEvent.state_update(mask)); }
+            if mask.any_dirty() {
+                self.deliver(id, WidgetEvent.state_update(mask));
+            }
         }
         self.normal.clear();
     }
@@ -411,7 +448,14 @@ impl FrameScheduler {
     pub fn run_idle(*self, budget_us: u64)
     where
         outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.idle.buffer()) and kill(self.frames.buffer()) and kill(self.spare.buffer()) and kill(.heap) and system(),
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.idle.buffer())
+                and kill(self.frames.buffer())
+                and kill(self.spare.buffer())
+                and kill(.heap)
+                and system(),
     {
         let start = std.time.Instant.now();
         let end = self.idle.len();
@@ -444,7 +488,9 @@ impl FrameScheduler {
 }
 
 impl Drop for FrameScheduler {
-    fn drop(*self) { self.shutdown(); }
+    fn drop(*self) {
+        self.shutdown();
+    }
 }
 
 -- Key identity belongs to the suspended instance, not to the order of its row.
@@ -499,7 +545,9 @@ impl FrameScheduler {
                 and write(.heap)
                 and kill(self.lists.buffer())
                 and kill(self.spare.buffer())
-                and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(self.slots.buffer())
+                and kill(self.frames.buffer())
+                and kill(self.idle.buffer())
+                and kill(self.slots.buffer())
                 and connect(build'cell, self)
                 and kill(.heap)
                 and system(),
@@ -543,7 +591,9 @@ impl FrameScheduler {
                 and write(.heap)
                 and kill(self.lists.buffer())
                 and kill(self.spare.buffer())
-                and kill(self.frames.buffer()) and kill(self.idle.buffer()) and kill(self.slots.buffer())
+                and kill(self.frames.buffer())
+                and kill(self.idle.buffer())
+                and kill(self.slots.buffer())
                 and connect(build'cell, self)
                 and kill(.heap)
                 and system(),

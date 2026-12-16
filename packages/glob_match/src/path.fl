@@ -140,19 +140,22 @@ struct SegSpan {
 derive Copy, Clone, Eq for SegSpan;
 
 fn seg_is_dot(ptr: *u8, start: usize, end: usize) -> bool
-where outcomes read(ptr)
+where
+    outcomes read(ptr),
 {
     end - start == 1 and unsafe { read_byte_ptr(ptr, start) } == 46
 }
 
 fn seg_is_dotdot(ptr: *u8, start: usize, end: usize) -> bool
-where outcomes read(ptr)
+where
+    outcomes read(ptr),
 {
     end - start == 2 and unsafe { read_byte_ptr(ptr, start) } == 46 and unsafe { read_byte_ptr(ptr, start + 1) } == 46
 }
 
 fn seg_equals(a_ptr: *u8, a: SegSpan, b_ptr: *u8, b: SegSpan) -> bool
-where outcomes read(a_ptr, b_ptr)
+where
+    outcomes read(a_ptr, b_ptr),
 {
     let len = a.end - a.start;
     if len != b.end - b.start {

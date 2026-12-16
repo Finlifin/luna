@@ -34,19 +34,14 @@ pure comptime fn escape_special_byte(b: u8) -> ?str {
         9 => "\\t",
         0 => "\\0",
         36 => "\\$",
-        _ => if b < 32 or b == 127 {
-            let hi = b / 16;
-            let lo = b % 16;
-            "\\x{"
-                .as(ComptimeTextBytes)
-                .concat(hex_nibble(hi))
-                .as(ComptimeTextBytes)
-                .concat(hex_nibble(lo))
-                .as(ComptimeTextBytes)
-                .concat("}")
-        } else {
-            null
-        },
+        _ =>
+            if b < 32 or b == 127 {
+                let hi = b / 16;
+                let lo = b % 16;
+                "\\x{".as(ComptimeTextBytes).concat(hex_nibble(hi)).as(ComptimeTextBytes).concat(hex_nibble(lo)).as(ComptimeTextBytes).concat("}")
+            } else {
+                null
+            },
     }
 }
 
@@ -187,91 +182,41 @@ pub struct Token {
 }
 
 impl Token {
-    pub pure comptime fn new(
-        kind: Symbol,
-        text: str,
-        spacing: Symbol,
-        span: SourceSpan,
-    ) -> Token {
-        Token {
-            kind: kind,
-            text: text,
-            spacing: spacing,
-            span: span,
-        }
+    pub pure comptime fn new(kind: Symbol, text: str, spacing: Symbol, span: SourceSpan) -> Token {
+        Token { kind: kind, text: text, spacing: spacing, span: span }
     }
 
     pub pure comptime fn ident(name: str) -> Token {
-        Token {
-            kind: .id,
-            text: name,
-            spacing: .alone,
-            span: SourceSpan.synthetic(),
-        }
+        Token { kind: .id, text: name, spacing: .alone, span: SourceSpan.synthetic() }
     }
 
     pub pure comptime fn string_literal(value: str) -> Token {
-        Token {
-            kind: .str,
-            text: escape_string_text(value),
-            spacing: .alone,
-            span: SourceSpan.synthetic(),
-        }
+        Token { kind: .str, text: escape_string_text(value), spacing: .alone, span: SourceSpan.synthetic() }
     }
 
     pub pure comptime fn int_literal(value: Integer) -> Token {
         let abs_val = if value < 0 { -value } else { value }
-        Token {
-            kind: .int,
-            text: nonneg_integer_decimal(abs_val),
-            spacing: .alone,
-            span: SourceSpan.synthetic(),
-        }
+        Token { kind: .int, text: nonneg_integer_decimal(abs_val), spacing: .alone, span: SourceSpan.synthetic() }
     }
 
     pub pure comptime fn bool_literal(value: bool) -> Token {
         if value {
-            Token {
-                kind: .kw_true,
-                text: "true",
-                spacing: .alone,
-                span: SourceSpan.synthetic(),
-            }
+            Token { kind: .kw_true, text: "true", spacing: .alone, span: SourceSpan.synthetic() }
         } else {
-            Token {
-                kind: .kw_false,
-                text: "false",
-                spacing: .alone,
-                span: SourceSpan.synthetic(),
-            }
+            Token { kind: .kw_false, text: "false", spacing: .alone, span: SourceSpan.synthetic() }
         }
     }
 
     pub pure comptime fn punct(kind: Symbol, text: str) -> Token {
-        Token {
-            kind: kind,
-            text: text,
-            spacing: .alone,
-            span: SourceSpan.synthetic(),
-        }
+        Token { kind: kind, text: text, spacing: .alone, span: SourceSpan.synthetic() }
     }
 
     pub pure comptime fn with_spacing(self, spacing: Symbol) -> Token {
-        Token {
-            kind: self.kind,
-            text: self.text,
-            spacing: spacing,
-            span: self.span,
-        }
+        Token { kind: self.kind, text: self.text, spacing: spacing, span: self.span }
     }
 
     pub pure comptime fn with_span(self, span: SourceSpan) -> Token {
-        Token {
-            kind: self.kind,
-            text: self.text,
-            spacing: self.spacing,
-            span: span,
-        }
+        Token { kind: self.kind, text: self.text, spacing: self.spacing, span: span }
     }
 
     pub pure comptime fn kind_symbol(self) -> Symbol {
@@ -391,9 +336,6 @@ impl Token {
 
 comptime impl ComptimeEq for Token {
     comptime fn eq(self, other: Self) -> bool {
-        self.kind == other.kind
-            and self.text == other.text
-            and self.spacing == other.spacing
-            and self.span.as(ComptimeEq).eq(other.span)
+        self.kind == other.kind and self.text == other.text and self.spacing == other.spacing and self.span.as(ComptimeEq).eq(other.span)
     }
 }

@@ -32,35 +32,17 @@ fn tuple_if(a: Byte, b: Byte) -> Byte {
 }
 
 fn record_if(a: Byte, b: Byte) -> Byte {
-    let value = if a <= b {
-        Pair { start: a, end: b }
-    } else {
-        Pair { start: b, end: a }
-    }
+    let value = if a <= b { Pair { start: a, end: b } } else { Pair { start: b, end: a } }
     value.end - value.start
 }
 
 fn nested_if(a: Byte, b: Byte) -> Byte {
-    let value = if a <= b {
-        Outer {
-            pair: Pair { start: a, end: b },
-            tag: 0,
-        }
-    } else {
-        Outer {
-            pair: Pair { start: b, end: a },
-            tag: 1,
-        }
-    }
+    let value = if a <= b { Outer { pair: Pair { start: a, end: b }, tag: 0 } } else { Outer { pair: Pair { start: b, end: a }, tag: 1 } }
     value.pair.end - value.pair.start
 }
 
 fn variant_if(a: Byte, b: Byte) -> Byte {
-    let value = if a <= b {
-        Choice.pair(a, b)
-    } else {
-        Choice.pair(b, a)
-    }
+    let value = if a <= b { Choice.pair(a, b) } else { Choice.pair(b, a) }
     value match {
         .pair(start, end) => end - start,
         _ => 0,

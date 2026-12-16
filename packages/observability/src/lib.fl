@@ -7,7 +7,6 @@
     - Prometheus Text Exposition Format 0.0.4 (Prometheus Authors, Apache-2.0)
       and logfmt structured logging (Brandur Leach). See `THIRD_PARTY_NOTICES.md`.
 -}
-
 use encode;
 use fields;
 use hub;
@@ -19,6 +18,22 @@ use tests;
 use tracer;
 use wire;
 
+pub use encode.{write_f64_clean, write_i64_dec, write_json_escaped, write_logfmt_str, write_u64_dec}
+pub use fields.{
+    FieldBag,
+    LoggedSpanId,
+    OwnedField,
+    OwnedFieldKind,
+    clone_fields_slice,
+    clone_wire_field_batch,
+    write_owned_field_json,
+    write_owned_field_logfmt,
+}
+pub use hub.ObservabilityHub;
+pub use logger.{LogCollector, LogRecord}
+pub use metrics.{CounterSeries, GaugeSeries, HistogramBucketConfig, HistogramSeries, MetricsRegistry}
+pub use rings.{LogRing, MetricRing, RingLogEntry, RingMetricOp, RingMetricOpKind, RingTraceOp, RingTraceOpKind, TraceRing}
+pub use tracer.{SpanRecord, SpanToken, SpanTracer}
 pub use wire.{
     InlineBytes32,
     WireField,
@@ -32,48 +47,4 @@ pub use wire.{
     emit_telemetry_metric_sample,
     emit_telemetry_span_lifecycle,
     severity_from_rank,
-};
-pub use rings.{
-    LogRing,
-    MetricRing,
-    RingLogEntry,
-    RingMetricOp,
-    RingMetricOpKind,
-    RingTraceOp,
-    RingTraceOpKind,
-    TraceRing,
-};
-pub use encode.{
-    write_f64_clean,
-    write_i64_dec,
-    write_json_escaped,
-    write_logfmt_str,
-    write_u64_dec,
-};
-pub use fields.{
-    FieldBag,
-    LoggedSpanId,
-    OwnedField,
-    OwnedFieldKind,
-    clone_fields_slice,
-    clone_wire_field_batch,
-    write_owned_field_json,
-    write_owned_field_logfmt,
-};
-pub use logger.{
-    LogCollector,
-    LogRecord,
-};
-pub use tracer.{
-    SpanRecord,
-    SpanToken,
-    SpanTracer,
-};
-pub use metrics.{
-    CounterSeries,
-    GaugeSeries,
-    HistogramBucketConfig,
-    HistogramSeries,
-    MetricsRegistry,
-};
-pub use hub.ObservabilityHub;
+}

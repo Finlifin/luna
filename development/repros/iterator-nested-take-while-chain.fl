@@ -14,17 +14,31 @@ fn run() -> bool {
     let b: ?bool = false;
     let c: ?bool = true;
     let tail: ?bool = false;
-    a.as(Iterator).chain(b).as(Iterator).chain(c).as(Iterator)
-        .take_while(|value| {
-            assumes counter.* == if value.* { 0 } else { 1 };
-            counter.* = counter.* + 1;
-            value.*
-        }).as(Iterator).chain(tail).as(Iterator).foreach(|value| {
-            assumes output.* == if value { 0 } else { 1 };
-            output.* = output.* + 1;
-        });
+    a
+        .as(Iterator)
+        .chain(b)
+        .as(Iterator)
+        .chain(c)
+        .as(Iterator)
+        .take_while(
+            |value| {
+                assumes counter.* == if value.* { 0 } else { 1 }
+                counter.* = counter.* + 1;
+                value.*
+            },
+        )
+        .as(Iterator)
+        .chain(tail)
+        .as(Iterator)
+        .foreach(
+            |value| {
+                assumes output.* == if value { 0 } else { 1 }
+                output.* = output.* + 1;
+            },
+        );
     calls == 2 and outputs == 2
 }
+
 fn verify() {
     let passed = run();
     assumes passed;

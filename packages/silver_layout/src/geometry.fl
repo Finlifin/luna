@@ -3,7 +3,7 @@
     `Dimension` (zero C sentinels), `LiteralInto<.px/.pct>` unit suffixes,
     and HiDPI fractional pixel snapping.
 -}
-use builtin.math.{floor, sqrt};
+use builtin.math.{floor, sqrt}
 use silver_i18n.Direction;
 use std.prelude.*;
 
@@ -39,7 +39,6 @@ pub pure fn snap_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
 }
 
 -- ── Algebraic Dimension + LiteralInto Unit Suffixes ──────────────────────────
-
 pub enum Dimension {
     auto,
     px(f32),
@@ -131,7 +130,6 @@ comptime impl LiteralInto<.pct, Dimension> for Float {
 }
 
 -- ── Core 2D Geometry Primitives ──────────────────────────────────────────────
-
 pub struct Vec2 {
     pub x: f32,
     pub y: f32,
@@ -182,8 +180,7 @@ impl Size {
     }
 
     pub pure fn near_eq(self, other: Self, eps: f32) -> bool {
-        f32_abs(self.width - other.width) <= eps
-            and f32_abs(self.height - other.height) <= eps
+        f32_abs(self.width - other.width) <= eps and f32_abs(self.height - other.height) <= eps
     }
 }
 
@@ -233,60 +230,25 @@ derive Clone, Copy, Debug for LogicalInsets;
 
 impl LogicalInsets {
     pub pure fn zero() -> Self {
-        LogicalInsets {
-            inline_start: 0.0f32,
-            block_start: 0.0f32,
-            inline_end: 0.0f32,
-            block_end: 0.0f32,
-        }
+        LogicalInsets { inline_start: 0.0f32, block_start: 0.0f32, inline_end: 0.0f32, block_end: 0.0f32 }
     }
 
     pub pure fn uniform(v: f32) -> Self {
-        LogicalInsets {
-            inline_start: v,
-            block_start: v,
-            inline_end: v,
-            block_end: v,
-        }
+        LogicalInsets { inline_start: v, block_start: v, inline_end: v, block_end: v }
     }
 
     pub pure fn symmetric(inline_span: f32, block_span: f32) -> Self {
-        LogicalInsets {
-            inline_start: inline_span,
-            block_start: block_span,
-            inline_end: inline_span,
-            block_end: block_span,
-        }
+        LogicalInsets { inline_start: inline_span, block_start: block_span, inline_end: inline_span, block_end: block_span }
     }
 
-    pub pure fn new(
-        inline_start: f32,
-        block_start: f32,
-        inline_end: f32,
-        block_end: f32,
-    ) -> Self {
-        LogicalInsets {
-            inline_start: inline_start,
-            block_start: block_start,
-            inline_end: inline_end,
-            block_end: block_end,
-        }
+    pub pure fn new(inline_start: f32, block_start: f32, inline_end: f32, block_end: f32) -> Self {
+        LogicalInsets { inline_start: inline_start, block_start: block_start, inline_end: inline_end, block_end: block_end }
     }
 
     pub pure fn resolve(self, dir: Direction) -> Insets {
         dir match {
-            .ltr => Insets {
-                left: self.inline_start,
-                top: self.block_start,
-                right: self.inline_end,
-                bottom: self.block_end,
-            },
-            .rtl => Insets {
-                left: self.inline_end,
-                top: self.block_start,
-                right: self.inline_start,
-                bottom: self.block_end,
-            },
+            .ltr => Insets { left: self.inline_start, top: self.block_start, right: self.inline_end, bottom: self.block_end },
+            .rtl => Insets { left: self.inline_end, top: self.block_start, right: self.inline_start, bottom: self.block_end },
         }
     }
 }
@@ -302,21 +264,11 @@ derive Clone, Copy, Debug for CornerRadii;
 
 impl CornerRadii {
     pub pure fn zero() -> Self {
-        CornerRadii {
-            top_left: 0.0f32,
-            top_right: 0.0f32,
-            bottom_right: 0.0f32,
-            bottom_left: 0.0f32,
-        }
+        CornerRadii { top_left: 0.0f32, top_right: 0.0f32, bottom_right: 0.0f32, bottom_left: 0.0f32 }
     }
 
     pub pure fn uniform(r: f32) -> Self {
-        CornerRadii {
-            top_left: r,
-            top_right: r,
-            bottom_right: r,
-            bottom_left: r,
-        }
+        CornerRadii { top_left: r, top_right: r, bottom_right: r, bottom_left: r }
     }
 
     pub pure fn clamped_to(self, w: f32, h: f32) -> Self {
@@ -369,17 +321,11 @@ impl Rect {
     }
 
     pub pure fn contains(self, p: Vec2) -> bool {
-        p.x >= self.x
-            and p.x < self.right()
-            and p.y >= self.y
-            and p.y < self.bottom()
+        p.x >= self.x and p.x < self.right() and p.y >= self.y and p.y < self.bottom()
     }
 
     pub pure fn intersects(self, other: Self) -> bool {
-        self.x < other.right()
-            and self.right() > other.x
-            and self.y < other.bottom()
-            and self.bottom() > other.y
+        self.x < other.right() and self.right() > other.x and self.y < other.bottom() and self.bottom() > other.y
     }
 
     pub pure fn intersect(self, other: Self) -> ?Self {
@@ -387,11 +333,7 @@ impl Rect {
         let y0 = f32_max(self.y, other.y);
         let x1 = f32_min(self.right(), other.right());
         let y1 = f32_min(self.bottom(), other.bottom());
-        if x1 <= x0 or y1 <= y0 {
-            null
-        } else {
-            Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
-        }
+        if x1 <= x0 or y1 <= y0 { null } else { Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 } }
     }
 
     pub pure fn inset(self, ins: Insets) -> Self {
@@ -411,12 +353,7 @@ pub pure fn snap_rect_to_device_pixels(r: Rect, scale_factor: f32) -> Rect {
     let y0 = snap_to_device_pixel(r.y, scale_factor);
     let x1 = snap_to_device_pixel(r.right(), scale_factor);
     let y1 = snap_to_device_pixel(r.bottom(), scale_factor);
-    Rect {
-        x: x0,
-        y: y0,
-        width: f32_max(0.0f32, x1 - x0),
-        height: f32_max(0.0f32, y1 - y0),
-    }
+    Rect { x: x0, y: y0, width: f32_max(0.0f32, x1 - x0), height: f32_max(0.0f32, y1 - y0) }
 }
 
 pub struct Affine2D {
@@ -432,31 +369,19 @@ derive Clone, Copy, Debug for Affine2D;
 
 impl Affine2D {
     pub pure fn identity() -> Self {
-        Affine2D {
-            m00: 1.0f32, m01: 0.0f32, tx: 0.0f32,
-            m10: 0.0f32, m11: 1.0f32, ty: 0.0f32,
-        }
+        Affine2D { m00: 1.0f32, m01: 0.0f32, tx: 0.0f32, m10: 0.0f32, m11: 1.0f32, ty: 0.0f32 }
     }
 
     pub pure fn translate(dx: f32, dy: f32) -> Self {
-        Affine2D {
-            m00: 1.0f32, m01: 0.0f32, tx: dx,
-            m10: 0.0f32, m11: 1.0f32, ty: dy,
-        }
+        Affine2D { m00: 1.0f32, m01: 0.0f32, tx: dx, m10: 0.0f32, m11: 1.0f32, ty: dy }
     }
 
     pub pure fn scale(sx: f32, sy: f32) -> Self {
-        Affine2D {
-            m00: sx,     m01: 0.0f32, tx: 0.0f32,
-            m10: 0.0f32, m11: sy,     ty: 0.0f32,
-        }
+        Affine2D { m00: sx, m01: 0.0f32, tx: 0.0f32, m10: 0.0f32, m11: sy, ty: 0.0f32 }
     }
 
     pub pure fn transform_point(self, p: Vec2) -> Vec2 {
-        Vec2 {
-            x: self.m00 * p.x + self.m01 * p.y + self.tx,
-            y: self.m10 * p.x + self.m11 * p.y + self.ty,
-        }
+        Vec2 { x: self.m00 * p.x + self.m01 * p.y + self.tx, y: self.m10 * p.x + self.m11 * p.y + self.ty }
     }
 
     pub pure fn then(self, next: Self) -> Self {
@@ -480,13 +405,6 @@ impl Affine2D {
         let b = (0.0f32 - self.m01) * inv;
         let c = (0.0f32 - self.m10) * inv;
         let d = self.m00 * inv;
-        Affine2D {
-            m00: a,
-            m01: b,
-            tx: 0.0f32 - (a * self.tx + b * self.ty),
-            m10: c,
-            m11: d,
-            ty: 0.0f32 - (c * self.tx + d * self.ty),
-        }
+        Affine2D { m00: a, m01: b, tx: 0.0f32 - (a * self.tx + b * self.ty), m10: c, m11: d, ty: 0.0f32 - (c * self.tx + d * self.ty) }
     }
 }

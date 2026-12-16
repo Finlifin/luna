@@ -1,13 +1,33 @@
+use data.{COLS, ROWS}
 use editor.Editor;
 use editor.layout.{BACK, CELL, EDIT, FIELD, JUMP, NEXT, PANEL, REDO, SAVE, UNDO}
-use data.{ROWS, COLS}
 use silver_gui.{BindingSet, MountedState}
 use std.prelude.*;
 
-enum Change { formula, status, revision, window, selection, inspector }
+enum Change {
+    formula,
+    status,
+    revision,
+    window,
+    selection,
+    inspector,
+}
+
 derive Clone, Copy, Eq for Change;
 
-enum Command { select(usize), toggle, save, jump, undo, redo, previous, next, edit, field }
+enum Command {
+    select(usize),
+    toggle,
+    save,
+    jump,
+    undo,
+    redo,
+    previous,
+    next,
+    edit,
+    field,
+}
+
 derive Clone, Copy for Command;
 
 typealias Scope = BindingSet<Editor, Change, Command>;
@@ -30,7 +50,9 @@ fn actions(scope: *Scope) {
 
 impl Editor {
     fn publish_sheet(*self, scope: *Scope) {
-        if self.sheet.viewport.rebinding() { scope.publish(Change.window); }
+        if self.sheet.viewport.rebinding() {
+            scope.publish(Change.window);
+        }
         if self.sheet.viewport.pending() {
             scope.publish(Change.selection);
             scope.publish(Change.formula);

@@ -13,7 +13,6 @@ use types.tuple.Tuple;
     Zero-allocation UTF-8 validation, scalar decoding, and whitespace
     classification primitives.
 -}
-
 pub enum Utf8Err {
     IncompleteSequence { valid_up_to: usize },
     InvalidByte { valid_up_to: usize, error_len: u8 },
@@ -22,10 +21,8 @@ pub enum Utf8Err {
 impl Clone for Utf8Err {
     fn clone(*self) -> Self {
         self.* match {
-            Utf8Err.IncompleteSequence { valid_up_to } =>
-                Utf8Err.IncompleteSequence { valid_up_to: valid_up_to },
-            Utf8Err.InvalidByte { valid_up_to, error_len } =>
-                Utf8Err.InvalidByte { valid_up_to: valid_up_to, error_len: error_len },
+            Utf8Err.IncompleteSequence { valid_up_to } => Utf8Err.IncompleteSequence { valid_up_to: valid_up_to },
+            Utf8Err.InvalidByte { valid_up_to, error_len } => Utf8Err.InvalidByte { valid_up_to: valid_up_to, error_len: error_len },
         }
     }
 }
@@ -35,14 +32,21 @@ impl Copy for Utf8Err {}
 impl Eq for Utf8Err {
     fn eq(*self, other: *Self) -> bool {
         self.* match {
-            Utf8Err.IncompleteSequence { valid_up_to: a } => other.* match {
-                Utf8Err.IncompleteSequence { valid_up_to: b } => a == b,
-                _ => false,
-            },
-            Utf8Err.InvalidByte { valid_up_to: a, error_len: al } => other.* match {
-                Utf8Err.InvalidByte { valid_up_to: b, error_len: bl } => a == b and al == bl,
-                _ => false,
-            },
+            Utf8Err.IncompleteSequence {
+                valid_up_to: a,
+            } =>
+                other.* match {
+                    Utf8Err.IncompleteSequence { valid_up_to: b } => a == b,
+                    _ => false,
+                },
+            Utf8Err.InvalidByte {
+                valid_up_to: a,
+                error_len: al,
+            } =>
+                other.* match {
+                    Utf8Err.InvalidByte { valid_up_to: b, error_len: bl } => a == b and al == bl,
+                    _ => false,
+                },
         }
     }
 }
@@ -83,10 +87,7 @@ impl Debug for Utf8Err {
 }
 
 impl Display for Utf8Err {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         self.* match {
             Utf8Err.IncompleteSequence { valid_up_to } => {
                 output.write_str("incomplete utf-8 byte sequence at index ")!;
@@ -116,15 +117,7 @@ pub pure fn is_unicode_whitespace(ch: char) -> bool {
     if c <= 127 {
         c == 32 or (c >= 9 and c <= 13)
     } else {
-        c == 133
-            or c == 160
-            or c == 5760
-            or (c >= 8192 and c <= 8202)
-            or c == 8232
-            or c == 8233
-            or c == 8239
-            or c == 8287
-            or c == 12288
+        c == 133 or c == 160 or c == 5760 or (c >= 8192 and c <= 8202) or c == 8232 or c == 8233 or c == 8239 or c == 8287 or c == 12288
     }
 }
 
@@ -135,91 +128,91 @@ pub fn validate_utf8(bytes: Slice<u8>) -> !Utf8Err void {
         let b0 = bytes.get(i) match {
             v? => v,
             null => return,
-        };
+        }
         if b0 <= 127 {
             i = i + 1;
         } else if b0 >= 194 and b0 <= 223 {
             if len - i < 2 {
-                return error Utf8Err.IncompleteSequence { valid_up_to: i };
+                return error Utf8Err.IncompleteSequence { valid_up_to: i }
             }
             let b1 = bytes.get(i + 1) match {
                 v? => v,
                 null => return error Utf8Err.IncompleteSequence { valid_up_to: i },
-            };
+            }
             if not is_cont_byte(b1) {
-                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 1 };
+                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 1 }
             }
             i = i + 2;
         } else if b0 >= 224 and b0 <= 239 {
             if len - i < 2 {
-                return error Utf8Err.IncompleteSequence { valid_up_to: i };
+                return error Utf8Err.IncompleteSequence { valid_up_to: i }
             }
             let b1 = bytes.get(i + 1) match {
                 v? => v,
                 null => return error Utf8Err.IncompleteSequence { valid_up_to: i },
-            };
+            }
             let b1_ok = if b0 == 224 {
                 b1 >= 160 and b1 <= 191
             } else if b0 == 237 {
                 b1 >= 128 and b1 <= 159
             } else {
                 is_cont_byte(b1)
-            };
+            }
             if not b1_ok {
-                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 1 };
+                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 1 }
             }
             if len - i < 3 {
-                return error Utf8Err.IncompleteSequence { valid_up_to: i };
+                return error Utf8Err.IncompleteSequence { valid_up_to: i }
             }
             let b2 = bytes.get(i + 2) match {
                 v? => v,
                 null => return error Utf8Err.IncompleteSequence { valid_up_to: i },
-            };
+            }
             if not is_cont_byte(b2) {
-                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 2 };
+                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 2 }
             }
             i = i + 3;
         } else if b0 >= 240 and b0 <= 244 {
             if len - i < 2 {
-                return error Utf8Err.IncompleteSequence { valid_up_to: i };
+                return error Utf8Err.IncompleteSequence { valid_up_to: i }
             }
             let b1 = bytes.get(i + 1) match {
                 v? => v,
                 null => return error Utf8Err.IncompleteSequence { valid_up_to: i },
-            };
+            }
             let b1_ok = if b0 == 240 {
                 b1 >= 144 and b1 <= 191
             } else if b0 == 244 {
                 b1 >= 128 and b1 <= 143
             } else {
                 is_cont_byte(b1)
-            };
+            }
             if not b1_ok {
-                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 1 };
+                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 1 }
             }
             if len - i < 3 {
-                return error Utf8Err.IncompleteSequence { valid_up_to: i };
+                return error Utf8Err.IncompleteSequence { valid_up_to: i }
             }
             let b2 = bytes.get(i + 2) match {
                 v? => v,
                 null => return error Utf8Err.IncompleteSequence { valid_up_to: i },
-            };
+            }
             if not is_cont_byte(b2) {
-                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 2 };
+                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 2 }
             }
             if len - i < 4 {
-                return error Utf8Err.IncompleteSequence { valid_up_to: i };
+                return error Utf8Err.IncompleteSequence { valid_up_to: i }
             }
             let b3 = bytes.get(i + 3) match {
                 v? => v,
                 null => return error Utf8Err.IncompleteSequence { valid_up_to: i },
-            };
+            }
             if not is_cont_byte(b3) {
-                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 3 };
+                return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 3 }
             }
             i = i + 4;
         } else {
-            return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 1 };
+            return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 1 }
         }
     }
 }
@@ -229,7 +222,7 @@ pub fn from_utf8(bytes: *Slice<u8>) -> &bytes.* !Utf8Err str {
     if bytes.is_empty() {
         return "";
     }
-    let ptr = unsafe { raw.raw_ptr(u8, bytes.as_addr()) };
+    let ptr = unsafe { raw.raw_ptr(u8, bytes.as_addr()) }
     unsafe { raw.borrow_str<u8>(ptr, bytes.as_addr(), bytes.len()) }
 }
 
@@ -249,12 +242,12 @@ pub fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
     let b0 = str_byte(text, pos) match {
         b? => b,
         null => return null,
-    };
+    }
     if b0 <= 127 {
         let ch = try_u32_to_char(b0'bitvec.as(u32)) match {
             c? => c,
             null => return null,
-        };
+        }
         return (ch, pos + 1);
     }
     if b0 >= 194 and b0 <= 223 {
@@ -264,7 +257,7 @@ pub fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
         let b1 = str_byte(text, pos + 1) match {
             b? => b,
             null => return null,
-        };
+        }
         if not is_cont_byte(b1) {
             return null;
         }
@@ -277,7 +270,7 @@ pub fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
         let ch = try_u32_to_char(code) match {
             c? => c,
             null => return null,
-        };
+        }
         return (ch, pos + 2);
     }
     if b0 >= 224 and b0 <= 239 {
@@ -287,11 +280,11 @@ pub fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
         let b1 = str_byte(text, pos + 1) match {
             b? => b,
             null => return null,
-        };
+        }
         let b2 = str_byte(text, pos + 2) match {
             b? => b,
             null => return null,
-        };
+        }
         if not is_cont_byte(b1) or not is_cont_byte(b2) {
             return null;
         }
@@ -305,7 +298,7 @@ pub fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
         let ch = try_u32_to_char(code) match {
             c? => c,
             null => return null,
-        };
+        }
         return (ch, pos + 3);
     }
     if b0 >= 240 and b0 <= 244 {
@@ -315,15 +308,15 @@ pub fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
         let b1 = str_byte(text, pos + 1) match {
             b? => b,
             null => return null,
-        };
+        }
         let b2 = str_byte(text, pos + 2) match {
             b? => b,
             null => return null,
-        };
+        }
         let b3 = str_byte(text, pos + 3) match {
             b? => b,
             null => return null,
-        };
+        }
         if not is_cont_byte(b1) or not is_cont_byte(b2) or not is_cont_byte(b3) {
             return null;
         }
@@ -338,7 +331,7 @@ pub fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> {
         let ch = try_u32_to_char(code) match {
             c? => c,
             null => return null,
-        };
+        }
         return (ch, pos + 4);
     }
     null
@@ -355,7 +348,7 @@ pub fn decode_utf8_char_back(text: str, end: u64) -> ?Tuple<char, u64> {
         let b = str_byte(text, start) match {
             v? => v,
             null => return null,
-        };
+        }
         if not is_cont_byte(b) {
             break;
         }
@@ -365,7 +358,7 @@ pub fn decode_utf8_char_back(text: str, end: u64) -> ?Tuple<char, u64> {
     let decoded = decode_utf8_char(text, start) match {
         pair? => pair,
         null => return null,
-    };
+    }
     let (ch, next_pos) = decoded;
     if next_pos != end {
         return null;

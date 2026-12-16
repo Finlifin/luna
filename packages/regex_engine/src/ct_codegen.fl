@@ -8,23 +8,14 @@
     emitting iterative bottom-up balanced O(log S) × O(log E) binary decision trees
     with zero bytecode interpreter and zero heap allocation.
 -}
-
-use builtin.{Any, Array, Integer, bool, str, u8, u32, usize, void}
-use ct_automaton.{
-    CtCapAction,
-    CtCompiledPlan,
-    CtDfaAccept,
-    CtDfaEdge,
-    CtNfaInst,
-    ct_compile_plan,
-}
+use builtin.{Any, Array, Integer, bool, str, u32, u8, usize, void}
+use ct_automaton.{CtCapAction, CtCompiledPlan, CtDfaAccept, CtDfaEdge, CtNfaInst, ct_compile_plan}
 use ct_parser.{CtByteRange, CtClass}
-use meta.{compose_branch, compose_seq}
 use meta.List;
 use meta.compilation;
+use meta.{compose_branch, compose_seq}
 
 -- ── Runtime Stack Frames (Zero Heap Allocation) ──────────────────────────────
-
 struct TdfaFrame where K: usize {
     state: u32,
     byte: u8,
@@ -72,22 +63,26 @@ struct PikeFrame where N: usize, K: usize {
     next_start: Array<Array<usize, K>, N>,
     next_end: Array<Array<usize, K>, N>,
     next_set: Array<Array<bool, K>, N>,
+
     -- Fixed DFS stack for iterative leftmost-first epsilon closure.
     eps_pc: Array<usize, N>,
     eps_start: Array<Array<usize, K>, N>,
     eps_end: Array<Array<usize, K>, N>,
     eps_set: Array<Array<bool, K>, N>,
     eps_top: usize,
+
     -- Scratch thread registers for active epsilon / byte step.
     work_pc: usize,
     work_start: Array<usize, K>,
     work_end: Array<usize, K>,
     work_set: Array<bool, K>,
+
     -- Best leftmost-first accepting match captures.
     matched: bool,
     best_start: Array<usize, K>,
     best_end: Array<usize, K>,
     best_set: Array<bool, K>,
+
     -- Current byte and input boundary flags.
     byte: u8,
     position: usize,
@@ -233,11 +228,7 @@ impl PikeFrame<N, K> where N: usize, K: usize {
 }
 
 -- ── Shared Comptime Code-Tree Helpers ────────────────────────────────────────
-
-comptime fn compose_tdfa_actions(actions: List<CtCapAction>, tail: Any) -> Any
-where
-    K: usize,
-{
+comptime fn compose_tdfa_actions(actions: List<CtCapAction>, tail: Any) -> Any where K: usize {
     if actions.len() == 0 {
         return tail;
     }
@@ -247,25 +238,26 @@ where
         let act = actions[ai];
         let g = act.group;
         let step_act: < frame: *TdfaFrame<K> |- void > = if act.is_end {
-            '(do {
-                frame.cap_end[g].* = frame.position.*;
-                frame.cap_set[g].* = true;
-            })
+            '(
+                do {
+                    frame.cap_end[g].* = frame.position.*;
+                    frame.cap_set[g].* = true;
+                }
+            )
         } else {
-            '(do {
-                frame.cap_start[g].* = frame.position.*;
-            })
-        };
-        acts = if ai == 0 { step_act } else { compose_seq(acts, step_act) };
+            '(
+                do {
+                    frame.cap_start[g].* = frame.position.*;
+                }
+            )
+        }
+        acts = if ai == 0 { step_act } else { compose_seq(acts, step_act) }
         ai += 1;
     }
     compose_seq(acts, tail)
 }
 
-comptime fn byte_range_cond_tdfa(lo: u8, hi: u8) -> < frame: *TdfaFrame<K> |- bool >
-where
-    K: usize,
-{
+comptime fn byte_range_cond_tdfa(lo: u8, hi: u8) -> < frame: *TdfaFrame<K> |- bool > where K: usize {
     if lo == 0x00u8 and hi == 0xFFu8 {
         '(true)
     } else if lo == hi {
@@ -285,11 +277,7 @@ comptime fn byte_range_cond_raw(lo: u8, hi: u8) -> < state: u32, byte: u8 |- boo
     }
 }
 
-comptime fn byte_range_cond_pike(lo: u8, hi: u8) -> < frame: *PikeFrame<N, K> |- bool >
-where
-    N: usize,
-    K: usize,
-{
+comptime fn byte_range_cond_pike(lo: u8, hi: u8) -> < frame: *PikeFrame<N, K> |- bool > where N: usize, K: usize {
     if lo == 0x00u8 and hi == 0xFFu8 {
         '(true)
     } else if lo == hi {
@@ -300,14 +288,7 @@ where
 }
 
 -- Iterative bottom-up balanced O(log M) binary dispatch builders.
-comptime fn fold_tdfa_byte_tree(
-    init_codes: List<Any>,
-    init_pivots: List<u8>,
-    fallback: Any,
-) -> Any
-where
-    K: usize,
-{
+comptime fn fold_tdfa_byte_tree(init_codes: List<Any>, init_pivots: List<u8>, fallback: Any) -> Any where K: usize {
     if init_codes.len() == 0 {
         return fallback;
     }
@@ -335,14 +316,7 @@ where
     codes[0]
 }
 
-comptime fn fold_tdfa_state_tree(
-    init_codes: List<Any>,
-    init_pivots: List<u32>,
-    fallback: Any,
-) -> Any
-where
-    K: usize,
-{
+comptime fn fold_tdfa_state_tree(init_codes: List<Any>, init_pivots: List<u32>, fallback: Any) -> Any where K: usize {
     if init_codes.len() == 0 {
         return fallback;
     }
@@ -370,11 +344,7 @@ where
     codes[0]
 }
 
-comptime fn fold_raw_byte_tree(
-    init_codes: List<Any>,
-    init_pivots: List<u8>,
-    fallback: Any,
-) -> Any {
+comptime fn fold_raw_byte_tree(init_codes: List<Any>, init_pivots: List<u8>, fallback: Any) -> Any {
     if init_codes.len() == 0 {
         return fallback;
     }
@@ -402,11 +372,7 @@ comptime fn fold_raw_byte_tree(
     codes[0]
 }
 
-comptime fn fold_raw_state_tree(
-    init_codes: List<Any>,
-    init_pivots: List<u32>,
-    fallback: Any,
-) -> Any {
+comptime fn fold_raw_state_tree(init_codes: List<Any>, init_pivots: List<u32>, fallback: Any) -> Any {
     if init_codes.len() == 0 {
         return fallback;
     }
@@ -434,15 +400,7 @@ comptime fn fold_raw_state_tree(
     codes[0]
 }
 
-comptime fn fold_pike_byte_tree(
-    init_codes: List<Any>,
-    init_pivots: List<u8>,
-    fallback: Any,
-) -> Any
-where
-    N: usize,
-    K: usize,
-{
+comptime fn fold_pike_byte_tree(init_codes: List<Any>, init_pivots: List<u8>, fallback: Any) -> Any where N: usize, K: usize {
     if init_codes.len() == 0 {
         return fallback;
     }
@@ -470,15 +428,7 @@ where
     codes[0]
 }
 
-comptime fn fold_pike_pc_tree(
-    init_codes: List<Any>,
-    init_pivots: List<usize>,
-    fallback: Any,
-) -> Any
-where
-    N: usize,
-    K: usize,
-{
+comptime fn fold_pike_pc_tree(init_codes: List<Any>, init_pivots: List<usize>, fallback: Any) -> Any where N: usize, K: usize {
     if init_codes.len() == 0 {
         return fallback;
     }
@@ -507,11 +457,7 @@ where
 }
 
 -- ── Tier 1 TDFA CMTT Code Generation (Iterative O(log S) × O(log E) Trees) ──
-
-comptime fn compile_tdfa_step(pattern: str) -> < frame: *TdfaFrame<K> |- ?u32 >
-where
-    K: usize,
-{
+comptime fn compile_tdfa_step(pattern: str) -> < frame: *TdfaFrame<K> |- ?u32 > where K: usize {
     let plan = ct_compile_plan(pattern, .track_captures = true);
     if not plan.ok {
         compilation.err(plan.err_msg);
@@ -533,10 +479,13 @@ where
             if e.source == s {
                 let cond = byte_range_cond_tdfa<K>(e.lower, e.upper);
                 let tgt = e.target;
-                let ret_tgt: < frame: *TdfaFrame<K> |- ?u32 > = '(do {
-                    let next_s: ?u32 = tgt;
-                    next_s
-                });
+                let ret_tgt: < frame: *TdfaFrame<K> |- ?u32 > =
+                    '(
+                        do {
+                            let next_s: ?u32 = tgt;
+                            next_s
+                        }
+                    );
                 let then_code = compose_tdfa_actions<K>(e.actions, ret_tgt);
                 edge_codes.append(compose_branch(cond, then_code, none_u32));
                 edge_pivots.append(e.lower);
@@ -550,10 +499,7 @@ where
     fold_tdfa_state_tree<K>(state_codes, state_pivots, none_u32)
 }
 
-comptime fn compile_tdfa_finish(pattern: str) -> < frame: *TdfaFrame<K> |- bool >
-where
-    K: usize,
-{
+comptime fn compile_tdfa_finish(pattern: str) -> < frame: *TdfaFrame<K> |- bool > where K: usize {
     let plan = ct_compile_plan(pattern, .track_captures = true);
     if not plan.ok {
         compilation.err(plan.err_msg);
@@ -578,7 +524,6 @@ where
 }
 
 -- ── Pure Recognition DFA CMTT Code Generation (Zero Capture Overhead) ────────
-
 comptime fn compile_recog_step(pattern: str) -> < state: u32, byte: u8 |- ?u32 > {
     let plan = ct_compile_plan(pattern, .track_captures = false);
     if not plan.ok {
@@ -640,12 +585,7 @@ pure comptime fn ct_recog_uses_dfa(pattern: str) -> bool {
 }
 
 -- ── Tier 2 Monomorphized Linear-Time Pike-NFA CMTT Code Generation ───────────
-
-comptime fn compile_pike_eps_step(pattern: str) -> < frame: *PikeFrame<N, K> |- PikeStepKind >
-where
-    N: usize,
-    K: usize,
-{
+comptime fn compile_pike_eps_step(pattern: str) -> < frame: *PikeFrame<N, K> |- PikeStepKind > where N: usize, K: usize {
     let plan = ct_compile_plan(pattern, .track_captures = true);
     if not plan.ok {
         compilation.err(plan.err_msg);
@@ -664,40 +604,73 @@ where
             .byte_range(_, _, _) => '(PikeStepKind.consume),
             .class_ref(_, _) => '(PikeStepKind.consume),
             .matched => '(PikeStepKind.matched),
-            .jump(next) => '(do {
-                frame.push_eps(next);
-                PikeStepKind.advanced
-            }),
-            .split(first, second) => '(do {
-                -- Push `second` first, then `first` on top so LIFO pops `first` first (leftmost-first!).
-                frame.push_eps(second);
-                frame.push_eps(first);
-                PikeStepKind.advanced
-            }),
-            .save_start(g, next) => '(do {
-                frame.work_start[g].* = frame.position.*;
-                frame.push_eps(next);
-                PikeStepKind.advanced
-            }),
-            .save_end(g, next) => '(do {
-                frame.work_end[g].* = frame.position.*;
-                frame.work_set[g].* = true;
-                frame.push_eps(next);
-                PikeStepKind.advanced
-            }),
-            .assert_start(next) => '(if frame.at_start.* {
-                frame.push_eps(next);
-                PikeStepKind.advanced
-            } else {
-                PikeStepKind.dead
-            }),
-            .assert_end(next) => '(if frame.at_end.* {
-                frame.push_eps(next);
-                PikeStepKind.advanced
-            } else {
-                PikeStepKind.dead
-            }),
-        };
+            .jump(
+                next,
+            ) =>
+                '(
+                    do {
+                        frame.push_eps(next);
+                        PikeStepKind.advanced
+                    }
+                ),
+            .split(
+                first,
+                second,
+            ) =>
+                '(
+                    do {
+                        -- Push `second` first, then `first` on top so LIFO pops `first` first (leftmost-first!).
+                        frame.push_eps(second);
+                        frame.push_eps(first);
+                        PikeStepKind.advanced
+                    }
+                ),
+            .save_start(
+                g,
+                next,
+            ) =>
+                '(
+                    do {
+                        frame.work_start[g].* = frame.position.*;
+                        frame.push_eps(next);
+                        PikeStepKind.advanced
+                    }
+                ),
+            .save_end(
+                g,
+                next,
+            ) =>
+                '(
+                    do {
+                        frame.work_end[g].* = frame.position.*;
+                        frame.work_set[g].* = true;
+                        frame.push_eps(next);
+                        PikeStepKind.advanced
+                    }
+                ),
+            .assert_start(
+                next,
+            ) =>
+                '(
+                    if frame.at_start.* {
+                        frame.push_eps(next);
+                        PikeStepKind.advanced
+                    } else {
+                        PikeStepKind.dead
+                    }
+                ),
+            .assert_end(
+                next,
+            ) =>
+                '(
+                    if frame.at_end.* {
+                        frame.push_eps(next);
+                        PikeStepKind.advanced
+                    } else {
+                        PikeStepKind.dead
+                    }
+                ),
+        }
         pc_codes.append(body);
         pc_pivots.append(pc_val);
         idx += 1;
@@ -705,11 +678,7 @@ where
     fold_pike_pc_tree<N, K>(pc_codes, pc_pivots, '(PikeStepKind.dead))
 }
 
-comptime fn compile_pike_byte_step(pattern: str) -> < frame: *PikeFrame<N, K> |- ?usize >
-where
-    N: usize,
-    K: usize,
-{
+comptime fn compile_pike_byte_step(pattern: str) -> < frame: *PikeFrame<N, K> |- ?usize > where N: usize, K: usize {
     let plan = ct_compile_plan(pattern, .track_captures = true);
     if not plan.ok {
         compilation.err(plan.err_msg);

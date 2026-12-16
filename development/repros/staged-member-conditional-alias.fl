@@ -13,11 +13,7 @@ comptime fn Make() -> .Type'builtin {
 
 fn configured(comptime flag: bool) -> bool {
     const Container = Make();
-    const Selected = if flag {
-        Container.Inner<bool>
-    } else {
-        Container.Other<bool>
-    }
+    const Selected = if flag { Container.Inner<bool> } else { Container.Other<bool> }
     let value: Selected.Payload = flag;
     value
 }

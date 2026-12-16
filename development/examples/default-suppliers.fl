@@ -13,11 +13,7 @@ fn opposite(value: bool) -> bool {
     not value
 }
 
-fn choose(
-    first: bool,
-    .second: bool = opposite(first),
-    .third: bool = opposite(second),
-) -> Tuple<bool, bool> {
+fn choose(first: bool, .second: bool = opposite(first), .third: bool = opposite(second)) -> Tuple<bool, bool> {
     (second, third)
 }
 

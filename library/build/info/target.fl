@@ -1,6 +1,6 @@
 use bindings.Object;
 use builtin.{Integer, Symbol, bool, str}
-use meta.{ComptimeEq, List, str_concat, symbol_to_str};
+use meta.{ComptimeEq, List, str_concat, symbol_to_str}
 
 {- Byte order reported for a compilation target. -}
 pub enum Endianness {
@@ -70,12 +70,7 @@ impl Target {
     }
 
     pub pure comptime fn is_unix(self) -> bool {
-        self.os == .linux
-            or self.os == .macos
-            or self.os == .freebsd
-            or self.os == .openbsd
-            or self.os == .netbsd
-            or self.os == .unix
+        self.os == .linux or self.os == .macos or self.os == .freebsd or self.os == .openbsd or self.os == .netbsd or self.os == .unix
     }
 
     pub pure comptime fn has_feature(self, name: Symbol) -> bool {
@@ -90,14 +85,15 @@ impl Target {
         if self.features.is_enabled(.little_endian) {
             return Endianness.little_endian;
         }
-        if self.arch == .mips
-            or self.arch == .mips64
-            or self.arch == .powerpc
-            or self.arch == .powerpc64
-            or self.arch == .s390x
-            or self.arch == .sparc
-            or self.arch == .sparc64
-            or self.arch == .m68k
+        if
+            self.arch == .mips
+                or self.arch == .mips64
+                or self.arch == .powerpc
+                or self.arch == .powerpc64
+                or self.arch == .s390x
+                or self.arch == .sparc
+                or self.arch == .sparc64
+                or self.arch == .m68k
         {
             Endianness.big_endian
         } else {
@@ -150,19 +146,10 @@ impl Target {
 
     {- Format the normalized `<arch>-<vendor>-<os>(-<abi>)` target triple. -}
     pub pure comptime fn triple(self) -> str {
-        let base = str_concat(
-            str_concat(symbol_to_str(self.arch), "-"),
-            str_concat(
-                str_concat(symbol_to_str(self.vendor()), "-"),
-                symbol_to_str(self.os),
-            ),
-        );
+        let base =
+            str_concat(str_concat(symbol_to_str(self.arch), "-"), str_concat(str_concat(symbol_to_str(self.vendor()), "-"), symbol_to_str(self.os)));
         let env = self.abi();
-        if env == .none or env == .darwin or env == .wasi {
-            base
-        } else {
-            str_concat(str_concat(base, "-"), symbol_to_str(env))
-        }
+        if env == .none or env == .darwin or env == .wasi { base } else { str_concat(str_concat(base, "-"), symbol_to_str(env)) }
     }
 }
 

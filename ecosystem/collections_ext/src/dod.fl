@@ -19,10 +19,7 @@ pub struct GenerationKey {
 
 impl GenerationKey {
     pub pure fn from_parts(index: u32, generation: u32) -> GenerationKey {
-        GenerationKey {
-            index: index,
-            generation: generation,
-        }
+        GenerationKey { index: index, generation: generation }
     }
 
     pub pure fn index(self) -> u32 {

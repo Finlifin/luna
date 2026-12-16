@@ -6,9 +6,17 @@ use mem.allocator.AllocErr;
 
 pub const OS_PAGE_SIZE: usize = 4096;
 
-pub fn stdin_handle() -> i64 { -1 }
-pub fn stdout_handle() -> i64 { -1 }
-pub fn stderr_handle() -> i64 { -1 }
+pub fn stdin_handle() -> i64 {
+    -1
+}
+
+pub fn stdout_handle() -> i64 {
+    -1
+}
+
+pub fn stderr_handle() -> i64 {
+    -1
+}
 
 pub unsafe fn write_raw(_handle: i64, _addr: usize, _count: usize) -> !IoErr usize {
     error IoErr.Os(38)
@@ -18,14 +26,7 @@ pub unsafe fn read_raw(_handle: i64, _addr: usize, _count: usize) -> !IoErr usiz
     error IoErr.Os(38)
 }
 
-pub fn open_file(
-    _path: str,
-    _read: bool,
-    _write: bool,
-    _create: bool,
-    _truncate: bool,
-    _append: bool,
-) -> !IoErr i64 {
+pub fn open_file(_path: str, _read: bool, _write: bool, _create: bool, _truncate: bool, _append: bool) -> !IoErr i64 {
     error IoErr.Os(38)
 }
 
@@ -73,7 +74,9 @@ pub unsafe fn heap_alloc(_size: usize, _align: usize) -> usize {
 
 pub unsafe fn heap_dealloc(_addr: usize, _size: usize, _align: usize) {}
 
-pub fn pid() -> u32 { 0u32 }
+pub fn pid() -> u32 {
+    0u32
+}
 
 pub fn exit(_code: i32) -> NoReturn {
     builtin.control.runtime_abort()
@@ -83,9 +86,13 @@ pub fn yield_now() {}
 
 pub fn sleep_ns(_secs: u64, _nanos: u32) {}
 
-pub fn monotonic_now() -> Tuple<u64, u32> { (0u64, 0u32) }
+pub fn monotonic_now() -> Tuple<u64, u32> {
+    (0u64, 0u32)
+}
 
-pub fn realtime_now() -> Tuple<u64, u32> { (0u64, 0u32) }
+pub fn realtime_now() -> Tuple<u64, u32> {
+    (0u64, 0u32)
+}
 
 pub unsafe fn getcwd(_buf_addr: usize, _cap: usize) -> !IoErr usize {
     error IoErr.Os(38)

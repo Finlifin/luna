@@ -1,5 +1,5 @@
 use primitives.Type;
-use protocols.resources.{Clone, Copy};
+use protocols.resources.{Clone, Copy}
 
 ^attrs.derivation.default
 pub derive fn by_fields for Copy

@@ -1,9 +1,9 @@
-use bindings.{Object, str};
+use bindings.{Object, str}
 
 {-
     Marks an API or protocol surface as experimental.
 -}
-pub const experimental: Object = { __flurry_experimental: true };
+pub const experimental: Object = { __flurry_experimental: true }
 
 {-
     Marks an API or declaration as stable, optionally pinning a canonical
@@ -27,9 +27,5 @@ pub pure comptime fn stable_since(version: str) -> Object {
     Marks an API or declaration as deprecated, with optional `reason` and `since` version.
 -}
 pub pure comptime fn deprecated(.reason: ?str = null, .since: ?str = null) -> Object {
-    {
-        __flurry_deprecated: true,
-        __flurry_deprecated_reason: reason,
-        __flurry_deprecated_since: since,
-    }
+    { __flurry_deprecated: true, __flurry_deprecated_reason: reason, __flurry_deprecated_since: since }
 }

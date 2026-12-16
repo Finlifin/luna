@@ -89,10 +89,11 @@ test fixed_buffer_exhaustion {
     var memory = Array<u64, 24usize>.from_repeat(0u64);
 
     -- This aligned stack array outlives the allocator and all of its objects.
-    var fba = (unsafe {
-        let block = RawBlock.from_raw_parts(memory.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fba =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(memory.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         var arena = TypedArena<u64, .A = FixedBufferAllocator, .allocator = fba.ref>.new(.chunk_len = 2usize);
         let k = arena.insert(17u64).unwrap();
@@ -151,10 +152,11 @@ test failed_chunk_publication_drops_input {
     let layout = Layout.new(24u64, 8u64).unwrap();
 
     -- A single entry fits in the block, leaving no room for its directory.
-    var fixed = (unsafe {
-        let block = RawBlock.from_raw_parts(memory.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fixed =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(memory.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     var arena = TypedArena<Record, .A = FixedBufferAllocator, .allocator = fixed.ref>.new(.chunk_len = 1usize);
     let before = arena.checkpoint();
     let failed = arena.insert(Record { id: 7usize, trace: trace.ref });
@@ -170,10 +172,11 @@ test failed_string_publication_restores_prefix {
     let layout = Layout.new(512u64, 8u64).unwrap();
 
     -- The arena and its backing allocator are confined to this stack frame.
-    var fixed = (unsafe {
-        let block = RawBlock.from_raw_parts(memory.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fixed =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(memory.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         var pool = StringArena<.A = FixedBufferAllocator, .allocator = fixed.ref>.new(.slab_bytes = 128usize, .chunk_len = 1usize);
         let first = pool.insert("first").unwrap();

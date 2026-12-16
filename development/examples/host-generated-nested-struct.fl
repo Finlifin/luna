@@ -29,8 +29,5 @@ impl Generated {
 }
 
 fn run() -> bool {
-    Generated {
-        payload: Payload { enabled: true },
-    }
-        .enabled()
+    Generated { payload: Payload { enabled: true } }.enabled()
 }

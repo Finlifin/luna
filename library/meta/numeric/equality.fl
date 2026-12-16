@@ -36,10 +36,7 @@ use numeric.ordering.ComptimeTotalOrd;
     prefers this interface in comptime contexts; cache consumers bind it
     explicitly and still validate equality after hash collisions.
 -}
-pub pure comptime trait ComptimeEq
-where
-    .Rhs: Type = Self,
-{
+pub pure comptime trait ComptimeEq where .Rhs: Type = Self {
     comptime fn eq(self, other: Rhs) -> bool;
     comptime fn ne(self, other: Rhs) -> bool = not self.as(ComptimeEq<.Rhs = Rhs>).eq(other);
 }
@@ -160,12 +157,16 @@ where
 comptime impl ComptimeEq for Bound<T> where T :- ComptimeEq {
     comptime fn eq(self, other: Self) -> bool {
         self match {
-            .included(a) =>
+            .included(
+                a,
+            ) =>
                 other match {
                     .included(b) => a.as(ComptimeEq).eq(b),
                     _ => false,
                 },
-            .excluded(a) =>
+            .excluded(
+                a,
+            ) =>
                 other match {
                     .excluded(b) => a.as(ComptimeEq).eq(b),
                     _ => false,

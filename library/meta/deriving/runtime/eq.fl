@@ -1,6 +1,6 @@
-use builtin.{Eq, Symbol, Type, bool, usize};
+use builtin.{Eq, Symbol, Type, bool, usize}
 use enums as enums;
-use reflection.structure.{enum_variant_field_types, struct_field_names};
+use reflection.structure.{enum_variant_field_types, struct_field_names}
 use structs as structs;
 
 ^attrs.derivation.default
@@ -45,7 +45,7 @@ where
                                         null => false,
                                     },
                                 null => false,
-                            };
+                            }
                             if not eq_ok {
                                 return false;
                             }

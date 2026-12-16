@@ -97,13 +97,18 @@ test edit_oom {
     let layout? = Layout.new(128u64, 8u64) else { std.process.abort() }
 
     -- Aligned backing storage stays live and is used exclusively by this allocator.
-    var fba = (unsafe {
-        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fba =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
-        std.panic.assert(
-            Snapshot<.A = FixedBufferAllocator, .allocator = fba.ref>.compare("a\nb\nc\nd\n", "one\ntwo\nthree\n") matches error AllocErr.OutOfMemory);
+        std
+            .panic
+            .assert(
+                Snapshot<.A = FixedBufferAllocator, .allocator = fba.ref>.compare("a\nb\nc\nd\n", "one\ntwo\nthree\n")
+                    matches error AllocErr.OutOfMemory,
+            );
     }
     std.panic.assert(fba.live_allocations() == 0usize);
 }

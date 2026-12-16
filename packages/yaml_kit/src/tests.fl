@@ -451,10 +451,11 @@ test yaml_allocator_arena_zero_copy_and_fixed_buffer_oom {
     let layout? = Layout.new(48u64, 8u64) else { fail() }
 
     -- SAFETY: `backing_buf` is a live 48-byte, 8-byte-aligned stack array outliving `fba`.
-    var fba = (unsafe {
-        let block = std.mem.RawBlock.from_raw_parts(backing_buf.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fba =
+        (unsafe {
+            let block = std.mem.RawBlock.from_raw_parts(backing_buf.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         let big_src = "a: 1\nb: 2\nc: 3\nd: 4\ne: 5\nf: 6\ng: 7\nh: 8\ni: 9\nj: 10\n";
         let recovered = parse_node_count_fba(big_src, fba.ref).use(alloc_to_oom_handler).use(yaml_to_oom);

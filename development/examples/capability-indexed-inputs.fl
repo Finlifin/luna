@@ -26,11 +26,7 @@ trait Allowed where T {}
 
 impl Allowed<Tagged<Type, bool>> for bool {}
 
-fn accept(
-    comptime A: Type,
-    comptime value: A.as(Source).Item,
-    comptime .copy: A.as(Source).Item = value,
-) -> bool
+fn accept(comptime A: Type, comptime value: A.as(Source).Item, comptime .copy: A.as(Source).Item = value) -> bool
 where
     requires A :- Source,
     requires bool :- Allowed<Tagged<A.as(Source).Item, copy>>,
@@ -56,9 +52,5 @@ where
 }
 
 fn run() -> Tuple<bool, bool, bool> {
-    (
-        accept(bool, bool),
-        forward(bool, bool),
-        generic(bool, true),
-    )
+    (accept(bool, bool), forward(bool, bool), generic(bool, true))
 }

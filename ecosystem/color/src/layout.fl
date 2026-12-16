@@ -143,10 +143,7 @@ impl WhitePoint {
     pub const D65: WhitePoint = WhitePoint { x: 0.3127f32, y: 0.3290f32 }
     pub const D50: WhitePoint = WhitePoint { x: 0.34567f32, y: 0.35850f32 }
     pub const DCI_P3: WhitePoint = WhitePoint { x: 0.314f32, y: 0.351f32 }
-    pub const E: WhitePoint = WhitePoint {
-        x: 0.33333334f32,
-        y: 0.33333334f32,
-    }
+    pub const E: WhitePoint = WhitePoint { x: 0.33333334f32, y: 0.33333334f32 }
 }
 
 derive Clone, Copy for WhitePoint;
@@ -211,11 +208,7 @@ impl LinearXyz {
     }
 
     pub fn from_array(v: Array<f32, 3usize>) -> LinearXyz {
-        LinearXyz {
-            x: v.ref[0usize].*,
-            y: v.ref[1usize].*,
-            z: v.ref[2usize].*,
-        }
+        LinearXyz { x: v.ref[0usize].*, y: v.ref[1usize].*, z: v.ref[2usize].* }
     }
 }
 
@@ -237,18 +230,8 @@ pub struct Rgba8 {
 }
 
 impl Rgba8 {
-    pub const OPAQUE_BLACK: Rgba8 = Rgba8 {
-        r: 0u8,
-        g: 0u8,
-        b: 0u8,
-        a: 255u8,
-    }
-    pub const OPAQUE_WHITE: Rgba8 = Rgba8 {
-        r: 255u8,
-        g: 255u8,
-        b: 255u8,
-        a: 255u8,
-    }
+    pub const OPAQUE_BLACK: Rgba8 = Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+    pub const OPAQUE_WHITE: Rgba8 = Rgba8 { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
     pub const TRANSPARENT: Rgba8 = Rgba8 { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
 
     pub pure fn new(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
@@ -260,12 +243,7 @@ impl Rgba8 {
     }
 
     pub fn from_array(v: Array<u8, 4usize>) -> Rgba8 {
-        Rgba8 {
-            r: v.ref[0usize].*,
-            g: v.ref[1usize].*,
-            b: v.ref[2usize].*,
-            a: v.ref[3usize].*,
-        }
+        Rgba8 { r: v.ref[0usize].*, g: v.ref[1usize].*, b: v.ref[2usize].*, a: v.ref[3usize].* }
     }
 }
 

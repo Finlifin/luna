@@ -187,7 +187,16 @@ impl CompiledMessage {
 
     pub fn format_into(*self, locale: *LocaleTag, args: Slice<FormatArg>, out: *String) -> !I18nErr void
     where
-        outcomes modify(out) and modify(self) and modify(locale) and read(args'cell) and read(.external) and write(.external) and kill(out.buffer()) and kill(.external) and system(),
+        outcomes
+            modify(out)
+                and modify(self)
+                and modify(locale)
+                and read(args'cell)
+                and read(.external)
+                and write(.external)
+                and kill(out.buffer())
+                and kill(.external)
+                and system(),
     {
         let count = self.parts.len();
         for i in 0usize..count {

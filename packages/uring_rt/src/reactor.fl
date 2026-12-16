@@ -16,8 +16,8 @@ use builtin.mem.{ptr_addr, raw_ptr, size_of}
 use std.collections.Vec;
 use std.os.linux;
 use std.prelude.*;
-use std.sync.{Send, Sync}
 use std.sync.atomics.{AtomicOrdering, AtomicU16, AtomicU32}
+use std.sync.{Send, Sync}
 use sys.{
     IoSqeFlags,
     IoUringBuf,
@@ -467,17 +467,7 @@ impl IoUringEngine {
         let to_submit = self.flush_sq_tail();
         if min_complete == 0u32 {
             if to_submit > 0u32 {
-                let _ = unsafe {
-                    linux
-                        .io_uring_enter(
-                            self.ring_fd.*.as(u32),
-                            to_submit,
-                            0u32,
-                            IoUringEnterFlags.GETEVENTS.raw_bits(),
-                            0,
-                            0,
-                        )
-                }
+                let _ = unsafe { linux.io_uring_enter(self.ring_fd.*.as(u32), to_submit, 0u32, IoUringEnterFlags.GETEVENTS.raw_bits(), 0, 0) }
             }
             return;
         }
@@ -974,7 +964,8 @@ impl IoReactor {
     -}
     pub fn cancel_op(*self, node: *IoWaitNode)
     where
-        outcomes modify(self) and modify(node) and read(.heap) and write(.heap) and kill(self.epoll.fd_interests.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self) and modify(node) and read(.heap) and write(.heap) and kill(self.epoll.fd_interests.buffer()) and kill(.heap) and system(),
     {
         let token = node.token.*;
         return while token == 0u64 or node.completed.*;
@@ -986,6 +977,7 @@ impl IoReactor {
                 csqe.set_opcode(IoUringOp.async_cancel);
                 csqe.set_addr(token);
                 csqe.set_user_data(CANCEL_OP_USER_DATA);
+
                 -- A cancellation completion only acknowledges the request.
                 -- The original completion releases the kernel's access to the
                 -- stack buffer. Keep this waiter registered until then.
@@ -1207,6 +1199,7 @@ pub struct CoreWakeHandle {
 derive Clone, Copy, Eq, Debug for CoreWakeHandle;
 
 impl Send for CoreWakeHandle {}
+
 impl Sync for CoreWakeHandle {}
 
 impl CoreWakeHandle {

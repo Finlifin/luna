@@ -35,20 +35,11 @@ fn local_constant(
     next
 }
 
-fn chain(
-    comptime mode: bool,
-    value: bool,
-    .next: bool = invert(mode, value),
-    .last: bool = invert(mode, next),
-) -> bool {
+fn chain(comptime mode: bool, value: bool, .next: bool = invert(mode, value), .last: bool = invert(mode, next)) -> bool {
     last
 }
 
-fn direct(
-    comptime .mode: bool = true,
-    value: bool,
-    .next: bool = inline if mode { not value } else { value },
-) -> bool {
+fn direct(comptime .mode: bool = true, value: bool, .next: bool = inline if mode { not value } else { value }) -> bool {
     next
 }
 

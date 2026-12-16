@@ -1,23 +1,4 @@
-use builtin.{
-    Tuple,
-    bf16,
-    bool,
-    f16,
-    f32,
-    f64,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-};
+use builtin.{Tuple, bf16, bool, f16, f32, f64, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize}
 use numeric.scalar_math;
 
 {-
@@ -25,7 +6,6 @@ use numeric.scalar_math;
   signed/unsigned overflow and saturating wrappers, widening/carrying ops,
   and bit-preserving IEEE float bitcast helpers.
 -}
-
 pub pure comptime fn sincos(value: T) -> Tuple<T, T>
 where
     T,
@@ -293,7 +273,7 @@ where
 {
     let one: T = 1;
     let zero: T = 0;
-    let c: T = if carry { one } else { zero };
+    let c: T = if carry { one } else { zero }
     let ab = scalar_math.wrapping_add(a, b);
     let o1 = scalar_math.add_overflow(a, b);
     let sum = scalar_math.wrapping_add(ab, c);
@@ -308,7 +288,7 @@ where
 {
     let one: T = 1;
     let zero: T = 0;
-    let c: T = if borrow { one } else { zero };
+    let c: T = if borrow { one } else { zero }
     let ab = scalar_math.wrapping_sub(a, b);
     let o1 = scalar_math.sub_overflow(a, b);
     let diff = scalar_math.wrapping_sub(ab, c);

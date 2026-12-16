@@ -176,8 +176,12 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(A.as(Allocator).alloc_state_view(alloc)) and builtin.read(inst_slice'cell, class_slice'cell, prefix_slice'cell, text, .heap)
-        and builtin.write(.heap) and kill(.heap) and system(),
+    outcomes
+        modify(A.as(Allocator).alloc_state_view(alloc))
+            and builtin.read(inst_slice'cell, class_slice'cell, prefix_slice'cell, text, .heap)
+            and builtin.write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let text_len = text.len();
     return null while start_pos > text_len;

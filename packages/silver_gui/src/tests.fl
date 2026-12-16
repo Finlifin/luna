@@ -1,5 +1,4 @@
-use silver_draw.{Motion, Pose, Transition, Ease}
-use app.{SilverApp, GuiErr, color_eq}
+use app.{GuiErr, SilverApp, color_eq}
 use async_rt.{LocalRuntime, sleep_ns, yield_now}
 use control_chain.{
     DebouncedSearchState,
@@ -16,6 +15,7 @@ use control_chain.{
 use dsl.{Component, DirtyMask, State, UiChildren, UiNode, button, card, components, grid, hbox, label, panel, progress, repeat, show_if, spacer, vbox}
 use runtime.{CoroutineStep, DragSummary, StackInstance, WidgetEvent, WidgetFlags, WidgetId, drag_controller, pull_event, widget_wait}
 use silver_draw.{BackendKind, SpringTrack}
+use silver_draw.{Ease, Motion, Pose, Transition}
 use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx, translate_plain}
 use silver_layout.{AlignItems, JustifyContent, Vec2, f32_abs}
 use silver_window.window_config;
@@ -1322,16 +1322,22 @@ test desktop_autonomous_compositor {
     port.enabled.* = true;
     port.gpu.* = true;
     let (w, h) = win.physical_size();
-    app.fit_surface(w, h)! { _ => builtin.control.runtime_abort(), }
+    app.fit_surface(w, h)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let renderer = app.backend.ref;
     let commands = app.stream.ref;
     let atlas = app.atlas.ref;
     let device = gpu.ref;
-    let worker = unsafe { std.thread.spawn_unchecked(|| -> i32 {
-        port.serve(renderer, commands, atlas, -1i32, device)
-    }) }! { _ => builtin.control.runtime_abort(), }
-    let view = moving_button(spring)# { theme_ctx() => theme, }
-    let first = app.render_tree(view, null)! { _ => builtin.control.runtime_abort(), }
+    let worker = unsafe { std.thread.spawn_unchecked(|| -> i32 { port.serve(renderer, commands, atlas, -1i32, device) }) }! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let view = moving_button(spring)# {
+        theme_ctx() => theme,
+    }
+    let first = app.render_tree(view, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let layouts = app.layout_passes();
     std.thread.sleep(std.time.Duration.from_millis(125u64));
     let moving = app.presentation(spring);
@@ -1339,8 +1345,12 @@ test desktop_autonomous_compositor {
     check(moving.offset_x > 0.0f32 and moving.offset_x < 140.0f32);
     check(app.retarget_spring(spring, 24.0f32));
     var motion = TestMotion { y: 0.0f32 }
-    app.queue_animation(motion.ref)! { _ => builtin.control.runtime_abort(), }
-    let second = app.finish_raster()! { _ => builtin.control.runtime_abort(), }
+    app.queue_animation(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let second = app.finish_raster()! {
+        _ => builtin.control.runtime_abort(),
+    }
     let continued = app.presentation(spring);
     check(continued.frame_number >= second.frame_number and continued.offset_x > 0.0f32);
     std.thread.sleep(std.time.Duration.from_millis(1550u64));
@@ -1358,38 +1368,58 @@ test desktop_autonomous_compositor {
     let center = Vec2.new(button_rect.x + 30.0f32, button_rect.y + 22.0f32);
     check(app.hit_test_tag(center).contains(24u32));
     app.set_motion_input(24u32, null);
-    app.queue_animation(motion.ref)! { _ => builtin.control.runtime_abort(), }
-    let _ = app.finish_raster()! { _ => builtin.control.runtime_abort(), }
+    app.queue_animation(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.finish_raster()! {
+        _ => builtin.control.runtime_abort(),
+    }
     std.thread.sleep(std.time.Duration.from_millis(250u64));
     check(not app.hit_test_tag(center).contains(24u32));
     check(app.hit_test_tag(Vec2.new(center.x + 80.0f32, center.y)).contains(24u32));
     app.set_reduced_motion(true);
     app.set_motion_input(24u32, 24u32);
-    app.queue_animation(motion.ref)! { _ => builtin.control.runtime_abort(), }
-    let _ = app.finish_raster()! { _ => builtin.control.runtime_abort(), }
+    app.queue_animation(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.finish_raster()! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(app.hit_test_tag(center).contains(24u32));
     check(not app.hit_test_tag(Vec2.new(center.x + 22.0f32, center.y)).contains(24u32));
-    app.animate_to(24u32, Pose.new(.x = 100.0f32))! { _ => builtin.control.runtime_abort(), }
+    app.animate_to(24u32, Pose.new(.x = 100.0f32))! {
+        _ => builtin.control.runtime_abort(),
+    }
     app.set_motion_input(null, null);
-    app.queue_animation(motion.ref)! { _ => builtin.control.runtime_abort(), }
-    let _ = app.finish_raster()! { _ => builtin.control.runtime_abort(), }
+    app.queue_animation(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.finish_raster()! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(app.hit_test_tag(Vec2.new(center.x + 100.0f32, center.y)).contains(24u32));
     check(app.layout_passes() == layouts);
     port.stop();
     device.interrupt();
-    let status = worker.join()! { _ => builtin.control.runtime_abort(), }
+    let status = worker.join()! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(status == 0i32);
 }
 
 fn moving_button(spring: u32) -> #[theme_ctx] UiNode {
     hbox {
         button { "Move", spring_slot: spring, tag: 23u32, width: 85px, height: 44px }#,
-        button { "Pose", binding: 24u32, tag: 24u32, width: 60px, height: 44px }#.motion(Motion.new(
-            .initial = Pose.new(.opacity = 0.0f32),
-            .hover = Pose.new(.x = 80.0f32),
-            .press = Pose.new(.scale = 0.5f32),
-            .transition = Transition.tween(0.1f32, Ease.ease_out),
-        )),
+        button { "Pose", binding: 24u32, tag: 24u32, width: 60px, height: 44px }#
+            .motion(
+                Motion
+                    .new(
+                        .initial = Pose.new(.opacity = 0.0f32),
+                        .hover = Pose.new(.x = 80.0f32),
+                        .press = Pose.new(.scale = 0.5f32),
+                        .transition = Transition.tween(0.1f32, Ease.ease_out),
+                    ),
+            ),
     }
 }
 
@@ -1457,7 +1487,9 @@ impl desktop.DesktopController for ClockProbe {
     fn input(*self, event: WidgetEvent, win: *silver_window.native.DesktopWindow, pending: *DirtyMask) -> bool {
         not (event matches .close_requested)
     }
+
     fn tick(*self, dt: f32) -> bool = false;
+
     fn apply_dirty(*self, app: *SilverApp, mask: DirtyMask) -> !GuiErr void {}
 }
 
@@ -1475,7 +1507,10 @@ fn clock_widget(model: *ClockProbe, app: *SilverApp) -> #widget_wait CoroutineSt
     while true {
         let ev = pull_event()#;
         ev match {
-            .unmount => { model.ended.* = true; return CoroutineStep.done; },
+            .unmount => {
+                model.ended.* = true;
+                return CoroutineStep.done;
+            },
             _ => {},
         }
     }
@@ -1502,7 +1537,9 @@ test desktop_shared_clock {
         _ => builtin.control.runtime_abort(),
     }
     let cfg = window_config { title: "Silver clock", width: 320u32, height: 100u32 }
-    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! { _ => builtin.control.runtime_abort(), }
+    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! {
+        _ => builtin.control.runtime_abort(),
+    }
     let probe = ClockProbe { frames: 0u32, idles: 0u32, result: 0u64, ended: false }
     var session = desktop.DesktopSession<ClockProbe>.new(win, app, probe);
     session.watch_widget(3u8, clock_widget);
@@ -1530,22 +1567,25 @@ test watch_task_cancellation {
     var rt = LocalRuntime.new_virtual();
     var dropped = false;
     let flag = dropped.ref;
-    rt.block_on<void>(|| {
-        let _ = do {
-            var task = delayed_widget()#;
-            check(driver.bind_task(3u8, task.task_id())#);
-            yield_rounds(3usize)#;
-            driver.retire_watch(3usize)#;
-            check(flag.*);
-            let _ = task.await_checked()#;
-        }# {
-            async delayed_widget() => {
-                let _guard = UnmountProbe { dropped_flag: flag }
-                sleep_ns(5000000000u64)#;
-                builtin.control.runtime_abort();
+    rt
+        .block_on<void>(
+            || {
+                let _ = do {
+                    var task = delayed_widget()#;
+                    check(driver.bind_task(3u8, task.task_id())#);
+                    yield_rounds(3usize)#;
+                    driver.retire_watch(3usize)#;
+                    check(flag.*);
+                    let _ = task.await_checked()#;
+                }# {
+                    async delayed_widget() => {
+                        let _guard = UnmountProbe { dropped_flag: flag }
+                        sleep_ns(5000000000u64)#;
+                        builtin.control.runtime_abort();
+                    },
+                }
             },
-        }
-    });
+        );
     check(rt.active_tasks() == 0usize and rt.snapshot().timers_active() == 0usize);
     queue.unmount(old);
     let log = result.ref;
@@ -1555,14 +1595,20 @@ test watch_task_cancellation {
     check(driver.post_completion(fresh, 2u64));
     queue.import_completions(driver);
     queue.flush_updates();
-    rt.block_on<void>(|| { driver.reap_finished(queue.ref)#; });
+    rt
+        .block_on<void>(
+            || {
+                driver.reap_finished(queue.ref)#;
+            },
+        );
     check(driver.owner(3u8) matches null);
     check(result == 2u64);
 }
 
 fn split_view() -> #[theme_ctx] UiNode {
     hbox {
-        width: 192px, height: 32px,
+        width: 192px,
+        height: 32px,
         label { "4", width: 0px, height: 32px, flex_grow: 1.0f32, tag: 1u32, single_line: true, text_align: 0.5f32 }#,
         hbox { binding: 2u32, width: 0px, height: 32px },
     }
@@ -1571,21 +1617,35 @@ fn split_view() -> #[theme_ctx] UiNode {
 test layout_text_tracks_fractional_width_through_settle {
     let theme = Theme.silver_light();
     let cfg = window_config { title: "Fractional layout", width: 192u32, height: 32u32 }
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
-    app.fit_surface(240u32, 40u32)! { _ => builtin.control.runtime_abort(), }
-    let root = split_view()# { theme_ctx() => theme, }
-    let _ = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    app.fit_surface(240u32, 40u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let root = split_view()# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(root, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var motion = TestMotion { y: 0.0f32 }
     let batch = app.backend.last_sdf_batch();
     let index = batch.instance_count() - 1usize;
     let start = batch.instance_at(index).bounds_x();
     for target in [48.5f32, 0.0f32] {
-        app.transition_width(2u32, target)! { _ => builtin.control.runtime_abort(), }
+        app.transition_width(2u32, target)! {
+            _ => builtin.control.runtime_abort(),
+        }
         var prior = app.backend.last_sdf_batch().instance_at(index).bounds_x();
         var settled = false;
         for _ in 0usize..240usize {
-            let moving = app.step_layout(0.01f32)! { _ => builtin.control.runtime_abort(), }
-            let _ = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+            let moving = app.step_layout(0.01f32)! {
+                _ => builtin.control.runtime_abort(),
+            }
+            let _ = app.animate(motion.ref)! {
+                _ => builtin.control.runtime_abort(),
+            }
             let x = app.backend.last_sdf_batch().instance_at(index).bounds_x();
             let width = app.rect_of_tag(1u32).unwrap().width;
             check_near(x, start - (192.0f32 - width) * 0.625f32, 0.0001f32);
@@ -1596,7 +1656,9 @@ test layout_text_tracks_fractional_width_through_settle {
                 break;
             }
             let distance = f32_abs(width - (192.0f32 - target));
-            if distance < 0.5f32 { check(f32_abs(x - prior) < 0.1f32); }
+            if distance < 0.5f32 {
+                check(f32_abs(x - prior) < 0.1f32);
+            }
             prior = x;
         }
         check(settled);
@@ -1633,10 +1695,14 @@ test virtual_grid_coalesces_edits_and_rebinds_after_scroll {
 
 test interaction_springs_sleep_while_held_and_retarget {
     var springs = motion.InteractionSprings.new(1024usize, .hover_value = 0.4f32);
-    for _ in 0usize..160usize { let _ = springs.advance(0.01f32, 990usize, 990usize); }
+    for _ in 0usize..160usize {
+        let _ = springs.advance(0.01f32, 990usize, 990usize);
+    }
     check(not springs.running() and springs.value(990usize) == 1.0f32);
     check(springs.advance(0.01f32, 990usize, 3usize));
-    for _ in 0usize..160usize { let _ = springs.advance(0.01f32, 990usize, 3usize); }
+    for _ in 0usize..160usize {
+        let _ = springs.advance(0.01f32, 990usize, 3usize);
+    }
     check(springs.value(990usize) == 0.4f32 and springs.value(3usize) == 1.0f32);
     springs.impulse(1usize, SpringState.new(1.0f32, 2.0f32));
     check(not springs.advance(0.01f32, 3usize, null, .reduced = true));
@@ -1651,7 +1717,9 @@ fn counted_label(counts: *Array<u32, 130>, i: usize) -> #[theme_ctx] UiNode {
 test mounted_projection_lifetime_and_coalescing {
     let cfg = window_config { title: "Subscriptions", width: 240u32, height: 240u32 }
     let theme = Theme.silver_light();
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var counts = Array<u32, 130>.from_repeat(0u32);
     var bindings = mounting.BindingSet<Array<u32, 130>, usize, bool>.new();
     var children = UiChildren.new();
@@ -1659,55 +1727,91 @@ test mounted_projection_lifetime_and_coalescing {
     let expected_motion: ?Motion = config;
     for i in 0usize..130usize {
         let item = bindings.bind(i, counted_label, .index = i);
-        if i == 129usize { children.push(item.motion(config)); }
-        else { children.push(item); }
+        if i == 129usize {
+            children.push(item.motion(config));
+        } else {
+            children.push(item);
+        }
     }
     bindings.also(200usize);
-    let root = bindings.mount(counts.ref, vbox { children })# { theme_ctx() => theme, }
-    let _ = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    let root = bindings.mount(counts.ref, vbox { children })# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(root, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let id? = app.bindings.get(bindings.entries[129usize].id.*) else { builtin.control.runtime_abort(); }
     check(app.mounted[id.index()].animation.* == expected_motion);
-    for i in 0usize..130usize { check(counts[i].* == 1u32); }
+    for i in 0usize..130usize {
+        check(counts[i].* == 1u32);
+    }
     bindings.publish(129usize);
     bindings.publish(200usize);
     bindings.publish(129usize);
-    bindings.flush(counts.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
+    bindings.flush(counts.ref, app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(counts[129usize].* == 2u32 and counts[1usize].* == 1u32);
     check(app.mounted[id.index()].animation.* == expected_motion);
-    let _ = app.render_tree(vbox { spacer() }, null)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.render_tree(vbox { spacer() }, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     bindings.publish(129usize);
-    bindings.flush(counts.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
+    bindings.flush(counts.ref, app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(counts[129usize].* == 2u32);
 }
 
 fn keyed_children(first: u64, second: u64) -> #[theme_ctx] UiNode {
     hbox {
-        dsl.each(2usize, |i| if i == 0usize { first } else { second }, |i| {
-            let id = if i == 0usize { first.as(u32) } else { second.as(u32) }
-            button { "item", tag: id, binding: id, width: 60px, height: 28px }#
-        })#,
+        dsl
+            .each(
+                2usize,
+                |i| if i == 0usize { first } else { second },
+                |i| {
+                    let id = if i == 0usize { first.as(u32) } else { second.as(u32) }
+                    button { "item", tag: id, binding: id, width: 60px, height: 28px }#
+                },
+            )#,
     }
 }
 
 test keyed_child_identity_and_duplicate_rollback {
     let cfg = window_config { title: "Keys", width: 160u32, height: 64u32 }
     let theme = Theme.silver_light();
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
-    let initial = keyed_children(1u64, 2u64)# { theme_ctx() => theme, }
-    let _ = app.render_tree(initial, null)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let initial = keyed_children(1u64, 2u64)# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(initial, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let a? = app.bindings.get(1u64) else { builtin.control.runtime_abort(); }
     let b? = app.bindings.get(2u64) else { builtin.control.runtime_abort(); }
     app.focus_tag(1u32);
-    let moved = keyed_children(2u64, 1u64)# { theme_ctx() => theme, }
-    let _ = app.render_tree(moved, null)! { _ => builtin.control.runtime_abort(), }
+    let moved = keyed_children(2u64, 1u64)# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(moved, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(app.bindings.get(1u64).contains(a) and app.bindings.get(2u64).contains(b));
     check(app.hit_test_tag(Vec2.new(20.0f32, 15.0f32)).contains(2u32));
     check(app.focused_tag().contains(1u32));
-    let invalid = keyed_children(3u64, 3u64)# { theme_ctx() => theme, }
+    let invalid = keyed_children(3u64, 3u64)# {
+        theme_ctx() => theme,
+    }
     check(app.render_tree(invalid, null) matches error GuiErr.DuplicateKey(3u64));
     check(app.bindings.get(1u64).contains(a) and app.bindings.get(2u64).contains(b));
-    let replaced = keyed_children(3u64, 2u64)# { theme_ctx() => theme, }
-    let _ = app.render_tree(replaced, null)! { _ => builtin.control.runtime_abort(), }
+    let replaced = keyed_children(3u64, 2u64)# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(replaced, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(app.bindings.get(1u64) matches null);
     check(app.focused_tag() matches null);
     check(app.bindings.get(2u64).contains(b) and app.allocated_slots() == 3usize);
@@ -1715,27 +1819,42 @@ test keyed_child_identity_and_duplicate_rollback {
 
 fn conditional_row(active: bool, calls: *u32) -> #[theme_ctx] UiNode {
     hbox {
-        dsl.branch(active, || {
-            calls.* += 1u32;
-            button { "yes", tag: 1u32, watch: 2u8 }#
-        }, || {
-            calls.* += 10u32;
-            button { "no", tag: 2u32, watch: 2u8 }#
-        })#,
+        dsl
+            .branch(
+                active,
+                || {
+                    calls.* += 1u32;
+                    button { "yes", tag: 1u32, watch: 2u8 }#
+                },
+                || {
+                    calls.* += 10u32;
+                    button { "no", tag: 2u32, watch: 2u8 }#
+                },
+            )#,
     }
 }
 
 test branch_is_lazy_and_retires_previous_scope {
     let cfg = window_config { title: "Branches", width: 160u32, height: 64u32 }
     let theme = Theme.silver_light();
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var calls = 0u32;
-    let initial = conditional_row(true, calls.ref)# { theme_ctx() => theme, }
-    let _ = app.render_tree(initial, null)! { _ => builtin.control.runtime_abort(), }
+    let initial = conditional_row(true, calls.ref)# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(initial, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(calls == 1u32);
     app.focus_tag(1u32);
-    let other = conditional_row(false, calls.ref)# { theme_ctx() => theme, }
-    let _ = app.render_tree(other, null)! { _ => builtin.control.runtime_abort(), }
+    let other = conditional_row(false, calls.ref)# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(other, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(calls == 11u32 and app.focused_tag() matches null);
     check(app.retired_watches.is_dirty(2u8) and app.allocated_slots() == 2usize);
 }
@@ -1747,19 +1866,31 @@ fn projected_title(wide: *bool) -> String {
 test bound_intrinsic_text_remeasures_without_remount {
     let cfg = window_config { title: "Measure", width: 240u32, height: 90u32 }
     let theme = Theme.silver_light();
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var wide = false;
     var scope = mounting.BindingSet<bool, bool, bool>.new();
-    let title = label { "", tag: 1u32 }# { theme_ctx() => theme, }
-    let root = scope.mount(wide.ref, hbox { scope.text(true, title, projected_title) })# { theme_ctx() => theme, }
-    let _ = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    let title = label { "", tag: 1u32 }# {
+        theme_ctx() => theme,
+    }
+    let root = scope.mount(wide.ref, hbox { scope.text(true, title, projected_title) })# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(root, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let before = app.rect_of_tag(1u32).unwrap();
     let passes = app.layout_passes();
     wide = true;
     scope.publish(true);
-    scope.flush(wide.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
+    scope.flush(wide.ref, app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var motion = TestMotion { y: 0.0f32 }
-    let _ = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.animate(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(app.layout_passes() == passes + 1u64 and app.full_rebuilds() == 1u64);
     check(app.rect_of_tag(1u32).unwrap().width > before.width);
 }
@@ -1767,58 +1898,98 @@ test bound_intrinsic_text_remeasures_without_remount {
 test fixed_handle_tuple {
     let cfg = window_config { title: "Fixed", width: 240u32, height: 120u32 }
     let theme = Theme.silver_light();
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var model = 0usize;
     var scope = mounting.BindingSet<usize, usize, bool>.new();
     var slots = (mounting.Handle<.label>.new(), fixed.group_slots((mounting.Handle<.button>.new(), mounting.Handle<.progress>.new())));
-    let title = fixed.label { "test", width: 80px, height: 24px }# { theme_ctx() => theme, }
-    let action = fixed.button { "click", width: 80px, height: 24px }# { theme_ctx() => theme, }
-    let meter = fixed.progress { 0.25f32, width: 80px, height: 24px }# { theme_ctx() => theme, }
-    let _ = scope.present_fixed(model.ref, app.ref, slots.ref, vbox {}, (title, fixed.group(hbox {}, (action, meter))))! { _ => builtin.control.runtime_abort(), }
+    let title = fixed.label { "test", width: 80px, height: 24px }# {
+        theme_ctx() => theme,
+    }
+    let action = fixed.button { "click", width: 80px, height: 24px }# {
+        theme_ctx() => theme,
+    }
+    let meter = fixed.progress { 0.25f32, width: 80px, height: 24px }# {
+        theme_ctx() => theme,
+    }
+    let _ = scope.present_fixed(model.ref, app.ref, slots.ref, vbox {}, (title, fixed.group(hbox {}, (action, meter))))! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(app.mounted_count() == 5usize);
     check(slots.elem_ptr(1usize).parts.elem_ptr(1usize).current(app.ref) matches _?);
-    slots.elem_ptr(0usize).set_text(app.ref, String.from_str("updated"))! { _ => builtin.control.runtime_abort(), }
+    slots.elem_ptr(0usize).set_text(app.ref, String.from_str("updated"))! {
+        _ => builtin.control.runtime_abort(),
+    }
     let id? = slots.elem_ptr(1usize).parts.elem_ptr(0usize).current(app.ref) else { builtin.control.runtime_abort(); }
-    let title2 = fixed.label { "after", width: 80px, height: 24px }# { theme_ctx() => theme, }
-    let action2 = fixed.button { "edit", width: 80px, height: 24px }# { theme_ctx() => theme, }
-    let meter2 = fixed.progress { 0.75f32, width: 80px, height: 24px }# { theme_ctx() => theme, }
+    let title2 = fixed.label { "after", width: 80px, height: 24px }# {
+        theme_ctx() => theme,
+    }
+    let action2 = fixed.button { "edit", width: 80px, height: 24px }# {
+        theme_ctx() => theme,
+    }
+    let meter2 = fixed.progress { 0.75f32, width: 80px, height: 24px }# {
+        theme_ctx() => theme,
+    }
     let next = (title2, fixed.group(hbox {}, (action2, meter2)));
-    let _ = scope.present_fixed(model.ref, app.ref, slots.ref, vbox {}, next)! { _ => builtin.control.runtime_abort(), }
+    let _ = scope.present_fixed(model.ref, app.ref, slots.ref, vbox {}, next)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(slots.elem_ptr(1usize).parts.elem_ptr(0usize).current(app.ref).unwrap() == id);
     check(app.mounted[id.index()].text.equals_str("edit"));
     check(app.full_rebuilds() == 1u64 and app.allocated_slots() == 5usize);
-    let _ = app.render_tree(vbox {}, null)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.render_tree(vbox {}, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(slots.elem_ptr(0usize).current(app.ref) matches null);
 }
 
 test external_surface_invalidates_only_paint {
     let cfg = window_config { title: "Surface", width: 160u32, height: 90u32 }
     let theme = Theme.silver_dark();
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var model = false;
     var scope = mounting.BindingSet<bool, bool, bool>.new();
     let video = scope.surface(true, dsl.framebuffer { width: 160px, height: 90px, tag: 9u32 });
-    let root = scope.mount(model.ref, vbox { video })# { theme_ctx() => theme, }
-    let initial = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    let root = scope.mount(model.ref, vbox { video })# {
+        theme_ctx() => theme,
+    }
+    let initial = app.render_tree(root, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let slots = app.allocated_slots();
     let layouts = app.layout_passes();
     var motion = TestMotion { y: 0.0f32 }
     scope.publish(true);
     scope.publish(true);
-    scope.flush(model.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
-    let frame = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    scope.flush(model.ref, app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let frame = app.animate(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(frame.frame_number == initial.frame_number + 1u64);
     check(app.layout_passes() == layouts and app.allocated_slots() == slots);
-    let idle = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    let idle = app.animate(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(idle.frame_number == frame.frame_number);
     app.feed_dirty = true;
-    let next = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    let next = app.animate(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(next.frame_number == frame.frame_number + 1u64);
     check(app.layout_passes() == layouts and not app.feed_dirty);
-    let replacement = vbox { spacer() };
-    let removed = app.render_tree(replacement, null)! { _ => builtin.control.runtime_abort(), }
+    let replacement = vbox { spacer() }
+    let removed = app.render_tree(replacement, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     app.feed_dirty = true;
-    let stale = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    let stale = app.animate(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(stale.frame_number == removed.frame_number and app.surfaces.len() == 0usize);
 }
 
@@ -1831,18 +2002,30 @@ fn fraction(value: *f32) -> f32 = value.*;
 test retained_slider_capture_keyboard_and_actions {
     let cfg = window_config { title: "Controls", width: 240u32, height: 100u32 }
     let theme = Theme.silver_dark();
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
-    app.fit_surface(500u32, 200u32)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    app.fit_surface(500u32, 200u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var model = 0.25f32;
     var scope = mounting.BindingSet<f32, bool, bool>.new();
-    let slider = dsl.slider { 0.0f32, width: 200px, height: 20px }# { theme_ctx() => theme, }
+    let slider = dsl.slider { 0.0f32, width: 200px, height: 20px }# {
+        theme_ctx() => theme,
+    }
     let tree = vbox {
-        width: 240px, height: 100px, padding: 20.0f32,
+        width: 240px,
+        height: 100px,
+        padding: 20.0f32,
         scope.on(true, scope.value(true, slider, fraction)),
         scope.on(false, scope.bind(false, selected_control)),
     }
-    let root = scope.mount(model.ref, tree)# { theme_ctx() => theme, }
-    let initial = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    let root = scope.mount(model.ref, tree)# {
+        theme_ctx() => theme,
+    }
+    let initial = app.render_tree(root, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let layouts = app.layout_passes();
     let center = Vec2.new(250.0f32, 60.0f32);
     let tag? = app.surface_hit(center) else { builtin.control.runtime_abort(); }
@@ -1859,15 +2042,23 @@ test retained_slider_capture_keyboard_and_actions {
     model = 1.5f32;
     scope.publish(true);
     scope.publish(false);
-    scope.flush(model.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
+    scope.flush(model.ref, app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var motion = TestMotion { y: 0.0f32 }
-    let next = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    let next = app.animate(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(next.frame_number == initial.frame_number + 1u64 and app.layout_passes() == layouts);
     check(app.slider_key(tag, .left).unwrap_or(-1.0f32) == 0.99f32);
     check(app.surface_hit(Vec2.new(130.0f32, 120.0f32)).contains(other));
     scope.publish(true);
-    scope.flush(model.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
-    let same = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    scope.flush(model.ref, app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let same = app.animate(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(same.frame_number == next.frame_number);
     app.set_direction(Direction.rtl);
     check(app.slider_at(tag, Vec2.new(20.0f32, 30.0f32)).unwrap_or(-1.0f32) == 1.0f32);
@@ -1879,13 +2070,21 @@ test retained_slider_capture_keyboard_and_actions {
 test fixed_controls_share_slider_and_button_contracts {
     let cfg = window_config { title: "Fixed controls", width: 200u32, height: 120u32 }
     let theme = Theme.silver_light();
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var model = false;
     var scope = mounting.BindingSet<bool, bool, bool>.new();
     var slots = (mounting.Handle<.slider>.new(), mounting.Handle<.button>.new(), mounting.Handle<.button>.new());
-    let meter = fixed.slider { 0.5f32, width: 180px, tag: 3u32 }# { theme_ctx() => theme, }
-    let selected = fixed.toggle_button { "Repeat", true, width: 100px }# { theme_ctx() => theme, }
-    let other = fixed.secondary_button { "Skip", width: 100px }# { theme_ctx() => theme, }
+    let meter = fixed.slider { 0.5f32, width: 180px, tag: 3u32 }# {
+        theme_ctx() => theme,
+    }
+    let selected = fixed.toggle_button { "Repeat", true, width: 100px }# {
+        theme_ctx() => theme,
+    }
+    let other = fixed.secondary_button { "Skip", width: 100px }# {
+        theme_ctx() => theme,
+    }
     let _ = scope.present_fixed(model.ref, app.ref, slots.ref, vbox {}, (meter, selected, other))! {
         _ => builtin.control.runtime_abort(),
     }
@@ -1900,10 +2099,16 @@ test fixed_controls_share_slider_and_button_contracts {
 test editable_line_scroll_keeps_font_and_blinks_without_layout {
     let theme = Theme.silver_light();
     let cfg = window_config { title: "Editor", width: 96u32, height: 44u32 }
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let text = "abcdefghijklmnopqrstuvwxyz";
-    let label_node = label { text, width: 96px, height: 44px, font_px: 16u16 }# { theme_ctx() => theme, }
-    let _ = app.render_tree(label_node.editable(26usize, 26usize, true), null)! { _ => builtin.control.runtime_abort(), }
+    let label_node = label { text, width: 96px, height: 44px, font_px: 16u16 }# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(label_node.editable(26usize, 26usize, true), null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let id = app.caret_node.unwrap();
     check(app.mounted[id.index()].scroll_x.* > 0.0f32);
     check(app.stream.text_run_at(0usize).bounds().width > 96.0f32);
@@ -1911,10 +2116,16 @@ test editable_line_scroll_keeps_font_and_blinks_without_layout {
     let count = app.stream.command_count();
     app.show_caret(false);
     var motion = TestMotion { y: 0.0f32 }
-    let _ = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.animate(motion.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(app.layout_passes() == passes);
     check(app.stream.command_count() + 1usize == count);
-    let start = label { text, width: 96px, height: 44px, font_px: 16u16 }# { theme_ctx() => theme, }
-    let _ = app.render_tree(start.editable(0usize, 1usize, true), null)! { _ => builtin.control.runtime_abort(), }
+    let start = label { text, width: 96px, height: 44px, font_px: 16u16 }# {
+        theme_ctx() => theme,
+    }
+    let _ = app.render_tree(start.editable(0usize, 1usize, true), null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     check(app.mounted[id.index()].scroll_x.* == 0.0f32);
 }

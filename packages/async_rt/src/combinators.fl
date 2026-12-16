@@ -1,17 +1,9 @@
-use sync.AsyncMutex;
 use builtin.mem.NonNull;
-use builtin.{
-    ASYNC_SELECT_PENDING,
-    AsyncHandle,
-    AsyncRuntimeOps,
-    AsyncSlotHeader,
-    Await,
-    SelectGroup,
-    SelectWaitEntry,
-};
+use builtin.{ASYNC_SELECT_PENDING, AsyncHandle, AsyncRuntimeOps, AsyncSlotHeader, Await, SelectGroup, SelectWaitEntry}
 use std.collections.Vec;
 use std.prelude.*;
 use std.time.Duration;
+use sync.AsyncMutex;
 
 {-
     Cooperatively yield execution of the current task to the back of the
@@ -65,26 +57,17 @@ pub fn cancel_task(task_id: u64) -> #AsyncRuntimeOps void {
     Immediately-ready `Await` value requiring zero heap allocation and zero
     continuation suspension.
 -}
-pub struct Ready
-where
-    T,
-{
+pub struct Ready where T {
     value: T,
 }
 
-impl Ready<T>
-where
-    T,
-{
+impl Ready<T> where T {
     pub fn new(value: T) -> Self {
         Ready<T> { value: value }
     }
 }
 
-impl Await for Ready<T>
-where
-    T,
-{
+impl Await for Ready<T> where T {
     assoc Output: Type = T;
 
     fn await_value(self) -> #AsyncRuntimeOps T {
@@ -92,21 +75,14 @@ where
     }
 }
 
-pub fn ready(value: T) -> Ready<T>
-where
-    T,
-{
+pub fn ready(value: T) -> Ready<T> where T {
     Ready<T>.new(value)
 }
 
 {-
     Await two concurrent `AsyncHandle`s and return both results as a tuple.
 -}
-pub fn join2(a: AsyncHandle<A>, b: AsyncHandle<B>) -> #AsyncRuntimeOps Tuple<A, B>
-where
-    A,
-    B,
-{
+pub fn join2(a: AsyncHandle<A>, b: AsyncHandle<B>) -> #AsyncRuntimeOps Tuple<A, B> where A, B {
     let va = a.await;
     let vb = b.await;
     (va, vb)
@@ -115,16 +91,7 @@ where
 {-
     Await three concurrent `AsyncHandle`s and return all three results.
 -}
-pub fn join3(
-    a: AsyncHandle<A>,
-    b: AsyncHandle<B>,
-    c: AsyncHandle<C>,
-) -> #AsyncRuntimeOps Tuple<A, B, C>
-where
-    A,
-    B,
-    C,
-{
+pub fn join3(a: AsyncHandle<A>, b: AsyncHandle<B>, c: AsyncHandle<C>) -> #AsyncRuntimeOps Tuple<A, B, C> where A, B, C {
     let va = a.await;
     let vb = b.await;
     let vc = c.await;
@@ -134,10 +101,7 @@ where
 {-
     Await every handle in `pending` in order and collect all results.
 -}
-pub fn await_all(pending: Vec<AsyncHandle<T>>) -> #AsyncRuntimeOps Vec<T>
-where
-    T,
-{
+pub fn await_all(pending: Vec<AsyncHandle<T>>) -> #AsyncRuntimeOps Vec<T> where T {
     var list = pending;
     var rev = Vec<T>.new();
     while true {
@@ -152,7 +116,9 @@ where
     var out = Vec<T>.new();
     while true {
         rev.pop() match {
-            v? => { out.push(v); },
+            v? => {
+                out.push(v);
+            },
             null => break,
         }
     }
@@ -162,11 +128,7 @@ where
 {-
     Result of racing two heterogeneous async handles (`await_first` / `race`).
 -}
-pub enum Either
-where
-    A,
-    B,
-{
+pub enum Either where A, B {
     left(A),
     right(B),
 }
@@ -178,11 +140,11 @@ struct SelectEntryCleanupGuard {
 
 impl Drop for SelectEntryCleanupGuard {
     fn drop(*self) {
-        let hdr_nn? = self.slot_hdr.* else { return; };
-        let entry_nn? = self.entry_ptr.* else { return; };
+        let hdr_nn? = self.slot_hdr.* else { return; }
+        let entry_nn? = self.entry_ptr.* else { return; }
         self.slot_hdr.* = null;
         self.entry_ptr.* = null;
-        let hdr = unsafe { hdr_nn.as_ptr() };
+        let hdr = unsafe { hdr_nn.as_ptr() }
         let _ = hdr.unregister_select_entry(entry_nn.addr());
     }
 }
@@ -193,11 +155,7 @@ impl Drop for SelectEntryCleanupGuard {
     loser and waits for the loser's OSDCU `Drop` cleanup to converge before
     returning the winner's result.
 -}
-pub fn await_first(a: AsyncHandle<A>, b: AsyncHandle<B>) -> #AsyncRuntimeOps Either<A, B>
-where
-    A,
-    B,
-{
+pub fn await_first(a: AsyncHandle<A>, b: AsyncHandle<B>) -> #AsyncRuntimeOps Either<A, B> where A, B {
     if a.is_ready() {
         b.cancel()#;
         let _ = b;
@@ -211,25 +169,25 @@ where
 
     var group = SelectGroup.new();
     let grp_ptr = group.ref;
-    let grp_addr = unsafe { grp_ptr.addr() };
+    let grp_addr = unsafe { grp_ptr.addr() }
     var entry_a = SelectWaitEntry.new(grp_addr, 0usize);
     var entry_b = SelectWaitEntry.new(grp_addr, 1usize);
-    let ea_nn = unsafe { NonNull<SelectWaitEntry>.new_unchecked(entry_a.ref) };
-    let eb_nn = unsafe { NonNull<SelectWaitEntry>.new_unchecked(entry_b.ref) };
+    let ea_nn = unsafe { NonNull<SelectWaitEntry>.new_unchecked(entry_a.ref) }
+    let eb_nn = unsafe { NonNull<SelectWaitEntry>.new_unchecked(entry_b.ref) }
 
     let hdr_a_nn = NonNull<AsyncSlotHeader>.from_addr(a.slot_addr()) match {
         p? => p,
         null => builtin.control.runtime_abort(),
-    };
+    }
     let hdr_b_nn = NonNull<AsyncSlotHeader>.from_addr(b.slot_addr()) match {
         p? => p,
         null => builtin.control.runtime_abort(),
-    };
-    let hdr_a = unsafe { hdr_a_nn.as_ptr() };
-    let hdr_b = unsafe { hdr_b_nn.as_ptr() };
+    }
+    let hdr_a = unsafe { hdr_a_nn.as_ptr() }
+    let hdr_b = unsafe { hdr_b_nn.as_ptr() }
 
-    var guard_a = SelectEntryCleanupGuard { slot_hdr: null, entry_ptr: null };
-    var guard_b = SelectEntryCleanupGuard { slot_hdr: null, entry_ptr: null };
+    var guard_a = SelectEntryCleanupGuard { slot_hdr: null, entry_ptr: null }
+    var guard_b = SelectEntryCleanupGuard { slot_hdr: null, entry_ptr: null }
 
     if not hdr_a.register_select_entry(ea_nn.addr()) {
         let _ = SelectGroup.try_complete(grp_addr, 0usize);
@@ -252,12 +210,22 @@ where
     }
 
     -- Unregister entries BEFORE cancelling losers so stack-resident entries never dangle.
-    if guard_a.slot_hdr match { _? => true, null => false } {
+    if
+        guard_a.slot_hdr match {
+            _? => true,
+            null => false,
+        }
+    {
         guard_a.slot_hdr = null;
         guard_a.entry_ptr = null;
         let _ = hdr_a.unregister_select_entry(ea_nn.addr());
     }
-    if guard_b.slot_hdr match { _? => true, null => false } {
+    if
+        guard_b.slot_hdr match {
+            _? => true,
+            null => false,
+        }
+    {
         guard_b.slot_hdr = null;
         guard_b.entry_ptr = null;
         let _ = hdr_b.unregister_select_entry(eb_nn.addr());
@@ -275,11 +243,7 @@ where
     }
 }
 
-pub fn race(a: AsyncHandle<A>, b: AsyncHandle<B>) -> #AsyncRuntimeOps Either<A, B>
-where
-    A,
-    B,
-{
+pub fn race(a: AsyncHandle<A>, b: AsyncHandle<B>) -> #AsyncRuntimeOps Either<A, B> where A, B {
     await_first<A, B>(a, b)#
 }
 
@@ -288,10 +252,7 @@ where
     `N - 1` losers and converges their OSDCU `Drop` cleanups before returning
     `(winner_index, winner_value)`.
 -}
-pub fn await_any(pending: Vec<AsyncHandle<T>>) -> #AsyncRuntimeOps Tuple<usize, T>
-where
-    T,
-{
+pub fn await_any(pending: Vec<AsyncHandle<T>>) -> #AsyncRuntimeOps Tuple<usize, T> where T {
     var list = pending;
     let count = list.len();
     if count == 0usize {
@@ -299,7 +260,7 @@ where
     }
 
     var group = SelectGroup.new();
-    let grp_addr = unsafe { group.ref.addr() };
+    let grp_addr = unsafe { group.ref.addr() }
 
     -- Check for already-ready handle first (zero-allocation fast path).
     var winner: usize = ASYNC_SELECT_PENDING;
@@ -324,9 +285,9 @@ where
             let hdr_nn = NonNull<AsyncSlotHeader>.from_addr(list[registered].slot_addr()) match {
                 p? => p,
                 null => builtin.control.runtime_abort(),
-            };
-            let hdr = unsafe { hdr_nn.as_ptr() };
-            let ea = unsafe { entries[registered].addr() };
+            }
+            let hdr = unsafe { hdr_nn.as_ptr() }
+            let ea = unsafe { entries[registered].addr() }
             if not hdr.register_select_entry(ea) {
                 let _ = SelectGroup.try_complete(grp_addr, registered);
                 break;
@@ -341,9 +302,9 @@ where
             let hdr_nn = NonNull<AsyncSlotHeader>.from_addr(list[u].slot_addr()) match {
                 p? => p,
                 null => builtin.control.runtime_abort(),
-            };
-            let hdr = unsafe { hdr_nn.as_ptr() };
-            let ea = unsafe { entries[u].addr() };
+            }
+            let hdr = unsafe { hdr_nn.as_ptr() }
+            let ea = unsafe { entries[u].addr() }
             let _ = hdr.unregister_select_entry(ea);
             u += 1usize;
         }
@@ -398,10 +359,7 @@ async effect timeout_alarm(nanos: u64);
     - If timeout elapses first: cancels `handle`, converges its OSDCU `Drop`
       cleanup, and returns `error TimeoutErr.Elapsed`.
 -}
-pub fn with_timeout(timeout_ns: u64, handle: AsyncHandle<T>) -> #AsyncRuntimeOps !TimeoutErr T
-where
-    T,
-{
+pub fn with_timeout(timeout_ns: u64, handle: AsyncHandle<T>) -> #AsyncRuntimeOps !TimeoutErr T where T {
     if handle.is_ready() {
         return handle.await;
     }
@@ -412,7 +370,7 @@ where
         async timeout_alarm(ns) => {
             sleep_ns(ns)#;
         },
-    };
+    }
     raced match {
         .left(v) => v,
         .right(_) => error TimeoutErr.Elapsed,
@@ -421,10 +379,7 @@ where
 
 async effect run_index(idx: usize);
 
-fn parallel_for(n: usize, work: %c fn(usize) -> #AsyncRuntimeOps void) -> #AsyncRuntimeOps void
-where
-    c: Type.vars.Closure,
-{
+fn parallel_for(n: usize, work: %c fn(usize) -> #AsyncRuntimeOps void) -> #AsyncRuntimeOps void where c: Type.vars.Closure {
     let callback = work.ref;
     do {
         var pending = Vec<AsyncHandle<void>>.with_capacity(n);
@@ -442,15 +397,7 @@ where
     in `items`, runs `f` concurrently across all items, and collects results in
     input order.
 -}
-pub fn par_map(
-    items: Vec<T>,
-    f: %c fn(T) -> #AsyncRuntimeOps U,
-) -> #AsyncRuntimeOps Vec<U>
-where
-    T,
-    U,
-    c: Type.vars.Closure,
-{
+pub fn par_map(items: Vec<T>, f: %c fn(T) -> #AsyncRuntimeOps U) -> #AsyncRuntimeOps Vec<U> where T, U, c: Type.vars.Closure {
     var src = items;
     let n = src.len();
     var inputs = Vec<AsyncMutex<?T>>.with_capacity(n);
@@ -463,12 +410,15 @@ where
     let src_ptr = inputs.ref;
     let dst_ptr = outputs.ref;
     let callback = f.ref;
-    parallel_for(n, |idx: usize| -> #AsyncRuntimeOps void {
-        let item = take_item<T>(src_ptr[n - 1usize - idx])#;
-        let value = callback.*(item)#;
-        let guard = dst_ptr[idx].lock()#;
-        let _ = unsafe { builtin.mem.replace(guard.get(), value) };
-    })#;
+    parallel_for(
+        n,
+        |idx: usize| -> #AsyncRuntimeOps void {
+            let item = take_item<T>(src_ptr[n - 1usize - idx])#;
+            let value = callback.*(item)#;
+            let guard = dst_ptr[idx].lock()#;
+            let _ = unsafe { builtin.mem.replace(guard.get(), value) }
+        },
+    )#;
     var result = Vec<U>.with_capacity(n);
     while true {
         let slot? = outputs.pop() else { break; }

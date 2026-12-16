@@ -1,9 +1,9 @@
 use collections.slice.Slice;
 use io.errors.IoErr;
-use io.vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd};
+use io.vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd}
 use io.writer;
 use net.addr.{NetErr, Shutdown}
-use std.os.{linux, unix};
+use std.os.{linux, unix}
 use sync.atomics.{AtomicOrdering, AtomicU32, static_atomic_u32}
 use sync.futex.cpu_spin_hint;
 use time.duration.Duration;
@@ -19,7 +19,6 @@ use time.duration.Duration;
       `WSAGetLastError`, `ioctlsocket(FIONBIO)`, `WSAPoll`, and `DWORD` ms timeouts.
     - WASI / WASM / unsupported targets: clean `ENOSYS` error returns.
 -}
-
 pub fn net_enosys() -> NetErr {
     NetErr.Io(IoErr.Os(38))
 }
@@ -29,12 +28,8 @@ fn io_enosys() -> IoErr {
 }
 
 -- ── Platform Socket Constants ────────────────────────────────────────────────
-
 pub pure comptime fn is_bsd_sockaddr() -> bool {
-    build.target.is_macos()
-        or build.target.is_os(.freebsd)
-        or build.target.is_os(.openbsd)
-        or build.target.is_os(.netbsd)
+    build.target.is_macos() or build.target.is_os(.freebsd) or build.target.is_os(.openbsd) or build.target.is_os(.netbsd)
 }
 
 pub pure comptime fn af_unix_u16() -> u16 {
@@ -194,7 +189,6 @@ pub pure comptime fn msg_nosignal_const() -> i32 {
 }
 
 -- ── POSIX C-ABI Bindings (macOS / BSD / non-x86-64 Linux) ───────────────────
-
 const POSIX_F_SETFD: i32 = 2;
 const POSIX_FD_CLOEXEC: i32 = 1;
 const POSIX_F_GETFL: i32 = 3;
@@ -372,18 +366,10 @@ fn posix_errno_to_net_err(code: i32) -> NetErr {
 }
 
 fn posix_configure_socket(fd: i32, nonblocking: bool) -> !NetErr void {
-    let _ = unsafe { posix_c.fcntl(fd, POSIX_F_SETFD, POSIX_FD_CLOEXEC) };
+    let _ = unsafe { posix_c.fcntl(fd, POSIX_F_SETFD, POSIX_FD_CLOEXEC) }
     inline if build.target.is_macos() or build.target.is_os(.freebsd) {
         var one: i32 = 1;
-        let _ = unsafe {
-            posix_c.setsockopt(
-                fd,
-                sol_socket_const(),
-                DARWIN_SO_NOSIGPIPE,
-                builtin.mem.ptr_addr(one.ref),
-                4u32,
-            )
-        };
+        let _ = unsafe { posix_c.setsockopt(fd, sol_socket_const(), DARWIN_SO_NOSIGPIPE, builtin.mem.ptr_addr(one.ref), 4u32) }
     }
     if nonblocking {
         posix_set_nonblocking(fd, true)!;
@@ -391,7 +377,7 @@ fn posix_configure_socket(fd: i32, nonblocking: bool) -> !NetErr void {
 }
 
 fn posix_set_nonblocking(fd: i32, nonblocking: bool) -> !NetErr void {
-    let cur = unsafe { posix_c.fcntl(fd, POSIX_F_GETFL, 0) };
+    let cur = unsafe { posix_c.fcntl(fd, POSIX_F_GETFL, 0) }
     if cur < 0 {
         return error posix_errno_to_net_err(posix_last_errno());
     }
@@ -401,14 +387,13 @@ fn posix_set_nonblocking(fd: i32, nonblocking: bool) -> !NetErr void {
         builtin.math.bit_or(cur_u32, nb_u32)
     } else {
         builtin.math.bit_and(cur_u32, builtin.math.bit_xor(4294967295u32, nb_u32))
-    };
+    }
     if unsafe { posix_c.fcntl(fd, POSIX_F_SETFL, next_u32'bitvec.as(i32)) } < 0 {
         return error posix_errno_to_net_err(posix_last_errno());
     }
 }
 
 -- ── Windows Winsock2 (`ws2_32`) Bindings ─────────────────────────────────────
-
 const WIN_FIONBIO: i32 = -2147195266; -- 0x8004667E
 const WIN_POLLOUT: i16 = 16i16;       -- 0x0010 (POLLWRNORM)
 const WSA_EWOULDBLOCK: i32 = 10035;
@@ -514,16 +499,11 @@ fn ensure_wsa_started() -> !NetErr void {
     if wsa_init_state.load(AtomicOrdering.acquire) == 2u32 {
         return;
     }
-    wsa_init_state.compare_exchange(
-        0u32,
-        1u32,
-        AtomicOrdering.acq_rel,
-        AtomicOrdering.acquire,
-    ) match {
+    wsa_init_state.compare_exchange(0u32, 1u32, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
         _! => {
             -- WSADATA is 408 bytes on x86-64 Windows; 512 bytes provides safe headroom.
-            var wsa_data = unsafe { builtin.mem.zeroed(Array<u8, 512>) };
-            let rc = unsafe { ws2.WSAStartup(514u16, builtin.mem.ptr_addr(wsa_data.ref)) };
+            var wsa_data = unsafe { builtin.mem.zeroed(Array<u8, 512>) }
+            let rc = unsafe { ws2.WSAStartup(514u16, builtin.mem.ptr_addr(wsa_data.ref)) }
             if rc != 0 {
                 wsa_init_state.store(0u32, AtomicOrdering.release);
                 return error wsa_err_to_net_err(rc);
@@ -544,15 +524,10 @@ fn ensure_wsa_started() -> !NetErr void {
 }
 
 fn clamp_win_chunk(len: usize) -> i32 {
-    if len > 2147483647usize {
-        2147483647
-    } else {
-        len.as(i32)
-    }
+    if len > 2147483647usize { 2147483647 } else { len.as(i32) }
 }
 
 -- ── Linux Error Mapping & Handle Helpers ─────────────────────────────────────
-
 pub fn linux_errno_to_net_err(res: i64) -> NetErr {
     res match {
         -98 => NetErr.AddrInUse,
@@ -606,20 +581,15 @@ fn handle_to_win_io_socket(handle: i64) -> !IoErr usize {
 }
 
 -- ── Unified Cross-Platform Socket Operations ─────────────────────────────────
-
 pub fn open_socket(domain: i32, sock_type: i32, nonblocking: bool) -> !NetErr i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let base_flags = builtin.math.bit_or(sock_type, linux.SOCK_CLOEXEC);
-        let flags = if nonblocking {
-            builtin.math.bit_or(base_flags, linux.SOCK_NONBLOCK)
-        } else {
-            base_flags
-        };
+        let flags = if nonblocking { builtin.math.bit_or(base_flags, linux.SOCK_NONBLOCK) } else { base_flags }
         check_linux_net(linux.socket(domain, flags, 0))
     } else {
         inline if build.target.is_windows() {
             ensure_wsa_started()!;
-            let s = unsafe { ws2.socket(domain, sock_type, 0) };
+            let s = unsafe { ws2.socket(domain, sock_type, 0) }
             if s == win_invalid_socket() {
                 return error wsa_err_to_net_err(unsafe { ws2.WSAGetLastError() });
             }
@@ -627,21 +597,21 @@ pub fn open_socket(domain: i32, sock_type: i32, nonblocking: bool) -> !NetErr i6
                 var mode: u32 = 1u32;
                 if unsafe { ws2.ioctlsocket(s, WIN_FIONBIO, mode.ref) } != 0 {
                     let err = wsa_err_to_net_err(unsafe { ws2.WSAGetLastError() });
-                    let _ = unsafe { ws2.closesocket(s) };
+                    let _ = unsafe { ws2.closesocket(s) }
                     return error err;
                 }
             }
             s.as(i64)
         } else {
             inline if build.target.is_macos() or build.target.is_unix() or build.target.is_linux() {
-                let fd = unsafe { posix_c.socket(domain, sock_type, 0) };
+                let fd = unsafe { posix_c.socket(domain, sock_type, 0) }
                 if fd < 0 {
                     return error posix_errno_to_net_err(posix_last_errno());
                 }
                 posix_configure_socket(fd, nonblocking) match {
                     _! => fd.as(i64),
                     error err => {
-                        let _ = unsafe { posix_c.close(fd) };
+                        let _ = unsafe { posix_c.close(fd) }
                         error err
                     },
                 }
@@ -667,12 +637,12 @@ pub fn close_socket(handle: i64) {
         inline if build.target.is_windows() {
             let s = handle.as(usize);
             if s != win_invalid_socket() {
-                let _ = unsafe { ws2.closesocket(s) };
+                let _ = unsafe { ws2.closesocket(s) }
             }
         } else {
             inline if build.target.is_macos() or build.target.is_unix() or build.target.is_linux() {
                 if handle >= 0 and handle <= 2147483647 {
-                    let _ = unsafe { posix_c.close(handle'bitvec[0..32].as(i32)) };
+                    let _ = unsafe { posix_c.close(handle'bitvec[0..32].as(i32)) }
                 }
             } else {
                 let _ = handle;
@@ -794,12 +764,7 @@ fn duration_to_poll_ms(timeout: Duration) -> i32 {
     }
 }
 
-pub unsafe fn connect_socket_timeout(
-    handle: i64,
-    addr_ptr: usize,
-    addr_len: u32,
-    timeout: Duration,
-) -> !NetErr void {
+pub unsafe fn connect_socket_timeout(handle: i64, addr_ptr: usize, addr_len: u32, timeout: Duration) -> !NetErr void {
     let timeout_ms = duration_to_poll_ms(timeout);
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_fd(handle)!;
@@ -907,7 +872,7 @@ pub unsafe fn accept_socket(handle: i64, peer_addr: usize, peer_len_ptr: *u32) -
                 var win_len: i32 = 128;
                 let client = ws2.accept(s, peer_addr, win_len.ref);
                 if client != win_invalid_socket() {
-                    peer_len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 };
+                    peer_len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 }
                     accepted = client.as(i64);
                     done = true;
                 } else {
@@ -955,11 +920,7 @@ pub unsafe fn accept_socket(handle: i64, peer_addr: usize, peer_len_ptr: *u32) -
     }
 }
 
-pub unsafe fn accept_socket_nonblocking(
-    handle: i64,
-    peer_addr: usize,
-    peer_len_ptr: *u32,
-) -> !NetErr ?i64 {
+pub unsafe fn accept_socket_nonblocking(handle: i64, peer_addr: usize, peer_len_ptr: *u32) -> !NetErr ?i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_fd(handle)!;
         let len_addr = builtin.mem.ptr_addr(peer_len_ptr);
@@ -989,7 +950,7 @@ pub unsafe fn accept_socket_nonblocking(
                 var win_len: i32 = 128;
                 let client = ws2.accept(s, peer_addr, win_len.ref);
                 if client != win_invalid_socket() {
-                    peer_len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 };
+                    peer_len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 }
                     var mode: u32 = 1u32;
                     let _ = ws2.ioctlsocket(client, WIN_FIONBIO, mode.ref);
                     result = client.as(i64);
@@ -1049,14 +1010,7 @@ pub unsafe fn accept_socket_nonblocking(
     }
 }
 
-pub unsafe fn sendto_socket(
-    handle: i64,
-    buf_addr: usize,
-    len: usize,
-    flags: i32,
-    dest_addr: usize,
-    dest_len: u32,
-) -> !NetErr usize {
+pub unsafe fn sendto_socket(handle: i64, buf_addr: usize, len: usize, flags: i32, dest_addr: usize, dest_len: u32) -> !NetErr usize {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_fd(handle)!;
         var sent: usize = 0usize;
@@ -1065,9 +1019,7 @@ pub unsafe fn sendto_socket(
             let rc = linux.sendto(fd, buf_addr, len, flags, dest_addr, dest_len);
             if rc != linux.interrupted {
                 let n = check_linux_net(rc)!;
-                let n_usize? = builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) else {
-                    return error NetErr.Io(IoErr.Os(5));
-                };
+                let n_usize? = builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) else { return error NetErr.Io(IoErr.Os(5)); }
                 sent = n_usize;
                 done = true;
             }
@@ -1123,17 +1075,10 @@ pub unsafe fn sendto_socket(
     }
 }
 
-pub unsafe fn recvfrom_socket(
-    handle: i64,
-    buf_addr: usize,
-    len: usize,
-    flags: i32,
-    src_addr: usize,
-    src_len_ptr: *u32,
-) -> !NetErr usize {
+pub unsafe fn recvfrom_socket(handle: i64, buf_addr: usize, len: usize, flags: i32, src_addr: usize, src_len_ptr: *u32) -> !NetErr usize {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_fd(handle)!;
-        let len_addr = if src_addr != 0usize { builtin.mem.ptr_addr(src_len_ptr) } else { 0usize };
+        let len_addr = if src_addr != 0usize { builtin.mem.ptr_addr(src_len_ptr) } else { 0usize }
         var got: usize = 0usize;
         var done = false;
         while not done {
@@ -1143,9 +1088,7 @@ pub unsafe fn recvfrom_socket(
             let rc = linux.recvfrom(fd, buf_addr, len, flags, src_addr, len_addr);
             if rc != linux.interrupted {
                 let n = check_linux_net(rc)!;
-                let n_usize? = builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) else {
-                    return error NetErr.Io(IoErr.Os(5));
-                };
+                let n_usize? = builtin.compiler.try_u64_to_usize(n'bitvec.as(u64)) else { return error NetErr.Io(IoErr.Os(5)); }
                 got = n_usize;
                 done = true;
             }
@@ -1162,7 +1105,7 @@ pub unsafe fn recvfrom_socket(
                     var win_len: i32 = 128;
                     let rc = ws2.recvfrom(s, buf_addr, chunk, flags, src_addr, win_len.ref);
                     if rc >= 0 {
-                        src_len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 };
+                        src_len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 }
                         got = rc.as(usize);
                         done = true;
                     } else {
@@ -1194,11 +1137,7 @@ pub unsafe fn recvfrom_socket(
                     if src_addr != 0usize {
                         src_len_ptr.* = 128u32;
                     }
-                    let lp = if src_addr != 0usize {
-                        src_len_ptr
-                    } else {
-                        builtin.mem.null_ptr(u32)
-                    };
+                    let lp = if src_addr != 0usize { src_len_ptr } else { builtin.mem.null_ptr(u32) }
                     let rc = posix_c.recvfrom(fd, buf_addr, len, flags, src_addr, lp);
                     if rc >= 0isize {
                         got = rc.as(usize);
@@ -1224,13 +1163,7 @@ pub unsafe fn recvfrom_socket(
     }
 }
 
-pub unsafe fn setsockopt_raw(
-    handle: i64,
-    level: i32,
-    opt: i32,
-    val_addr: usize,
-    val_len: u32,
-) -> !NetErr void {
+pub unsafe fn setsockopt_raw(handle: i64, level: i32, opt: i32, val_addr: usize, val_len: u32) -> !NetErr void {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_fd(handle)!;
         let _ = check_linux_net(linux.setsockopt(fd, level, opt, val_addr, val_len))!;
@@ -1258,13 +1191,7 @@ pub unsafe fn setsockopt_raw(
     }
 }
 
-pub unsafe fn getsockopt_raw(
-    handle: i64,
-    level: i32,
-    opt: i32,
-    val_addr: usize,
-    len_ptr: *u32,
-) -> !NetErr void {
+pub unsafe fn getsockopt_raw(handle: i64, level: i32, opt: i32, val_addr: usize, len_ptr: *u32) -> !NetErr void {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_fd(handle)!;
         let len_addr = builtin.mem.ptr_addr(len_ptr);
@@ -1276,7 +1203,7 @@ pub unsafe fn getsockopt_raw(
             if ws2.getsockopt(s, level, opt, val_addr, win_len.ref) != 0 {
                 return error wsa_err_to_net_err(ws2.WSAGetLastError());
             }
-            len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 };
+            len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 }
         } else {
             inline if build.target.is_macos() or build.target.is_unix() or build.target.is_linux() {
                 let fd = handle_to_posix_fd(handle)!;
@@ -1303,7 +1230,9 @@ pub fn set_sockopt_i32(handle: i64, level: i32, opt: i32, val: i32) -> !NetErr v
 pub fn get_sockopt_i32(handle: i64, level: i32, opt: i32) -> !NetErr i32 {
     var v: i32 = 0;
     var vlen: u32 = 4u32;
-    unsafe { getsockopt_raw(handle, level, opt, builtin.mem.ptr_addr(v.ref), vlen.ref)!; }
+    unsafe {
+        getsockopt_raw(handle, level, opt, builtin.mem.ptr_addr(v.ref), vlen.ref)!;
+    }
     v
 }
 
@@ -1324,7 +1253,7 @@ pub fn set_sock_timeout(handle: i64, opt: i32, dur: ?Duration) -> !NetErr void {
                 }
             },
             null => 0u32,
-        };
+        }
         unsafe { setsockopt_raw(handle, sol_socket_const(), opt, builtin.mem.ptr_addr(ms.ref), 4u32) }
     } else {
         var tv = dur match {
@@ -1334,14 +1263,12 @@ pub fn set_sock_timeout(handle: i64, opt: i32, dur: ?Duration) -> !NetErr void {
                 }
                 let secs = d.as_secs()'bitvec.as(i64);
                 let usecs: i64 = (d.subsec_nanos() / 1000u32).as(i64);
-                let eff_usecs: i64 = if secs == 0 and usecs == 0 { 1 } else { usecs };
+                let eff_usecs: i64 = if secs == 0 and usecs == 0 { 1 } else { usecs }
                 posix_c.PosixTimeval.new(secs, eff_usecs)
             },
             null => posix_c.PosixTimeval.new(0, 0),
-        };
-        unsafe {
-            setsockopt_raw(handle, sol_socket_const(), opt, builtin.mem.ptr_addr(tv.ref), 16u32)
         }
+        unsafe { setsockopt_raw(handle, sol_socket_const(), opt, builtin.mem.ptr_addr(tv.ref), 16u32) }
     }
 }
 
@@ -1356,7 +1283,7 @@ pub fn get_sock_timeout(handle: i64, opt: i32) -> !NetErr ?Duration {
             return null;
         }
         let secs = (ms / 1000u32).as(u64);
-        let nanos = (ms % 1000u32) * 1000000u32;
+        let nanos = ms % 1000u32 * 1000000u32;
         Duration.new(secs, nanos)
     } else {
         var tv = posix_c.PosixTimeval.new(0, 0);
@@ -1369,8 +1296,8 @@ pub fn get_sock_timeout(handle: i64, opt: i32) -> !NetErr ?Duration {
         if secs <= 0 and usecs <= 0 {
             return null;
         }
-        let s_u64: u64 = if secs > 0 { secs'bitvec.as(u64) } else { 0u64 };
-        let ns_u32: u32 = if usecs > 0 { (usecs * 1000)'bitvec[0..32].as(u32) } else { 0u32 };
+        let s_u64: u64 = if secs > 0 { secs'bitvec.as(u64) } else { 0u64 }
+        let ns_u32: u32 = if usecs > 0 { (usecs * 1000)'bitvec[0..32].as(u32) } else { 0u32 }
         Duration.new(s_u64, ns_u32)
     }
 }
@@ -1386,12 +1313,12 @@ pub fn set_socket_nonblocking(handle: i64, nonblocking: bool) -> !NetErr void {
         } else {
             let inv = builtin.math.bit_xor(18446744073709551615u64, nb_u64);
             builtin.math.bit_and(cur_u64, inv)
-        };
+        }
         let _ = check_linux_net(linux.fcntl(fd, linux.F_SETFL, next))!;
     } else {
         inline if build.target.is_windows() {
             let s = handle_to_win_socket(handle)!;
-            var mode: u32 = if nonblocking { 1u32 } else { 0u32 };
+            var mode: u32 = if nonblocking { 1u32 } else { 0u32 }
             if unsafe { ws2.ioctlsocket(s, WIN_FIONBIO, mode.ref) } != 0 {
                 return error wsa_err_to_net_err(unsafe { ws2.WSAGetLastError() });
             }
@@ -1415,7 +1342,7 @@ pub fn dup_socket_cloexec(handle: i64) -> !NetErr i64 {
     } else {
         inline if build.target.is_macos() or build.target.is_unix() or build.target.is_linux() {
             let fd = handle_to_posix_fd(handle)!;
-            let dup = unsafe { posix_c.fcntl(fd, posix_f_dupfd_cloexec(), 0) };
+            let dup = unsafe { posix_c.fcntl(fd, posix_f_dupfd_cloexec(), 0) }
             if dup < 0 {
                 return error posix_errno_to_net_err(posix_last_errno());
             }
@@ -1435,11 +1362,7 @@ pub fn take_socket_error(handle: i64) -> !NetErr ?NetErr {
     inline if build.target.is_windows() {
         wsa_err_to_net_err(code)
     } else {
-        inline if build.target.is_linux() {
-            linux_errno_to_net_err(-(code.as(i64)))
-        } else {
-            posix_errno_to_net_err(code)
-        }
+        inline if build.target.is_linux() { linux_errno_to_net_err(-(code.as(i64))) } else { posix_errno_to_net_err(code) }
     }
 }
 
@@ -1448,7 +1371,7 @@ pub fn shutdown_socket(handle: i64, how: Shutdown) -> !NetErr void {
         .read => 0,
         .write => 1,
         .both => 2,
-    };
+    }
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_fd(handle)!;
         let _ = check_linux_net(linux.shutdown(fd, flag))!;
@@ -1484,7 +1407,7 @@ pub unsafe fn getsockname_raw(handle: i64, addr_ptr: usize, len_ptr: *u32) -> !N
             if ws2.getsockname(s, addr_ptr, win_len.ref) != 0 {
                 return error wsa_err_to_net_err(ws2.WSAGetLastError());
             }
-            len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 };
+            len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 }
         } else {
             inline if build.target.is_macos() or build.target.is_unix() or build.target.is_linux() {
                 let fd = handle_to_posix_fd(handle)!;
@@ -1512,7 +1435,7 @@ pub unsafe fn getpeername_raw(handle: i64, addr_ptr: usize, len_ptr: *u32) -> !N
             if ws2.getpeername(s, addr_ptr, win_len.ref) != 0 {
                 return error wsa_err_to_net_err(ws2.WSAGetLastError());
             }
-            len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 };
+            len_ptr.* = if win_len > 0 { win_len'bitvec.as(u32) } else { 0u32 }
         } else {
             inline if build.target.is_macos() or build.target.is_unix() or build.target.is_linux() {
                 let fd = handle_to_posix_fd(handle)!;
@@ -1532,16 +1455,14 @@ pub unsafe fn getpeername_raw(handle: i64, addr_ptr: usize, len_ptr: *u32) -> !N
 pub fn socketpair_unix() -> !NetErr Tuple<i64, i64> {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var sv: Array<i32, 2> = [-1, -1];
-        let sv_addr = unsafe { builtin.mem.ptr_addr(sv.ref) };
+        let sv_addr = unsafe { builtin.mem.ptr_addr(sv.ref) }
         let flags = builtin.math.bit_or(linux.SOCK_STREAM, linux.SOCK_CLOEXEC);
-        let _ = check_linux_net(unsafe {
-            linux.socketpair(linux.AF_UNIX.as(i32), flags, 0, sv_addr)
-        })!;
+        let _ = check_linux_net(unsafe { linux.socketpair(linux.AF_UNIX.as(i32), flags, 0, sv_addr) })!;
         (sv[0].*.as(i64), sv[1].*.as(i64))
     } else {
         inline if build.target.is_macos() or build.target.is_unix() or build.target.is_linux() {
             var sv: Array<i32, 2> = [-1, -1];
-            let sv_addr = unsafe { builtin.mem.ptr_addr(sv.ref) };
+            let sv_addr = unsafe { builtin.mem.ptr_addr(sv.ref) }
             if unsafe { posix_c.socketpair(af_unix_u16().as(i32), sock_stream_const(), 0, sv_addr) } < 0 {
                 return error posix_errno_to_net_err(posix_last_errno());
             }
@@ -1557,16 +1478,15 @@ pub fn socketpair_unix() -> !NetErr Tuple<i64, i64> {
 }
 
 -- ── Stream I/O Helpers (Reader / Write / Vectored) ──────────────────────────
-
 pub unsafe fn read_socket_raw(handle: i64, dst: usize, len: usize) -> !IoErr usize {
     if len == 0usize {
         return 0usize;
     }
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_io_fd(handle)!;
-        let len_u64? = builtin.compiler.try_usize_to_u64(len) else { return error IoErr.Os(22); };
+        let len_u64? = builtin.compiler.try_usize_to_u64(len) else { return error IoErr.Os(22); }
         let n = unix.read_raw(fd, dst, len_u64)!;
-        let n_usize? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(5); };
+        let n_usize? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(5); }
         if n_usize > len {
             return error IoErr.Os(5);
         }
@@ -1624,9 +1544,9 @@ pub unsafe fn write_socket_raw(handle: i64, src: usize, len: usize) -> !IoErr us
     }
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let fd = handle_to_posix_io_fd(handle)!;
-        let len_u64? = builtin.compiler.try_usize_to_u64(len) else { return error IoErr.Os(22); };
+        let len_u64? = builtin.compiler.try_usize_to_u64(len) else { return error IoErr.Os(22); }
         let n = unix.write_raw(fd, src, len_u64)!;
-        let n_usize? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(5); };
+        let n_usize? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(5); }
         if n_usize > len {
             return error IoErr.Os(5);
         }
@@ -1685,11 +1605,7 @@ pub fn read_socket_byte(handle: i64) -> !IoErr ?u8 {
     } else {
         var b: u8 = 0u8;
         let n = unsafe { read_socket_raw(handle, builtin.mem.ptr_addr(b.ref), 1usize) }!;
-        if n == 0usize {
-            null
-        } else {
-            b
-        }
+        if n == 0usize { null } else { b }
     }
 }
 
@@ -1723,11 +1639,7 @@ pub unsafe fn write_socket_vectored(handle: i64, bufs: Slice<IoSlice>) -> !IoErr
     } else {
         inline if build.target.is_macos() or build.target.is_unix() or build.target.is_linux() {
             let fd = handle_to_posix_io_fd(handle)!;
-            let eff: i32 = if count > 1024usize {
-                1024
-            } else {
-                builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32)
-            };
+            let eff: i32 = if count > 1024usize { 1024 } else { builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32) }
             var sent: usize = 0usize;
             var done = false;
             while not done {
@@ -1797,11 +1709,7 @@ pub unsafe fn read_socket_vectored(handle: i64, bufs: Slice<IoSliceMut>) -> !IoE
     } else {
         inline if build.target.is_macos() or build.target.is_unix() or build.target.is_linux() {
             let fd = handle_to_posix_io_fd(handle)!;
-            let eff: i32 = if count > 1024usize {
-                1024
-            } else {
-                builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32)
-            };
+            let eff: i32 = if count > 1024usize { 1024 } else { builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32) }
             var got: usize = 0usize;
             var done = false;
             while not done {

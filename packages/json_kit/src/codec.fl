@@ -1735,6 +1735,7 @@ where
                     null => {},
                 }
                 reader.set_position(elem_p);
+
                 -- The output span belongs only to this decode call. Propagate
                 -- its input position on both exits, never its batch pointer.
                 let avail = cap.wrapping_sub(cur_len);
@@ -1742,7 +1743,11 @@ where
                     base: reader.base_ptr(),
                     pos: elem_p,
                     end: e,
-                    batch_dst: if avail >= 2usize { unsafe { NonNull<u8>.new(dst_ptr.cast_ptr(u8, .align = 1)) } } else { null },
+                    batch_dst: if avail >= 2usize {
+                        unsafe { NonNull<u8>.new(dst_ptr.cast_ptr(u8, .align = 1)) }
+                    } else {
+                        null
+                    },
                     batch_limit: avail.wrapping_sub(1usize),
                     batch_written: 0usize,
                 }

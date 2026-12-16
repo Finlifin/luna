@@ -1,14 +1,7 @@
 use List;
 use bindings;
 use builtin.{Integer, Symbol, Type, bool, str, void}
-use definitions.common.{
-    AttributeSpec,
-    BuildErr,
-    ClauseSpec,
-    is_reserved_name,
-    validate_symbol_names,
-    visibility_prefix,
-}
+use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, is_reserved_name, validate_symbol_names, visibility_prefix}
 use reflection.structure.Visibility;
 use text.bindings.concat as str_concat;
 
@@ -30,15 +23,7 @@ pub struct UnionBuilder {
 
 impl UnionBuilder {
     pub pure comptime fn new(.name: Symbol = .Generated, .is_c_abi: bool = true) -> Self {
-        Self {
-            name: name,
-            visibility: Visibility.package,
-            clauses: [],
-            attributes: [],
-            field_names: [],
-            field_types: [],
-            is_c_abi: is_c_abi,
-        }
+        Self { name: name, visibility: Visibility.package, clauses: [], attributes: [], field_names: [], field_types: [], is_c_abi: is_c_abi }
     }
 
     pub pure comptime fn name(self) -> Symbol {
@@ -127,7 +112,7 @@ impl UnionBuilder {
     {- Render a validated `union` declaration as canonical Flurry source. -}
     pub pure comptime fn to_source(self) -> !BuildErr str {
         self.validate()!;
-        var out = if self.is_c_abi { "^attrs.abi(.c)\n" } else { "" };
+        var out = if self.is_c_abi { "^attrs.abi(.c)\n" } else { "" }
         out = str_concat(out, visibility_prefix(self.visibility));
         out = str_concat(out, "union ");
         out = str_concat(out, bindings.symbol_to_str(self.name));

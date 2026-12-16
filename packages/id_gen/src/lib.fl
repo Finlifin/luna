@@ -17,7 +17,7 @@ pub use snowflake_impl.{
     SnowflakeGenerator,
     SnowflakeId,
     TWITTER_EPOCH_MS,
-};
-pub use ulid_impl.{MonotonicUlid, ULID_MAX_TIMESTAMP_MS, Ulid};
-pub use uuid_impl.{UUID_MAX_TIMESTAMP_MS, Uuid, UuidVariant};
+}
+pub use ulid_impl.{MonotonicUlid, ULID_MAX_TIMESTAMP_MS, Ulid}
+pub use uuid_impl.{UUID_MAX_TIMESTAMP_MS, Uuid, UuidVariant}
 use tests;

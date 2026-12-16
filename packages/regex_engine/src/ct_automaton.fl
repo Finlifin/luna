@@ -6,8 +6,7 @@
       - Tier 2: Priority-preserving monomorphized Thompson/Pike-NFA plan
         for ambiguous capture paths, lazy quantifiers, or budget overflow.
 -}
-
-use builtin.{Integer, bool, str, u8, u32, u64, usize}
+use builtin.{Integer, bool, str, u32, u64, u8, usize}
 use ct_parser.{CtAstNode, CtByteRange, CtClass, CtParsedPattern, ct_parse_pattern}
 use meta.List;
 
@@ -63,7 +62,6 @@ struct CtCompiledPlan {
 }
 
 -- ── Thompson NFA Emission ────────────────────────────────────────────────────
-
 struct CtNfaBuilder {
     nodes: List<CtAstNode>,
     children: List<usize>,
@@ -74,13 +72,7 @@ struct CtNfaBuilder {
 
 impl CtNfaBuilder {
     pure comptime fn new(parsed: CtParsedPattern) -> CtNfaBuilder {
-        CtNfaBuilder {
-            nodes: parsed.nodes,
-            children: parsed.children,
-            insts: [],
-            ok: parsed.ok,
-            err_msg: parsed.err_msg,
-        }
+        CtNfaBuilder { nodes: parsed.nodes, children: parsed.children, insts: [], ok: parsed.ok, err_msg: parsed.err_msg }
     }
 
     pure comptime fn emit(self, inst: CtNfaInst) -> usize {
@@ -213,7 +205,6 @@ impl CtNfaBuilder {
 }
 
 -- ── Alphabet Disjoint Interval Partitioner ───────────────────────────────────
-
 pure comptime fn insert_sorted_unique_u64(pts: List<u64>, v: u64) -> List<u64> {
     var out = pts;
     let n = out.len();
@@ -233,10 +224,7 @@ pure comptime fn insert_sorted_unique_u64(pts: List<u64>, v: u64) -> List<u64> {
     out
 }
 
-pure comptime fn compute_alphabet_intervals(
-    insts: List<CtNfaInst>,
-    classes: List<CtClass>,
-) -> List<CtByteRange> {
+pure comptime fn compute_alphabet_intervals(insts: List<CtNfaInst>, classes: List<CtClass>) -> List<CtByteRange> {
     var pts: List<u64> = [0u64, 256u64];
     var i: Integer = 0;
     while i < insts.len() {
@@ -285,7 +273,6 @@ pure comptime fn class_matches_byte(cls: CtClass, b: u8) -> bool {
 }
 
 -- ── Determinized Tagged-DFA (TDFA) Construction ──────────────────────────────
-
 struct CtDfaStateKey {
     nfa_states: List<usize>,
     at_start: bool,
@@ -426,11 +413,7 @@ pure comptime fn explore_step_dfs(
             explore_step_dfs(insts, classes, next, b, at_start, track_captures, next_acts, out)
         },
         .assert_start(next) => {
-            if at_start {
-                explore_step_dfs(insts, classes, next, b, at_start, track_captures, cur_actions, out)
-            } else {
-                out
-            }
+            if at_start { explore_step_dfs(insts, classes, next, b, at_start, track_captures, cur_actions, out) } else { out }
         },
         .assert_end(_) => out,
         .matched => out,
@@ -490,11 +473,7 @@ pure comptime fn explore_eof_dfs(
             explore_eof_dfs(insts, next, at_start, track_captures, next_acts, out)
         },
         .assert_start(next) => {
-            if at_start {
-                explore_eof_dfs(insts, next, at_start, track_captures, cur_actions, out)
-            } else {
-                out
-            }
+            if at_start { explore_eof_dfs(insts, next, at_start, track_captures, cur_actions, out) } else { out }
         },
         .assert_end(next) => explore_eof_dfs(insts, next, at_start, track_captures, cur_actions, out),
         _ => out,
@@ -508,11 +487,7 @@ struct TdfaBuildResult {
     accepts: List<CtDfaAccept>,
 }
 
-pure comptime fn try_build_tdfa(
-    insts: List<CtNfaInst>,
-    classes: List<CtClass>,
-    track_captures: bool,
-) -> TdfaBuildResult {
+pure comptime fn try_build_tdfa(insts: List<CtNfaInst>, classes: List<CtClass>, track_captures: bool) -> TdfaBuildResult {
     let intervals = compute_alphabet_intervals(insts, classes);
     var keys: List<CtDfaStateKey> = [CtDfaStateKey { nfa_states: [0usize], at_start: true }];
     var edges: List<CtDfaEdge> = [];
@@ -524,21 +499,10 @@ pure comptime fn try_build_tdfa(
         let src_id = cursor.as(u32);
 
         -- Check EOF acceptance & final capture-close actions for this DFA state.
-        var eof_res = EofExploreResult {
-            accepted: false,
-            actions: [],
-            visited: [],
-        };
+        var eof_res = EofExploreResult { accepted: false, actions: [], visited: [] }
         var s_idx: Integer = 0;
         while s_idx < key.nfa_states.len() and not eof_res.accepted {
-            eof_res = explore_eof_dfs(
-                insts,
-                key.nfa_states[s_idx],
-                key.at_start,
-                track_captures,
-                [],
-                eof_res,
-            );
+            eof_res = explore_eof_dfs(insts, key.nfa_states[s_idx], key.at_start, track_captures, [], eof_res);
             s_idx += 1;
         }
         if eof_res.accepted {
@@ -550,51 +514,28 @@ pure comptime fn try_build_tdfa(
         var iv_idx: Integer = 0;
         while iv_idx < intervals.len() {
             let iv = intervals[iv_idx];
-            var step_res = StepExploreResult {
-                deterministic: true,
-                targets: [],
-                actions: [],
-                has_actions: false,
-                visited: [],
-            };
+            var step_res = StepExploreResult { deterministic: true, targets: [], actions: [], has_actions: false, visited: [] }
             var st_i: Integer = 0;
             while st_i < key.nfa_states.len() and step_res.deterministic {
-                step_res = explore_step_dfs(
-                    insts,
-                    classes,
-                    key.nfa_states[st_i],
-                    iv.lo,
-                    key.at_start,
-                    track_captures,
-                    [],
-                    step_res,
-                );
+                step_res = explore_step_dfs(insts, classes, key.nfa_states[st_i], iv.lo, key.at_start, track_captures, [], step_res);
                 st_i += 1;
             }
             if not step_res.deterministic {
-                return TdfaBuildResult { ok: false, state_count: 0u32, edges: [], accepts: [] };
+                return TdfaBuildResult { ok: false, state_count: 0u32, edges: [], accepts: [] }
             }
             if step_res.targets.len() > 0 {
-                let next_key = CtDfaStateKey {
-                    nfa_states: step_res.targets,
-                    at_start: false,
-                };
+                let next_key = CtDfaStateKey { nfa_states: step_res.targets, at_start: false }
                 let tgt_id = find_state_key(keys, next_key) match {
                     existing? => existing,
                     null => {
                         let new_id = keys.len().as(u32);
                         if new_id.as(usize) >= CT_MAX_DFA_STATES {
-                            return TdfaBuildResult {
-                                ok: false,
-                                state_count: 0u32,
-                                edges: [],
-                                accepts: [],
-                            };
+                            return TdfaBuildResult { ok: false, state_count: 0u32, edges: [], accepts: [] }
                         }
                         keys.append(next_key);
                         new_id
                     },
-                };
+                }
 
                 -- Merge with previous edge from this state if byte intervals are adjacent
                 -- and target + capture actions match identically.
@@ -602,58 +543,35 @@ pure comptime fn try_build_tdfa(
                 if state_edges.len() > 0 {
                     let last_idx = state_edges.len() - 1;
                     let prev = state_edges[last_idx];
-                    if prev.upper.as(u64) + 1u64 == iv.lo.as(u64)
-                        and prev.target == tgt_id
-                        and actions_equal(prev.actions, step_res.actions)
-                    {
-                        let _ = state_edges.replace(
-                            last_idx,
-                            CtDfaEdge {
-                                source: src_id,
-                                lower: prev.lower,
-                                upper: iv.hi,
-                                target: tgt_id,
-                                actions: prev.actions,
-                            },
-                        );
+                    if prev.upper.as(u64) + 1u64 == iv.lo.as(u64) and prev.target == tgt_id and actions_equal(prev.actions, step_res.actions) {
+                        let _ =
+                            state_edges
+                                .replace(
+                                    last_idx,
+                                    CtDfaEdge { source: src_id, lower: prev.lower, upper: iv.hi, target: tgt_id, actions: prev.actions },
+                                );
                         merged = true;
                     }
                 }
                 if not merged {
-                    state_edges.append(CtDfaEdge {
-                        source: src_id,
-                        lower: iv.lo,
-                        upper: iv.hi,
-                        target: tgt_id,
-                        actions: step_res.actions,
-                    });
+                    state_edges.append(CtDfaEdge { source: src_id, lower: iv.lo, upper: iv.hi, target: tgt_id, actions: step_res.actions });
                 }
             }
             iv_idx += 1;
         }
 
         if edges.len().as(usize) + state_edges.len().as(usize) > CT_MAX_DFA_EDGES {
-            return TdfaBuildResult { ok: false, state_count: 0u32, edges: [], accepts: [] };
+            return TdfaBuildResult { ok: false, state_count: 0u32, edges: [], accepts: [] }
         }
         edges.append_all(state_edges);
         cursor += 1usize;
     }
 
-    TdfaBuildResult {
-        ok: true,
-        state_count: keys.len().as(u32),
-        edges: edges,
-        accepts: accepts,
-    }
+    TdfaBuildResult { ok: true, state_count: keys.len().as(u32), edges: edges, accepts: accepts }
 }
 
 -- ── Top-Level Compile-Time Plan Entrypoint ───────────────────────────────────
-
-pure comptime fn ct_compile_plan(
-    pattern: str,
-    .track_captures: bool = true,
-    .dot_all: bool = false,
-) -> CtCompiledPlan {
+pure comptime fn ct_compile_plan(pattern: str, .track_captures: bool = true, .dot_all: bool = false) -> CtCompiledPlan {
     let parsed = ct_parse_pattern(pattern, .dot_all = dot_all);
     if not parsed.ok {
         return CtCompiledPlan {
@@ -667,7 +585,7 @@ pure comptime fn ct_compile_plan(
             dfa_accepts: [],
             nfa_insts: [],
             classes: [],
-        };
+        }
     }
 
     var builder = CtNfaBuilder.new(parsed);
@@ -685,7 +603,7 @@ pure comptime fn ct_compile_plan(
             dfa_accepts: [],
             nfa_insts: [],
             classes: [],
-        };
+        }
     }
 
     let tdfa = try_build_tdfa(builder.insts, parsed.classes, track_captures);

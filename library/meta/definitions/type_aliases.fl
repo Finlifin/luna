@@ -1,14 +1,7 @@
 use List;
 use bindings;
 use builtin.{Symbol, Type, str, void}
-use definitions.common.{
-    AttributeSpec,
-    BuildErr,
-    ClauseSpec,
-    ItemHandle,
-    is_reserved_name,
-    visibility_prefix,
-}
+use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, ItemHandle, is_reserved_name, visibility_prefix}
 use reflection.structure.Visibility;
 use text.bindings.concat as str_concat;
 
@@ -28,13 +21,7 @@ pub struct TypeAliasBuilder {
 
 impl TypeAliasBuilder {
     pub pure comptime fn new(name: Symbol) -> Self {
-        Self {
-            name: name,
-            visibility: Visibility.package,
-            clauses: [],
-            attributes: [],
-            target: null,
-        }
+        Self { name: name, visibility: Visibility.package, clauses: [], attributes: [], target: null }
     }
 
     pub pure comptime fn name(self) -> Symbol {
@@ -113,11 +100,11 @@ impl TypeAliasBuilder {
             .public => true,
             .package => false,
             .module_private => return error BuildErr.InvalidVisibility,
-        };
+        }
         let path = bindings.TryBuildTypeAlias(self.name, target_ty, is_public) match {
             p? => p,
             null => return error BuildErr.AlreadyPublished,
-        };
+        }
         ItemHandle.new(path, .visibility = self.visibility)
     }
 }

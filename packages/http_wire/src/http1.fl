@@ -434,11 +434,7 @@ impl ResponseIovec {
 }
 
 fn response_slices(head: IoSlice, body: IoSlice) -> &(head, body) ResponseIovec {
-    ResponseIovec {
-        slices: [head, body],
-        count: if body.len() == 0usize { 1usize } else { 2usize },
-        total_bytes: head.len() + body.len(),
-    }
+    ResponseIovec { slices: [head, body], count: if body.len() == 0usize { 1usize } else { 2usize }, total_bytes: head.len() + body.len() }
 }
 
 fn write_usize_decimal(val: usize, out: *W) -> !W.Err void where W :- ByteWriter {

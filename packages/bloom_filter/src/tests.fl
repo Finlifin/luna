@@ -252,10 +252,11 @@ test bloom_allocation_failure_and_seed_validation {
     let layout = Layout.new(16u64, 8u64).unwrap();
 
     -- Both filters borrow this aligned backing store until the inner scope ends.
-    var fixed = (unsafe {
-        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fixed =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         check(BloomFilter<.A = FixedBufferAllocator, .allocator = fixed.ref>.with_params(4096usize, 2u32) matches error AllocErr.OutOfMemory);
         check(HyperLogLog<.A = FixedBufferAllocator, .allocator = fixed.ref>.new() matches error AllocErr.OutOfMemory);

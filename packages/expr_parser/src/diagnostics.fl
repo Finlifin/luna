@@ -1,6 +1,6 @@
-use std.prelude.*;
-use builtin.fmt.{ByteWriter, Debug};
+use builtin.fmt.{ByteWriter, Debug}
 use cursor.Span;
+use std.prelude.*;
 
 pub enum ParseErr {
     UnexpectedEof,
@@ -42,7 +42,7 @@ impl Debug for ParseErr {
             .ArityMismatch => "ParseErr.ArityMismatch",
             .UnknownFunction => "ParseErr.UnknownFunction",
             .NegativeExponent => "ParseErr.NegativeExponent",
-        };
+        }
         output.write_str(label)
     }
 }
@@ -65,19 +65,11 @@ derive Copy, Clone, Eq, Debug for Diagnostic;
 
 impl Diagnostic {
     pub pure fn new(code: ParseErr, kind: DiagnosticKind, span: Span) -> Self {
-        Diagnostic {
-            code: code,
-            kind: kind,
-            span: span,
-        }
+        Diagnostic { code: code, kind: kind, span: span }
     }
 
     pub pure fn err(code: ParseErr, span: Span) -> Self {
-        Diagnostic {
-            code: code,
-            kind: DiagnosticKind.error_diag,
-            span: span,
-        }
+        Diagnostic { code: code, kind: DiagnosticKind.error_diag, span: span }
     }
 
     pub pure fn code(self) -> ParseErr {

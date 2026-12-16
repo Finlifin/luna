@@ -1,15 +1,9 @@
 use List;
 use ast.span.SourceSpan;
 use bindings;
-use builtin.{Integer, Symbol, Type, bool, str}
 use builtin.compiler.{tuple_elem, tuple_len}
-use reflection.structure.{
-    AttributeInfo,
-    ReflectErr,
-    Visibility,
-    attributes_of,
-    reflect_callable,
-}
+use builtin.{Integer, Symbol, Type, bool, str}
+use reflection.structure.{AttributeInfo, ReflectErr, Visibility, attributes_of, reflect_callable}
 
 {- Classification of a generic `where` clause item. -}
 pub enum ClauseKind {
@@ -505,7 +499,7 @@ pub pure comptime fn reflect_tuple(subject: Type) -> !ReflectErr TupleInfo {
         null => {
             return error ReflectErr.OpaqueTypeNotInspectable;
         },
-    };
+    }
     var elems: List<Type> = [];
     for index in 0..len {
         let elem = tuple_elem(subject, index.as(usize)) match {
@@ -513,15 +507,10 @@ pub pure comptime fn reflect_tuple(subject: Type) -> !ReflectErr TupleInfo {
             null => {
                 return error ReflectErr.OpaqueTypeNotInspectable;
             },
-        };
+        }
         elems.append(elem);
     }
-    TupleInfo {
-        raw_subject: subject,
-        raw_elements: elems,
-        raw_length: len,
-        raw_span: SourceSpan.synthetic(),
-    }
+    TupleInfo { raw_subject: subject, raw_elements: elems, raw_length: len, raw_span: SourceSpan.synthetic() }
 }
 
 pub pure comptime fn reflect_function(subject: Type) -> !ReflectErr FunctionInfo {
@@ -529,11 +518,7 @@ pub pure comptime fn reflect_function(subject: Type) -> !ReflectErr FunctionInfo
         return error ReflectErr.NotFunction;
     }
     let callable = reflect_callable(subject);
-    let stage = if callable.is_comptime() {
-        FunctionStage.comptime_fn
-    } else {
-        FunctionStage.runtime_fn
-    };
+    let stage = if callable.is_comptime() { FunctionStage.comptime_fn } else { FunctionStage.runtime_fn }
     FunctionInfo {
         raw_subject: callable.Subject(),
         raw_callable: callable.Callable(),

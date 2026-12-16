@@ -1,6 +1,5 @@
 use builtin.fmt.Debug;
 
-
 {-
     Unified domain error enumeration for external schema specification
     export (e.g. `.json_schema_2020`, `.openapi_3_1`, `.protobuf_v3`).

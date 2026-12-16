@@ -178,10 +178,11 @@ test fixed_allocator {
     let layout? = Layout.new(8192u64, 8u64) else { fail() }
 
     -- The aligned array stays live and is accessed exclusively by this allocator.
-    var fba = (unsafe {
-        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fba =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         var map = SourceMap<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
         let id = map.add("a", "xyz")! {

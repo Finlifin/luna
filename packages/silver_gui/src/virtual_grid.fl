@@ -28,11 +28,10 @@ impl VirtualGrid {
         assert(rows > 0usize and columns > 0usize and rows <= usize.MAX / columns);
         let count = rows * columns;
         var links = Vec<usize>.with_capacity(count);
-        for _ in 0usize..count { links.push(usize.MAX); }
-        VirtualGrid {
-            generation: 0u64, rows: rows, columns: columns, top: 0usize, left: 0usize,
-            links: links, head: count, cursor: count,
+        for _ in 0usize..count {
+            links.push(usize.MAX);
         }
+        VirtualGrid { generation: 0u64, rows: rows, columns: columns, top: 0usize, left: 0usize, links: links, head: count, cursor: count }
     }
 
     pub fn top(*self) -> usize = self.top.*;
@@ -42,10 +41,7 @@ impl VirtualGrid {
 
     pub fn cell(*self, slot: usize) -> ?GridCell {
         return null while slot >= self.links.len();
-        GridCell {
-            generation: self.generation.*, slot: slot, row: self.top.* + slot / self.columns.*,
-            column: self.left.* + slot % self.columns.*,
-        }
+        GridCell { generation: self.generation.*, slot: slot, row: self.top.* + slot / self.columns.*, column: self.left.* + slot % self.columns.* }
     }
 
     -- Rebinding away and back must still reject late results for the old slot.
@@ -61,6 +57,7 @@ impl VirtualGrid {
 
     pub fn invalidate(*self, row: usize, column: usize) {
         let i? = self.slot(row, column) else { return; }
+
         -- MAX denotes a clean slot. The viewport length terminates the list.
         return while i >= self.cursor.* or self.links[i].* != usize.MAX;
         self.links[i].* = self.head.*;

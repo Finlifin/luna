@@ -14,10 +14,7 @@ use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 pub trait Validate where profile: Symbol {
     fn validate(*self) -> !ValidationErr void;
 
-    fn validate_into(
-        *self,
-        report: *ValidationReport<.A = A, .allocator = allocator>,
-    ) -> !DecideAllocErr(allocator) bool
+    fn validate_into(*self, report: *ValidationReport<.A = A, .allocator = allocator>) -> !DecideAllocErr(allocator) bool
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

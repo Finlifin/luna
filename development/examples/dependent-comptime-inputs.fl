@@ -35,9 +35,5 @@ comptime fn Select(flag: bool) -> Type {
 }
 
 fn run() -> Tuple<bool, Char, bool> {
-    (
-        forward(bool, true),
-        identity(Select(false), 'x'),
-        reordered(true, bool, false),
-    )
+    (forward(bool, true), identity(Select(false), 'x'), reordered(true, bool, false))
 }

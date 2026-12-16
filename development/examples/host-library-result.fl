@@ -25,10 +25,7 @@ impl resources.Drop for Recovery {
 fn recover_trial(ok: bool, succeed: bool) -> bool {
     var called = false;
     var retired = false;
-    let state = Recovery {
-        called: called.ref,
-        retired: retired.ref,
-    }
+    let state = Recovery { called: called.ref, retired: retired.ref }
     let recover = |reason: bool| -> !u32 bool {
         assumes not state.called.*;
         state.called.* = true;
@@ -46,20 +43,14 @@ fn recover_trial(ok: bool, succeed: bool) -> bool {
 fn fallback_trial(ok: bool) -> bool {
     var called = false;
     var retired = false;
-    let state = Recovery {
-        called: called.ref,
-        retired: retired.ref,
-    }
+    let state = Recovery { called: called.ref, retired: retired.ref }
     let fallback = |reason: bool| {
         assumes not state.called.*;
         state.called.* = true;
         reason
     }
     let input: !bool bool = if ok { true } else { error true }
-    let value =
-        input
-            .as(ErrorResultOps<bool, bool>)
-            .unwrap_or_else(fallback);
+    let value = input.as(ErrorResultOps<bool, bool>).unwrap_or_else(fallback);
     value and called == not ok and retired
 }
 
@@ -73,22 +64,10 @@ fn failed(value: bool) -> !bool bool {
 
 fn run() -> bool {
     let mapped = good(false).as(ErrorResultOps<bool, bool>).map<bool>(invert);
-    let mapped_err =
-        failed(false)
-            .as(ErrorResultOps<bool, bool>)
-            .map_err<bool>(invert);
-    let chained =
-        good(true)
-            .as(ErrorResultOps<bool, bool>)
-            .and_then<bool>(choose);
-    let rejected =
-        good(false)
-            .as(ErrorResultOps<bool, bool>)
-            .and_then<bool>(choose);
-    let preserved =
-        failed(true)
-            .as(ErrorResultOps<bool, bool>)
-            .and_then<bool>(choose);
+    let mapped_err = failed(false).as(ErrorResultOps<bool, bool>).map_err<bool>(invert);
+    let chained = good(true).as(ErrorResultOps<bool, bool>).and_then<bool>(choose);
+    let rejected = good(false).as(ErrorResultOps<bool, bool>).and_then<bool>(choose);
+    let preserved = failed(true).as(ErrorResultOps<bool, bool>).and_then<bool>(choose);
     (mapped match {
         value! => value,
         error _ => false,

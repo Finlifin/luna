@@ -1,86 +1,46 @@
 use List;
-use builtin.{
-    Float,
-    Integer,
-    Type,
-    bf16,
-    bool,
-    f16,
-    f32,
-    f64,
-    str,
-    void,
-}
+use builtin.{Float, Integer, Type, bf16, bool, f16, f32, f64, str, void}
 use data.text.ComptimeTextBytes;
 
 {- Comptime operator protocol companions for meta.ops.
    All comptime operator traits use value-reference `self` semantics with no pointers. -}
-
-pub pure comptime trait ComptimeAdd
-where
-    .Rhs: Type = Self,
-    .postfix: str = "",
-{
+pub pure comptime trait ComptimeAdd where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn add(self, rhs: Rhs) -> Output;
 }
 
-pub pure comptime trait ComptimeSub
-where
-    .Rhs: Type = Self,
-    .postfix: str = "",
-{
+pub pure comptime trait ComptimeSub where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn sub(self, rhs: Rhs) -> Output;
 }
 
-pub pure comptime trait ComptimeMul
-where
-    .Rhs: Type = Self,
-    .postfix: str = "",
-{
+pub pure comptime trait ComptimeMul where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn mul(self, rhs: Rhs) -> Output;
 }
 
-pub pure comptime trait ComptimeDiv
-where
-    .Rhs: Type = Self,
-    .postfix: str = "",
-{
+pub pure comptime trait ComptimeDiv where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn div(self, rhs: Rhs) -> Output;
 }
 
-pub pure comptime trait ComptimeRem
-where
-    .Rhs: Type = Self,
-    .postfix: str = "",
-{
+pub pure comptime trait ComptimeRem where .Rhs: Type = Self, .postfix: str = "" {
     assoc Output: Type;
 
     pure comptime fn rem(self, rhs: Rhs) -> Output;
 }
 
-pub pure comptime trait ComptimeLt
-where
-    .Rhs: Type = Self,
-    postfix: str,
-{
+pub pure comptime trait ComptimeLt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     pure comptime fn lt(self, rhs: Rhs) -> Output;
 }
 
-pub pure comptime trait ComptimeGt
-where
-    .Rhs: Type = Self,
-    postfix: str,
-{
+pub pure comptime trait ComptimeGt where .Rhs: Type = Self, postfix: str {
     assoc Output: Type;
 
     pure comptime fn gt(self, rhs: Rhs) -> Output;
@@ -98,54 +58,33 @@ pub pure comptime trait ComptimeNot {
     pure comptime fn invert(self) -> Output;
 }
 
-pub pure comptime trait ComptimeImplies
-where
-    .Rhs: Type = Self,
-{
+pub pure comptime trait ComptimeImplies where .Rhs: Type = Self {
     assoc Output: Type;
 
     pure comptime fn implies(self, rhs: Rhs) -> Output;
 }
 
-pub pure comptime trait ComptimeAddAssign
-where
-    .Rhs: Type = Self,
-{
+pub pure comptime trait ComptimeAddAssign where .Rhs: Type = Self {
     comptime fn add_assign(self, rhs: Rhs) -> void;
 }
 
-pub pure comptime trait ComptimeSubAssign
-where
-    .Rhs: Type = Self,
-{
+pub pure comptime trait ComptimeSubAssign where .Rhs: Type = Self {
     comptime fn sub_assign(self, rhs: Rhs) -> void;
 }
 
-pub pure comptime trait ComptimeMulAssign
-where
-    .Rhs: Type = Self,
-{
+pub pure comptime trait ComptimeMulAssign where .Rhs: Type = Self {
     comptime fn mul_assign(self, rhs: Rhs) -> void;
 }
 
-pub pure comptime trait ComptimeDivAssign
-where
-    .Rhs: Type = Self,
-{
+pub pure comptime trait ComptimeDivAssign where .Rhs: Type = Self {
     comptime fn div_assign(self, rhs: Rhs) -> void;
 }
 
-pub pure comptime trait ComptimeRemAssign
-where
-    .Rhs: Type = Self,
-{
+pub pure comptime trait ComptimeRemAssign where .Rhs: Type = Self {
     comptime fn rem_assign(self, rhs: Rhs) -> void;
 }
 
-pub pure comptime trait ComptimeIndex
-where
-    Idx: Type,
-{
+pub pure comptime trait ComptimeIndex where Idx: Type {
     assoc Output: Type;
 
     comptime fn index(self, idx: Idx) -> Output;
@@ -168,7 +107,6 @@ comptime impl ComptimeAdd<.Rhs = List<T>, .postfix = "+"> for List<T> where T: T
 }
 
 -- ── Standard Comptime Primitive Implementations ─────────────────────────────
-
 comptime impl ComptimeNot for bool {
     assoc Output: Type = bool;
 

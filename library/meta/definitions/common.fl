@@ -13,7 +13,7 @@ pub use definitions.fields.{
     repeat_visibility,
     symbol_list_eq,
     validate_symbol_names,
-};
+}
 
 {- Builder-side function parameter specification. -}
 pub struct ParamSpec {
@@ -24,18 +24,8 @@ pub struct ParamSpec {
 }
 
 impl ParamSpec {
-    pub pure comptime fn new(
-        name: Symbol,
-        param_type: Type,
-        .is_named_optional: bool = false,
-        .default_source: ?str = null,
-    ) -> Self {
-        Self {
-            name: name,
-            param_type: param_type,
-            is_named_optional: is_named_optional,
-            default_source: default_source,
-        }
+    pub pure comptime fn new(name: Symbol, param_type: Type, .is_named_optional: bool = false, .default_source: ?str = null) -> Self {
+        Self { name: name, param_type: param_type, is_named_optional: is_named_optional, default_source: default_source }
     }
 
     pub pure comptime fn ParamType(self) -> Type {
@@ -52,19 +42,11 @@ pub struct AssocItemSpec {
 
 impl AssocItemSpec {
     pub pure comptime fn assoc_type(name: Symbol, .default_type: ?Type = null) -> Self {
-        Self {
-            name: name,
-            is_type: true,
-            item_type: default_type,
-        }
+        Self { name: name, is_type: true, item_type: default_type }
     }
 
     pub pure comptime fn assoc_const(name: Symbol, const_type: Type) -> Self {
-        Self {
-            name: name,
-            is_type: false,
-            item_type: const_type,
-        }
+        Self { name: name, is_type: false, item_type: const_type }
     }
 
     pub pure comptime fn ItemType(self) -> ?Type {
@@ -85,11 +67,7 @@ impl ItemHandle {
         .visibility: Visibility = Visibility.package,
         .span: SourceSpan = SourceSpan.synthetic(),
     ) -> Self {
-        Self {
-            raw_full_path: full_path,
-            raw_visibility: visibility,
-            raw_span: span,
-        }
+        Self { raw_full_path: full_path, raw_visibility: visibility, raw_span: span }
     }
 
     pub pure comptime fn full_path(self) -> List<Symbol> {

@@ -1,6 +1,5 @@
 use builtin.fmt.Debug;
 
-
 {-
     Unified domain error enumeration for non-UTF-8 text transcoding and
     wire-level byte/text encoding protocols (Base64, Hex, Percent, etc.).

@@ -30,11 +30,7 @@ impl Retire for Step {
 effect select(pointer: *bool) -> *bool;
 
 fn subject(pointer: *bool, counter: *Stage) -> #select *bool {
-    let called = Step {
-        counter: counter,
-        expected: 1,
-        next: 2,
-    }
+    let called = Step { counter: counter, expected: 1, next: 2 }
     select(pointer)#
 }
 
@@ -44,28 +40,16 @@ fn trial(early: bool, again: bool) -> bool {
     var first = false;
     var active = true;
     do {
-        let caller = Step {
-            counter: counter,
-            expected: 3,
-            next: 4,
-        }
+        let caller = Step { counter: counter, expected: 3, next: 4 }
         while active {
             active = false;
-            let installer = Step {
-                counter: counter,
-                expected: 2,
-                next: 3,
-            }
+            let installer = Step { counter: counter, expected: 2, next: 3 }
             let selected = subject(first.ref, counter)# {
                 select(
                     value,
                 ) =>
                     do {
-                        let arm = Step {
-                            counter: counter,
-                            expected: 0,
-                            next: 1,
-                        }
+                        let arm = Step { counter: counter, expected: 0, next: 1 }
                         if early {
                             if again {
                                 continue;

@@ -96,13 +96,7 @@ comptime fn list_protocol_equality() -> bool {
     let right: List<FoldedKey> = [FoldedKey { value: 22 }];
     let nested: List<List<Integer>> = [empty, first];
     let nested_same: List<List<Integer>> = [empty, same];
-    empty.eq(empty)
-        and first.eq(same)
-        and first.ne(different)
-        and first.ne(short)
-        and empty.ne(first)
-        and left.eq(right)
-        and nested.eq(nested_same)
+    empty.eq(empty) and first.eq(same) and first.ne(different) and first.ne(short) and empty.ne(first) and left.eq(right) and nested.eq(nested_same)
 }
 
 test list_element_equality_protocol {
@@ -147,12 +141,7 @@ comptime fn optional_protocol_equality() -> bool {
     let different: ?FoldedKey = FoldedKey { value: 23 }
     let nested: ??FoldedKey = left;
     let nested_same: ??FoldedKey = right;
-    empty.eq(empty)
-        and empty.ne(left)
-        and left.ne(empty)
-        and left.eq(right)
-        and left.ne(different)
-        and nested.eq(nested_same)
+    empty.eq(empty) and empty.ne(left) and left.ne(empty) and left.eq(right) and left.ne(different) and nested.eq(nested_same)
 }
 
 test optional_payload_equality_protocol {
@@ -183,11 +172,7 @@ comptime fn error_protocols() -> bool {
     let right: !FoldedKey FoldedKey = FoldedKey { value: 22 }
     let failure: !FoldedKey FoldedKey = error FoldedKey { value: 12 }
     let same: !FoldedKey FoldedKey = error FoldedKey { value: 22 }
-    left.eq(right)
-        and failure.eq(same)
-        and left.ne(failure)
-        and left.hash() == right.hash()
-        and failure.hash() == same.hash()
+    left.eq(right) and failure.eq(same) and left.ne(failure) and left.hash() == right.hash() and failure.hash() == same.hash()
 }
 
 test error_payload_protocols {

@@ -22,8 +22,6 @@ pub pure comptime fn tag(label: Symbol) -> Object {
 }
 
 pub pure comptime fn property_iterations(count: usize) -> Object {
-    let attr: Object = {
-        testing_property_iterations: count,
-    }
+    let attr: Object = { testing_property_iterations: count }
     attr
 }

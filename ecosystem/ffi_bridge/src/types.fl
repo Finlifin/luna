@@ -112,16 +112,10 @@ derive Clone, Copy, Eq for ForeignLayoutSpec;
 
 impl ForeignLayoutSpec {
     pub pure comptime fn of(comptime T: Type, abi_tag: Symbol) -> Self {
-        ForeignLayoutSpec {
-            byte_size: Type.size_of(T),
-            byte_align: Type.align_of(T),
-            abi_tag: abi_tag,
-        }
+        ForeignLayoutSpec { byte_size: Type.size_of(T), byte_align: Type.align_of(T), abi_tag: abi_tag }
     }
 
     pub pure fn matches_layout(self, other: Self) -> bool {
-        self.byte_size == other.byte_size
-            and self.byte_align == other.byte_align
-            and self.abi_tag == other.abi_tag
+        self.byte_size == other.byte_size and self.byte_align == other.byte_align and self.abi_tag == other.abi_tag
     }
 }

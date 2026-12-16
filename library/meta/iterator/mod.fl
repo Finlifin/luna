@@ -1,33 +1,8 @@
 use List;
 use bindings;
-use builtin.{
-    Integer,
-    Order,
-    Tuple,
-    Type,
-    bf16,
-    bool,
-    char,
-    f16,
-    f32,
-    f64,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    str,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-    void,
-}
+use builtin.{Integer, Order, Tuple, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}
 use data.resources.ComptimeClone;
-use data.text.{ComptimeTextBytes, decode_utf8_char};
+use data.text.{ComptimeTextBytes, decode_utf8_char}
 use numeric.conversions.ComptimeDefault;
 use numeric.equality.ComptimeEq;
 use numeric.ordering.ComptimeOrd;
@@ -39,7 +14,6 @@ use text.bindings as text_bindings;
     method names (zero `comptime_` prefixes) and comptime value-reference `self`
     semantics (zero pointers).
 -}
-
 pub pure comptime trait ComptimeIntoIterator {
     assoc Item: Type;
     assoc Iter: Type;
@@ -47,20 +21,14 @@ pub pure comptime trait ComptimeIntoIterator {
     comptime fn into_iter(self) -> Iter;
 }
 
-pub pure comptime trait ComptimeFromIterator
-where
-    T,
-{
+pub pure comptime trait ComptimeFromIterator where T {
     comptime fn from_iter(iter: I) -> Self
     where
         I :- ComptimeIterator,
         requires I.Item == T;
 }
 
-pub pure comptime trait ComptimeExtend
-where
-    T,
-{
+pub pure comptime trait ComptimeExtend where T {
     comptime fn extend_from(self, iter: I)
     where
         I :- ComptimeIterator,
@@ -71,20 +39,14 @@ where
     }
 }
 
-pub pure comptime trait ComptimeSum
-where
-    .A: Type = Self,
-{
+pub pure comptime trait ComptimeSum where .A: Type = Self {
     comptime fn sum(iter: I) -> Self
     where
         I :- ComptimeIterator,
         requires I.Item == A;
 }
 
-pub pure comptime trait ComptimeProduct
-where
-    .A: Type = Self,
-{
+pub pure comptime trait ComptimeProduct where .A: Type = Self {
     comptime fn product(iter: I) -> Self
     where
         I :- ComptimeIterator,
@@ -105,14 +67,7 @@ pub pure comptime trait ComptimeIterator {
         }
     }
 
-    comptime fn try_foreach(
-        self,
-        f: %c comptime fn(Item) -> !E void,
-    ) -> !E void
-    where
-        E,
-        c: Type.vars.Closure,
-    {
+    comptime fn try_foreach(self, f: %c comptime fn(Item) -> !E void) -> !E void where E, c: Type.vars.Closure {
         while true {
             self.next() match {
                 item? => {
@@ -126,15 +81,7 @@ pub pure comptime trait ComptimeIterator {
         }
     }
 
-    comptime fn fold(
-        self,
-        init: A,
-        f: %c comptime fn(A, Item) -> A,
-    ) -> A
-    where
-        A,
-        c: Type.vars.Closure,
-    {
+    comptime fn fold(self, init: A, f: %c comptime fn(A, Item) -> A) -> A where A, c: Type.vars.Closure {
         var acc = init;
         while true {
             self.next() match {
@@ -147,16 +94,7 @@ pub pure comptime trait ComptimeIterator {
         acc
     }
 
-    comptime fn try_fold(
-        self,
-        init: A,
-        f: %c comptime fn(A, Item) -> !E A,
-    ) -> !E A
-    where
-        A,
-        E,
-        c: Type.vars.Closure,
-    {
+    comptime fn try_fold(self, init: A, f: %c comptime fn(A, Item) -> !E A) -> !E A where A, E, c: Type.vars.Closure {
         var acc = init;
         while true {
             self.next() match {
@@ -164,7 +102,7 @@ pub pure comptime trait ComptimeIterator {
                     acc = f(acc, item) match {
                         next_acc! => next_acc,
                         error failure => return error failure,
-                    };
+                    }
                 },
                 null => break,
             }
@@ -172,14 +110,11 @@ pub pure comptime trait ComptimeIterator {
         acc
     }
 
-    comptime fn reduce(
-        self,
-        f: %c comptime fn(Item, Item) -> Item,
-    ) -> ?Item where c: Type.vars.Closure {
+    comptime fn reduce(self, f: %c comptime fn(Item, Item) -> Item) -> ?Item where c: Type.vars.Closure {
         var acc = self.next() match {
             first? => first,
             null => return null,
-        };
+        }
         while true {
             self.next() match {
                 item? => {
@@ -191,25 +126,18 @@ pub pure comptime trait ComptimeIterator {
         acc
     }
 
-    comptime fn try_reduce(
-        self,
-        f: %c comptime fn(Item, Item) -> !E Item,
-    ) -> !E ?Item
-    where
-        E,
-        c: Type.vars.Closure,
-    {
+    comptime fn try_reduce(self, f: %c comptime fn(Item, Item) -> !E Item) -> !E ?Item where E, c: Type.vars.Closure {
         var acc = self.next() match {
             first? => first,
             null => return null,
-        };
+        }
         while true {
             self.next() match {
                 item? => {
                     acc = f(acc, item) match {
                         next_acc! => next_acc,
                         error failure => return error failure,
-                    };
+                    }
                 },
                 null => break,
             }
@@ -217,10 +145,7 @@ pub pure comptime trait ComptimeIterator {
         acc
     }
 
-    comptime fn any(
-        self,
-        pred: %c comptime fn(Item) -> bool,
-    ) -> bool where c: Type.vars.Closure {
+    comptime fn any(self, pred: %c comptime fn(Item) -> bool) -> bool where c: Type.vars.Closure {
         while true {
             self.next() match {
                 item? => {
@@ -234,10 +159,7 @@ pub pure comptime trait ComptimeIterator {
         false
     }
 
-    comptime fn all(
-        self,
-        pred: %c comptime fn(Item) -> bool,
-    ) -> bool where c: Type.vars.Closure {
+    comptime fn all(self, pred: %c comptime fn(Item) -> bool) -> bool where c: Type.vars.Closure {
         while true {
             self.next() match {
                 item? => {
@@ -251,10 +173,7 @@ pub pure comptime trait ComptimeIterator {
         true
     }
 
-    comptime fn find(
-        self,
-        pred: %c comptime fn(Item) -> bool,
-    ) -> ?Item where c: Type.vars.Closure {
+    comptime fn find(self, pred: %c comptime fn(Item) -> bool) -> ?Item where c: Type.vars.Closure {
         while true {
             self.next() match {
                 item? => {
@@ -268,14 +187,7 @@ pub pure comptime trait ComptimeIterator {
         null
     }
 
-    comptime fn find_map(
-        self,
-        f: %c comptime fn(Item) -> ?U,
-    ) -> ?U
-    where
-        U,
-        c: Type.vars.Closure,
-    {
+    comptime fn find_map(self, f: %c comptime fn(Item) -> ?U) -> ?U where U, c: Type.vars.Closure {
         while true {
             self.next() match {
                 item? => {
@@ -290,10 +202,7 @@ pub pure comptime trait ComptimeIterator {
         null
     }
 
-    comptime fn position(
-        self,
-        pred: %c comptime fn(Item) -> bool,
-    ) -> ?Integer where c: Type.vars.Closure {
+    comptime fn position(self, pred: %c comptime fn(Item) -> bool) -> ?Integer where c: Type.vars.Closure {
         var idx: Integer = 0;
         while true {
             self.next() match {
@@ -378,10 +287,7 @@ pub pure comptime trait ComptimeIterator {
         P.as(ComptimeProduct<.A = Item>).product(self)
     }
 
-    comptime fn partition(
-        self,
-        pred: %c comptime fn(Item) -> bool,
-    ) -> Tuple<B, B>
+    comptime fn partition(self, pred: %c comptime fn(Item) -> bool) -> Tuple<B, B>
     where
         B,
         c: Type.vars.Closure,
@@ -433,22 +339,25 @@ pub pure comptime trait ComptimeIterator {
         (left, right)
     }
 
-    comptime fn min(self) -> ?Item where requires Item :- ComptimeOrd {
+    comptime fn min(self) -> ?Item
+    where
+        requires Item :- ComptimeOrd,
+    {
         self.min_by(|a, b| a.as(ComptimeOrd).cmp(b))
     }
 
-    comptime fn max(self) -> ?Item where requires Item :- ComptimeOrd {
+    comptime fn max(self) -> ?Item
+    where
+        requires Item :- ComptimeOrd,
+    {
         self.max_by(|a, b| a.as(ComptimeOrd).cmp(b))
     }
 
-    comptime fn min_by(
-        self,
-        compare: %c comptime fn(Item, Item) -> Order,
-    ) -> ?Item where c: Type.vars.Closure {
+    comptime fn min_by(self, compare: %c comptime fn(Item, Item) -> Order) -> ?Item where c: Type.vars.Closure {
         var best = self.next() match {
             first? => first,
             null => return null,
-        };
+        }
         while true {
             self.next() match {
                 item? => {
@@ -465,14 +374,11 @@ pub pure comptime trait ComptimeIterator {
         best
     }
 
-    comptime fn max_by(
-        self,
-        compare: %c comptime fn(Item, Item) -> Order,
-    ) -> ?Item where c: Type.vars.Closure {
+    comptime fn max_by(self, compare: %c comptime fn(Item, Item) -> Order) -> ?Item where c: Type.vars.Closure {
         var best = self.next() match {
             first? => first,
             null => return null,
-        };
+        }
         while true {
             self.next() match {
                 item? => {
@@ -489,10 +395,7 @@ pub pure comptime trait ComptimeIterator {
         best
     }
 
-    comptime fn min_by_key(
-        self,
-        key: %c comptime fn(Item) -> K,
-    ) -> ?Item
+    comptime fn min_by_key(self, key: %c comptime fn(Item) -> K) -> ?Item
     where
         K,
         c: Type.vars.Closure,
@@ -501,7 +404,7 @@ pub pure comptime trait ComptimeIterator {
         var best = self.next() match {
             first? => first,
             null => return null,
-        };
+        }
         var best_k = key(best);
         while true {
             self.next() match {
@@ -521,10 +424,7 @@ pub pure comptime trait ComptimeIterator {
         best
     }
 
-    comptime fn max_by_key(
-        self,
-        key: %c comptime fn(Item) -> K,
-    ) -> ?Item
+    comptime fn max_by_key(self, key: %c comptime fn(Item) -> K) -> ?Item
     where
         K,
         c: Type.vars.Closure,
@@ -533,7 +433,7 @@ pub pure comptime trait ComptimeIterator {
         var best = self.next() match {
             first? => first,
             null => return null,
-        };
+        }
         var best_k = key(best);
         while true {
             self.next() match {
@@ -553,62 +453,49 @@ pub pure comptime trait ComptimeIterator {
         best
     }
 
-    comptime fn eq_by(
-        self,
-        other: J,
-        eq_fn: %c comptime fn(Item, J.Item) -> bool,
-    ) -> bool
-    where
-        J :- ComptimeIterator,
-        c: Type.vars.Closure,
-    {
+    comptime fn eq_by(self, other: J, eq_fn: %c comptime fn(Item, J.Item) -> bool) -> bool where J :- ComptimeIterator, c: Type.vars.Closure {
         var rhs = other;
         while true {
             let a = self.as(ComptimeIterator).next();
             let b = rhs.as(ComptimeIterator).next();
             a match {
-                va? => b match {
-                    vb? => {
-                        if not eq_fn(va, vb) {
-                            return false;
-                        }
+                va? =>
+                    b match {
+                        vb? => {
+                            if not eq_fn(va, vb) {
+                                return false;
+                            }
+                        },
+                        null => return false,
                     },
-                    null => return false,
-                },
                 null => return b matches null,
             }
         }
         true
     }
 
-    comptime fn cmp_by(
-        self,
-        other: J,
-        cmp_fn: %c comptime fn(Item, J.Item) -> Order,
-    ) -> Order
-    where
-        J :- ComptimeIterator,
-        c: Type.vars.Closure,
-    {
+    comptime fn cmp_by(self, other: J, cmp_fn: %c comptime fn(Item, J.Item) -> Order) -> Order where J :- ComptimeIterator, c: Type.vars.Closure {
         var rhs = other;
         while true {
             let a = self.as(ComptimeIterator).next();
             let b = rhs.as(ComptimeIterator).next();
             a match {
-                va? => b match {
-                    vb? => {
-                        let ord = cmp_fn(va, vb);
-                        ord match {
-                            .equal => {},
-                            _ => return ord,
-                        }
+                va? =>
+                    b match {
+                        vb? => {
+                            let ord = cmp_fn(va, vb);
+                            ord match {
+                                .equal => {},
+                                _ => return ord,
+                            }
+                        },
+                        null => return .greater,
                     },
-                    null => return .greater,
-                },
-                null => return b match {
-                    _? => .less,
-                    null => .equal,
-                },
+                null =>
+                    return b match {
+                        _? => .less,
+                        null => .equal,
+                    },
             }
         }
         .equal
@@ -625,15 +512,16 @@ pub pure comptime trait ComptimeIterator {
             let a = self.as(ComptimeIterator).next();
             let b = rhs.as(ComptimeIterator).next();
             a match {
-                va? => b match {
-                    vb? => {
-                        let vb_item: Item = vb;
-                        if not va.as(ComptimeEq).eq(vb_item) {
-                            return false;
-                        }
+                va? =>
+                    b match {
+                        vb? => {
+                            let vb_item: Item = vb;
+                            if not va.as(ComptimeEq).eq(vb_item) {
+                                return false;
+                            }
+                        },
+                        null => return false,
                     },
-                    null => return false,
-                },
                 null => return b matches null,
             }
         }
@@ -660,21 +548,23 @@ pub pure comptime trait ComptimeIterator {
             let a = self.as(ComptimeIterator).next();
             let b = rhs.as(ComptimeIterator).next();
             a match {
-                va? => b match {
-                    vb? => {
-                        let vb_item: Item = vb;
-                        let ord = va.as(ComptimeOrd).cmp(vb_item);
-                        ord match {
-                            .equal => {},
-                            _ => return ord,
-                        }
+                va? =>
+                    b match {
+                        vb? => {
+                            let vb_item: Item = vb;
+                            let ord = va.as(ComptimeOrd).cmp(vb_item);
+                            ord match {
+                                .equal => {},
+                                _ => return ord,
+                            }
+                        },
+                        null => return .greater,
                     },
-                    null => return .greater,
-                },
-                null => return b match {
-                    _? => .less,
-                    null => .equal,
-                },
+                null =>
+                    return b match {
+                        _? => .less,
+                        null => .equal,
+                    },
             }
         }
         .equal
@@ -717,43 +607,19 @@ pub pure comptime trait ComptimeIterator {
     }
 
     -- Adapters (identical names to `builtin.Iterator`)
-    comptime fn map(
-        self,
-        f: %c comptime fn(Item) -> U,
-    ) -> ComptimeMapIterator<Self, U, c>
-    where
-        U,
-        c: Type.vars.Closure,
-    {
+    comptime fn map(self, f: %c comptime fn(Item) -> U) -> ComptimeMapIterator<Self, U, c> where U, c: Type.vars.Closure {
         ComptimeMapIterator<Self, U, c> { inner: self, mapper: f }
     }
 
-    comptime fn filter(
-        self,
-        pred: %c comptime fn(Item) -> bool,
-    ) -> ComptimeFilterIterator<Self, c> where c: Type.vars.Closure {
+    comptime fn filter(self, pred: %c comptime fn(Item) -> bool) -> ComptimeFilterIterator<Self, c> where c: Type.vars.Closure {
         ComptimeFilterIterator<Self, c> { inner: self, pred: pred }
     }
 
-    comptime fn filter_map(
-        self,
-        f: %c comptime fn(Item) -> ?U,
-    ) -> ComptimeFilterMapIterator<Self, U, c>
-    where
-        U,
-        c: Type.vars.Closure,
-    {
+    comptime fn filter_map(self, f: %c comptime fn(Item) -> ?U) -> ComptimeFilterMapIterator<Self, U, c> where U, c: Type.vars.Closure {
         ComptimeFilterMapIterator<Self, U, c> { inner: self, mapper: f }
     }
 
-    comptime fn map_while(
-        self,
-        f: %c comptime fn(Item) -> ?U,
-    ) -> ComptimeMapWhileIterator<Self, U, c>
-    where
-        U,
-        c: Type.vars.Closure,
-    {
+    comptime fn map_while(self, f: %c comptime fn(Item) -> ?U) -> ComptimeMapWhileIterator<Self, U, c> where U, c: Type.vars.Closure {
         ComptimeMapWhileIterator<Self, U, c> { inner: self, mapper: f, stopped: false }
     }
 
@@ -761,19 +627,11 @@ pub pure comptime trait ComptimeIterator {
         self,
         init: A,
         f: %c comptime fn(A, Item) -> ?Tuple<A, U>,
-    ) -> ComptimeScanIterator<Self, A, U, c>
-    where
-        A,
-        U,
-        c: Type.vars.Closure,
-    {
+    ) -> ComptimeScanIterator<Self, A, U, c> where A, U, c: Type.vars.Closure {
         ComptimeScanIterator<Self, A, U, c> { inner: self, state: init, step: f, stopped: false }
     }
 
-    comptime fn inspect(
-        self,
-        f: %c comptime fn(Item),
-    ) -> ComptimeInspectIterator<Self, c> where c: Type.vars.Closure {
+    comptime fn inspect(self, f: %c comptime fn(Item)) -> ComptimeInspectIterator<Self, c> where c: Type.vars.Closure {
         ComptimeInspectIterator<Self, c> { inner: self, observer: f }
     }
 
@@ -781,10 +639,7 @@ pub pure comptime trait ComptimeIterator {
         ComptimeTakeIterator<Self> { inner: self, remaining: if count > 0 { count } else { 0 } }
     }
 
-    comptime fn take_while(
-        self,
-        pred: %c comptime fn(Item) -> bool,
-    ) -> ComptimeTakeWhileIterator<Self, c> where c: Type.vars.Closure {
+    comptime fn take_while(self, pred: %c comptime fn(Item) -> bool) -> ComptimeTakeWhileIterator<Self, c> where c: Type.vars.Closure {
         ComptimeTakeWhileIterator<Self, c> { inner: self, pred: pred, stopped: false }
     }
 
@@ -792,34 +647,20 @@ pub pure comptime trait ComptimeIterator {
         ComptimeSkipIterator<Self> { inner: self, remaining: if count > 0 { count } else { 0 } }
     }
 
-    comptime fn skip_while(
-        self,
-        pred: %c comptime fn(Item) -> bool,
-    ) -> ComptimeSkipWhileIterator<Self, c> where c: Type.vars.Closure {
+    comptime fn skip_while(self, pred: %c comptime fn(Item) -> bool) -> ComptimeSkipWhileIterator<Self, c> where c: Type.vars.Closure {
         ComptimeSkipWhileIterator<Self, c> { inner: self, pred: pred, skipping: true }
     }
 
     comptime fn step_by(self, step: Integer) -> ComptimeStepByIterator<Self> {
-        ComptimeStepByIterator<Self> {
-            inner: self,
-            step: if step > 0 { step } else { 1 },
-            first: true,
-        }
+        ComptimeStepByIterator<Self> { inner: self, step: if step > 0 { step } else { 1 }, first: true }
     }
 
-    comptime fn chain(
-        self,
-        next_iter: J,
-    ) -> ComptimeChainIterator<Self, J>
+    comptime fn chain(self, next_iter: J) -> ComptimeChainIterator<Self, J>
     where
         J :- ComptimeIterator,
         requires J.Item == Item,
     {
-        ComptimeChainIterator<Self, J> {
-            first: self,
-            second: next_iter,
-            first_done: false,
-        }
+        ComptimeChainIterator<Self, J> { first: self, second: next_iter, first_done: false }
     }
 
     comptime fn enumerate(self) -> ComptimeEnumerateIterator<Self> {
@@ -829,11 +670,7 @@ pub pure comptime trait ComptimeIterator {
     comptime fn flat_map(
         self,
         f: %c comptime fn(Item) -> J,
-    ) -> ComptimeFlatMapIterator<Self, J, c>
-    where
-        J :- ComptimeIterator,
-        c: Type.vars.Closure,
-    {
+    ) -> ComptimeFlatMapIterator<Self, J, c> where J :- ComptimeIterator, c: Type.vars.Closure {
         ComptimeFlatMapIterator<Self, J, c> { inner: self, mapper: f, current: null }
     }
 
@@ -848,41 +685,18 @@ pub pure comptime trait ComptimeIterator {
     where
         requires Item :- ComptimeClone,
     {
-        ComptimeIntersperseIterator<Self, Item> {
-            inner: self,
-            separator: sep,
-            peeked: null,
-            has_peeked: false,
-            started: false,
-            emit_sep: false,
-        }
+        ComptimeIntersperseIterator<Self, Item> { inner: self, separator: sep, peeked: null, has_peeked: false, started: false, emit_sep: false }
     }
 
-    comptime fn intersperse_with(
-        self,
-        make: %c comptime fn() -> Item,
-    ) -> ComptimeIntersperseWithIterator<Self, Item, c> where c: Type.vars.Closure {
-        ComptimeIntersperseWithIterator<Self, Item, c> {
-            inner: self,
-            make_sep: make,
-            peeked: null,
-            has_peeked: false,
-            started: false,
-            emit_sep: false,
-        }
+    comptime fn intersperse_with(self, make: %c comptime fn() -> Item) -> ComptimeIntersperseWithIterator<Self, Item, c> where c: Type.vars.Closure {
+        ComptimeIntersperseWithIterator<
+            Self,
+            Item,
+            c> { inner: self, make_sep: make, peeked: null, has_peeked: false, started: false, emit_sep: false }
     }
 
-    comptime fn zip(
-        self,
-        other: J,
-    ) -> ComptimeZipIterator<Self, J>
-    where
-        J :- ComptimeIterator,
-    {
-        ComptimeZipIterator<Self, J> {
-            left: self,
-            right: other,
-        }
+    comptime fn zip(self, other: J) -> ComptimeZipIterator<Self, J> where J :- ComptimeIterator {
+        ComptimeZipIterator<Self, J> { left: self, right: other }
     }
 
     comptime fn cycle(self) -> ComptimeCycleIterator<Self>
@@ -903,23 +717,12 @@ pub pure comptime trait ComptimeIterator {
 }
 
 {- ── Adapter structs & ComptimeIterator / ComptimeIntoIterator impls ─ -}
-
-pub struct ComptimeMapIterator
-where
-    I :- ComptimeIterator,
-    U,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeMapIterator where I :- ComptimeIterator, U, c: Type.vars.Closure {
     inner: I,
     mapper: %c comptime fn(I.Item) -> U,
 }
 
-comptime impl ComptimeIterator for ComptimeMapIterator<I, U, c>
-where
-    I :- ComptimeIterator,
-    U,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeMapIterator<I, U, c> where I :- ComptimeIterator, U, c: Type.vars.Closure {
     assoc Item: Type = U;
 
     comptime fn next(self) -> ?U {
@@ -927,38 +730,27 @@ where
         let out: ?U = inner.as(ComptimeIterator).next() match {
             item? => (self.mapper)(item),
             null => null,
-        };
+        }
         self.inner = inner;
         out
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeMapIterator<I, U, c>
-where
-    I :- ComptimeIterator,
-    U,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeMapIterator<I, U, c> where I :- ComptimeIterator, U, c: Type.vars.Closure {
     assoc Item: Type = U;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeFilterIterator
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeFilterIterator where I :- ComptimeIterator, c: Type.vars.Closure {
     inner: I,
     pred: %c comptime fn(I.Item) -> bool,
 }
 
-comptime impl ComptimeIterator for ComptimeFilterIterator<I, c>
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeFilterIterator<I, c> where I :- ComptimeIterator, c: Type.vars.Closure {
     assoc Item: Type = I.Item;
 
     comptime fn next(self) -> ?I.Item {
@@ -981,33 +773,21 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeFilterIterator<I, c>
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeFilterIterator<I, c> where I :- ComptimeIterator, c: Type.vars.Closure {
     assoc Item: Type = I.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeFilterMapIterator
-where
-    I :- ComptimeIterator,
-    U,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeFilterMapIterator where I :- ComptimeIterator, U, c: Type.vars.Closure {
     inner: I,
     mapper: %c comptime fn(I.Item) -> ?U,
 }
 
-comptime impl ComptimeIterator for ComptimeFilterMapIterator<I, U, c>
-where
-    I :- ComptimeIterator,
-    U,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeFilterMapIterator<I, U, c> where I :- ComptimeIterator, U, c: Type.vars.Closure {
     assoc Item: Type = U;
 
     comptime fn next(self) -> ?U {
@@ -1033,35 +813,22 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeFilterMapIterator<I, U, c>
-where
-    I :- ComptimeIterator,
-    U,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeFilterMapIterator<I, U, c> where I :- ComptimeIterator, U, c: Type.vars.Closure {
     assoc Item: Type = U;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeMapWhileIterator
-where
-    I :- ComptimeIterator,
-    U,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeMapWhileIterator where I :- ComptimeIterator, U, c: Type.vars.Closure {
     inner: I,
     mapper: %c comptime fn(I.Item) -> ?U,
     stopped: bool,
 }
 
-comptime impl ComptimeIterator for ComptimeMapWhileIterator<I, U, c>
-where
-    I :- ComptimeIterator,
-    U,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeMapWhileIterator<I, U, c> where I :- ComptimeIterator, U, c: Type.vars.Closure {
     assoc Item: Type = U;
 
     comptime fn next(self) -> ?U {
@@ -1093,38 +860,23 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeMapWhileIterator<I, U, c>
-where
-    I :- ComptimeIterator,
-    U,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeMapWhileIterator<I, U, c> where I :- ComptimeIterator, U, c: Type.vars.Closure {
     assoc Item: Type = U;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeScanIterator
-where
-    I :- ComptimeIterator,
-    A,
-    U,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeScanIterator where I :- ComptimeIterator, A, U, c: Type.vars.Closure {
     inner: I,
     state: A,
     step: %c comptime fn(A, I.Item) -> ?Tuple<A, U>,
     stopped: bool,
 }
 
-comptime impl ComptimeIterator for ComptimeScanIterator<I, A, U, c>
-where
-    I :- ComptimeIterator,
-    A,
-    U,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeScanIterator<I, A, U, c> where I :- ComptimeIterator, A, U, c: Type.vars.Closure {
     assoc Item: Type = U;
 
     comptime fn next(self) -> ?U {
@@ -1158,33 +910,21 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeScanIterator<I, A, U, c>
-where
-    I :- ComptimeIterator,
-    A,
-    U,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeScanIterator<I, A, U, c> where I :- ComptimeIterator, A, U, c: Type.vars.Closure {
     assoc Item: Type = U;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeInspectIterator
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeInspectIterator where I :- ComptimeIterator, c: Type.vars.Closure {
     inner: I,
     observer: %c comptime fn(I.Item),
 }
 
-comptime impl ComptimeIterator for ComptimeInspectIterator<I, c>
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeInspectIterator<I, c> where I :- ComptimeIterator, c: Type.vars.Closure {
     assoc Item: Type = I.Item;
 
     comptime fn next(self) -> ?I.Item {
@@ -1195,35 +935,27 @@ where
                 item
             },
             null => null,
-        };
+        }
         self.inner = inner;
         out
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeInspectIterator<I, c>
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeInspectIterator<I, c> where I :- ComptimeIterator, c: Type.vars.Closure {
     assoc Item: Type = I.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeTakeIterator
-where
-    I :- ComptimeIterator,
-{
+pub struct ComptimeTakeIterator where I :- ComptimeIterator {
     inner: I,
     remaining: Integer,
 }
 
-comptime impl ComptimeIterator for ComptimeTakeIterator<I>
-where
-    I :- ComptimeIterator,
-{
+comptime impl ComptimeIterator for ComptimeTakeIterator<I> where I :- ComptimeIterator {
     assoc Item: Type = I.Item;
 
     comptime fn next(self) -> ?I.Item {
@@ -1235,38 +967,29 @@ where
         let next_rem = out match {
             _? => self.remaining - 1,
             null => 0,
-        };
+        }
         self.inner = inner;
         self.remaining = next_rem;
         out
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeTakeIterator<I>
-where
-    I :- ComptimeIterator,
-{
+comptime impl ComptimeIntoIterator for ComptimeTakeIterator<I> where I :- ComptimeIterator {
     assoc Item: Type = I.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeTakeWhileIterator
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeTakeWhileIterator where I :- ComptimeIterator, c: Type.vars.Closure {
     inner: I,
     pred: %c comptime fn(I.Item) -> bool,
     stopped: bool,
 }
 
-comptime impl ComptimeIterator for ComptimeTakeWhileIterator<I, c>
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeTakeWhileIterator<I, c> where I :- ComptimeIterator, c: Type.vars.Closure {
     assoc Item: Type = I.Item;
 
     comptime fn next(self) -> ?I.Item {
@@ -1295,29 +1018,21 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeTakeWhileIterator<I, c>
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeTakeWhileIterator<I, c> where I :- ComptimeIterator, c: Type.vars.Closure {
     assoc Item: Type = I.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeSkipIterator
-where
-    I :- ComptimeIterator,
-{
+pub struct ComptimeSkipIterator where I :- ComptimeIterator {
     inner: I,
     remaining: Integer,
 }
 
-comptime impl ComptimeIterator for ComptimeSkipIterator<I>
-where
-    I :- ComptimeIterator,
-{
+comptime impl ComptimeIterator for ComptimeSkipIterator<I> where I :- ComptimeIterator {
     assoc Item: Type = I.Item;
 
     comptime fn next(self) -> ?I.Item {
@@ -1342,31 +1057,22 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeSkipIterator<I>
-where
-    I :- ComptimeIterator,
-{
+comptime impl ComptimeIntoIterator for ComptimeSkipIterator<I> where I :- ComptimeIterator {
     assoc Item: Type = I.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeSkipWhileIterator
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeSkipWhileIterator where I :- ComptimeIterator, c: Type.vars.Closure {
     inner: I,
     pred: %c comptime fn(I.Item) -> bool,
     skipping: bool,
 }
 
-comptime impl ComptimeIterator for ComptimeSkipWhileIterator<I, c>
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeSkipWhileIterator<I, c> where I :- ComptimeIterator, c: Type.vars.Closure {
     assoc Item: Type = I.Item;
 
     comptime fn next(self) -> ?I.Item {
@@ -1395,30 +1101,22 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeSkipWhileIterator<I, c>
-where
-    I :- ComptimeIterator,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeSkipWhileIterator<I, c> where I :- ComptimeIterator, c: Type.vars.Closure {
     assoc Item: Type = I.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeStepByIterator
-where
-    I :- ComptimeIterator,
-{
+pub struct ComptimeStepByIterator where I :- ComptimeIterator {
     inner: I,
     step: Integer,
     first: bool,
 }
 
-comptime impl ComptimeIterator for ComptimeStepByIterator<I>
-where
-    I :- ComptimeIterator,
-{
+comptime impl ComptimeIterator for ComptimeStepByIterator<I> where I :- ComptimeIterator {
     assoc Item: Type = I.Item;
 
     comptime fn next(self) -> ?I.Item {
@@ -1449,14 +1147,13 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeStepByIterator<I>
-where
-    I :- ComptimeIterator,
-{
+comptime impl ComptimeIntoIterator for ComptimeStepByIterator<I> where I :- ComptimeIterator {
     assoc Item: Type = I.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub struct ComptimeChainIterator
@@ -1498,7 +1195,7 @@ where
                 narrowed
             },
             null => null,
-        };
+        }
         self.first = first;
         self.second = second;
         self.first_done = true;
@@ -1515,21 +1212,17 @@ where
     assoc Item: Type = A.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeEnumerateIterator
-where
-    I :- ComptimeIterator,
-{
+pub struct ComptimeEnumerateIterator where I :- ComptimeIterator {
     inner: I,
     index: Integer,
 }
 
-comptime impl ComptimeIterator for ComptimeEnumerateIterator<I>
-where
-    I :- ComptimeIterator,
-{
+comptime impl ComptimeIterator for ComptimeEnumerateIterator<I> where I :- ComptimeIterator {
     assoc Item: Type = Tuple<Integer, I.Item>;
 
     comptime fn next(self) -> ?Tuple<Integer, I.Item> {
@@ -1550,14 +1243,13 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeEnumerateIterator<I>
-where
-    I :- ComptimeIterator,
-{
+comptime impl ComptimeIntoIterator for ComptimeEnumerateIterator<I> where I :- ComptimeIterator {
     assoc Item: Type = Tuple<Integer, I.Item>;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub struct ComptimeFlatMapIterator
@@ -1624,7 +1316,9 @@ where
     assoc Item: Type = J.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub struct ComptimeFlattenIterator
@@ -1690,7 +1384,9 @@ where
     assoc Item: Type = J.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub struct ComptimeIntersperseIterator
@@ -1762,7 +1458,9 @@ where
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub struct ComptimeIntersperseWithIterator
@@ -1837,7 +1535,9 @@ where
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub struct ComptimeZipIterator
@@ -1856,9 +1556,7 @@ where
 {
     assoc Item: Type = Tuple<A.Item, B.Item>;
 
-    comptime fn next(
-        self,
-    ) -> ?Tuple<A.Item, B.Item> {
+    comptime fn next(self) -> ?Tuple<A.Item, B.Item> {
         var left = self.left;
         var right = self.right;
         let a = left.as(ComptimeIterator).next() match {
@@ -1868,7 +1566,7 @@ where
                 self.right = right;
                 return null;
             },
-        };
+        }
         let b = right.as(ComptimeIterator).next() match {
             v? => v,
             null => {
@@ -1876,7 +1574,7 @@ where
                 self.right = right;
                 return null;
             },
-        };
+        }
         self.left = left;
         self.right = right;
         (a, b)
@@ -1891,7 +1589,9 @@ where
     assoc Item: Type = Tuple<A.Item, B.Item>;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub struct ComptimeCycleIterator
@@ -1935,21 +1635,17 @@ where
     assoc Item: Type = I.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub struct ComptimeFuseIterator
-where
-    I :- ComptimeIterator,
-{
+pub struct ComptimeFuseIterator where I :- ComptimeIterator {
     inner: I,
     done: bool,
 }
 
-comptime impl ComptimeIterator for ComptimeFuseIterator<I>
-where
-    I :- ComptimeIterator,
-{
+comptime impl ComptimeIterator for ComptimeFuseIterator<I> where I :- ComptimeIterator {
     assoc Item: Type = I.Item;
 
     comptime fn next(self) -> ?I.Item {
@@ -1965,14 +1661,13 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeFuseIterator<I>
-where
-    I :- ComptimeIterator,
-{
+comptime impl ComptimeIntoIterator for ComptimeFuseIterator<I> where I :- ComptimeIterator {
     assoc Item: Type = I.Item;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub struct ComptimePeekableIterator
@@ -2038,28 +1733,35 @@ where
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 {- ── Comptime Generators ───────────────────────────────────────────────────── -}
-
 pub struct ComptimeEmptyIterator where T {}
 
 comptime impl ComptimeClone for ComptimeEmptyIterator<T> where T {
-    pure comptime fn clone(self) -> Self { ComptimeEmptyIterator<T> {} }
+    pure comptime fn clone(self) -> Self {
+        ComptimeEmptyIterator<T> {}
+    }
 }
 
 comptime impl ComptimeIterator for ComptimeEmptyIterator<T> where T {
     assoc Item: Type = T;
 
-    comptime fn next(self) -> ?T { null }
+    comptime fn next(self) -> ?T {
+        null
+    }
 }
 
 comptime impl ComptimeIntoIterator for ComptimeEmptyIterator<T> where T {
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub pure comptime fn empty() -> ComptimeEmptyIterator<T> where T {
@@ -2084,27 +1786,21 @@ comptime impl ComptimeIntoIterator for ComptimeOnceIterator<T> where T {
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub pure comptime fn once(value: T) -> ComptimeOnceIterator<T> where T {
     ComptimeOnceIterator<T> { value: value }
 }
 
-pub struct ComptimeOnceWithIterator
-where
-    T,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeOnceWithIterator where T, c: Type.vars.Closure {
     make: %c comptime fn() -> T,
     consumed: bool,
 }
 
-comptime impl ComptimeIterator for ComptimeOnceWithIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeOnceWithIterator<T, c> where T, c: Type.vars.Closure {
     assoc Item: Type = T;
 
     comptime fn next(self) -> ?T {
@@ -2117,24 +1813,16 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeOnceWithIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeOnceWithIterator<T, c> where T, c: Type.vars.Closure {
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub pure comptime fn once_with(
-    f: %c comptime fn() -> T,
-) -> ComptimeOnceWithIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+pub pure comptime fn once_with(f: %c comptime fn() -> T) -> ComptimeOnceWithIterator<T, c> where T, c: Type.vars.Closure {
     ComptimeOnceWithIterator<T, c> { make: f, consumed: false }
 }
 
@@ -2166,7 +1854,9 @@ where
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub pure comptime fn repeat(value: T) -> ComptimeRepeatIterator<T>
@@ -2177,19 +1867,11 @@ where
     ComptimeRepeatIterator<T> { value: value }
 }
 
-pub struct ComptimeRepeatWithIterator
-where
-    T,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeRepeatWithIterator where T, c: Type.vars.Closure {
     repeater: %c comptime fn() -> T,
 }
 
-comptime impl ComptimeIterator for ComptimeRepeatWithIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeRepeatWithIterator<T, c> where T, c: Type.vars.Closure {
     assoc Item: Type = T;
 
     comptime fn next(self) -> ?T {
@@ -2197,24 +1879,16 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeRepeatWithIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeRepeatWithIterator<T, c> where T, c: Type.vars.Closure {
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub pure comptime fn repeat_with(
-    f: %c comptime fn() -> T,
-) -> ComptimeRepeatWithIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+pub pure comptime fn repeat_with(f: %c comptime fn() -> T) -> ComptimeRepeatWithIterator<T, c> where T, c: Type.vars.Closure {
     ComptimeRepeatWithIterator<T, c> { repeater: f }
 }
 
@@ -2264,7 +1938,9 @@ where
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub pure comptime fn repeat_n(value: T, n: Integer) -> ComptimeRepeatNIterator<T>
@@ -2272,27 +1948,15 @@ where
     T,
     requires T :- ComptimeClone,
 {
-    if n <= 0 {
-        ComptimeRepeatNIterator<T> { value: null, remaining: 0 }
-    } else {
-        ComptimeRepeatNIterator<T> { value: value, remaining: n }
-    }
+    if n <= 0 { ComptimeRepeatNIterator<T> { value: null, remaining: 0 } } else { ComptimeRepeatNIterator<T> { value: value, remaining: n } }
 }
 
-pub struct ComptimeSuccessorsIterator
-where
-    T,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeSuccessorsIterator where T, c: Type.vars.Closure {
     next_val: ?T,
     step: %c comptime fn(T) -> ?T,
 }
 
-comptime impl ComptimeIterator for ComptimeSuccessorsIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeSuccessorsIterator<T, c> where T, c: Type.vars.Closure {
     assoc Item: Type = T;
 
     comptime fn next(self) -> ?T {
@@ -2307,41 +1971,24 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeSuccessorsIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeSuccessorsIterator<T, c> where T, c: Type.vars.Closure {
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub pure comptime fn successors(
-    first: ?T,
-    succ: %c comptime fn(T) -> ?T,
-) -> ComptimeSuccessorsIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+pub pure comptime fn successors(first: ?T, succ: %c comptime fn(T) -> ?T) -> ComptimeSuccessorsIterator<T, c> where T, c: Type.vars.Closure {
     ComptimeSuccessorsIterator<T, c> { next_val: first, step: succ }
 }
 
-pub struct ComptimeFromFnIterator
-where
-    T,
-    c: Type.vars.Closure,
-{
+pub struct ComptimeFromFnIterator where T, c: Type.vars.Closure {
     producer: %c comptime fn() -> ?T,
 }
 
-comptime impl ComptimeIterator for ComptimeFromFnIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIterator for ComptimeFromFnIterator<T, c> where T, c: Type.vars.Closure {
     assoc Item: Type = T;
 
     comptime fn next(self) -> ?T {
@@ -2349,43 +1996,28 @@ where
     }
 }
 
-comptime impl ComptimeIntoIterator for ComptimeFromFnIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+comptime impl ComptimeIntoIterator for ComptimeFromFnIterator<T, c> where T, c: Type.vars.Closure {
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
-pub pure comptime fn from_fn(
-    f: %c comptime fn() -> ?T,
-) -> ComptimeFromFnIterator<T, c>
-where
-    T,
-    c: Type.vars.Closure,
-{
+pub pure comptime fn from_fn(f: %c comptime fn() -> ?T) -> ComptimeFromFnIterator<T, c> where T, c: Type.vars.Closure {
     ComptimeFromFnIterator<T, c> { producer: f }
 }
 
-pub pure comptime fn zip(
-    a: A,
-    b: B,
-) -> ComptimeZipIterator<A, B>
+pub pure comptime fn zip(a: A, b: B) -> ComptimeZipIterator<A, B>
 where
     A :- ComptimeIterator,
     B :- ComptimeIterator,
 {
-    ComptimeZipIterator<A, B> {
-        left: a,
-        right: b,
-    }
+    ComptimeZipIterator<A, B> { left: a, right: b }
 }
 
 {- ── Standard Data Impls: List<T>, ?T, !E T, str ───────────────────────────── -}
-
 pub struct ComptimeListIterator where T {
     items: List<T>,
     index: Integer,
@@ -2415,7 +2047,9 @@ comptime impl ComptimeIntoIterator for ComptimeListIterator<T> where T {
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 impl List<T> where T {
@@ -2499,7 +2133,9 @@ comptime impl ComptimeIntoIterator for ComptimeOptionalIterator<T> where T {
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 comptime impl ComptimeIntoIterator for ?T where T {
@@ -2529,7 +2165,9 @@ comptime impl ComptimeIntoIterator for ComptimeErrorResultIterator<T, E> where T
     assoc Item: Type = T;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 comptime impl ComptimeIntoIterator for !E T
@@ -2563,7 +2201,7 @@ comptime impl ComptimeIterator for ComptimeStrBytesIterator {
             return null;
         }
         let out = text_bindings.byte(self.text, self.pos);
-        self = ComptimeStrBytesIterator { text: self.text, pos: self.pos + 1, len: self.len };
+        self = ComptimeStrBytesIterator { text: self.text, pos: self.pos + 1, len: self.len }
         out
     }
 }
@@ -2572,7 +2210,9 @@ comptime impl ComptimeIntoIterator for ComptimeStrBytesIterator {
     assoc Item: Type = u8;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub pure comptime fn str_bytes(text: str) -> ComptimeStrBytesIterator {
@@ -2595,11 +2235,11 @@ comptime impl ComptimeIterator for ComptimeStrCharsIterator {
         decode_utf8_char(self.text, self.pos) match {
             pair? => {
                 let (ch, next_pos) = pair;
-                self = ComptimeStrCharsIterator { text: self.text, pos: next_pos, len: self.len };
+                self = ComptimeStrCharsIterator { text: self.text, pos: next_pos, len: self.len }
                 ch
             },
             null => {
-                self = ComptimeStrCharsIterator { text: self.text, pos: self.len, len: self.len };
+                self = ComptimeStrCharsIterator { text: self.text, pos: self.len, len: self.len }
                 null
             },
         }
@@ -2610,7 +2250,9 @@ comptime impl ComptimeIntoIterator for ComptimeStrCharsIterator {
     assoc Item: Type = char;
     assoc Iter: Type = Self;
 
-    comptime fn into_iter(self) -> Self { self }
+    comptime fn into_iter(self) -> Self {
+        self
+    }
 }
 
 pub pure comptime fn str_chars(text: str) -> ComptimeStrCharsIterator {
@@ -2618,7 +2260,6 @@ pub pure comptime fn str_chars(text: str) -> ComptimeStrCharsIterator {
 }
 
 {- ── ComptimeSum & ComptimeProduct Impls ───────────────────────────── -}
-
 comptime impl ComptimeSum<.A = Integer> for Integer {
     comptime fn sum(iter: I) -> Self
     where
@@ -2671,7 +2312,10 @@ comptime impl ComptimeSum<.A = u8> for u8 {
         var acc: u8 = 0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: u8 = item; acc = acc + v; },
+                item? => {
+                    let v: u8 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -2689,7 +2333,10 @@ comptime impl ComptimeProduct<.A = u8> for u8 {
         var acc: u8 = 1;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: u8 = item; acc = acc * v; },
+                item? => {
+                    let v: u8 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -2707,7 +2354,10 @@ comptime impl ComptimeSum<.A = u16> for u16 {
         var acc: u16 = 0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: u16 = item; acc = acc + v; },
+                item? => {
+                    let v: u16 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -2725,7 +2375,10 @@ comptime impl ComptimeProduct<.A = u16> for u16 {
         var acc: u16 = 1;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: u16 = item; acc = acc * v; },
+                item? => {
+                    let v: u16 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -2743,7 +2396,10 @@ comptime impl ComptimeSum<.A = u32> for u32 {
         var acc: u32 = 0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: u32 = item; acc = acc + v; },
+                item? => {
+                    let v: u32 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -2761,7 +2417,10 @@ comptime impl ComptimeProduct<.A = u32> for u32 {
         var acc: u32 = 1;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: u32 = item; acc = acc * v; },
+                item? => {
+                    let v: u32 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -2779,7 +2438,10 @@ comptime impl ComptimeSum<.A = u64> for u64 {
         var acc: u64 = 0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: u64 = item; acc = acc + v; },
+                item? => {
+                    let v: u64 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -2797,7 +2459,10 @@ comptime impl ComptimeProduct<.A = u64> for u64 {
         var acc: u64 = 1;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: u64 = item; acc = acc * v; },
+                item? => {
+                    let v: u64 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -2815,7 +2480,10 @@ comptime impl ComptimeSum<.A = u128> for u128 {
         var acc: u128 = 0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: u128 = item; acc = acc + v; },
+                item? => {
+                    let v: u128 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -2833,7 +2501,10 @@ comptime impl ComptimeProduct<.A = u128> for u128 {
         var acc: u128 = 1;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: u128 = item; acc = acc * v; },
+                item? => {
+                    let v: u128 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -2851,7 +2522,10 @@ comptime impl ComptimeSum<.A = usize> for usize {
         var acc: usize = 0usize;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: usize = item; acc = acc + v; },
+                item? => {
+                    let v: usize = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -2869,7 +2543,10 @@ comptime impl ComptimeProduct<.A = usize> for usize {
         var acc: usize = 1usize;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: usize = item; acc = acc * v; },
+                item? => {
+                    let v: usize = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -2887,7 +2564,10 @@ comptime impl ComptimeSum<.A = i8> for i8 {
         var acc: i8 = 0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: i8 = item; acc = acc + v; },
+                item? => {
+                    let v: i8 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -2905,7 +2585,10 @@ comptime impl ComptimeProduct<.A = i8> for i8 {
         var acc: i8 = 1;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: i8 = item; acc = acc * v; },
+                item? => {
+                    let v: i8 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -2923,7 +2606,10 @@ comptime impl ComptimeSum<.A = i16> for i16 {
         var acc: i16 = 0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: i16 = item; acc = acc + v; },
+                item? => {
+                    let v: i16 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -2941,7 +2627,10 @@ comptime impl ComptimeProduct<.A = i16> for i16 {
         var acc: i16 = 1;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: i16 = item; acc = acc * v; },
+                item? => {
+                    let v: i16 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -2959,7 +2648,10 @@ comptime impl ComptimeSum<.A = i32> for i32 {
         var acc: i32 = 0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: i32 = item; acc = acc + v; },
+                item? => {
+                    let v: i32 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -2977,7 +2669,10 @@ comptime impl ComptimeProduct<.A = i32> for i32 {
         var acc: i32 = 1;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: i32 = item; acc = acc * v; },
+                item? => {
+                    let v: i32 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -2995,7 +2690,10 @@ comptime impl ComptimeSum<.A = i64> for i64 {
         var acc: i64 = 0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: i64 = item; acc = acc + v; },
+                item? => {
+                    let v: i64 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -3013,7 +2711,10 @@ comptime impl ComptimeProduct<.A = i64> for i64 {
         var acc: i64 = 1;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: i64 = item; acc = acc * v; },
+                item? => {
+                    let v: i64 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -3031,7 +2732,10 @@ comptime impl ComptimeSum<.A = i128> for i128 {
         var acc: i128 = 0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: i128 = item; acc = acc + v; },
+                item? => {
+                    let v: i128 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -3049,7 +2753,10 @@ comptime impl ComptimeProduct<.A = i128> for i128 {
         var acc: i128 = 1;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: i128 = item; acc = acc * v; },
+                item? => {
+                    let v: i128 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -3067,7 +2774,10 @@ comptime impl ComptimeSum<.A = isize> for isize {
         var acc: isize = 0isize;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: isize = item; acc = acc + v; },
+                item? => {
+                    let v: isize = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -3085,7 +2795,10 @@ comptime impl ComptimeProduct<.A = isize> for isize {
         var acc: isize = 1isize;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: isize = item; acc = acc * v; },
+                item? => {
+                    let v: isize = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -3103,7 +2816,10 @@ comptime impl ComptimeSum<.A = f16> for f16 {
         var acc: f16 = 0.0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: f16 = item; acc = acc + v; },
+                item? => {
+                    let v: f16 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -3121,7 +2837,10 @@ comptime impl ComptimeProduct<.A = f16> for f16 {
         var acc: f16 = 1.0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: f16 = item; acc = acc * v; },
+                item? => {
+                    let v: f16 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -3139,7 +2858,10 @@ comptime impl ComptimeSum<.A = bf16> for bf16 {
         var acc: bf16 = 0.0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: bf16 = item; acc = acc + v; },
+                item? => {
+                    let v: bf16 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -3157,7 +2879,10 @@ comptime impl ComptimeProduct<.A = bf16> for bf16 {
         var acc: bf16 = 1.0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: bf16 = item; acc = acc * v; },
+                item? => {
+                    let v: bf16 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -3175,7 +2900,10 @@ comptime impl ComptimeSum<.A = f32> for f32 {
         var acc: f32 = 0.0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: f32 = item; acc = acc + v; },
+                item? => {
+                    let v: f32 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -3193,7 +2921,10 @@ comptime impl ComptimeProduct<.A = f32> for f32 {
         var acc: f32 = 1.0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: f32 = item; acc = acc * v; },
+                item? => {
+                    let v: f32 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }
@@ -3211,7 +2942,10 @@ comptime impl ComptimeSum<.A = f64> for f64 {
         var acc: f64 = 0.0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: f64 = item; acc = acc + v; },
+                item? => {
+                    let v: f64 = item;
+                    acc = acc + v;
+                },
                 null => break,
             }
         }
@@ -3229,7 +2963,10 @@ comptime impl ComptimeProduct<.A = f64> for f64 {
         var acc: f64 = 1.0;
         while true {
             it.as(ComptimeIterator).next() match {
-                item? => { let v: f64 = item; acc = acc * v; },
+                item? => {
+                    let v: f64 = item;
+                    acc = acc * v;
+                },
                 null => break,
             }
         }

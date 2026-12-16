@@ -27,9 +27,7 @@ where
     quote alloc: lift *A,
 {
     let r = IoReactor.new(ring_entries, force_epoll)!;
-    let layout? = Layout.new(size_of(IoReactor).as(u64), align_of(IoReactor).as(u64)) else {
-        return error AllocErr.InvalidLayout;
-    }
+    let layout? = Layout.new(size_of(IoReactor).as(u64), align_of(IoReactor).as(u64)) else { return error AllocErr.InvalidLayout; }
     let block = alloc.allocate(layout)!;
     let addr = block.address();
     unsafe {
@@ -59,6 +57,7 @@ fn reactor_poll_callback(reactor_addr: usize, max_wait_ns: u64) -> bool {
         return false;
     }
     let reactor = unsafe { raw_ptr(IoReactor, reactor_addr) }
+
     -- Cancelled and stale completions may drain without waking a waiter.
     -- Live operations still need another poll before the scheduler can stop.
     reactor.poll_once(max_wait_ns) or reactor.active_ops() != 0usize

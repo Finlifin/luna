@@ -32,16 +32,12 @@ fn apply(action: fn(T) -> T, value: T) -> T where T {
 
 fn entry() -> bool {
     -- A is fixed by the interface; B follows the function type context.
-    let pair: fn(Holder<.u8'builtin>, bool) -> Tuple<.u8'builtin, bool> =
-        Holder<.u8'builtin>.as(Mapper<.u8'builtin>).pair;
+    let pair: fn(Holder<.u8'builtin>, bool) -> Tuple<.u8'builtin, bool> = Holder<.u8'builtin>.as(Mapper<.u8'builtin>).pair;
     let (number, flag) = pair(Holder<.u8'builtin> { value: 9 }, true);
 
     -- Explicit method arguments supply B without repeating A.
     let identity = Holder<.u8'builtin>.as(Mapper<.u8'builtin>).identity<bool>;
-    let (_, other) =
-        Holder<.u8'builtin> { value: 7 }
-            .as(Mapper<.u8'builtin>)
-            .pair<bool>(...do { (true,) });
+    let (_, other) = Holder<.u8'builtin> { value: 7 }.as(Mapper<.u8'builtin>).pair<bool>(...do { (true,) });
     let inferred = apply(Holder<.u8'builtin>.as(Mapper<.u8'builtin>).identity, true);
     number == 9 and identity(flag) and other and inferred
 }

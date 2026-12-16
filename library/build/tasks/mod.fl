@@ -1,7 +1,7 @@
 use builtin.{Integer, Symbol, bool, str, void}
-use meta.{ComptimeEq, ComptimeTextBytes, List};
+use meta.{ComptimeEq, ComptimeTextBytes, List}
 use package.PackageId;
-use targets.{ArtifactKind, TargetSpec};
+use targets.{ArtifactKind, TargetSpec}
 
 {- Structured build task, DAG scheduling, and sandbox failure reasons. -}
 pub enum BuildTaskErr {
@@ -29,7 +29,9 @@ comptime impl ComptimeEq for BuildTaskErr {
             BuildTaskErr.SelfDependency => other matches BuildTaskErr.SelfDependency,
             BuildTaskErr.CyclicDependency => other matches BuildTaskErr.CyclicDependency,
             BuildTaskErr.MissingInput => other matches BuildTaskErr.MissingInput,
-            BuildTaskErr.TaskFailed(a) =>
+            BuildTaskErr.TaskFailed(
+                a,
+            ) =>
                 other match {
                     BuildTaskErr.TaskFailed(b) => a == b,
                     _ => false,
@@ -88,27 +90,11 @@ pub enum TaskStatus {
 
 {- Explicit invalidation dependency edge tracked for deterministic cache keys. -}
 pub enum InvalidationDep {
-    file_content_hash {
-        path: str,
-        sha256_hex: str,
-    },
-    env_var_value {
-        name: str,
-        observed: ?str,
-    },
-    target_feature_flag {
-        package_id: PackageId,
-        feature: Symbol,
-        observed: ?bool,
-    },
-    package_mode_flag {
-        package_id: PackageId,
-        mode: Symbol,
-    },
-    tool_version_stamp {
-        tool_name: str,
-        stamp: str,
-    },
+    file_content_hash { path: str, sha256_hex: str },
+    env_var_value { name: str, observed: ?str },
+    target_feature_flag { package_id: PackageId, feature: Symbol, observed: ?bool },
+    package_mode_flag { package_id: PackageId, mode: Symbol },
+    tool_version_stamp { tool_name: str, stamp: str },
 }
 
 {- Content-addressed build cache key together with its observed invalidation deps. -}
@@ -119,16 +105,8 @@ pub struct CacheKey {
 }
 
 impl CacheKey {
-    pub pure comptime fn new(
-        digest_hex: str,
-        request_fingerprint: str,
-        .deps: List<InvalidationDep> = [],
-    ) -> CacheKey {
-        CacheKey {
-            digest_hex: digest_hex,
-            request_fingerprint: request_fingerprint,
-            deps: deps,
-        }
+    pub pure comptime fn new(digest_hex: str, request_fingerprint: str, .deps: List<InvalidationDep> = []) -> CacheKey {
+        CacheKey { digest_hex: digest_hex, request_fingerprint: request_fingerprint, deps: deps }
     }
 
     pub comptime fn add_dep(self, dep: InvalidationDep) {
@@ -150,20 +128,8 @@ pub struct Artifact {
 }
 
 impl Artifact {
-    pub pure comptime fn new(
-        name: str,
-        kind: ArtifactKind,
-        output_path: str,
-        content_hash_hex: str,
-        size_bytes: Integer,
-    ) -> Artifact {
-        Artifact {
-            name: name,
-            kind: kind,
-            output_path: output_path,
-            content_hash_hex: content_hash_hex,
-            size_bytes: size_bytes,
-        }
+    pub pure comptime fn new(name: str, kind: ArtifactKind, output_path: str, content_hash_hex: str, size_bytes: Integer) -> Artifact {
+        Artifact { name: name, kind: kind, output_path: output_path, content_hash_hex: content_hash_hex, size_bytes: size_bytes }
     }
 }
 
@@ -237,13 +203,7 @@ impl TaskResult {
         .artifacts: List<Artifact> = [],
         .diagnostics: List<str> = [],
     ) -> TaskResult {
-        TaskResult {
-            id: id,
-            status: status,
-            cache_key: cache_key,
-            artifacts: artifacts,
-            diagnostics: diagnostics,
-        }
+        TaskResult { id: id, status: status, cache_key: cache_key, artifacts: artifacts, diagnostics: diagnostics }
     }
 
     pub pure comptime fn is_ok(self) -> bool {
@@ -315,12 +275,8 @@ impl BuildDag {
         if downstream == upstream {
             return error BuildTaskErr.SelfDependency;
         }
-        let down_idx? = self.index_of(downstream) else {
-            return error BuildTaskErr.UnknownTaskId;
-        }
-        let _? = self.index_of(upstream) else {
-            return error BuildTaskErr.UnknownTaskId;
-        }
+        let down_idx? = self.index_of(downstream) else { return error BuildTaskErr.UnknownTaskId; }
+        let _? = self.index_of(upstream) else { return error BuildTaskErr.UnknownTaskId; }
         var task_spec = self.tasks[down_idx];
         if not task_spec.depends_on.contains(upstream) {
             task_spec.depends_on.append(upstream);
@@ -344,9 +300,7 @@ impl BuildDag {
                 if dep == task.id {
                     return error BuildTaskErr.SelfDependency;
                 }
-                let _? = self.index_of(dep) else {
-                    return error BuildTaskErr.UnknownTaskId;
-                }
+                let _? = self.index_of(dep) else { return error BuildTaskErr.UnknownTaskId; }
                 if not unique_deps.contains(dep) {
                     unique_deps.append(dep);
                 }
@@ -369,9 +323,7 @@ impl BuildDag {
                 }
                 cand += 1;
             }
-            let next_idx? = picked else {
-                return error BuildTaskErr.CyclicDependency;
-            }
+            let next_idx? = picked else { return error BuildTaskErr.CyclicDependency; }
             let _ = emitted.replace(next_idx, true);
             let ready_id = self.tasks[next_idx].id;
             order.append(ready_id);
@@ -409,9 +361,7 @@ impl BuildDag {
         var worklist: List<Integer> = [];
         var s: Integer = 0;
         while s < selected.len() {
-            let idx? = self.index_of(selected[s]) else {
-                return error BuildTaskErr.UnknownTaskId;
-            }
+            let idx? = self.index_of(selected[s]) else { return error BuildTaskErr.UnknownTaskId; }
             if not needed[idx] {
                 let _ = needed.replace(idx, true);
                 worklist.append(idx);
@@ -426,9 +376,7 @@ impl BuildDag {
             let deps = self.tasks[cur].depends_on;
             var d: Integer = 0;
             while d < deps.len() {
-                let dep_idx? = self.index_of(deps[d]) else {
-                    return error BuildTaskErr.UnknownTaskId;
-                }
+                let dep_idx? = self.index_of(deps[d]) else { return error BuildTaskErr.UnknownTaskId; }
                 if not needed[dep_idx] {
                     let _ = needed.replace(dep_idx, true);
                     worklist.append(dep_idx);
@@ -441,9 +389,7 @@ impl BuildDag {
         var k: Integer = 0;
         while k < full_order.len() {
             let tid = full_order[k];
-            let idx? = self.index_of(tid) else {
-                return error BuildTaskErr.UnknownTaskId;
-            }
+            let idx? = self.index_of(tid) else { return error BuildTaskErr.UnknownTaskId; }
             if needed[idx] {
                 filtered.append(tid);
             }

@@ -487,9 +487,9 @@ where
 
     pub fn with_ref(*self, index: usize, f: %c fn(*T) -> R) -> ?R
     where
-        R, c: Type.vars.Closure,
-        outcomes modify(self) and read(.external) and write(.external)
-            and kill(self.buffer()) and kill(.external) and system(),
+        R,
+        c: Type.vars.Closure,
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         if index >= self.raw_len.* {
             return null;
@@ -500,8 +500,7 @@ where
     pub fn for_each_ref(*self, f: %c fn(*T))
     where
         c: Type.vars.Closure,
-        outcomes modify(self) and read(.external) and write(.external)
-            and kill(self.buffer()) and kill(.external) and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let len = self.raw_len.*;
         var i: usize = 0usize;
@@ -513,9 +512,9 @@ where
 
     pub fn try_for_each_ref(*self, f: %c fn(*T) -> !E void) -> !E void
     where
-        E, c: Type.vars.Closure,
-        outcomes modify(self) and read(.external) and write(.external)
-            and kill(self.buffer()) and kill(.external) and system(),
+        E,
+        c: Type.vars.Closure,
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let len = self.raw_len.*;
         var i: usize = 0usize;

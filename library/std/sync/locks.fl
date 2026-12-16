@@ -1,9 +1,9 @@
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.MaybeUninit;
-use sync.thread.panic;
 use sync.atomics.{AtomicBool, AtomicOrdering, AtomicU32, AtomicUsize}
 use sync.futex.{cpu_spin_hint, futex_wait, futex_wait_timeout, futex_wake_all, futex_wake_one}
 use sync.marker.{Send, Sync}
+use sync.thread.panic;
 use time.duration.Duration;
 
 {-
@@ -23,6 +23,7 @@ pub enum TryLockErr {
 derive Clone, Copy, Eq, Debug for TryLockErr;
 
 impl Send for TryLockErr {}
+
 impl Sync for TryLockErr {}
 
 -- ── Mutex & MutexGuard ───────────────────────────────────────────────────────
@@ -62,19 +63,11 @@ where
     requires T :- Send,
 {
     pub fn new(value: T) -> Self {
-        Mutex<T> {
-            state: AtomicU32.new(0),
-            data: value,
-        }
+        Mutex<T> { state: AtomicU32.new(0), data: value }
     }
 
     pub fn try_lock(*self) -> &self !TryLockErr MutexGuard<T> {
-        self.state.compare_exchange(
-            0,
-            1,
-            AtomicOrdering.acquire,
-            AtomicOrdering.relaxed,
-        ) match {
+        self.state.compare_exchange(0, 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
             _! => MutexGuard<T> { lock: self },
             error _ => error TryLockErr.WouldBlock,
         }
@@ -82,25 +75,16 @@ where
 
     pub fn lock(*self) -> &self MutexGuard<T> {
         -- Fast path: uncontended 0 -> 1 CAS (zero syscalls).
-        self.state.compare_exchange(
-            0,
-            1,
-            AtomicOrdering.acquire,
-            AtomicOrdering.relaxed,
-        ) match {
+        self.state.compare_exchange(0, 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
             _! => return MutexGuard<T> { lock: self },
             error _ => {},
-        };
+        }
+
         -- Contended path: brief spin then park on OS futex (state = 2).
         var spins: u32 = 0;
         while spins < 40 {
             if self.state.load(AtomicOrdering.relaxed) == 0 {
-                self.state.compare_exchange_weak(
-                    0,
-                    1,
-                    AtomicOrdering.acquire,
-                    AtomicOrdering.relaxed,
-                ) match {
+                self.state.compare_exchange_weak(0, 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
                     _! => return MutexGuard<T> { lock: self },
                     error _ => {},
                 };
@@ -143,13 +127,7 @@ where
     where
         R: Type,
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.lock)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.lock) and kill(.external) and system(),
     {
         let lock_ptr = self.lock.*;
         f(lock_ptr.data)
@@ -163,11 +141,14 @@ where
 {
     fn drop(*self) {
         let lock_ptr = self.lock.*;
-        unsafe { lock_ptr.unlock_raw(); }
+        unsafe {
+            lock_ptr.unlock_raw();
+        }
     }
 }
 
 impl Send for Mutex<T> where T :- Send {}
+
 impl Sync for Mutex<T> where T :- Send {}
 
 -- ── RwLock & Guards ──────────────────────────────────────────────────────────
@@ -228,11 +209,7 @@ where
     requires T :- Send + Sync,
 {
     pub fn new(value: T) -> Self {
-        RwLock<T> {
-            state: AtomicU32.new(0),
-            writer_waiting: AtomicU32.new(0),
-            data: value,
-        }
+        RwLock<T> { state: AtomicU32.new(0), writer_waiting: AtomicU32.new(0), data: value }
     }
 
     pub fn try_read(*self) -> &self !TryLockErr RwLockReadGuard<T> {
@@ -240,12 +217,7 @@ where
         if cur >= 4294967294 or cur >= RWLOCK_MAX_READERS {
             return error TryLockErr.WouldBlock;
         }
-        self.state.compare_exchange(
-            cur,
-            cur + 1,
-            AtomicOrdering.acquire,
-            AtomicOrdering.relaxed,
-        ) match {
+        self.state.compare_exchange(cur, cur + 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
             _! => RwLockReadGuard<T> { lock: self },
             error _ => error TryLockErr.WouldBlock,
         }
@@ -258,12 +230,7 @@ where
                 futex_wait(self.state, cur);
                 continue;
             }
-            self.state.compare_exchange_weak(
-                cur,
-                cur + 1,
-                AtomicOrdering.acquire,
-                AtomicOrdering.relaxed,
-            ) match {
+            self.state.compare_exchange_weak(cur, cur + 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
                 _! => return RwLockReadGuard<T> { lock: self },
                 error _ => {
                     cpu_spin_hint();
@@ -274,12 +241,7 @@ where
     }
 
     pub fn try_write(*self) -> &self !TryLockErr RwLockWriteGuard<T> {
-        self.state.compare_exchange(
-            0,
-            RWLOCK_WRITER_LOCKED,
-            AtomicOrdering.acquire,
-            AtomicOrdering.relaxed,
-        ) match {
+        self.state.compare_exchange(0, RWLOCK_WRITER_LOCKED, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
             _! => RwLockWriteGuard<T> { lock: self },
             error _ => error TryLockErr.WouldBlock,
         }
@@ -293,15 +255,10 @@ where
                 futex_wait(self.state, cur);
                 continue;
             }
-            self.state.compare_exchange_weak(
-                0,
-                RWLOCK_WRITER_LOCKED,
-                AtomicOrdering.acquire,
-                AtomicOrdering.relaxed,
-            ) match {
+            self.state.compare_exchange_weak(0, RWLOCK_WRITER_LOCKED, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
                 _! => {
                     let _ = self.writer_waiting.fetch_sub(1, AtomicOrdering.relaxed);
-                    return RwLockWriteGuard<T> { lock: self };
+                    return RwLockWriteGuard<T> { lock: self }
                 },
                 error _ => {
                     cpu_spin_hint();
@@ -359,13 +316,7 @@ where
     where
         R: Type,
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.lock)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.lock) and kill(.external) and system(),
     {
         let lock_ptr = self.lock.*;
         f(lock_ptr.data)
@@ -385,10 +336,10 @@ where
 }
 
 impl Send for RwLock<T> where T :- Send + Sync {}
+
 impl Sync for RwLock<T> where T :- Send + Sync {}
 
 -- ── Condvar & WaitTimeoutResult ──────────────────────────────────────────────
-
 pub struct WaitTimeoutResult {
     timed_out_flag: bool,
 }
@@ -414,6 +365,7 @@ impl Debug for WaitTimeoutResult {
 }
 
 impl Send for WaitTimeoutResult {}
+
 impl Sync for WaitTimeoutResult {}
 
 pub struct Condvar {
@@ -422,9 +374,7 @@ pub struct Condvar {
 
 impl Condvar {
     pub fn new() -> Self {
-        Condvar {
-            seq: AtomicU32.new(0),
-        }
+        Condvar { seq: AtomicU32.new(0) }
     }
 
     pub fn wait(*self, guard: MutexGuard<T>) -> &guard MutexGuard<T>
@@ -434,30 +384,22 @@ impl Condvar {
     {
         let m = guard.lock;
         let seen_seq = self.seq.load(AtomicOrdering.relaxed);
-        unsafe { m.unlock_raw(); }
+        unsafe {
+            m.unlock_raw();
+        }
         futex_wait(self.seq, seen_seq);
         let res = m.lock();
         builtin.mem.forget(guard);
         res
     }
 
-    pub fn wait_while(
-        *self,
-        guard: MutexGuard<T>,
-        cond: %c fn(*T) -> bool,
-    ) -> &guard MutexGuard<T>
+    pub fn wait_while(*self, guard: MutexGuard<T>, cond: %c fn(*T) -> bool) -> &guard MutexGuard<T>
     where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
         outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and write(guard.as_cell())
-                and kill(guard.lock)
-                and kill(.external)
-                and system(),
+            modify(self) and read(.external) and write(.external) and write(guard.as_cell()) and kill(guard.lock) and kill(.external) and system(),
     {
         var cur = guard;
         while cond(cur.as_ptr()) {
@@ -466,18 +408,16 @@ impl Condvar {
         cur
     }
 
-    pub fn wait_timeout(
-        *self,
-        guard: MutexGuard<T>,
-        dur: Duration,
-    ) -> &guard Tuple<MutexGuard<T>, WaitTimeoutResult>
+    pub fn wait_timeout(*self, guard: MutexGuard<T>, dur: Duration) -> &guard Tuple<MutexGuard<T>, WaitTimeoutResult>
     where
         T: Type,
         requires T :- Send,
     {
         let m = guard.lock;
         let seen_seq = self.seq.load(AtomicOrdering.relaxed);
-        unsafe { m.unlock_raw(); }
+        unsafe {
+            m.unlock_raw();
+        }
         let timed_out = futex_wait_timeout(self.seq, seen_seq, dur);
         let wr = WaitTimeoutResult.new(timed_out);
         let g = m.lock();
@@ -503,21 +443,15 @@ impl Default for Condvar {
 }
 
 impl Send for Condvar {}
+
 impl Sync for Condvar {}
 
 -- ── OnceLock & LazyLock ──────────────────────────────────────────────────────
-
-pub struct OnceInitErr
-where
-    T: Type,
-{
+pub struct OnceInitErr where T: Type {
     value: T,
 }
 
-impl OnceInitErr<T>
-where
-    T: Type,
-{
+impl OnceInitErr<T> where T: Type {
     pub fn new(value: T) -> Self {
         OnceInitErr<T> { value: value }
     }
@@ -527,16 +461,14 @@ where
     }
 }
 
-impl Debug for OnceInitErr<T>
-where
-    T: Type,
-{
+impl Debug for OnceInitErr<T> where T: Type {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("OnceInitErr { .. }")
     }
 }
 
 impl Send for OnceInitErr<T> where T :- Send {}
+
 impl Sync for OnceInitErr<T> where T :- Sync {}
 
 {-
@@ -549,23 +481,14 @@ impl Sync for OnceInitErr<T> where T :- Sync {}
     `MaybeUninit<T>` for in-place `*T` projection.
 -}
 -- state: 0 = uninit, 1 = initializing (no waiters), 2 = initialized, 3 = initializing (waiters)
-pub struct OnceLock
-where
-    T: Type,
-{
+pub struct OnceLock where T: Type {
     state: AtomicU32,
     value: MaybeUninit<T>,
 }
 
-impl OnceLock<T>
-where
-    T: Type,
-{
+impl OnceLock<T> where T: Type {
     pub fn new() -> Self {
-        OnceLock<T> {
-            state: AtomicU32.new(0),
-            value: unsafe { MaybeUninit<T>.uninit() },
-        }
+        OnceLock<T> { state: AtomicU32.new(0), value: unsafe { MaybeUninit<T>.uninit() } }
     }
 
     fn wait_initializing(*self) {
@@ -575,12 +498,7 @@ where
                 return;
             }
             if st == 1 {
-                let _ = self.state.compare_exchange(
-                    1,
-                    3,
-                    AtomicOrdering.relaxed,
-                    AtomicOrdering.relaxed,
-                );
+                let _ = self.state.compare_exchange(1, 3, AtomicOrdering.relaxed, AtomicOrdering.relaxed);
             }
             futex_wait(self.state, 3);
         }
@@ -597,12 +515,7 @@ where
     }
 
     pub fn set(*self, value: T) -> !OnceInitErr<T> void {
-        self.state.compare_exchange(
-            0,
-            1,
-            AtomicOrdering.acquire,
-            AtomicOrdering.relaxed,
-        ) match {
+        self.state.compare_exchange(0, 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
             _! => {
                 unsafe {
                     let _ = self.value.write(value);
@@ -621,23 +534,12 @@ where
 
     pub fn take(*self) -> ?T
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.value)
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.value) and kill(.heap) and system(),
     {
         if self.state.load(AtomicOrdering.acquire) != 2 {
             return null;
         }
-        self.state.compare_exchange(
-            2,
-            1,
-            AtomicOrdering.acquire,
-            AtomicOrdering.relaxed,
-        ) match {
+        self.state.compare_exchange(2, 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
             _! => {
                 let taken = unsafe { self.value.assume_init_read() }
                 self.finish_init(0);
@@ -651,13 +553,7 @@ where
     where
         R: Type,
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.value)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.value) and kill(.external) and system(),
     {
         self.get() match {
             p? => f(p),
@@ -672,20 +568,12 @@ where
         unsafe { self.value.as_ptr() }
     }
 
-    pub fn get_or_init(*self, f: %c fn() -> T) -> &self.value *T
-    where
-        c: Type.vars.Closure,
-    {
+    pub fn get_or_init(*self, f: %c fn() -> T) -> &self.value *T where c: Type.vars.Closure {
         self.get() match {
             p? => return p,
             null => {},
         }
-        self.state.compare_exchange(
-            0,
-            1,
-            AtomicOrdering.acquire,
-            AtomicOrdering.relaxed,
-        ) match {
+        self.state.compare_exchange(0, 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
             _! => {
                 let v = f();
                 unsafe {
@@ -704,21 +592,12 @@ where
         }
     }
 
-    pub fn get_or_try_init(*self, f: %c fn() -> !E T) -> &self.value !E *T
-    where
-        E: Type,
-        c: Type.vars.Closure,
-    {
+    pub fn get_or_try_init(*self, f: %c fn() -> !E T) -> &self.value !E *T where E: Type, c: Type.vars.Closure {
         self.get() match {
             p? => return p,
             null => {},
         }
-        self.state.compare_exchange(
-            0,
-            1,
-            AtomicOrdering.acquire,
-            AtomicOrdering.relaxed,
-        ) match {
+        self.state.compare_exchange(0, 1, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
             _! => {
                 f() match {
                     v! => {
@@ -745,10 +624,7 @@ where
     }
 }
 
-impl Drop for OnceLock<T>
-where
-    T: Type,
-{
+impl Drop for OnceLock<T> where T: Type {
     fn drop(*self) {
         if self.state.load(AtomicOrdering.acquire) == 2 {
             unsafe {
@@ -759,39 +635,25 @@ where
     }
 }
 
-impl Default for OnceLock<T>
-where
-    T: Type,
-{
+impl Default for OnceLock<T> where T: Type {
     fn default() -> Self {
         OnceLock<T>.new()
     }
 }
 
 impl Send for OnceLock<T> where T :- Send {}
+
 impl Sync for OnceLock<T> where T :- Send + Sync {}
 
-pub struct LazyLock
-where
-    T: Type,
-    c: Type.vars.Closure,
-{
+pub struct LazyLock where T: Type, c: Type.vars.Closure {
     once: OnceLock<T>,
     init: MaybeUninit<%c fn() -> T>,
     init_taken: AtomicBool,
 }
 
-impl LazyLock<T, c>
-where
-    T: Type,
-    c: Type.vars.Closure,
-{
+impl LazyLock<T, c> where T: Type, c: Type.vars.Closure {
     pub fn new(init_fn: %c fn() -> T) -> Self {
-        LazyLock<T, c> {
-            once: OnceLock<T>.new(),
-            init: MaybeUninit<%c fn() -> T>.new(init_fn),
-            init_taken: AtomicBool.new(false),
-        }
+        LazyLock<T, c> { once: OnceLock<T>.new(), init: MaybeUninit<%c fn() -> T>.new(init_fn), init_taken: AtomicBool.new(false) }
     }
 
     pub fn is_initialized(*self) -> bool {
@@ -803,12 +665,7 @@ where
             p? => return p,
             null => {},
         }
-        self.init_taken.compare_exchange(
-            false,
-            true,
-            AtomicOrdering.acq_rel,
-            AtomicOrdering.acquire,
-        ) match {
+        self.init_taken.compare_exchange(false, true, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
             _! => {
                 let cb = unsafe { self.init.assume_init_read() }
                 let val = cb();
@@ -818,8 +675,7 @@ where
                 }
             },
             error _ => {
-                while not self.once.is_initialized() {
-                }
+                while not self.once.is_initialized() {}
             },
         }
         self.once.get() match {
@@ -832,13 +688,7 @@ where
     where
         R: Type,
         u: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.once)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.once) and kill(.external) and system(),
     {
         f(self.force())
     }
@@ -848,11 +698,7 @@ where
     }
 }
 
-impl Drop for LazyLock<T, c>
-where
-    T: Type,
-    c: Type.vars.Closure,
-{
+impl Drop for LazyLock<T, c> where T: Type, c: Type.vars.Closure {
     fn drop(*self) {
         if not self.init_taken.swap(true, AtomicOrdering.acq_rel) {
             unsafe {
@@ -877,7 +723,6 @@ where
 {}
 
 -- ── Barrier & BarrierWaitResult ──────────────────────────────────────────────
-
 pub struct BarrierWaitResult {
     is_leader_flag: bool,
 }
@@ -903,6 +748,7 @@ impl Debug for BarrierWaitResult {
 }
 
 impl Send for BarrierWaitResult {}
+
 impl Sync for BarrierWaitResult {}
 
 pub struct Barrier {
@@ -913,11 +759,7 @@ pub struct Barrier {
 
 impl Barrier {
     pub fn new(n: usize) -> Self {
-        Barrier {
-            num_threads: if n == 0 { 1 } else { n },
-            count: AtomicUsize.new(0),
-            generation: AtomicU32.new(0),
-        }
+        Barrier { num_threads: if n == 0 { 1 } else { n }, count: AtomicUsize.new(0), generation: AtomicU32.new(0) }
     }
 
     pub fn wait(*self) -> BarrierWaitResult {
@@ -926,7 +768,7 @@ impl Barrier {
         let arrived = builtin.mem.checked_add_usize(prev, 1) match {
             v? => v,
             null => self.num_threads.*,
-        };
+        }
         if arrived >= self.num_threads.* {
             self.count.store(0, AtomicOrdering.release);
             let _ = self.generation.fetch_add(1, AtomicOrdering.release);
@@ -942,10 +784,10 @@ impl Barrier {
 }
 
 impl Send for Barrier {}
+
 impl Sync for Barrier {}
 
 -- ── Semaphore & SemaphorePermit ──────────────────────────────────────────────
-
 pub struct Semaphore {
     permits: AtomicUsize,
     wait_seq: AtomicU32,
@@ -958,10 +800,7 @@ pub struct SemaphorePermit {
 
 impl Semaphore {
     pub fn new(permits: usize) -> Self {
-        Semaphore {
-            permits: AtomicUsize.new(permits),
-            wait_seq: AtomicU32.new(0),
-        }
+        Semaphore { permits: AtomicUsize.new(permits), wait_seq: AtomicU32.new(0) }
     }
 
     pub fn available_permits(*self) -> usize {
@@ -983,12 +822,7 @@ impl Semaphore {
             if cur < n {
                 return null;
             }
-            self.permits.compare_exchange_weak(
-                cur,
-                cur - n,
-                AtomicOrdering.acquire,
-                AtomicOrdering.relaxed,
-            ) match {
+            self.permits.compare_exchange_weak(cur, cur - n, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
                 _! => return SemaphorePermit { sem: self, raw_count: n },
                 error err => {
                     cur = err.current();
@@ -1042,4 +876,5 @@ impl Drop for SemaphorePermit {
 }
 
 impl Send for Semaphore {}
+
 impl Sync for Semaphore {}

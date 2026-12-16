@@ -23,10 +23,6 @@ const PRODUCT = Collect(Tuple);
 const FORWARDED_PRODUCT = Forward(Tuple);
 
 fn run() -> bool {
-    const same =
-        DIRECT == COLLECTED
-            and DIRECT == FORWARDED
-            and PRODUCT == Tuple<.Es = [bool, u8]>
-            and PRODUCT == FORWARDED_PRODUCT;
+    const same = DIRECT == COLLECTED and DIRECT == FORWARDED and PRODUCT == Tuple<.Es = [bool, u8]> and PRODUCT == FORWARDED_PRODUCT;
     same
 }

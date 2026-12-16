@@ -5,20 +5,10 @@
     sibling borrowing & merging on delete, O(log n + k) pruned range queries,
     and a full structural invariant checker.
 -}
-pub use node.{BTreeErr, DEFAULT_MIN_DEGREE, KeyValue};
-use node.{
-    Entry,
-    NO_NODE,
-    Node,
-    key_within_upper,
-    move_tail_preserve_order,
-    node_binary_search,
-    range_bounds_empty,
-    vec_insert_at,
-    vec_remove_at,
-};
+pub use node.{BTreeErr, DEFAULT_MIN_DEGREE, KeyValue}
+use node.{Entry, NO_NODE, Node, key_within_upper, move_tail_preserve_order, node_binary_search, range_bounds_empty, vec_insert_at, vec_remove_at}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
 pub struct BTreeMap
@@ -103,7 +93,6 @@ where
     }
 
     -- ── Internal node-pool management ──────────────────────────────────────
-
     fn alloc_node_raw(*self, node: Node<K, V, .A = A, .allocator = alloc>) -> !AllocErr usize {
         if self.free_nodes.pop() is reused? do {
             let _ = self.nodes.set(reused, node);
@@ -115,7 +104,9 @@ where
     }
 
     fn take_node(*self, id: usize) -> Node<K, V, .A = A, .allocator = alloc> {
-        self.nodes.replace(id, Node<K, V, .A = A, .allocator = alloc>.empty_leaf())
+        self
+            .nodes
+            .replace(id, Node<K, V, .A = A, .allocator = alloc>.empty_leaf())
             .unwrap_or_else(|| Node<K, V, .A = A, .allocator = alloc>.empty_leaf())
     }
 
@@ -171,7 +162,6 @@ where
     }
 
     -- ── Search & in-place access ───────────────────────────────────────────
-
     fn locate_key(*self, key: *K) -> ?Tuple<usize, usize> {
         var cur = self.root.*;
         while cur != NO_NODE {
@@ -193,25 +183,19 @@ where
     where
         R,
         c: Type.vars.Closure,
-        outcomes modify(self, key, f'cell) and read(.external) and write(.external)
-            and kill(self.nodes.buffer()) and kill(.external) and system(),
+        outcomes modify(self, key, f'cell) and read(.external) and write(.external) and kill(self.nodes.buffer()) and kill(.external) and system(),
     {
         let (node_id, entry_idx) = self.locate_key(key) match {
             p? => p,
             null => return null,
-        };
+        }
         let np = self.nodes.get_ref(node_id)?;
         let ep = np.entries.get_ref(entry_idx)?;
         f(ep.value)
     }
 
     -- ── Insert with top-down node splitting ────────────────────────────────
-
-    fn split_child_raw(
-        *self,
-        parent: *Node<K, V, .A = A, .allocator = alloc>,
-        child_idx: usize,
-    ) -> !AllocErr void
+    fn split_child_raw(*self, parent: *Node<K, V, .A = A, .allocator = alloc>, child_idx: usize) -> !AllocErr void
     where
         requires separated(self, parent),
     {
@@ -230,7 +214,7 @@ where
                 self.put_node(full_id, left);
                 return error AllocErr.InvalidLayout;
             },
-        };
+        }
 
         -- If internal, move upper `t` children [t .. 2*t) into `right`.
         if not left.is_leaf {
@@ -309,7 +293,7 @@ where
                 let cmp = node.entries.get_ref(child_idx) match {
                     ep? => K.cmp(ep.key, key.ref),
                     null => Order.equal,
-                };
+                }
                 cmp match {
                     .equal => {
                         let replaced = do {
@@ -335,21 +319,24 @@ where
 
     pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(key'cell, self) and connect(value'cell, self)
-            and kill(self.nodes.buffer()) and kill(self.free_nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(key'cell, self)
+                and connect(value'cell, self)
+                and kill(self.nodes.buffer())
+                and kill(self.free_nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.insert_raw(key, value))
     }
 
     -- ── Deletion with sibling borrowing & child merging ────────────────────
-
-    fn borrow_from_left(
-        *self,
-        parent: *Node<K, V, .A = A, .allocator = alloc>,
-        idx: usize,
-    )
-    where requires separated(self, parent)
+    fn borrow_from_left(*self, parent: *Node<K, V, .A = A, .allocator = alloc>, idx: usize)
+    where
+        requires separated(self, parent),
     {
         let left_id = parent.child_at(idx - 1);
         let child_id = parent.child_at(idx);
@@ -373,12 +360,9 @@ where
         self.put_node(child_id, child);
     }
 
-    fn borrow_from_right(
-        *self,
-        parent: *Node<K, V, .A = A, .allocator = alloc>,
-        idx: usize,
-    )
-    where requires separated(self, parent)
+    fn borrow_from_right(*self, parent: *Node<K, V, .A = A, .allocator = alloc>, idx: usize)
+    where
+        requires separated(self, parent),
     {
         let child_id = parent.child_at(idx);
         let right_id = parent.child_at(idx + 1);
@@ -402,17 +386,20 @@ where
         self.put_node(right_id, right);
     }
 
-    fn merge_children(
-        *self,
-        parent: *Node<K, V, .A = A, .allocator = alloc>,
-        idx: usize,
-    )
-    where requires separated(self, parent)
+    fn merge_children(*self, parent: *Node<K, V, .A = A, .allocator = alloc>, idx: usize)
+    where
+        requires separated(self, parent),
     {
         let left_id = parent.child_at(idx);
         return while left_id == NO_NODE;
-        let right_id = vec_remove_at(parent.children, idx + 1) match { id? => id, null => return };
-        let sep = vec_remove_at(parent.entries, idx) match { e? => e, null => return };
+        let right_id = vec_remove_at(parent.children, idx + 1) match {
+            id? => id,
+            null => return,
+        }
+        let sep = vec_remove_at(parent.entries, idx) match {
+            e? => e,
+            null => return,
+        }
 
         var left = self.take_node(left_id);
         var right = self.take_node(right_id);
@@ -427,12 +414,9 @@ where
         self.retire_node(right_id);
     }
 
-    fn ensure_child_has_t_keys(
-        *self,
-        parent: *Node<K, V, .A = A, .allocator = alloc>,
-        idx: usize,
-    ) -> usize
-    where requires separated(self, parent)
+    fn ensure_child_has_t_keys(*self, parent: *Node<K, V, .A = A, .allocator = alloc>, idx: usize) -> usize
+    where
+        requires separated(self, parent),
     {
         let t = self.min_degree.*;
         let child_id = parent.child_at(idx);
@@ -500,7 +484,7 @@ where
             self.put_node(root_id, root_node);
             return;
         }
-        let next_root = if root_node.is_leaf { NO_NODE } else { root_node.child_at(0) };
+        let next_root = if root_node.is_leaf { NO_NODE } else { root_node.child_at(0) }
         self.retire_node(root_id);
         self.root.* = next_root;
     }
@@ -520,8 +504,14 @@ where
     pub fn remove(*self, key: *K) -> ?V
     where
         requires separated(self, key),
-        outcomes modify(self, key, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap)
-            and kill(self.nodes.buffer()) and kill(self.free_nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, key, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes.buffer())
+                and kill(self.free_nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
         return null while self.root.* == NO_NODE;
         let t = self.min_degree.*;
@@ -578,15 +568,21 @@ where
 
     pub fn pop_min(*self) -> ?Tuple<K, V>
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.nodes.buffer()) and kill(self.free_nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.nodes.buffer())
+                and kill(self.free_nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
         let root_id = self.root.*;
         return null while root_id == NO_NODE;
         let entry = self.pop_min_from_subtree(root_id) match {
             e? => e,
             null => return null,
-        };
+        }
         self.len.* = self.len.* - 1;
         self.shrink_root_if_empty();
         entry.into_pair()
@@ -594,15 +590,21 @@ where
 
     pub fn pop_max(*self) -> ?Tuple<K, V>
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.nodes.buffer()) and kill(self.free_nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.nodes.buffer())
+                and kill(self.free_nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
         let root_id = self.root.*;
         return null while root_id == NO_NODE;
         let entry = self.pop_max_from_subtree(root_id) match {
             e? => e,
             null => return null,
-        };
+        }
         self.len.* = self.len.* - 1;
         self.shrink_root_if_empty();
         entry.into_pair()
@@ -610,8 +612,14 @@ where
 
     pub fn clear(*self)
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.nodes.buffer()) and kill(self.free_nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.nodes.buffer())
+                and kill(self.free_nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.nodes.clear();
         self.free_nodes.clear();
@@ -620,18 +628,15 @@ where
     }
 
     -- ── Zero-allocation iterative ordered traversal (fixed height-64 stack) ─
-
-    fn push_left_spine(
-        *self,
-        start_id: usize,
-        node_stack: *Array<usize, 64>,
-        idx_stack: *Array<usize, 64>,
-        sp: *usize,
-    ) {
+    fn push_left_spine(*self, start_id: usize, node_stack: *Array<usize, 64>, idx_stack: *Array<usize, 64>, sp: *usize) {
         var cur = start_id;
         while cur != NO_NODE and sp.* < 64 {
-            if node_stack.get_ref(sp.*) is p? do { p.* = cur; }
-            if idx_stack.get_ref(sp.*) is p? do { p.* = 0usize; }
+            if node_stack.get_ref(sp.*) is p? do {
+                p.* = cur;
+            }
+            if idx_stack.get_ref(sp.*) is p? do {
+                p.* = 0usize;
+            }
             sp.* = sp.* + 1;
             cur = self.node_first_child(cur);
         }
@@ -640,8 +645,7 @@ where
     pub fn for_each_in_order(*self, f: %c fn(*K, *V))
     where
         c: Type.vars.Closure,
-        outcomes modify(self, f'cell) and read(.external) and write(.external)
-            and kill(self.nodes.buffer()) and kill(.external) and system(),
+        outcomes modify(self, f'cell) and read(.external) and write(.external) and kill(self.nodes.buffer()) and kill(.external) and system(),
     {
         return while self.root.* == NO_NODE;
         var node_stack = Array<usize, 64>.from_repeat(0usize);
@@ -667,20 +671,16 @@ where
             }
             self.put_node(nid, node);
             let next_idx = idx + 1;
-            if idx_stack.get_ref(top) is p? do { p.* = next_idx; }
+            if idx_stack.get_ref(top) is p? do {
+                p.* = next_idx;
+            }
             if not is_leaf {
-                self.push_left_spine(
-                    self.node_child_at(nid, next_idx),
-                    node_stack.ref,
-                    idx_stack.ref,
-                    sp.ref,
-                );
+                self.push_left_spine(self.node_child_at(nid, next_idx), node_stack.ref, idx_stack.ref, sp.ref);
             }
         }
     }
 
     -- ── Complete B-Tree structural & ordering invariant verifier ───────────
-
     fn node_keys_strictly_increasing(*self, node_id: usize, k_len: usize) -> bool {
         let np? = self.nodes.get_ref(node_id) else { return false; }
         let entries = np.entries.as_slice();
@@ -692,20 +692,16 @@ where
         true
     }
 
-    fn verify_subtree(
-        *self,
-        node_id: usize,
-        is_root: bool,
-        depth: usize,
-    ) -> Tuple<bool, usize, usize> {
+    fn verify_subtree(*self, node_id: usize, is_root: bool, depth: usize) -> Tuple<bool, usize, usize> {
         let t = self.min_degree.*;
         let np? = self.nodes.get_ref(node_id) else { return (false, 0usize, 0usize); }
         let (is_leaf, k_len, c_len) = (np.is_leaf.*, np.entries.len(), np.children.len());
 
-        let invalid_bounds = k_len > t * 2 - 1
-            or (not is_root and k_len < t - 1)
-            or (is_root and k_len == 0)
-            or not self.node_keys_strictly_increasing(node_id, k_len);
+        let invalid_bounds =
+            k_len > t * 2 - 1
+                or (not is_root and k_len < t - 1)
+                or (is_root and k_len == 0)
+                or not self.node_keys_strictly_increasing(node_id, k_len);
         return (false, 0usize, 0usize) while invalid_bounds;
 
         if is_leaf {
@@ -782,27 +778,26 @@ where
     quote alloc: lift *A,
 {
     pub fn min_key(*self) -> ?K {
-        let leaf = self.leftmost_leaf() match { id? => id, null => return null };
+        let leaf = self.leftmost_leaf() match {
+            id? => id,
+            null => return null,
+        }
         let np = self.nodes.get_ref(leaf)?;
         let ep = np.entries.get_ref(0usize)?;
         ep.key.*
     }
 
     pub fn max_key(*self) -> ?K {
-        let leaf = self.rightmost_leaf() match { id? => id, null => return null };
+        let leaf = self.rightmost_leaf() match {
+            id? => id,
+            null => return null,
+        }
         let np = self.nodes.get_ref(leaf)?;
         let ep = np.entries.get_ref(np.entries.len() - 1usize)?;
         ep.key.*
     }
 
-    fn collect_range_keys_node(
-        *self,
-        node_id: usize,
-        lo: *K,
-        hi: *K,
-        inclusive_end: bool,
-        out: *Vec<K, .A = A, .allocator = alloc>,
-    ) -> !AllocErr void
+    fn collect_range_keys_node(*self, node_id: usize, lo: *K, hi: *K, inclusive_end: bool, out: *Vec<K, .A = A, .allocator = alloc>) -> !AllocErr void
     where
         requires separated(out, lo),
         requires separated(out, hi),
@@ -829,24 +824,14 @@ where
         }
     }
 
-    fn range_collect_keys_raw(
-        *self,
-        lo: *K,
-        hi: *K,
-        inclusive_end: bool,
-    ) -> !AllocErr Vec<K, .A = A, .allocator = alloc> {
+    fn range_collect_keys_raw(*self, lo: *K, hi: *K, inclusive_end: bool) -> !AllocErr Vec<K, .A = A, .allocator = alloc> {
         var out = Vec<K, .A = A, .allocator = alloc>.new();
         return out while self.root.* == NO_NODE or range_bounds_empty(lo, hi, inclusive_end);
         self.collect_range_keys_node(self.root.*, lo, hi, inclusive_end, out.ref)!;
         out
     }
 
-    pub fn range_collect_keys(
-        *self,
-        lo: *K,
-        hi: *K,
-        .inclusive_end: bool = true,
-    ) -> !DecideAllocErr(alloc) Vec<K, .A = A, .allocator = alloc> {
+    pub fn range_collect_keys(*self, lo: *K, hi: *K, .inclusive_end: bool = true) -> !DecideAllocErr(alloc) Vec<K, .A = A, .allocator = alloc> {
         deliver_alloc<alloc>(self.range_collect_keys_raw(lo, hi, inclusive_end))
     }
 }
@@ -860,14 +845,20 @@ where
     quote alloc: lift *A,
 {
     pub fn min(*self) -> ?Tuple<K, V> {
-        let leaf = self.leftmost_leaf() match { id? => id, null => return null };
+        let leaf = self.leftmost_leaf() match {
+            id? => id,
+            null => return null,
+        }
         let np = self.nodes.get_ref(leaf)?;
         let ep = np.entries.get_ref(0usize)?;
         (ep.key.*, ep.value.*)
     }
 
     pub fn max(*self) -> ?Tuple<K, V> {
-        let leaf = self.rightmost_leaf() match { id? => id, null => return null };
+        let leaf = self.rightmost_leaf() match {
+            id? => id,
+            null => return null,
+        }
         let np = self.nodes.get_ref(leaf)?;
         let ep = np.entries.get_ref(np.entries.len() - 1usize)?;
         (ep.key.*, ep.value.*)
@@ -904,12 +895,7 @@ where
         }
     }
 
-    fn range_collect_raw(
-        *self,
-        lo: *K,
-        hi: *K,
-        inclusive_end: bool,
-    ) -> !AllocErr Vec<KeyValue<K, V>, .A = A, .allocator = alloc> {
+    fn range_collect_raw(*self, lo: *K, hi: *K, inclusive_end: bool) -> !AllocErr Vec<KeyValue<K, V>, .A = A, .allocator = alloc> {
         var out = Vec<KeyValue<K, V>, .A = A, .allocator = alloc>.new();
         return out while self.root.* == NO_NODE or range_bounds_empty(lo, hi, inclusive_end);
         self.collect_range_node(self.root.*, lo, hi, inclusive_end, out.ref)!;

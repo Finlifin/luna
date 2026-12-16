@@ -1,13 +1,13 @@
+use args.string_eq_bytes;
 use args.{ArgSpan, byte_to_ascii_char, bytes_eq_str, find_eq_in_bytes, string_from_bytes}
+use cli.{ArgDescriptor, ArgValue, CliErr}
 use matched.CommandMatch;
 use parse_flags.{MatchedArgMeta, take_next_arg_slice}
-use token.token_bytes;
-use args.string_eq_bytes;
-use cli.{ArgDescriptor, ArgValue, CliErr}
 use std.collections.Vec;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use std.string.String;
+use token.token_bytes;
 
 {-
     Declarative CLI specification built around Tier 2 `cli.ArgDescriptor` and
@@ -307,7 +307,14 @@ where
 
     pub fn add_arg(*self, cmd_spec: ArgSpec) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(cmd_spec'cell) and kill(self.nodes.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(cmd_spec'cell)
+                and kill(self.nodes.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         self.add_arg_to(0usize, cmd_spec)
     }
@@ -321,7 +328,14 @@ where
         .multiple: bool = false,
     ) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(id, descriptor'cell, value_name, default_value'cell) and kill(self.nodes.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(id, descriptor'cell, value_name, default_value'cell)
+                and kill(self.nodes.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         self.add_descriptor_to(0usize, id, descriptor, .value_name = value_name, .default_value = default_value, .multiple = multiple)
     }
@@ -336,7 +350,14 @@ where
         .multiple: bool = false,
     ) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(id, descriptor'cell, value_name, default_value'cell) and kill(self.nodes.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(id, descriptor'cell, value_name, default_value'cell)
+                and kill(self.nodes.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         let cmd_spec = ArgSpec {
             id: id,
@@ -351,7 +372,14 @@ where
 
     pub fn add_arg_to(*self, node_idx: usize, cmd_spec: ArgSpec) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(cmd_spec'cell) and kill(self.nodes.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(cmd_spec'cell)
+                and kill(self.nodes.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         let node? = self.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
         let owned = OwnedArgSpec<.A = A, .allocator = alloc>.from_spec(cmd_spec)!;
@@ -360,7 +388,14 @@ where
 
     pub fn add_subcommand(*self, name: str, .about: str = "", .parent_idx: usize = 0usize, .subcommand_required: bool = false) -> !AllocErr usize
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name, about) and kill(self.nodes.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(name, about)
+                and kill(self.nodes.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         let child_idx = self.nodes.len();
         return error AllocErr.InvalidLayout while parent_idx >= child_idx;
@@ -615,7 +650,8 @@ where
         idx_ptr: *usize,
         cur_match: *CommandMatch<.A = A, .allocator = alloc>,
     ) -> ![CliErr, AllocErr] void
-    where requires separated(idx_ptr, cur_match)
+    where
+        requires separated(idx_ptr, cur_match),
     {
         let tlen = tok.len();
         var pos: usize = 1usize;

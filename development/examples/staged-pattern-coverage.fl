@@ -39,12 +39,7 @@ fn select(comptime enabled: bool, value: bool) -> bool {
 }
 
 comptime fn evidence() -> Tuple<bool, bool, bool, bool> {
-    (
-        bit_partition<Bits>(0),
-        bit_partition<Bits>(3),
-        signed_partition<Byte>(-128),
-        signed_partition<Byte>(127),
-    )
+    (bit_partition<Bits>(0), bit_partition<Bits>(3), signed_partition<Byte>(-128), signed_partition<Byte>(127))
 }
 
 fn run() -> Tuple<bool, bool, bool, bool> {

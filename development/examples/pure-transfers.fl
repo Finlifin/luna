@@ -19,19 +19,10 @@ pure fn keep(value: T) -> T where T {
 }
 
 pure fn reorder(first: T, second: T, reverse: bool) -> Tuple<T, T> where T {
-    if reverse {
-        (second, first)
-    } else {
-        (first, second)
-    }
+    if reverse { (second, first) } else { (first, second) }
 }
 
 fn run() -> bool {
-    let (disabled, enabled) =
-        reorder(
-            keep(Ticket { enabled: true }),
-            Ticket { enabled: false },
-            true,
-        );
+    let (disabled, enabled) = reorder(keep(Ticket { enabled: true }), Ticket { enabled: false }, true);
     not disabled.enabled and enabled.enabled
 }

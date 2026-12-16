@@ -4,14 +4,7 @@ use errors.UnicodeErr;
 use std.collections.Vec;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.string.String;
-use types.{
-    CaseMappingKind,
-    EastAsianWidth,
-    GeneralCategory,
-    LocaleTag,
-    QuickCheckAnswer,
-    TextSegment,
-}
+use types.{CaseMappingKind, EastAsianWidth, GeneralCategory, LocaleTag, QuickCheckAnswer, TextSegment}
 
 {-
     UAX #29 / UAX #14 text segmentation protocol parameterized by boundary kind
@@ -35,16 +28,9 @@ pub trait Normalizer where form: Symbol {
     fn quick_check(*self, input: str) -> QuickCheckAnswer;
     fn is_normalized(*self, input: str) -> bool;
 
-    fn normalize_into(
-        *self,
-        input: str,
-        out: *W,
-    ) -> ![UnicodeErr, W.Err] void where W :- ByteWriter;
+    fn normalize_into(*self, input: str, out: *W) -> ![UnicodeErr, W.Err] void where W :- ByteWriter;
 
-    fn normalize_string(
-        *self,
-        input: str,
-    ) -> !DecideAllocErr(allocator) !UnicodeErr String<.A = A, .allocator = allocator>
+    fn normalize_string(*self, input: str) -> !DecideAllocErr(allocator) !UnicodeErr String<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -59,16 +45,9 @@ pub trait Collator where tailoring: Symbol {
     fn locale_tag(*self) -> LocaleTag;
     fn compare(*self, left: str, right: str) -> !UnicodeErr Order;
 
-    fn write_sort_key(
-        *self,
-        input: str,
-        out: *W,
-    ) -> ![UnicodeErr, W.Err] void where W :- ByteWriter;
+    fn write_sort_key(*self, input: str, out: *W) -> ![UnicodeErr, W.Err] void where W :- ByteWriter;
 
-    fn sort_key(
-        *self,
-        input: str,
-    ) -> !DecideAllocErr(allocator) !UnicodeErr Vec<u8, .A = A, .allocator = allocator>
+    fn sort_key(*self, input: str) -> !DecideAllocErr(allocator) !UnicodeErr Vec<u8, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -82,18 +61,9 @@ pub trait Collator where tailoring: Symbol {
 pub trait CaseMapper where locale: Symbol {
     fn locale_tag(*self) -> LocaleTag;
 
-    fn map_case_into(
-        *self,
-        input: str,
-        kind: CaseMappingKind,
-        out: *W,
-    ) -> ![UnicodeErr, W.Err] void where W :- ByteWriter;
+    fn map_case_into(*self, input: str, kind: CaseMappingKind, out: *W) -> ![UnicodeErr, W.Err] void where W :- ByteWriter;
 
-    fn map_case_string(
-        *self,
-        input: str,
-        kind: CaseMappingKind,
-    ) -> !DecideAllocErr(allocator) !UnicodeErr String<.A = A, .allocator = allocator>
+    fn map_case_string(*self, input: str, kind: CaseMappingKind) -> !DecideAllocErr(allocator) !UnicodeErr String<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

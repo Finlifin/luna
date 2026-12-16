@@ -17,9 +17,9 @@ impl SliderTrack {
         let size = bounds.height.min(bounds.width * 0.5f32);
         let thickness = size * 0.32f32;
         SliderTrack {
-            rail: Rect.new(bounds.x + size * 0.5f32, bounds.y + (bounds.height - thickness) * 0.5f32,
-                bounds.width - size, thickness),
-            diameter: size, rtl: direction == Direction.rtl,
+            rail: Rect.new(bounds.x + size * 0.5f32, bounds.y + (bounds.height - thickness) * 0.5f32, bounds.width - size, thickness),
+            diameter: size,
+            rtl: direction == Direction.rtl,
         }
     }
 
@@ -31,8 +31,13 @@ impl SliderTrack {
 
     pure fn thumb(self, value: f32) -> Rect {
         let t = if self.rtl { 1.0f32 - value } else { value }
-        Rect.new(self.rail.x + self.rail.width * t - self.diameter * 0.5f32,
-            self.rail.y + (self.rail.height - self.diameter) * 0.5f32, self.diameter, self.diameter)
+        Rect
+            .new(
+                self.rail.x + self.rail.width * t - self.diameter * 0.5f32,
+                self.rail.y + (self.rail.height - self.diameter) * 0.5f32,
+                self.diameter,
+                self.diameter,
+            )
     }
 }
 

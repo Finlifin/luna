@@ -8,9 +8,7 @@ struct Packet {
 }
 
 comptime fn configured(flag: bool) -> bool {
-    const packet = Packet {
-        vars: Fields { Closure: bool, value: flag },
-    }
+    const packet = Packet { vars: Fields { Closure: bool, value: flag } }
     let checked: packet.vars.Closure = packet.vars.value;
     checked
 }

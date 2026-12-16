@@ -58,12 +58,7 @@ pub trait StreamingParser where grammar: Symbol {
     assoc Output: Type;
 
     fn begin_parse(*self) -> !ParseErr ParserState;
-    fn feed_chunk(
-        *self,
-        state: *ParserState,
-        chunk: Slice<u8>,
-        is_eof: bool,
-    ) -> !ParseErr ParseStep;
+    fn feed_chunk(*self, state: *ParserState, chunk: Slice<u8>, is_eof: bool) -> !ParseErr ParseStep;
     fn finish_parse(*self, state: ParserState) -> !ParseErr Output;
 }
 

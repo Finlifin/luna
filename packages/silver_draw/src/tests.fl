@@ -1,6 +1,6 @@
-use motion.{Motion, Pose, Transition, Ease}
-use backend.{Compositor, FrameArena, BackendFeatures, BackendKind, DualRenderBackend, WaylandAccelFlags}
-use primitives.{PresentationState, SpringProperty, LayerFlags, PrimitiveStream, QuadPrimitive, ShadowPrimitive, SpringTrack}
+use backend.{BackendFeatures, BackendKind, Compositor, DualRenderBackend, FrameArena, WaylandAccelFlags}
+use motion.{Ease, Motion, Pose, Transition}
+use primitives.{LayerFlags, PresentationState, PrimitiveStream, QuadPrimitive, ShadowPrimitive, SpringProperty, SpringTrack}
 use sdf_pipeline.{
     SDF_FLAG_HAS_BORDER,
     SDF_FLAG_OKLCH_GRADIENT,
@@ -194,18 +194,23 @@ test retained_layer_commit_and_retarget {
     var atlas = GlyphAtlas.new(64u32, 64u32, 16u32, 16u32)! {
         _ => builtin.control.runtime_abort(),
     }
-    let y = stream.add_spring(SpringTrack.new(0.0f32, 50.0f32, 180.0f32, 24.0f32)
-        .for_property(SpringProperty.offset_y).with_velocity(8.0f32));
-    let opacity = stream.add_spring(SpringTrack.new(0.5f32, 0.5f32, 180.0f32, 24.0f32)
-        .for_property(SpringProperty.opacity));
+    let y = stream.add_spring(SpringTrack.new(0.0f32, 50.0f32, 180.0f32, 24.0f32).for_property(SpringProperty.offset_y).with_velocity(8.0f32));
+    let opacity = stream.add_spring(SpringTrack.new(0.5f32, 0.5f32, 180.0f32, 24.0f32).for_property(SpringProperty.opacity));
     let r = Rect.new(0.0f32, 0.0f32, 80.0f32, 40.0f32);
     stream.begin_layer(y, r);
     stream.emit_push_clip(r);
     stream.begin_layer(opacity, r);
-    stream.emit_shadow(ShadowPrimitive {
-        bounds: r, radii: CornerRadii.uniform(4.0f32), offset: Vec2.new(0.0f32, 3.0f32),
-        blur_radius: 4.0f32, spread: 0.0f32, color: LinearColor.new(0.0f32, 0.0f32, 0.0f32, 0.25f32),
-    });
+    stream
+        .emit_shadow(
+            ShadowPrimitive {
+                bounds: r,
+                radii: CornerRadii.uniform(4.0f32),
+                offset: Vec2.new(0.0f32, 3.0f32),
+                blur_radius: 4.0f32,
+                spread: 0.0f32,
+                color: LinearColor.new(0.0f32, 0.0f32, 0.0f32, 0.25f32),
+            },
+        );
     stream.end_layer();
     stream.emit_pop_clip();
     stream.end_layer();
@@ -265,9 +270,15 @@ test inverse_compositor_transforms {
 
 test centered_glyphs_follow_fractional_cell_width {
     var stream = PrimitiveStream.new();
-    var atlas = GlyphAtlas.new(128u32, 128u32, 32u32, 32u32)! { _ => builtin.control.runtime_abort(), }
-    var shaper = TextShaper.new(64usize)! { _ => builtin.control.runtime_abort(), }
-    let layout = shaper.layout_text(atlas.ref, "VK", TextStyle.new(16u16), 0.0f32)! { _ => builtin.control.runtime_abort(), }
+    var atlas = GlyphAtlas.new(128u32, 128u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var shaper = TextShaper.new(64usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let layout = shaper.layout_text(atlas.ref, "VK", TextStyle.new(16u16), 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let width = layout.bounds().width;
     let white = LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32);
     stream.emit_text(layout, Vec2.new(24.0f32, 8.0f32), white, .line = "VK", .px = 16u16);
@@ -289,16 +300,21 @@ test centered_glyphs_follow_fractional_cell_width {
 
 test motion_stagger_interrupt_and_reuse {
     var stream = PrimitiveStream.new();
-    var atlas = GlyphAtlas.new(64u32, 64u32, 16u32, 16u32)! { _ => builtin.control.runtime_abort(), }
+    var atlas = GlyphAtlas.new(64u32, 64u32, 16u32, 16u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
     var arena = FrameArena.new();
     var worker = Compositor.new();
-    let config = Motion.new(
-        .initial = Pose.new(.y = 20.0f32, .scale = 0.5f32, .opacity = 0.0f32),
-        .animate = Pose.new(.rotation = 0.4f32),
-        .hover = Pose.new(.x = 100.0f32),
-        .press = Pose.new(.scale = 0.8f32),
-        .transition = Transition.tween(0.2f32, Ease.linear),
-    ).stagger(2usize, 0.025f32);
+    let config =
+        Motion
+            .new(
+                .initial = Pose.new(.y = 20.0f32, .scale = 0.5f32, .opacity = 0.0f32),
+                .animate = Pose.new(.rotation = 0.4f32),
+                .hover = Pose.new(.x = 100.0f32),
+                .press = Pose.new(.scale = 0.8f32),
+                .transition = Transition.tween(0.2f32, Ease.linear),
+            )
+            .stagger(2usize, 0.025f32);
     check(config.target(true, true).scale == 0.8f32);
     let slot = stream.mount_motion(config);
     stream.begin_layer(slot, Rect.new(0.0f32, 0.0f32, 80.0f32, 40.0f32));
@@ -346,16 +362,26 @@ test motion_stagger_interrupt_and_reuse {
 
 test dma_surface_retains_clip_and_draw_order {
     var stream = PrimitiveStream.new();
-    var atlas = GlyphAtlas.new(64u32, 64u32, 16u32, 16u32)! { _ => builtin.control.runtime_abort(), }
+    var atlas = GlyphAtlas.new(64u32, 64u32, 16u32, 16u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let r = Rect.new(0.0f32, 0.0f32, 64.0f32, 32.0f32);
     stream.emit_push_clip(Rect.new(2.0f32, 3.0f32, 30.0f32, 20.0f32));
     for i in 0usize..3usize {
         var flags = LayerFlags.standard();
         flags.dma_surface = i == 1usize;
-        stream.emit_quad(QuadPrimitive {
-            bounds: r, radii: CornerRadii.uniform(4.0f32), fill: FillStyle.solid(LinearColor.transparent()),
-            border_width: 0.0f32, border_color: LinearColor.transparent(), flags: flags, spring_slot: null,
-        });
+        stream
+            .emit_quad(
+                QuadPrimitive {
+                    bounds: r,
+                    radii: CornerRadii.uniform(4.0f32),
+                    fill: FillStyle.solid(LinearColor.transparent()),
+                    border_width: 0.0f32,
+                    border_color: LinearColor.transparent(),
+                    flags: flags,
+                    spring_slot: null,
+                },
+            );
     }
     stream.emit_pop_clip();
     var arena = FrameArena.new();

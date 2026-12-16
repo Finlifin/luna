@@ -258,13 +258,7 @@ impl ErasedVec<T> where T {
         unsafe { base.as_ptr().padding_add(wrapping_mul(idx, size_of(T))) }
     }
 
-    fn push(
-        *self,
-        val: T,
-        alloc_addr: usize,
-        alloc_fn: fn(usize, Layout) -> !AllocErr RawBlock,
-        dealloc_fn: unsafe fn(usize, RawBlock),
-    ) {
+    fn push(*self, val: T, alloc_addr: usize, alloc_fn: fn(usize, Layout) -> !AllocErr RawBlock, dealloc_fn: unsafe fn(usize, RawBlock)) {
         let cur_len = self.len.*;
         let cur_cap = self.cap.*;
         if cur_len >= cur_cap {
@@ -559,15 +553,12 @@ where
     unsafe {
         raw_write(
             user_addr - hdr_sz,
-            AllocRawHeader {
-                alloc_addr: alloc_addr,
-                base_addr: base_addr,
-                total_size: total_size,
-                total_align: eff_align,
-            },
+            AllocRawHeader { alloc_addr: alloc_addr, base_addr: base_addr, total_size: total_size, total_align: eff_align },
         );
+    }
+    let free: fn(usize, usize, usize) -> void = |addr: usize, sz: usize, al: usize| {
+        custom_free_raw<A>(addr, sz, al);
     };
-    let free: fn(usize, usize, usize) -> void = |addr: usize, sz: usize, al: usize| { custom_free_raw<A>(addr, sz, al); };
     (user_addr, free)
 }
 
@@ -1291,7 +1282,7 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
         StepOutcome.parked(hdr_addr, k) => {
             task_slot_ptr_checked(state, tid) match {
                 slot? => {
-                    unsafe { slot.cont.write_linear(k) };
+                    unsafe { slot.cont.write_linear(k) }
                     slot.has_cont.* = true;
                     let hdr_nn? = NonNull<AsyncSlotHeader>.from_addr(hdr_addr) else {
                         slot.wait_target.* = null;
@@ -1330,7 +1321,7 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
         StepOutcome.parked_wait_node(wnode_addr, k) => {
             task_slot_ptr_checked(state, tid) match {
                 slot? => {
-                    unsafe { slot.cont.write_linear(k) };
+                    unsafe { slot.cont.write_linear(k) }
                     slot.has_cont.* = true;
                     let wnode_nn? = NonNull<SyncWaitNode>.from_addr(wnode_addr) else {
                         slot.wait_target.* = null;
@@ -1357,7 +1348,7 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
         StepOutcome.parked_select(grp_addr, k) => {
             task_slot_ptr_checked(state, tid) match {
                 slot? => {
-                    unsafe { slot.cont.write_linear(k) };
+                    unsafe { slot.cont.write_linear(k) }
                     slot.has_cont.* = true;
                     let grp_nn? = NonNull<SelectGroup>.from_addr(grp_addr) else {
                         slot.wait_target.* = null;
@@ -1398,7 +1389,7 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
             state.yields_count.* += 1u64;
             task_slot_ptr_checked(state, tid) match {
                 slot? => {
-                    unsafe { slot.cont.write_linear(k) };
+                    unsafe { slot.cont.write_linear(k) }
                     slot.has_cont.* = true;
                     ready_push(state, tid);
                 },
@@ -1412,7 +1403,7 @@ fn handle_step_outcome(state: *RuntimeState, tid: u64, outcome: StepOutcome) {
         StepOutcome.slept(nanos, k) => {
             task_slot_ptr_checked(state, tid) match {
                 slot? => {
-                    unsafe { slot.cont.write_linear(k) };
+                    unsafe { slot.cont.write_linear(k) }
                     slot.has_cont.* = true;
                     if nanos == 0u64 {
                         ready_push(state, tid);
@@ -1587,11 +1578,12 @@ where
     P: Type,
     requires P :- StackPool,
 {
-    let pool = unsafe { pool_ptr.cast<P>().as_ptr() };
-    let outcome = (run_entry_outcome(entry_fn, ctx_arg)# {
-        AsyncRuntimeOps.suspend(reason, k) => suspended(reason, k),
-    })
-        .use(pool);
+    let pool = unsafe { pool_ptr.cast<P>().as_ptr() }
+    let outcome =
+        (run_entry_outcome(entry_fn, ctx_arg)# {
+            AsyncRuntimeOps.suspend(reason, k) => suspended(reason, k),
+        })
+            .use(pool);
     outcome
 }
 
@@ -1600,11 +1592,12 @@ where
     P: Type,
     requires P :- StackPool,
 {
-    let pool = unsafe { pool_ptr.cast<P>().as_ptr() };
-    let outcome = (resume_raw_outcome(k)# {
-        AsyncRuntimeOps.suspend(reason, k2) => suspended(reason, k2),
-    })
-        .use(pool);
+    let pool = unsafe { pool_ptr.cast<P>().as_ptr() }
+    let outcome =
+        (resume_raw_outcome(k)# {
+            AsyncRuntimeOps.suspend(reason, k2) => suspended(reason, k2),
+        })
+            .use(pool);
     outcome
 }
 
@@ -1742,11 +1735,7 @@ impl StackPool for CustomStackPool {
     fn pool_id(*self) -> u64 = self.pool_uid.*;
 
     fn slot_capacity_bytes(*self) -> ?usize {
-        if self.fixed_cap.* {
-            self.default_bytes.*
-        } else {
-            null
-        }
+        if self.fixed_cap.* { self.default_bytes.* } else { null }
     }
 }
 
@@ -1773,6 +1762,7 @@ fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
                     anc? => unsafe { ev_swap_ancestor(anc.addr()) },
                     null => 0usize,
                 }
+
                 -- Install the same capture boundary on every resume. A task
                 -- can park again before returning to this scheduler turn.
                 let outcome = if slot.has_cont.* {
@@ -1783,7 +1773,7 @@ fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
                 } else {
                     let launcher = state.launch_on_pool.*;
                     launcher(state.alloc_addr.*, state.pool_ptr.*, slot.entry_fn.*, slot.ctx_arg.*)#
-                };
+                }
                 if anc_opt matches _? {
                     let _ = unsafe { ev_swap_ancestor(prev_anc) }
                 }
@@ -1824,10 +1814,10 @@ fn step_scheduler_once(state: *RuntimeState) -> #AsyncRuntimeOps bool {
             state.now_ns.* = monotonic_clock_ns();
         }
         let timer_progressed = drain_expired_timers_now(state);
+
         -- A poll can return before the deadline without waking a task.
         -- Keep driving the real clock while a timer still owns a suspension.
-        return io_progressed or timer_progressed or state.ready_head.* != 0u64
-            or (not state.virtual_clock.* and state.timers_active.* > 0);
+        return io_progressed or timer_progressed or state.ready_head.* != 0u64 or (not state.virtual_clock.* and state.timers_active.* > 0);
     }
     fire_due_timers(state)
 }
@@ -1846,12 +1836,14 @@ fn scope_alloc(state: *RuntimeState) -> usize {
         return sid;
     }
     let sid = state.scopes.len();
-    state.scopes.push(
-        ScopeEntry { active_children: 0, first_task: 0u64, cancelled: false, alive: true, next_free: NO_FREE_SLOT },
-        state.alloc_addr.*,
-        state.alloc_fn.*,
-        state.dealloc_fn.*,
-    );
+    state
+        .scopes
+        .push(
+            ScopeEntry { active_children: 0, first_task: 0u64, cancelled: false, alive: true, next_free: NO_FREE_SLOT },
+            state.alloc_addr.*,
+            state.alloc_fn.*,
+            state.dealloc_fn.*,
+        );
     state.active_scopes.* += 1;
     sid
 }
@@ -2000,7 +1992,7 @@ fn run_direct_ops(state: *RuntimeState, body: %c fn() -> #AsyncRuntimeOps void) 
         -- Scheduler callbacks drive tasks through the pooled handler above.
         -- Suspending the scheduler stack itself has no resumable task owner.
         AsyncRuntimeOps.suspend(_, k) => {
-            unsafe { k.abort_raw() };
+            unsafe { k.abort_raw() }
             builtin.control.runtime_abort();
         },
         AsyncRuntimeOps.current_task_id() => state.current_task.*,
@@ -2039,14 +2031,11 @@ where
     quote alloc: lift *A,
 {
     let alloc_addr = unsafe { ptr_addr(alloc) }
-    let alloc_raw_fn: fn(usize, usize, usize) -> Tuple<usize, fn(usize, usize, usize) -> void> =
-        inline if is_default_allocator(alloc) {
-            default_alloc_raw_erased
-        } else {
-            |aa: usize, sz: usize, al: usize| -> Tuple<usize, fn(usize, usize, usize) -> void> {
-                custom_alloc_raw_erased<A>(aa, sz, al)
-            }
-        }
+    let alloc_raw_fn: fn(usize, usize, usize) -> Tuple<usize, fn(usize, usize, usize) -> void> = inline if is_default_allocator(alloc) {
+        default_alloc_raw_erased
+    } else {
+        |aa: usize, sz: usize, al: usize| -> Tuple<usize, fn(usize, usize, usize) -> void> { custom_alloc_raw_erased<A>(aa, sz, al) }
+    }
     let init = RuntimeState {
         chunks: ErasedVec<NonNull<TaskSlot>>.new(),
         free_head: NO_FREE_SLOT,
@@ -2140,11 +2129,7 @@ fn execute_root_on_state(
     root_pool_nn: NonNull<u8>,
     root_launch: fn(usize, NonNull<u8>, fn(usize) -> #AsyncRuntimeOps void, usize) -> #AsyncRuntimeOps StepOutcome,
     body: %c fn() -> #AsyncRuntimeOps R,
-) -> R
-where
-    R,
-    c: Type.vars.Closure,
-{
+) -> R where R, c: Type.vars.Closure {
     var result_slot = unsafe { MaybeUninit<R>.uninit() }
     var root_box = RootRunBox<R, %c fn() -> #AsyncRuntimeOps R> { body: body, out_ptr: result_slot.ref }
     let box_arg = unsafe { root_box.ref.addr() }
@@ -2219,68 +2204,58 @@ where
     quote alloc: lift *A,
 {
     fn try_create(virtual_clock: bool) -> !AllocErr Self {
-        let pool_nn: NonNull<u8> =
-            inline if is_default_allocator(alloc) {
-                let gpool = GuardedStackPool.new(65536usize)! {
-                    _ => return error AllocErr.OutOfMemory,
+        let pool_nn: NonNull<u8> = inline if is_default_allocator(alloc) {
+            let gpool = GuardedStackPool.new(65536usize)! {
+                _ => return error AllocErr.OutOfMemory,
+            }
+            try_alloc_typed<GuardedStackPool, A, alloc>(gpool)!.cast<u8>()
+        } else {
+            let cpool =
+                CustomStackPool
+                    .new(
+                        65536usize,
+                        false,
+                        unsafe { ptr_addr(alloc) },
+                        |aa: usize, layout: Layout| -> !AllocErr RawBlock { erased_allocate<A>(aa, layout) },
+                        |aa: usize, block: RawBlock| -> void {
+                            unsafe {
+                                erased_deallocate<A>(aa, block);
+                            }
+                        },
+                    );
+            try_alloc_typed<CustomStackPool, A, alloc>(cpool)!.cast<u8>()
+        }
+        let launch_fn: fn(usize, NonNull<u8>, fn(usize) -> #AsyncRuntimeOps void, usize)
+            -> #AsyncRuntimeOps StepOutcome = inline if is_default_allocator(alloc) {
+            |
+                _aa: usize,
+                pctx: NonNull<u8>,
+                ef: fn(usize) -> #AsyncRuntimeOps void,
+                ca: usize,
+            | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<GuardedStackPool>(pctx, ef, ca)# }
+        } else {
+            |
+                _aa: usize,
+                pctx: NonNull<u8>,
+                ef: fn(usize) -> #AsyncRuntimeOps void,
+                ca: usize,
+            | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<CustomStackPool>(pctx, ef, ca)# }
+        }
+        let resume_fn: fn(usize, NonNull<u8>, Continuation) -> #AsyncRuntimeOps StepOutcome = inline if is_default_allocator(alloc) {
+            |_aa: usize, pctx: NonNull<u8>, k: Continuation| -> #AsyncRuntimeOps StepOutcome { resume_on_pool_typed<GuardedStackPool>(pctx, k)# }
+        } else {
+            |_aa: usize, pctx: NonNull<u8>, k: Continuation| -> #AsyncRuntimeOps StepOutcome { resume_on_pool_typed<CustomStackPool>(pctx, k)# }
+        }
+        let state_nn = try_alloc_runtime_state<A, alloc>(virtual_clock, pool_nn, launch_fn, resume_fn)! {
+            err => {
+                inline if is_default_allocator(alloc) {
+                    free_typed<GuardedStackPool, A, alloc>(pool_nn.cast<GuardedStackPool>());
+                } else {
+                    free_typed<CustomStackPool, A, alloc>(pool_nn.cast<CustomStackPool>());
                 }
-                try_alloc_typed<GuardedStackPool, A, alloc>(gpool)!.cast<u8>()
-            } else {
-                let cpool = CustomStackPool.new(
-                    65536usize,
-                    false,
-                    unsafe { ptr_addr(alloc) },
-                    |aa: usize, layout: Layout| -> !AllocErr RawBlock { erased_allocate<A>(aa, layout) },
-                    |aa: usize, block: RawBlock| -> void {
-                        unsafe {
-                            erased_deallocate<A>(aa, block);
-                        }
-                    },
-                );
-                try_alloc_typed<CustomStackPool, A, alloc>(cpool)!.cast<u8>()
-            }
-        let launch_fn: fn(usize, NonNull<u8>, fn(usize) -> #AsyncRuntimeOps void, usize) -> #AsyncRuntimeOps StepOutcome =
-            inline if is_default_allocator(alloc) {
-                |
-                    _aa: usize,
-                    pctx: NonNull<u8>,
-                    ef: fn(usize) -> #AsyncRuntimeOps void,
-                    ca: usize,
-                | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<GuardedStackPool>(pctx, ef, ca)# }
-            } else {
-                |
-                    _aa: usize,
-                    pctx: NonNull<u8>,
-                    ef: fn(usize) -> #AsyncRuntimeOps void,
-                    ca: usize,
-                | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<CustomStackPool>(pctx, ef, ca)# }
-            }
-        let resume_fn: fn(usize, NonNull<u8>, Continuation) -> #AsyncRuntimeOps StepOutcome =
-            inline if is_default_allocator(alloc) {
-                |_aa: usize, pctx: NonNull<u8>, k: Continuation| -> #AsyncRuntimeOps StepOutcome {
-                    resume_on_pool_typed<GuardedStackPool>(pctx, k)#
-                }
-            } else {
-                |_aa: usize, pctx: NonNull<u8>, k: Continuation| -> #AsyncRuntimeOps StepOutcome {
-                    resume_on_pool_typed<CustomStackPool>(pctx, k)#
-                }
-            }
-        let state_nn =
-            try_alloc_runtime_state<A, alloc>(
-                virtual_clock,
-                pool_nn,
-                launch_fn,
-                resume_fn,
-            )! {
-                err => {
-                    inline if is_default_allocator(alloc) {
-                        free_typed<GuardedStackPool, A, alloc>(pool_nn.cast<GuardedStackPool>());
-                    } else {
-                        free_typed<CustomStackPool, A, alloc>(pool_nn.cast<CustomStackPool>());
-                    }
-                    return error err;
-                },
-            }
+                return error err;
+            },
+        }
         LocalRuntime<.A = A, .allocator = alloc> { state: state_nn, pool: pool_nn, virtual_clock: virtual_clock }
     }
 
@@ -2428,111 +2403,103 @@ where
     quote alloc: lift *A,
 {
     fn try_create(virtual_clock: bool, slots_per_slab: usize) -> !AllocErr Self {
-        let bp_nn: NonNull<u8> =
-            inline if is_default_allocator(alloc) {
-                let bpool = BoundedStackPool<slot_bytes>.new(slots_per_slab)! {
-                    _ => return error AllocErr.OutOfMemory,
-                }
-                try_alloc_typed<BoundedStackPool<slot_bytes>, A, alloc>(bpool)!.cast<u8>()
-            } else {
-                let cpool = CustomStackPool.new(
-                    slot_bytes,
-                    true,
-                    unsafe { ptr_addr(alloc) },
-                    |aa: usize, layout: Layout| -> !AllocErr RawBlock { erased_allocate<A>(aa, layout) },
-                    |aa: usize, block: RawBlock| -> void {
-                        unsafe {
-                            erased_deallocate<A>(aa, block);
-                        }
-                    },
-                );
-                try_alloc_typed<CustomStackPool, A, alloc>(cpool)!.cast<u8>()
+        let bp_nn: NonNull<u8> = inline if is_default_allocator(alloc) {
+            let bpool = BoundedStackPool<slot_bytes>.new(slots_per_slab)! {
+                _ => return error AllocErr.OutOfMemory,
             }
+            try_alloc_typed<BoundedStackPool<slot_bytes>, A, alloc>(bpool)!.cast<u8>()
+        } else {
+            let cpool =
+                CustomStackPool
+                    .new(
+                        slot_bytes,
+                        true,
+                        unsafe { ptr_addr(alloc) },
+                        |aa: usize, layout: Layout| -> !AllocErr RawBlock { erased_allocate<A>(aa, layout) },
+                        |aa: usize, block: RawBlock| -> void {
+                            unsafe {
+                                erased_deallocate<A>(aa, block);
+                            }
+                        },
+                    );
+            try_alloc_typed<CustomStackPool, A, alloc>(cpool)!.cast<u8>()
+        }
 
-        let rp_nn: NonNull<u8> =
-            inline if is_default_allocator(alloc) {
-                let rpool = GuardedStackPool.new(65536usize)! {
-                    _ => {
-                        free_typed<BoundedStackPool<slot_bytes>, A, alloc>(bp_nn.cast<BoundedStackPool<slot_bytes>>());
-                        return error AllocErr.OutOfMemory;
-                    },
-                }
-                try_alloc_typed<GuardedStackPool, A, alloc>(rpool)! {
-                    err => {
-                        free_typed<BoundedStackPool<slot_bytes>, A, alloc>(bp_nn.cast<BoundedStackPool<slot_bytes>>());
-                        return error err;
-                    },
-                }.cast<u8>()
-            } else {
-                let rpool = CustomStackPool.new(
-                    65536usize,
-                    false,
-                    unsafe { ptr_addr(alloc) },
-                    |aa: usize, layout: Layout| -> !AllocErr RawBlock { erased_allocate<A>(aa, layout) },
-                    |aa: usize, block: RawBlock| -> void {
-                        unsafe {
-                            erased_deallocate<A>(aa, block);
-                        }
-                    },
-                );
-                try_alloc_typed<CustomStackPool, A, alloc>(rpool)! {
-                    err => {
-                        free_typed<CustomStackPool, A, alloc>(bp_nn.cast<CustomStackPool>());
-                        return error err;
-                    },
-                }.cast<u8>()
+        let rp_nn: NonNull<u8> = inline if is_default_allocator(alloc) {
+            let rpool = GuardedStackPool.new(65536usize)! {
+                _ => {
+                    free_typed<BoundedStackPool<slot_bytes>, A, alloc>(bp_nn.cast<BoundedStackPool<slot_bytes>>());
+                    return error AllocErr.OutOfMemory;
+                },
             }
-
-        let launch_fn: fn(usize, NonNull<u8>, fn(usize) -> #AsyncRuntimeOps void, usize) -> #AsyncRuntimeOps StepOutcome =
-            inline if is_default_allocator(alloc) {
-                |
-                    _aa: usize,
-                    pctx: NonNull<u8>,
-                    ef: fn(usize) -> #AsyncRuntimeOps void,
-                    ca: usize,
-                | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<BoundedStackPool<slot_bytes>>(pctx, ef, ca)# }
-            } else {
-                |
-                    _aa: usize,
-                    pctx: NonNull<u8>,
-                    ef: fn(usize) -> #AsyncRuntimeOps void,
-                    ca: usize,
-                | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<CustomStackPool>(pctx, ef, ca)# }
-            }
-        let resume_fn: fn(usize, NonNull<u8>, Continuation) -> #AsyncRuntimeOps StepOutcome =
-            inline if is_default_allocator(alloc) {
-                |_aa: usize, pctx: NonNull<u8>, k: Continuation| -> #AsyncRuntimeOps StepOutcome {
-                    resume_on_pool_typed<BoundedStackPool<slot_bytes>>(pctx, k)#
-                }
-            } else {
-                |_aa: usize, pctx: NonNull<u8>, k: Continuation| -> #AsyncRuntimeOps StepOutcome {
-                    resume_on_pool_typed<CustomStackPool>(pctx, k)#
-                }
-            }
-        let state_nn =
-            try_alloc_runtime_state<A, alloc>(
-                virtual_clock,
-                bp_nn,
-                launch_fn,
-                resume_fn,
-            )! {
+            try_alloc_typed<GuardedStackPool, A, alloc>(rpool)! {
                 err => {
-                    inline if is_default_allocator(alloc) {
-                        free_typed<GuardedStackPool, A, alloc>(rp_nn.cast<GuardedStackPool>());
-                        free_typed<BoundedStackPool<slot_bytes>, A, alloc>(bp_nn.cast<BoundedStackPool<slot_bytes>>());
-                    } else {
-                        free_typed<CustomStackPool, A, alloc>(rp_nn.cast<CustomStackPool>());
-                        free_typed<CustomStackPool, A, alloc>(bp_nn.cast<CustomStackPool>());
-                    }
+                    free_typed<BoundedStackPool<slot_bytes>, A, alloc>(bp_nn.cast<BoundedStackPool<slot_bytes>>());
                     return error err;
                 },
             }
-        BoundedRuntime<slot_bytes, .A = A, .allocator = alloc> {
-            state: state_nn,
-            child_pool: bp_nn,
-            root_pool: rp_nn,
-            virtual_clock: virtual_clock,
+                .cast<u8>()
+        } else {
+            let rpool =
+                CustomStackPool
+                    .new(
+                        65536usize,
+                        false,
+                        unsafe { ptr_addr(alloc) },
+                        |aa: usize, layout: Layout| -> !AllocErr RawBlock { erased_allocate<A>(aa, layout) },
+                        |aa: usize, block: RawBlock| -> void {
+                            unsafe {
+                                erased_deallocate<A>(aa, block);
+                            }
+                        },
+                    );
+            try_alloc_typed<CustomStackPool, A, alloc>(rpool)! {
+                err => {
+                    free_typed<CustomStackPool, A, alloc>(bp_nn.cast<CustomStackPool>());
+                    return error err;
+                },
+            }
+                .cast<u8>()
         }
+
+        let launch_fn: fn(usize, NonNull<u8>, fn(usize) -> #AsyncRuntimeOps void, usize)
+            -> #AsyncRuntimeOps StepOutcome = inline if is_default_allocator(alloc) {
+            |
+                _aa: usize,
+                pctx: NonNull<u8>,
+                ef: fn(usize) -> #AsyncRuntimeOps void,
+                ca: usize,
+            | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<BoundedStackPool<slot_bytes>>(pctx, ef, ca)# }
+        } else {
+            |
+                _aa: usize,
+                pctx: NonNull<u8>,
+                ef: fn(usize) -> #AsyncRuntimeOps void,
+                ca: usize,
+            | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<CustomStackPool>(pctx, ef, ca)# }
+        }
+        let resume_fn: fn(usize, NonNull<u8>, Continuation) -> #AsyncRuntimeOps StepOutcome = inline if is_default_allocator(alloc) {
+            |
+                _aa: usize,
+                pctx: NonNull<u8>,
+                k: Continuation,
+            | -> #AsyncRuntimeOps StepOutcome { resume_on_pool_typed<BoundedStackPool<slot_bytes>>(pctx, k)# }
+        } else {
+            |_aa: usize, pctx: NonNull<u8>, k: Continuation| -> #AsyncRuntimeOps StepOutcome { resume_on_pool_typed<CustomStackPool>(pctx, k)# }
+        }
+        let state_nn = try_alloc_runtime_state<A, alloc>(virtual_clock, bp_nn, launch_fn, resume_fn)! {
+            err => {
+                inline if is_default_allocator(alloc) {
+                    free_typed<GuardedStackPool, A, alloc>(rp_nn.cast<GuardedStackPool>());
+                    free_typed<BoundedStackPool<slot_bytes>, A, alloc>(bp_nn.cast<BoundedStackPool<slot_bytes>>());
+                } else {
+                    free_typed<CustomStackPool, A, alloc>(rp_nn.cast<CustomStackPool>());
+                    free_typed<CustomStackPool, A, alloc>(bp_nn.cast<CustomStackPool>());
+                }
+                return error err;
+            },
+        }
+        BoundedRuntime<slot_bytes, .A = A, .allocator = alloc> { state: state_nn, child_pool: bp_nn, root_pool: rp_nn, virtual_clock: virtual_clock }
     }
 
     pub fn try_new() -> !AllocErr Self {
@@ -2626,22 +2593,22 @@ where
             p? => p,
             null => builtin.control.runtime_abort(),
         }
-        let root_launch: fn(usize, NonNull<u8>, fn(usize) -> #AsyncRuntimeOps void, usize) -> #AsyncRuntimeOps StepOutcome =
-            inline if is_default_allocator(alloc) {
-                |
-                    _aa: usize,
-                    pctx: NonNull<u8>,
-                    ef: fn(usize) -> #AsyncRuntimeOps void,
-                    ca: usize,
-                | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<GuardedStackPool>(pctx, ef, ca)# }
-            } else {
-                |
-                    _aa: usize,
-                    pctx: NonNull<u8>,
-                    ef: fn(usize) -> #AsyncRuntimeOps void,
-                    ca: usize,
-                | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<CustomStackPool>(pctx, ef, ca)# }
-            }
+        let root_launch: fn(usize, NonNull<u8>, fn(usize) -> #AsyncRuntimeOps void, usize)
+            -> #AsyncRuntimeOps StepOutcome = inline if is_default_allocator(alloc) {
+            |
+                _aa: usize,
+                pctx: NonNull<u8>,
+                ef: fn(usize) -> #AsyncRuntimeOps void,
+                ca: usize,
+            | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<GuardedStackPool>(pctx, ef, ca)# }
+        } else {
+            |
+                _aa: usize,
+                pctx: NonNull<u8>,
+                ef: fn(usize) -> #AsyncRuntimeOps void,
+                ca: usize,
+            | -> #AsyncRuntimeOps StepOutcome { launch_on_pool_typed<CustomStackPool>(pctx, ef, ca)# }
+        }
         execute_root_on_state<R, c>(state, rp_nn, root_launch, body)
     }
 }

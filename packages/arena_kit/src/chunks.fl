@@ -60,9 +60,14 @@ where
 
     pub fn try_push(*self, value: T) -> !AllocErr usize
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(value'cell, self)
-            and kill(self.chunks.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(value'cell, self)
+                and kill(self.chunks.buffer())
+                and kill(.heap)
+                and system(),
     {
         let index = self.len();
         let next? = index.checked_add(1usize) else { return error AllocErr.InvalidLayout; }
@@ -82,9 +87,14 @@ where
 
     pub fn push(*self, value: T) -> !DecideAllocErr(alloc) usize
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(value'cell, self)
-            and kill(self.chunks.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(value'cell, self)
+                and kill(self.chunks.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_push(value))
     }

@@ -24,10 +24,7 @@ impl InteractionSprings {
         for _ in 0usize..count {
             slots.push(Pressure { spring: SpringState.at_rest(0.0f32), next: usize.MAX });
         }
-        InteractionSprings {
-            slots: slots, head: count, hover: null, held: null,
-            hover_value: hover_value, stiffness: stiffness, damping: damping,
-        }
+        InteractionSprings { slots: slots, head: count, hover: null, held: null, hover_value: hover_value, stiffness: stiffness, damping: damping }
     }
 
     pub fn value(*self, index: usize) -> f32 = self.slots[index].spring.pos();
@@ -63,7 +60,13 @@ impl InteractionSprings {
         while i < self.slots.len() {
             let next = self.slots[i].next.*;
             self.slots[i].next.* = usize.MAX;
-            let target = if down.contains(i) { 1.0f32 } else if over.contains(i) { self.hover_value.* } else { 0.0f32 }
+            let target = if down.contains(i) {
+                1.0f32
+            } else if over.contains(i) {
+                self.hover_value.*
+            } else {
+                0.0f32
+            }
             if reduced {
                 self.slots[i].spring.* = SpringState.at_rest(0.0f32);
             } else if self.slots[i].spring.advance(target, self.stiffness.*, self.damping.*, dt) {

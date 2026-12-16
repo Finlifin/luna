@@ -31,8 +31,8 @@ pub use combinators.{
     sleep_ns,
     with_timeout,
     yield_now,
-};
-pub use runtime.{BoundedRuntime, LocalRuntime, TaskTreeSnapshot};
+}
+pub use runtime.{BoundedRuntime, LocalRuntime, TaskTreeSnapshot}
 pub use sync.{
     AsyncMutex,
     AsyncMutexGuard,
@@ -54,4 +54,4 @@ pub use sync.{
     channel,
     oneshot,
     try_channel,
-};
+}

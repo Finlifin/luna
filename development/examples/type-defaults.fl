@@ -30,9 +30,5 @@ fn run() -> bool {
     let same = Homogeneous { first: true, second: true }
     let mixed = Pair<bool, .U = char> { first: true, second: 'x' }
     let reply = Reply.value(keep(same.first) and second(same.first, same.second));
-    if reply is .value(ready) do {
-        ready and mixed.first and mixed.second == keep<.T = char>('x')
-    } else {
-        false
-    }
+    if reply is .value(ready) do { ready and mixed.first and mixed.second == keep<.T = char>('x') } else { false }
 }

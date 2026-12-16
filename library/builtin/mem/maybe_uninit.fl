@@ -1,7 +1,5 @@
 use mem.array.{Array, VariadicArrayBuffer}
-use mem.raw.{
-    drop_in_place, ptr_add, ptr_cast, read, uninit_storage, write as raw_write, zeroed_storage,
-}
+use mem.raw.{drop_in_place, ptr_add, ptr_cast, read, uninit_storage, write as raw_write, zeroed_storage}
 use primitives.{Type, usize}
 use protocols.resources.{Clone, Copy, Linear}
 
@@ -12,29 +10,22 @@ pub use primitives.MaybeUninitStorage;
     Suppresses automatic `Drop` on inner `T`; callers assume responsibility for
     initialization before `assume_init` or manual cleanup via `assume_init_drop`.
 -}
-pub struct MaybeUninit
-where
-    T,
-{
+pub struct MaybeUninit where T {
     raw: MaybeUninitStorage<T>,
 }
 
 impl MaybeUninit<T> where T {
     pub unsafe fn uninit() -> MaybeUninit<T> {
-        MaybeUninit<T> {
-            raw: uninit_storage(T),
-        }
+        MaybeUninit<T> { raw: uninit_storage(T) }
     }
 
     pub unsafe fn zeroed() -> MaybeUninit<T> {
-        MaybeUninit<T> {
-            raw: zeroed_storage(T),
-        }
+        MaybeUninit<T> { raw: zeroed_storage(T) }
     }
 
     pub fn new(value: T) -> MaybeUninit<T> {
-        var slot = unsafe { MaybeUninit<T>.uninit() };
-        unsafe { raw_write(slot.as_mut_ptr(), value) };
+        var slot = unsafe { MaybeUninit<T>.uninit() }
+        unsafe { raw_write(slot.as_mut_ptr(), value) }
         slot
     }
 
@@ -92,9 +83,7 @@ impl MaybeUninit<T> where T {
 
 impl Clone for MaybeUninit<T> where T :- Copy {
     fn clone(*self) -> Self {
-        MaybeUninit<T> {
-            raw: unsafe { read(self.raw) },
-        }
+        MaybeUninit<T> { raw: unsafe { read(self.raw) } }
     }
 }
 

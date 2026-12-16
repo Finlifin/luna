@@ -1,13 +1,13 @@
 -- Live desktop queues share the arena path. wgpu_fallback retains the
 -- CPU reference implementation for offscreen rendering and explicit tests.
 use primitives.{DrawCmd, PresentationState, PrimitiveStream, SpringTrack}
-use std.sync.{AtomicOrdering, AtomicU64}
 use sdf_pipeline.SdfInstanceBatch;
 use silver_layout.{Rect, Vec2}
 use silver_raster.{RasterCanvas, RasterErr}
 use silver_text.GlyphAtlas;
 use std.collections.Vec;
 use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU64}
 use vk_kit.{VkApiVersion, VkErr, VkInstanceGuard, VkLoader}
 use wgpu_kit.{CommandEncoder, GpuErr, LinearColor, PassKind, RenderGraph, ScissorRect}
 
@@ -151,7 +151,6 @@ struct GpuFrame {
     commit: u64,
 }
 
-
 -- One writer. Publish position and velocity together, versioned by the
 -- submitted frame. All payload accesses are atomic, including failed reads.
 struct Sample {
@@ -178,9 +177,9 @@ impl Sample {
             continue while seq % 2u64 != 0u64;
             let bits = self.pair.load(AtomicOrdering.seq_cst);
             continue while seq != self.sequence.load(AtomicOrdering.seq_cst);
-            state = PresentationState.sample(channel,
-                f32.from_bits((bits % 4294967296u64).as(u32)),
-                f32.from_bits((bits / 4294967296u64).as(u32)), seq / 2u64);
+            state =
+                PresentationState
+                    .sample(channel, f32.from_bits((bits % 4294967296u64).as(u32)), f32.from_bits((bits / 4294967296u64).as(u32)), seq / 2u64);
             break;
         }
         state
@@ -209,20 +208,44 @@ pub struct FrameArena {
 impl FrameArena {
     pub fn new() -> Self {
         FrameArena {
-            batch: SdfInstanceBatch.new(), mask: Vec<u8>.new(), color: Vec<u8>.new(),
-            tracks: Vec<SpringTrack>.new(), samples: Vec<Sample>.new(), commands: 0usize,
-            scale: 1.0f32, generation: 0u32, entries: 0u32, mask_w: 0u32, mask_h: 0u32, color_w: 0u32, color_h: 0u32,
+            batch: SdfInstanceBatch.new(),
+            mask: Vec<u8>.new(),
+            color: Vec<u8>.new(),
+            tracks: Vec<SpringTrack>.new(),
+            samples: Vec<Sample>.new(),
+            commands: 0usize,
+            scale: 1.0f32,
+            generation: 0u32,
+            entries: 0u32,
+            mask_w: 0u32,
+            mask_h: 0u32,
+            color_w: 0u32,
+            color_h: 0u32,
         }
     }
 
     pub fn capture(*self, stream: *PrimitiveStream, atlas: *GlyphAtlas, width: u32, height: u32, scale: f32)
     where
-        outcomes modify(self) and modify(stream) and modify(atlas) and read(.heap) and write(.heap) and kill(self.batch) and kill(self.tracks.buffer()) and kill(self.samples.buffer()) and kill(self.mask.buffer()) and kill(self.color.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and modify(stream)
+                and modify(atlas)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.batch)
+                and kill(self.tracks.buffer())
+                and kill(self.samples.buffer())
+                and kill(self.mask.buffer())
+                and kill(self.color.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.* = stream.command_count();
         self.scale.* = scale;
         let _ = self.batch.compile_stream(stream, width, height, null, 0u64);
-        unsafe { self.tracks.set_len(0usize); }
+        unsafe {
+            self.tracks.set_len(0usize);
+        }
         for i in 0usize..stream.spring_count() {
             self.tracks.push(stream.spring_at(i));
             if i == self.samples.len() {
@@ -231,9 +254,14 @@ impl FrameArena {
                 self.samples[i].sequence.store(0u64, AtomicOrdering.relaxed);
             }
         }
-        if self.mask_w.* != atlas.r8_width() or self.mask_h.* != atlas.r8_height()
-            or self.color_w.* != atlas.rgba_width() or self.color_h.* != atlas.rgba_height()
-            or self.generation.* != atlas.generation() or self.entries.* != atlas.entry_count().as(u32) {
+        if
+            self.mask_w.* != atlas.r8_width()
+                or self.mask_h.* != atlas.r8_height()
+                or self.color_w.* != atlas.rgba_width()
+                or self.color_h.* != atlas.rgba_height()
+                or self.generation.* != atlas.generation()
+                or self.entries.* != atlas.entry_count().as(u32)
+        {
             self.generation.* = atlas.generation();
             self.entries.* = atlas.entry_count().as(u32);
             self.mask_w.* = atlas.r8_width();
@@ -275,9 +303,18 @@ impl FrameArena {
 
 ^attrs.packed.byte
 struct GpuLayer {
-    a: f32, b: f32, x: f32, y: f32,
-    left: f32, top: f32, right: f32, bottom: f32,
-    opacity: f32, parent: u32, clipped: u32, reserved: u32,
+    a: f32,
+    b: f32,
+    x: f32,
+    y: f32,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    opacity: f32,
+    parent: u32,
+    clipped: u32,
+    reserved: u32,
 }
 
 -- The worker retains velocity when the UI replaces the display list.
@@ -288,12 +325,20 @@ pub struct Compositor {
 }
 
 impl Compositor {
-    pub fn new() -> Self = Compositor { layers: Vec<GpuLayer>.new(), tracks: Vec<SpringTrack>.new(), active: false };
+    pub fn new() -> Self = Compositor { layers: Vec<GpuLayer>.new(), tracks: Vec<SpringTrack>.new(), active: false }
     pub fn running(*self) -> bool = self.active.*;
 
     pub fn sample(*self, arena: *FrameArena, dt: f32)
     where
-        outcomes modify(self) and modify(arena) and read(.heap) and write(.heap) and kill(self.tracks.buffer()) and kill(self.layers.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and modify(arena)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.tracks.buffer())
+                and kill(self.layers.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.active.* = false;
         for i in 0usize..arena.tracks.len() {
@@ -309,10 +354,13 @@ impl Compositor {
                 left -= step;
             }
         }
+
         -- A single small uniform record per layer. The GPU resolves
         -- parent transforms and local clip planes without touching the
         -- retained instance buffer, including on interrupt and reversal.
-        unsafe { self.layers.set_len(0usize); }
+        unsafe {
+            self.layers.set_len(0usize);
+        }
         for i in 0usize..arena.batch.layers.len() {
             let layer = arena.batch.layers[i].*;
             let r = layer.bounds;
@@ -330,10 +378,14 @@ impl Compositor {
                         state.rotation = self.tracks[base + 3usize].value();
                         state.opacity = self.tracks[base + 4usize].value().max(0.0f32).min(1.0f32);
                         for j in 1usize..5usize {
-                            if not self.tracks[base + j].is_settled() { self.active.* = true; }
+                            if not self.tracks[base + j].is_settled() {
+                                self.active.* = true;
+                            }
                         }
                     }
-                    if not t.is_settled() { self.active.* = true; }
+                    if not t.is_settled() {
+                        self.active.* = true;
+                    }
                 }
             }
             let scale = arena.scale.*;
@@ -343,14 +395,32 @@ impl Compositor {
             let b = state.scale * state.rotation.sin();
             var w = r.width;
             var h = r.height;
-            if state.clip_width is width? do { clip = 1u32; w = w.min(width * scale); }
-            if state.clip_height is height? do { clip = 1u32; h = h.min(height * scale); }
-            self.layers.push(GpuLayer {
-                a: a, b: b, x: cx - a * cx + b * cy + state.offset_x * scale,
-                y: cy - b * cx - a * cy + state.offset_y * scale,
-                left: r.x, top: r.y, right: r.x + w, bottom: r.y + h,
-                opacity: state.opacity, parent: layer.parent, clipped: clip, reserved: 0u32,
-            });
+            if state.clip_width is width? do {
+                clip = 1u32;
+                w = w.min(width * scale);
+            }
+            if state.clip_height is height? do {
+                clip = 1u32;
+                h = h.min(height * scale);
+            }
+            self
+                .layers
+                .push(
+                    GpuLayer {
+                        a: a,
+                        b: b,
+                        x: cx - a * cx + b * cy + state.offset_x * scale,
+                        y: cy - b * cx - a * cy + state.offset_y * scale,
+                        left: r.x,
+                        top: r.y,
+                        right: r.x + w,
+                        bottom: r.y + h,
+                        opacity: state.opacity,
+                        parent: layer.parent,
+                        clipped: clip,
+                        reserved: 0u32,
+                    },
+                );
         }
     }
 
@@ -361,6 +431,7 @@ impl Compositor {
         }
     }
 }
+
 impl DualRenderBackend {
     pub fn submit_arena(
         *self,

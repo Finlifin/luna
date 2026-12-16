@@ -1,10 +1,8 @@
 -- Desktop owns input, layout and Track 2. GPU presentation runs on the compositor.
 -- A component resumes on the UI thread only, including its final unmount.
 use app.{GuiErr, SilverApp}
-use silver_window.native.QueueChoice;
 use builtin.AsyncRuntimeOps;
 use control_chain.{SilverLoopDriver, SilverLoopOps, render_dirty}
-use silver_window.{FramePacer, InputResampler, PointerSample}
 use dsl.{Animator, Component, DirtyMask}
 use runtime.{CoroutineStep, StackInstance, WidgetEvent, WidgetId, pull_event, widget_wait}
 use scheduler.{FrameScheduler, ListId, SlotId}
@@ -12,6 +10,8 @@ use silver_draw.RenderErr;
 use silver_layout.Vec2;
 use silver_text.FontErr;
 use silver_window.native.DesktopWindow;
+use silver_window.native.QueueChoice;
+use silver_window.{FramePacer, InputResampler, PointerSample}
 use std.collections.HashMap;
 use std.prelude.*;
 use std.thread;
@@ -85,7 +85,9 @@ where
 -- Compatibility adapter for existing model-level animations. New
 -- component stacks wait directly on next_frame without ticking the root.
 fn model_motion(view: *T, app: *SilverApp, state: *DriverState) -> #widget_wait CoroutineStep
-where T: Type, requires T :- DesktopController,
+where
+    T: Type,
+    requires T :- DesktopController,
 {
     while true {
         let tick = runtime.next_frame()#;
@@ -118,7 +120,11 @@ fn poll_window(ctx: usize, max_wait: u64) -> bool {
     let limit = win.now_ns().saturating_add(max_wait);
     let due = driver.deadline.*;
     let stop = if due == 0u64 { limit } else { due.min(limit) }
-    if stop == 0xffffffffffffffffu64 { win.wait_event(); } else { win.wait_until(stop); }
+    if stop == 0xffffffffffffffffu64 {
+        win.wait_event();
+    } else {
+        win.wait_until(stop);
+    }
     driver.signal();
     true
 }
@@ -171,7 +177,8 @@ where
 {
     pub fn new(window: DesktopWindow, scene: SilverApp, model: T) -> &window &scene &model Self {
         DesktopSession<T> {
-            confirm_close: false, renderer: null,
+            confirm_close: false,
+            renderer: null,
             factories: HashMap<u64, fn(*T, *SilverApp) -> #widget_wait CoroutineStep>.new(),
             win: window,
             app: scene,
@@ -248,23 +255,32 @@ where
         var io = WindowPoll { win: self.win, driver: driver }
         var rt = async_rt.LocalRuntime.new();
         rt.set_io_poller(unsafe { builtin.mem.ptr_addr(io.ref) }, poll_window);
-        let result = rt.block_on<i32>(|| {
-            if control is start? do {
-                driver.listening.* = true;
-                return driver.run_component<i32>(|| {
-                    do {
-                        var task = launch_control(driver)#;
-                        driver.supervisor.* = task.task_id();
-                        let code = self.drive(driver)#;
-                        let _ = task.await_checked()#;
-                        code
-                    }# {
-                        async launch_control(events) => { start(events)#; },
-                    }
-                })#;
-            }
-            self.drive(driver)#
-        });
+        let result =
+            rt
+                .block_on<i32>(
+                    || {
+                        if control is start? do {
+                            driver.listening.* = true;
+                            return driver
+                                .run_component<i32>(
+                                    || {
+                                        do {
+                                            var task = launch_control(driver)#;
+                                            driver.supervisor.* = task.task_id();
+                                            let code = self.drive(driver)#;
+                                            let _ = task.await_checked()#;
+                                            code
+                                        }# {
+                                            async launch_control(events) => {
+                                                start(events)#;
+                                            },
+                                        }
+                                    },
+                                )#;
+                        }
+                        self.drive(driver)#
+                    },
+                );
 
         port.stop();
         if port.gpu.* {
@@ -314,7 +330,9 @@ where
                 app.collect_subscriptions(routes.bits.ref, routes.targets.ref);
                 for i in 0usize..64usize {
                     if app.retired_watches.is_dirty(i.as(u8)) {
-                        if queue.list(routes.children).slot(i.as(u64)) is old? do { queue.unmount(old); }
+                        if queue.list(routes.children).slot(i.as(u64)) is old? do {
+                            queue.unmount(old);
+                        }
                         driver.retire_watch(i)#;
                     } else if not (driver.owners[i].* matches null) and not routes.bits.contains(i.as(u64)) {
                         driver.retire_watch(i)#;
@@ -502,13 +520,16 @@ where
             }
 
             return driver.finish_session(4i32)# while app.raster.broken();
+
             -- Input may prepare the spare arena before this submission
             -- completes. Advance Track 2 only on the presentation clock.
             if app.raster.busy.* {
                 if app.raster.done.available_permits() == 0usize {
                     if present and app.raster.gpu.* and not app.raster.staged.* and app.raster.spare_available() {
                         queue.flush_updates();
-                        if state.failure.* is err? do { return driver.finish_session(report("binding update", err))#; }
+                        if state.failure.* is err? do {
+                            return driver.finish_session(report("binding update", err))#;
+                        }
                         app.queue_animation(view)! {
                             err => return driver.finish_session(report("staging", err))#,
                         }
@@ -528,14 +549,18 @@ where
                     present = present or not shown;
                 }
             }
+
             -- Recheck after retiring in-flight work. A shared wake may have
             -- been consumed while the compositor still owned the frame.
-            if win.take_feed_update() { app.feed_dirty.* = true; }
+            if win.take_feed_update() {
+                app.feed_dirty.* = true;
+            }
             if app.feed_dirty.* or view.inputs_ready() {
                 queue.activate(motion);
                 present = true;
             }
             let now = win.now_ns();
+
             -- Wake at the caret edge only. No animation loop while typing is idle.
             if app.caret_node.* matches null {
                 blink_at = 0u64;
@@ -546,7 +571,14 @@ where
                 blink_at = now + 500000000u64;
                 present = true;
             }
-            if not present and app.widths.len() == 0usize and not queue.needs_frame() and driver.vsync_waiter_count() == 0usize and not queue.ready() and not queue.has_idle() {
+            if
+                not present
+                    and app.widths.len() == 0usize
+                    and not queue.needs_frame()
+                    and driver.vsync_waiter_count() == 0usize
+                    and not queue.ready()
+                    and not queue.has_idle()
+            {
                 last = 0u64;
                 driver.park(blink_at)#;
                 continue;
@@ -564,7 +596,9 @@ where
             last = now;
             queue.pulse(driver.tick_vsync(dt, now));
             queue.drain_input();
-            if driver.listening.* { async_rt.yield_now()#; }
+            if driver.listening.* {
+                async_rt.yield_now()#;
+            }
             queue.import_completions(driver);
             queue.flush_updates();
             if state.failure.* is err? do {

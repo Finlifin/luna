@@ -21,14 +21,8 @@ fn enabled(comptime supplied: bool, comptime flag: bool) -> bool {
         do {
             var result = false;
             while true {
-                let input = if supplied {
-                    Input.present(flag)
-                } else {
-                    Input.missing
-                }
-                let .present(value) if value = input else {
-                    break;
-                }
+                let input = if supplied { Input.present(flag) } else { Input.missing }
+                let .present(value) if value = input else { break; }
                 result = value;
                 break;
             }
@@ -38,9 +32,5 @@ fn enabled(comptime supplied: bool, comptime flag: bool) -> bool {
 }
 
 fn run() -> Tuple<bool, bool, bool> {
-    (
-        enabled(false, true),
-        enabled(true, false),
-        enabled(true, true),
-    )
+    (enabled(false, true), enabled(true, false), enabled(true, true))
 }

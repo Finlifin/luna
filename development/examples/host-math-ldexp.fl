@@ -36,10 +36,7 @@ fn run() -> bool {
         and single(-0.0, 2147483647)'bitvec == 2147483648
         and double(-1.0, -2147483648)'bitvec == 9223372036854775808
         and math.isinf(single(1.0, 128))
-        and math
-            .isinf(
-                double(1.0, 1024),
-            ) -- These results remain representable although an intermediate 2^n
+        and math.isinf(double(1.0, 1024)) -- These results remain representable although an intermediate 2^n
          -- would overflow. They catch an incorrect multiply-by-pow rewrite.
         and single(0.5, 128)'bitvec == 2130706432
         and double(0.5, 1024)'bitvec == 9214364837600034816

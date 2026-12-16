@@ -1,11 +1,7 @@
 use std.prelude.*;
 
 pure comptime fn status_format(verbose: bool) -> str {
-    if verbose {
-        "answer = {}, ready = {}"
-    } else {
-        "answer = {}"
-    }
+    if verbose { "answer = {}, ready = {}" } else { "answer = {}" }
 }
 
 fn demo() -> !std.io.IoErr void {

@@ -135,26 +135,36 @@ test mounted_grid_updates_only_subscribed_coordinates {
     let sheet? = Sheet.open(text.as_str()) else { builtin.control.runtime_abort(); }
     var mounted = editor.bindings.Mounted.new(Editor.new(sheet, String.from_str("Grid")));
     var app = mount();
-    let _ = app.render_component(mounted.ref)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.render_component(mounted.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let layouts = app.layout_passes();
     let slots = app.allocated_slots();
     mounted.model.sheet.select(1usize, 1usize);
     mounted.scope.invalidate_effect(0usize);
     mounted.scope.invalidate_effect(mounted.model.sheet.viewport.slot(1usize, 1usize));
     mounted.scope.publish(editor.bindings.Change.selection);
-    mounted.flush(app.ref)! { _ => builtin.control.runtime_abort(), }
+    mounted.flush(app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     assert(mounted.scope.effect_updates() == 2u64 and mounted.scope.cell_updates() == 0u64);
     assert(mounted.model.sheet.replace("first"));
     assert(mounted.model.sheet.replace("second"));
     mounted.model.publish_sheet(mounted.scope.ref);
-    mounted.flush(app.ref)! { _ => builtin.control.runtime_abort(), }
+    mounted.flush(app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     assert(mounted.scope.cell_updates() == 1u64);
     mounted.model.scroll(250i32);
     mounted.model.publish_sheet(mounted.scope.ref);
     mounted.model.scroll(250i32);
     mounted.model.publish_sheet(mounted.scope.ref);
-    mounted.flush(app.ref)! { _ => builtin.control.runtime_abort(), }
-    let _ = app.animate(mounted.ref)! { _ => builtin.control.runtime_abort(), }
+    mounted.flush(app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.animate(mounted.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
     assert(mounted.scope.cell_updates() == 1u64 + (data.ROWS * data.COLS).as(u64));
     assert(app.layout_passes() == layouts and app.allocated_slots() == slots);
 }

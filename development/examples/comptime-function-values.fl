@@ -32,10 +32,7 @@ struct Pipeline {
     second: Callback,
 }
 
-const PIPELINE = Pipeline {
-    first: IDENTITY,
-    second: INCREMENT,
-}
+const PIPELINE = Pipeline { first: IDENTITY, second: INCREMENT }
 
 comptime fn run() -> Int {
     let callback = choose(false);

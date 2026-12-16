@@ -816,17 +816,14 @@ pub pure comptime fn integer_to_float(value: Integer) -> Float {
 
 pub const tuple_len: pure comptime fn(Type) -> ?usize = .tuple_len'builtin;
 pub const tuple_elem: pure comptime fn(Type, usize) -> ?Type = .tuple_elem'builtin;
-pub fn tuple_elem_ptr(ptr: *T, comptime index: usize) -> &ptr *U
-where
-    T: Type,
-    U: Type,
-{
+
+pub fn tuple_elem_ptr(ptr: *T, comptime index: usize) -> &ptr *U where T: Type, U: Type {
     .tuple_elem_ptr'builtin(ptr, index)
 }
+
 pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
 pub const emit_diagnostic: comptime fn(u8, str, str, usize, usize) -> void = .emit_diagnostic'builtin;
-const bounded_stack_bytes_operation: pure comptime fn(comptime F: Type, F) -> ?usize =
-    .bounded_stack_bytes'builtin;
+const bounded_stack_bytes_operation: pure comptime fn(comptime F: Type, F) -> ?usize = .bounded_stack_bytes'builtin;
 
 pub pure comptime fn bounded_stack_bytes(entry_fn: F) -> ?usize where F: Type {
     bounded_stack_bytes_operation(F, entry_fn)

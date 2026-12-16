@@ -47,6 +47,7 @@ where
         -- worker before freeing the scheduler, including after spawn failure.
         for worker in 0usize..workers {
             let channel = pool.shared.as_ptr();
+
             -- SAFETY: `channel` points into `Box<Shared<T>>` at a stable heap address and
             -- `ThreadPool.drop` joins every started worker before releasing `shared`.
             let handle =
@@ -81,6 +82,7 @@ where
     pub fn run(*self, group: TaskGroup<T, .A = G, .allocator = ga>) -> !PoolErr GroupStats where G :- Allocator, quote ga: lift *G {
         var jobs = group.jobs;
         let count = jobs.len();
+
         -- Transfer the initialized slots, retaining only the allocation here.
         -- No worker accesses the allocator. Both rejection and completion
         -- return all slots initialized (a claimed slot contains null).
@@ -90,7 +92,9 @@ where
             JobSlots<T>.new(addr, count)
         }
         let result = self.shared.as_ptr().execute(self.lanes.as_slice(), slots, group.cancelled);
-        unsafe { jobs.set_len(count); }
+        unsafe {
+            jobs.set_len(count);
+        }
         result
     }
 
@@ -116,8 +120,13 @@ where
 
     pub fn close(*self) -> !PoolErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.external) and builtin.write(.external)
-            and kill(self.threads.buffer()) and kill(.external) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(self.threads.buffer())
+                and kill(.external)
+                and system(),
     {
         self.shared.as_ptr().stop()!;
         var failed = false;

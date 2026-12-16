@@ -1,16 +1,12 @@
-use primitives.{Continuation, Type};
-use runtime.continuation.{AsyncHandle, AsyncRuntimeOps};
+use primitives.{Continuation, Type}
+use runtime.continuation.{AsyncHandle, AsyncRuntimeOps}
 
 {-
     Direct algebraic-effect capability trait.
     Handlers answer one operation request with arguments `Args` and deliver
     the operation result `Output` in the outer environment.
 -}
-pub trait HandleEffect
-where
-    Args,
-    Output,
-{
+pub trait HandleEffect where Args, Output {
     fn handle_effect(*self, args: Args) -> Output;
 }
 
@@ -20,16 +16,8 @@ where
     delimited continuation `Continuation` and produce the overall handler
     boundary result `BodyOutput`.
 -}
-pub trait HandleCapturingEffect
-where
-    Args,
-    BodyOutput,
-{
-    fn handle_capturing_effect(
-        *self,
-        args: Args,
-        continuation: Continuation,
-    ) -> BodyOutput;
+pub trait HandleCapturingEffect where Args, BodyOutput {
+    fn handle_capturing_effect(*self, args: Args, continuation: Continuation) -> BodyOutput;
 }
 
 {-
@@ -44,10 +32,7 @@ pub trait Await {
     fn await_value(self) -> #AsyncRuntimeOps Self.Output;
 }
 
-impl Await for AsyncHandle<T>
-where
-    T,
-{
+impl Await for AsyncHandle<T> where T {
     assoc Output: Type = T;
 
     fn await_value(self) -> #AsyncRuntimeOps T {
@@ -61,11 +46,5 @@ where
     and drives its cooperative scheduler until `body` completes.
 -}
 pub trait AsyncRuntime {
-    fn run_async(
-        *self,
-        body: %c fn() -> #AsyncRuntimeOps R,
-    ) -> R
-    where
-        R,
-        c: Type.vars.Closure;
+    fn run_async(*self, body: %c fn() -> #AsyncRuntimeOps R) -> R where R, c: Type.vars.Closure;
 }

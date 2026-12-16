@@ -18,9 +18,5 @@ pub trait Codec where proto: Symbol {
     -- otherwise returns `(decoded_item, bytes_consumed)`.
     fn decode(*self, src: Slice<u8>) -> ![FrameErr, WireErr] ?Tuple<Item, usize>;
 
-    fn encode(
-        *self,
-        item: *Item,
-        dst: *W,
-    ) -> ![FrameErr, WireErr, W.Err] void where W :- ByteWriter;
+    fn encode(*self, item: *Item, dst: *W) -> ![FrameErr, WireErr, W.Err] void where W :- ByteWriter;
 }

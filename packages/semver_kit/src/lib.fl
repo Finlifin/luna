@@ -11,15 +11,8 @@ use solver;
 use tests;
 use version;
 
-pub use comparator.{CompOp, Comparator, ComparatorSet};
+pub use comparator.{CompOp, Comparator, ComparatorSet}
 pub use errors.SemVerErr;
 pub use req.VersionReq;
-pub use solver.{
-    ConflictKind,
-    ConflictReport,
-    resolve_best,
-    resolve_best_all,
-    resolve_best_owned,
-    satisfies_all,
-};
-pub use version.{Version, VersionRef, compare_prerelease, compare_semver_parts};
+pub use solver.{ConflictKind, ConflictReport, resolve_best, resolve_best_all, resolve_best_owned, satisfies_all}
+pub use version.{Version, VersionRef, compare_prerelease, compare_semver_parts}

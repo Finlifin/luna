@@ -19,7 +19,6 @@ use asm.x86.X86;
     Non-x86-64 targets use a portable 2x8-byte SWAR implementation returning the
     identical 16-bit lane bitmask.
 -}
-
 pub const GROUP_WIDTH: usize = 16;
 pub const MIN_SWISS_CAP: usize = 16;
 pub const CTRL_EMPTY: u8 = 128;      -- 0x80
@@ -37,11 +36,12 @@ pub pure fn h2_tag(hash: u64) -> u8 {
 pub pure fn h1_index(hash: u64, cap: usize) -> usize {
     let low = builtin.compiler.try_u64_to_usize(hash) match {
         v? => v,
-        null => builtin.compiler.try_u64_to_usize(hash'bitvec[0..32].as(u64)) match {
-            v32? => v32,
-            null => 0,
-        },
-    };
+        null =>
+            builtin.compiler.try_u64_to_usize(hash'bitvec[0..32].as(u64)) match {
+                v32? => v32,
+                null => 0,
+            },
+    }
     builtin.math.bit_and(low, cap - 1)
 }
 
@@ -61,8 +61,7 @@ pub pure fn max_load_for_cap(cap: usize) -> usize {
 pub unsafe fn set_ctrl(ctrl_base: usize, cap: usize, index: usize, tag: u8) {
     builtin.mem.raw_write(builtin.math.wrapping_add(ctrl_base, index), tag);
     if index < GROUP_WIDTH {
-        builtin.mem.raw_write(builtin.math.wrapping_add(ctrl_base, index + cap),
-            tag,);
+        builtin.mem.raw_write(builtin.math.wrapping_add(ctrl_base, index + cap), tag);
     }
 }
 
@@ -76,8 +75,7 @@ pure fn swar_pack_8_high_bits(word_hi: u64) -> u32 {
     var mask: u32 = 0;
     var i: u32 = 0;
     while i < 8u32 {
-        let bit = builtin.math.bit_and(builtin.math.wrapping_shr(word_hi, i * 8u32 + 7u32),
-            1u64,);
+        let bit = builtin.math.bit_and(builtin.math.wrapping_shr(word_hi, i * 8u32 + 7u32), 1u64);
         if bit != 0 {
             mask = builtin.math.bit_or(mask, builtin.math.wrapping_shl(1u32, i));
         }

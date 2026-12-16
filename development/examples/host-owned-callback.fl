@@ -25,11 +25,7 @@ fn make(marker: Watch) -> Compare {
         assumes not marker.dropped.*;
         assumes not a.dropped.*.* and not b.dropped.*.*;
         marker.called.* = true;
-        if marker.value {
-            a.value.* and not b.value.*
-        } else {
-            not a.value.* and b.value.*
-        }
+        if marker.value { a.value.* and not b.value.* } else { not a.value.* and b.value.* }
     }
 }
 
@@ -39,34 +35,17 @@ fn scenario(reverse: bool) -> bool {
     var called = false;
     var retired = false;
     do {
-        let marker = Watch {
-            value: reverse,
-            dropped: retired.ref,
-            called: called.ref,
-        }
+        let marker = Watch { value: reverse, dropped: retired.ref, called: called.ref }
         let compare = make(marker);
         let selected =
             choose_by(
-                Watch {
-                    value: false,
-                    dropped: left.ref,
-                    called: called.ref,
-                },
-                Watch {
-                    value: true,
-                    dropped: right.ref,
-                    called: called.ref,
-                },
+                Watch { value: false, dropped: left.ref, called: called.ref },
+                Watch { value: true, dropped: right.ref, called: called.ref },
                 compare,
             );
         assumes selected.value == not reverse;
         assumes called and retired;
-        assumes
-            if reverse {
-                right and not left
-            } else {
-                left and not right
-            }
+        assumes if reverse { right and not left } else { left and not right }
     }
     left and right and retired
 }

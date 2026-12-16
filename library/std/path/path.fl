@@ -7,25 +7,16 @@ use string.string.String;
     buffer) with lexical normalization, join, parent, file_name, file_stem,
     and extension extraction.
 -}
-
 const SLASH: u8 = 47;
 const BACKSLASH: u8 = 92;
 const DOT: u8 = 46;
 
 pub pure comptime fn main_separator() -> char {
-    if build.target.is_windows() {
-        '\\'
-    } else {
-        '/'
-    }
+    if build.target.is_windows() { '\\' } else { '/' }
 }
 
 pub pure fn is_separator(byte: u8) -> bool {
-    inline if build.target.is_windows() {
-        byte == SLASH or byte == BACKSLASH
-    } else {
-        byte == SLASH
-    }
+    inline if build.target.is_windows() { byte == SLASH or byte == BACKSLASH } else { byte == SLASH }
 }
 
 pure fn trim_trailing_slashes(s: str) -> u64 {
@@ -34,7 +25,7 @@ pure fn trim_trailing_slashes(s: str) -> u64 {
         let b = s.byte(end - 1) match {
             v? => v,
             null => break,
-        };
+        }
         if b != SLASH {
             break;
         }
@@ -47,7 +38,7 @@ pure fn rfind_byte(s: str, limit: u64, needle: u8) -> ?u64 {
     var i = limit;
     while i > 0 {
         i = i - 1;
-        let b? = s.byte(i) else { return null; };
+        let b? = s.byte(i) else { return null; }
         if b == needle {
             return i;
         }
@@ -101,7 +92,7 @@ impl Path {
             return null;
         }
         if end == 1 {
-            let first? = self.raw.byte(0) else { return null; };
+            let first? = self.raw.byte(0) else { return null; }
             if first == SLASH {
                 return null;
             }
@@ -109,8 +100,8 @@ impl Path {
         let start: u64 = rfind_byte(self.raw, end, SLASH) match {
             pos? => pos + 1,
             null => 0,
-        };
-        let name? = self.raw.slice(start, end) else { return null; };
+        }
+        let name? = self.raw.slice(start, end) else { return null; }
         if name == "." or name == ".." {
             return null;
         }
@@ -123,35 +114,36 @@ impl Path {
             return null;
         }
         if end == 1 {
-            let first? = self.raw.byte(0) else { return null; };
+            let first? = self.raw.byte(0) else { return null; }
             if first == SLASH {
                 return null;
             }
-            return Path { raw: "" };
+            return Path { raw: "" }
         }
-        let slash_pos? = rfind_byte(self.raw, end, SLASH) else { return Path { raw: "" }; };
+        let slash_pos? = rfind_byte(self.raw, end, SLASH) else { return Path { raw: "" } }
         if slash_pos == 0 {
-            return Path { raw: "/" };
+            return Path { raw: "/" }
         }
         var parent_end = slash_pos;
         while parent_end > 1 {
             let prev = self.raw.byte(parent_end - 1) match {
                 b? => b,
                 null => break,
-            };
+            }
             if prev != SLASH {
                 break;
             }
             parent_end = parent_end - 1;
         }
-        let sliced? = self.raw.slice(0, parent_end) else { return null; };
+        let sliced? = self.raw.slice(0, parent_end) else { return null; }
         Path { raw: sliced }
     }
 
     pub pure fn extension(self) -> &self ?str {
-        let name? = self.file_name() else { return null; };
+        let name? = self.file_name() else { return null; }
         let nlen = builtin.compiler.str_byte_length(name);
-        let dot_pos? = rfind_byte(name, nlen, DOT) else { return null; };
+        let dot_pos? = rfind_byte(name, nlen, DOT) else { return null; }
+
         -- Leading dot (hidden file like ".bashrc") has no extension
         if dot_pos == 0 or dot_pos + 1 >= nlen {
             return null;
@@ -160,19 +152,16 @@ impl Path {
     }
 
     pub pure fn file_stem(self) -> &self ?str {
-        let name? = self.file_name() else { return null; };
+        let name? = self.file_name() else { return null; }
         let nlen = builtin.compiler.str_byte_length(name);
-        let dot_pos? = rfind_byte(name, nlen, DOT) else { return name; };
+        let dot_pos? = rfind_byte(name, nlen, DOT) else { return name; }
         if dot_pos == 0 {
             return name;
         }
         name.slice(0, dot_pos)
     }
 
-    pub fn join(
-        self,
-        child: str,
-    ) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
+    pub fn join(self, child: str) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -181,9 +170,7 @@ impl Path {
         deliver_alloc<allocator>(join_alloc<A, allocator>(self.raw, child))
     }
 
-    pub fn normalize(
-        self,
-    ) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
+    pub fn normalize(self) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -202,10 +189,7 @@ where
     inner: String<.A = A, .allocator = allocator>,
 }
 
-fn push_alloc(
-    buf: *String<.A = A, .allocator = a>,
-    part: str,
-) -> !AllocErr void
+fn push_alloc(buf: *String<.A = A, .allocator = a>, part: str) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -218,7 +202,7 @@ where
     let part_abs = part.byte(0) match {
         b? => b == SLASH,
         null => false,
-    };
+    }
     if part_abs {
         buf.clear();
         buf.try_push_str(part)!;
@@ -229,7 +213,7 @@ where
         let last = buf.byte(cur_len - 1) match {
             b? => b,
             null => 0,
-        };
+        }
         if last != SLASH {
             buf.try_push_str("/")!;
         }
@@ -237,10 +221,7 @@ where
     buf.try_push_str(part)
 }
 
-fn join_alloc(
-    base: str,
-    child: str,
-) -> !AllocErr PathBuf<.A = A, .allocator = a>
+fn join_alloc(base: str, child: str) -> !AllocErr PathBuf<.A = A, .allocator = a>
 where
     A: Type,
     requires A :- Allocator,
@@ -251,9 +232,7 @@ where
     PathBuf<.A = A, .allocator = a> { inner: s }
 }
 
-fn normalize_alloc(
-    raw: str,
-) -> !AllocErr PathBuf<.A = A, .allocator = a>
+fn normalize_alloc(raw: str) -> !AllocErr PathBuf<.A = A, .allocator = a>
 where
     A: Type,
     requires A :- Allocator,
@@ -261,14 +240,12 @@ where
 {
     let total = builtin.compiler.str_byte_length(raw);
     if total == 0 {
-        return PathBuf<.A = A, .allocator = a> {
-            inner: String<.A = A, .allocator = a>.new(),
-        };
+        return PathBuf<.A = A, .allocator = a> { inner: String<.A = A, .allocator = a>.new() }
     }
     let is_abs = raw.byte(0) match {
         b? => b == SLASH,
         null => false,
-    };
+    }
     var seg_starts = Vec<u64, .A = A, .allocator = a>.new();
     var seg_ends = Vec<u64, .A = A, .allocator = a>.new();
     var idx: u64 = 0;
@@ -277,7 +254,7 @@ where
             let b = raw.byte(idx) match {
                 v? => v,
                 null => break,
-            };
+            }
             if b != SLASH {
                 break;
             }
@@ -291,7 +268,7 @@ where
             let b = raw.byte(idx) match {
                 v? => v,
                 null => break,
-            };
+            }
             if b == SLASH {
                 break;
             }
@@ -299,21 +276,46 @@ where
         }
         let seg_end = idx;
         let seg_len = seg_end - seg_start;
-        let is_dot = seg_len == 1 and (raw.byte(seg_start) match { b? => b == DOT, null => false });
+        let is_dot =
+            seg_len == 1
+                and (raw.byte(seg_start) match {
+                    b? => b == DOT,
+                    null => false,
+                });
         if is_dot {
             continue;
         }
-        let is_dotdot = seg_len == 2
-            and (raw.byte(seg_start) match { b? => b == DOT, null => false })
-            and (raw.byte(seg_start + 1) match { b? => b == DOT, null => false });
+        let is_dotdot =
+            seg_len == 2
+                and (raw.byte(seg_start) match {
+                    b? => b == DOT,
+                    null => false,
+                })
+                and (raw.byte(seg_start + 1) match {
+                    b? => b == DOT,
+                    null => false,
+                });
         if is_dotdot {
             let count = seg_starts.len();
             if count > 0 {
-                let prev_s = seg_starts.get(count - 1) match { v? => v, null => 0 };
-                let prev_e = seg_ends.get(count - 1) match { v? => v, null => 0 };
-                let prev_is_dotdot = (prev_e - prev_s) == 2
-                    and (raw.byte(prev_s) match { b? => b == DOT, null => false })
-                    and (raw.byte(prev_s + 1) match { b? => b == DOT, null => false });
+                let prev_s = seg_starts.get(count - 1) match {
+                    v? => v,
+                    null => 0,
+                }
+                let prev_e = seg_ends.get(count - 1) match {
+                    v? => v,
+                    null => 0,
+                }
+                let prev_is_dotdot =
+                    (prev_e - prev_s) == 2
+                        and (raw.byte(prev_s) match {
+                            b? => b == DOT,
+                            null => false,
+                        })
+                        and (raw.byte(prev_s + 1) match {
+                            b? => b == DOT,
+                            null => false,
+                        });
                 if not prev_is_dotdot {
                     let _ = seg_starts.pop();
                     let _ = seg_ends.pop();
@@ -334,19 +336,25 @@ where
         out.try_push_str("/")!;
     } else if count == 0 {
         out.try_push_str(".")!;
-        return PathBuf<.A = A, .allocator = a> { inner: out };
+        return PathBuf<.A = A, .allocator = a> { inner: out }
     }
     var i: usize = 0;
     while i < count {
         if i > 0 {
             out.try_push_str("/")!;
         }
-        let s = seg_starts.get(i) match { v? => v, null => 0 };
-        let e = seg_ends.get(i) match { v? => v, null => 0 };
+        let s = seg_starts.get(i) match {
+            v? => v,
+            null => 0,
+        }
+        let e = seg_ends.get(i) match {
+            v? => v,
+            null => 0,
+        }
         raw.slice(s, e) match {
             piece? => out.try_push_str(piece)!,
             null => {},
-        };
+        }
         i = i + 1;
     }
     PathBuf<.A = A, .allocator = a> { inner: out }
@@ -359,9 +367,7 @@ where
     quote alloc: lift *A,
 {
     pub pure fn new() -> Self {
-        PathBuf<.A = A, .allocator = alloc> {
-            inner: String<.A = A, .allocator = alloc>.new(),
-        }
+        PathBuf<.A = A, .allocator = alloc> { inner: String<.A = A, .allocator = alloc>.new() }
     }
 
     pub fn from_string(text: String<.A = A, .allocator = alloc>) -> Self {
@@ -373,7 +379,7 @@ where
             String<.A = A, .allocator = alloc>.try_from_str(text) match {
                 s! => PathBuf<.A = A, .allocator = alloc> { inner: s },
                 error e => error e,
-            }
+            },
         )
     }
 
@@ -449,20 +455,14 @@ where
 
     pub fn pop(*self) -> bool
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         let cur = self.inner.as_str();
         let parent_len = self.as_path().parent() match {
             p? => p.len(),
             null => return false,
-        };
-        let target? = builtin.compiler.try_u64_to_usize(parent_len) else { return false; };
+        }
+        let target? = builtin.compiler.try_u64_to_usize(parent_len) else { return false; }
         let _ = cur;
         let _ = self.inner.truncate(target);
         true
@@ -481,7 +481,7 @@ where
         let name_start: u64 = slash_pos match {
             p? => p + 1,
             null => 0,
-        };
+        }
         var cut_end = trimmed_end;
         let dot_pos = rfind_byte(s, trimmed_end, DOT);
         dot_pos match {
@@ -491,11 +491,11 @@ where
                 }
             },
             null => {},
-        };
+        }
         s.slice(0, cut_end) match {
             prefix? => out.try_push_str(prefix)!,
             null => {},
-        };
+        }
         let ext_len = builtin.compiler.str_byte_length(ext);
         if ext_len > 0 {
             out.try_push_str(".")!;
@@ -505,9 +505,7 @@ where
     }
 }
 
-pub fn normalize_path(
-    path: str,
-) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
+pub fn normalize_path(path: str) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -516,10 +514,7 @@ where
     deliver_alloc<allocator>(normalize_alloc<A, allocator>(path))
 }
 
-pub fn join_paths(
-    base: str,
-    child: str,
-) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
+pub fn join_paths(base: str, child: str) -> !DecideAllocErr(allocator) PathBuf<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,

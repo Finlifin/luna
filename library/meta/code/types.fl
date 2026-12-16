@@ -41,26 +41,11 @@ pub struct CodeBinding where T: Type {
 
 impl CodeBinding<T> where T: Type {
     pub pure comptime fn new(name: Symbol, .is_mutable: bool = false) -> Self {
-        Self {
-            raw_name: name,
-            raw_is_mutable: is_mutable,
-            raw_session: 0u64,
-            raw_binding_id: 0u32,
-        }
+        Self { raw_name: name, raw_is_mutable: is_mutable, raw_session: 0u64, raw_binding_id: 0u32 }
     }
 
-    pub pure comptime fn from_live(
-        name: Symbol,
-        session_id: u64,
-        binding_id: u32,
-        .is_mutable: bool = false,
-    ) -> Self {
-        Self {
-            raw_name: name,
-            raw_is_mutable: is_mutable,
-            raw_session: session_id,
-            raw_binding_id: binding_id,
-        }
+    pub pure comptime fn from_live(name: Symbol, session_id: u64, binding_id: u32, .is_mutable: bool = false) -> Self {
+        Self { raw_name: name, raw_is_mutable: is_mutable, raw_session: session_id, raw_binding_id: binding_id }
     }
 
     pub pure comptime fn name(self) -> Symbol {
@@ -84,22 +69,16 @@ impl CodeBinding<T> where T: Type {
     }
 
     pub pure comptime fn BindingType(self) -> Type {
-        if self.raw_session != 0u64 {
-            bindings.code_binding_type_raw(self.raw_session, self.raw_binding_id)
-        } else {
-            T
-        }
+        if self.raw_session != 0u64 { bindings.code_binding_type_raw(self.raw_session, self.raw_binding_id) } else { T }
     }
 
     pub pure comptime fn as_expr(self) -> ExprCode {
-        let (sid, hid, res_ty) =
-            bindings.code_from_binding_raw(self.raw_session, self.raw_binding_id);
+        let (sid, hid, res_ty) = bindings.code_from_binding_raw(self.raw_session, self.raw_binding_id);
         ExprCode.from_live(sid, hid, res_ty)
     }
 
     pub pure comptime fn tuple_elem(self, index: usize) -> ExprCode {
-        let (sid, hid, res_ty) =
-            bindings.code_binding_tuple_elem_raw(self.raw_session, self.raw_binding_id, index);
+        let (sid, hid, res_ty) = bindings.code_binding_tuple_elem_raw(self.raw_session, self.raw_binding_id, index);
         ExprCode.from_live(sid, hid, res_ty)
     }
 
@@ -117,11 +96,7 @@ pub struct ContextEntry {
 
 impl ContextEntry {
     pub pure comptime fn new(name: Symbol, ty: Type, .has_default: bool = false) -> Self {
-        Self {
-            raw_name: name,
-            raw_ty: ty,
-            raw_has_default: has_default,
-        }
+        Self { raw_name: name, raw_ty: ty, raw_has_default: has_default }
     }
 
     pub pure comptime fn name(self) -> Symbol {
@@ -220,7 +195,7 @@ impl CodeContext {
             let matched = sup.find(entry.name()) match {
                 sup_entry? => sup_entry.ValueType() == entry.ValueType(),
                 null => false,
-            };
+            }
             if not matched {
                 return false;
             }
@@ -245,12 +220,7 @@ impl CodeContext {
         self.raw_entries.append(entry);
     }
 
-    pub pure comptime fn with_binding(
-        self,
-        name: Symbol,
-        ty: Type,
-        .has_default: bool = false,
-    ) -> !CodeErr Self {
+    pub pure comptime fn with_binding(self, name: Symbol, ty: Type, .has_default: bool = false) -> !CodeErr Self {
         self.add(ContextEntry.new(name, ty, .has_default = has_default))
     }
 
@@ -313,17 +283,11 @@ pub struct Substitution {
 
 impl Substitution {
     pub pure comptime fn new(port: Symbol, target: Symbol) -> Self {
-        Self {
-            raw_port: port,
-            raw_target: target,
-        }
+        Self { raw_port: port, raw_target: target }
     }
 
     pub pure comptime fn identity(port: Symbol) -> Self {
-        Self {
-            raw_port: port,
-            raw_target: port,
-        }
+        Self { raw_port: port, raw_target: port }
     }
 
     pub pure comptime fn port(self) -> Symbol {
@@ -413,9 +377,7 @@ impl SubstitutionMap {
             if out.has_port(renamed) {
                 return error CodeErr.DuplicateBinding;
             }
-            out = out.add(
-                ContextEntry.new(renamed, entry.ValueType(), .has_default = entry.has_default()),
-            )!;
+            out = out.add(ContextEntry.new(renamed, entry.ValueType(), .has_default = entry.has_default()))!;
             i += 1;
         }
         out
@@ -433,46 +395,16 @@ pub struct ExprCode {
 }
 
 impl ExprCode {
-    pub pure comptime fn from_interface(
-        ctx: CodeContext,
-        result_type: Type,
-        .span: SourceSpan = SourceSpan.synthetic(),
-    ) -> ExprCode {
-        ExprCode {
-            raw_ctx: ctx,
-            raw_result_type: result_type,
-            raw_span: span,
-            raw_session: 0u64,
-            raw_handle: 0u32,
-        }
+    pub pure comptime fn from_interface(ctx: CodeContext, result_type: Type, .span: SourceSpan = SourceSpan.synthetic()) -> ExprCode {
+        ExprCode { raw_ctx: ctx, raw_result_type: result_type, raw_span: span, raw_session: 0u64, raw_handle: 0u32 }
     }
 
-    pub pure comptime fn from_closed(
-        result_type: Type,
-        .span: SourceSpan = SourceSpan.synthetic(),
-    ) -> ExprCode {
-        ExprCode {
-            raw_ctx: CodeContext.empty(),
-            raw_result_type: result_type,
-            raw_span: span,
-            raw_session: 0u64,
-            raw_handle: 0u32,
-        }
+    pub pure comptime fn from_closed(result_type: Type, .span: SourceSpan = SourceSpan.synthetic()) -> ExprCode {
+        ExprCode { raw_ctx: CodeContext.empty(), raw_result_type: result_type, raw_span: span, raw_session: 0u64, raw_handle: 0u32 }
     }
 
-    pub pure comptime fn from_live(
-        session_id: u64,
-        handle_id: u32,
-        result_type: Type,
-        .span: SourceSpan = SourceSpan.synthetic(),
-    ) -> ExprCode {
-        ExprCode {
-            raw_ctx: CodeContext.empty(),
-            raw_result_type: result_type,
-            raw_span: span,
-            raw_session: session_id,
-            raw_handle: handle_id,
-        }
+    pub pure comptime fn from_live(session_id: u64, handle_id: u32, result_type: Type, .span: SourceSpan = SourceSpan.synthetic()) -> ExprCode {
+        ExprCode { raw_ctx: CodeContext.empty(), raw_result_type: result_type, raw_span: span, raw_session: session_id, raw_handle: handle_id }
     }
 
     {- Wrap a real quoted expression `< Γ |- T >` into a checked live `ExprCode`,
@@ -484,17 +416,8 @@ impl ExprCode {
 
     {- Connect a named runtime port of this live `ExprCode` to an unforgeable
        session `CodeBinding<U>`, verifying port existence and type agreement. -}
-    pub pure comptime fn bind(self, port: Symbol, binding: CodeBinding<U>) -> ExprCode
-    where
-        U: Type,
-    {
-        let (sid, hid, res_ty) = bindings.code_bind_port_raw(
-            self.raw_session,
-            self.raw_handle,
-            port,
-            binding.session_id(),
-            binding.binding_id(),
-        );
+    pub pure comptime fn bind(self, port: Symbol, binding: CodeBinding<U>) -> ExprCode where U: Type {
+        let (sid, hid, res_ty) = bindings.code_bind_port_raw(self.raw_session, self.raw_handle, port, binding.session_id(), binding.binding_id());
         ExprCode.from_live(sid, hid, res_ty)
     }
 
@@ -528,20 +451,12 @@ impl ExprCode {
 
     pub pure comptime fn weaken(self, extra: CodeContext) -> !CodeErr ExprCode {
         let extended = self.raw_ctx.concat(extra)!;
-        ExprCode {
-            raw_ctx: extended,
-            raw_result_type: self.raw_result_type,
-            raw_span: self.raw_span,
-        }
+        ExprCode { raw_ctx: extended, raw_result_type: self.raw_result_type, raw_span: self.raw_span }
     }
 
     pub pure comptime fn rebind(self, subst: SubstitutionMap) -> !CodeErr ExprCode {
         let rebound = subst.apply_context(self.raw_ctx)!;
-        ExprCode {
-            raw_ctx: rebound,
-            raw_result_type: self.raw_result_type,
-            raw_span: self.raw_span,
-        }
+        ExprCode { raw_ctx: rebound, raw_result_type: self.raw_result_type, raw_span: self.raw_span }
     }
 }
 
@@ -553,16 +468,8 @@ pub struct PatternCode {
 }
 
 impl PatternCode {
-    pub pure comptime fn from_interface(
-        subject_type: Type,
-        exports: CodeContext,
-        .span: SourceSpan = SourceSpan.synthetic(),
-    ) -> PatternCode {
-        PatternCode {
-            raw_subject_type: subject_type,
-            raw_exports: exports,
-            raw_span: span,
-        }
+    pub pure comptime fn from_interface(subject_type: Type, exports: CodeContext, .span: SourceSpan = SourceSpan.synthetic()) -> PatternCode {
+        PatternCode { raw_subject_type: subject_type, raw_exports: exports, raw_span: span }
     }
 
     pub pure comptime fn SubjectType(self) -> Type {
@@ -579,11 +486,7 @@ impl PatternCode {
 
     pub pure comptime fn rename_exports(self, subst: SubstitutionMap) -> !CodeErr PatternCode {
         let renamed = subst.apply_context(self.raw_exports)!;
-        PatternCode {
-            raw_subject_type: self.raw_subject_type,
-            raw_exports: renamed,
-            raw_span: self.raw_span,
-        }
+        PatternCode { raw_subject_type: self.raw_subject_type, raw_exports: renamed, raw_span: self.raw_span }
     }
 }
 
@@ -597,10 +500,7 @@ pub struct ArmCode {
     raw_span: SourceSpan,
 }
 
-pure comptime fn discharge_exports(
-    body_ctx: CodeContext,
-    exports: CodeContext,
-) -> !CodeErr CodeContext {
+pure comptime fn discharge_exports(body_ctx: CodeContext, exports: CodeContext) -> !CodeErr CodeContext {
     var outer = CodeContext.empty();
     var i = 0;
     let count = body_ctx.entries().len();
@@ -622,11 +522,7 @@ pure comptime fn discharge_exports(
 }
 
 impl ArmCode {
-    pub pure comptime fn new(
-        pattern: PatternCode,
-        guard: ?ExprCode,
-        body: ExprCode,
-    ) -> !CodeErr ArmCode {
+    pub pure comptime fn new(pattern: PatternCode, guard: ?ExprCode, body: ExprCode) -> !CodeErr ArmCode {
         var outer = discharge_exports(body.context(), pattern.exports())!;
         guard match {
             guard_expr? => {
@@ -638,13 +534,7 @@ impl ArmCode {
             },
             null => {},
         }
-        ArmCode {
-            raw_pattern: pattern,
-            raw_guard: guard,
-            raw_body: body,
-            raw_outer_ctx: outer,
-            raw_span: pattern.span().merge(body.span()),
-        }
+        ArmCode { raw_pattern: pattern, raw_guard: guard, raw_body: body, raw_outer_ctx: outer, raw_span: pattern.span().merge(body.span()) }
     }
 
     pub pure comptime fn pattern(self) -> PatternCode {
@@ -693,25 +583,11 @@ pub struct CodeInterfaceSummary {
 
 impl CodeInterfaceSummary {
     pub pure comptime fn expression(context: CodeContext, result: Type) -> Self {
-        Self {
-            raw_kind: CodeKind.expression,
-            raw_context: context,
-            raw_result_or_subject: result,
-            raw_output_names: [],
-        }
+        Self { raw_kind: CodeKind.expression, raw_context: context, raw_result_or_subject: result, raw_output_names: [] }
     }
 
-    pub pure comptime fn pattern(
-        subject: Type,
-        output_names: List<Symbol>,
-        .context: CodeContext = CodeContext.empty(),
-    ) -> Self {
-        Self {
-            raw_kind: CodeKind.pattern,
-            raw_context: context,
-            raw_result_or_subject: subject,
-            raw_output_names: output_names,
-        }
+    pub pure comptime fn pattern(subject: Type, output_names: List<Symbol>, .context: CodeContext = CodeContext.empty()) -> Self {
+        Self { raw_kind: CodeKind.pattern, raw_context: context, raw_result_or_subject: subject, raw_output_names: output_names }
     }
 
     pub pure comptime fn kind(self) -> CodeKind {

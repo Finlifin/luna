@@ -3,7 +3,6 @@
   needs the field description assembled by the preceding generator statements.
   Replacing true in the field initializer with a character must be rejected.
 -}
-
 comptime fn generate() -> < |- bool > {
     var builder = meta.StructBuilder.new(.name = .QuoteLocal);
     builder.add_field(.flag, bool);

@@ -183,7 +183,8 @@ where
     }
 
     pub fn len(*self) -> usize
-    where outcomes read(self)
+    where
+        outcomes read(self),
     {
         self.bytes.len()
     }
@@ -195,7 +196,8 @@ where
     pub fn byte(*self, index: usize) -> ?u8 = self.bytes.get(index);
 
     pub fn as_bytes_addr(*self) -> usize
-    where outcomes read(self)
+    where
+        outcomes read(self),
     {
         self.bytes.as_addr()
     }
@@ -203,7 +205,8 @@ where
     pub fn as_bytes(*self) -> &self.buffer() Slice<u8> = self.bytes.as_slice();
 
     pub fn as_str(*self) -> &self.buffer() str
-    where outcomes read(self) and system()
+    where
+        outcomes read(self) and system(),
     {
         let slice = self.bytes.as_slice();
         return "" while slice.is_empty();
@@ -232,12 +235,7 @@ where
     pub fn try_reserve(*self, additional: usize) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         self.bytes.try_reserve(additional)
     }
@@ -245,12 +243,7 @@ where
     pub fn reserve(*self, additional: usize) -> !DecideAllocErr(a) void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         deliver_alloc<a>(self.try_reserve(additional))
     }
@@ -258,12 +251,7 @@ where
     pub fn try_shrink_to_fit(*self) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         self.bytes.try_shrink_to_fit()
     }
@@ -271,12 +259,7 @@ where
     pub fn shrink_to_fit(*self) -> !DecideAllocErr(a) void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         deliver_alloc<a>(self.try_shrink_to_fit())
     }
@@ -357,12 +340,7 @@ where
     pub fn try_push_char(*self, ch: char) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         self.bytes.try_reserve(4usize)!;
         let old_len = self.bytes.len();
@@ -378,12 +356,7 @@ where
     pub fn push_char(*self, ch: char) -> !DecideAllocErr(a) void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         deliver_alloc<a>(self.try_push_char(ch))
     }
@@ -445,7 +418,8 @@ where
     }
 
     pub fn equals_str(*self, other: str) -> bool
-    where outcomes read(self, other) and system()
+    where
+        outcomes read(self, other) and system(),
     {
         let len = self.len();
         return false while len != other.len();

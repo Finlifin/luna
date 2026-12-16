@@ -2,15 +2,9 @@ use List;
 use ast.to_tokens.ToTokens;
 use ast.token.Token;
 use ast.token_buffer.TokenBuffer;
-use builtin.{Symbol, Type, usize};
+use builtin.{Symbol, Type, usize}
 use enums as enums;
-use reflection.structure.{
-    enum_variant_field_names,
-    enum_variant_field_types,
-    enum_variant_paths,
-    enum_variant_shapes,
-    struct_field_names,
-};
+use reflection.structure.{enum_variant_field_names, enum_variant_field_types, enum_variant_paths, enum_variant_shapes, struct_field_names}
 use structs as structs;
 
 ^attrs.derivation.default
@@ -31,13 +25,8 @@ where
                         parts.append(TokenBuffer.from_token(Token.punct(.comma, ",")));
                     }
                     wrote = true;
-                    parts.append(TokenBuffer.from_tokens([
-                        Token.ident(sym'tag_name).with_spacing(.joint),
-                        Token.punct(.colon, ":"),
-                    ]));
-                    parts.append(
-                        structs.field_value(self, sym).as(ToTokens).to_tokens(),
-                    );
+                    parts.append(TokenBuffer.from_tokens([Token.ident(sym'tag_name).with_spacing(.joint), Token.punct(.colon, ":")]));
+                    parts.append(structs.field_value(self, sym).as(ToTokens).to_tokens());
                 }
             }
             parts.append(TokenBuffer.from_token(Token.punct(.rbrace, "}")));
@@ -55,10 +44,7 @@ where
                     const v_path = v_paths[v];
                     for seg_i in 0..v_path.len() {
                         const seg: Symbol = v_path[seg_i];
-                        parts.append(TokenBuffer.from_tokens([
-                            Token.punct(.dot, ".").with_spacing(.joint),
-                            Token.ident(seg'tag_name),
-                        ]));
+                        parts.append(TokenBuffer.from_tokens([Token.punct(.dot, ".").with_spacing(.joint), Token.ident(seg'tag_name)]));
                     }
                     const field_count = vf_types[v].len();
                     if field_count > 0 {
@@ -73,10 +59,7 @@ where
                                 if f > 0 {
                                     parts.append(TokenBuffer.from_token(Token.punct(.comma, ",")));
                                 }
-                                parts.append(TokenBuffer.from_tokens([
-                                    Token.ident(f_name'tag_name).with_spacing(.joint),
-                                    Token.punct(.colon, ":"),
-                                ]));
+                                parts.append(TokenBuffer.from_tokens([Token.ident(f_name'tag_name).with_spacing(.joint), Token.punct(.colon, ":")]));
                                 fvals.value(f, fty) match {
                                     fv? => {
                                         parts.append(fv.as(ToTokens).to_tokens());

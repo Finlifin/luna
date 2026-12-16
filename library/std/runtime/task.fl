@@ -2,19 +2,12 @@ use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.MaybeUninit;
 use collections.vec.Vec;
 use io.errors.IoErr;
-use mem.allocator.{
-    AllocErr,
-    Allocator,
-    DecideAllocErr,
-    DefaultAllocator,
-    RawBlock,
-    deliver_alloc,
-}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem.layout.Layout;
-use sync.thread.panic;
 use sync.atomics.{AtomicBool, AtomicOrdering, AtomicU64, AtomicUsize, static_atomic_u64}
 use sync.futex.cpu_spin_hint;
 use sync.marker.{Send, Sync}
+use sync.thread.panic;
 use time.duration.Duration;
 
 {-
@@ -65,6 +58,7 @@ impl Debug for TaskId {
 }
 
 impl Send for TaskId {}
+
 impl Sync for TaskId {}
 
 pub enum CancelErr {
@@ -76,6 +70,7 @@ pub enum CancelErr {
 derive Clone, Copy, Eq, Debug for CancelErr;
 
 impl Send for CancelErr {}
+
 impl Sync for CancelErr {}
 
 pub enum TaskErr {
@@ -89,6 +84,7 @@ pub enum TaskErr {
 derive Clone, Copy, Eq, Debug for TaskErr;
 
 impl Send for TaskErr {}
+
 impl Sync for TaskErr {}
 
 pub enum RuntimeErr {
@@ -102,6 +98,7 @@ pub enum RuntimeErr {
 derive Clone, Copy, Eq, Debug for RuntimeErr;
 
 impl Send for RuntimeErr {}
+
 impl Sync for RuntimeErr {}
 
 pub enum FutureState {
@@ -113,6 +110,7 @@ pub enum FutureState {
 derive Clone, Copy, Eq, Debug for FutureState;
 
 impl Send for FutureState {}
+
 impl Sync for FutureState {}
 
 -- Matches `compiler/luna/src/host/llvm/task_context.ll` (`%flurry.task = type { i8, ptr }`).
@@ -123,10 +121,7 @@ pub struct TaskContext {
 
 impl TaskContext {
     pub fn new(pool_ptr: usize) -> Self {
-        TaskContext {
-            cancel_flag: AtomicBool.new(false),
-            pool_ptr: pool_ptr,
-        }
+        TaskContext { cancel_flag: AtomicBool.new(false), pool_ptr: pool_ptr }
     }
 
     pub fn is_cancelled(*self) -> bool {
@@ -143,6 +138,7 @@ impl TaskContext {
 }
 
 impl Send for TaskContext {}
+
 impl Sync for TaskContext {}
 
 struct CancelState {
@@ -166,18 +162,13 @@ where
     quote alloc: lift *A,
 {
     pub fn try_new() -> !AllocErr Self {
-        let layout? = Layout.of(CancelState) else { return error AllocErr.InvalidLayout; };
+        let layout? = Layout.of(CancelState) else { return error AllocErr.InvalidLayout; }
         let block = alloc.allocate(layout)!;
-        let state = CancelState {
-            cancelled: AtomicBool.new(false),
-            refs: AtomicUsize.new(1),
-        }
+        let state = CancelState { cancelled: AtomicBool.new(false), refs: AtomicUsize.new(1) }
         unsafe {
             builtin.mem.raw_write(block.address(), state);
         }
-        CancelToken<.A = A, .allocator = alloc> {
-            state_addr: block.address(),
-        }
+        CancelToken<.A = A, .allocator = alloc> { state_addr: block.address() }
     }
 
     pub fn new() -> !DecideAllocErr(alloc) Self {
@@ -238,12 +229,10 @@ where
         let state = unsafe { builtin.mem.raw_ptr(CancelState, addr) }
         let prev = state.refs.fetch_sub(1, AtomicOrdering.acq_rel);
         if prev == 1 {
-            let layout? = Layout.of(CancelState) else { return; };
+            let layout? = Layout.of(CancelState) else { return; }
             let _ = unsafe { builtin.mem.raw_read(CancelState, addr) }
             unsafe {
-                alloc
-                    .as(Allocator)
-                    .deallocate(RawBlock.from_raw_parts(addr, layout));
+                alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
             }
         }
     }
@@ -267,28 +256,19 @@ const FUTURE_PENDING: usize = 0;
 const FUTURE_COMPLETED: usize = 1;
 const FUTURE_CANCELLED: usize = 2;
 const FUTURE_TAKEN: usize = 3;
+
 -- Only the winning producer may touch the slot until it publishes the result.
 const FUTURE_WRITING: usize = 4;
 
-struct FutureBox
-where
-    T: Type,
-{
+struct FutureBox where T: Type {
     state_tag: AtomicUsize,
     refs: AtomicUsize,
     result: MaybeUninit<!TaskErr T>,
 }
 
-impl FutureBox<T>
-where T
-{
+impl FutureBox<T> where T {
     fn transition(*self, expected: usize, next: usize) -> bool {
-        self.state_tag.compare_exchange(
-            expected,
-            next,
-            AtomicOrdering.acq_rel,
-            AtomicOrdering.acquire,
-        ) match {
+        self.state_tag.compare_exchange(expected, next, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
             _! => true,
             error _ => false,
         }
@@ -307,7 +287,9 @@ where T
             }
             if self.transition(tag, FUTURE_TAKEN) {
                 if tag == FUTURE_COMPLETED {
-                    unsafe { self.result.assume_init_drop(); }
+                    unsafe {
+                        self.result.assume_init_drop();
+                    }
                 }
                 return;
             }
@@ -333,19 +315,14 @@ where
     quote alloc: lift *A,
 {
     pub fn try_new_pending() -> !AllocErr Self {
-        let layout? = Layout.of(FutureBox<T>) else { return error AllocErr.InvalidLayout; };
+        let layout? = Layout.of(FutureBox<T>) else { return error AllocErr.InvalidLayout; }
         let block = alloc.allocate(layout)!;
-        let box_val = FutureBox<T> {
-            state_tag: AtomicUsize.new(FUTURE_PENDING),
-            refs: AtomicUsize.new(1),
-            result: unsafe { MaybeUninit<!TaskErr T>.uninit() },
-        }
+        let box_val = FutureBox<
+            T> { state_tag: AtomicUsize.new(FUTURE_PENDING), refs: AtomicUsize.new(1), result: unsafe { MaybeUninit<!TaskErr T>.uninit() } }
         unsafe {
             builtin.mem.raw_write(block.address(), box_val);
         }
-        Future<T, .A = A, .allocator = alloc> {
-            state_addr: block.address(),
-        }
+        Future<T, .A = A, .allocator = alloc> { state_addr: block.address() }
     }
 
     pub fn new_pending() -> !DecideAllocErr(alloc) Self {
@@ -353,19 +330,14 @@ where
     }
 
     pub fn try_from_ready(outcome: !TaskErr T) -> !AllocErr Self {
-        let layout? = Layout.of(FutureBox<T>) else { return error AllocErr.InvalidLayout; };
+        let layout? = Layout.of(FutureBox<T>) else { return error AllocErr.InvalidLayout; }
         let block = alloc.allocate(layout)!;
-        let box_val = FutureBox<T> {
-            state_tag: AtomicUsize.new(FUTURE_COMPLETED),
-            refs: AtomicUsize.new(1),
-            result: MaybeUninit<!TaskErr T>.new(outcome),
-        }
+        let box_val = FutureBox<
+            T> { state_tag: AtomicUsize.new(FUTURE_COMPLETED), refs: AtomicUsize.new(1), result: MaybeUninit<!TaskErr T>.new(outcome) }
         unsafe {
             builtin.mem.raw_write(block.address(), box_val);
         }
-        Future<T, .A = A, .allocator = alloc> {
-            state_addr: block.address(),
-        }
+        Future<T, .A = A, .allocator = alloc> { state_addr: block.address() }
     }
 
     pub fn from_ready(outcome: !TaskErr T) -> !DecideAllocErr(alloc) Self {
@@ -477,13 +449,11 @@ where
         let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
         let prev = box_ptr.refs.fetch_sub(1, AtomicOrdering.acq_rel);
         if prev == 1 {
-            let layout? = Layout.of(FutureBox<T>) else { return; };
+            let layout? = Layout.of(FutureBox<T>) else { return; }
             box_ptr.close();
             let _ = unsafe { builtin.mem.raw_read(FutureBox<T>, addr) }
             unsafe {
-                alloc
-                    .as(Allocator)
-                    .deallocate(RawBlock.from_raw_parts(addr, layout));
+                alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
             }
         }
     }
@@ -516,17 +486,8 @@ where
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
 {
-    pub fn new(
-        task_id: TaskId,
-        future: Future<T, .A = A, .allocator = alloc>,
-        cancel_tok: CancelToken<.A = A, .allocator = alloc>,
-    ) -> Self
-    {
-        JoinHandle<T, .A = A, .allocator = alloc> {
-            task_id: task_id,
-            future: future,
-            cancel_tok: cancel_tok,
-        }
+    pub fn new(task_id: TaskId, future: Future<T, .A = A, .allocator = alloc>, cancel_tok: CancelToken<.A = A, .allocator = alloc>) -> Self {
+        JoinHandle<T, .A = A, .allocator = alloc> { task_id: task_id, future: future, cancel_tok: cancel_tok }
     }
 
     pub fn id(*self) -> TaskId {
@@ -585,20 +546,14 @@ where
 {
     pub fn try_new() -> !AllocErr Self {
         let tok = CancelToken<.A = A, .allocator = alloc>.try_new()!;
-        TaskScope<.A = A, .allocator = alloc> {
-            cancel_tok: tok,
-            pending_tasks: Vec<TaskId, .A = A, .allocator = alloc>.new(),
-        }
+        TaskScope<.A = A, .allocator = alloc> { cancel_tok: tok, pending_tasks: Vec<TaskId, .A = A, .allocator = alloc>.new() }
     }
 
     pub fn new() -> !DecideAllocErr(alloc) Self {
         deliver_alloc<alloc>(Self.try_new())
     }
 
-    pub fn spawn(
-        *self,
-        body: %c fn() -> #AsyncCore T,
-    ) -> !TaskErr JoinHandle<T, .A = A, .allocator = alloc>
+    pub fn spawn(*self, body: %c fn() -> #AsyncCore T) -> !TaskErr JoinHandle<T, .A = A, .allocator = alloc>
     where
         T: Type,
         requires T :- Send,
@@ -623,6 +578,7 @@ where
         }
         let child_tok = self.cancel_tok.clone_token();
         let _ = body;
+
         -- HOOK(runtime scheduler / async lowering): enqueue `body` onto active
         -- `.use(runtime)` TaskSpawner; synchronous fallback marks empty handle.
         JoinHandle<T, .A = A, .allocator = alloc>.new(tid, fut, child_tok)
@@ -654,10 +610,7 @@ where
 }
 
 -- ── Structured Concurrency Combinators ───────────────────────────────────────
-
-pub fn scoped(
-    entry: %c fn(*TaskScope<.A = A, .allocator = allocator>) -> #AsyncCore R,
-) -> #AsyncCore !TaskErr R
+pub fn scoped(entry: %c fn(*TaskScope<.A = A, .allocator = allocator>) -> #AsyncCore R) -> #AsyncCore !TaskErr R
 where
     R: Type,
     c: Type.vars.Closure,
@@ -736,11 +689,8 @@ where
                     let err: !TaskErr L = error TaskErr.Cancelled;
                     err
                 },
-            };
-            return Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>.first(
-                val,
-                right,
-            );
+            }
+            return Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>.first(val, right);
         }
         if right.is_ready() {
             let val = right.try_take() match {
@@ -749,26 +699,17 @@ where
                     let err: !TaskErr R = error TaskErr.Cancelled;
                     err
                 },
-            };
-            return Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>.second(
-                left,
-                val,
-            );
+            }
+            return Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>.second(left, val);
         }
         AsyncCore.yield_now()#.await match {
             _! => {},
             error err => {
-                return Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>.first(
-                    error err,
-                    right,
-                );
+                return Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>.first(error err, right);
             },
         }
     }
-    Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>.first(
-        error TaskErr.Cancelled,
-        right,
-    )
+    Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>.first(error TaskErr.Cancelled, right)
 }
 
 pub fn race_pair(
@@ -797,11 +738,7 @@ where
     }
 }
 
-pub fn timeout(
-    scope: *TaskScope<.A = A, .allocator = alloc>,
-    duration: Duration,
-    body: %c fn() -> #AsyncCore T,
-) -> #AsyncCore ![CancelErr, TaskErr] T
+pub fn timeout(scope: *TaskScope<.A = A, .allocator = alloc>, duration: Duration, body: %c fn() -> #AsyncCore T) -> #AsyncCore ![CancelErr, TaskErr] T
 where
     T: Type,
     requires T :- Send,
@@ -812,6 +749,7 @@ where
 {
     let _ = scope;
     let _ = duration;
+
     -- HOOK(async lowering): spawn body and `sleep_for(duration)` concurrently on
     -- `scope` and race via `select_pair`, cancelling loser cleanly on expiry.
     body()

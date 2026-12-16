@@ -1,10 +1,10 @@
 use http_wire.Method;
-use json_kit_neo.{JsonDecode, JsonEncode, from_json_str};
-use middleware.{AuthOps, MetricsOps, MetricsSink, TraceOps, with_auth, with_metrics, with_trace};
-use router.{RadixRouter, validate_route_pattern};
-use server.{RequestCtx, ResponseWriter, serve_http1_connection};
+use json_kit_neo.{JsonDecode, JsonEncode, from_json_str}
+use middleware.{AuthOps, MetricsOps, MetricsSink, TraceOps, with_auth, with_metrics, with_trace}
+use router.{RadixRouter, validate_route_pattern}
+use server.{RequestCtx, ResponseWriter, serve_http1_connection}
 use std.prelude.*;
-use uring_rt.{AsyncTcpListener, AsyncTcpStream, UringRuntime};
+use uring_rt.{AsyncTcpListener, AsyncTcpStream, UringRuntime}
 
 fn assert_true(cond: bool) {
     if not cond {
@@ -13,7 +13,6 @@ fn assert_true(cond: bool) {
 }
 
 -- ── Comptime Route Validation & Radix Router Tests ───────────────────────────
-
 const HEALTH_OK: bool = validate_route_pattern("/health");
 const USER_OK: bool = validate_route_pattern("/api/users/:id");
 const BAD_ROUTE: bool = validate_route_pattern("no_leading_slash");
@@ -29,35 +28,63 @@ test radix_router_static_param_wildcard_and_comptime_validation {
     r.add_route(Method.get, "/api/users/:id/posts/:slug", 3usize);
     r.add_route(Method.get, "/static/*filepath", 4usize);
 
-    let m1 = r.match_path(Method.get, "/health?verbose=1") match { m? => m, null => { assert_true(false); return; } };
+    let m1 = r.match_path(Method.get, "/health?verbose=1") match {
+        m? => m,
+        null => {
+            assert_true(false);
+            return;
+        },
+    }
     assert_true(m1.handler_id() == 1usize);
     assert_true(m1.param_count() == 0usize);
 
-    let m2 = r.match_path(Method.post, "/api/users/42") match { m? => m, null => { assert_true(false); return; } };
+    let m2 = r.match_path(Method.post, "/api/users/42") match {
+        m? => m,
+        null => {
+            assert_true(false);
+            return;
+        },
+    }
     assert_true(m2.handler_id() == 2usize);
     assert_true(m2.param_count() == 1usize);
     var m2v = m2;
     assert_true(m2v.ref.param_str("/api/users/42", 0usize) == "42");
 
     -- Method mismatch returns null (404/405).
-    assert_true(r.match_path(Method.delete, "/api/users/42") match { null => true, _? => false });
+    assert_true(
+        r.match_path(Method.delete, "/api/users/42") match {
+            null => true,
+            _? => false,
+        },
+    );
 
     let p3 = "/api/users/99/posts/hello-flurry";
-    let m3 = r.match_path(Method.get, p3) match { m? => m, null => { assert_true(false); return; } };
+    let m3 = r.match_path(Method.get, p3) match {
+        m? => m,
+        null => {
+            assert_true(false);
+            return;
+        },
+    }
     assert_true(m3.handler_id() == 3usize);
     var m3v = m3;
     assert_true(m3v.ref.param_str(p3, 0usize) == "99");
     assert_true(m3v.ref.param_str(p3, 1usize) == "hello-flurry");
 
     let p4 = "/static/js/app/main.js";
-    let m4 = r.match_path(Method.get, p4) match { m? => m, null => { assert_true(false); return; } };
+    let m4 = r.match_path(Method.get, p4) match {
+        m? => m,
+        null => {
+            assert_true(false);
+            return;
+        },
+    }
     assert_true(m4.handler_id() == 4usize);
     var m4v = m4;
     assert_true(m4v.ref.param_str(p4, 0usize) == "js/app/main.js");
 }
 
 -- ── Algebraic Effect Middleware Composition Test ─────────────────────────────
-
 fn business_handler() -> #TraceOps #AuthOps #MetricsOps u64 {
     let tid = TraceOps.trace_id()#;
     let user = AuthOps.current_principal()#;
@@ -69,13 +96,14 @@ fn business_handler() -> #TraceOps #AuthOps #MetricsOps u64 {
 test algebraic_effect_middleware_composition {
     var sink = MetricsSink.new();
     let sink_ptr = sink.ref;
-    let res = (business_handler()# {
-        TraceOps.trace_id() => 700u64,
-        AuthOps.current_principal() => "alice",
-        MetricsOps.record_request(status, bytes) => {
-            sink_ptr.record(status, bytes);
-        },
-    });
+    let res =
+        (business_handler()# {
+            TraceOps.trace_id() => 700u64,
+            AuthOps.current_principal() => "alice",
+            MetricsOps.record_request(status, bytes) => {
+                sink_ptr.record(status, bytes);
+            },
+        });
     assert_true(res == 800u64);
     assert_true(sink.total_requests() == 1u64);
     assert_true(sink.total_ok() == 1u64);
@@ -83,11 +111,11 @@ test algebraic_effect_middleware_composition {
 }
 
 -- ── Bench 2: <= 60-Line Business HTTP/JSON/SSE Gateway End-to-End Test ───────
-
 struct EchoPayload {
     name: String,
     count: u64,
 }
+
 derive JsonEncode, JsonDecode for EchoPayload;
 
 struct EchoReply {
@@ -96,6 +124,7 @@ struct EchoReply {
     doubled: u64,
     trace: u64,
 }
+
 derive JsonEncode for EchoReply;
 
 async effect gateway_client_keepalive(reactor_ctx: usize, port: u16) -> bool;
@@ -104,8 +133,12 @@ async effect gateway_client_sse(reactor_ctx: usize, port: u16) -> bool;
 fn str_contains(hay: str, needle: str) -> bool {
     let hn = hay.len();
     let nn = needle.len();
-    if nn == 0usize { return true; }
-    if nn > hn { return false; }
+    if nn == 0usize {
+        return true;
+    }
+    if nn > hn {
+        return false;
+    }
     let hb = hay.ptr();
     let nb = needle.ptr();
     var i: usize = 0usize;
@@ -119,7 +152,9 @@ fn str_contains(hay: str, needle: str) -> bool {
             }
             j += 1usize;
         }
-        if eq { return true; }
+        if eq {
+            return true;
+        }
         i += 1usize;
     }
     false
@@ -128,9 +163,19 @@ fn str_contains(hay: str, needle: str) -> bool {
 test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
     var metrics = MetricsSink.new();
     let metrics_ptr = metrics.ref;
-    var rt = UringRuntime.new()! { _ => { assert_true(false); return; } };
+    var rt = UringRuntime.new()! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    }
     let reactor_ctx = rt.reactor_addr();
-    var listener = AsyncTcpListener.bind_loopback_reuseport(0u16)! { _ => { assert_true(false); return; } };
+    var listener = AsyncTcpListener.bind_loopback_reuseport(0u16)! {
+        _ => {
+            assert_true(false);
+            return;
+        },
+    }
     let port = listener.local_port();
 
     var router = RadixRouter.new();
@@ -138,103 +183,132 @@ test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
     router.add_route(Method.post, "/api/echo/:user", 2usize);
     router.add_route(Method.get, "/events", 3usize);
 
-    let ok = rt.block_on<bool>(|| {
-        do {
-            let c1 = gateway_client_keepalive(reactor_ctx, port)#;
-            let c2 = gateway_client_sse(reactor_ctx, port)#;
+    let ok =
+        rt
+            .block_on<bool>(
+                || {
+                    do {
+                        let c1 = gateway_client_keepalive(reactor_ctx, port)#;
+                        let c2 = gateway_client_sse(reactor_ctx, port)#;
 
-            -- Serve 2 incoming connections sequentially/concurrently (Keep-Alive + SSE).
-            var conns: usize = 0usize;
-            while conns < 2usize {
-                var stream = listener.accept_on(reactor_ctx)#! { _ => return false };
-                let _ = serve_http1_connection(
-                    reactor_ctx,
-                    stream.ref,
-                    router.ref,
-                    |req: *RequestCtx, rw: *ResponseWriter| {
-                        let hid = req.handler_id();
-                        if hid == 1usize {
-                            let _ = rw.send_text(200u16, "OK")#;
-                        } else if hid == 2usize {
-                            from_json_str(EchoPayload, req.body()) match {
-                                p! => {
-                                    let reply = EchoReply {
-                                        ok: true,
-                                        user: p.ref.name.as_str(),
-                                        doubled: p.ref.count.* * 2u64,
-                                        trace: 9001u64,
-                                    };
-                                    let _ = rw.send_json(200u16, reply.ref)#;
-                                },
-                                error _ => {
-                                    let _ = rw.send_text(400u16, "bad json")#;
-                                },
+                        -- Serve 2 incoming connections sequentially/concurrently (Keep-Alive + SSE).
+                        var conns: usize = 0usize;
+                        while conns < 2usize {
+                            var stream = listener.accept_on(reactor_ctx)#! {
+                                _ => return false,
                             }
-                        } else if hid == 3usize {
-                            rw.begin_sse()# match {
-                                sse! => {
-                                    var s = sse;
-                                    let _ = s.send_event("tick", "{\"n\":1}")#;
-                                    let _ = s.send_heartbeat()#;
-                                    let _ = s.send_event("tick", "{\"n\":2}")#;
-                                },
-                                error _ => {},
-                            }
-                            return false; -- Close SSE stream after sending test events.
+                            let _ =
+                                serve_http1_connection(
+                                    reactor_ctx,
+                                    stream.ref,
+                                    router.ref,
+                                    |req: *RequestCtx, rw: *ResponseWriter| {
+                                        let hid = req.handler_id();
+                                        if hid == 1usize {
+                                            let _ = rw.send_text(200u16, "OK")#;
+                                        } else if hid == 2usize {
+                                            from_json_str(EchoPayload, req.body()) match {
+                                                p! => {
+                                                    let reply = EchoReply {
+                                                        ok: true,
+                                                        user: p.ref.name.as_str(),
+                                                        doubled: p.ref.count.* * 2u64,
+                                                        trace: 9001u64,
+                                                    }
+                                                    let _ = rw.send_json(200u16, reply.ref)#;
+                                                },
+                                                error _ => {
+                                                    let _ = rw.send_text(400u16, "bad json")#;
+                                                },
+                                            }
+                                        } else if hid == 3usize {
+                                            rw.begin_sse()# match {
+                                                sse! => {
+                                                    var s = sse;
+                                                    let _ = s.send_event("tick", "{\"n\":1}")#;
+                                                    let _ = s.send_heartbeat()#;
+                                                    let _ = s.send_event("tick", "{\"n\":2}")#;
+                                                },
+                                                error _ => {},
+                                            }
+                                            return false; -- Close SSE stream after sending test events.
+                                        }
+                                        metrics_ptr.record(rw.status_sent(), rw.bytes_sent());
+                                        true
+                                    },
+                                )#;
+                            conns += 1usize;
                         }
-                        metrics_ptr.record(rw.status_sent(), rw.bytes_sent());
-                        true
-                    },
-                )#;
-                conns += 1usize;
-            }
-            let r1 = c1.await;
-            let r2 = c2.await;
-            r1 and r2
-        }# {
-            async gateway_client_keepalive(ra, p) => {
-                var cli = AsyncTcpStream.connect_ipv4_on(ra, [127u8, 0u8, 0u8, 1u8], p)#! { _ => return false };
-                -- Pipeline 2 HTTP/1.1 requests back-to-back over 1 Keep-Alive TCP connection!
-                let pipelined = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /api/echo/alice HTTP/1.1\r\nHost: localhost\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"name\":\"flurry\",\"count\":21}";
-                cli.write_all_on(ra, unsafe { pipelined.ptr().addr() }, pipelined.len())#! { _ => return false };
-                var resp = Vec<u8>.with_capacity(512usize)! { _ => return false };
-                var chunk = unsafe { builtin.mem.zeroed(Array<u8, 256>) };
-                let chunk_ptr = unsafe { chunk.ref.as_ptr() };
-                while true {
-                    let n = cli.read_on(ra, unsafe { chunk_ptr.addr() }, 256usize)#! { _ => break };
-                    if n == 0usize { break; }
-                    let sl = unsafe { builtin.Slice<u8>.from_raw_parts(chunk_ptr.addr(), n) };
-                    let _ = resp.extend_from_slice(sl);
-                }
-                let rp = resp.as_ptr();
-                let rs = unsafe { builtin.mem.borrow_str<u8>(rp, rp.addr(), resp.len()) };
-                str_contains(rs, "HTTP/1.1 200 OK")
-                    and str_contains(rs, "\r\n\r\nOK")
-                    and str_contains(rs, "\"doubled\":42")
-                    and str_contains(rs, "\"trace\":9001")
-            },
-            async gateway_client_sse(ra, p) => {
-                var cli = AsyncTcpStream.connect_ipv4_on(ra, [127u8, 0u8, 0u8, 1u8], p)#! { _ => return false };
-                let req = "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n";
-                cli.write_all_on(ra, unsafe { req.ptr().addr() }, req.len())#! { _ => return false };
-                var resp = Vec<u8>.with_capacity(512usize)! { _ => return false };
-                var chunk = unsafe { builtin.mem.zeroed(Array<u8, 256>) };
-                let chunk_ptr = unsafe { chunk.ref.as_ptr() };
-                while true {
-                    let n = cli.read_on(ra, unsafe { chunk_ptr.addr() }, 256usize)#! { _ => break };
-                    if n == 0usize { break; }
-                    let sl = unsafe { builtin.Slice<u8>.from_raw_parts(chunk_ptr.addr(), n) };
-                    let _ = resp.extend_from_slice(sl);
-                }
-                let rp = resp.as_ptr();
-                let rs = unsafe { builtin.mem.borrow_str<u8>(rp, rp.addr(), resp.len()) };
-                str_contains(rs, "text/event-stream")
-                    and str_contains(rs, "event: tick\ndata: {\"n\":1}\n\n")
-                    and str_contains(rs, ": ping\n\n")
-                    and str_contains(rs, "event: tick\ndata: {\"n\":2}\n\n")
-            },
-        }
-    });
+                        let r1 = c1.await;
+                        let r2 = c2.await;
+                        r1 and r2
+                    }# {
+                        async gateway_client_keepalive(ra, p) => {
+                            var cli = AsyncTcpStream.connect_ipv4_on(ra, [127u8, 0u8, 0u8, 1u8], p)#! {
+                                _ => return false,
+                            }
+
+                            -- Pipeline 2 HTTP/1.1 requests back-to-back over 1 Keep-Alive TCP connection!
+                            let pipelined =
+                                "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /api/echo/alice HTTP/1.1\r\nHost: localhost\r\nContent-Length: 28\r\nConnection: close\r\n\r\n{\"name\":\"flurry\",\"count\":21}";
+                            cli.write_all_on(ra, unsafe { pipelined.ptr().addr() }, pipelined.len())#! {
+                                _ => return false,
+                            }
+                            var resp = Vec<u8>.with_capacity(512usize)! {
+                                _ => return false,
+                            }
+                            var chunk = unsafe { builtin.mem.zeroed(Array<u8, 256>) }
+                            let chunk_ptr = unsafe { chunk.ref.as_ptr() }
+                            while true {
+                                let n = cli.read_on(ra, unsafe { chunk_ptr.addr() }, 256usize)#! {
+                                    _ => break,
+                                }
+                                if n == 0usize {
+                                    break;
+                                }
+                                let sl = unsafe { builtin.Slice<u8>.from_raw_parts(chunk_ptr.addr(), n) }
+                                let _ = resp.extend_from_slice(sl);
+                            }
+                            let rp = resp.as_ptr();
+                            let rs = unsafe { builtin.mem.borrow_str<u8>(rp, rp.addr(), resp.len()) }
+                            str_contains(rs, "HTTP/1.1 200 OK")
+                                and str_contains(rs, "\r\n\r\nOK")
+                                and str_contains(rs, "\"doubled\":42")
+                                and str_contains(rs, "\"trace\":9001")
+                        },
+                        async gateway_client_sse(ra, p) => {
+                            var cli = AsyncTcpStream.connect_ipv4_on(ra, [127u8, 0u8, 0u8, 1u8], p)#! {
+                                _ => return false,
+                            }
+                            let req = "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                            cli.write_all_on(ra, unsafe { req.ptr().addr() }, req.len())#! {
+                                _ => return false,
+                            }
+                            var resp = Vec<u8>.with_capacity(512usize)! {
+                                _ => return false,
+                            }
+                            var chunk = unsafe { builtin.mem.zeroed(Array<u8, 256>) }
+                            let chunk_ptr = unsafe { chunk.ref.as_ptr() }
+                            while true {
+                                let n = cli.read_on(ra, unsafe { chunk_ptr.addr() }, 256usize)#! {
+                                    _ => break,
+                                }
+                                if n == 0usize {
+                                    break;
+                                }
+                                let sl = unsafe { builtin.Slice<u8>.from_raw_parts(chunk_ptr.addr(), n) }
+                                let _ = resp.extend_from_slice(sl);
+                            }
+                            let rp = resp.as_ptr();
+                            let rs = unsafe { builtin.mem.borrow_str<u8>(rp, rp.addr(), resp.len()) }
+                            str_contains(rs, "text/event-stream")
+                                and str_contains(rs, "event: tick\ndata: {\"n\":1}\n\n")
+                                and str_contains(rs, ": ping\n\n")
+                                and str_contains(rs, "event: tick\ndata: {\"n\":2}\n\n")
+                        },
+                    }
+                },
+            );
 
     assert_true(ok);
     assert_true(metrics.total_requests() == 2u64);

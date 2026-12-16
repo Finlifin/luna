@@ -22,7 +22,7 @@ pub use distributions.{
     shuffle,
     u64_to_unit_f64,
     weighted_index,
-};
+}
 pub use effects.{
     Random,
     random_bernoulli,
@@ -35,7 +35,7 @@ pub use effects.{
     random_shuffle,
     random_u32,
     random_u64,
-};
+}
 pub use errors.PrngErr;
 pub use pcg.Pcg32;
 pub use splitmix.SplitMix64;

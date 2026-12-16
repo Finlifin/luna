@@ -136,10 +136,11 @@ test group_oom {
     var backing = Array<u64, 32>.from_repeat(0u64);
 
     -- The stack block covers the private submission queue's whole lifetime.
-    var arena = (unsafe {
-        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var arena =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     let target = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
     do {
         var group = TaskGroup<Add, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
@@ -259,10 +260,11 @@ test separate_submission_arena {
     var backing = Array<u64, 128>.from_repeat(0u64);
 
     -- The group is consumed before its backing arena goes out of scope.
-    var arena = (unsafe {
-        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var arena =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     let target = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
     let output = target.ref;
     let group = TaskGroup<Add, .A = FixedBufferAllocator, .allocator = arena.ref>

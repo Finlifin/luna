@@ -76,8 +76,14 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(vec, value'cell, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap)
-        and connect(value'cell, vec) and kill(vec.buffer()) and kill(.heap) and system(),
+    outcomes
+        modify(vec, value'cell, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and connect(value'cell, vec)
+            and kill(vec.buffer())
+            and kill(.heap)
+            and system(),
 {
     let inserted = vec.insert(index, value)!;
     return error AllocErr.InvalidLayout while not inserted;
@@ -89,8 +95,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(vec, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap)
-        and kill(vec.buffer()) and kill(.heap) and system(),
+    outcomes
+        modify(vec, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(vec.buffer()) and kill(.heap) and system(),
 {
     vec.remove(index)
 }
@@ -102,8 +108,14 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(src, dst, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap)
-        and kill(src.buffer()) and kill(dst.buffer()) and kill(.heap) and system(),
+    outcomes
+        modify(src, dst, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(src.buffer())
+            and kill(dst.buffer())
+            and kill(.heap)
+            and system(),
 {
     return error AllocErr.InvalidLayout while count > src.len();
     return while count == 0usize;

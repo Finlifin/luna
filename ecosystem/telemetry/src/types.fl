@@ -1,22 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
-use builtin.{
-    Clone,
-    Copy,
-    Eq,
-    Hash,
-    Hasher,
-    Ord,
-    Slice,
-    Symbol,
-    Type,
-    bool,
-    f64,
-    i64,
-    str,
-    u64,
-    u8,
-    void,
-}
+use builtin.{Clone, Copy, Eq, Hash, Hasher, Ord, Slice, Symbol, Type, bool, f64, i64, str, u64, u8, void}
 
 {-
     Zero-allocation value descriptors for structured logging, distributed

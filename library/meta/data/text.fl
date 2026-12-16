@@ -1,3 +1,4 @@
+use ..text.bindings as str_bindings;
 use List;
 use bindings;
 use builtin.{
@@ -30,7 +31,6 @@ use builtin.{
     usize,
 }
 use numeric.bindings as num_bindings;
-use ..text.bindings as str_bindings;
 
 {-
     Comptime UTF-8 text operations and `ComptimeFromStr` parsing protocol.
@@ -39,7 +39,6 @@ use ..text.bindings as str_bindings;
     consistent target-independent `u64` byte-length / offset / count domain
     aligned with `builtin.TextBytes` across all methods.
 -}
-
 pub pure comptime trait ComptimeFromStr {
     assoc Err: Type;
 
@@ -76,18 +75,9 @@ pub pure comptime trait ComptimeTextBytes {
     pure comptime fn trim_ascii(self) -> str;
     pure comptime fn trim_ascii_start(self) -> str;
     pure comptime fn trim_ascii_end(self) -> str;
-    comptime fn trim_matches(
-        self,
-        pred: %c comptime fn(char) -> bool,
-    ) -> str where c: Type.vars.Closure;
-    comptime fn trim_start_matches(
-        self,
-        pred: %c comptime fn(char) -> bool,
-    ) -> str where c: Type.vars.Closure;
-    comptime fn trim_end_matches(
-        self,
-        pred: %c comptime fn(char) -> bool,
-    ) -> str where c: Type.vars.Closure;
+    comptime fn trim_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure;
+    comptime fn trim_start_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure;
+    comptime fn trim_end_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure;
     pure comptime fn replace(self, from: str, to: str) -> str;
     pure comptime fn replacen(self, from: str, to: str, count: u64) -> str;
     pure comptime fn to_ascii_lowercase(self) -> str;
@@ -119,15 +109,7 @@ pure comptime fn ct_is_unicode_ws(ch: char) -> bool {
     if c <= 127 {
         c == 32 or (c >= 9 and c <= 13)
     } else {
-        c == 133
-            or c == 160
-            or c == 5760
-            or (c >= 8192 and c <= 8202)
-            or c == 8232
-            or c == 8233
-            or c == 8239
-            or c == 8287
-            or c == 12288
+        c == 133 or c == 160 or c == 5760 or (c >= 8192 and c <= 8202) or c == 8232 or c == 8233 or c == 8239 or c == 8287 or c == 12288
     }
 }
 
@@ -147,12 +129,12 @@ pub pure comptime fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> 
     let b0 = str_bindings.byte(text, pos) match {
         b? => b,
         null => return null,
-    };
+    }
     if b0 <= 127 {
         let ch = num_bindings.try_u32_to_char(b0'bitvec.as(u32)) match {
             c? => c,
             null => return null,
-        };
+        }
         return (ch, pos + 1);
     }
     if b0 >= 194 and b0 <= 223 {
@@ -162,7 +144,7 @@ pub pure comptime fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> 
         let b1 = str_bindings.byte(text, pos + 1) match {
             b? => b,
             null => return null,
-        };
+        }
         if not ct_is_cont(b1) {
             return null;
         }
@@ -170,7 +152,7 @@ pub pure comptime fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> 
         let ch = num_bindings.try_u32_to_char(code) match {
             c? => c,
             null => return null,
-        };
+        }
         return (ch, pos + 2);
     }
     if b0 >= 224 and b0 <= 239 {
@@ -180,21 +162,19 @@ pub pure comptime fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> 
         let b1 = str_bindings.byte(text, pos + 1) match {
             b? => b,
             null => return null,
-        };
+        }
         let b2 = str_bindings.byte(text, pos + 2) match {
             b? => b,
             null => return null,
-        };
+        }
         if not ct_is_cont(b1) or not ct_is_cont(b2) {
             return null;
         }
-        let code = (b0 - 224)'bitvec.as(u32) * 4096
-            + (b1 - 128)'bitvec.as(u32) * 64
-            + (b2 - 128)'bitvec.as(u32);
+        let code = (b0 - 224)'bitvec.as(u32) * 4096 + (b1 - 128)'bitvec.as(u32) * 64 + (b2 - 128)'bitvec.as(u32);
         let ch = num_bindings.try_u32_to_char(code) match {
             c? => c,
             null => return null,
-        };
+        }
         return (ch, pos + 3);
     }
     if b0 >= 240 and b0 <= 244 {
@@ -204,26 +184,23 @@ pub pure comptime fn decode_utf8_char(text: str, pos: u64) -> ?Tuple<char, u64> 
         let b1 = str_bindings.byte(text, pos + 1) match {
             b? => b,
             null => return null,
-        };
+        }
         let b2 = str_bindings.byte(text, pos + 2) match {
             b? => b,
             null => return null,
-        };
+        }
         let b3 = str_bindings.byte(text, pos + 3) match {
             b? => b,
             null => return null,
-        };
+        }
         if not ct_is_cont(b1) or not ct_is_cont(b2) or not ct_is_cont(b3) {
             return null;
         }
-        let code = (b0 - 240)'bitvec.as(u32) * 262144
-            + (b1 - 128)'bitvec.as(u32) * 4096
-            + (b2 - 128)'bitvec.as(u32) * 64
-            + (b3 - 128)'bitvec.as(u32);
+        let code = (b0 - 240)'bitvec.as(u32) * 262144 + (b1 - 128)'bitvec.as(u32) * 4096 + (b2 - 128)'bitvec.as(u32) * 64 + (b3 - 128)'bitvec.as(u32);
         let ch = num_bindings.try_u32_to_char(code) match {
             c? => c,
             null => return null,
-        };
+        }
         return (ch, pos + 4);
     }
     null
@@ -240,7 +217,7 @@ pub pure comptime fn decode_utf8_char_back(text: str, end: u64) -> ?Tuple<char, 
         let b = str_bindings.byte(text, start) match {
             v? => v,
             null => return null,
-        };
+        }
         if not ct_is_cont(b) {
             break;
         }
@@ -250,7 +227,7 @@ pub pure comptime fn decode_utf8_char_back(text: str, end: u64) -> ?Tuple<char, 
     let decoded = decode_utf8_char(text, start) match {
         pair? => pair,
         null => return null,
-    };
+    }
     let (ch, next_pos) = decoded;
     if next_pos != end {
         return null;
@@ -269,7 +246,9 @@ pure comptime fn ct_find_from(haystack: str, needle: str, from: u64) -> ?u64 {
     let len = str_bindings.byte_length(haystack);
     let nlen = str_bindings.byte_length(needle);
     if nlen == 0 {
-        if from <= len { return from; }
+        if from <= len {
+            return from;
+        }
         return null;
     }
     if from > len or nlen > len - from {
@@ -283,11 +262,7 @@ pure comptime fn ct_find_from(haystack: str, needle: str, from: u64) -> ?u64 {
         }
         pos = pos + 1;
     }
-    if haystack.matches_bytes_at(needle, last, nlen) {
-        last
-    } else {
-        null
-    }
+    if haystack.matches_bytes_at(needle, last, nlen) { last } else { null }
 }
 
 comptime impl ComptimeTextBytes for str {
@@ -374,7 +349,7 @@ comptime impl ComptimeTextBytes for str {
         let left = str_bindings.slice(self, 0, mid) match {
             s? => s,
             null => return null,
-        };
+        }
         let right = str_bindings.slice(self, mid, len) match {
             s? => s,
             null => return null,
@@ -445,11 +420,7 @@ comptime impl ComptimeTextBytes for str {
             }
             start = start + 1;
         }
-        if self.matches_bytes_at(needle, last, needle_length) {
-            last
-        } else {
-            null
-        }
+        if self.matches_bytes_at(needle, last, needle_length) { last } else { null }
     }
 
     pure comptime fn rfind(self, needle: str) -> ?u64 {
@@ -468,11 +439,7 @@ comptime impl ComptimeTextBytes for str {
             }
             start = start - 1;
         }
-        if self.matches_bytes_at(needle, 0, needle_length) {
-            0
-        } else {
-            null
-        }
+        if self.matches_bytes_at(needle, 0, needle_length) { 0 } else { null }
     }
 
     pure comptime fn contains(self, needle: str) -> bool {
@@ -483,13 +450,13 @@ comptime impl ComptimeTextBytes for str {
         let pos = self.find(sep) match {
             idx? => idx,
             null => return null,
-        };
+        }
         let slen = str_bindings.byte_length(sep);
         let len = str_bindings.byte_length(self);
         let left = str_bindings.slice(self, 0, pos) match {
             s? => s,
             null => return null,
-        };
+        }
         let right = str_bindings.slice(self, pos + slen, len) match {
             s? => s,
             null => return null,
@@ -501,13 +468,13 @@ comptime impl ComptimeTextBytes for str {
         let pos = self.rfind(sep) match {
             idx? => idx,
             null => return null,
-        };
+        }
         let slen = str_bindings.byte_length(sep);
         let len = str_bindings.byte_length(self);
         let left = str_bindings.slice(self, 0, pos) match {
             s? => s,
             null => return null,
-        };
+        }
         let right = str_bindings.slice(self, pos + slen, len) match {
             s? => s,
             null => return null,
@@ -526,11 +493,11 @@ comptime impl ComptimeTextBytes for str {
             let a = str_bindings.byte(self, i) match {
                 v? => v,
                 null => return false,
-            };
+            }
             let b = str_bindings.byte(other, i) match {
                 v? => v,
                 null => return false,
-            };
+            }
             if ct_ascii_lower(a) != ct_ascii_lower(b) {
                 return false;
             }
@@ -546,7 +513,7 @@ comptime impl ComptimeTextBytes for str {
             let pair = decode_utf8_char(self, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             if not ct_is_unicode_ws(ch) {
                 break;
@@ -562,7 +529,7 @@ comptime impl ComptimeTextBytes for str {
             let pair = decode_utf8_char_back(self, end) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, prev_pos) = pair;
             if not ct_is_unicode_ws(ch) {
                 break;
@@ -583,7 +550,7 @@ comptime impl ComptimeTextBytes for str {
             let b = str_bindings.byte(self, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             if not ct_is_ascii_ws(b) {
                 break;
             }
@@ -598,7 +565,7 @@ comptime impl ComptimeTextBytes for str {
             let b = str_bindings.byte(self, end - 1) match {
                 v? => v,
                 null => break,
-            };
+            }
             if not ct_is_ascii_ws(b) {
                 break;
             }
@@ -611,17 +578,14 @@ comptime impl ComptimeTextBytes for str {
         self.trim_ascii_start().trim_ascii_end()
     }
 
-    comptime fn trim_start_matches(
-        self,
-        pred: %c comptime fn(char) -> bool,
-    ) -> str where c: Type.vars.Closure {
+    comptime fn trim_start_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure {
         let len = str_bindings.byte_length(self);
         var cur: u64 = 0;
         while cur < len {
             let pair = decode_utf8_char(self, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             if not pred(ch) {
                 break;
@@ -631,16 +595,13 @@ comptime impl ComptimeTextBytes for str {
         ct_slice_or_empty(self, cur, len)
     }
 
-    comptime fn trim_end_matches(
-        self,
-        pred: %c comptime fn(char) -> bool,
-    ) -> str where c: Type.vars.Closure {
+    comptime fn trim_end_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure {
         var end = str_bindings.byte_length(self);
         while end > 0 {
             let pair = decode_utf8_char_back(self, end) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, prev_pos) = pair;
             if not pred(ch) {
                 break;
@@ -650,17 +611,14 @@ comptime impl ComptimeTextBytes for str {
         ct_slice_or_empty(self, 0, end)
     }
 
-    comptime fn trim_matches(
-        self,
-        pred: %c comptime fn(char) -> bool,
-    ) -> str where c: Type.vars.Closure {
+    comptime fn trim_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure {
         let len = str_bindings.byte_length(self);
         var start: u64 = 0;
         while start < len {
             let pair = decode_utf8_char(self, start) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             if not pred(ch) {
                 break;
@@ -672,7 +630,7 @@ comptime impl ComptimeTextBytes for str {
             let pair = decode_utf8_char_back(self, end) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, prev_pos) = pair;
             if not pred(ch) {
                 break;
@@ -698,7 +656,7 @@ comptime impl ComptimeTextBytes for str {
                 let pair = decode_utf8_char(self, pos) match {
                     v? => v,
                     null => break,
-                };
+                }
                 let (_, next_pos) = pair;
                 out = str_bindings.concat(out, ct_slice_or_empty(self, pos, next_pos));
                 out = str_bindings.concat(out, to);
@@ -735,14 +693,14 @@ comptime impl ComptimeTextBytes for str {
             let pair = decode_utf8_char(self, pos) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             let code = ch'bitvec.as(u32);
             if code >= 65 and code <= 90 {
                 let lower_ch = num_bindings.try_u32_to_char(code + 32) match {
                     c? => c,
                     null => ch,
-                };
+                }
                 out = str_bindings.concat(out, str_bindings.from_char(lower_ch));
             } else {
                 out = str_bindings.concat(out, ct_slice_or_empty(self, pos, next_pos));
@@ -760,14 +718,14 @@ comptime impl ComptimeTextBytes for str {
             let pair = decode_utf8_char(self, pos) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             let code = ch'bitvec.as(u32);
             if code >= 97 and code <= 122 {
                 let upper_ch = num_bindings.try_u32_to_char(code - 32) match {
                     c? => c,
                     null => ch,
-                };
+                }
                 out = str_bindings.concat(out, str_bindings.from_char(upper_ch));
             } else {
                 out = str_bindings.concat(out, ct_slice_or_empty(self, pos, next_pos));
@@ -818,7 +776,7 @@ comptime impl ComptimeTextBytes for str {
             let pair = decode_utf8_char(self, pos) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             out.append(ch);
             pos = next_pos;
@@ -834,7 +792,7 @@ comptime impl ComptimeTextBytes for str {
             let pair = decode_utf8_char(self, pos) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             out.append((pos, ch));
             pos = next_pos;
@@ -853,17 +811,17 @@ comptime impl ComptimeTextBytes for str {
                 let b = str_bindings.byte(self, cur) match {
                     v? => v,
                     null => break,
-                };
+                }
                 if b == 10 {
                     let line_end = if cur > start {
                         let prev = str_bindings.byte(self, cur - 1) match {
                             v? => v,
                             null => 0,
-                        };
+                        }
                         if prev == 13 { cur - 1 } else { cur }
                     } else {
                         cur
-                    };
+                    }
                     out.append(ct_slice_or_empty(self, start, line_end));
                     start = cur + 1;
                     found_nl = true;
@@ -890,7 +848,7 @@ comptime impl ComptimeTextBytes for str {
                 let pair = decode_utf8_char(self, pos) match {
                     v? => v,
                     null => break,
-                };
+                }
                 let (_, next_pos) = pair;
                 out.append(ct_slice_or_empty(self, pos, next_pos));
                 pos = next_pos;
@@ -922,7 +880,7 @@ comptime impl ComptimeTextBytes for str {
                 let pair = decode_utf8_char(self, cur) match {
                     v? => v,
                     null => break,
-                };
+                }
                 let (ch, next_pos) = pair;
                 if not ct_is_unicode_ws(ch) {
                     break;
@@ -937,7 +895,7 @@ comptime impl ComptimeTextBytes for str {
                 let pair = decode_utf8_char(self, cur) match {
                     v? => v,
                     null => break,
-                };
+                }
                 let (ch, next_pos) = pair;
                 if ct_is_unicode_ws(ch) {
                     break;
@@ -958,7 +916,7 @@ comptime impl ComptimeTextBytes for str {
                 let b = str_bindings.byte(self, cur) match {
                     v? => v,
                     null => break,
-                };
+                }
                 if not ct_is_ascii_ws(b) {
                     break;
                 }
@@ -972,7 +930,7 @@ comptime impl ComptimeTextBytes for str {
                 let b = str_bindings.byte(self, cur) match {
                     v? => v,
                     null => break,
-                };
+                }
                 if ct_is_ascii_ws(b) {
                     break;
                 }
@@ -993,7 +951,6 @@ comptime impl ComptimeTextBytes for str {
 }
 
 {- ── ComptimeFromStr parsers & implementations ─────────────────────────────── -}
-
 pure comptime fn ct_digit_val(byte: u8, radix: u32) -> ?u32 {
     let d: u32 = if byte >= 48 and byte <= 57 {
         (byte - 48)'bitvec.as(u32)
@@ -1003,7 +960,7 @@ pure comptime fn ct_digit_val(byte: u8, radix: u32) -> ?u32 {
         (byte - 87)'bitvec.as(u32)
     } else {
         return null;
-    };
+    }
     if d < radix { d } else { null }
 }
 
@@ -1019,7 +976,7 @@ pure comptime fn ct_parse_u128_radix(input: str, radix: u32) -> !ParseIntErr u12
     let first = str_bindings.byte(input, 0) match {
         b? => b,
         null => return error ParseIntErr.Empty,
-    };
+    }
     if first == 43 {
         i = 1;
         if i >= len {
@@ -1036,11 +993,11 @@ pure comptime fn ct_parse_u128_radix(input: str, radix: u32) -> !ParseIntErr u12
         let byte = str_bindings.byte(input, i) match {
             b? => b,
             null => return error ParseIntErr.InvalidDigit,
-        };
+        }
         let d32 = ct_digit_val(byte, radix) match {
             v? => v,
             null => return error ParseIntErr.InvalidDigit,
-        };
+        }
         let d: u128 = d32'bitvec.as(u128);
         if d >= base {
             return error ParseIntErr.InvalidDigit;
@@ -1068,7 +1025,7 @@ pure comptime fn ct_parse_i128_radix(input: str, radix: u32) -> !ParseIntErr i12
     let first = str_bindings.byte(input, 0) match {
         b? => b,
         null => return error ParseIntErr.Empty,
-    };
+    }
     if first == 45 {
         neg = true;
         i = 1;
@@ -1084,17 +1041,17 @@ pure comptime fn ct_parse_i128_radix(input: str, radix: u32) -> !ParseIntErr i12
     }
     let max_pos: u128 = 170141183460469231731687303715884105727;
     let max_neg_mag: u128 = 170141183460469231731687303715884105728;
-    let limit: u128 = if neg { max_neg_mag } else { max_pos };
+    let limit: u128 = if neg { max_neg_mag } else { max_pos }
     var mag: u128 = 0;
     while i < len {
         let byte = str_bindings.byte(input, i) match {
             b? => b,
             null => return error ParseIntErr.InvalidDigit,
-        };
+        }
         let d32 = ct_digit_val(byte, radix) match {
             v? => v,
             null => return error ParseIntErr.InvalidDigit,
-        };
+        }
         let d: u128 = d32'bitvec.as(u128);
         if d >= base {
             return error ParseIntErr.InvalidDigit;
@@ -1137,7 +1094,7 @@ pure comptime fn ct_parse_integer_radix(input: str, radix: u32) -> !ParseIntErr 
     let first = str_bindings.byte(input, 0) match {
         b? => b,
         null => return error ParseIntErr.Empty,
-    };
+    }
     if first == 45 {
         neg = true;
         i = 1;
@@ -1153,11 +1110,11 @@ pure comptime fn ct_parse_integer_radix(input: str, radix: u32) -> !ParseIntErr 
         let byte = str_bindings.byte(input, i) match {
             b? => b,
             null => return error ParseIntErr.InvalidDigit,
-        };
+        }
         let d32 = ct_digit_val(byte, radix) match {
             v? => v,
             null => return error ParseIntErr.InvalidDigit,
-        };
+        }
         acc = acc * base + d32.as(Integer);
         i = i + 1;
     }
@@ -1332,7 +1289,7 @@ pure comptime fn ct_f64_to_bf16(value: f64) -> bf16 {
     let frac = bits'bitvec[0..23].as(u32);
     if raw_exp == 255 and frac != 0 {
         let qnan: u16 = (bits / 65536)'bitvec[0..16].as(u16);
-        let forced: u16 = if qnan % 128 == 0 { qnan + 64 } else { qnan };
+        let forced: u16 = if qnan % 128 == 0 { qnan + 64 } else { qnan }
         return forced'bitvec.as(bf16);
     }
     var hi: u16 = (bits / 65536)'bitvec[0..16].as(u16);
@@ -1350,7 +1307,7 @@ pure comptime fn ct_parse_f64_exponent(input: str, start: u64, len: u64) -> !Par
         let sb = str_bindings.byte(input, i) match {
             v? => v,
             null => 0,
-        };
+        }
         if sb == 45 {
             exp_neg = true;
             i = i + 1;
@@ -1364,7 +1321,7 @@ pure comptime fn ct_parse_f64_exponent(input: str, start: u64, len: u64) -> !Par
         let b = str_bindings.byte(input, i) match {
             v? => v,
             null => break,
-        };
+        }
         if b >= 48 and b <= 57 {
             saw_exp_digit = true;
             let d: i32 = (b - 48)'bitvec.as(u32)'bitvec.as(i32);
@@ -1401,7 +1358,7 @@ pure comptime fn ct_scan_f64_mantissa(input: str, start: u64, len: u64) -> CtFlo
         let b = str_bindings.byte(input, i) match {
             v? => v,
             null => break,
-        };
+        }
         if b == 46 and not in_frac {
             in_frac = true;
             i = i + 1;
@@ -1426,12 +1383,7 @@ pure comptime fn ct_scan_f64_mantissa(input: str, start: u64, len: u64) -> CtFlo
             break;
         }
     }
-    CtFloatMantissaScan {
-        mant: mant,
-        dec_exp: dec_exp,
-        next_index: i,
-        saw_digit: saw_digit,
-    }
+    CtFloatMantissaScan { mant: mant, dec_exp: dec_exp, next_index: i, saw_digit: saw_digit }
 }
 
 pure comptime fn ct_parse_f64(input: str) -> !ParseFloatErr f64 {
@@ -1444,7 +1396,7 @@ pure comptime fn ct_parse_f64(input: str) -> !ParseFloatErr f64 {
     let first = str_bindings.byte(input, 0) match {
         b? => b,
         null => return error ParseFloatErr.Empty,
-    };
+    }
     if first == 45 {
         neg = true;
         i = 1;
@@ -1456,11 +1408,11 @@ pure comptime fn ct_parse_f64(input: str) -> !ParseFloatErr f64 {
     }
     let tail = ct_slice_or_empty(input, i, len);
     if tail.eq_ignore_ascii_case("nan") {
-        let nan_bits: u64 = if neg { 18444492273895866368 } else { 9221120237041090560 };
+        let nan_bits: u64 = if neg { 18444492273895866368 } else { 9221120237041090560 }
         return nan_bits'bitvec.as(f64);
     }
     if tail.eq_ignore_ascii_case("inf") or tail.eq_ignore_ascii_case("infinity") {
-        let inf_bits: u64 = if neg { 18442240474082181120 } else { 9218868437227405312 };
+        let inf_bits: u64 = if neg { 18442240474082181120 } else { 9218868437227405312 }
         return inf_bits'bitvec.as(f64);
     }
 
@@ -1474,7 +1426,7 @@ pure comptime fn ct_parse_f64(input: str) -> !ParseFloatErr f64 {
         let eb = str_bindings.byte(input, idx) match {
             v? => v,
             null => 0,
-        };
+        }
         if eb == 101 or eb == 69 {
             let signed_exp = ct_parse_f64_exponent(input, idx + 1, len)!;
             dec_exp = dec_exp + signed_exp;
@@ -1485,15 +1437,15 @@ pure comptime fn ct_parse_f64(input: str) -> !ParseFloatErr f64 {
 
     let mant = scan.mant;
     if mant == 0 {
-        let zero_bits: u64 = if neg { 9223372036854775808 } else { 0 };
+        let zero_bits: u64 = if neg { 9223372036854775808 } else { 0 }
         return zero_bits'bitvec.as(f64);
     }
     if dec_exp > 350 {
-        let inf_bits: u64 = if neg { 18442240474082181120 } else { 9218868437227405312 };
+        let inf_bits: u64 = if neg { 18442240474082181120 } else { 9218868437227405312 }
         return inf_bits'bitvec.as(f64);
     }
     if dec_exp < -350 {
-        let zero_bits: u64 = if neg { 9223372036854775808 } else { 0 };
+        let zero_bits: u64 = if neg { 9223372036854775808 } else { 0 }
         return zero_bits'bitvec.as(f64);
     }
     let hi: u32 = mant'bitvec[32..64].as(u32);
@@ -1505,7 +1457,7 @@ pure comptime fn ct_parse_f64(input: str) -> !ParseFloatErr f64 {
         ct_apply_pow10_neg_f64(base_val, 0 - dec_exp)
     } else {
         base_val
-    };
+    }
     if neg { -scaled } else { scaled }
 }
 
@@ -1534,7 +1486,7 @@ comptime impl ComptimeFromStr for char {
         let decoded = decode_utf8_char(input, 0) match {
             pair? => pair,
             null => return error ParseCharErr.TooManyChars,
-        };
+        }
         let (ch, next_pos) = decoded;
         if next_pos != len {
             return error ParseCharErr.TooManyChars;

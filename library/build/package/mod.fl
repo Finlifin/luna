@@ -1,5 +1,5 @@
 use builtin.{Integer, Symbol, bool, str, void}
-use meta.{ComptimeEq, ComptimeTextBytes, List};
+use meta.{ComptimeEq, ComptimeTextBytes, List}
 
 {- Errors produced while validating or topologically ordering declarative package graphs. -}
 pub enum PackageErr {
@@ -64,10 +64,7 @@ pub enum PackageSource {
     workspace_member(str),
     local_path(str),
     sysroot_builtin(Symbol),
-    locked_dependency {
-        locator: str,
-        content_digest: str,
-    },
+    locked_dependency { locator: str, content_digest: str },
 }
 
 {- Direct dependency edge from one package to another under a local import alias. -}
@@ -88,12 +85,7 @@ impl DependencySpec {
         if alias.as(ComptimeTextBytes).is_empty() {
             return error PackageErr.EmptyDependencyAlias;
         }
-        DependencySpec {
-            alias: alias,
-            package_id: package_id,
-            required_features: required_features,
-            target_override_mode: target_override_mode,
-        }
+        DependencySpec { alias: alias, package_id: package_id, required_features: required_features, target_override_mode: target_override_mode }
     }
 
     pub pure comptime fn alias_name(self) -> str {
@@ -221,10 +213,7 @@ pub struct PackageGraph {
 
 impl PackageGraph {
     pub pure comptime fn new(root_package: PackageId) -> PackageGraph {
-        PackageGraph {
-            root_package: root_package,
-            packages: [],
-        }
+        PackageGraph { root_package: root_package, packages: [] }
     }
 
     pub pure comptime fn root(self) -> PackageId {
@@ -283,9 +272,7 @@ impl PackageGraph {
             var j: Integer = 0;
             while j < dcount {
                 let dep_id = pkg.dependencies[j].package_id;
-                let _? = self.index_of(dep_id) else {
-                    return error PackageErr.UnknownPackageId;
-                }
+                let _? = self.index_of(dep_id) else { return error PackageErr.UnknownPackageId; }
                 j += 1;
             }
             indegree.append(dcount);
@@ -305,9 +292,7 @@ impl PackageGraph {
                 }
                 cand += 1;
             }
-            let next_idx? = picked else {
-                return error PackageErr.CyclicPackageDependency;
-            }
+            let next_idx? = picked else { return error PackageErr.CyclicPackageDependency; }
             let _ = emitted.replace(next_idx, true);
             let ready_id = self.packages[next_idx].id;
             order.append(ready_id);

@@ -37,9 +37,6 @@ fn value(flag: *bool) -> bool {
 
 fn run() -> Tuple<Tuple<bool, bool>, bool> {
     var flag = false;
-    let result =
-        receiver(flag.ref)
-            .as(Mapper)
-            .pair(bool, bool, value(flag.ref));
+    let result = receiver(flag.ref).as(Mapper).pair(bool, bool, value(flag.ref));
     (result, flag)
 }

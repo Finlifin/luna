@@ -58,11 +58,7 @@ fn retire(value: Tracked) {}
 test affine_fields_transfer_once {
     var first = false;
     var second = false;
-    let packet: Tuple<Tracked, Tuple<Tracked>> =
-        (
-            Tracked { retired: first.ref },
-            (Tracked { retired: second.ref },),
-        );
+    let packet: Tuple<Tracked, Tuple<Tracked>> = (Tracked { retired: first.ref }, (Tracked { retired: second.ref },));
     let (head, (tail,)) = packet;
     retire(head);
     assumes first and not second;

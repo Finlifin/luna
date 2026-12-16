@@ -36,12 +36,7 @@ pub struct PropertyConfig {
 }
 
 impl PropertyConfig {
-    pub const DEFAULT: PropertyConfig = PropertyConfig {
-        iterations: 100usize,
-        max_shrink_steps: 256usize,
-        max_size_hint: 64usize,
-        seed: null,
-    }
+    pub const DEFAULT: PropertyConfig = PropertyConfig { iterations: 100usize, max_shrink_steps: 256usize, max_size_hint: 64usize, seed: null }
 }
 
 derive Clone, Copy for PropertyConfig;

@@ -6,18 +6,8 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Algebraic-effect structured logger (JSON Lines & logfmt), parent-child span tracer, and Counter/Gauge/Histogram Prometheus exporter atop lang.flurry.telemetry",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        telemetry: {
-            namespace: "lang.flurry",
-            version: "^0.1.0",
-            path: "../../ecosystem/telemetry",
-        },
-        simd: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../simd",
-        },
+        std: { namespace: "lang.flurry" },
+        telemetry: { namespace: "lang.flurry", version: "^0.1.0", path: "../../ecosystem/telemetry" },
+        simd: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../simd" },
     },
 }

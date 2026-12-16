@@ -13,19 +13,13 @@ pub pure comptime fn grammar(tag: Symbol) -> Object {
 }
 
 pub pure comptime fn precedence(level: PrecedenceLevel) -> Object {
-    let attr: Object = {
-        parser_protocol_precedence: level,
-    }
+    let attr: Object = { parser_protocol_precedence: level }
     attr
 }
 
 pub pure comptime fn token_alias(name: str) -> Object {
-    let attr: Object = {
-        parser_protocol_token_alias: name,
-    }
+    let attr: Object = { parser_protocol_token_alias: name }
     attr
 }
 
-pub const skip_whitespace: Object = {
-    parser_protocol_skip_whitespace: true,
-}
+pub const skip_whitespace: Object = { parser_protocol_skip_whitespace: true }

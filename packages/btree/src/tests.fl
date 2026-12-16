@@ -8,7 +8,7 @@
     - `BTreeSet` full API and sorted range collection
     - Custom `ArenaAllocator` backing `BTreeMap` and `BTreeSet`
 -}
-use btree_map.{BTreeErr, BTreeMap};
+use btree_map.{BTreeErr, BTreeMap}
 use btree_set.BTreeSet;
 use std.mem.ArenaAllocator;
 use std.prelude.*;
@@ -37,12 +37,12 @@ test btree_config_order_and_basic_ops {
     check(BTreeMap<i64, i64>.new(.min_degree = 1) matches error BTreeErr.InvalidMinDegree);
 
     -- Classic 2-3-4 tree (t = 2, max 3 keys per node) forces deep multi-level splits & merges!
-    var map = BTreeMap<i64, i64>.new(.min_degree = 2) ! {
+    var map = BTreeMap<i64, i64>.new(.min_degree = 2)! {
         _ => {
             check(false);
             return;
         },
-    };
+    }
     check(map.min_degree() == 2);
     check(map.max_keys_per_node() == 3);
     check(map.is_empty());
@@ -80,12 +80,12 @@ test btree_config_order_and_basic_ops {
 
 test btree_400_keys_ascending_insert_range_and_delete {
     -- t = 3 (max 5 keys/node): 400 keys builds a 4-level B-Tree!
-    var map = BTreeMap<i64, i64>.new(.min_degree = 3) ! {
+    var map = BTreeMap<i64, i64>.new(.min_degree = 3)! {
         _ => {
             check(false);
             return;
         },
-    };
+    }
 
     var i: i64 = 0;
     while i < 400i64 {
@@ -112,7 +112,13 @@ test btree_400_keys_ascending_insert_range_and_delete {
     check(inc.len() == 31);
     var idx: usize = 0;
     while idx < inc.len() {
-        let kv = inc.get(idx) match { p? => p, null => { check(false); return; } }
+        let kv = inc.get(idx) match {
+            p? => p,
+            null => {
+                check(false);
+                return;
+            },
+        }
         let idx_i64 = i64.as(TryFrom<usize>).try_from(idx) match {
             v! => v,
             error _ => 0i64,
@@ -140,12 +146,12 @@ test btree_400_keys_ascending_insert_range_and_delete {
 
 test btree_400_keys_descending_insert_and_mixed_delete {
     -- t = 2 (2-3-4 tree) stresses maximum splits, borrows, merges, and root shrinks!
-    var map = BTreeMap<i64, i64>.new(.min_degree = 2) ! {
+    var map = BTreeMap<i64, i64>.new(.min_degree = 2)! {
         _ => {
             check(false);
             return;
         },
-    };
+    }
 
     var i: i64 = 399;
     while i >= 0i64 {
@@ -222,12 +228,15 @@ test btree_512_keys_pseudorandom_permutation_and_pop_min_max {
     var ok_order = true;
     let exp_ptr = expected_next.ref;
     let ok_ptr = ok_order.ref;
-    map.for_each_in_order(|kp, _vp| {
-        if kp.* != exp_ptr.* {
-            ok_ptr.* = false;
-        }
-        exp_ptr.* = exp_ptr.* + 1u64;
-    });
+    map
+        .for_each_in_order(
+            |kp, _vp| {
+                if kp.* != exp_ptr.* {
+                    ok_ptr.* = false;
+                }
+                exp_ptr.* = exp_ptr.* + 1u64;
+            },
+        );
     check(ok_order);
     check(expected_next == 512u64);
 
@@ -270,15 +279,20 @@ test btree_512_keys_pseudorandom_permutation_and_pop_min_max {
 }
 
 test btree_affine_drop_strings {
-    var map = BTreeMap<i64, String>.new(.min_degree = 2) ! {
+    var map = BTreeMap<i64, String>.new(.min_degree = 2)! {
         _ => {
             check(false);
             return;
         },
-    };
+    }
     var i: i64 = 0;
     while i < 30i64 {
-        let s = String.from_str("value") ! { _ => { check(false); return; } };
+        let s = String.from_str("value")! {
+            _ => {
+                check(false);
+                return;
+            },
+        }
         let _ = map.insert(i, s);
         i = i + 1i64;
     }
@@ -287,10 +301,15 @@ test btree_affine_drop_strings {
 
     -- Mutate affine String in-place via with_ref
     let k15 = 15i64;
-    let new_len = map.with_ref(k15.ref, |sp| {
-        let _ = sp.push_str("-mut");
-        sp.len()
-    });
+    let new_len =
+        map
+            .with_ref(
+                k15.ref,
+                |sp| {
+                    let _ = sp.push_str("-mut");
+                    sp.len()
+                },
+            );
     check(new_len matches 9usize?);
 
     -- Remove half (triggers splits/merges with non-Copy Drop values!)
@@ -309,12 +328,12 @@ test btree_affine_drop_strings {
 
 test btree_set_and_custom_arena_allocator {
     -- Default allocator BTreeSet
-    var set = BTreeSet<i64>.new(.min_degree = 3) ! {
+    var set = BTreeSet<i64>.new(.min_degree = 3)! {
         _ => {
             check(false);
             return;
         },
-    };
+    }
     var i: i64 = 0;
     while i < 120i64 {
         let key = (i * 37i64) - 2000i64;
@@ -333,7 +352,10 @@ test btree_set_and_custom_arena_allocator {
     var prev_set_val: i64 = -1001i64;
     var bi: usize = 0;
     while bi < band.len() {
-        let v = band.get(bi) match { x? => x, null => 0i64 }
+        let v = band.get(bi) match {
+            x? => x,
+            null => 0i64,
+        }
         check(v > prev_set_val and v <= 0i64);
         prev_set_val = v;
         bi = bi + 1;
@@ -342,34 +364,32 @@ test btree_set_and_custom_arena_allocator {
     -- Custom ArenaAllocator backing BTreeMap!
     var arena = ArenaAllocator.new();
     do {
-        var amap = BTreeMap<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(
-            .min_degree = 3,
-        ) ! {
+        var amap = BTreeMap<i64, i64, .A = ArenaAllocator, .allocator = arena.ref>.new(.min_degree = 3)! {
             _ => {
                 check(false);
                 return;
             },
-        };
+        }
         var k: i64 = 0;
         while k < 200i64 {
-            let _ = amap.insert(k, k * k) ! {
+            let _ = amap.insert(k, k * k)! {
                 _ => {
                     check(false);
                     return;
                 },
-            };
+            }
             k = k + 1i64;
         }
         check(amap.len() == 200);
         check(amap.verify_invariants());
         let q10 = 10i64;
         let q25 = 25i64;
-        let slice_vec = amap.range_collect(q10.ref, q25.ref) ! {
+        let slice_vec = amap.range_collect(q10.ref, q25.ref)! {
             _ => {
                 check(false);
                 return;
             },
-        };
+        }
         check(slice_vec.len() == 16);
 
         k = 0i64;

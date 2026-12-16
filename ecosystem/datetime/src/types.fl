@@ -77,12 +77,7 @@ pub struct CivilTime {
 }
 
 impl CivilTime {
-    pub const MIDNIGHT: CivilTime = CivilTime {
-        hour: 0u8,
-        minute: 0u8,
-        second: 0u8,
-        nanosecond: 0u32,
-    }
+    pub const MIDNIGHT: CivilTime = CivilTime { hour: 0u8, minute: 0u8, second: 0u8, nanosecond: 0u32 }
 
     pub pure fn hour(self) -> u8 {
         self.hour

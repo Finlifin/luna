@@ -109,10 +109,11 @@ test round_oom {
     let layout? = Layout.new(256u64, 8u64) else { std.process.abort() }
 
     -- Aligned backing storage stays live and is used exclusively by this allocator.
-    var fba = (unsafe {
-        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fba =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         let n = BigInt<.A = FixedBufferAllocator, .allocator = fba.ref>.one()! {
             _ => fail(),

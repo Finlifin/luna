@@ -12,9 +12,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Cache-friendly configurable-order BTreeMap and BTreeSet with runtime-dependent allocators",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" } },
 }

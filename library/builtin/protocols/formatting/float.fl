@@ -45,10 +45,7 @@ struct Scaled128 {
 
 impl Clone for Scaled128 {
     fn clone(*self) -> Self {
-        Scaled128 {
-            mant: self.mant.*,
-            exp: self.exp.*,
-        }
+        Scaled128 { mant: self.mant.*, exp: self.exp.* }
     }
 }
 
@@ -62,11 +59,7 @@ struct DecimalDigits {
 
 impl Clone for DecimalDigits {
     fn clone(*self) -> Self {
-        DecimalDigits {
-            digits: self.digits.*,
-            count: self.count.*,
-            dec_exp: self.dec_exp.*,
-        }
+        DecimalDigits { digits: self.digits.*, count: self.count.*, dec_exp: self.dec_exp.* }
     }
 }
 
@@ -90,6 +83,7 @@ fn mul_hi128(a: u128, b: u128) -> u128 {
 
     let p1_hi = p1'bitvec[64..128].as(u128);
     let p2_hi = p2'bitvec[64..128].as(u128);
+
     -- Each 64-bit limb <= 2^64 - 1: (2^64 - 1)^2 = (2^64 - 2)*2^64 + 1 and mid < 3 * 2^64.
     assumes p3 <= 340282366920938463426481119284349108225;
     assumes p1_hi <= 18446744073709551614;
@@ -97,75 +91,44 @@ fn mul_hi128(a: u128, b: u128) -> u128 {
     assumes carry <= 2;
 
     let hi = p3 + p1_hi + p2_hi + carry;
-    if hi < 340282366920938463463374607431768211455 {
-        hi + round_bit
-    } else {
-        hi
-    }
+    if hi < 340282366920938463463374607431768211455 { hi + round_bit } else { hi }
 }
 
 fn normalize_u128(mant: u128, exp: i32) -> Scaled128 {
     if mant == 0 or exp < -100000 or exp > 100000 {
-        return Scaled128 {
-            mant: 0,
-            exp: 0,
-        };
+        return Scaled128 { mant: 0, exp: 0 }
     }
     let lz = math_intrinsics.leading_zeros(mant);
     if lz >= 128 {
-        return Scaled128 {
-            mant: 0,
-            exp: 0,
-        };
+        return Scaled128 { mant: 0, exp: 0 }
     }
     let shifted = math_intrinsics.funnel_shift_left(mant, 0, lz);
     let lz_u8 = lz'bitvec[0..7].as(u8);
     let lz_i32 = lz_u8'bitvec.as(u32)'bitvec.as(i32);
     if lz_i32 < 0 or lz_i32 > 127 {
-        return Scaled128 {
-            mant: 0,
-            exp: 0,
-        };
+        return Scaled128 { mant: 0, exp: 0 }
     }
-    Scaled128 {
-        mant: shifted,
-        exp: exp - lz_i32,
-    }
+    Scaled128 { mant: shifted, exp: exp - lz_i32 }
 }
 
 fn s128_mul(a: Scaled128, b: Scaled128) -> Scaled128 {
     if a.mant == 0 or b.mant == 0 {
-        return Scaled128 {
-            mant: 0,
-            exp: 0,
-        };
+        return Scaled128 { mant: 0, exp: 0 }
     }
     if a.exp < -100000 or a.exp > 100000 or b.exp < -100000 or b.exp > 100000 {
-        return Scaled128 {
-            mant: 0,
-            exp: 0,
-        };
+        return Scaled128 { mant: 0, exp: 0 }
     }
     let hi = mul_hi128(a.mant, b.mant);
     if hi'bitvec[127..128].as(u8) == 0 {
-        Scaled128 {
-            mant: math_intrinsics.funnel_shift_left(hi, 0, 1),
-            exp: a.exp + b.exp + 127,
-        }
+        Scaled128 { mant: math_intrinsics.funnel_shift_left(hi, 0, 1), exp: a.exp + b.exp + 127 }
     } else {
-        Scaled128 {
-            mant: hi,
-            exp: a.exp + b.exp + 128,
-        }
+        Scaled128 { mant: hi, exp: a.exp + b.exp + 128 }
     }
 }
 
 fn pow5_scaled(p: i32) -> Scaled128 {
     -- Normalized 2^127 * 2^-127 == 1.
-    let one = Scaled128 {
-        mant: 170141183460469231731687303715884105728,
-        exp: -127,
-    };
+    let one = Scaled128 { mant: 170141183460469231731687303715884105728, exp: -127 }
     if p == 0 or p < -1000 or p > 1000 {
         return one;
     }
@@ -173,10 +136,7 @@ fn pow5_scaled(p: i32) -> Scaled128 {
         normalize_u128(5, 0)
     } else {
         -- Normalized rounding of 1/5 == 0xcccccccccccccccccccccccccccccccd * 2^-130.
-        Scaled128 {
-            mant: 272225893536750770770699685945414569165,
-            exp: -130,
-        }
+        Scaled128 { mant: 272225893536750770770699685945414569165, exp: -130 }
     }
     let abs_p: i32 = if p > 0 { p } else { -p }
     var exponent: u32 = abs_p'bitvec.as(u32);
@@ -232,13 +192,7 @@ struct FixedInterval {
 
 impl Clone for FixedInterval {
     fn clone(*self) -> Self {
-        FixedInterval {
-            slo: self.slo.*,
-            smid: self.smid.*,
-            shi: self.shi.*,
-            dec_exp: self.dec_exp.*,
-            exact_ten: self.exact_ten.*,
-        }
+        FixedInterval { slo: self.slo.*, smid: self.smid.*, shi: self.shi.*, dec_exp: self.dec_exp.*, exact_ten: self.exact_ten.* }
     }
 }
 
@@ -251,22 +205,14 @@ fn estimate_dec_exp(mant: u64, exp2: i32) -> i32 {
     let lz64 = math_intrinsics.leading_zeros(mant);
     let lz64_u8 = lz64'bitvec[0..7].as(u8);
     let lz64_i32 = lz64_u8'bitvec.as(u32)'bitvec.as(i32);
-    let bit_len = if lz64_i32 >= 0 and lz64_i32 < 64 {
-        64 - lz64_i32
-    } else {
-        1
-    }
+    let bit_len = if lz64_i32 >= 0 and lz64_i32 < 64 { 64 - lz64_i32 } else { 1 }
     let n = exp2 + bit_len - 1;
     let abs_n_i32: i32 = if n >= 0 { n } else { -n }
     let abs_n: u32 = abs_n_i32'bitvec.as(u32);
     if abs_n > 2000 {
         return 0;
     }
-    let k_mag: u32 = if n >= 0 {
-        (abs_n * 78913) / 262144
-    } else {
-        (abs_n * 78913 + 262143) / 262144
-    }
+    let k_mag: u32 = if n >= 0 { abs_n * 78913 / 262144 } else { (abs_n * 78913 + 262143) / 262144 }
     let k_i32 = k_mag'bitvec.as(i32);
     if k_i32 < 0 or k_i32 > 1000 {
         return 0;
@@ -274,80 +220,35 @@ fn estimate_dec_exp(mant: u64, exp2: i32) -> i32 {
     if n >= 0 { k_i32 } else { -k_i32 }
 }
 
-fn compute_scaled_triplet(
-    mant_u128: u128,
-    b_exp: i32,
-    asymmetric: bool,
-    k: i32,
-) -> FixedInterval {
+fn compute_scaled_triplet(mant_u128: u128, b_exp: i32, asymmetric: bool, k: i32) -> FixedInterval {
     if mant_u128 == 0 or mant_u128 > 9007199254740991 or k < -1000 or k > 1000 {
-        return FixedInterval {
-            slo: 0,
-            smid: 0,
-            shi: 0,
-            dec_exp: k,
-            exact_ten: false,
-        };
+        return FixedInterval { slo: 0, smid: 0, shi: 0, dec_exp: k, exact_ten: false }
     }
     let mid_m = 4 * mant_u128;
     let hi_m = mid_m + 2;
     let lo_m = if asymmetric { mid_m - 1 } else { mid_m - 2 }
     let p5 = pow5_scaled(-k);
     if p5.exp < -100000 or p5.exp > 100000 {
-        return FixedInterval {
-            slo: 0,
-            smid: 0,
-            shi: 0,
-            dec_exp: k,
-            exact_ten: false,
-        };
+        return FixedInterval { slo: 0, smid: 0, shi: 0, dec_exp: k, exact_ten: false }
     }
-    let scale = Scaled128 {
-        mant: p5.mant,
-        exp: p5.exp - k,
-    };
+    let scale = Scaled128 { mant: p5.mant, exp: p5.exp - k }
     let slo_raw = to_fixed120(lo_m, b_exp, scale);
     let smid = to_fixed120(mid_m, b_exp, scale);
     let shi_raw = to_fixed120(hi_m, b_exp, scale);
 
     let u128_max: u128 = 340282366920938463463374607431768211455;
     let err_margin: u128 = 256;
-    let slo = if slo_raw <= u128_max - err_margin {
-        slo_raw + err_margin
-    } else {
-        u128_max
-    };
-    let shi = if shi_raw >= err_margin {
-        shi_raw - err_margin
-    } else {
-        0
-    };
-    FixedInterval {
-        slo: slo,
-        smid: smid,
-        shi: shi,
-        dec_exp: k,
-        exact_ten: false,
-    }
+    let slo = if slo_raw <= u128_max - err_margin { slo_raw + err_margin } else { u128_max }
+    let shi = if shi_raw >= err_margin { shi_raw - err_margin } else { 0 }
+    FixedInterval { slo: slo, smid: smid, shi: shi, dec_exp: k, exact_ten: false }
 }
 
-fn scale_finite_interval(
-    mant_u128: u128,
-    b_exp: i32,
-    asymmetric: bool,
-    init_k: i32,
-) -> FixedInterval {
+fn scale_finite_interval(mant_u128: u128, b_exp: i32, asymmetric: bool, init_k: i32) -> FixedInterval {
     let one120: u128 = 1329227995784915872903807060280344576;
     let ten120: u128 = 13292279957849158729038070602803445760;
     var k: i32 = init_k;
     var tries: u8 = 0;
-    var iv = FixedInterval {
-        slo: 0,
-        smid: 0,
-        shi: 0,
-        dec_exp: k,
-        exact_ten: false,
-    };
+    var iv = FixedInterval { slo: 0, smid: 0, shi: 0, dec_exp: k, exact_ten: false }
     while tries < 6 {
         if k < -1000 or k > 1000 {
             break;
@@ -360,13 +261,7 @@ fn scale_finite_interval(
             k = k + 1;
             tries = tries + 1;
         } else if iv.shi >= ten120 {
-            return FixedInterval {
-                slo: iv.slo,
-                smid: iv.smid,
-                shi: iv.shi,
-                dec_exp: k + 1,
-                exact_ten: true,
-            };
+            return FixedInterval { slo: iv.slo, smid: iv.smid, shi: iv.shi, dec_exp: k + 1, exact_ten: true }
         } else {
             break;
         }
@@ -404,20 +299,12 @@ fn trim_trailing_zeros(digits_in: u64, count_in: u8, dec_exp: i32) -> DecimalDig
         digits = digits / 10;
         count = count - 1;
     }
-    DecimalDigits {
-        digits: digits,
-        count: count,
-        dec_exp: dec_exp,
-    }
+    DecimalDigits { digits: digits, count: count, dec_exp: dec_exp }
 }
 
 fn append_decimal_digit(digits: u64, digit: u8) -> u64 {
     let d64 = digit'bitvec.as(u64);
-    if d64 <= 9 and digits <= 1844674407370955160 {
-        digits * 10 + d64
-    } else {
-        digits
-    }
+    if d64 <= 9 and digits <= 1844674407370955160 { digits * 10 + d64 } else { digits }
 }
 
 fn extract_finite_digits(iv_in: FixedInterval, max_digits: u8) -> DecimalDigits {
@@ -486,40 +373,20 @@ fn extract_finite_digits(iv_in: FixedInterval, max_digits: u8) -> DecimalDigits 
 }
 
 fn format_finite_digits(mant: u64, exp2: i32, asymmetric: bool, max_digits: u8) -> DecimalDigits {
-    if mant == 0
-        or mant > 9007199254740991
-        or exp2 < -1200
-        or exp2 > 1200
-        or max_digits == 0
-        or max_digits > 17
-    {
-        return DecimalDigits {
-            digits: 0,
-            count: 1,
-            dec_exp: 0,
-        };
+    if mant == 0 or mant > 9007199254740991 or exp2 < -1200 or exp2 > 1200 or max_digits == 0 or max_digits > 17 {
+        return DecimalDigits { digits: 0, count: 1, dec_exp: 0 }
     }
 
     let mant_u128 = mant'bitvec.as(u128);
     let init_k = estimate_dec_exp(mant, exp2);
     let iv = scale_finite_interval(mant_u128, exp2 - 2, asymmetric, init_k);
     if iv.exact_ten {
-        return DecimalDigits {
-            digits: 1,
-            count: 1,
-            dec_exp: iv.dec_exp,
-        };
+        return DecimalDigits { digits: 1, count: 1, dec_exp: iv.dec_exp }
     }
     extract_finite_digits(iv, max_digits)
 }
 
-fn write_digits_slice(
-    digits: u64,
-    count: u8,
-    start: u8,
-    end: u8,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_digits_slice(digits: u64, count: u8, start: u8, end: u8, output: *W) -> !W.Err void where W :- ByteWriter {
     if count == 0 or count > 17 or start >= end or end > count {
         return;
     }
@@ -573,12 +440,7 @@ fn write_exp_uint(value: u32, output: *W) -> !W.Err void where W :- ByteWriter {
     output.write_byte(48 + digit)
 }
 
-fn write_decimal_digits(
-    sign: bool,
-    dec: DecimalDigits,
-    require_decimal: bool,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_decimal_digits(sign: bool, dec: DecimalDigits, require_decimal: bool, output: *W) -> !W.Err void where W :- ByteWriter {
     if sign {
         output.write_byte(45)!;
     }
@@ -664,40 +526,15 @@ fn unpack_f64(value: f64) -> UnpackedFloat {
     let raw_exp = bits'bitvec[52..63].as(u16);
     let frac = bits'bitvec[0..52].as(u64);
     if raw_exp == 2047 {
-        UnpackedFloat {
-            sign: sign,
-            is_special: true,
-            mant: frac,
-            exp2: 0,
-            asymmetric: false,
-            max_digits: 17,
-        }
+        UnpackedFloat { sign: sign, is_special: true, mant: frac, exp2: 0, asymmetric: false, max_digits: 17 }
     } else if raw_exp == 0 {
-        UnpackedFloat {
-            sign: sign,
-            is_special: false,
-            mant: frac,
-            exp2: -1074,
-            asymmetric: false,
-            max_digits: 17,
-        }
+        UnpackedFloat { sign: sign, is_special: false, mant: frac, exp2: -1074, asymmetric: false, max_digits: 17 }
     } else {
         let mant = 4503599627370496 + frac;
         let raw_i32 = raw_exp'bitvec.as(u32)'bitvec.as(i32);
-        let exp2 = if raw_i32 >= 1 and raw_i32 <= 2046 {
-            raw_i32 - 1075
-        } else {
-            0
-        }
+        let exp2 = if raw_i32 >= 1 and raw_i32 <= 2046 { raw_i32 - 1075 } else { 0 }
         let asym = frac == 0 and raw_exp > 1;
-        UnpackedFloat {
-            sign: sign,
-            is_special: false,
-            mant: mant,
-            exp2: exp2,
-            asymmetric: asym,
-            max_digits: 17,
-        }
+        UnpackedFloat { sign: sign, is_special: false, mant: mant, exp2: exp2, asymmetric: asym, max_digits: 17 }
     }
 }
 
@@ -707,40 +544,15 @@ fn unpack_f32(value: f32) -> UnpackedFloat {
     let raw_exp = bits'bitvec[23..31].as(u8);
     let frac = bits'bitvec[0..23].as(u64);
     if raw_exp == 255 {
-        UnpackedFloat {
-            sign: sign,
-            is_special: true,
-            mant: frac,
-            exp2: 0,
-            asymmetric: false,
-            max_digits: 9,
-        }
+        UnpackedFloat { sign: sign, is_special: true, mant: frac, exp2: 0, asymmetric: false, max_digits: 9 }
     } else if raw_exp == 0 {
-        UnpackedFloat {
-            sign: sign,
-            is_special: false,
-            mant: frac,
-            exp2: -149,
-            asymmetric: false,
-            max_digits: 9,
-        }
+        UnpackedFloat { sign: sign, is_special: false, mant: frac, exp2: -149, asymmetric: false, max_digits: 9 }
     } else {
         let mant = 8388608 + frac;
         let raw_i32 = raw_exp'bitvec.as(u32)'bitvec.as(i32);
-        let exp2 = if raw_i32 >= 1 and raw_i32 <= 254 {
-            raw_i32 - 150
-        } else {
-            0
-        }
+        let exp2 = if raw_i32 >= 1 and raw_i32 <= 254 { raw_i32 - 150 } else { 0 }
         let asym = frac == 0 and raw_exp > 1;
-        UnpackedFloat {
-            sign: sign,
-            is_special: false,
-            mant: mant,
-            exp2: exp2,
-            asymmetric: asym,
-            max_digits: 9,
-        }
+        UnpackedFloat { sign: sign, is_special: false, mant: mant, exp2: exp2, asymmetric: asym, max_digits: 9 }
     }
 }
 
@@ -750,40 +562,15 @@ fn unpack_f16(value: f16) -> UnpackedFloat {
     let raw_exp = bits'bitvec[10..15].as(u8);
     let frac = bits'bitvec[0..10].as(u64);
     if raw_exp == 31 {
-        UnpackedFloat {
-            sign: sign,
-            is_special: true,
-            mant: frac,
-            exp2: 0,
-            asymmetric: false,
-            max_digits: 5,
-        }
+        UnpackedFloat { sign: sign, is_special: true, mant: frac, exp2: 0, asymmetric: false, max_digits: 5 }
     } else if raw_exp == 0 {
-        UnpackedFloat {
-            sign: sign,
-            is_special: false,
-            mant: frac,
-            exp2: -24,
-            asymmetric: false,
-            max_digits: 5,
-        }
+        UnpackedFloat { sign: sign, is_special: false, mant: frac, exp2: -24, asymmetric: false, max_digits: 5 }
     } else {
         let mant = 1024 + frac;
         let raw_i32 = raw_exp'bitvec.as(u32)'bitvec.as(i32);
-        let exp2 = if raw_i32 >= 1 and raw_i32 <= 30 {
-            raw_i32 - 25
-        } else {
-            0
-        }
+        let exp2 = if raw_i32 >= 1 and raw_i32 <= 30 { raw_i32 - 25 } else { 0 }
         let asym = frac == 0 and raw_exp > 1;
-        UnpackedFloat {
-            sign: sign,
-            is_special: false,
-            mant: mant,
-            exp2: exp2,
-            asymmetric: asym,
-            max_digits: 5,
-        }
+        UnpackedFloat { sign: sign, is_special: false, mant: mant, exp2: exp2, asymmetric: asym, max_digits: 5 }
     }
 }
 
@@ -793,48 +580,19 @@ fn unpack_bf16(value: bf16) -> UnpackedFloat {
     let raw_exp = bits'bitvec[7..15].as(u8);
     let frac = bits'bitvec[0..7].as(u64);
     if raw_exp == 255 {
-        UnpackedFloat {
-            sign: sign,
-            is_special: true,
-            mant: frac,
-            exp2: 0,
-            asymmetric: false,
-            max_digits: 4,
-        }
+        UnpackedFloat { sign: sign, is_special: true, mant: frac, exp2: 0, asymmetric: false, max_digits: 4 }
     } else if raw_exp == 0 {
-        UnpackedFloat {
-            sign: sign,
-            is_special: false,
-            mant: frac,
-            exp2: -133,
-            asymmetric: false,
-            max_digits: 4,
-        }
+        UnpackedFloat { sign: sign, is_special: false, mant: frac, exp2: -133, asymmetric: false, max_digits: 4 }
     } else {
         let mant = 128 + frac;
         let raw_i32 = raw_exp'bitvec.as(u32)'bitvec.as(i32);
-        let exp2 = if raw_i32 >= 1 and raw_i32 <= 254 {
-            raw_i32 - 134
-        } else {
-            0
-        }
+        let exp2 = if raw_i32 >= 1 and raw_i32 <= 254 { raw_i32 - 134 } else { 0 }
         let asym = frac == 0 and raw_exp > 1;
-        UnpackedFloat {
-            sign: sign,
-            is_special: false,
-            mant: mant,
-            exp2: exp2,
-            asymmetric: asym,
-            max_digits: 4,
-        }
+        UnpackedFloat { sign: sign, is_special: false, mant: mant, exp2: exp2, asymmetric: asym, max_digits: 4 }
     }
 }
 
-fn write_unpacked_float(
-    u: UnpackedFloat,
-    require_decimal: bool,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_unpacked_float(u: UnpackedFloat, require_decimal: bool, output: *W) -> !W.Err void where W :- ByteWriter {
     if u.is_special {
         if u.mant != 0 {
             return output.write_str("NaN");
@@ -858,40 +616,23 @@ fn write_unpacked_float(
     write_decimal_digits(u.sign, dec, require_decimal, output)
 }
 
-pub fn write_f64(
-    value: f64,
-    require_decimal: bool,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_f64(value: f64, require_decimal: bool, output: *W) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float(unpack_f64(value), require_decimal, output)
 }
 
-pub fn write_f32(
-    value: f32,
-    require_decimal: bool,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_f32(value: f32, require_decimal: bool, output: *W) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float(unpack_f32(value), require_decimal, output)
 }
 
-pub fn write_f16(
-    value: f16,
-    require_decimal: bool,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_f16(value: f16, require_decimal: bool, output: *W) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float(unpack_f16(value), require_decimal, output)
 }
 
-pub fn write_bf16(
-    value: bf16,
-    require_decimal: bool,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_bf16(value: bf16, require_decimal: bool, output: *W) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float(unpack_bf16(value), require_decimal, output)
 }
 
 {- ── Zero-allocation fixed-precision & option-aware float formatting ──────── -}
-
 fn write_zero_bytes_u32(count: u32, output: *W) -> !W.Err void where W :- ByteWriter {
     var rem = count;
     while rem >= 8 {
@@ -970,7 +711,7 @@ fn write_u128_decimal(value: u128, output: *W) -> !W.Err void where W :- ByteWri
         return;
     }
     let raw_scale = pow10_u128(digits_count - 1);
-    var scale: u128 = if raw_scale > 0 { raw_scale } else { 1 };
+    var scale: u128 = if raw_scale > 0 { raw_scale } else { 1 }
     var rem = value;
     var pos: u32 = 0;
     while pos < digits_count {
@@ -982,17 +723,12 @@ fn write_u128_decimal(value: u128, output: *W) -> !W.Err void where W :- ByteWri
         let d = (q % 10)'bitvec[0..8].as(u8);
         assumes d <= 9;
         output.write_byte(48 + d)!;
-        scale = if scale >= 10 { scale / 10 } else { 1 };
+        scale = if scale >= 10 { scale / 10 } else { 1 }
         pos = pos + 1;
     }
 }
 
-fn write_u128_fixed(
-    sign: bool,
-    q: u128,
-    p: u32,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_u128_fixed(sign: bool, q: u128, p: u32, output: *W) -> !W.Err void where W :- ByteWriter {
     if sign {
         output.write_byte(45)!;
     }
@@ -1041,32 +777,17 @@ fn round_decimal_to_keep(dec: DecimalDigits, keep: i32) -> DecimalDigits {
     let rem = dec.digits % div;
     let half = div / 2;
     let round_up = rem > half or (rem == half and head % 2 == 1);
-    let next_head = if round_up and head < 18446744073709551615 {
-        head + 1
-    } else {
-        head
-    };
+    let next_head = if round_up and head < 18446744073709551615 { head + 1 } else { head }
     let keep_u8 = keep'bitvec[0..5].as(u8);
     let overflow_limit = pow10_u64(keep_u8);
     if next_head == overflow_limit {
-        DecimalDigits {
-            digits: 1,
-            count: 1,
-            dec_exp: base_exp + 1,
-        }
+        DecimalDigits { digits: 1, count: 1, dec_exp: base_exp + 1 }
     } else {
-        DecimalDigits {
-            digits: next_head,
-            count: keep_u8,
-            dec_exp: base_exp,
-        }
+        DecimalDigits { digits: next_head, count: keep_u8, dec_exp: base_exp }
     }
 }
 
-fn write_fixed_zero(
-    precision: u32,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_fixed_zero(precision: u32, output: *W) -> !W.Err void where W :- ByteWriter {
     output.write_byte(48)!;
     if precision == 0 {
         return;
@@ -1102,15 +823,7 @@ impl Clone for FixedDecimalPlan {
 impl Copy for FixedDecimalPlan {}
 
 fn empty_fixed_plan(kind: u8) -> FixedDecimalPlan {
-    FixedDecimalPlan {
-        kind: kind,
-        digits: 0,
-        count: 0,
-        split: 0,
-        frac_end: 0,
-        pad_zeros_1: 0,
-        pad_zeros_2: 0,
-    }
+    FixedDecimalPlan { kind: kind, digits: 0, count: 0, split: 0, frac_end: 0, pad_zeros_1: 0, pad_zeros_2: 0 }
 }
 
 fn plan_decimal_keep_zero(digits: u64, count: u8) -> FixedDecimalPlan {
@@ -1129,13 +842,7 @@ fn plan_decimal_keep_zero(digits: u64, count: u8) -> FixedDecimalPlan {
     empty_fixed_plan(0)
 }
 
-fn plan_decimal_sub_one(
-    r_digits: u64,
-    r_count: u8,
-    eff_exp: i32,
-    precision: u32,
-    p_i32: i32,
-) -> FixedDecimalPlan {
+fn plan_decimal_sub_one(r_digits: u64, r_count: u8, eff_exp: i32, precision: u32, p_i32: i32) -> FixedDecimalPlan {
     if r_count == 0 or r_count > 17 or eff_exp >= 0 or eff_exp < -10001 {
         return empty_fixed_plan(255);
     }
@@ -1147,15 +854,11 @@ fn plan_decimal_sub_one(
     }
     let lead_zeros_i32 = -eff_exp - 1;
     let lz_u32: u32 = if lead_zeros_i32 > 0 {
-        if lead_zeros_i32 <= p_i32 {
-            lead_zeros_i32'bitvec.as(u32)
-        } else {
-            precision
-        }
+        if lead_zeros_i32 <= p_i32 { lead_zeros_i32'bitvec.as(u32) } else { precision }
     } else {
         0
-    };
-    let rem_p = if precision > lz_u32 { precision - lz_u32 } else { 0 };
+    }
+    let rem_p = if precision > lz_u32 { precision - lz_u32 } else { 0 }
     let rc_u32 = r_count'bitvec.as(u32);
     if rem_p >= rc_u32 {
         return FixedDecimalPlan {
@@ -1166,36 +869,15 @@ fn plan_decimal_sub_one(
             frac_end: r_count,
             pad_zeros_1: lz_u32,
             pad_zeros_2: rem_p - rc_u32,
-        };
+        }
     }
     if rem_p == 0 or rem_p > 17 {
-        return FixedDecimalPlan {
-            kind: 2,
-            digits: r_digits,
-            count: r_count,
-            split: 0,
-            frac_end: 0,
-            pad_zeros_1: lz_u32,
-            pad_zeros_2: 0,
-        };
+        return FixedDecimalPlan { kind: 2, digits: r_digits, count: r_count, split: 0, frac_end: 0, pad_zeros_1: lz_u32, pad_zeros_2: 0 }
     }
-    FixedDecimalPlan {
-        kind: 2,
-        digits: r_digits,
-        count: r_count,
-        split: 0,
-        frac_end: rem_p'bitvec[0..5].as(u8),
-        pad_zeros_1: lz_u32,
-        pad_zeros_2: 0,
-    }
+    FixedDecimalPlan { kind: 2, digits: r_digits, count: r_count, split: 0, frac_end: rem_p'bitvec[0..5].as(u8), pad_zeros_1: lz_u32, pad_zeros_2: 0 }
 }
 
-fn plan_decimal_ge_one(
-    r_digits: u64,
-    r_count: u8,
-    eff_exp: i32,
-    precision: u32,
-) -> FixedDecimalPlan {
+fn plan_decimal_ge_one(r_digits: u64, r_count: u8, eff_exp: i32, precision: u32) -> FixedDecimalPlan {
     if r_count == 0 or r_count > 17 or eff_exp < 0 or eff_exp > 10001 {
         return empty_fixed_plan(255);
     }
@@ -1205,16 +887,8 @@ fn plan_decimal_ge_one(
     }
     if eff_exp >= rc_i32 - 1 {
         let trailing_i32 = eff_exp - (rc_i32 - 1);
-        let trailing_u32: u32 = if trailing_i32 > 0 { trailing_i32'bitvec.as(u32) } else { 0 };
-        return FixedDecimalPlan {
-            kind: 3,
-            digits: r_digits,
-            count: r_count,
-            split: 0,
-            frac_end: 0,
-            pad_zeros_1: trailing_u32,
-            pad_zeros_2: 0,
-        };
+        let trailing_u32: u32 = if trailing_i32 > 0 { trailing_i32'bitvec.as(u32) } else { 0 }
+        return FixedDecimalPlan { kind: 3, digits: r_digits, count: r_count, split: 0, frac_end: 0, pad_zeros_1: trailing_u32, pad_zeros_2: 0 }
     }
     let split_u8 = (eff_exp + 1)'bitvec[0..5].as(u8);
     if split_u8 > r_count or split_u8 > 17 {
@@ -1231,27 +905,15 @@ fn plan_decimal_ge_one(
             frac_end: r_count,
             pad_zeros_1: 0,
             pad_zeros_2: precision - avail_u32,
-        };
+        }
     }
     let frac_end: u8 = if precision <= 17 {
         let frac_take = precision'bitvec[0..5].as(u8);
-        if frac_take <= 17 and split_u8 + frac_take <= 17 {
-            split_u8 + frac_take
-        } else {
-            split_u8
-        }
+        if frac_take <= 17 and split_u8 + frac_take <= 17 { split_u8 + frac_take } else { split_u8 }
     } else {
         split_u8
-    };
-    FixedDecimalPlan {
-        kind: 4,
-        digits: r_digits,
-        count: r_count,
-        split: split_u8,
-        frac_end: frac_end,
-        pad_zeros_1: 0,
-        pad_zeros_2: 0,
     }
+    FixedDecimalPlan { kind: 4, digits: r_digits, count: r_count, split: split_u8, frac_end: frac_end, pad_zeros_1: 0, pad_zeros_2: 0 }
 }
 
 fn plan_decimal_fixed(dec: DecimalDigits, precision: u32) -> FixedDecimalPlan {
@@ -1261,7 +923,7 @@ fn plan_decimal_fixed(dec: DecimalDigits, precision: u32) -> FixedDecimalPlan {
     if count == 0 or count > 17 or dec_exp < -10000 or dec_exp > 10000 {
         return empty_fixed_plan(0);
     }
-    let p_i32: i32 = if precision <= 65535 { precision'bitvec.as(i32) } else { 65535 };
+    let p_i32: i32 = if precision <= 65535 { precision'bitvec.as(i32) } else { 65535 }
     if p_i32 < 0 or p_i32 > 65535 {
         return empty_fixed_plan(255);
     }
@@ -1276,11 +938,7 @@ fn plan_decimal_fixed(dec: DecimalDigits, precision: u32) -> FixedDecimalPlan {
     if count_i32 < 1 or count_i32 > 17 {
         return empty_fixed_plan(255);
     }
-    let rounded = if keep < count_i32 {
-        round_decimal_to_keep(dec, keep)
-    } else {
-        dec
-    };
+    let rounded = if keep < count_i32 { round_decimal_to_keep(dec, keep) } else { dec }
     let r_digits = rounded.digits;
     let r_count = rounded.count;
     let eff_exp = rounded.dec_exp;
@@ -1293,12 +951,7 @@ fn plan_decimal_fixed(dec: DecimalDigits, precision: u32) -> FixedDecimalPlan {
     plan_decimal_ge_one(r_digits, r_count, eff_exp, precision)
 }
 
-fn write_fixed_plan(
-    sign: bool,
-    plan: FixedDecimalPlan,
-    precision: u32,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_fixed_plan(sign: bool, plan: FixedDecimalPlan, precision: u32, output: *W) -> !W.Err void where W :- ByteWriter {
     if sign {
         output.write_byte(45)!;
     }
@@ -1376,7 +1029,7 @@ fn round_shift_right_u128(prod: u128, shift: i32) -> u128 {
     }
     var q = math_intrinsics.funnel_shift_right(0, prod, shift_u128);
     let lo_prod = math_intrinsics.funnel_shift_left(q, 0, shift_u128);
-    let rem = if prod >= lo_prod { prod - lo_prod } else { 0 };
+    let rem = if prod >= lo_prod { prod - lo_prod } else { 0 }
     let half = math_intrinsics.funnel_shift_left(1, 0, shift_u128 - 1);
     if rem > half or (rem == half and q % 2 == 1) {
         if q < 340282366920938463463374607431768211455 {
@@ -1418,11 +1071,7 @@ fn compute_u128_fixed_fast(mant: u64, exp2: i32, precision: u32) -> ?u128 {
     math_intrinsics.funnel_shift_left(prod, 0, s_u128)
 }
 
-fn write_unpacked_float_fixed(
-    u: UnpackedFloat,
-    precision: u32,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_unpacked_float_fixed(u: UnpackedFloat, precision: u32, output: *W) -> !W.Err void where W :- ByteWriter {
     if u.is_special {
         if u.mant != 0 {
             return output.write_str("NaN");
@@ -1447,23 +1096,11 @@ fn write_unpacked_float_fixed(
     write_fixed_plan(u.sign, plan, precision, output)
 }
 
-fn write_float_abs_body(
-    u_abs: UnpackedFloat,
-    opts: FormatOptions,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
-    if opts.has_precision {
-        write_unpacked_float_fixed(u_abs, opts.precision, output)
-    } else {
-        write_unpacked_float(u_abs, false, output)
-    }
+fn write_float_abs_body(u_abs: UnpackedFloat, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
+    if opts.has_precision { write_unpacked_float_fixed(u_abs, opts.precision, output) } else { write_unpacked_float(u_abs, false, output) }
 }
 
-fn write_unpacked_float_formatted(
-    u: UnpackedFloat,
-    opts: FormatOptions,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_unpacked_float_formatted(u: UnpackedFloat, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
     if opts.sign == 0 and not opts.has_len and not opts.has_precision {
         return write_unpacked_float(u, false, output);
     }
@@ -1478,7 +1115,7 @@ fn write_unpacked_float_formatted(
         32
     } else {
         0
-    };
+    }
     let u_abs = UnpackedFloat {
         sign: false,
         is_special: u.is_special,
@@ -1486,7 +1123,7 @@ fn write_unpacked_float_formatted(
         exp2: u.exp2,
         asymmetric: u.asymmetric,
         max_digits: u.max_digits,
-    };
+    }
 
     if not opts.has_len {
         if sign_byte != 0 {
@@ -1501,7 +1138,7 @@ fn write_unpacked_float_formatted(
         error _ => false,
     }
     assumes probed;
-    let sign_len: u32 = if sign_byte != 0 { 1 } else { 0 };
+    let sign_len: u32 = if sign_byte != 0 { 1 } else { 0 }
     let probed_chars = probe.chars;
     if probed_chars > 10000000 {
         return;
@@ -1523,34 +1160,18 @@ fn write_unpacked_float_formatted(
     }
 }
 
-pub fn write_f64_formatted(
-    value: f64,
-    opts: FormatOptions,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_f64_formatted(value: f64, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float_formatted(unpack_f64(value), opts, output)
 }
 
-pub fn write_f32_formatted(
-    value: f32,
-    opts: FormatOptions,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_f32_formatted(value: f32, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float_formatted(unpack_f32(value), opts, output)
 }
 
-pub fn write_f16_formatted(
-    value: f16,
-    opts: FormatOptions,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_f16_formatted(value: f16, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float_formatted(unpack_f16(value), opts, output)
 }
 
-pub fn write_bf16_formatted(
-    value: bf16,
-    opts: FormatOptions,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_bf16_formatted(value: bf16, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float_formatted(unpack_bf16(value), opts, output)
 }

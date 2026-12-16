@@ -37,12 +37,7 @@ comptime fn generic(value: T) -> bool where T :- Read {
 
 comptime fn run() -> Tuple<bool, bool, bool, bool> {
     let value = Flag { value: true };
-    (
-        value.direct(),
-        value.as(Read).read(),
-        value.as(Read).inverted(),
-        generic(value),
-    )
+    (value.direct(), value.as(Read).read(), value.as(Read).inverted(), generic(value))
 }
 
 comptime fn first_class() -> bool {

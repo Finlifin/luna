@@ -17,11 +17,7 @@ enum Result where T {
 impl Duplicate for Result<Word> {}
 
 fn choose(flag: bool) -> Result<Word> {
-    if flag {
-        Result<Word>.pair { right: 22, left: 20 }
-    } else {
-        Result<Word>.missing
-    }
+    if flag { Result<Word>.pair { right: 22, left: 20 } } else { Result<Word>.missing }
 }
 
 fn total(value: Result<Word>) -> Word {

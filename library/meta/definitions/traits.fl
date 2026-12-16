@@ -1,15 +1,7 @@
 use List;
 use bindings;
 use builtin.{Integer, Symbol, Type, bool, str, void}
-use definitions.common.{
-    AssocItemSpec,
-    AttributeSpec,
-    BuildErr,
-    ClauseSpec,
-    has_duplicate_symbols,
-    is_reserved_name,
-    visibility_prefix,
-}
+use definitions.common.{AssocItemSpec, AttributeSpec, BuildErr, ClauseSpec, has_duplicate_symbols, is_reserved_name, visibility_prefix}
 use definitions.functions.FunctionBuilder;
 use reflection.structure.Visibility;
 use text.bindings.concat as str_concat;
@@ -193,12 +185,6 @@ impl TraitBuilder {
 
     pub comptime fn Build(self) -> !BuildErr Type {
         self.validate()!;
-        bindings.BuildTrait(
-            self.name,
-            self.is_pure_comptime,
-            self.supertraits,
-            self.assoc_items,
-            self.method_sigs,
-        )
+        bindings.BuildTrait(self.name, self.is_pure_comptime, self.supertraits, self.assoc_items, self.method_sigs)
     }
 }

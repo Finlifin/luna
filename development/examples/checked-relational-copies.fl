@@ -100,10 +100,7 @@ comptime fn run() -> Byte {
 
 fn field_write(pair: Pair) -> Byte {
     assumes pair.start <= pair.end;
-    var outer = Outer {
-        pair: Pair { start: 255, end: 0 },
-        tag: 255,
-    }
+    var outer = Outer { pair: Pair { start: 255, end: 0 }, tag: 255 }
     outer.pair = pair;
     outer.pair.end - outer.pair.start
 }

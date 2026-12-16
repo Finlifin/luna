@@ -38,7 +38,9 @@ where
         deliver_alloc<alloc>(Self.new_alloc())
     }
 
-    pub fn layer_count(*self) -> usize { self.layers.* }
+    pub fn layer_count(*self) -> usize {
+        self.layers.*
+    }
 
     fn apply_layer_alloc(*self, toml_src: str) -> ![AllocErr, TomlErr] void {
         let parsed = parse_toml_alloc<.A = A, .allocator = alloc>(toml_src)!;
@@ -48,8 +50,19 @@ where
 
     pub fn add_layer(*self, toml_src: str) -> !DecideAllocErr(alloc) !TomlErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(toml_src, .heap) and builtin.write(.heap)
-            and kill(self.doc.nodes.buffer()) and kill(self.doc.string_slab.buffer()) and kill(self.doc.raw_bytes.buffer()) and kill(self.doc.tables.buffer()) and kill(self.doc.table_entries.buffer()) and kill(self.doc.arrays.buffer()) and kill(self.doc.array_items.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(toml_src, .heap)
+                and builtin.write(.heap)
+                and kill(self.doc.nodes.buffer())
+                and kill(self.doc.string_slab.buffer())
+                and kill(self.doc.raw_bytes.buffer())
+                and kill(self.doc.tables.buffer())
+                and kill(self.doc.table_entries.buffer())
+                and kill(self.doc.arrays.buffer())
+                and kill(self.doc.array_items.buffer())
+                and kill(.heap)
+                and system(),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.apply_layer_alloc(toml_src)! {
@@ -69,12 +82,29 @@ where
         self.doc.require_str(path)
     }
 
-    pub fn get_i64(*self, path: str) -> ?i64 { self.doc.get_i64(path) }
-    pub fn get_f64(*self, path: str) -> ?f64 { self.doc.get_f64(path) }
-    pub fn get_bool(*self, path: str) -> ?bool { self.doc.get_bool(path) }
-    pub fn get_table(*self, path: str) -> ?TomlNodeId { self.doc.get_table(path) }
-    pub fn get_array(*self, path: str) -> ?TomlNodeId { self.doc.get_array(path) }
-    pub fn lookup_node_bytes(*self, path: Slice<u8>) -> ?TomlNodeId { self.doc.resolve_path_bytes(path) }
+    pub fn get_i64(*self, path: str) -> ?i64 {
+        self.doc.get_i64(path)
+    }
+
+    pub fn get_f64(*self, path: str) -> ?f64 {
+        self.doc.get_f64(path)
+    }
+
+    pub fn get_bool(*self, path: str) -> ?bool {
+        self.doc.get_bool(path)
+    }
+
+    pub fn get_table(*self, path: str) -> ?TomlNodeId {
+        self.doc.get_table(path)
+    }
+
+    pub fn get_array(*self, path: str) -> ?TomlNodeId {
+        self.doc.get_array(path)
+    }
+
+    pub fn lookup_node_bytes(*self, path: Slice<u8>) -> ?TomlNodeId {
+        self.doc.resolve_path_bytes(path)
+    }
 
     pub fn require_node_bytes(*self, path: Slice<u8>) -> !ConfigErr TomlNodeId {
         self.doc.resolve_path_bytes(path) match {
@@ -87,9 +117,15 @@ where
         let id = self.doc.resolve_path_bytes(path) match {
             v? => v,
             null => return error ConfigErr.KeyNotFound,
-        };
-        let n = self.doc.node(id) match { v? => v, null => return error ConfigErr.KeyNotFound };
-        n match { .int_val(i) => i, _ => error ConfigErr.TypeMismatch }
+        }
+        let n = self.doc.node(id) match {
+            v? => v,
+            null => return error ConfigErr.KeyNotFound,
+        }
+        n match {
+            .int_val(i) => i,
+            _ => error ConfigErr.TypeMismatch,
+        }
     }
 
     pub fn doc_ref(*self) -> &self.doc *TomlDoc<.A = A, .allocator = alloc> {

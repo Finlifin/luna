@@ -1,11 +1,5 @@
-use implicit_bindings.{
-    implicit_caller,
-    implicit_file,
-    implicit_line,
-    implicit_module,
-    implicit_package,
-};
-use primitives.{Symbol, Type, str, u32};
+use implicit_bindings.{implicit_caller, implicit_file, implicit_line, implicit_module, implicit_package}
+use primitives.{Symbol, Type, str, u32}
 use staging.Splice;
 
 {-
@@ -22,80 +16,53 @@ pub struct Context {
 
 pub struct CallDescription {}
 
-pub trait ImplicitPassing
-where
-    param_name: Symbol,
-{
+pub trait ImplicitPassing where param_name: Symbol {
     assoc ArgType: Type;
 
-    pure comptime fn pass(
-        caller: Context,
-        callee: Context,
-        calling: CallDescription,
-    ) -> < |- ArgType >;
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- ArgType >;
 }
 
 impl ImplicitPassing<.__caller__> for str {
     assoc ArgType: Type = str;
 
-    pure comptime fn pass(
-        caller: Context,
-        callee: Context,
-        calling: CallDescription,
-    ) -> < |- str > {
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
         let caller_name = implicit_caller(caller);
-        '( caller_name )
+        '(caller_name)
     }
 }
 
 impl ImplicitPassing<.__module__> for str {
     assoc ArgType: Type = str;
 
-    pure comptime fn pass(
-        caller: Context,
-        callee: Context,
-        calling: CallDescription,
-    ) -> < |- str > {
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
         let mod_path = implicit_module(caller);
-        '( mod_path )
+        '(mod_path)
     }
 }
 
 impl ImplicitPassing<.__package__> for str {
     assoc ArgType: Type = str;
 
-    pure comptime fn pass(
-        caller: Context,
-        callee: Context,
-        calling: CallDescription,
-    ) -> < |- str > {
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
         let pkg_name = implicit_package(caller);
-        '( pkg_name )
+        '(pkg_name)
     }
 }
 
 impl ImplicitPassing<.__file__> for str {
     assoc ArgType: Type = str;
 
-    pure comptime fn pass(
-        caller: Context,
-        callee: Context,
-        calling: CallDescription,
-    ) -> < |- str > {
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
         let file_name = implicit_file(calling);
-        '( file_name )
+        '(file_name)
     }
 }
 
 impl ImplicitPassing<.__line__> for u32 {
     assoc ArgType: Type = u32;
 
-    pure comptime fn pass(
-        caller: Context,
-        callee: Context,
-        calling: CallDescription,
-    ) -> < |- u32 > {
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- u32 > {
         let line_no = implicit_line(calling);
-        '( line_no )
+        '(line_no)
     }
 }

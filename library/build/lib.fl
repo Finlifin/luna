@@ -11,11 +11,11 @@ pub use info.target.{Endianness, Target, TargetFeatures, target}
 
 pub mod prelude {
     pub use .Endianness;
-    pub use .mode;
     pub use .MetadataFeatures;
     pub use .PackageMetadata;
-    pub use .package_metadata;
     pub use .Target;
     pub use .TargetFeatures;
+    pub use .mode;
+    pub use .package_metadata;
     pub use .target;
 }

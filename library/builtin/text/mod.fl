@@ -1,4 +1,4 @@
-pub use bytes.{TextBytes, str_data_addr};
+pub use bytes.{TextBytes, str_data_addr}
 pub use iter.{
     BytesIter,
     CharIndicesIter,
@@ -17,16 +17,8 @@ pub use iter.{
     SplitNIter,
     SplitTerminatorIter,
     SplitWhitespaceIter,
-};
-pub use numeric.char_methods.{
-    EncodeUtf16Err,
-    EncodeUtf8Err,
-    EscapeDebugIter,
-    EscapeDefaultIter,
-    EscapeUnicodeIter,
-    ToLowercaseIter,
-    ToUppercaseIter,
-};
+}
+pub use numeric.char_methods.{EncodeUtf16Err, EncodeUtf8Err, EscapeDebugIter, EscapeDefaultIter, EscapeUnicodeIter, ToLowercaseIter, ToUppercaseIter}
 pub use parse.{
     FromStr,
     ParseBoolErr,
@@ -41,7 +33,7 @@ pub use parse.{
     parse_f64,
     parse_i128_radix,
     parse_u128_radix,
-};
+}
 pub use utf8.{
     Utf8Err,
     decode_utf8_char,
@@ -51,4 +43,4 @@ pub use utf8.{
     is_ascii_whitespace_byte,
     is_unicode_whitespace,
     validate_utf8,
-};
+}

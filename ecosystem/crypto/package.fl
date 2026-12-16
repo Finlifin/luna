@@ -11,14 +11,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Thin symmetric, asymmetric, and cryptographic security protocols for Flurry",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        digest: {
-            namespace: "lang.flurry",
-            version: "0.1.0",
-            path: "../digest",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" }, digest: { namespace: "lang.flurry", version: "0.1.0", path: "../digest" } },
 }

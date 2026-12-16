@@ -5,7 +5,7 @@
     This draft is not exported: backing-region provenance must be implemented
     before resource-checked execution can establish that lifetime requirement.
 -}
-use iterator.{Iterator, emit_item};
+use iterator.{Iterator, emit_item}
 use text_bytes.TextBytes;
 
 pub struct Bytes {
@@ -13,7 +13,7 @@ pub struct Bytes {
 }
 
 pub fn bytes(value: str) -> Bytes {
-    Bytes {value: value}
+    Bytes { value: value }
 }
 
 impl Iterator for Bytes {

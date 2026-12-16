@@ -9,17 +9,9 @@ comptime fn EventType() -> Type {
     assumes added;
     let inserted = draft.insert_named_from_object(1, .empty, {});
     assumes inserted;
-    let replaced =
-        draft.replace_named_from_object(2, .data, { ready: bool, count: u32 }, .group = [.net]);
+    let replaced = draft.replace_named_from_object(2, .data, { ready: bool, count: u32 }, .group = [.net]);
     assumes replaced;
-    let rejected =
-        draft
-            .replace_named_from_object(
-                2,
-                .broken,
-                { ready: bool, invalid: true },
-                .group = [.net],
-            );
+    let rejected = draft.replace_named_from_object(2, .broken, { ready: bool, invalid: true }, .group = [.net]);
     assumes not rejected;
     draft.Build()
 }
@@ -61,10 +53,7 @@ enum Choice where T {
     empty,
 }
 
-comptime fn choose(
-    comptime T: Type,
-    value: T.as(PayloadType).Item,
-) -> Choice<T.as(PayloadType).Item>
+comptime fn choose(comptime T: Type, value: T.as(PayloadType).Item) -> Choice<T.as(PayloadType).Item>
 where
     requires T :- PayloadType,
 {
@@ -87,10 +76,7 @@ comptime fn associated_choices() -> bool {
         .item(_) => false,
         .empty => true,
     }
-    let built = Event.net.data {
-        ready: chosen and missing,
-        count: 27,
-    }
+    let built = Event.net.data { ready: chosen and missing, count: 27 }
     built match {
         .net.data { ready: ready, count: count } => ready and count == 27,
         _ => false,

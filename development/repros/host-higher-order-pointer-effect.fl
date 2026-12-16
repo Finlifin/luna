@@ -31,42 +31,26 @@ effect select(pointer: *bool) -> *bool;
 typealias Action = %{ counter: *Stage, pointer: *bool } fn() -> #select *bool;
 
 fn apply(action: Action, counter: *Stage) -> #select *bool {
-    let wrapper = Step {
-        counter: counter,
-        expected: 2,
-        next: 3,
-    }
+    let wrapper = Step { counter: counter, expected: 2, next: 3 }
     action()
 }
 
 fn subject(pointer: *bool, counter: *Stage) -> #select *bool {
     -- The closure keeps the request's pointer and cleanup state in its environment.
     let action: Action = || {
-        let called = Step {
-            counter: counter,
-            expected: 1,
-            next: 2,
-        }
+        let called = Step { counter: counter, expected: 1, next: 2 }
         select(pointer)#
     }
     apply(action, counter)
 }
 
 fn forward(first: *bool, second: *bool, counter: *Stage, early: bool) -> *bool {
-    let installer = Step {
-        counter: counter,
-        expected: 3,
-        next: 4,
-    };
+    let installer = Step { counter: counter, expected: 3, next: 4 };
     (subject(first, counter)# {
         select(value)
             if early =>
             do {
-                let arm = Step {
-                    counter: counter,
-                    expected: 0,
-                    next: 1,
-                }
+                let arm = Step { counter: counter, expected: 0, next: 1 }
                 return second;
             },
     })# {
@@ -74,11 +58,7 @@ fn forward(first: *bool, second: *bool, counter: *Stage, early: bool) -> *bool {
             value,
         ) =>
             do {
-                let arm = Step {
-                    counter: counter,
-                    expected: 0,
-                    next: 1,
-                }
+                let arm = Step { counter: counter, expected: 0, next: 1 }
                 value
             },
     }
@@ -89,11 +69,7 @@ fn trial(early: bool) -> bool {
     var first = false;
     var second = false;
     do {
-        let caller = Step {
-            counter: stage.ref,
-            expected: 4,
-            next: 5,
-        }
+        let caller = Step { counter: stage.ref, expected: 4, next: 5 }
         let selected = forward(first.ref, second.ref, stage.ref, early);
         selected.* = true;
     }

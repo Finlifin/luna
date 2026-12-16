@@ -38,10 +38,7 @@ impl Flag {
 
 fn run() -> Tuple<bool, bool> {
     let keep = Other.as(Keep).keep;
-    let first =
-        Flag
-            .as(Keep)
-            .apply(Flag.create(false), |flag| Flag { value: not flag.value });
+    let first = Flag.as(Keep).apply(Flag.create(false), |flag| Flag { value: not flag.value });
     let second = keep(Other { value: false });
     (first.value, second.value)
 }

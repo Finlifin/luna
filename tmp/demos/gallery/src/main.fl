@@ -1,28 +1,53 @@
-use std.prelude.*;
 use silver_desktop.DesktopWindow;
-use silver_gui.{Animator, BackendKind, BindingSet, DesktopSession, MountableView, MountedState, SilverApp,
-    Theme, UiNode, Visual, WidgetEvent, theme_ctx, window_config}
+use silver_gui.{
+    Animator,
+    BackendKind,
+    BindingSet,
+    DesktopSession,
+    MountableView,
+    MountedState,
+    SilverApp,
+    Theme,
+    UiNode,
+    Visual,
+    WidgetEvent,
+    theme_ctx,
+    window_config,
+}
 use silver_widgets.{Date, Edit, EditBuffer, FieldKind, Mark, Month, Palette, Viewport}
+use std.prelude.*;
 
 mod model;
 
 use model.{Gallery, Mounted}
 
 pub fn main() -> i32 {
-    let args = std.env.args()! { _ => return 1i32, }
+    let args = std.env.args()! {
+        _ => return 1i32,
+    }
     var backend: ?BackendKind = null;
     var trace = false;
     for i in 1usize..args.len() {
         let arg = args[i].as_str();
-        if arg == "--wgpu" { backend = BackendKind.wgpu_native; }
-        else if arg == "--cpu" { backend = BackendKind.wgpu_fallback; }
-        else if arg == "--vulkan" { backend = BackendKind.vulkan_native; }
-        else if arg == "--profile" { trace = true; }
-        else { return 2i32; }
+        if arg == "--wgpu" {
+            backend = BackendKind.wgpu_native;
+        } else if arg == "--cpu" {
+            backend = BackendKind.wgpu_fallback;
+        } else if arg == "--vulkan" {
+            backend = BackendKind.vulkan_native;
+        } else if arg == "--profile" {
+            trace = true;
+        } else {
+            return 2i32;
+        }
     }
-    let win = DesktopWindow.open("Silver Gallery", 1200u32, 800u32)! { _ => return 3i32, }
+    let win = DesktopWindow.open("Silver Gallery", 1200u32, 800u32)! {
+        _ => return 3i32,
+    }
     let cfg = window_config { title: "Silver Gallery", width: 1200u32, height: 800u32, target_hz: 240u32 }
-    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! { _ => return 4i32, }
+    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! {
+        _ => return 4i32,
+    }
     let name = backend match {
         .vulkan_native? => "Vulkan",
         .wgpu_native? => "WebGPU",
@@ -30,7 +55,9 @@ pub fn main() -> i32 {
         null => "Auto",
     }
     var ui = DesktopSession<Mounted>.new(win, app, Mounted.new(Gallery.new(name)));
-    if backend is choice? do { ui.use_renderer(choice); }
+    if backend is choice? do {
+        ui.use_renderer(choice);
+    }
     ui.profile_renderer(trace);
     ui.run()
 }

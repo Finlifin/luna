@@ -1,6 +1,6 @@
-use builtin.{Integer, Symbol, bool, i32, str, u8, u64, void}
-use meta.{ComptimeEq, ComptimeTextBytes, List, str_concat};
-use tasks.{BuildTaskErr, InvalidationDep};
+use builtin.{Integer, Symbol, bool, i32, str, u64, u8, void}
+use meta.{ComptimeEq, ComptimeTextBytes, List, str_concat}
+use tasks.{BuildTaskErr, InvalidationDep}
 
 {-
     Validate that `path` is a sandbox-safe relative path contained inside a
@@ -13,18 +13,16 @@ pub pure comptime fn validate_relative_path(path: str) -> !BuildTaskErr str {
     if len == 0u64 {
         return error BuildTaskErr.InvalidArtifactPath;
     }
-    let b0? = path.as(ComptimeTextBytes).byte(0u64) else {
-        return error BuildTaskErr.InvalidArtifactPath;
-    }
+    let b0? = path.as(ComptimeTextBytes).byte(0u64) else { return error BuildTaskErr.InvalidArtifactPath; }
+
     -- Reject leading '/' (47) or '\' (92).
     if b0 == 47u8 or b0 == 92u8 {
         return error BuildTaskErr.SandboxViolation;
     }
+
     -- Reject Windows drive prefix like `C:...` (second byte ':' == 58).
     if len >= 2u64 {
-        let b1? = path.as(ComptimeTextBytes).byte(1u64) else {
-            return error BuildTaskErr.InvalidArtifactPath;
-        }
+        let b1? = path.as(ComptimeTextBytes).byte(1u64) else { return error BuildTaskErr.InvalidArtifactPath; }
         if b1 == 58u8 {
             return error BuildTaskErr.SandboxViolation;
         }
@@ -36,23 +34,18 @@ pub pure comptime fn validate_relative_path(path: str) -> !BuildTaskErr str {
         let is_sep = if i == len {
             true
         } else {
-            let b? = path.as(ComptimeTextBytes).byte(i) else {
-                return error BuildTaskErr.InvalidArtifactPath;
-            }
+            let b? = path.as(ComptimeTextBytes).byte(i) else { return error BuildTaskErr.InvalidArtifactPath; }
             if b == 0u8 {
                 return error BuildTaskErr.InvalidArtifactPath;
             }
             b == 47u8 or b == 92u8
-        };
+        }
         if is_sep {
             let seg_len = i - seg_start;
             if seg_len == 2u64 {
-                let s0? = path.as(ComptimeTextBytes).byte(seg_start) else {
-                    return error BuildTaskErr.InvalidArtifactPath;
-                }
-                let s1? = path.as(ComptimeTextBytes).byte(seg_start + 1u64) else {
-                    return error BuildTaskErr.InvalidArtifactPath;
-                }
+                let s0? = path.as(ComptimeTextBytes).byte(seg_start) else { return error BuildTaskErr.InvalidArtifactPath; }
+                let s1? = path.as(ComptimeTextBytes).byte(seg_start + 1u64) else { return error BuildTaskErr.InvalidArtifactPath; }
+
                 -- Reject `..` parent traversal segment ('.' == 46).
                 if s0 == 46u8 and s1 == 46u8 {
                     return error BuildTaskErr.SandboxViolation;
@@ -79,9 +72,7 @@ impl BuildPath {
         }
         var i: u64 = 0u64;
         while i < len {
-            let b? = raw.as(ComptimeTextBytes).byte(i) else {
-                return error BuildTaskErr.InvalidArtifactPath;
-            }
+            let b? = raw.as(ComptimeTextBytes).byte(i) else { return error BuildTaskErr.InvalidArtifactPath; }
             if b == 0u8 {
                 return error BuildTaskErr.InvalidArtifactPath;
             }
@@ -90,19 +81,13 @@ impl BuildPath {
         let rel = validate_relative_path(raw) match {
             _! => true,
             error _ => false,
-        };
-        BuildPath {
-            raw: raw,
-            is_relative: rel,
         }
+        BuildPath { raw: raw, is_relative: rel }
     }
 
     pub pure comptime fn relative(raw: str) -> !BuildTaskErr BuildPath {
         let checked = validate_relative_path(raw)!;
-        BuildPath {
-            raw: checked,
-            is_relative: true,
-        }
+        BuildPath { raw: checked, is_relative: true }
     }
 
     pub pure comptime fn as_str(self) -> str {
@@ -119,20 +104,11 @@ impl BuildPath {
         let needs_sep = if base_len == 0u64 {
             false
         } else {
-            let last? = self.raw.as(ComptimeTextBytes).byte(base_len - 1u64) else {
-                return error BuildTaskErr.InvalidArtifactPath;
-            }
+            let last? = self.raw.as(ComptimeTextBytes).byte(base_len - 1u64) else { return error BuildTaskErr.InvalidArtifactPath; }
             last != 47u8 and last != 92u8
-        };
-        let combined = if needs_sep {
-            str_concat(str_concat(self.raw, "/"), checked_seg)
-        } else {
-            str_concat(self.raw, checked_seg)
-        };
-        BuildPath {
-            raw: combined,
-            is_relative: self.is_relative,
         }
+        let combined = if needs_sep { str_concat(str_concat(self.raw, "/"), checked_seg) } else { str_concat(self.raw, checked_seg) }
+        BuildPath { raw: combined, is_relative: self.is_relative }
     }
 
     pub pure comptime fn file_name(self) -> ?str {
@@ -202,12 +178,7 @@ impl ToolInvocation {
         .declared_reads: List<BuildPath> = [],
         .declared_writes: List<BuildPath> = [],
     ) -> ToolInvocation {
-        ToolInvocation {
-            tool_name: tool_name,
-            args: args,
-            declared_reads: declared_reads,
-            declared_writes: declared_writes,
-        }
+        ToolInvocation { tool_name: tool_name, args: args, declared_reads: declared_reads, declared_writes: declared_writes }
     }
 
     pub comptime fn arg(self, value: str) {
@@ -245,18 +216,8 @@ pub struct ToolOutput {
 }
 
 impl ToolOutput {
-    pub pure comptime fn new(
-        exit_code: i32,
-        stdout_text: str,
-        stderr_text: str,
-        .recorded_deps: List<InvalidationDep> = [],
-    ) -> ToolOutput {
-        ToolOutput {
-            exit_code: exit_code,
-            stdout_text: stdout_text,
-            stderr_text: stderr_text,
-            recorded_deps: recorded_deps,
-        }
+    pub pure comptime fn new(exit_code: i32, stdout_text: str, stderr_text: str, .recorded_deps: List<InvalidationDep> = []) -> ToolOutput {
+        ToolOutput { exit_code: exit_code, stdout_text: stdout_text, stderr_text: stderr_text, recorded_deps: recorded_deps }
     }
 
     pub pure comptime fn is_success(self) -> bool {
@@ -273,11 +234,7 @@ pub struct TrackedContext {
 
 impl TrackedContext {
     pub pure comptime fn new(out_dir: BuildPath, manifest_dir: BuildPath) -> TrackedContext {
-        TrackedContext {
-            out_dir: out_dir,
-            manifest_dir: manifest_dir,
-            deps: [],
-        }
+        TrackedContext { out_dir: out_dir, manifest_dir: manifest_dir, deps: [] }
     }
 
     pub pure comptime fn output_dir(self) -> BuildPath {
@@ -290,24 +247,15 @@ impl TrackedContext {
 
     pub comptime fn record_file_dep(self, path: str, sha256_hex: str) -> !BuildTaskErr void {
         let checked = validate_relative_path(path)!;
-        self.deps.append(InvalidationDep.file_content_hash {
-            path: checked,
-            sha256_hex: sha256_hex,
-        });
+        self.deps.append(InvalidationDep.file_content_hash { path: checked, sha256_hex: sha256_hex });
     }
 
     pub comptime fn record_env_dep(self, name: str, observed: ?str) {
-        self.deps.append(InvalidationDep.env_var_value {
-            name: name,
-            observed: observed,
-        });
+        self.deps.append(InvalidationDep.env_var_value { name: name, observed: observed });
     }
 
     pub comptime fn record_tool_dep(self, tool_name: str, stamp: str) {
-        self.deps.append(InvalidationDep.tool_version_stamp {
-            tool_name: tool_name,
-            stamp: stamp,
-        });
+        self.deps.append(InvalidationDep.tool_version_stamp { tool_name: tool_name, stamp: stamp });
     }
 
     pub pure comptime fn recorded_deps(self) -> List<InvalidationDep> {

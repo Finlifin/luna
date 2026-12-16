@@ -1,8 +1,8 @@
 pub use align.Align;
-pub use array.{Array, ArrayIter, VariadicArrayBuffer};
+pub use array.{Array, ArrayIter, VariadicArrayBuffer}
 pub use layout.Layout;
 pub use manually_drop.ManuallyDrop;
-pub use marker.{TypeMarker, make_type_marker};
+pub use marker.{TypeMarker, make_type_marker}
 pub use maybe_uninit.MaybeUninit;
 pub use non_null.NonNull;
 pub use protocols.iterator.SliceIter;
@@ -81,15 +81,5 @@ pub use raw.{
     write_unaligned,
     zeroed,
     zeroed_storage,
-};
-pub use slice.{
-    BinarySearch,
-    ChunksExactIter,
-    ChunksIter,
-    RChunksExactIter,
-    RChunksIter,
-    Slice,
-    SliceBounds,
-    SliceCopyLenErr,
-    WindowsIter,
-};
+}
+pub use slice.{BinarySearch, ChunksExactIter, ChunksIter, RChunksExactIter, RChunksIter, Slice, SliceBounds, SliceCopyLenErr, WindowsIter}

@@ -126,7 +126,7 @@ fn last_os_errno() -> i32 {
 
 fn close_fd_quiet(fd: i32) {
     if fd >= 0 {
-        let _ = unsafe { posix_c.close(fd) };
+        let _ = unsafe { posix_c.close(fd) }
     }
 }
 
@@ -146,9 +146,7 @@ fn open_cloexec_pipe() -> !IoErr Tuple<i32, i32> {
         }
         let rfd = fds[0].*;
         let wfd = fds[1].*;
-        if unsafe { posix_c.fcntl(rfd, POSIX_F_SETFD, POSIX_FD_CLOEXEC) } < 0
-            or unsafe { posix_c.fcntl(wfd, POSIX_F_SETFD, POSIX_FD_CLOEXEC) } < 0
-        {
+        if unsafe { posix_c.fcntl(rfd, POSIX_F_SETFD, POSIX_FD_CLOEXEC) } < 0 or unsafe { posix_c.fcntl(wfd, POSIX_F_SETFD, POSIX_FD_CLOEXEC) } < 0 {
             let err = last_os_errno();
             close_fd_quiet(rfd);
             close_fd_quiet(wfd);
@@ -169,7 +167,7 @@ fn open_dev_null(read_only: bool) -> i32 {
 
 fn write_child_errno_and_exit(err_fd: i32, code: i32) -> NoReturn {
     var val: i32 = if code <= 0 { 5 } else { code }
-    let _ = unsafe { posix_c.write(err_fd, builtin.mem.ptr_addr(val.ref), 4usize) };
+    let _ = unsafe { posix_c.write(err_fd, builtin.mem.ptr_addr(val.ref), 4usize) }
     close_fd_quiet(err_fd);
     unsafe {
         posix_c._exit(127);
@@ -192,11 +190,7 @@ fn read_child_exec_errno(err_fd: i32) -> ?i32 {
         }
         got += n.as(usize);
     }
-    if got >= 4usize {
-        buf
-    } else {
-        null
-    }
+    if got >= 4usize { buf } else { null }
 }
 
 fn reap_pid_blocking(pid: i32, status_out: *i32) -> !IoErr void {
@@ -211,10 +205,7 @@ fn reap_pid_blocking(pid: i32, status_out: *i32) -> !IoErr void {
     }
 }
 
-fn read_fd_into_vec(
-    fd: i32,
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-) -> ![AllocErr, IoErr] bool
+fn read_fd_into_vec(fd: i32, out: *Vec<u8, .A = A, .allocator = alloc>) -> ![AllocErr, IoErr] bool
 where
     A: Type,
     requires A :- Allocator,
@@ -292,10 +283,11 @@ where
             }
             continue;
         }
-        var pfds: Array<posix_c.PollFd, 2> = [
-            posix_c.PollFd { fd: g0.raw(), events: POSIX_POLLIN, revents: 0i16 },
-            posix_c.PollFd { fd: g1.raw(), events: POSIX_POLLIN, revents: 0i16 },
-        ];
+        var pfds: Array<posix_c.PollFd, 2> =
+            [
+                posix_c.PollFd { fd: g0.raw(), events: POSIX_POLLIN, revents: 0i16 },
+                posix_c.PollFd { fd: g1.raw(), events: POSIX_POLLIN, revents: 0i16 },
+            ];
         let rc = unsafe { posix_c.poll(builtin.mem.ptr_addr(pfds.ref), 2usize, -1) }
         if rc < 0 {
             let err = last_os_errno();
@@ -683,6 +675,7 @@ impl Child {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         var child = self;
+
         -- Drop stdin so child sees EOF immediately.
         if child.stdin_fd >= 0 {
             close_fd_quiet(child.stdin_fd);
@@ -697,11 +690,7 @@ impl Child {
         var stderr_buf = Vec<u8, .A = A, .allocator = allocator>.new();
         drain_two_pipes<A, allocator>(out_fd, err_fd, stdout_buf.ref, stderr_buf.ref)!;
         let status = child.wait()!;
-        Output<.A = A, .allocator = allocator> {
-            status: status,
-            stdout: stdout_buf,
-            stderr: stderr_buf,
-        }
+        Output<.A = A, .allocator = allocator> { status: status, stdout: stdout_buf, stderr: stderr_buf }
     }
 
     pub fn wait_with_output(self) -> !DecideAllocErr(allocator) !IoErr Output<.A = A, .allocator = allocator>
@@ -721,7 +710,6 @@ impl Child {
 }
 
 -- ── Command Builder ──────────────────────────────────────────────────────────
-
 struct EnvMutation
 where
     .A: Type = DefaultAllocator,
@@ -1197,7 +1185,7 @@ where
             -- Apply environment mutations.
             if do_env_clear {
                 inline if build.target.is_linux() {
-                    let _ = unsafe { posix_c.clearenv() };
+                    let _ = unsafe { posix_c.clearenv() }
                 }
             }
             for i in 0usize..env_count {
@@ -1214,7 +1202,7 @@ where
                 }
             }
 
-            let _ = unsafe { posix_c.execvp(prog_addr, argv_addr) };
+            let _ = unsafe { posix_c.execvp(prog_addr, argv_addr) }
             write_child_errno_and_exit(err_w, last_os_errno())
         }
 
@@ -1238,14 +1226,7 @@ where
             null => {},
         }
 
-        Child {
-            pid: pid,
-            exited: false,
-            cached_status: ExitStatus.from_raw(0),
-            stdin_fd: stdin_w,
-            stdout_fd: stdout_r,
-            stderr_fd: stderr_r,
-        }
+        Child { pid: pid, exited: false, cached_status: ExitStatus.from_raw(0), stdin_fd: stdin_w, stdout_fd: stdout_r, stderr_fd: stderr_r }
     }
 
     pub fn try_spawn(*self) -> ![AllocErr, IoErr] Child {

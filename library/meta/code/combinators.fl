@@ -2,15 +2,7 @@ use List;
 use ast.span.SourceSpan;
 use bindings;
 use builtin.{Any, Integer, Symbol, Type, bool, void}
-use code.types.{
-    ArmCode,
-    CodeContext,
-    CodeErr,
-    CodeWitness,
-    ContextEntry,
-    ExprCode,
-    PatternCode,
-}
+use code.types.{ArmCode, CodeContext, CodeErr, CodeWitness, ContextEntry, ExprCode, PatternCode}
 
 {- Forward any code or comptime witness while preserving its recovered evidence. -}
 pub comptime fn keep(value: Any) -> Any {
@@ -23,23 +15,23 @@ pub comptime fn select_any(flag: bool, when_true: Any, when_false: Any) -> Any {
 }
 
 {- Forward a typed closed expression code witness. -}
-pub pure comptime fn keep_expr(code: <|- T>) -> <|- T> where T {
+pub pure comptime fn keep_expr(code: < |- T >) -> < |- T > where T {
     code
 }
 
 {- Select one of two closed expression code witnesses at comptime. -}
-pub pure comptime fn select_expr(flag: bool, when_true: <|- T>, when_false: <|- T>) -> <|- T> where T {
+pub pure comptime fn select_expr(flag: bool, when_true: < |- T >, when_false: < |- T >) -> < |- T > where T {
     if flag { when_true } else { when_false }
 }
 
 {- Return the first closed expression code element from a non-empty variadic sequence. -}
-pub pure comptime fn first_expr(head: <|- T>, ...tail: <|- T>) -> <|- T> where T {
+pub pure comptime fn first_expr(head: < |- T >, ...tail: < |- T >) -> < |- T > where T {
     head
 }
 
 {- Return the final closed expression code element from a non-empty variadic sequence. -}
-pub pure comptime fn last_expr(head: <|- T>, ...tail: <|- T>) -> <|- T> where T {
-    var current: <|- T> = head;
+pub pure comptime fn last_expr(head: < |- T >, ...tail: < |- T >) -> < |- T > where T {
+    var current: < |- T > = head;
     for elem in tail'tuple_enumerate {
         current = elem;
     }
@@ -47,7 +39,7 @@ pub pure comptime fn last_expr(head: <|- T>, ...tail: <|- T>) -> <|- T> where T 
 }
 
 {- Count the number of expression code witnesses supplied to a variadic code call. -}
-pub pure comptime fn count_exprs(...items: <|- T>) -> Integer where T {
+pub pure comptime fn count_exprs(...items: < |- T >) -> Integer where T {
     var count: Integer = 0;
     for _ in items'tuple_enumerate {
         count += 1;
@@ -67,11 +59,7 @@ impl Type {
 }
 
 {- Verify that an `ExprCode` satisfies the expected context and result type. -}
-pub pure comptime fn assert_expr_code(
-    expr: ExprCode,
-    expected_ctx: CodeContext,
-    expected_type: Type,
-) -> !CodeErr ExprCode {
+pub pure comptime fn assert_expr_code(expr: ExprCode, expected_ctx: CodeContext, expected_type: Type) -> !CodeErr ExprCode {
     if expr.ResultType() != expected_type {
         return error CodeErr.TypeMismatch;
     }
@@ -82,10 +70,7 @@ pub pure comptime fn assert_expr_code(
 }
 
 {- Verify that an `ExprCode` is closed (empty runtime context) and has the expected result type. -}
-pub pure comptime fn assert_closed_expr(
-    expr: ExprCode,
-    expected_type: Type,
-) -> !CodeErr ExprCode {
+pub pure comptime fn assert_closed_expr(expr: ExprCode, expected_type: Type) -> !CodeErr ExprCode {
     if not expr.is_closed() {
         return error CodeErr.UnresolvedContext;
     }
@@ -96,16 +81,13 @@ pub pure comptime fn assert_closed_expr(
 }
 
 {- Compose a checked multi-statement sequence with an optional tail expression. -}
-pub pure comptime fn code_sequence(
-    stmts: List<ExprCode>,
-    .tail: ?ExprCode = null,
-) -> !CodeErr ExprCode {
+pub pure comptime fn code_sequence(stmts: List<ExprCode>, .tail: ?ExprCode = null) -> !CodeErr ExprCode {
     let stmt_count = stmts.len();
     if stmt_count == 0 {
         return tail match {
             tail_expr? => tail_expr,
             null => error CodeErr.EmptySequence,
-        };
+        }
     }
     var ctx = CodeContext.empty();
     var span = SourceSpan.synthetic();
@@ -128,12 +110,7 @@ pub pure comptime fn code_sequence(
 
 {- Bind `binding_name` to `value_expr` in `body_expr`, discharging `binding_name` from `body_expr`'s
    required context and verifying type agreement. -}
-pub pure comptime fn code_let(
-    binding_name: Symbol,
-    value_expr: ExprCode,
-    body_expr: ExprCode,
-    .is_var: bool = false,
-) -> !CodeErr ExprCode {
+pub pure comptime fn code_let(binding_name: Symbol, value_expr: ExprCode, body_expr: ExprCode, .is_var: bool = false) -> !CodeErr ExprCode {
     let _ = is_var;
     var body_outer = CodeContext.empty();
     var i = 0;
@@ -150,19 +127,11 @@ pub pure comptime fn code_let(
         i += 1;
     }
     let combined = value_expr.context().unify(body_outer)!;
-    ExprCode.from_interface(
-        combined,
-        body_expr.ResultType(),
-        .span = value_expr.span().merge(body_expr.span()),
-    )
+    ExprCode.from_interface(combined, body_expr.ResultType(), .span = value_expr.span().merge(body_expr.span()))
 }
 
 {- Compose a checked conditional `if` expression code descriptor. -}
-pub pure comptime fn code_if(
-    cond: ExprCode,
-    then_branch: ExprCode,
-    .else_branch: ?ExprCode = null,
-) -> !CodeErr ExprCode {
+pub pure comptime fn code_if(cond: ExprCode, then_branch: ExprCode, .else_branch: ?ExprCode = null) -> !CodeErr ExprCode {
     if cond.ResultType() != bool {
         return error CodeErr.TypeMismatch;
     }
@@ -187,10 +156,7 @@ pub pure comptime fn code_if(
 }
 
 {- Compose a checked multi-arm `match` expression code descriptor, validating subject and arm types. -}
-pub pure comptime fn code_match(
-    subject: ExprCode,
-    arms: List<ArmCode>,
-) -> !CodeErr ExprCode {
+pub pure comptime fn code_match(subject: ExprCode, arms: List<ArmCode>) -> !CodeErr ExprCode {
     let arm_count = arms.len();
     if arm_count == 0 {
         return error CodeErr.EmptySequence;
@@ -216,22 +182,13 @@ pub pure comptime fn code_match(
 }
 
 {- Compose a checked loop (`while` or iterator loop) expression code descriptor. -}
-pub pure comptime fn code_loop(
-    init_ctx: CodeContext,
-    cond_or_iter: ExprCode,
-    body: ExprCode,
-    .is_while: bool = true,
-) -> !CodeErr ExprCode {
+pub pure comptime fn code_loop(init_ctx: CodeContext, cond_or_iter: ExprCode, body: ExprCode, .is_while: bool = true) -> !CodeErr ExprCode {
     if is_while and cond_or_iter.ResultType() != bool {
         return error CodeErr.TypeMismatch;
     }
     var ctx = init_ctx.unify(cond_or_iter.context())!;
     ctx = ctx.unify(body.context())!;
-    ExprCode.from_interface(
-        ctx,
-        void,
-        .span = cond_or_iter.span().merge(body.span()),
-    )
+    ExprCode.from_interface(ctx, void, .span = cond_or_iter.span().merge(body.span()))
 }
 
 {- Checked CMTT fragment composition: sequence two quoted expression fragments (`first` must yield `void`). -}

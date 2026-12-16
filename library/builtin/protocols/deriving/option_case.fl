@@ -1,5 +1,5 @@
-use mem.raw.{target, zeroed};
-use primitives.{Type, bool, u8, usize};
+use mem.raw.{target, zeroed}
+use primitives.{Type, bool, u8, usize}
 use protocols.patterns.OptionCase;
 
 {-

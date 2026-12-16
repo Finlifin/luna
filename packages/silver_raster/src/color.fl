@@ -2,10 +2,10 @@
     Perceptual `OklchColor` (with shortest-arc hue interpolation), HDR/EDR
     ACES Filmic tone mapping, color gamut descriptors, and `FillStyle`.
 -}
-use builtin.math.{cos, sin};
-use silver_layout.{Vec2, f32_clamp, f32_max};
+use builtin.math.{cos, sin}
+use silver_layout.{Vec2, f32_clamp, f32_max}
 use std.prelude.*;
-use wgpu_kit.{LinearColor, Oklab};
+use wgpu_kit.{LinearColor, Oklab}
 
 pub const DEG_TO_RAD: f32 = 0.017453292519943295f32;
 
@@ -34,24 +34,18 @@ pub pure fn aces_filmic_channel(x: f32) -> f32 {
 
 pub pure fn tone_map_linear(c: LinearColor, mode: ToneMapping) -> LinearColor {
     mode match {
-        .none => LinearColor.new(
-            f32_clamp(c.r, 0.0f32, 1.0f32),
-            f32_clamp(c.g, 0.0f32, 1.0f32),
-            f32_clamp(c.b, 0.0f32, 1.0f32),
-            f32_clamp(c.a, 0.0f32, 1.0f32),
-        ),
-        .reinhard => LinearColor.new(
-            f32_max(0.0f32, c.r) / (1.0f32 + f32_max(0.0f32, c.r)),
-            f32_max(0.0f32, c.g) / (1.0f32 + f32_max(0.0f32, c.g)),
-            f32_max(0.0f32, c.b) / (1.0f32 + f32_max(0.0f32, c.b)),
-            f32_clamp(c.a, 0.0f32, 1.0f32),
-        ),
-        .aces_filmic => LinearColor.new(
-            aces_filmic_channel(c.r),
-            aces_filmic_channel(c.g),
-            aces_filmic_channel(c.b),
-            f32_clamp(c.a, 0.0f32, 1.0f32),
-        ),
+        .none =>
+            LinearColor
+                .new(f32_clamp(c.r, 0.0f32, 1.0f32), f32_clamp(c.g, 0.0f32, 1.0f32), f32_clamp(c.b, 0.0f32, 1.0f32), f32_clamp(c.a, 0.0f32, 1.0f32)),
+        .reinhard =>
+            LinearColor
+                .new(
+                    f32_max(0.0f32, c.r) / (1.0f32 + f32_max(0.0f32, c.r)),
+                    f32_max(0.0f32, c.g) / (1.0f32 + f32_max(0.0f32, c.g)),
+                    f32_max(0.0f32, c.b) / (1.0f32 + f32_max(0.0f32, c.b)),
+                    f32_clamp(c.a, 0.0f32, 1.0f32),
+                ),
+        .aces_filmic => LinearColor.new(aces_filmic_channel(c.r), aces_filmic_channel(c.g), aces_filmic_channel(c.b), f32_clamp(c.a, 0.0f32, 1.0f32)),
     }
 }
 
@@ -70,31 +64,16 @@ derive Clone, Copy, Debug for OklchColor;
 
 impl OklchColor {
     pub pure fn new(l: f32, c: f32, h_deg: f32, alpha: f32) -> Self {
-        OklchColor {
-            l: f32_clamp(l, 0.0f32, 1.0f32),
-            c: f32_max(0.0f32, c),
-            h_deg: h_deg,
-            alpha: f32_clamp(alpha, 0.0f32, 1.0f32),
-        }
+        OklchColor { l: f32_clamp(l, 0.0f32, 1.0f32), c: f32_max(0.0f32, c), h_deg: h_deg, alpha: f32_clamp(alpha, 0.0f32, 1.0f32) }
     }
 
     pub pure fn with_alpha(self, alpha: f32) -> Self {
-        OklchColor {
-            l: self.l,
-            c: self.c,
-            h_deg: self.h_deg,
-            alpha: f32_clamp(alpha, 0.0f32, 1.0f32),
-        }
+        OklchColor { l: self.l, c: self.c, h_deg: self.h_deg, alpha: f32_clamp(alpha, 0.0f32, 1.0f32) }
     }
 
     pub pure fn to_oklab(self) -> Oklab {
         let rad = self.h_deg * DEG_TO_RAD;
-        Oklab {
-            l: self.l,
-            a: self.c * cos(rad),
-            b: self.c * sin(rad),
-            alpha: self.alpha,
-        }
+        Oklab { l: self.l, a: self.c * cos(rad), b: self.c * sin(rad), alpha: self.alpha }
     }
 
     pub pure fn to_linear(self) -> LinearColor {
@@ -135,27 +114,14 @@ impl FillStyle {
                 let dx = p1.x - p0.x;
                 let dy = p1.y - p0.y;
                 let len2 = dx * dx + dy * dy;
-                let t = if len2 <= 1.0e-6f32 {
-                    0.0f32
-                } else {
-                    f32_clamp(((x - p0.x) * dx + (y - p0.y) * dy) / len2, 0.0f32, 1.0f32)
-                };
-                LinearColor.new(
-                    c0.r + (c1.r - c0.r) * t,
-                    c0.g + (c1.g - c0.g) * t,
-                    c0.b + (c1.b - c0.b) * t,
-                    c0.a + (c1.a - c0.a) * t,
-                )
+                let t = if len2 <= 1.0e-6f32 { 0.0f32 } else { f32_clamp(((x - p0.x) * dx + (y - p0.y) * dy) / len2, 0.0f32, 1.0f32) }
+                LinearColor.new(c0.r + (c1.r - c0.r) * t, c0.g + (c1.g - c0.g) * t, c0.b + (c1.b - c0.b) * t, c0.a + (c1.a - c0.a) * t)
             },
             .oklch_gradient(c0, c1, p0, p1) => {
                 let dx = p1.x - p0.x;
                 let dy = p1.y - p0.y;
                 let len2 = dx * dx + dy * dy;
-                let t = if len2 <= 1.0e-6f32 {
-                    0.0f32
-                } else {
-                    f32_clamp(((x - p0.x) * dx + (y - p0.y) * dy) / len2, 0.0f32, 1.0f32)
-                };
+                let t = if len2 <= 1.0e-6f32 { 0.0f32 } else { f32_clamp(((x - p0.x) * dx + (y - p0.y) * dy) / len2, 0.0f32, 1.0f32) }
                 c0.lerp(c1, t).to_linear()
             },
         }

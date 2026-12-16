@@ -8,7 +8,6 @@ use mem.layout.Layout;
     no live-count tracking and no free-list bookkeeping — designed for extreme
     throughput temporary parsing and serialization scratchpads.
 -}
-
 pub struct ScratchMark {
     cursor: usize,
 }
@@ -22,23 +21,19 @@ pub struct ScratchAllocator {
 }
 
 impl ScratchAllocator {
-    pub unsafe pure fn from_raw_parts(base: usize, cap_bytes: usize) -> Self {
+    pub pure unsafe fn from_raw_parts(base: usize, cap_bytes: usize) -> Self {
         let end = builtin.mem.checked_add_usize(base, cap_bytes) match {
             v? => v,
             null => base,
-        };
-        ScratchAllocator {
-            cursor: base,
-            end: end,
-            base: base,
         }
+        ScratchAllocator { cursor: base, end: end, base: base }
     }
 
     pub unsafe fn from_raw_block(block: RawBlock) -> Self {
         let cap = block.layout().byte_size_usize() match {
             v? => v,
             null => 0,
-        };
+        }
         ScratchAllocator.from_raw_parts(block.address(), cap)
     }
 
@@ -71,10 +66,10 @@ impl ScratchAllocator {
     fn alloc_bytes_raw(*self, size: usize, align: usize) -> !AllocErr usize {
         let cur = self.cursor.*;
         let mask = align - 1;
-        let rounded? = builtin.mem.checked_add_usize(cur, mask) else { return error AllocErr.OutOfMemory; };
+        let rounded? = builtin.mem.checked_add_usize(cur, mask) else { return error AllocErr.OutOfMemory; }
         let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
         let aligned = builtin.math.bit_and(rounded, inv_mask);
-        let next? = builtin.mem.checked_add_usize(aligned, size) else { return error AllocErr.OutOfMemory; };
+        let next? = builtin.mem.checked_add_usize(aligned, size) else { return error AllocErr.OutOfMemory; }
         if next > self.end.* {
             return error AllocErr.OutOfMemory;
         }
@@ -83,8 +78,8 @@ impl ScratchAllocator {
     }
 
     fn alloc_raw(*self, layout: Layout) -> !AllocErr RawBlock {
-        let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; };
-        let align? = layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; };
+        let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; }
+        let align? = layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; }
         if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
             return error AllocErr.InvalidLayout;
         }
@@ -92,7 +87,7 @@ impl ScratchAllocator {
             return RawBlock.dangling(layout) match {
                 empty? => empty,
                 null => error AllocErr.InvalidLayout,
-            };
+            }
         }
         let addr = self.alloc_bytes_raw(size, align)!;
         unsafe { RawBlock.from_raw_parts(addr, layout) }
@@ -111,9 +106,11 @@ impl Allocator for ScratchAllocator {
 
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
         let block = self.alloc_raw(layout)!;
-        let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; };
+        let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; }
         if size > 0 {
-            unsafe { builtin.mem.set_bytes(block.address(), 0, size); }
+            unsafe {
+                builtin.mem.set_bytes(block.address(), 0, size);
+            }
         }
         block
     }
@@ -123,17 +120,17 @@ impl Allocator for ScratchAllocator {
     }
 
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
-        let new_size? = new_layout.byte_size_usize() else { return error AllocErr.InvalidLayout; };
-        let new_align? = new_layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; };
+        let new_size? = new_layout.byte_size_usize() else { return error AllocErr.InvalidLayout; }
+        let new_align? = new_layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; }
         if new_align == 0 or builtin.math.bit_and(new_align, new_align - 1) != 0 {
             return error AllocErr.InvalidLayout;
         }
-        let old_size? = block.layout().byte_size_usize() else { return error AllocErr.InvalidLayout; };
+        let old_size? = block.layout().byte_size_usize() else { return error AllocErr.InvalidLayout; }
         if new_size == 0 {
             return RawBlock.dangling(new_layout) match {
                 empty? => empty,
                 null => error AllocErr.InvalidLayout,
-            };
+            }
         }
         if old_size == 0 {
             return self.alloc_raw(new_layout) match {
@@ -143,10 +140,11 @@ impl Allocator for ScratchAllocator {
                         .OutOfMemory => error AllocErr.OutOfMemory,
                         .InvalidLayout => error AllocErr.InvalidLayout,
                     },
-            };
+            }
         }
         let addr = block.address();
         let cur = self.cursor.*;
+
         -- Fast in-place tail growth / shrink
         if builtin.math.bit_and(addr, new_align - 1) == 0 {
             if addr >= self.base.* and addr <= cur and cur - addr == old_size {
@@ -165,12 +163,10 @@ impl Allocator for ScratchAllocator {
                     .OutOfMemory => error AllocErr.OutOfMemory,
                     .InvalidLayout => error AllocErr.InvalidLayout,
                 },
-        };
-        let copy_count = if old_size < new_size { old_size } else { new_size };
+        }
+        let copy_count = if old_size < new_size { old_size } else { new_size }
         if copy_count > 0 {
-            builtin
-                .mem
-                .copy_bytes_nonoverlapping(fresh.address(), addr, copy_count);
+            builtin.mem.copy_bytes_nonoverlapping(fresh.address(), addr, copy_count);
         }
         fresh
     }

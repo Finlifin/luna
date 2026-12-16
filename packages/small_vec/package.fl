@@ -11,9 +11,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Small-buffer-optimized vector (SmallVec<T, N>) with inline union storage, zero-cost default allocator, and seamless heap spill.",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" } },
 }

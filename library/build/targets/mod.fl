@@ -1,6 +1,6 @@
 use builtin.{Integer, Symbol, bool, str}
 use info.target.{Endianness, Target}
-use meta.{ComptimeEq, List, str_concat, symbol_to_str};
+use meta.{ComptimeEq, List, str_concat, symbol_to_str}
 
 {- Execution pipeline class: strictly separates host binaries from device projections. -}
 pub enum PipelineKind {
@@ -18,7 +18,9 @@ comptime impl ComptimeEq for PipelineKind {
             PipelineKind.cuda_device => other matches PipelineKind.cuda_device,
             PipelineKind.spirv_shader => other matches PipelineKind.spirv_shader,
             PipelineKind.wgsl_shader => other matches PipelineKind.wgsl_shader,
-            PipelineKind.custom_pipeline(a) =>
+            PipelineKind.custom_pipeline(
+                a,
+            ) =>
                 other match {
                     PipelineKind.custom_pipeline(b) => a == b,
                     _ => false,
@@ -74,21 +76,11 @@ pub struct LinkConfig {
 
 impl LinkConfig {
     pub pure comptime fn default_dynamic() -> LinkConfig {
-        LinkConfig {
-            mode: LinkMode.dynamic_link,
-            search_paths: [],
-            libraries: [],
-            exported_symbols: [],
-        }
+        LinkConfig { mode: LinkMode.dynamic_link, search_paths: [], libraries: [], exported_symbols: [] }
     }
 
     pub pure comptime fn default_static() -> LinkConfig {
-        LinkConfig {
-            mode: LinkMode.static_link,
-            search_paths: [],
-            libraries: [],
-            exported_symbols: [],
-        }
+        LinkConfig { mode: LinkMode.static_link, search_paths: [], libraries: [], exported_symbols: [] }
     }
 
     pub comptime fn add_search_path(self, path: str) {
@@ -123,25 +115,11 @@ impl TargetTriple {
         .endianness: Endianness = Endianness.little_endian,
         .pointer_bits: Integer = 64,
     ) -> TargetTriple {
-        TargetTriple {
-            arch: arch,
-            vendor: vendor,
-            os: os,
-            abi: abi,
-            endianness: endianness,
-            pointer_bits: pointer_bits,
-        }
+        TargetTriple { arch: arch, vendor: vendor, os: os, abi: abi, endianness: endianness, pointer_bits: pointer_bits }
     }
 
     pub pure comptime fn from_target(t: Target) -> TargetTriple {
-        TargetTriple {
-            arch: t.arch,
-            vendor: t.vendor(),
-            os: t.os,
-            abi: t.abi(),
-            endianness: t.endianness(),
-            pointer_bits: t.pointer_bits,
-        }
+        TargetTriple { arch: t.arch, vendor: t.vendor(), os: t.os, abi: t.abi(), endianness: t.endianness(), pointer_bits: t.pointer_bits }
     }
 
     pub pure comptime fn is_64_bit(self) -> bool {
@@ -157,18 +135,9 @@ impl TargetTriple {
     }
 
     pub pure comptime fn canonical(self) -> str {
-        let base = str_concat(
-            str_concat(symbol_to_str(self.arch), "-"),
-            str_concat(
-                str_concat(symbol_to_str(self.vendor), "-"),
-                symbol_to_str(self.os),
-            ),
-        );
-        if self.abi == .none or self.abi == .darwin or self.abi == .wasi {
-            base
-        } else {
-            str_concat(str_concat(base, "-"), symbol_to_str(self.abi))
-        }
+        let base =
+            str_concat(str_concat(symbol_to_str(self.arch), "-"), str_concat(str_concat(symbol_to_str(self.vendor), "-"), symbol_to_str(self.os)));
+        if self.abi == .none or self.abi == .darwin or self.abi == .wasi { base } else { str_concat(str_concat(base, "-"), symbol_to_str(self.abi)) }
     }
 }
 
@@ -247,12 +216,7 @@ impl TargetSpec {
         }
     }
 
-    pub pure comptime fn device_projection(
-        id: Symbol,
-        pipeline: PipelineKind,
-        triple: TargetTriple,
-        artifact_kind: ArtifactKind,
-    ) -> TargetSpec {
+    pub pure comptime fn device_projection(id: Symbol, pipeline: PipelineKind, triple: TargetTriple, artifact_kind: ArtifactKind) -> TargetSpec {
         TargetSpec {
             id: id,
             pipeline: pipeline,

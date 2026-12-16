@@ -26,7 +26,13 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
 
     pub fn try_insert(*self, id: Idx<Tag>, value: T) -> !AllocErr ?T
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.slots.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.slots.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         let index = id.index();
         if index >= self.slots.len() {
@@ -50,14 +56,26 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
 
     pub fn insert(*self, id: Idx<Tag>, value: T) -> !DecideAllocErr(alloc) ?T
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.slots.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.slots.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_insert(id, value))
     }
 
     pub fn remove(*self, id: Idx<Tag>) -> ?T
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.slots.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.slots.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         let previous? = self.slots.replace(id.index(), null) else { return null; }
         let old? = previous else { return null; }
@@ -74,7 +92,13 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
 
     pub fn clear(*self)
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and kill(self.slots.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and kill(self.slots.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         self.slots.clear();
         self.occupied.* = 0usize;

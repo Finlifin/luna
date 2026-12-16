@@ -44,11 +44,7 @@ fn run() -> bool {
     var done = false;
     var seen = false;
     do {
-        var state = State {
-            bit: false,
-            live: true,
-            done: done.ref,
-        }
+        var state = State { bit: false, live: true, done: done.ref }
         let actions = pack {
             call: |target: *bool| {
                 state.bit = not state.bit;

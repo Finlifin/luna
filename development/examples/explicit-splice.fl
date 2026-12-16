@@ -32,8 +32,5 @@ fn construct(value: bool) -> Tuple<bool, bool> {
 const FLAG = true;
 
 fn run() -> Tuple<Tuple<bool, bool>, Tuple<bool, bool>> {
-    (
-        bool.as(Splice).splice(FLAG),
-        bool.as(Splice).splice(false),
-    )
+    (bool.as(Splice).splice(FLAG), bool.as(Splice).splice(false))
 }

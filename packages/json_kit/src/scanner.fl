@@ -1,8 +1,8 @@
 use errors.JsonErr;
 use luts.SCAN_CLASS_LUT;
 use simd;
-use std.prelude.*;
 use simd_json;
+use std.prelude.*;
 use writer.{find_json_escape_fast, swar_escape_mask}
 
 {-

@@ -66,24 +66,14 @@ impl Source for Char {
     assoc Item: Type = Char;
 }
 
-fn pair(
-    comptime A: Type,
-    left: A.as(Source).Item,
-    comptime B: Type,
-    right: B.as(Source).Item,
-) -> Tuple<A.as(Source).Item, B.as(Source).Item>
+fn pair(comptime A: Type, left: A.as(Source).Item, comptime B: Type, right: B.as(Source).Item) -> Tuple<A.as(Source).Item, B.as(Source).Item>
 where
     requires A :- Derived and B :- Source,
 {
     (left, right)
 }
 
-fn forward_pair(
-    comptime A: Type,
-    left: A.as(Source).Item,
-    comptime B: Type,
-    right: B.as(Source).Item,
-) -> Tuple<A.as(Source).Item, B.as(Source).Item>
+fn forward_pair(comptime A: Type, left: A.as(Source).Item, comptime B: Type, right: B.as(Source).Item) -> Tuple<A.as(Source).Item, B.as(Source).Item>
 where
     requires A :- Derived and B :- Source,
 {
@@ -95,11 +85,7 @@ fn associated() -> Tuple<bool, Char> {
     forward_pair(bool, true, Char, 'x')
 }
 
-fn select_default(
-    comptime A: Type,
-    comptime value: A.as(Source).Item,
-    comptime .copy: A.as(Source).Item = value,
-) -> A.as(Source).Item
+fn select_default(comptime A: Type, comptime value: A.as(Source).Item, comptime .copy: A.as(Source).Item = value) -> A.as(Source).Item
 where
     requires A :- Source,
 {
@@ -114,11 +100,7 @@ where
 }
 
 fn defaults() -> Tuple<bool, bool, Char> {
-    (
-        forward_default(bool, true),
-        select_default(bool, true, .copy = false),
-        forward_default(Char, 'x'),
-    )
+    (forward_default(bool, true), select_default(bool, true, .copy = false), forward_default(Char, 'x'))
 }
 
 struct TypeDomain {}
@@ -127,11 +109,7 @@ impl Source for TypeDomain {
     assoc Item: Type = Type;
 }
 
-fn inspect_input(
-    comptime A: Type,
-    comptime value: A.as(Source).Item,
-    comptime .copy: A.as(Source).Item = value,
-) -> bool
+fn inspect_input(comptime A: Type, comptime value: A.as(Source).Item, comptime .copy: A.as(Source).Item = value) -> bool
 where
     requires A :- Source,
 {
@@ -140,11 +118,7 @@ where
 
 fn type_domain() -> Tuple<bool, bool, bool> {
     -- The selected domain decides whether value/copy are Types or bool values.
-    (
-        inspect_input(TypeDomain, bool),
-        inspect_input(TypeDomain, Char),
-        inspect_input(bool, true),
-    )
+    (inspect_input(TypeDomain, bool), inspect_input(TypeDomain, Char), inspect_input(bool, true))
 }
 
 pure comptime fn IndexedValue<T, value: T> -> Type {

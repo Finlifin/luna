@@ -40,6 +40,5 @@ fn run() -> bool {
         and magnitude(42) == 42
         and math.wrapping_abs<.isize'builtin>(-42) == 42
         and magnitude(-2147483648) == -2147483648
-        and math.wrapping_abs<Wide>(-170141183460469231731687303715884105728)
-            == -170141183460469231731687303715884105728
+        and math.wrapping_abs<Wide>(-170141183460469231731687303715884105728) == -170141183460469231731687303715884105728
 }

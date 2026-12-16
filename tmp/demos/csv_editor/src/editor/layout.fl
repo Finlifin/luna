@@ -1,24 +1,24 @@
 use data.{COLS, ROWS, column_name, preview}
+use editor.bindings.{Change, Scope, actions}
 use editor.{Editor, Mode}
-use editor.bindings.{Scope, Change, actions}
-use silver_gui.style.linear_rgb;
 use silver_gui.CellEffect;
+use silver_gui.style.linear_rgb;
 use silver_gui.{
     Animator,
-    Motion,
-    Pose,
     Component,
     Dimension,
     GuiErr,
     LogicalInsets,
+    Motion,
+    Pose,
     SilverApp,
     Theme,
-    repeat,
     UiNode,
     VirtualWindow,
     button,
     hbox,
     label,
+    repeat,
     theme_ctx,
     vbox,
     window_config,
@@ -52,14 +52,7 @@ fn mount() -> SilverApp {
 }
 
 fn line(value: str, width: f32, height: f32, size: u16, color: u32) -> #[theme_ctx] UiNode =
-    label {
-        value,
-        width: Dimension.px(width),
-        height: Dimension.px(height),
-        color: linear_rgb(color),
-        font_px: size,
-        single_line: true,
-    }#;
+    label { value, width: Dimension.px(width), height: Dimension.px(height), color: linear_rgb(color), font_px: size, single_line: true }#;
 
 impl Editor {
     fn tool(*self, title: str, id: u32, width: f32, order: usize) -> #[theme_ctx] UiNode {
@@ -81,15 +74,26 @@ impl Editor {
             height: 34px,
             single_line: true,
             text_align: 0.5f32,
-        }#.motion(Motion.new(
-            .initial = Pose.new(.y = 6.0f32, .opacity = 0.0f32),
-            .hover = Pose.new(.y = -1.5f32, .scale = 1.025f32),
-            .press = Pose.new(.scale = 0.95f32),
-        ).stagger(order, 0.028f32))
+        }#
+            .motion(
+                Motion
+                    .new(
+                        .initial = Pose.new(.y = 6.0f32, .opacity = 0.0f32),
+                        .hover = Pose.new(.y = -1.5f32, .scale = 1.025f32),
+                        .press = Pose.new(.scale = 0.95f32),
+                    )
+                    .stagger(order, 0.028f32),
+            )
     }
 
     fn toolbar(*self, index: usize) -> #[theme_ctx] UiNode {
-        let state = if self.sheet.edited() { "Edited" } else if self.sheet.saved.* == 0u64 { "Original" } else { "Saved" }
+        let state = if self.sheet.edited() {
+            "Edited"
+        } else if self.sheet.saved.* == 0u64 {
+            "Original"
+        } else {
+            "Saved"
+        }
         let name = preview(self.name.as_str(), 32usize);
         hbox {
             height: 68px,
@@ -124,14 +128,7 @@ impl Editor {
             height: 64px,
             padding: LogicalInsets.symmetric(0.0f32, 15.0f32),
             gap: 8.0f32,
-            label {
-                coord.as_str(),
-                width: 90px,
-                height: 34px,
-                appearance: chip(NIGHT, WHITE),
-                single_line: true,
-                text_align: 0.5f32,
-            }#,
+            label { coord.as_str(), width: 90px, height: 34px, appearance: chip(NIGHT, WHITE), single_line: true, text_align: 0.5f32 }#,
             label {
                 value.as_str(),
                 tag: FIELD,
@@ -174,11 +171,19 @@ impl Editor {
     }
 
     fn cell_view(scope: *Scope, slot: usize) -> #[theme_ctx] UiNode {
-        let node = label {
-            "", tag: CELL + slot.as(u32), width: 0px, height: 31px, flex_grow: 1.0f32,
-            font_px: 13u16, single_line: true, text_align: 0.5f32, color: linear_rgb(NIGHT),
-            bg: linear_rgb(WHITE),
-        }#;
+        let node =
+            label {
+                "",
+                tag: CELL + slot.as(u32),
+                width: 0px,
+                height: 31px,
+                flex_grow: 1.0f32,
+                font_px: 13u16,
+                single_line: true,
+                text_align: 0.5f32,
+                color: linear_rgb(NIGHT),
+                bg: linear_rgb(WHITE),
+            }#;
         scope.cell(slot, node, Editor.cell_text, Editor.cell_effect)
     }
 
@@ -210,9 +215,13 @@ impl Editor {
 
     fn table_rows(scope: *Scope) -> #[theme_ctx] UiNode {
         vbox {
-            width: 0px, flex_grow: 1.0f32, height: 544px,
+            width: 0px,
+            flex_grow: 1.0f32,
+            height: 544px,
             hbox {
-                width: 100pct, height: 32px, bg: linear_rgb(0xe0e8ebu32),
+                width: 100pct,
+                height: 32px,
+                bg: linear_rgb(0xe0e8ebu32),
                 label { "#", width: 62px, height: 32px, single_line: true, text_align: 0.5f32, color: linear_rgb(MUTED) }#,
                 repeat(COLS, |j| scope.bind(Change.window, Editor.heading, .index = j))#,
             },
@@ -236,10 +245,7 @@ impl Editor {
     fn panel_width(*self) -> f32 = if self.panel.* { 248.0f32 } else { 0.0f32 }
 
     fn inspector(scope: *Scope) -> UiNode {
-        let panel = vbox {
-            binding: INSPECT, height: 544px, clip: true,
-            scope.bind(Change.selection, Editor.details),
-        }
+        let panel = vbox { binding: INSPECT, height: 544px, clip: true, scope.bind(Change.selection, Editor.details) }
         scope.width(Change.inspector, panel, Editor.panel_width)
     }
 
@@ -285,24 +291,8 @@ impl Editor {
             height: 60px,
             padding: LogicalInsets.symmetric(0.0f32, 13.0f32),
             gap: 8.0f32,
-            label {
-                hint,
-                width: 638px,
-                height: 34px,
-                motion_slot: STATUS,
-                font_px: 13u16,
-                color: linear_rgb(MUTED),
-                single_line: true,
-            }#,
-            label {
-                range.as_str(),
-                width: 310px,
-                height: 34px,
-                font_px: 13u16,
-                color: linear_rgb(MUTED),
-                single_line: true,
-                text_align: 1.0f32,
-            }#,
+            label { hint, width: 638px, height: 34px, motion_slot: STATUS, font_px: 13u16, color: linear_rgb(MUTED), single_line: true }#,
+            label { range.as_str(), width: 310px, height: 34px, font_px: 13u16, color: linear_rgb(MUTED), single_line: true, text_align: 1.0f32 }#,
             self.tool("↑", BACK, 54.0f32, 1usize)#,
             self.tool("↓", NEXT, 54.0f32, 2usize)#,
         }

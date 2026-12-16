@@ -24,12 +24,5 @@ fn identity(value: bool) -> bool {
 }
 
 fn run() -> bool {
-    bool
-        .as(Service)
-        .apply(
-            bool,
-            bool,
-            true,
-            Box<fn(bool) -> bool> { value: identity },
-        )
+    bool.as(Service).apply(bool, bool, true, Box<fn(bool) -> bool> { value: identity })
 }

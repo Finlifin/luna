@@ -14,9 +14,7 @@ comptime fn enabled(flag: bool) -> bool {
 
 fn configured(comptime flag: bool) -> bool {
     -- Match and guard run after this instance receives flag.
-    const found if enabled(found) = flag else {
-        return false;
-    }
+    const found if enabled(found) = flag else { return false; }
     found
 }
 
@@ -33,9 +31,7 @@ pure comptime fn Descriptor<T, value: T> -> .Type'builtin {
 
 fn described_configuration(comptime flag: bool) -> bool {
     -- Inspect Descriptor's explicit inputs; its body is not unfolded.
-    const Descriptor<T, value> = Descriptor<bool, true> else {
-        return false;
-    }
+    const Descriptor<T, value> = Descriptor<bool, true> else { return false; }
     let checked: T = value;
     checked and flag
 }
@@ -115,11 +111,7 @@ fn invert(value: bool) -> bool {
     not value
 }
 
-fn configured_callback(
-    comptime Container: .Type'builtin,
-    action: fn(bool) -> bool,
-    value: bool,
-) -> bool {
+fn configured_callback(comptime Container: .Type'builtin, action: fn(bool) -> bool, value: bool) -> bool {
     let callback: fn(Container.Value) -> Container.Value = action;
     callback(value)
 }

@@ -34,13 +34,26 @@ struct RasterPort {
 impl RasterPort {
     fn new() -> Self {
         RasterPort {
-            even: FrameArena.new(), odd: FrameArena.new(),
-            published: AtomicU64.new(0u64), taken: AtomicU64.new(0u64),
-            failed: AtomicU64.new(0u64), closing: AtomicU64.new(0u64),
-            ready: Semaphore.new(0usize), done: Semaphore.new(0usize),
-            damage: null, submission: null, failure: null,
-            gpu: false, webgpu: false, profile: false, width: 0u32, height: 0u32,
-            enabled: false, busy: false, staged: false, stopping: false,
+            even: FrameArena.new(),
+            odd: FrameArena.new(),
+            published: AtomicU64.new(0u64),
+            taken: AtomicU64.new(0u64),
+            failed: AtomicU64.new(0u64),
+            closing: AtomicU64.new(0u64),
+            ready: Semaphore.new(0usize),
+            done: Semaphore.new(0usize),
+            damage: null,
+            submission: null,
+            failure: null,
+            gpu: false,
+            webgpu: false,
+            profile: false,
+            width: 0u32,
+            height: 0u32,
+            enabled: false,
+            busy: false,
+            staged: false,
+            stopping: false,
         }
     }
 
@@ -86,13 +99,17 @@ impl RasterPort {
         self.done.acquire().forget();
         self.busy.* = false;
         return error RenderErr.BackendUnavailable while self.broken();
-        if self.failure.* is err? do { return error err; }
+        if self.failure.* is err? do {
+            return error err;
+        }
         let frame? = self.submission.* else { builtin.control.runtime_abort(); }
         frame
     }
 
     fn stop(*self) {
-        if self.busy.* and not self.gpu.* { self.done.acquire().forget(); }
+        if self.busy.* and not self.gpu.* {
+            self.done.acquire().forget();
+        }
         self.busy.* = false;
         self.stopping.* = true;
         self.closing.store(1u64, AtomicOrdering.release);
@@ -109,6 +126,7 @@ impl RasterPort {
             let running = animator.running();
             if not running {
                 self.ready.acquire().forget();
+
                 -- A producer can be preempted between release-publishing
                 -- the slot and issuing the wake. Ignore that late wake.
                 if self.published.load(AtomicOrdering.acquire) == seq {
@@ -117,6 +135,7 @@ impl RasterPort {
                 }
             }
             return while self.closing.load(AtomicOrdering.acquire) != 0u64;
+
             -- Sample running compositor springs as late as possible. A fresh
             -- layout snapshot is already sampled, so its GPU work can overlap
             -- the wait for permission to present the next surface commit.
@@ -128,13 +147,17 @@ impl RasterPort {
             let next = self.published.load(AtomicOrdering.acquire);
             let fresh = next != seq;
             if fresh and running {
-                if self.ready.try_acquire() is permit? do { permit.forget(); }
+                if self.ready.try_acquire() is permit? do {
+                    permit.forget();
+                }
             }
             let arena = self.slot(next);
             let now = std.time.Instant.now();
             let dt = if running { prev.elapsed().as_micros().as(u64).as(f32) * 0.000001f32 } else { 0.0f32 }
             prev = now;
-            if fresh and seq != 0u64 { animator.presented(arena, backend.frame_count()); }
+            if fresh and seq != 0u64 {
+                animator.presented(arena, backend.frame_count());
+            }
             animator.sample(arena, dt);
             if fresh {
                 seq = next;
@@ -142,14 +165,18 @@ impl RasterPort {
             }
             let frame = backend.submit_arena(arena, animator.ref, seq, |addr| unsafe { gpu.submit(addr) }, .webgpu = gpu.webgpu.*)!;
             if self.profile.* {
-                std.fmt.eprintln("silver render_us {}", now.elapsed().as_micros().as(u64))! { _ => {}, }
+                std.fmt.eprintln("silver render_us {}", now.elapsed().as_micros().as(u64))! {
+                    _ => {},
+                }
             }
             if not running {
                 let ready = unsafe { gpu.wait_frame() }
                 return while self.closing.load(AtomicOrdering.acquire) != 0u64;
                 return error RenderErr.BackendUnavailable while not ready;
             }
-            if not running and animator.running() { prev = std.time.Instant.now(); }
+            if not running and animator.running() {
+                prev = std.time.Instant.now();
+            }
             let shown = unsafe { gpu.present() }
             return error RenderErr.BackendUnavailable while not shown;
             animator.presented(arena, frame.frame_number);
@@ -183,7 +210,9 @@ impl RasterPort {
                 error err => self.failure.* = err,
             }
             if self.profile.* {
-                std.fmt.eprintln("silver render_us {}", start.elapsed().as_micros().as(u64))! { _ => {}, }
+                std.fmt.eprintln("silver render_us {}", start.elapsed().as_micros().as(u64))! {
+                    _ => {},
+                }
             }
             self.done.add_permits(1usize);
             notify_window(wake);

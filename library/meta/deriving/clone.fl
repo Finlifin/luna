@@ -1,9 +1,9 @@
 use bindings;
-use builtin.{Symbol, Type, usize};
+use builtin.{Symbol, Type, usize}
 use data.object.Object;
 use data.resources.ComptimeClone;
 use enums as enums;
-use reflection.structure.{enum_variant_field_types, struct_field_names};
+use reflection.structure.{enum_variant_field_types, struct_field_names}
 use structs as structs;
 
 ^attrs.derivation.default

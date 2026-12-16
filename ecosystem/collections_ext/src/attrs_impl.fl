@@ -14,9 +14,5 @@ pub pure comptime fn soa_align(bytes: usize) -> Object {
     { collections_ext_soa_align: bytes }
 }
 
-pub const hot_column: Object = {
-    collections_ext_hot_column: true,
-}
-pub const cold_column: Object = {
-    collections_ext_cold_column: true,
-}
+pub const hot_column: Object = { collections_ext_hot_column: true }
+pub const cold_column: Object = { collections_ext_cold_column: true }

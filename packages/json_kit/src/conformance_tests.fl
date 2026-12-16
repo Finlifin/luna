@@ -1723,33 +1723,38 @@ test complex_5_level_nested_schema_enums_and_allocators {
     -- FixedBufferAllocator OOM test (tiny 64-byte buffer must cleanly return OOM without abort!)
     var tiny_storage = Array<u8, 64>.from_repeat(0u8);
     let tiny_layout? = Layout.array(u8, 64u64) else { fail() }
+
     -- Each check releases its allocator before reusing the same stack storage.
     (do {
-        var fba = (unsafe {
-            let block = RawBlock.from_ptr(tiny_storage.as_mut_ptr(), tiny_layout);
-            FixedBufferAllocator.from_raw_block(block)
-        });
+        var fba =
+            (unsafe {
+                let block = RawBlock.from_ptr(tiny_storage.as_mut_ptr(), tiny_layout);
+                FixedBufferAllocator.from_raw_block(block)
+            });
         expect(check_dom_oom(pretty_5lvl, fba.ref));
     });
     (do {
-        var fba = (unsafe {
-            let block = RawBlock.from_ptr(tiny_storage.as_mut_ptr(), tiny_layout);
-            FixedBufferAllocator.from_raw_block(block)
-        });
+        var fba =
+            (unsafe {
+                let block = RawBlock.from_ptr(tiny_storage.as_mut_ptr(), tiny_layout);
+                FixedBufferAllocator.from_raw_block(block)
+            });
         expect(check_bdom_oom(pretty_5lvl, fba.ref));
     });
     (do {
-        var fba = (unsafe {
-            let block = RawBlock.from_ptr(tiny_storage.as_mut_ptr(), tiny_layout);
-            FixedBufferAllocator.from_raw_block(block)
-        });
+        var fba =
+            (unsafe {
+                let block = RawBlock.from_ptr(tiny_storage.as_mut_ptr(), tiny_layout);
+                FixedBufferAllocator.from_raw_block(block)
+            });
         expect(check_ser_oom(parsed.ref, fba.ref));
     });
     (do {
-        var fba = (unsafe {
-            let block = RawBlock.from_ptr(tiny_storage.as_mut_ptr(), tiny_layout);
-            FixedBufferAllocator.from_raw_block(block)
-        });
+        var fba =
+            (unsafe {
+                let block = RawBlock.from_ptr(tiny_storage.as_mut_ptr(), tiny_layout);
+                FixedBufferAllocator.from_raw_block(block)
+            });
         let de_oom = OrgEnvelope<.A = FixedBufferAllocator, .allocator = fba.ref>.as(Deserialize<.json>).deserialize(wire_bytes.as_slice());
         expect(de_oom.contains_err(DeserializeErr.AllocFailed));
     });

@@ -47,13 +47,7 @@ where
         headers: Headers<.A = A, .allocator = alloc>,
         body: B,
     ) -> &(method, uri, headers, body) Self {
-        HttpRequest<B, .A = A, .allocator = alloc> {
-            method: method,
-            uri: uri,
-            version: version,
-            headers: headers,
-            body: body,
-        }
+        HttpRequest<B, .A = A, .allocator = alloc> { method: method, uri: uri, version: version, headers: headers, body: body }
     }
 
     pub fn method(*self) -> &self.method.* Method {
@@ -101,18 +95,8 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(
-        status: StatusCode,
-        version: Version,
-        headers: Headers<.A = A, .allocator = alloc>,
-        body: B,
-    ) -> Self {
-        HttpResponse<B, .A = A, .allocator = alloc> {
-            status: status,
-            version: version,
-            headers: headers,
-            body: body,
-        }
+    pub fn new(status: StatusCode, version: Version, headers: Headers<.A = A, .allocator = alloc>, body: B) -> Self {
+        HttpResponse<B, .A = A, .allocator = alloc> { status: status, version: version, headers: headers, body: body }
     }
 
     pub fn status(*self) -> StatusCode {

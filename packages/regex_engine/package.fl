@@ -5,14 +5,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Linear-time O(n*m) Thompson NFA and PikeVM regular expression engine immune to ReDoS",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        simd: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../simd",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" }, simd: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../simd" } },
 }

@@ -17,9 +17,5 @@ comptime fn wrapper(data: Nested) -> < |- bool > {
 }
 
 fn run() -> bool {
-    ~<wrapper(
-        Nested {
-            callback: Callback { apply: invert },
-        },
-    )>
+    ~<wrapper(Nested { callback: Callback { apply: invert } })>
 }

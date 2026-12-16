@@ -5,9 +5,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Fast non-cryptographic hashing and checksums (xxHash64, FNV-1a 64, Murmur3-32, CRC32 IEEE/C, Adler-32)",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" } },
 }

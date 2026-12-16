@@ -1,7 +1,7 @@
 use builtin.{Integer, Symbol, bool, str, u8}
-use meta.{ComptimeEq, List, SourceSpan, str_concat, symbol_to_str};
+use meta.{ComptimeEq, List, SourceSpan, str_concat, symbol_to_str}
 use package.PackageId;
-use tasks.{BuildTaskErr, InvalidationDep};
+use tasks.{BuildTaskErr, InvalidationDep}
 use util.validate_relative_path;
 
 {- Category of a generated artifact registered during build execution. -}
@@ -124,10 +124,7 @@ pub pure comptime fn emit_config_module(
     .origin: SourceSpan = SourceSpan.synthetic(),
     .deps: List<InvalidationDep> = [],
 ) -> !BuildTaskErr GeneratedEntry {
-    let rel_path = str_concat(
-        str_concat("generated/", symbol_to_str(module_name)),
-        ".fl",
-    );
+    let rel_path = str_concat(str_concat("generated/", symbol_to_str(module_name)), ".fl");
     let checked_path = validate_relative_path(rel_path)!;
     GeneratedEntry {
         logical_module_path: [.generated, module_name],
@@ -149,10 +146,7 @@ pub struct GeneratedRegistry {
 
 impl GeneratedRegistry {
     pub pure comptime fn new(owner_package: PackageId) -> GeneratedRegistry {
-        GeneratedRegistry {
-            owner_package: owner_package,
-            entries: [],
-        }
+        GeneratedRegistry { owner_package: owner_package, entries: [] }
     }
 
     pub pure comptime fn len(self) -> Integer {
@@ -195,14 +189,7 @@ impl GeneratedRegistry {
         .origin: SourceSpan = SourceSpan.synthetic(),
         .deps: List<InvalidationDep> = [],
     ) -> !BuildTaskErr GeneratedEntry {
-        let entry = register_generated_source(
-            self.owner_package,
-            logical_module,
-            relative_path,
-            content,
-            .origin = origin,
-            .deps = deps,
-        )!;
+        let entry = register_generated_source(self.owner_package, logical_module, relative_path, content, .origin = origin, .deps = deps)!;
         self.push_unique(entry)
     }
 
@@ -214,14 +201,7 @@ impl GeneratedRegistry {
         .origin: SourceSpan = SourceSpan.synthetic(),
         .deps: List<InvalidationDep> = [],
     ) -> !BuildTaskErr GeneratedEntry {
-        let entry = register_generated_bytes(
-            self.owner_package,
-            relative_path,
-            bytes,
-            kind,
-            .origin = origin,
-            .deps = deps,
-        )!;
+        let entry = register_generated_bytes(self.owner_package, relative_path, bytes, kind, .origin = origin, .deps = deps)!;
         self.push_unique(entry)
     }
 
@@ -232,13 +212,7 @@ impl GeneratedRegistry {
         .origin: SourceSpan = SourceSpan.synthetic(),
         .deps: List<InvalidationDep> = [],
     ) -> !BuildTaskErr GeneratedEntry {
-        let entry = emit_config_module(
-            self.owner_package,
-            module_name,
-            flurry_source,
-            .origin = origin,
-            .deps = deps,
-        )!;
+        let entry = emit_config_module(self.owner_package, module_name, flurry_source, .origin = origin, .deps = deps)!;
         self.push_unique(entry)
     }
 }

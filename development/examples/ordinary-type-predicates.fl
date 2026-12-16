@@ -44,10 +44,5 @@ where
 }
 
 fn run() -> Tuple<bool, bool, bool, bool> {
-    (
-        convert(bool, bool, true),
-        same_default(bool),
-        choice('x''type),
-        allowed(bool),
-    )
+    (convert(bool, bool, true), same_default(bool), choice('x''type), allowed(bool))
 }

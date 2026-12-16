@@ -6,18 +6,8 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Zero-copy RFC 3986 URI parser, percent codec, HTTP/1.1 head codec with CRLF guard, and RFC 9112 chunked streaming codec",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        wire: {
-            namespace: "lang.flurry",
-            version: "^0.1.0",
-            path: "../../ecosystem/wire",
-        },
-        simd: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../simd",
-        },
+        std: { namespace: "lang.flurry" },
+        wire: { namespace: "lang.flurry", version: "^0.1.0", path: "../../ecosystem/wire" },
+        simd: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../simd" },
     },
 }

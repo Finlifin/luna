@@ -14,18 +14,25 @@
       and direct-passing `#theme_ctx`.
 -}
 pub use silver_draw.{Ease, Motion, Pose, Transition}
+
 pub mod app;
 pub mod fixed;
 pub mod mounting;
-pub use mounting.{Handle, CellEffect, BindingSet, MountableView, MountedState}
+
+pub use mounting.{BindingSet, CellEffect, Handle, MountableView, MountedState}
+
 pub mod control_chain;
 pub mod motion;
+
 pub use motion.InteractionSprings;
+
 pub mod dsl;
 pub mod runtime;
 pub mod scheduler;
 pub mod virtual_grid;
+
 pub use virtual_grid.{GridCell, VirtualGrid}
+
 mod raster_port;
 mod controls;
 pub mod desktop;
@@ -72,25 +79,38 @@ pub use dsl.{
     UiProps,
     Visual,
     branch,
-    each,
     button,
     card,
     components,
+    each,
     framebuffer,
     grid,
     hbox,
     label,
     panel,
     progress,
-    slider,
-    secondary_button,
-    toggle_button,
     repeat,
+    secondary_button,
     show_if,
+    slider,
     spacer,
+    toggle_button,
     vbox,
 }
-pub use runtime.{CoroutineStep, DragSummary, StackInstance, WidgetEvent, WidgetFlags, WidgetId, await_completion, drag_controller, frame_yield, next_frame, pull_event, widget_wait}
+pub use runtime.{
+    CoroutineStep,
+    DragSummary,
+    StackInstance,
+    WidgetEvent,
+    WidgetFlags,
+    WidgetId,
+    await_completion,
+    drag_controller,
+    frame_yield,
+    next_frame,
+    pull_event,
+    widget_wait,
+}
 pub use theme.{Theme, theme_ctx}
 
 -- Convenient top-level re-exports from independent Silver packages

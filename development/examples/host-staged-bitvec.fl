@@ -15,10 +15,7 @@ fn twice() -> defer .BitVec'builtin<N> where N: .Integer'builtin {
     not not 1
 }
 
-fn relay(
-    comptime width: .Integer'builtin,
-    callback: defer (fn() -> .BitVec'builtin<width>),
-) -> defer (fn() -> .BitVec'builtin<width>) {
+fn relay(comptime width: .Integer'builtin, callback: defer (fn() -> .BitVec'builtin<width>)) -> defer (fn() -> .BitVec'builtin<width>) {
     callback
 }
 
@@ -45,9 +42,7 @@ fn ordinary_factory(comptime width: .Integer'builtin) -> defer (fn() -> .BitVec'
     ones<width>
 }
 
-fn defaulted_factory(
-    comptime .width: .Integer'builtin = 8,
-) -> defer (fn() -> .BitVec'builtin<width>) {
+fn defaulted_factory(comptime .width: .Integer'builtin = 8) -> defer (fn() -> .BitVec'builtin<width>) {
     ones<width>
 }
 
@@ -64,9 +59,7 @@ comptime fn increment(width: .Integer'builtin) -> .Integer'builtin {
     width + 1
 }
 
-fn computed_factory(
-    comptime width: .Integer'builtin,
-) -> defer (fn() -> .BitVec'builtin<width + 1>) {
+fn computed_factory(comptime width: .Integer'builtin) -> defer (fn() -> .BitVec'builtin<width + 1>) {
     ones<increment(width)>
 }
 

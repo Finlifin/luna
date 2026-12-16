@@ -1,17 +1,16 @@
-use builtin.mem.{MaybeUninit, ptr_addr, raw_read, raw_write};
-use grammar.{JsonByte, JsonErr, json_byte};
+use builtin.mem.{MaybeUninit, ptr_addr, raw_read, raw_write}
+use grammar.{JsonByte, JsonErr, json_byte}
 use meta;
-use reader.{JsonReader, JsonStr};
-use std.mem.{Allocator, DefaultAllocator};
+use reader.{JsonReader, JsonStr}
+use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
-use writer.{write_byte, write_bytes, write_json_field_key, write_json_num, write_json_str};
+use writer.{write_byte, write_bytes, write_json_field_key, write_json_num, write_json_str}
 
 {-
     Typed streaming `JsonDecode` / `JsonEncode` protocol for `json_kit_neo`.
     Uses regular `comptime T: Type` parameters (`from_json_str(T, input)`),
     runtime-dependent allocator propagation, and zero-copy `JsonStr` support.
 -}
-
 pub trait JsonDecode {
     fn decode_json(reader: *JsonReader, depth: usize, max_depth: usize) -> !JsonErr Self;
 }
@@ -285,7 +284,10 @@ where
         let next_depth = depth.wrapping_add(1usize);
         while true {
             let elem = T.decode_json(reader, next_depth, max_depth)!;
-            out.try_push(elem) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+            out.try_push(elem) match {
+                _! => {},
+                error _ => return error JsonErr.OutOfMemory,
+            }
             break while not reader.try_consume_byte(0x2Cu8);
         }
         reader.expect_byte(0x5Du8)!;
@@ -314,7 +316,7 @@ where
             if i > 0usize {
                 write_byte(out, 0x2Cu8)!;
             }
-            let elem? = self.get_ref(i) else { break; };
+            let elem? = self.get_ref(i) else { break; }
             elem.encode_json(out)!;
             i = i.wrapping_add(1usize);
         }
@@ -325,12 +327,7 @@ where
 -- ============================================================================
 -- Top-Level Convenience Entrypoints (Regular `comptime T: Type` Param!)
 -- ============================================================================
-
-pub fn from_json_str(
-    comptime T: Type,
-    input: str,
-    .max_depth: usize = 64usize,
-) -> !JsonErr T
+pub fn from_json_str(comptime T: Type, input: str, .max_depth: usize = 64usize) -> !JsonErr T
 where
     requires T :- JsonDecode,
 {
@@ -340,11 +337,7 @@ where
     val
 }
 
-pub fn from_json_slice(
-    comptime T: Type,
-    input: Slice<u8>,
-    .max_depth: usize = 64usize,
-) -> !JsonErr T
+pub fn from_json_slice(comptime T: Type, input: Slice<u8>, .max_depth: usize = 64usize) -> !JsonErr T
 where
     requires T :- JsonDecode,
 {
@@ -354,10 +347,7 @@ where
     val
 }
 
-pub fn to_json_vec(
-    value: *T,
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-) -> !JsonErr void
+pub fn to_json_vec(value: *T, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
 where
     T: Type,
     requires T :- JsonEncode,
@@ -376,7 +366,7 @@ where
     var buf = Vec<u8>.try_with_capacity(256usize) match {
         v! => v,
         error _ => return error JsonErr.OutOfMemory,
-    };
+    }
     value.encode_json(buf.ref)!;
     unsafe { String.from_utf8_vec_unchecked(buf) }
 }
@@ -384,7 +374,6 @@ where
 -- ============================================================================
 -- Default Zero-DOM Streaming Derivers (`derive JsonEncode, JsonDecode for T;`)
 -- ============================================================================
-
 ^attrs.derivation.default
 pub derive fn encode_by_fields for JsonEncode
 where
@@ -424,11 +413,11 @@ where
         const field_count = field_names.len();
         let next_depth = depth.wrapping_add(1usize);
 
-        var out_uninit = unsafe { MaybeUninit<Self>.uninit() };
+        var out_uninit = unsafe { MaybeUninit<Self>.uninit() }
 
         inline if field_count <= 64 {
             do {
-                let elem_ptr = unsafe { out_uninit.as_mut_ptr() };
+                let elem_ptr = unsafe { out_uninit.as_mut_ptr() }
                 var seen_mask: BitVec<64> = 0u64'bitvec;
                 var parse_err: ?JsonErr = null;
                 if not reader.try_consume_byte(0x7Du8) {
@@ -439,14 +428,14 @@ where
                                 parse_err = e;
                                 break;
                             },
-                        };
+                        }
                         let colon_ok = reader.expect_byte(0x3Au8) match {
                             _! => true,
                             error e => {
                                 parse_err = e;
                                 false
                             },
-                        };
+                        }
                         if not colon_ok {
                             break;
                         }
@@ -480,7 +469,12 @@ where
                                 }
                             }
                         }
-                        if parse_err match { _? => true, null => false } {
+                        if
+                            parse_err match {
+                                _? => true,
+                                null => false,
+                            }
+                        {
                             break;
                         }
                         if not matched {
@@ -505,7 +499,12 @@ where
                 }
 
                 -- Fill omitted optional fields with `null` or flag `MissingField` for required ones.
-                if parse_err match { null => true, _? => false } {
+                if
+                    parse_err match {
+                        null => true,
+                        _? => false,
+                    }
+                {
                     inline for i in 0..field_count {
                         const sym: Symbol = field_names[i];
                         inline if Type.predicates.has_field(Self, sym) {
@@ -520,7 +519,12 @@ where
                                     }
                                     seen_mask = seen_mask or bit;
                                 } else {
-                                    if parse_err match { null => true, _? => false } {
+                                    if
+                                        parse_err match {
+                                            null => true,
+                                            _? => false,
+                                        }
+                                    {
                                         parse_err = JsonErr.MissingField;
                                     }
                                 }
@@ -538,7 +542,7 @@ where
                                 if (seen_mask and bit).as(u64) != 0u64 {
                                     const fty = meta.structs.FieldType(Self, sym);
                                     let fptr = meta.structs.field_ptr(elem_ptr, sym);
-                                    let _ = unsafe { raw_read(fty, ptr_addr(fptr)) };
+                                    let _ = unsafe { raw_read(fty, ptr_addr(fptr)) }
                                 }
                             }
                         }
@@ -547,14 +551,14 @@ where
                     null => {},
                 }
             }
-            return unsafe { out_uninit.assume_init() };
+            return unsafe { out_uninit.assume_init() }
         }
 
-        let elem_ptr = unsafe { out_uninit.as_mut_ptr() };
+        let elem_ptr = unsafe { out_uninit.as_mut_ptr() }
         var seen = Vec<bool>.try_with_capacity(field_count.as(usize)) match {
             v! => v,
             error _ => return error JsonErr.OutOfMemory,
-        };
+        }
         var init_i: usize = 0usize;
         while init_i < field_count.as(usize) {
             seen.try_push(false) match {
@@ -573,14 +577,14 @@ where
                         parse_err = e;
                         break;
                     },
-                };
+                }
                 let colon_ok = reader.expect_byte(0x3Au8) match {
                     _! => true,
                     error e => {
                         parse_err = e;
                         false
                     },
-                };
+                }
                 if not colon_ok {
                     break;
                 }
@@ -613,7 +617,12 @@ where
                         }
                     }
                 }
-                if parse_err match { _? => true, null => false } {
+                if
+                    parse_err match {
+                        _? => true,
+                        null => false,
+                    }
+                {
                     break;
                 }
                 if not matched {
@@ -638,7 +647,12 @@ where
         }
 
         -- Fill omitted optional fields with `null` or flag `MissingField` for required ones.
-        if parse_err match { null => true, _? => false } {
+        if
+            parse_err match {
+                null => true,
+                _? => false,
+            }
+        {
             inline for i in 0..field_count {
                 const sym: Symbol = field_names[i];
                 inline if Type.predicates.has_field(Self, sym) {
@@ -652,7 +666,12 @@ where
                             }
                             seen[i.as(usize)].* = true;
                         } else {
-                            if parse_err match { null => true, _? => false } {
+                            if
+                                parse_err match {
+                                    null => true,
+                                    _? => false,
+                                }
+                            {
                                 parse_err = JsonErr.MissingField;
                             }
                         }
@@ -670,7 +689,7 @@ where
                         if seen[i.as(usize)].* {
                             const fty = meta.structs.FieldType(Self, sym);
                             let fptr = meta.structs.field_ptr(elem_ptr, sym);
-                            let _ = unsafe { raw_read(fty, ptr_addr(fptr)) };
+                            let _ = unsafe { raw_read(fty, ptr_addr(fptr)) }
                         }
                     }
                 }

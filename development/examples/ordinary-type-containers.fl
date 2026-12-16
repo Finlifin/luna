@@ -45,8 +45,5 @@ fn replace(comptime T: Type, original: Box<T>, item: T) -> Box<T> {
 }
 
 fn run() -> Tuple<bool, bool> {
-    (
-        unwrap(bool, replace(bool, wrap(bool, false), true)),
-        read(bool, choice(bool, true), false),
-    )
+    (unwrap(bool, replace(bool, wrap(bool, false), true)), read(bool, choice(bool, true), false))
 }

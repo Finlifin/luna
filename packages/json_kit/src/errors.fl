@@ -1,6 +1,6 @@
 use builtin.fmt.Debug;
 use fast_num.NumParseErr;
-use serialization.{DeserializeErr, SerializeErr};
+use serialization.{DeserializeErr, SerializeErr}
 use std.mem.AllocErr;
 use std.prelude.*;
 

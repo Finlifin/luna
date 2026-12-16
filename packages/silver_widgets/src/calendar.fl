@@ -1,10 +1,18 @@
-use std.prelude.*;
-use silver_gui.{UiChildren, UiNode, grid, label, theme_ctx}
 use silver_gui.style.linear_rgb;
+use silver_gui.{UiChildren, UiNode, grid, label, theme_ctx}
+use std.prelude.*;
 use widgets.{Palette, px}
 
-pub struct Month { year: u32, number: u32 }
-pub struct Date { pub month: Month, pub day: u32 }
+pub struct Month {
+    year: u32,
+    number: u32,
+}
+
+pub struct Date {
+    pub month: Month,
+    pub day: u32,
+}
+
 derive Clone, Copy, Eq for Month;
 derive Clone, Copy, Eq for Date;
 
@@ -59,11 +67,23 @@ impl Month {
             if self.cell(i) is date? do {
                 let n = std.fmt.format("{}", date.day);
                 let active = selected.contains(date);
-                cells.push(label { n.as_str(), width: px(w), height: 32px, tag: first_tag + date.day - 1u32,
-                    single_line: true, text_align: 0.5f32, radius: 8.0f32,
-                    bg: linear_rgb(if active { p.accent } else { p.surface }),
-                    color: linear_rgb(if active { p.on_accent } else { p.ink }) }#);
-            } else { cells.push(silver_gui.vbox { width: px(w), height: 32px }); }
+                cells
+                    .push(
+                        label {
+                            n.as_str(),
+                            width: px(w),
+                            height: 32px,
+                            tag: first_tag + date.day - 1u32,
+                            single_line: true,
+                            text_align: 0.5f32,
+                            radius: 8.0f32,
+                            bg: linear_rgb(if active { p.accent } else { p.surface }),
+                            color: linear_rgb(if active { p.on_accent } else { p.ink }),
+                        }#,
+                    );
+            } else {
+                cells.push(silver_gui.vbox { width: px(w), height: 32px });
+            }
         }
         grid { width: px(width), height: 224px, grid_cols: 7u16, cells }
     }

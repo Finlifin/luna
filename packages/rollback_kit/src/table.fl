@@ -44,17 +44,29 @@ where
 
     pub fn len(*self) -> usize = self.count.*;
     pub fn depth(*self) -> usize = self.log.depth();
+
     pub fn try_checkpoint(*self) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.log.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.log.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.log.try_checkpoint()
     }
+
     pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.log.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.log.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.log.checkpoint()
     }
@@ -69,8 +81,13 @@ where
 
     pub fn contains(*self, key: K) -> bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(key'cell, .heap) and builtin.write(.heap)
-            and kill(self.slots.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(key'cell, .heap)
+                and builtin.write(.heap)
+                and kill(self.slots.buffer())
+                and kill(.heap)
+                and system(),
     {
         let slot? = self.slots.get_ptr(key.ref) else { return false; }
         occupied(slot)
@@ -78,9 +95,16 @@ where
 
     pub fn try_insert(*self, key: K, value: V) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(key'cell, self) and connect(value'cell, self)
-            and kill(self.slots.buffer()) and kill(self.log.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(key'cell, self)
+                and connect(value'cell, self)
+                and kill(self.slots.buffer())
+                and kill(self.log.buffer())
+                and kill(.heap)
+                and system(),
     {
         let fresh = not self.contains(key);
         self.log.try_reserve_entry()!;
@@ -93,9 +117,16 @@ where
 
     pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(key'cell, self) and connect(value'cell, self)
-            and kill(self.slots.buffer()) and kill(self.log.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(key'cell, self)
+                and connect(value'cell, self)
+                and kill(self.slots.buffer())
+                and kill(self.log.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_insert(key, value))
     }
@@ -103,9 +134,15 @@ where
     -- Keep a vacant slot until the outermost commit, so undo never grows the hash table.
     pub fn try_remove(*self, key: K) -> !AllocErr bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(key'cell, self)
-            and kill(self.slots.buffer()) and kill(self.log.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(key'cell, self)
+                and kill(self.slots.buffer())
+                and kill(self.log.buffer())
+                and kill(.heap)
+                and system(),
     {
         return false while not self.contains(key);
         if self.depth() == 0usize {
@@ -121,17 +158,29 @@ where
 
     pub fn remove(*self, key: K) -> !DecideAllocErr(alloc) bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(key'cell, self)
-            and kill(self.slots.buffer()) and kill(self.log.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(key'cell, self)
+                and kill(self.slots.buffer())
+                and kill(self.log.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_remove(key))
     }
 
     pub fn commit(*self) -> !CheckpointErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.external) and builtin.write(.external)
-            and kill(self.slots.buffer()) and kill(self.log.buffer()) and kill(.external) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(self.slots.buffer())
+                and kill(self.log.buffer())
+                and kill(.external)
+                and system(),
     {
         let start = self.log.finish_checkpoint()!;
         return while self.log.depth() != 0usize;
@@ -146,8 +195,14 @@ where
 
     pub fn rollback(*self) -> !CheckpointErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.external) and builtin.write(.external)
-            and kill(self.slots.buffer()) and kill(self.log.buffer()) and kill(.external) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(self.slots.buffer())
+                and kill(self.log.buffer())
+                and kill(.external)
+                and system(),
     {
         let start = self.log.finish_checkpoint()!;
         while self.log.pop_since(start) is entry? do {
@@ -190,43 +245,76 @@ where
 {
     pub fn new() -> Self = Self { names: RollbackMap<K, V, .A = A, .allocator = alloc>.new() }
     pub fn depth(*self) -> usize = self.names.depth();
+
     pub fn try_enter(*self) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.names.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.names.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.names.try_checkpoint()
     }
+
     pub fn enter(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.names.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.names.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.names.checkpoint()
     }
+
     pub fn leave(*self) -> !CheckpointErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.external) and builtin.write(.external)
-            and kill(self.names.buffer()) and kill(.external) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(self.names.buffer())
+                and kill(.external)
+                and system(),
     {
         self.names.rollback()
     }
+
     pub fn try_bind_name(*self, key: K, value: V) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(key'cell, self) and connect(value'cell, self)
-            and kill(self.names.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(key'cell, self)
+                and connect(value'cell, self)
+                and kill(self.names.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.names.try_insert(key, value)
     }
+
     pub fn bind_name(*self, key: K, value: V) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(key'cell, self) and connect(value'cell, self)
-            and kill(self.names.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(key'cell, self)
+                and connect(value'cell, self)
+                and kill(self.names.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.names.insert(key, value)
     }
+
     pub fn lookup(*self, key: K) -> ?V
     where
         requires V :- Copy =

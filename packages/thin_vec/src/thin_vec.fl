@@ -418,8 +418,14 @@ where
 
     pub fn set(*self, index: usize, value: T) -> bool
     where
-        outcomes modify(self, value'cell) and connect(value'cell, self) and read(.heap) and write(.heap)
-            and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, value'cell)
+                and connect(value'cell, self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         let header = self.header.*;
         let hdr = read_header(header);
@@ -474,9 +480,9 @@ where
 
     pub fn with_ref(*self, index: usize, f: %c fn(*T) -> R) -> ?R
     where
-        R, c: Type.vars.Closure,
-        outcomes modify(self) and read(.external) and write(.external)
-            and kill(self.buffer()) and kill(.external) and system(),
+        R,
+        c: Type.vars.Closure,
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let header = self.header.*;
         let hdr = read_header(header);
@@ -489,8 +495,7 @@ where
     pub fn for_each_ref(*self, f: %c fn(*T))
     where
         c: Type.vars.Closure,
-        outcomes modify(self) and read(.external) and write(.external)
-            and kill(self.buffer()) and kill(.external) and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let len = read_header(self.header.*).len;
         var i: usize = 0usize;
@@ -502,9 +507,9 @@ where
 
     pub fn try_for_each_ref(*self, f: %c fn(*T) -> !E void) -> !E void
     where
-        E, c: Type.vars.Closure,
-        outcomes modify(self) and read(.external) and write(.external)
-            and kill(self.buffer()) and kill(.external) and system(),
+        E,
+        c: Type.vars.Closure,
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let len = read_header(self.header.*).len;
         var i: usize = 0usize;

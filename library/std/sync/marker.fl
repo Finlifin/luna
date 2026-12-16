@@ -14,9 +14,9 @@ use mem.boxed.Box;
 use mem.layout.Layout;
 use process.command.{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio}
 use process.process.ExitCode;
+use string.string.{String, Utf8Err}
 use sync.stm.{StmErr, TVar}
 use sync.thread.{CallerLocation, PanicInfo, PanicStrategy}
-use string.string.{String, Utf8Err}
 use time.duration.Duration;
 
 {-
@@ -36,76 +36,97 @@ pub trait Send {}
 pub trait Sync {}
 
 -- ── Primitive Scalars & Builtin Types ────────────────────────────────────────
-
 impl Send for bool {}
+
 impl Sync for bool {}
 
 impl Send for u8 {}
+
 impl Sync for u8 {}
 
 impl Send for u16 {}
+
 impl Sync for u16 {}
 
 impl Send for u32 {}
+
 impl Sync for u32 {}
 
 impl Send for u64 {}
+
 impl Sync for u64 {}
 
 impl Send for u128 {}
+
 impl Sync for u128 {}
 
 impl Send for usize {}
+
 impl Sync for usize {}
 
 impl Send for i8 {}
+
 impl Sync for i8 {}
 
 impl Send for i16 {}
+
 impl Sync for i16 {}
 
 impl Send for i32 {}
+
 impl Sync for i32 {}
 
 impl Send for i64 {}
+
 impl Sync for i64 {}
 
 impl Send for i128 {}
+
 impl Sync for i128 {}
 
 impl Send for isize {}
+
 impl Sync for isize {}
 
 impl Send for f16 {}
+
 impl Sync for f16 {}
 
 impl Send for bf16 {}
+
 impl Sync for bf16 {}
 
 impl Send for f32 {}
+
 impl Sync for f32 {}
 
 impl Send for f64 {}
+
 impl Sync for f64 {}
 
 impl Send for char {}
+
 impl Sync for char {}
 
 impl Send for str {}
+
 impl Sync for str {}
 
 impl Send for Symbol {}
+
 impl Sync for Symbol {}
 
 impl Send for void {}
+
 impl Sync for void {}
 
 impl Send for NoReturn {}
+
 impl Sync for NoReturn {}
 
 -- ── Generic Builtin Wrappers ─────────────────────────────────────────────────
-
 impl Send for ?T where T :- Send {}
+
 impl Sync for ?T where T :- Sync {}
 
 impl Send for !E T
@@ -123,14 +144,16 @@ where
 {}
 
 impl Send for fn() -> T where T {}
+
 impl Sync for fn() -> T where T {}
 
 impl Send for fn(A) -> T where A, T {}
+
 impl Sync for fn(A) -> T where A, T {}
 
 -- ── Standard Library Core Types ──────────────────────────────────────────────
-
 impl Send for SystemAllocator {}
+
 impl Sync for SystemAllocator {}
 
 impl Send for FixedBufferAllocator {}
@@ -143,34 +166,45 @@ where
 {}
 
 impl Send for AllocErr {}
+
 impl Sync for AllocErr {}
 
 impl Send for RawBlock {}
 
 impl Send for Layout {}
+
 impl Sync for Layout {}
 
 impl Send for IoErr {}
+
 impl Sync for IoErr {}
 
 impl Send for Utf8Err {}
+
 impl Sync for Utf8Err {}
 
 impl Send for Duration {}
+
 impl Sync for Duration {}
 
 impl Send for ExitCode {}
+
 impl Sync for ExitCode {}
 
 impl Send for ExitStatus {}
+
 impl Sync for ExitStatus {}
 
 impl Send for Stdio {}
+
 impl Sync for Stdio {}
 
 impl Send for ChildStdin {}
+
 impl Send for ChildStdout {}
+
 impl Send for ChildStderr {}
+
 impl Send for Child {}
 
 impl Send for Output<.A = A, .allocator = alloc>
@@ -195,24 +229,31 @@ where
 {}
 
 impl Send for CallerLocation {}
+
 impl Sync for CallerLocation {}
 
 impl Send for PanicStrategy {}
+
 impl Sync for PanicStrategy {}
 
 impl Send for PanicInfo {}
+
 impl Sync for PanicInfo {}
 
 impl Send for File {}
 
 impl Send for Stdin {}
+
 impl Sync for Stdin {}
 
 impl Send for Writer {}
+
 impl Sync for Writer {}
 
 impl Send for DefaultHasher {}
+
 impl Send for RandomState {}
+
 impl Sync for RandomState {}
 
 impl Send for Box<T, .A = A, .allocator = alloc>
@@ -345,6 +386,7 @@ where
 {}
 
 impl Send for StmErr {}
+
 impl Sync for StmErr {}
 
 impl Send for TVar<T, .A = A, .allocator = alloc>

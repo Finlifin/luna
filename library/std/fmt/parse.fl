@@ -1,5 +1,5 @@
-use builtin.fmt.{Debug, Display}
 use builtin.fmt.options.{scan_braced_field, validate_property_list}
+use builtin.fmt.{Debug, Display}
 
 {-
     Formatting is a comptime library operation. A plan retains byte ranges in
@@ -42,7 +42,7 @@ impl FormatPlan {
         var start: u64 = 0;
         let length = format.byte_length();
         while cursor < length {
-            let byte? = format.byte(cursor) else { return error FormatErr.UnclosedField(cursor); };
+            let byte? = format.byte(cursor) else { return error FormatErr.UnclosedField(cursor); }
             if byte == 123 or byte == 125 {
                 if start < cursor {
                     pieces = pieces.concat([FormatPiece.text(start, cursor)]);
@@ -59,14 +59,14 @@ impl FormatPlan {
                         },
                         null => return error FormatErr.UnclosedField(cursor),
                         _? => {
-                            let close_pos? = scan_braced_field(format, cursor) else { return error FormatErr.UnclosedField(cursor); };
-                            let body? = format.slice(next, close_pos) else { return error FormatErr.UnsupportedField(cursor); };
-                            let is_debug? = validate_property_list(body) else { return error FormatErr.UnsupportedField(cursor); };
+                            let close_pos? = scan_braced_field(format, cursor) else { return error FormatErr.UnclosedField(cursor); }
+                            let body? = format.slice(next, close_pos) else { return error FormatErr.UnsupportedField(cursor); }
+                            let is_debug? = validate_property_list(body) else { return error FormatErr.UnsupportedField(cursor); }
                             let piece = if is_debug {
                                 FormatPiece.debug_argument(arguments, next, close_pos)
                             } else {
                                 FormatPiece.argument(arguments, next, close_pos)
-                            };
+                            }
                             pieces = pieces.concat([piece]);
                             arguments = arguments + 1;
                             assumes close_pos < length;
@@ -92,10 +92,7 @@ impl FormatPlan {
         if start < length {
             pieces = pieces.concat([FormatPiece.text(start, length)]);
         }
-        Self {
-            pieces: pieces,
-            argument_count: arguments,
-        }
+        Self { pieces: pieces, argument_count: arguments }
     }
 
     {- Each field admits its own concrete runtime type and trait requirement. -}
@@ -109,7 +106,7 @@ impl FormatPlan {
             let piece = self.pieces.get(index) match {
                 value? => value,
                 null => break,
-            };
+            }
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, _, _) => {
@@ -118,7 +115,7 @@ impl FormatPlan {
                 FormatPiece.debug_argument(_, _, _) => {
                     domains = domains.concat([debug_field]);
                 },
-            };
+            }
             index = index + 1;
         }
         domains
@@ -135,7 +132,7 @@ impl FormatPlan {
             let piece = self.pieces.get(index) match {
                 value? => value,
                 null => break,
-            };
+            }
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, _, _) => {
@@ -144,7 +141,7 @@ impl FormatPlan {
                 FormatPiece.debug_argument(_, _, _) => {
                     domains = domains.concat([debug_field]);
                 },
-            };
+            }
             index = index + 1;
         }
         domains
@@ -158,7 +155,7 @@ impl FormatPlan {
             let piece = self.pieces.get(index) match {
                 value? => value,
                 null => break,
-            };
+            }
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.argument(_, _, _) => {
@@ -167,7 +164,7 @@ impl FormatPlan {
                 FormatPiece.debug_argument(_, _, _) => {
                     kinds = kinds.concat([FormatKind.debug]);
                 },
-            };
+            }
             index = index + 1;
         }
         kinds
@@ -185,7 +182,7 @@ impl FormatPlan {
             let piece = self.pieces.get(index) match {
                 value? => value,
                 null => break,
-            };
+            }
             piece match {
                 FormatPiece.text(_, _) => {},
                 FormatPiece.debug_argument(_, _, _) => {
@@ -194,7 +191,7 @@ impl FormatPlan {
                 FormatPiece.argument(_, _, _) => {
                     flags = flags.concat([false]);
                 },
-            };
+            }
             index = index + 1;
         }
         flags
@@ -212,18 +209,17 @@ impl FormatPlan {
             let piece = self.pieces.get(index) match {
                 value? => value,
                 null => break,
-            };
+            }
             piece match {
                 FormatPiece.text(_, _) => {},
-                FormatPiece.argument(_, spec_start, spec_end)
-                    or FormatPiece.debug_argument(_, spec_start, spec_end) => {
+                FormatPiece.argument(_, spec_start, spec_end) or FormatPiece.debug_argument(_, spec_start, spec_end) => {
                     let item_spec = format.slice(spec_start, spec_end) match {
                         value? => value,
                         null => "",
-                    };
+                    }
                     specs = specs.concat([item_spec]);
                 },
-            };
+            }
             index = index + 1;
         }
         specs
@@ -242,20 +238,20 @@ impl FormatPlan {
             let piece = self.pieces.get(index) match {
                 value? => value,
                 null => break,
-            };
+            }
             piece match {
                 FormatPiece.text(start, end) => {
                     let chunk = format.slice(start, end) match {
                         value? => value,
                         null => "",
-                    };
+                    }
                     current = current.as(ComptimeTextBytes).concat(chunk);
                 },
                 FormatPiece.argument(_, _, _) or FormatPiece.debug_argument(_, _, _) => {
                     segments = segments.concat([current]);
                     current = "";
                 },
-            };
+            }
             index = index + 1;
         }
         segments.concat([current])

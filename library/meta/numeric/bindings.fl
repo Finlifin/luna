@@ -6,10 +6,8 @@ pub const isize_representation: comptime fn(isize) -> u128 = .integer_representa
 
 {- Exact numeric operations shared by Integer methods and comptime hashing. -}
 pub const integer_byte: comptime fn(Integer) -> u8 = .comptime_integer_convert'builtin;
-pub const integer_div_trunc: comptime fn(Integer, Integer) -> Integer =
-    .comptime_integer_div_trunc'builtin;
-pub const integer_rem_trunc: comptime fn(Integer, Integer) -> Integer =
-    .comptime_integer_rem_trunc'builtin;
+pub const integer_div_trunc: comptime fn(Integer, Integer) -> Integer = .comptime_integer_div_trunc'builtin;
+pub const integer_rem_trunc: comptime fn(Integer, Integer) -> Integer = .comptime_integer_rem_trunc'builtin;
 
 {- Checked machine-integer conversions at comptime using target layout. -}
 pub const try_u8_to_u16: comptime fn(u8) -> ?u16 = .try_integer_convert'builtin;

@@ -12,9 +12,17 @@ use sys.unix as posix_unix;
 
 pub const OS_PAGE_SIZE: usize = 4096;
 
-pub fn stdin_handle() -> i64 { 0 }
-pub fn stdout_handle() -> i64 { 1 }
-pub fn stderr_handle() -> i64 { 2 }
+pub fn stdin_handle() -> i64 {
+    0
+}
+
+pub fn stdout_handle() -> i64 {
+    1
+}
+
+pub fn stderr_handle() -> i64 {
+    2
+}
 
 pub unsafe fn write_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
     inline if build.target.is_arch(.x86_64) {
@@ -44,14 +52,7 @@ pub unsafe fn read_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
     }
 }
 
-pub fn open_file(
-    path: str,
-    read_flag: bool,
-    write_flag: bool,
-    create_flag: bool,
-    truncate_flag: bool,
-    append_flag: bool,
-) -> !IoErr i64 {
+pub fn open_file(path: str, read_flag: bool, write_flag: bool, create_flag: bool, truncate_flag: bool, append_flag: bool) -> !IoErr i64 {
     inline if build.target.is_arch(.x86_64) {
         var flags: i32 = if read_flag and write_flag {
             raw_linux.read_write
@@ -59,7 +60,7 @@ pub fn open_file(
             raw_linux.write_only
         } else {
             raw_linux.read_only
-        };
+        }
         flags = flags + raw_linux.close_on_exec;
         if create_flag {
             flags = flags + raw_linux.create;
@@ -217,7 +218,7 @@ pub fn yield_now() {
 pub fn sleep_ns(secs: u64, nanos: u32) {
     inline if build.target.is_arch(.x86_64) {
         var req = raw_linux.Timespec.new(secs'bitvec.as(i64), nanos.as(i64));
-        let _ = unsafe { raw_linux.nanosleep(req.ref, 0usize.as(*raw_linux.Timespec)) };
+        let _ = unsafe { raw_linux.nanosleep(req.ref, 0usize.as(*raw_linux.Timespec)) }
     } else {
         posix_unix.sleep_ns(secs, nanos);
     }
@@ -226,7 +227,7 @@ pub fn sleep_ns(secs: u64, nanos: u32) {
 pub fn monotonic_now() -> Tuple<u64, u32> {
     inline if build.target.is_arch(.x86_64) {
         var ts = raw_linux.Timespec.zero();
-        let rc = unsafe { raw_linux.clock_gettime(raw_linux.CLOCK_MONOTONIC, ts.ref) };
+        let rc = unsafe { raw_linux.clock_gettime(raw_linux.CLOCK_MONOTONIC, ts.ref) }
         if rc == 0 {
             let s = ts.secs();
             let ns = ts.nanos();
@@ -243,7 +244,7 @@ pub fn monotonic_now() -> Tuple<u64, u32> {
 pub fn realtime_now() -> Tuple<u64, u32> {
     inline if build.target.is_arch(.x86_64) {
         var ts = raw_linux.Timespec.zero();
-        let rc = unsafe { raw_linux.clock_gettime(raw_linux.CLOCK_REALTIME, ts.ref) };
+        let rc = unsafe { raw_linux.clock_gettime(raw_linux.CLOCK_REALTIME, ts.ref) }
         if rc == 0 {
             let s = ts.secs();
             let ns = ts.nanos();

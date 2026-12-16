@@ -1,32 +1,16 @@
 use bindings.{try_u128_to_usize, usize_representation}
+use control.runtime_panic;
 use mem.array.Array;
 use mem.raw;
 use numeric.math_ext;
 use numeric.math_intrinsics;
-use primitives.{
-    Type,
-    bool,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-}
-use control.runtime_panic;
+use primitives.{Type, bool, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize}
 use types.tuple.Tuple;
 
 {-
   Full inherent methods and associated constants for all 12 fixed-width integer
   primitives: u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize.
 -}
-
 pure fn is_target_little_endian() -> bool {
     true
 }
@@ -55,11 +39,7 @@ pure comptime fn comptime_usize_bits() -> u32 {
         if Type.size_of(usize) == 4 {
             32
         } else {
-            if Type.size_of(usize) == 16 {
-                128
-            } else {
-                16
-            }
+            if Type.size_of(usize) == 16 { 128 } else { 16 }
         }
     }
 }
@@ -68,11 +48,7 @@ pure comptime fn comptime_usize_max() -> usize {
     if Type.size_of(usize) == 8 {
         18446744073709551615u64.as(usize)
     } else {
-        if Type.size_of(usize) == 4 {
-            4294967295u32.as(usize)
-        } else {
-            65535u16.as(usize)
-        }
+        if Type.size_of(usize) == 4 { 4294967295u32.as(usize) } else { 65535u16.as(usize) }
     }
 }
 
@@ -80,11 +56,7 @@ pure comptime fn comptime_isize_min() -> isize {
     if Type.size_of(isize) == 8 {
         (-9223372036854775807i64 - 1i64).as(isize)
     } else {
-        if Type.size_of(isize) == 4 {
-            (-2147483647i32 - 1i32).as(isize)
-        } else {
-            (-32767i16 - 1i16).as(isize)
-        }
+        if Type.size_of(isize) == 4 { (-2147483647i32 - 1i32).as(isize) } else { (-32767i16 - 1i16).as(isize) }
     }
 }
 
@@ -92,11 +64,7 @@ pure comptime fn comptime_isize_max() -> isize {
     if Type.size_of(isize) == 8 {
         9223372036854775807i64.as(isize)
     } else {
-        if Type.size_of(isize) == 4 {
-            2147483647i32.as(isize)
-        } else {
-            32767i16.as(isize)
-        }
+        if Type.size_of(isize) == 4 { 2147483647i32.as(isize) } else { 32767i16.as(isize) }
     }
 }
 
@@ -105,7 +73,7 @@ pure fn u128_isqrt(n: u128) -> u128 {
         return n;
     }
     let lz = math_intrinsics.leading_zeros(n)'bitvec[0..32].as(u32);
-    let shift: u32 = ((128 - lz) + 1) / 2;
+    let shift: u32 = (128 - lz + 1) / 2;
     var x: u128 = math_ext.wrapping_shl(1, shift);
     var iter: u32 = 0u32;
     while x > 0 and iter < 128u32 {
@@ -236,11 +204,7 @@ impl u8 {
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self / rhs, false)
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { (self / rhs, false) } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn overflowing_div_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -248,11 +212,7 @@ impl u8 {
     }
 
     pub fn overflowing_rem(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self % rhs, false)
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { (self % rhs, false) } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn overflowing_rem_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -335,11 +295,7 @@ impl u8 {
     }
 
     pub pure fn checked_div(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self / rhs } else { null }
     }
 
     pub pure fn checked_div_euclid(self, rhs: Self) -> ?Self {
@@ -347,11 +303,7 @@ impl u8 {
     }
 
     pub pure fn checked_rem(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self % rhs } else { null }
     }
 
     pub pure fn checked_rem_euclid(self, rhs: Self) -> ?Self {
@@ -398,7 +350,7 @@ impl u8 {
             return null;
         }
         let bits_w: u32 = 8;
-        (bits_w - 1) - self.leading_zeros()
+        bits_w - 1 - self.leading_zeros()
     }
 
     pub pure fn checked_ilog10(self) -> ?u32 {
@@ -463,11 +415,7 @@ impl u8 {
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn wrapping_div_euclid(self, rhs: Self) -> Self {
@@ -475,11 +423,7 @@ impl u8 {
     }
 
     pub fn wrapping_rem(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { self % rhs } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn wrapping_rem_euclid(self, rhs: Self) -> Self {
@@ -530,11 +474,7 @@ impl u8 {
     }
 
     pub fn saturating_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub pure fn saturating_pow(self, exp: u32) -> Self {
@@ -664,11 +604,7 @@ impl u8 {
     }
 
     pub pure fn abs_diff(self, other: Self) -> Self {
-        if self >= other {
-            self - other
-        } else {
-            other - self
-        }
+        if self >= other { self - other } else { other - self }
     }
 
     pub pure fn cast_signed(self) -> i8 {
@@ -766,11 +702,7 @@ impl u16 {
     }
 
     pub fn to_ne_bytes(self) -> Array<u8, 2> {
-        if is_target_little_endian() {
-            self.to_le_bytes()
-        } else {
-            self.to_be_bytes()
-        }
+        if is_target_little_endian() { self.to_le_bytes() } else { self.to_be_bytes() }
     }
 
     pub fn from_le_bytes(bytes: Array<u8, 2>) -> Self {
@@ -788,11 +720,7 @@ impl u16 {
     }
 
     pub fn from_ne_bytes(bytes: Array<u8, 2>) -> Self {
-        if is_target_little_endian() {
-            Self.from_le_bytes(bytes)
-        } else {
-            Self.from_be_bytes(bytes)
-        }
+        if is_target_little_endian() { Self.from_le_bytes(bytes) } else { Self.from_be_bytes(bytes) }
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
@@ -808,11 +736,7 @@ impl u16 {
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self / rhs, false)
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { (self / rhs, false) } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn overflowing_div_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -820,11 +744,7 @@ impl u16 {
     }
 
     pub fn overflowing_rem(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self % rhs, false)
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { (self % rhs, false) } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn overflowing_rem_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -907,11 +827,7 @@ impl u16 {
     }
 
     pub pure fn checked_div(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self / rhs } else { null }
     }
 
     pub pure fn checked_div_euclid(self, rhs: Self) -> ?Self {
@@ -919,11 +835,7 @@ impl u16 {
     }
 
     pub pure fn checked_rem(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self % rhs } else { null }
     }
 
     pub pure fn checked_rem_euclid(self, rhs: Self) -> ?Self {
@@ -970,7 +882,7 @@ impl u16 {
             return null;
         }
         let bits_w: u32 = 16;
-        (bits_w - 1) - self.leading_zeros()
+        bits_w - 1 - self.leading_zeros()
     }
 
     pub pure fn checked_ilog10(self) -> ?u32 {
@@ -1035,11 +947,7 @@ impl u16 {
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn wrapping_div_euclid(self, rhs: Self) -> Self {
@@ -1047,11 +955,7 @@ impl u16 {
     }
 
     pub fn wrapping_rem(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { self % rhs } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn wrapping_rem_euclid(self, rhs: Self) -> Self {
@@ -1102,11 +1006,7 @@ impl u16 {
     }
 
     pub fn saturating_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub pure fn saturating_pow(self, exp: u32) -> Self {
@@ -1236,11 +1136,7 @@ impl u16 {
     }
 
     pub pure fn abs_diff(self, other: Self) -> Self {
-        if self >= other {
-            self - other
-        } else {
-            other - self
-        }
+        if self >= other { self - other } else { other - self }
     }
 
     pub pure fn cast_signed(self) -> i16 {
@@ -1338,11 +1234,7 @@ impl u32 {
     }
 
     pub fn to_ne_bytes(self) -> Array<u8, 4> {
-        if is_target_little_endian() {
-            self.to_le_bytes()
-        } else {
-            self.to_be_bytes()
-        }
+        if is_target_little_endian() { self.to_le_bytes() } else { self.to_be_bytes() }
     }
 
     pub fn from_le_bytes(bytes: Array<u8, 4>) -> Self {
@@ -1364,11 +1256,7 @@ impl u32 {
     }
 
     pub fn from_ne_bytes(bytes: Array<u8, 4>) -> Self {
-        if is_target_little_endian() {
-            Self.from_le_bytes(bytes)
-        } else {
-            Self.from_be_bytes(bytes)
-        }
+        if is_target_little_endian() { Self.from_le_bytes(bytes) } else { Self.from_be_bytes(bytes) }
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
@@ -1384,11 +1272,7 @@ impl u32 {
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self / rhs, false)
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { (self / rhs, false) } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn overflowing_div_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -1396,11 +1280,7 @@ impl u32 {
     }
 
     pub fn overflowing_rem(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self % rhs, false)
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { (self % rhs, false) } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn overflowing_rem_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -1483,11 +1363,7 @@ impl u32 {
     }
 
     pub pure fn checked_div(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self / rhs } else { null }
     }
 
     pub pure fn checked_div_euclid(self, rhs: Self) -> ?Self {
@@ -1495,11 +1371,7 @@ impl u32 {
     }
 
     pub pure fn checked_rem(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self % rhs } else { null }
     }
 
     pub pure fn checked_rem_euclid(self, rhs: Self) -> ?Self {
@@ -1546,7 +1418,7 @@ impl u32 {
             return null;
         }
         let bits_w: u32 = 32;
-        (bits_w - 1) - self.leading_zeros()
+        bits_w - 1 - self.leading_zeros()
     }
 
     pub pure fn checked_ilog10(self) -> ?u32 {
@@ -1611,11 +1483,7 @@ impl u32 {
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn wrapping_div_euclid(self, rhs: Self) -> Self {
@@ -1623,11 +1491,7 @@ impl u32 {
     }
 
     pub fn wrapping_rem(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { self % rhs } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn wrapping_rem_euclid(self, rhs: Self) -> Self {
@@ -1678,11 +1542,7 @@ impl u32 {
     }
 
     pub fn saturating_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub pure fn saturating_pow(self, exp: u32) -> Self {
@@ -1812,11 +1672,7 @@ impl u32 {
     }
 
     pub pure fn abs_diff(self, other: Self) -> Self {
-        if self >= other {
-            self - other
-        } else {
-            other - self
-        }
+        if self >= other { self - other } else { other - self }
     }
 
     pub pure fn cast_signed(self) -> i32 {
@@ -1914,11 +1770,7 @@ impl u64 {
     }
 
     pub fn to_ne_bytes(self) -> Array<u8, 8> {
-        if is_target_little_endian() {
-            self.to_le_bytes()
-        } else {
-            self.to_be_bytes()
-        }
+        if is_target_little_endian() { self.to_le_bytes() } else { self.to_be_bytes() }
     }
 
     pub fn from_le_bytes(bytes: Array<u8, 8>) -> Self {
@@ -1948,11 +1800,7 @@ impl u64 {
     }
 
     pub fn from_ne_bytes(bytes: Array<u8, 8>) -> Self {
-        if is_target_little_endian() {
-            Self.from_le_bytes(bytes)
-        } else {
-            Self.from_be_bytes(bytes)
-        }
+        if is_target_little_endian() { Self.from_le_bytes(bytes) } else { Self.from_be_bytes(bytes) }
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
@@ -1968,11 +1816,7 @@ impl u64 {
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self / rhs, false)
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { (self / rhs, false) } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn overflowing_div_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -1980,11 +1824,7 @@ impl u64 {
     }
 
     pub fn overflowing_rem(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self % rhs, false)
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { (self % rhs, false) } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn overflowing_rem_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -2067,11 +1907,7 @@ impl u64 {
     }
 
     pub pure fn checked_div(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self / rhs } else { null }
     }
 
     pub pure fn checked_div_euclid(self, rhs: Self) -> ?Self {
@@ -2079,11 +1915,7 @@ impl u64 {
     }
 
     pub pure fn checked_rem(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self % rhs } else { null }
     }
 
     pub pure fn checked_rem_euclid(self, rhs: Self) -> ?Self {
@@ -2130,7 +1962,7 @@ impl u64 {
             return null;
         }
         let bits_w: u32 = 64;
-        (bits_w - 1) - self.leading_zeros()
+        bits_w - 1 - self.leading_zeros()
     }
 
     pub pure fn checked_ilog10(self) -> ?u32 {
@@ -2195,11 +2027,7 @@ impl u64 {
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn wrapping_div_euclid(self, rhs: Self) -> Self {
@@ -2207,11 +2035,7 @@ impl u64 {
     }
 
     pub fn wrapping_rem(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { self % rhs } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn wrapping_rem_euclid(self, rhs: Self) -> Self {
@@ -2262,11 +2086,7 @@ impl u64 {
     }
 
     pub fn saturating_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub pure fn saturating_pow(self, exp: u32) -> Self {
@@ -2396,11 +2216,7 @@ impl u64 {
     }
 
     pub pure fn abs_diff(self, other: Self) -> Self {
-        if self >= other {
-            self - other
-        } else {
-            other - self
-        }
+        if self >= other { self - other } else { other - self }
     }
 
     pub pure fn cast_signed(self) -> i64 {
@@ -2489,20 +2305,50 @@ impl u128 {
 
     pub fn to_le_bytes(self) -> Array<u8, 16> {
         let b = self'bitvec;
-        [b[0..8].as(u8), b[8..16].as(u8), b[16..24].as(u8), b[24..32].as(u8), b[32..40].as(u8), b[40..48].as(u8), b[48..56].as(u8), b[56..64].as(u8), b[64..72].as(u8), b[72..80].as(u8), b[80..88].as(u8), b[88..96].as(u8), b[96..104].as(u8), b[104..112].as(u8), b[112..120].as(u8), b[120..128].as(u8)]
+        [
+            b[0..8].as(u8),
+            b[8..16].as(u8),
+            b[16..24].as(u8),
+            b[24..32].as(u8),
+            b[32..40].as(u8),
+            b[40..48].as(u8),
+            b[48..56].as(u8),
+            b[56..64].as(u8),
+            b[64..72].as(u8),
+            b[72..80].as(u8),
+            b[80..88].as(u8),
+            b[88..96].as(u8),
+            b[96..104].as(u8),
+            b[104..112].as(u8),
+            b[112..120].as(u8),
+            b[120..128].as(u8),
+        ]
     }
 
     pub fn to_be_bytes(self) -> Array<u8, 16> {
         let b = self'bitvec;
-        [b[120..128].as(u8), b[112..120].as(u8), b[104..112].as(u8), b[96..104].as(u8), b[88..96].as(u8), b[80..88].as(u8), b[72..80].as(u8), b[64..72].as(u8), b[56..64].as(u8), b[48..56].as(u8), b[40..48].as(u8), b[32..40].as(u8), b[24..32].as(u8), b[16..24].as(u8), b[8..16].as(u8), b[0..8].as(u8)]
+        [
+            b[120..128].as(u8),
+            b[112..120].as(u8),
+            b[104..112].as(u8),
+            b[96..104].as(u8),
+            b[88..96].as(u8),
+            b[80..88].as(u8),
+            b[72..80].as(u8),
+            b[64..72].as(u8),
+            b[56..64].as(u8),
+            b[48..56].as(u8),
+            b[40..48].as(u8),
+            b[32..40].as(u8),
+            b[24..32].as(u8),
+            b[16..24].as(u8),
+            b[8..16].as(u8),
+            b[0..8].as(u8),
+        ]
     }
 
     pub fn to_ne_bytes(self) -> Array<u8, 16> {
-        if is_target_little_endian() {
-            self.to_le_bytes()
-        } else {
-            self.to_be_bytes()
-        }
+        if is_target_little_endian() { self.to_le_bytes() } else { self.to_be_bytes() }
     }
 
     pub fn from_le_bytes(bytes: Array<u8, 16>) -> Self {
@@ -2548,11 +2394,7 @@ impl u128 {
     }
 
     pub fn from_ne_bytes(bytes: Array<u8, 16>) -> Self {
-        if is_target_little_endian() {
-            Self.from_le_bytes(bytes)
-        } else {
-            Self.from_be_bytes(bytes)
-        }
+        if is_target_little_endian() { Self.from_le_bytes(bytes) } else { Self.from_be_bytes(bytes) }
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
@@ -2568,11 +2410,7 @@ impl u128 {
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self / rhs, false)
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { (self / rhs, false) } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn overflowing_div_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -2580,11 +2418,7 @@ impl u128 {
     }
 
     pub fn overflowing_rem(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self % rhs, false)
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { (self % rhs, false) } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn overflowing_rem_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -2667,11 +2501,7 @@ impl u128 {
     }
 
     pub pure fn checked_div(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self / rhs } else { null }
     }
 
     pub pure fn checked_div_euclid(self, rhs: Self) -> ?Self {
@@ -2679,11 +2509,7 @@ impl u128 {
     }
 
     pub pure fn checked_rem(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self % rhs } else { null }
     }
 
     pub pure fn checked_rem_euclid(self, rhs: Self) -> ?Self {
@@ -2730,7 +2556,7 @@ impl u128 {
             return null;
         }
         let bits_w: u32 = 128;
-        (bits_w - 1) - self.leading_zeros()
+        bits_w - 1 - self.leading_zeros()
     }
 
     pub pure fn checked_ilog10(self) -> ?u32 {
@@ -2795,11 +2621,7 @@ impl u128 {
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn wrapping_div_euclid(self, rhs: Self) -> Self {
@@ -2807,11 +2629,7 @@ impl u128 {
     }
 
     pub fn wrapping_rem(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { self % rhs } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn wrapping_rem_euclid(self, rhs: Self) -> Self {
@@ -2862,11 +2680,7 @@ impl u128 {
     }
 
     pub fn saturating_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub pure fn saturating_pow(self, exp: u32) -> Self {
@@ -2996,11 +2810,7 @@ impl u128 {
     }
 
     pub pure fn abs_diff(self, other: Self) -> Self {
-        if self >= other {
-            self - other
-        } else {
-            other - self
-        }
+        if self >= other { self - other } else { other - self }
     }
 
     pub pure fn cast_signed(self) -> i128 {
@@ -3054,12 +2864,22 @@ impl usize {
     }
 
     pub pure fn rotate_left(self, n: u32) -> Self {
-        let shift: usize = (do { let bw = usize_bits_val(); if bw > 0 { n % bw } else { 0 } }).as(usize);
+        let shift: usize =
+            (do {
+                let bw = usize_bits_val();
+                if bw > 0 { n % bw } else { 0 }
+            })
+                .as(usize);
         math_intrinsics.rotate_left(self, shift)
     }
 
     pub pure fn rotate_right(self, n: u32) -> Self {
-        let shift: usize = (do { let bw = usize_bits_val(); if bw > 0 { n % bw } else { 0 } }).as(usize);
+        let shift: usize =
+            (do {
+                let bw = usize_bits_val();
+                if bw > 0 { n % bw } else { 0 }
+            })
+                .as(usize);
         math_intrinsics.rotate_right(self, shift)
     }
 
@@ -3089,30 +2909,32 @@ impl usize {
 
     pub fn to_le_bytes(self) -> Array<u8, Type.size_of(usize)> {
         let val = self;
-        Array<u8, Type.size_of(usize)>.from_fn(|i: usize| -> u8 {
-            let shift = (usize_representation(i) * 8)'bitvec[0..32].as(u32);
-            let shifted = math_ext.wrapping_shr(val, shift);
-            usize_representation(shifted)'bitvec[0..8].as(u8)
-        })
+        Array<u8, Type.size_of(usize)>
+            .from_fn(
+                |i: usize| -> u8 {
+                    let shift = (usize_representation(i) * 8)'bitvec[0..32].as(u32);
+                    let shifted = math_ext.wrapping_shr(val, shift);
+                    usize_representation(shifted)'bitvec[0..8].as(u8)
+                },
+            )
     }
 
     pub fn to_be_bytes(self) -> Array<u8, Type.size_of(usize)> {
         let val = self;
         let total = Type.size_of(usize);
-        Array<u8, Type.size_of(usize)>.from_fn(|i: usize| -> u8 {
-            let idx = (total - 1) - i;
-            let shift = (usize_representation(idx) * 8)'bitvec[0..32].as(u32);
-            let shifted = math_ext.wrapping_shr(val, shift);
-            usize_representation(shifted)'bitvec[0..8].as(u8)
-        })
+        Array<u8, Type.size_of(usize)>
+            .from_fn(
+                |i: usize| -> u8 {
+                    let idx = total - 1 - i;
+                    let shift = (usize_representation(idx) * 8)'bitvec[0..32].as(u32);
+                    let shifted = math_ext.wrapping_shr(val, shift);
+                    usize_representation(shifted)'bitvec[0..8].as(u8)
+                },
+            )
     }
 
     pub fn to_ne_bytes(self) -> Array<u8, Type.size_of(usize)> {
-        if is_target_little_endian() {
-            self.to_le_bytes()
-        } else {
-            self.to_be_bytes()
-        }
+        if is_target_little_endian() { self.to_le_bytes() } else { self.to_be_bytes() }
     }
 
     pub fn from_le_bytes(bytes: Array<u8, Type.size_of(usize)>) -> Self {
@@ -3134,7 +2956,7 @@ impl usize {
         var i: usize = 0;
         while i < total {
             let b: usize = bytes[i].*.as(usize);
-            let idx = (total - 1) - i;
+            let idx = total - 1 - i;
             let shift = (usize_representation(idx) * 8)'bitvec[0..32].as(u32);
             acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(b, shift));
             i = i + 1;
@@ -3143,11 +2965,7 @@ impl usize {
     }
 
     pub fn from_ne_bytes(bytes: Array<u8, Type.size_of(usize)>) -> Self {
-        if is_target_little_endian() {
-            Self.from_le_bytes(bytes)
-        } else {
-            Self.from_be_bytes(bytes)
-        }
+        if is_target_little_endian() { Self.from_le_bytes(bytes) } else { Self.from_be_bytes(bytes) }
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
@@ -3163,11 +2981,7 @@ impl usize {
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self / rhs, false)
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { (self / rhs, false) } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn overflowing_div_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -3175,11 +2989,7 @@ impl usize {
     }
 
     pub fn overflowing_rem(self, rhs: Self) -> Tuple<Self, bool> {
-        if rhs > 0 {
-            (self % rhs, false)
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { (self % rhs, false) } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn overflowing_rem_euclid(self, rhs: Self) -> Tuple<Self, bool> {
@@ -3262,11 +3072,7 @@ impl usize {
     }
 
     pub pure fn checked_div(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self / rhs } else { null }
     }
 
     pub pure fn checked_div_euclid(self, rhs: Self) -> ?Self {
@@ -3274,11 +3080,7 @@ impl usize {
     }
 
     pub pure fn checked_rem(self, rhs: Self) -> ?Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            null
-        }
+        if rhs > 0 { self % rhs } else { null }
     }
 
     pub pure fn checked_rem_euclid(self, rhs: Self) -> ?Self {
@@ -3325,7 +3127,7 @@ impl usize {
             return null;
         }
         let bits_w: u32 = usize_bits_val();
-        (bits_w - 1) - self.leading_zeros()
+        bits_w - 1 - self.leading_zeros()
     }
 
     pub pure fn checked_ilog10(self) -> ?u32 {
@@ -3390,11 +3192,7 @@ impl usize {
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub fn wrapping_div_euclid(self, rhs: Self) -> Self {
@@ -3402,11 +3200,7 @@ impl usize {
     }
 
     pub fn wrapping_rem(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self % rhs
-        } else {
-            runtime_panic("attempt to calculate the remainder with a divisor of zero")
-        }
+        if rhs > 0 { self % rhs } else { runtime_panic("attempt to calculate the remainder with a divisor of zero") }
     }
 
     pub fn wrapping_rem_euclid(self, rhs: Self) -> Self {
@@ -3457,11 +3251,7 @@ impl usize {
     }
 
     pub fn saturating_div(self, rhs: Self) -> Self {
-        if rhs > 0 {
-            self / rhs
-        } else {
-            runtime_panic("attempt to divide by zero")
-        }
+        if rhs > 0 { self / rhs } else { runtime_panic("attempt to divide by zero") }
     }
 
     pub pure fn saturating_pow(self, exp: u32) -> Self {
@@ -3587,15 +3377,14 @@ impl usize {
 
     pub pure fn isqrt(self) -> Self {
         let r = u128_isqrt(usize_representation(self));
-        try_u128_to_usize(r) match { v? => v, null => 0 }
+        try_u128_to_usize(r) match {
+            v? => v,
+            null => 0,
+        }
     }
 
     pub pure fn abs_diff(self, other: Self) -> Self {
-        if self >= other {
-            self - other
-        } else {
-            other - self
-        }
+        if self >= other { self - other } else { other - self }
     }
 
     pub pure fn cast_signed(self) -> isize {
@@ -3717,11 +3506,7 @@ impl i8 {
         if rhs > 0 {
             (self / rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (min_v, true)
-            } else {
-                (self / rhs, false)
-            }
+            if self == min_v and rhs == -1 { (min_v, true) } else { (self / rhs, false) }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -3732,22 +3517,14 @@ impl i8 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                (q - 1, false)
-            } else {
-                (q, false)
-            }
+            if r < 0 { (q - 1, false) } else { (q, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (min_v, true)
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    (q + 1, false)
-                } else {
-                    (q, false)
-                }
+                if r < 0 { (q + 1, false) } else { (q, false) }
             }
         } else {
             runtime_panic("attempt to divide by zero")
@@ -3759,11 +3536,7 @@ impl i8 {
         if rhs > 0 {
             (self % rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (0, true)
-            } else {
-                (self % rhs, false)
-            }
+            if self == min_v and rhs == -1 { (0, true) } else { (self % rhs, false) }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
         }
@@ -3773,21 +3546,13 @@ impl i8 {
         let min_v: i8 = -128;
         if rhs > 0 {
             let r = self % rhs;
-            if r < 0 {
-                (r.wrapping_add(rhs), false)
-            } else {
-                (r, false)
-            }
+            if r < 0 { (r.wrapping_add(rhs), false) } else { (r, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (0, true)
             } else {
                 let r = self % rhs;
-                if r < 0 {
-                    (r.wrapping_sub(rhs), false)
-                } else {
-                    (r, false)
-                }
+                if r < 0 { (r.wrapping_sub(rhs), false) } else { (r, false) }
             }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
@@ -3880,11 +3645,7 @@ impl i8 {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self / rhs }
         } else {
             null
         }
@@ -3914,11 +3675,7 @@ impl i8 {
         if rhs > 0 {
             self % rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self % rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self % rhs }
         } else {
             null
         }
@@ -4129,7 +3886,7 @@ impl i8 {
         let max_v: i8 = 127;
         let (res, ov) = self.overflowing_mul(rhs);
         if ov {
-            if (self < 0) != (rhs < 0) {
+            if self < 0 != (rhs < 0) {
                 return min_v;
             }
             return max_v;
@@ -4143,11 +3900,7 @@ impl i8 {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                max_v
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { max_v } else { self / rhs }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -4202,14 +3955,14 @@ impl i8 {
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_add(rhs);
-        let c_val: i8 = if carry { 1 } else { 0 };
+        let c_val: i8 = if carry { 1 } else { 0 }
         let (b, ov2) = a.overflowing_add(c_val);
         (b, ov1 != ov2)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_sub(rhs);
-        let b_val: i8 = if borrow { 1 } else { 0 };
+        let b_val: i8 = if borrow { 1 } else { 0 }
         let (b, ov2) = a.overflowing_sub(b_val);
         (b, ov1 != ov2)
     }
@@ -4222,7 +3975,7 @@ impl i8 {
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<u8, Self> {
         let (lo0, hi0) = self.widening_mul(rhs);
         let (lo, c) = lo0.overflowing_add(carry.cast_unsigned());
-        let carry_hi: i8 = if carry < 0 { -1 } else { 0 };
+        let carry_hi: i8 = if carry < 0 { -1 } else { 0 }
         let hi1 = hi0.wrapping_add(carry_hi);
         let hi = if c { hi1.wrapping_add(1) } else { hi1 };
         (lo, hi)
@@ -4240,11 +3993,7 @@ impl i8 {
     }
 
     pub pure fn abs_diff(self, other: Self) -> u8 {
-        if self >= other {
-            self.wrapping_sub(other).cast_unsigned()
-        } else {
-            other.wrapping_sub(self).cast_unsigned()
-        }
+        if self >= other { self.wrapping_sub(other).cast_unsigned() } else { other.wrapping_sub(self).cast_unsigned() }
     }
 
     pub pure fn signum(self) -> Self {
@@ -4284,22 +4033,14 @@ impl i8 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r > 0 {
-                q + 1
-            } else {
-                q
-            }
+            if r > 0 { q + 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_ceil with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    q + 1
-                } else {
-                    q
-                }
+                if r < 0 { q + 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_ceil with zero divisor")
@@ -4311,22 +4052,14 @@ impl i8 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                q - 1
-            } else {
-                q
-            }
+            if r < 0 { q - 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_floor with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r > 0 {
-                    q - 1
-                } else {
-                    q
-                }
+                if r > 0 { q - 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_floor with zero divisor")
@@ -4347,11 +4080,7 @@ impl i8 {
         let t = half.wrapping_add(and_u.cast_signed());
         let one: u8 = 1;
         let odd = math_intrinsics.bit_and(xor_u, one) != 0;
-        if t < 0 and odd {
-            t.wrapping_add(1)
-        } else {
-            t
-        }
+        if t < 0 and odd { t.wrapping_add(1) } else { t }
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -4508,11 +4237,7 @@ impl i16 {
         if rhs > 0 {
             (self / rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (min_v, true)
-            } else {
-                (self / rhs, false)
-            }
+            if self == min_v and rhs == -1 { (min_v, true) } else { (self / rhs, false) }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -4523,22 +4248,14 @@ impl i16 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                (q - 1, false)
-            } else {
-                (q, false)
-            }
+            if r < 0 { (q - 1, false) } else { (q, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (min_v, true)
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    (q + 1, false)
-                } else {
-                    (q, false)
-                }
+                if r < 0 { (q + 1, false) } else { (q, false) }
             }
         } else {
             runtime_panic("attempt to divide by zero")
@@ -4550,11 +4267,7 @@ impl i16 {
         if rhs > 0 {
             (self % rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (0, true)
-            } else {
-                (self % rhs, false)
-            }
+            if self == min_v and rhs == -1 { (0, true) } else { (self % rhs, false) }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
         }
@@ -4564,21 +4277,13 @@ impl i16 {
         let min_v: i16 = -32768;
         if rhs > 0 {
             let r = self % rhs;
-            if r < 0 {
-                (r.wrapping_add(rhs), false)
-            } else {
-                (r, false)
-            }
+            if r < 0 { (r.wrapping_add(rhs), false) } else { (r, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (0, true)
             } else {
                 let r = self % rhs;
-                if r < 0 {
-                    (r.wrapping_sub(rhs), false)
-                } else {
-                    (r, false)
-                }
+                if r < 0 { (r.wrapping_sub(rhs), false) } else { (r, false) }
             }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
@@ -4671,11 +4376,7 @@ impl i16 {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self / rhs }
         } else {
             null
         }
@@ -4705,11 +4406,7 @@ impl i16 {
         if rhs > 0 {
             self % rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self % rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self % rhs }
         } else {
             null
         }
@@ -4920,7 +4617,7 @@ impl i16 {
         let max_v: i16 = 32767;
         let (res, ov) = self.overflowing_mul(rhs);
         if ov {
-            if (self < 0) != (rhs < 0) {
+            if self < 0 != (rhs < 0) {
                 return min_v;
             }
             return max_v;
@@ -4934,11 +4631,7 @@ impl i16 {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                max_v
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { max_v } else { self / rhs }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -4993,14 +4686,14 @@ impl i16 {
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_add(rhs);
-        let c_val: i16 = if carry { 1 } else { 0 };
+        let c_val: i16 = if carry { 1 } else { 0 }
         let (b, ov2) = a.overflowing_add(c_val);
         (b, ov1 != ov2)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_sub(rhs);
-        let b_val: i16 = if borrow { 1 } else { 0 };
+        let b_val: i16 = if borrow { 1 } else { 0 }
         let (b, ov2) = a.overflowing_sub(b_val);
         (b, ov1 != ov2)
     }
@@ -5013,7 +4706,7 @@ impl i16 {
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<u16, Self> {
         let (lo0, hi0) = self.widening_mul(rhs);
         let (lo, c) = lo0.overflowing_add(carry.cast_unsigned());
-        let carry_hi: i16 = if carry < 0 { -1 } else { 0 };
+        let carry_hi: i16 = if carry < 0 { -1 } else { 0 }
         let hi1 = hi0.wrapping_add(carry_hi);
         let hi = if c { hi1.wrapping_add(1) } else { hi1 };
         (lo, hi)
@@ -5031,11 +4724,7 @@ impl i16 {
     }
 
     pub pure fn abs_diff(self, other: Self) -> u16 {
-        if self >= other {
-            self.wrapping_sub(other).cast_unsigned()
-        } else {
-            other.wrapping_sub(self).cast_unsigned()
-        }
+        if self >= other { self.wrapping_sub(other).cast_unsigned() } else { other.wrapping_sub(self).cast_unsigned() }
     }
 
     pub pure fn signum(self) -> Self {
@@ -5075,22 +4764,14 @@ impl i16 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r > 0 {
-                q + 1
-            } else {
-                q
-            }
+            if r > 0 { q + 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_ceil with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    q + 1
-                } else {
-                    q
-                }
+                if r < 0 { q + 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_ceil with zero divisor")
@@ -5102,22 +4783,14 @@ impl i16 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                q - 1
-            } else {
-                q
-            }
+            if r < 0 { q - 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_floor with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r > 0 {
-                    q - 1
-                } else {
-                    q
-                }
+                if r > 0 { q - 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_floor with zero divisor")
@@ -5138,11 +4811,7 @@ impl i16 {
         let t = half.wrapping_add(and_u.cast_signed());
         let one: u16 = 1;
         let odd = math_intrinsics.bit_and(xor_u, one) != 0;
-        if t < 0 and odd {
-            t.wrapping_add(1)
-        } else {
-            t
-        }
+        if t < 0 and odd { t.wrapping_add(1) } else { t }
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -5299,11 +4968,7 @@ impl i32 {
         if rhs > 0 {
             (self / rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (min_v, true)
-            } else {
-                (self / rhs, false)
-            }
+            if self == min_v and rhs == -1 { (min_v, true) } else { (self / rhs, false) }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -5314,22 +4979,14 @@ impl i32 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                (q - 1, false)
-            } else {
-                (q, false)
-            }
+            if r < 0 { (q - 1, false) } else { (q, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (min_v, true)
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    (q + 1, false)
-                } else {
-                    (q, false)
-                }
+                if r < 0 { (q + 1, false) } else { (q, false) }
             }
         } else {
             runtime_panic("attempt to divide by zero")
@@ -5341,11 +4998,7 @@ impl i32 {
         if rhs > 0 {
             (self % rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (0, true)
-            } else {
-                (self % rhs, false)
-            }
+            if self == min_v and rhs == -1 { (0, true) } else { (self % rhs, false) }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
         }
@@ -5355,21 +5008,13 @@ impl i32 {
         let min_v: i32 = -2147483648;
         if rhs > 0 {
             let r = self % rhs;
-            if r < 0 {
-                (r.wrapping_add(rhs), false)
-            } else {
-                (r, false)
-            }
+            if r < 0 { (r.wrapping_add(rhs), false) } else { (r, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (0, true)
             } else {
                 let r = self % rhs;
-                if r < 0 {
-                    (r.wrapping_sub(rhs), false)
-                } else {
-                    (r, false)
-                }
+                if r < 0 { (r.wrapping_sub(rhs), false) } else { (r, false) }
             }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
@@ -5462,11 +5107,7 @@ impl i32 {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self / rhs }
         } else {
             null
         }
@@ -5496,11 +5137,7 @@ impl i32 {
         if rhs > 0 {
             self % rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self % rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self % rhs }
         } else {
             null
         }
@@ -5711,7 +5348,7 @@ impl i32 {
         let max_v: i32 = 2147483647;
         let (res, ov) = self.overflowing_mul(rhs);
         if ov {
-            if (self < 0) != (rhs < 0) {
+            if self < 0 != (rhs < 0) {
                 return min_v;
             }
             return max_v;
@@ -5725,11 +5362,7 @@ impl i32 {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                max_v
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { max_v } else { self / rhs }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -5784,14 +5417,14 @@ impl i32 {
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_add(rhs);
-        let c_val: i32 = if carry { 1 } else { 0 };
+        let c_val: i32 = if carry { 1 } else { 0 }
         let (b, ov2) = a.overflowing_add(c_val);
         (b, ov1 != ov2)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_sub(rhs);
-        let b_val: i32 = if borrow { 1 } else { 0 };
+        let b_val: i32 = if borrow { 1 } else { 0 }
         let (b, ov2) = a.overflowing_sub(b_val);
         (b, ov1 != ov2)
     }
@@ -5804,7 +5437,7 @@ impl i32 {
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<u32, Self> {
         let (lo0, hi0) = self.widening_mul(rhs);
         let (lo, c) = lo0.overflowing_add(carry.cast_unsigned());
-        let carry_hi: i32 = if carry < 0 { -1 } else { 0 };
+        let carry_hi: i32 = if carry < 0 { -1 } else { 0 }
         let hi1 = hi0.wrapping_add(carry_hi);
         let hi = if c { hi1.wrapping_add(1) } else { hi1 };
         (lo, hi)
@@ -5822,11 +5455,7 @@ impl i32 {
     }
 
     pub pure fn abs_diff(self, other: Self) -> u32 {
-        if self >= other {
-            self.wrapping_sub(other).cast_unsigned()
-        } else {
-            other.wrapping_sub(self).cast_unsigned()
-        }
+        if self >= other { self.wrapping_sub(other).cast_unsigned() } else { other.wrapping_sub(self).cast_unsigned() }
     }
 
     pub pure fn signum(self) -> Self {
@@ -5866,22 +5495,14 @@ impl i32 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r > 0 {
-                q + 1
-            } else {
-                q
-            }
+            if r > 0 { q + 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_ceil with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    q + 1
-                } else {
-                    q
-                }
+                if r < 0 { q + 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_ceil with zero divisor")
@@ -5893,22 +5514,14 @@ impl i32 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                q - 1
-            } else {
-                q
-            }
+            if r < 0 { q - 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_floor with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r > 0 {
-                    q - 1
-                } else {
-                    q
-                }
+                if r > 0 { q - 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_floor with zero divisor")
@@ -5929,11 +5542,7 @@ impl i32 {
         let t = half.wrapping_add(and_u.cast_signed());
         let one: u32 = 1;
         let odd = math_intrinsics.bit_and(xor_u, one) != 0;
-        if t < 0 and odd {
-            t.wrapping_add(1)
-        } else {
-            t
-        }
+        if t < 0 and odd { t.wrapping_add(1) } else { t }
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -6090,11 +5699,7 @@ impl i64 {
         if rhs > 0 {
             (self / rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (min_v, true)
-            } else {
-                (self / rhs, false)
-            }
+            if self == min_v and rhs == -1 { (min_v, true) } else { (self / rhs, false) }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -6105,22 +5710,14 @@ impl i64 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                (q - 1, false)
-            } else {
-                (q, false)
-            }
+            if r < 0 { (q - 1, false) } else { (q, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (min_v, true)
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    (q + 1, false)
-                } else {
-                    (q, false)
-                }
+                if r < 0 { (q + 1, false) } else { (q, false) }
             }
         } else {
             runtime_panic("attempt to divide by zero")
@@ -6132,11 +5729,7 @@ impl i64 {
         if rhs > 0 {
             (self % rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (0, true)
-            } else {
-                (self % rhs, false)
-            }
+            if self == min_v and rhs == -1 { (0, true) } else { (self % rhs, false) }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
         }
@@ -6146,21 +5739,13 @@ impl i64 {
         let min_v: i64 = -9223372036854775808;
         if rhs > 0 {
             let r = self % rhs;
-            if r < 0 {
-                (r.wrapping_add(rhs), false)
-            } else {
-                (r, false)
-            }
+            if r < 0 { (r.wrapping_add(rhs), false) } else { (r, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (0, true)
             } else {
                 let r = self % rhs;
-                if r < 0 {
-                    (r.wrapping_sub(rhs), false)
-                } else {
-                    (r, false)
-                }
+                if r < 0 { (r.wrapping_sub(rhs), false) } else { (r, false) }
             }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
@@ -6253,11 +5838,7 @@ impl i64 {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self / rhs }
         } else {
             null
         }
@@ -6287,11 +5868,7 @@ impl i64 {
         if rhs > 0 {
             self % rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self % rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self % rhs }
         } else {
             null
         }
@@ -6502,7 +6079,7 @@ impl i64 {
         let max_v: i64 = 9223372036854775807;
         let (res, ov) = self.overflowing_mul(rhs);
         if ov {
-            if (self < 0) != (rhs < 0) {
+            if self < 0 != (rhs < 0) {
                 return min_v;
             }
             return max_v;
@@ -6516,11 +6093,7 @@ impl i64 {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                max_v
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { max_v } else { self / rhs }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -6575,14 +6148,14 @@ impl i64 {
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_add(rhs);
-        let c_val: i64 = if carry { 1 } else { 0 };
+        let c_val: i64 = if carry { 1 } else { 0 }
         let (b, ov2) = a.overflowing_add(c_val);
         (b, ov1 != ov2)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_sub(rhs);
-        let b_val: i64 = if borrow { 1 } else { 0 };
+        let b_val: i64 = if borrow { 1 } else { 0 }
         let (b, ov2) = a.overflowing_sub(b_val);
         (b, ov1 != ov2)
     }
@@ -6595,7 +6168,7 @@ impl i64 {
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<u64, Self> {
         let (lo0, hi0) = self.widening_mul(rhs);
         let (lo, c) = lo0.overflowing_add(carry.cast_unsigned());
-        let carry_hi: i64 = if carry < 0 { -1 } else { 0 };
+        let carry_hi: i64 = if carry < 0 { -1 } else { 0 }
         let hi1 = hi0.wrapping_add(carry_hi);
         let hi = if c { hi1.wrapping_add(1) } else { hi1 };
         (lo, hi)
@@ -6613,11 +6186,7 @@ impl i64 {
     }
 
     pub pure fn abs_diff(self, other: Self) -> u64 {
-        if self >= other {
-            self.wrapping_sub(other).cast_unsigned()
-        } else {
-            other.wrapping_sub(self).cast_unsigned()
-        }
+        if self >= other { self.wrapping_sub(other).cast_unsigned() } else { other.wrapping_sub(self).cast_unsigned() }
     }
 
     pub pure fn signum(self) -> Self {
@@ -6657,22 +6226,14 @@ impl i64 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r > 0 {
-                q + 1
-            } else {
-                q
-            }
+            if r > 0 { q + 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_ceil with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    q + 1
-                } else {
-                    q
-                }
+                if r < 0 { q + 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_ceil with zero divisor")
@@ -6684,22 +6245,14 @@ impl i64 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                q - 1
-            } else {
-                q
-            }
+            if r < 0 { q - 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_floor with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r > 0 {
-                    q - 1
-                } else {
-                    q
-                }
+                if r > 0 { q - 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_floor with zero divisor")
@@ -6720,11 +6273,7 @@ impl i64 {
         let t = half.wrapping_add(and_u.cast_signed());
         let one: u64 = 1;
         let odd = math_intrinsics.bit_and(xor_u, one) != 0;
-        if t < 0 and odd {
-            t.wrapping_add(1)
-        } else {
-            t
-        }
+        if t < 0 and odd { t.wrapping_add(1) } else { t }
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -6881,11 +6430,7 @@ impl i128 {
         if rhs > 0 {
             (self / rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (min_v, true)
-            } else {
-                (self / rhs, false)
-            }
+            if self == min_v and rhs == -1 { (min_v, true) } else { (self / rhs, false) }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -6896,22 +6441,14 @@ impl i128 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                (q - 1, false)
-            } else {
-                (q, false)
-            }
+            if r < 0 { (q - 1, false) } else { (q, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (min_v, true)
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    (q + 1, false)
-                } else {
-                    (q, false)
-                }
+                if r < 0 { (q + 1, false) } else { (q, false) }
             }
         } else {
             runtime_panic("attempt to divide by zero")
@@ -6923,11 +6460,7 @@ impl i128 {
         if rhs > 0 {
             (self % rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (0, true)
-            } else {
-                (self % rhs, false)
-            }
+            if self == min_v and rhs == -1 { (0, true) } else { (self % rhs, false) }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
         }
@@ -6937,21 +6470,13 @@ impl i128 {
         let min_v: i128 = -170141183460469231731687303715884105728;
         if rhs > 0 {
             let r = self % rhs;
-            if r < 0 {
-                (r.wrapping_add(rhs), false)
-            } else {
-                (r, false)
-            }
+            if r < 0 { (r.wrapping_add(rhs), false) } else { (r, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (0, true)
             } else {
                 let r = self % rhs;
-                if r < 0 {
-                    (r.wrapping_sub(rhs), false)
-                } else {
-                    (r, false)
-                }
+                if r < 0 { (r.wrapping_sub(rhs), false) } else { (r, false) }
             }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
@@ -7044,11 +6569,7 @@ impl i128 {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self / rhs }
         } else {
             null
         }
@@ -7078,11 +6599,7 @@ impl i128 {
         if rhs > 0 {
             self % rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self % rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self % rhs }
         } else {
             null
         }
@@ -7293,7 +6810,7 @@ impl i128 {
         let max_v: i128 = 170141183460469231731687303715884105727;
         let (res, ov) = self.overflowing_mul(rhs);
         if ov {
-            if (self < 0) != (rhs < 0) {
+            if self < 0 != (rhs < 0) {
                 return min_v;
             }
             return max_v;
@@ -7307,11 +6824,7 @@ impl i128 {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                max_v
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { max_v } else { self / rhs }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -7366,14 +6879,14 @@ impl i128 {
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_add(rhs);
-        let c_val: i128 = if carry { 1 } else { 0 };
+        let c_val: i128 = if carry { 1 } else { 0 }
         let (b, ov2) = a.overflowing_add(c_val);
         (b, ov1 != ov2)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_sub(rhs);
-        let b_val: i128 = if borrow { 1 } else { 0 };
+        let b_val: i128 = if borrow { 1 } else { 0 }
         let (b, ov2) = a.overflowing_sub(b_val);
         (b, ov1 != ov2)
     }
@@ -7386,7 +6899,7 @@ impl i128 {
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<u128, Self> {
         let (lo0, hi0) = self.widening_mul(rhs);
         let (lo, c) = lo0.overflowing_add(carry.cast_unsigned());
-        let carry_hi: i128 = if carry < 0 { -1 } else { 0 };
+        let carry_hi: i128 = if carry < 0 { -1 } else { 0 }
         let hi1 = hi0.wrapping_add(carry_hi);
         let hi = if c { hi1.wrapping_add(1) } else { hi1 };
         (lo, hi)
@@ -7404,11 +6917,7 @@ impl i128 {
     }
 
     pub pure fn abs_diff(self, other: Self) -> u128 {
-        if self >= other {
-            self.wrapping_sub(other).cast_unsigned()
-        } else {
-            other.wrapping_sub(self).cast_unsigned()
-        }
+        if self >= other { self.wrapping_sub(other).cast_unsigned() } else { other.wrapping_sub(self).cast_unsigned() }
     }
 
     pub pure fn signum(self) -> Self {
@@ -7448,22 +6957,14 @@ impl i128 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r > 0 {
-                q + 1
-            } else {
-                q
-            }
+            if r > 0 { q + 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_ceil with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    q + 1
-                } else {
-                    q
-                }
+                if r < 0 { q + 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_ceil with zero divisor")
@@ -7475,22 +6976,14 @@ impl i128 {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                q - 1
-            } else {
-                q
-            }
+            if r < 0 { q - 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_floor with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r > 0 {
-                    q - 1
-                } else {
-                    q
-                }
+                if r > 0 { q - 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_floor with zero divisor")
@@ -7511,11 +7004,7 @@ impl i128 {
         let t = half.wrapping_add(and_u.cast_signed());
         let one: u128 = 1;
         let odd = math_intrinsics.bit_and(xor_u, one) != 0;
-        if t < 0 and odd {
-            t.wrapping_add(1)
-        } else {
-            t
-        }
+        if t < 0 and odd { t.wrapping_add(1) } else { t }
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -7672,11 +7161,7 @@ impl isize {
         if rhs > 0 {
             (self / rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (min_v, true)
-            } else {
-                (self / rhs, false)
-            }
+            if self == min_v and rhs == -1 { (min_v, true) } else { (self / rhs, false) }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -7687,22 +7172,14 @@ impl isize {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                (q - 1, false)
-            } else {
-                (q, false)
-            }
+            if r < 0 { (q - 1, false) } else { (q, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (min_v, true)
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    (q + 1, false)
-                } else {
-                    (q, false)
-                }
+                if r < 0 { (q + 1, false) } else { (q, false) }
             }
         } else {
             runtime_panic("attempt to divide by zero")
@@ -7714,11 +7191,7 @@ impl isize {
         if rhs > 0 {
             (self % rhs, false)
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                (0, true)
-            } else {
-                (self % rhs, false)
-            }
+            if self == min_v and rhs == -1 { (0, true) } else { (self % rhs, false) }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
         }
@@ -7728,21 +7201,13 @@ impl isize {
         let min_v: isize = isize_min_val();
         if rhs > 0 {
             let r = self % rhs;
-            if r < 0 {
-                (r.wrapping_add(rhs), false)
-            } else {
-                (r, false)
-            }
+            if r < 0 { (r.wrapping_add(rhs), false) } else { (r, false) }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 (0, true)
             } else {
                 let r = self % rhs;
-                if r < 0 {
-                    (r.wrapping_sub(rhs), false)
-                } else {
-                    (r, false)
-                }
+                if r < 0 { (r.wrapping_sub(rhs), false) } else { (r, false) }
             }
         } else {
             runtime_panic("attempt to calculate the remainder with a divisor of zero")
@@ -7835,11 +7300,7 @@ impl isize {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self / rhs }
         } else {
             null
         }
@@ -7869,11 +7330,7 @@ impl isize {
         if rhs > 0 {
             self % rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                null
-            } else {
-                self % rhs
-            }
+            if self == min_v and rhs == -1 { null } else { self % rhs }
         } else {
             null
         }
@@ -8084,7 +7541,7 @@ impl isize {
         let max_v: isize = isize_max_val();
         let (res, ov) = self.overflowing_mul(rhs);
         if ov {
-            if (self < 0) != (rhs < 0) {
+            if self < 0 != (rhs < 0) {
                 return min_v;
             }
             return max_v;
@@ -8098,11 +7555,7 @@ impl isize {
         if rhs > 0 {
             self / rhs
         } else if rhs < 0 {
-            if self == min_v and rhs == -1 {
-                max_v
-            } else {
-                self / rhs
-            }
+            if self == min_v and rhs == -1 { max_v } else { self / rhs }
         } else {
             runtime_panic("attempt to divide by zero")
         }
@@ -8157,14 +7610,14 @@ impl isize {
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_add(rhs);
-        let c_val: isize = if carry { 1 } else { 0 };
+        let c_val: isize = if carry { 1 } else { 0 }
         let (b, ov2) = a.overflowing_add(c_val);
         (b, ov1 != ov2)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
         let (a, ov1) = self.overflowing_sub(rhs);
-        let b_val: isize = if borrow { 1 } else { 0 };
+        let b_val: isize = if borrow { 1 } else { 0 }
         let (b, ov2) = a.overflowing_sub(b_val);
         (b, ov1 != ov2)
     }
@@ -8177,7 +7630,7 @@ impl isize {
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<usize, Self> {
         let (lo0, hi0) = self.widening_mul(rhs);
         let (lo, c) = lo0.overflowing_add(carry.cast_unsigned());
-        let carry_hi: isize = if carry < 0 { -1 } else { 0 };
+        let carry_hi: isize = if carry < 0 { -1 } else { 0 }
         let hi1 = hi0.wrapping_add(carry_hi);
         let hi = if c { hi1.wrapping_add(1) } else { hi1 };
         (lo, hi)
@@ -8195,11 +7648,7 @@ impl isize {
     }
 
     pub pure fn abs_diff(self, other: Self) -> usize {
-        if self >= other {
-            self.wrapping_sub(other).cast_unsigned()
-        } else {
-            other.wrapping_sub(self).cast_unsigned()
-        }
+        if self >= other { self.wrapping_sub(other).cast_unsigned() } else { other.wrapping_sub(self).cast_unsigned() }
     }
 
     pub pure fn signum(self) -> Self {
@@ -8239,22 +7688,14 @@ impl isize {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r > 0 {
-                q + 1
-            } else {
-                q
-            }
+            if r > 0 { q + 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_ceil with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r < 0 {
-                    q + 1
-                } else {
-                    q
-                }
+                if r < 0 { q + 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_ceil with zero divisor")
@@ -8266,22 +7707,14 @@ impl isize {
         if rhs > 0 {
             let q = self / rhs;
             let r = self % rhs;
-            if r < 0 {
-                q - 1
-            } else {
-                q
-            }
+            if r < 0 { q - 1 } else { q }
         } else if rhs < 0 {
             if self == min_v and rhs == -1 {
                 runtime_panic("attempt to compute div_floor with overflow")
             } else {
                 let q = self / rhs;
                 let r = self % rhs;
-                if r > 0 {
-                    q - 1
-                } else {
-                    q
-                }
+                if r > 0 { q - 1 } else { q }
             }
         } else {
             runtime_panic("attempt to compute div_floor with zero divisor")
@@ -8302,11 +7735,7 @@ impl isize {
         let t = half.wrapping_add(and_u.cast_signed());
         let one: usize = 1;
         let odd = math_intrinsics.bit_and(xor_u, one) != 0;
-        if t < 0 and odd {
-            t.wrapping_add(1)
-        } else {
-            t
-        }
+        if t < 0 and odd { t.wrapping_add(1) } else { t }
     }
 
     pub fn pow(self, exp: u32) -> Self {

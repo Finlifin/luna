@@ -1,5 +1,5 @@
-use silver_gui.VirtualGrid;
 use csv_kit.{CsvTable, parse_csv}
+use silver_gui.VirtualGrid;
 use std.prelude.*;
 
 const ROWS: usize = 16usize;

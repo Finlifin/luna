@@ -46,11 +46,7 @@ comptime fn Early() -> Type {
 }
 
 comptime fn Selected(good: bool) -> Type {
-    if good {
-        Build(.u8'builtin)
-    } else {
-        Build(.u16'builtin)
-    }
+    if good { Build(.u8'builtin) } else { Build(.u16'builtin) }
 }
 
 comptime fn Ordered() -> Type {

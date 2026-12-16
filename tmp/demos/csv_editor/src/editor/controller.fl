@@ -1,11 +1,10 @@
-use editor.bindings.{Change, Command, Scope}
 use data.ROWS;
+use editor.bindings.{Change, Command, Scope}
 use editor.layout.CELL;
 use editor.{Editor, Mode}
 use silver_desktop.{DesktopKey, DesktopWindow, KeyMod}
-use silver_gui.{MountableView, WidgetEvent, UiNode, theme_ctx}
+use silver_gui.{MountableView, UiNode, WidgetEvent, theme_ctx}
 use std.prelude.*;
-
 
 impl Editor {
     fn history(*self, forward: bool) {
@@ -30,13 +29,21 @@ impl Editor {
             .select(slot) => self.select_slot(slot),
             .toggle => self.panel.* = not self.panel.*,
             .save => self.save(),
-            .jump => { if self.finish() { self.jump(); } },
+            .jump => {
+                if self.finish() {
+                    self.jump();
+                }
+            },
             .undo => self.history(false),
             .redo => self.history(true),
             .previous => self.scroll(-ROWS.as(i32)),
             .next => self.scroll(ROWS.as(i32)),
             .edit => self.toggle_edit(),
-            .field => { if self.mode.* == Mode.browse { self.begin(true); } },
+            .field => {
+                if self.mode.* == Mode.browse {
+                    self.begin(true);
+                }
+            },
         }
     }
 
@@ -129,7 +136,9 @@ impl Editor {
 
 fn invalidate_pointer(scope: *Scope, tag: ?u32) {
     let id? = tag else { return; }
-    if id >= CELL { scope.invalidate_effect((id - CELL).as(usize)); }
+    if id >= CELL {
+        scope.invalidate_effect((id - CELL).as(usize));
+    }
 }
 
 impl MountableView<Change, Command> for Editor {
@@ -163,7 +172,11 @@ impl MountableView<Change, Command> for Editor {
         self.closing.* = false;
         event match {
             .desktop_key(k, m) => self.key(k, m, win),
-            .action(tag) => { if pending.message(tag) is command? do { self.activate(command); } },
+            .action(tag) => {
+                if pending.message(tag) is command? do {
+                    self.activate(command);
+                }
+            },
             .wheel(n) => self.scroll(-n * 3i32),
             .text_char(ch) => {
                 if self.mode.* == Mode.browse {
@@ -173,7 +186,9 @@ impl MountableView<Change, Command> for Editor {
             },
             _ => return true,
         }
-        if saved != self.sheet.saved.* { pending.publish(Change.revision); }
+        if saved != self.sheet.saved.* {
+            pending.publish(Change.revision);
+        }
         self.publish_sheet(pending);
         pending.publish(Change.formula);
         if row != self.sheet.row.* or col != self.sheet.col.* {

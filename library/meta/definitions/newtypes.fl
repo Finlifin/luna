@@ -20,14 +20,7 @@ pub struct NewtypeBuilder {
 
 impl NewtypeBuilder {
     pub comptime fn new(representation: Type, .name: Symbol = .Generated) -> Self {
-        Self {
-            name: name,
-            visibility: Visibility.package,
-            clauses: [],
-            attributes: [],
-            representation: representation,
-            is_transparent_abi: true,
-        }
+        Self { name: name, visibility: Visibility.package, clauses: [], attributes: [], representation: representation, is_transparent_abi: true }
     }
 
     {- Copy the applied representation only; Build still creates a fresh identity.

@@ -49,12 +49,5 @@ comptime fn single(value: Byte) -> bool {
 }
 
 comptime fn run() -> Tuple<Int, bool, bool, Int, bool, bool> {
-    (
-        classify(21),
-        byte(127),
-        byte(255),
-        grid((255, true)),
-        split(13),
-        single(0),
-    )
+    (classify(21), byte(127), byte(255), grid((255, true)), split(13), single(0))
 }

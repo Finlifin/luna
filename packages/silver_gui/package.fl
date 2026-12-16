@@ -16,48 +16,14 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Silver GUI: idiomatic Flurry stack-instance coroutines, zero-macro variadic DSL, and dual-backend Vulkan-first rendering",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        async_rt: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../async_rt",
-        },
-        wgpu_kit: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../wgpu_kit",
-        },
-        silver_i18n: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_i18n",
-        },
-        silver_layout: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_layout",
-        },
-        silver_text: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_text",
-        },
-        silver_raster: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_raster",
-        },
-        silver_draw: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_draw",
-        },
-        silver_window: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_window",
-        },
+        std: { namespace: "lang.flurry" },
+        async_rt: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../async_rt" },
+        wgpu_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../wgpu_kit" },
+        silver_i18n: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_i18n" },
+        silver_layout: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_layout" },
+        silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_text" },
+        silver_raster: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_raster" },
+        silver_draw: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_draw" },
+        silver_window: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_window" },
     },
 }

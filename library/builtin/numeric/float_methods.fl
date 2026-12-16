@@ -1,12 +1,5 @@
 use mem.array.Array;
-use numeric.comparison.{
-    Eq,
-    Order,
-    bfloat16_total_key,
-    float16_total_key,
-    float32_total_key,
-    float64_total_key,
-}
+use numeric.comparison.{Eq, Order, bfloat16_total_key, float16_total_key, float32_total_key, float64_total_key}
 use numeric.consts;
 use numeric.int_methods;
 use numeric.math_ext;
@@ -21,7 +14,6 @@ use types.tuple.Tuple;
   Floating-point classification enum (`FpCategory`) and complete inherent methods
   and IEEE 754 constants for `f16`, `bf16`, `f32`, and `f64`.
 -}
-
 pub enum FpCategory {
     nan,
     infinite,
@@ -224,11 +216,7 @@ impl f16 {
         let two: f16 = 2.0;
         let a_ok = self >= lo_bound and self <= hi_bound;
         let b_ok = other >= lo_bound and other <= hi_bound;
-        if a_ok and b_ok {
-            (self + other) / two
-        } else {
-            (self / two) + (other / two)
-        }
+        if a_ok and b_ok { (self + other) / two } else { (self / two) + (other / two) }
     }
 
     pub pure fn to_degrees(self) -> Self {
@@ -451,11 +439,7 @@ impl f16 {
     pub pure fn rem_euclid(self, rhs: Self) -> Self {
         let zero: f16 = 0.0;
         let r = self % rhs;
-        if r < zero {
-            r + math_intrinsics.abs(rhs)
-        } else {
-            r
-        }
+        if r < zero { r + math_intrinsics.abs(rhs) } else { r }
     }
 
     pub pure fn next_up(self) -> Self {
@@ -600,11 +584,7 @@ impl bf16 {
         let two: bf16 = 2.0;
         let a_ok = self >= lo_bound and self <= hi_bound;
         let b_ok = other >= lo_bound and other <= hi_bound;
-        if a_ok and b_ok {
-            (self + other) / two
-        } else {
-            (self / two) + (other / two)
-        }
+        if a_ok and b_ok { (self + other) / two } else { (self / two) + (other / two) }
     }
 
     pub pure fn to_degrees(self) -> Self {
@@ -827,11 +807,7 @@ impl bf16 {
     pub pure fn rem_euclid(self, rhs: Self) -> Self {
         let zero: bf16 = 0.0;
         let r = self % rhs;
-        if r < zero {
-            r + math_intrinsics.abs(rhs)
-        } else {
-            r
-        }
+        if r < zero { r + math_intrinsics.abs(rhs) } else { r }
     }
 
     pub pure fn next_up(self) -> Self {
@@ -976,11 +952,7 @@ impl f32 {
         let two: f32 = 2.0;
         let a_ok = self >= lo_bound and self <= hi_bound;
         let b_ok = other >= lo_bound and other <= hi_bound;
-        if a_ok and b_ok {
-            (self + other) / two
-        } else {
-            (self / two) + (other / two)
-        }
+        if a_ok and b_ok { (self + other) / two } else { (self / two) + (other / two) }
     }
 
     pub pure fn to_degrees(self) -> Self {
@@ -1203,11 +1175,7 @@ impl f32 {
     pub pure fn rem_euclid(self, rhs: Self) -> Self {
         let zero: f32 = 0.0;
         let r = self % rhs;
-        if r < zero {
-            r + math_intrinsics.abs(rhs)
-        } else {
-            r
-        }
+        if r < zero { r + math_intrinsics.abs(rhs) } else { r }
     }
 
     pub pure fn next_up(self) -> Self {
@@ -1352,11 +1320,7 @@ impl f64 {
         let two: f64 = 2.0;
         let a_ok = self >= lo_bound and self <= hi_bound;
         let b_ok = other >= lo_bound and other <= hi_bound;
-        if a_ok and b_ok {
-            (self + other) / two
-        } else {
-            (self / two) + (other / two)
-        }
+        if a_ok and b_ok { (self + other) / two } else { (self / two) + (other / two) }
     }
 
     pub pure fn to_degrees(self) -> Self {
@@ -1579,11 +1543,7 @@ impl f64 {
     pub pure fn rem_euclid(self, rhs: Self) -> Self {
         let zero: f64 = 0.0;
         let r = self % rhs;
-        if r < zero {
-            r + math_intrinsics.abs(rhs)
-        } else {
-            r
-        }
+        if r < zero { r + math_intrinsics.abs(rhs) } else { r }
     }
 
     pub pure fn next_up(self) -> Self {

@@ -65,16 +65,8 @@ fn zipped(left_present: bool, right_present: bool) -> bool {
     var right_dropped = false;
     var called = false;
     let calls = called.ref;
-    let left: ?Token = if left_present {
-        Token { dropped: left_dropped.ref }
-    } else {
-        null
-    }
-    let right: ?Token = if right_present {
-        Token { dropped: right_dropped.ref }
-    } else {
-        null
-    }
+    let left: ?Token = if left_present { Token { dropped: left_dropped.ref } } else { null }
+    let right: ?Token = if right_present { Token { dropped: right_dropped.ref } } else { null }
     let result =
         left
             .as(OptionalOps<Token>)

@@ -263,7 +263,7 @@ where
             self.raw_cap.* = target_cap;
         } else {
             let old_layout? = buffer_layout(T, cap) else { return error AllocErr.InvalidLayout; }
-            let old_block = unsafe { RawBlock.from_raw_parts(self.raw_addr.*, old_layout) };
+            let old_block = unsafe { RawBlock.from_raw_parts(self.raw_addr.*, old_layout) }
             let new_block = unsafe { alloc.reallocate(old_block, new_layout) }!;
             self.raw_addr.* = new_block.address();
             self.raw_cap.* = target_cap;
@@ -588,7 +588,7 @@ where
     {
         -- Issue 0124: self-aliasing `v.append(v.ref)` would duplicate non-Copy element
         -- ownership and cause double-free/double-drop; appending a Vec to itself is a no-op.
-        return while unsafe { builtin.mem.ptr_addr(self) == builtin.mem.ptr_addr(other) };
+        return while unsafe { builtin.mem.ptr_addr(self) == builtin.mem.ptr_addr(other) }
         let other_len = other.raw_len.*;
         return while other_len == 0usize;
         let self_len = self.raw_len.*;
@@ -628,32 +628,20 @@ where
     where
         R,
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.buffer())
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
-        let ptr? = self.get_ref(index) else { return null; };
+        let ptr? = self.get_ref(index) else { return null; }
         f(ptr)
     }
 
     pub fn for_each_ref(*self, f: %c fn(*T))
     where
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.buffer())
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         var i: usize = 0usize;
         while i < self.raw_len.* {
-            let ptr? = self.get_ref(i) else { break; };
+            let ptr? = self.get_ref(i) else { break; }
             f(ptr);
             i += 1usize;
         }
@@ -663,17 +651,11 @@ where
     where
         E,
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.buffer())
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         var i: usize = 0usize;
         while i < self.raw_len.* {
-            let ptr? = self.get_ref(i) else { break; };
+            let ptr? = self.get_ref(i) else { break; }
             f(ptr)!;
             i += 1usize;
         }
@@ -721,21 +703,18 @@ where
         let stride = elem_stride_fast(T);
         let old_addr = self.raw_addr.*;
         let src_addr = src.as_addr();
+
         -- Issue 0124: detect self-overlapping slice before `reserve_slow` can reallocate `self.raw_addr.*`.
         let cap_bytes = cap *% stride;
-        let in_self = elem_size != 0usize
-            and old_addr != 0usize
-            and cap != 0usize
-            and src_addr >= old_addr
-            and (src_addr -% old_addr) < cap_bytes;
-        let rel_offset = if in_self { src_addr -% old_addr } else { 0usize };
+        let in_self = elem_size != 0usize and old_addr != 0usize and cap != 0usize and src_addr >= old_addr and (src_addr -% old_addr) < cap_bytes;
+        let rel_offset = if in_self { src_addr -% old_addr } else { 0usize }
         if len > cap or count > cap - len {
             self.reserve_slow(len, cap, count)!;
         }
         if elem_size != 0usize {
             let bytes = count *% stride;
             let dst = slot_address(T, self.raw_addr.*, len);
-            let eff_src = if in_self { self.raw_addr.* +% rel_offset } else { src_addr };
+            let eff_src = if in_self { self.raw_addr.* +% rel_offset } else { src_addr }
             unsafe {
                 if in_self {
                     builtin.mem.copy_bytes(dst, eff_src, bytes);
@@ -781,18 +760,16 @@ where
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
         let old_addr = self.raw_addr.*;
+
         -- Issue 0134: detect self-overlapping source slice/string (e.g. `s.push_string(s.ref)` or
         -- `s.push_str(s.as_str())`) before `reserve_slow` can reallocate `self.raw_addr.*`.
-        let in_self = old_addr != 0usize
-            and cap != 0usize
-            and src_addr >= old_addr
-            and (src_addr -% old_addr) < cap;
-        let rel_offset = if in_self { src_addr -% old_addr } else { 0usize };
+        let in_self = old_addr != 0usize and cap != 0usize and src_addr >= old_addr and (src_addr -% old_addr) < cap;
+        let rel_offset = if in_self { src_addr -% old_addr } else { 0usize }
         if len > cap or count > cap - len {
             self.reserve_slow(len, cap, count)!;
         }
         let dst = self.raw_addr.* +% len;
-        let eff_src = if in_self { self.raw_addr.* +% rel_offset } else { src_addr };
+        let eff_src = if in_self { self.raw_addr.* +% rel_offset } else { src_addr }
         if in_self {
             builtin.mem.copy_bytes(dst, eff_src, count);
         } else {
@@ -971,6 +948,7 @@ where
         return true while len == 0usize;
         let addr_a = self.raw_addr.*;
         let addr_b = other.raw_addr.*;
+
         -- Element equality can be non-reflexive even for shared storage.
         for i in 0usize..len {
             let ptr_a = unsafe { builtin.mem.raw_ptr(T, slot_address(T, addr_a, i)) }

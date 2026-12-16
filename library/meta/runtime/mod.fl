@@ -51,11 +51,7 @@ pub struct HostInvocationPolicy {
 
 impl HostInvocationPolicy {
     pub pure comptime fn deny_all() -> HostInvocationPolicy {
-        HostInvocationPolicy {
-            raw_allowed: [],
-            raw_max_output_bytes: 1048576,
-            raw_timeout_ms: 30000,
-        }
+        HostInvocationPolicy { raw_allowed: [], raw_max_output_bytes: 1048576, raw_timeout_ms: 30000 }
     }
 
     pub pure comptime fn allow(self, capability: HostCapability) -> HostInvocationPolicy {
@@ -63,23 +59,11 @@ impl HostInvocationPolicy {
         if not self.permits(capability) {
             next.append(capability);
         }
-        HostInvocationPolicy {
-            raw_allowed: next,
-            raw_max_output_bytes: self.raw_max_output_bytes,
-            raw_timeout_ms: self.raw_timeout_ms,
-        }
+        HostInvocationPolicy { raw_allowed: next, raw_max_output_bytes: self.raw_max_output_bytes, raw_timeout_ms: self.raw_timeout_ms }
     }
 
-    pub pure comptime fn with_limits(
-        self,
-        max_output_bytes: Integer,
-        timeout_ms: Integer,
-    ) -> HostInvocationPolicy {
-        HostInvocationPolicy {
-            raw_allowed: self.raw_allowed,
-            raw_max_output_bytes: max_output_bytes,
-            raw_timeout_ms: timeout_ms,
-        }
+    pub pure comptime fn with_limits(self, max_output_bytes: Integer, timeout_ms: Integer) -> HostInvocationPolicy {
+        HostInvocationPolicy { raw_allowed: self.raw_allowed, raw_max_output_bytes: max_output_bytes, raw_timeout_ms: timeout_ms }
     }
 
     pub pure comptime fn permits(self, capability: HostCapability) -> bool {
@@ -112,11 +96,7 @@ pub struct HostOutput {
 
 impl HostOutput {
     pub pure comptime fn new(exit_code: isize, stdout: str, stderr: str) -> HostOutput {
-        HostOutput {
-            raw_exit_code: exit_code,
-            raw_stdout: stdout,
-            raw_stderr: stderr,
-        }
+        HostOutput { raw_exit_code: exit_code, raw_stdout: stdout, raw_stderr: stderr }
     }
 
     pub pure comptime fn exit_code(self) -> isize {
@@ -147,10 +127,7 @@ pub enum ExecutionTier {
 }
 
 {- Encode any frozen comptime value into the Proposal 0002 `FLV1` flat binary wire format. -}
-pub pure comptime fn encode_flat(value: T) -> List<u8>
-where
-    T: Type,
-{
+pub pure comptime fn encode_flat(value: T) -> List<u8> where T: Type {
     bindings.runtime_encode_flat(value)
 }
 
@@ -170,16 +147,7 @@ pub pure comptime fn cache_key(target_name: str, input_bytes: List<u8>) -> str {
 {- Invoke a Flurry function across the Proposal 0002 Tier-1 deterministic flat-value boundary.
    Freezes `input` into `FLV1`, checks the SHA-256 Early Cutoff cache, executes under a strict
    fuel budget, and decodes the `FLV1` result into `Out`. -}
-pub comptime fn invoke_fn(
-    target_fn: F,
-    input: In,
-    comptime Out: Type,
-    .max_fuel: Integer = 1000000,
-) -> !HostInvokeErr Out
-where
-    F: Type,
-    In: Type,
-{
+pub comptime fn invoke_fn(target_fn: F, input: In, comptime Out: Type, .max_fuel: Integer = 1000000) -> !HostInvokeErr Out where F: Type, In: Type {
     let (status, out_bytes, msg) = bindings.runtime_invoke_fn(target_fn, input, max_fuel, Out);
     if status == 2i32 {
         return error HostInvokeErr.InvalidArtifact;
@@ -197,19 +165,11 @@ where
    across the Proposal 0002 Tier-1 deterministic fuel-bounded sandbox and SHA-256 Early Cutoff cache.
    The target function accepts either `str` (the frozen IIR S-expr) or `meta.compilation.IIR.FuncSnapshot`
    and returns `str`, `void`, or `HostOutput`. -}
-pub comptime fn invoke(
-    target_fn: F,
-    access: IIR.AccessToken,
-    .max_fuel: Integer = 1000000,
-) -> !HostInvokeErr HostOutput
-where
-    F: Type,
-{
+pub comptime fn invoke(target_fn: F, access: IIR.AccessToken, .max_fuel: Integer = 1000000) -> !HostInvokeErr HostOutput where F: Type {
     if not access.is_verified() or not bindings.iir_verify_handle(access.func_id()) {
         return error HostInvokeErr.PermissionDenied;
     }
-    let (status, exit_code, stdout, stderr) =
-        bindings.runtime_invoke_pipeline(target_fn, access.func_id(), max_fuel);
+    let (status, exit_code, stdout, stderr) = bindings.runtime_invoke_pipeline(target_fn, access.func_id(), max_fuel);
     if status == 0i32 {
         return HostOutput.new(exit_code, stdout, stderr);
     }
@@ -242,15 +202,17 @@ pub comptime fn invoke_pipeline_tool(
     if program == "" {
         return error HostInvokeErr.InvalidArtifact;
     }
-    let (status, exit_code, stdout, stderr) = bindings.runtime_invoke_pipeline_tool(
-        access.func_id(),
-        program,
-        args,
-        policy.permits(HostCapability.process),
-        policy.permits(HostCapability.environment),
-        policy.max_output_bytes(),
-        policy.timeout_ms(),
-    );
+    let (status, exit_code, stdout, stderr) =
+        bindings
+            .runtime_invoke_pipeline_tool(
+                access.func_id(),
+                program,
+                args,
+                policy.permits(HostCapability.process),
+                policy.permits(HostCapability.environment),
+                policy.max_output_bytes(),
+                policy.timeout_ms(),
+            );
     if status == 0i32 {
         return HostOutput.new(exit_code, stdout, stderr);
     }
@@ -286,14 +248,16 @@ pub comptime fn invoke_host_command(
     if program == "" {
         return error HostInvokeErr.InvalidArtifact;
     }
-    let (status, exit_code, stdout, stderr) = bindings.runtime_invoke_command(
-        program,
-        args,
-        policy.permits(HostCapability.process),
-        policy.permits(HostCapability.environment),
-        policy.max_output_bytes(),
-        policy.timeout_ms(),
-    );
+    let (status, exit_code, stdout, stderr) =
+        bindings
+            .runtime_invoke_command(
+                program,
+                args,
+                policy.permits(HostCapability.process),
+                policy.permits(HostCapability.environment),
+                policy.max_output_bytes(),
+                policy.timeout_ms(),
+            );
     if status == 0i32 {
         return HostOutput.new(exit_code, stdout, stderr);
     }

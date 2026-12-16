@@ -6,13 +6,7 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Lossless compression suite: LZ4 Block, LZSS sliding window, RLE/PackBits, Delta+ZigZag+Varint frame codec, and Tier 2 compression bindings.",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        compression: {
-            namespace: "lang.flurry",
-            version: "^0.1.0",
-            path: "../../ecosystem/compression",
-        },
+        std: { namespace: "lang.flurry" },
+        compression: { namespace: "lang.flurry", version: "^0.1.0", path: "../../ecosystem/compression" },
     },
 }

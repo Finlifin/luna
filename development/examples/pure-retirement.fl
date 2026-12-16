@@ -28,11 +28,5 @@ pure fn unwrap(value: Choice) -> Owned {
 }
 
 fn run() -> bool {
-    first(
-        Pair {
-            first: Owned { value: true },
-            second: Owned { value: false },
-        },
-    )
-        and unwrap(Choice.some(Owned { value: true })).value
+    first(Pair { first: Owned { value: true }, second: Owned { value: false } }) and unwrap(Choice.some(Owned { value: true })).value
 }

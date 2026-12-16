@@ -43,9 +43,5 @@ impl Flag {
 }
 
 fn run() -> Tuple<bool, bool, bool> {
-    (
-        Flag {}.as(Child).read(),
-        Flag {}.as(Child).inspect(),
-        Flag {}.read(),
-    )
+    (Flag {}.as(Child).read(), Flag {}.as(Child).inspect(), Flag {}.read())
 }

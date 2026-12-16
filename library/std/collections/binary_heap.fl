@@ -23,9 +23,7 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        BinaryHeap<T, .A = A, .allocator = alloc> {
-            data: Vec<T, .A = A, .allocator = alloc>.new(),
-        }
+        BinaryHeap<T, .A = A, .allocator = alloc> { data: Vec<T, .A = A, .allocator = alloc>.new() }
     }
 
     pub fn try_with_capacity(capacity: usize) -> !AllocErr Self {
@@ -91,11 +89,11 @@ where
             let p_ptr = self.data.get_ref(parent) match {
                 p? => p,
                 null => return,
-            };
+            }
             let c_ptr = self.data.get_ref(idx) match {
                 c? => c,
                 null => return,
-            };
+            }
             let gt = c_ptr.as(Ord).cmp(p_ptr) matches Order.greater;
             if not gt {
                 return;
@@ -119,11 +117,11 @@ where
                 let l_ptr = self.data.get_ref(left) match {
                     p? => p,
                     null => return,
-                };
+                }
                 let r_ptr = self.data.get_ref(right) match {
                     p? => p,
                     null => return,
-                };
+                }
                 if r_ptr.as(Ord).cmp(l_ptr) matches Order.greater {
                     largest = right;
                 }
@@ -131,11 +129,11 @@ where
             let cur_ptr = self.data.get_ref(idx) match {
                 p? => p,
                 null => return,
-            };
+            }
             let lg_ptr = self.data.get_ref(largest) match {
                 p? => p,
                 null => return,
-            };
+            }
             let lg_greater = lg_ptr.as(Ord).cmp(cur_ptr) matches Order.greater;
             if not lg_greater {
                 return;

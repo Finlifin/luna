@@ -53,12 +53,5 @@ fn complete(value: .BitVec'builtin<1>) -> bool {
 }
 
 fn run() -> Tuple<bool, bool, Bits4, bool, bool, bool> {
-    (
-        matched(165),
-        matched(164),
-        captured(171),
-        empty(10),
-        complete(1),
-        complete(0),
-    )
+    (matched(165), matched(164), captured(171), empty(10), complete(1), complete(0))
 }

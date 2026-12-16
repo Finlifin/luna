@@ -13,18 +13,8 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Silver GUI Text: SFNT parser, dual-channel GlyphAtlas, 6-stage BiDi/Kinsoku layout, ClusterMap, and TextRope",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        silver_i18n: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_i18n",
-        },
-        silver_layout: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_layout",
-        },
+        std: { namespace: "lang.flurry" },
+        silver_i18n: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_i18n" },
+        silver_layout: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_layout" },
     },
 }

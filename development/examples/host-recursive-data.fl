@@ -24,10 +24,7 @@ impl Duplicate for Node {}
 
 fn run() -> bool {
     var tail = Node { next: Link.none, flag: false }
-    let head = Node {
-        next: Link.some(tail.ref),
-        flag: true,
-    }
+    let head = Node { next: Link.some(tail.ref), flag: true }
     head.next match {
         .none => false,
         .some(pointer) => {

@@ -41,24 +41,12 @@ pub struct SyntaxTree {
 }
 
 impl SyntaxTree {
-    pub pure comptime fn new(
-        nodes: List<SyntaxNode>,
-        root: Integer,
-        tokens: TokenBuffer,
-    ) -> SyntaxTree {
-        SyntaxTree {
-            nodes: nodes,
-            root: root,
-            tokens: tokens,
-        }
+    pub pure comptime fn new(nodes: List<SyntaxNode>, root: Integer, tokens: TokenBuffer) -> SyntaxTree {
+        SyntaxTree { nodes: nodes, root: root, tokens: tokens }
     }
 
     pub pure comptime fn empty() -> SyntaxTree {
-        SyntaxTree {
-            nodes: [],
-            root: 0,
-            tokens: TokenBuffer.empty(),
-        }
+        SyntaxTree { nodes: [], root: 0, tokens: TokenBuffer.empty() }
     }
 
     pub pure comptime fn node(self, index: Integer) -> ?SyntaxNode {
@@ -108,10 +96,7 @@ pub struct FlurryPattern {
 
 impl FlurryPattern {
     pub pure comptime fn from_tree(tree: SyntaxTree) -> FlurryPattern {
-        FlurryPattern {
-            tree: tree,
-            node: tree.root,
-        }
+        FlurryPattern { tree: tree, node: tree.root }
     }
 
     pub pure comptime fn syntax_tree(self) -> SyntaxTree {
@@ -148,10 +133,7 @@ pub struct FlurryExpr {
 
 impl FlurryExpr {
     pub pure comptime fn from_tree(tree: SyntaxTree) -> FlurryExpr {
-        FlurryExpr {
-            tree: tree,
-            node: tree.root,
-        }
+        FlurryExpr { tree: tree, node: tree.root }
     }
 
     pub pure comptime fn syntax_tree(self) -> SyntaxTree {
@@ -188,10 +170,7 @@ pub struct FlurryStatement {
 
 impl FlurryStatement {
     pub pure comptime fn from_tree(tree: SyntaxTree) -> FlurryStatement {
-        FlurryStatement {
-            tree: tree,
-            node: tree.root,
-        }
+        FlurryStatement { tree: tree, node: tree.root }
     }
 
     pub pure comptime fn syntax_tree(self) -> SyntaxTree {
@@ -228,10 +207,7 @@ pub struct FlurryExtendedStatement {
 
 impl FlurryExtendedStatement {
     pub pure comptime fn from_tree(tree: SyntaxTree) -> FlurryExtendedStatement {
-        FlurryExtendedStatement {
-            tree: tree,
-            node: tree.root,
-        }
+        FlurryExtendedStatement { tree: tree, node: tree.root }
     }
 
     pub pure comptime fn syntax_tree(self) -> SyntaxTree {
@@ -268,10 +244,7 @@ pub struct FlurryItem {
 
 impl FlurryItem {
     pub pure comptime fn from_tree(tree: SyntaxTree) -> FlurryItem {
-        FlurryItem {
-            tree: tree,
-            node: tree.root,
-        }
+        FlurryItem { tree: tree, node: tree.root }
     }
 
     pub pure comptime fn syntax_tree(self) -> SyntaxTree {
@@ -308,10 +281,7 @@ pub struct FlurryType {
 
 impl FlurryType {
     pub pure comptime fn from_tree(tree: SyntaxTree) -> FlurryType {
-        FlurryType {
-            tree: tree,
-            node: tree.root,
-        }
+        FlurryType { tree: tree, node: tree.root }
     }
 
     pub pure comptime fn syntax_tree(self) -> SyntaxTree {
@@ -348,10 +318,7 @@ pub struct FlurryIdent {
 
 impl FlurryIdent {
     pub pure comptime fn from_tree(tree: SyntaxTree) -> FlurryIdent {
-        FlurryIdent {
-            tree: tree,
-            node: tree.root,
-        }
+        FlurryIdent { tree: tree, node: tree.root }
     }
 
     pub pure comptime fn syntax_tree(self) -> SyntaxTree {
@@ -388,10 +355,7 @@ pub struct FlurryLiteral {
 
 impl FlurryLiteral {
     pub pure comptime fn from_tree(tree: SyntaxTree) -> FlurryLiteral {
-        FlurryLiteral {
-            tree: tree,
-            node: tree.root,
-        }
+        FlurryLiteral { tree: tree, node: tree.root }
     }
 
     pub pure comptime fn syntax_tree(self) -> SyntaxTree {
@@ -428,10 +392,7 @@ pub struct FlurryBlock {
 
 impl FlurryBlock {
     pub pure comptime fn from_tree(tree: SyntaxTree) -> FlurryBlock {
-        FlurryBlock {
-            tree: tree,
-            node: tree.root,
-        }
+        FlurryBlock { tree: tree, node: tree.root }
     }
 
     pub pure comptime fn syntax_tree(self) -> SyntaxTree {
@@ -468,10 +429,7 @@ pub struct FlurryPath {
 
 impl FlurryPath {
     pub pure comptime fn from_tree(tree: SyntaxTree) -> FlurryPath {
-        FlurryPath {
-            tree: tree,
-            node: tree.root,
-        }
+        FlurryPath { tree: tree, node: tree.root }
     }
 
     pub pure comptime fn syntax_tree(self) -> SyntaxTree {
@@ -517,10 +475,7 @@ pub struct PegNode {
 
 impl PegNode {
     pub pure comptime fn new(tree: List<PegTreeNode>, root: Integer) -> PegNode {
-        PegNode {
-            tree: tree,
-            root: root,
-        }
+        PegNode { tree: tree, root: root }
     }
 
     pub pure comptime fn current_entry(self) -> ?PegTreeNode {
@@ -557,10 +512,7 @@ impl PegNode {
         let count = entry.child_indices.len();
         var i: Integer = 0;
         while i < count {
-            out.append(PegNode {
-                tree: self.tree,
-                root: entry.child_indices[i],
-            });
+            out.append(PegNode { tree: self.tree, root: entry.child_indices[i] });
             i = i + 1;
         }
         out
@@ -584,10 +536,7 @@ pub struct AstIdent {
 
 impl AstIdent {
     pub pure comptime fn new(text: str, .span: SourceSpan = SourceSpan.synthetic()) -> AstIdent {
-        AstIdent {
-            raw_text: text,
-            raw_span: span,
-        }
+        AstIdent { raw_text: text, raw_span: span }
     }
 
     pub pure comptime fn text(self) -> str {
@@ -628,24 +577,12 @@ pub struct AstPath {
 }
 
 impl AstPath {
-    pub pure comptime fn new(
-        segments: List<AstIdent>,
-        .leading_dot: bool = false,
-        .span: SourceSpan = SourceSpan.synthetic(),
-    ) -> AstPath {
-        AstPath {
-            raw_segments: segments,
-            raw_leading_dot: leading_dot,
-            raw_span: span,
-        }
+    pub pure comptime fn new(segments: List<AstIdent>, .leading_dot: bool = false, .span: SourceSpan = SourceSpan.synthetic()) -> AstPath {
+        AstPath { raw_segments: segments, raw_leading_dot: leading_dot, raw_span: span }
     }
 
     pub pure comptime fn from_ident(ident: AstIdent) -> AstPath {
-        AstPath {
-            raw_segments: [ident],
-            raw_leading_dot: false,
-            raw_span: ident.span(),
-        }
+        AstPath { raw_segments: [ident], raw_leading_dot: false, raw_span: ident.span() }
     }
 
     pub pure comptime fn segments(self) -> List<AstIdent> {
@@ -734,16 +671,8 @@ pub struct AstLiteral {
 }
 
 impl AstLiteral {
-    pub pure comptime fn new(
-        kind: LiteralKind,
-        raw_text: str,
-        .span: SourceSpan = SourceSpan.synthetic(),
-    ) -> AstLiteral {
-        AstLiteral {
-            raw_kind: kind,
-            raw_text_src: raw_text,
-            raw_span: span,
-        }
+    pub pure comptime fn new(kind: LiteralKind, raw_text: str, .span: SourceSpan = SourceSpan.synthetic()) -> AstLiteral {
+        AstLiteral { raw_kind: kind, raw_text_src: raw_text, raw_span: span }
     }
 
     pub pure comptime fn kind(self) -> LiteralKind {
@@ -764,10 +693,13 @@ impl AstLiteral {
             LiteralKind.str_lit(s) => TokenBuffer.from_token(Token.string_literal(s).with_span(self.raw_span)),
             LiteralKind.char_lit(c) => TokenBuffer.from_token(Token.new(.char, c, .alone, self.raw_span)),
             LiteralKind.bool_lit(b) => TokenBuffer.from_token(Token.bool_literal(b).with_span(self.raw_span)),
-            LiteralKind.symbol_lit(sym) => TokenBuffer.from_tokens([
-                Token.punct(.dot, ".").with_spacing(.joint).with_span(self.raw_span),
-                Token.ident(sym'tag_name).with_span(self.raw_span),
-            ]),
+            LiteralKind.symbol_lit(
+                sym,
+            ) =>
+                TokenBuffer
+                    .from_tokens(
+                        [Token.punct(.dot, ".").with_spacing(.joint).with_span(self.raw_span), Token.ident(sym'tag_name).with_span(self.raw_span)],
+                    ),
         }
     }
 }
@@ -779,16 +711,8 @@ pub struct AstAttr {
 }
 
 impl AstAttr {
-    pub pure comptime fn new(
-        path: AstPath,
-        .args: TokenBuffer = TokenBuffer.empty(),
-        .span: SourceSpan = SourceSpan.synthetic(),
-    ) -> AstAttr {
-        AstAttr {
-            raw_path: path,
-            raw_args: args,
-            raw_span: span,
-        }
+    pub pure comptime fn new(path: AstPath, .args: TokenBuffer = TokenBuffer.empty(), .span: SourceSpan = SourceSpan.synthetic()) -> AstAttr {
+        AstAttr { raw_path: path, raw_args: args, raw_span: span }
     }
 
     pub pure comptime fn path(self) -> AstPath {
@@ -807,10 +731,11 @@ impl AstAttr {
         var buf = TokenBuffer.from_token(Token.punct(.caret, "^").with_spacing(.joint));
         buf = buf.concat(self.raw_path.to_tokens());
         if not self.raw_args.is_empty() {
-            buf = buf
-                .concat(TokenBuffer.from_token(Token.punct(.l_paren, "(").with_spacing(.joint)))
-                .concat(self.raw_args)
-                .concat(TokenBuffer.from_token(Token.punct(.r_paren, ")")));
+            buf =
+                buf
+                    .concat(TokenBuffer.from_token(Token.punct(.l_paren, "(").with_spacing(.joint)))
+                    .concat(self.raw_args)
+                    .concat(TokenBuffer.from_token(Token.punct(.r_paren, ")")));
         }
         buf
     }
@@ -879,15 +804,10 @@ impl AstFieldDef {
         if self.raw_is_pub {
             buf = buf.concat(TokenBuffer.from_token(Token.new(.kw_pub, "pub", .alone, self.raw_span)));
         }
-        buf = buf
-            .concat(self.raw_name.to_tokens())
-            .concat(TokenBuffer.from_token(Token.punct(.colon, ":")))
-            .concat(self.raw_field_type);
+        buf = buf.concat(self.raw_name.to_tokens()).concat(TokenBuffer.from_token(Token.punct(.colon, ":"))).concat(self.raw_field_type);
         self.raw_default_tokens match {
             def_toks? => {
-                buf = buf
-                    .concat(TokenBuffer.from_token(Token.punct(.eq, "=")))
-                    .concat(def_toks);
+                buf = buf.concat(TokenBuffer.from_token(Token.punct(.eq, "="))).concat(def_toks);
             },
             null => {},
         }
@@ -915,12 +835,7 @@ impl AstVariantDef {
         .attrs: List<AstAttr> = [],
         .span: SourceSpan = SourceSpan.synthetic(),
     ) -> AstVariantDef {
-        AstVariantDef {
-            raw_name: name,
-            raw_shape: shape,
-            raw_attrs: attrs,
-            raw_span: span,
-        }
+        AstVariantDef { raw_name: name, raw_shape: shape, raw_attrs: attrs, raw_span: span }
     }
 
     pub pure comptime fn name(self) -> AstIdent {
@@ -950,10 +865,13 @@ impl AstVariantDef {
         buf = buf.concat(self.raw_name.to_tokens());
         self.raw_shape match {
             AstVariantShape.unit => buf,
-            AstVariantShape.tuple(types) => buf
-                .concat(TokenBuffer.from_token(Token.punct(.l_paren, "(").with_spacing(.joint)))
-                .concat(TokenBuffer.join(types, TokenBuffer.from_token(Token.punct(.comma, ","))))
-                .concat(TokenBuffer.from_token(Token.punct(.r_paren, ")"))),
+            AstVariantShape.tuple(
+                types,
+            ) =>
+                buf
+                    .concat(TokenBuffer.from_token(Token.punct(.l_paren, "(").with_spacing(.joint)))
+                    .concat(TokenBuffer.join(types, TokenBuffer.from_token(Token.punct(.comma, ","))))
+                    .concat(TokenBuffer.from_token(Token.punct(.r_paren, ")"))),
             AstVariantShape.struct_fields(fields) => {
                 var field_bufs: List<TokenBuffer> = [];
                 var f: Integer = 0;
@@ -1033,18 +951,14 @@ impl AstParamDecl {
                 if self.raw_is_named_optional {
                     buf = buf.concat(TokenBuffer.from_token(Token.punct(.dot, ".").with_spacing(.joint)));
                 }
-                buf = buf
-                    .concat(id.to_tokens())
-                    .concat(TokenBuffer.from_token(Token.punct(.colon, ":")));
+                buf = buf.concat(id.to_tokens()).concat(TokenBuffer.from_token(Token.punct(.colon, ":")));
             },
             null => {},
         }
         buf = buf.concat(self.raw_param_type);
         self.raw_default_tokens match {
             def_toks? => {
-                buf = buf
-                    .concat(TokenBuffer.from_token(Token.punct(.eq, "=")))
-                    .concat(def_toks);
+                buf = buf.concat(TokenBuffer.from_token(Token.punct(.eq, "="))).concat(def_toks);
             },
             null => {},
         }

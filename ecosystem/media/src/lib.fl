@@ -3,13 +3,6 @@
     codecs, media descriptors, and container probing.
 -}
 pub use audio.{AudioCodec, MediaContainerProbe}
-pub use descriptors.{
-    AudioDescriptor,
-    AudioSampleFormat,
-    ChannelLayout,
-    FrameTimestamp,
-    ImageDescriptor,
-    MediaKind,
-}
+pub use descriptors.{AudioDescriptor, AudioSampleFormat, ChannelLayout, FrameTimestamp, ImageDescriptor, MediaKind}
 pub use errors.MediaErr;
 pub use image.{DecodeStep, ImageDecode, ImageEncode, StreamingImageDecode}

@@ -71,10 +71,7 @@ fn forwarded_callback(comptime A: Type, value: A) -> A {
 }
 
 fn callbacks() -> Tuple<bool, Char> {
-    (
-        forwarded_callback(bool, true),
-        forwarded_callback(Char, 'x'),
-    )
+    (forwarded_callback(bool, true), forwarded_callback(Char, 'x'))
 }
 
 comptime fn Choose(T: Type) -> Type {

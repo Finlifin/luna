@@ -1,10 +1,10 @@
-use std.prelude.*;
 use interaction.Target;
 use layout.{Change, Orbit, Scope}
 use model.Action;
+use std.prelude.*;
 
 use silver_desktop.{DesktopWindow}
-use silver_gui.{SilverApp, GuiErr, FrameSubmission, MountableView, UiNode, WidgetEvent, theme_ctx}
+use silver_gui.{FrameSubmission, GuiErr, MountableView, SilverApp, UiNode, WidgetEvent, theme_ctx}
 
 fn mark_target(pending: *Scope, target: ?Target) {
     target match {
@@ -52,7 +52,9 @@ impl MountableView<Change, Target, .H = layout.Slots> for Orbit {
 
     fn present_view(*self, scope: *Scope, app: *SilverApp, slots: *layout.Slots) -> !GuiErr ?FrameSubmission {
         let theme = app.theme();
-        let children = self.children(scope)# { theme_ctx() => theme, }
+        let children = self.children(scope)# {
+            theme_ctx() => theme,
+        }
         scope.present_fixed(self, app, slots, self.surface(), children)
     }
 

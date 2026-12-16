@@ -127,10 +127,11 @@ test recoverable_growth_failure {
     var backing = Array<u64, 32>.from_repeat(0u64);
 
     -- The stack array is aligned for u64 and outlives every allocation in this scope.
-    var arena = (unsafe {
-        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var arena =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         var rows = IndexVec<Nodes, u64, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
         var side = SecondaryTable<Nodes, u64, .A = FixedBufferAllocator, .allocator = arena.ref>.new();

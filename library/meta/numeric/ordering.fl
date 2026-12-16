@@ -1,28 +1,4 @@
-use builtin.{
-    Integer,
-    Order,
-    Symbol,
-    TotalFloat,
-    bf16,
-    bool,
-    char,
-    f16,
-    f32,
-    f64,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    str,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-}
+use builtin.{Integer, Order, Symbol, TotalFloat, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize}
 use equality.ComptimeEq;
 use text.bindings;
 
@@ -240,19 +216,10 @@ comptime impl ComptimeOrd for bool {
     Text and symbols share lexicographic UTF-8 byte order. The callbacks retain
     their ordinary comptime identities; no host string ordering is substituted.
 -}
-comptime fn compare_bytes(
-    left: T,
-    right: T,
-    length: comptime fn(T) -> u64,
-    byte: comptime fn(T, u64) -> ?u8,
-) -> Order where T {
+comptime fn compare_bytes(left: T, right: T, length: comptime fn(T) -> u64, byte: comptime fn(T, u64) -> ?u8) -> Order where T {
     let left_length = length(left);
     let right_length = length(right);
-    let count = if left_length < right_length {
-        left_length
-    } else {
-        right_length
-    }
+    let count = if left_length < right_length { left_length } else { right_length }
     var index: u64 = 0;
     while index < count {
         let left_byte = byte(left, index);
@@ -289,12 +256,7 @@ comptime impl ComptimeOrd for str {
 
 comptime impl ComptimeOrd for Symbol {
     comptime fn cmp(self, other: Self) -> Order {
-        compare_bytes(
-            self,
-            other,
-            bindings.symbol_byte_length,
-            bindings.symbol_byte,
-        )
+        compare_bytes(self, other, bindings.symbol_byte_length, bindings.symbol_byte)
     }
 }
 

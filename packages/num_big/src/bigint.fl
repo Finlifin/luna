@@ -413,6 +413,7 @@ where
             }
             push_u32_decimal(chunk, ci != num_chunks.wrapping_sub(1usize), bytes.ref)!;
         }
+
         -- The buffer contains only decimal ASCII digits and the optional minus sign.
         unsafe { String<.A = A, .allocator = alloc>.from_utf8_vec_unchecked(bytes) }
     }

@@ -16,20 +16,8 @@
       - Possibly-absent capture groups (under `?`, `*`, `{0,n}`, or `|`) yield `?str`,
         distinguishing absent (`null`) from empty match (`""`).
 -}
-
-use builtin.{Any, Array, AsCell, MemoryView, Type, bool, emit_item, str, u8, u32, u64, usize, void}
 use builtin.mem.MaybeUninit;
-use meta.{
-    CodeBinding,
-    ExprCode,
-    MatchPreparation,
-    PatternInput,
-    TuplePatternPrefix,
-    TuplePatternSlot,
-    TuplePatternStart,
-    TuplePatternView,
-}
-use meta.compilation;
+use builtin.{Any, Array, AsCell, MemoryView, Type, bool, emit_item, str, u32, u64, u8, usize, void}
 use ct_automaton.{ct_plan_cap_slots, ct_plan_nfa_len, ct_plan_uses_tdfa}
 use ct_codegen.{
     PikeFrame,
@@ -44,16 +32,13 @@ use ct_codegen.{
     ct_recog_uses_dfa,
 }
 use ct_parser.{RegexCaptureType, ct_capture_count, ct_is_valid_pattern}
+use meta.compilation;
+use meta.{CodeBinding, ExprCode, MatchPreparation, PatternInput, TuplePatternPrefix, TuplePatternSlot, TuplePatternStart, TuplePatternView}
 
-pub use ct_parser.{
-    RegexCaptureType,
-    ct_capture_count as regex_capture_count,
-    ct_is_valid_pattern as regex_is_valid,
-}
 pub use ct_automaton.ct_plan_uses_tdfa as regex_uses_tdfa;
+pub use ct_parser.{RegexCaptureType, ct_capture_count as regex_capture_count, ct_is_valid_pattern as regex_is_valid}
 
 -- ── Byte Span Descriptor ─────────────────────────────────────────────────────
-
 pub struct RegexSpan {
     start: usize,
     end: usize,
@@ -62,7 +47,7 @@ pub struct RegexSpan {
 derive Copy, Clone, Eq, Ord, Hash, Debug for RegexSpan;
 
 impl RegexSpan {
-    pub pure fn new(start: usize, end: usize) -> Self = RegexSpan { start: start, end: end };
+    pub pure fn new(start: usize, end: usize) -> Self = RegexSpan { start: start, end: end }
 
     pub pure fn start(self) -> usize = self.start;
 
@@ -81,18 +66,12 @@ impl RegexSpan {
 }
 
 -- ── Capture Tuple Materialization (Exact Reachability `&input`) ──────────────
-
 pure fn slice_checked(input: str, start: usize, end: usize) -> &input str {
     let s? = input.slice(start.as(u64), end.as(u64)) else { return ""; }
     s
 }
 
-fn materialize_capture_tuple(
-    input: str,
-    starts: *Array<usize, K>,
-    ends: *Array<usize, K>,
-    sets: *Array<bool, K>,
-) -> &input OutT
+fn materialize_capture_tuple(input: str, starts: *Array<usize, K>, ends: *Array<usize, K>, sets: *Array<bool, K>) -> &input OutT
 where
     OutT: Type,
     K: usize,
@@ -102,7 +81,7 @@ where
     -- `builtin.mem.write` before `out.assume_init()`; all `str` slices borrow `input`.
     var out = unsafe { MaybeUninit<OutT>.uninit() };
     do {
-        let dst_ptr = unsafe { out.ref.as_mut_ptr() };
+        let dst_ptr = unsafe { out.ref.as_mut_ptr() }
         inline for i in 0usize..OutT.arity() {
             const F: Type = OutT.ElementType(i);
             let fp = dst_ptr.elem_ptr(i);
@@ -112,26 +91,18 @@ where
                     builtin.mem.write(fp, s);
                 }
             } else {
-                let opt_s: ?str = if sets[i].* {
-                    slice_checked(input, starts[i].*, ends[i].*)
-                } else {
-                    null
-                };
+                let opt_s: ?str = if sets[i].* { slice_checked(input, starts[i].*, ends[i].*) } else { null }
                 unsafe {
                     builtin.mem.write(fp, opt_s);
                 }
             }
         }
-    };
+    }
     unsafe { out.assume_init() }
 }
 
 -- ── Tier 1 TDFA Execution ────────────────────────────────────────────────────
-
-fn run_tdfa_whole(
-    input: str,
-    comptime pattern: str,
-) -> &input ?RegexCaptureType(pattern) {
+fn run_tdfa_whole(input: str, comptime pattern: str) -> &input ?RegexCaptureType(pattern) {
     const K: usize = ct_plan_cap_slots(pattern);
     const step = compile_tdfa_step<K>(pattern);
     const finish = compile_tdfa_finish<K>(pattern);
@@ -148,20 +119,11 @@ fn run_tdfa_whole(
     }
     let accepted = ~[frame = frame]<finish>;
     return null while not accepted;
-    materialize_capture_tuple<RegexCaptureType(pattern), K>(
-        input,
-        frame.cap_start,
-        frame.cap_end,
-        frame.cap_set,
-    )
+    materialize_capture_tuple<RegexCaptureType(pattern), K>(input, frame.cap_start, frame.cap_end, frame.cap_set)
 }
 
 -- ── Tier 2 Monomorphized Linear-Time Pike-NFA Execution ──────────────────────
-
-fn run_pike_whole(
-    input: str,
-    comptime pattern: str,
-) -> &input ?RegexCaptureType(pattern) {
+fn run_pike_whole(input: str, comptime pattern: str) -> &input ?RegexCaptureType(pattern) {
     const N: usize = ct_plan_nfa_len(pattern);
     const K: usize = ct_plan_cap_slots(pattern);
     const eps_step = compile_pike_eps_step<N, K>(pattern);
@@ -211,12 +173,7 @@ fn run_pike_whole(
     }
 
     return null while not frame.matched.*;
-    materialize_capture_tuple<RegexCaptureType(pattern), K>(
-        input,
-        frame.best_start,
-        frame.best_end,
-        frame.best_set,
-    )
+    materialize_capture_tuple<RegexCaptureType(pattern), K>(input, frame.best_start, frame.best_end, frame.best_set)
 }
 
 -- ── Public Monomorphized APIs ────────────────────────────────────────────────
@@ -227,18 +184,11 @@ fn run_pike_whole(
         == `Tuple<str, str, str, str, str, ?str>`
       - `RegexCaptureType("(a)(b)?")` == `Tuple<str, ?str>`
 -}
-pub fn match_regex(
-    input: str,
-    comptime pattern: str,
-) -> &input ?RegexCaptureType(pattern)
+pub fn match_regex(input: str, comptime pattern: str) -> &input ?RegexCaptureType(pattern)
 where
     requires ct_is_valid_pattern(pattern),
 {
-    inline if ct_plan_uses_tdfa(pattern) {
-        run_tdfa_whole(input, pattern)
-    } else {
-        run_pike_whole(input, pattern)
-    }
+    inline if ct_plan_uses_tdfa(pattern) { run_tdfa_whole(input, pattern) } else { run_pike_whole(input, pattern) }
 }
 
 {-
@@ -296,6 +246,7 @@ private fn find_from_impl(input: str, byte_offset: usize, comptime pattern: str)
                 .consume => frame.record_cur(pc),
                 .matched => {
                     best_end = start_pos;
+
                     -- Leftmost-first: lower-priority threads at this start cannot beat this match.
                     stopped_init = true;
                 },
@@ -325,6 +276,7 @@ private fn find_from_impl(input: str, byte_offset: usize, comptime pattern: str)
                         .consume => frame.record_next(epc),
                         .matched => {
                             best_end = next_pos;
+
                             -- Stop expanding lower-priority threads at this step (leftmost-first),
                             -- while preserving any higher-priority threads already added to `next`.
                             hit_match = true;
@@ -420,7 +372,7 @@ impl AsCell for RegexMatcher {
 }
 
 impl RegexMatcher {
-    pub pure fn new(input: str) -> &input Self = RegexMatcher { input: input };
+    pub pure fn new(input: str) -> &input Self = RegexMatcher { input: input }
 
     pub pure fn input(self) -> &self str = self.input;
 
@@ -468,10 +420,7 @@ impl RegexMatcher {
 }
 
 -- ── `meta.patterns.TuplePatternView` Integration for `RegexMatcher` ──────────
-
-comptime fn compile_regex_for_matcher(
-    comptime pattern: str,
-) -> < matcher: RegexMatcher |- ?RegexCaptureType(pattern) > {
+comptime fn compile_regex_for_matcher(comptime pattern: str) -> < matcher: RegexMatcher |- ?RegexCaptureType(pattern) > {
     '(match_regex(matcher.input, pattern))
 }
 
@@ -484,20 +433,11 @@ struct RegexTuplePlan {
 impl TuplePatternView for RegexMatcher {
     assoc Plan: Type = RegexTuplePlan;
 
-    comptime fn tuple_pattern_view_begin(
-        subject: CodeBinding<RegexMatcher>,
-        arity: usize,
-    ) -> TuplePatternStart<RegexTuplePlan> {
+    comptime fn tuple_pattern_view_begin(subject: CodeBinding<RegexMatcher>, arity: usize) -> TuplePatternStart<RegexTuplePlan> {
         if arity == 0usize {
             compilation.err("RegexMatcher tuple pattern requires a regex pattern string in slot 0");
         }
-        TuplePatternStart<RegexTuplePlan>.new(
-            RegexTuplePlan {
-                subject: subject,
-                arity: arity,
-                captures: null,
-            },
-        )
+        TuplePatternStart<RegexTuplePlan>.new(RegexTuplePlan { subject: subject, arity: arity, captures: null })
     }
 
     comptime fn tuple_pattern_view_next(
@@ -508,47 +448,29 @@ impl TuplePatternView for RegexMatcher {
         let idx = prefix.index();
         if idx == 0usize {
             let pat? = item.constant_as(str) else {
-                compilation.err(
-                    "RegexMatcher tuple pattern requires a single compile-time string pattern in slot 0",
-                );
+                compilation.err("RegexMatcher tuple pattern requires a single compile-time string pattern in slot 0");
             }
             if not ct_is_valid_pattern(pat) {
                 compilation.err("invalid regular expression in RegexMatcher tuple pattern");
             }
             let expected_arity = 1usize + ct_capture_count(pat);
             if plan.arity != expected_arity {
-                compilation.err(
-                    "RegexMatcher tuple pattern arity does not match regex capture count",
-                );
+                compilation.err("RegexMatcher tuple pattern arity does not match regex capture count");
             }
-            let matcher_code = ExprCode.from_quoted(compile_regex_for_matcher(pat))
-                .bind(.matcher, plan.subject);
+            let matcher_code = ExprCode.from_quoted(compile_regex_for_matcher(pat)).bind(.matcher, plan.subject);
             var prep = MatchPreparation.empty();
             let captures = prep.try_bind(matcher_code);
-            let pat_lit: <|- str> = '(pat);
-            let next_plan = RegexTuplePlan {
-                subject: plan.subject,
-                arity: plan.arity,
-                captures: captures,
-            };
-            TuplePatternSlot<RegexTuplePlan>.new(
-                ExprCode.from_quoted(pat_lit),
-                next_plan,
-                .prepare = prep,
-            )
+            let pat_lit: < |- str > = '(pat);
+            let next_plan = RegexTuplePlan { subject: plan.subject, arity: plan.arity, captures: captures }
+            TuplePatternSlot<RegexTuplePlan>.new(ExprCode.from_quoted(pat_lit), next_plan, .prepare = prep)
         } else {
-            let caps? = plan.captures else {
-                compilation.err("RegexMatcher tuple pattern internal state missing captures");
-            }
+            let caps? = plan.captures else { compilation.err("RegexMatcher tuple pattern internal state missing captures"); }
             let elem_code = caps.tuple_elem(idx - 1usize);
             TuplePatternSlot<RegexTuplePlan>.new(elem_code, plan)
         }
     }
 
-    comptime fn tuple_pattern_view_finish(
-        plan: RegexTuplePlan,
-        prefix: TuplePatternPrefix<RegexMatcher>,
-    ) -> MatchPreparation {
+    comptime fn tuple_pattern_view_finish(plan: RegexTuplePlan, prefix: TuplePatternPrefix<RegexMatcher>) -> MatchPreparation {
         if prefix.index() != plan.arity {
             compilation.err("RegexMatcher tuple pattern did not consume all capture slots");
         }

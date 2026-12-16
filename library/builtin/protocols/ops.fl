@@ -112,7 +112,7 @@ pub trait RemAssign where .Rhs: Type = Self {
 
 -- ── Variadic Collectors ────────────────────────────────────────────────────
 pub trait VariadicCollector {
-    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void };
+    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void }
 
     spec fn collect_view(tmp: *Tmp<S>) -> MemoryView where S {
         empty_view()
@@ -126,7 +126,7 @@ pub trait VariadicCollector {
 }
 
 pub trait ExtendedVariadicCollector {
-    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void };
+    assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void }
 
     fn extended_variadic_init() -> Tmp<Ps> where Ps;
     fn extended_variadic_collect(tmp: *Tmp<Ps>, properties: Ps) -> Self where Ps;
@@ -136,7 +136,7 @@ pub trait ExtendedVariadicCollector {
 }
 
 pub trait TryVariadicCollector {
-    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void };
+    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void }
     assoc Err: Type;
 
     fn try_variadic_init() -> Tmp<S> where S;

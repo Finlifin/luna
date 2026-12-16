@@ -1,11 +1,4 @@
-use bindings.{
-    str_byte,
-    str_byte_comptime,
-    str_byte_length,
-    str_byte_length_comptime,
-    str_slice_comptime,
-    try_u32_to_char_comptime,
-}
+use bindings.{str_byte, str_byte_comptime, str_byte_length, str_byte_length_comptime, str_slice_comptime, try_u32_to_char_comptime}
 use primitives.*;
 use protocols.formatting.writer.ByteWriter;
 use protocols.resources.{Clone, Copy}
@@ -20,8 +13,10 @@ pub struct FormatOptions {
     -- 0 = dec, 1 = hex, 2 = HEX, 3 = oct, 4 = bin
     pub radix: u8,
     pub alt: bool,
+
     -- 0 = minus (default), 1 = plus, 2 = space
     pub sign: u8,
+
     -- 0 = default/none, 1 = left, 2 = center, 3 = right
     pub align: u8,
     pub has_len: bool,
@@ -68,17 +63,7 @@ impl Splice for FormatOptions {
 }
 
 pub pure comptime fn default_format_options() -> FormatOptions {
-    FormatOptions {
-        radix: 0,
-        alt: false,
-        sign: 0,
-        align: 0,
-        has_len: false,
-        len: 0,
-        placeholder: ' ',
-        has_precision: false,
-        precision: 0,
-    }
+    FormatOptions { radix: 0, alt: false, sign: 0, align: 0, has_len: false, len: 0, placeholder: ' ', has_precision: false, precision: 0 }
 }
 
 pub struct PadCounts {
@@ -89,73 +74,35 @@ pub struct PadCounts {
 
 impl Clone for PadCounts {
     fn clone(*self) -> Self {
-        PadCounts {
-            left: self.left.*,
-            zero_pad: self.zero_pad.*,
-            right: self.right.*,
-        }
+        PadCounts { left: self.left.*, zero_pad: self.zero_pad.*, right: self.right.* }
     }
 }
 
 impl Copy for PadCounts {}
 
-pub pure fn compute_pad_counts(
-    opts: FormatOptions,
-    content_chars: u32,
-    is_numeric: bool,
-    allow_zero_pad: bool,
-) -> PadCounts {
+pub pure fn compute_pad_counts(opts: FormatOptions, content_chars: u32, is_numeric: bool, allow_zero_pad: bool) -> PadCounts {
     let target_len = opts.len;
     if not opts.has_len or target_len <= content_chars {
-        return PadCounts {
-            left: 0,
-            zero_pad: 0,
-            right: 0,
-        };
+        return PadCounts { left: 0, zero_pad: 0, right: 0 }
     }
     let pad = target_len - content_chars;
     if opts.align == 1 {
-        PadCounts {
-            left: 0,
-            zero_pad: 0,
-            right: pad,
-        }
+        PadCounts { left: 0, zero_pad: 0, right: pad }
     } else if opts.align == 2 {
         let left = pad / 2;
-        PadCounts {
-            left: left,
-            zero_pad: 0,
-            right: pad - left,
-        }
+        PadCounts { left: left, zero_pad: 0, right: pad - left }
     } else if opts.align == 3 {
-        PadCounts {
-            left: pad,
-            zero_pad: 0,
-            right: 0,
-        }
+        PadCounts { left: pad, zero_pad: 0, right: 0 }
     } else if is_numeric and allow_zero_pad and opts.placeholder == '0' {
-        PadCounts {
-            left: 0,
-            zero_pad: pad,
-            right: 0,
-        }
+        PadCounts { left: 0, zero_pad: pad, right: 0 }
     } else if is_numeric {
-        PadCounts {
-            left: pad,
-            zero_pad: 0,
-            right: 0,
-        }
+        PadCounts { left: pad, zero_pad: 0, right: 0 }
     } else {
-        PadCounts {
-            left: 0,
-            zero_pad: 0,
-            right: pad,
-        }
+        PadCounts { left: 0, zero_pad: 0, right: pad }
     }
 }
 
 {- ── Comptime property scanner & parser ────────────────────────────────────── -}
-
 pure comptime fn ct_len(src: str) -> u64 {
     str_byte_length_comptime(src)
 }
@@ -207,28 +154,28 @@ pure comptime fn parse_escape_seq(src: str, backslash_pos: u64, length: u64) -> 
         null => return null,
     }
     if esc == 92 {
-        return ParsedEscape { ch: '\\', next_pos: p + 1 };
+        return ParsedEscape { ch: '\\', next_pos: p + 1 }
     }
     if esc == 39 {
-        return ParsedEscape { ch: '\'', next_pos: p + 1 };
+        return ParsedEscape { ch: '\'', next_pos: p + 1 }
     }
     if esc == 34 {
-        return ParsedEscape { ch: '"', next_pos: p + 1 };
+        return ParsedEscape { ch: '"', next_pos: p + 1 }
     }
     if esc == 110 {
-        return ParsedEscape { ch: '\n', next_pos: p + 1 };
+        return ParsedEscape { ch: '\n', next_pos: p + 1 }
     }
     if esc == 114 {
-        return ParsedEscape { ch: '\r', next_pos: p + 1 };
+        return ParsedEscape { ch: '\r', next_pos: p + 1 }
     }
     if esc == 116 {
-        return ParsedEscape { ch: '\t', next_pos: p + 1 };
+        return ParsedEscape { ch: '\t', next_pos: p + 1 }
     }
     if esc == 48 {
-        return ParsedEscape { ch: '\0', next_pos: p + 1 };
+        return ParsedEscape { ch: '\0', next_pos: p + 1 }
     }
     if esc == 36 {
-        return ParsedEscape { ch: '$', next_pos: p + 1 };
+        return ParsedEscape { ch: '$', next_pos: p + 1 }
     }
     if esc == 120 {
         if p >= length or length - p < 2 {
@@ -258,10 +205,7 @@ pure comptime fn parse_escape_seq(src: str, backslash_pos: u64, length: u64) -> 
                     c? => c,
                     null => return null,
                 }
-                return ParsedEscape {
-                    ch: scalar,
-                    next_pos: cur + 1,
-                };
+                return ParsedEscape { ch: scalar, next_pos: cur + 1 }
             }
             let nibble = hex_digit_value(b) match {
                 n? => n,
@@ -298,10 +242,7 @@ pure comptime fn decode_utf8_scalar(src: str, pos: u64, length: u64) -> ?ParsedS
             c? => c,
             null => return null,
         }
-        return ParsedScalar {
-            ch: scalar,
-            next_pos: pos + 1,
-        };
+        return ParsedScalar { ch: scalar, next_pos: pos + 1 }
     }
     if b0 >= 194 and b0 <= 223 {
         if length - pos < 2 {
@@ -324,10 +265,7 @@ pure comptime fn decode_utf8_scalar(src: str, pos: u64, length: u64) -> ?ParsedS
             c? => c,
             null => return null,
         }
-        return ParsedScalar {
-            ch: scalar,
-            next_pos: pos + 2,
-        };
+        return ParsedScalar { ch: scalar, next_pos: pos + 2 }
     }
     if b0 >= 224 and b0 <= 239 {
         if length - pos < 3 {
@@ -358,10 +296,7 @@ pure comptime fn decode_utf8_scalar(src: str, pos: u64, length: u64) -> ?ParsedS
             c? => c,
             null => return null,
         }
-        return ParsedScalar {
-            ch: scalar,
-            next_pos: pos + 3,
-        };
+        return ParsedScalar { ch: scalar, next_pos: pos + 3 }
     }
     if b0 >= 240 and b0 <= 244 {
         if length - pos < 4 {
@@ -397,10 +332,7 @@ pure comptime fn decode_utf8_scalar(src: str, pos: u64, length: u64) -> ?ParsedS
             c? => c,
             null => return null,
         }
-        return ParsedScalar {
-            ch: scalar,
-            next_pos: pos + 4,
-        };
+        return ParsedScalar { ch: scalar, next_pos: pos + 4 }
     }
     null
 }
@@ -429,10 +361,7 @@ pure comptime fn parse_char_literal(src: str, start: u64, length: u64) -> ?Parse
             v? => v,
             null => return null,
         }
-        ParsedScalar {
-            ch: esc.ch,
-            next_pos: esc.next_pos,
-        }
+        ParsedScalar { ch: esc.ch, next_pos: esc.next_pos }
     } else {
         decode_utf8_scalar(src, p, length) match {
             v? => v,
@@ -450,10 +379,7 @@ pure comptime fn parse_char_literal(src: str, start: u64, length: u64) -> ?Parse
     if close != 39 {
         return null;
     }
-    ParsedScalar {
-        ch: decoded.ch,
-        next_pos: close_pos + 1,
-    }
+    ParsedScalar { ch: decoded.ch, next_pos: close_pos + 1 }
 }
 
 pure comptime fn validate_string_literal(src: str, start: u64, length: u64) -> ?u64 {
@@ -500,6 +426,7 @@ pub pure comptime fn scan_braced_field(format: str, open_pos: u64) -> ?u64 {
         return null;
     }
     var cur = open_pos + 1;
+
     -- 0 = outside quotes, 1 = inside '...', 2 = inside "..."
     var quote_kind: u8 = 0;
     while cur < length {
@@ -554,12 +481,7 @@ struct ParsedPropValue {
     is_debug_sym: bool,
 }
 
-pure comptime fn parse_property_value(
-    raw_spec: str,
-    pos_in: u64,
-    length: u64,
-    check_debug: bool,
-) -> ?ParsedPropValue {
+pure comptime fn parse_property_value(raw_spec: str, pos_in: u64, length: u64, check_debug: bool) -> ?ParsedPropValue {
     var cur = pos_in;
     if cur >= length {
         return null;
@@ -1241,7 +1163,6 @@ pub pure comptime fn parse_debug_options(format: str) -> FormatOptions {
 }
 
 {- ── Runtime UTF-8 and padding helpers ───────────────────────────────────── -}
-
 pub fn write_char_utf8(ch: char, output: *W) -> !W.Err void where W :- ByteWriter {
     let code = ch'bitvec.as(u32);
     if code <= 127 {
@@ -1270,11 +1191,7 @@ pub fn write_char_utf8(ch: char, output: *W) -> !W.Err void where W :- ByteWrite
     }
 }
 
-pub fn write_char_repeat(
-    ch: char,
-    count: u32,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_char_repeat(ch: char, count: u32, output: *W) -> !W.Err void where W :- ByteWriter {
     var rem = count;
     if ch == ' ' {
         while rem >= 8 {
@@ -1321,12 +1238,7 @@ pub fn count_str_chars(text: str) -> u32 {
     chars
 }
 
-pub fn write_padded_str(
-    text: str,
-    opts: FormatOptions,
-    is_numeric: bool,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_padded_str(text: str, opts: FormatOptions, is_numeric: bool, output: *W) -> !W.Err void where W :- ByteWriter {
     if not opts.has_len {
         return output.write_str(text);
     }
@@ -1341,11 +1253,7 @@ pub fn write_padded_str(
     }
 }
 
-pub fn write_padded_str_truncated(
-    text: str,
-    opts: FormatOptions,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_padded_str_truncated(text: str, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
     if not opts.has_len and not opts.has_precision {
         return output.write_str(text);
     }

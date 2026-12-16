@@ -31,8 +31,6 @@ fn second(value: FromFunction<bool>) -> Tuple<bool, Tuple<Char, bool>> {
     value
 }
 
-fn run() -> Tuple<
-    Tuple<Tuple<bool, bool>, bool>,
-    Tuple<bool, Tuple<Char, bool>>> {
+fn run() -> Tuple<Tuple<Tuple<bool, bool>, bool>, Tuple<bool, Tuple<Char, bool>>> {
     (first(((true, false), true)), second((false, ('z', true))))
 }

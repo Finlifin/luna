@@ -26,7 +26,6 @@ use text.utf8.decode_utf8_char;
     Zero-allocation string parsing protocol (`FromStr`) and error families for
     booleans, Unicode scalars, fixed-width integers, and IEEE-754 floats.
 -}
-
 pub enum ParseBoolErr {
     InvalidFormat,
 }
@@ -52,10 +51,7 @@ impl Debug for ParseBoolErr {
 }
 
 impl Display for ParseBoolErr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         output.write_str("provided string was not `true` or `false`")
     }
 }
@@ -95,10 +91,7 @@ impl Debug for ParseCharErr {
 }
 
 impl Display for ParseCharErr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         self.* match {
             ParseCharErr.EmptyString => output.write_str("cannot parse char from empty string"),
             ParseCharErr.TooManyChars => output.write_str("too many characters in string"),
@@ -153,10 +146,7 @@ impl Debug for ParseIntErr {
 }
 
 impl Display for ParseIntErr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         self.* match {
             ParseIntErr.Empty => output.write_str("cannot parse integer from empty string"),
             ParseIntErr.InvalidDigit => output.write_str("invalid digit found in string"),
@@ -202,10 +192,7 @@ impl Debug for ParseFloatErr {
 }
 
 impl Display for ParseFloatErr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         self.* match {
             ParseFloatErr.Empty => output.write_str("cannot parse float from empty string"),
             ParseFloatErr.Invalid => output.write_str("invalid float literal"),
@@ -220,11 +207,7 @@ pub trait FromStr {
 }
 
 pure fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65 and b <= 90 {
-        b + 32
-    } else {
-        b
-    }
+    if b >= 65 and b <= 90 { b + 32 } else { b }
 }
 
 pure fn str_eq_ascii_ci(a: str, b: str) -> bool {
@@ -238,11 +221,11 @@ pure fn str_eq_ascii_ci(a: str, b: str) -> bool {
         let ba = str_byte(a, i) match {
             v? => v,
             null => return false,
-        };
+        }
         let bb = str_byte(b, i) match {
             v? => v,
             null => return false,
-        };
+        }
         if ascii_lower_byte(ba) != ascii_lower_byte(bb) {
             return false;
         }
@@ -260,12 +243,8 @@ pure fn digit_value(byte: u8, radix: u32) -> ?u32 {
         (byte - 87)'bitvec.as(u32)
     } else {
         return null;
-    };
-    if d < radix {
-        d
-    } else {
-        null
     }
+    if d < radix { d } else { null }
 }
 
 pub fn parse_bool(input: str) -> !ParseBoolErr bool {
@@ -286,7 +265,7 @@ pub fn parse_char(input: str) -> !ParseCharErr char {
     let decoded = decode_utf8_char(input, 0) match {
         pair? => pair,
         null => return error ParseCharErr.TooManyChars,
-    };
+    }
     let (ch, next_pos) = decoded;
     if next_pos != len {
         return error ParseCharErr.TooManyChars;
@@ -306,7 +285,7 @@ pub fn parse_u128_radix(input: str, radix: u32) -> !ParseIntErr u128 {
     let first = str_byte(input, 0) match {
         b? => b,
         null => return error ParseIntErr.Empty,
-    };
+    }
     if first == 43 {
         i = 1;
         if i >= len {
@@ -323,11 +302,11 @@ pub fn parse_u128_radix(input: str, radix: u32) -> !ParseIntErr u128 {
         let byte = str_byte(input, i) match {
             b? => b,
             null => return error ParseIntErr.InvalidDigit,
-        };
+        }
         let d32 = digit_value(byte, radix) match {
             v? => v,
             null => return error ParseIntErr.InvalidDigit,
-        };
+        }
         let d: u128 = d32'bitvec.as(u128);
         if d >= base {
             return error ParseIntErr.InvalidDigit;
@@ -355,7 +334,7 @@ pub fn parse_i128_radix(input: str, radix: u32) -> !ParseIntErr i128 {
     let first = str_byte(input, 0) match {
         b? => b,
         null => return error ParseIntErr.Empty,
-    };
+    }
     if first == 45 {
         neg = true;
         i = 1;
@@ -371,17 +350,17 @@ pub fn parse_i128_radix(input: str, radix: u32) -> !ParseIntErr i128 {
     }
     let max_pos: u128 = 170141183460469231731687303715884105727;
     let max_neg_mag: u128 = 170141183460469231731687303715884105728;
-    let limit: u128 = if neg { max_neg_mag } else { max_pos };
+    let limit: u128 = if neg { max_neg_mag } else { max_pos }
     var mag: u128 = 0;
     while i < len {
         let byte = str_byte(input, i) match {
             b? => b,
             null => return error ParseIntErr.InvalidDigit,
-        };
+        }
         let d32 = digit_value(byte, radix) match {
             v? => v,
             null => return error ParseIntErr.InvalidDigit,
-        };
+        }
         let d: u128 = d32'bitvec.as(u128);
         if d >= base {
             return error ParseIntErr.InvalidDigit;
@@ -606,7 +585,7 @@ pure fn f64_to_bf16_ieee(value: f64) -> bf16 {
     let frac = bits'bitvec[0..23].as(u32);
     if raw_exp == 255 and frac != 0 {
         let qnan: u16 = (bits / 65536)'bitvec[0..16].as(u16);
-        let forced: u16 = if qnan % 128 == 0 { qnan + 64 } else { qnan };
+        let forced: u16 = if qnan % 128 == 0 { qnan + 64 } else { qnan }
         return forced'bitvec.as(bf16);
     }
     var hi: u16 = (bits / 65536)'bitvec[0..16].as(u16);
@@ -618,29 +597,19 @@ pure fn f64_to_bf16_ieee(value: f64) -> bf16 {
 }
 
 fn parse_f64_special(input: str, neg: bool) -> ?f64 {
-    if str_eq_ascii_ci(input, "nan")
-        or str_eq_ascii_ci(input, "+nan")
-        or str_eq_ascii_ci(input, "-nan")
-    {
-        let nan_bits: u64 = if neg {
-            18444492273895866368
-        } else {
-            9221120237041090560
-        };
+    if str_eq_ascii_ci(input, "nan") or str_eq_ascii_ci(input, "+nan") or str_eq_ascii_ci(input, "-nan") {
+        let nan_bits: u64 = if neg { 18444492273895866368 } else { 9221120237041090560 }
         return make_f64_from_bits(nan_bits);
     }
-    if str_eq_ascii_ci(input, "inf")
-        or str_eq_ascii_ci(input, "+inf")
-        or str_eq_ascii_ci(input, "-inf")
-        or str_eq_ascii_ci(input, "infinity")
-        or str_eq_ascii_ci(input, "+infinity")
-        or str_eq_ascii_ci(input, "-infinity")
+    if
+        str_eq_ascii_ci(input, "inf")
+            or str_eq_ascii_ci(input, "+inf")
+            or str_eq_ascii_ci(input, "-inf")
+            or str_eq_ascii_ci(input, "infinity")
+            or str_eq_ascii_ci(input, "+infinity")
+            or str_eq_ascii_ci(input, "-infinity")
     {
-        let inf_bits: u64 = if neg {
-            18442240474082181120
-        } else {
-            9218868437227405312
-        };
+        let inf_bits: u64 = if neg { 18442240474082181120 } else { 9218868437227405312 }
         return make_f64_from_bits(inf_bits);
     }
     null
@@ -653,7 +622,7 @@ fn parse_f64_exponent(input: str, start: u64, len: u64) -> !ParseFloatErr i32 {
         let sb = str_byte(input, i) match {
             v? => v,
             null => 0,
-        };
+        }
         if sb == 45 {
             exp_neg = true;
             i = i + 1;
@@ -667,7 +636,7 @@ fn parse_f64_exponent(input: str, start: u64, len: u64) -> !ParseFloatErr i32 {
         let b = str_byte(input, i) match {
             v? => v,
             null => break,
-        };
+        }
         if b >= 48 and b <= 57 {
             saw_exp_digit = true;
             let d: i32 = (b - 48)'bitvec.as(u32)'bitvec.as(i32);
@@ -702,10 +671,7 @@ impl Copy for DecBigUint {}
 
 impl DecBigUint {
     fn zero() -> DecBigUint {
-        DecBigUint {
-            limbs: unsafe { raw.zeroed(Array<u32, 128>) },
-            len: 0,
-        }
+        DecBigUint { limbs: unsafe { raw.zeroed(Array<u32, 128>) }, len: 0 }
     }
 
     fn from_u32(v: u32) -> DecBigUint {
@@ -795,11 +761,7 @@ impl DecBigUint {
 
         if word_shift > 0 {
             let old_len = self.len.*;
-            let new_len = if old_len + word_shift <= 128 {
-                old_len + word_shift
-            } else {
-                128
-            };
+            let new_len = if old_len + word_shift <= 128 { old_len + word_shift } else { 128 }
             var dst: usize = new_len;
             while dst > word_shift {
                 dst = dst - 1;
@@ -875,11 +837,7 @@ impl DecBigUint {
         let m = other.len.*;
         while i < n {
             let a: u64 = self.limbs[i].*'bitvec.as(u64);
-            let b_limb: u64 = if i < m {
-                other.limbs[i].*'bitvec.as(u64)
-            } else {
-                0
-            };
+            let b_limb: u64 = if i < m { other.limbs[i].*'bitvec.as(u64) } else { 0 }
             let sub_total = b_limb + borrow;
             if a >= sub_total {
                 self.limbs[i].* = (a - sub_total)'bitvec[0..32].as(u32);
@@ -921,7 +879,7 @@ fn scan_f64_mantissa(input: str, start: u64, len: u64) -> FloatMantissaScan {
         let b = str_byte(input, i) match {
             v? => v,
             null => break,
-        };
+        }
         if b == 46 and not in_frac {
             in_frac = true;
             i = i + 1;
@@ -968,11 +926,7 @@ fn scan_f64_mantissa(input: str, start: u64, len: u64) -> FloatMantissaScan {
         }
     }
 
-    let sci_exp: i32 = if nonzero {
-        int_sig_digits - 1 - frac_leading_zeros
-    } else {
-        0
-    };
+    let sci_exp: i32 = if nonzero { int_sig_digits - 1 - frac_leading_zeros } else { 0 }
     FloatMantissaScan {
         mant: mant,
         fast_digits: fast_digits,
@@ -989,13 +943,7 @@ fn scan_f64_mantissa(input: str, start: u64, len: u64) -> FloatMantissaScan {
 -- `input[start..end_idx)` into `out_num` and returns the exact decimal exponent `q`
 -- such that the value equals `out_num * 10^q` (preserving `<`, `==`, `>` relative to
 -- every IEEE-754 binary64 & binary32 midpoint).
-fn load_decimal_biguint(
-    input: str,
-    start: u64,
-    end_idx: u64,
-    raw_exp: i32,
-    out_num: *DecBigUint,
-) -> i32 {
+fn load_decimal_biguint(input: str, start: u64, end_idx: u64, raw_exp: i32, out_num: *DecBigUint) -> i32 {
     var i = start;
     var in_frac = false;
     var started = false;
@@ -1012,7 +960,7 @@ fn load_decimal_biguint(
         let b = str_byte(input, i) match {
             v? => v,
             null => break,
-        };
+        }
         if b == 46 {
             in_frac = true;
             i = i + 1;
@@ -1091,13 +1039,9 @@ fn round_decimal_to_ieee_bits(
         pf_i = pf_i + 1;
     }
     let pow2_prec: u64 = pow2_frac * 2;
-    let sign_shift: u64 = if total_bits == 64 {
-        9223372036854775808
-    } else {
-        2147483648
-    };
-    let sign_bits: u64 = if neg { sign_shift } else { 0 };
-    let inf_exp: u64 = if total_bits == 64 { 2047 } else { 255 };
+    let sign_shift: u64 = if total_bits == 64 { 9223372036854775808 } else { 2147483648 }
+    let sign_bits: u64 = if neg { sign_shift } else { 0 }
+    let inf_exp: u64 = if total_bits == 64 { 2047 } else { 255 }
     let inf_bits: u64 = sign_bits + inf_exp * pow2_frac;
 
     var num = DecBigUint.zero();
@@ -1117,7 +1061,7 @@ fn round_decimal_to_ieee_bits(
     let n_bits: i32 = num.bit_len()'bitvec.as(i32);
     let d_bits: i32 = den.bit_len()'bitvec.as(i32);
     let frac_i32: i32 = frac_bits'bitvec.as(i32);
-    var e: i32 = (n_bits - d_bits) + q - frac_i32;
+    var e: i32 = n_bits - d_bits + q - frac_i32;
     if e < min_exp {
         e = min_exp;
     }
@@ -1205,7 +1149,7 @@ pub fn parse_f64(input: str) -> !ParseFloatErr f64 {
     let first = str_byte(input, 0) match {
         b? => b,
         null => return error ParseFloatErr.Empty,
-    };
+    }
     if first == 45 {
         neg = true;
         i = 1;
@@ -1218,7 +1162,7 @@ pub fn parse_f64(input: str) -> !ParseFloatErr f64 {
     parse_f64_special(input, neg) match {
         v? => return v,
         null => {},
-    };
+    }
 
     let scan = scan_f64_mantissa(input, i, len);
     if not scan.saw_digit {
@@ -1230,7 +1174,7 @@ pub fn parse_f64(input: str) -> !ParseFloatErr f64 {
         let eb = str_byte(input, idx) match {
             v? => v,
             null => 0,
-        };
+        }
         if eb == 101 or eb == 69 {
             raw_exp = parse_f64_exponent(input, idx + 1, len)!;
         } else {
@@ -1238,18 +1182,14 @@ pub fn parse_f64(input: str) -> !ParseFloatErr f64 {
         }
     }
 
-    let zero_bits: u64 = if neg { 9223372036854775808 } else { 0 };
+    let zero_bits: u64 = if neg { 9223372036854775808 } else { 0 }
     if not scan.nonzero {
         return make_f64_from_bits(zero_bits);
     }
 
     let sci_exp = scan.sci_exp + raw_exp;
     if sci_exp > 309 {
-        let inf_bits: u64 = if neg {
-            18442240474082181120
-        } else {
-            9218868437227405312
-        };
+        let inf_bits: u64 = if neg { 18442240474082181120 } else { 9218868437227405312 }
         return make_f64_from_bits(inf_bits);
     }
     if sci_exp < -325 {
@@ -1269,8 +1209,8 @@ pub fn parse_f64(input: str) -> !ParseFloatErr f64 {
             base_val / exact_pow10_f64(-fast_exp)
         } else {
             base_val
-        };
-        return if neg { -scaled } else { scaled };
+        }
+        return if neg { -scaled } else { scaled }
     }
 
     -- Exact arbitrary-precision slow path (zero heap allocation, exact binary64 ties-to-even).
@@ -1288,7 +1228,7 @@ pub fn parse_f32(input: str) -> !ParseFloatErr f32 {
     let first = str_byte(input, 0) match {
         b? => b,
         null => return error ParseFloatErr.Empty,
-    };
+    }
     if first == 45 {
         neg = true;
         i = 1;
@@ -1301,7 +1241,7 @@ pub fn parse_f32(input: str) -> !ParseFloatErr f32 {
     parse_f64_special(input, neg) match {
         v? => return f64_to_f32_ieee(v),
         null => {},
-    };
+    }
 
     let scan = scan_f64_mantissa(input, i, len);
     if not scan.saw_digit {
@@ -1313,7 +1253,7 @@ pub fn parse_f32(input: str) -> !ParseFloatErr f32 {
         let eb = str_byte(input, idx) match {
             v? => v,
             null => 0,
-        };
+        }
         if eb == 101 or eb == 69 {
             raw_exp = parse_f64_exponent(input, idx + 1, len)!;
         } else {
@@ -1321,14 +1261,14 @@ pub fn parse_f32(input: str) -> !ParseFloatErr f32 {
         }
     }
 
-    let zero_bits: u32 = if neg { 2147483648 } else { 0 };
+    let zero_bits: u32 = if neg { 2147483648 } else { 0 }
     if not scan.nonzero {
         return make_f32_from_bits(zero_bits);
     }
 
     let sci_exp = scan.sci_exp + raw_exp;
     if sci_exp > 39 {
-        let inf_bits: u32 = if neg { 4286578688 } else { 2139095040 };
+        let inf_bits: u32 = if neg { 4286578688 } else { 2139095040 }
         return make_f32_from_bits(inf_bits);
     }
     if sci_exp < -46 {
@@ -1345,8 +1285,8 @@ pub fn parse_f32(input: str) -> !ParseFloatErr f32 {
             base_val / exact_pow10_f32(-fast_exp)
         } else {
             base_val
-        };
-        return if neg { -scaled } else { scaled };
+        }
+        return if neg { -scaled } else { scaled }
     }
 
     -- Exact arbitrary-precision slow path directly to binary32 (zero double-rounding!).

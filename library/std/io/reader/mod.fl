@@ -24,11 +24,7 @@ pub trait Reader {
 
     fn read_byte(*self) -> !Err ?u8;
 
-    fn read_into(
-        *self,
-        target: *Vec<u8, .A = A, .allocator = a>,
-        max_bytes: usize,
-    ) -> ![Err, AllocErr] usize
+    fn read_into(*self, target: *Vec<u8, .A = A, .allocator = a>, max_bytes: usize) -> ![Err, AllocErr] usize
     where
         A: Type,
         requires A :- Allocator,
@@ -39,12 +35,12 @@ pub trait Reader {
         }
         target.try_reserve(max_bytes)!;
         let old_len = target.len();
-        let dst? = builtin.mem.checked_add_usize(target.as_addr(), old_len) else { return error AllocErr.InvalidLayout; };
+        let dst? = builtin.mem.checked_add_usize(target.as_addr(), old_len) else { return error AllocErr.InvalidLayout; }
         let n = unsafe { self.read_raw(dst, max_bytes) }!;
         if n > max_bytes {
             return error AllocErr.InvalidLayout;
         }
-        let new_len? = builtin.mem.checked_add_usize(old_len, n) else { return error AllocErr.InvalidLayout; };
+        let new_len? = builtin.mem.checked_add_usize(old_len, n) else { return error AllocErr.InvalidLayout; }
         if n > 0 {
             unsafe {
                 target.set_len(new_len);
@@ -53,11 +49,7 @@ pub trait Reader {
         n
     }
 
-    fn read_exact(
-        *self,
-        target: *Vec<u8, .A = A, .allocator = a>,
-        count: usize,
-    ) -> ![Err, IoErr, AllocErr] void
+    fn read_exact(*self, target: *Vec<u8, .A = A, .allocator = a>, count: usize) -> ![Err, IoErr, AllocErr] void
     where
         A: Type,
         requires A :- Allocator,
@@ -80,10 +72,7 @@ pub trait Reader {
         }
     }
 
-    fn read_to_end(
-        *self,
-        target: *Vec<u8, .A = A, .allocator = a>,
-    ) -> ![Err, AllocErr] usize
+    fn read_to_end(*self, target: *Vec<u8, .A = A, .allocator = a>) -> ![Err, AllocErr] usize
     where
         A: Type,
         requires A :- Allocator,
@@ -104,10 +93,7 @@ pub trait Reader {
         total
     }
 
-    fn read_to_string(
-        *self,
-        target: *String<.A = A, .allocator = a>,
-    ) -> ![Err, AllocErr, Utf8Err] usize
+    fn read_to_string(*self, target: *String<.A = A, .allocator = a>) -> ![Err, AllocErr, Utf8Err] usize
     where
         A: Type,
         requires A :- Allocator,
@@ -181,11 +167,7 @@ where
     pub fn remaining(*self) -> usize {
         let len = self.data.len();
         let pos = self.pos.*;
-        if pos >= len {
-            0
-        } else {
-            len - pos
-        }
+        if pos >= len { 0 } else { len - pos }
     }
 
     pub fn is_empty(*self) -> bool {
@@ -213,7 +195,7 @@ where
         }
         let avail = data_len - pos;
         let to_copy = if avail < len { avail } else { len }
-        let src? = builtin.mem.checked_add_usize(self.data.as_addr(), pos) else { return error IoErr.Os(22); };
+        let src? = builtin.mem.checked_add_usize(self.data.as_addr(), pos) else { return error IoErr.Os(22); }
         builtin.mem.copy_bytes_nonoverlapping(dst, src, to_copy);
         self.pos.* = pos + to_copy;
         to_copy

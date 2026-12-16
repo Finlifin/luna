@@ -22,7 +22,7 @@ pub use items.{
     reflect_trait,
     reflect_tuple,
     reflect_union,
-};
+}
 pub use structure.{
     AttributeArg,
     AttributeInfo,
@@ -76,4 +76,4 @@ pub use structure.{
     type_id,
     type_name,
     type_short_name,
-};
+}

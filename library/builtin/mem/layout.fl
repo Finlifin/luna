@@ -21,10 +21,7 @@ pub struct Layout {
 
 impl Clone for Layout {
     fn clone(*self) -> Self {
-        Layout {
-            size: self.size.*,
-            alignment: self.alignment.*,
-        }
+        Layout { size: self.size.*, alignment: self.alignment.* }
     }
 }
 
@@ -46,10 +43,7 @@ impl Layout {
         if size > 18446744073709551615 - padding {
             return null;
         }
-        Layout {
-            size: size,
-            alignment: alignment,
-        }
+        Layout { size: size, alignment: alignment }
     }
 
     pub pure fn byte_size(self) -> u64 {
@@ -73,11 +67,7 @@ impl Layout {
             return null;
         }
         let remainder = self.size % self.alignment;
-        let padding: u64 = if remainder == 0 {
-            0
-        } else {
-            self.alignment - remainder
-        }
+        let padding: u64 = if remainder == 0 { 0 } else { self.alignment - remainder }
         if self.size > 18446744073709551615 - padding {
             return null;
         }
@@ -119,11 +109,7 @@ impl Layout {
             return null;
         }
         let remainder = self.size % self.alignment;
-        let padding: u64 = if remainder == 0 {
-            0
-        } else {
-            self.alignment - remainder
-        }
+        let padding: u64 = if remainder == 0 { 0 } else { self.alignment - remainder }
         if self.size > 18446744073709551615 - padding {
             return null;
         }
@@ -134,17 +120,9 @@ impl Layout {
         if self.alignment == 0 or next.alignment == 0 {
             return null;
         }
-        let alignment = if self.alignment >= next.alignment {
-            self.alignment
-        } else {
-            next.alignment
-        }
+        let alignment = if self.alignment >= next.alignment { self.alignment } else { next.alignment }
         let remainder = self.size % next.alignment;
-        let padding: u64 = if remainder == 0 {
-            0
-        } else {
-            next.alignment - remainder
-        }
+        let padding: u64 = if remainder == 0 { 0 } else { next.alignment - remainder }
         if self.size > 18446744073709551615 - padding {
             return null;
         }
@@ -171,7 +149,11 @@ impl Eq for Layout {
 }
 
 impl Hash for Layout {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
         self.size.as(Hash).hash(state);
         self.alignment.as(Hash).hash(state);
     }

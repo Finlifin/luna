@@ -26,7 +26,5 @@ impl Child for Slot<T, seed> where T, seed: T {
 }
 
 fn run() -> bool {
-    Slot<bool, true>.as(Child).selected()
-        and not Slot<bool, false>.as(Child).selected()
-        and Slot<.u8'builtin, 7>.as(Child).selected() == 7
+    Slot<bool, true>.as(Child).selected() and not Slot<bool, false>.as(Child).selected() and Slot<.u8'builtin, 7>.as(Child).selected() == 7
 }

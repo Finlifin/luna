@@ -38,9 +38,5 @@ comptime fn run() -> Tuple<Int, Int, Int> {
     let snapshot = |value: Int| value + offset;
     offset = 20;
     let local: comptime fn(Int) -> Int = |value| value + 1;
-    (
-        apply_twice(PLUS_TWO, 4),
-        snapshot(local(1)),
-        map_value(|value| value + 1, 7),
-    )
+    (apply_twice(PLUS_TWO, 4), snapshot(local(1)), map_value(|value| value + 1, 7))
 }

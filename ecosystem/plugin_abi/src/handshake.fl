@@ -7,11 +7,7 @@ use types.{AbiDescriptor, PLUGIN_HEADER_MAGIC, PluginHeader}
     `Type.type_id` halves via official `^abi(.c)` from `attrs.prelude`.
 -}
 ^abi(.c)
-pub unsafe fn check_plugin_header(
-    header: *PluginHeader,
-    expected_lo: u64,
-    expected_hi: u64,
-) -> bool {
+pub unsafe fn check_plugin_header(header: *PluginHeader, expected_lo: u64, expected_hi: u64) -> bool {
     return false while header.magic.* != PLUGIN_HEADER_MAGIC;
     header.api_type_id_lo.* == expected_lo and header.api_type_id_hi.* == expected_hi
 }
@@ -22,7 +18,5 @@ pub unsafe fn check_plugin_header(
 -}
 pub fn verify_plugin_header(header: *PluginHeader, expected: AbiDescriptor) -> !PluginAbiErr void {
     return error PluginAbiErr.InvalidMagic while header.magic.* != PLUGIN_HEADER_MAGIC;
-    return error PluginAbiErr.TypeIdMismatch while
-        header.api_type_id_lo.* != expected.type_id_lo
-            or header.api_type_id_hi.* != expected.type_id_hi;
+    return error PluginAbiErr.TypeIdMismatch while header.api_type_id_lo.* != expected.type_id_lo or header.api_type_id_hi.* != expected.type_id_hi;
 }

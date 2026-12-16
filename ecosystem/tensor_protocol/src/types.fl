@@ -87,10 +87,7 @@ pub struct DeviceId {
 
 impl DeviceId {
     pub pure fn new(backend: Symbol, ordinal: u32) -> DeviceId {
-        DeviceId {
-            backend: backend,
-            ordinal: ordinal,
-        }
+        DeviceId { backend: backend, ordinal: ordinal }
     }
 
     pub pure fn backend(self) -> Symbol {
@@ -176,10 +173,7 @@ pub pure comptime fn is_broadcastable(lhs: List<Integer>, rhs: List<Integer>) ->
     true
 }
 
-pub pure comptime fn broadcast_shape(
-    lhs: List<Integer>,
-    rhs: List<Integer>,
-) -> !TensorErr List<Integer> {
+pub pure comptime fn broadcast_shape(lhs: List<Integer>, rhs: List<Integer>) -> !TensorErr List<Integer> {
     let lhs_len = lhs.len();
     let rhs_len = rhs.len();
     let rank = if lhs_len >= rhs_len { lhs_len } else { rhs_len }

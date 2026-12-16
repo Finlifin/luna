@@ -1,7 +1,7 @@
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.{TypeMarker, make_type_marker}
-use sync.thread.panic;
 use sync.marker.{Send, Sync}
+use sync.thread.panic;
 
 {-
     Atomic memory orderings, atomic scalar/pointer types, and memory fences
@@ -42,6 +42,7 @@ pure fn ordering_llvm_tag(order: AtomicOrdering) -> u8 {
 }
 
 impl Send for AtomicOrdering {}
+
 impl Sync for AtomicOrdering {}
 
 fn validate_load_order(order: AtomicOrdering) {
@@ -75,17 +76,11 @@ fn validate_cmpxchg_orders(success: AtomicOrdering, failure: AtomicOrdering) {
     }
 }
 
-pub struct CompareExchangeErr
-where
-    T: Type,
-{
+pub struct CompareExchangeErr where T: Type {
     raw_current: T,
 }
 
-impl CompareExchangeErr<T>
-where
-    T: Type,
-{
+impl CompareExchangeErr<T> where T: Type {
     pub fn new(current: T) -> Self {
         CompareExchangeErr<T> { raw_current: current }
     }
@@ -95,10 +90,7 @@ where
     }
 }
 
-impl CompareExchangeErr<T>
-where
-    T :- Copy,
-{
+impl CompareExchangeErr<T> where T :- Copy {
     pub fn current(self) -> T {
         self.raw_current
     }
@@ -119,47 +111,39 @@ impl Debug for CompareExchangeErr<T> where T :- Debug {
 }
 
 impl Send for CompareExchangeErr<T> where T :- Send {}
+
 impl Sync for CompareExchangeErr<T> where T :- Sync {}
 
 pub pure comptime fn is_atomic_scalar(t: Type) -> bool {
-    t == bool
-        or t == i8
-        or t == u8
-        or t == i16
-        or t == u16
-        or t == i32
-        or t == u32
-        or t == i64
-        or t == u64
-        or t == isize
-        or t == usize
+    t == bool or t == i8 or t == u8 or t == i16 or t == u16 or t == i32 or t == u32 or t == i64 or t == u64 or t == isize or t == usize
 }
 
 pub pure comptime fn is_atomic_int(t: Type) -> bool {
-    t == i8
-        or t == u8
-        or t == i16
-        or t == u16
-        or t == i32
-        or t == u32
-        or t == i64
-        or t == u64
-        or t == isize
-        or t == usize
+    t == i8 or t == u8 or t == i16 or t == u16 or t == i32 or t == u32 or t == i64 or t == u64 or t == isize or t == usize
 }
 
 pub trait AtomicScalar :- Copy + Eq {}
 
 impl AtomicScalar for bool {}
+
 impl AtomicScalar for i8 {}
+
 impl AtomicScalar for u8 {}
+
 impl AtomicScalar for i16 {}
+
 impl AtomicScalar for u16 {}
+
 impl AtomicScalar for i32 {}
+
 impl AtomicScalar for u32 {}
+
 impl AtomicScalar for i64 {}
+
 impl AtomicScalar for u64 {}
+
 impl AtomicScalar for isize {}
+
 impl AtomicScalar for usize {}
 
 pub struct Atomic
@@ -215,56 +199,18 @@ where
         unsafe { builtin.atomics.atomic_swap(self.inner, val, ordering_llvm_tag(order)) }
     }
 
-    pub fn compare_exchange(
-        *self,
-        current: T,
-        new: T,
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
-    ) -> !CompareExchangeErr<T> T
-    {
+    pub fn compare_exchange(*self, current: T, new: T, success: AtomicOrdering, failure: AtomicOrdering) -> !CompareExchangeErr<T> T {
         validate_cmpxchg_orders(success, failure);
         var expected: T = current;
-        let ok = unsafe {
-            builtin.atomics.atomic_cmpxchg(
-                self.inner,
-                expected.ref,
-                new,
-                ordering_llvm_tag(success),
-                ordering_llvm_tag(failure),
-            )
-        };
-        if ok {
-            expected
-        } else {
-            error CompareExchangeErr<T>.new(expected)
-        }
+        let ok = unsafe { builtin.atomics.atomic_cmpxchg(self.inner, expected.ref, new, ordering_llvm_tag(success), ordering_llvm_tag(failure)) }
+        if ok { expected } else { error CompareExchangeErr<T>.new(expected) }
     }
 
-    pub fn compare_exchange_weak(
-        *self,
-        current: T,
-        new: T,
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
-    ) -> !CompareExchangeErr<T> T
-    {
+    pub fn compare_exchange_weak(*self, current: T, new: T, success: AtomicOrdering, failure: AtomicOrdering) -> !CompareExchangeErr<T> T {
         validate_cmpxchg_orders(success, failure);
         var expected: T = current;
-        let ok = unsafe {
-            builtin.atomics.atomic_cmpxchg_weak(
-                self.inner,
-                expected.ref,
-                new,
-                ordering_llvm_tag(success),
-                ordering_llvm_tag(failure),
-            )
-        };
-        if ok {
-            expected
-        } else {
-            error CompareExchangeErr<T>.new(expected)
-        }
+        let ok = unsafe { builtin.atomics.atomic_cmpxchg_weak(self.inner, expected.ref, new, ordering_llvm_tag(success), ordering_llvm_tag(failure)) }
+        if ok { expected } else { error CompareExchangeErr<T>.new(expected) }
     }
 
     pub fn fetch_update(
@@ -272,14 +218,11 @@ where
         set_order: AtomicOrdering,
         fetch_order: AtomicOrdering,
         f: %c fn(T) -> ?T,
-    ) -> !CompareExchangeErr<T> T
-    where
-        c: Type.vars.Closure,
-    {
+    ) -> !CompareExchangeErr<T> T where c: Type.vars.Closure {
         validate_load_order(fetch_order);
         var prev = self.load(fetch_order);
         while true {
-            let next? = f(prev) else { return error CompareExchangeErr<T>.new(prev); };
+            let next? = f(prev) else { return error CompareExchangeErr<T>.new(prev); }
             self.compare_exchange_weak(prev, next, set_order, fetch_order) match {
                 ok! => return ok,
                 error err => {
@@ -295,17 +238,7 @@ impl Atomic<T>
 where
     T: Type,
     requires T :- AtomicScalar,
-    requires
-        T == i8
-            or T == u8
-            or T == i16
-            or T == u16
-            or T == i32
-            or T == u32
-            or T == i64
-            or T == u64
-            or T == isize
-            or T == usize,
+    requires T == i8 or T == u8 or T == i16 or T == u16 or T == i32 or T == u32 or T == i64 or T == u64 or T == isize or T == usize,
 {
     pub fn fetch_add(*self, val: T, order: AtomicOrdering) -> T {
         unsafe { builtin.atomics.atomic_fetch_add(self.inner, val, ordering_llvm_tag(order)) }
@@ -366,26 +299,26 @@ pub pure comptime fn static_atomic_u64(value: u64) -> Atomic<u64> {
     Atomic<u64> { inner: value }
 }
 
-pub struct AtomicPtr
-where
-    T: Type,
-{
+pub struct AtomicPtr where T: Type {
     ptr_addr: Atomic<usize>,
     marker: TypeMarker<T>,
 }
 
-impl Send for AtomicPtr<T> where T: Type, requires T :- Send + Sync {}
-impl Sync for AtomicPtr<T> where T: Type, requires T :- Send + Sync {}
-
-impl AtomicPtr<T>
+impl Send for AtomicPtr<T>
 where
     T: Type,
-{
+    requires T :- Send + Sync,
+{}
+
+impl Sync for AtomicPtr<T>
+where
+    T: Type,
+    requires T :- Send + Sync,
+{}
+
+impl AtomicPtr<T> where T: Type {
     pub unsafe fn new(ptr: *T) -> Self {
-        AtomicPtr<T> {
-            ptr_addr: Atomic<usize>.new(builtin.mem.ptr_addr(ptr)),
-            marker: make_type_marker<T>(),
-        }
+        AtomicPtr<T> { ptr_addr: Atomic<usize>.new(builtin.mem.ptr_addr(ptr)), marker: make_type_marker<T>() }
     }
 
     pub unsafe fn load(*self, order: AtomicOrdering) -> *T {
@@ -401,14 +334,7 @@ where
         builtin.mem.raw_ptr(T, old)
     }
 
-    pub unsafe fn compare_exchange(
-        *self,
-        current: *T,
-        new: *T,
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
-    ) -> !CompareExchangeErr<*T> *T
-    {
+    pub unsafe fn compare_exchange(*self, current: *T, new: *T, success: AtomicOrdering, failure: AtomicOrdering) -> !CompareExchangeErr<*T> *T {
         let cur_addr = builtin.mem.ptr_addr(current);
         let new_addr = builtin.mem.ptr_addr(new);
         self.ptr_addr.compare_exchange(cur_addr, new_addr, success, failure) match {
@@ -417,14 +343,7 @@ where
         }
     }
 
-    pub unsafe fn compare_exchange_weak(
-        *self,
-        current: *T,
-        new: *T,
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
-    ) -> !CompareExchangeErr<*T> *T
-    {
+    pub unsafe fn compare_exchange_weak(*self, current: *T, new: *T, success: AtomicOrdering, failure: AtomicOrdering) -> !CompareExchangeErr<*T> *T {
         let cur_addr = builtin.mem.ptr_addr(current);
         let new_addr = builtin.mem.ptr_addr(new);
         self.ptr_addr.compare_exchange_weak(cur_addr, new_addr, success, failure) match {

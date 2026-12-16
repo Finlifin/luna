@@ -1,6 +1,6 @@
-use lines.{header, sequence}
 use binary_kit.{BinaryErr, Cursor}
 use builtin.fmt.ByteWriter;
+use lines.{header, sequence}
 use std.prelude.*;
 
 pub enum DwarfErr {

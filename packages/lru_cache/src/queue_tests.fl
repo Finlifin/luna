@@ -60,10 +60,11 @@ test cache_failed_growth_preserves_recency {
     var backing = Array<u64, 512>.from_repeat(0u64);
 
     -- The aligned array encloses the lifetime of every cache allocation.
-    var fba = (unsafe {
-        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fba =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         var lru = LruCache<u64, u64, .A = FixedBufferAllocator, .allocator = fba.ref>.new(128).unwrap();
         var failed = false;
@@ -188,10 +189,11 @@ test cache_failed_admission_never_emits {
     var backing = Array<u64, 1>.from_repeat(0u64);
 
     -- The backing store remains live through both failed admissions.
-    var fixed = (unsafe {
-        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fixed =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     var calls = 0usize;
     let count = calls.ref;
     do {

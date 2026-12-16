@@ -88,7 +88,7 @@ pub unsafe fn writev(fd: i32, iov_addr: usize, iovcnt: i32) -> !IoErr usize {
             return builtin.compiler.try_u64_to_usize(n) match {
                 v? => v,
                 null => error IoErr.Os(5),
-            };
+            }
         }
     }
     0
@@ -102,7 +102,7 @@ pub unsafe fn readv(fd: i32, iov_addr: usize, iovcnt: i32) -> !IoErr usize {
             return builtin.compiler.try_u64_to_usize(n) match {
                 v? => v,
                 null => error IoErr.Os(5),
-            };
+            }
         }
     }
     0

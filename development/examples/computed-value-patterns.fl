@@ -56,29 +56,13 @@ comptime fn rollback(value: Tuple<Int, Int>) -> Int {
 }
 
 comptime fn run() -> Tuple<Int, Int, Int, bool, bool, bool, bool, Int> {
-    (
-        choose(11),
-        choose(17),
-        choose(23),
-        same(29, 29),
-        same(29, 31),
-        same_text("flurry", "flurry"),
-        same_byte(127, 127),
-        rollback((11, 37)),
-    )
+    (choose(11), choose(17), choose(23), same(29, 29), same(29, 31), same_text("flurry", "flurry"), same_byte(127, 127), rollback((11, 37)))
 }
 
 comptime fn scalar_equal() -> Tuple<bool, bool, bool, bool, bool, bool> {
     let byte: Byte = 255;
     let signed: .i8'builtin = -128;
-    (
-        true == true,
-        true != false,
-        'a' != 'b',
-        "hello" == "hello",
-        byte == 255,
-        signed != 127,
-    )
+    (true == true, true != false, 'a' != 'b', "hello" == "hello", byte == 255, signed != 127)
 }
 
 comptime fn early(value: bool) -> bool {

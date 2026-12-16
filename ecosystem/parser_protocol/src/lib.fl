@@ -13,15 +13,7 @@ use types;
 pub use comptime_traits.{CompiledParserCode, ComptimeParser, ComptimeParserCompiler}
 pub use errors.ParseErr;
 pub use traits.{AllocParser, ErrorRecoveringParser, Parser, StreamingParser, TokenSource}
-pub use types.{
-    Associativity,
-    CursorCheckpoint,
-    ParseCursor,
-    ParseDiagnostic,
-    ParseSpan,
-    ParseStep,
-    PrecedenceLevel,
-}
+pub use types.{Associativity, CursorCheckpoint, ParseCursor, ParseDiagnostic, ParseSpan, ParseStep, PrecedenceLevel}
 
 pub mod attrs {
     pub use .domain_attrs.{grammar, precedence, skip_whitespace, token_alias}

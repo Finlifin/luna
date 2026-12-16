@@ -20,7 +20,14 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(s) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(s)
+            and kill(out.buffer())
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let sl = unsafe { Slice<u8>.from_raw_parts(s.ptr().addr(), s.len()) }
     out.try_extend_from_slice(sl) match {
@@ -35,7 +42,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     out.try_push(b) match {
         _! => {},
@@ -44,19 +52,22 @@ where
 }
 
 ^inline_always
-pub fn write_json_field_key(
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-    key: str,
-    leading_comma: bool,
-) -> !JsonErr void
+pub fn write_json_field_key(out: *Vec<u8, .A = A, .allocator = alloc>, key: str, leading_comma: bool) -> !JsonErr void
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(key) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(key)
+            and kill(out.buffer())
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let klen = key.len();
-    let extra = if leading_comma { 4usize } else { 3usize };
+    let extra = if leading_comma { 4usize } else { 3usize }
     out.try_reserve(klen.wrapping_add(extra)) match {
         _! => {},
         error _ => return error JsonErr.OutOfMemory,
@@ -74,7 +85,14 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(s) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(s)
+            and kill(out.buffer())
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let len = s.len();
     out.try_reserve(len.wrapping_add(2usize)) match {
@@ -166,7 +184,14 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(v) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes
+        modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and read(v)
+            and kill(out.buffer())
+            and read(.heap)
+            and write(.heap)
+            and kill(.heap)
+            and system(),
 {
     let val = v.*;
     out.try_reserve(32usize) match {
@@ -174,7 +199,7 @@ where
         error _ => return error JsonErr.OutOfMemory,
     }
     let old_len = out.len();
-    let dst = unsafe { out.as_ptr().padding_add(old_len) };
+    let dst = unsafe { out.as_ptr().padding_add(old_len) }
     let n = unsafe { write_num_ptr(dst, val) }
     return error JsonErr.InvalidFloat while n == 0usize;
     unsafe { out.set_len(old_len.wrapping_add(n)) }

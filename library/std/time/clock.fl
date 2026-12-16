@@ -13,11 +13,7 @@ pub effect enum Clock {
     sleep(dur: Duration) -> void,
 }
 
-pub fn with_system_clock(body: %c fn() -> #Clock R) -> R
-where
-    R: Type,
-    c: Type.vars.Closure,
-{
+pub fn with_system_clock(body: %c fn() -> #Clock R) -> R where R: Type, c: Type.vars.Closure {
     body()# {
         Clock.now() => Instant.now(),
         Clock.system_now() => SystemTime.now(),

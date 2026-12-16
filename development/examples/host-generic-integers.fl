@@ -3,13 +3,7 @@
 pure fn gcd(left: T, right: T) -> T
 where
     T,
-    requires
-        T == .u8'builtin
-            or T == .u16'builtin
-            or T == .u32'builtin
-            or T == .u64'builtin
-            or T == .u128'builtin
-            or T == .usize'builtin,
+    requires T == .u8'builtin or T == .u16'builtin or T == .u32'builtin or T == .u64'builtin or T == .u128'builtin or T == .usize'builtin,
 {
     var a = left;
     var b = right;
@@ -24,19 +18,9 @@ where
 pure fn distance(left: T, right: T) -> T
 where
     T,
-    requires
-        T == .u8'builtin
-            or T == .u16'builtin
-            or T == .u32'builtin
-            or T == .u64'builtin
-            or T == .u128'builtin
-            or T == .usize'builtin,
+    requires T == .u8'builtin or T == .u16'builtin or T == .u32'builtin or T == .u64'builtin or T == .u128'builtin or T == .usize'builtin,
 {
-    if left >= right {
-        left - right
-    } else {
-        right - left
-    }
+    if left >= right { left - right } else { right - left }
 }
 
 -- A portable bound excludes the minimum signed value at every allowed width.
@@ -44,13 +28,7 @@ where
 pure fn negate(value: T) -> result: T
 where
     T,
-    requires
-        T == .i8'builtin
-            or T == .i16'builtin
-            or T == .i32'builtin
-            or T == .i64'builtin
-            or T == .i128'builtin
-            or T == .isize'builtin,
+    requires T == .i8'builtin or T == .i16'builtin or T == .i32'builtin or T == .i64'builtin or T == .i128'builtin or T == .isize'builtin,
     requires value >= -127,
     ensures result == -value'old,
 {

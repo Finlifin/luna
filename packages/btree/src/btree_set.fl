@@ -1,9 +1,9 @@
 {-
     Ordered `BTreeSet<T, .A, .allocator>` backed by `BTreeMap<T, void, .A, .allocator>`.
 -}
-use btree_map.{BTreeErr, BTreeMap};
+use btree_map.{BTreeErr, BTreeMap}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
 pub struct BTreeSet
@@ -25,9 +25,7 @@ where
     quote alloc: lift *A,
 {
     pub fn with_default_order() -> Self {
-        BTreeSet<T, .A = A, .allocator = alloc> {
-            inner: BTreeMap<T, void, .A = A, .allocator = alloc>.with_default_order(),
-        }
+        BTreeSet<T, .A = A, .allocator = alloc> { inner: BTreeMap<T, void, .A = A, .allocator = alloc>.with_default_order() }
     }
 
     pub fn new(.min_degree: usize = 6usize) -> !BTreeErr Self {
@@ -63,9 +61,15 @@ where
     -- Inserts `value` into the set; returns `true` if newly inserted, `false` if already present.
     pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(value'cell, self)
-            and kill(self.inner.nodes.buffer()) and kill(self.inner.free_nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(value'cell, self)
+                and kill(self.inner.nodes.buffer())
+                and kill(self.inner.free_nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.insert_raw(value))
     }
@@ -73,32 +77,72 @@ where
     pub fn remove(*self, value: *T) -> bool
     where
         requires separated(self, value),
-        outcomes modify(self, value, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap)
-            and kill(self.inner.nodes.buffer()) and kill(self.inner.free_nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, value, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.inner.nodes.buffer())
+                and kill(self.inner.free_nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.inner.remove(value).is_some()
     }
 
     pub fn pop_min(*self) -> ?T
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.inner.nodes.buffer()) and kill(self.inner.free_nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.inner.nodes.buffer())
+                and kill(self.inner.free_nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
-        self.inner.pop_min().map(|p| { let (k, _) = p; k })
+        self
+            .inner
+            .pop_min()
+            .map(
+                |p| {
+                    let (k, _) = p;
+                    k
+                },
+            )
     }
 
     pub fn pop_max(*self) -> ?T
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.inner.nodes.buffer()) and kill(self.inner.free_nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.inner.nodes.buffer())
+                and kill(self.inner.free_nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
-        self.inner.pop_max().map(|p| { let (k, _) = p; k })
+        self
+            .inner
+            .pop_max()
+            .map(
+                |p| {
+                    let (k, _) = p;
+                    k
+                },
+            )
     }
 
     pub fn clear(*self)
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.inner.nodes.buffer()) and kill(self.inner.free_nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.inner.nodes.buffer())
+                and kill(self.inner.free_nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.inner.clear();
     }
@@ -123,12 +167,7 @@ where
         self.inner.max_key()
     }
 
-    pub fn range_collect(
-        *self,
-        lo: *T,
-        hi: *T,
-        .inclusive_end: bool = true,
-    ) -> !DecideAllocErr(alloc) Vec<T, .A = A, .allocator = alloc> {
+    pub fn range_collect(*self, lo: *T, hi: *T, .inclusive_end: bool = true) -> !DecideAllocErr(alloc) Vec<T, .A = A, .allocator = alloc> {
         self.inner.range_collect_keys(lo, hi, .inclusive_end = inclusive_end)
     }
 }

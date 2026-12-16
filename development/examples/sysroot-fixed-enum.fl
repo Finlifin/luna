@@ -3,26 +3,9 @@ typealias RegisterBits = BitVec<5>;
 
 comptime fn ArithmeticInstruction() -> Type {
     var builder = meta.EnumBuilder.new(.name = .ArithmeticInstruction);
-    builder
-        .add_named(
-            .add,
-            [.rs2, .rs1, .rd],
-            [RegisterBits, RegisterBits, RegisterBits],
-        );
-    builder
-        .add_named(
-            .sub,
-            [.rs2, .rs1, .rd],
-            [RegisterBits, RegisterBits, RegisterBits],
-        );
-    builder
-        .BuildBits(
-            32,
-            [0xfe00707f, 0xfe00707f],
-            [0x00000033, 0x40000033],
-            [[20, 15, 7], [20, 15, 7]],
-            .base_type = u32,
-        )
+    builder.add_named(.add, [.rs2, .rs1, .rd], [RegisterBits, RegisterBits, RegisterBits]);
+    builder.add_named(.sub, [.rs2, .rs1, .rd], [RegisterBits, RegisterBits, RegisterBits]);
+    builder.BuildBits(32, [0xfe00707f, 0xfe00707f], [0x00000033, 0x40000033], [[20, 15, 7], [20, 15, 7]], .base_type = u32)
 }
 
 typealias Instruction = ArithmeticInstruction();
@@ -53,10 +36,7 @@ test generated_instruction_payload {
 }
 
 comptime fn MirroredInstruction() -> Type {
-    let draft =
-        meta
-            .EnumBuilder
-            .from_type(Instruction, .name = .MirroredInstruction);
+    let draft = meta.EnumBuilder.from_type(Instruction, .name = .MirroredInstruction);
     draft
         .BuildBits(
             Instruction.enum_bit_width(),

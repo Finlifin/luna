@@ -26,30 +26,12 @@ impl AsCell for UriView {
 }
 
 impl UriView {
-    pub pure fn new(
-        scheme: ?str,
-        authority: ?str,
-        path: str,
-        query: ?str,
-        fragment: ?str,
-    ) -> &(scheme, authority, path, query, fragment) Self {
-        UriView {
-            scheme: scheme,
-            authority: authority,
-            path: path,
-            query: query,
-            fragment: fragment,
-        }
+    pub pure fn new(scheme: ?str, authority: ?str, path: str, query: ?str, fragment: ?str) -> &(scheme, authority, path, query, fragment) Self {
+        UriView { scheme: scheme, authority: authority, path: path, query: query, fragment: fragment }
     }
 
     pub pure fn from_path(path: str) -> &path Self {
-        UriView {
-            scheme: null,
-            authority: null,
-            path: path,
-            query: null,
-            fragment: null,
-        }
+        UriView { scheme: null, authority: null, path: path, query: null, fragment: null }
     }
 
     pub pure fn scheme(self) -> &self ?str {

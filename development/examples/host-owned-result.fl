@@ -33,11 +33,7 @@ enum Failure {
 fn run(.failed: bool = true, .expired: bool = false, .valid: bool = true) -> !Failure Ticket {
     let ticket = Ticket { ready: valid }
     if failed {
-        if expired {
-            error Failure.expired(ticket)
-        } else {
-            error Failure.denied(ticket.as(Envelope))
-        }
+        if expired { error Failure.expired(ticket) } else { error Failure.denied(ticket.as(Envelope)) }
     } else {
         ticket
     }

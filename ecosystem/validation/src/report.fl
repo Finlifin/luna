@@ -29,18 +29,10 @@ where
     pub fn new(field_path: str, code: str, message: str) -> &(code, message) !DecideAllocErr(alloc) Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let path_buf = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(field_path));
-            ValidationIssue<.A = A, .allocator = alloc> {
-                field_path: path_buf,
-                code: code,
-                message: message,
-            }
+            ValidationIssue<.A = A, .allocator = alloc> { field_path: path_buf, code: code, message: message }
         } else {
             let path_buf = String<.A = A, .allocator = alloc>.from_str(field_path)!;
-            ValidationIssue<.A = A, .allocator = alloc> {
-                field_path: path_buf,
-                code: code,
-                message: message,
-            }
+            ValidationIssue<.A = A, .allocator = alloc> { field_path: path_buf, code: code, message: message }
         }
     }
 
@@ -63,10 +55,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    issues: Vec<
-        ValidationIssue<.A = A, .allocator = allocator>,
-        .A = A,
-        .allocator = allocator>,
+    issues: Vec<ValidationIssue<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl ValidationReport<.A = A, .allocator = alloc>
@@ -76,13 +65,7 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        ValidationReport<.A = A, .allocator = alloc> {
-            issues: Vec<
-                ValidationIssue<.A = A, .allocator = alloc>,
-                .A = A,
-                .allocator = alloc>
-                .new(),
-        }
+        ValidationReport<.A = A, .allocator = alloc> { issues: Vec<ValidationIssue<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new() }
     }
 
     pub fn is_valid(*self) -> bool {
@@ -95,7 +78,16 @@ where
 
     pub fn push_issue(*self, field_path: str, code: str, message: str) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(field_path) and connect(code, self) and connect(message, self) and read(.heap) and write(.heap) and kill(self.issues.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(field_path)
+                and connect(code, self)
+                and connect(message, self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.issues.buffer())
+                and kill(.heap)
+                and system(),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let issue = ValidationIssue<.A = A, .allocator = alloc>.new(field_path, code, message);
@@ -108,7 +100,13 @@ where
 
     pub fn clear(*self)
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.issues.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.issues.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.issues.clear();
     }

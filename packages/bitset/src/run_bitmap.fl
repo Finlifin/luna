@@ -140,7 +140,13 @@ where
     -- Inserts half-open run `[start, end)`, coalescing any overlapping or adjacent runs.
     pub fn insert_range(*self, start: usize, end: usize) -> !DecideAllocErr(alloc) !BitSetErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         return error BitSetErr.InvalidRunRange while start >= end;
         deliver_alloc<alloc>(self.insert_range_raw(start, end))
@@ -172,7 +178,13 @@ where
     -- Clears half-open range `[start, end)`, splitting or trimming affected runs.
     pub fn remove_range(*self, start: usize, end: usize) -> !DecideAllocErr(alloc) !BitSetErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         return error BitSetErr.InvalidRunRange while start >= end;
         deliver_alloc<alloc>(self.remove_range_raw(start, end))
@@ -187,7 +199,13 @@ where
 
     pub fn set(*self, bit: usize) -> !DecideAllocErr(alloc) bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.set_raw(bit))
     }
@@ -200,7 +218,13 @@ where
 
     pub fn clear(*self, bit: usize) -> !DecideAllocErr(alloc) bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.clear_raw(bit))
     }
@@ -241,7 +265,13 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(other, .heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(other, .heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.union_with_raw(other.runs_slice()))
     }
@@ -273,7 +303,13 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(other, .heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(other, .heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.intersect_with_raw(other.runs_slice()))
     }
@@ -309,7 +345,13 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(other, .heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(other, .heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.difference_with_raw(other.runs_slice()))
     }

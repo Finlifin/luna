@@ -13,18 +13,8 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Silver GUI Layout: SoA Flexbox/Grid constraint solver, RTL logical geometry, packed flags, and zero-macro style builders",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        soa_kit: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../soa_kit",
-        },
-        silver_i18n: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_i18n",
-        },
+        std: { namespace: "lang.flurry" },
+        soa_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../soa_kit" },
+        silver_i18n: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_i18n" },
     },
 }

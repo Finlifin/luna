@@ -1,7 +1,7 @@
-use std.prelude.*;
-use std.mem.ArenaAllocator;
 use errors.RegexErr;
-use regex.{Captures, MatchSpan, Regex};
+use regex.{Captures, MatchSpan, Regex}
+use std.mem.ArenaAllocator;
+use std.prelude.*;
 
 fn check(cond: bool) {
     assumes cond;
@@ -35,10 +35,12 @@ test regex_literals_dot_and_anchors {
     check(wb.ref.is_match("the cat sat"));
     check(not wb.ref.is_match("concatenate"));
     let found = wb.ref.find_str("a cat!");
-    check(found match {
-        s? => s == "cat",
-        null => false,
-    });
+    check(
+        found match {
+            s? => s == "cat",
+            null => false,
+        },
+    );
 }
 
 test regex_char_classes_negation_and_escapes {
@@ -60,10 +62,12 @@ test regex_char_classes_negation_and_escapes {
     -- Negated shorthand classes \D \W \S
     let non_ws = must_compile("\\S+");
     let m = non_ws.ref.find_str("   \t\nalpha_1  beta");
-    check(m match {
-        s? => s == "alpha_1",
-        null => false,
-    });
+    check(
+        m match {
+            s? => s == "alpha_1",
+            null => false,
+        },
+    );
 }
 
 test regex_quantifiers_greedy_lazy_and_braces {
@@ -87,17 +91,21 @@ test regex_quantifiers_greedy_lazy_and_braces {
     -- Greedy vs non-greedy (lazy)
     let greedy = must_compile("<.+>");
     let gm = greedy.ref.find_str("<a><b>");
-    check(gm match {
-        s? => s == "<a><b>",
-        null => false,
-    });
+    check(
+        gm match {
+            s? => s == "<a><b>",
+            null => false,
+        },
+    );
 
     let lazy = must_compile("<.+?>");
     let lm = lazy.ref.find_str("<a><b>");
-    check(lm match {
-        s? => s == "<a>",
-        null => false,
-    });
+    check(
+        lm match {
+            s? => s == "<a>",
+            null => false,
+        },
+    );
 }
 
 test regex_alternation_captures_and_non_capturing {
@@ -109,18 +117,24 @@ test regex_alternation_captures_and_non_capturing {
     caps_opt match {
         caps? => {
             check(caps.ref.full_str(input) == "date: 2026-12-07");
-            check(caps.ref.get_str(1, input) match {
-                s? => s == "2026",
-                null => false,
-            });
-            check(caps.ref.get_str(2, input) match {
-                s? => s == "12",
-                null => false,
-            });
-            check(caps.ref.get_str(3, input) match {
-                s? => s == "07",
-                null => false,
-            });
+            check(
+                caps.ref.get_str(1, input) match {
+                    s? => s == "2026",
+                    null => false,
+                },
+            );
+            check(
+                caps.ref.get_str(2, input) match {
+                    s? => s == "12",
+                    null => false,
+                },
+            );
+            check(
+                caps.ref.get_str(3, input) match {
+                    s? => s == "07",
+                    null => false,
+                },
+            );
         },
         null => check(false),
     }
@@ -128,24 +142,30 @@ test regex_alternation_captures_and_non_capturing {
     -- Alternation leftmost-first priority
     let alt = must_compile("cat|catalog|dog");
     let am = alt.ref.find_str("catalog");
-    check(am match {
-        s? => s == "cat",
-        null => false,
-    });
+    check(
+        am match {
+            s? => s == "cat",
+            null => false,
+        },
+    );
 
     -- Optional unmatched capture group returns null
     let opt_cap = must_compile("(foo)|(bar)");
     let txt = "bar";
     opt_cap.ref.captures(txt) match {
         caps? => {
-            check(caps.ref.span(1) match {
-                null => true,
-                _? => false,
-            });
-            check(caps.ref.get_str(2, txt) match {
-                s? => s == "bar",
-                null => false,
-            });
+            check(
+                caps.ref.span(1) match {
+                    null => true,
+                    _? => false,
+                },
+            );
+            check(
+                caps.ref.get_str(2, txt) match {
+                    s? => s == "bar",
+                    null => false,
+                },
+            );
         },
         null => check(false),
     }
@@ -156,18 +176,24 @@ test regex_find_all_replace_all_and_split {
     let text = "x=10, y=250, z=7";
     let spans = num_re.ref.find_all(text);
     check(spans.ref.len() == 3);
-    check(spans.ref.get(0) match {
-        sp? => sp.as_str(text) == "10",
-        null => false,
-    });
-    check(spans.ref.get(1) match {
-        sp? => sp.as_str(text) == "250",
-        null => false,
-    });
-    check(spans.ref.get(2) match {
-        sp? => sp.as_str(text) == "7",
-        null => false,
-    });
+    check(
+        spans.ref.get(0) match {
+            sp? => sp.as_str(text) == "10",
+            null => false,
+        },
+    );
+    check(
+        spans.ref.get(1) match {
+            sp? => sp.as_str(text) == "250",
+            null => false,
+        },
+    );
+    check(
+        spans.ref.get(2) match {
+            sp? => sp.as_str(text) == "7",
+            null => false,
+        },
+    );
 
     -- replace_all with capture group expansion ($1, $2, $$)
     let kv_re = must_compile("(\\w+)=(\\d+)");
@@ -183,22 +209,30 @@ test regex_find_all_replace_all_and_split {
     let parts = sep_re.ref.split("alpha, beta;  gamma\tdelta");
     check(parts.ref.len() == 4);
     let ps = parts.ref.as_slice();
-    check(ps.ref.get_ref(0) match {
-        p? => p.as_str() == "alpha",
-        null => false,
-    });
-    check(ps.ref.get_ref(1) match {
-        p? => p.as_str() == "beta",
-        null => false,
-    });
-    check(ps.ref.get_ref(2) match {
-        p? => p.as_str() == "gamma",
-        null => false,
-    });
-    check(ps.ref.get_ref(3) match {
-        p? => p.as_str() == "delta",
-        null => false,
-    });
+    check(
+        ps.ref.get_ref(0) match {
+            p? => p.as_str() == "alpha",
+            null => false,
+        },
+    );
+    check(
+        ps.ref.get_ref(1) match {
+            p? => p.as_str() == "beta",
+            null => false,
+        },
+    );
+    check(
+        ps.ref.get_ref(2) match {
+            p? => p.as_str() == "gamma",
+            null => false,
+        },
+    );
+    check(
+        ps.ref.get_ref(3) match {
+            p? => p.as_str() == "delta",
+            null => false,
+        },
+    );
 }
 
 test regex_redos_immunity_pathological_patterns {
@@ -210,10 +244,12 @@ test regex_redos_immunity_pathological_patterns {
     check(redos1.ref.is_match(a25));
     check(not redos1.ref.is_match(a24b));
     let span25 = redos1.ref.find(a25);
-    check(span25 match {
-        sp? => sp.start() == 0 and sp.end() == 25,
-        null => false,
-    });
+    check(
+        span25 match {
+            sp? => sp.start() == 0 and sp.end() == 25,
+            null => false,
+        },
+    );
 
     -- Even larger: (a?){35}a{35} (2^35 = 34 billion steps for backtrackers!)
     let redos2 = must_compile("(a?){35}a{35}");
@@ -235,40 +271,52 @@ test regex_redos_immunity_pathological_patterns {
 
 test regex_syntax_errors_and_custom_arena_allocator {
     let e1 = Regex.compile("(abc");
-    check(e1 match {
-        error .UnclosedGroup => true,
-        _ => false,
-    });
+    check(
+        e1 match {
+            error .UnclosedGroup => true,
+            _ => false,
+        },
+    );
 
     let e2 = Regex.compile("abc)");
-    check(e2 match {
-        error .UnmatchedRightParen => true,
-        _ => false,
-    });
+    check(
+        e2 match {
+            error .UnmatchedRightParen => true,
+            _ => false,
+        },
+    );
 
     let e3 = Regex.compile("[a-z");
-    check(e3 match {
-        error .UnclosedCharClass => true,
-        _ => false,
-    });
+    check(
+        e3 match {
+            error .UnclosedCharClass => true,
+            _ => false,
+        },
+    );
 
     let e4 = Regex.compile("[z-a]");
-    check(e4 match {
-        error .InvalidCharRange => true,
-        _ => false,
-    });
+    check(
+        e4 match {
+            error .InvalidCharRange => true,
+            _ => false,
+        },
+    );
 
     let e5 = Regex.compile("*abc");
-    check(e5 match {
-        error .NothingToRepeat => true,
-        _ => false,
-    });
+    check(
+        e5 match {
+            error .NothingToRepeat => true,
+            _ => false,
+        },
+    );
 
     let e6 = Regex.compile("a{5,2}");
-    check(e6 match {
-        error .QuantifierRangeReversed => true,
-        _ => false,
-    });
+    check(
+        e6 match {
+            error .QuantifierRangeReversed => true,
+            _ => false,
+        },
+    );
 
     -- Custom ArenaAllocator end-to-end execution
     var arena = ArenaAllocator.new();
@@ -297,41 +345,50 @@ test regex_syntax_errors_and_custom_arena_allocator {
 
 test regex_simd_prefix_and_fast_literal_paths {
     -- Long >128-byte haystack to exercise AVX-512 / AVX2 / SSE2 SIMD memchr paths
-    let long_haystack = "................................................................................prefix_miss_1234567890_................................................needle_42_end";
+    let long_haystack =
+        "................................................................................prefix_miss_1234567890_................................................needle_42_end";
 
     -- Pure literal fast path (plain_lit, exact_lit, prefix_lit, suffix_lit)
     let plain = must_compile("needle_42");
     check(plain.ref.is_match(long_haystack));
-    check(plain.ref.find_str(long_haystack) match {
-        s? => s == "needle_42",
-        null => false,
-    });
+    check(
+        plain.ref.find_str(long_haystack) match {
+            s? => s == "needle_42",
+            null => false,
+        },
+    );
     check(not plain.ref.is_match("................................................................................no_match_here"));
 
     let exact = must_compile("^hello_world_0123456789$");
     check(exact.ref.is_match("hello_world_0123456789"));
     check(not exact.ref.is_match("hello_world_0123456789!"));
     check(not exact.ref.is_match("xhello_world_0123456789"));
-    check(exact.ref.find_at("hello_world_0123456789", 1) match {
-        null => true,
-        _? => false,
-    });
+    check(
+        exact.ref.find_at("hello_world_0123456789", 1) match {
+            null => true,
+            _? => false,
+        },
+    );
 
     let pref = must_compile("^alpha_beta");
     check(pref.ref.is_match("alpha_beta_gamma"));
     check(not pref.ref.is_match("xalpha_beta_gamma"));
-    check(pref.ref.find_at("alpha_beta_gamma", 1) match {
-        null => true,
-        _? => false,
-    });
+    check(
+        pref.ref.find_at("alpha_beta_gamma", 1) match {
+            null => true,
+            _? => false,
+        },
+    );
 
     let suff = must_compile("end_marker$");
     check(suff.ref.is_match("........................................................................end_marker"));
     check(not suff.ref.is_match("end_marker_trailing"));
-    check(suff.ref.find_at("xxend_marker", 3) match {
-        null => true,
-        _? => false,
-    });
+    check(
+        suff.ref.find_at("xxend_marker", 3) match {
+            null => true,
+            _? => false,
+        },
+    );
 
     let empty_anc = must_compile("^$");
     check(empty_anc.ref.is_match(""));
@@ -342,27 +399,33 @@ test regex_simd_prefix_and_fast_literal_paths {
     pref_re.ref.captures(long_haystack) match {
         caps? => {
             check(caps.ref.full_str(long_haystack) == "needle_42_end");
-            check(caps.ref.get_str(1, long_haystack) match {
-                s? => s == "42",
-                null => false,
-            });
+            check(
+                caps.ref.get_str(1, long_haystack) match {
+                    s? => s == "42",
+                    null => false,
+                },
+            );
         },
         null => check(false),
-    };
+    }
 
     -- Overlapping mandatory prefix where first candidate fails and second starts 1 byte later
     let overlap_re = must_compile("aab\\d+");
-    check(overlap_re.ref.find_str("................................................................aaab99") match {
-        s? => s == "aab99",
-        null => false,
-    });
+    check(
+        overlap_re.ref.find_str("................................................................aaab99") match {
+            s? => s == "aab99",
+            null => false,
+        },
+    );
 
     -- Word boundary with mandatory prefix where earlier occurrences fail boundary check
     let wb_re = must_compile("\\bcat\\b");
-    check(wb_re.ref.find_str("................................................................concatenate scatter cat!") match {
-        s? => s == "cat",
-        null => false,
-    });
+    check(
+        wb_re.ref.find_str("................................................................concatenate scatter cat!") match {
+            s? => s == "cat",
+            null => false,
+        },
+    );
 
     -- Anchored start with prefix fast reject
     let anc_re = must_compile("^header:\\s+\\w+");

@@ -2,8 +2,8 @@
     Zero-overhead direct-passing `#locale_ctx` effect and scoped handlers
     (including zero-invasion `with_pseudolocale`).
 -}
-use catalog.{FormatArg, MessageCatalog, MessageKey};
-use locale.{Direction, I18nErr, LocaleFlags, LocaleTag};
+use catalog.{FormatArg, MessageCatalog, MessageKey}
+use locale.{Direction, I18nErr, LocaleFlags, LocaleTag}
 use std.prelude.*;
 
 pub struct LocaleCtx {
@@ -16,19 +16,11 @@ derive Clone, Copy for LocaleCtx;
 
 impl LocaleCtx {
     pub fn new(locale: *LocaleTag, catalog: *MessageCatalog) -> &(locale, catalog) Self {
-        LocaleCtx {
-            locale: locale,
-            catalog: catalog,
-            flags: locale.flags(),
-        }
+        LocaleCtx { locale: locale, catalog: catalog, flags: locale.flags() }
     }
 
     pub fn with_flags(self, flags: LocaleFlags) -> &self Self {
-        LocaleCtx {
-            locale: self.locale,
-            catalog: self.catalog,
-            flags: flags,
-        }
+        LocaleCtx { locale: self.locale, catalog: self.catalog, flags: flags }
     }
 }
 
@@ -41,11 +33,7 @@ pub effect locale_ctx() -> LocaleCtx;
 
 pub fn current_direction() -> #[locale_ctx] Direction {
     let ctx = locale_ctx()#;
-    if ctx.flags.is_rtl {
-        Direction.rtl
-    } else {
-        Direction.ltr
-    }
+    if ctx.flags.is_rtl { Direction.rtl } else { Direction.ltr }
 }
 
 pub fn is_rtl() -> #[locale_ctx] bool {
@@ -66,10 +54,7 @@ pub fn translate_plain(key: MessageKey) -> #[locale_ctx] !I18nErr String {
     translate(key, empty.as_slice())#
 }
 
-pub fn with_locale(ctx: LocaleCtx, body: fn() -> #[locale_ctx] R) -> R
-where
-    R: Type,
-{
+pub fn with_locale(ctx: LocaleCtx, body: fn() -> #[locale_ctx] R) -> R where R: Type {
     body()# {
         locale_ctx() => ctx,
     }
@@ -80,10 +65,7 @@ where
     call so all strings inside are automatically bracketed, accented, and
     expanded by ~35% without changing a single callsite.
 -}
-pub fn with_pseudolocale(body: fn() -> #[locale_ctx] R) -> #[locale_ctx] R
-where
-    R: Type,
-{
+pub fn with_pseudolocale(body: fn() -> #[locale_ctx] R) -> #[locale_ctx] R where R: Type {
     let base = locale_ctx()#;
     let pseudo = base.with_flags(base.flags.with_pseudolocale());
     body()# {

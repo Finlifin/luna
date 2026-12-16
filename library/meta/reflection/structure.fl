@@ -85,13 +85,8 @@ pub enum TypeRepr {
     bit_packed(usize),
     transparent(Type),
     tagless_enum,
-    tagged_enum {
-        tag_type: Type,
-        tag_offset: usize,
-    },
-    niche_enum {
-        niche_carrier: Type,
-    },
+    tagged_enum { tag_type: Type, tag_offset: usize },
+    niche_enum { niche_carrier: Type },
     custom_aligned(usize),
 }
 
@@ -555,12 +550,15 @@ pub pure comptime fn attributes_of(subject: Type) -> List<AttributeInfo> {
     var out: List<AttributeInfo> = [];
     var index: Integer = 0;
     while index < count {
-        out.append(AttributeInfo {
-            raw_key: raw.key(index),
-            raw_index: index,
-            raw_value_type: raw.EntryType(index),
-            raw_entry: raw.slice(index, index + 1),
-        });
+        out
+            .append(
+                AttributeInfo {
+                    raw_key: raw.key(index),
+                    raw_index: index,
+                    raw_value_type: raw.EntryType(index),
+                    raw_entry: raw.slice(index, index + 1),
+                },
+            );
         index += 1;
     }
     out
@@ -587,26 +585,16 @@ pub pure comptime fn get_attribute(subject: Type, key: Symbol) -> ?AttributeInfo
     found
 }
 
-pure comptime fn build_field_list(
-    names: List<Symbol>,
-    types: List<Type>,
-    spans: List<SourceSpan>,
-    fallback_span: SourceSpan,
-) -> List<FieldInfo> {
+pure comptime fn build_field_list(names: List<Symbol>, types: List<Type>, spans: List<SourceSpan>, fallback_span: SourceSpan) -> List<FieldInfo> {
     var fields: List<FieldInfo> = [];
     let count = types.len();
     for index in 0..count {
         let span = spans.get(index) match {
             s? => s,
             null => fallback_span,
-        };
-        fields.append(FieldInfo {
-            raw_name: names.get(index),
-            raw_index: index,
-            raw_field_type: types[index],
-            raw_byte_offset: null,
-            raw_span: span,
-        });
+        }
+        fields
+            .append(FieldInfo { raw_name: names.get(index), raw_index: index, raw_field_type: types[index], raw_byte_offset: null, raw_span: span });
     }
     fields
 }
@@ -619,11 +607,7 @@ pub pure comptime fn reflect_record(subject: Type) -> !ReflectErr RecordInfo {
     let names = bindings.record_field_names(subject);
     let types = bindings.record_field_types(subject);
     let spans = bindings.record_field_spans(subject);
-    RecordInfo {
-        raw_subject: subject,
-        raw_fields: build_field_list(names, types, spans, decl_span),
-        raw_span: decl_span,
-    }
+    RecordInfo { raw_subject: subject, raw_fields: build_field_list(names, types, spans, decl_span), raw_span: decl_span }
 }
 
 pub pure comptime fn reflect_struct(subject: Type) -> !ReflectErr StructInfo {
@@ -680,30 +664,33 @@ pub pure comptime fn reflect_enum(subject: Type) -> !ReflectErr EnumInfo {
         let vname = path.last() match {
             sym? => sym,
             null => .unknown,
-        };
+        }
         let kind = parse_variant_kind(shapes[v]);
         let vspan = v_spans.get(v) match {
             s? => s,
             null => decl_span,
-        };
+        }
         let fspans = vf_spans.get(v) match {
             ls? => ls,
             null => [],
-        };
-        variants.append(VariantInfo {
-            raw_path: path,
-            raw_name: vname,
-            raw_index: v,
-            raw_kind: kind,
-            raw_fields: build_field_list(names[v], types[v], fspans, vspan),
-            raw_symbol_code: null,
-            raw_bit_mask: null,
-            raw_bit_value: null,
-            raw_bit_offsets: [],
-            raw_sub_enum_type: null,
-            raw_pattern_or_expr_source: null,
-            raw_span: vspan,
-        });
+        }
+        variants
+            .append(
+                VariantInfo {
+                    raw_path: path,
+                    raw_name: vname,
+                    raw_index: v,
+                    raw_kind: kind,
+                    raw_fields: build_field_list(names[v], types[v], fspans, vspan),
+                    raw_symbol_code: null,
+                    raw_bit_mask: null,
+                    raw_bit_value: null,
+                    raw_bit_offsets: [],
+                    raw_sub_enum_type: null,
+                    raw_pattern_or_expr_source: null,
+                    raw_span: vspan,
+                },
+            );
     }
     EnumInfo {
         raw_subject: subject,
@@ -725,20 +712,23 @@ pub pure comptime fn reflect_symbol_enum(subject: Type) -> !ReflectErr EnumInfo 
     let count = base.raw_variants.len();
     for v in 0..count {
         let item = base.raw_variants[v];
-        variants.append(VariantInfo {
-            raw_path: item.raw_path,
-            raw_name: item.raw_name,
-            raw_index: item.raw_index,
-            raw_kind: item.raw_kind,
-            raw_fields: item.raw_fields,
-            raw_symbol_code: codes.get(v),
-            raw_bit_mask: null,
-            raw_bit_value: null,
-            raw_bit_offsets: [],
-            raw_sub_enum_type: item.raw_sub_enum_type,
-            raw_pattern_or_expr_source: item.raw_pattern_or_expr_source,
-            raw_span: item.raw_span,
-        });
+        variants
+            .append(
+                VariantInfo {
+                    raw_path: item.raw_path,
+                    raw_name: item.raw_name,
+                    raw_index: item.raw_index,
+                    raw_kind: item.raw_kind,
+                    raw_fields: item.raw_fields,
+                    raw_symbol_code: codes.get(v),
+                    raw_bit_mask: null,
+                    raw_bit_value: null,
+                    raw_bit_offsets: [],
+                    raw_sub_enum_type: item.raw_sub_enum_type,
+                    raw_pattern_or_expr_source: item.raw_pattern_or_expr_source,
+                    raw_span: item.raw_span,
+                },
+            );
     }
     EnumInfo {
         raw_subject: base.raw_subject,
@@ -767,21 +757,24 @@ pub pure comptime fn reflect_bits_enum(subject: Type) -> !ReflectErr EnumInfo {
         let v_offsets = offsets.get(v) match {
             ls? => ls,
             null => [],
-        };
-        variants.append(VariantInfo {
-            raw_path: item.raw_path,
-            raw_name: item.raw_name,
-            raw_index: item.raw_index,
-            raw_kind: item.raw_kind,
-            raw_fields: item.raw_fields,
-            raw_symbol_code: null,
-            raw_bit_mask: masks.get(v),
-            raw_bit_value: values.get(v),
-            raw_bit_offsets: v_offsets,
-            raw_sub_enum_type: item.raw_sub_enum_type,
-            raw_pattern_or_expr_source: item.raw_pattern_or_expr_source,
-            raw_span: item.raw_span,
-        });
+        }
+        variants
+            .append(
+                VariantInfo {
+                    raw_path: item.raw_path,
+                    raw_name: item.raw_name,
+                    raw_index: item.raw_index,
+                    raw_kind: item.raw_kind,
+                    raw_fields: item.raw_fields,
+                    raw_symbol_code: null,
+                    raw_bit_mask: masks.get(v),
+                    raw_bit_value: values.get(v),
+                    raw_bit_offsets: v_offsets,
+                    raw_sub_enum_type: item.raw_sub_enum_type,
+                    raw_pattern_or_expr_source: item.raw_pattern_or_expr_source,
+                    raw_span: item.raw_span,
+                },
+            );
     }
     EnumInfo {
         raw_subject: base.raw_subject,
@@ -807,17 +800,11 @@ pub pure comptime fn reflect_newtype(subject: Type) -> !ReflectErr NewtypeInfo {
     }
 }
 
-pub pure comptime fn enum_variant_index(value: E) -> Integer
-where
-    E: Type,
-{
+pub pure comptime fn enum_variant_index(value: E) -> Integer where E: Type {
     bindings.comptime_enum_variant_index(value)
 }
 
-pub pure comptime fn enum_variant_field_values(value: E) -> Object
-where
-    E: Type,
-{
+pub pure comptime fn enum_variant_field_values(value: E) -> Object where E: Type {
     bindings.comptime_enum_variant_field_values(value)
 }
 
@@ -1013,11 +1000,7 @@ impl Type {
     pub pure comptime fn packed_mode(self) -> ?Symbol {
         self'attribute.get(.__flurry_packed_mode, Symbol) match {
             mode? => {
-                if mode == .byte or mode == .bit {
-                    mode
-                } else {
-                    null
-                }
+                if mode == .byte or mode == .bit { mode } else { null }
             },
             null => null,
         }

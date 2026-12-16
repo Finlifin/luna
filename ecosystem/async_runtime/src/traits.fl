@@ -28,21 +28,13 @@ pub trait Executor {
 pub trait TaskSpawner {
     assoc JoinHandle: Type;
 
-    fn spawn(
-        *self,
-        task: %c fn() -> R,
-    ) -> !AsyncRuntimeErr JoinHandle where R, c: Type.vars.Closure;
+    fn spawn(*self, task: %c fn() -> R) -> !AsyncRuntimeErr JoinHandle where R, c: Type.vars.Closure;
 }
 
 pub trait Reactor {
     assoc SourceHandle: Type;
 
-    fn register(
-        *self,
-        handle: RawIoHandle,
-        interest: Interest,
-        waker: dyn WakerHandle,
-    ) -> !AsyncRuntimeErr SourceHandle;
+    fn register(*self, handle: RawIoHandle, interest: Interest, waker: dyn WakerHandle) -> !AsyncRuntimeErr SourceHandle;
     fn reregister(*self, source: *SourceHandle, interest: Interest) -> !AsyncRuntimeErr void;
     fn deregister(*self, source: SourceHandle) -> !AsyncRuntimeErr void;
     fn poll_events(*self, timeout: ?Duration) -> !AsyncRuntimeErr usize;
@@ -54,19 +46,11 @@ pub trait Timer {
 }
 
 pub trait AsyncReader {
-    fn poll_read(
-        *self,
-        buf: Slice<u8>,
-        waker: *dyn WakerHandle,
-    ) -> !AsyncRuntimeErr PollState<usize>;
+    fn poll_read(*self, buf: Slice<u8>, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<usize>;
 }
 
 pub trait AsyncWriter {
-    fn poll_write(
-        *self,
-        buf: Slice<u8>,
-        waker: *dyn WakerHandle,
-    ) -> !AsyncRuntimeErr PollState<usize>;
+    fn poll_write(*self, buf: Slice<u8>, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<usize>;
     fn poll_flush(*self, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<void>;
     fn poll_close(*self, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<void>;
 }

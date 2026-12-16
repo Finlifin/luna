@@ -1,9 +1,4 @@
-use bindings.{
-    str_byte as text_str_byte,
-    str_byte_length as text_str_byte_length,
-    str_slice as text_str_slice,
-    try_u64_to_usize,
-}
+use bindings.{str_byte as text_str_byte, str_byte_length as text_str_byte_length, str_slice as text_str_slice, try_u64_to_usize}
 use mem.raw.{ptr_addr, raw_ptr, raw_read}
 use primitives.{MemoryView, Type, bool, char, str, u64, u8, usize}
 use protocols.memory.AsCell;
@@ -27,12 +22,7 @@ use text.iter.{
     SplitWhitespaceIter,
 }
 use text.parse.FromStr;
-use text.utf8.{
-    decode_utf8_char,
-    decode_utf8_char_back,
-    is_ascii_whitespace_byte,
-    is_unicode_whitespace,
-}
+use text.utf8.{decode_utf8_char, decode_utf8_char_back, is_ascii_whitespace_byte, is_unicode_whitespace}
 use types.tuple.Tuple;
 
 {-
@@ -98,19 +88,10 @@ pub trait TextBytes :- AsCell {
 }
 
 pure fn ascii_lower(b: u8) -> u8 {
-    if b >= 65 and b <= 90 {
-        b + 32
-    } else {
-        b
-    }
+    if b >= 65 and b <= 90 { b + 32 } else { b }
 }
 
-pure fn matches_bytes_at(
-    haystack: str,
-    pattern: str,
-    start: u64,
-    pattern_length: u64,
-) -> bool {
+pure fn matches_bytes_at(haystack: str, pattern: str, start: u64, pattern_length: u64) -> bool {
     let length = text_str_byte_length(haystack);
     if start > length or pattern_length > length - start {
         return false;
@@ -156,7 +137,7 @@ impl TextBytes for str {
         } else {
             var local_s = self;
             unsafe { raw_read(usize, ptr_addr(local_s.ref)) }
-        };
+        }
         unsafe { raw_ptr(u8, addr) }
     }
 
@@ -272,11 +253,7 @@ impl TextBytes for str {
             }
             start = start + 1;
         }
-        if matches_bytes_at(self, needle, last, needle_length) {
-            last
-        } else {
-            null
-        }
+        if matches_bytes_at(self, needle, last, needle_length) { last } else { null }
     }
 
     pure fn rfind(self, needle: str) -> ?u64 {
@@ -295,11 +272,7 @@ impl TextBytes for str {
             }
             start = start - 1;
         }
-        if matches_bytes_at(self, needle, 0, needle_length) {
-            0
-        } else {
-            null
-        }
+        if matches_bytes_at(self, needle, 0, needle_length) { 0 } else { null }
     }
 
     pure fn contains(self, needle: str) -> bool {
@@ -319,7 +292,7 @@ impl TextBytes for str {
         let left = text_str_slice(self, 0, mid) match {
             s? => s,
             null => return null,
-        };
+        }
         let right = text_str_slice(self, mid, len) match {
             s? => s,
             null => return null,
@@ -335,13 +308,13 @@ impl TextBytes for str {
         let pos = self.find(sep) match {
             idx? => idx,
             null => return null,
-        };
+        }
         let sep_len = text_str_byte_length(sep);
         let len = text_str_byte_length(self);
         let left = text_str_slice(self, 0, pos) match {
             s? => s,
             null => return null,
-        };
+        }
         let right = text_str_slice(self, pos + sep_len, len) match {
             s? => s,
             null => return null,
@@ -353,13 +326,13 @@ impl TextBytes for str {
         let pos = self.rfind(sep) match {
             idx? => idx,
             null => return null,
-        };
+        }
         let sep_len = text_str_byte_length(sep);
         let len = text_str_byte_length(self);
         let left = text_str_slice(self, 0, pos) match {
             s? => s,
             null => return null,
-        };
+        }
         let right = text_str_slice(self, pos + sep_len, len) match {
             s? => s,
             null => return null,
@@ -378,11 +351,11 @@ impl TextBytes for str {
             let a = text_str_byte(self, i) match {
                 v? => v,
                 null => return false,
-            };
+            }
             let b = text_str_byte(other, i) match {
                 v? => v,
                 null => return false,
-            };
+            }
             if ascii_lower(a) != ascii_lower(b) {
                 return false;
             }
@@ -398,7 +371,7 @@ impl TextBytes for str {
             let pair = decode_utf8_char(self, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             if not is_unicode_whitespace(ch) {
                 break;
@@ -417,7 +390,7 @@ impl TextBytes for str {
             let pair = decode_utf8_char_back(self, end) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, prev_pos) = pair;
             if not is_unicode_whitespace(ch) {
                 break;
@@ -441,7 +414,7 @@ impl TextBytes for str {
             let b = text_str_byte(self, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             if not is_ascii_whitespace_byte(b) {
                 break;
             }
@@ -459,7 +432,7 @@ impl TextBytes for str {
             let b = text_str_byte(self, end - 1) match {
                 v? => v,
                 null => break,
-            };
+            }
             if not is_ascii_whitespace_byte(b) {
                 break;
             }
@@ -482,7 +455,7 @@ impl TextBytes for str {
             let pair = decode_utf8_char(self, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             if not pred(ch) {
                 break;
@@ -501,7 +474,7 @@ impl TextBytes for str {
             let pair = decode_utf8_char_back(self, end) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, prev_pos) = pair;
             if not pred(ch) {
                 break;
@@ -521,7 +494,7 @@ impl TextBytes for str {
             let pair = decode_utf8_char(self, start) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             if not pred(ch) {
                 break;
@@ -533,7 +506,7 @@ impl TextBytes for str {
             let pair = decode_utf8_char_back(self, end) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, prev_pos) = pair;
             if not pred(ch) {
                 break;

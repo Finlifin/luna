@@ -1,12 +1,12 @@
+use builtin.fmt.{ByteWriter, Debug}
 use config.{ConfigErr, ConfigLoad}
 use emitter.emit_yaml_doc_writer;
+use errors.YamlErr;
 use errors.{deliver_domain_alloc, yaml_err_to_config_err, yaml_err_to_deserialize_err}
+use grammar.decode_dec_digit;
 use parser.parse_yaml_slice_alloc;
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use std.mem.DecideAllocErr;
-use builtin.fmt.{ByteWriter, Debug}
-use errors.YamlErr;
-use grammar.decode_dec_digit;
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
 use std.string.CowStr;
@@ -38,7 +38,7 @@ where
     roots: Vec<YamlNodeId, .A = A, .allocator = allocator>,
 }
 
-impl use emitter.{yaml_doc_emit, yaml_doc_display}
+impl use emitter.{yaml_doc_display, yaml_doc_emit}
 
 pure fn parse_path_index(seg: str) -> ?usize {
     let len = seg.byte_length();
@@ -170,7 +170,8 @@ where
     }
 
     pub fn string_at(*self, index: usize) -> &self.buffer() ?str
-    where outcomes read(self) and system()
+    where
+        outcomes read(self) and system(),
     {
         let cs? = self.strings.get_ref(index) else { return null; }
         cs.as_str()

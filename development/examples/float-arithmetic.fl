@@ -86,10 +86,5 @@ comptime fn Select() -> .Type'builtin {
 typealias Chosen = Select();
 
 comptime fn run() -> Tuple<Chosen, bool, bool, bool> {
-    (
-        rounding() == 0.0,
-        unfused() == 0.0,
-        specialized() == 1.0,
-        ordered() == 1.0,
-    )
+    (rounding() == 0.0, unfused() == 0.0, specialized() == 1.0, ordered() == 1.0)
 }

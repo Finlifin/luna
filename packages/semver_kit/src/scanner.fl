@@ -1,5 +1,5 @@
 use errors.SemVerErr;
-use std.mem.{AllocErr, Allocator};
+use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
 const DIGITS_10: str = "0123456789";
@@ -68,7 +68,7 @@ pub pure fn str_equals(a: str, b: str) -> bool {
 pub pure fn str_cmp_ascii(a: str, b: str) -> Order {
     let alen = a.byte_length();
     let blen = b.byte_length();
-    let min_len = if alen < blen { alen } else { blen };
+    let min_len = if alen < blen { alen } else { blen }
     var i: u64 = 0;
     while i < min_len {
         let ba = byte_or_zero(a, i);
@@ -252,13 +252,13 @@ pub pure fn compare_prerelease(a: str, b: str) -> Order {
             Order.greater
         } else {
             str_cmp_ascii(aseg, bseg)
-        };
+        }
         seg_ord match {
             .equal => {},
             other => return other,
         }
-        apos = if aend < alen { aend + 1 } else { alen };
-        bpos = if bend < blen { bend + 1 } else { blen };
+        apos = if aend < alen { aend + 1 } else { alen }
+        bpos = if bend < blen { bend + 1 } else { blen }
     }
     if apos < alen {
         Order.greater
@@ -269,33 +269,21 @@ pub pure fn compare_prerelease(a: str, b: str) -> Order {
     }
 }
 
-pub pure fn compare_semver_parts(
-    maj_a: u64,
-    min_a: u64,
-    pat_a: u64,
-    pre_a: str,
-    maj_b: u64,
-    min_b: u64,
-    pat_b: u64,
-    pre_b: str,
-) -> Order {
+pub pure fn compare_semver_parts(maj_a: u64, min_a: u64, pat_a: u64, pre_a: str, maj_b: u64, min_b: u64, pat_b: u64, pre_b: str) -> Order {
     if maj_a != maj_b {
-        return if maj_a < maj_b { Order.less } else { Order.greater };
+        return if maj_a < maj_b { Order.less } else { Order.greater }
     }
     if min_a != min_b {
-        return if min_a < min_b { Order.less } else { Order.greater };
+        return if min_a < min_b { Order.less } else { Order.greater }
     }
     if pat_a != pat_b {
-        return if pat_a < pat_b { Order.less } else { Order.greater };
+        return if pat_a < pat_b { Order.less } else { Order.greater }
     }
     compare_prerelease(pre_a, pre_b)
 }
 
 -- Zero-heap-allocation decimal u64 formatting via stack Array<u8, 24>.
-pub fn push_u64_decimal(
-    out: *String<.A = A, .allocator = a>,
-    value: u64,
-) -> !AllocErr void
+pub fn push_u64_decimal(out: *String<.A = A, .allocator = a>, value: u64) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -307,11 +295,13 @@ where
         return;
     }
     var buf = Array<u8, 24>.from_repeat(0u8);
-    let base = unsafe { buf.ref.as_mut_ptr() };
+    let base = unsafe { buf.ref.as_mut_ptr() }
     var cnt: usize = 0;
     var n = value;
     while n > 0 {
-        unsafe { builtin.mem.write(builtin.mem.ptr_add(base, cnt), (n % 10)'bitvec[0..8].as(u8)); }
+        unsafe {
+            builtin.mem.write(builtin.mem.ptr_add(base, cnt), (n % 10)'bitvec[0..8].as(u8));
+        }
         cnt = cnt + 1;
         n = n / 10;
     }
@@ -321,7 +311,7 @@ where
         let ch = DIGITS_10.slice(d, d + 1) match {
             s? => s,
             null => "0",
-        };
+        }
         out.push_str(ch)!;
     }
 }

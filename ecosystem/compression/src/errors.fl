@@ -1,6 +1,5 @@
 use builtin.fmt.Debug;
 
-
 {-
     Unified domain error enumeration for streaming and one-shot compression
     and decompression protocols.

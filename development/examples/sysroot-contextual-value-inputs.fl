@@ -58,12 +58,7 @@ comptime fn apply(lambda action: comptime fn(T) -> bool, value: T) -> < |- bool 
 
 comptime fn build_indexed() -> < |- bool > {
     let bits: meta.List<bool> = [true, false];
-    apply(
-        _0.flag,
-        inspect_holder<Indexed<bool, .items = bits>>(
-            Holder<Indexed<bool, .items = [true, false]>> { flag: true },
-        ),
-    )
+    apply(_0.flag, inspect_holder<Indexed<bool, .items = bits>>(Holder<Indexed<bool, .items = [true, false]>> { flag: true }))
 }
 
 test {
@@ -111,18 +106,13 @@ test {
    clause parameters. Substitution completes the same operation for ordinary
    values and Type values; neither Indexed body is invoked for identity.
 -}
-typealias Surround<T, values: meta.List<T>, prefix: T, suffix: T> =
-    Indexed<T, prefix, ...values, suffix>;
+typealias Surround<T, values: meta.List<T>, prefix: T, suffix: T> = Indexed<T, prefix, ...values, suffix>;
 
-fn keep_surrounded(
-    value: Holder<Surround<bool, [false], true, true>>,
-) -> Holder<Indexed<bool, .items = [true, false, true]>> {
+fn keep_surrounded(value: Holder<Surround<bool, [false], true, true>>) -> Holder<Indexed<bool, .items = [true, false, true]>> {
     value
 }
 
-fn keep_type_list(
-    value: Holder<Surround<Type, [u8], bool, bool>>,
-) -> Holder<Indexed<Type, .items = [bool, u8, bool]>> {
+fn keep_type_list(value: Holder<Surround<Type, [u8], bool, bool>>) -> Holder<Indexed<Type, .items = [bool, u8, bool]>> {
     value
 }
 
@@ -132,17 +122,12 @@ test {
     assumes flags.flag and types.flag;
 }
 
-fn recover_description(
-    value: Holder<Marker<Description { enabled: true, kind: T }>>,
-) -> Holder<T> where T {
+fn recover_description(value: Holder<Marker<Description { enabled: true, kind: T }>>) -> Holder<T> where T {
     Holder<T> { flag: value.flag }
 }
 
 test {
-    let recovered =
-        recover_description(
-            Holder<Marker<Description { enabled: true, kind: bool }>> { flag: true },
-        );
+    let recovered = recover_description(Holder<Marker<Description { enabled: true, kind: bool }>> { flag: true });
     assumes recovered.flag;
 }
 
@@ -164,10 +149,7 @@ impl FirstItem<T> for Catalog<T, items> where T, items: meta.List<T> {
 test {
     const flag = Catalog<bool, [true, false]>.as(FirstItem<bool>).first();
     const type_ok = Catalog<Type, [bool, u8]>.as(FirstItem<Type>).first() == bool;
-    const nested =
-        Catalog<meta.List<bool>, [[true], [false]]>
-            .as(FirstItem<meta.List<bool>>)
-            .first()[0];
+    const nested = Catalog<meta.List<bool>, [[true], [false]]>.as(FirstItem<meta.List<bool>>).first()[0];
     assumes flag and type_ok and nested;
 }
 

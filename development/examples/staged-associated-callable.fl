@@ -35,8 +35,5 @@ fn configured(comptime flag: bool, on: T, off: T) -> T where R :- Rule, T {
 typealias Byte = .u8'builtin;
 
 fn run() -> Tuple<Byte, Byte> {
-    (
-        configured<Enabled, Byte>(true, 3, 8),
-        configured<Enabled, Byte>(false, 3, 8),
-    )
+    (configured<Enabled, Byte>(true, 3, 8), configured<Enabled, Byte>(false, 3, 8))
 }

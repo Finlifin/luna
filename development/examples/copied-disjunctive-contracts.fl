@@ -47,9 +47,5 @@ where
 }
 
 fn run() -> Tuple<bool, bool, bool> {
-    (
-        forward(false, true),
-        snapshot(true, false),
-        capture(false, true),
-    )
+    (forward(false, true), snapshot(true, false), capture(false, true))
 }

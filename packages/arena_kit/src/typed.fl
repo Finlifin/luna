@@ -88,9 +88,14 @@ where
 
     pub fn try_insert(*self, value: T) -> !AllocErr ArenaKey<T>
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(value'cell, self)
-            and kill(self.items.directory()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(value'cell, self)
+                and kill(self.items.directory())
+                and kill(.heap)
+                and system(),
     {
         let serial = self.next.*;
         let next? = serial.checked_add(1u64) else { return error AllocErr.InvalidLayout; }
@@ -101,9 +106,14 @@ where
 
     pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) ArenaKey<T>
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(value'cell, self)
-            and kill(self.items.directory()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(value'cell, self)
+                and kill(self.items.directory())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_insert(value))
     }

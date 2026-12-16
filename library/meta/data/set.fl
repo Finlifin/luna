@@ -100,7 +100,7 @@ impl Set<T> where T :- ComptimeEq {
                         self.raw_elements = updated;
                     },
                     null => {},
-                };
+                }
                 true
             },
             null => false,

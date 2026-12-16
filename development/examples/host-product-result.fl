@@ -18,17 +18,8 @@ fn record(...fields: T) -> T where T {
     fields
 }
 
-typealias Result =
-    (record {
-        ready: true,
-        data: pair(),
-        empty: (),
-    })'type;
+typealias Result = (record { ready: true, data: pair(), empty: () })'type;
 
 fn run() -> Result {
-    record {
-        ready: true,
-        data: pair(),
-        empty: (),
-    }
+    record { ready: true, data: pair(), empty: () }
 }

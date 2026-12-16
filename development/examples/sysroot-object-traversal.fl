@@ -4,26 +4,13 @@ pure comptime fn Identity<T> -> Type {
 }
 
 comptime fn Schema() -> Type {
-    let description: Object = {
-        ready: bool,
-        note: "metadata",
-        bool,
-        count: u32,
-    }
-    let fields =
-        description
-            .filter(
-                |entry| { (entry.key(0) matches _?) and entry.EntryType(0) == Type },
-            );
+    let description: Object = { ready: bool, note: "metadata", bool, count: u32 }
+    let fields = description.filter(|entry| { (entry.key(0) matches _?) and entry.EntryType(0) == Type });
     let expanded =
         fields
             .flat_map(
                 |entry| {
-                    if entry.key(0) matches .ready? {
-                        entry.concat({ backup: bool })
-                    } else {
-                        entry
-                    }
+                    if entry.key(0) matches .ready? { entry.concat({ backup: bool }) } else { entry }
                 },
             );
     let draft = meta.StructBuilder.from_object(expanded, .name = .Packet) match {
@@ -37,13 +24,7 @@ typealias Packet = Schema();
 
 comptime fn observations() -> bool {
     let absent: ?bool = null;
-    var input: Object = {
-        flag: true,
-        'x',
-        flag: false,
-        absent: absent,
-        kind: Identity<bool>,
-    }
+    var input: Object = { flag: true, 'x', flag: false, absent: absent, kind: Identity<bool> }
     let saved = input;
     let selected = input.filter(|entry| { entry.EntryType(0) == bool });
     let doubled = selected.flat_map(|entry| entry.concat(entry));
@@ -123,11 +104,7 @@ test {
     } else {
         assumes false;
     }
-    let packet = Packet {
-        ready: true,
-        backup: false,
-        count: 23,
-    }
+    let packet = Packet { ready: true, backup: false, count: 23 }
     assumes packet.ready;
     assumes not packet.backup;
     assumes packet.count == 23;

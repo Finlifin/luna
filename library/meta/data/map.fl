@@ -32,17 +32,11 @@ pure comptime fn xor_u64(left: u64, right: u64) -> u64 {
 
 impl Map<K, V> where K, V {
     pub pure comptime fn empty() -> Map<K, V> {
-        Map<K, V> {
-            raw_keys: [],
-            raw_values: [],
-        }
+        Map<K, V> { raw_keys: [], raw_values: [] }
     }
 
     pub comptime fn new() -> Map<K, V> {
-        Map<K, V> {
-            raw_keys: [],
-            raw_values: [],
-        }
+        Map<K, V> { raw_keys: [], raw_values: [] }
     }
 
     pub pure comptime fn length(self) -> Integer {
@@ -66,10 +60,7 @@ impl Map<K, V> where K, V {
         var result: List<MapEntry<K, V>> = [];
         var index: Integer = 0;
         while index < count {
-            result.append(MapEntry<K, V> {
-                key: self.raw_keys[index],
-                value: self.raw_values[index],
-            });
+            result.append(MapEntry<K, V> { key: self.raw_keys[index], value: self.raw_values[index] });
             index = index + 1;
         }
         result
@@ -89,10 +80,7 @@ impl Map<K, V> where K, V {
         }
     }
 
-    pub comptime fn try_foreach(
-        self,
-        visit: %c comptime fn(K, V) -> !E void,
-    ) -> !E void where E, c: Type.vars.Closure {
+    pub comptime fn try_foreach(self, visit: %c comptime fn(K, V) -> !E void) -> !E void where E, c: Type.vars.Closure {
         let keys = self.raw_keys;
         let values = self.raw_values;
         let count = keys.len();
@@ -147,7 +135,7 @@ impl Map<K, V> where K :- ComptimeEq, V {
                         self.raw_values = updated;
                     },
                     null => {},
-                };
+                }
                 previous
             },
             null => {
@@ -171,13 +159,13 @@ impl Map<K, V> where K :- ComptimeEq, V {
                         self.raw_keys = updated_keys;
                     },
                     null => {},
-                };
+                }
                 self.raw_values.replace_range(index, index + 1, []) match {
                     updated_values? => {
                         self.raw_values = updated_values;
                     },
                     null => {},
-                };
+                }
                 removed
             },
             null => null,
@@ -219,13 +207,21 @@ impl Map<K, V> where K :- ComptimeEq, V {
     }
 }
 
-comptime impl ComptimeEq for MapEntry<K, V> where K :- ComptimeEq, V :- ComptimeEq {
+comptime impl ComptimeEq for MapEntry<K, V>
+where
+    K :- ComptimeEq,
+    V :- ComptimeEq,
+{
     comptime fn eq(self, other: Self) -> bool {
         self.key.as(ComptimeEq).eq(other.key) and self.value.as(ComptimeEq).eq(other.value)
     }
 }
 
-comptime impl ComptimeHash for MapEntry<K, V> where K :- ComptimeHash, V :- ComptimeHash {
+comptime impl ComptimeHash for MapEntry<K, V>
+where
+    K :- ComptimeHash,
+    V :- ComptimeHash,
+{
     comptime fn hash(self, state: H) -> H
     where
         H: Type,
@@ -238,7 +234,11 @@ comptime impl ComptimeHash for MapEntry<K, V> where K :- ComptimeHash, V :- Comp
     }
 }
 
-comptime impl ComptimeEq for Map<K, V> where K :- ComptimeEq, V :- ComptimeEq {
+comptime impl ComptimeEq for Map<K, V>
+where
+    K :- ComptimeEq,
+    V :- ComptimeEq,
+{
     comptime fn eq(self, other: Self) -> bool {
         let left = self;
         let right = other;
@@ -258,14 +258,18 @@ comptime impl ComptimeEq for Map<K, V> where K :- ComptimeEq, V :- ComptimeEq {
                 null => {
                     return false;
                 },
-            };
+            }
             index = index + 1;
         }
         true
     }
 }
 
-comptime impl ComptimeHash for Map<K, V> where K :- ComptimeHash, V :- ComptimeHash {
+comptime impl ComptimeHash for Map<K, V>
+where
+    K :- ComptimeHash,
+    V :- ComptimeHash,
+{
     comptime fn hash(self, state: H) -> H
     where
         H: Type,
@@ -290,10 +294,7 @@ comptime impl ComptimeHash for Map<K, V> where K :- ComptimeHash, V :- ComptimeH
     }
 }
 
-pure comptime fn meta_map_field_type(_property: Symbol) -> Type
-where
-    V: Type,
-{
+pure comptime fn meta_map_field_type(_property: Symbol) -> Type where V: Type {
     V
 }
 
@@ -324,7 +325,7 @@ comptime impl ExtendedVariadicCollector for Map<Symbol, V> where V {
                     };
                 },
                 null => {},
-            };
+            }
             index = index + 1;
         }
         out

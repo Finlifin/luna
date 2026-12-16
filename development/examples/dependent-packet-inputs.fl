@@ -28,12 +28,7 @@ comptime fn Select(flag: bool) -> Type {
 }
 
 -- A packet can supply the configuration that determines a default Type.
-fn configured(
-    comptime flag: bool,
-    other: bool,
-    comptime .T: Type = Select(flag),
-    value: T,
-) -> Tuple<bool, bool, T> {
+fn configured(comptime flag: bool, other: bool, comptime .T: Type = Select(flag), value: T) -> Tuple<bool, bool, T> {
     (flag, other, value)
 }
 

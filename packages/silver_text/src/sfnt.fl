@@ -52,10 +52,7 @@ impl GlyphId {
 }
 
 pub pure fn sfnt_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
-    (a.as(u32) * 16777216u32)
-        + (b.as(u32) * 65536u32)
-        + (c.as(u32) * 256u32)
-        + d.as(u32)
+    (a.as(u32) * 16777216u32) + (b.as(u32) * 65536u32) + (c.as(u32) * 256u32) + d.as(u32)
 }
 
 fn read_be_u16(data: Slice<u8>, off: usize) -> ?u16 {
@@ -118,17 +115,14 @@ impl SfntDirectory {
         let magic = read_be_u32(data, 0usize) match {
             v? => v,
             null => return error FontErr.InvalidHeader,
-        };
-        if magic != SFNT_TRUETYPE_MAGIC
-            and magic != SFNT_OPENTYPE_MAGIC
-            and magic != SFNT_APPLE_TRUE_MAGIC
-        {
+        }
+        if magic != SFNT_TRUETYPE_MAGIC and magic != SFNT_OPENTYPE_MAGIC and magic != SFNT_APPLE_TRUE_MAGIC {
             return error FontErr.InvalidHeader;
         }
         let num_tables = read_be_u16(data, 4usize) match {
             v? => v.as(usize),
             null => return error FontErr.InvalidHeader,
-        };
+        }
         if num_tables == 0usize {
             return error FontErr.InvalidHeader;
         }
@@ -140,26 +134,30 @@ impl SfntDirectory {
         var tables = Vec<SfntTableRecord>.new();
         for i in 0usize..num_tables {
             let rec_off = 12usize + i * 16usize;
-            let tag = read_be_u32(data, rec_off) match { v? => v, null => return error FontErr.TruncatedTable };
-            let checksum = read_be_u32(data, rec_off + 4usize) match { v? => v, null => return error FontErr.TruncatedTable };
-            let offset = read_be_u32(data, rec_off + 8usize) match { v? => v, null => return error FontErr.TruncatedTable };
-            let length = read_be_u32(data, rec_off + 12usize) match { v? => v, null => return error FontErr.TruncatedTable };
+            let tag = read_be_u32(data, rec_off) match {
+                v? => v,
+                null => return error FontErr.TruncatedTable,
+            }
+            let checksum = read_be_u32(data, rec_off + 4usize) match {
+                v? => v,
+                null => return error FontErr.TruncatedTable,
+            }
+            let offset = read_be_u32(data, rec_off + 8usize) match {
+                v? => v,
+                null => return error FontErr.TruncatedTable,
+            }
+            let length = read_be_u32(data, rec_off + 12usize) match {
+                v? => v,
+                null => return error FontErr.TruncatedTable,
+            }
             let end_u64 = offset.as(u64) + length.as(u64);
             if end_u64 > data.len().as(u64) {
                 return error FontErr.TruncatedTable;
             }
-            tables.push(SfntTableRecord {
-                tag: tag,
-                checksum: checksum,
-                offset: offset,
-                length: length,
-            });
+            tables.push(SfntTableRecord { tag: tag, checksum: checksum, offset: offset, length: length });
         }
 
-        SfntDirectory {
-            sfnt_version: magic,
-            tables: tables,
-        }
+        SfntDirectory { sfnt_version: magic, tables: tables }
     }
 
     pub fn sfnt_version(*self) -> u32 {
@@ -189,7 +187,7 @@ impl SfntDirectory {
         let rec = self.find_table(head_tag) match {
             r? => r,
             null => return error FontErr.MissingTable,
-        };
+        }
         if rec.length < 54u32 {
             return error FontErr.TruncatedTable;
         }
@@ -197,19 +195,30 @@ impl SfntDirectory {
         if base + 54usize > data.len() {
             return error FontErr.InvalidTableOffset;
         }
-        let upem = read_be_u16(data, base + 18usize) match { v? => v, null => return error FontErr.TruncatedTable };
-        let x_min = read_be_i16(data, base + 36usize) match { v? => v, null => return error FontErr.TruncatedTable };
-        let y_min = read_be_i16(data, base + 38usize) match { v? => v, null => return error FontErr.TruncatedTable };
-        let x_max = read_be_i16(data, base + 40usize) match { v? => v, null => return error FontErr.TruncatedTable };
-        let y_max = read_be_i16(data, base + 42usize) match { v? => v, null => return error FontErr.TruncatedTable };
-        let loc_fmt = read_be_i16(data, base + 50usize) match { v? => v, null => return error FontErr.TruncatedTable };
-        FontHeadMetrics {
-            units_per_em: upem,
-            x_min: x_min,
-            y_min: y_min,
-            x_max: x_max,
-            y_max: y_max,
-            index_to_loc_format: loc_fmt,
+        let upem = read_be_u16(data, base + 18usize) match {
+            v? => v,
+            null => return error FontErr.TruncatedTable,
         }
+        let x_min = read_be_i16(data, base + 36usize) match {
+            v? => v,
+            null => return error FontErr.TruncatedTable,
+        }
+        let y_min = read_be_i16(data, base + 38usize) match {
+            v? => v,
+            null => return error FontErr.TruncatedTable,
+        }
+        let x_max = read_be_i16(data, base + 40usize) match {
+            v? => v,
+            null => return error FontErr.TruncatedTable,
+        }
+        let y_max = read_be_i16(data, base + 42usize) match {
+            v? => v,
+            null => return error FontErr.TruncatedTable,
+        }
+        let loc_fmt = read_be_i16(data, base + 50usize) match {
+            v? => v,
+            null => return error FontErr.TruncatedTable,
+        }
+        FontHeadMetrics { units_per_em: upem, x_min: x_min, y_min: y_min, x_max: x_max, y_max: y_max, index_to_loc_format: loc_fmt }
     }
 }

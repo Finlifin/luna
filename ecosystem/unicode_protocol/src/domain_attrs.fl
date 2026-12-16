@@ -8,16 +8,12 @@ use types.NormalizationForm;
     compiler-reserved internal attribute namespace.
 -}
 pub pure comptime fn locale(bcp47_tag: str) -> Object {
-    let attr: Object = {
-        unicode_protocol_locale: bcp47_tag,
-    }
+    let attr: Object = { unicode_protocol_locale: bcp47_tag }
     attr
 }
 
 pub pure comptime fn normalization(form: NormalizationForm) -> Object {
-    let attr: Object = {
-        unicode_protocol_normalization: form,
-    }
+    let attr: Object = { unicode_protocol_normalization: form }
     attr
 }
 

@@ -3,13 +3,13 @@
     preserves the complete `T` value; no library enum or declaration binding
     defines this type.
 -}
+use control.{runtime_abort, runtime_panic}
 use mem.raw;
 use numeric.comparison.Eq;
 use primitives.{Type, bool, str}
 use protocols.memory.{kill, modify, read, system, write}
 use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
-use control.{runtime_abort, runtime_panic}
 use types.tuple.Tuple;
 
 pub trait OptionalOps where T {
@@ -17,23 +17,19 @@ pub trait OptionalOps where T {
     fn is_none(self) -> bool;
     fn is_some_and(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure;
     fn is_none_or(self, pred: %c fn(T) -> bool) -> bool where c: Type.vars.Closure;
-    fn contains(self, expected: T) -> bool where requires T :- Eq;
+    fn contains(self, expected: T) -> bool
+    where
+        requires T :- Eq;
 
     fn unwrap_or(self, fallback: T) -> T;
     fn unwrap_or_else(self, fallback: %c fn() -> T) -> T where c: Type.vars.Closure;
-    fn unwrap_or_default(self) -> T where requires T :- Default;
+    fn unwrap_or_default(self) -> T
+    where
+        requires T :- Default;
 
     fn map(self, f: %c fn(T) -> U) -> ?U where U, c: Type.vars.Closure;
     fn map_or(self, default_val: U, f: %c fn(T) -> U) -> U where U, c: Type.vars.Closure;
-    fn map_or_else(
-        self,
-        default_fn: %c1 fn() -> U,
-        f: %c2 fn(T) -> U,
-    ) -> U
-    where
-        U,
-        c1: Type.vars.Closure,
-        c2: Type.vars.Closure;
+    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> U where U, c1: Type.vars.Closure, c2: Type.vars.Closure;
 
     fn and_then(self, f: %c fn(T) -> ?U) -> ?U where U, c: Type.vars.Closure;
     fn or_opt(self, fallback: ?T) -> ?T;
@@ -43,15 +39,7 @@ pub trait OptionalOps where T {
     fn inspect(self, observer: %c fn(*T)) -> ?T where c: Type.vars.Closure;
 
     fn zip(self, other: ?U) -> ?Tuple<T, U> where U;
-    fn zip_with(
-        self,
-        other: ?U,
-        combine: %c fn(T, U) -> V,
-    ) -> ?V
-    where
-        U,
-        V,
-        c: Type.vars.Closure;
+    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> ?V where U, V, c: Type.vars.Closure;
     fn unzip(self) -> Tuple<?A, ?B>
     where
         A,
@@ -128,7 +116,9 @@ impl OptionalOps<T> for ?T where T {
             null => true,
         }
 
-    fn contains(self, expected: T) -> bool where requires T :- Eq =
+    fn contains(self, expected: T) -> bool
+    where
+        requires T :- Eq =
         self match {
             value? => value.eq(expected.ref),
             null => false,
@@ -147,7 +137,9 @@ impl OptionalOps<T> for ?T where T {
             null => fallback(),
         }
 
-    fn unwrap_or_default(self) -> T where requires T :- Default =
+    fn unwrap_or_default(self) -> T
+    where
+        requires T :- Default =
         self match {
             value? => value,
             null => T.as(Default).default(),
@@ -165,16 +157,7 @@ impl OptionalOps<T> for ?T where T {
             null => default_val,
         }
 
-    fn map_or_else(
-        self,
-        default_fn: %c1 fn() -> U,
-        f: %c2 fn(T) -> U,
-    ) -> U
-    where
-        U,
-        c1: Type.vars.Closure,
-        c2: Type.vars.Closure,
-    {
+    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> U where U, c1: Type.vars.Closure, c2: Type.vars.Closure {
         self match {
             value? => f(value),
             null => default_fn(),
@@ -240,16 +223,7 @@ impl OptionalOps<T> for ?T where T {
 
     {- Both inputs are ordinary, eagerly evaluated arguments. Only combination
        is conditional; an unmatched payload still has its normal cleanup. -}
-    fn zip_with(
-        self,
-        other: ?U,
-        combine: %c fn(T, U) -> V,
-    ) -> ?V
-    where
-        U,
-        V,
-        c: Type.vars.Closure,
-    {
+    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> ?V where U, V, c: Type.vars.Closure {
         self match {
             left? =>
                 other match {
@@ -311,13 +285,13 @@ impl OptionalOps<T> for ?T where T {
                 and kill(.external)
                 and system(),
     {
-        let current = unsafe { raw.replace(self, null) };
+        let current = unsafe { raw.replace(self, null) }
         current match {
             value? =>
                 if pred(value.ref) {
                     value
                 } else {
-                    unsafe { raw.write(self, value) };
+                    unsafe { raw.write(self, value) }
                     null
                 },
             null => null,

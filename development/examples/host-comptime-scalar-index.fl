@@ -19,11 +19,7 @@ comptime fn count(flags: meta.List<bool>) -> u8 {
 }
 
 comptime fn Domain() -> Type {
-    if next([254]) == 255 and next([255]) == 0 and count([true]) == 1 and count([false]) == 0 {
-        bool
-    } else {
-        u8
-    }
+    if next([254]) == 255 and next([255]) == 0 and count([true]) == 1 and count([false]) == 0 { bool } else { u8 }
 }
 
 typealias Flag = Domain();

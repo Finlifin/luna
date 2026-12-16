@@ -1,4 +1,4 @@
-use primitives.{Type, bool, u8};
+use primitives.{Type, bool, u8}
 
 {-
     Low-level host atomic memory operations and memory fences.
@@ -37,36 +37,12 @@ pub unsafe fn atomic_swap(ptr: *T, val: T, order: u8) -> T where T {
     target.Atomic.swap'intrinsic(ptr, val, order).as(T)
 }
 
-pub unsafe fn atomic_cmpxchg(
-    ptr: *T,
-    expected: *T,
-    desired: T,
-    success_order: u8,
-    failure_order: u8,
-) -> bool
-where
-    T,
-{
-    target
-        .Atomic
-        .cmpxchg'intrinsic(ptr, expected, desired, success_order, failure_order)
-        .as(bool)
+pub unsafe fn atomic_cmpxchg(ptr: *T, expected: *T, desired: T, success_order: u8, failure_order: u8) -> bool where T {
+    target.Atomic.cmpxchg'intrinsic(ptr, expected, desired, success_order, failure_order).as(bool)
 }
 
-pub unsafe fn atomic_cmpxchg_weak(
-    ptr: *T,
-    expected: *T,
-    desired: T,
-    success_order: u8,
-    failure_order: u8,
-) -> bool
-where
-    T,
-{
-    target
-        .Atomic
-        .cmpxchg_weak'intrinsic(ptr, expected, desired, success_order, failure_order)
-        .as(bool)
+pub unsafe fn atomic_cmpxchg_weak(ptr: *T, expected: *T, desired: T, success_order: u8, failure_order: u8) -> bool where T {
+    target.Atomic.cmpxchg_weak'intrinsic(ptr, expected, desired, success_order, failure_order).as(bool)
 }
 
 pub unsafe fn atomic_fetch_add(ptr: *T, val: T, order: u8) -> T where T {

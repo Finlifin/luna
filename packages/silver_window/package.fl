@@ -14,13 +14,7 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Silver GUI Window Management: Wayland dynamic loader, headless fallback, input resampling, VSync pacing, and window effects",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        silver_layout: {
-            namespace: "lang.flurry.packages",
-            version: "^0.1.0",
-            path: "../silver_layout",
-        },
+        std: { namespace: "lang.flurry" },
+        silver_layout: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_layout" },
     },
 }

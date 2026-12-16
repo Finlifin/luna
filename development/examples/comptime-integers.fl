@@ -78,12 +78,7 @@ comptime fn right() -> Int {
 }
 
 comptime fn operations() -> Tuple<Int, Int, Int, Int> {
-    (
-        left() + right(),
-        left() - right(),
-        left() * right(),
-        -left(),
-    )
+    (left() + right(), left() - right(), left() * right(), -left())
 }
 
 comptime fn inferred() -> Int {

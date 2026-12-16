@@ -1,4 +1,4 @@
-use primitives.{NoReturn, str};
+use primitives.{NoReturn, str}
 
 {-
     Low-level runtime panic unwind (`{ T, ptr = 1 }`) and unconditional abort

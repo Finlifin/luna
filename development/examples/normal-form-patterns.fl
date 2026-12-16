@@ -40,12 +40,7 @@ comptime fn ElementType(value: Type) -> Type {
 }
 
 comptime fn run() -> Tuple<Int, Int, Int, bool> {
-    (
-        Length(Array<bool, 4>),
-        NamedLength(Array<bool, 7>),
-        Length(Other<bool, 9>),
-        ElementType(Array<bool, 4>) == bool,
-    )
+    (Length(Array<bool, 4>), NamedLength(Array<bool, 7>), Length(Other<bool, 9>), ElementType(Array<bool, 4>) == bool)
 }
 
 comptime fn InnerLength(value: Type) -> Int {
@@ -145,12 +140,7 @@ comptime fn TupleContents(value: Type) -> Int {
 }
 
 comptime fn dependent_values() -> Tuple<bool, bool, Int, bool> {
-    (
-        BoolContents(Box<bool, true>),
-        NamedContents(Box<bool, true>),
-        TupleContents(Box<Tuple<Int, bool>, (23, true)>),
-        BoolContents(Box<Int, 1>),
-    )
+    (BoolContents(Box<bool, true>), NamedContents(Box<bool, true>), TupleContents(Box<Tuple<Int, bool>, (23, true)>), BoolContents(Box<Int, 1>))
 }
 
 comptime fn Contents(value: Type, fallback: T) -> T where T {
@@ -161,8 +151,5 @@ comptime fn Contents(value: Type, fallback: T) -> T where T {
 }
 
 comptime fn generic_contents() -> Tuple<bool, Int> {
-    (
-        Contents<bool>(Box<bool, true>, false),
-        Contents<Int>(Box<Int, 29>, 0),
-    )
+    (Contents<bool>(Box<bool, true>, false), Contents<Int>(Box<Int, 29>, 0))
 }

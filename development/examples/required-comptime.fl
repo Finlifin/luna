@@ -49,11 +49,7 @@ comptime fn Unused() -> Type {
     Unused()
 }
 
-typealias Conditional = if 1 == 1 {
-    Identity(.u8'builtin)
-} else {
-    .u16'builtin
-}
+typealias Conditional = if 1 == 1 { Identity(.u8'builtin) } else { .u16'builtin }
 typealias BlockType = do {
     let flag = true;
     Choose(flag)

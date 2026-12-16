@@ -1,8 +1,8 @@
-use std.sync.{Send, Sync}
 use index_vec.Idx;
 use std.hash.{Hash, Hasher, RapidHasher}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
+use std.sync.{Send, Sync}
 use storage.Storage;
 
 fn value_hash(value: *T) -> u64 where T :- Hash {

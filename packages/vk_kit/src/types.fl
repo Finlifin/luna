@@ -52,9 +52,7 @@ pub struct VkApiVersion {
 derive Clone, Copy, Eq, Ord, Debug for VkApiVersion;
 
 pure comptime fn ct_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> VkApiVersion {
-    VkApiVersion {
-        raw: (variant'bitvec[0..3] ++ major'bitvec[0..7] ++ minor'bitvec[0..10] ++ patch'bitvec[0..12]).as(u32),
-    }
+    VkApiVersion { raw: (variant'bitvec[0..3] ++ major'bitvec[0..7] ++ minor'bitvec[0..10] ++ patch'bitvec[0..12]).as(u32) }
 }
 
 impl VkApiVersion {
@@ -451,53 +449,53 @@ pub typealias VkPipelineStageFlags2 = VkFlags64<PipelineStageFlags2Tag>;
 pub typealias VkAccessFlags2 = VkFlags64<AccessFlags2Tag>;
 
 impl VkPipelineStageFlags2 {
-    pub const VERTEX_SHADER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(3u32) };
-    pub const FRAGMENT_SHADER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(7u32) };
-    pub const COLOR_ATTACHMENT_OUTPUT: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(10u32) };
-    pub const COMPUTE_SHADER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(11u32) };
-    pub const ALL_TRANSFER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(12u32) };
-    pub const ALL_COMMANDS: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(16u32) };
-    pub const COPY: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(32u32) };
+    pub const VERTEX_SHADER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(3u32) }
+    pub const FRAGMENT_SHADER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(7u32) }
+    pub const COLOR_ATTACHMENT_OUTPUT: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(10u32) }
+    pub const COMPUTE_SHADER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(11u32) }
+    pub const ALL_TRANSFER: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(12u32) }
+    pub const ALL_COMMANDS: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(16u32) }
+    pub const COPY: Self = VkFlags64<PipelineStageFlags2Tag> { bits: ct_bit64(32u32) }
 }
 
 impl VkAccessFlags2 {
-    pub const SHADER_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(5u32) };
-    pub const SHADER_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(6u32) };
-    pub const COLOR_ATTACHMENT_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(7u32) };
-    pub const COLOR_ATTACHMENT_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(8u32) };
-    pub const TRANSFER_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(11u32) };
-    pub const TRANSFER_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(12u32) };
-    pub const SHADER_STORAGE_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(33u32) };
-    pub const SHADER_STORAGE_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(34u32) };
+    pub const SHADER_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(5u32) }
+    pub const SHADER_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(6u32) }
+    pub const COLOR_ATTACHMENT_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(7u32) }
+    pub const COLOR_ATTACHMENT_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(8u32) }
+    pub const TRANSFER_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(11u32) }
+    pub const TRANSFER_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(12u32) }
+    pub const SHADER_STORAGE_READ: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(33u32) }
+    pub const SHADER_STORAGE_WRITE: Self = VkFlags64<AccessFlags2Tag> { bits: ct_bit64(34u32) }
 }
 
 impl VkQueueFlags {
-    pub const GRAPHICS: Self = VkFlags32<QueueFlagsTag> { bits: ct_bit32(0u32) };
-    pub const COMPUTE: Self = VkFlags32<QueueFlagsTag> { bits: ct_bit32(1u32) };
-    pub const TRANSFER: Self = VkFlags32<QueueFlagsTag> { bits: ct_bit32(2u32) };
+    pub const GRAPHICS: Self = VkFlags32<QueueFlagsTag> { bits: ct_bit32(0u32) }
+    pub const COMPUTE: Self = VkFlags32<QueueFlagsTag> { bits: ct_bit32(1u32) }
+    pub const TRANSFER: Self = VkFlags32<QueueFlagsTag> { bits: ct_bit32(2u32) }
 }
 
 impl VkBufferUsageFlags {
-    pub const TRANSFER_SRC: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(0u32) };
-    pub const TRANSFER_DST: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(1u32) };
-    pub const UNIFORM_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(4u32) };
-    pub const STORAGE_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(5u32) };
-    pub const INDEX_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(6u32) };
-    pub const VERTEX_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(7u32) };
-    pub const INDIRECT_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(8u32) };
-    pub const SHADER_DEVICE_ADDRESS: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(17u32) };
+    pub const TRANSFER_SRC: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(0u32) }
+    pub const TRANSFER_DST: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(1u32) }
+    pub const UNIFORM_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(4u32) }
+    pub const STORAGE_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(5u32) }
+    pub const INDEX_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(6u32) }
+    pub const VERTEX_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(7u32) }
+    pub const INDIRECT_BUFFER: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(8u32) }
+    pub const SHADER_DEVICE_ADDRESS: Self = VkFlags32<BufferUsageFlagsTag> { bits: ct_bit32(17u32) }
 }
 
 impl VkImageUsageFlags {
-    pub const TRANSFER_SRC: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(0u32) };
-    pub const TRANSFER_DST: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(1u32) };
-    pub const SAMPLED: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(2u32) };
-    pub const STORAGE: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(3u32) };
-    pub const COLOR_ATTACHMENT: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(4u32) };
+    pub const TRANSFER_SRC: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(0u32) }
+    pub const TRANSFER_DST: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(1u32) }
+    pub const SAMPLED: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(2u32) }
+    pub const STORAGE: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(3u32) }
+    pub const COLOR_ATTACHMENT: Self = VkFlags32<ImageUsageFlagsTag> { bits: ct_bit32(4u32) }
 }
 
 impl VkImageAspectFlags {
-    pub const COLOR: Self = VkFlags32<ImageAspectFlagsTag> { bits: ct_bit32(0u32) };
-    pub const DEPTH: Self = VkFlags32<ImageAspectFlagsTag> { bits: ct_bit32(1u32) };
-    pub const STENCIL: Self = VkFlags32<ImageAspectFlagsTag> { bits: ct_bit32(2u32) };
+    pub const COLOR: Self = VkFlags32<ImageAspectFlagsTag> { bits: ct_bit32(0u32) }
+    pub const DEPTH: Self = VkFlags32<ImageAspectFlagsTag> { bits: ct_bit32(1u32) }
+    pub const STENCIL: Self = VkFlags32<ImageAspectFlagsTag> { bits: ct_bit32(2u32) }
 }

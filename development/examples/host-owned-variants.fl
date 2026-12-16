@@ -49,16 +49,7 @@ fn scenario(select: bool) -> bool {
     let consume = if select { first } else { second }
     let empty = consume(Choice.none);
     assumes not empty and not called and not retired;
-    let full =
-        consume(
-            Choice
-                .some(
-                    Watch {
-                        dropped: retired.ref,
-                        called: called.ref,
-                    },
-                ),
-        );
+    let full = consume(Choice.some(Watch { dropped: retired.ref, called: called.ref }));
     full == select and called and retired
 }
 

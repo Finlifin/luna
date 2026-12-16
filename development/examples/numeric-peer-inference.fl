@@ -61,11 +61,5 @@ comptime fn early(value: F32) -> bool {
 }
 
 comptime fn run() -> Tuple<bool, bool, bool, bool, bool> {
-    (
-        inferred(4.0),
-        contextual() == 21.0,
-        captured(3.0),
-        ordered(4.0),
-        early(3.0),
-    )
+    (inferred(4.0), contextual() == 21.0, captured(3.0), ordered(4.0), early(3.0))
 }

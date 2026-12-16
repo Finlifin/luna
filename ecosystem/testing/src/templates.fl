@@ -17,12 +17,7 @@ where
     .max_size_hint: usize = 64usize,
     .seed: ?u64 = null,
 {
-    let config = PropertyConfig {
-        iterations: iterations,
-        max_shrink_steps: max_shrink_steps,
-        max_size_hint: max_size_hint,
-        seed: seed,
-    }
+    let config = PropertyConfig { iterations: iterations, max_shrink_steps: max_shrink_steps, max_size_hint: max_size_hint, seed: seed }
     var iteration: usize = 0usize;
     while iteration < iterations {
         let passed = ~<body>;

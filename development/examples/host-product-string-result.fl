@@ -17,12 +17,7 @@ fn record(...fields: T) -> T where T {
     fields
 }
 
-typealias Result =
-    (record {
-        label: "",
-        data: pair(),
-        seen: false,
-    })'type;
+typealias Result = (record { label: "", data: pair(), seen: false })'type;
 
 fn run() -> Result {
     var seen = false;

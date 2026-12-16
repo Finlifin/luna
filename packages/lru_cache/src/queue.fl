@@ -32,7 +32,6 @@ impl Node<K, V, M> where K, V, M {
         Node<K, V, M> { payload: Payload<K, V> { key: key, value: value }, meta: meta, prev: null, next: null }
     }
 
-
     fn replace_value(*self, key: K, value: V) -> ?V {
         let old? = self.payload.replace(Payload<K, V> { key: key, value: value }) else { return null; }
         old.value

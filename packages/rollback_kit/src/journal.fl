@@ -25,25 +25,42 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
 
     pub fn depth(*self) -> usize = self.marks.len();
     pub fn len(*self) -> usize = self.entries.len();
+
     pub fn try_checkpoint(*self) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.marks.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.marks.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.marks.try_push(self.len())
     }
+
     pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.marks.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.marks.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_checkpoint())
     }
 
     pub fn try_reserve_entry(*self) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.entries.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.entries.buffer())
+                and kill(.heap)
+                and system(),
     {
         if self.depth() > 0usize {
             self.entries.try_reserve(1usize)!;
@@ -53,9 +70,14 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     -- Outside a transaction changes are permanent. Discard the inverse action immediately.
     pub fn try_record(*self, inverse: T) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), inverse'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(inverse'cell, self)
-            and kill(self.entries.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), inverse'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(inverse'cell, self)
+                and kill(self.entries.buffer())
+                and kill(.heap)
+                and system(),
     {
         if self.depth() > 0usize {
             self.entries.try_push(inverse)!;
@@ -64,17 +86,28 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
 
     pub fn record(*self, inverse: T) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), inverse'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(inverse'cell, self)
-            and kill(self.entries.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), inverse'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(inverse'cell, self)
+                and kill(self.entries.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_record(inverse))
     }
 
     pub fn commit(*self) -> !CheckpointErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.marks.buffer()) and kill(self.entries.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.marks.buffer())
+                and kill(self.entries.buffer())
+                and kill(.heap)
+                and system(),
     {
         let _? = self.marks.pop() else { return error CheckpointErr.NoCheckpoint; }
         if self.depth() == 0usize {
@@ -95,8 +128,14 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     pub fn rollback(*self, undo: %c fn(T)) -> !CheckpointErr void
     where
         c: Type.vars.Closure,
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.external) and builtin.write(.external)
-            and kill(self.marks.buffer()) and kill(self.entries.buffer()) and kill(.external) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(self.marks.buffer())
+                and kill(self.entries.buffer())
+                and kill(.external)
+                and system(),
     {
         let start = self.finish_checkpoint()!;
         while self.pop_since(start) is inverse? do {

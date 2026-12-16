@@ -12,6 +12,6 @@ use secondary_map;
 use slot_map;
 use tests;
 
-pub use key.{DenseEntry, DenseView, FREE_LIST_END, MAX_LIVE_GENERATION, SlotKey, SlotMapErr};
+pub use key.{DenseEntry, DenseView, FREE_LIST_END, MAX_LIVE_GENERATION, SlotKey, SlotMapErr}
 pub use secondary_map.SecondaryMap;
 pub use slot_map.SlotMap;

@@ -36,9 +36,7 @@ where
             retire_value(unsafe { builtin.mem.raw_read(T, addr) });
             if layout.byte_size() != 0 {
                 unsafe {
-                    alloc
-                        .as(Allocator)
-                        .deallocate(RawBlock.from_raw_parts(addr, layout));
+                    alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
                 }
             }
         }
@@ -64,15 +62,12 @@ where
     }
 
     pub fn try_new(value: T) -> !AllocErr Self {
-        let layout? = Layout.of(T) else { return error AllocErr.InvalidLayout; };
+        let layout? = Layout.of(T) else { return error AllocErr.InvalidLayout; }
         let block = alloc.allocate(layout)!;
         unsafe {
             builtin.mem.raw_write(block.address(), value);
         }
-        Box<T, .A = A, .allocator = alloc> {
-            raw_addr: block.address(),
-            raw_layout: block.layout(),
-        }
+        Box<T, .A = A, .allocator = alloc> { raw_addr: block.address(), raw_layout: block.layout() }
     }
 
     pub fn new(value: T) -> !DecideAllocErr(alloc) Self {
@@ -90,11 +85,8 @@ where
         let layout = Layout.of(T) match {
             found? => found,
             null => builtin.control.runtime_abort(),
-        };
-        Box<T, .A = A, .allocator = alloc> {
-            raw_addr: addr,
-            raw_layout: layout,
         }
+        Box<T, .A = A, .allocator = alloc> { raw_addr: addr, raw_layout: layout }
     }
 
     pub fn leak(self) -> *T {
@@ -115,13 +107,7 @@ where
 
     pub fn replace(*self, value: T) -> T
     where
-        outcomes
-            modify(self)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and kill(self.pointee())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and builtin.read(.heap) and builtin.write(.heap) and kill(self.pointee()) and kill(.heap) and system(),
     {
         let addr = self.raw_addr.*;
         let old = unsafe { builtin.mem.raw_read(T, addr) }
@@ -133,13 +119,7 @@ where
 
     pub fn set(*self, value: T)
     where
-        outcomes
-            modify(self)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and kill(self.pointee())
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and builtin.read(.heap) and builtin.write(.heap) and kill(self.pointee()) and kill(.heap) and system(),
     {
         let addr = self.raw_addr.*;
         let old = unsafe { builtin.mem.raw_read(T, addr) }
@@ -162,7 +142,7 @@ where
     }
 
     pub fn with_ref(*self, f: %c fn(*T) -> R) -> &self.pointee() R where R, c: Type.vars.Closure {
-        let ptr = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) };
+        let ptr = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
         f(ptr)
     }
 }

@@ -19,7 +19,7 @@ comptime fn FirstType(types: meta.List<Type>) -> Type {
             do {
                 calls = calls + 1;
                 return if calls == 1 { types[0] } else { bool }
-            }
+            },
         ];
     bool
 }

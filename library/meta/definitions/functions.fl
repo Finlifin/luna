@@ -1,16 +1,7 @@
 use List;
 use bindings;
 use builtin.{Integer, Symbol, Type, bool, str, void}
-use definitions.common.{
-    AttributeSpec,
-    BuildErr,
-    ClauseSpec,
-    ItemHandle,
-    ParamSpec,
-    has_duplicate_symbols,
-    is_reserved_name,
-    visibility_prefix,
-}
+use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, ItemHandle, ParamSpec, has_duplicate_symbols, is_reserved_name, visibility_prefix}
 use reflection.items.FunctionStage;
 use reflection.structure.Visibility;
 use text.bindings.concat as str_concat;
@@ -240,7 +231,7 @@ impl FunctionBuilder {
         let callconv = self.abi match {
             sym? => sym,
             null => .flurry,
-        };
+        }
         bindings.abi_fn_type(self.return_type, arg_tys, callconv, self.is_unsafe, self.is_variadic)
     }
 
@@ -248,13 +239,9 @@ impl FunctionBuilder {
     pub pure comptime fn to_source(self) -> !BuildErr str {
         self.validate()!;
         var out = self.abi match {
-            sym? =>
-                str_concat(
-                    str_concat("^attrs.abi(.", bindings.symbol_to_str(sym)),
-                    ")\n",
-                ),
+            sym? => str_concat(str_concat("^attrs.abi(.", bindings.symbol_to_str(sym)), ")\n"),
             null => "",
-        };
+        }
         out = str_concat(out, visibility_prefix(self.visibility));
         if self.is_inline {
             out = str_concat(out, "inline ");
@@ -267,7 +254,7 @@ impl FunctionBuilder {
             .comptime_fn => str_concat(out, "comptime fn "),
             .pure_comptime_fn => str_concat(out, "pure comptime fn "),
             _ => return error BuildErr.InvalidStage,
-        };
+        }
         out = str_concat(out, bindings.symbol_to_str(self.name));
         out = str_concat(out, "(");
         let pcount = self.params.len();
@@ -334,7 +321,7 @@ impl FunctionBuilder {
         let path = bindings.TryBuildFunction(self) match {
             p? => p,
             null => return error BuildErr.AlreadyPublished,
-        };
+        }
         ItemHandle.new(path, .visibility = self.visibility)
     }
 }

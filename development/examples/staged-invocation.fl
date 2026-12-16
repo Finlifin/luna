@@ -12,12 +12,7 @@ comptime fn invert(flag: bool) -> bool {
     not flag
 }
 
-fn choose(
-    comptime .first_selected: bool = true,
-    comptime .second_selected: bool = not first_selected,
-    first: T,
-    second: T,
-) -> T where T {
+fn choose(comptime .first_selected: bool = true, comptime .second_selected: bool = not first_selected, first: T, second: T) -> T where T {
     if second_selected { second } else { first }
 }
 

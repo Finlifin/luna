@@ -14,18 +14,11 @@ derive Clone, Copy, Eq for ParseSpan;
 
 impl ParseSpan {
     pub pure fn new(start_byte: usize, end_byte: usize) -> Self {
-        ParseSpan {
-            start_byte: start_byte,
-            end_byte: end_byte,
-        }
+        ParseSpan { start_byte: start_byte, end_byte: end_byte }
     }
 
     pub fn len(self) -> usize {
-        if self.end_byte >= self.start_byte {
-            self.end_byte - self.start_byte
-        } else {
-            0usize
-        }
+        if self.end_byte >= self.start_byte { self.end_byte - self.start_byte } else { 0usize }
     }
 
     pub pure fn is_empty(self) -> bool {
@@ -79,10 +72,7 @@ impl AsCell for ParseCursor {
 
 impl ParseCursor {
     pub pure fn new(input: str) -> &input Self {
-        ParseCursor {
-            input: input,
-            byte_offset: 0usize,
-        }
+        ParseCursor { input: input, byte_offset: 0usize }
     }
 
     pub fn source(*self) -> &self.input.* str {

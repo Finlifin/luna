@@ -17,22 +17,14 @@
       3. `debounced_search_controller` (150ms debounce + fetch + shimmer cascading cancel)
       4. `nested_panel_controller` (nested component unmount cascading OSDCU LIFO cleanup)
 -}
-use async_rt.{
-    Either,
-    Receiver,
-    Sender,
-    await_first,
-    channel,
-    sleep_ns,
-};
-use builtin.mem.{ptr_addr, raw_ptr};
-use builtin.{AsyncRuntimeOps, SyncWaitNode};
+use async_rt.{Either, Receiver, Sender, await_first, channel, sleep_ns}
+use builtin.mem.{ptr_addr, raw_ptr}
+use builtin.{AsyncRuntimeOps, SyncWaitNode}
 use runtime.WidgetEvent;
-use silver_layout.{Vec2, f32_abs, f32_clamp};
+use silver_layout.{Vec2, f32_abs, f32_clamp}
 use std.prelude.*;
 
 -- ── Core Control-Chain Types & Effects ───────────────────────────────────────
-
 pub struct FrameTick {
     dt_secs: f32,
     frame_index: u64,
@@ -43,16 +35,20 @@ derive Clone, Copy, Debug for FrameTick;
 
 impl FrameTick {
     pub pure fn new(dt_secs: f32, frame_index: u64, timestamp_ns: u64) -> Self {
-        FrameTick {
-            dt_secs: dt_secs,
-            frame_index: frame_index,
-            timestamp_ns: timestamp_ns,
-        }
+        FrameTick { dt_secs: dt_secs, frame_index: frame_index, timestamp_ns: timestamp_ns }
     }
 
-    pub pure fn dt_secs(self) -> f32 { self.dt_secs }
-    pub pure fn frame_index(self) -> u64 { self.frame_index }
-    pub pure fn timestamp_ns(self) -> u64 { self.timestamp_ns }
+    pub pure fn dt_secs(self) -> f32 {
+        self.dt_secs
+    }
+
+    pub pure fn frame_index(self) -> u64 {
+        self.frame_index
+    }
+
+    pub pure fn timestamp_ns(self) -> u64 {
+        self.timestamp_ns
+    }
 }
 
 {-
@@ -73,23 +69,14 @@ pub effect render_dirty() -> void;
 {-
     Standard 1D damped-spring animation async effect (Proposal 0006 §2).
 -}
-pub async effect run_spring(
-    target: f32,
-    stiffness: f32,
-    damping: f32,
-);
+pub async effect run_spring(target: f32, stiffness: f32, damping: f32);
 
 {-
     2D damped-spring rebound animation async effect for drag-and-fling gestures.
 -}
-pub async effect run_spring_2d(
-    target: Vec2,
-    stiffness: f32,
-    damping: f32,
-);
+pub async effect run_spring_2d(target: Vec2, stiffness: f32, damping: f32);
 
 -- ── Continuous Spring Physics State & OSDCU Active Animation Guard ───────────
-
 pub struct SpringState {
     pos: f32,
     vel: f32,
@@ -106,8 +93,13 @@ impl SpringState {
         SpringState { pos: pos, vel: 0.0f32 }
     }
 
-    pub pure fn pos(self) -> f32 { self.pos }
-    pub pure fn vel(self) -> f32 { self.vel }
+    pub pure fn pos(self) -> f32 {
+        self.pos
+    }
+
+    pub pure fn vel(self) -> f32 {
+        self.vel
+    }
 
     -- Integrate elapsed frame time in bounded steps. A slow frame must
     -- not amplify the spring or discard all time beyond the first step.
@@ -196,9 +188,7 @@ pub struct ActiveAnimGuard {
 impl ActiveAnimGuard {
     pub fn enter(active_counter: *u32) -> Self {
         active_counter.* = active_counter.* + 1u32;
-        ActiveAnimGuard {
-            counter_addr: unsafe { ptr_addr(active_counter) },
-        }
+        ActiveAnimGuard { counter_addr: unsafe { ptr_addr(active_counter) } }
     }
 }
 
@@ -207,14 +197,13 @@ impl Drop for ActiveAnimGuard {
         let addr = self.counter_addr.*;
         if addr != 0usize {
             self.counter_addr.* = 0usize;
-            let p = unsafe { raw_ptr(u32, addr) };
+            let p = unsafe { raw_ptr(u32, addr) }
             p.* = p.* - 1u32;
         }
     }
 }
 
 -- ── Zero-Allocation Stack-Resident VSync Broadcast Hub ───────────────────────
-
 pub struct VsyncHub {
     head: usize,
     tail: usize,
@@ -235,7 +224,7 @@ impl Drop for VsyncWaiterGuard {
         if ha != 0usize and na != 0usize {
             self.hub_addr.* = 0usize;
             self.node_addr.* = 0usize;
-            let hub = unsafe { raw_ptr(VsyncHub, ha) };
+            let hub = unsafe { raw_ptr(VsyncHub, ha) }
             let _ = hub.unlink(na);
         }
     }
@@ -243,21 +232,23 @@ impl Drop for VsyncWaiterGuard {
 
 impl VsyncHub {
     pub pure fn new() -> Self {
-        VsyncHub {
-            head: 0usize,
-            tail: 0usize,
-            waiters: 0usize,
-            frame_index: 0u64,
-            last_tick: FrameTick.new(0.016666668f32, 0u64, 0u64),
-        }
+        VsyncHub { head: 0usize, tail: 0usize, waiters: 0usize, frame_index: 0u64, last_tick: FrameTick.new(0.016666668f32, 0u64, 0u64) }
     }
 
-    pub fn waiter_count(*self) -> usize { self.waiters.* }
-    pub fn frame_index(*self) -> u64 { self.frame_index.* }
-    pub fn last_tick(*self) -> FrameTick { self.last_tick.* }
+    pub fn waiter_count(*self) -> usize {
+        self.waiters.*
+    }
+
+    pub fn frame_index(*self) -> u64 {
+        self.frame_index.*
+    }
+
+    pub fn last_tick(*self) -> FrameTick {
+        self.last_tick.*
+    }
 
     fn push_back(*self, node_addr: usize) {
-        let node = unsafe { raw_ptr(SyncWaitNode, node_addr) };
+        let node = unsafe { raw_ptr(SyncWaitNode, node_addr) }
         let old_tail = self.tail.*;
         node.set_prev(old_tail);
         node.set_next(0usize);
@@ -265,7 +256,7 @@ impl VsyncHub {
             self.head.* = node_addr;
             self.tail.* = node_addr;
         } else {
-            let tail_node = unsafe { raw_ptr(SyncWaitNode, old_tail) };
+            let tail_node = unsafe { raw_ptr(SyncWaitNode, old_tail) }
             tail_node.set_next(node_addr);
             self.tail.* = node_addr;
         }
@@ -276,7 +267,7 @@ impl VsyncHub {
         if node_addr == 0usize {
             return false;
         }
-        let node = unsafe { raw_ptr(SyncWaitNode, node_addr) };
+        let node = unsafe { raw_ptr(SyncWaitNode, node_addr) }
         let prev = node.prev_addr();
         let next = node.next_addr();
         let is_head = self.head.* == node_addr;
@@ -285,13 +276,13 @@ impl VsyncHub {
             return false;
         }
         if prev != 0usize {
-            let pn = unsafe { raw_ptr(SyncWaitNode, prev) };
+            let pn = unsafe { raw_ptr(SyncWaitNode, prev) }
             pn.set_next(next);
         } else if is_head {
             self.head.* = next;
         }
         if next != 0usize {
-            let nn = unsafe { raw_ptr(SyncWaitNode, next) };
+            let nn = unsafe { raw_ptr(SyncWaitNode, next) }
             nn.set_prev(prev);
         } else if is_tail {
             self.tail.* = prev;
@@ -323,7 +314,7 @@ impl VsyncHub {
         self.waiters.* = 0usize;
 
         while cur != 0usize {
-            let node = unsafe { raw_ptr(SyncWaitNode, cur) };
+            let node = unsafe { raw_ptr(SyncWaitNode, cur) }
             let next = node.next_addr();
             node.set_prev(0usize);
             node.set_next(0usize);
@@ -340,13 +331,10 @@ impl VsyncHub {
     -}
     pub fn wait_next_vsync(*self) -> #AsyncRuntimeOps FrameTick {
         var wnode = SyncWaitNode.new(0usize);
-        let node_addr = unsafe { ptr_addr(wnode.ref) };
-        let hub_addr = unsafe { ptr_addr(self) };
+        let node_addr = unsafe { ptr_addr(wnode.ref) }
+        let hub_addr = unsafe { ptr_addr(self) }
         self.push_back(node_addr);
-        var guard = VsyncWaiterGuard {
-            hub_addr: hub_addr,
-            node_addr: node_addr,
-        };
+        var guard = VsyncWaiterGuard { hub_addr: hub_addr, node_addr: node_addr }
         while not wnode.is_woken() {
             AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(node_addr))#;
         }
@@ -356,7 +344,6 @@ impl VsyncHub {
 }
 
 -- ── SilverLoopDriver (Unified Event + VSync Bridge) ──────────────────────────
-
 struct Completion {
     owner: scheduler.SlotId,
     token: u64,
@@ -384,14 +371,20 @@ pub struct SilverLoopDriver {
 
 impl SilverLoopDriver {
     pub fn new(event_capacity: usize) -> Self {
-        let cap = if event_capacity == 0usize { 64usize } else { event_capacity };
+        let cap = if event_capacity == 0usize { 64usize } else { event_capacity }
         let (tx, rx) = channel<WidgetEvent>(cap);
         let (completion_tx, completion_rx) = channel<Completion>(cap);
         SilverLoopDriver {
-            completion_tx: completion_tx, completion_rx: completion_rx, completions: 0usize,
+            completion_tx: completion_tx,
+            completion_rx: completion_rx,
+            completions: 0usize,
             owners: Array<?scheduler.SlotId, 64>.from_repeat(null),
             tasks: Array<u64, 64>.from_repeat(0u64),
-            waiting: 0usize, deadline: 0u64, listening: false, close_pending: false, supervisor: 0u64,
+            waiting: 0usize,
+            deadline: 0u64,
+            listening: false,
+            close_pending: false,
+            supervisor: 0u64,
             vsync: VsyncHub.new(),
             tx: tx,
             rx: rx,
@@ -420,10 +413,14 @@ impl SilverLoopDriver {
     -- replacement, including children parked on timers or frame waiters.
     pub fn bind_task(*self, watch: u8, task_id: u64) -> #AsyncRuntimeOps bool {
         let i = watch.as(usize);
-        if self.owner(watch) matches null { return false; }
+        if self.owner(watch) matches null {
+            return false;
+        }
         let previous = self.tasks[i].*;
         self.tasks[i].* = task_id;
-        if previous != 0u64 and previous != task_id { async_rt.cancel_task(previous)#; }
+        if previous != 0u64 and previous != task_id {
+            async_rt.cancel_task(previous)#;
+        }
         true
     }
 
@@ -439,7 +436,9 @@ impl SilverLoopDriver {
         queue.retired.* = false;
         for i in 0usize..64usize {
             if self.owners[i].* is owner? do {
-                if not queue.active(owner) { self.retire_watch(i)#; }
+                if not queue.active(owner) {
+                    self.retire_watch(i)#;
+                }
             }
         }
     }
@@ -448,15 +447,21 @@ impl SilverLoopDriver {
         let task = self.tasks[bit].*;
         self.tasks[bit].* = 0u64;
         self.owners[bit].* = null;
-        if task != 0u64 { async_rt.cancel_task(task)#; }
+        if task != 0u64 {
+            async_rt.cancel_task(task)#;
+        }
     }
 
     fn finish_session(*self, status: i32) -> #AsyncRuntimeOps i32 {
         let parent = self.supervisor.*;
         self.supervisor.* = 0u64;
-        if parent != 0u64 { async_rt.cancel_task(parent)#; }
+        if parent != 0u64 {
+            async_rt.cancel_task(parent)#;
+        }
         for i in 0usize..64usize {
-            if self.tasks[i].* != 0u64 { self.retire_watch(i)#; }
+            if self.tasks[i].* != 0u64 {
+                self.retire_watch(i)#;
+            }
             self.owners[i].* = null;
         }
         status
@@ -541,11 +546,7 @@ impl SilverLoopDriver {
     pub fn run_component(
         *self,
         body: %c fn() -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] R,
-    ) -> #AsyncRuntimeOps R
-    where
-        R,
-        c: Type.vars.Closure,
-    {
+    ) -> #AsyncRuntimeOps R where R, c: Type.vars.Closure {
         body()# {
             async SilverLoopOps.next_vsync() => self.next_vsync_now()#,
             async SilverLoopOps.next_event() => self.next_event_now()#,
@@ -557,7 +558,6 @@ impl SilverLoopDriver {
 }
 
 -- ── Paradigm 1: Interruptible Spring Handoff (Proposal 0006 §3.1) ────────────
-
 pub struct SpringCardTelemetry {
     settled_transitions: u32,
     interruptions: u32,
@@ -569,12 +569,7 @@ derive Clone, Copy, Debug for SpringCardTelemetry;
 
 impl SpringCardTelemetry {
     pub pure fn new() -> Self {
-        SpringCardTelemetry {
-            settled_transitions: 0u32,
-            interruptions: 0u32,
-            frames_animated: 0u32,
-            expanded: false,
-        }
+        SpringCardTelemetry { settled_transitions: 0u32, interruptions: 0u32, frames_animated: 0u32, expanded: false }
     }
 }
 
@@ -604,7 +599,7 @@ pub fn interruptible_spring_card(
         }
 
         while true {
-            let target = if expanded { 1.0f32 } else { 0.0f32 };
+            let target = if expanded { 1.0f32 } else { 0.0f32 }
             let outcome = do {
                 let anim = run_spring(target, 260.0f32, 24.0f32)#;
                 let next_ev = SilverLoopOps.next_event()#;
@@ -622,7 +617,7 @@ pub fn interruptible_spring_card(
                         }
                     }
                 },
-            };
+            }
 
             outcome match {
                 .left(_) => {
@@ -646,7 +641,6 @@ pub fn interruptible_spring_card(
 }
 
 -- ── Paradigm 2: Multi-Phase Gesture Orchestration (Proposal 0006 §3.2) ───────
-
 pub struct GestureCardState {
     spring: SpringState2D,
     is_long_pressed: bool,
@@ -709,7 +703,7 @@ pub fn multi_phase_gesture_card(
                     async gesture_sleep_ms(ms) => {
                         sleep_ns(ms * 1_000_000u64)#;
                     },
-                };
+                }
 
                 press_race match {
                     .right(_) => {
@@ -723,10 +717,7 @@ pub fn multi_phase_gesture_card(
                             .pointer_move(mp) => {
                                 -- Immediate drag if moved before long-press timeout
                                 let delta = mp.sub(drag_anchor);
-                                state.spring.pos.* = Vec2.new(
-                                    card_anchor.x + delta.x,
-                                    card_anchor.y + delta.y,
-                                );
+                                state.spring.pos.* = Vec2.new(card_anchor.x + delta.x, card_anchor.y + delta.y);
                                 state.spring.vel.* = Vec2.new(delta.x * 60.0f32, delta.y * 60.0f32);
                                 render_dirty()#;
                                 enter_drag = true;
@@ -756,19 +747,13 @@ pub fn multi_phase_gesture_card(
                                 prev_ptr = pos;
                                 last_vel = Vec2.new(step.x * 60.0f32, step.y * 60.0f32);
                                 let total = pos.sub(drag_anchor);
-                                state.spring.pos.* = Vec2.new(
-                                    card_anchor.x + total.x,
-                                    card_anchor.y + total.y,
-                                );
+                                state.spring.pos.* = Vec2.new(card_anchor.x + total.x, card_anchor.y + total.y);
                                 state.spring.vel.* = last_vel;
                                 render_dirty()#;
                             },
                             .pointer_up(up_pos) => {
                                 let total = up_pos.sub(drag_anchor);
-                                state.spring.pos.* = Vec2.new(
-                                    card_anchor.x + total.x,
-                                    card_anchor.y + total.y,
-                                );
+                                state.spring.pos.* = Vec2.new(card_anchor.x + total.x, card_anchor.y + total.y);
                                 state.spring.vel.* = last_vel;
                                 state.is_dragging.* = false;
                                 state.is_long_pressed.* = false;
@@ -801,7 +786,7 @@ pub fn multi_phase_gesture_card(
                                 }
                             }
                         },
-                    };
+                    }
                     state.is_rebounding.* = false;
 
                     rebound_race match {
@@ -833,7 +818,6 @@ pub fn multi_phase_gesture_card(
 }
 
 -- ── Paradigm 3: Debounced Async Search + Shimmer Auto-Cancel (§3.3) ──────────
-
 pub struct DebouncedSearchState {
     latest_query: u32,
     committed_query: u32,
@@ -887,17 +871,14 @@ async effect run_shimmer_anim();
       and loading shimmer animation in a single OSDCU cascade.
     - Structurally impossible for a stale fetch response to overwrite a newer query.
 -}
-pub fn debounced_search_controller(
-    state: *DebouncedSearchState,
-    active_anims: *u32,
-) -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] void {
+pub fn debounced_search_controller(state: *DebouncedSearchState, active_anims: *u32) -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] void {
     while true {
         let ev = SilverLoopOps.next_event()#.await;
         var current_query = ev match {
             .search_input(q) => q,
             .unmount => return,
             _ => continue,
-        };
+        }
         state.latest_query.* = current_query;
 
         while true {
@@ -919,10 +900,7 @@ pub fn debounced_search_controller(
                     }# {
                         async fetch_search_results(fq) => {
                             let _ = unsafe { builtin.atomics.atomic_fetch_add(state.fetches_started, 1u32, 0u8) }
-                            var fguard = FetchCancelGuard {
-                                cancelled_counter: state.fetches_cancelled,
-                                completed: false,
-                            };
+                            var fguard = FetchCancelGuard { cancelled_counter: state.fetches_cancelled, completed: false }
                             sleep_ns(state.fetch_latency_ms.* * 1_000_000u64)#;
                             fguard.completed = true;
                             let _ = unsafe { builtin.atomics.atomic_fetch_add(state.fetches_completed, 1u32, 0u8) }
@@ -938,7 +916,7 @@ pub fn debounced_search_controller(
                         },
                     }
                 },
-            };
+            }
 
             race_res match {
                 .left(result_val) => {
@@ -963,7 +941,6 @@ pub fn debounced_search_controller(
 }
 
 -- ── Paradigm 4: Nested Component Unmount Cascading Cleanup (§3.4) ────────────
-
 pub struct UnmountTelemetry {
     drops_recorded: u32,
     drop_order: Array<u32, 8>,
@@ -1021,11 +998,8 @@ async effect run_bg_download();
     Receiving `.unmount` (or external parent cancellation) cascades OSDCU cleanup
     bottom-up across all children and timers before returning.
 -}
-pub fn nested_panel_controller(
-    telemetry: *UnmountTelemetry,
-    active_anims: *u32,
-) -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] void {
-    let _parent_guard = ScopeDropTag { telemetry: telemetry, tag: 1u32 };
+pub fn nested_panel_controller(telemetry: *UnmountTelemetry, active_anims: *u32) -> #[AsyncRuntimeOps, SilverLoopOps, render_dirty] void {
+    let _parent_guard = ScopeDropTag { telemetry: telemetry, tag: 1u32 }
     let _ = do {
         let child_h = run_child_widget()#;
         let dl_h = run_bg_download()#;
@@ -1045,13 +1019,13 @@ pub fn nested_panel_controller(
         }
     }# {
         async run_child_widget() => {
-            let _child_guard = ScopeDropTag { telemetry: telemetry, tag: 2u32 };
+            let _child_guard = ScopeDropTag { telemetry: telemetry, tag: 2u32 }
             let _ = do {
                 let anim_h = run_spring(1.0f32, 200.0f32, 20.0f32)#;
                 anim_h.await
             }# {
                 async run_spring(_goal, _k, _c) => {
-                    let _anim_tag = ScopeDropTag { telemetry: telemetry, tag: 3u32 };
+                    let _anim_tag = ScopeDropTag { telemetry: telemetry, tag: 3u32 }
                     let _aguard = ActiveAnimGuard.enter(active_anims);
                     while true {
                         let _tick = SilverLoopOps.next_vsync()#.await;
@@ -1059,12 +1033,12 @@ pub fn nested_panel_controller(
                         render_dirty()#;
                     }
                 },
-            };
+            }
         },
         async run_bg_download() => {
-            let _dl_guard = ScopeDropTag { telemetry: telemetry, tag: 4u32 };
-            unsafe { builtin.atomics.atomic_store(telemetry.download_started, true, 2u8) };
+            let _dl_guard = ScopeDropTag { telemetry: telemetry, tag: 4u32 }
+            unsafe { builtin.atomics.atomic_store(telemetry.download_started, true, 2u8) }
             sleep_ns(60_000_000_000u64)#;
         },
-    };
+    }
 }

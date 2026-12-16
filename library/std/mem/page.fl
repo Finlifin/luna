@@ -8,7 +8,6 @@ use sys;
     Linux, macOS, Unix, and Windows (with zero-libc `mmap`/`mremap`/`madvise`
     fast paths on Linux x86-64 and `VirtualAlloc`/`VirtualFree` on Windows).
 -}
-
 pub const OS_PAGE_SIZE: usize = sys.os_page_size();
 
 pub pure fn page_size() -> usize {
@@ -42,8 +41,7 @@ pure fn i64_to_usize_raw(v: i64) -> usize {
     minimum in sys.os_page_size(). Keep such mappings intact.
 -}
 pub pure comptime fn can_split_pages() -> bool {
-    build.target.is_unix() and (build.target.is_arch(.x86_64)
-        or build.target.is_arch(.x86) or build.target.is_macos())
+    build.target.is_unix() and (build.target.is_arch(.x86_64) or build.target.is_arch(.x86) or build.target.is_macos())
 }
 
 pure comptime fn heap_backed_pages() -> bool {
@@ -61,11 +59,7 @@ unsafe fn reservation(addr: usize) -> Reservation {
 
 -- Charge the cache for the entire allocation, including retained padding.
 pub unsafe fn reserved_bytes(addr: usize, bytes: usize) -> usize {
-    inline if can_split_pages() or heap_backed_pages() {
-        bytes
-    } else {
-        reservation(addr).bytes
-    }
+    inline if can_split_pages() or heap_backed_pages() { bytes } else { reservation(addr).bytes }
 }
 
 pub unsafe fn map_pages(bytes: usize) -> !AllocErr usize {
@@ -91,12 +85,12 @@ unsafe fn map_trimmable(bytes: usize, align: usize) -> !AllocErr usize {
         return sys.alloc_pages(bytes);
     }
     let extra = align - OS_PAGE_SIZE;
-    let total? = builtin.mem.checked_add_usize(bytes, extra) else { return error AllocErr.OutOfMemory; };
+    let total? = builtin.mem.checked_add_usize(bytes, extra) else { return error AllocErr.OutOfMemory; }
     let raw = sys.alloc_pages(total)!;
     let aligned? = builtin.mem.align_up_usize(raw, align) else {
         sys.free_pages(raw, total);
         return error AllocErr.OutOfMemory;
-    };
+    }
     let prefix = aligned - raw;
     if prefix > 0 {
         sys.free_pages(raw, prefix);
@@ -114,13 +108,13 @@ unsafe fn map_trimmable(bytes: usize, align: usize) -> !AllocErr usize {
     changes of layout or cache reuse cannot lose the release information.
 -}
 unsafe fn map_whole(bytes: usize, align: usize) -> !AllocErr usize {
-    let total? = builtin.mem.checked_add_usize(bytes, align) else { return error AllocErr.OutOfMemory; };
+    let total? = builtin.mem.checked_add_usize(bytes, align) else { return error AllocErr.OutOfMemory; }
     let raw = sys.alloc_pages(total)!;
     let header = Type.size_of(Reservation);
     let aligned? = builtin.mem.align_up_usize(raw + header, align) else {
         sys.free_pages(raw, total);
         return error AllocErr.OutOfMemory;
-    };
+    }
     builtin.mem.raw_write(aligned - header, Reservation { base: raw, bytes: total });
     aligned
 }
@@ -129,8 +123,8 @@ pub unsafe fn map_aligned_region(bytes: usize, align: usize) -> !AllocErr usize 
     if bytes == 0 or align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return error AllocErr.InvalidLayout;
     }
-    let size? = align_up_page(bytes) else { return error AllocErr.InvalidLayout; };
-    let alignment = if align < OS_PAGE_SIZE { OS_PAGE_SIZE } else { align };
+    let size? = align_up_page(bytes) else { return error AllocErr.InvalidLayout; }
+    let alignment = if align < OS_PAGE_SIZE { OS_PAGE_SIZE } else { align }
     inline if can_split_pages() {
         map_trimmable(size, alignment)
     } else {
@@ -176,7 +170,7 @@ pub unsafe fn advise_hugepage(addr: usize, bytes: usize) {
 }
 
 pub struct PageAllocator {
-    const GLOBAL: PageAllocator = PageAllocator {};
+    const GLOBAL: PageAllocator = PageAllocator {}
     pub const default: *PageAllocator = GLOBAL.ref;
 }
 
@@ -191,8 +185,8 @@ impl Splice for PageAllocator {
 }
 
 fn page_layout_parts(layout: Layout) -> ?Tuple<usize, usize> {
-    let size? = layout.byte_size_usize() else { return null; };
-    let align? = layout.byte_alignment_usize() else { return null; };
+    let size? = layout.byte_size_usize() else { return null; }
+    let align? = layout.byte_alignment_usize() else { return null; }
     if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return null;
     }
@@ -203,14 +197,14 @@ pub fn page_allocate(layout: Layout) -> !AllocErr RawBlock {
     let (size, align) = page_layout_parts(layout) match {
         parts? => parts,
         null => return error AllocErr.InvalidLayout,
-    };
+    }
     if size == 0 {
         return RawBlock.dangling(layout) match {
             empty? => empty,
             null => error AllocErr.InvalidLayout,
-        };
+        }
     }
-    let mapped? = align_up_page(size) else { return error AllocErr.InvalidLayout; };
+    let mapped? = align_up_page(size) else { return error AllocErr.InvalidLayout; }
     let addr = unsafe { map_aligned_region(mapped, align) }!;
     unsafe { RawBlock.from_raw_parts(addr, layout) }
 }
@@ -219,12 +213,12 @@ pub unsafe fn page_deallocate(block: RawBlock) {
     let (size, _) = page_layout_parts(block.layout()) match {
         parts? => parts,
         null => return,
-    };
+    }
     let addr = block.address();
     if size == 0 or addr == 0 {
         return;
     }
-    let mapped? = align_up_page(size) else { return; };
+    let mapped? = align_up_page(size) else { return; }
     unmap_pages(addr, mapped);
 }
 
@@ -232,17 +226,17 @@ pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr 
     let (new_size, new_align) = page_layout_parts(new_layout) match {
         parts? => parts,
         null => return error AllocErr.InvalidLayout,
-    };
+    }
     let (old_size, _) = page_layout_parts(block.layout()) match {
         parts? => parts,
         null => return error AllocErr.InvalidLayout,
-    };
+    }
     if new_size == 0 {
         page_deallocate(block);
         return RawBlock.dangling(new_layout) match {
             empty? => empty,
             null => error AllocErr.InvalidLayout,
-        };
+        }
     }
     if old_size == 0 {
         return page_allocate(new_layout) match {
@@ -252,10 +246,10 @@ pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr 
                     .OutOfMemory => error AllocErr.OutOfMemory,
                     .InvalidLayout => error AllocErr.InvalidLayout,
                 },
-        };
+        }
     }
-    let old_mapped? = align_up_page(old_size) else { return error AllocErr.InvalidLayout; };
-    let new_mapped? = align_up_page(new_size) else { return error AllocErr.InvalidLayout; };
+    let old_mapped? = align_up_page(old_size) else { return error AllocErr.InvalidLayout; }
+    let new_mapped? = align_up_page(new_size) else { return error AllocErr.InvalidLayout; }
     let old_addr = block.address();
     if old_mapped == new_mapped and is_aligned_usize(old_addr, new_align) {
         return RawBlock.from_raw_parts(old_addr, new_layout);
@@ -278,12 +272,10 @@ pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr 
                 .OutOfMemory => error AllocErr.OutOfMemory,
                 .InvalidLayout => error AllocErr.InvalidLayout,
             },
-    };
-    let copy_count = if old_size < new_size { old_size } else { new_size };
+    }
+    let copy_count = if old_size < new_size { old_size } else { new_size }
     if copy_count > 0 {
-        builtin
-            .mem
-            .copy_bytes_nonoverlapping(fresh.address(), old_addr, copy_count);
+        builtin.mem.copy_bytes_nonoverlapping(fresh.address(), old_addr, copy_count);
     }
     unmap_pages(old_addr, old_mapped);
     fresh
@@ -304,12 +296,16 @@ impl Allocator for PageAllocator {
             let size = layout.byte_size_usize() match {
                 bytes? => bytes,
                 null => {
-                    unsafe { page_deallocate(block); }
+                    unsafe {
+                        page_deallocate(block);
+                    }
                     return error AllocErr.InvalidLayout;
                 },
-            };
+            }
             if size > 0 {
-                unsafe { builtin.mem.set_bytes(block.address(), 0, size); }
+                unsafe {
+                    builtin.mem.set_bytes(block.address(), 0, size);
+                }
             }
         }
         block

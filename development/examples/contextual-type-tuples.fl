@@ -27,21 +27,11 @@ comptime fn NestedInput(ty: Type) -> Type {
 }
 
 comptime fn BranchInput(ty: Type, flag: bool) -> Type {
-    Tagged<
-        ty,
-        if flag {
-            Tuple<.u8'builtin, .void'builtin>
-        } else {
-            Tuple<.u16'builtin, .void'builtin>
-        }>
+    Tagged<ty, if flag { Tuple<.u8'builtin, .void'builtin> } else { Tuple<.u16'builtin, .void'builtin> }>
 }
 
 comptime fn Pick(index: Int) -> Type {
-    if index == 1 {
-        .u8'builtin
-    } else {
-        .u16'builtin
-    }
+    if index == 1 { .u8'builtin } else { .u16'builtin }
 }
 
 comptime fn Ordered(ty: Type) -> Type {

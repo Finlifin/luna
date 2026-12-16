@@ -7,7 +7,6 @@ use std.os.unix;
     compatible with Linux `struct iovec { void *iov_base; size_t iov_len; }`
     plus zero-copy `writev` / `readv` descriptor helpers.
 -}
-
 pub struct IoSlice {
     iov_base: usize,
     iov_len: usize,
@@ -25,10 +24,7 @@ impl Clone for IoSlice {
     }
 
     fn clone(*self) -> Self {
-        IoSlice {
-            iov_base: self.iov_base.*,
-            iov_len: self.iov_len.*,
-        }
+        IoSlice { iov_base: self.iov_base.*, iov_len: self.iov_len.* }
     }
 }
 
@@ -41,7 +37,7 @@ impl Eq for IoSlice {
 }
 
 impl IoSlice {
-    pub unsafe pure fn from_raw_parts(addr: usize, len: usize) -> Self {
+    pub pure unsafe fn from_raw_parts(addr: usize, len: usize) -> Self {
         IoSlice { iov_base: addr, iov_len: len }
     }
 
@@ -54,14 +50,12 @@ impl IoSlice {
         let len = builtin.compiler.try_u64_to_usize(len_u64) match {
             v? => v,
             null => 0,
-        };
+        }
         if len == 0 {
-            return IoSlice { iov_base: 0, iov_len: 0 };
+            return IoSlice { iov_base: 0, iov_len: 0 }
         }
         var local = text;
-        let addr = unsafe {
-            builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local.ref))
-        };
+        let addr = unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local.ref)) }
         IoSlice { iov_base: addr, iov_len: len }
     }
 
@@ -95,10 +89,7 @@ impl Clone for IoSliceMut {
     }
 
     fn clone(*self) -> Self {
-        IoSliceMut {
-            iov_base: self.iov_base.*,
-            iov_len: self.iov_len.*,
-        }
+        IoSliceMut { iov_base: self.iov_base.*, iov_len: self.iov_len.* }
     }
 }
 
@@ -111,7 +102,7 @@ impl Eq for IoSliceMut {
 }
 
 impl IoSliceMut {
-    pub unsafe pure fn from_raw_parts(addr: usize, len: usize) -> Self {
+    pub pure unsafe fn from_raw_parts(addr: usize, len: usize) -> Self {
         IoSliceMut { iov_base: addr, iov_len: len }
     }
 
@@ -139,11 +130,7 @@ pub unsafe fn write_vectored_fd(fd: i32, bufs: Slice<IoSlice>) -> !IoErr usize {
     if count == 0 {
         return 0;
     }
-    let eff: i32 = if count > 1024 {
-        1024
-    } else {
-        builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32)
-    };
+    let eff: i32 = if count > 1024 { 1024 } else { builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32) }
     unix.writev(fd, bufs.as_addr(), eff)
 }
 
@@ -152,11 +139,7 @@ pub unsafe fn read_vectored_fd(fd: i32, bufs: Slice<IoSliceMut>) -> !IoErr usize
     if count == 0 {
         return 0;
     }
-    let eff: i32 = if count > 1024 {
-        1024
-    } else {
-        builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32)
-    };
+    let eff: i32 = if count > 1024 { 1024 } else { builtin.compiler.usize_representation(count)'bitvec[0..32].as(i32) }
     unix.readv(fd, bufs.as_addr(), eff)
 }
 
@@ -165,6 +148,7 @@ pub unsafe fn write_all_vectored_fd(fd: i32, bufs: Slice<IoSlice>) -> !IoErr voi
     if count == 0 {
         return;
     }
+
     -- Fast path: single writev syscall for <= IOV_MAX_STACK segments
     var idx: usize = 0;
     var seg_off: usize = 0;
@@ -175,7 +159,7 @@ pub unsafe fn write_all_vectored_fd(fd: i32, bufs: Slice<IoSlice>) -> !IoErr voi
         let cur = bufs.get(idx) match {
             v? => v,
             null => break,
-        };
+        }
         if seg_off >= cur.len() {
             idx = idx + 1;
             seg_off = 0;
@@ -187,15 +171,11 @@ pub unsafe fn write_all_vectored_fd(fd: i32, bufs: Slice<IoSlice>) -> !IoErr voi
             let item = bufs.get(scan) match {
                 v? => v,
                 null => break,
-            };
-            let off: usize = if scan == idx { seg_off } else { 0 };
+            }
+            let off: usize = if scan == idx { seg_off } else { 0 }
             if off < item.len() {
-                let adj = IoSlice {
-                    iov_base: builtin.math.wrapping_add(item.as_addr(), off),
-                    iov_len: item.len() - off,
-                };
-                builtin.mem.raw_write(builtin.math.wrapping_add(local_base, batch * Type.size_of(IoSlice)),
-                    adj,);
+                let adj = IoSlice { iov_base: builtin.math.wrapping_add(item.as_addr(), off), iov_len: item.len() - off }
+                builtin.mem.raw_write(builtin.math.wrapping_add(local_base, batch * Type.size_of(IoSlice)), adj);
                 batch = batch + 1;
             }
             scan = scan + 1;
@@ -212,8 +192,8 @@ pub unsafe fn write_all_vectored_fd(fd: i32, bufs: Slice<IoSlice>) -> !IoErr voi
             let item = bufs.get(idx) match {
                 v? => v,
                 null => break,
-            };
-            let rem = if seg_off < item.len() { item.len() - seg_off } else { 0 };
+            }
+            let rem = if seg_off < item.len() { item.len() - seg_off } else { 0 }
             if n >= rem {
                 n = n - rem;
                 idx = idx + 1;

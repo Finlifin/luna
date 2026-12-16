@@ -20,26 +20,10 @@ impl Eq for Key {
 fn optional_trial(left_present: bool, right_present: bool) -> bool {
     var left_retired = false;
     var right_retired = false;
-    let left: ?Key = if left_present {
-        Key {
-            value: 7,
-            retired: left_retired.ref,
-        }
-    } else {
-        null
-    }
-    let right: ?Key = if right_present {
-        Key {
-            value: 7,
-            retired: right_retired.ref,
-        }
-    } else {
-        null
-    }
+    let left: ?Key = if left_present { Key { value: 7, retired: left_retired.ref } } else { null }
+    let right: ?Key = if right_present { Key { value: 7, retired: right_retired.ref } } else { null }
     let equal = left.eq(right);
-    equal == (left_present == right_present)
-        and left_retired == left_present
-        and right_retired == right_present
+    equal == (left_present == right_present) and left_retired == left_present and right_retired == right_present
 }
 
 test optional_affine_cleanup {
@@ -56,28 +40,8 @@ test optional_affine_cleanup {
 fn error_trial(left_error: bool, right_error: bool) -> bool {
     var left_retired = false;
     var right_retired = false;
-    let left: !Key Key = if left_error {
-        error Key {
-            value: 7,
-            retired: left_retired.ref,
-        }
-    } else {
-        Key {
-            value: 7,
-            retired: left_retired.ref,
-        }
-    }
-    let right: !Key Key = if right_error {
-        error Key {
-            value: 7,
-            retired: right_retired.ref,
-        }
-    } else {
-        Key {
-            value: 7,
-            retired: right_retired.ref,
-        }
-    }
+    let left: !Key Key = if left_error { error Key { value: 7, retired: left_retired.ref } } else { Key { value: 7, retired: left_retired.ref } }
+    let right: !Key Key = if right_error { error Key { value: 7, retired: right_retired.ref } } else { Key { value: 7, retired: right_retired.ref } }
     let equal = left.eq(right);
     equal == (left_error == right_error) and left_retired and right_retired
 }
@@ -164,14 +128,7 @@ comptime fn error_digest(failure: bool) -> u64 {
 fn optional_hash_trial(present: bool) -> bool {
     var called = false;
     var retired = false;
-    let value: ?HashKey = if present {
-        HashKey {
-            called: called.ref,
-            retired: retired.ref,
-        }
-    } else {
-        null
-    }
+    let value: ?HashKey = if present { HashKey { called: called.ref, retired: retired.ref } } else { null }
     let digest = value.hash();
     const some_digest = optional_digest(true);
     const none_digest = optional_digest(false);
@@ -183,15 +140,9 @@ fn error_hash_trial(failure: bool) -> bool {
     var called = false;
     var retired = false;
     let value: !HashKey HashKey = if failure {
-        error HashKey {
-            called: called.ref,
-            retired: retired.ref,
-        }
+        error HashKey { called: called.ref, retired: retired.ref }
     } else {
-        HashKey {
-            called: called.ref,
-            retired: retired.ref,
-        }
+        HashKey { called: called.ref, retired: retired.ref }
     }
     let digest = value.hash();
     const failed_digest = error_digest(true);

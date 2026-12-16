@@ -115,7 +115,8 @@ where
     }
 
     pub fn as_bitset(*self) -> &self.bits *BitSet<.A = A, .allocator = alloc>
-    where outcomes read(self)
+    where
+        outcomes read(self),
     {
         self.bits
     }

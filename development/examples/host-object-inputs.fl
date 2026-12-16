@@ -15,24 +15,12 @@ comptime fn enabled() -> bool where metadata: meta.Object {
     }
 }
 
-const METADATA = {
-    flag: true,
-    kind: bool,
-    flag: false,
-}
+const METADATA = { flag: true, kind: bool, flag: false }
 const ENABLED = enabled<METADATA>();
 
 comptime fn configured() -> < |- bool > {
-    let original = {
-        flag: true,
-        kind: bool,
-        flag: false,
-    }
-    let same = {
-        flag: true,
-        kind: bool,
-        flag: false,
-    }
+    let original = { flag: true, kind: bool, flag: false }
+    let same = { flag: true, kind: bool, flag: false }
     let Original = Tagged<original>;
     let Same = Tagged<same>;
     let changed = meta.Object.replace(original, 0, false);

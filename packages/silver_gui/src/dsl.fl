@@ -14,10 +14,10 @@
     - Stack-local reactive `State<T>` with same-frame `DirtyMask` coalescing.
 -}
 use silver_draw.Motion;
-use std.mem.Box;
 use silver_layout.{AlignItems, Dimension, FlexDirection, JustifyContent, LayoutMode, LayoutStyle, LogicalInsets, f32_clamp}
 use silver_raster.{FillStyle, OklchColor}
 use std.collections.Vec;
+use std.mem.Box;
 use std.prelude.*;
 use style.{Appearance, linear_rgb}
 use theme.{Theme, theme_ctx}
@@ -150,6 +150,7 @@ struct Editing {
     focused: bool,
     placeholder: bool,
 }
+
 derive Clone, Copy, Debug, Eq for Editing;
 
 pub struct UiProps {
@@ -206,11 +207,21 @@ impl UiProps {
 
 -- Resolve the theme before explicit properties regardless of argument order.
 fn apply_appearance(p: *UiProps, a: Appearance) {
-    if a.background is v? do { p.fill.* = FillStyle.solid(linear_rgb(v)); }
-    if a.foreground is v? do { p.text_color.* = linear_rgb(v); }
-    if a.outline is v? do { p.border_color.* = linear_rgb(v); }
-    if a.stroke is v? do { p.border_width.* = v; }
-    if a.font_px is v? do { p.font_px.* = v; }
+    if a.background is v? do {
+        p.fill.* = FillStyle.solid(linear_rgb(v));
+    }
+    if a.foreground is v? do {
+        p.text_color.* = linear_rgb(v);
+    }
+    if a.outline is v? do {
+        p.border_color.* = linear_rgb(v);
+    }
+    if a.stroke is v? do {
+        p.border_width.* = v;
+    }
+    if a.font_px is v? do {
+        p.font_px.* = v;
+    }
     p.radius.* = a.radius;
 }
 
@@ -238,9 +249,7 @@ pub struct WidgetProps where kind: Symbol {
     props: UiProps,
 }
 
-impl ExtendedVariadicCollector for WidgetProps<kind>
-where kind: Symbol,
-{
+impl ExtendedVariadicCollector for WidgetProps<kind> where kind: Symbol {
     assoc Tmp: for<Ps: Type> Type = |_ps: Type| -> Type { void }
 
     fn extended_variadic_init() -> Tmp<Ps> where Ps {
@@ -259,19 +268,25 @@ where kind: Symbol,
                 inline if key == .grid_cols and kind != .grid {
                     meta.compilation.err("grid_cols requires a grid")
                 }
-                inline if (key == .single_line or key == .text_align or key == .font_px or key == .color)
-                    and kind != .label and kind != .button {
+                inline if (key == .single_line or key == .text_align or key == .font_px or key == .color) and kind != .label and kind != .button {
                     meta.compilation.err("text properties require a label or button")
                 }
                 inline if key == .value or key == .progress_value {
                     meta.compilation.err("pass the progress ratio as the first argument")
                 }
                 let value = meta.structs.field_ptr(properties.ref, key);
-                inline if key == .bg { assign_prop(p.fill.ref, value); }
-                inline if key == .color { assign_prop(p.text_color.ref, value); }
-                inline if key == .clip { assign_prop(p.clip_children.ref, value); }
-                inline if Type.predicates.has_field(UiProps, key) and key != .style and key != .fill
-                    and key != .text_color and key != .clip_children {
+                inline if key == .bg {
+                    assign_prop(p.fill.ref, value);
+                }
+                inline if key == .color {
+                    assign_prop(p.text_color.ref, value);
+                }
+                inline if key == .clip {
+                    assign_prop(p.clip_children.ref, value);
+                }
+                inline if
+                    Type.predicates.has_field(UiProps, key) and key != .style and key != .fill and key != .text_color and key != .clip_children
+                {
                     assign_prop(meta.structs.field_ptr(p.ref, key), value);
                 } else {
                     inline if Type.predicates.has_field(LayoutStyle, key) {
@@ -284,7 +299,9 @@ where kind: Symbol,
                 }
             }
         }
-        inline if not Type.predicates.has_field(Ps, .row_gap) { p.style.row_gap = p.style.gap; }
+        inline if not Type.predicates.has_field(Ps, .row_gap) {
+            p.style.row_gap = p.style.gap;
+        }
         inline if Type.predicates.has_field(Ps, .grid_cols) {
             p.style.mode = LayoutMode.grid;
             p.style.grid_cols = p.style.grid_cols.max(1u16);
@@ -298,6 +315,7 @@ enum Identity {
     branch(bool),
     keyed(u64),
 }
+
 derive Clone, Copy, Eq for Identity;
 
 struct Decoration {
@@ -370,7 +388,9 @@ pub trait Component {
 
     fn present(*self, scene: *app.SilverApp) -> !app.GuiErr silver_draw.FrameSubmission {
         let theme = scene.theme();
-        let root = self.view()# { theme_ctx() => theme, }
+        let root = self.view()# {
+            theme_ctx() => theme,
+        }
         scene.render_tree(root, null)
     }
 }
@@ -425,17 +445,21 @@ impl UiChildren {
 }
 
 -- The unselected builder never runs. Branch identity is local to its position.
-pub fn branch(condition: bool, yes: %a fn() -> #[theme_ctx] UiNode, no: %b fn() -> #[theme_ctx] UiNode) -> #[theme_ctx] UiNode
-where a: Type.vars.Closure, b: Type.vars.Closure,
-{
+pub fn branch(
+    condition: bool,
+    yes: %a fn() -> #[theme_ctx] UiNode,
+    no: %b fn() -> #[theme_ctx] UiNode,
+) -> #[theme_ctx] UiNode where a: Type.vars.Closure, b: Type.vars.Closure {
     var child = if condition { yes()# } else { no()# }
     child.identify(Identity.branch(condition));
     child
 }
 
-pub fn each(count: usize, key: %k fn(usize) -> u64, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren
-where k: Type.vars.Closure, c: Type.vars.Closure,
-{
+pub fn each(
+    count: usize,
+    key: %k fn(usize) -> u64,
+    build: %c fn(usize) -> #[theme_ctx] UiNode,
+) -> #[theme_ctx] UiChildren where k: Type.vars.Closure, c: Type.vars.Closure {
     var items = Vec<UiNode>.with_capacity(count);
     for i in 0usize..count {
         let id = key(i);
@@ -623,8 +647,12 @@ fn make_toggle(title: str, selected: bool, props: WidgetProps<.button>) -> #[the
     let t = theme_ctx()#;
     var config = props;
     if not selected {
-        if config.props.fill matches null { config.props.fill = FillStyle.solid(t.card); }
-        if config.props.text_color matches null { config.props.text_color = t.text_primary; }
+        if config.props.fill matches null {
+            config.props.fill = FillStyle.solid(t.card);
+        }
+        if config.props.text_color matches null {
+            config.props.text_color = t.text_primary;
+        }
     }
     make_button(title, config)#
 }
@@ -635,7 +663,9 @@ pub fn slider(value: f32, ...props: WidgetProps<.slider>) -> #[theme_ctx] UiNode
 
 fn make_slider(value: f32, props: WidgetProps<.slider>) -> #[theme_ctx] UiNode {
     var p = props.props;
-    if not p.style.height.is_definite() { p.style.height = 20px; }
+    if not p.style.height.is_definite() {
+        p.style.height = 20px;
+    }
     var node = make_progress(value, WidgetProps<.progress> { props: p })#;
     node.kind = UiNodeKind.slider;
     node
@@ -664,7 +694,9 @@ fn make_progress(ratio: f32, props: WidgetProps<.progress>) -> #[theme_ctx] UiNo
 -- placeholder background are part of the component declaration.
 pub fn framebuffer(...props: WidgetProps<.framebuffer>) -> UiNode {
     var p = props.props;
-    if p.fill matches null { p.fill = FillStyle.solid(linear_rgb(0u32)); }
+    if p.fill matches null {
+        p.fill = FillStyle.solid(linear_rgb(0u32));
+    }
     UiNode { projection: null, decoration: null, kind: UiNodeKind.framebuffer, props: p, text: String.new(), children: Vec<UiNode>.new() }
 }
 

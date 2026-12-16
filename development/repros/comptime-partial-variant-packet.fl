@@ -10,9 +10,7 @@ enum Packet {
 }
 
 comptime fn configured(flag: bool) -> bool {
-    const .pair(Selected, value) = Packet.pair(Outer, flag) else {
-        return false;
-    }
+    const .pair(Selected, value) = Packet.pair(Outer, flag) else { return false; }
     let checked: Selected.Inner<bool>.Payload = value;
     checked
 }

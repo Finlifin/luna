@@ -5,10 +5,7 @@ comptime fn identity_code(comptime T: Type) -> < value: T |- T > {
     '(value)
 }
 
-comptime fn expression(
-    comptime T: Type,
-    .code: < value: T |- T > = identity_code(T),
-) -> < value: T |- T > {
+comptime fn expression(comptime T: Type, .code: < value: T |- T > = identity_code(T)) -> < value: T |- T > {
     code
 }
 
@@ -16,10 +13,7 @@ comptime fn binding_code(comptime T: Type) -> < T -| result: T > {
     '<result>
 }
 
-comptime fn pattern(
-    comptime T: Type,
-    .code: < T -| result: T > = binding_code(T),
-) -> < T -| result: T > {
+comptime fn pattern(comptime T: Type, .code: < T -| result: T > = binding_code(T)) -> < T -| result: T > {
     code
 }
 
@@ -61,11 +55,7 @@ test {
     assumes letter == 'p';
 }
 
-comptime fn default_expression(
-    comptime A: Type,
-    comptime .T: Type = A,
-    comptime .U: Type = T,
-) -> < value: U |- U > {
+comptime fn default_expression(comptime A: Type, comptime .T: Type = A, comptime .U: Type = T) -> < value: U |- U > {
     identity_code(U)
 }
 

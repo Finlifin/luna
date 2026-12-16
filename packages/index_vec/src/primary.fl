@@ -90,7 +90,8 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     }
 
     pub fn len(*self) -> usize
-    where outcomes read(self)
+    where
+        outcomes read(self),
     {
         self.values.len()
     }
@@ -168,7 +169,8 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     }
 
     pub fn get_ref(*self, id: Idx<Tag>) -> &self.buffer() ?*T
-    where outcomes read(self)
+    where
+        outcomes read(self),
     {
         self.values.get_ref(id.index())
     }
@@ -186,6 +188,7 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     {
         self.values.replace(id.index(), value)
     }
+
     pub fn indices(*self) -> IndexRange<Tag> = IndexRange<Tag>.new(0usize, self.len()).unwrap();
 
     pub fn as_slice(*self) -> &self.buffer() IndexSlice<Tag, T> {

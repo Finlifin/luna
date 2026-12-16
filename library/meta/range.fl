@@ -1,14 +1,4 @@
-use builtin.{
-    Bound,
-    Range,
-    RangeFrom,
-    RangeFull,
-    RangeInclusive,
-    RangeTo,
-    RangeToInclusive,
-    Type,
-    bool,
-}
+use builtin.{Bound, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive, Type, bool}
 use numeric.equality.ComptimeEq;
 use numeric.ordering.ComptimeOrd;
 
@@ -17,7 +7,10 @@ pub pure comptime trait ComptimeRangeBounds where T: Type {
     pure comptime fn start_bound(self) -> Bound<T>;
     pure comptime fn end_bound(self) -> Bound<T>;
 
-    comptime fn contains(self, item: T) -> bool where requires T :- ComptimeOrd {
+    comptime fn contains(self, item: T) -> bool
+    where
+        requires T :- ComptimeOrd,
+    {
         let start_ok = self.start_bound() match {
             .included(s) => T.as(ComptimeOrd).le(s, item),
             .excluded(s) => T.as(ComptimeOrd).lt(s, item),
@@ -87,19 +80,11 @@ comptime impl ComptimeRangeBounds<T> for Range<T> where T: Type {
 comptime impl ComptimeRangeBounds<T> for RangeInclusive<T> where T: Type {
     pure comptime fn start_bound(self) -> Bound<T> {
         let (start_val, end_val, exhausted) = self.deconstruct();
-        if exhausted {
-            .excluded(end_val)
-        } else {
-            .included(start_val)
-        }
+        if exhausted { .excluded(end_val) } else { .included(start_val) }
     }
 
     pure comptime fn end_bound(self) -> Bound<T> {
         let (_, end_val, exhausted) = self.deconstruct();
-        if exhausted {
-            .excluded(end_val)
-        } else {
-            .included(end_val)
-        }
+        if exhausted { .excluded(end_val) } else { .included(end_val) }
     }
 }

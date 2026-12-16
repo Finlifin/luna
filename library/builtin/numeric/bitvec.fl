@@ -16,43 +16,13 @@ use mem.raw;
 use numeric.comparison.Eq;
 use numeric.math_ext;
 use numeric.math_intrinsics;
-use primitives.{
-    BitVec,
-    Integer,
-    Type,
-    bf16,
-    bool,
-    char,
-    f16,
-    f32,
-    f64,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-    void,
-};
+use primitives.{BitVec, Integer, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
-use protocols.hash.{Hash, Hasher};
-use protocols.iterator.{
-    DoubleEndedIterator,
-    ExactSizeIterator,
-    FusedIterator,
-    Iterator,
-    StepIterator,
-    emit_item,
-};
-use protocols.ops.{Gt, Lt};
-use protocols.resources.{Clone, Copy};
+use protocols.hash.{Hash, Hasher}
+use protocols.iterator.{DoubleEndedIterator, ExactSizeIterator, FusedIterator, Iterator, StepIterator, emit_item}
+use protocols.ops.{Gt, Lt}
+use protocols.resources.{Clone, Copy}
 use range.Range;
 use types.tuple.Tuple;
 
@@ -192,7 +162,6 @@ pub pure comptime fn validate_bit_bounds(total_bits: Integer, start: Integer, en
 -- ============================================================================
 -- Low-Level Runtime Bit Helpers (Shared by BitVec<W> and by_bitvec)
 -- ============================================================================
-
 pub pure fn low_mask_u128(count: usize) -> u128 {
     if count == 0usize {
         return 0u128;
@@ -283,10 +252,7 @@ impl BitIndexIter {
 
     pub pure fn from_u128(bits: u128) -> Self {
         let bv = bits'bitvec;
-        BitIndexIter {
-            lo: bv[0..64].as(u64),
-            hi: bv[64..128].as(u64),
-        }
+        BitIndexIter { lo: bv[0..64].as(u64), hi: bv[64..128].as(u64) }
     }
 
     pub fn remaining(*self) -> usize {
@@ -393,10 +359,7 @@ impl RevBitIndexIter {
 
     pub pure fn from_u128(bits: u128) -> Self {
         let bv = bits'bitvec;
-        RevBitIndexIter {
-            lo: bv[0..64].as(u64),
-            hi: bv[64..128].as(u64),
-        }
+        RevBitIndexIter { lo: bv[0..64].as(u64), hi: bv[64..128].as(u64) }
     }
 
     pub fn remaining(*self) -> usize {
@@ -474,15 +437,9 @@ impl FusedIterator for RevBitIndexIter {}
     - `x.lowest_set_bit()` / `x.clear_lowest_bit()` / `x.first_set_bit()` / `x.set_bits()` iterator
 -}
 pub trait BitVecUtil {
-    assoc BitsResult: for<r: Range<Integer>> Type = |r: Range<Integer>| -> Type {
-        UnsignedInteger(r)
-    };
-    assoc SignedBitsResult: for<r: Range<Integer>> Type = |r: Range<Integer>| -> Type {
-        SignedInteger(r)
-    };
-    assoc WidthResult: for<w: Integer> Type = |w: Integer| -> Type {
-        UnsignedIntForWidth(w)
-    };
+    assoc BitsResult: for<r: Range<Integer>> Type = |r: Range<Integer>| -> Type { UnsignedInteger(r) }
+    assoc SignedBitsResult: for<r: Range<Integer>> Type = |r: Range<Integer>| -> Type { SignedInteger(r) }
+    assoc WidthResult: for<w: Integer> Type = |w: Integer| -> Type { UnsignedIntForWidth(w) }
 
     fn bit_width(*self) -> usize;
 
@@ -534,12 +491,7 @@ pub trait BitVecUtil {
 -- ============================================================================
 -- Debug Formatting Helper for BitVec<W>
 -- ============================================================================
-
-fn write_bitvec_debug(
-    bits: u128,
-    width: usize,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_bitvec_debug(bits: u128, width: usize, output: *W) -> !W.Err void where W :- ByteWriter {
     output.write_str("0b")!;
     var i: usize = width;
     while i > 0usize {
@@ -561,19 +513,26 @@ fn write_bitvec_debug(
 -- ============================================================================
 
 -- ── BitVec<1> ────────────────────────────────────────────────────────────────
-
 impl Clone for BitVec<1> {
-    fn clone(*self) -> Self { self.* }
+    fn clone(*self) -> Self {
+        self.*
+    }
 }
+
 impl Copy for BitVec<1> {}
+
 impl Eq for BitVec<1> {
-    fn eq(*self, other: *Self) -> bool { self.* == other.* }
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
 }
+
 impl Hash for BitVec<1> {
     fn hash(*self, state: *H) -> void where H :- Hasher {
         state.as(Hasher).write_u8(self.*.as(u8));
     }
 }
+
 impl Debug for BitVec<1> {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 1usize, output)
@@ -583,43 +542,112 @@ impl Debug for BitVec<1> {
 impl BitVec<1> {
     pub const BITS: usize = 1usize;
 
-    pub pure fn zero() -> Self { 0 }
-    pub pure fn ones() -> Self { 1 }
-    pub pure fn from_bool(v: bool) -> Self { if v { 1 } else { 0 } }
-    pub pure fn to_bool(self) -> bool { self.as(u8) != 0u8 }
-    pub pure fn to_uint(self) -> u8 { self.as(u8) }
-    pub pure fn xor(self, other: Self) -> Self { (self and (not other)) or ((not self) and other) }
-    pub pure fn and_bits(self, other: Self) -> Self { self and other }
-    pub pure fn or_bits(self, other: Self) -> Self { self or other }
-    pub pure fn not_bits(self) -> Self { not self }
-    pub pure fn andnot(self, other: Self) -> Self { (not self) and other }
-    pub pure fn select(self, mask: Self, other: Self) -> Self { (self and mask) or (other and (not mask)) }
-    pub pure fn any(self) -> bool { self.as(u8) != 0u8 }
-    pub pure fn all(self) -> bool { self.as(u8) != 0u8 }
-    pub pure fn none(self) -> bool { self.as(u8) == 0u8 }
-    pub pure fn count_ones(self) -> u32 { if self.as(u8) != 0u8 { 1u32 } else { 0u32 } }
-    pub pure fn count_zeros(self) -> u32 { if self.as(u8) != 0u8 { 0u32 } else { 1u32 } }
-    pub pure fn trailing_zeros(self) -> u32 { if self.as(u8) != 0u8 { 0u32 } else { 1u32 } }
-    pub pure fn leading_zeros(self) -> u32 { if self.as(u8) != 0u8 { 0u32 } else { 1u32 } }
-    pub pure fn first_set(self) -> ?usize { if self.as(u8) != 0u8 { 0usize } else { null } }
-    pub pure fn last_set(self) -> ?usize { if self.as(u8) != 0u8 { 0usize } else { null } }
-    pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u64(self.as(u64)) }
+    pub pure fn zero() -> Self {
+        0
+    }
+
+    pub pure fn ones() -> Self {
+        1
+    }
+
+    pub pure fn from_bool(v: bool) -> Self {
+        if v { 1 } else { 0 }
+    }
+
+    pub pure fn to_bool(self) -> bool {
+        self.as(u8) != 0u8
+    }
+
+    pub pure fn to_uint(self) -> u8 {
+        self.as(u8)
+    }
+
+    pub pure fn xor(self, other: Self) -> Self {
+        (self and (not other)) or ((not self) and other)
+    }
+
+    pub pure fn and_bits(self, other: Self) -> Self {
+        self and other
+    }
+
+    pub pure fn or_bits(self, other: Self) -> Self {
+        self or other
+    }
+
+    pub pure fn not_bits(self) -> Self {
+        not self
+    }
+
+    pub pure fn andnot(self, other: Self) -> Self {
+        (not self) and other
+    }
+
+    pub pure fn select(self, mask: Self, other: Self) -> Self {
+        (self and mask) or (other and (not mask))
+    }
+
+    pub pure fn any(self) -> bool {
+        self.as(u8) != 0u8
+    }
+
+    pub pure fn all(self) -> bool {
+        self.as(u8) != 0u8
+    }
+
+    pub pure fn none(self) -> bool {
+        self.as(u8) == 0u8
+    }
+
+    pub pure fn count_ones(self) -> u32 {
+        if self.as(u8) != 0u8 { 1u32 } else { 0u32 }
+    }
+
+    pub pure fn count_zeros(self) -> u32 {
+        if self.as(u8) != 0u8 { 0u32 } else { 1u32 }
+    }
+
+    pub pure fn trailing_zeros(self) -> u32 {
+        if self.as(u8) != 0u8 { 0u32 } else { 1u32 }
+    }
+
+    pub pure fn leading_zeros(self) -> u32 {
+        if self.as(u8) != 0u8 { 0u32 } else { 1u32 }
+    }
+
+    pub pure fn first_set(self) -> ?usize {
+        if self.as(u8) != 0u8 { 0usize } else { null }
+    }
+
+    pub pure fn last_set(self) -> ?usize {
+        if self.as(u8) != 0u8 { 0usize } else { null }
+    }
+
+    pub pure fn set_bits(self) -> BitIndexIter {
+        BitIndexIter.from_u64(self.as(u64))
+    }
 }
 
 -- ── BitVec<2> ────────────────────────────────────────────────────────────────
-
 impl Clone for BitVec<2> {
-    fn clone(*self) -> Self { self.* }
+    fn clone(*self) -> Self {
+        self.*
+    }
 }
+
 impl Copy for BitVec<2> {}
+
 impl Eq for BitVec<2> {
-    fn eq(*self, other: *Self) -> bool { self.* == other.* }
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
 }
+
 impl Hash for BitVec<2> {
     fn hash(*self, state: *H) -> void where H :- Hasher {
         state.as(Hasher).write_u8(self.*.as(u8));
     }
 }
+
 impl Debug for BitVec<2> {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 2usize, output)
@@ -629,61 +657,118 @@ impl Debug for BitVec<2> {
 impl BitVec<2> {
     pub const BITS: usize = 2usize;
 
-    pub pure fn zero() -> Self { 0 }
-    pub pure fn ones() -> Self { 0b11 }
-    pub pure fn to_uint(self) -> u8 { self.as(u8) }
-    pub pure fn xor(self, other: Self) -> Self { (self and (not other)) or ((not self) and other) }
-    pub pure fn and_bits(self, other: Self) -> Self { self and other }
-    pub pure fn or_bits(self, other: Self) -> Self { self or other }
-    pub pure fn not_bits(self) -> Self { not self }
-    pub pure fn andnot(self, other: Self) -> Self { (not self) and other }
-    pub pure fn select(self, mask: Self, other: Self) -> Self { (self and mask) or (other and (not mask)) }
-    pub pure fn any(self) -> bool { self.as(u8) != 0u8 }
-    pub pure fn all(self) -> bool { self.as(u8) == 0b11u8 }
-    pub pure fn none(self) -> bool { self.as(u8) == 0u8 }
-    pub pure fn count_ones(self) -> u32 { self.as(u8).count_ones() }
-    pub pure fn count_zeros(self) -> u32 { 2u32 - self.as(u8).count_ones() }
+    pub pure fn zero() -> Self {
+        0
+    }
+
+    pub pure fn ones() -> Self {
+        0b11
+    }
+
+    pub pure fn to_uint(self) -> u8 {
+        self.as(u8)
+    }
+
+    pub pure fn xor(self, other: Self) -> Self {
+        (self and (not other)) or ((not self) and other)
+    }
+
+    pub pure fn and_bits(self, other: Self) -> Self {
+        self and other
+    }
+
+    pub pure fn or_bits(self, other: Self) -> Self {
+        self or other
+    }
+
+    pub pure fn not_bits(self) -> Self {
+        not self
+    }
+
+    pub pure fn andnot(self, other: Self) -> Self {
+        (not self) and other
+    }
+
+    pub pure fn select(self, mask: Self, other: Self) -> Self {
+        (self and mask) or (other and (not mask))
+    }
+
+    pub pure fn any(self) -> bool {
+        self.as(u8) != 0u8
+    }
+
+    pub pure fn all(self) -> bool {
+        self.as(u8) == 0b11u8
+    }
+
+    pub pure fn none(self) -> bool {
+        self.as(u8) == 0u8
+    }
+
+    pub pure fn count_ones(self) -> u32 {
+        self.as(u8).count_ones()
+    }
+
+    pub pure fn count_zeros(self) -> u32 {
+        2u32 - self.as(u8).count_ones()
+    }
+
     pub pure fn trailing_zeros(self) -> u32 {
         let v = self.as(u8);
         if v == 0u8 { 2u32 } else { v.trailing_zeros() }
     }
+
     pub pure fn leading_zeros(self) -> u32 {
         let v = self.as(u8);
         if v == 0u8 { 2u32 } else { v.leading_zeros() - 6u32 }
     }
+
     pub pure fn first_set(self) -> ?usize {
         let v = self.as(u8);
         if v == 0u8 { null } else { v.trailing_zeros().as(usize) }
     }
+
     pub pure fn last_set(self) -> ?usize {
         let v = self.as(u8);
         if v == 0u8 { null } else { (1u32 - self.leading_zeros()).as(usize) }
     }
+
     pub pure fn lowest_bit(self) -> Self {
         let v = self.as(u8);
         math_intrinsics.bit_and(v, 0u8.wrapping_sub(v))'bitvec[0..2]
     }
+
     pub pure fn clear_lowest(self) -> Self {
         let v = self.as(u8);
         math_intrinsics.bit_and(v, v.wrapping_sub(1u8))'bitvec[0..2]
     }
-    pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u64(self.as(u64)) }
+
+    pub pure fn set_bits(self) -> BitIndexIter {
+        BitIndexIter.from_u64(self.as(u64))
+    }
 }
 
 -- ── BitVec<4> ────────────────────────────────────────────────────────────────
-
 impl Clone for BitVec<4> {
-    fn clone(*self) -> Self { self.* }
+    fn clone(*self) -> Self {
+        self.*
+    }
 }
+
 impl Copy for BitVec<4> {}
+
 impl Eq for BitVec<4> {
-    fn eq(*self, other: *Self) -> bool { self.* == other.* }
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
 }
+
 impl Hash for BitVec<4> {
     fn hash(*self, state: *H) -> void where H :- Hasher {
         state.as(Hasher).write_u8(self.*.as(u8));
     }
 }
+
 impl Debug for BitVec<4> {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 4usize, output)
@@ -693,74 +778,146 @@ impl Debug for BitVec<4> {
 impl BitVec<4> {
     pub const BITS: usize = 4usize;
 
-    pub pure fn zero() -> Self { 0 }
-    pub pure fn ones() -> Self { 0b1111 }
-    pub pure fn to_uint(self) -> u8 { self.as(u8) }
-    pub pure fn low_mask(count: usize) -> Self { low_mask_u128(if count > 4usize { 4usize } else { count })'bitvec[0..4] }
-    pub pure fn high_mask(count: usize) -> Self { high_mask_u128(4usize, count)'bitvec[0..4] }
-    pub pure fn from_bit(index: usize) -> Self { bit_mask_u128(4usize, index)'bitvec[0..4] }
-    pub pure fn xor(self, other: Self) -> Self { (self and (not other)) or ((not self) and other) }
-    pub pure fn and_bits(self, other: Self) -> Self { self and other }
-    pub pure fn or_bits(self, other: Self) -> Self { self or other }
-    pub pure fn not_bits(self) -> Self { not self }
-    pub pure fn andnot(self, other: Self) -> Self { (not self) and other }
-    pub pure fn select(self, mask: Self, other: Self) -> Self { (self and mask) or (other and (not mask)) }
+    pub pure fn zero() -> Self {
+        0
+    }
+
+    pub pure fn ones() -> Self {
+        0b1111
+    }
+
+    pub pure fn to_uint(self) -> u8 {
+        self.as(u8)
+    }
+
+    pub pure fn low_mask(count: usize) -> Self {
+        low_mask_u128(if count > 4usize { 4usize } else { count })'bitvec[0..4]
+    }
+
+    pub pure fn high_mask(count: usize) -> Self {
+        high_mask_u128(4usize, count)'bitvec[0..4]
+    }
+
+    pub pure fn from_bit(index: usize) -> Self {
+        bit_mask_u128(4usize, index)'bitvec[0..4]
+    }
+
+    pub pure fn xor(self, other: Self) -> Self {
+        (self and (not other)) or ((not self) and other)
+    }
+
+    pub pure fn and_bits(self, other: Self) -> Self {
+        self and other
+    }
+
+    pub pure fn or_bits(self, other: Self) -> Self {
+        self or other
+    }
+
+    pub pure fn not_bits(self) -> Self {
+        not self
+    }
+
+    pub pure fn andnot(self, other: Self) -> Self {
+        (not self) and other
+    }
+
+    pub pure fn select(self, mask: Self, other: Self) -> Self {
+        (self and mask) or (other and (not mask))
+    }
+
     pub pure fn shl(self, n: u32) -> Self {
         if n >= 4u32 { 0 } else { math_ext.wrapping_shl(self.as(u8), n)'bitvec[0..4] }
     }
+
     pub pure fn shr(self, n: u32) -> Self {
         if n >= 4u32 { 0 } else { math_ext.wrapping_shr(self.as(u8), n)'bitvec[0..4] }
     }
-    pub pure fn any(self) -> bool { self.as(u8) != 0u8 }
-    pub pure fn all(self) -> bool { self.as(u8) == 0xFu8 }
-    pub pure fn none(self) -> bool { self.as(u8) == 0u8 }
-    pub pure fn count_ones(self) -> u32 { self.as(u8).count_ones() }
-    pub pure fn count_zeros(self) -> u32 { 4u32 - self.as(u8).count_ones() }
+
+    pub pure fn any(self) -> bool {
+        self.as(u8) != 0u8
+    }
+
+    pub pure fn all(self) -> bool {
+        self.as(u8) == 0xFu8
+    }
+
+    pub pure fn none(self) -> bool {
+        self.as(u8) == 0u8
+    }
+
+    pub pure fn count_ones(self) -> u32 {
+        self.as(u8).count_ones()
+    }
+
+    pub pure fn count_zeros(self) -> u32 {
+        4u32 - self.as(u8).count_ones()
+    }
+
     pub pure fn trailing_zeros(self) -> u32 {
         let v = self.as(u8);
         if v == 0u8 { 4u32 } else { v.trailing_zeros() }
     }
+
     pub pure fn leading_zeros(self) -> u32 {
         let v = self.as(u8);
         if v == 0u8 { 4u32 } else { v.leading_zeros() - 4u32 }
     }
+
     pub pure fn first_set(self) -> ?usize {
         let v = self.as(u8);
         if v == 0u8 { null } else { v.trailing_zeros().as(usize) }
     }
+
     pub pure fn last_set(self) -> ?usize {
         let v = self.as(u8);
         if v == 0u8 { null } else { (3u32 - self.leading_zeros()).as(usize) }
     }
+
     pub pure fn lowest_bit(self) -> Self {
         let v = self.as(u8);
         math_intrinsics.bit_and(v, 0u8.wrapping_sub(v))'bitvec[0..4]
     }
+
     pub pure fn clear_lowest(self) -> Self {
         let v = self.as(u8);
         math_intrinsics.bit_and(v, v.wrapping_sub(1u8))'bitvec[0..4]
     }
+
     pub pure fn reverse(self) -> Self {
         math_ext.wrapping_shr(self.as(u8).reverse_bits(), 4u32)'bitvec[0..4]
     }
-    pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u64(self.as(u64)) }
-    pub pure fn set_bits_rev(self) -> RevBitIndexIter { RevBitIndexIter.from_u64(self.as(u64)) }
+
+    pub pure fn set_bits(self) -> BitIndexIter {
+        BitIndexIter.from_u64(self.as(u64))
+    }
+
+    pub pure fn set_bits_rev(self) -> RevBitIndexIter {
+        RevBitIndexIter.from_u64(self.as(u64))
+    }
 }
 
 -- ── BitVec<8> ────────────────────────────────────────────────────────────────
-
 impl Clone for BitVec<8> {
-    fn clone(*self) -> Self { self.* }
+    fn clone(*self) -> Self {
+        self.*
+    }
 }
+
 impl Copy for BitVec<8> {}
+
 impl Eq for BitVec<8> {
-    fn eq(*self, other: *Self) -> bool { self.* == other.* }
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
 }
+
 impl Hash for BitVec<8> {
     fn hash(*self, state: *H) -> void where H :- Hasher {
         state.as(Hasher).write_u8(self.*.as(u8));
     }
 }
+
 impl Debug for BitVec<8> {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 8usize, output)
@@ -770,70 +927,160 @@ impl Debug for BitVec<8> {
 impl BitVec<8> {
     pub const BITS: usize = 8usize;
 
-    pub pure fn zero() -> Self { 0 }
-    pub pure fn ones() -> Self { 0xFF }
-    pub pure fn from_uint(v: u8) -> Self { v'bitvec }
-    pub pure fn to_uint(self) -> u8 { self.as(u8) }
-    pub pure fn low_mask(count: usize) -> Self { low_mask_u128(if count > 8usize { 8usize } else { count })'bitvec[0..8] }
-    pub pure fn high_mask(count: usize) -> Self { high_mask_u128(8usize, count)'bitvec[0..8] }
-    pub pure fn from_bit(index: usize) -> Self { bit_mask_u128(8usize, index)'bitvec[0..8] }
-    pub pure fn xor(self, other: Self) -> Self { math_intrinsics.bit_xor(self.as(u8), other.as(u8))'bitvec }
-    pub pure fn and_bits(self, other: Self) -> Self { self and other }
-    pub pure fn or_bits(self, other: Self) -> Self { self or other }
-    pub pure fn not_bits(self) -> Self { not self }
-    pub pure fn andnot(self, other: Self) -> Self { (not self) and other }
-    pub pure fn select(self, mask: Self, other: Self) -> Self { (self and mask) or (other and (not mask)) }
+    pub pure fn zero() -> Self {
+        0
+    }
+
+    pub pure fn ones() -> Self {
+        0xFF
+    }
+
+    pub pure fn from_uint(v: u8) -> Self {
+        v'bitvec
+    }
+
+    pub pure fn to_uint(self) -> u8 {
+        self.as(u8)
+    }
+
+    pub pure fn low_mask(count: usize) -> Self {
+        low_mask_u128(if count > 8usize { 8usize } else { count })'bitvec[0..8]
+    }
+
+    pub pure fn high_mask(count: usize) -> Self {
+        high_mask_u128(8usize, count)'bitvec[0..8]
+    }
+
+    pub pure fn from_bit(index: usize) -> Self {
+        bit_mask_u128(8usize, index)'bitvec[0..8]
+    }
+
+    pub pure fn xor(self, other: Self) -> Self {
+        math_intrinsics.bit_xor(self.as(u8), other.as(u8))'bitvec
+    }
+
+    pub pure fn and_bits(self, other: Self) -> Self {
+        self and other
+    }
+
+    pub pure fn or_bits(self, other: Self) -> Self {
+        self or other
+    }
+
+    pub pure fn not_bits(self) -> Self {
+        not self
+    }
+
+    pub pure fn andnot(self, other: Self) -> Self {
+        (not self) and other
+    }
+
+    pub pure fn select(self, mask: Self, other: Self) -> Self {
+        (self and mask) or (other and (not mask))
+    }
+
     pub pure fn shl(self, n: u32) -> Self {
         if n >= 8u32 { 0 } else { math_ext.wrapping_shl(self.as(u8), n)'bitvec }
     }
+
     pub pure fn shr(self, n: u32) -> Self {
         if n >= 8u32 { 0 } else { math_ext.wrapping_shr(self.as(u8), n)'bitvec }
     }
-    pub pure fn rotl(self, n: u32) -> Self { self.as(u8).rotate_left(n)'bitvec }
-    pub pure fn rotr(self, n: u32) -> Self { self.as(u8).rotate_right(n)'bitvec }
-    pub pure fn any(self) -> bool { self.as(u8) != 0u8 }
-    pub pure fn all(self) -> bool { self.as(u8) == 0xFFu8 }
-    pub pure fn none(self) -> bool { self.as(u8) == 0u8 }
-    pub pure fn count_ones(self) -> u32 { self.as(u8).count_ones() }
-    pub pure fn count_zeros(self) -> u32 { self.as(u8).count_zeros() }
-    pub pure fn trailing_zeros(self) -> u32 { self.as(u8).trailing_zeros() }
-    pub pure fn leading_zeros(self) -> u32 { self.as(u8).leading_zeros() }
+
+    pub pure fn rotl(self, n: u32) -> Self {
+        self.as(u8).rotate_left(n)'bitvec
+    }
+
+    pub pure fn rotr(self, n: u32) -> Self {
+        self.as(u8).rotate_right(n)'bitvec
+    }
+
+    pub pure fn any(self) -> bool {
+        self.as(u8) != 0u8
+    }
+
+    pub pure fn all(self) -> bool {
+        self.as(u8) == 0xFFu8
+    }
+
+    pub pure fn none(self) -> bool {
+        self.as(u8) == 0u8
+    }
+
+    pub pure fn count_ones(self) -> u32 {
+        self.as(u8).count_ones()
+    }
+
+    pub pure fn count_zeros(self) -> u32 {
+        self.as(u8).count_zeros()
+    }
+
+    pub pure fn trailing_zeros(self) -> u32 {
+        self.as(u8).trailing_zeros()
+    }
+
+    pub pure fn leading_zeros(self) -> u32 {
+        self.as(u8).leading_zeros()
+    }
+
     pub pure fn first_set(self) -> ?usize {
         let v = self.as(u8);
         if v == 0u8 { null } else { v.trailing_zeros().as(usize) }
     }
+
     pub pure fn last_set(self) -> ?usize {
         let v = self.as(u8);
         if v == 0u8 { null } else { (7u32 - v.leading_zeros()).as(usize) }
     }
+
     pub pure fn lowest_bit(self) -> Self {
         let v = self.as(u8);
         math_intrinsics.bit_and(v, 0u8.wrapping_sub(v))'bitvec
     }
+
     pub pure fn clear_lowest(self) -> Self {
         let v = self.as(u8);
         math_intrinsics.bit_and(v, v.wrapping_sub(1u8))'bitvec
     }
-    pub pure fn reverse(self) -> Self { self.as(u8).reverse_bits()'bitvec }
-    pub pure fn swap_bytes(self) -> Self { self }
-    pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u64(self.as(u64)) }
-    pub pure fn set_bits_rev(self) -> RevBitIndexIter { RevBitIndexIter.from_u64(self.as(u64)) }
+
+    pub pure fn reverse(self) -> Self {
+        self.as(u8).reverse_bits()'bitvec
+    }
+
+    pub pure fn swap_bytes(self) -> Self {
+        self
+    }
+
+    pub pure fn set_bits(self) -> BitIndexIter {
+        BitIndexIter.from_u64(self.as(u64))
+    }
+
+    pub pure fn set_bits_rev(self) -> RevBitIndexIter {
+        RevBitIndexIter.from_u64(self.as(u64))
+    }
 }
 
 -- ── BitVec<16> ───────────────────────────────────────────────────────────────
-
 impl Clone for BitVec<16> {
-    fn clone(*self) -> Self { self.* }
+    fn clone(*self) -> Self {
+        self.*
+    }
 }
+
 impl Copy for BitVec<16> {}
+
 impl Eq for BitVec<16> {
-    fn eq(*self, other: *Self) -> bool { self.* == other.* }
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
 }
+
 impl Hash for BitVec<16> {
     fn hash(*self, state: *H) -> void where H :- Hasher {
         state.as(Hasher).write_u16(self.*.as(u16));
     }
 }
+
 impl Debug for BitVec<16> {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 16usize, output)
@@ -843,54 +1090,138 @@ impl Debug for BitVec<16> {
 impl BitVec<16> {
     pub const BITS: usize = 16usize;
 
-    pub pure fn zero() -> Self { 0 }
-    pub pure fn ones() -> Self { 0xFFFF }
-    pub pure fn from_uint(v: u16) -> Self { v'bitvec }
-    pub pure fn to_uint(self) -> u16 { self.as(u16) }
-    pub pure fn low_mask(count: usize) -> Self { low_mask_u128(if count > 16usize { 16usize } else { count })'bitvec[0..16] }
-    pub pure fn high_mask(count: usize) -> Self { high_mask_u128(16usize, count)'bitvec[0..16] }
-    pub pure fn from_bit(index: usize) -> Self { bit_mask_u128(16usize, index)'bitvec[0..16] }
-    pub pure fn xor(self, other: Self) -> Self { math_intrinsics.bit_xor(self.as(u16), other.as(u16))'bitvec }
-    pub pure fn and_bits(self, other: Self) -> Self { self and other }
-    pub pure fn or_bits(self, other: Self) -> Self { self or other }
-    pub pure fn not_bits(self) -> Self { not self }
-    pub pure fn andnot(self, other: Self) -> Self { (not self) and other }
-    pub pure fn select(self, mask: Self, other: Self) -> Self { (self and mask) or (other and (not mask)) }
+    pub pure fn zero() -> Self {
+        0
+    }
+
+    pub pure fn ones() -> Self {
+        0xFFFF
+    }
+
+    pub pure fn from_uint(v: u16) -> Self {
+        v'bitvec
+    }
+
+    pub pure fn to_uint(self) -> u16 {
+        self.as(u16)
+    }
+
+    pub pure fn low_mask(count: usize) -> Self {
+        low_mask_u128(if count > 16usize { 16usize } else { count })'bitvec[0..16]
+    }
+
+    pub pure fn high_mask(count: usize) -> Self {
+        high_mask_u128(16usize, count)'bitvec[0..16]
+    }
+
+    pub pure fn from_bit(index: usize) -> Self {
+        bit_mask_u128(16usize, index)'bitvec[0..16]
+    }
+
+    pub pure fn xor(self, other: Self) -> Self {
+        math_intrinsics.bit_xor(self.as(u16), other.as(u16))'bitvec
+    }
+
+    pub pure fn and_bits(self, other: Self) -> Self {
+        self and other
+    }
+
+    pub pure fn or_bits(self, other: Self) -> Self {
+        self or other
+    }
+
+    pub pure fn not_bits(self) -> Self {
+        not self
+    }
+
+    pub pure fn andnot(self, other: Self) -> Self {
+        (not self) and other
+    }
+
+    pub pure fn select(self, mask: Self, other: Self) -> Self {
+        (self and mask) or (other and (not mask))
+    }
+
     pub pure fn shl(self, n: u32) -> Self {
         if n >= 16u32 { 0 } else { math_ext.wrapping_shl(self.as(u16), n)'bitvec }
     }
+
     pub pure fn shr(self, n: u32) -> Self {
         if n >= 16u32 { 0 } else { math_ext.wrapping_shr(self.as(u16), n)'bitvec }
     }
-    pub pure fn rotl(self, n: u32) -> Self { self.as(u16).rotate_left(n)'bitvec }
-    pub pure fn rotr(self, n: u32) -> Self { self.as(u16).rotate_right(n)'bitvec }
-    pub pure fn any(self) -> bool { self.as(u16) != 0u16 }
-    pub pure fn all(self) -> bool { self.as(u16) == 0xFFFFu16 }
-    pub pure fn none(self) -> bool { self.as(u16) == 0u16 }
-    pub pure fn count_ones(self) -> u32 { self.as(u16).count_ones() }
-    pub pure fn count_zeros(self) -> u32 { self.as(u16).count_zeros() }
-    pub pure fn trailing_zeros(self) -> u32 { self.as(u16).trailing_zeros() }
-    pub pure fn leading_zeros(self) -> u32 { self.as(u16).leading_zeros() }
+
+    pub pure fn rotl(self, n: u32) -> Self {
+        self.as(u16).rotate_left(n)'bitvec
+    }
+
+    pub pure fn rotr(self, n: u32) -> Self {
+        self.as(u16).rotate_right(n)'bitvec
+    }
+
+    pub pure fn any(self) -> bool {
+        self.as(u16) != 0u16
+    }
+
+    pub pure fn all(self) -> bool {
+        self.as(u16) == 0xFFFFu16
+    }
+
+    pub pure fn none(self) -> bool {
+        self.as(u16) == 0u16
+    }
+
+    pub pure fn count_ones(self) -> u32 {
+        self.as(u16).count_ones()
+    }
+
+    pub pure fn count_zeros(self) -> u32 {
+        self.as(u16).count_zeros()
+    }
+
+    pub pure fn trailing_zeros(self) -> u32 {
+        self.as(u16).trailing_zeros()
+    }
+
+    pub pure fn leading_zeros(self) -> u32 {
+        self.as(u16).leading_zeros()
+    }
+
     pub pure fn first_set(self) -> ?usize {
         let v = self.as(u16);
         if v == 0u16 { null } else { v.trailing_zeros().as(usize) }
     }
+
     pub pure fn last_set(self) -> ?usize {
         let v = self.as(u16);
         if v == 0u16 { null } else { (15u32 - v.leading_zeros()).as(usize) }
     }
+
     pub pure fn lowest_bit(self) -> Self {
         let v = self.as(u16);
         math_intrinsics.bit_and(v, 0u16.wrapping_sub(v))'bitvec
     }
+
     pub pure fn clear_lowest(self) -> Self {
         let v = self.as(u16);
         math_intrinsics.bit_and(v, v.wrapping_sub(1u16))'bitvec
     }
-    pub pure fn reverse(self) -> Self { self.as(u16).reverse_bits()'bitvec }
-    pub pure fn swap_bytes(self) -> Self { self.as(u16).swap_bytes()'bitvec }
-    pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u64(self.as(u64)) }
-    pub pure fn set_bits_rev(self) -> RevBitIndexIter { RevBitIndexIter.from_u64(self.as(u64)) }
+
+    pub pure fn reverse(self) -> Self {
+        self.as(u16).reverse_bits()'bitvec
+    }
+
+    pub pure fn swap_bytes(self) -> Self {
+        self.as(u16).swap_bytes()'bitvec
+    }
+
+    pub pure fn set_bits(self) -> BitIndexIter {
+        BitIndexIter.from_u64(self.as(u64))
+    }
+
+    pub pure fn set_bits_rev(self) -> RevBitIndexIter {
+        RevBitIndexIter.from_u64(self.as(u64))
+    }
+
     pub fn bitcast(self, comptime N: usize, comptime E: Type) -> Array<E, N>
     where
         requires is_bitcast_scalar(E),
@@ -901,19 +1232,26 @@ impl BitVec<16> {
 }
 
 -- ── BitVec<32> ───────────────────────────────────────────────────────────────
-
 impl Clone for BitVec<32> {
-    fn clone(*self) -> Self { self.* }
+    fn clone(*self) -> Self {
+        self.*
+    }
 }
+
 impl Copy for BitVec<32> {}
+
 impl Eq for BitVec<32> {
-    fn eq(*self, other: *Self) -> bool { self.* == other.* }
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
 }
+
 impl Hash for BitVec<32> {
     fn hash(*self, state: *H) -> void where H :- Hasher {
         state.as(Hasher).write_u32(self.*.as(u32));
     }
 }
+
 impl Debug for BitVec<32> {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 32usize, output)
@@ -923,54 +1261,138 @@ impl Debug for BitVec<32> {
 impl BitVec<32> {
     pub const BITS: usize = 32usize;
 
-    pub pure fn zero() -> Self { 0 }
-    pub pure fn ones() -> Self { 0xFFFF_FFFF }
-    pub pure fn from_uint(v: u32) -> Self { v'bitvec }
-    pub pure fn to_uint(self) -> u32 { self.as(u32) }
-    pub pure fn low_mask(count: usize) -> Self { low_mask_u128(if count > 32usize { 32usize } else { count })'bitvec[0..32] }
-    pub pure fn high_mask(count: usize) -> Self { high_mask_u128(32usize, count)'bitvec[0..32] }
-    pub pure fn from_bit(index: usize) -> Self { bit_mask_u128(32usize, index)'bitvec[0..32] }
-    pub pure fn xor(self, other: Self) -> Self { math_intrinsics.bit_xor(self.as(u32), other.as(u32))'bitvec }
-    pub pure fn and_bits(self, other: Self) -> Self { self and other }
-    pub pure fn or_bits(self, other: Self) -> Self { self or other }
-    pub pure fn not_bits(self) -> Self { not self }
-    pub pure fn andnot(self, other: Self) -> Self { (not self) and other }
-    pub pure fn select(self, mask: Self, other: Self) -> Self { (self and mask) or (other and (not mask)) }
+    pub pure fn zero() -> Self {
+        0
+    }
+
+    pub pure fn ones() -> Self {
+        0xFFFF_FFFF
+    }
+
+    pub pure fn from_uint(v: u32) -> Self {
+        v'bitvec
+    }
+
+    pub pure fn to_uint(self) -> u32 {
+        self.as(u32)
+    }
+
+    pub pure fn low_mask(count: usize) -> Self {
+        low_mask_u128(if count > 32usize { 32usize } else { count })'bitvec[0..32]
+    }
+
+    pub pure fn high_mask(count: usize) -> Self {
+        high_mask_u128(32usize, count)'bitvec[0..32]
+    }
+
+    pub pure fn from_bit(index: usize) -> Self {
+        bit_mask_u128(32usize, index)'bitvec[0..32]
+    }
+
+    pub pure fn xor(self, other: Self) -> Self {
+        math_intrinsics.bit_xor(self.as(u32), other.as(u32))'bitvec
+    }
+
+    pub pure fn and_bits(self, other: Self) -> Self {
+        self and other
+    }
+
+    pub pure fn or_bits(self, other: Self) -> Self {
+        self or other
+    }
+
+    pub pure fn not_bits(self) -> Self {
+        not self
+    }
+
+    pub pure fn andnot(self, other: Self) -> Self {
+        (not self) and other
+    }
+
+    pub pure fn select(self, mask: Self, other: Self) -> Self {
+        (self and mask) or (other and (not mask))
+    }
+
     pub pure fn shl(self, n: u32) -> Self {
         if n >= 32u32 { 0 } else { math_ext.wrapping_shl(self.as(u32), n)'bitvec }
     }
+
     pub pure fn shr(self, n: u32) -> Self {
         if n >= 32u32 { 0 } else { math_ext.wrapping_shr(self.as(u32), n)'bitvec }
     }
-    pub pure fn rotl(self, n: u32) -> Self { self.as(u32).rotate_left(n)'bitvec }
-    pub pure fn rotr(self, n: u32) -> Self { self.as(u32).rotate_right(n)'bitvec }
-    pub pure fn any(self) -> bool { self.as(u32) != 0u32 }
-    pub pure fn all(self) -> bool { self.as(u32) == 0xFFFF_FFFFu32 }
-    pub pure fn none(self) -> bool { self.as(u32) == 0u32 }
-    pub pure fn count_ones(self) -> u32 { self.as(u32).count_ones() }
-    pub pure fn count_zeros(self) -> u32 { self.as(u32).count_zeros() }
-    pub pure fn trailing_zeros(self) -> u32 { self.as(u32).trailing_zeros() }
-    pub pure fn leading_zeros(self) -> u32 { self.as(u32).leading_zeros() }
+
+    pub pure fn rotl(self, n: u32) -> Self {
+        self.as(u32).rotate_left(n)'bitvec
+    }
+
+    pub pure fn rotr(self, n: u32) -> Self {
+        self.as(u32).rotate_right(n)'bitvec
+    }
+
+    pub pure fn any(self) -> bool {
+        self.as(u32) != 0u32
+    }
+
+    pub pure fn all(self) -> bool {
+        self.as(u32) == 0xFFFF_FFFFu32
+    }
+
+    pub pure fn none(self) -> bool {
+        self.as(u32) == 0u32
+    }
+
+    pub pure fn count_ones(self) -> u32 {
+        self.as(u32).count_ones()
+    }
+
+    pub pure fn count_zeros(self) -> u32 {
+        self.as(u32).count_zeros()
+    }
+
+    pub pure fn trailing_zeros(self) -> u32 {
+        self.as(u32).trailing_zeros()
+    }
+
+    pub pure fn leading_zeros(self) -> u32 {
+        self.as(u32).leading_zeros()
+    }
+
     pub pure fn first_set(self) -> ?usize {
         let v = self.as(u32);
         if v == 0u32 { null } else { v.trailing_zeros().as(usize) }
     }
+
     pub pure fn last_set(self) -> ?usize {
         let v = self.as(u32);
         if v == 0u32 { null } else { (31u32 - v.leading_zeros()).as(usize) }
     }
+
     pub pure fn lowest_bit(self) -> Self {
         let v = self.as(u32);
         math_intrinsics.bit_and(v, 0u32.wrapping_sub(v))'bitvec
     }
+
     pub pure fn clear_lowest(self) -> Self {
         let v = self.as(u32);
         math_intrinsics.bit_and(v, v.wrapping_sub(1u32))'bitvec
     }
-    pub pure fn reverse(self) -> Self { self.as(u32).reverse_bits()'bitvec }
-    pub pure fn swap_bytes(self) -> Self { self.as(u32).swap_bytes()'bitvec }
-    pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u64(self.as(u64)) }
-    pub pure fn set_bits_rev(self) -> RevBitIndexIter { RevBitIndexIter.from_u64(self.as(u64)) }
+
+    pub pure fn reverse(self) -> Self {
+        self.as(u32).reverse_bits()'bitvec
+    }
+
+    pub pure fn swap_bytes(self) -> Self {
+        self.as(u32).swap_bytes()'bitvec
+    }
+
+    pub pure fn set_bits(self) -> BitIndexIter {
+        BitIndexIter.from_u64(self.as(u64))
+    }
+
+    pub pure fn set_bits_rev(self) -> RevBitIndexIter {
+        RevBitIndexIter.from_u64(self.as(u64))
+    }
+
     pub fn bitcast(self, comptime N: usize, comptime E: Type) -> Array<E, N>
     where
         requires is_bitcast_scalar(E),
@@ -981,19 +1403,26 @@ impl BitVec<32> {
 }
 
 -- ── BitVec<64> ───────────────────────────────────────────────────────────────
-
 impl Clone for BitVec<64> {
-    fn clone(*self) -> Self { self.* }
+    fn clone(*self) -> Self {
+        self.*
+    }
 }
+
 impl Copy for BitVec<64> {}
+
 impl Eq for BitVec<64> {
-    fn eq(*self, other: *Self) -> bool { self.* == other.* }
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
 }
+
 impl Hash for BitVec<64> {
     fn hash(*self, state: *H) -> void where H :- Hasher {
         state.as(Hasher).write_u64(self.*.as(u64));
     }
 }
+
 impl Debug for BitVec<64> {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 64usize, output)
@@ -1003,54 +1432,138 @@ impl Debug for BitVec<64> {
 impl BitVec<64> {
     pub const BITS: usize = 64usize;
 
-    pub pure fn zero() -> Self { 0 }
-    pub pure fn ones() -> Self { 0xFFFF_FFFF_FFFF_FFFF }
-    pub pure fn from_uint(v: u64) -> Self { v'bitvec }
-    pub pure fn to_uint(self) -> u64 { self.as(u64) }
-    pub pure fn low_mask(count: usize) -> Self { low_mask_u128(if count > 64usize { 64usize } else { count })'bitvec[0..64] }
-    pub pure fn high_mask(count: usize) -> Self { high_mask_u128(64usize, count)'bitvec[0..64] }
-    pub pure fn from_bit(index: usize) -> Self { bit_mask_u128(64usize, index)'bitvec[0..64] }
-    pub pure fn xor(self, other: Self) -> Self { math_intrinsics.bit_xor(self.as(u64), other.as(u64))'bitvec }
-    pub pure fn and_bits(self, other: Self) -> Self { self and other }
-    pub pure fn or_bits(self, other: Self) -> Self { self or other }
-    pub pure fn not_bits(self) -> Self { not self }
-    pub pure fn andnot(self, other: Self) -> Self { (not self) and other }
-    pub pure fn select(self, mask: Self, other: Self) -> Self { (self and mask) or (other and (not mask)) }
+    pub pure fn zero() -> Self {
+        0
+    }
+
+    pub pure fn ones() -> Self {
+        0xFFFF_FFFF_FFFF_FFFF
+    }
+
+    pub pure fn from_uint(v: u64) -> Self {
+        v'bitvec
+    }
+
+    pub pure fn to_uint(self) -> u64 {
+        self.as(u64)
+    }
+
+    pub pure fn low_mask(count: usize) -> Self {
+        low_mask_u128(if count > 64usize { 64usize } else { count })'bitvec[0..64]
+    }
+
+    pub pure fn high_mask(count: usize) -> Self {
+        high_mask_u128(64usize, count)'bitvec[0..64]
+    }
+
+    pub pure fn from_bit(index: usize) -> Self {
+        bit_mask_u128(64usize, index)'bitvec[0..64]
+    }
+
+    pub pure fn xor(self, other: Self) -> Self {
+        math_intrinsics.bit_xor(self.as(u64), other.as(u64))'bitvec
+    }
+
+    pub pure fn and_bits(self, other: Self) -> Self {
+        self and other
+    }
+
+    pub pure fn or_bits(self, other: Self) -> Self {
+        self or other
+    }
+
+    pub pure fn not_bits(self) -> Self {
+        not self
+    }
+
+    pub pure fn andnot(self, other: Self) -> Self {
+        (not self) and other
+    }
+
+    pub pure fn select(self, mask: Self, other: Self) -> Self {
+        (self and mask) or (other and (not mask))
+    }
+
     pub pure fn shl(self, n: u32) -> Self {
         if n >= 64u32 { 0 } else { math_ext.wrapping_shl(self.as(u64), n)'bitvec }
     }
+
     pub pure fn shr(self, n: u32) -> Self {
         if n >= 64u32 { 0 } else { math_ext.wrapping_shr(self.as(u64), n)'bitvec }
     }
-    pub pure fn rotl(self, n: u32) -> Self { self.as(u64).rotate_left(n)'bitvec }
-    pub pure fn rotr(self, n: u32) -> Self { self.as(u64).rotate_right(n)'bitvec }
-    pub pure fn any(self) -> bool { self.as(u64) != 0u64 }
-    pub pure fn all(self) -> bool { self.as(u64) == 0xFFFF_FFFF_FFFF_FFFFu64 }
-    pub pure fn none(self) -> bool { self.as(u64) == 0u64 }
-    pub pure fn count_ones(self) -> u32 { self.as(u64).count_ones() }
-    pub pure fn count_zeros(self) -> u32 { self.as(u64).count_zeros() }
-    pub pure fn trailing_zeros(self) -> u32 { self.as(u64).trailing_zeros() }
-    pub pure fn leading_zeros(self) -> u32 { self.as(u64).leading_zeros() }
+
+    pub pure fn rotl(self, n: u32) -> Self {
+        self.as(u64).rotate_left(n)'bitvec
+    }
+
+    pub pure fn rotr(self, n: u32) -> Self {
+        self.as(u64).rotate_right(n)'bitvec
+    }
+
+    pub pure fn any(self) -> bool {
+        self.as(u64) != 0u64
+    }
+
+    pub pure fn all(self) -> bool {
+        self.as(u64) == 0xFFFF_FFFF_FFFF_FFFFu64
+    }
+
+    pub pure fn none(self) -> bool {
+        self.as(u64) == 0u64
+    }
+
+    pub pure fn count_ones(self) -> u32 {
+        self.as(u64).count_ones()
+    }
+
+    pub pure fn count_zeros(self) -> u32 {
+        self.as(u64).count_zeros()
+    }
+
+    pub pure fn trailing_zeros(self) -> u32 {
+        self.as(u64).trailing_zeros()
+    }
+
+    pub pure fn leading_zeros(self) -> u32 {
+        self.as(u64).leading_zeros()
+    }
+
     pub pure fn first_set(self) -> ?usize {
         let v = self.as(u64);
         if v == 0u64 { null } else { v.trailing_zeros().as(usize) }
     }
+
     pub pure fn last_set(self) -> ?usize {
         let v = self.as(u64);
         if v == 0u64 { null } else { (63u32 - v.leading_zeros()).as(usize) }
     }
+
     pub pure fn lowest_bit(self) -> Self {
         let v = self.as(u64);
         math_intrinsics.bit_and(v, 0u64.wrapping_sub(v))'bitvec
     }
+
     pub pure fn clear_lowest(self) -> Self {
         let v = self.as(u64);
         math_intrinsics.bit_and(v, v.wrapping_sub(1u64))'bitvec
     }
-    pub pure fn reverse(self) -> Self { self.as(u64).reverse_bits()'bitvec }
-    pub pure fn swap_bytes(self) -> Self { self.as(u64).swap_bytes()'bitvec }
-    pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u64(self.as(u64)) }
-    pub pure fn set_bits_rev(self) -> RevBitIndexIter { RevBitIndexIter.from_u64(self.as(u64)) }
+
+    pub pure fn reverse(self) -> Self {
+        self.as(u64).reverse_bits()'bitvec
+    }
+
+    pub pure fn swap_bytes(self) -> Self {
+        self.as(u64).swap_bytes()'bitvec
+    }
+
+    pub pure fn set_bits(self) -> BitIndexIter {
+        BitIndexIter.from_u64(self.as(u64))
+    }
+
+    pub pure fn set_bits_rev(self) -> RevBitIndexIter {
+        RevBitIndexIter.from_u64(self.as(u64))
+    }
+
     pub fn bitcast(self, comptime N: usize, comptime E: Type) -> Array<E, N>
     where
         requires is_bitcast_scalar(E),
@@ -1061,19 +1574,26 @@ impl BitVec<64> {
 }
 
 -- ── BitVec<128> ──────────────────────────────────────────────────────────────
-
 impl Clone for BitVec<128> {
-    fn clone(*self) -> Self { self.* }
+    fn clone(*self) -> Self {
+        self.*
+    }
 }
+
 impl Copy for BitVec<128> {}
+
 impl Eq for BitVec<128> {
-    fn eq(*self, other: *Self) -> bool { self.* == other.* }
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
 }
+
 impl Hash for BitVec<128> {
     fn hash(*self, state: *H) -> void where H :- Hasher {
         state.as(Hasher).write_u128(self.*.as(u128));
     }
 }
+
 impl Debug for BitVec<128> {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 128usize, output)
@@ -1083,54 +1603,138 @@ impl Debug for BitVec<128> {
 impl BitVec<128> {
     pub const BITS: usize = 128usize;
 
-    pub pure fn zero() -> Self { 0 }
-    pub pure fn ones() -> Self { 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF }
-    pub pure fn from_uint(v: u128) -> Self { v'bitvec }
-    pub pure fn to_uint(self) -> u128 { self.as(u128) }
-    pub pure fn low_mask(count: usize) -> Self { low_mask_u128(count)'bitvec }
-    pub pure fn high_mask(count: usize) -> Self { high_mask_u128(128usize, count)'bitvec }
-    pub pure fn from_bit(index: usize) -> Self { bit_mask_u128(128usize, index)'bitvec }
-    pub pure fn xor(self, other: Self) -> Self { math_intrinsics.bit_xor(self.as(u128), other.as(u128))'bitvec }
-    pub pure fn and_bits(self, other: Self) -> Self { self and other }
-    pub pure fn or_bits(self, other: Self) -> Self { self or other }
-    pub pure fn not_bits(self) -> Self { not self }
-    pub pure fn andnot(self, other: Self) -> Self { (not self) and other }
-    pub pure fn select(self, mask: Self, other: Self) -> Self { (self and mask) or (other and (not mask)) }
+    pub pure fn zero() -> Self {
+        0
+    }
+
+    pub pure fn ones() -> Self {
+        0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF
+    }
+
+    pub pure fn from_uint(v: u128) -> Self {
+        v'bitvec
+    }
+
+    pub pure fn to_uint(self) -> u128 {
+        self.as(u128)
+    }
+
+    pub pure fn low_mask(count: usize) -> Self {
+        low_mask_u128(count)'bitvec
+    }
+
+    pub pure fn high_mask(count: usize) -> Self {
+        high_mask_u128(128usize, count)'bitvec
+    }
+
+    pub pure fn from_bit(index: usize) -> Self {
+        bit_mask_u128(128usize, index)'bitvec
+    }
+
+    pub pure fn xor(self, other: Self) -> Self {
+        math_intrinsics.bit_xor(self.as(u128), other.as(u128))'bitvec
+    }
+
+    pub pure fn and_bits(self, other: Self) -> Self {
+        self and other
+    }
+
+    pub pure fn or_bits(self, other: Self) -> Self {
+        self or other
+    }
+
+    pub pure fn not_bits(self) -> Self {
+        not self
+    }
+
+    pub pure fn andnot(self, other: Self) -> Self {
+        (not self) and other
+    }
+
+    pub pure fn select(self, mask: Self, other: Self) -> Self {
+        (self and mask) or (other and (not mask))
+    }
+
     pub pure fn shl(self, n: u32) -> Self {
         if n >= 128u32 { 0 } else { math_ext.wrapping_shl(self.as(u128), n)'bitvec }
     }
+
     pub pure fn shr(self, n: u32) -> Self {
         if n >= 128u32 { 0 } else { math_ext.wrapping_shr(self.as(u128), n)'bitvec }
     }
-    pub pure fn rotl(self, n: u32) -> Self { self.as(u128).rotate_left(n)'bitvec }
-    pub pure fn rotr(self, n: u32) -> Self { self.as(u128).rotate_right(n)'bitvec }
-    pub pure fn any(self) -> bool { self.as(u128) != 0u128 }
-    pub pure fn all(self) -> bool { self.as(u128) == 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128 }
-    pub pure fn none(self) -> bool { self.as(u128) == 0u128 }
-    pub pure fn count_ones(self) -> u32 { self.as(u128).count_ones() }
-    pub pure fn count_zeros(self) -> u32 { self.as(u128).count_zeros() }
-    pub pure fn trailing_zeros(self) -> u32 { self.as(u128).trailing_zeros() }
-    pub pure fn leading_zeros(self) -> u32 { self.as(u128).leading_zeros() }
+
+    pub pure fn rotl(self, n: u32) -> Self {
+        self.as(u128).rotate_left(n)'bitvec
+    }
+
+    pub pure fn rotr(self, n: u32) -> Self {
+        self.as(u128).rotate_right(n)'bitvec
+    }
+
+    pub pure fn any(self) -> bool {
+        self.as(u128) != 0u128
+    }
+
+    pub pure fn all(self) -> bool {
+        self.as(u128) == 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128
+    }
+
+    pub pure fn none(self) -> bool {
+        self.as(u128) == 0u128
+    }
+
+    pub pure fn count_ones(self) -> u32 {
+        self.as(u128).count_ones()
+    }
+
+    pub pure fn count_zeros(self) -> u32 {
+        self.as(u128).count_zeros()
+    }
+
+    pub pure fn trailing_zeros(self) -> u32 {
+        self.as(u128).trailing_zeros()
+    }
+
+    pub pure fn leading_zeros(self) -> u32 {
+        self.as(u128).leading_zeros()
+    }
+
     pub pure fn first_set(self) -> ?usize {
         let v = self.as(u128);
         if v == 0u128 { null } else { v.trailing_zeros().as(usize) }
     }
+
     pub pure fn last_set(self) -> ?usize {
         let v = self.as(u128);
         if v == 0u128 { null } else { (127u32 - v.leading_zeros()).as(usize) }
     }
+
     pub pure fn lowest_bit(self) -> Self {
         let v = self.as(u128);
         math_intrinsics.bit_and(v, 0u128.wrapping_sub(v))'bitvec
     }
+
     pub pure fn clear_lowest(self) -> Self {
         let v = self.as(u128);
         math_intrinsics.bit_and(v, v.wrapping_sub(1u128))'bitvec
     }
-    pub pure fn reverse(self) -> Self { self.as(u128).reverse_bits()'bitvec }
-    pub pure fn swap_bytes(self) -> Self { self.as(u128).swap_bytes()'bitvec }
-    pub pure fn set_bits(self) -> BitIndexIter { BitIndexIter.from_u128(self.as(u128)) }
-    pub pure fn set_bits_rev(self) -> RevBitIndexIter { RevBitIndexIter.from_u128(self.as(u128)) }
+
+    pub pure fn reverse(self) -> Self {
+        self.as(u128).reverse_bits()'bitvec
+    }
+
+    pub pure fn swap_bytes(self) -> Self {
+        self.as(u128).swap_bytes()'bitvec
+    }
+
+    pub pure fn set_bits(self) -> BitIndexIter {
+        BitIndexIter.from_u128(self.as(u128))
+    }
+
+    pub pure fn set_bits_rev(self) -> RevBitIndexIter {
+        RevBitIndexIter.from_u128(self.as(u128))
+    }
+
     pub fn bitcast(self, comptime N: usize, comptime E: Type) -> Array<E, N>
     where
         requires is_bitcast_scalar(E),
@@ -1141,58 +1745,57 @@ impl BitVec<128> {
 }
 
 -- ── BitVec Shift & Rotate Protocol Implementations ──────────────────────────
-
 impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<1> {
     assoc Output: Type = BitVec<1>;
+
     fn lt(self, rhs: u32) -> BitVec<1> {
-        if rhs >= 1u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self
-        }
+        if rhs >= 1u32 { runtime_panic("attempt to shift left with overflow") } else { self }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<1> {
     assoc Output: Type = BitVec<1>;
+
     fn gt(self, rhs: u32) -> BitVec<1> {
-        if rhs >= 1u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self
-        }
+        if rhs >= 1u32 { runtime_panic("attempt to shift right with overflow") } else { self }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<1> {
     assoc Output: Type = BitVec<1>;
-    fn lt(self, _rhs: u32) -> BitVec<1> { self }
+
+    fn lt(self, _rhs: u32) -> BitVec<1> {
+        self
+    }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<1> {
     assoc Output: Type = BitVec<1>;
-    fn gt(self, _rhs: u32) -> BitVec<1> { self }
+
+    fn gt(self, _rhs: u32) -> BitVec<1> {
+        self
+    }
 }
 
 impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<2> {
     assoc Output: Type = BitVec<2>;
+
     fn lt(self, rhs: u32) -> BitVec<2> {
-        if rhs >= 2u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            math_ext.wrapping_shl(self.as(u8), rhs)'bitvec[0..2]
-        }
+        if rhs >= 2u32 { runtime_panic("attempt to shift left with overflow") } else { math_ext.wrapping_shl(self.as(u8), rhs)'bitvec[0..2] }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<2> {
     assoc Output: Type = BitVec<2>;
+
     fn gt(self, rhs: u32) -> BitVec<2> {
-        if rhs >= 2u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            math_ext.wrapping_shr(self.as(u8), rhs)'bitvec[0..2]
-        }
+        if rhs >= 2u32 { runtime_panic("attempt to shift right with overflow") } else { math_ext.wrapping_shr(self.as(u8), rhs)'bitvec[0..2] }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<2> {
     assoc Output: Type = BitVec<2>;
+
     fn lt(self, rhs: u32) -> BitVec<2> {
         let s: u32 = rhs % 2u32;
         if s == 0u32 {
@@ -1203,8 +1806,10 @@ impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<2> {
         }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<2> {
     assoc Output: Type = BitVec<2>;
+
     fn gt(self, rhs: u32) -> BitVec<2> {
         let s: u32 = rhs % 2u32;
         if s == 0u32 {
@@ -1218,33 +1823,32 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<2> {
 
 impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<4> {
     assoc Output: Type = BitVec<4>;
+
     fn lt(self, rhs: u32) -> BitVec<4> {
-        if rhs >= 4u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.shl(rhs)
-        }
+        if rhs >= 4u32 { runtime_panic("attempt to shift left with overflow") } else { self.shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<4> {
     assoc Output: Type = BitVec<4>;
+
     fn gt(self, rhs: u32) -> BitVec<4> {
-        if rhs >= 4u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.shr(rhs)
-        }
+        if rhs >= 4u32 { runtime_panic("attempt to shift right with overflow") } else { self.shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<4> {
     assoc Output: Type = BitVec<4>;
+
     fn lt(self, rhs: u32) -> BitVec<4> {
         let s: u32 = rhs % 4u32;
         if s == 0u32 { self } else { self.shl(s) or self.shr(4u32 - s) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<4> {
     assoc Output: Type = BitVec<4>;
+
     fn gt(self, rhs: u32) -> BitVec<4> {
         let s: u32 = rhs % 4u32;
         if s == 0u32 { self } else { self.shr(s) or self.shl(4u32 - s) }
@@ -1253,145 +1857,160 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<4> {
 
 impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<8> {
     assoc Output: Type = BitVec<8>;
+
     fn lt(self, rhs: u32) -> BitVec<8> {
-        if rhs >= 8u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.shl(rhs)
-        }
+        if rhs >= 8u32 { runtime_panic("attempt to shift left with overflow") } else { self.shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<8> {
     assoc Output: Type = BitVec<8>;
+
     fn gt(self, rhs: u32) -> BitVec<8> {
-        if rhs >= 8u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.shr(rhs)
-        }
+        if rhs >= 8u32 { runtime_panic("attempt to shift right with overflow") } else { self.shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<8> {
     assoc Output: Type = BitVec<8>;
-    fn lt(self, rhs: u32) -> BitVec<8> { self.rotl(rhs) }
+
+    fn lt(self, rhs: u32) -> BitVec<8> {
+        self.rotl(rhs)
+    }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<8> {
     assoc Output: Type = BitVec<8>;
-    fn gt(self, rhs: u32) -> BitVec<8> { self.rotr(rhs) }
+
+    fn gt(self, rhs: u32) -> BitVec<8> {
+        self.rotr(rhs)
+    }
 }
 
 impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<16> {
     assoc Output: Type = BitVec<16>;
+
     fn lt(self, rhs: u32) -> BitVec<16> {
-        if rhs >= 16u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.shl(rhs)
-        }
+        if rhs >= 16u32 { runtime_panic("attempt to shift left with overflow") } else { self.shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<16> {
     assoc Output: Type = BitVec<16>;
+
     fn gt(self, rhs: u32) -> BitVec<16> {
-        if rhs >= 16u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.shr(rhs)
-        }
+        if rhs >= 16u32 { runtime_panic("attempt to shift right with overflow") } else { self.shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<16> {
     assoc Output: Type = BitVec<16>;
-    fn lt(self, rhs: u32) -> BitVec<16> { self.rotl(rhs) }
+
+    fn lt(self, rhs: u32) -> BitVec<16> {
+        self.rotl(rhs)
+    }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<16> {
     assoc Output: Type = BitVec<16>;
-    fn gt(self, rhs: u32) -> BitVec<16> { self.rotr(rhs) }
+
+    fn gt(self, rhs: u32) -> BitVec<16> {
+        self.rotr(rhs)
+    }
 }
 
 impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<32> {
     assoc Output: Type = BitVec<32>;
+
     fn lt(self, rhs: u32) -> BitVec<32> {
-        if rhs >= 32u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.shl(rhs)
-        }
+        if rhs >= 32u32 { runtime_panic("attempt to shift left with overflow") } else { self.shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<32> {
     assoc Output: Type = BitVec<32>;
+
     fn gt(self, rhs: u32) -> BitVec<32> {
-        if rhs >= 32u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.shr(rhs)
-        }
+        if rhs >= 32u32 { runtime_panic("attempt to shift right with overflow") } else { self.shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<32> {
     assoc Output: Type = BitVec<32>;
-    fn lt(self, rhs: u32) -> BitVec<32> { self.rotl(rhs) }
+
+    fn lt(self, rhs: u32) -> BitVec<32> {
+        self.rotl(rhs)
+    }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<32> {
     assoc Output: Type = BitVec<32>;
-    fn gt(self, rhs: u32) -> BitVec<32> { self.rotr(rhs) }
+
+    fn gt(self, rhs: u32) -> BitVec<32> {
+        self.rotr(rhs)
+    }
 }
 
 impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<64> {
     assoc Output: Type = BitVec<64>;
+
     fn lt(self, rhs: u32) -> BitVec<64> {
-        if rhs >= 64u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.shl(rhs)
-        }
+        if rhs >= 64u32 { runtime_panic("attempt to shift left with overflow") } else { self.shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<64> {
     assoc Output: Type = BitVec<64>;
+
     fn gt(self, rhs: u32) -> BitVec<64> {
-        if rhs >= 64u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.shr(rhs)
-        }
+        if rhs >= 64u32 { runtime_panic("attempt to shift right with overflow") } else { self.shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<64> {
     assoc Output: Type = BitVec<64>;
-    fn lt(self, rhs: u32) -> BitVec<64> { self.rotl(rhs) }
+
+    fn lt(self, rhs: u32) -> BitVec<64> {
+        self.rotl(rhs)
+    }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<64> {
     assoc Output: Type = BitVec<64>;
-    fn gt(self, rhs: u32) -> BitVec<64> { self.rotr(rhs) }
+
+    fn gt(self, rhs: u32) -> BitVec<64> {
+        self.rotr(rhs)
+    }
 }
 
 impl Lt<.Rhs = u32, .postfix = "<"> for BitVec<128> {
     assoc Output: Type = BitVec<128>;
+
     fn lt(self, rhs: u32) -> BitVec<128> {
-        if rhs >= 128u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.shl(rhs)
-        }
+        if rhs >= 128u32 { runtime_panic("attempt to shift left with overflow") } else { self.shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for BitVec<128> {
     assoc Output: Type = BitVec<128>;
+
     fn gt(self, rhs: u32) -> BitVec<128> {
-        if rhs >= 128u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.shr(rhs)
-        }
+        if rhs >= 128u32 { runtime_panic("attempt to shift right with overflow") } else { self.shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for BitVec<128> {
     assoc Output: Type = BitVec<128>;
-    fn lt(self, rhs: u32) -> BitVec<128> { self.rotl(rhs) }
+
+    fn lt(self, rhs: u32) -> BitVec<128> {
+        self.rotl(rhs)
+    }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for BitVec<128> {
     assoc Output: Type = BitVec<128>;
-    fn gt(self, rhs: u32) -> BitVec<128> { self.rotr(rhs) }
+
+    fn gt(self, rhs: u32) -> BitVec<128> {
+        self.rotr(rhs)
+    }
 }

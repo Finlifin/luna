@@ -61,11 +61,5 @@ comptime fn classify(value: F32) -> bool {
 }
 
 comptime fn run() -> Tuple<bool, bool, bool, bool, bool> {
-    (
-        StoredNaN != StoredNaN,
-        not (F32.NaN >= 0.0),
-        1.0 / F32.Infinity == 0.0,
-        classify(F32.Infinity),
-        (-F64.Infinity) < StoredInfinity,
-    )
+    (StoredNaN != StoredNaN, not (F32.NaN >= 0.0), 1.0 / F32.Infinity == 0.0, classify(F32.Infinity), (-F64.Infinity) < StoredInfinity)
 }

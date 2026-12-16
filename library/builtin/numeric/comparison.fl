@@ -3,10 +3,7 @@ use primitives.*;
 -- Equality and total ordering, independent of formatting and allocation.
 
 -- ── Equality ───────────────────────────────────────────────────────────────
-pub trait Eq
-where
-    .Rhs: Type = Self,
-{
+pub trait Eq where .Rhs: Type = Self {
     fn eq(*self, other: *Rhs) -> bool;
 
     fn ne(*self, other: *Rhs) -> bool = not self.as(Eq<.Rhs = Rhs>).eq(other);

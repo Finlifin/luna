@@ -157,16 +157,7 @@ comptime fn ComposedEnum() -> Type {
     assumes count_intact;
     let groups_replaced = builder.replace_groups(1, 2, [[.io]]);
     assumes groups_replaced;
-    let variants_replaced =
-        builder
-            .replace_variants(
-                0,
-                2,
-                [[.net, .data], [.io, .record]],
-                [.tuple, .named],
-                [[], [.ready]],
-                [[u8], [bool]],
-            );
+    let variants_replaced = builder.replace_variants(0, 2, [[.net, .data], [.io, .record]], [.tuple, .named], [[], [.ready]], [[u8], [bool]]);
     assumes variants_replaced;
     let idle_added = builder.add_variants([[.idle]], [.unit], [[]], [[]]);
     assumes idle_added;
@@ -194,13 +185,7 @@ comptime fn ConcatenatedEnum() -> Type {
     let types: List<List<Type>> = [[]];
     let builder = meta.EnumBuilder.new(.name = .Concatenated);
     let added =
-        builder
-            .add_variants(
-                complete,
-                shapes.concat(shapes).concat(shapes),
-                names.concat(names).concat(names),
-                types.concat(types).concat(types),
-            );
+        builder.add_variants(complete, shapes.concat(shapes).concat(shapes), names.concat(names).concat(names), types.concat(types).concat(types));
     assumes added;
     let generated = builder.Build();
     let lengths_preserved = prefix.length() == 1 and paths.length() == 2 and complete.length() == 3;

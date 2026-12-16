@@ -35,13 +35,7 @@ fn run() -> bool {
     let (flag,) = single;
     var first = false;
     var second = false;
-    let packet: Tuple<Tracked, Tuple<Tracked, Tuple<>>> =
-        forward(
-            (
-                Tracked { retired: first.ref },
-                (Tracked { retired: second.ref }, empty),
-            ),
-        );
+    let packet: Tuple<Tracked, Tuple<Tracked, Tuple<>>> = forward((Tracked { retired: first.ref }, (Tracked { retired: second.ref }, empty)));
     let (head, (tail, ())) = packet;
     retire(head);
     assumes first and not second;

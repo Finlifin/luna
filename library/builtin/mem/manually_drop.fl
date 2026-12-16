@@ -1,7 +1,5 @@
-use mem.raw.{
-    drop_in_place, ptr_cast, read, unwrap_manually_drop, wrap_manually_drop,
-}
-use primitives.{MemoryView, Type};
+use mem.raw.{drop_in_place, ptr_cast, read, unwrap_manually_drop, wrap_manually_drop}
+use primitives.{MemoryView, Type}
 use protocols.memory.spec_ptr_cast;
 use protocols.resources.{Clone, Copy}
 
@@ -10,18 +8,13 @@ pub use primitives.ManuallyDropStorage;
 {-
     Wrapper inhibiting automatic compiler `Drop` for a valid initialized `T`.
 -}
-pub struct ManuallyDrop
-where
-    T,
-{
+pub struct ManuallyDrop where T {
     raw: ManuallyDropStorage<T>,
 }
 
 impl ManuallyDrop<T> where T {
     pub fn new(value: T) -> ManuallyDrop<T> {
-        ManuallyDrop<T> {
-            raw: wrap_manually_drop(value),
-        }
+        ManuallyDrop<T> { raw: wrap_manually_drop(value) }
     }
 
     pub fn into_inner(slot: ManuallyDrop<T>) -> T {

@@ -121,11 +121,7 @@ fn run() -> bool {
     let completed: completed_fields().selected = true;
     let nested: completed_outer().selected.Inner<bool>.Payload = true;
     let inferred: field(Outer).selected.Inner<bool>.Payload = true;
-    let composite: (if true { field(Outer) } else { field(Outer) })
-        .selected
-        .Inner<bool>
-        .Payload =
-        true;
+    let composite: (if true { field(Outer) } else { field(Outer) }).selected.Inner<bool>.Payload = true;
     const yes = from_packet(true);
     const no = from_packet(false);
     const fields_yes = from_fields(true);

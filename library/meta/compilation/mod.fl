@@ -77,9 +77,7 @@ pub struct FuelCounter {
 impl FuelCounter {
     pub pure comptime fn new(limit: Integer) -> FuelCounter {
         let clamped = if limit < 0 { 0 } else { limit }
-        FuelCounter {
-            remaining_steps: clamped,
-        }
+        FuelCounter { remaining_steps: clamped }
     }
 
     pub pure comptime fn remaining(self) -> Integer {
@@ -100,10 +98,10 @@ impl FuelCounter {
    `Func` and `AccessToken` are sealed against user construction via a private
    `Seal` field with no public constructor. -}
 pub mod IIR {
-    use .CompileErr;
     use ..List;
     use ..bindings;
     use ..numeric.equality.ComptimeEq;
+    use .CompileErr;
     use builtin.{bool, str, usize, void}
 
     {- Private capability witness: unnameable and unconstructible outside `IIR`. -}
@@ -162,19 +160,8 @@ pub mod IIR {
     }
 
     impl Func {
-        private pure comptime fn compiler_handle(
-            id: usize,
-            name: str,
-            .param_count: usize = 0usize,
-            .is_frozen: bool = true,
-        ) -> Func {
-            Func {
-                raw_id: id,
-                raw_name: name,
-                raw_param_count: param_count,
-                raw_is_frozen: is_frozen,
-                seal: Seal {},
-            }
+        private pure comptime fn compiler_handle(id: usize, name: str, .param_count: usize = 0usize, .is_frozen: bool = true) -> Func {
+            Func { raw_id: id, raw_name: name, raw_param_count: param_count, raw_is_frozen: is_frozen, seal: Seal {} }
         }
 
         pub pure comptime fn id(self) -> usize {
@@ -322,12 +309,7 @@ pub mod IIR {
         }
 
         {- Emit a custom external compilation artifact attributed to this active pipeline task. -}
-        pub comptime fn emit_artifact(
-            self,
-            kind: str,
-            name: str,
-            content: str,
-        ) -> !CompileErr void {
+        pub comptime fn emit_artifact(self, kind: str, name: str, content: str) -> !CompileErr void {
             if not self.raw_is_verified {
                 return error CompileErr.InvalidAccessToken;
             }
@@ -339,9 +321,7 @@ pub mod IIR {
 
     comptime impl ComptimeEq for AccessToken {
         comptime fn eq(self, other: Self) -> bool {
-            self.raw_func_id == other.raw_func_id
-                and self.raw_func_name == other.raw_func_name
-                and self.raw_is_verified == other.raw_is_verified
+            self.raw_func_id == other.raw_func_id and self.raw_func_name == other.raw_func_name and self.raw_is_verified == other.raw_is_verified
         }
     }
 
@@ -353,12 +333,7 @@ pub mod IIR {
         if not bindings.iir_verify_handle(ir.raw_id) {
             return error CompileErr.InvalidAccessToken;
         }
-        AccessToken {
-            raw_func_id: ir.raw_id,
-            raw_func_name: ir.raw_name,
-            raw_is_verified: true,
-            seal: Seal {},
-        }
+        AccessToken { raw_func_id: ir.raw_id, raw_func_name: ir.raw_name, raw_is_verified: true, seal: Seal {} }
     }
 }
 
@@ -370,10 +345,7 @@ pub pure comptime fn source_info(span: SourceSpan) -> SourceLocationInfo {
 {- Observe current target pointer width via usize layout without requiring --build-target metadata. -}
 pub pure comptime fn cfg() -> TargetCfg {
     let pointer_bytes = Type.size_of(usize);
-    TargetCfg {
-        raw_pointer_bits: (pointer_bytes.as(Integer) * 8).as(usize),
-        raw_pointer_bytes: pointer_bytes,
-    }
+    TargetCfg { raw_pointer_bits: (pointer_bytes.as(Integer) * 8).as(usize), raw_pointer_bytes: pointer_bytes }
 }
 
 {- Query known compile-time target configuration flags. -}
@@ -412,9 +384,7 @@ pub comptime fn emit_diagnostic(diagnostic: Diagnostic) -> void {
 
 {- Emit a diagnostic anchored at a source span. -}
 pub comptime fn emit_at(span: SourceSpan, level: DiagnosticLevel, message: str) -> void {
-    Diagnostic.builder(level, message)
-        .with_label(span, message, LabelStyle.primary)
-        .emit();
+    Diagnostic.builder(level, message).with_label(span, message, LabelStyle.primary).emit();
 }
 
 pub comptime fn err_at(span: SourceSpan, message: str) -> NoReturn {

@@ -2,13 +2,7 @@ use List;
 use bindings;
 use bindings.Object;
 use builtin.{Integer, Symbol, Type, void}
-use definitions.common.{
-    AttributeSpec,
-    BuildErr,
-    ClauseSpec,
-    ItemHandle,
-    has_duplicate_symbols,
-}
+use definitions.common.{AttributeSpec, BuildErr, ClauseSpec, ItemHandle, has_duplicate_symbols}
 use definitions.functions.FunctionBuilder;
 
 {-
@@ -26,26 +20,12 @@ pub struct ImplBuilder {
 impl ImplBuilder {
     pub pure comptime fn new_inherent(target: Type) -> Self {
         let empty_bindings: Object = {}
-        Self {
-            target_type: target,
-            trait_type: null,
-            clauses: [],
-            assoc_bindings: empty_bindings,
-            methods: [],
-            attributes: [],
-        }
+        Self { target_type: target, trait_type: null, clauses: [], assoc_bindings: empty_bindings, methods: [], attributes: [] }
     }
 
     pub pure comptime fn new_trait(target: Type, trait_type: Type) -> Self {
         let empty_bindings: Object = {}
-        Self {
-            target_type: target,
-            trait_type: trait_type,
-            clauses: [],
-            assoc_bindings: empty_bindings,
-            methods: [],
-            attributes: [],
-        }
+        Self { target_type: target, trait_type: trait_type, clauses: [], assoc_bindings: empty_bindings, methods: [], attributes: [] }
     }
 
     pub pure comptime fn TargetType(self) -> Type {
@@ -97,15 +77,10 @@ impl ImplBuilder {
         self.validate()!;
         self.trait_type match {
             tr? => {
-                let ok = bindings.TryBuildTraitImpl(
-                    self.target_type,
-                    tr,
-                    self.assoc_bindings,
-                    self.methods,
-                ) match {
+                let ok = bindings.TryBuildTraitImpl(self.target_type, tr, self.assoc_bindings, self.methods) match {
                     published? => published,
                     null => return error BuildErr.OrphanViolation,
-                };
+                }
                 if not ok {
                     return error BuildErr.ConflictingImpl;
                 }
@@ -119,7 +94,7 @@ impl ImplBuilder {
         let ok = bindings.TryBuildImpl(self.target_type, self.methods) match {
             published? => published,
             null => return error BuildErr.OrphanViolation,
-        };
+        }
         if not ok {
             return error BuildErr.ConflictingImpl;
         }

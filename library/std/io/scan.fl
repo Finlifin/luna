@@ -8,7 +8,6 @@ use asm.x86.X86;
     - SSE2 16 bytes/iter baseline on x86-64
     - Portable 8-byte SWAR fallback for short tails & non-x86-64 targets
 -}
-
 const SWAR_LO: u64 = 72340172838076673;      -- 0x0101_0101_0101_0101
 const SWAR_HI: u64 = 9259542123273814144;    -- 0x8080_8080_8080_8080
 
@@ -46,9 +45,7 @@ pub unsafe fn find_byte_fast(base: usize, len: usize, needle: u8) -> usize {
         if len >= 64 {
             let vneedle = X86.avx512.splat_epi8'intrinsic(needle).as(Array<u8, 64>);
             while pos + 64 <= len {
-                let chunk = X86.avx512.loadu_512'intrinsic(
-                    builtin.math.wrapping_add(base, pos),
-                ).as(Array<u8, 64>);
+                let chunk = X86.avx512.loadu_512'intrinsic(builtin.math.wrapping_add(base, pos)).as(Array<u8, 64>);
                 let mask = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, vneedle).as(u64);
                 if mask != 0 {
                     return pos + ctz_u64_usize(mask);
@@ -62,9 +59,7 @@ pub unsafe fn find_byte_fast(base: usize, len: usize, needle: u8) -> usize {
         if pos + 32 <= len {
             let vneedle = X86.avx2.splat_epi8'intrinsic(needle).as(Array<u8, 32>);
             while pos + 32 <= len {
-                let chunk = X86.avx2.loadu_256'intrinsic(
-                    builtin.math.wrapping_add(base, pos),
-                ).as(Array<u8, 32>);
+                let chunk = X86.avx2.loadu_256'intrinsic(builtin.math.wrapping_add(base, pos)).as(Array<u8, 32>);
                 let eq = X86.avx2.vpcmpeqb'intrinsic(chunk, vneedle).as(Array<u8, 32>);
                 let mask = X86.avx2.vpmovmskb'intrinsic(eq).as(u32);
                 if mask != 0 {
@@ -79,9 +74,7 @@ pub unsafe fn find_byte_fast(base: usize, len: usize, needle: u8) -> usize {
         if pos + 16 <= len {
             let vneedle = X86.sse2.splat_epi8'intrinsic(needle).as(Array<u8, 16>);
             while pos + 16 <= len {
-                let chunk = X86.sse2.loadu_128'intrinsic(
-                    builtin.math.wrapping_add(base, pos),
-                ).as(Array<u8, 16>);
+                let chunk = X86.sse2.loadu_128'intrinsic(builtin.math.wrapping_add(base, pos)).as(Array<u8, 16>);
                 let eq = X86.sse2.pcmpeqb'intrinsic(chunk, vneedle).as(Array<u8, 16>);
                 let mask = X86.sse2.pmovmskb'intrinsic(eq).as(u32);
                 if mask != 0 {
@@ -96,7 +89,7 @@ pub unsafe fn find_byte_fast(base: usize, len: usize, needle: u8) -> usize {
     if pos + 8 <= len {
         let pattern = splat_u64_byte(needle);
         while pos + 8 <= len {
-            let word = builtin.mem.raw_read_unaligned(u64, builtin.math.wrapping_add(base, pos),);
+            let word = builtin.mem.raw_read_unaligned(u64, builtin.math.wrapping_add(base, pos));
             let x = builtin.math.bit_xor(word, pattern);
             let sub = builtin.math.wrapping_sub(x, SWAR_LO);
             let inv = builtin.math.bit_xor(x, 18446744073709551615u64);

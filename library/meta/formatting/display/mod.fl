@@ -1,54 +1,10 @@
 use bindings;
-use builtin.{
-    Integer,
-    Symbol,
-    Type,
-    bf16,
-    bool,
-    char,
-    f16,
-    f32,
-    f64,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    str,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-}
-use builtin.fmt.options.{
-    FormatOptions,
-    parse_comptime_int_options,
-    parse_float_options,
-    parse_int_options,
-    parse_plain_options,
-    parse_text_options,
-}
-use data.text.{ComptimeTextBytes, str_from_char};
-use formatting.float.{
-    format_bf16_formatted_comptime,
-    format_f16_formatted_comptime,
-    format_f32_formatted_comptime,
-    format_f64_formatted_comptime,
-}
-use formatting.helpers.{
-    format_integer_comptime,
-    format_signed_comptime,
-    format_unsigned_comptime,
-    pad_comptime_str,
-    truncate_comptime_str,
-}
-use numeric.bindings.{
-    isize_representation as comptime_isize_representation,
-    usize_representation as comptime_usize_representation,
-}
+use builtin.fmt.options.{FormatOptions, parse_comptime_int_options, parse_float_options, parse_int_options, parse_plain_options, parse_text_options}
+use builtin.{Integer, Symbol, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize}
+use data.text.{ComptimeTextBytes, str_from_char}
+use formatting.float.{format_bf16_formatted_comptime, format_f16_formatted_comptime, format_f32_formatted_comptime, format_f64_formatted_comptime}
+use formatting.helpers.{format_integer_comptime, format_signed_comptime, format_unsigned_comptime, pad_comptime_str, truncate_comptime_str}
+use numeric.bindings.{isize_representation as comptime_isize_representation, usize_representation as comptime_usize_representation}
 
 {-
     Comptime-only human-facing formatting protocol. Shares the `fmt` method name
@@ -61,7 +17,7 @@ pub pure comptime trait ComptimeDisplay {
 comptime impl ComptimeDisplay for bool {
     comptime fn fmt(self, .format: str = "") -> str {
         let opts: FormatOptions = parse_plain_options(format);
-        let text = if self { "true" } else { "false" };
+        let text = if self { "true" } else { "false" }
         pad_comptime_str("", text, opts, false, false)
     }
 }

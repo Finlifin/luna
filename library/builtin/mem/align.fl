@@ -1,5 +1,5 @@
-use numeric.math_intrinsics;
 use numeric.comparison.{Eq, Ord, Order}
+use numeric.math_intrinsics;
 use primitives.{Type, bool, usize}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
@@ -15,11 +15,7 @@ pub struct Align {
 
 impl Align {
     pub pure fn new(bytes: usize) -> ?Align {
-        if bytes == 0 or math_intrinsics.bit_and(bytes, bytes - 1) != 0 {
-            null
-        } else {
-            Align { bytes: bytes }
-        }
+        if bytes == 0 or math_intrinsics.bit_and(bytes, bytes - 1) != 0 { null } else { Align { bytes: bytes } }
     }
 
     pub unsafe fn new_unchecked(bytes: usize) -> Align {
@@ -64,7 +60,11 @@ impl Ord for Align {
 }
 
 impl Hash for Align {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
         self.bytes.as(Hash).hash(state);
     }
 }

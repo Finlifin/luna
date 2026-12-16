@@ -10,8 +10,8 @@ pub mod grammar;
 pub mod reader;
 pub mod writer;
 
-pub use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_string, to_json_vec};
-pub use dom.{JsonDoc, JsonField, JsonNode, parse_json, parse_json_slice};
+pub use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_string, to_json_vec}
+pub use dom.{JsonDoc, JsonField, JsonNode, parse_json, parse_json_slice}
 pub use grammar.{
     JsonByte,
     JsonDelimByte,
@@ -28,27 +28,17 @@ pub use grammar.{
     json_keyword4,
     json_string_byte,
     pack_be_u32,
-};
-pub use reader.{JsonReader, JsonStr};
-pub use writer.{write_byte, write_bytes, write_json_num, write_json_str};
+}
+pub use reader.{JsonReader, JsonStr}
+pub use writer.{write_byte, write_bytes, write_json_num, write_json_str}
 
 use std.mem.ArenaAllocator;
 use std.prelude.*;
-use std.text.utf8.{
-    Utf8Byte,
-    Utf8CodePoints,
-    decode_hex_digit,
-    decode_utf8_step,
-    encode_utf8_raw,
-    utf8_byte,
-    utf8_len,
-    validate_utf8_slice,
-};
+use std.text.utf8.{Utf8Byte, Utf8CodePoints, decode_hex_digit, decode_utf8_step, encode_utf8_raw, utf8_byte, utf8_len, validate_utf8_slice}
 
 -- ============================================================================
 -- Pattern-Enum `std.text.utf8` + `json_kit_neo` Conformance & Roundtrip Tests
 -- ============================================================================
-
 fn expect(cond: bool) {
     return while cond;
     std.thread.panic("json_kit_neo assertion failed");
@@ -67,9 +57,9 @@ test utf8_pattern_enum_roundtrip_and_validation {
         let cp = samples[i].*;
         expect(utf8_len(cp) == expected_lens[i].*);
         var buf: Array<u8, 4> = [0u8, 0u8, 0u8, 0u8];
-        let n = unsafe { encode_utf8_raw(buf.as_ptr(), cp) };
+        let n = unsafe { encode_utf8_raw(buf.as_ptr(), cp) }
         expect(n == expected_lens[i].*);
-        let (dec_cp, dec_n)? = unsafe { decode_utf8_step(buf.as_ptr(), n) } else { fail() };
+        let (dec_cp, dec_n)? = unsafe { decode_utf8_step(buf.as_ptr(), n) } else { fail() }
         expect(dec_cp == cp);
         expect(dec_n == n);
         i = i.wrapping_add(1usize);
@@ -82,28 +72,60 @@ test utf8_pattern_enum_roundtrip_and_validation {
 
     -- Reject overlong 2-byte sequence (0xC0 0x80)
     let overlong: Array<u8, 2> = [0xC0u8, 0x80u8];
-    let bad = unsafe { decode_utf8_step(overlong.as_ptr(), 2usize) };
-    expect(bad match { null => true, _ => false });
+    let bad = unsafe { decode_utf8_step(overlong.as_ptr(), 2usize) }
+    expect(
+        bad match {
+            null => true,
+            _ => false,
+        },
+    );
 
     -- Code point iterator over mixed ASCII + CJK + emoji UTF-8 string
     var iter = Utf8CodePoints.new("Aé中😀");
-    let c0? = iter.next() else { fail() };
-    let c1? = iter.next() else { fail() };
-    let c2? = iter.next() else { fail() };
-    let c3? = iter.next() else { fail() };
+    let c0? = iter.next() else { fail() }
+    let c1? = iter.next() else { fail() }
+    let c2? = iter.next() else { fail() }
+    let c3? = iter.next() else { fail() }
     expect(c0 == 0x41u32);
     expect(c1 == 0x00E9u32);
     expect(c2 == 0x4E2Du32);
     expect(c3 == 0x1F600u32);
-    expect(iter.next() match { null => true, _ => false });
+    expect(
+        iter.next() match {
+            null => true,
+            _ => false,
+        },
+    );
 }
 
 test neo_primitives_and_strict_numbers {
-    expect(from_json_str(bool, "true")! { _ => fail() } == true);
-    expect(from_json_str(bool, " \t\n\rfalse ")! { _ => fail() } == false);
-    expect(from_json_str(i64, "-9223372036854775808")! { _ => fail() } == -9223372036854775808i64);
-    expect(from_json_str(u64, "18446744073709551615")! { _ => fail() } == 18446744073709551615u64);
-    let f = from_json_str(f64, "3.141592653589793")! { _ => fail() };
+    expect(
+        from_json_str(bool, "true")! {
+            _ => fail(),
+        }
+            == true,
+    );
+    expect(
+        from_json_str(bool, " \t\n\rfalse ")! {
+            _ => fail(),
+        }
+            == false,
+    );
+    expect(
+        from_json_str(i64, "-9223372036854775808")! {
+            _ => fail(),
+        }
+            == -9223372036854775808i64,
+    );
+    expect(
+        from_json_str(u64, "18446744073709551615")! {
+            _ => fail(),
+        }
+            == 18446744073709551615u64,
+    );
+    let f = from_json_str(f64, "3.141592653589793")! {
+        _ => fail(),
+    }
     expect(f > 3.14159 and f < 3.14160);
 
     -- RFC 8259 strict rejections
@@ -121,7 +143,7 @@ test neo_zero_copy_strings_escapes_and_surrogates {
     var arena = ArenaAllocator.new();
     let s = from_json_str(JsonStr<.A = ArenaAllocator, .allocator = arena.ref>, "\"hello world\"")! {
         _ => fail(),
-    };
+    }
     expect(s.is_borrowed());
     expect(s.equals_str("hello world"));
     expect(arena.total_allocated() == 0usize);
@@ -129,7 +151,7 @@ test neo_zero_copy_strings_escapes_and_surrogates {
     -- Escaped string with surrogate pair `\uD83D\uDE00` (😀) allocates into arena
     let esc = from_json_str(JsonStr<.A = ArenaAllocator, .allocator = arena.ref>, "\"line1\\n\\t\\uD83D\\uDE00\"")! {
         _ => fail(),
-    };
+    }
     expect(esc.is_owned());
     expect(esc.equals_str("line1\n\t😀"));
     expect(arena.total_allocated() > 0usize);
@@ -139,30 +161,40 @@ test neo_zero_copy_strings_escapes_and_surrogates {
     expect(from_json_str(String, "\"\\uDC00\"").contains_err(JsonErr.InvalidUnicode));
     expect(from_json_str(String, "\"\\q\"").contains_err(JsonErr.InvalidEscape));
     let bad_ctrl: Array<u8, 3> = [0x22u8, 0x07u8, 0x22u8];
-    let bad_sl = unsafe { Slice<u8>.from_raw_parts(bad_ctrl.as_ptr().addr(), 3usize) };
+    let bad_sl = unsafe { Slice<u8>.from_raw_parts(bad_ctrl.as_ptr().addr(), 3usize) }
     expect(from_json_slice(String, bad_sl).contains_err(JsonErr.ControlCharInString));
 
     -- Reject invalid UTF-8 in raw byte slice
     let bad_utf8: Array<u8, 4> = [0x22u8, 0xFFu8, 0xFEu8, 0x22u8];
-    let bad_utf8_sl = unsafe { Slice<u8>.from_raw_parts(bad_utf8.as_ptr().addr(), 4usize) };
+    let bad_utf8_sl = unsafe { Slice<u8>.from_raw_parts(bad_utf8.as_ptr().addr(), 4usize) }
     expect(from_json_slice(String, bad_utf8_sl).contains_err(JsonErr.InvalidUtf8));
 }
 
 test neo_dom_roundtrip_collections_and_depth_limit {
     let payload = "{\"users\":[{\"id\":1,\"name\":\"Alice\",\"ok\":true,\"note\":null},{\"id\":2,\"name\":\"Bob\\n2\",\"ok\":false,\"score\":98.5}]}";
-    let dom = parse_json(payload)! { _ => fail() };
-    let re = dom.to_json_string()! { _ => fail() };
+    let dom = parse_json(payload)! {
+        _ => fail(),
+    }
+    let re = dom.to_json_string()! {
+        _ => fail(),
+    }
     expect(re.as_str() == payload);
 
     -- Typed Vec<i64> roundtrip
-    let nums = from_json_str(Vec<i64>, "[10, -20, 0, 42, 999999]")! { _ => fail() };
+    let nums = from_json_str(Vec<i64>, "[10, -20, 0, 42, 999999]")! {
+        _ => fail(),
+    }
     expect(nums.len() == 5usize);
-    let nums_json = to_json_string(nums.ref)! { _ => fail() };
+    let nums_json = to_json_string(nums.ref)! {
+        _ => fail(),
+    }
     expect(nums_json.as_str() == "[10,-20,0,42,999999]");
 
     -- Depth limit enforcement
     expect(from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 2usize).contains_err(JsonErr.DepthLimitExceeded));
-    let deep = from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 3usize)! { _ => fail() };
+    let deep = from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 3usize)! {
+        _ => fail(),
+    }
     expect(deep.len() == 1usize);
 }
 
@@ -185,24 +217,34 @@ derive JsonEncode, JsonDecode for DerivedResponse;
 test neo_streaming_derive_json_encode_decode_and_arena {
     -- Out-of-order keys + unknown nested key skipped + optional omitted
     let raw_in = "{\"unknown\":{\"skip\":[1,2,true]},\"metrics\":[{\"value\":42,\"name\":\"rps\"}],\"ok\":true,\"id\":7}";
-    let parsed = from_json_str(DerivedResponse, raw_in)! { _ => fail() };
+    let parsed = from_json_str(DerivedResponse, raw_in)! {
+        _ => fail(),
+    }
     expect(parsed.id == 7u64);
     expect(parsed.ok);
-    expect(parsed.ref.tag match { null => true, _? => false });
+    expect(
+        parsed.ref.tag match {
+            null => true,
+            _? => false,
+        },
+    );
     expect(parsed.metrics.len() == 1usize);
-    let m0? = parsed.metrics.get_ref(0usize) else { fail() };
+    let m0? = parsed.metrics.get_ref(0usize) else { fail() }
     expect(m0.name.as_str() == "rps");
     expect(m0.value.* == 42u64);
 
     -- Direct zero-DOM streaming encode into an ArenaAllocator scratch buffer
     var arena = ArenaAllocator.new();
     var out = Vec<u8, .A = ArenaAllocator, .allocator = arena.ref>.new();
-    to_json_vec(parsed.ref, out.ref)! { _ => fail() };
-    let encoded = unsafe { String<.A = ArenaAllocator, .allocator = arena.ref>.from_utf8_vec_unchecked(out) };
+    to_json_vec(parsed.ref, out.ref)! {
+        _ => fail(),
+    }
+    let encoded = unsafe { String<.A = ArenaAllocator, .allocator = arena.ref>.from_utf8_vec_unchecked(out) }
     expect(encoded.as_str() == "{\"id\":7,\"ok\":true,\"tag\":null,\"metrics\":[{\"name\":\"rps\",\"value\":42}]}");
 
     -- Missing required field fails cleanly with `JsonErr.MissingField`
     expect(from_json_str(DerivedMetric, "{\"name\":\"only_name\"}").contains_err(JsonErr.MissingField));
+
     -- Duplicate field fails cleanly with `JsonErr.DuplicateField`
     expect(from_json_str(DerivedMetric, "{\"name\":\"a\",\"value\":1,\"value\":2}").contains_err(JsonErr.DuplicateField));
 }
@@ -226,10 +268,20 @@ test neo_exhaustive_256_byte_checked_classification {
         expect(is_json_digit(b) == ref_digit);
         expect(is_json_delim(b) == ref_delim);
 
-        if json_byte(b) match { _? => true, null => false } {
+        if
+            json_byte(b) match {
+                _? => true,
+                null => false,
+            }
+        {
             jb_valid = jb_valid.wrapping_add(1u32);
         }
-        if json_delim_byte(b) match { _? => true, null => false } {
+        if
+            json_delim_byte(b) match {
+                _? => true,
+                null => false,
+            }
+        {
             jd_valid = jd_valid.wrapping_add(1u32);
         }
 
@@ -266,10 +318,21 @@ test neo_exhaustive_256_byte_checked_classification {
         }
 
         -- Checked `JsonEscapeByte.try_from`: 137 valid bytes, 119 rejected.
-        let ref_esc_valid = b == 0x22u8 or b == 0x5Cu8 or b == 0x2Fu8 or b == 0x62u8
-            or b == 0x66u8 or b == 0x6Eu8 or b == 0x72u8 or b == 0x74u8 or b == 0x75u8
-            or b >= 0x80u8;
-        let esc_hit = json_escape_byte(b) match { _? => true, null => false };
+        let ref_esc_valid =
+            b == 0x22u8
+                or b == 0x5Cu8
+                or b == 0x2Fu8
+                or b == 0x62u8
+                or b == 0x66u8
+                or b == 0x6Eu8
+                or b == 0x72u8
+                or b == 0x74u8
+                or b == 0x75u8
+                or b >= 0x80u8;
+        let esc_hit = json_escape_byte(b) match {
+            _? => true,
+            null => false,
+        }
         expect(esc_hit == ref_esc_valid);
         if esc_hit {
             je_valid = je_valid.wrapping_add(1u32);
@@ -281,7 +344,7 @@ test neo_exhaustive_256_byte_checked_classification {
             b >= 0x41u8 and b <= 0x46u8 => b.wrapping_sub(0x41u8).wrapping_add(10u8)'bitvec.as(u32),
             b >= 0x61u8 and b <= 0x66u8 => b.wrapping_sub(0x61u8).wrapping_add(10u8)'bitvec.as(u32),
             else => null,
-        };
+        }
         let got_hex = decode_hex_digit(b);
         (got_hex, ref_hex) match {
             (g?, r?) => expect(g == r),
@@ -303,15 +366,37 @@ test neo_exhaustive_256_byte_checked_classification {
     let w_null = pack_be_u32(0x6Eu8, 0x75u8, 0x6Cu8, 0x6Cu8);
     let w_alse = pack_be_u32(0x61u8, 0x6Cu8, 0x73u8, 0x65u8);
     let w_bad = pack_be_u32(0x74u8, 0x72u8, 0x75u8, 0x66u8);
-    expect(json_keyword4(w_true) match { .kw_true? => true, _ => false });
-    expect(json_keyword4(w_null) match { .kw_null? => true, _ => false });
-    expect(json_keyword4(w_alse) match { .kw_alse? => true, _ => false });
-    expect(json_keyword4(w_bad) match { null => true, _ => false });
+    expect(
+        json_keyword4(w_true) match {
+            .kw_true? => true,
+            _ => false,
+        },
+    );
+    expect(
+        json_keyword4(w_null) match {
+            .kw_null? => true,
+            _ => false,
+        },
+    );
+    expect(
+        json_keyword4(w_alse) match {
+            .kw_alse? => true,
+            _ => false,
+        },
+    );
+    expect(
+        json_keyword4(w_bad) match {
+            null => true,
+            _ => false,
+        },
+    );
 }
 
 test neo_single_scan_numbers_midpoints_and_escaped_keys {
     -- Escaped object key (`"\u006eame"` == `"name"`) through hoisted `key_s = key.as_str()` dispatch DAG
-    let esc_metric = from_json_str(DerivedMetric, "{\"\\u006eame\":\"lat\",\"value\":123456789012345}")! { _ => fail() };
+    let esc_metric = from_json_str(DerivedMetric, "{\"\\u006eame\":\"lat\",\"value\":123456789012345}")! {
+        _ => fail(),
+    }
     expect(esc_metric.name.as_str() == "lat");
     expect(esc_metric.value == 123456789012345u64);
 
@@ -322,23 +407,37 @@ test neo_single_scan_numbers_midpoints_and_escaped_keys {
     -- Single-scan DOM: i64 overflow falls back cleanly to f64, negative zero preserves sign bit,
     -- and Proposal 0007 §4.4 midpoint numbers round to opposite adjacent f64 values!
     let src = "[18446744073709551615,-0.0,1.00000000000000011101,1.00000000000000011103]";
-    let doc = parse_json(src)! { _ => fail() };
-    let root_node? = doc.nodes.get(doc.root) else { fail() };
+    let doc = parse_json(src)! {
+        _ => fail(),
+    }
+    let root_node? = doc.nodes.get(doc.root) else { fail() }
     root_node match {
         .array_val(start, len) => {
             expect(len == 4usize);
-            let n0? = doc.children.get(start) else { fail() };
-            let n1? = doc.children.get(start.wrapping_add(1usize)) else { fail() };
-            let n2? = doc.children.get(start.wrapping_add(2usize)) else { fail() };
-            let n3? = doc.children.get(start.wrapping_add(3usize)) else { fail() };
-            let v0? = doc.nodes.get(n0) else { fail() };
-            let v1? = doc.nodes.get(n1) else { fail() };
-            let v2? = doc.nodes.get(n2) else { fail() };
-            let v3? = doc.nodes.get(n3) else { fail() };
-            v0 match { .float_val(f) => expect(f'bitvec.as(u64) == 4895412794951729152u64), _ => fail() };
-            v1 match { .float_val(f) => expect(f'bitvec.as(u64) == 9223372036854775808u64), _ => fail() };
-            v2 match { .float_val(f) => expect(f'bitvec.as(u64) == 4607182418800017408u64), _ => fail() };
-            v3 match { .float_val(f) => expect(f'bitvec.as(u64) == 4607182418800017409u64), _ => fail() };
+            let n0? = doc.children.get(start) else { fail() }
+            let n1? = doc.children.get(start.wrapping_add(1usize)) else { fail() }
+            let n2? = doc.children.get(start.wrapping_add(2usize)) else { fail() }
+            let n3? = doc.children.get(start.wrapping_add(3usize)) else { fail() }
+            let v0? = doc.nodes.get(n0) else { fail() }
+            let v1? = doc.nodes.get(n1) else { fail() }
+            let v2? = doc.nodes.get(n2) else { fail() }
+            let v3? = doc.nodes.get(n3) else { fail() }
+            v0 match {
+                .float_val(f) => expect(f'bitvec.as(u64) == 4895412794951729152u64),
+                _ => fail(),
+            }
+            v1 match {
+                .float_val(f) => expect(f'bitvec.as(u64) == 9223372036854775808u64),
+                _ => fail(),
+            }
+            v2 match {
+                .float_val(f) => expect(f'bitvec.as(u64) == 4607182418800017408u64),
+                _ => fail(),
+            }
+            v3 match {
+                .float_val(f) => expect(f'bitvec.as(u64) == 4607182418800017409u64),
+                _ => fail(),
+            };
         },
         _ => fail(),
     };

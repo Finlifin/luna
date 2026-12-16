@@ -11,14 +11,7 @@ use types;
 
 pub use comptime_traits.ComptimeRegexMatchOps;
 pub use errors.RegexErr;
-pub use traits.{
-    DynamicRegexCompile,
-    PatternCompile,
-    PatternMatchCode,
-    RegexCapturesOps,
-    RegexMatchOps,
-    RegexReplace,
-}
+pub use traits.{DynamicRegexCompile, PatternCompile, PatternMatchCode, RegexCapturesOps, RegexMatchOps, RegexReplace}
 pub use types.{CaptureGroupInfo, MatchAnchor, RegexFlags, RegexSpan}
 
 pub mod attrs {

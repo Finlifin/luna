@@ -5,7 +5,6 @@ use fast_num.write_num_ptr;
 use luts.ESC_CHAR_LUT;
 use simd;
 use simd_json;
-use std.simd.{Mask, Simd, u8x16, u8x32, u8x64}
 use std.mem.{
     AllocErr,
     Allocator,
@@ -19,6 +18,7 @@ use std.mem.{
     ScratchAllocator,
 }
 use std.prelude.*;
+use std.simd.{Mask, Simd, u8x16, u8x32, u8x64}
 
 {-
     High-throughput raw-pointer JSON output sink (`JsonRawSink`), zero-overhead
@@ -297,7 +297,13 @@ pub unsafe fn find_byte_fast(src: *u8, len: usize, needle: u8) -> usize {
         return pos.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3)) while m != 0;
         pos = pos.wrapping_add(8);
     }
-    return pos.wrapping_add(simd.bytes.find_byte_raw(src.padding_add(pos), len.wrapping_sub(pos), needle) match { idx? => idx, null => len.wrapping_sub(pos) }) while len.wrapping_sub(pos) >= 64;
+    return pos
+        .wrapping_add(
+            simd.bytes.find_byte_raw(src.padding_add(pos), len.wrapping_sub(pos), needle) match {
+                idx? => idx,
+                null => len.wrapping_sub(pos),
+            },
+        ) while len.wrapping_sub(pos) >= 64;
     while pos < len {
         return pos while src.padding_add(pos).* == needle;
         pos = pos.wrapping_add(1);
@@ -340,11 +346,12 @@ unsafe fn write_quoted_escaped_scalar_slow(dst: *u8, src: *u8, len: usize) -> us
 
 ^inline_always
 pure fn escape_mask(v: Simd<u8, N>) -> Mask<N>
-where N: usize, requires std.simd.backend.is_valid_lane_count(N), requires Simd<u8, N> :- Copy
+where
+    N: usize,
+    requires std.simd.backend.is_valid_lane_count(N),
+    requires Simd<u8, N> :- Copy,
 {
-    v.lt(Simd<u8, N>.splat(0x20u8))
-        .bit_or(v.eq(Simd<u8, N>.splat(0x22u8)))
-        .bit_or(v.eq(Simd<u8, N>.splat(0x5Cu8)))
+    v.lt(Simd<u8, N>.splat(0x20u8)).bit_or(v.eq(Simd<u8, N>.splat(0x22u8))).bit_or(v.eq(Simd<u8, N>.splat(0x5Cu8)))
 }
 
 {-

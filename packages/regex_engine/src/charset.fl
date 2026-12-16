@@ -31,14 +31,16 @@ pub pure fn is_digit_byte(b: u8) -> bool {
 
 -- ── Typed-Pointer & SIMD Byte Scanning Helpers ───────────────────────────────
 pub unsafe fn read_byte_ptr(ptr: *u8, idx: usize) -> u8
-where outcomes builtin.read(ptr) and system()
+where
+    outcomes builtin.read(ptr) and system(),
 {
     builtin.mem.read(ptr.padding_add(idx))
 }
 
 -- SWAR 8-byte word equality + scalar tail for fast prefix/literal verification.
 pub unsafe fn bytes_eq_ptr(a: *u8, b: *u8, len: usize) -> bool
-where outcomes builtin.read(a, b) and system()
+where
+    outcomes builtin.read(a, b) and system(),
 {
     var i: usize = 0;
 
@@ -63,7 +65,8 @@ where outcomes builtin.read(a, b) and system()
 -- SIMD-accelerated literal substring search using `simd.bytes.find_byte_ptr` (`memchr`)
 -- to skip non-matching prefixes at AVX-512 / AVX2 / SSE2 throughput.
 pub fn find_literal_simd(text_ptr: *u8, text_len: usize, start: usize, pat_ptr: *u8, pat_len: usize) -> ?usize
-where outcomes builtin.read(text_ptr, pat_ptr) and system()
+where
+    outcomes builtin.read(text_ptr, pat_ptr) and system(),
 {
     if pat_len == 0 {
         if start <= text_len {
@@ -79,9 +82,7 @@ where outcomes builtin.read(text_ptr, pat_ptr) and system()
     var pos = start;
     while pos <= last_start {
         let search_len = last_start - pos + 1;
-        let off? = unsafe { simd.bytes.find_byte_raw(text_ptr.padding_add(pos), search_len, first) } else {
-            return null;
-        }
+        let off? = unsafe { simd.bytes.find_byte_raw(text_ptr.padding_add(pos), search_len, first) } else { return null; }
         let cand = pos + off;
         if pat_len == 1 {
             return cand;

@@ -1,16 +1,9 @@
-use std.prelude.*;
-use std.mem.{AllocErr, ArenaAllocator};
 use errors.SemVerErr;
 use req.VersionReq;
-use solver.{
-    ConflictKind,
-    ConflictReport,
-    resolve_best,
-    resolve_best_all,
-    resolve_best_owned,
-    satisfies_all,
-};
-use version.{Version, VersionRef};
+use solver.{ConflictKind, ConflictReport, resolve_best, resolve_best_all, resolve_best_owned, satisfies_all}
+use std.mem.{AllocErr, ArenaAllocator}
+use std.prelude.*;
+use version.{Version, VersionRef}
 
 fn check(cond: bool) {
     assumes cond;
@@ -72,71 +65,93 @@ test semver_parse_valid_and_components {
 
 test semver_reject_invalid_and_leading_zeros {
     let r1 = VersionRef.parse("");
-    check(r1 match {
-        error .EmptyInput => true,
-        _ => false,
-    });
+    check(
+        r1 match {
+            error .EmptyInput => true,
+            _ => false,
+        },
+    );
 
     let r2 = VersionRef.parse("01.2.3");
-    check(r2 match {
-        error .LeadingZero => true,
-        _ => false,
-    });
+    check(
+        r2 match {
+            error .LeadingZero => true,
+            _ => false,
+        },
+    );
 
     let r3 = VersionRef.parse("1.02.3");
-    check(r3 match {
-        error .LeadingZero => true,
-        _ => false,
-    });
+    check(
+        r3 match {
+            error .LeadingZero => true,
+            _ => false,
+        },
+    );
 
     let r4 = VersionRef.parse("1.2.03");
-    check(r4 match {
-        error .LeadingZero => true,
-        _ => false,
-    });
+    check(
+        r4 match {
+            error .LeadingZero => true,
+            _ => false,
+        },
+    );
 
     let r5 = VersionRef.parse("1.2.3-01");
-    check(r5 match {
-        error .LeadingZero => true,
-        _ => false,
-    });
+    check(
+        r5 match {
+            error .LeadingZero => true,
+            _ => false,
+        },
+    );
 
     let r6 = VersionRef.parse("1.2");
-    check(r6 match {
-        error .MissingPatch => true,
-        _ => false,
-    });
+    check(
+        r6 match {
+            error .MissingPatch => true,
+            _ => false,
+        },
+    );
 
     let r7 = VersionRef.parse("1.2.3-");
-    check(r7 match {
-        error .InvalidPrerelease => true,
-        _ => false,
-    });
+    check(
+        r7 match {
+            error .InvalidPrerelease => true,
+            _ => false,
+        },
+    );
 
     let r8 = VersionRef.parse("1.2.3-alpha..1");
-    check(r8 match {
-        error .InvalidPrerelease => true,
-        _ => false,
-    });
+    check(
+        r8 match {
+            error .InvalidPrerelease => true,
+            _ => false,
+        },
+    );
 
     let r9 = VersionRef.parse("1.2.3+");
-    check(r9 match {
-        error .InvalidBuildMetadata => true,
-        _ => false,
-    });
+    check(
+        r9 match {
+            error .InvalidBuildMetadata => true,
+            _ => false,
+        },
+    );
 
     let r10 = VersionRef.parse("v1.2.3");
-    check(r10 match {
-        error .InvalidNumber => true,
-        _ => false,
-    });
+    check(
+        r10 match {
+            error .InvalidNumber => true,
+            _ => false,
+        },
+    );
 
     -- Overflow check
     let r11 = VersionRef.parse("99999999999999999999999.0.0");
-    check(r11 match {
-        error .NumericOverflow => true,
-        _ => false,
-    });
+    check(
+        r11 match {
+            error .NumericOverflow => true,
+            _ => false,
+        },
+    );
 }
 
 fn expect_ver(s: str) -> Version {
@@ -188,10 +203,12 @@ test semver_spec_precedence_chain {
     let b1 = expect_vref("1.0.0-alpha+001");
     let b2 = expect_vref("1.0.0-alpha+20130313144700");
     check(b1.ref.eq(b2.ref));
-    check(b1.ref.cmp(b2.ref) match {
-        .equal => true,
-        _ => false,
-    });
+    check(
+        b1.ref.cmp(b2.ref) match {
+            .equal => true,
+            _ => false,
+        },
+    );
     check(not b1.exact_eq(b2));
 }
 
@@ -288,10 +305,12 @@ test semver_solver_resolve_and_conflicts {
 
     let req1 = expect_req("^1.1.0");
     let best1 = resolve_best(versions.ref.as_slice(), req1.ref);
-    check(best1 match {
-        idx? => idx == 2,
-        null => false,
-    });
+    check(
+        best1 match {
+            idx? => idx == 2,
+            null => false,
+        },
+    );
 
     -- Multi-requirement resolution
     var reqs_ok = Vec<VersionReq>.new();
@@ -299,10 +318,12 @@ test semver_solver_resolve_and_conflicts {
     let _ = reqs_ok.ref.push(expect_req("<2.1.0"));
     check(satisfies_all(expect_vref("2.0.0"), reqs_ok.ref.as_slice()));
     let best_all = resolve_best_all(versions.ref.as_slice(), reqs_ok.ref.as_slice());
-    check(best_all match {
-        idx? => idx == 4,
-        null => false,
-    });
+    check(
+        best_all match {
+            idx? => idx == 4,
+            null => false,
+        },
+    );
 
     -- Mutually incompatible requirements (each individually satisfiable)
     var reqs_conflict = Vec<VersionReq>.new();
@@ -313,10 +334,12 @@ test semver_solver_resolve_and_conflicts {
     let unsat1 = rep1.ref.unsatisfiable_reqs();
     check(unsat1.ref.len() == 0);
     check(rep1.ref.best_partial_satisfied() == 1);
-    check(rep1.ref.best_partial_index() match {
-        idx? => idx == 5,
-        null => false,
-    });
+    check(
+        rep1.ref.best_partial_index() match {
+            idx? => idx == 5,
+            null => false,
+        },
+    );
 
     -- Individually unsatisfiable requirement
     var reqs_unsat = Vec<VersionReq>.new();
@@ -326,10 +349,12 @@ test semver_solver_resolve_and_conflicts {
     check(rep2.ref.kind() == ConflictKind.no_candidate_for_req);
     let unsat2 = rep2.ref.unsatisfiable_reqs();
     check(unsat2.ref.len() == 1);
-    check(unsat2.ref.get(0) match {
-        idx? => idx == 1,
-        null => false,
-    });
+    check(
+        unsat2.ref.get(0) match {
+            idx? => idx == 1,
+            null => false,
+        },
+    );
 }
 
 test semver_owned_upgrades_and_custom_arena_allocator {
@@ -380,18 +405,23 @@ test semver_owned_upgrades_and_custom_arena_allocator {
     var owned_list = Vec<Version<.A = ArenaAllocator, .allocator = arena.ref>, .A = ArenaAllocator, .allocator = arena.ref>.new();
     let _ = owned_list.ref.push(v_arena);
     let found = resolve_best_owned(owned_list.ref.as_slice(), req_arena.ref);
-    check(found match {
-        idx? => idx == 0,
-        null => false,
-    });
+    check(
+        found match {
+            idx? => idx == 0,
+            null => false,
+        },
+    );
 }
 
 test semver_scanner_boundary_and_u64_max {
     -- Exact u64 max (18446744073709551615) succeeds and formats cleanly without Vec alloc
     let vmax = Version.parse("18446744073709551615.0.18446744073709551615") match {
         v! => v,
-        error _ => { assumes false; Version.new(0, 0, 0) },
-    };
+        error _ => {
+            assumes false;
+            Version.new(0, 0, 0)
+        },
+    }
     check(vmax.ref.major() == 18446744073709551615u64);
     check(vmax.ref.minor() == 0u64);
     check(vmax.ref.patch() == 18446744073709551615u64);
@@ -400,22 +430,28 @@ test semver_scanner_boundary_and_u64_max {
 
     -- u64 max + 1 (18446744073709551616) must overflow cleanly
     let over = VersionRef.parse("18446744073709551616.0.0");
-    check(over match {
-        error .NumericOverflow => true,
-        _ => false,
-    });
+    check(
+        over match {
+            error .NumericOverflow => true,
+            _ => false,
+        },
+    );
 
     -- Single-pass scanner rejects trailing junk, double wildcards, and prerelease on wildcard
     let junk = VersionRef.parse("1.2.3abc");
-    check(junk match {
-        error .InvalidNumber => true,
-        _ => false,
-    });
+    check(
+        junk match {
+            error .InvalidNumber => true,
+            _ => false,
+        },
+    );
     let wc_pre = VersionReq.parse("1.x-alpha");
-    check(wc_pre match {
-        error .InvalidWildcard => true,
-        _ => false,
-    });
+    check(
+        wc_pre match {
+            error .InvalidWildcard => true,
+            _ => false,
+        },
+    );
     let wc_double = expect_req("1.x.x");
     check(wc_double.ref.matches_ref(expect_vref("1.9.9")));
     check(not wc_double.ref.matches_ref(expect_vref("2.0.0")));

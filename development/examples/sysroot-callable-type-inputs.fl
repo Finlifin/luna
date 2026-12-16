@@ -53,9 +53,7 @@ test {
     assumes staged_number;
 }
 
-comptime fn capturing_callback(
-    comptime T: Type,
-) -> %{ flag: bool, saved: Type } comptime fn() -> Type {
+comptime fn capturing_callback(comptime T: Type) -> %{ flag: bool, saved: Type } comptime fn() -> Type {
     var flag = false;
     let saved = T;
     || {
@@ -64,10 +62,7 @@ comptime fn capturing_callback(
     }
 }
 
-comptime fn check_captured(
-    comptime T: Type,
-    comptime .action: %{ flag: bool, saved: Type } comptime fn() -> Type = capturing_callback(T),
-) -> bool {
+comptime fn check_captured(comptime T: Type, comptime .action: %{ flag: bool, saved: Type } comptime fn() -> Type = capturing_callback(T)) -> bool {
     action() == T and action() == bool and action() == T
 }
 

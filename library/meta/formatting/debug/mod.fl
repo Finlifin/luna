@@ -1,39 +1,9 @@
 use List;
 use bindings;
-use builtin.{
-    Integer,
-    Symbol,
-    Tuple,
-    Type,
-    bf16,
-    bool,
-    char,
-    f16,
-    f32,
-    f64,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    str,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-    void,
-}
-use data.text.{ComptimeTextBytes, str_from_char};
+use builtin.{Integer, Symbol, Tuple, Type, bf16, bool, char, f16, f32, f64, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}
+use data.text.{ComptimeTextBytes, str_from_char}
 use formatting.display.ComptimeDisplay;
-use formatting.float.{
-    format_bf16_comptime,
-    format_f16_comptime,
-    format_f32_comptime,
-    format_f64_comptime,
-}
+use formatting.float.{format_bf16_comptime, format_f16_comptime, format_f32_comptime, format_f64_comptime}
 use numeric.bindings as num_bindings;
 
 {-
@@ -56,16 +26,12 @@ pure comptime fn push_escaped_byte(acc: str, byte: u8, quote_byte: u8) -> str {
     } else if byte == 92 {
         acc.as(ComptimeTextBytes).concat("\\\\")
     } else if byte == quote_byte {
-        if quote_byte == 34 {
-            acc.as(ComptimeTextBytes).concat("\\\"")
-        } else {
-            acc.as(ComptimeTextBytes).concat("\\'")
-        }
+        if quote_byte == 34 { acc.as(ComptimeTextBytes).concat("\\\"") } else { acc.as(ComptimeTextBytes).concat("\\'") }
     } else {
         let ch: char = num_bindings.try_u32_to_char(byte'bitvec.as(u32)) match {
             c? => c,
             null => '?',
-        };
+        }
         acc.as(ComptimeTextBytes).concat(str_from_char(ch))
     }
 }
@@ -175,7 +141,7 @@ comptime impl ComptimeDebug for str {
             let b = self.as(ComptimeTextBytes).byte(idx) match {
                 v? => v,
                 null => break,
-            };
+            }
             out = push_escaped_byte(out, b, 34);
             idx = idx + 1;
         }
@@ -189,10 +155,7 @@ comptime impl ComptimeDebug for Symbol {
     }
 }
 
-comptime impl ComptimeDebug for List<T>
-where
-    T :- ComptimeDebug,
-{
+comptime impl ComptimeDebug for List<T> where T :- ComptimeDebug {
     comptime fn fmt(self, .format: str = "") -> str {
         var out = "[";
         let count = self.len();
@@ -208,10 +171,7 @@ where
     }
 }
 
-comptime impl ComptimeDebug for ?T
-where
-    T :- ComptimeDebug,
-{
+comptime impl ComptimeDebug for ?T where T :- ComptimeDebug {
     comptime fn fmt(self, .format: str = "") -> str {
         self match {
             value? => value.as(ComptimeDebug).fmt().as(ComptimeTextBytes).concat("?"),

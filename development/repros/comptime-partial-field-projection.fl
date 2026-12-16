@@ -15,10 +15,7 @@ struct Envelope {
 }
 
 comptime fn configured(flag: bool) -> bool {
-    const packet = Envelope {
-        packet: Packet { selected: Outer, value: flag },
-        untouched: flag,
-    }
+    const packet = Envelope { packet: Packet { selected: Outer, value: flag }, untouched: flag }
     const saved = packet;
     const Selected = saved.packet.selected;
     let checked: Selected.Inner<bool>.Payload = saved.packet.value;

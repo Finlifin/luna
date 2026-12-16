@@ -1,14 +1,7 @@
 use List;
 use bindings;
 use builtin.{Integer, Symbol, str, void}
-use definitions.common.{
-    AttributeSpec,
-    BuildErr,
-    ItemHandle,
-    has_duplicate_paths,
-    is_reserved_name,
-    visibility_prefix,
-}
+use definitions.common.{AttributeSpec, BuildErr, ItemHandle, has_duplicate_paths, is_reserved_name, visibility_prefix}
 use reflection.structure.Visibility;
 use text.bindings.concat as str_concat;
 
@@ -25,13 +18,7 @@ pub struct ModuleBuilder {
 
 impl ModuleBuilder {
     pub pure comptime fn new(name: Symbol) -> Self {
-        Self {
-            name: name,
-            visibility: Visibility.package,
-            attributes: [],
-            items: [],
-            submodules: [],
-        }
+        Self { name: name, visibility: Visibility.package, attributes: [], items: [], submodules: [] }
     }
 
     pub pure comptime fn name(self) -> Symbol {
@@ -138,7 +125,7 @@ impl ModuleBuilder {
             .public => true,
             .package => false,
             .module_private => return error BuildErr.InvalidVisibility,
-        };
+        }
         var item_paths: List<List<Symbol>> = [];
         var i: Integer = 0;
         while i < self.items.len() {
@@ -154,7 +141,7 @@ impl ModuleBuilder {
         let path = bindings.TryBuildModule(self.name, is_public, item_paths, sub_paths) match {
             p? => p,
             null => return error BuildErr.AlreadyPublished,
-        };
+        }
         ItemHandle.new(path, .visibility = self.visibility)
     }
 }

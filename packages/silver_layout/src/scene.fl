@@ -506,6 +506,7 @@ where
         let avail = Size.new(avail_w, avail_h);
         if self.col_has_cache(idx) {
             let cached_a = self.col_cached_avail(idx);
+
             -- Percentage sizes depend on the exact parent constraints.
             -- An epsilon here turns slow motion into a sequence of jumps.
             if cached_a.width == avail.width and cached_a.height == avail.height {

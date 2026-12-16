@@ -22,12 +22,7 @@ enum Message where T {
 
 fn read(message: Message<T>, fallback: T) -> T where T {
     message match {
-        .packet(
-            {
-                payload: (value, true),
-                ready: true,
-            },
-        ) => value,
+        .packet({ payload: (value, true), ready: true }) => value,
         _ => fallback,
     }
 }
@@ -35,9 +30,5 @@ fn read(message: Message<T>, fallback: T) -> T where T {
 fn run() -> Letter {
     let packet = Packet<Tuple<Letter, Flag>> { payload: ('y', true) }
     let { ready } = packet;
-    if ready {
-        read(Message<Letter>.packet(packet), 'n')
-    } else {
-        'n'
-    }
+    if ready { read(Message<Letter>.packet(packet), 'n') } else { 'n' }
 }

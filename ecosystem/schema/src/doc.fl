@@ -43,19 +43,11 @@ where
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let name_buf = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(name));
             let type_buf = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(type_ref));
-            SchemaProperty<.A = A, .allocator = alloc> {
-                name: name_buf,
-                required: required,
-                type_ref: type_buf,
-            }
+            SchemaProperty<.A = A, .allocator = alloc> { name: name_buf, required: required, type_ref: type_buf }
         } else {
             let name_buf = String<.A = A, .allocator = alloc>.from_str(name)!;
             let type_buf = String<.A = A, .allocator = alloc>.from_str(type_ref)!;
-            SchemaProperty<.A = A, .allocator = alloc> {
-                name: name_buf,
-                required: required,
-                type_ref: type_buf,
-            }
+            SchemaProperty<.A = A, .allocator = alloc> { name: name_buf, required: required, type_ref: type_buf }
         }
     }
 
@@ -80,10 +72,7 @@ where
 {
     title: String<.A = A, .allocator = allocator>,
     kind: SchemaPrimitiveKind,
-    properties: Vec<
-        SchemaProperty<.A = A, .allocator = allocator>,
-        .A = A,
-        .allocator = allocator>,
+    properties: Vec<SchemaProperty<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl SchemaDoc<.A = A, .allocator = alloc>
@@ -95,25 +84,21 @@ where
     pub fn new(title: str, kind: SchemaPrimitiveKind) -> !DecideAllocErr(alloc) Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let title_buf = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(title));
-            SchemaDoc<.A = A, .allocator = alloc> {
+            SchemaDoc<
+                .A = A,
+                .allocator = alloc> {
                 title: title_buf,
                 kind: kind,
-                properties: Vec<
-                    SchemaProperty<.A = A, .allocator = alloc>,
-                    .A = A,
-                    .allocator = alloc>
-                    .new(),
+                properties: Vec<SchemaProperty<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
             }
         } else {
             let title_buf = String<.A = A, .allocator = alloc>.from_str(title)!;
-            SchemaDoc<.A = A, .allocator = alloc> {
+            SchemaDoc<
+                .A = A,
+                .allocator = alloc> {
                 title: title_buf,
                 kind: kind,
-                properties: Vec<
-                    SchemaProperty<.A = A, .allocator = alloc>,
-                    .A = A,
-                    .allocator = alloc>
-                    .new(),
+                properties: Vec<SchemaProperty<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
             }
         }
     }
@@ -132,7 +117,15 @@ where
 
     pub fn push_property(*self, name: str, required: bool, type_ref: str) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name) and read(type_ref) and read(.heap) and write(.heap) and kill(self.properties.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(name)
+                and read(type_ref)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.properties.buffer())
+                and kill(.heap)
+                and system(),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let prop = SchemaProperty<.A = A, .allocator = alloc>.new(name, required, type_ref);

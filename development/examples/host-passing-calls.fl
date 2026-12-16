@@ -29,11 +29,7 @@ fn forwarded() -> #[enabled, ready] bool {
 }
 
 fn recursive(remaining: .u32'builtin) -> #ready bool {
-    if remaining == 0 {
-        ready()#
-    } else {
-        recursive(remaining - 1)
-    }
+    if remaining == 0 { ready()# } else { recursive(remaining - 1) }
 }
 
 fn run() -> bool {

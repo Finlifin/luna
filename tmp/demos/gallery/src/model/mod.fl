@@ -1,26 +1,86 @@
 mod shell;
 mod samples;
 
-use std.prelude.*;
 use silver_desktop.DesktopWindow;
-use silver_gui.{Animator, BackendKind, BindingSet, DesktopSession, MountableView, MountedState, SilverApp,
-    Theme, UiNode, Visual, WidgetEvent, theme_ctx, window_config}
-use silver_widgets.{Date, Edit, EditBuffer, FieldKind, Mark, Month, Palette, Viewport}
-
-enum Page { selection, actions, forms, navigation, calendar, data, charts, feedback, typography, layout, motion, colors }
-enum Change { amount, expansion, mark }
-enum Command {
-    visit(Page), dark, color(usize), animate, reset, copy, amount, activate, mark, pick(usize),
-    rate(usize), step(i32), toggle, expand, focus(usize), month(i32), day(u32), scroll(i32),
+use silver_gui.{
+    Animator,
+    BackendKind,
+    BindingSet,
+    DesktopSession,
+    MountableView,
+    MountedState,
+    SilverApp,
+    Theme,
+    UiNode,
+    Visual,
+    WidgetEvent,
+    theme_ctx,
+    window_config,
 }
+use silver_widgets.{Date, Edit, EditBuffer, FieldKind, Mark, Month, Palette, Viewport}
+use std.prelude.*;
+
+enum Page {
+    selection,
+    actions,
+    forms,
+    navigation,
+    calendar,
+    data,
+    charts,
+    feedback,
+    typography,
+    layout,
+    motion,
+    colors,
+}
+
+enum Change {
+    amount,
+    expansion,
+    mark,
+}
+
+enum Command {
+    visit(Page),
+    dark,
+    color(usize),
+    animate,
+    reset,
+    copy,
+    amount,
+    activate,
+    mark,
+    pick(usize),
+    rate(usize),
+    step(i32),
+    toggle,
+    expand,
+    focus(usize),
+    month(i32),
+    day(u32),
+    scroll(i32),
+}
+
 derive Clone, Copy, Eq for Page;
 derive Clone, Copy, Eq for Change;
 derive Clone, Copy for Command;
 
-const PAGES: Array<Page, 12> = [
-    Page.selection, Page.actions, Page.forms, Page.navigation, Page.calendar, Page.data,
-    Page.charts, Page.feedback, Page.typography, Page.layout, Page.motion, Page.colors,
-];
+const PAGES: Array<Page, 12> =
+    [
+        Page.selection,
+        Page.actions,
+        Page.forms,
+        Page.navigation,
+        Page.calendar,
+        Page.data,
+        Page.charts,
+        Page.feedback,
+        Page.typography,
+        Page.layout,
+        Page.motion,
+        Page.colors,
+    ];
 typealias Scope = BindingSet<Gallery, Change, Command>;
 typealias Mounted = MountedState<Gallery, Change, Command>;
 
@@ -51,11 +111,26 @@ impl Gallery {
     fn new(backend: str) -> &backend Self {
         let month = Month.new(2026u32, 12u32).unwrap();
         Gallery {
-            page: Page.selection, dark: false, color: 0usize, animate: true, amount: 0.68f32,
-            enabled: true, mark: Mark.on, expanded: false, pick: 0usize, rating: 4usize, count: 3i32,
-            month: month, date: Date { month: month, day: 16u32 }, rows: Viewport.new(1000000usize, 5usize),
-            name: EditBuffer.new(.text), secret: EditBuffer.new(.password),
-            digits: EditBuffer.new(.digits, .limit = 6usize), focused: null, copied: false, backend: backend,
+            page: Page.selection,
+            dark: false,
+            color: 0usize,
+            animate: true,
+            amount: 0.68f32,
+            enabled: true,
+            mark: Mark.on,
+            expanded: false,
+            pick: 0usize,
+            rating: 4usize,
+            count: 3i32,
+            month: month,
+            date: Date { month: month, day: 16u32 },
+            rows: Viewport.new(1000000usize, 5usize),
+            name: EditBuffer.new(.text),
+            secret: EditBuffer.new(.password),
+            digits: EditBuffer.new(.digits, .limit = 6usize),
+            focused: null,
+            copied: false,
+            backend: backend,
         }
     }
 
@@ -64,7 +139,11 @@ impl Gallery {
     fn length(*self) -> f32 = if self.expanded.* { 468.0f32 } else { 164.0f32 }
 
     fn field(*self, n: usize) -> &self *EditBuffer {
-        n match { 0 => self.name, 1 => self.secret, _ => self.digits, }
+        n match {
+            0 => self.name,
+            1 => self.secret,
+            _ => self.digits,
+        }
     }
 
     fn visit(*self, page: Page) {
@@ -93,7 +172,11 @@ impl Gallery {
             },
             .toggle => self.enabled.* = not self.enabled.*,
             .mark => {
-                self.mark.* = self.mark.* match { .on => Mark.off, .off => Mark.mixed, .mixed => Mark.on, }
+                self.mark.* = self.mark.* match {
+                    .on => Mark.off,
+                    .off => Mark.mixed,
+                    .mixed => Mark.on,
+                }
                 scope.publish(Change.mark);
                 return;
             },
@@ -103,18 +186,24 @@ impl Gallery {
             .step(n) => self.count.* = self.count.*.saturating_add(n).max(0i32),
             .expand => {
                 self.expanded.* = not self.expanded.*;
-                if self.animate.* { scope.publish(Change.expansion); return; }
+                if self.animate.* {
+                    scope.publish(Change.expansion);
+                    return;
+                }
             },
             .focus(i) => self.focused.* = i,
-            .month(delta) => if self.month.*.shift(delta) is next? do { self.month.* = next; },
+            .month(
+                delta,
+            ) =>
+                if self.month.*.shift(delta) is next? do {
+                    self.month.* = next;
+                },
             .day(day) => self.date.* = Date { month: self.month.*, day: day },
             .scroll(n) => self.rows.scroll(n),
             .amount => return,
         }
         scope.refresh();
     }
-
-
 }
 
 impl Animator for Gallery {
@@ -127,58 +216,83 @@ impl MountableView<Change, Command> for Gallery {
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
         if self.focused.* is index? do {
-            if self.field(index).input(event, win) { scope.refresh(); return true; }
+            if self.field(index).input(event, win) {
+                scope.refresh();
+                return true;
+            }
             if event is .desktop_key(key, mods) do {
-                if key == .up or key == .down { return true; }
+                if key == .up or key == .down {
+                    return true;
+                }
             }
         }
         event match {
-            .action(tag) => if scope.message(tag) is cmd? do { self.command(cmd, win, scope); },
-            .value_changed(tag, value) => if scope.message(tag) is cmd? do {
-                return true while not (cmd matches .amount);
-                self.amount.* = value;
-                scope.publish(Change.amount);
-            },
-            .wheel(n) => if self.page.* == Page.data { self.command(.scroll(0i32 - n), win, scope); },
-            .desktop_key(key, mods) => key match {
-                .escape or .enter => {
-                    return key != .escape while self.focused.* matches null;
-                    self.focused.* = null;
-                    scope.refresh();
+            .action(
+                tag,
+            ) =>
+                if scope.message(tag) is cmd? do {
+                    self.command(cmd, win, scope);
                 },
-                .tab => {
-                    let next = if mods.shift { 2usize } else { 1usize }
-                    if self.page.* == Page.forms {
-                        self.focused.* = self.focused.* match {
-                            i? => (i + next) % 3usize,
-                            null => if mods.shift { 2usize } else { 0usize },
-                        }
+            .value_changed(
+                tag,
+                value,
+            ) =>
+                if scope.message(tag) is cmd? do {
+                    return true while not (cmd matches .amount);
+                    self.amount.* = value;
+                    scope.publish(Change.amount);
+                },
+            .wheel(
+                n,
+            ) =>
+                if self.page.* == Page.data {
+                    self.command(.scroll(0i32 - n), win, scope);
+                },
+            .desktop_key(
+                key,
+                mods,
+            ) =>
+                key match {
+                    .escape or .enter => {
+                        return key != .escape while self.focused.* matches null;
+                        self.focused.* = null;
                         scope.refresh();
-                    }
-                },
-                .up or .down => {
-                    let delta = if key == .up { 11usize } else { 1usize }
-                    for i in 0usize..12usize {
-                        if PAGES[i].* == self.page.* {
-                            self.visit(PAGES[(i + delta) % 12usize].*);
+                    },
+                    .tab => {
+                        let next = if mods.shift { 2usize } else { 1usize }
+                        if self.page.* == Page.forms {
+                            self.focused.* = self.focused.* match {
+                                i? => (i + next) % 3usize,
+                                null => if mods.shift { 2usize } else { 0usize },
+                            }
                             scope.refresh();
-                            break;
                         }
-                    }
+                    },
+                    .up or .down => {
+                        let delta = if key == .up { 11usize } else { 1usize }
+                        for i in 0usize..12usize {
+                            if PAGES[i].* == self.page.* {
+                                self.visit(PAGES[(i + delta) % 12usize].*);
+                                scope.refresh();
+                                break;
+                            }
+                        }
+                    },
+                    _ => {},
                 },
-                _ => {},
-            },
             _ => {},
         }
         true
     }
 }
 
-
 test every_page_mounts_and_routes_navigation {
     let cfg = window_config { title: "Gallery", width: 1200u32, height: 800u32 }
     let theme = Theme.silver_light();
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+
     -- No DesktopSession has attached a hardware queue to this offscreen view.
     assert(app.backend_kind() == BackendKind.wgpu_fallback);
     var gallery = Gallery.new("CPU");
@@ -186,9 +300,15 @@ test every_page_mounts_and_routes_navigation {
         gallery.visit(PAGES[i].*);
         assert(gallery.index() == i);
         var scope = Scope.new();
-        let view = gallery.shell(scope.ref)# { theme_ctx() => theme, }
-        let root = scope.mount(gallery.ref, view)# { theme_ctx() => theme, }
-        let _ = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+        let view = gallery.shell(scope.ref)# {
+            theme_ctx() => theme,
+        }
+        let root = scope.mount(gallery.ref, view)# {
+            theme_ctx() => theme,
+        }
+        let _ = app.render_tree(root, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
         let pos = silver_gui.Vec2.new(96.0f32, 176.0f32 + 43.0f32 * i.as(f32));
         let hit = app.hit_test_tag(pos).unwrap();
         let .visit(page) = scope.message(hit).unwrap() else { builtin.control.runtime_abort(); }

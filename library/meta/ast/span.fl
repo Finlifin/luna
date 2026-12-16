@@ -15,26 +15,11 @@ pub struct SourceSpan {
 
 impl SourceSpan {
     pub pure comptime fn synthetic() -> SourceSpan {
-        SourceSpan {
-            file: "<synthetic>",
-            start: 0usize,
-            end: 0usize,
-            expansion_id: 0isize,
-        }
+        SourceSpan { file: "<synthetic>", start: 0usize, end: 0usize, expansion_id: 0isize }
     }
 
-    pub pure comptime fn new(
-        file: str,
-        start: Integer,
-        end: Integer,
-        expansion_id: Integer,
-    ) -> SourceSpan {
-        SourceSpan {
-            file: file,
-            start: start.as(usize),
-            end: end.as(usize),
-            expansion_id: expansion_id.as(isize),
-        }
+    pub pure comptime fn new(file: str, start: Integer, end: Integer, expansion_id: Integer) -> SourceSpan {
+        SourceSpan { file: file, start: start.as(usize), end: end.as(usize), expansion_id: expansion_id.as(isize) }
     }
 
     pub pure comptime fn is_synthetic(self) -> bool {
@@ -48,22 +33,9 @@ impl SourceSpan {
         if other.is_synthetic() {
             return self;
         }
-        let lo = if self.start < other.start {
-            self.start
-        } else {
-            other.start
-        }
-        let hi = if self.end > other.end {
-            self.end
-        } else {
-            other.end
-        }
-        SourceSpan {
-            file: self.file,
-            start: lo,
-            end: hi,
-            expansion_id: self.expansion_id,
-        }
+        let lo = if self.start < other.start { self.start } else { other.start }
+        let hi = if self.end > other.end { self.end } else { other.end }
+        SourceSpan { file: self.file, start: lo, end: hi, expansion_id: self.expansion_id }
     }
 }
 
@@ -78,22 +50,15 @@ impl Splice for SourceSpan {
 impl ImplicitPassing<.__src__> for SourceSpan {
     assoc ArgType: Type = SourceSpan;
 
-    pure comptime fn pass(
-        caller: Context,
-        callee: Context,
-        calling: CallDescription,
-    ) -> < |- SourceSpan > {
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- SourceSpan > {
         let span_val = implicit_src(calling);
-        '( span_val )
+        '(span_val)
     }
 }
 
 comptime impl ComptimeEq for SourceSpan {
     comptime fn eq(self, other: Self) -> bool {
-        self.file == other.file
-            and self.start == other.start
-            and self.end == other.end
-            and self.expansion_id == other.expansion_id
+        self.file == other.file and self.start == other.start and self.end == other.end and self.expansion_id == other.expansion_id
     }
 }
 
@@ -109,12 +74,7 @@ impl Clone for SourceSpan {
     }
 
     fn clone(*self) -> Self {
-        SourceSpan {
-            file: self.file.*,
-            start: self.start.*,
-            end: self.end.*,
-            expansion_id: self.expansion_id.*,
-        }
+        SourceSpan { file: self.file.*, start: self.start.*, end: self.end.*, expansion_id: self.expansion_id.* }
     }
 }
 

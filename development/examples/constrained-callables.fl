@@ -61,10 +61,5 @@ where
 }
 
 fn run() -> Tuple<Flag, Flag, Flag, Flag> {
-    (
-        apply(identity<Unary>(), true),
-        apply(negate<Unary>(), false),
-        invoke(capture<Captured>(true)),
-        invoke(capture<Captured>(false)),
-    )
+    (apply(identity<Unary>(), true), apply(negate<Unary>(), false), invoke(capture<Captured>(true)), invoke(capture<Captured>(false)))
 }

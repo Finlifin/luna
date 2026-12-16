@@ -13,20 +13,10 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Zero-allocation Flurry async web framework with Radix router, algebraic effect middleware, Keep-Alive, and SSE",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        async_rt: {
-            path: "../async_rt",
-        },
-        uring_rt: {
-            path: "../uring_rt",
-        },
-        http_wire: {
-            path: "../http_wire",
-        },
-        json_kit_neo: {
-            path: "../json_kit_neo",
-        },
+        std: { namespace: "lang.flurry" },
+        async_rt: { path: "../async_rt" },
+        uring_rt: { path: "../uring_rt" },
+        http_wire: { path: "../http_wire" },
+        json_kit_neo: { path: "../json_kit_neo" },
     },
 }

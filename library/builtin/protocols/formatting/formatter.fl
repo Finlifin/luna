@@ -3,15 +3,9 @@ use numeric.comparison.Eq;
 use primitives.{Type, bool, char, str, u32, u8, usize, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.display.Display;
-use protocols.formatting.options.{
-    FormatOptions,
-    count_str_chars,
-    default_format_options,
-    write_char_repeat,
-    write_char_utf8,
-}
+use protocols.formatting.options.{FormatOptions, count_str_chars, default_format_options, write_char_repeat, write_char_utf8}
 use protocols.formatting.writer.ByteWriter;
-use protocols.iterator.{Iterator, StepIterator};
+use protocols.iterator.{Iterator, StepIterator}
 use protocols.resources.{Clone, Copy}
 use types.tuple.Tuple;
 
@@ -20,7 +14,6 @@ use types.tuple.Tuple;
     and zero-allocation Debug builders (`DebugStruct`, `DebugTuple`,
     `DebugList`, `DebugSet`, `DebugMap`).
 -}
-
 pub enum FormatErr {
     UnclosedField(usize),
     UnmatchedClose(usize),
@@ -46,26 +39,39 @@ impl Copy for FormatErr {}
 impl Eq for FormatErr {
     fn eq(*self, other: *Self) -> bool {
         self.* match {
-            FormatErr.UnclosedField(a) => other.* match {
-                FormatErr.UnclosedField(b) => a == b,
-                _ => false,
-            },
-            FormatErr.UnmatchedClose(a) => other.* match {
-                FormatErr.UnmatchedClose(b) => a == b,
-                _ => false,
-            },
-            FormatErr.UnsupportedField(a) => other.* match {
-                FormatErr.UnsupportedField(b) => a == b,
-                _ => false,
-            },
-            FormatErr.InvalidSpec(a) => other.* match {
-                FormatErr.InvalidSpec(b) => a == b,
-                _ => false,
-            },
-            FormatErr.WriteFailed => other.* match {
-                FormatErr.WriteFailed => true,
-                _ => false,
-            },
+            FormatErr.UnclosedField(
+                a,
+            ) =>
+                other.* match {
+                    FormatErr.UnclosedField(b) => a == b,
+                    _ => false,
+                },
+            FormatErr.UnmatchedClose(
+                a,
+            ) =>
+                other.* match {
+                    FormatErr.UnmatchedClose(b) => a == b,
+                    _ => false,
+                },
+            FormatErr.UnsupportedField(
+                a,
+            ) =>
+                other.* match {
+                    FormatErr.UnsupportedField(b) => a == b,
+                    _ => false,
+                },
+            FormatErr.InvalidSpec(
+                a,
+            ) =>
+                other.* match {
+                    FormatErr.InvalidSpec(b) => a == b,
+                    _ => false,
+                },
+            FormatErr.WriteFailed =>
+                other.* match {
+                    FormatErr.WriteFailed => true,
+                    _ => false,
+                },
         }
     }
 }
@@ -99,10 +105,7 @@ impl Debug for FormatErr {
 }
 
 impl Display for FormatErr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         self.write_debug(output)
     }
 }
@@ -229,16 +232,8 @@ where
     }
 
     pub fn with_options(output: *W, options: FormatOptions) -> &output Self {
-        let width: ?usize = if options.has_len {
-            try_u32_to_usize(options.len)
-        } else {
-            null
-        };
-        let precision: ?usize = if options.has_precision {
-            try_u32_to_usize(options.precision)
-        } else {
-            null
-        };
+        let width: ?usize = if options.has_len { try_u32_to_usize(options.len) } else { null }
+        let precision: ?usize = if options.has_precision { try_u32_to_usize(options.precision) } else { null }
         let align = align_from_code(options.align);
         let zero_pad = options.align == 0 and options.placeholder == '0';
         Formatter<W> {
@@ -308,7 +303,7 @@ where
         let count_u32 = try_usize_to_u32(count) match {
             v? => v,
             null => 0,
-        };
+        }
         write_char_repeat(ch, count_u32, self)
     }
 
@@ -316,12 +311,12 @@ where
         let target = self.width.* match {
             w? => w,
             null => return self.write_str(s),
-        };
+        }
         let char_count_u32 = count_str_chars(s);
         let char_count = try_u32_to_usize(char_count_u32) match {
             v? => v,
             null => return self.write_str(s),
-        };
+        }
         if target <= char_count {
             return self.write_str(s);
         }
@@ -346,19 +341,14 @@ where
         }
     }
 
-    pub fn pad_integral(
-        *self,
-        is_nonnegative: bool,
-        prefix: str,
-        buf: str,
-    ) -> !FormatErr void {
+    pub fn pad_integral(*self, is_nonnegative: bool, prefix: str, buf: str) -> !FormatErr void {
         let sign_str = if not is_nonnegative {
             "-"
         } else if self.sign_plus.* {
             "+"
         } else {
             ""
-        };
+        }
         let target = self.width.* match {
             w? => w,
             null => {
@@ -366,16 +356,16 @@ where
                 self.write_str(prefix)!;
                 return self.write_str(buf);
             },
-        };
-        let sign_len: usize = if str_byte_length(sign_str) > 0 { 1 } else { 0 };
+        }
+        let sign_len: usize = if str_byte_length(sign_str) > 0 { 1 } else { 0 }
         let prefix_len = try_u32_to_usize(count_str_chars(prefix)) match {
             v? => v,
             null => 0,
-        };
+        }
         let buf_len = try_u32_to_usize(count_str_chars(buf)) match {
             v? => v,
             null => 0,
-        };
+        }
         let content_len = sign_len + prefix_len + buf_len;
         if target <= content_len {
             self.write_str(sign_str)!;
@@ -419,12 +409,8 @@ where
         let ok = self.write_str(name) match {
             _! => true,
             error _ => false,
-        };
-        DebugStruct<W> {
-            fmt: self,
-            has_fields: false,
-            has_err: not ok,
         }
+        DebugStruct<W> { fmt: self, has_fields: false, has_err: not ok }
     }
 
     pub fn debug_tuple(*self, name: str) -> &self DebugTuple<W> {
@@ -436,50 +422,32 @@ where
                 _! => true,
                 error _ => false,
             }
-        };
-        DebugTuple<W> {
-            fmt: self,
-            fields: 0,
-            is_empty_name: is_empty_name,
-            has_err: not ok,
         }
+        DebugTuple<W> { fmt: self, fields: 0, is_empty_name: is_empty_name, has_err: not ok }
     }
 
     pub fn debug_list(*self) -> &self DebugList<W> {
         let ok = self.write_str("[") match {
             _! => true,
             error _ => false,
-        };
-        DebugList<W> {
-            fmt: self,
-            has_entries: false,
-            has_err: not ok,
         }
+        DebugList<W> { fmt: self, has_entries: false, has_err: not ok }
     }
 
     pub fn debug_set(*self) -> &self DebugSet<W> {
         let ok = self.write_str("{") match {
             _! => true,
             error _ => false,
-        };
-        DebugSet<W> {
-            fmt: self,
-            has_entries: false,
-            has_err: not ok,
         }
+        DebugSet<W> { fmt: self, has_entries: false, has_err: not ok }
     }
 
     pub fn debug_map(*self) -> &self DebugMap<W> {
         let ok = self.write_str("{") match {
             _! => true,
             error _ => false,
-        };
-        DebugMap<W> {
-            fmt: self,
-            has_entries: false,
-            has_key: false,
-            has_err: not ok,
         }
+        DebugMap<W> { fmt: self, has_entries: false, has_key: false, has_err: not ok }
     }
 }
 
@@ -549,20 +517,10 @@ where
         self
     }
 
-    pub fn field_with(
-        *self,
-        name: str,
-        value_fn: %c fn(*Formatter<W>) -> !FormatErr void,
-    ) -> &self *Self
+    pub fn field_with(*self, name: str, value_fn: %c fn(*Formatter<W>) -> !FormatErr void) -> &self *Self
     where
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.fmt)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.fmt) and kill(.external) and system(),
     {
         if self.has_err.* {
             return self;
@@ -678,19 +636,10 @@ where
         self
     }
 
-    pub fn field_with(
-        *self,
-        value_fn: %c fn(*Formatter<W>) -> !FormatErr void,
-    ) -> &self *Self
+    pub fn field_with(*self, value_fn: %c fn(*Formatter<W>) -> !FormatErr void) -> &self *Self
     where
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.fmt)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.fmt) and kill(.external) and system(),
     {
         if self.has_err.* {
             return self;
@@ -787,19 +736,10 @@ where
         self
     }
 
-    pub fn entry_with(
-        *self,
-        entry_fn: %c fn(*Formatter<W>) -> !FormatErr void,
-    ) -> &self *Self
+    pub fn entry_with(*self, entry_fn: %c fn(*Formatter<W>) -> !FormatErr void) -> &self *Self
     where
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.fmt)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.fmt) and kill(.external) and system(),
     {
         if self.has_err.* {
             return self;
@@ -905,19 +845,10 @@ where
         self
     }
 
-    pub fn entry_with(
-        *self,
-        entry_fn: %c fn(*Formatter<W>) -> !FormatErr void,
-    ) -> &self *Self
+    pub fn entry_with(*self, entry_fn: %c fn(*Formatter<W>) -> !FormatErr void) -> &self *Self
     where
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.fmt)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.fmt) and kill(.external) and system(),
     {
         if self.has_err.* {
             return self;

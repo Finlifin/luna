@@ -41,10 +41,5 @@ fn run() -> bool {
         watch = Watch { target: seen.ref }
         replaced = seen;
     }
-    scope_finished
-        and return_finished
-        and break_finished
-        and discard_finished
-        and replaced
-        and not seen
+    scope_finished and return_finished and break_finished and discard_finished and replaced and not seen
 }

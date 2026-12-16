@@ -34,8 +34,5 @@ fn read(value: Mirrored) -> bool {
 }
 
 fn run() -> bool {
-    read(Mirrored.net.nested.data(true))
-        and read(Mirrored.net.nested.record { value: true })
-        and read(.extra)
-        and not read(.stopped)
+    read(Mirrored.net.nested.data(true)) and read(Mirrored.net.nested.record { value: true }) and read(.extra) and not read(.stopped)
 }

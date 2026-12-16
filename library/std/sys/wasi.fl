@@ -144,14 +144,7 @@ pub unsafe fn read_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
     n.as(usize)
 }
 
-pub fn open_file(
-    _path: str,
-    _read_flag: bool,
-    _write_flag: bool,
-    _create_flag: bool,
-    _truncate_flag: bool,
-    _append_flag: bool,
-) -> !IoErr i64 {
+pub fn open_file(_path: str, _read_flag: bool, _write_flag: bool, _create_flag: bool, _truncate_flag: bool, _append_flag: bool) -> !IoErr i64 {
     -- Opening paths under WASI requires a preopened directory descriptor (`openat`).
     error IoErr.Os(38)
 }
@@ -172,7 +165,7 @@ pub fn flush_handle(handle: i64) -> !IoErr void {
 }
 
 pub fn seek_handle(handle: i64, offset: i64, whence: i32) -> !IoErr u64 {
-    let r = unsafe { c.lseek(handle.as(i32), offset, whence) };
+    let r = unsafe { c.lseek(handle.as(i32), offset, whence) }
     if r < 0 {
         return error IoErr.Os(29);
     }
@@ -186,8 +179,8 @@ pub fn set_file_len(handle: i64, size: u64) -> !IoErr void {
 }
 
 pub fn unlink_file(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
     if unsafe { c.unlink(buf_addr) } < 0 {
         return error IoErr.Os(2);
@@ -195,8 +188,8 @@ pub fn unlink_file(path: str) -> !IoErr void {
 }
 
 pub fn create_dir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
     if unsafe { c.mkdir(buf_addr, 493u32) } < 0 {
         return error IoErr.Os(17);
@@ -204,8 +197,8 @@ pub fn create_dir(path: str) -> !IoErr void {
 }
 
 pub fn remove_dir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
     if unsafe { c.rmdir(buf_addr) } < 0 {
         return error IoErr.Os(2);
@@ -213,10 +206,10 @@ pub fn remove_dir(path: str) -> !IoErr void {
 }
 
 pub fn rename_path(from: str, to: str) -> !IoErr void {
-    var from_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    var to_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let from_addr = unsafe { builtin.mem.ptr_addr(from_buf.as_mut_ptr()) };
-    let to_addr = unsafe { builtin.mem.ptr_addr(to_buf.as_mut_ptr()) };
+    var from_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    var to_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    let from_addr = unsafe { builtin.mem.ptr_addr(from_buf.as_mut_ptr()) }
+    let to_addr = unsafe { builtin.mem.ptr_addr(to_buf.as_mut_ptr()) }
     let _ = unsafe { fill_cstr_buf(from, from_addr, 4096usize) }!;
     let _ = unsafe { fill_cstr_buf(to, to_addr, 4096usize) }!;
     if unsafe { c.rename(from_addr, to_addr) } < 0 {
@@ -242,7 +235,7 @@ pub unsafe fn free_pages(addr: usize, _bytes: usize) {
 }
 
 pub unsafe fn heap_alloc(size: usize, align: usize) -> usize {
-    let eff_size = if size == 0usize { 1usize } else { size };
+    let eff_size = if size == 0usize { 1usize } else { size }
     let ptr_sz = Type.size_of(usize);
     if align <= ptr_sz {
         return c.calloc(1usize, eff_size);
@@ -270,15 +263,12 @@ pub fn exit(code: i32) -> NoReturn {
 }
 
 pub fn yield_now() {
-    let _ = unsafe { c.sched_yield() };
+    let _ = unsafe { c.sched_yield() }
 }
 
 pub fn sleep_ns(secs: u64, nanos: u32) {
-    var req = c.WasiTimespec {
-        tv_sec: secs.as(i64),
-        tv_nsec: nanos.as(isize),
-    };
-    let _ = unsafe { c.nanosleep(req.ref, 0usize) };
+    var req = c.WasiTimespec { tv_sec: secs.as(i64), tv_nsec: nanos.as(isize) }
+    let _ = unsafe { c.nanosleep(req.ref, 0usize) }
 }
 
 pub fn monotonic_now() -> Tuple<u64, u32> {
@@ -286,10 +276,7 @@ pub fn monotonic_now() -> Tuple<u64, u32> {
 }
 
 pub fn realtime_now() -> Tuple<u64, u32> {
-    var tv = c.WasiTimeval {
-        tv_sec: 0i64,
-        tv_usec: 0isize,
-    };
+    var tv = c.WasiTimeval { tv_sec: 0i64, tv_usec: 0isize }
     if unsafe { c.gettimeofday(tv.ref, 0usize) } != 0 or tv.tv_sec < 0 {
         return (0u64, 0u32);
     }
@@ -316,8 +303,8 @@ pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
 }
 
 pub fn chdir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
     if unsafe { c.chdir(buf_addr) } < 0 {
         return error IoErr.Os(2);
@@ -330,7 +317,7 @@ pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
     fill_cstr_buf(name, name_addr, 512usize) match {
         _! => {},
         error _ => return null,
-    };
+    }
     let val_addr = c.getenv(name_addr);
     if val_addr == 0usize {
         return null;

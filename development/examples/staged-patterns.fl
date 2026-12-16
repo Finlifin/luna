@@ -38,10 +38,5 @@ fn has_identity_head() -> bool where T {
 }
 
 fn run() -> Tuple<bool, bool, bool, bool> {
-    (
-        opposite(false),
-        opposite(true),
-        has_identity_head<Identity<bool>>(),
-        has_identity_head<bool>(),
-    )
+    (opposite(false), opposite(true), has_identity_head<Identity<bool>>(), has_identity_head<bool>())
 }

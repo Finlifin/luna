@@ -1,6 +1,6 @@
 use bindings;
-use primitives.{NoReturn, Symbol, Type, bool, u8, usize, void}
 use control.runtime_abort;
+use primitives.{NoReturn, Symbol, Type, bool, u8, usize, void}
 
 {-
   Inherent methods for core non-numeric scalar primitives:
@@ -10,7 +10,6 @@ use control.runtime_abort;
   rather than `impl *T`, because Flurry uses `*T` uniformly for `*self`
   receivers and shallowest-deref-first resolution would shadow pointee methods.
 -}
-
 impl bool {
     pub fn then_some(self, value: T) -> ?T where T {
         if self {
@@ -19,11 +18,7 @@ impl bool {
         null
     }
 
-    pub fn then(self, f: %c fn() -> T) -> ?T
-    where
-        T,
-        c: Type.vars.Closure,
-    {
+    pub fn then(self, f: %c fn() -> T) -> ?T where T, c: Type.vars.Closure {
         if self {
             return f();
         }
@@ -37,11 +32,7 @@ impl bool {
         error err
     }
 
-    pub fn ok_or_else(self, f: %c fn() -> E) -> !E void
-    where
-        E,
-        c: Type.vars.Closure,
-    {
+    pub fn ok_or_else(self, f: %c fn() -> E) -> !E void where E, c: Type.vars.Closure {
         if self {
             return ();
         }

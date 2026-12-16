@@ -60,7 +60,7 @@ where
     fn seek(*self, pos: SeekFrom) -> !IoErr u64 {
         let base_i64: i64 = pos match {
             SeekFrom.start(n) => {
-                let target? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(22); };
+                let target? = builtin.compiler.try_u64_to_usize(n) else { return error IoErr.Os(22); }
                 self.set_position(target);
                 return n;
             },
@@ -72,12 +72,12 @@ where
                 let end_pos = self.len().as(i64);
                 end_pos + delta
             },
-        };
+        }
         if base_i64 < 0 {
             return error IoErr.Os(22);
         }
         let target_u64 = base_i64.as(u64);
-        let target_usize? = builtin.compiler.try_u64_to_usize(target_u64) else { return error IoErr.Os(22); };
+        let target_usize? = builtin.compiler.try_u64_to_usize(target_u64) else { return error IoErr.Os(22); }
         self.set_position(target_usize);
         target_u64
     }

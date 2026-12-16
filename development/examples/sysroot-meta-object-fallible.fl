@@ -9,13 +9,7 @@ comptime fn forbidden(entry: Object) -> !Integer void {
 
 comptime fn run() -> bool {
     let absent: ?bool = null;
-    let input: Object = {
-        key: true,
-        'x',
-        key: false,
-        empty: absent,
-        kind: Identity<bool>,
-    }
+    let input: Object = { key: true, 'x', key: false, empty: absent, kind: Identity<bool> }
     let doubled =
         input
             .try_flat_map(
@@ -26,18 +20,8 @@ comptime fn run() -> bool {
                     entry.concat(entry)
                 },
             );
-    let rebuilt =
-        input
-            .try_fold(
-                {},
-                |acc: Object, entry: Object| -> !Integer Object { acc.concat(entry) },
-            );
-    let total =
-        input
-            .try_fold(
-                0,
-                |acc: Integer, entry: Object| -> !Integer Integer { acc + entry.length() },
-            );
+    let rebuilt = input.try_fold({}, |acc: Object, entry: Object| -> !Integer Object { acc.concat(entry) });
+    let total = input.try_fold(0, |acc: Integer, entry: Object| -> !Integer Integer { acc + entry.length() });
     let visited =
         input
             .try_foreach(
@@ -63,10 +47,7 @@ comptime fn run() -> bool {
         error _ => false,
     })
         and (rebuilt match {
-            value! =>
-                value.length() == 5
-                    and (value.key(1) matches null)
-                    and (value.value<char>(1) matches 'x'?),
+            value! => value.length() == 5 and (value.key(1) matches null) and (value.value<char>(1) matches 'x'?),
             error _ => false,
         })
         and (total matches 5!)

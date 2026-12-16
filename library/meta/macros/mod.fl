@@ -1,19 +1,9 @@
-use List;
 use .ast.span.SourceSpan;
+use List;
 use builtin.{Integer, Symbol, str}
 
-pub use .ast.{
-    Parse,
-    ParseErr,
-    ParseStep,
-    PegNode,
-    PegTreeNode,
-    Repetition,
-    ToTokens,
-    Token,
-    TokenBuffer,
-}
-pub use attrs.macros.{ast, macro3, macro4, peg};
+pub use .ast.{Parse, ParseErr, ParseStep, PegNode, PegTreeNode, Repetition, ToTokens, Token, TokenBuffer}
+pub use attrs.macros.{ast, macro3, macro4, peg}
 
 {- Errors produced by construction macros, PEG grammars, and built-in macro guards. -}
 pub enum MacroErr {
@@ -51,10 +41,7 @@ pub struct PegRule {
 
 impl PegRule {
     pub pure comptime fn new(name: Symbol, root_expr: Integer) -> PegRule {
-        PegRule {
-            raw_name: name,
-            raw_root_expr: root_expr,
-        }
+        PegRule { raw_name: name, raw_root_expr: root_expr }
     }
 
     pub pure comptime fn name(self) -> Symbol {
@@ -74,16 +61,8 @@ pub struct PegGrammar {
 }
 
 impl PegGrammar {
-    pub pure comptime fn new(
-        entry: Symbol,
-        rules: List<PegRule>,
-        exprs: List<PegExpr>,
-    ) -> PegGrammar {
-        PegGrammar {
-            raw_entry: entry,
-            raw_rules: rules,
-            raw_exprs: exprs,
-        }
+    pub pure comptime fn new(entry: Symbol, rules: List<PegRule>, exprs: List<PegExpr>) -> PegGrammar {
+        PegGrammar { raw_entry: entry, raw_rules: rules, raw_exprs: exprs }
     }
 
     pub pure comptime fn entry(self) -> Symbol {

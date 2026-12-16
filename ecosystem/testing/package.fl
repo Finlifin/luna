@@ -10,14 +10,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Thin property-based testing, shrinking, benchmarking, and reporter protocols for Flurry",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        random: {
-            namespace: "lang.flurry",
-            version: "0.1.0",
-            path: "../random",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" }, random: { namespace: "lang.flurry", version: "0.1.0", path: "../random" } },
 }

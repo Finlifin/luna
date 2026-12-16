@@ -64,11 +64,7 @@ impl SchemaFieldOps for SchemaField {
     }
 
     pure fn new(wire_name: str, required: bool, type_name: str) -> &(wire_name, type_name) Self {
-        SchemaField {
-            wire_name: wire_name,
-            required: required,
-            type_name: type_name,
-        }
+        SchemaField { wire_name: wire_name, required: required, type_name: type_name }
     }
 
     pure fn wire_name(self) -> str {
@@ -93,11 +89,7 @@ pub pure comptime trait ComptimeSchemaFieldOps {
 
 comptime impl ComptimeSchemaFieldOps for SchemaField {
     pure comptime fn new(wire_name: str, required: bool, type_name: str) -> Self {
-        SchemaField {
-            wire_name: wire_name,
-            required: required,
-            type_name: type_name,
-        }
+        SchemaField { wire_name: wire_name, required: required, type_name: type_name }
     }
 
     pure comptime fn wire_name(self) -> str {
@@ -133,11 +125,7 @@ where
     quote alloc: lift *A,
 {
     pub fn new(kind: SchemaKind, name: str) -> &name Self {
-        SchemaDescriptor<.A = A, .allocator = alloc> {
-            kind: kind,
-            name: name,
-            fields: Vec<SchemaField, .A = A, .allocator = alloc>.new(),
-        }
+        SchemaDescriptor<.A = A, .allocator = alloc> { kind: kind, name: name, fields: Vec<SchemaField, .A = A, .allocator = alloc>.new() }
     }
 
     pub fn kind(*self) -> SchemaKind {
@@ -158,7 +146,14 @@ where
 
     pub fn push_field(*self, field: SchemaField) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and connect(field'cell, self) and kill(self.fields.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and connect(field'cell, self)
+                and kill(self.fields.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.fields.push(field))
     }

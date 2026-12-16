@@ -26,6 +26,5 @@ where
 }
 
 pure fn run() -> bool {
-    close<.f32'builtin>(newton<.f32'builtin>(81.0), 9.0)
-        and close<.f64'builtin>(newton<.f64'builtin>(16.0, .estimate = 2.0), 4.0)
+    close<.f32'builtin>(newton<.f32'builtin>(81.0), 9.0) and close<.f64'builtin>(newton<.f64'builtin>(16.0, .estimate = 2.0), 4.0)
 }

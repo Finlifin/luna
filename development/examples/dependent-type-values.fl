@@ -19,11 +19,7 @@ comptime fn copy_value(comptime T: Type, comptime value: T, comptime .copy: T = 
 }
 
 comptime fn check() -> Tuple<bool, bool, bool> {
-    (
-        copy_value(Type, bool) == bool,
-        copy_value(Type, Identity<bool>) == Identity<bool>,
-        not copy_value(bool, false),
-    )
+    (copy_value(Type, bool) == bool, copy_value(Type, Identity<bool>) == Identity<bool>, not copy_value(bool, false))
 }
 
 fn deliver(comptime values: Tuple<bool, bool, bool>) -> Tuple<bool, bool, bool> {

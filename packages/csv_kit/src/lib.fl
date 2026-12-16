@@ -9,18 +9,7 @@
 -}
 use tests;
 
-pub use cursor.{
-    CsvCursor,
-    CsvFieldEvent,
-    CsvOptions,
-    CsvRowEvent,
-    CsvRowSlice,
-    CsvSpan,
-    CsvStep,
-    on_field,
-    on_row,
-    stream_csv,
-}
+pub use cursor.{CsvCursor, CsvFieldEvent, CsvOptions, CsvRowEvent, CsvRowSlice, CsvSpan, CsvStep, on_field, on_row, stream_csv}
 pub use errors.CsvErr;
 pub use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 pub use table.{CsvTable, parse_csv}

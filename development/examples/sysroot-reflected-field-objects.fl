@@ -22,9 +22,7 @@ enum Event where T {
 comptime fn GeneratedRow() -> Type {
     let reflected = Row<u32>.struct_fields();
     let selected = reflected.filter(|entry| entry.key(0) matches .item?);
-    let builder = meta
-        .StructBuilder
-        .from_object(selected.concat({ active: bool }), .name = .GeneratedRow) match {
+    let builder = meta.StructBuilder.from_object(selected.concat({ active: bool }), .name = .GeneratedRow) match {
         value? => value,
         null => return bool,
     }
@@ -81,9 +79,5 @@ const checked = checked_reflection();
 
 fn run() -> bool {
     let generated = Generated { item: 37, active: true }
-    inline if checked {
-        generated.item == 37 and generated.active
-    } else {
-        false
-    }
+    inline if checked { generated.item == 37 and generated.active } else { false }
 }

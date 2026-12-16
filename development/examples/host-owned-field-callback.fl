@@ -35,11 +35,7 @@ fn pack(...fields: T) -> T where T {
     fields
 }
 
-fn warm(
-    callback: %{ state: T } fn(*bool) -> bool,
-    target: *bool,
-    .twice: bool = true,
-) -> %{ state: T } fn(*bool) -> bool where T {
+fn warm(callback: %{ state: T } fn(*bool) -> bool, target: *bool, .twice: bool = true) -> %{ state: T } fn(*bool) -> bool where T {
     callback(target);
     if twice {
         callback(target);
@@ -51,12 +47,7 @@ fn run() -> bool {
     var done = false;
     var seen = false;
     do {
-        var state = State {
-            bit: false,
-            calls: 0,
-            live: true,
-            done: done.ref,
-        }
+        var state = State { bit: false, calls: 0, live: true, done: done.ref }
         let actions = pack {
             call: |target: *bool| {
                 assumes state.calls < 3;

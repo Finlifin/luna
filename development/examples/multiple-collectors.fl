@@ -15,12 +15,7 @@ fn render(...children: Tuple<bool, bool>, ...properties: T) -> Tuple<bool, T> wh
 }
 
 fn entry() -> bool {
-    let (ready, options) = render {
-        true,
-        enabled: true,
-        true,
-        label: 'x',
-    }
+    let (ready, options) = render { true, enabled: true, true, label: 'x' }
     let (forwarded, options) = render(.children = (true, true), .properties = options);
     ready and forwarded and options.enabled and options.label == 'x'
 }

@@ -109,8 +109,14 @@ where
 
     pub fn try_insert(*self, text: str) -> !AllocErr StringKey
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(text, .heap) and builtin.write(.heap)
-            and kill(self.slabs.buffer()) and kill(self.ranges.directory()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(text, .heap)
+                and builtin.write(.heap)
+                and kill(self.slabs.buffer())
+                and kill(self.ranges.directory())
+                and kill(.heap)
+                and system(),
     {
         let span = self.append(text)!;
         let key = self.ranges.try_insert(span)! {
@@ -124,8 +130,14 @@ where
 
     pub fn insert(*self, text: str) -> !DecideAllocErr(alloc) StringKey
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(text, .heap) and builtin.write(.heap)
-            and kill(self.slabs.buffer()) and kill(self.ranges.directory()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(text, .heap)
+                and builtin.write(.heap)
+                and kill(self.slabs.buffer())
+                and kill(self.ranges.directory())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_insert(text))
     }

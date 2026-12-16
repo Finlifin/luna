@@ -27,7 +27,15 @@ derive Clone, Copy, Eq for LayerFlags;
 
 impl LayerFlags {
     pub pure fn standard() -> Self {
-        LayerFlags { dma_surface: false, use_squircle: false, has_border: false, has_shadow: false, compositor_track1: false, occluded: false, hdr_bloom: false }
+        LayerFlags {
+            dma_surface: false,
+            use_squircle: false,
+            has_border: false,
+            has_shadow: false,
+            compositor_track1: false,
+            occluded: false,
+            hdr_bloom: false,
+        }
     }
 }
 
@@ -115,8 +123,11 @@ impl SpringTrack {
             velocity: 0.0f32,
             target: target,
             transition: Transition.spring(stiffness, damping),
-            from_value: initial, elapsed: 0.0f32,
-            generation: 0u64, grouped: false, next_free: null,
+            from_value: initial,
+            elapsed: 0.0f32,
+            generation: 0u64,
+            grouped: false,
+            next_free: null,
             settled: target == initial,
         }
     }
@@ -197,7 +208,10 @@ impl SpringTrack {
         var accel = 0.0f32;
         let disp = self.position.* - self.target.*;
         self.transition.* match {
-            .instant => { self.finish(); return false; },
+            .instant => {
+                self.finish();
+                return false;
+            },
             .tween(duration, ease) => {
                 self.elapsed.* += dt;
                 if not duration.is_finite() or self.elapsed.* >= duration {
@@ -222,8 +236,7 @@ impl SpringTrack {
         let new_v = self.velocity.* + accel * dt;
         let new_p = self.position.* + new_v * dt;
         let tolerance = if self.generation.* == 0u64 { 0.05f32 } else { 0.0001f32 }
-        if not new_p.is_finite() or not new_v.is_finite()
-            or (f32_abs(new_p - self.target.*) < tolerance and f32_abs(new_v) < tolerance) {
+        if not new_p.is_finite() or not new_v.is_finite() or (f32_abs(new_p - self.target.*) < tolerance and f32_abs(new_v) < tolerance) {
             self.finish();
             false
         } else {
@@ -256,9 +269,16 @@ derive Clone, Copy, Debug for PresentationState;
 impl PresentationState {
     pub pure fn identity() -> Self {
         PresentationState {
-            value: 0.0f32, velocity: 0.0f32, offset_x: 0.0f32, offset_y: 0.0f32,
-            opacity: 1.0f32, scale: 1.0f32, rotation: 0.0f32,
-            clip_width: null, clip_height: null, frame_number: 0u64,
+            value: 0.0f32,
+            velocity: 0.0f32,
+            offset_x: 0.0f32,
+            offset_y: 0.0f32,
+            opacity: 1.0f32,
+            scale: 1.0f32,
+            rotation: 0.0f32,
+            clip_width: null,
+            clip_height: null,
+            frame_number: 0u64,
         }
     }
 
@@ -338,7 +358,8 @@ where
             commands: Vec<DrawCmd, .A = A, .allocator = alloc>.new(),
             text_runs: Vec<PositionedRun>.new(),
             springs: Vec<SpringTrack>.new(),
-            free_motion: null, serial: 0u64,
+            free_motion: null,
+            serial: 0u64,
             quad_count: 0usize,
             shadow_count: 0usize,
             text_count: 0usize,
@@ -437,14 +458,17 @@ where
         self.serial.* += 1u64;
         let pose = config.initial.unwrap_or(config.animate);
         let values = [pose.x, pose.y, pose.scale, pose.rotation, pose.opacity];
-        let props = [SpringProperty.offset_x, SpringProperty.offset_y, SpringProperty.scale,
-            SpringProperty.rotation, SpringProperty.opacity];
+        let props = [SpringProperty.offset_x, SpringProperty.offset_y, SpringProperty.scale, SpringProperty.rotation, SpringProperty.opacity];
         for j in 0usize..5usize {
             let i = base.as(usize) + j;
             var track = SpringTrack.new(values[j].*, values[j].*, 0.0f32, 0.0f32).for_property(props[j].*);
             track.generation = self.serial.*;
             track.grouped = j == 0usize;
-            if i == self.springs.len() { self.springs.push(track); } else { self.springs[i].* = track; }
+            if i == self.springs.len() {
+                self.springs.push(track);
+            } else {
+                self.springs[i].* = track;
+            }
         }
         self.update_motion(base, config.animate, config.transition, config.delay);
         base
@@ -467,7 +491,9 @@ where
         for j in 0usize..5usize {
             let track = self.springs[i + j];
             track.restart(values[j].*, transition);
-            if delay.is_finite() and delay > 0.0f32 { track.elapsed.* = 0.0f32 - delay; }
+            if delay.is_finite() and delay > 0.0f32 {
+                track.elapsed.* = 0.0f32 - delay;
+            }
         }
     }
 

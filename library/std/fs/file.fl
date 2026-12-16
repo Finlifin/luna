@@ -3,8 +3,8 @@ use collections.slice.Slice;
 use collections.vec.Vec;
 use io.errors.{IoErr, check}
 use io.reader.Reader;
-use io.vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd};
-use io.writer.{Write, read_byte_handle, write_all_raw_handle, write_all_str_handle, write_byte_handle};
+use io.vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd}
+use io.writer.{Write, read_byte_handle, write_all_raw_handle, write_all_str_handle, write_byte_handle}
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
 use std.os.linux;
 use string.string.{String, Utf8Err}
@@ -111,10 +111,7 @@ impl File {
         write_all_str_handle(self.handle.*, text)
     }
 
-    pub fn write_bytes(
-        *self,
-        bytes: *Vec<u8, .A = A, .allocator = a>,
-    ) -> !IoErr void
+    pub fn write_bytes(*self, bytes: *Vec<u8, .A = A, .allocator = a>) -> !IoErr void
     where
         A: Type,
         requires A :- Allocator,
@@ -127,10 +124,7 @@ impl File {
         unsafe { write_all_raw_handle(self.handle.*, bytes.as_addr(), len) }
     }
 
-    pub fn write_string(
-        *self,
-        text: *String<.A = A, .allocator = a>,
-    ) -> !IoErr void
+    pub fn write_string(*self, text: *String<.A = A, .allocator = a>) -> !IoErr void
     where
         A: Type,
         requires A :- Allocator,
@@ -140,9 +134,7 @@ impl File {
         if len == 0 {
             return;
         }
-        unsafe {
-            write_all_raw_handle(self.handle.*, text.as_bytes_addr(), len)
-        }
+        unsafe { write_all_raw_handle(self.handle.*, text.as_bytes_addr(), len) }
     }
 
     pub fn read_byte(*self) -> !IoErr ?u8 {
@@ -179,9 +171,7 @@ pub fn remove_file(path: str) -> !IoErr void {
     sys.unlink_file(path)
 }
 
-fn read_alloc(
-    path: str,
-) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+fn read_alloc(path: str) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
     A: Type,
     requires A :- Allocator,
@@ -194,9 +184,7 @@ where
     out
 }
 
-pub fn read(
-    path: str,
-) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
+pub fn read(path: str) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -205,9 +193,7 @@ where
     read_alloc<A, allocator>(path)
 }
 
-pub fn read_str(
-    path: str,
-) -> !DecideAllocErr(allocator) !IoErr Vec<u8, .A = A, .allocator = allocator>
+pub fn read_str(path: str) -> !DecideAllocErr(allocator) !IoErr Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -223,9 +209,7 @@ where
     }
 }
 
-pub fn read_to_string(
-    path: str,
-) -> ![IoErr, AllocErr, Utf8Err] String<.A = A, .allocator = allocator>
+pub fn read_to_string(path: str) -> ![IoErr, AllocErr, Utf8Err] String<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
@@ -252,10 +236,7 @@ pub fn write_slice(path: str, data: Slice<u8>) -> !IoErr void {
     file.close()
 }
 
-pub fn write_bytes(
-    path: str,
-    bytes: *Vec<u8, .A = A, .allocator = allocator>,
-) -> !IoErr void
+pub fn write_bytes(path: str, bytes: *Vec<u8, .A = A, .allocator = allocator>) -> !IoErr void
 where
     A: Type,
     requires A :- Allocator,

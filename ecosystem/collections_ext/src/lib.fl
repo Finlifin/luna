@@ -8,13 +8,7 @@ use attrs_impl;
 pub use dod.{GenerationKey, GenerationalArena, SoaColumnView, SoaTable}
 pub use errors.GraphErr;
 pub use graph.{DirectedGraphView, EdgeDirection, GraphView, MutGraph}
-pub use persistent.{
-    ComptimePersistentMap,
-    ComptimePersistentSeq,
-    PersistentMap,
-    PersistentSeq,
-    PersistentSet,
-}
+pub use persistent.{ComptimePersistentMap, ComptimePersistentSeq, PersistentMap, PersistentSeq, PersistentSet}
 
 pub mod attrs {
     pub use attrs_impl.{cold_column, hot_column, soa_align, soa_column}

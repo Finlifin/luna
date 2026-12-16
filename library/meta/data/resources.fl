@@ -181,10 +181,7 @@ where
     }
 }
 
-comptime impl ComptimeClone for List<T>
-where
-    T :- ComptimeClone,
-{
+comptime impl ComptimeClone for List<T> where T :- ComptimeClone {
     pure comptime fn clone(self) -> Self {
         var out: List<T> = [];
         let count = self.len();
@@ -197,10 +194,7 @@ where
     }
 }
 
-comptime impl ComptimeClone for ?T
-where
-    T :- ComptimeClone,
-{
+comptime impl ComptimeClone for ?T where T :- ComptimeClone {
     pure comptime fn clone(self) -> Self {
         self match {
             value? => value.as(ComptimeClone).clone(),

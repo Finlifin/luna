@@ -1,4 +1,4 @@
-use builtin.{Symbol, Type, str, usize};
+use builtin.{Symbol, Type, str, usize}
 use data.text.ComptimeTextBytes;
 use enums as enums;
 use formatting.debug.ComptimeDebug;
@@ -10,7 +10,7 @@ use reflection.structure.{
     short_name_from_type_name,
     struct_field_names,
     type_name,
-};
+}
 use structs as structs;
 
 ^attrs.derivation.default
@@ -35,13 +35,14 @@ where
                             out = out.as(ComptimeTextBytes).concat(", ");
                         }
                         wrote = true;
-                        out = out
-                            .as(ComptimeTextBytes)
-                            .concat(sym'tag_name)
-                            .as(ComptimeTextBytes)
-                            .concat(": ")
-                            .as(ComptimeTextBytes)
-                            .concat(structs.field_value(self, sym).as(ComptimeDebug).fmt());
+                        out =
+                            out
+                                .as(ComptimeTextBytes)
+                                .concat(sym'tag_name)
+                                .as(ComptimeTextBytes)
+                                .concat(": ")
+                                .as(ComptimeTextBytes)
+                                .concat(structs.field_value(self, sym).as(ComptimeDebug).fmt());
                     }
                 }
                 out.as(ComptimeTextBytes).concat(" }")
@@ -60,11 +61,7 @@ where
                     const v_path = v_paths[v];
                     for seg_i in 0..v_path.len() {
                         const seg: Symbol = v_path[seg_i];
-                        out = out
-                            .as(ComptimeTextBytes)
-                            .concat(".")
-                            .as(ComptimeTextBytes)
-                            .concat(seg'tag_name);
+                        out = out.as(ComptimeTextBytes).concat(".").as(ComptimeTextBytes).concat(seg'tag_name);
                     }
                     const field_count = vf_types[v].len();
                     if field_count > 0 {
@@ -79,16 +76,10 @@ where
                                 if f > 0 {
                                     out = out.as(ComptimeTextBytes).concat(", ");
                                 }
-                                out = out
-                                    .as(ComptimeTextBytes)
-                                    .concat(f_name'tag_name)
-                                    .as(ComptimeTextBytes)
-                                    .concat(": ");
+                                out = out.as(ComptimeTextBytes).concat(f_name'tag_name).as(ComptimeTextBytes).concat(": ");
                                 fvals.value(f, fty) match {
                                     fv? => {
-                                        out = out
-                                            .as(ComptimeTextBytes)
-                                            .concat(fv.as(ComptimeDebug).fmt());
+                                        out = out.as(ComptimeTextBytes).concat(fv.as(ComptimeDebug).fmt());
                                     },
                                     null => {},
                                 }
@@ -104,9 +95,7 @@ where
                                 }
                                 fvals.value(f, fty) match {
                                     fv? => {
-                                        out = out
-                                            .as(ComptimeTextBytes)
-                                            .concat(fv.as(ComptimeDebug).fmt());
+                                        out = out.as(ComptimeTextBytes).concat(fv.as(ComptimeDebug).fmt());
                                     },
                                     null => {},
                                 }

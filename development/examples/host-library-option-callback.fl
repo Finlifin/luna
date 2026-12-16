@@ -16,10 +16,7 @@ impl Drop for State {
 fn trial(present: bool) -> bool {
     var called = false;
     var retired = false;
-    let state = State {
-        called: called.ref,
-        retired: retired.ref,
-    }
+    let state = State { called: called.ref, retired: retired.ref }
     let callback = |value: bool| {
         assumes not state.called.*;
         state.called.* = true;
@@ -33,10 +30,7 @@ fn trial(present: bool) -> bool {
 fn fallback_trial(present: bool) -> bool {
     var called = false;
     var retired = false;
-    let state = State {
-        called: called.ref,
-        retired: retired.ref,
-    }
+    let state = State { called: called.ref, retired: retired.ref }
     let fallback = || {
         assumes not state.called.*;
         state.called.* = true;

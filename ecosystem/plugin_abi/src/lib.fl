@@ -13,14 +13,7 @@ use types;
 pub use errors.PluginAbiErr;
 pub use handshake.{check_plugin_header, verify_plugin_header}
 pub use traits.{PluginInterface, PluginLifecycle, StableAbi}
-pub use types.{
-    AbiDescriptor,
-    PLUGIN_HEADER_MAGIC,
-    PluginHeader,
-    PluginInfoHeader,
-    PluginState,
-    split_type_id,
-}
+pub use types.{AbiDescriptor, PLUGIN_HEADER_MAGIC, PluginHeader, PluginInfoHeader, PluginState, split_type_id}
 
 pub mod attrs {
     pub use .domain_attrs.{entry_symbol, interface_tag, min_host_version}

@@ -1,6 +1,6 @@
-use editor.bindings.Mounted;
 use data.{Sheet, sample}
 use editor.Editor;
+use editor.bindings.Mounted;
 use editor.layout.{H, INSPECT, W, mount}
 use silver_gui.{DesktopController, GuiErr}
 use std.prelude.*;
@@ -32,15 +32,21 @@ fn run() -> !GuiErr void {
             let _ = app.animate(mounted.ref)!;
             let gui_us = gui_start.elapsed().as_micros().as(u64);
             let count = mounted.scope.cell_updates() - updates;
-            if pass == 1usize { assert(count == 1u64); }
-            std.fmt.println("source {} gui {} cells {}", source_us, gui_us, count)! { _ => return, }
+            if pass == 1usize {
+                assert(count == 1u64);
+            }
+            std.fmt.println("source {} gui {} cells {}", source_us, gui_us, count)! {
+                _ => return,
+            }
             let us = source_us + gui_us;
             std.fmt.println("frame {} {}", pass, us)! {
                 _ => return,
             }
         }
     }
-    std.fmt.println("rows {} slots {} rebuilds {} layouts {}", mounted.model.sheet.table.row_count(), slots, app.full_rebuilds(), app.layout_passes())! {
+    std
+        .fmt
+        .println("rows {} slots {} rebuilds {} layouts {}", mounted.model.sheet.table.row_count(), slots, app.full_rebuilds(), app.layout_passes())! {
         _ => return,
     }
     assert(slots == app.allocated_slots());

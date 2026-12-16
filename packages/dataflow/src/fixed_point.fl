@@ -65,11 +65,20 @@ where
         .max_steps: usize = usize.MAX,
     ) -> !FlowErr usize
     where
-        G :- Allocator, quote ga: lift *G,
-        s: Type.vars.Closure, j: Type.vars.Closure, f: Type.vars.Closure,
-        outcomes modify(self, seed'cell, join'cell, transfer'cell) and builtin.read(graph, .external)
-            and builtin.write(.external) and kill(.external) and system()
-            and connect(seed'cell, self) and connect(join'cell, self) and connect(transfer'cell, self),
+        G :- Allocator,
+        quote ga: lift *G,
+        s: Type.vars.Closure,
+        j: Type.vars.Closure,
+        f: Type.vars.Closure,
+        outcomes
+            modify(self, seed'cell, join'cell, transfer'cell)
+                and builtin.read(graph, .external)
+                and builtin.write(.external)
+                and kill(.external)
+                and system()
+                and connect(seed'cell, self)
+                and connect(join'cell, self)
+                and connect(transfer'cell, self),
     {
         self.converged.* = false;
         let n = graph.len();

@@ -1,25 +1,11 @@
-use List;
-use builtin.{
-    Integer,
-    Symbol,
-    Type,
-    bool,
-    char,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    str,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-    void,
+use ..text.bindings.{
+    byte as hash_str_byte,
+    byte_length as hash_str_byte_length,
+    symbol_byte as hash_symbol_byte,
+    symbol_byte_length as hash_symbol_byte_length,
 }
+use List;
+use builtin.{Integer, Symbol, Type, bool, char, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize, void}
 use numeric.bindings.{
     integer_byte,
     integer_div_trunc,
@@ -29,12 +15,6 @@ use numeric.bindings.{
 }
 use numeric.conversions.ComptimeDefault;
 use numeric.ordering.TotalFloat;
-use ..text.bindings.{
-    byte as hash_str_byte,
-    byte_length as hash_str_byte_length,
-    symbol_byte as hash_symbol_byte,
-    symbol_byte_length as hash_symbol_byte_length,
-}
 
 {-
     Comptime streaming hashing traits and FNV-1a default implementation.
@@ -43,7 +23,6 @@ use ..text.bindings.{
     comptime value-reference semantics, and `ComptimeHash.hash(self, state: H)`
     threads `H` explicitly without `.ref` or `*H`.
 -}
-
 pub pure comptime fn mix_byte(state: u64, byte: u8) -> u64 {
     let bits = state'bitvec;
     let widened = byte'bitvec.as(u64);
@@ -202,9 +181,7 @@ pub struct DefaultComptimeHasher {
 
 impl DefaultComptimeHasher {
     pub pure comptime fn new() -> Self {
-        DefaultComptimeHasher {
-            state: 14695981039346656037,
-        }
+        DefaultComptimeHasher { state: 14695981039346656037 }
     }
 }
 

@@ -1,4 +1,4 @@
-use builtin.{Symbol, Type};
+use builtin.{Symbol, Type}
 use data.object.Object;
 use numeric.conversions.ComptimeDefault;
 use reflection.structure.struct_field_names;

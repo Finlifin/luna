@@ -11,6 +11,7 @@ pub trait Linear {}
 -- Once adds implicit cleanup to the transfer contract. An unconstrained T
 -- has this default, so the blanket implementation covers affine inputs.
 pub trait Once :- Linear {}
+
 impl Once for T where T {}
 
 pub trait Clone :- Once {

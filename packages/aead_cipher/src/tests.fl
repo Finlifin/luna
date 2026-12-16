@@ -460,8 +460,11 @@ test aead_empty_payload_and_rejection_before_allocation {
     let arena = ArenaAllocator.new();
     let before = arena.ref.total_allocated();
     let wrong = Array<u8, 1>.from_repeat(1u8);
-    std.panic.assert(
-        cipher.ref.open<.A = ArenaAllocator, .allocator = arena.ref>(nonce, wrong.ref.as_slice(), frame.ref.as_slice())
-            matches error AeadErr.AuthenticationFailed);
+    std
+        .panic
+        .assert(
+            cipher.ref.open<.A = ArenaAllocator, .allocator = arena.ref>(nonce, wrong.ref.as_slice(), frame.ref.as_slice())
+                matches error AeadErr.AuthenticationFailed,
+        );
     std.panic.assert(arena.ref.total_allocated() == before);
 }

@@ -16,11 +16,7 @@ fn distance(start: Byte, end: Byte) -> Byte {
 }
 
 fn guarded_distance(start: Byte, end: Byte) -> Byte {
-    if start <= end {
-        end - start
-    } else {
-        start - end
-    }
+    if start <= end { end - start } else { start - end }
 }
 
 fn field_distance(pair: Pair) -> Byte {

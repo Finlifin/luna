@@ -151,10 +151,11 @@ test source_failed_allocation_releases_snapshot {
     let layout? = Layout.new(256u64, 8u64) else { fail() }
 
     -- The aligned array backs the allocator and outlives every source.
-    var fba = (unsafe {
-        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fba =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         var map = SourceMap<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
         let failed = map.add("bad", "a\nb\nc\nd\ne\nf\ng\nh\ni\n") match {
@@ -206,10 +207,11 @@ test source_custom_allocator_releases_name_index {
     let layout? = Layout.new(8192u64, 8u64) else { fail() }
 
     -- The array is aligned, remains live and is used exclusively through the allocator.
-    var alloc = (unsafe {
-        let block = RawBlock.from_raw_parts(storage.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var alloc =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(storage.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         var map = SourceMap<.A = FixedBufferAllocator, .allocator = alloc.ref>.new();
         let first = map.add("v", "initial")! {

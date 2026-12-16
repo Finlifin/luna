@@ -9,7 +9,6 @@
     - RFC 3339 (G. Klyne & C. Newman, 2002) and ISO 8601 week dates.
     - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
-
 use calendar;
 use digits;
 use rfc3339;
@@ -39,7 +38,8 @@ pub use calendar.{
     ordinal_day,
     weekday_from_epoch_days,
     weekday_of_date,
-};
+}
+pub use rfc3339.{Iso8601Codec, Rfc3339Codec, format_rfc3339_parts, parse_iso8601, parse_rfc3339}
 pub use timezone.{
     CivilDateTime,
     FixedTimeZone,
@@ -49,11 +49,4 @@ pub use timezone.{
     current_utc_nanos,
     current_utc_nanos_clock,
     utc_nanos_to_civil_parts,
-};
-pub use rfc3339.{
-    Iso8601Codec,
-    Rfc3339Codec,
-    format_rfc3339_parts,
-    parse_iso8601,
-    parse_rfc3339,
-};
+}

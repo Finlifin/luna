@@ -12,7 +12,6 @@
     writers (`write_u16`, `write_u32`, `write_u64`, `write_u128`, `write_usize`)
     while preserving bit-exact SipHash-1-3 output.
 -}
-
 use builtin.text.str_data_addr;
 
 const SIP_K0: u64 = 8317987319222330741; -- 0x736f6d6570736575
@@ -107,7 +106,7 @@ impl DefaultHasher {
         let len_u64 = builtin.compiler.try_usize_to_u64(len) match {
             v? => v,
             null => 0,
-        };
+        }
         var pos: usize = 0;
         let nt = self.ntail.*;
         if nt != 0 {
@@ -145,7 +144,7 @@ impl DefaultHasher {
         var v2 = self.v2.*;
         var v3 = self.v3.*;
         while pos + 8 <= len {
-            let m = builtin.mem.raw_read_unaligned(u64, builtin.math.wrapping_add(base, pos),);
+            let m = builtin.mem.raw_read_unaligned(u64, builtin.math.wrapping_add(base, pos));
             v3 = xor64(v3, m);
             v0 = add64(v0, v1);
             v1 = xor64(rotl64(v1, 13), v0);
@@ -199,7 +198,7 @@ impl Hasher for DefaultHasher {
             length: self.length.*,
             tail: self.tail.*,
             ntail: self.ntail.*,
-        };
+        }
         let len_byte = st.length'bitvec[0..8].as(u64);
         let b = or64(st.tail, shl64(len_byte, 56u32));
         st.v3 = xor64(st.v3, b);
@@ -287,6 +286,7 @@ impl Hasher for DefaultHasher {
             }
             return;
         }
+
         -- nt == 7
         let m = or64(self.tail.*, shl64(v, 56u32));
         self.absorb_word(m);
@@ -310,7 +310,9 @@ impl Hasher for DefaultHasher {
         if len == 0 {
             return;
         }
-        unsafe { self.write_raw_bytes(bytes.as_addr(), len); }
+        unsafe {
+            self.write_raw_bytes(bytes.as_addr(), len);
+        }
     }
 
     fn write_str(*self, value: str) -> void {
@@ -319,10 +321,12 @@ impl Hasher for DefaultHasher {
             let len = builtin.compiler.try_u64_to_usize(len_u64) match {
                 v? => v,
                 null => 0,
-            };
+            }
             if len > 0 {
-                let addr = unsafe { str_data_addr(value) };
-                unsafe { self.write_raw_bytes(addr, len); }
+                let addr = unsafe { str_data_addr(value) }
+                unsafe {
+                    self.write_raw_bytes(addr, len);
+                }
             }
         }
         self.write_u8(255u8);
@@ -338,17 +342,11 @@ derive Clone, Copy for RandomState;
 
 impl RandomState {
     pub pure fn from_keys(key0: u64, key1: u64) -> Self {
-        RandomState {
-            key0: key0,
-            key1: key1,
-        }
+        RandomState { key0: key0, key1: key1 }
     }
 
     pub pure fn new() -> Self {
-        RandomState {
-            key0: 506097522914230528,
-            key1: 1084818905618843912,
-        }
+        RandomState { key0: 506097522914230528, key1: 1084818905618843912 }
     }
 }
 

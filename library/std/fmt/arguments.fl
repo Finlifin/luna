@@ -106,13 +106,7 @@ fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)
 pub fn write_fmt(output: *W, comptime format: str, ...varargs: defer Parse(format)) -> !W.Err void
 where
     W :- ByteWriter,
-    outcomes
-        modify(output)
-            and read(.external)
-            and write(.external)
-            and kill(output)
-            and kill(.external)
-            and system(),
+    outcomes modify(output) and read(.external) and write(.external) and kill(output) and kill(.external) and system(),
 {
     write_fmt_tuple(output, format, varargs)
 }

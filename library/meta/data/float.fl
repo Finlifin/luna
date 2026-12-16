@@ -54,7 +54,7 @@ impl Float {
                 }
             }
         }
-        let signed = if negative { -acc } else { acc };
+        let signed = if negative { -acc } else { acc }
         Float { bits_f64: signed }
     }
 

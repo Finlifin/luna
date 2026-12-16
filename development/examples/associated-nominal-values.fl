@@ -20,10 +20,7 @@ impl Source for 'x''type {
 }
 
 -- Each selected Item is retained in the resulting nominal value's arguments.
-comptime fn replace(
-    first: T.as(Source).Item,
-    second: T.as(Source).Item,
-) -> Box<T.as(Source).Item> where T :- Source {
+comptime fn replace(first: T.as(Source).Item, second: T.as(Source).Item) -> Box<T.as(Source).Item> where T :- Source {
     var boxed = Box<T.as(Source).Item> { value: first }
     boxed.value = second;
     boxed
@@ -33,10 +30,7 @@ comptime fn wrap(value: T.as(Source).Item) -> Maybe<Box<T.as(Source).Item>> wher
     Maybe<Box<T.as(Source).Item>>.some(Box<T.as(Source).Item> { value: value })
 }
 
-comptime fn read(
-    value: Maybe<Box<T.as(Source).Item>>,
-    fallback: T.as(Source).Item,
-) -> T.as(Source).Item where T :- Source {
+comptime fn read(value: Maybe<Box<T.as(Source).Item>>, fallback: T.as(Source).Item) -> T.as(Source).Item where T :- Source {
     value match {
         .some(boxed) => boxed.value,
         .none => fallback,
@@ -53,8 +47,5 @@ trait Results {
 impl Results for bool {}
 
 fn entry() -> bool {
-    bool.as(Results).flag.value
-        and bool.as(Results).letter.value == 'x'
-        and bool.as(Results).present
-        and bool.as(Results).absent
+    bool.as(Results).flag.value and bool.as(Results).letter.value == 'x' and bool.as(Results).present and bool.as(Results).absent
 }

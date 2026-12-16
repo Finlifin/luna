@@ -10,14 +10,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Thin heterogeneous tensor storage, operator dispatch, differentiation, and GPU projection protocols for Flurry",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        numerics: {
-            namespace: "lang.flurry",
-            version: "0.1.0",
-            path: "../numerics",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" }, numerics: { namespace: "lang.flurry", version: "0.1.0", path: "../numerics" } },
 }

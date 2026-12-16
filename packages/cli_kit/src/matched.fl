@@ -81,7 +81,14 @@ where
 
     pub fn ensure_binding_string(*self, id: *String<.A = A, .allocator = alloc>) -> !AllocErr usize
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(id) and kill(self.bindings.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(id)
+                and kill(self.bindings.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         self.ensure_binding(id.as_str())
     }
@@ -118,7 +125,14 @@ where
 
     pub fn append_str_into(*self, id: str, out: *String<.A = A, .allocator = alloc>) -> !AllocErr bool
     where
-        outcomes modify(self, out, A.as(Allocator).alloc_state_view(alloc)) and read(id) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, out, A.as(Allocator).alloc_state_view(alloc))
+                and read(id)
+                and kill(out.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         let b? = self.binding(id) else { return false; }
         let value? = b.last() else { return false; }
@@ -142,7 +156,14 @@ where
     pub fn clone_many_into(*self, id: str, out: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>) -> !AllocErr void
     where
         requires separated(self, out),
-        outcomes modify(self, out, A.as(Allocator).alloc_state_view(alloc)) and read(id) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, out, A.as(Allocator).alloc_state_view(alloc))
+                and read(id)
+                and kill(out.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         let b? = self.binding(id) else { return; }
         out.try_reserve(b.values.len())!;
@@ -288,12 +309,8 @@ where
     }
 
     pub fn get_many(*self, id: str) -> !AllocErr Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
-        let lvl? = self.find_level_with(id) else {
-            return Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
-        }
-        let m? = self.levels.get_ref(lvl) else {
-            return Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
-        }
+        let lvl? = self.find_level_with(id) else { return Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(); }
+        let m? = self.levels.get_ref(lvl) else { return Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(); }
         m.get_many(id)
     }
 

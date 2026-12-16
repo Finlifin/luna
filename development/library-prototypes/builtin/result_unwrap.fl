@@ -5,13 +5,15 @@ pub trait ErrorResultUnwrap where T, E {
 }
 
 impl ErrorResultUnwrap<T, E> for !E T where T, E {
-    fn unwrap(self) -> T = self match {
-        value! => value,
-        error _ => panic("called unwrap on an error result"),
-    };
+    fn unwrap(self) -> T =
+        self match {
+            value! => value,
+            error _ => panic("called unwrap on an error result"),
+        }
 
-    fn unwrap_err(self) -> E = self match {
-        _! => panic("called unwrap_err on a successful result"),
-        error failure => failure,
-    };
+    fn unwrap_err(self) -> E =
+        self match {
+            _! => panic("called unwrap_err on a successful result"),
+            error failure => failure,
+        }
 }

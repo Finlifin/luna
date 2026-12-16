@@ -10,13 +10,7 @@ use errors;
 use traits;
 use types;
 
-pub use comptime_traits.{
-    ComptimeCaseMapper,
-    ComptimeCollator,
-    ComptimeNormalizer,
-    ComptimeSegmenter,
-    ComptimeUnicodeProperties,
-}
+pub use comptime_traits.{ComptimeCaseMapper, ComptimeCollator, ComptimeNormalizer, ComptimeSegmenter, ComptimeUnicodeProperties}
 pub use errors.UnicodeErr;
 pub use traits.{CaseMapper, Collator, Normalizer, Segmenter, UnicodeProperties}
 pub use types.{

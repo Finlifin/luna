@@ -21,87 +21,61 @@ use protocols.formatting.writer.ByteWriter;
     options without consuming affine `Once` values.
 -}
 pub trait Display {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter;
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter;
 }
 
 impl Display for bool {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_plain_options(format);
-        let text = if self.* { "true" } else { "false" };
+        let text = if self.* { "true" } else { "false" }
         write_padded_str(text, opts, false, output)
     }
 }
 
 impl Display for u8 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         write_unsigned_formatted(self.*'bitvec.as(u128), opts, output)
     }
 }
 
 impl Display for u16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         write_unsigned_formatted(self.*'bitvec.as(u128), opts, output)
     }
 }
 
 impl Display for u32 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         write_unsigned_formatted(self.*'bitvec.as(u128), opts, output)
     }
 }
 
 impl Display for u64 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         write_unsigned_formatted(self.*'bitvec.as(u128), opts, output)
     }
 }
 
 impl Display for u128 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         write_unsigned_formatted(self.*'bitvec.as(u128), opts, output)
     }
 }
 
 impl Display for usize {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         write_unsigned_formatted(builtin.compiler.usize_representation(self.*), opts, output)
     }
 }
 
 impl Display for i8 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         let v = self.*;
         let twos = v'bitvec.as(u128);
@@ -116,10 +90,7 @@ impl Display for i8 {
 }
 
 impl Display for i16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         let v = self.*;
         let twos = v'bitvec.as(u128);
@@ -134,10 +105,7 @@ impl Display for i16 {
 }
 
 impl Display for i32 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         let v = self.*;
         let twos = v'bitvec.as(u128);
@@ -152,10 +120,7 @@ impl Display for i32 {
 }
 
 impl Display for i64 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         let v = self.*;
         let twos = v'bitvec.as(u128);
@@ -170,10 +135,7 @@ impl Display for i64 {
 }
 
 impl Display for i128 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         let v = self.*'bitvec.as(i128);
         let twos = self.*'bitvec.as(u128);
@@ -188,10 +150,7 @@ impl Display for i128 {
 }
 
 impl Display for isize {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_int_options(format);
         let v = self.*;
         let twos = builtin.compiler.isize_representation(v);
@@ -206,10 +165,7 @@ impl Display for isize {
 }
 
 impl Display for char {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_plain_options(format);
         if not opts.has_len {
             return write_char_utf8(self.*, output);
@@ -226,60 +182,42 @@ impl Display for char {
 }
 
 impl Display for str {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_text_options(format);
         write_padded_str_truncated(self.*, opts, output)
     }
 }
 
 impl Display for Symbol {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_plain_options(format);
         write_padded_str(self.*'tag_name, opts, false, output)
     }
 }
 
 impl Display for f16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_float_options(format);
         float.write_f16_formatted(self.*, opts, output)
     }
 }
 
 impl Display for bf16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_float_options(format);
         float.write_bf16_formatted(self.*, opts, output)
     }
 }
 
 impl Display for f32 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_float_options(format);
         float.write_f32_formatted(self.*, opts, output)
     }
 }
 
 impl Display for f64 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where
-        W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let opts: FormatOptions = parse_float_options(format);
         float.write_f64_formatted(self.*, opts, output)
     }

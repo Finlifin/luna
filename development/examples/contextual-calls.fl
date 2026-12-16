@@ -23,10 +23,7 @@ fn apply(callback: fn(T) -> T, value: T) -> T where T {
 }
 
 fn run() -> Tuple<Flag, Flag> {
-    (
-        apply(keep(factory()), true),
-        apply(keep(keep(|value| value)), false),
-    )
+    (apply(keep(factory()), true), apply(keep(keep(|value| value)), false))
 }
 
 -- T comes from value; checking callback supplies U without an annotation.
@@ -48,15 +45,7 @@ fn inferred_function_value() -> Flag {
 -- The callback's input is known before its output. This information crosses
 -- the branch expression; choosing the callback remains a runtime operation.
 fn selected_callback(flag: Flag) -> 'x''type {
-    let result =
-        map(
-            true,
-            if flag {
-                |value| if value { 'y' } else { 'n' }
-            } else {
-                |value| if value { 'a' } else { 'b' }
-            },
-        );
+    let result = map(true, if flag { |value| if value { 'y' } else { 'n' } } else { |value| if value { 'a' } else { 'b' } });
     result
 }
 

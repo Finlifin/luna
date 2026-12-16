@@ -15,11 +15,7 @@ pub enum TimeErr {
 derive Clone, Copy, Eq, Debug for TimeErr;
 
 impl Display for TimeErr {
-    fn fmt(
-        *self,
-        output: *W,
-        comptime .format: str = "",
-    ) -> !W.Err void where W :- ByteWriter {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let _ = format;
         self.* match {
             .Overflow => output.write_str("time arithmetic overflow"),

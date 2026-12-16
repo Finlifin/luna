@@ -1,10 +1,4 @@
-use bindings.{
-    str_byte_comptime,
-    str_byte_length,
-    str_byte_length_comptime,
-    str_slice,
-    str_slice_comptime,
-}
+use bindings.{str_byte_comptime, str_byte_length, str_byte_length_comptime, str_slice, str_slice_comptime}
 use primitives.{MemoryView, Type, bool, str, u64}
 use text.bytes.TextBytes;
 
@@ -22,6 +16,7 @@ pub trait ListPatternView {
     }
 
     fn list_pattern_view_get_len(*self) -> usize;
+
     -- Requires index < the current length of this view.
     unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> Element;
 
@@ -29,11 +24,13 @@ pub trait ListPatternView {
 
     ^attrs.comptime_phase
     assoc ElementComptime: Type;
+
     ^attrs.comptime_phase
     assoc RestComptime: Type = Self;
 
     ^attrs.comptime_phase
     comptime fn list_pattern_view_get_len_comptime(self) -> usize;
+
     ^attrs.comptime_phase
     comptime fn list_pattern_view_get_element_comptime(self, index: usize) -> ElementComptime;
 
@@ -67,6 +64,7 @@ pub trait ListPatternViewEndless {
 
     ^attrs.comptime_phase
     assoc ElementComptime: Type;
+
     ^attrs.comptime_phase
     assoc RestComptime: Type = Self;
 
@@ -105,21 +103,13 @@ pub enum RangeEnd where T {
 pub trait RangePatternView {
     assoc Bound: Type = Self;
 
-    fn range_pattern_view_contains(
-        *self,
-        start: RangeEnd<Bound>,
-        end: RangeEnd<Bound>,
-    ) -> bool;
+    fn range_pattern_view_contains(*self, start: RangeEnd<Bound>, end: RangeEnd<Bound>) -> bool;
 
     ^attrs.comptime_phase
     assoc BoundComptime: Type = Self;
 
     ^attrs.comptime_phase
-    comptime fn range_pattern_view_contains_comptime(
-        self,
-        start: RangeEnd<BoundComptime>,
-        end: RangeEnd<BoundComptime>,
-    ) -> bool;
+    comptime fn range_pattern_view_contains_comptime(self, start: RangeEnd<BoundComptime>, end: RangeEnd<BoundComptime>) -> bool;
 }
 
 {-
@@ -147,11 +137,13 @@ pub trait ConcatPatternView {
 
     ^attrs.comptime_phase
     assoc PartComptime: Type;
+
     ^attrs.comptime_phase
     assoc RestComptime: Type = Self;
 
     ^attrs.comptime_phase
     comptime fn concat_pattern_view_strip_prefix_comptime(self, part: PartComptime) -> ?RestComptime;
+
     ^attrs.comptime_phase
     comptime fn concat_pattern_view_strip_suffix_comptime(self, part: PartComptime) -> ?RestComptime;
 }
@@ -162,12 +154,7 @@ pub trait ConcatPatternView {
 -}
 pub unsafe trait StableConcatPatternView :- ConcatPatternView {}
 
-pure comptime fn comptime_matches_bytes_at(
-    haystack: str,
-    needle: str,
-    start: u64,
-    needle_length: u64,
-) -> bool {
+pure comptime fn comptime_matches_bytes_at(haystack: str, needle: str, start: u64, needle_length: u64) -> bool {
     let length = str_byte_length_comptime(haystack);
     if start > length {
         return false;
@@ -272,10 +259,7 @@ pub trait MapPatternView {
     assoc FieldTypeComptime: pure comptime fn(Symbol) -> Type;
 
     ^attrs.comptime_phase
-    comptime fn map_pattern_view_get_comptime(
-        self,
-        property: Symbol,
-    ) -> ?FieldTypeComptime(property);
+    comptime fn map_pattern_view_get_comptime(self, property: Symbol) -> ?FieldTypeComptime(property);
 }
 
 {-
@@ -297,10 +281,7 @@ pub trait StructPatternView {
     assoc FieldTypeComptime: pure comptime fn(Symbol) -> Type;
 
     ^attrs.comptime_phase
-    comptime fn struct_pattern_view_get_comptime(
-        self,
-        field: Symbol,
-    ) -> FieldTypeComptime(field);
+    comptime fn struct_pattern_view_get_comptime(self, field: Symbol) -> FieldTypeComptime(field);
 }
 
 {-
@@ -336,11 +317,13 @@ pub trait VariantPatternView {
 
     ^attrs.comptime_phase
     assoc TagComptime: Type;
+
     ^attrs.comptime_phase
     assoc ViewComptime: pure comptime fn(Symbol) -> Type;
 
     ^attrs.comptime_phase
     comptime fn variant_pattern_view_tag_comptime(self) -> TagComptime;
+
     ^attrs.comptime_phase
     comptime fn variant_pattern_view_payload_comptime(self, tag: Symbol) -> ViewComptime(tag);
 }
@@ -368,5 +351,6 @@ pub unsafe trait StableVariantPatternView :- VariantPatternView {}
 pub unsafe trait OptionCase {
     ^attrs.purity.value_receiver
     pure fn option_case_is_some(*self) -> bool;
+
     unsafe fn option_case_null() -> Self;
 }

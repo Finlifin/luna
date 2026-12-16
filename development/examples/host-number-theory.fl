@@ -53,11 +53,7 @@ where
     requires index <= 10,
     ensures result <= 55,
 {
-    let value = if index < 2 {
-        index
-    } else {
-        fibonacci(index - 1) + fibonacci(index - 2)
-    }
+    let value = if index < 2 { index } else { fibonacci(index - 1) + fibonacci(index - 2) }
     assumes value <= 55;
     value
 }

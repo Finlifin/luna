@@ -25,10 +25,7 @@ pub trait ColorConvert where from_space: Symbol, to_space: Symbol {
     assoc IN_CHANNELS: usize;
     assoc OUT_CHANNELS: usize;
 
-    fn convert_channels(
-        *self,
-        input: Array<f32, IN_CHANNELS>,
-    ) -> !ColorErr Array<f32, OUT_CHANNELS>;
+    fn convert_channels(*self, input: Array<f32, IN_CHANNELS>) -> !ColorErr Array<f32, OUT_CHANNELS>;
 }
 
 {-

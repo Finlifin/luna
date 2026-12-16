@@ -284,6 +284,7 @@ where
         let text_len = text.len().as(u64);
         return error AllocErr.InvalidLayout while text_len > MAX_SPAN_LEN;
         let global_start = self.next_global.*;
+
         -- Reserve the EOF position so an empty span there still belongs to
         -- this snapshot after the next file is added.
         let units = text_len + 1u64;
@@ -308,14 +309,32 @@ where
 
     pub fn try_add(*self, name: str, text: str) -> !AllocErr FileId
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name) and read(text) and kill(self.files.buffer()) and kill(self.names.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(name)
+                and read(text)
+                and kill(self.files.buffer())
+                and kill(self.names.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         self.publish(name, String<.A = A, .allocator = alloc>.from_str(text)!)
     }
 
     pub fn add(*self, name: str, text: str) -> !DecideAllocErr(alloc) FileId
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name) and read(text) and kill(self.files.buffer()) and kill(self.names.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(name)
+                and read(text)
+                and kill(self.files.buffer())
+                and kill(self.names.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_add(name, text))
     }
@@ -334,7 +353,15 @@ where
     pub fn fetch(*self, name: str, read: %c fn(str) -> ?str) -> !DecideAllocErr(alloc) ?FileId
     where
         c: Type.vars.Closure,
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(name, read'cell) and kill(self.files.buffer()) and kill(self.names.buffer()) and builtin.read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(name, read'cell)
+                and kill(self.files.buffer())
+                and kill(self.names.buffer())
+                and builtin.read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         if self.latest(name) is cached? do {
             return cached;
@@ -346,7 +373,15 @@ where
 
     pub fn try_load(*self, path: str) -> ![AllocErr, IoErr, Utf8Err] FileId
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(path) and kill(self.files.buffer()) and kill(self.names.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(path)
+                and kill(self.files.buffer())
+                and kill(self.names.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         if self.latest(path) is cached? do {
             return cached;
@@ -357,7 +392,15 @@ where
 
     pub fn load(*self, path: str) -> !DecideAllocErr(alloc) ![IoErr, Utf8Err] FileId
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(path) and kill(self.files.buffer()) and kill(self.names.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(path)
+                and kill(self.files.buffer())
+                and kill(self.names.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.try_load(path)! {

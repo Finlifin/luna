@@ -35,39 +35,52 @@ where
     quote alloc: lift *A,
 {
     pub spec fn buffer(*self) -> MemoryView = self.string_slab.buffer();
+
     pub fn slab_str(*self) -> &self.string_slab.buffer() str
-    where outcomes builtin.read(self) and system()
+    where
+        outcomes builtin.read(self) and system(),
     {
         self.string_slab.as_str()
     }
 
     pub fn nodes_slice(*self) -> &self.nodes.buffer() Slice<TomlNode>
-    where outcomes builtin.read(self) and system()
+    where
+        outcomes builtin.read(self) and system(),
     {
         self.nodes.as_slice()
     }
+
     pub fn raw_bytes_slice(*self) -> &self.raw_bytes.buffer() Slice<u8>
-    where outcomes builtin.read(self) and system()
+    where
+        outcomes builtin.read(self) and system(),
     {
         self.raw_bytes.as_slice()
     }
+
     pub fn tables_slice(*self) -> &self.tables.buffer() Slice<TomlTableData>
-    where outcomes builtin.read(self) and system()
+    where
+        outcomes builtin.read(self) and system(),
     {
         self.tables.as_slice()
     }
+
     pub fn table_entries_slice(*self) -> &self.table_entries.buffer() Slice<TomlTableEntry>
-    where outcomes builtin.read(self) and system()
+    where
+        outcomes builtin.read(self) and system(),
     {
         self.table_entries.as_slice()
     }
+
     pub fn arrays_slice(*self) -> &self.arrays.buffer() Slice<TomlArrayData>
-    where outcomes builtin.read(self) and system()
+    where
+        outcomes builtin.read(self) and system(),
     {
         self.arrays.as_slice()
     }
+
     pub fn array_items_slice(*self) -> &self.array_items.buffer() Slice<TomlArrayItem>
-    where outcomes builtin.read(self) and system()
+    where
+        outcomes builtin.read(self) and system(),
     {
         self.array_items.as_slice()
     }
@@ -109,16 +122,23 @@ where
     }
 
     pub fn root_id(*self) -> TomlNodeId
-    where outcomes builtin.read(self)
+    where
+        outcomes builtin.read(self),
     {
         self.root.*
     }
+
     pub fn node(*self, id: TomlNodeId) -> ?TomlNode = self.nodes.get(id.index());
 
     pub fn push_node(*self, node: TomlNode) -> !AllocErr TomlNodeId
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.nodes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.nodes.buffer())
+                and kill(.heap)
+                and system(),
     {
         let id = TomlNodeId.new(self.nodes.len());
         self.nodes.try_push(node)!;
@@ -131,8 +151,14 @@ where
     -}
     pub fn push_string_slice(*self, text: str) -> !AllocErr TomlSpan
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(text, .heap) and builtin.write(.heap)
-            and kill(self.string_slab.buffer()) and kill(self.raw_bytes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(text, .heap)
+                and builtin.write(.heap)
+                and kill(self.string_slab.buffer())
+                and kill(self.raw_bytes.buffer())
+                and kill(.heap)
+                and system(),
     {
         let start = self.string_slab.len();
         let len = text.len();
@@ -144,8 +170,14 @@ where
 
     pub fn push_utf8_bytes(*self, bytes: Slice<u8>) -> ![AllocErr, TomlErr] TomlSpan
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(bytes'cell, .heap) and builtin.write(.heap)
-            and kill(self.string_slab.buffer()) and kill(self.raw_bytes.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(bytes'cell, .heap)
+                and builtin.write(.heap)
+                and kill(self.string_slab.buffer())
+                and kill(self.raw_bytes.buffer())
+                and kill(.heap)
+                and system(),
     {
         let text = builtin.text.from_utf8(bytes.ref)! {
             _ => return error TomlErr.InvalidUtf8,
@@ -155,8 +187,14 @@ where
 
     pub fn alloc_table(*self, is_inline: bool, defined_explicitly: bool) -> !AllocErr TomlNodeId
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.nodes.buffer()) and kill(self.tables.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.nodes.buffer())
+                and kill(self.tables.buffer())
+                and kill(.heap)
+                and system(),
     {
         let tid = self.tables.len();
         self.nodes.try_reserve(1usize)!;
@@ -166,8 +204,14 @@ where
 
     pub fn alloc_array(*self, is_array_of_tables: bool) -> !AllocErr TomlNodeId
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.nodes.buffer()) and kill(self.arrays.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.nodes.buffer())
+                and kill(self.arrays.buffer())
+                and kill(.heap)
+                and system(),
     {
         let aid = self.arrays.len();
         self.nodes.try_reserve(1usize)!;
@@ -249,8 +293,13 @@ where
 
     pub fn table_insert_span(*self, table_node: TomlNodeId, key_span: TomlSpan, value: TomlNodeId, allow_replace: bool) -> ![AllocErr, TomlErr] void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.table_entries.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.table_entries.buffer())
+                and kill(.heap)
+                and system(),
     {
         let tid = self.table_id_of(table_node).ok_or(TomlErr.TypeConflict)!;
         let key = key_span.slice_from(self.slab_str()).ok_or(TomlErr.InvalidKey)!;
@@ -262,8 +311,15 @@ where
 
     pub fn table_insert_or_replace(*self, table_node: TomlNodeId, key: str, value: TomlNodeId, allow_replace: bool) -> ![AllocErr, TomlErr] void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(key, .heap) and builtin.write(.heap)
-            and kill(self.string_slab.buffer()) and kill(self.raw_bytes.buffer()) and kill(self.table_entries.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(key, .heap)
+                and builtin.write(.heap)
+                and kill(self.string_slab.buffer())
+                and kill(self.raw_bytes.buffer())
+                and kill(self.table_entries.buffer())
+                and kill(.heap)
+                and system(),
     {
         let tid = self.table_id_of(table_node).ok_or(TomlErr.TypeConflict)!;
         if self.find_entry(tid, key) is idx? do {
@@ -276,8 +332,13 @@ where
 
     pub fn array_push(*self, array_node: TomlNodeId, value: TomlNodeId) -> ![AllocErr, TomlErr] void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
-            and kill(self.array_items.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and kill(self.array_items.buffer())
+                and kill(.heap)
+                and system(),
     {
         let aid = self.array_id_of(array_node).ok_or(TomlErr.TypeConflict)!;
         let array = self.arrays.get(aid).ok_or(TomlErr.TypeConflict)!;
@@ -451,10 +512,19 @@ where
         SrcA: Type,
         requires SrcA :- Allocator,
         quote src_alloc: lift *SrcA,
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(override_doc, .heap)
-            and builtin.write(.heap) and kill(self.nodes.buffer()) and kill(self.string_slab.buffer())
-            and kill(self.raw_bytes.buffer()) and kill(self.tables.buffer()) and kill(self.table_entries.buffer())
-            and kill(self.arrays.buffer()) and kill(self.array_items.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(override_doc, .heap)
+                and builtin.write(.heap)
+                and kill(self.nodes.buffer())
+                and kill(self.string_slab.buffer())
+                and kill(self.raw_bytes.buffer())
+                and kill(self.tables.buffer())
+                and kill(self.table_entries.buffer())
+                and kill(self.arrays.buffer())
+                and kill(self.array_items.buffer())
+                and kill(.heap)
+                and system(),
     {
         let source =
             TomlView

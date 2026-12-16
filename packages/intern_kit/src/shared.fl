@@ -117,8 +117,13 @@ impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- A
 
     pub fn try_intern(*self, text: str) -> !AllocErr Idx<Tag>
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(text, .external) and builtin.write(.external)
-            and kill(self.table) and kill(.external) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(text, .external)
+                and builtin.write(.external)
+                and kill(self.table)
+                and kill(.external)
+                and system(),
     {
         let guard = self.table.lock();
         guard.with_ref(|table| table.try_intern(text))
@@ -126,8 +131,13 @@ impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- A
 
     pub fn intern(*self, text: str) -> !DecideAllocErr(alloc) Idx<Tag>
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(text, .external) and builtin.write(.external)
-            and kill(self.table) and kill(.external) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and builtin.read(text, .external)
+                and builtin.write(.external)
+                and kill(self.table)
+                and kill(.external)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_intern(text))
     }

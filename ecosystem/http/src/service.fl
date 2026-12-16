@@ -11,10 +11,7 @@ pub trait HttpService {
     assoc ResBody: Type;
     assoc Err: Type;
 
-    fn call(
-        *self,
-        req: HttpRequest<ReqBody, .A = A, .allocator = allocator>,
-    ) -> !Err HttpResponse<ResBody, .A = A, .allocator = allocator>
+    fn call(*self, req: HttpRequest<ReqBody, .A = A, .allocator = allocator>) -> !Err HttpResponse<ResBody, .A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

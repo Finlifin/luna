@@ -7,13 +7,7 @@ fn keep(value: T) -> T where T {
 }
 
 fn run() -> bool {
-    var options =
-        keep(
-            pack {
-                state: pack { enabled: false },
-                callback: |value: bool| not value,
-            },
-        );
+    var options = keep(pack { state: pack { enabled: false }, callback: |value: bool| not value });
     options.state.enabled = true;
     let { enabled: flag } = options.state;
     flag and options.callback(false)

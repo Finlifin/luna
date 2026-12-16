@@ -4,31 +4,9 @@
   `ComptimeGt`) for all 12 fixed-width integer primitives.
 -}
 use bindings;
-use builtin.{
-    Type,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-};
+use builtin.{Type, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize}
 use numeric.scalar_math;
-use ops.{
-    ComptimeAdd,
-    ComptimeDiv,
-    ComptimeGt,
-    ComptimeLt,
-    ComptimeMul,
-    ComptimeRem,
-    ComptimeSub,
-};
+use ops.{ComptimeAdd, ComptimeDiv, ComptimeGt, ComptimeLt, ComptimeMul, ComptimeRem, ComptimeSub}
 
 pure comptime fn comptime_usize_bits() -> u32 {
     if Type.size_of(usize) == 8 {
@@ -75,116 +53,127 @@ pure comptime fn comptime_isize_max() -> isize {
 -- ── u8 ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn add(self, rhs: u8) -> u8 {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn sub(self, rhs: u8) -> u8 {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn mul(self, rhs: u8) -> u8 {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn div(self, rhs: u8) -> u8 {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn rem(self, rhs: u8) -> u8 {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn add(self, rhs: u8) -> u8 {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn sub(self, rhs: u8) -> u8 {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn mul(self, rhs: u8) -> u8 {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn div(self, rhs: u8) -> u8 {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn add(self, rhs: u8) -> u8 {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn sub(self, rhs: u8) -> u8 {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn mul(self, rhs: u8) -> u8 {
-        if scalar_math.mul_overflow(self, rhs) {
-            255u8
-        } else {
-            scalar_math.wrapping_mul(self, rhs)
-        }
+        if scalar_math.mul_overflow(self, rhs) { 255u8 } else { scalar_math.wrapping_mul(self, rhs) }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn div(self, rhs: u8) -> u8 {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn lt(self, rhs: u32) -> u8 {
-        if rhs >= 8u32 {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= 8u32 { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn gt(self, rhs: u32) -> u8 {
-        if rhs >= 8u32 {
-            bindings.compile_error("attempt to shift right with overflow")
-        } else {
-            scalar_math.wrapping_shr(self, rhs)
-        }
+        if rhs >= 8u32 { bindings.compile_error("attempt to shift right with overflow") } else { scalar_math.wrapping_shr(self, rhs) }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn lt(self, rhs: u32) -> u8 {
         let bits: u32 = 8u32;
         let s: u32 = rhs % bits;
@@ -197,8 +186,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for u8 {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for u8 {
     assoc Output: Type = u8;
+
     pure comptime fn gt(self, rhs: u32) -> u8 {
         let bits: u32 = 8u32;
         let s: u32 = rhs % bits;
@@ -215,116 +206,127 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for u8 {
 -- ── u16 ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn add(self, rhs: u16) -> u16 {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn sub(self, rhs: u16) -> u16 {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn mul(self, rhs: u16) -> u16 {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn div(self, rhs: u16) -> u16 {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn rem(self, rhs: u16) -> u16 {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn add(self, rhs: u16) -> u16 {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn sub(self, rhs: u16) -> u16 {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn mul(self, rhs: u16) -> u16 {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn div(self, rhs: u16) -> u16 {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn add(self, rhs: u16) -> u16 {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn sub(self, rhs: u16) -> u16 {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn mul(self, rhs: u16) -> u16 {
-        if scalar_math.mul_overflow(self, rhs) {
-            65535u16
-        } else {
-            scalar_math.wrapping_mul(self, rhs)
-        }
+        if scalar_math.mul_overflow(self, rhs) { 65535u16 } else { scalar_math.wrapping_mul(self, rhs) }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn div(self, rhs: u16) -> u16 {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn lt(self, rhs: u32) -> u16 {
-        if rhs >= 16u32 {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= 16u32 { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn gt(self, rhs: u32) -> u16 {
-        if rhs >= 16u32 {
-            bindings.compile_error("attempt to shift right with overflow")
-        } else {
-            scalar_math.wrapping_shr(self, rhs)
-        }
+        if rhs >= 16u32 { bindings.compile_error("attempt to shift right with overflow") } else { scalar_math.wrapping_shr(self, rhs) }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn lt(self, rhs: u32) -> u16 {
         let bits: u32 = 16u32;
         let s: u32 = rhs % bits;
@@ -337,8 +339,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for u16 {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for u16 {
     assoc Output: Type = u16;
+
     pure comptime fn gt(self, rhs: u32) -> u16 {
         let bits: u32 = 16u32;
         let s: u32 = rhs % bits;
@@ -355,116 +359,127 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for u16 {
 -- ── u32 ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn add(self, rhs: u32) -> u32 {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn sub(self, rhs: u32) -> u32 {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn mul(self, rhs: u32) -> u32 {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn div(self, rhs: u32) -> u32 {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn rem(self, rhs: u32) -> u32 {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn add(self, rhs: u32) -> u32 {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn sub(self, rhs: u32) -> u32 {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn mul(self, rhs: u32) -> u32 {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn div(self, rhs: u32) -> u32 {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn add(self, rhs: u32) -> u32 {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn sub(self, rhs: u32) -> u32 {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn mul(self, rhs: u32) -> u32 {
-        if scalar_math.mul_overflow(self, rhs) {
-            4294967295u32
-        } else {
-            scalar_math.wrapping_mul(self, rhs)
-        }
+        if scalar_math.mul_overflow(self, rhs) { 4294967295u32 } else { scalar_math.wrapping_mul(self, rhs) }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn div(self, rhs: u32) -> u32 {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn lt(self, rhs: u32) -> u32 {
-        if rhs >= 32u32 {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= 32u32 { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn gt(self, rhs: u32) -> u32 {
-        if rhs >= 32u32 {
-            bindings.compile_error("attempt to shift right with overflow")
-        } else {
-            scalar_math.wrapping_shr(self, rhs)
-        }
+        if rhs >= 32u32 { bindings.compile_error("attempt to shift right with overflow") } else { scalar_math.wrapping_shr(self, rhs) }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn lt(self, rhs: u32) -> u32 {
         let bits: u32 = 32u32;
         let s: u32 = rhs % bits;
@@ -477,8 +492,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for u32 {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for u32 {
     assoc Output: Type = u32;
+
     pure comptime fn gt(self, rhs: u32) -> u32 {
         let bits: u32 = 32u32;
         let s: u32 = rhs % bits;
@@ -495,116 +512,127 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for u32 {
 -- ── u64 ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn add(self, rhs: u64) -> u64 {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn sub(self, rhs: u64) -> u64 {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn mul(self, rhs: u64) -> u64 {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn div(self, rhs: u64) -> u64 {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn rem(self, rhs: u64) -> u64 {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn add(self, rhs: u64) -> u64 {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn sub(self, rhs: u64) -> u64 {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn mul(self, rhs: u64) -> u64 {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn div(self, rhs: u64) -> u64 {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn add(self, rhs: u64) -> u64 {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn sub(self, rhs: u64) -> u64 {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn mul(self, rhs: u64) -> u64 {
-        if scalar_math.mul_overflow(self, rhs) {
-            18446744073709551615u64
-        } else {
-            scalar_math.wrapping_mul(self, rhs)
-        }
+        if scalar_math.mul_overflow(self, rhs) { 18446744073709551615u64 } else { scalar_math.wrapping_mul(self, rhs) }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn div(self, rhs: u64) -> u64 {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn lt(self, rhs: u32) -> u64 {
-        if rhs >= 64u32 {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= 64u32 { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn gt(self, rhs: u32) -> u64 {
-        if rhs >= 64u32 {
-            bindings.compile_error("attempt to shift right with overflow")
-        } else {
-            scalar_math.wrapping_shr(self, rhs)
-        }
+        if rhs >= 64u32 { bindings.compile_error("attempt to shift right with overflow") } else { scalar_math.wrapping_shr(self, rhs) }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn lt(self, rhs: u32) -> u64 {
         let bits: u32 = 64u32;
         let s: u32 = rhs % bits;
@@ -617,8 +645,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for u64 {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for u64 {
     assoc Output: Type = u64;
+
     pure comptime fn gt(self, rhs: u32) -> u64 {
         let bits: u32 = 64u32;
         let s: u32 = rhs % bits;
@@ -635,116 +665,127 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for u64 {
 -- ── u128 ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn add(self, rhs: u128) -> u128 {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn sub(self, rhs: u128) -> u128 {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn mul(self, rhs: u128) -> u128 {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn div(self, rhs: u128) -> u128 {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn rem(self, rhs: u128) -> u128 {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn add(self, rhs: u128) -> u128 {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn sub(self, rhs: u128) -> u128 {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn mul(self, rhs: u128) -> u128 {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn div(self, rhs: u128) -> u128 {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn add(self, rhs: u128) -> u128 {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn sub(self, rhs: u128) -> u128 {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn mul(self, rhs: u128) -> u128 {
-        if scalar_math.mul_overflow(self, rhs) {
-            340282366920938463463374607431768211455u128
-        } else {
-            scalar_math.wrapping_mul(self, rhs)
-        }
+        if scalar_math.mul_overflow(self, rhs) { 340282366920938463463374607431768211455u128 } else { scalar_math.wrapping_mul(self, rhs) }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn div(self, rhs: u128) -> u128 {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn lt(self, rhs: u32) -> u128 {
-        if rhs >= 128u32 {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= 128u32 { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn gt(self, rhs: u32) -> u128 {
-        if rhs >= 128u32 {
-            bindings.compile_error("attempt to shift right with overflow")
-        } else {
-            scalar_math.wrapping_shr(self, rhs)
-        }
+        if rhs >= 128u32 { bindings.compile_error("attempt to shift right with overflow") } else { scalar_math.wrapping_shr(self, rhs) }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn lt(self, rhs: u32) -> u128 {
         let bits: u32 = 128u32;
         let s: u32 = rhs % bits;
@@ -757,8 +798,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for u128 {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for u128 {
     assoc Output: Type = u128;
+
     pure comptime fn gt(self, rhs: u32) -> u128 {
         let bits: u32 = 128u32;
         let s: u32 = rhs % bits;
@@ -775,106 +818,119 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for u128 {
 -- ── usize ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for usize {
     assoc Output: Type = usize;
+
     pure comptime fn add(self, rhs: usize) -> usize {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for usize {
     assoc Output: Type = usize;
+
     pure comptime fn sub(self, rhs: usize) -> usize {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for usize {
     assoc Output: Type = usize;
+
     pure comptime fn mul(self, rhs: usize) -> usize {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for usize {
     assoc Output: Type = usize;
+
     pure comptime fn div(self, rhs: usize) -> usize {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for usize {
     assoc Output: Type = usize;
+
     pure comptime fn rem(self, rhs: usize) -> usize {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn add(self, rhs: usize) -> usize {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn sub(self, rhs: usize) -> usize {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn mul(self, rhs: usize) -> usize {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn div(self, rhs: usize) -> usize {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn add(self, rhs: usize) -> usize {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn sub(self, rhs: usize) -> usize {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn mul(self, rhs: usize) -> usize {
-        if scalar_math.mul_overflow(self, rhs) {
-            comptime_usize_max()
-        } else {
-            scalar_math.wrapping_mul(self, rhs)
-        }
+        if scalar_math.mul_overflow(self, rhs) { comptime_usize_max() } else { scalar_math.wrapping_mul(self, rhs) }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn div(self, rhs: usize) -> usize {
-        if rhs == 0 {
-            bindings.compile_error("attempt to divide by zero")
-        } else {
-            self / rhs
-        }
+        if rhs == 0 { bindings.compile_error("attempt to divide by zero") } else { self / rhs }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn lt(self, rhs: u32) -> usize {
-        if rhs >= comptime_usize_bits() {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= comptime_usize_bits() { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn gt(self, rhs: u32) -> usize {
         if rhs >= comptime_usize_bits() {
             bindings.compile_error("attempt to shift right with overflow")
@@ -883,8 +939,10 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for usize {
         }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn lt(self, rhs: u32) -> usize {
         let bits: u32 = comptime_usize_bits();
         let s: u32 = rhs % bits;
@@ -897,8 +955,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for usize {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for usize {
     assoc Output: Type = usize;
+
     pure comptime fn gt(self, rhs: u32) -> usize {
         let bits: u32 = comptime_usize_bits();
         let s: u32 = rhs % bits;
@@ -915,54 +975,71 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for usize {
 -- ── i8 ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn add(self, rhs: i8) -> i8 {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn sub(self, rhs: i8) -> i8 {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn mul(self, rhs: i8) -> i8 {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn div(self, rhs: i8) -> i8 {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn rem(self, rhs: i8) -> i8 {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn add(self, rhs: i8) -> i8 {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn sub(self, rhs: i8) -> i8 {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn mul(self, rhs: i8) -> i8 {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn div(self, rhs: i8) -> i8 {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -973,34 +1050,38 @@ comptime impl ComptimeDiv<.postfix = "%"> for i8 {
         }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn add(self, rhs: i8) -> i8 {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn sub(self, rhs: i8) -> i8 {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn mul(self, rhs: i8) -> i8 {
         if scalar_math.mul_overflow(self, rhs) {
-            if (self < 0) != (rhs < 0) {
-                -128i8
-            } else {
-                127i8
-            }
+            if self < 0 != (rhs < 0) { -128i8 } else { 127i8 }
         } else {
             scalar_math.wrapping_mul(self, rhs)
         }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn div(self, rhs: i8) -> i8 {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1011,28 +1092,26 @@ comptime impl ComptimeDiv<.postfix = "|"> for i8 {
         }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn lt(self, rhs: u32) -> i8 {
-        if rhs >= 8u32 {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= 8u32 { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn gt(self, rhs: u32) -> i8 {
-        if rhs >= 8u32 {
-            bindings.compile_error("attempt to shift right with overflow")
-        } else {
-            scalar_math.wrapping_shr(self, rhs)
-        }
+        if rhs >= 8u32 { bindings.compile_error("attempt to shift right with overflow") } else { scalar_math.wrapping_shr(self, rhs) }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn lt(self, rhs: u32) -> i8 {
         let bits: u32 = 8u32;
         let s: u32 = rhs % bits;
@@ -1046,8 +1125,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for i8 {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for i8 {
     assoc Output: Type = i8;
+
     pure comptime fn gt(self, rhs: u32) -> i8 {
         let bits: u32 = 8u32;
         let s: u32 = rhs % bits;
@@ -1065,54 +1146,71 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for i8 {
 -- ── i16 ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn add(self, rhs: i16) -> i16 {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn sub(self, rhs: i16) -> i16 {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn mul(self, rhs: i16) -> i16 {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn div(self, rhs: i16) -> i16 {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn rem(self, rhs: i16) -> i16 {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn add(self, rhs: i16) -> i16 {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn sub(self, rhs: i16) -> i16 {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn mul(self, rhs: i16) -> i16 {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn div(self, rhs: i16) -> i16 {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1123,34 +1221,38 @@ comptime impl ComptimeDiv<.postfix = "%"> for i16 {
         }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn add(self, rhs: i16) -> i16 {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn sub(self, rhs: i16) -> i16 {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn mul(self, rhs: i16) -> i16 {
         if scalar_math.mul_overflow(self, rhs) {
-            if (self < 0) != (rhs < 0) {
-                -32768i16
-            } else {
-                32767i16
-            }
+            if self < 0 != (rhs < 0) { -32768i16 } else { 32767i16 }
         } else {
             scalar_math.wrapping_mul(self, rhs)
         }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn div(self, rhs: i16) -> i16 {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1161,28 +1263,26 @@ comptime impl ComptimeDiv<.postfix = "|"> for i16 {
         }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn lt(self, rhs: u32) -> i16 {
-        if rhs >= 16u32 {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= 16u32 { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn gt(self, rhs: u32) -> i16 {
-        if rhs >= 16u32 {
-            bindings.compile_error("attempt to shift right with overflow")
-        } else {
-            scalar_math.wrapping_shr(self, rhs)
-        }
+        if rhs >= 16u32 { bindings.compile_error("attempt to shift right with overflow") } else { scalar_math.wrapping_shr(self, rhs) }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn lt(self, rhs: u32) -> i16 {
         let bits: u32 = 16u32;
         let s: u32 = rhs % bits;
@@ -1196,8 +1296,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for i16 {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for i16 {
     assoc Output: Type = i16;
+
     pure comptime fn gt(self, rhs: u32) -> i16 {
         let bits: u32 = 16u32;
         let s: u32 = rhs % bits;
@@ -1215,54 +1317,71 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for i16 {
 -- ── i32 ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn add(self, rhs: i32) -> i32 {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn sub(self, rhs: i32) -> i32 {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn mul(self, rhs: i32) -> i32 {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn div(self, rhs: i32) -> i32 {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn rem(self, rhs: i32) -> i32 {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn add(self, rhs: i32) -> i32 {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn sub(self, rhs: i32) -> i32 {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn mul(self, rhs: i32) -> i32 {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn div(self, rhs: i32) -> i32 {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1273,34 +1392,38 @@ comptime impl ComptimeDiv<.postfix = "%"> for i32 {
         }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn add(self, rhs: i32) -> i32 {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn sub(self, rhs: i32) -> i32 {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn mul(self, rhs: i32) -> i32 {
         if scalar_math.mul_overflow(self, rhs) {
-            if (self < 0) != (rhs < 0) {
-                -2147483648i32
-            } else {
-                2147483647i32
-            }
+            if self < 0 != (rhs < 0) { -2147483648i32 } else { 2147483647i32 }
         } else {
             scalar_math.wrapping_mul(self, rhs)
         }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn div(self, rhs: i32) -> i32 {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1311,28 +1434,26 @@ comptime impl ComptimeDiv<.postfix = "|"> for i32 {
         }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn lt(self, rhs: u32) -> i32 {
-        if rhs >= 32u32 {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= 32u32 { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn gt(self, rhs: u32) -> i32 {
-        if rhs >= 32u32 {
-            bindings.compile_error("attempt to shift right with overflow")
-        } else {
-            scalar_math.wrapping_shr(self, rhs)
-        }
+        if rhs >= 32u32 { bindings.compile_error("attempt to shift right with overflow") } else { scalar_math.wrapping_shr(self, rhs) }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn lt(self, rhs: u32) -> i32 {
         let bits: u32 = 32u32;
         let s: u32 = rhs % bits;
@@ -1346,8 +1467,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for i32 {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for i32 {
     assoc Output: Type = i32;
+
     pure comptime fn gt(self, rhs: u32) -> i32 {
         let bits: u32 = 32u32;
         let s: u32 = rhs % bits;
@@ -1365,54 +1488,71 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for i32 {
 -- ── i64 ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn add(self, rhs: i64) -> i64 {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn sub(self, rhs: i64) -> i64 {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn mul(self, rhs: i64) -> i64 {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn div(self, rhs: i64) -> i64 {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn rem(self, rhs: i64) -> i64 {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn add(self, rhs: i64) -> i64 {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn sub(self, rhs: i64) -> i64 {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn mul(self, rhs: i64) -> i64 {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn div(self, rhs: i64) -> i64 {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1423,34 +1563,38 @@ comptime impl ComptimeDiv<.postfix = "%"> for i64 {
         }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn add(self, rhs: i64) -> i64 {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn sub(self, rhs: i64) -> i64 {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn mul(self, rhs: i64) -> i64 {
         if scalar_math.mul_overflow(self, rhs) {
-            if (self < 0) != (rhs < 0) {
-                -9223372036854775808i64
-            } else {
-                9223372036854775807i64
-            }
+            if self < 0 != (rhs < 0) { -9223372036854775808i64 } else { 9223372036854775807i64 }
         } else {
             scalar_math.wrapping_mul(self, rhs)
         }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn div(self, rhs: i64) -> i64 {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1461,28 +1605,26 @@ comptime impl ComptimeDiv<.postfix = "|"> for i64 {
         }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn lt(self, rhs: u32) -> i64 {
-        if rhs >= 64u32 {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= 64u32 { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn gt(self, rhs: u32) -> i64 {
-        if rhs >= 64u32 {
-            bindings.compile_error("attempt to shift right with overflow")
-        } else {
-            scalar_math.wrapping_shr(self, rhs)
-        }
+        if rhs >= 64u32 { bindings.compile_error("attempt to shift right with overflow") } else { scalar_math.wrapping_shr(self, rhs) }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn lt(self, rhs: u32) -> i64 {
         let bits: u32 = 64u32;
         let s: u32 = rhs % bits;
@@ -1496,8 +1638,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for i64 {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for i64 {
     assoc Output: Type = i64;
+
     pure comptime fn gt(self, rhs: u32) -> i64 {
         let bits: u32 = 64u32;
         let s: u32 = rhs % bits;
@@ -1515,54 +1659,71 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for i64 {
 -- ── i128 ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn add(self, rhs: i128) -> i128 {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn sub(self, rhs: i128) -> i128 {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn mul(self, rhs: i128) -> i128 {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn div(self, rhs: i128) -> i128 {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn rem(self, rhs: i128) -> i128 {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn add(self, rhs: i128) -> i128 {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn sub(self, rhs: i128) -> i128 {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn mul(self, rhs: i128) -> i128 {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn div(self, rhs: i128) -> i128 {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1573,34 +1734,38 @@ comptime impl ComptimeDiv<.postfix = "%"> for i128 {
         }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn add(self, rhs: i128) -> i128 {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn sub(self, rhs: i128) -> i128 {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn mul(self, rhs: i128) -> i128 {
         if scalar_math.mul_overflow(self, rhs) {
-            if (self < 0) != (rhs < 0) {
-                -170141183460469231731687303715884105728i128
-            } else {
-                170141183460469231731687303715884105727i128
-            }
+            if self < 0 != (rhs < 0) { -170141183460469231731687303715884105728i128 } else { 170141183460469231731687303715884105727i128 }
         } else {
             scalar_math.wrapping_mul(self, rhs)
         }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn div(self, rhs: i128) -> i128 {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1611,28 +1776,26 @@ comptime impl ComptimeDiv<.postfix = "|"> for i128 {
         }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn lt(self, rhs: u32) -> i128 {
-        if rhs >= 128u32 {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= 128u32 { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn gt(self, rhs: u32) -> i128 {
-        if rhs >= 128u32 {
-            bindings.compile_error("attempt to shift right with overflow")
-        } else {
-            scalar_math.wrapping_shr(self, rhs)
-        }
+        if rhs >= 128u32 { bindings.compile_error("attempt to shift right with overflow") } else { scalar_math.wrapping_shr(self, rhs) }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn lt(self, rhs: u32) -> i128 {
         let bits: u32 = 128u32;
         let s: u32 = rhs % bits;
@@ -1646,8 +1809,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for i128 {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for i128 {
     assoc Output: Type = i128;
+
     pure comptime fn gt(self, rhs: u32) -> i128 {
         let bits: u32 = 128u32;
         let s: u32 = rhs % bits;
@@ -1665,54 +1830,71 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for i128 {
 -- ── isize ──────────────────────────────────────────────────────────
 comptime impl ComptimeAdd for isize {
     assoc Output: Type = isize;
+
     pure comptime fn add(self, rhs: isize) -> isize {
         self + rhs
     }
 }
+
 comptime impl ComptimeSub for isize {
     assoc Output: Type = isize;
+
     pure comptime fn sub(self, rhs: isize) -> isize {
         self - rhs
     }
 }
+
 comptime impl ComptimeMul for isize {
     assoc Output: Type = isize;
+
     pure comptime fn mul(self, rhs: isize) -> isize {
         self * rhs
     }
 }
+
 comptime impl ComptimeDiv for isize {
     assoc Output: Type = isize;
+
     pure comptime fn div(self, rhs: isize) -> isize {
         self / rhs
     }
 }
+
 comptime impl ComptimeRem for isize {
     assoc Output: Type = isize;
+
     pure comptime fn rem(self, rhs: isize) -> isize {
         self % rhs
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "%"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn add(self, rhs: isize) -> isize {
         scalar_math.wrapping_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "%"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn sub(self, rhs: isize) -> isize {
         scalar_math.wrapping_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "%"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn mul(self, rhs: isize) -> isize {
         scalar_math.wrapping_mul(self, rhs)
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "%"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn div(self, rhs: isize) -> isize {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1723,34 +1905,38 @@ comptime impl ComptimeDiv<.postfix = "%"> for isize {
         }
     }
 }
+
 comptime impl ComptimeAdd<.postfix = "|"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn add(self, rhs: isize) -> isize {
         scalar_math.saturating_add(self, rhs)
     }
 }
+
 comptime impl ComptimeSub<.postfix = "|"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn sub(self, rhs: isize) -> isize {
         scalar_math.saturating_sub(self, rhs)
     }
 }
+
 comptime impl ComptimeMul<.postfix = "|"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn mul(self, rhs: isize) -> isize {
         if scalar_math.mul_overflow(self, rhs) {
-            if (self < 0) != (rhs < 0) {
-                comptime_isize_min()
-            } else {
-                comptime_isize_max()
-            }
+            if self < 0 != (rhs < 0) { comptime_isize_min() } else { comptime_isize_max() }
         } else {
             scalar_math.wrapping_mul(self, rhs)
         }
     }
 }
+
 comptime impl ComptimeDiv<.postfix = "|"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn div(self, rhs: isize) -> isize {
         if rhs == 0 {
             bindings.compile_error("attempt to divide by zero")
@@ -1761,18 +1947,18 @@ comptime impl ComptimeDiv<.postfix = "|"> for isize {
         }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn lt(self, rhs: u32) -> isize {
-        if rhs >= comptime_usize_bits() {
-            bindings.compile_error("attempt to shift left with overflow")
-        } else {
-            scalar_math.wrapping_shl(self, rhs)
-        }
+        if rhs >= comptime_usize_bits() { bindings.compile_error("attempt to shift left with overflow") } else { scalar_math.wrapping_shl(self, rhs) }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn gt(self, rhs: u32) -> isize {
         if rhs >= comptime_usize_bits() {
             bindings.compile_error("attempt to shift right with overflow")
@@ -1781,8 +1967,10 @@ comptime impl ComptimeGt<.Rhs = u32, .postfix = ">"> for isize {
         }
     }
 }
+
 comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn lt(self, rhs: u32) -> isize {
         let bits: u32 = comptime_usize_bits();
         let s: u32 = rhs % bits;
@@ -1796,8 +1984,10 @@ comptime impl ComptimeLt<.Rhs = u32, .postfix = "<<"> for isize {
         }
     }
 }
+
 comptime impl ComptimeGt<.Rhs = u32, .postfix = ">>"> for isize {
     assoc Output: Type = isize;
+
     pure comptime fn gt(self, rhs: u32) -> isize {
         let bits: u32 = comptime_usize_bits();
         let s: u32 = rhs % bits;

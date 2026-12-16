@@ -2,15 +2,7 @@ use List;
 use bindings;
 use bindings.Object;
 use builtin.{Integer, Symbol, Type, bool}
-use definitions.fields.{
-    AttributeSpec,
-    BuildErr,
-    ClauseSpec,
-    FieldDescription,
-    is_reserved_name,
-    repeat_visibility,
-    validate_symbol_names,
-}
+use definitions.fields.{AttributeSpec, BuildErr, ClauseSpec, FieldDescription, is_reserved_name, repeat_visibility, validate_symbol_names}
 use reflection.structure.{TypeRepr, Visibility}
 
 {-
@@ -65,11 +57,7 @@ impl StructBuilder {
     -}
     pub comptime fn from_object(fields: Object, .name: Symbol = .Generated) -> ?Self {
         var draft = Self.new(.name = name);
-        if draft.add_fields_from_object(fields) {
-            draft
-        } else {
-            null
-        }
+        if draft.add_fields_from_object(fields) { draft } else { null }
     }
 
     pub comptime fn set_visibility(self, vis: Visibility) {
@@ -100,12 +88,7 @@ impl StructBuilder {
         self.replace_fields_from_object(index, index, fields)
     }
 
-    pub comptime fn replace_fields_from_object(
-        self,
-        start: Integer,
-        end: Integer,
-        fields: Object,
-    ) -> bool {
+    pub comptime fn replace_fields_from_object(self, start: Integer, end: Integer, fields: Object) -> bool {
         let description = FieldDescription.from_object(fields) match {
             value? => value,
             null => return false,
@@ -113,12 +96,7 @@ impl StructBuilder {
         self.replace_fields(start, end, description.names, description.types)
     }
 
-    pub comptime fn add_field(
-        self,
-        name: Symbol,
-        field_type: Type,
-        .vis: Visibility = Visibility.public,
-    ) {
+    pub comptime fn add_field(self, name: Symbol, field_type: Type, .vis: Visibility = Visibility.public) {
         self.field_names.append(name);
         self.field_types.append(field_type);
         self.field_vis.append(vis);
@@ -134,13 +112,7 @@ impl StructBuilder {
         self.replace_fields(end, end, names, types)
     }
 
-    pub comptime fn replace_fields(
-        self,
-        start: Integer,
-        end: Integer,
-        names: List<Symbol>,
-        types: List<Type>,
-    ) -> bool {
+    pub comptime fn replace_fields(self, start: Integer, end: Integer, names: List<Symbol>, types: List<Type>) -> bool {
         if names.len() != types.len() {
             return false;
         }
@@ -164,13 +136,7 @@ impl StructBuilder {
         self.edit_fields(index, index + 1, [], [])
     }
 
-    comptime fn edit_fields(
-        self,
-        start: Integer,
-        end: Integer,
-        names: List<Symbol>,
-        types: List<Type>,
-    ) -> bool {
+    comptime fn edit_fields(self, start: Integer, end: Integer, names: List<Symbol>, types: List<Type>) -> bool {
         let next_names = self.field_names.replace_range(start, end, names) match {
             value? => value,
             null => return false,
@@ -208,7 +174,9 @@ impl StructBuilder {
         var byte_packed = false;
         self.repr match {
             .standard => {},
-            .byte_packed => { byte_packed = true; },
+            .byte_packed => {
+                byte_packed = true;
+            },
             .custom_aligned(align) => {
                 -- Alignment uses a u32 in the published nominal header.
                 if align == 0usize or align > 2147483648usize {
@@ -227,25 +195,20 @@ impl StructBuilder {
             _ => return error BuildErr.InvalidLayout,
         }
         validate_symbol_names(self.field_names)!;
-        bindings.BuildStructWithLayout(
-            self.name,
-            self.field_names,
-            self.field_types,
-            alignment,
-            byte_packed,
-        )
+        bindings.BuildStructWithLayout(self.name, self.field_names, self.field_types, alignment, byte_packed)
     }
 
     pub comptime fn Build(self) -> Type {
         self.TryBuild() match {
             built! => built,
-            error err => err match {
-                BuildErr.DuplicateField => bindings.compile_error("duplicate field in StructBuilder.Build"),
-                BuildErr.ReservedName => bindings.compile_error("reserved name in StructBuilder.Build"),
-                BuildErr.InvalidLayout => bindings.compile_error("invalid layout in StructBuilder.Build"),
-                BuildErr.UnresolvedClause => bindings.compile_error("unresolved clause in StructBuilder.Build"),
-                _ => bindings.compile_error("invalid struct definition in StructBuilder.Build"),
-            },
+            error err =>
+                err match {
+                    BuildErr.DuplicateField => bindings.compile_error("duplicate field in StructBuilder.Build"),
+                    BuildErr.ReservedName => bindings.compile_error("reserved name in StructBuilder.Build"),
+                    BuildErr.InvalidLayout => bindings.compile_error("invalid layout in StructBuilder.Build"),
+                    BuildErr.UnresolvedClause => bindings.compile_error("unresolved clause in StructBuilder.Build"),
+                    _ => bindings.compile_error("invalid struct definition in StructBuilder.Build"),
+                },
         }
     }
 }

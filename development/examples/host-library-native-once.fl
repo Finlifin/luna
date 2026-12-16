@@ -21,11 +21,7 @@ fn forward(value: T) -> T where T :- Once {
 
 fn optional_trial(present: bool) -> bool {
     var drops: .u32'builtin = 0;
-    let original: ?Token = if present {
-        Token { drops: drops.ref }
-    } else {
-        null
-    }
+    let original: ?Token = if present { Token { drops: drops.ref } } else { null }
     let moved = forward(original);
     let found = moved match {
         token? => true,
@@ -36,11 +32,7 @@ fn optional_trial(present: bool) -> bool {
 
 fn nested_trial(present: bool) -> bool {
     var drops: .u32'builtin = 0;
-    let inner: ?Token = if present {
-        Token { drops: drops.ref }
-    } else {
-        null
-    }
+    let inner: ?Token = if present { Token { drops: drops.ref } } else { null }
     let outer: ??Token = inner;
     let moved = forward(outer);
     let found = moved match {
@@ -56,11 +48,7 @@ fn nested_trial(present: bool) -> bool {
 
 fn result_trial(ok: bool) -> bool {
     var drops: .u32'builtin = 0;
-    let original: !Token Token = if ok {
-        Token { drops: drops.ref }
-    } else {
-        error Token { drops: drops.ref }
-    }
+    let original: !Token Token = if ok { Token { drops: drops.ref } } else { error Token { drops: drops.ref } }
     let moved = forward(original);
     let success = moved match {
         token! => true,
@@ -70,12 +58,7 @@ fn result_trial(ok: bool) -> bool {
 }
 
 fn run() -> bool {
-    optional_trial(true)
-        and optional_trial(false)
-        and nested_trial(true)
-        and nested_trial(false)
-        and result_trial(true)
-        and result_trial(false)
+    optional_trial(true) and optional_trial(false) and nested_trial(true) and nested_trial(false) and result_trial(true) and result_trial(false)
 }
 
 test forwarded {

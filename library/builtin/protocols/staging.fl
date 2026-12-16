@@ -1,8 +1,8 @@
 {- Ordinary runtime construction from comptime data. Implementations do not
    authorize pointers, managed storage, or arbitrary compile-time objects. -}
+use ..types.tuple.Tuple;
 use primitives.MemoryEffect;
 use protocols.memory.empty_effect;
-use ..types.tuple.Tuple;
 
 pub trait Splice {
     assoc RuntimeTarget: Type;

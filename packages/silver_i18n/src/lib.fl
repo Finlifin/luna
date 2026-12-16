@@ -18,32 +18,6 @@ pub mod context;
 pub mod locale;
 mod tests;
 
-pub use catalog.{
-    CompiledMessage,
-    FormatArg,
-    MessageCatalog,
-    MessageKey,
-    MessagePart,
-    PluralForms,
-    format_pseudolocalized,
-};
-pub use context.{
-    LocaleCtx,
-    current_direction,
-    is_pseudolocalized,
-    is_rtl,
-    locale_ctx,
-    translate,
-    translate_plain,
-    with_locale,
-    with_pseudolocale,
-};
-pub use locale.{
-    Direction,
-    I18nErr,
-    LocaleFlags,
-    LocaleTag,
-    PluralCategory,
-    mirror_x,
-    resolve_inline_span,
-};
+pub use catalog.{CompiledMessage, FormatArg, MessageCatalog, MessageKey, MessagePart, PluralForms, format_pseudolocalized}
+pub use context.{LocaleCtx, current_direction, is_pseudolocalized, is_rtl, locale_ctx, translate, translate_plain, with_locale, with_pseudolocale}
+pub use locale.{Direction, I18nErr, LocaleFlags, LocaleTag, PluralCategory, mirror_x, resolve_inline_span}

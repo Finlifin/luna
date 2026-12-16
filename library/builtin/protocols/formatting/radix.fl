@@ -1,16 +1,11 @@
 use primitives.*;
-use protocols.formatting.options.{
-    FormatOptions,
-    compute_pad_counts,
-    write_char_repeat,
-}
+use protocols.formatting.options.{FormatOptions, compute_pad_counts, write_char_repeat}
 use protocols.formatting.writer.ByteWriter;
 
 {-
     Internal integer formatting helpers used by builtin runtime `Display`
     implementations across decimal, hex, octal, and binary modes.
 -}
-
 fn hex_byte(nibble: u8, uppercase: bool) -> u8 {
     if nibble <= 9 {
         48 + nibble
@@ -21,10 +16,7 @@ fn hex_byte(nibble: u8, uppercase: bool) -> u8 {
     }
 }
 
-fn write_unsigned_decimal_digits(
-    value: u128,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_unsigned_decimal_digits(value: u128, output: *W) -> !W.Err void where W :- ByteWriter {
     if value >= 10 {
         write_unsigned_decimal_digits(value / 10, output)!;
     }
@@ -33,11 +25,7 @@ fn write_unsigned_decimal_digits(
     output.write_byte(48 + digit)
 }
 
-fn write_unsigned_hex_digits(
-    value: u128,
-    uppercase: bool,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_unsigned_hex_digits(value: u128, uppercase: bool, output: *W) -> !W.Err void where W :- ByteWriter {
     if value >= 16 {
         write_unsigned_hex_digits(value / 16, uppercase, output)!;
     }
@@ -45,10 +33,7 @@ fn write_unsigned_hex_digits(
     output.write_byte(hex_byte(nibble, uppercase))
 }
 
-fn write_unsigned_octal_digits(
-    value: u128,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_unsigned_octal_digits(value: u128, output: *W) -> !W.Err void where W :- ByteWriter {
     if value >= 8 {
         write_unsigned_octal_digits(value / 8, output)!;
     }
@@ -57,10 +42,7 @@ fn write_unsigned_octal_digits(
     output.write_byte(48 + digit)
 }
 
-fn write_unsigned_binary_digits(
-    value: u128,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_unsigned_binary_digits(value: u128, output: *W) -> !W.Err void where W :- ByteWriter {
     if value >= 2 {
         write_unsigned_binary_digits(value / 2, output)!;
     }
@@ -96,10 +78,7 @@ pure fn radix_base_u128(radix: u8) -> u128 {
     }
 }
 
-fn write_radix_prefix(
-    radix: u8,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_radix_prefix(radix: u8, output: *W) -> !W.Err void where W :- ByteWriter {
     if radix == 1 {
         output.write_str("0x")
     } else if radix == 2 {
@@ -113,11 +92,7 @@ fn write_radix_prefix(
     }
 }
 
-fn write_digits_in_radix(
-    digits: u128,
-    radix: u8,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_digits_in_radix(digits: u128, radix: u8, output: *W) -> !W.Err void where W :- ByteWriter {
     if radix == 1 {
         write_unsigned_hex_digits(digits, false, output)
     } else if radix == 2 {
@@ -131,11 +106,7 @@ fn write_digits_in_radix(
     }
 }
 
-pub fn write_unsigned_formatted(
-    value: u128,
-    opts: FormatOptions,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+pub fn write_unsigned_formatted(value: u128, opts: FormatOptions, output: *W) -> !W.Err void where W :- ByteWriter {
     write_signed_formatted(false, value, value, opts, output)
 }
 
@@ -146,7 +117,7 @@ pub fn write_signed_formatted(
     opts: FormatOptions,
     output: *W,
 ) -> !W.Err void where W :- ByteWriter {
-    let digits = if opts.radix == 0 { abs_magnitude } else { twos_comp };
+    let digits = if opts.radix == 0 { abs_magnitude } else { twos_comp }
     let sign_char: u8 = if opts.radix == 0 {
         if is_neg {
             45
@@ -159,7 +130,7 @@ pub fn write_signed_formatted(
         }
     } else {
         0
-    };
+    }
     let has_alt_prefix = opts.radix != 0 and opts.alt;
 
     if not opts.has_len {
@@ -172,8 +143,8 @@ pub fn write_signed_formatted(
         return write_digits_in_radix(digits, opts.radix, output);
     }
 
-    let sign_len: u32 = if sign_char != 0 { 1 } else { 0 };
-    let alt_len: u32 = if has_alt_prefix { 2 } else { 0 };
+    let sign_len: u32 = if sign_char != 0 { 1 } else { 0 }
+    let alt_len: u32 = if has_alt_prefix { 2 } else { 0 }
     let digit_count = count_digits_in_base(digits, radix_base_u128(opts.radix));
     if digit_count > 128 {
         return;

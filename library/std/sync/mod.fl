@@ -1,3 +1,4 @@
+pub use .mem.arc.{Arc, ArcRef}
 pub use channel.{
     BroadcastReceiver,
     BroadcastSender,
@@ -35,7 +36,6 @@ pub use locks.{
     TryLockErr,
     WaitTimeoutResult,
 }
-pub use .mem.arc.{Arc, ArcRef}
 pub use marker.{Send, Sync}
 
 pub use atomics.{
@@ -86,14 +86,7 @@ pub mod oneshot {
 }
 
 pub mod broadcast {
-    pub use .channel.{
-        BroadcastReceiver as Receiver,
-        BroadcastSender as Sender,
-        RecvErr,
-        SendErr,
-        TryRecvErr,
-        broadcast_channel as channel,
-    }
+    pub use .channel.{BroadcastReceiver as Receiver, BroadcastSender as Sender, RecvErr, SendErr, TryRecvErr, broadcast_channel as channel}
 }
 
 pub use stm.{StmErr, TVar, Transaction, Tx, atomically, atomically_bounded, or_else, retry}

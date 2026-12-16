@@ -494,10 +494,11 @@ test compression_tier2_protocol_and_arena_allocator {
 test compression_propagates_custom_allocator_exhaustion {
     let layout = Layout.new(8u64, 8u64).unwrap();
     var backing = Array<u64, 1>.from_repeat(0u64);
-    var fixed = (unsafe {
-        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fixed =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     let raw = Array<u8, 32>.from_repeat(0x41u8);
     let input = raw.ref.as_slice();
     std.panic.assert(lz4_compress_block<.A = FixedBufferAllocator, .allocator = fixed.ref>(input) matches error AllocErr.OutOfMemory);
@@ -522,9 +523,12 @@ test compression_frame_limits_and_missing_tokens {
     let frame = delta_varint_encode(values.ref.as_slice());
     let limited = DeltaVarintCodec.new(.max_elements = 1usize);
     let output = Array<u8, 16>.from_repeat(0u8);
-    std.panic.assert(
-        limited.ref.as(Decompress<.delta_varint>).decompress_chunk(frame.ref.as_slice(), output.ref.as_slice())
-            matches error CompressErr.BufferTooSmall);
+    std
+        .panic
+        .assert(
+            limited.ref.as(Decompress<.delta_varint>).decompress_chunk(frame.ref.as_slice(), output.ref.as_slice())
+                matches error CompressErr.BufferTooSmall,
+        );
     let codec = DeltaVarintCodec.new();
     let (_, written, status) = codec.ref.as(Decompress<.delta_varint>).decompress_chunk(frame.ref.as_slice(), output.ref.as_slice()).unwrap();
     assumes status matches CompressStatus.finished;

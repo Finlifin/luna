@@ -10,7 +10,6 @@ use std.prelude.*;
     giving the compiler's pattern-matching and BitVec superoptimizers complete
     semantic visibility.
 -}
-
 pub enum JsonErr {
     SyntaxError,
     UnexpectedEof,
@@ -39,7 +38,6 @@ derive Clone, Copy, Eq, Debug for JsonErr;
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum JsonByte {
-
     ws.{
         tab = 0x09,
         lf = 0x0A,
@@ -100,7 +98,6 @@ pub enum JsonByte {
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum JsonStringByte {
-
     dquote = 0x22,
     backslash = 0x5C,
     ctrl_0x: 0b0000 (lo: BitVec<4>),
@@ -113,7 +110,6 @@ pub enum JsonStringByte {
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum JsonEscapeByte {
-
     dquote = 0x22,
     backslash = 0x5C,
     slash = 0x2F,
@@ -131,7 +127,6 @@ pub enum JsonEscapeByte {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum JsonKeyword4 {
-
     kw_true = 0x74727565,
     kw_null = 0x6E756C6C,
     kw_alse = 0x616C7365,
@@ -143,7 +138,6 @@ pub enum JsonKeyword4 {
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum JsonDelimByte {
-
     ws.{
         tab = 0x09,
         lf = 0x0A,

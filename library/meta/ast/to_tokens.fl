@@ -23,24 +23,7 @@ use ast.nodes.{
 use ast.token.Token;
 use ast.token_buffer.TokenBuffer;
 use bindings;
-use builtin.{
-    Integer,
-    Symbol,
-    bool,
-    i8,
-    i16,
-    i32,
-    i64,
-    i128,
-    isize,
-    str,
-    u8,
-    u16,
-    u32,
-    u64,
-    u128,
-    usize,
-}
+use builtin.{Integer, Symbol, bool, i128, i16, i32, i64, i8, isize, str, u128, u16, u32, u64, u8, usize}
 
 {-
     Conversion protocol for values spliced into `{{ ... }}` via `$id` / `${expr}`.
@@ -51,17 +34,11 @@ pub pure comptime trait ToTokens {
     pure comptime fn to_tokens(self) -> TokenBuffer;
 }
 
-pub pure comptime fn into_tokens(value: T) -> TokenBuffer
-where
-    T :- ToTokens,
-{
+pub pure comptime fn into_tokens(value: T) -> TokenBuffer where T :- ToTokens {
     value.as(ToTokens).to_tokens()
 }
 
-pub pure comptime fn into_tokens_with_spacing(value: T, spacing: Symbol) -> TokenBuffer
-where
-    T :- ToTokens,
-{
+pub pure comptime fn into_tokens_with_spacing(value: T, spacing: Symbol) -> TokenBuffer where T :- ToTokens {
     value.as(ToTokens).to_tokens().with_trailing_spacing(spacing)
 }
 
@@ -200,10 +177,7 @@ comptime impl ToTokens for bool {
 comptime impl ToTokens for Integer {
     pure comptime fn to_tokens(self) -> TokenBuffer {
         if self < 0 {
-            TokenBuffer.from_tokens([
-                Token.punct(.minus, "-").with_spacing(.joint),
-                Token.int_literal(-self),
-            ])
+            TokenBuffer.from_tokens([Token.punct(.minus, "-").with_spacing(.joint), Token.int_literal(-self)])
         } else {
             TokenBuffer.from_token(Token.int_literal(self))
         }
@@ -291,17 +265,11 @@ comptime impl ToTokens for str {
 comptime impl ToTokens for Symbol {
     pure comptime fn to_tokens(self) -> TokenBuffer {
         let name = self'tag_name;
-        TokenBuffer.from_tokens([
-            Token.punct(.dot, ".").with_spacing(.joint),
-            Token.ident(name),
-        ])
+        TokenBuffer.from_tokens([Token.punct(.dot, ".").with_spacing(.joint), Token.ident(name)])
     }
 }
 
-comptime impl ToTokens for List<T>
-where
-    T :- ToTokens,
-{
+comptime impl ToTokens for List<T> where T :- ToTokens {
     pure comptime fn to_tokens(self) -> TokenBuffer {
         var out: List<TokenBuffer> = [];
         let count = self.len();
@@ -314,10 +282,7 @@ where
     }
 }
 
-comptime impl ToTokens for ?T
-where
-    T :- ToTokens,
-{
+comptime impl ToTokens for ?T where T :- ToTokens {
     pure comptime fn to_tokens(self) -> TokenBuffer {
         self match {
             value? => value.as(ToTokens).to_tokens(),

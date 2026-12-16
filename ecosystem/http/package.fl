@@ -11,18 +11,8 @@ pub const PACKAGE = {
     implicit_prelude: false,
     description: "Thin HTTP message, header, and service protocols for Flurry",
     dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-        wire: {
-            namespace: "lang.flurry",
-            version: "0.1.0",
-            path: "../wire",
-        },
-        async_runtime: {
-            namespace: "lang.flurry",
-            version: "0.1.0",
-            path: "../async_runtime",
-        },
+        std: { namespace: "lang.flurry" },
+        wire: { namespace: "lang.flurry", version: "0.1.0", path: "../wire" },
+        async_runtime: { namespace: "lang.flurry", version: "0.1.0", path: "../async_runtime" },
     },
 }

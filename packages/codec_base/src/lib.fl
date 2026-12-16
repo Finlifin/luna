@@ -12,7 +12,16 @@
       Base32, RFC 3986 Percent-Encoding (T. Berners-Lee et al.), DWARF LEB128,
       and Google Protocol Buffers ZigZag encoding. See `THIRD_PARTY_NOTICES.md`.
 -}
-
+pub use base32.{
+    Base32Alphabet,
+    Base32Config,
+    Base32CrockfordCodec,
+    Base32StdCodec,
+    decode_base32,
+    decode_base32_into,
+    encode_base32,
+    encode_base32_into,
+}
 pub use base64.{
     Base64Alphabet,
     Base64Config,
@@ -24,16 +33,7 @@ pub use base64.{
     encode_base64,
     encode_base64_into,
 }
-pub use base32.{
-    Base32Alphabet,
-    Base32Config,
-    Base32CrockfordCodec,
-    Base32StdCodec,
-    decode_base32,
-    decode_base32_into,
-    encode_base32,
-    encode_base32_into,
-}
+pub use encoding.{CodecErr, PaddingMode, WireEncode}
 pub use hex.{
     HEX_LOWER_DIGITS,
     HEX_UPPER_DIGITS,
@@ -67,5 +67,4 @@ pub use varint.{
     zigzag_decode_i64,
     zigzag_encode_i64,
 }
-pub use encoding.{CodecErr, PaddingMode, WireEncode}
 use tests;

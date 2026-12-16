@@ -34,14 +34,8 @@ fn trial(left: bool, right: bool) -> bool {
     var right_retired = false;
 
     let selected = (
-        Ticket {
-            accepted: left_ready.ref,
-            retired: left_retired.ref,
-        },
-        Ticket {
-            accepted: right_ready.ref,
-            retired: right_retired.ref,
-        },
+        Ticket { accepted: left_ready.ref, retired: left_retired.ref },
+        Ticket { accepted: right_ready.ref, retired: right_retired.ref },
     ) match {
         ((first, second) and inspect(first.accepted) is target if target.*)
         or ((second, first) and inspect(first.accepted) is target
@@ -54,11 +48,7 @@ fn trial(left: bool, right: bool) -> bool {
         _ => false,
     }
 
-    selected == (left or right)
-        and not left_ready
-        and right_ready == (left and right)
-        and left_retired
-        and right_retired
+    selected == (left or right) and not left_ready and right_ready == (left and right) and left_retired and right_retired
 }
 
 fn run() -> bool {

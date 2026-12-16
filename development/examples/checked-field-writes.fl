@@ -30,10 +30,7 @@ fn sibling() -> Byte {
 }
 
 fn nested() -> Byte {
-    var outer = Outer {
-        inner: Pair { left: 4, right: 5 },
-        tail: 7,
-    }
+    var outer = Outer { inner: Pair { left: 4, right: 5 }, tail: 7 }
     outer.inner.left = 100;
     outer.inner.left + outer.inner.right + outer.tail
 }
@@ -79,10 +76,7 @@ fn make_pair() -> Pair {
 }
 
 fn replaced_nested() -> Byte {
-    var outer = Outer {
-        inner: Pair { left: 4, right: 5 },
-        tail: 7,
-    }
+    var outer = Outer { inner: Pair { left: 4, right: 5 }, tail: 7 }
     outer.inner = make_pair();
     outer.inner.left = 100;
     outer.inner.left + 1

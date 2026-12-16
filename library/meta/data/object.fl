@@ -40,11 +40,7 @@ impl Object {
         }
     }
 
-    pub comptime fn fold(
-        self,
-        initial: A,
-        combine: %c comptime fn(A, Object) -> A,
-    ) -> A where A, c: Type.vars.Closure {
+    pub comptime fn fold(self, initial: A, combine: %c comptime fn(A, Object) -> A) -> A where A, c: Type.vars.Closure {
         let input = self;
         let count = input.length();
         var accumulator = initial;
@@ -62,10 +58,7 @@ impl Object {
         Empty input succeeds without invoking the callback. Each one-entry Object
         keeps its optional key, exact domain and value, including duplicate keys.
     -}
-    pub comptime fn try_foreach(
-        self,
-        visit: %c comptime fn(Object) -> !E void,
-    ) -> !E void where E, c: Type.vars.Closure {
+    pub comptime fn try_foreach(self, visit: %c comptime fn(Object) -> !E void) -> !E void where E, c: Type.vars.Closure {
         let input = self;
         let count = input.length();
         var index: Integer = 0;
@@ -80,11 +73,7 @@ impl Object {
         }
     }
 
-    pub comptime fn try_fold(
-        self,
-        initial: A,
-        combine: %c comptime fn(A, Object) -> !E A,
-    ) -> !E A where A, E, c: Type.vars.Closure {
+    pub comptime fn try_fold(self, initial: A, combine: %c comptime fn(A, Object) -> !E A) -> !E A where A, E, c: Type.vars.Closure {
         let input = self;
         let count = input.length();
         var accumulator = initial;
@@ -101,10 +90,7 @@ impl Object {
         accumulator
     }
 
-    pub comptime fn try_flat_map(
-        self,
-        transform: %c comptime fn(Object) -> !E Object,
-    ) -> !E Object where E, c: Type.vars.Closure {
+    pub comptime fn try_flat_map(self, transform: %c comptime fn(Object) -> !E Object) -> !E Object where E, c: Type.vars.Closure {
         let input = self;
         let count = input.length();
         var output: Object = {}
@@ -124,10 +110,7 @@ impl Object {
     }
 
     {- Retain complete entries, in order, without reinterpreting their values. -}
-    pub comptime fn filter(
-        self,
-        pred: %c comptime fn(Object) -> bool,
-    ) -> Object where c: Type.vars.Closure {
+    pub comptime fn filter(self, pred: %c comptime fn(Object) -> bool) -> Object where c: Type.vars.Closure {
         let input = self;
         let count = input.length();
         var output: Object = {}
@@ -148,10 +131,7 @@ impl Object {
         Input and returned snapshots remain ordinary Object values. Construction
         uses checked concat and does not promise linear-time accumulation.
     -}
-    pub comptime fn flat_map(
-        self,
-        transform: %c comptime fn(Object) -> Object,
-    ) -> Object where c: Type.vars.Closure {
+    pub comptime fn flat_map(self, transform: %c comptime fn(Object) -> Object) -> Object where c: Type.vars.Closure {
         let input = self;
         let count = input.length();
         var output: Object = {}
@@ -273,18 +253,10 @@ impl Object {
         supports insertion at an empty interval and removal with an empty Object.
         Both input snapshots remain unchanged; duplicate names are not merged.
     -}
-    pub pure comptime fn replace_range(
-        self,
-        start: Integer,
-        end: Integer,
-        replacement: Object,
-    ) -> Object {
+    pub pure comptime fn replace_range(self, start: Integer, end: Integer, replacement: Object) -> Object {
         -- Validate the entire interval before constructing the result.
         self.slice(start, end);
-        self
-            .slice(0, start)
-            .concat(replacement)
-            .concat(self.slice(end, self.length()))
+        self.slice(0, start).concat(replacement).concat(self.slice(end, self.length()))
     }
 
     pub pure comptime fn is_empty(self) -> bool {
@@ -379,13 +351,7 @@ comptime impl ExtendedVariadicCollector for Object {
                         let field = info.fields()[index];
                         field.name() match {
                             sym? => {
-                                out = out.concat(
-                                    bindings.comptime_field_entry(
-                                        properties,
-                                        sym,
-                                        field.field_type(),
-                                    )
-                                );
+                                out = out.concat(bindings.comptime_field_entry(properties, sym, field.field_type()));
                             },
                             null => {},
                         }

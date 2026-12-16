@@ -8,16 +8,15 @@
     - RAII `Drop` of `StackInstance` aborts the suspended `TypedContinuation`,
       unwinding the live stack frame so every local guard's `Drop` IS Unmount.
 -}
-use builtin.mem.{MaybeUninit, ptr_addr, raw_ptr};
-use dsl.DirtyMask;
+use builtin.mem.{MaybeUninit, ptr_addr, raw_ptr}
 use control_chain.FrameTick;
+use dsl.DirtyMask;
 use silver_layout.Vec2;
 use silver_window.KeyCode;
 use std.prelude.*;
-use std.runtime.{StackPool, TypedContinuation};
+use std.runtime.{StackPool, TypedContinuation}
 
 -- ── Zero-Niche Widget Handle (`?WidgetId` == 4 bytes) ────────────────────────
-
 pub struct WidgetId {
     raw: u32,
 }
@@ -49,7 +48,6 @@ impl WidgetId {
 }
 
 -- ── Packed 1-Byte WidgetFlags (`^attrs.packed.bit`) ──────────────────────────
-
 ^attrs.packed.bit
 pub struct WidgetFlags {
     mounted: bool,
@@ -80,7 +78,6 @@ impl WidgetFlags {
 }
 
 -- ── Layer-1 WidgetEvent & Bounded-Stack `pull_event` Effect ──────────────────
-
 pub enum WidgetEvent {
     pointer_enter,
     pointer_leave,
@@ -110,7 +107,13 @@ pub enum WidgetEvent {
 
 derive Clone, Copy, Debug for WidgetEvent;
 
-pub enum Wake { event, frame, idle, completion }
+pub enum Wake {
+    event,
+    frame,
+    idle,
+    completion,
+}
+
 derive Clone, Copy, Eq, Debug for Wake;
 
 ^attrs.effects.stack_strategy(.bounded_pool)

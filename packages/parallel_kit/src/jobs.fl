@@ -66,17 +66,28 @@ where
 
     pub fn try_push(*self, job: T) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), job'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(job'cell, self)
-            and kill(self.jobs.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), job'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(job'cell, self)
+                and kill(self.jobs.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.jobs.try_push(job)
     }
+
     pub fn push(*self, job: T) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), job'cell) and builtin.read(.heap) and builtin.write(.heap)
-            and connect(job'cell, self)
-            and kill(self.jobs.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc), job'cell)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and connect(job'cell, self)
+                and kill(self.jobs.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_push(job))
     }

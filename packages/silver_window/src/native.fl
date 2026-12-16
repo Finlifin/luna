@@ -94,41 +94,40 @@ pub enum DesktopEvent {
     delete_surrounding(u32, u32),
 }
 
-const Native: Type =
-    DynamicLink {
-        sw_webgpu_open: fn(usize) -> usize,
-        sw_gpu_open: fn(usize) -> usize,
-        sw_attach_feed: fn(usize, usize) -> i32,
-        sw_take_feed: fn(usize) -> i32,
-        sw_gpu_dma_source: fn(usize, usize) -> i32,
-        sw_gpu_active: fn(usize) -> i32,
-        sw_gpu_draw: fn(usize, usize) -> i32,
-        sw_gpu_interrupt: fn(usize) -> void,
-        sw_gpu_wait: fn(usize) -> i32,
-        sw_gpu_present: fn(usize) -> i32,
-        sw_open: fn(usize, u32, u32) -> usize,
-        sw_close: fn(usize) -> void,
-        sw_title: fn(usize, usize) -> void,
-        sw_copy: fn(usize, usize) -> i32,
-        sw_paste: fn(usize) -> usize,
-        sw_width: fn(usize) -> u32,
-        sw_height: fn(usize) -> u32,
-        sw_scale: fn(usize) -> u32,
-        sw_wake_fd: fn(usize) -> i32,
-        sw_ready: fn(usize) -> i32,
-        sw_present: fn(usize, usize, u32, u32, i32) -> i32,
-        sw_now_ns: fn() -> u64,
-        sw_wait_until: fn(usize, u64) -> void,
-        sw_last_present: fn(usize) -> u64,
-        sw_refresh: fn(usize) -> u64,
-        sw_motion_ns: fn(usize) -> u64,
-        sw_now: fn() -> u64,
-        sw_wait: fn(usize, i32) -> void,
-        sw_poll: fn(usize, usize) -> i32,
-    } match {
-        t! => t,
-        error _ => builtin.compiler.compile_error("invalid dynamic library descriptor"),
-    };
+const Native: Type = DynamicLink {
+    sw_webgpu_open: fn(usize) -> usize,
+    sw_gpu_open: fn(usize) -> usize,
+    sw_attach_feed: fn(usize, usize) -> i32,
+    sw_take_feed: fn(usize) -> i32,
+    sw_gpu_dma_source: fn(usize, usize) -> i32,
+    sw_gpu_active: fn(usize) -> i32,
+    sw_gpu_draw: fn(usize, usize) -> i32,
+    sw_gpu_interrupt: fn(usize) -> void,
+    sw_gpu_wait: fn(usize) -> i32,
+    sw_gpu_present: fn(usize) -> i32,
+    sw_open: fn(usize, u32, u32) -> usize,
+    sw_close: fn(usize) -> void,
+    sw_title: fn(usize, usize) -> void,
+    sw_copy: fn(usize, usize) -> i32,
+    sw_paste: fn(usize) -> usize,
+    sw_width: fn(usize) -> u32,
+    sw_height: fn(usize) -> u32,
+    sw_scale: fn(usize) -> u32,
+    sw_wake_fd: fn(usize) -> i32,
+    sw_ready: fn(usize) -> i32,
+    sw_present: fn(usize, usize, u32, u32, i32) -> i32,
+    sw_now_ns: fn() -> u64,
+    sw_wait_until: fn(usize, u64) -> void,
+    sw_last_present: fn(usize) -> u64,
+    sw_refresh: fn(usize) -> u64,
+    sw_motion_ns: fn(usize) -> u64,
+    sw_now: fn() -> u64,
+    sw_wait: fn(usize, i32) -> void,
+    sw_poll: fn(usize, usize) -> i32,
+} match {
+    t! => t,
+    error _ => builtin.compiler.compile_error("invalid dynamic library descriptor"),
+}
 
 fn read_string(addr: usize) -> String {
     return String.new() while addr == 0usize;
@@ -147,7 +146,13 @@ struct NativeEvent {
     text: usize,
 }
 
-pub enum QueueChoice { automatic, vulkan, webgpu, disabled }
+pub enum QueueChoice {
+    automatic,
+    vulkan,
+    webgpu,
+    disabled,
+}
+
 derive Clone, Copy, Eq for QueueChoice;
 
 -- The queue borrows the native library and device for the desktop session.
@@ -160,7 +165,13 @@ pub struct GpuQueue {
 
 impl GpuQueue {
     pub fn available(*self) -> bool = self.device.* != 0usize;
-    pub fn interrupt(*self) { unsafe { self.api.sw_gpu_interrupt(self.device.*); } }
+
+    pub fn interrupt(*self) {
+        unsafe {
+            self.api.sw_gpu_interrupt(self.device.*);
+        }
+    }
+
     pub unsafe fn wait_frame(*self) -> bool = self.api.sw_gpu_wait(self.device.*) != 0i32;
     pub unsafe fn present(*self) -> bool = self.api.sw_gpu_present(self.device.*) != 0i32;
     pub unsafe fn submit(*self, frame: usize) -> bool = self.api.sw_gpu_draw(self.device.*, frame) != 0i32;
@@ -201,7 +212,11 @@ impl DesktopWindow {
             _ => 0usize,
         }
         let web = choice == .webgpu or (choice == .automatic and direct == 0usize);
-        let device = if web { unsafe { self.lib.sw_webgpu_open(self.handle.*) } } else { direct }
+        let device = if web {
+            unsafe { self.lib.sw_webgpu_open(self.handle.*) }
+        } else {
+            direct
+        }
         GpuQueue { api: self.lib, device: device, webgpu: web and device != 0usize }
     }
 
@@ -224,7 +239,13 @@ impl DesktopWindow {
     pub fn last_present_ns(*self) -> u64 = unsafe { self.lib.sw_last_present(self.handle.*) }
     pub fn refresh_ns(*self) -> u64 = unsafe { self.lib.sw_refresh(self.handle.*) }
     pub fn motion_ns(*self) -> u64 = unsafe { self.lib.sw_motion_ns(self.handle.*) }
-    pub fn wait_until(*self, deadline: u64) { unsafe { self.lib.sw_wait_until(self.handle.*, deadline); } }
+
+    pub fn wait_until(*self, deadline: u64) {
+        unsafe {
+            self.lib.sw_wait_until(self.handle.*, deadline);
+        }
+    }
+
     pub fn ticks_ms(*self) -> u64 = unsafe { self.lib.sw_now() }
 
     pub fn delay_ms(*self, ms: u32) {

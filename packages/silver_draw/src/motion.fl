@@ -10,13 +10,18 @@ pub struct Pose {
 derive Clone, Copy, Debug, Eq for Pose;
 
 impl Pose {
-    pub pure fn new(.x: f32 = 0.0f32, .y: f32 = 0.0f32, .scale: f32 = 1.0f32,
-        .rotation: f32 = 0.0f32, .opacity: f32 = 1.0f32) -> Self {
+    pub pure fn new(.x: f32 = 0.0f32, .y: f32 = 0.0f32, .scale: f32 = 1.0f32, .rotation: f32 = 0.0f32, .opacity: f32 = 1.0f32) -> Self {
         Pose { x: x, y: y, scale: scale, rotation: rotation, opacity: opacity }
     }
 }
 
-pub enum Ease { linear, ease_in, ease_out, ease_in_out }
+pub enum Ease {
+    linear,
+    ease_in,
+    ease_out,
+    ease_in_out,
+}
+
 derive Clone, Copy, Debug, Eq for Ease;
 
 impl Ease {
@@ -36,6 +41,7 @@ pub enum Transition {
     tween(f32, Ease),
     instant,
 }
+
 derive Clone, Copy, Debug, Eq for Transition;
 
 -- Each gesture supplies a complete pose. Delay applies only to initial mount.
@@ -51,11 +57,15 @@ pub struct Motion {
 derive Clone, Copy, Debug, Eq for Motion;
 
 impl Motion {
-    pub pure fn new(.initial: ?Pose = null, .animate: Pose = Pose.new(),
-        .hover: ?Pose = null, .press: ?Pose = null,
-        .transition: Transition = Transition.spring(320.0f32, 28.0f32), .delay: f32 = 0.0f32) -> Self {
-        Motion { initial: initial, animate: animate, hover: hover, press: press,
-            transition: transition, delay: delay }
+    pub pure fn new(
+        .initial: ?Pose = null,
+        .animate: Pose = Pose.new(),
+        .hover: ?Pose = null,
+        .press: ?Pose = null,
+        .transition: Transition = Transition.spring(320.0f32, 28.0f32),
+        .delay: f32 = 0.0f32,
+    ) -> Self {
+        Motion { initial: initial, animate: animate, hover: hover, press: press, transition: transition, delay: delay }
     }
 
     pub pure fn stagger(self, index: usize, interval: f32) -> Self {
@@ -66,10 +76,14 @@ impl Motion {
 
     pub pure fn target(self, hovered: bool, held: bool) -> Pose {
         if held {
-            if self.press is p? do { return p; }
+            if self.press is p? do {
+                return p;
+            }
         }
         if hovered {
-            if self.hover is p? do { return p; }
+            if self.hover is p? do {
+                return p;
+            }
         }
         self.animate
     }

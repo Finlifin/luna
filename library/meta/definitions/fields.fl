@@ -67,12 +67,7 @@ pub struct AttributeSpec {
 
 impl AttributeSpec {
     pub pure comptime fn new(path: List<Symbol>) -> Self {
-        Self {
-            path: path,
-            positional_args: [],
-            named_keys: [],
-            named_values: [],
-        }
+        Self { path: path, positional_args: [], named_keys: [], named_values: [] }
     }
 
     pub pure comptime fn with_args(
@@ -81,12 +76,7 @@ impl AttributeSpec {
         named_keys: List<Symbol>,
         named_values: List<AttributeArg>,
     ) -> Self {
-        Self {
-            path: path,
-            positional_args: positional_args,
-            named_keys: named_keys,
-            named_values: named_values,
-        }
+        Self { path: path, positional_args: positional_args, named_keys: named_keys, named_values: named_values }
     }
 }
 
@@ -100,34 +90,12 @@ pub struct ClauseSpec {
 }
 
 impl ClauseSpec {
-    pub pure comptime fn type_param(
-        name: Symbol,
-        .bound: Type = Type,
-        .is_optional: bool = false,
-        .default_source: ?str = null,
-    ) -> Self {
-        Self {
-            is_value_param: false,
-            name: name,
-            bound_or_type: bound,
-            is_optional: is_optional,
-            default_source: default_source,
-        }
+    pub pure comptime fn type_param(name: Symbol, .bound: Type = Type, .is_optional: bool = false, .default_source: ?str = null) -> Self {
+        Self { is_value_param: false, name: name, bound_or_type: bound, is_optional: is_optional, default_source: default_source }
     }
 
-    pub pure comptime fn value_param(
-        name: Symbol,
-        value_type: Type,
-        .is_optional: bool = false,
-        .default_source: ?str = null,
-    ) -> Self {
-        Self {
-            is_value_param: true,
-            name: name,
-            bound_or_type: value_type,
-            is_optional: is_optional,
-            default_source: default_source,
-        }
+    pub pure comptime fn value_param(name: Symbol, value_type: Type, .is_optional: bool = false, .default_source: ?str = null) -> Self {
+        Self { is_value_param: true, name: name, bound_or_type: value_type, is_optional: is_optional, default_source: default_source }
     }
 
     pub pure comptime fn BoundOrType(self) -> Type {
@@ -145,11 +113,11 @@ pure comptime fn symbol_equals_str(sym: Symbol, expected: str) -> bool {
         let actual_byte = sym.byte(index) match {
             b? => b,
             null => return false,
-        };
+        }
         let expected_byte = expected.as(ComptimeTextBytes).byte(index) match {
             b? => b,
             null => return false,
-        };
+        }
         if actual_byte != expected_byte {
             return false;
         }
@@ -168,11 +136,11 @@ pure comptime fn symbol_starts_with_str(sym: Symbol, prefix: str) -> bool {
         let actual_byte = sym.byte(index) match {
             b? => b,
             null => return false,
-        };
+        }
         let expected_byte = prefix.as(ComptimeTextBytes).byte(index) match {
             b? => b,
             null => return false,
-        };
+        }
         if actual_byte != expected_byte {
             return false;
         }
@@ -188,18 +156,7 @@ pub pure comptime fn is_reserved_name(name: Symbol) -> bool {
     if symbol_starts_with_str(name, "__flurry_") {
         return true;
     }
-    let reserved: List<str> = [
-        "self",
-        "Self",
-        "super",
-        "Itself",
-        "void",
-        "never",
-        "null",
-        "true",
-        "false",
-        "Type",
-    ];
+    let reserved: List<str> = ["self", "Self", "super", "Itself", "void", "never", "null", "true", "false", "Type"];
     let count = reserved.len();
     var i: Integer = 0;
     while i < count {

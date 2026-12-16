@@ -6,10 +6,7 @@
 -}
 fn text_at_runtime() -> bool {
     let value = "a🦀";
-    value.byte_length() == 5
-        and (value.byte(4) matches 128?)
-        and (value.byte(5) matches null)
-        and "".byte_length() == 0
+    value.byte_length() == 5 and (value.byte(4) matches 128?) and (value.byte(5) matches null) and "".byte_length() == 0
 }
 
 test {

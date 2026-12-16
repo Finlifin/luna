@@ -14,9 +14,7 @@ impl Source for 'x''type {
 comptime fn supported() -> bool
 where
     T :- Source,
-    requires
-        (T.as(Source).Item == bool or T.as(Source).Item == 'x''type)
-            and not (T.as(Source).Item == .u8'builtin),
+    requires (T.as(Source).Item == bool or T.as(Source).Item == 'x''type) and not (T.as(Source).Item == .u8'builtin),
 {
     true
 }

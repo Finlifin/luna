@@ -1,64 +1,30 @@
-use builtin.{Integer, bool, char, str, u8, u32, u64, u128}
 use builtin.fmt.options.{FormatOptions, PadCounts}
+use builtin.{Integer, bool, char, str, u128, u32, u64, u8}
 use data.text.{ComptimeTextBytes, str_from_char}
 
 {-
     Comptime UTF-8 character counting, padding, truncation, and radix formatting
     helpers backing `meta.ComptimeDisplay`.
 -}
-
-pub pure comptime fn compute_comptime_pad_counts(
-    opts: FormatOptions,
-    content_chars: u32,
-    is_numeric: bool,
-    allow_zero_pad: bool,
-) -> PadCounts {
+pub pure comptime fn compute_comptime_pad_counts(opts: FormatOptions, content_chars: u32, is_numeric: bool, allow_zero_pad: bool) -> PadCounts {
     let target_len = opts.len;
     if not opts.has_len or target_len <= content_chars {
-        return PadCounts {
-            left: 0,
-            zero_pad: 0,
-            right: 0,
-        };
+        return PadCounts { left: 0, zero_pad: 0, right: 0 }
     }
     let pad = target_len - content_chars;
     if opts.align == 1 {
-        PadCounts {
-            left: 0,
-            zero_pad: 0,
-            right: pad,
-        }
+        PadCounts { left: 0, zero_pad: 0, right: pad }
     } else if opts.align == 2 {
         let left = pad / 2;
-        PadCounts {
-            left: left,
-            zero_pad: 0,
-            right: pad - left,
-        }
+        PadCounts { left: left, zero_pad: 0, right: pad - left }
     } else if opts.align == 3 {
-        PadCounts {
-            left: pad,
-            zero_pad: 0,
-            right: 0,
-        }
+        PadCounts { left: pad, zero_pad: 0, right: 0 }
     } else if is_numeric and allow_zero_pad and opts.placeholder == '0' {
-        PadCounts {
-            left: 0,
-            zero_pad: pad,
-            right: 0,
-        }
+        PadCounts { left: 0, zero_pad: pad, right: 0 }
     } else if is_numeric {
-        PadCounts {
-            left: pad,
-            zero_pad: 0,
-            right: 0,
-        }
+        PadCounts { left: pad, zero_pad: 0, right: 0 }
     } else {
-        PadCounts {
-            left: 0,
-            zero_pad: 0,
-            right: pad,
-        }
+        PadCounts { left: 0, zero_pad: 0, right: pad }
     }
 }
 
@@ -98,7 +64,7 @@ pub pure comptime fn truncate_comptime_str(text: str, opts: FormatOptions) -> st
                 return text.slice(0, index) match {
                     s? => s,
                     null => "",
-                };
+                }
             }
             if chars < 10000000 {
                 chars = chars + 1;
@@ -125,13 +91,7 @@ pub pure comptime fn repeat_comptime_char(ch: char, count: u32) -> str {
     out
 }
 
-pub pure comptime fn pad_comptime_str(
-    prefix: str,
-    body: str,
-    opts: FormatOptions,
-    is_numeric: bool,
-    allow_zero_pad: bool,
-) -> str {
+pub pure comptime fn pad_comptime_str(prefix: str, body: str, opts: FormatOptions, is_numeric: bool, allow_zero_pad: bool) -> str {
     let content = prefix.as(ComptimeTextBytes).concat(body);
     if not opts.has_len {
         return content;
@@ -144,11 +104,7 @@ pub pure comptime fn pad_comptime_str(
     let content_chars = p_chars + b_chars;
     let pads = compute_comptime_pad_counts(opts, content_chars, is_numeric, allow_zero_pad);
     if pads.zero_pad > 0 {
-        return prefix
-            .as(ComptimeTextBytes)
-            .concat(repeat_comptime_char('0', pads.zero_pad))
-            .as(ComptimeTextBytes)
-            .concat(body);
+        return prefix.as(ComptimeTextBytes).concat(repeat_comptime_char('0', pads.zero_pad)).as(ComptimeTextBytes).concat(body);
     }
     var result = content;
     if pads.left > 0 {
@@ -161,7 +117,7 @@ pub pure comptime fn pad_comptime_str(
 }
 
 pure comptime fn comptime_digit_str(d: u64, uppercase: bool) -> str {
-    let table = if uppercase { "0123456789ABCDEF" } else { "0123456789abcdef" };
+    let table = if uppercase { "0123456789ABCDEF" } else { "0123456789abcdef" }
     if d >= 16 {
         return "0";
     }
@@ -183,7 +139,7 @@ pure comptime fn format_u128_digits_comptime(value: u128, radix: u8) -> str {
         2
     } else {
         10
-    };
+    }
     if base < 2 or base > 16 {
         return "0";
     }
@@ -219,13 +175,8 @@ pub pure comptime fn format_unsigned_comptime(value: u128, opts: FormatOptions) 
     format_signed_comptime(false, value, value, opts)
 }
 
-pub pure comptime fn format_signed_comptime(
-    is_neg: bool,
-    abs_magnitude: u128,
-    twos_comp: u128,
-    opts: FormatOptions,
-) -> str {
-    let digits_value = if opts.radix == 0 { abs_magnitude } else { twos_comp };
+pub pure comptime fn format_signed_comptime(is_neg: bool, abs_magnitude: u128, twos_comp: u128, opts: FormatOptions) -> str {
+    let digits_value = if opts.radix == 0 { abs_magnitude } else { twos_comp }
     let prefix = if opts.radix == 0 {
         if is_neg {
             "-"
@@ -240,7 +191,7 @@ pub pure comptime fn format_signed_comptime(
         radix_prefix_str(opts.radix)
     } else {
         ""
-    };
+    }
     let body = format_u128_digits_comptime(digits_value, opts.radix);
     pad_comptime_str(prefix, body, opts, true, true)
 }
@@ -276,12 +227,8 @@ pub pure comptime fn format_integer_comptime(value: Integer, opts: FormatOptions
         " "
     } else {
         ""
-    };
-    let alt_prefix = if opts.radix != 0 and opts.alt {
-        radix_prefix_str(opts.radix)
-    } else {
-        ""
-    };
+    }
+    let alt_prefix = if opts.radix != 0 and opts.alt { radix_prefix_str(opts.radix) } else { "" }
     let prefix = sign_prefix.as(ComptimeTextBytes).concat(alt_prefix);
     let base: Integer = if opts.radix == 1 or opts.radix == 2 {
         16
@@ -291,9 +238,9 @@ pub pure comptime fn format_integer_comptime(value: Integer, opts: FormatOptions
         2
     } else {
         10
-    };
+    }
     let uppercase = opts.radix == 2;
-    var mag = if value < 0 { -value } else { value };
+    var mag = if value < 0 { -value } else { value }
     let body = if mag == 0 {
         "0"
     } else {
@@ -304,6 +251,6 @@ pub pure comptime fn format_integer_comptime(value: Integer, opts: FormatOptions
             mag = mag.div_trunc(base);
         }
         digits
-    };
+    }
     pad_comptime_str(prefix, body, opts, true, true)
 }

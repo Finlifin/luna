@@ -12,8 +12,12 @@ pub pure comptime trait ComptimeErrorResultOps where T, E {
     comptime fn is_err(self) -> bool;
     comptime fn is_ok_and(self, pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure;
     comptime fn is_err_and(self, pred: %c comptime fn(E) -> bool) -> bool where c: Type.vars.Closure;
-    comptime fn contains(self, expected: T) -> bool where requires T :- ComptimeEq;
-    comptime fn contains_err(self, expected: E) -> bool where requires E :- ComptimeEq;
+    comptime fn contains(self, expected: T) -> bool
+    where
+        requires T :- ComptimeEq;
+    comptime fn contains_err(self, expected: E) -> bool
+    where
+        requires E :- ComptimeEq;
 
     comptime fn ok(self) -> ?T;
     comptime fn err(self) -> ?E;
@@ -22,29 +26,20 @@ pub pure comptime trait ComptimeErrorResultOps where T, E {
     comptime fn inspect_err(self, observer: %c comptime fn(E)) -> !E T where c: Type.vars.Closure;
     comptime fn map(self, f: %c comptime fn(T) -> U) -> !E U where U, c: Type.vars.Closure;
     comptime fn map_err(self, f: %c comptime fn(E) -> F) -> !F T where F, c: Type.vars.Closure;
-    comptime fn map_or(
-        self,
-        default_val: U,
-        f: %c comptime fn(T) -> U,
-    ) -> U where U, c: Type.vars.Closure;
+    comptime fn map_or(self, default_val: U, f: %c comptime fn(T) -> U) -> U where U, c: Type.vars.Closure;
     comptime fn map_or_else(
         self,
         default_fn: %c1 comptime fn(E) -> U,
         f: %c2 comptime fn(T) -> U,
-    ) -> U
-    where
-        U,
-        c1: Type.vars.Closure,
-        c2: Type.vars.Closure;
+    ) -> U where U, c1: Type.vars.Closure, c2: Type.vars.Closure;
 
     comptime fn and_then(self, f: %c comptime fn(T) -> !E U) -> !E U where U, c: Type.vars.Closure;
     comptime fn or_else(self, f: %c comptime fn(E) -> !F T) -> !F T where F, c: Type.vars.Closure;
     comptime fn unwrap_or(self, fallback: T) -> T;
-    comptime fn unwrap_or_else(
-        self,
-        fallback: %c comptime fn(E) -> T,
-    ) -> T where c: Type.vars.Closure;
-    comptime fn unwrap_or_default(self) -> T where requires T :- ComptimeDefault;
+    comptime fn unwrap_or_else(self, fallback: %c comptime fn(E) -> T) -> T where c: Type.vars.Closure;
+    comptime fn unwrap_or_default(self) -> T
+    where
+        requires T :- ComptimeDefault;
 
     comptime fn flatten(self) -> !E Inner
     where
@@ -54,8 +49,12 @@ pub pure comptime trait ComptimeErrorResultOps where T, E {
     where
         Inner,
         requires T == ?Inner;
-    comptime fn into_ok(self) -> T where requires E == NoReturn;
-    comptime fn into_err(self) -> E where requires T == NoReturn;
+    comptime fn into_ok(self) -> T
+    where
+        requires E == NoReturn;
+    comptime fn into_err(self) -> E
+    where
+        requires T == NoReturn;
 }
 
 pub pure comptime trait ComptimeErrorResultUnwrap :- ComptimeErrorResultOps<T, E> where T, E {
@@ -86,13 +85,17 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
             error failure => pred(failure),
         }
 
-    comptime fn contains(self, expected: T) -> bool where requires T :- ComptimeEq =
+    comptime fn contains(self, expected: T) -> bool
+    where
+        requires T :- ComptimeEq =
         self match {
             value! => value.eq(expected),
             error _ => false,
         }
 
-    comptime fn contains_err(self, expected: E) -> bool where requires E :- ComptimeEq =
+    comptime fn contains_err(self, expected: E) -> bool
+    where
+        requires E :- ComptimeEq =
         self match {
             _! => false,
             error failure => failure.eq(expected),
@@ -143,11 +146,7 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
             error failure => error f(failure),
         }
 
-    comptime fn map_or(
-        self,
-        default_val: U,
-        f: %c comptime fn(T) -> U,
-    ) -> U where U, c: Type.vars.Closure =
+    comptime fn map_or(self, default_val: U, f: %c comptime fn(T) -> U) -> U where U, c: Type.vars.Closure =
         self match {
             value! => f(value),
             error _ => default_val,
@@ -157,12 +156,7 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
         self,
         default_fn: %c1 comptime fn(E) -> U,
         f: %c2 comptime fn(T) -> U,
-    ) -> U
-    where
-        U,
-        c1: Type.vars.Closure,
-        c2: Type.vars.Closure,
-    {
+    ) -> U where U, c1: Type.vars.Closure, c2: Type.vars.Closure {
         self match {
             value! => f(value),
             error failure => default_fn(failure),
@@ -187,16 +181,15 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
             error _ => fallback,
         }
 
-    comptime fn unwrap_or_else(
-        self,
-        fallback: %c comptime fn(E) -> T,
-    ) -> T where c: Type.vars.Closure =
+    comptime fn unwrap_or_else(self, fallback: %c comptime fn(E) -> T) -> T where c: Type.vars.Closure =
         self match {
             value! => value,
             error failure => fallback(failure),
         }
 
-    comptime fn unwrap_or_default(self) -> T where requires T :- ComptimeDefault =
+    comptime fn unwrap_or_default(self) -> T
+    where
+        requires T :- ComptimeDefault =
         self match {
             value! => value,
             error _ => T.as(ComptimeDefault).default(),
@@ -239,7 +232,10 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
         }
     }
 
-    comptime fn into_ok(self) -> T where requires E == NoReturn {
+    comptime fn into_ok(self) -> T
+    where
+        requires E == NoReturn,
+    {
         self match {
             value! => value,
             error impossible => {
@@ -249,7 +245,10 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
         }
     }
 
-    comptime fn into_err(self) -> E where requires T == NoReturn {
+    comptime fn into_err(self) -> E
+    where
+        requires T == NoReturn,
+    {
         self match {
             impossible! => {
                 let bot: NoReturn = impossible;

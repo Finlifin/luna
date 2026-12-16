@@ -11,11 +11,7 @@ typealias Type = .Type'builtin;
 typealias Char = 'a''type;
 
 comptime fn SelectType(value: Type) -> Type {
-    if value == bool {
-        Tuple<bool, bool>
-    } else {
-        Tuple<Char, Char>
-    }
+    if value == bool { Tuple<bool, bool> } else { Tuple<Char, Char> }
 }
 
 comptime fn Compare(left: Type, right: Type) -> bool {
@@ -27,11 +23,7 @@ comptime fn Different(left: Type, right: Type) -> bool {
 }
 
 comptime fn run() -> Tuple<bool, bool, bool> {
-    (
-        Compare(bool, bool),
-        Compare(bool, Char),
-        Different(bool, Char),
-    )
+    (Compare(bool, bool), Compare(bool, Char), Different(bool, Char))
 }
 
 typealias SelectedBool = SelectType(bool);

@@ -3,6 +3,7 @@
   Public root re-exports also supply names to builtin's own child modules.
   The prelude supplies default imports to other packages.
 -}
+use mem.{align, array, layout, manually_drop, marker, maybe_uninit, non_null, slice}
 use numeric.{
     bitvec as numeric_bitvec,
     builtin_methods,
@@ -17,11 +18,22 @@ use numeric.{
     math_ext,
     math_intrinsics,
     prim_methods,
-};
-use mem.{align, array, layout, manually_drop, marker, maybe_uninit, non_null, slice};
+}
 use protocols.capabilities.{effects as capability_effects, errors as capability_errors}
 use protocols.formatting.{debug, display, float, formatter, options as formatting_options, radix, writer}
-use protocols.{conversion, deriving as deriving_impl, hash as hash_protocol, implicit_passing, iterator as iterator_impl, memory as memory_protocol, native_resources, ops, patterns, resources, traits}
+use protocols.{
+    conversion,
+    deriving as deriving_impl,
+    hash as hash_protocol,
+    implicit_passing,
+    iterator as iterator_impl,
+    memory as memory_protocol,
+    native_resources,
+    ops,
+    patterns,
+    resources,
+    traits,
+}
 use range;
 use runtime.continuation as runtime_continuation;
 use text.{bytes as text_bytes, iter as text_iter, parse as text_parse, utf8 as text_utf8}
@@ -32,39 +44,9 @@ pub mod control;
 pub mod mem;
 pub mod text;
 
-pub use capability_effects.{AsyncRuntime, Await, HandleCapturingEffect, HandleEffect};
-pub use runtime_continuation.{
-    ASYNC_SELECT_PENDING,
-    ASYNC_SLOT_CANCELLED,
-    ASYNC_SLOT_COMPLETED,
-    ASYNC_SLOT_PENDING,
-    ASYNC_SLOT_TAKEN,
-    ASYNC_WAITER_DONE,
-    ASYNC_WAITER_NONE,
-    ASYNC_WAITER_SELECT_BIT,
-    AsyncHandle,
-    AsyncRuntimeOps,
-    AsyncScopeGuard,
-    AsyncSlot,
-    AsyncSlotHeader,
-    TaskSuspension,
-    SelectGroup,
-    SelectWaitEntry,
-    SyncWaitNode,
-    WAIT_NODE_CANCELLED,
-    WAIT_NODE_WAITING,
-    WAIT_NODE_WOKEN,
-    WaitNode,
-    async_slot_alloc,
-    async_slot_cancel,
-    async_slot_complete,
-    async_spawn_task,
-    ev_capture_slice,
-    ev_swap_ancestor,
-    wake_slot_waiter,
-};
+pub use capability_effects.{AsyncRuntime, Await, HandleCapturingEffect, HandleEffect}
 pub use capability_errors.HandleError;
-pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
+pub use implicit_passing.{CallDescription, Context, ImplicitPassing}
 pub use iterator_impl.{
     ChainIterator,
     ClonedIterator,
@@ -120,6 +102,23 @@ pub use iterator_impl.{
     successors,
     zip,
 }
+pub use memory_protocol.{
+    AsCell,
+    connect,
+    empty_effect,
+    empty_view,
+    kill,
+    modify,
+    move,
+    ptr_from_addr,
+    reach_static,
+    reach_subset,
+    read,
+    separated,
+    system,
+    union_view,
+    write,
+}
 pub use ops.{
     Add,
     AddAssign,
@@ -144,23 +143,14 @@ pub use ops.{
     SubAssign,
     TryVariadicCollector,
     VariadicCollector,
-};
-pub use optional_ops.{OptionalOps, OptionalUnwrap};
-pub use range.{
-    Bound,
-    Range,
-    RangeBounds,
-    RangeFrom,
-    RangeFull,
-    RangeInclusive,
-    RangeTo,
-    RangeToInclusive,
 }
+pub use optional_ops.{OptionalOps, OptionalUnwrap}
 pub use patterns.{
     ConcatPatternView,
     ListPatternView,
     ListPatternViewEndless,
     MapPatternView,
+    OptionCase,
     RangeEnd,
     RangePatternView,
     StableConcatPatternView,
@@ -168,29 +158,11 @@ pub use patterns.{
     StableListPatternViewEndless,
     StableMapPatternView,
     StableRangePatternView,
-    OptionCase,
     StableStructPatternView,
     StableVariantPatternView,
     StructPatternView,
     VariantPatternView,
 }
-pub use memory_protocol.{
-    AsCell,
-    connect,
-    empty_effect,
-    empty_view,
-    kill,
-    modify,
-    move,
-    ptr_from_addr,
-    read,
-    reach_static,
-    reach_subset,
-    separated,
-    system,
-    union_view,
-    write,
-};
 pub use primitives.{
     Any,
     BitVec,
@@ -202,67 +174,327 @@ pub use primitives.{
     NoReturn,
     Symbol,
     Type,
-    i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12,
-    i13, i14, i15, i16, i17, i18, i19, i20, i21, i22, i23, i24,
-    i25, i26, i27, i28, i29, i30, i31, i32, i33, i34, i35, i36,
-    i37, i38, i39, i40, i41, i42, i43, i44, i45, i46, i47, i48,
-    i49, i50, i51, i52, i53, i54, i55, i56, i57, i58, i59, i60,
-    i61, i62, i63, i64, i65, i66, i67, i68, i69, i70, i71, i72,
-    i73, i74, i75, i76, i77, i78, i79, i80, i81, i82, i83, i84,
-    i85, i86, i87, i88, i89, i90, i91, i92, i93, i94, i95, i96,
-    i97, i98, i99, i100, i101, i102, i103, i104, i105, i106, i107, i108,
-    i109, i110, i111, i112, i113, i114, i115, i116, i117, i118, i119, i120,
-    i121, i122, i123, i124, i125, i126, i127, i128,
-    u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12,
-    u13, u14, u15, u16, u17, u18, u19, u20, u21, u22, u23, u24,
-    u25, u26, u27, u28, u29, u30, u31, u32, u33, u34, u35, u36,
-    u37, u38, u39, u40, u41, u42, u43, u44, u45, u46, u47, u48,
-    u49, u50, u51, u52, u53, u54, u55, u56, u57, u58, u59, u60,
-    u61, u62, u63, u64, u65, u66, u67, u68, u69, u70, u71, u72,
-    u73, u74, u75, u76, u77, u78, u79, u80, u81, u82, u83, u84,
-    u85, u86, u87, u88, u89, u90, u91, u92, u93, u94, u95, u96,
-    u97, u98, u99, u100, u101, u102, u103, u104, u105, u106, u107, u108,
-    u109, u110, u111, u112, u113, u114, u115, u116, u117, u118, u119, u120,
-    u121, u122, u123, u124, u125, u126, u127, u128,
     bf16,
     bool,
     char,
     f16,
     f32,
     f64,
+    i1,
+    i10,
+    i100,
+    i101,
+    i102,
+    i103,
+    i104,
+    i105,
+    i106,
+    i107,
+    i108,
+    i109,
+    i11,
+    i110,
+    i111,
+    i112,
+    i113,
+    i114,
+    i115,
+    i116,
+    i117,
+    i118,
+    i119,
+    i12,
+    i120,
+    i121,
+    i122,
+    i123,
+    i124,
+    i125,
+    i126,
+    i127,
+    i128,
+    i13,
+    i14,
+    i15,
+    i16,
+    i17,
+    i18,
+    i19,
+    i2,
+    i20,
+    i21,
+    i22,
+    i23,
+    i24,
+    i25,
+    i26,
+    i27,
+    i28,
+    i29,
+    i3,
+    i30,
+    i31,
+    i32,
+    i33,
+    i34,
+    i35,
+    i36,
+    i37,
+    i38,
+    i39,
+    i4,
+    i40,
+    i41,
+    i42,
+    i43,
+    i44,
+    i45,
+    i46,
+    i47,
+    i48,
+    i49,
+    i5,
+    i50,
+    i51,
+    i52,
+    i53,
+    i54,
+    i55,
+    i56,
+    i57,
+    i58,
+    i59,
+    i6,
+    i60,
+    i61,
+    i62,
+    i63,
+    i64,
+    i65,
+    i66,
+    i67,
+    i68,
+    i69,
+    i7,
+    i70,
+    i71,
+    i72,
+    i73,
+    i74,
+    i75,
+    i76,
+    i77,
+    i78,
+    i79,
+    i8,
+    i80,
+    i81,
+    i82,
+    i83,
+    i84,
+    i85,
+    i86,
+    i87,
+    i88,
+    i89,
+    i9,
+    i90,
+    i91,
+    i92,
+    i93,
+    i94,
+    i95,
+    i96,
+    i97,
+    i98,
+    i99,
     isize,
     str,
+    u1,
+    u10,
+    u100,
+    u101,
+    u102,
+    u103,
+    u104,
+    u105,
+    u106,
+    u107,
+    u108,
+    u109,
+    u11,
+    u110,
+    u111,
+    u112,
+    u113,
+    u114,
+    u115,
+    u116,
+    u117,
+    u118,
+    u119,
+    u12,
+    u120,
+    u121,
+    u122,
+    u123,
+    u124,
+    u125,
+    u126,
+    u127,
+    u128,
+    u13,
+    u14,
+    u15,
+    u16,
+    u17,
+    u18,
+    u19,
+    u2,
+    u20,
+    u21,
+    u22,
+    u23,
+    u24,
+    u25,
+    u26,
+    u27,
+    u28,
+    u29,
+    u3,
+    u30,
+    u31,
+    u32,
+    u33,
+    u34,
+    u35,
+    u36,
+    u37,
+    u38,
+    u39,
+    u4,
+    u40,
+    u41,
+    u42,
+    u43,
+    u44,
+    u45,
+    u46,
+    u47,
+    u48,
+    u49,
+    u5,
+    u50,
+    u51,
+    u52,
+    u53,
+    u54,
+    u55,
+    u56,
+    u57,
+    u58,
+    u59,
+    u6,
+    u60,
+    u61,
+    u62,
+    u63,
+    u64,
+    u65,
+    u66,
+    u67,
+    u68,
+    u69,
+    u7,
+    u70,
+    u71,
+    u72,
+    u73,
+    u74,
+    u75,
+    u76,
+    u77,
+    u78,
+    u79,
+    u8,
+    u80,
+    u81,
+    u82,
+    u83,
+    u84,
+    u85,
+    u86,
+    u87,
+    u88,
+    u89,
+    u9,
+    u90,
+    u91,
+    u92,
+    u93,
+    u94,
+    u95,
+    u96,
+    u97,
+    u98,
+    u99,
     usize,
     void,
-};
-pub use protocols.staging.{Splice, splice_auto};
+}
+pub use protocols.staging.{Splice, splice_auto}
+pub use range.{Bound, Range, RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive}
+pub use runtime_continuation.{
+    ASYNC_SELECT_PENDING,
+    ASYNC_SLOT_CANCELLED,
+    ASYNC_SLOT_COMPLETED,
+    ASYNC_SLOT_PENDING,
+    ASYNC_SLOT_TAKEN,
+    ASYNC_WAITER_DONE,
+    ASYNC_WAITER_NONE,
+    ASYNC_WAITER_SELECT_BIT,
+    AsyncHandle,
+    AsyncRuntimeOps,
+    AsyncScopeGuard,
+    AsyncSlot,
+    AsyncSlotHeader,
+    SelectGroup,
+    SelectWaitEntry,
+    SyncWaitNode,
+    TaskSuspension,
+    WAIT_NODE_CANCELLED,
+    WAIT_NODE_WAITING,
+    WAIT_NODE_WOKEN,
+    WaitNode,
+    async_slot_alloc,
+    async_slot_cancel,
+    async_slot_complete,
+    async_spawn_task,
+    ev_capture_slice,
+    ev_swap_ancestor,
+    wake_slot_waiter,
+}
 
-pub use numeric_bitvec.{
-    BitIndexIter,
-    BitVecUtil,
-    RevBitIndexIter,
-    SignedIntForWidth,
-    SignedInteger,
-    UnsignedIntForWidth,
-    UnsignedInteger,
-};
+pub use numeric_bitvec.{BitIndexIter, BitVecUtil, RevBitIndexIter, SignedIntForWidth, SignedInteger, UnsignedIntForWidth, UnsignedInteger}
 
 pub mod deriving {
     pub mod bitvec_util {
         pub use ..deriving_impl.bitvec_util.by_bitvec;
     }
+
     pub mod copy {
         pub use ..deriving_impl.copy.by_fields;
     }
+
     pub mod option_case {
         pub use ..deriving_impl.option_case.all_zero_null;
     }
 }
-pub use error_result_ops.{ErrorResultOps, ErrorResultUnwrap};
+
+pub use array.{Array, ArrayIter, VariadicArrayBuffer}
+pub use error_result_ops.{ErrorResultOps, ErrorResultUnwrap}
 pub use slice.Slice;
-pub use array.{Array, ArrayIter, VariadicArrayBuffer};
 pub use text_bytes.TextBytes;
-pub use text_parse.{FromStr, ParseBoolErr, ParseCharErr, ParseFloatErr, ParseIntErr};
+pub use text_parse.{FromStr, ParseBoolErr, ParseCharErr, ParseFloatErr, ParseIntErr}
 pub use traits.{
     AsMut,
     AsRef,
@@ -287,8 +519,8 @@ pub use traits.{
     TotalOrd,
     TryFrom,
     TryInto,
-};
-pub use tuple.{Tuple, TupleElemType, tuple_slice_types};
+}
+pub use tuple.{Tuple, TupleElemType, tuple_slice_types}
 
 {- Shared operation identities for the other builtin packages; not a prelude. -}
 pub mod compiler {
@@ -463,15 +695,15 @@ pub mod compiler {
         tuple_elem,
         tuple_len,
         usize_representation,
-    };
+    }
 }
 
 pub mod hash {
-    pub use hash_protocol.{BuildHasher, Hash, Hasher};
+    pub use hash_protocol.{BuildHasher, Hash, Hasher}
 }
 
 pub mod convert {
-    pub use conversion.{AsMut, AsRef, ConversionErr, From, InfallibleErr, Into, LiteralInto, TryFrom, TryInto};
+    pub use conversion.{AsMut, AsRef, ConversionErr, From, InfallibleErr, Into, LiteralInto, TryFrom, TryInto}
     pub use traits.Default;
 }
 
@@ -530,22 +762,13 @@ pub mod iterator {
         slice_iter,
         successors,
         zip,
-    };
+    }
 }
 
 pub mod fmt {
-    pub use debug.{Debug, write_ptr_debug};
+    pub use debug.{Debug, write_ptr_debug}
     pub use display.Display;
-    pub use formatter.{
-        DebugList,
-        DebugMap,
-        DebugSet,
-        DebugStruct,
-        DebugTuple,
-        FormatAlign,
-        FormatErr,
-        Formatter,
-    };
+    pub use formatter.{DebugList, DebugMap, DebugSet, DebugStruct, DebugTuple, FormatAlign, FormatErr, Formatter}
     pub use formatting_options.FormatOptions;
     pub use writer.ByteWriter;
 
@@ -569,14 +792,15 @@ pub mod fmt {
             write_char_utf8,
             write_padded_str,
             write_padded_str_truncated,
-        };
+        }
     }
 }
 
 pub mod math {
     pub mod consts {
-        pub use ..math_consts.{bf16, f16, f32, f64};
+        pub use ..math_consts.{bf16, f16, f32, f64}
     }
+
     pub use comparison.{Eq, Ord, Order, TotalFloat, TotalOrd}
     pub use float_methods.FpCategory;
     pub use math_ext.{
@@ -647,7 +871,7 @@ pub mod math {
         wrapping_shl,
         wrapping_shr,
         wrapping_sub,
-    };
+    }
     pub use math_intrinsics.{
         abs,
         bit_and,
@@ -697,29 +921,27 @@ pub mod math {
         trailing_zeros,
         trunc,
         wrapping_abs,
-    };
+    }
 }
 
 pub mod staging {
-    pub use protocols.staging.{
-        Splice,
-        splice_auto,
-    };
+    pub use protocols.staging.{Splice, splice_auto}
 }
 
 pub mod capabilities {
-    pub use capability_effects.{HandleCapturingEffect, HandleEffect};
+    pub use capability_effects.{HandleCapturingEffect, HandleEffect}
     pub use capability_errors.HandleError;
 }
 
 pub mod prelude {
     pub use .math;
-    pub use capability_effects.{AsyncRuntime, Await, HandleCapturingEffect, HandleEffect};
-    pub use runtime_continuation.{AsyncHandle, AsyncRuntimeOps};
+    pub use array.Array;
+    pub use capability_effects.{AsyncRuntime, Await, HandleCapturingEffect, HandleEffect}
     pub use capability_errors.HandleError;
-pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
     pub use debug.Debug;
     pub use display.Display;
+    pub use error_result_ops.{ErrorResultOps, ErrorResultUnwrap}
+    pub use implicit_passing.{CallDescription, Context, ImplicitPassing}
     pub use iterator_impl.{
         DoubleEndedIterator,
         ExactSizeIterator,
@@ -732,6 +954,24 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         StepIterator,
         Sum,
     }
+    pub use memory_protocol.{
+        AsCell,
+        connect,
+        empty_effect,
+        empty_view,
+        kill,
+        modify,
+        move,
+        ptr_from_addr,
+        reach_static,
+        reach_subset,
+        read,
+        separated,
+        system,
+        union_view,
+        write,
+    }
+    pub use numeric_bitvec.{BitIndexIter, BitVecUtil, RevBitIndexIter, SignedIntForWidth, SignedInteger, UnsignedIntForWidth, UnsignedInteger}
     pub use ops.{
         Add,
         AddAssign,
@@ -756,18 +996,8 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         SubAssign,
         TryVariadicCollector,
         VariadicCollector,
-    };
-    pub use optional_ops.{OptionalOps, OptionalUnwrap};
-    pub use range.{
-        Bound,
-        Range,
-        RangeBounds,
-        RangeFrom,
-        RangeFull,
-        RangeInclusive,
-        RangeTo,
-        RangeToInclusive,
     }
+    pub use optional_ops.{OptionalOps, OptionalUnwrap}
     pub use patterns.{
         ConcatPatternView,
         ListPatternView,
@@ -786,32 +1016,6 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         StructPatternView,
         VariantPatternView,
     }
-    pub use memory_protocol.{
-        AsCell,
-        connect,
-        empty_effect,
-        empty_view,
-        kill,
-        modify,
-        move,
-        ptr_from_addr,
-        read,
-        reach_static,
-        reach_subset,
-        separated,
-        system,
-        union_view,
-        write,
-    };
-    pub use numeric_bitvec.{
-        BitIndexIter,
-        BitVecUtil,
-        RevBitIndexIter,
-        SignedIntForWidth,
-        SignedInteger,
-        UnsignedIntForWidth,
-        UnsignedInteger,
-    };
     pub use primitives.{
         Any,
         BitVec,
@@ -823,45 +1027,279 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         NoReturn,
         Symbol,
         Type,
-        i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12,
-        i13, i14, i15, i16, i17, i18, i19, i20, i21, i22, i23, i24,
-        i25, i26, i27, i28, i29, i30, i31, i32, i33, i34, i35, i36,
-        i37, i38, i39, i40, i41, i42, i43, i44, i45, i46, i47, i48,
-        i49, i50, i51, i52, i53, i54, i55, i56, i57, i58, i59, i60,
-        i61, i62, i63, i64, i65, i66, i67, i68, i69, i70, i71, i72,
-        i73, i74, i75, i76, i77, i78, i79, i80, i81, i82, i83, i84,
-        i85, i86, i87, i88, i89, i90, i91, i92, i93, i94, i95, i96,
-        i97, i98, i99, i100, i101, i102, i103, i104, i105, i106, i107, i108,
-        i109, i110, i111, i112, i113, i114, i115, i116, i117, i118, i119, i120,
-        i121, i122, i123, i124, i125, i126, i127, i128,
-        u1, u2, u3, u4, u5, u6, u7, u8, u9, u10, u11, u12,
-        u13, u14, u15, u16, u17, u18, u19, u20, u21, u22, u23, u24,
-        u25, u26, u27, u28, u29, u30, u31, u32, u33, u34, u35, u36,
-        u37, u38, u39, u40, u41, u42, u43, u44, u45, u46, u47, u48,
-        u49, u50, u51, u52, u53, u54, u55, u56, u57, u58, u59, u60,
-        u61, u62, u63, u64, u65, u66, u67, u68, u69, u70, u71, u72,
-        u73, u74, u75, u76, u77, u78, u79, u80, u81, u82, u83, u84,
-        u85, u86, u87, u88, u89, u90, u91, u92, u93, u94, u95, u96,
-        u97, u98, u99, u100, u101, u102, u103, u104, u105, u106, u107, u108,
-        u109, u110, u111, u112, u113, u114, u115, u116, u117, u118, u119, u120,
-        u121, u122, u123, u124, u125, u126, u127, u128,
         bf16,
         bool,
         char,
         f16,
         f32,
         f64,
+        i1,
+        i10,
+        i100,
+        i101,
+        i102,
+        i103,
+        i104,
+        i105,
+        i106,
+        i107,
+        i108,
+        i109,
+        i11,
+        i110,
+        i111,
+        i112,
+        i113,
+        i114,
+        i115,
+        i116,
+        i117,
+        i118,
+        i119,
+        i12,
+        i120,
+        i121,
+        i122,
+        i123,
+        i124,
+        i125,
+        i126,
+        i127,
+        i128,
+        i13,
+        i14,
+        i15,
+        i16,
+        i17,
+        i18,
+        i19,
+        i2,
+        i20,
+        i21,
+        i22,
+        i23,
+        i24,
+        i25,
+        i26,
+        i27,
+        i28,
+        i29,
+        i3,
+        i30,
+        i31,
+        i32,
+        i33,
+        i34,
+        i35,
+        i36,
+        i37,
+        i38,
+        i39,
+        i4,
+        i40,
+        i41,
+        i42,
+        i43,
+        i44,
+        i45,
+        i46,
+        i47,
+        i48,
+        i49,
+        i5,
+        i50,
+        i51,
+        i52,
+        i53,
+        i54,
+        i55,
+        i56,
+        i57,
+        i58,
+        i59,
+        i6,
+        i60,
+        i61,
+        i62,
+        i63,
+        i64,
+        i65,
+        i66,
+        i67,
+        i68,
+        i69,
+        i7,
+        i70,
+        i71,
+        i72,
+        i73,
+        i74,
+        i75,
+        i76,
+        i77,
+        i78,
+        i79,
+        i8,
+        i80,
+        i81,
+        i82,
+        i83,
+        i84,
+        i85,
+        i86,
+        i87,
+        i88,
+        i89,
+        i9,
+        i90,
+        i91,
+        i92,
+        i93,
+        i94,
+        i95,
+        i96,
+        i97,
+        i98,
+        i99,
         isize,
         str,
+        u1,
+        u10,
+        u100,
+        u101,
+        u102,
+        u103,
+        u104,
+        u105,
+        u106,
+        u107,
+        u108,
+        u109,
+        u11,
+        u110,
+        u111,
+        u112,
+        u113,
+        u114,
+        u115,
+        u116,
+        u117,
+        u118,
+        u119,
+        u12,
+        u120,
+        u121,
+        u122,
+        u123,
+        u124,
+        u125,
+        u126,
+        u127,
+        u128,
+        u13,
+        u14,
+        u15,
+        u16,
+        u17,
+        u18,
+        u19,
+        u2,
+        u20,
+        u21,
+        u22,
+        u23,
+        u24,
+        u25,
+        u26,
+        u27,
+        u28,
+        u29,
+        u3,
+        u30,
+        u31,
+        u32,
+        u33,
+        u34,
+        u35,
+        u36,
+        u37,
+        u38,
+        u39,
+        u4,
+        u40,
+        u41,
+        u42,
+        u43,
+        u44,
+        u45,
+        u46,
+        u47,
+        u48,
+        u49,
+        u5,
+        u50,
+        u51,
+        u52,
+        u53,
+        u54,
+        u55,
+        u56,
+        u57,
+        u58,
+        u59,
+        u6,
+        u60,
+        u61,
+        u62,
+        u63,
+        u64,
+        u65,
+        u66,
+        u67,
+        u68,
+        u69,
+        u7,
+        u70,
+        u71,
+        u72,
+        u73,
+        u74,
+        u75,
+        u76,
+        u77,
+        u78,
+        u79,
+        u8,
+        u80,
+        u81,
+        u82,
+        u83,
+        u84,
+        u85,
+        u86,
+        u87,
+        u88,
+        u89,
+        u9,
+        u90,
+        u91,
+        u92,
+        u93,
+        u94,
+        u95,
+        u96,
+        u97,
+        u98,
+        u99,
         usize,
         void,
-    };
-    pub use protocols.staging.{Splice, splice_auto};
-    pub use error_result_ops.{ErrorResultOps, ErrorResultUnwrap};
+    }
+    pub use protocols.staging.{Splice, splice_auto}
+    pub use range.{Bound, Range, RangeBounds, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive}
+    pub use runtime_continuation.{AsyncHandle, AsyncRuntimeOps}
     pub use slice.Slice;
-    pub use array.Array;
     pub use text_bytes.TextBytes;
-    pub use text_parse.{FromStr, ParseBoolErr, ParseCharErr, ParseFloatErr, ParseIntErr};
+    pub use text_parse.{FromStr, ParseBoolErr, ParseCharErr, ParseFloatErr, ParseIntErr}
     pub use traits.{
         AsMut,
         AsRef,
@@ -886,6 +1324,6 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         TotalOrd,
         TryFrom,
         TryInto,
-    };
-    pub use tuple.{Tuple, TupleElemType, tuple_slice_types};
+    }
+    pub use tuple.{Tuple, TupleElemType, tuple_slice_types}
 }

@@ -41,18 +41,9 @@ pub trait RegexCapturesOps :- RegexMatchOps {
     allocator-parameterized owned `String` construction.
 -}
 pub trait RegexReplace :- RegexMatchOps {
-    fn replace_all_into(
-        *self,
-        input: str,
-        replacement: str,
-        out: *W,
-    ) -> ![RegexErr, W.Err] void where W :- ByteWriter;
+    fn replace_all_into(*self, input: str, replacement: str, out: *W) -> ![RegexErr, W.Err] void where W :- ByteWriter;
 
-    fn replace_all(
-        *self,
-        input: str,
-        replacement: str,
-    ) -> !DecideAllocErr(allocator) !RegexErr String<.A = A, .allocator = allocator>
+    fn replace_all(*self, input: str, replacement: str) -> !DecideAllocErr(allocator) !RegexErr String<.A = A, .allocator = allocator>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -83,10 +74,7 @@ pub trait PatternCompile where flavor: Symbol {
     -}
     pure comptime fn CaptureLayout(pattern: str) -> Type;
 
-    comptime fn compile_pattern(
-        pattern: str,
-        .flags: RegexFlags = RegexFlags.DEFAULT,
-    ) -> !RegexErr PatternMatchCode<CaptureLayout(pattern)>;
+    comptime fn compile_pattern(pattern: str, .flags: RegexFlags = RegexFlags.DEFAULT) -> !RegexErr PatternMatchCode<CaptureLayout(pattern)>;
 }
 
 {-
@@ -96,10 +84,7 @@ pub trait PatternCompile where flavor: Symbol {
 pub trait DynamicRegexCompile where flavor: Symbol {
     assoc Matcher: Type;
 
-    fn compile_dynamic(
-        pattern: str,
-        .flags: RegexFlags = RegexFlags.DEFAULT,
-    ) -> !DecideAllocErr(allocator) !RegexErr Matcher
+    fn compile_dynamic(pattern: str, .flags: RegexFlags = RegexFlags.DEFAULT) -> !DecideAllocErr(allocator) !RegexErr Matcher
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

@@ -1,6 +1,5 @@
 use builtin.fmt.Debug;
 
-
 {-
     Failure categories for compile-time and runtime regular expression
     compilation, capture layout computation, and matching protocols.

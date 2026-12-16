@@ -701,9 +701,17 @@ where
     slots.unpack_slots()
 }
 
-pub fn set_decode_slot(slot: *DecodeSlot<T>, value: T) -> !DeserializeErr void where T,
-    outcomes modify(slot, value'cell) and builtin.read(.heap) and builtin.write(.heap)
-        and connect(value'cell, slot) and kill(slot.value.*) and kill(.heap) and system(),
+pub fn set_decode_slot(slot: *DecodeSlot<T>, value: T) -> !DeserializeErr void
+where
+    T,
+    outcomes
+        modify(slot, value'cell)
+            and builtin.read(.heap)
+            and builtin.write(.heap)
+            and connect(value'cell, slot)
+            and kill(slot.value.*)
+            and kill(.heap)
+            and system(),
 {
     return error DeserializeErr.DuplicateField while slot.present.*;
     slot.present.* = true;
@@ -714,8 +722,7 @@ pub fn take_decode_slot(slot: *DecodeSlot<T>) -> !DeserializeErr T
 where
     T: Type,
     requires T :- JsonDecode,
-    outcomes modify(slot) and builtin.read(.heap) and builtin.write(.heap)
-        and kill(slot.value.*) and kill(.heap) and system(),
+    outcomes modify(slot) and builtin.read(.heap) and builtin.write(.heap) and kill(slot.value.*) and kill(.heap) and system(),
 {
     return T.default_when_missing() while not slot.present.*;
     slot.present.* = false;
@@ -1071,8 +1078,7 @@ derive Clone, Copy, Eq for EnumHeaderRaw;
 
 pub fn reader_restore_pos(reader: *JsonRawReader, pos: ?NonNull<u8>)
 where
-    outcomes modify(reader, pos'cell) and builtin.read(.heap) and builtin.write(.heap)
-        and connect(pos'cell, reader) and system(),
+    outcomes modify(reader, pos'cell) and builtin.read(.heap) and builtin.write(.heap) and connect(pos'cell, reader) and system(),
 {
     pos match {
         nn? => reader.set_position(unsafe { nn.as_ptr() }),
@@ -1123,7 +1129,12 @@ pub fn scan_adjacent_header_raw(
     }
 }
 
-pub fn scan_internal_header_raw(reader: *JsonRawReader, tag_key: str, next_depth: usize, max_depth: usize) -> &(reader.pos.*, reader.end.*) !DeserializeErr EnumHeaderRaw {
+pub fn scan_internal_header_raw(
+    reader: *JsonRawReader,
+    tag_key: str,
+    next_depth: usize,
+    max_depth: usize,
+) -> &(reader.pos.*, reader.end.*) !DeserializeErr EnumHeaderRaw {
     reader.skip_ws();
     let obj_start = unsafe { NonNull<u8>.new(reader.position()) }
     var tag_span = RawKeySpan.empty();
@@ -2061,7 +2072,9 @@ pub derive fn from_json for Deserialize<.json> {
                                         const v_sz: usize = v_qlen.as(usize);
                                         if
                                             unsafe { ep.padding_add(v_sz.wrapping_sub(1usize)).* } == 34u8
-                                                and (unsafe { ep.padding_add(1usize).read_padding(0, u64, .aligned = false) }'bitvec and v_m0'bitvec).as(u64) == v_w0
+                                                and (unsafe { ep.padding_add(1usize).read_padding(0, u64, .aligned = false) }'bitvec and v_m0'bitvec)
+                                                    .as(u64)
+                                                    == v_w0
                                         {
                                             reader.set_position(unsafe { ep.padding_add(v_sz) });
                                             deserialize_finish_reader<A, allocator>(reader.ref)!;
@@ -2104,7 +2117,9 @@ pub derive fn from_json for Deserialize<.json> {
                                                             deserialize_finish_reader<A, allocator>(reader.ref)!;
                                                             return meta.enums.construct_enum(Self, variant_index, (unsafe { slot.assume_init() },));
                                                         }
-                                                        unsafe { builtin.mem.drop_in_place(slot.as_mut_ptr()); }
+                                                        unsafe {
+                                                            builtin.mem.drop_in_place(slot.as_mut_ptr());
+                                                        }
                                                     },
                                                     null => {},
                                                 }
@@ -2367,15 +2382,23 @@ pub derive fn from_json for Deserialize<.json> {
                                                                         FieldType.decode_json_raw(reader.ref, body_depth, max_depth) match {
                                                                             dv! => {
                                                                                 set_slot_at<SlotIndexPath, FieldType>(vslots.ref, dv) match {
-                                                                                    _! => { f_matched = true; },
-                                                                                    error se => { fm_err = se; },
+                                                                                    _! => {
+                                                                                        f_matched = true;
+                                                                                    },
+                                                                                    error se => {
+                                                                                        fm_err = se;
+                                                                                    },
                                                                                 }
                                                                             },
-                                                                            error de => { fm_err = de; },
+                                                                            error de => {
+                                                                                fm_err = de;
+                                                                            },
                                                                         }
                                                                     }
                                                                 },
-                                                                error ke => { fm_err = ke; },
+                                                                error ke => {
+                                                                    fm_err = ke;
+                                                                },
                                                             }
                                                         }
                                                     }
@@ -2529,7 +2552,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                                             drop_struct_fields_mask(dst, seen_mask);
                                             return error err;
                                         },
-                                    };
+                                    }
                                     if is_key {
                                         let fptr = meta.structs.field_ptr(dst, sym);
                                         field_match_and_decode_mask(reader.ref, seen_mask.ref, bit_i, fptr, next_depth, eff_max)! {
@@ -2562,7 +2585,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                             drop_struct_fields_mask(dst, seen_mask);
                             return error err;
                         },
-                    };
+                    }
                 }
                 if seen_mask != all_fields_mask {
                     inline for i in 0..field_count {
@@ -2631,7 +2654,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                                             drop_struct_fields_present(dst, present_ptr);
                                             return error err;
                                         },
-                                    };
+                                    }
                                 }
                             }
                         }
@@ -2654,7 +2677,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                             drop_struct_fields_present(dst, present_ptr);
                             return error err;
                         },
-                    };
+                    }
                 }
                 inline for i in 0..field_count {
                     const sym: Symbol = field_names[i];

@@ -91,10 +91,11 @@ test oom {
     var backing = Array<u64, 32>.from_repeat(0u64);
 
     -- The aligned stack array outlives the arena and all its clients.
-    var arena = (unsafe {
-        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var arena =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     do {
         check(Solution<usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new(12usize, 0usize) matches error AllocErr.OutOfMemory);
     }

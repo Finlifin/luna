@@ -8,16 +8,5 @@ pub use report.{ValidationIssue, ValidationReport}
 pub use traits.Validate;
 
 pub mod attrs {
-    pub use .attrs_impl.{
-        custom_rule,
-        format,
-        max_len,
-        min_len,
-        nested,
-        non_empty,
-        pattern,
-        range_f64,
-        range_i64,
-        range_u64,
-    }
+    pub use .attrs_impl.{custom_rule, format, max_len, min_len, nested, non_empty, pattern, range_f64, range_i64, range_u64}
 }

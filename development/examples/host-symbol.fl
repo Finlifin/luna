@@ -21,12 +21,7 @@ fn run() -> bool {
             seen = true;
             value
         })'tag_name;
-    seen
-        and accepted(value)
-        and not accepted(.waiting)
-        and value == .ready
-        and value != .waiting
-        and name == "ready"
+    seen and accepted(value) and not accepted(.waiting) and value == .ready and value != .waiting and name == "ready"
 }
 
 fn raw() -> Symbol {

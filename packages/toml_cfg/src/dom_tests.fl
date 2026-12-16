@@ -47,10 +47,11 @@ test dom_failed_append_preserves_slab_offsets {
     var backing = Array<u64, 256>.from_repeat(0u64);
 
     -- Aligned backing storage outlives both the allocator and its document.
-    var fba = (unsafe {
-        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
-        FixedBufferAllocator.from_raw_block(block)
-    });
+    var fba =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
     let doc = TomlDoc<.A = FixedBufferAllocator, .allocator = fba.ref>.new().unwrap();
     var exhausted = false;
     for i in 0usize..256usize {

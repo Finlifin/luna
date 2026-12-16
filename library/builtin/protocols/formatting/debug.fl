@@ -24,11 +24,7 @@ fn hex_digit(nibble: u8) -> u8 {
     }
 }
 
-fn write_escaped_byte(
-    byte: u8,
-    quote_byte: u8,
-    output: *W,
-) -> !W.Err void where W :- ByteWriter {
+fn write_escaped_byte(byte: u8, quote_byte: u8, output: *W) -> !W.Err void where W :- ByteWriter {
     if byte == 0 {
         output.write_str("\\0")
     } else if byte == 9 {
@@ -211,16 +207,20 @@ fn write_hex_u128(value: u128, output: *W) -> !W.Err void where W :- ByteWriter 
 
 impl Debug for ?T where T :- Debug {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        let value = unsafe { raw.read(self) };
+        let value = unsafe { raw.read(self) }
         value match {
             inner? => {
                 let res = T.as(Debug).write_debug(inner.ref, output);
-                unsafe { raw.write(self, inner); }
+                unsafe {
+                    raw.write(self, inner);
+                }
                 res!;
                 output.write_byte(63)
             },
             null => {
-                unsafe { raw.write(self, null); }
+                unsafe {
+                    raw.write(self, null);
+                }
                 output.write_str("null")
             },
         }
@@ -234,11 +234,13 @@ where
     requires not Type.predicates.is_error(T),
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        let value = unsafe { raw.read(self) };
+        let value = unsafe { raw.read(self) }
         value match {
             inner! => {
                 let res = T.as(Debug).write_debug(inner.ref, output);
-                unsafe { raw.write(self, inner); }
+                unsafe {
+                    raw.write(self, inner);
+                }
                 res!;
                 output.write_byte(33)
             },
@@ -247,8 +249,10 @@ where
                 let res = prefix_res match {
                     _! => E.as(Debug).write_debug(failure.ref, output),
                     error err => error err,
-                };
-                unsafe { raw.write(self, error failure); }
+                }
+                unsafe {
+                    raw.write(self, error failure);
+                }
                 res
             },
         }
@@ -261,12 +265,8 @@ where
     `impl Debug for *T` hijacks `value.as(Debug).write_debug(out)` across
     the library (resolving `*T` before auto-deref to `T`).
 -}
-pub fn write_ptr_debug(ptr: *T, output: *W) -> !W.Err void
-where
-    T,
-    W :- ByteWriter,
-{
-    let addr = unsafe { raw.ptr_addr(ptr) };
+pub fn write_ptr_debug(ptr: *T, output: *W) -> !W.Err void where T, W :- ByteWriter {
+    let addr = unsafe { raw.ptr_addr(ptr) }
     output.write_str("0x")!;
     write_hex_u128(usize_representation(addr), output)
 }

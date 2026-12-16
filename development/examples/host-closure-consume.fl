@@ -36,15 +36,12 @@ fn finish(callback: %{ pair: Pair } fn(bool)) {}
 fn trial(flag: bool) -> bool {
     let count: Count = 0;
     do {
-        let pair = Pair {
-            first: Token { target: count.ref },
-            second: Token { target: count.ref },
-        }
+        let pair = Pair { first: Token { target: count.ref }, second: Token { target: count.ref } }
         let callback = |take: bool| {
             if take {
                 consume(pair.first);
             }
-        };
+        }
         callback(flag);
 
         -- The remaining environment is cleaned here. The consumed field is

@@ -50,14 +50,10 @@ pub trait ByteWriter {
         if len == 0 {
             return;
         }
-        let _last_addr? = checked_add_usize(src, len - 1) else {
-            runtime_abort();
-        }
+        let _last_addr? = checked_add_usize(src, len - 1) else { runtime_abort(); }
         var index: usize = 0;
         while index < len {
-            let addr? = checked_add_usize(src, index) else {
-                runtime_abort();
-            }
+            let addr? = checked_add_usize(src, index) else { runtime_abort(); }
             let byte = raw_read(u8, addr);
             self.write_byte(byte)!;
             index = index + 1;
@@ -68,9 +64,7 @@ pub trait ByteWriter {
         let length = str_byte_length(text);
         var index: u64 = 0;
         while index < length {
-            let byte? = str_byte(text, index) else {
-                runtime_abort();
-            }
+            let byte? = str_byte(text, index) else { runtime_abort(); }
             self.write_byte(byte)!;
             index = index + 1;
         }

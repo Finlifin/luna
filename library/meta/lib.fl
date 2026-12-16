@@ -4,7 +4,8 @@ use builtin.{Type, bool}
 pub use types.bindings.List;
 
 {- Comptime data, arithmetic, reflection, AST tokens, and checked definition builders. -}
-use code.{combinators as code_combinators, types as code_types};
+use code.{combinators as code_combinators, types as code_types}
+use data.float as data_float;
 use data.{
     errors,
     hashing,
@@ -21,8 +22,6 @@ use data.{
     set,
     text as data_text,
 }
-use data.float as data_float;
-use definitions.{enums as enum_builders, newtypes, structs as struct_builders}
 use definitions.{
     common as def_common,
     functions as def_functions,
@@ -32,12 +31,13 @@ use definitions.{
     type_aliases as def_type_aliases,
     unions as def_unions,
 }
+use definitions.{enums as enum_builders, newtypes, structs as struct_builders}
 use formatting;
 use int_ops;
 use numeric.{consts as math_consts, conversions, equality, math_ext, ordering, scalar_math}
 use range;
-use reflection.structure;
 use reflection.items as reflection_items;
+use reflection.structure;
 use types.equality as type_equality;
 
 pub use ast.{
@@ -82,7 +82,8 @@ pub use ast.{
     into_tokens,
     into_tokens_with_spacing,
     token_literal,
-};
+}
+pub use bindings.{abi_fn_type, int_to_str, link_library, reflect_callable_object, str_to_symbol, symbol_to_str, value_as, value_type}
 pub use code_combinators.{
     assert_closed_expr,
     assert_expr_code,
@@ -117,31 +118,11 @@ pub use code_types.{
     Substitution,
     SubstitutionMap,
 }
-pub use patterns.{
-    MatchPreparation,
-    PatternInput,
-    PatternShape,
-    PatternViewErr,
-    TuplePatternPrefix,
-    TuplePatternSlot,
-    TuplePatternStart,
-    TuplePatternView,
-    TypePatternView,
-}
 pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFrom, ComptimeTryInto}
 pub use data_float.Float;
-pub use bindings.{
-    abi_fn_type,
-    int_to_str,
-    link_library,
-    reflect_callable_object,
-    str_to_symbol,
-    symbol_to_str,
-    value_as,
-    value_type,
-};
-pub use text.bindings.concat as str_concat;
-pub use def_common.{AssocItemSpec, AttributeSpec, BuildErr, ClauseSpec, ItemHandle, ParamSpec};
+pub use data_patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
+pub use data_text.{ComptimeFromStr, ComptimeTextBytes, decode_utf8_char, decode_utf8_char_back, str_from_char}
+pub use def_common.{AssocItemSpec, AttributeSpec, BuildErr, ClauseSpec, ItemHandle, ParamSpec}
 pub use def_functions.FunctionBuilder;
 pub use def_impls.ImplBuilder;
 pub use def_modules.ModuleBuilder;
@@ -150,32 +131,30 @@ pub use def_type_aliases.TypeAliasBuilder;
 pub use def_unions.UnionBuilder;
 pub use enum_builders.EnumBuilder;
 pub use equality.ComptimeEq;
-pub use errors.{ComptimeErrorResultOps, ComptimeErrorResultUnwrap};
+pub use errors.{ComptimeErrorResultOps, ComptimeErrorResultUnwrap}
 pub use formatting.debug.ComptimeDebug;
 pub use formatting.display.ComptimeDisplay;
-pub use hashing.{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher};
-pub use integer.{
-    DataErr,
-    div_trunc,
-    isize_representation,
-    rem_trunc,
-    usize_representation,
-};
+pub use hashing.{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher}
+pub use integer.{DataErr, div_trunc, isize_representation, rem_trunc, usize_representation}
 pub use iterator.{
     ComptimeChainIterator,
     ComptimeCycleIterator,
     ComptimeEmptyIterator,
     ComptimeEnumerateIterator,
     ComptimeErrorResultIterator,
+    ComptimeExtend,
     ComptimeFilterIterator,
     ComptimeFilterMapIterator,
     ComptimeFlatMapIterator,
     ComptimeFlattenIterator,
     ComptimeFromFnIterator,
+    ComptimeFromIterator,
     ComptimeFuseIterator,
     ComptimeInspectIterator,
     ComptimeIntersperseIterator,
     ComptimeIntersperseWithIterator,
+    ComptimeIntoIterator,
+    ComptimeIterator,
     ComptimeListIterator,
     ComptimeMapIterator,
     ComptimeMapWhileIterator,
@@ -183,6 +162,7 @@ pub use iterator.{
     ComptimeOnceWithIterator,
     ComptimeOptionalIterator,
     ComptimePeekableIterator,
+    ComptimeProduct,
     ComptimeRepeatIterator,
     ComptimeRepeatNIterator,
     ComptimeRepeatWithIterator,
@@ -193,15 +173,10 @@ pub use iterator.{
     ComptimeStrBytesIterator,
     ComptimeStrCharsIterator,
     ComptimeSuccessorsIterator,
+    ComptimeSum,
     ComptimeTakeIterator,
     ComptimeTakeWhileIterator,
     ComptimeZipIterator,
-    ComptimeExtend,
-    ComptimeFromIterator,
-    ComptimeIntoIterator,
-    ComptimeIterator,
-    ComptimeProduct,
-    ComptimeSum,
     empty,
     from_fn,
     once,
@@ -213,7 +188,7 @@ pub use iterator.{
     str_chars,
     successors,
     zip,
-};
+}
 pub use map.{Map, MapEntry}
 pub use newtypes.NewtypeBuilder;
 pub use object.Object;
@@ -234,11 +209,46 @@ pub use ops.{
     ComptimeRemAssign,
     ComptimeSub,
     ComptimeSubAssign,
-};
-pub use optional.{ComptimeOptionalOps, ComptimeOptionalUnwrap};
+}
+pub use optional.{ComptimeOptionalOps, ComptimeOptionalUnwrap}
 pub use ordering.{ComptimeOrd, ComptimeTotalOrd}
-pub use data_patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
+pub use patterns.{
+    MatchPreparation,
+    PatternInput,
+    PatternShape,
+    PatternViewErr,
+    TuplePatternPrefix,
+    TuplePatternSlot,
+    TuplePatternStart,
+    TuplePatternView,
+    TypePatternView,
+}
 pub use range.ComptimeRangeBounds;
+pub use reflection_items.{
+    AssocItemInfo,
+    AssocItemKind,
+    ClauseInfo,
+    ClauseKind,
+    ContractInfo,
+    ExportInfo,
+    ExportKind,
+    FunctionInfo,
+    FunctionStage,
+    ImplInfo,
+    ModuleInfo,
+    ParamInfo,
+    TraitInfo,
+    TraitPhaseKind,
+    TupleInfo,
+    UnionFieldInfo,
+    UnionInfo,
+    reflect_function,
+    reflect_impls_of,
+    reflect_module,
+    reflect_trait,
+    reflect_tuple,
+    reflect_union,
+}
 pub use resources.ComptimeClone;
 pub use set.Set;
 pub use struct_builders.StructBuilder;
@@ -295,39 +305,8 @@ pub use structure.{
     type_id,
     type_name,
     type_short_name,
-};
-pub use reflection_items.{
-    AssocItemInfo,
-    AssocItemKind,
-    ClauseInfo,
-    ClauseKind,
-    ContractInfo,
-    ExportInfo,
-    ExportKind,
-    FunctionInfo,
-    FunctionStage,
-    ImplInfo,
-    ModuleInfo,
-    ParamInfo,
-    TraitInfo,
-    TraitPhaseKind,
-    TupleInfo,
-    UnionFieldInfo,
-    UnionInfo,
-    reflect_function,
-    reflect_impls_of,
-    reflect_module,
-    reflect_trait,
-    reflect_tuple,
-    reflect_union,
-};
-pub use data_text.{
-    ComptimeFromStr,
-    ComptimeTextBytes,
-    decode_utf8_char,
-    decode_utf8_char_back,
-    str_from_char,
-};
+}
+pub use text.bindings.concat as str_concat;
 
 pub mod ast;
 pub mod compilation;
@@ -343,8 +322,9 @@ pub mod structs;
 
 pub mod math {
     pub mod consts {
-        pub use ..math_consts.{bf16, f16, f32, f64, float};
+        pub use ..math_consts.{bf16, f16, f32, f64, float}
     }
+
     pub use math_ext.{
         bf16_from_bits,
         bf16_to_bits,
@@ -380,7 +360,7 @@ pub mod math {
         usub_with_overflow,
         wrapping_ashr,
         wrapping_lshr,
-    };
+    }
     pub use scalar_math.{
         abs,
         acos,
@@ -462,7 +442,7 @@ pub mod math {
         wrapping_shl,
         wrapping_shr,
         wrapping_sub,
-    };
+    }
 }
 
 pub mod patterns {
@@ -501,8 +481,8 @@ pub mod patterns {
 
     use .List;
     use bindings;
-    use code_types.{CodeBinding, ExprCode}
     use builtin.{Any, Integer, Symbol, bool, u32, u64, usize, void}
+    use code_types.{CodeBinding, ExprCode}
 
     {- Read-only compile-time description of one sub-pattern slot passed to
        `TuplePatternView.tuple_pattern_view_next`. -}
@@ -537,10 +517,7 @@ pub mod patterns {
 
     impl MatchPreparation {
         pub pure comptime fn empty() -> Self {
-            Self {
-                raw_session: 0u64,
-                raw_steps: [],
-            }
+            Self { raw_session: 0u64, raw_steps: [] }
         }
 
         pub pure comptime fn is_empty(self) -> bool = self.raw_steps.len() == 0;
@@ -549,8 +526,7 @@ pub mod patterns {
 
         {- Record `x := q` where `q: <Γ |- T>`, returning a fresh unforgeable binding handle. -}
         pub comptime fn bind(self, q: ExprCode) -> CodeBinding<Any> {
-            let (sid, step_id, bind_id) =
-                bindings.tuple_pat_prep_bind_raw(q.session_id(), q.handle_id());
+            let (sid, step_id, bind_id) = bindings.tuple_pat_prep_bind_raw(q.session_id(), q.handle_id());
             self.raw_session = sid;
             self.raw_steps.append(step_id);
             CodeBinding<Any>.from_live(.tuple_pat_bind, sid, bind_id)
@@ -558,8 +534,7 @@ pub mod patterns {
 
         {- Record `x? := q` where `q: <Γ |- ?T>`; `null` fails the current pattern arm. -}
         pub comptime fn try_bind(self, q: ExprCode) -> CodeBinding<Any> {
-            let (sid, step_id, bind_id) =
-                bindings.tuple_pat_prep_try_bind_raw(q.session_id(), q.handle_id());
+            let (sid, step_id, bind_id) = bindings.tuple_pat_prep_try_bind_raw(q.session_id(), q.handle_id());
             self.raw_session = sid;
             self.raw_steps.append(step_id);
             CodeBinding<Any>.from_live(.tuple_pat_try_bind, sid, bind_id)
@@ -608,14 +583,8 @@ pub mod patterns {
     }
 
     impl TuplePatternStart<P> where P: Type {
-        pub pure comptime fn new(
-            plan: P,
-            .prepare: MatchPreparation = MatchPreparation.empty(),
-        ) -> Self {
-            Self {
-                prepare: prepare,
-                plan: plan,
-            }
+        pub pure comptime fn new(plan: P, .prepare: MatchPreparation = MatchPreparation.empty()) -> Self {
+            Self { prepare: prepare, plan: plan }
         }
     }
 
@@ -627,16 +596,8 @@ pub mod patterns {
     }
 
     impl TuplePatternSlot<P> where P: Type {
-        pub pure comptime fn new(
-            value: ExprCode,
-            next_plan: P,
-            .prepare: MatchPreparation = MatchPreparation.empty(),
-        ) -> Self {
-            Self {
-                prepare: prepare,
-                value: value,
-                next_plan: next_plan,
-            }
+        pub pure comptime fn new(value: ExprCode, next_plan: P, .prepare: MatchPreparation = MatchPreparation.empty()) -> Self {
+            Self { prepare: prepare, value: value, next_plan: next_plan }
         }
     }
 
@@ -646,36 +607,20 @@ pub mod patterns {
     pub trait TuplePatternView {
         assoc Plan: Type;
 
-        comptime fn tuple_pattern_view_begin(
-            subject: CodeBinding<Self>,
-            arity: usize,
-        ) -> TuplePatternStart<Plan>;
+        comptime fn tuple_pattern_view_begin(subject: CodeBinding<Self>, arity: usize) -> TuplePatternStart<Plan>;
 
-        comptime fn tuple_pattern_view_next(
-            plan: Plan,
-            prefix: TuplePatternPrefix<Self>,
-            item: PatternInput,
-        ) -> TuplePatternSlot<Plan>;
+        comptime fn tuple_pattern_view_next(plan: Plan, prefix: TuplePatternPrefix<Self>, item: PatternInput) -> TuplePatternSlot<Plan>;
 
-        comptime fn tuple_pattern_view_finish(
-            plan: Plan,
-            prefix: TuplePatternPrefix<Self>,
-        ) -> MatchPreparation;
+        comptime fn tuple_pattern_view_finish(plan: Plan, prefix: TuplePatternPrefix<Self>) -> MatchPreparation;
     }
 }
 
 pub mod hash {
-    pub use hashing.{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher};
+    pub use hashing.{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher}
 }
 
 pub mod convert {
-    pub use conversions.{
-        ComptimeDefault,
-        ComptimeFrom,
-        ComptimeInto,
-        ComptimeTryFrom,
-        ComptimeTryInto,
-    };
+    pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFrom, ComptimeTryInto}
 }
 
 pub mod fmt {
@@ -690,7 +635,7 @@ pub mod fmt {
         pad_comptime_str,
         repeat_comptime_char,
         truncate_comptime_str,
-    };
+    }
 }
 
 pub mod prelude {
@@ -701,19 +646,14 @@ pub mod prelude {
     pub use .Set;
     pub use ast.{ComptimeSourceSpanOps, SourceSpanOps}
     pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFrom, ComptimeTryInto}
+    pub use data_patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
+    pub use data_text.{ComptimeFromStr, ComptimeTextBytes}
     pub use equality.ComptimeEq;
-    pub use errors.{ComptimeErrorResultOps, ComptimeErrorResultUnwrap};
+    pub use errors.{ComptimeErrorResultOps, ComptimeErrorResultUnwrap}
     pub use formatting.debug.ComptimeDebug;
     pub use formatting.display.ComptimeDisplay;
-    pub use hashing.{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher};
-    pub use iterator.{
-        ComptimeExtend,
-        ComptimeFromIterator,
-        ComptimeIntoIterator,
-        ComptimeIterator,
-        ComptimeProduct,
-        ComptimeSum,
-    };
+    pub use hashing.{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher}
+    pub use iterator.{ComptimeExtend, ComptimeFromIterator, ComptimeIntoIterator, ComptimeIterator, ComptimeProduct, ComptimeSum}
     pub use ops.{
         ComptimeAdd,
         ComptimeAddAssign,
@@ -731,12 +671,10 @@ pub mod prelude {
         ComptimeRemAssign,
         ComptimeSub,
         ComptimeSubAssign,
-    };
-    pub use optional.{ComptimeOptionalOps, ComptimeOptionalUnwrap};
+    }
+    pub use optional.{ComptimeOptionalOps, ComptimeOptionalUnwrap}
     pub use ordering.{ComptimeOrd, ComptimeTotalOrd}
-    pub use data_patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
     pub use patterns.TuplePatternView;
     pub use range.ComptimeRangeBounds;
     pub use resources.ComptimeClone;
-    pub use data_text.{ComptimeFromStr, ComptimeTextBytes};
 }

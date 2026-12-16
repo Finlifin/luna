@@ -48,7 +48,11 @@ impl Ord for TypeMarker<T> where T {
 }
 
 impl Hash for TypeMarker<T> where T {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
         let tag: u8 = 0;
         tag.as(Hash).hash(state);
     }

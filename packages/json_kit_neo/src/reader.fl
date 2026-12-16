@@ -265,7 +265,7 @@ impl JsonReader {
             error e => return error map_num_err(e),
         }
         return error JsonErr.InvalidNumber while unsafe { num_end.byte_diff(self.cur.*) } != used;
-        self.cur.* = unsafe { self.cur.*.padding_add(used) };
+        self.cur.* = unsafe { self.cur.*.padding_add(used) }
         val
     }
 
@@ -275,8 +275,8 @@ impl JsonReader {
             error e => return error map_num_err(e),
         }
         return error JsonErr.InvalidNumber while unsafe { num_end.byte_diff(next_ptr) } != 0usize;
-        let span_len = unsafe { num_end.byte_diff(self.cur.*) };
-        self.cur.* = unsafe { self.cur.*.padding_add(span_len) };
+        let span_len = unsafe { num_end.byte_diff(self.cur.*) }
+        self.cur.* = unsafe { self.cur.*.padding_add(span_len) }
         val
     }
 
@@ -310,8 +310,8 @@ impl JsonReader {
             ok! => {
                 let (val, next_ptr) = ok;
                 if unsafe { end.byte_diff(next_ptr) } == 0usize or is_json_delim(unsafe { next_ptr.* }) {
-                    let span_len = unsafe { next_ptr.byte_diff(start) };
-                    self.cur.* = unsafe { self.cur.*.padding_add(span_len) };
+                    let span_len = unsafe { next_ptr.byte_diff(start) }
+                    self.cur.* = unsafe { self.cur.*.padding_add(span_len) }
                     return val;
                 }
             },
@@ -330,8 +330,8 @@ impl JsonReader {
             ok! => {
                 let (is_float, bits, next_ptr) = ok;
                 if unsafe { end.byte_diff(next_ptr) } == 0usize or is_json_delim(unsafe { next_ptr.* }) {
-                    let span_len = unsafe { next_ptr.byte_diff(start) };
-                    self.cur.* = unsafe { self.cur.*.padding_add(span_len) };
+                    let span_len = unsafe { next_ptr.byte_diff(start) }
+                    self.cur.* = unsafe { self.cur.*.padding_add(span_len) }
                     return (is_float, bits);
                 }
             },

@@ -22,12 +22,7 @@ pub enum DecodeStep {
 derive Clone, Copy, Eq, Debug for DecodeStep;
 
 pub trait ImageEncode where fmt: Symbol {
-    fn encode_image(
-        *self,
-        desc: ImageDescriptor,
-        pixels: Slice<u8>,
-        out: *W,
-    ) -> ![MediaErr, W.Err] void where W :- ByteWriter;
+    fn encode_image(*self, desc: ImageDescriptor, pixels: Slice<u8>, out: *W) -> ![MediaErr, W.Err] void where W :- ByteWriter;
 }
 
 pub trait ImageDecode where fmt: Symbol {
@@ -35,10 +30,7 @@ pub trait ImageDecode where fmt: Symbol {
 
     fn decode_into(*self, input: Slice<u8>, dst: *Slice<u8>) -> !MediaErr ImageDescriptor;
 
-    fn decode_vec(
-        *self,
-        input: Slice<u8>,
-    ) -> !DecideAllocErr(allocator) !MediaErr Tuple<ImageDescriptor, Vec<u8, .A = A, .allocator = allocator>>
+    fn decode_vec(*self, input: Slice<u8>) -> !DecideAllocErr(allocator) !MediaErr Tuple<ImageDescriptor, Vec<u8, .A = A, .allocator = allocator>>
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -50,12 +42,7 @@ pub trait StreamingImageDecode where fmt: Symbol {
 
     fn begin_decode(*self) -> !MediaErr State;
 
-    fn feed_bytes(
-        *self,
-        state: *State,
-        input: Slice<u8>,
-        dst: *Slice<u8>,
-    ) -> !MediaErr Tuple<usize, DecodeStep>;
+    fn feed_bytes(*self, state: *State, input: Slice<u8>, dst: *Slice<u8>) -> !MediaErr Tuple<usize, DecodeStep>;
 
     fn current_descriptor(*self, state: *State) -> ?ImageDescriptor;
 }

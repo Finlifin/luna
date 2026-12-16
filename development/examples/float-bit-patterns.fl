@@ -22,11 +22,7 @@ fn decode(value: Single) -> Tuple<Byte, Byte, .u32'builtin> {
 
 fn decode_double(value: Double) -> Tuple<Byte, .u16'builtin, .u64'builtin> {
     let 0b(sign: Sign) (exponent: Exponent64) (mantissa: Mantissa64) = value'bitvec;
-    (
-        sign.as(Byte),
-        exponent.as(.u16'builtin),
-        mantissa.as(.u64'builtin),
-    )
+    (sign.as(Byte), exponent.as(.u16'builtin), mantissa.as(.u64'builtin))
 }
 
 fn is_nan(value: Single) -> bool {

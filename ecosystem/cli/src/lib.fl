@@ -10,14 +10,5 @@ pub use errors.CliErr;
 pub use traits.{ArgValue, FromArgs}
 
 pub mod attrs {
-    pub use .attrs_impl.{
-        env_fallback,
-        help,
-        long,
-        positional,
-        required,
-        short,
-        subcommand,
-        value_name,
-    }
+    pub use .attrs_impl.{env_fallback, help, long, positional, required, short, subcommand, value_name}
 }

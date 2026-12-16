@@ -26,17 +26,12 @@ test {
     }
 }
 
-comptime fn apply(
-    operation: comptime fn(Integer, Integer) -> Integer,
-    left: Integer,
-    right: Integer,
-) -> Integer {
+comptime fn apply(operation: comptime fn(Integer, Integer) -> Integer, left: Integer, right: Integer) -> Integer {
     operation(left, right)
 }
 
 comptime fn callbacks() -> bool {
-    let operations: meta.List<comptime fn(Integer, Integer) -> Integer> =
-        [meta.div_trunc, meta.rem_trunc];
+    let operations: meta.List<comptime fn(Integer, Integer) -> Integer> = [meta.div_trunc, meta.rem_trunc];
     apply(operations[0], -9, 2) == -4 and apply(operations[1], -9, 2) == -1
 }
 

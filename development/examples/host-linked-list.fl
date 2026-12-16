@@ -32,14 +32,8 @@ fn value(node: *Node) -> U {
 
 fn run() -> bool {
     var third = Node { next: Link.none, value: 3 }
-    var second = Node {
-        next: Link.some(third.ref),
-        value: 2,
-    }
-    var first = Node {
-        next: Link.some(second.ref),
-        value: 1,
-    }
+    var second = Node { next: Link.some(third.ref), value: 2 }
+    var first = Node { next: Link.some(second.ref), value: 1 }
     var current = Link.some(first.ref);
     var previous = Link.none;
     var active = true;

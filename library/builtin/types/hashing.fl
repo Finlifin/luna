@@ -8,8 +8,12 @@ use types.tuple.Tuple;
     arbitrary affine non-Copy payloads.
 -}
 impl Hash for ?T where T :- Hash {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        let cur = unsafe { raw.read(self) };
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        let cur = unsafe { raw.read(self) }
         cur match {
             value? => {
                 state.as(Hasher).write_u8(1);
@@ -30,8 +34,12 @@ where
     E :- Hash,
     requires not Type.predicates.is_error(T),
 {
-    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        let cur = unsafe { raw.read(self) };
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        let cur = unsafe { raw.read(self) }
         cur match {
             value! => {
                 state.as(Hasher).write_u8(0);
@@ -48,5 +56,9 @@ where
 }
 
 impl Hash for Tuple<> {
-    fn hash(*self, _state: *H) where H: Type, requires H :- Hasher {}
+    fn hash(*self, _state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {}
 }

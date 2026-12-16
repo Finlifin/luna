@@ -10,11 +10,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Thin stable plugin ABI, header handshake, and lifecycle protocols for Flurry",
-    dependencies: {
-        ffi_bridge: {
-            namespace: "lang.flurry",
-            version: "0.1.0",
-            path: "../ffi_bridge",
-        },
-    },
+    dependencies: { ffi_bridge: { namespace: "lang.flurry", version: "0.1.0", path: "../ffi_bridge" } },
 }

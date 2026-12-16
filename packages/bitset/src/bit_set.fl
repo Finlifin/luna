@@ -141,7 +141,13 @@ where
     -- Sets `bit` to 1, dynamically growing word storage if needed. Returns previous state.
     pub fn set(*self, bit: usize) -> !DecideAllocErr(alloc) bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.set_raw(bit))
     }
@@ -167,7 +173,13 @@ where
     -- Flips `bit`, growing if needed. Returns the new state of `bit`.
     pub fn toggle(*self, bit: usize) -> !DecideAllocErr(alloc) bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.toggle_raw(bit))
     }
@@ -279,7 +291,13 @@ where
 
     pub fn try_set_range(*self, start: usize, end: usize) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         return while start >= end;
         self.grow_to(end)!;
@@ -288,7 +306,13 @@ where
 
     pub fn set_range(*self, start: usize, end: usize) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_set_range(start, end))
     }
@@ -313,7 +337,13 @@ where
 
     pub fn set_word_from_bitvec(*self, word_idx: usize, bits: BitVec<64>) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.set_word_from_bitvec_raw(word_idx, bits))
     }
@@ -339,7 +369,13 @@ where
     -- Writes `width` (1..=64) low bits of `value` starting at `start`, across word boundaries.
     pub fn write_bits_u64(*self, start: usize, width: u32, value: u64) -> !DecideAllocErr(alloc) !BitSetErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         return error BitSetErr.WidthOutOfRange while width == 0u32 or width > 64u32;
         return error BitSetErr.IndexOutOfRange while start > usize.MAX - width.as(usize);
@@ -358,7 +394,13 @@ where
     -- Writes an unaligned 64-bit `BitVec<64>` starting at arbitrary bit offset `start`.
     pub fn write_bitvec64(*self, start: usize, bits: BitVec<64>) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.write_bits_u64_raw(start, 64u32, bits.as(u64)))
     }
@@ -374,7 +416,13 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(other, .heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(other, .heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_combine<.merge>(other.as_words(), other.bit_len()))
     }
@@ -418,7 +466,13 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(other, .heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(other, .heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.try_combine<.toggle>(other.as_words(), other.bit_len()))
     }

@@ -86,9 +86,7 @@ fn retire(value: Token) {}
 
 fn transfer() -> bool {
     var retired = false;
-    let packet = Packet {
-        token: Token { retired: retired.ref },
-    }
+    let packet = Packet { token: Token { retired: retired.ref } }
     let token = convert<Packet, Token>(packet);
     assumes not retired;
     retire(token);

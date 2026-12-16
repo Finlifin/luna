@@ -308,13 +308,17 @@ impl SdfInstanceBatch {
             let cur_clip = self.current_clip(active_region);
             let start = self.instances.len();
             cmd match {
-                .clear(c) => { clear_col = c; },
+                .clear(c) => {
+                    clear_col = c;
+                },
                 .begin_layer(slot, bounds) => {
                     self.layers.push(LayerSpec { parent: layer, bounds: bounds, slot: slot });
                     layer = self.layers.len().as(u32);
                 },
                 .end_layer => {
-                    if layer > 0u32 { layer = self.layers[layer.as(usize) - 1usize].parent.*; }
+                    if layer > 0u32 {
+                        layer = self.layers[layer.as(usize) - 1usize].parent.*;
+                    }
                 },
                 .push_clip(r) => {
                     if layer == 0u32 {
@@ -371,7 +375,13 @@ impl SdfInstanceBatch {
                         if layer == 0u32 and not rects_overlap(moved, cur_clip) {
                             culled = culled + 1usize;
                         } else {
-                            let kind = if qf.dma_surface { SDF_KIND_DMA } else if qf.use_squircle { SDF_KIND_SQUIRCLE } else { SDF_KIND_QUAD }
+                            let kind = if qf.dma_surface {
+                                SDF_KIND_DMA
+                            } else if qf.use_squircle {
+                                SDF_KIND_SQUIRCLE
+                            } else {
+                                SDF_KIND_QUAD
+                            }
                             var flags: u32 = 0u32;
                             if qf.has_border {
                                 flags = bit_or(flags, SDF_FLAG_HAS_BORDER);
@@ -431,6 +441,7 @@ impl SdfInstanceBatch {
                         let pg = tl.glyph_at(gi);
                         let gw = pg.entry.width.as(f32);
                         let gh = pg.entry.height.as(f32);
+
                         -- The atlas already includes the shaped pen phase. Only
                         -- the run translation belongs in the sampling coordinates.
                         let gx = origin.x + builtin.math.floor(pg.x);

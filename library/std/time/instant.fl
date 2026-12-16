@@ -21,12 +21,7 @@ pub struct Instant {
     raw_nanos: u32,
 }
 
-pure fn duration_between(
-    later_secs: u64,
-    later_nanos: u32,
-    earlier_secs: u64,
-    earlier_nanos: u32,
-) -> ?Duration {
+pure fn duration_between(later_secs: u64, later_nanos: u32, earlier_secs: u64, earlier_nanos: u32) -> ?Duration {
     let later_sub = later_nanos'bitvec.as(u64);
     let earlier_sub = earlier_nanos'bitvec.as(u64);
     if later_sub >= 1000000000 or earlier_sub >= 1000000000 {
@@ -70,10 +65,7 @@ pure fn add_duration_parts(base_secs: u64, base_nanos: u32, duration: Duration) 
     if add_secs > 18446744073709551615 - partial_secs {
         return null;
     }
-    Instant {
-        raw_secs: partial_secs + add_secs,
-        raw_nanos: rem_nanos'bitvec[0..32].as(u32),
-    }
+    Instant { raw_secs: partial_secs + add_secs, raw_nanos: rem_nanos'bitvec[0..32].as(u32) }
 }
 
 pure fn sub_duration_parts(base_secs: u64, base_nanos: u32, duration: Duration) -> ?Instant {
@@ -87,20 +79,14 @@ pure fn sub_duration_parts(base_secs: u64, base_nanos: u32, duration: Duration) 
         return null;
     }
     if lhs_nanos >= rhs_nanos {
-        Instant {
-            raw_secs: base_secs - sub_secs,
-            raw_nanos: (lhs_nanos - rhs_nanos)'bitvec[0..32].as(u32),
-        }
+        Instant { raw_secs: base_secs - sub_secs, raw_nanos: (lhs_nanos - rhs_nanos)'bitvec[0..32].as(u32) }
     } else {
         if base_secs == sub_secs {
             return null;
         }
         let secs = base_secs - 1 - sub_secs;
         let nanos = lhs_nanos + 1000000000 - rhs_nanos;
-        Instant {
-            raw_secs: secs,
-            raw_nanos: nanos'bitvec[0..32].as(u32),
-        }
+        Instant { raw_secs: secs, raw_nanos: nanos'bitvec[0..32].as(u32) }
     }
 }
 
@@ -108,27 +94,16 @@ impl Instant {
     pub fn now() -> Instant {
         let (secs, nanos) = sys.monotonic_now();
         if secs != 0u64 or nanos != 0u32 {
-            return Instant {
-                raw_secs: secs,
-                raw_nanos: nanos,
-            };
+            return Instant { raw_secs: secs, raw_nanos: nanos }
         }
         let tick = monotonic_clock_nanos.fetch_add(1, AtomicOrdering.relaxed);
         let fb_secs = tick / 1000000000;
         let fb_nanos = tick % 1000000000;
-        Instant {
-            raw_secs: fb_secs,
-            raw_nanos: fb_nanos'bitvec[0..32].as(u32),
-        }
+        Instant { raw_secs: fb_secs, raw_nanos: fb_nanos'bitvec[0..32].as(u32) }
     }
 
     pub pure fn checked_duration_since(self, earlier: Instant) -> ?Duration {
-        duration_between(
-            self.raw_secs,
-            self.raw_nanos,
-            earlier.raw_secs,
-            earlier.raw_nanos,
-        )
+        duration_between(self.raw_secs, self.raw_nanos, earlier.raw_secs, earlier.raw_nanos)
     }
 
     pub pure fn saturating_duration_since(self, earlier: Instant) -> Duration {

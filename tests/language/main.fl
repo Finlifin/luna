@@ -236,10 +236,7 @@ test loop_state {
 }
 
 test extended_arguments {
-    let { flag, nested: { value } } = build {
-        flag: true,
-        nested: build { value: false },
-    }
+    let { flag, nested: { value } } = build { flag: true, nested: build { value: false } }
     assumes flag and not value;
 }
 

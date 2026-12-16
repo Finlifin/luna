@@ -8,9 +8,7 @@ struct Packet {
 }
 
 comptime fn packet() -> Packet {
-    Packet {
-        vars: Fields { Closure: bool, value: true },
-    }
+    Packet { vars: Fields { Closure: bool, value: true } }
 }
 
 fn run() -> bool {

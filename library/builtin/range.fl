@@ -1,24 +1,7 @@
 use bindings;
 use mem.raw as raw_mem;
 use numeric.comparison.{Eq, Ord}
-use primitives.{
-    MemoryView,
-    Type,
-    bool,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-    void,
-}
+use primitives.{MemoryView, Type, bool, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.iterator.{Iterator, emit_item}
@@ -27,10 +10,7 @@ use protocols.resources.{Clone, Copy}
 use types.tuple.Tuple;
 
 {- Endpoint bound descriptor used by `RangeBounds` and `ComptimeRangeBounds`. -}
-pub enum Bound
-where
-    T: Type,
-{
+pub enum Bound where T: Type {
     included(T),
     excluded(T),
     unbounded,
@@ -45,15 +25,23 @@ impl Clone for Bound<T> where T :- Copy {
 
 impl Copy for Bound<T> where T :- Copy {}
 
-impl Eq for Bound<T> where T :- Eq, requires T :- Copy {
+impl Eq for Bound<T>
+where
+    T :- Eq,
+    requires T :- Copy,
+{
     fn eq(*self, other: *Self) -> bool {
         self.* match {
-            .included(a) =>
+            .included(
+                a,
+            ) =>
                 other.* match {
                     .included(b) => a.as(Eq).eq(b.ref),
                     _ => false,
                 },
-            .excluded(a) =>
+            .excluded(
+                a,
+            ) =>
                 other.* match {
                     .excluded(b) => a.as(Eq).eq(b.ref),
                     _ => false,
@@ -63,7 +51,11 @@ impl Eq for Bound<T> where T :- Eq, requires T :- Copy {
     }
 }
 
-impl Debug for Bound<T> where T :- Debug, requires T :- Copy {
+impl Debug for Bound<T>
+where
+    T :- Debug,
+    requires T :- Copy,
+{
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             .included(v) => {
@@ -105,10 +97,7 @@ impl Debug for RangeFull {
 }
 
 {- A range only bounded inclusively below (`start..`). -}
-pub struct RangeFrom
-where
-    Idx: Type,
-{
+pub struct RangeFrom where Idx: Type {
     pub start: Idx,
 }
 
@@ -118,9 +107,7 @@ impl Clone for RangeFrom<Idx> where Idx :- Clone {
     }
 
     fn clone(*self) -> Self {
-        RangeFrom<Idx> {
-            start: Idx.as(Clone).clone(self.start),
-        }
+        RangeFrom<Idx> { start: Idx.as(Clone).clone(self.start) }
     }
 }
 
@@ -140,10 +127,7 @@ impl Debug for RangeFrom<Idx> where Idx :- Debug {
 }
 
 {- A range only bounded exclusively above (`..end`). -}
-pub struct RangeTo
-where
-    Idx: Type,
-{
+pub struct RangeTo where Idx: Type {
     pub end: Idx,
 }
 
@@ -153,9 +137,7 @@ impl Clone for RangeTo<Idx> where Idx :- Clone {
     }
 
     fn clone(*self) -> Self {
-        RangeTo<Idx> {
-            end: Idx.as(Clone).clone(self.end),
-        }
+        RangeTo<Idx> { end: Idx.as(Clone).clone(self.end) }
     }
 }
 
@@ -175,10 +157,7 @@ impl Debug for RangeTo<Idx> where Idx :- Debug {
 }
 
 {- A range only bounded inclusively above (`..=end`). -}
-pub struct RangeToInclusive
-where
-    Idx: Type,
-{
+pub struct RangeToInclusive where Idx: Type {
     pub end: Idx,
 }
 
@@ -188,9 +167,7 @@ impl Clone for RangeToInclusive<Idx> where Idx :- Clone {
     }
 
     fn clone(*self) -> Self {
-        RangeToInclusive<Idx> {
-            end: Idx.as(Clone).clone(self.end),
-        }
+        RangeToInclusive<Idx> { end: Idx.as(Clone).clone(self.end) }
     }
 }
 
@@ -210,10 +187,7 @@ impl Debug for RangeToInclusive<Idx> where Idx :- Debug {
 }
 
 {- A half-open range (`start..end`). -}
-pub struct Range
-where
-    Idx: Type,
-{
+pub struct Range where Idx: Type {
     pub start: Idx,
     pub end: Idx,
 }
@@ -236,17 +210,11 @@ impl Range<Idx> where Idx: Type {
 
 impl Clone for Range<Idx> where Idx :- Clone {
     spec fn clone_view(*self) -> MemoryView {
-        union_view(
-            Idx.as(Clone).clone_view(self.start),
-            Idx.as(Clone).clone_view(self.end),
-        )
+        union_view(Idx.as(Clone).clone_view(self.start), Idx.as(Clone).clone_view(self.end))
     }
 
     fn clone(*self) -> Self {
-        Range<Idx> {
-            start: Idx.as(Clone).clone(self.start),
-            end: Idx.as(Clone).clone(self.end),
-        }
+        Range<Idx> { start: Idx.as(Clone).clone(self.start), end: Idx.as(Clone).clone(self.end) }
     }
 }
 
@@ -267,10 +235,7 @@ impl Debug for Range<Idx> where Idx :- Debug {
 }
 
 {- A closed range (`start..=end`). Tracks `exhausted` separately so full-width ranges such as `0u8..=255u8` never require `end + 1`. -}
-pub struct RangeInclusive
-where
-    Idx: Type,
-{
+pub struct RangeInclusive where Idx: Type {
     start: Idx,
     end: Idx,
     exhausted: bool,
@@ -278,11 +243,7 @@ where
 
 impl RangeInclusive<Idx> where Idx: Type {
     pub fn new(start: Idx, end: Idx) -> RangeInclusive<Idx> {
-        RangeInclusive<Idx> {
-            start: start,
-            end: end,
-            exhausted: false,
-        }
+        RangeInclusive<Idx> { start: start, end: end, exhausted: false }
     }
 
     pub fn start(*self) -> &self.start *Idx {
@@ -321,18 +282,11 @@ impl RangeInclusive<Idx> where Idx: Type {
 
 impl Clone for RangeInclusive<Idx> where Idx :- Clone {
     spec fn clone_view(*self) -> MemoryView {
-        union_view(
-            Idx.as(Clone).clone_view(self.start),
-            Idx.as(Clone).clone_view(self.end),
-        )
+        union_view(Idx.as(Clone).clone_view(self.start), Idx.as(Clone).clone_view(self.end))
     }
 
     fn clone(*self) -> Self {
-        RangeInclusive<Idx> {
-            start: Idx.as(Clone).clone(self.start),
-            end: Idx.as(Clone).clone(self.end),
-            exhausted: self.exhausted.*,
-        }
+        RangeInclusive<Idx> { start: Idx.as(Clone).clone(self.start), end: Idx.as(Clone).clone(self.end), exhausted: self.exhausted.* }
     }
 }
 
@@ -432,19 +386,11 @@ impl RangeBounds<T> for Range<T> where T: Type {
 
 impl RangeBounds<T> for RangeInclusive<T> where T: Type {
     fn start_bound(*self) -> Bound<*T> {
-        if self.exhausted.* {
-            .excluded(self.end)
-        } else {
-            .included(self.start)
-        }
+        if self.exhausted.* { .excluded(self.end) } else { .included(self.start) }
     }
 
     fn end_bound(*self) -> Bound<*T> {
-        if self.exhausted.* {
-            .excluded(self.end)
-        } else {
-            .included(self.end)
-        }
+        if self.exhausted.* { .excluded(self.end) } else { .included(self.end) }
     }
 
     fn contains(*self, item: *T) -> bool
@@ -459,7 +405,6 @@ impl RangeBounds<T> for RangeInclusive<T> where T: Type {
 }
 
 -- ── Integer Iterator implementations ────────────────────────────────────────
-
 trait RangeIntegerStep :- Copy + Eq + Ord {
     fn next_before(self, bound: Self) -> Self;
     fn checked_next(self) -> ?Self;

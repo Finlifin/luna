@@ -12,9 +12,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "O(1) intrusive-index LRU Cache and S3-FIFO (Small/Main/Ghost) Cache with algebraic on_evict effect",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" } },
 }

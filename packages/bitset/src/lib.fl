@@ -16,6 +16,6 @@ use tests;
 use word_ops;
 
 pub use bit_set.BitSet;
-pub use bit_types.{BitRange, BitSetErr, WordSpan};
+pub use bit_types.{BitRange, BitSetErr, WordSpan}
 pub use run_bitmap.RunBitmap;
-pub use word_ops.{bit_not_u64, low_mask_u64, range_mask_u64, words_for_bits};
+pub use word_ops.{bit_not_u64, low_mask_u64, range_mask_u64, words_for_bits}

@@ -13,17 +13,28 @@ pub mod sdf_pipeline;
 mod tests;
 
 pub use backend.{
-    FrameArena, Compositor,
     BackendCapabilities,
     BackendFeatures,
     BackendKind,
+    Compositor,
     DualRenderBackend,
+    FrameArena,
     FrameSubmission,
     RenderErr,
     WaylandAccelCaps,
     WaylandAccelFlags,
 }
-pub use primitives.{BezierPrimitive, DrawCmd, LayerFlags, PresentationState, SpringProperty, PrimitiveStream, QuadPrimitive, ShadowPrimitive, SpringTrack}
+pub use primitives.{
+    BezierPrimitive,
+    DrawCmd,
+    LayerFlags,
+    PresentationState,
+    PrimitiveStream,
+    QuadPrimitive,
+    ShadowPrimitive,
+    SpringProperty,
+    SpringTrack,
+}
 pub use sdf_pipeline.{
     SDF_FLAG_COLOR_GLYPH,
     SDF_FLAG_HAS_BORDER,
@@ -42,4 +53,5 @@ pub use sdf_pipeline.{
 }
 
 pub mod motion;
+
 pub use motion.{Ease, Motion, Pose, Transition}

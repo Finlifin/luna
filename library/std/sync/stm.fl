@@ -3,13 +3,7 @@ use builtin.mem.{drop as retire_value}
 use collections.vec.Vec;
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem.layout.Layout;
-use sync.atomics.{
-    AtomicOrdering,
-    AtomicU32,
-    AtomicU64,
-    static_atomic_u32,
-    static_atomic_u64,
-}
+use sync.atomics.{AtomicOrdering, AtomicU32, AtomicU64, static_atomic_u32, static_atomic_u64}
 use sync.futex.{cpu_spin_hint, futex_wait, futex_wake_all}
 use sync.marker.{Send, Sync}
 use sync.thread;
@@ -35,7 +29,6 @@ use sync.thread;
       staged writes, publish the new global version timestamp, and wake any
       transactions parked in `retry()`.
 -}
-
 pub enum StmErr {
     Retry,
     Conflict,
@@ -70,10 +63,7 @@ struct TVarCellHeader {
 
 impl TVarCellHeader {
     fn new(initial_version: u64) -> Self {
-        TVarCellHeader {
-            version: AtomicU64.new(initial_version),
-            rw_lock: AtomicU32.new(0u32),
-        }
+        TVarCellHeader { version: AtomicU64.new(initial_version), rw_lock: AtomicU32.new(0u32) }
     }
 
     fn try_acquire_read(*self) -> bool {
@@ -83,12 +73,7 @@ impl TVarCellHeader {
             if cur >= RW_READER_MAX {
                 return false;
             }
-            self.rw_lock.compare_exchange_weak(
-                cur,
-                cur + 1u32,
-                AtomicOrdering.acquire,
-                AtomicOrdering.relaxed,
-            ) match {
+            self.rw_lock.compare_exchange_weak(cur, cur + 1u32, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
                 _! => return true,
                 error _ => {
                     cpu_spin_hint();
@@ -105,12 +90,7 @@ impl TVarCellHeader {
         while not acquired {
             let cur = self.rw_lock.load(AtomicOrdering.acquire);
             if cur < RW_READER_MAX {
-                self.rw_lock.compare_exchange_weak(
-                    cur,
-                    cur + 1u32,
-                    AtomicOrdering.acquire,
-                    AtomicOrdering.relaxed,
-                ) match {
+                self.rw_lock.compare_exchange_weak(cur, cur + 1u32, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
                     _! => {
                         acquired = true;
                     },
@@ -137,12 +117,7 @@ impl TVarCellHeader {
         var spins: u32 = 0u32;
         while spins < 64u32 {
             if self.rw_lock.load(AtomicOrdering.relaxed) == 0u32 {
-                self.rw_lock.compare_exchange_weak(
-                    0u32,
-                    RW_WRITER_BIT,
-                    AtomicOrdering.acquire,
-                    AtomicOrdering.relaxed,
-                ) match {
+                self.rw_lock.compare_exchange_weak(0u32, RW_WRITER_BIT, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
                     _! => return true,
                     error _ => {},
                 }
@@ -162,10 +137,7 @@ impl TVarCellHeader {
     }
 }
 
-struct TVarCell
-where
-    T: Type,
-{
+struct TVarCell where T: Type {
     header: TVarCellHeader,
     value: T,
 }
@@ -201,12 +173,10 @@ where
         }
         let layout = self.raw_layout.*;
         self.raw_addr.* = 0usize;
-        let cell = unsafe { builtin.mem.raw_read(TVarCell<T>, addr) };
+        let cell = unsafe { builtin.mem.raw_read(TVarCell<T>, addr) }
         retire_value(cell.value);
         unsafe {
-            alloc
-                .as(Allocator)
-                .deallocate(RawBlock.from_raw_parts(addr, layout));
+            alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
         }
     }
 }
@@ -220,20 +190,14 @@ where
     quote alloc: lift *A,
 {
     pub fn try_new(value: T) -> !AllocErr Self {
-        let layout? = Layout.of(TVarCell<T>) else { return error AllocErr.InvalidLayout; };
+        let layout? = Layout.of(TVarCell<T>) else { return error AllocErr.InvalidLayout; }
         let block = alloc.as(Allocator).allocate(layout)!;
         let init_ver = stm_global_clock.load(AtomicOrdering.acquire);
-        let cell = TVarCell<T> {
-            header: TVarCellHeader.new(init_ver),
-            value: value,
-        };
+        let cell = TVarCell<T> { header: TVarCellHeader.new(init_ver), value: value }
         unsafe {
             builtin.mem.raw_write(block.address(), cell);
         }
-        TVar<T, .A = A, .allocator = alloc> {
-            raw_addr: block.address(),
-            raw_layout: block.layout(),
-        }
+        TVar<T, .A = A, .allocator = alloc> { raw_addr: block.address(), raw_layout: block.layout() }
     }
 
     pub fn new(value: T) -> !DecideAllocErr(alloc) Self {
@@ -241,18 +205,18 @@ where
     }
 
     fn header_addr(*self) -> usize {
-        let cell = unsafe { builtin.mem.raw_ptr(TVarCell<T>, self.raw_addr.*) };
+        let cell = unsafe { builtin.mem.raw_ptr(TVarCell<T>, self.raw_addr.*) }
         unsafe { builtin.mem.ptr_addr(cell.header) }
     }
 
     fn value_addr(*self) -> usize {
-        let cell = unsafe { builtin.mem.raw_ptr(TVarCell<T>, self.raw_addr.*) };
+        let cell = unsafe { builtin.mem.raw_ptr(TVarCell<T>, self.raw_addr.*) }
         unsafe { builtin.mem.ptr_addr(cell.value) }
     }
 
     {- Non-transactional consistent snapshot read outside an active `Tx`. -}
     pub fn read_atomic(*self) -> T {
-        let cell = unsafe { builtin.mem.raw_ptr(TVarCell<T>, self.raw_addr.*) };
+        let cell = unsafe { builtin.mem.raw_ptr(TVarCell<T>, self.raw_addr.*) }
         cell.header.acquire_read_blocking();
         let val = T.as(Clone).clone(cell.value);
         cell.header.release_read();
@@ -264,16 +228,17 @@ where
         TA: Type,
         requires TA :- Allocator,
         quote ta: lift *TA,
-        outcomes builtin.modify(self)
-            and builtin.modify(tx)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
-            and builtin.read(.external)
-            and builtin.write(.external)
-            and kill(tx.reads.buffer())
-            and kill(.heap)
-            and kill(.external)
-            and system(),
+        outcomes
+            builtin.modify(self)
+                and builtin.modify(tx)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(tx.reads.buffer())
+                and kill(.heap)
+                and kill(.external)
+                and system(),
     {
         tx.read(self)
     }
@@ -283,41 +248,39 @@ where
         TA: Type,
         requires TA :- Allocator,
         quote ta: lift *TA,
-        outcomes builtin.modify(self)
-            and builtin.modify(tx)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
-            and builtin.read(.external)
-            and builtin.write(.external)
-            and kill(tx.writes.buffer())
-            and kill(.heap)
-            and kill(.external)
-            and system(),
+        outcomes
+            builtin.modify(self)
+                and builtin.modify(tx)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(tx.writes.buffer())
+                and kill(.heap)
+                and kill(.external)
+                and system(),
     {
         tx.write(self, value)
     }
 
-    pub fn modify(
-        *self,
-        tx: *Tx<.A = TA, .allocator = ta>,
-        f: %c fn(T) -> T,
-    ) -> !StmErr void
+    pub fn modify(*self, tx: *Tx<.A = TA, .allocator = ta>, f: %c fn(T) -> T) -> !StmErr void
     where
         TA: Type,
         requires TA :- Allocator,
         quote ta: lift *TA,
         c: Type.vars.Closure,
-        outcomes builtin.modify(self)
-            and builtin.modify(tx)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
-            and builtin.read(.external)
-            and builtin.write(.external)
-            and kill(tx.reads.buffer())
-            and kill(tx.writes.buffer())
-            and kill(.heap)
-            and kill(.external)
-            and system(),
+        outcomes
+            builtin.modify(self)
+                and builtin.modify(tx)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(tx.reads.buffer())
+                and kill(tx.writes.buffer())
+                and kill(.heap)
+                and kill(.external)
+                and system(),
     {
         let cur = tx.read(self)!;
         tx.write(self, f(cur))
@@ -325,7 +288,6 @@ where
 }
 
 -- ── Transaction Log Entries & Type-Erased Commit/Drop Helpers ────────────────
-
 struct ReadEntry {
     header_addr: usize,
     version: u64,
@@ -345,23 +307,17 @@ struct WriteEntry {
 
 derive Clone, Copy for WriteEntry;
 
-fn commit_tvar_value(dst_val_addr: usize, staged_addr: usize)
-where
-    T: Type,
-{
-    let new_val = unsafe { builtin.mem.raw_read(T, staged_addr) };
-    let old_val = unsafe { builtin.mem.raw_read(T, dst_val_addr) };
+fn commit_tvar_value(dst_val_addr: usize, staged_addr: usize) where T: Type {
+    let new_val = unsafe { builtin.mem.raw_read(T, staged_addr) }
+    let old_val = unsafe { builtin.mem.raw_read(T, dst_val_addr) }
     unsafe {
         builtin.mem.raw_write(dst_val_addr, new_val);
     }
     retire_value(old_val);
 }
 
-fn drop_staged_value(staged_addr: usize)
-where
-    T: Type,
-{
-    let val = unsafe { builtin.mem.raw_read(T, staged_addr) };
+fn drop_staged_value(staged_addr: usize) where T: Type {
+    let val = unsafe { builtin.mem.raw_read(T, staged_addr) }
     retire_value(val);
 }
 
@@ -433,10 +389,7 @@ where
                     }
                     if entry.staged_layout.byte_size() != 0u64 and entry.staged_addr != 0usize {
                         unsafe {
-                            alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(
-                                entry.staged_addr,
-                                entry.staged_layout,
-                            ));
+                            alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(entry.staged_addr, entry.staged_layout));
                         }
                     }
                 },
@@ -482,9 +435,7 @@ where
         }
         let p_addr = self.parent_addr.*;
         if p_addr != 0usize {
-            let parent = unsafe {
-                builtin.mem.raw_ptr(Tx<.A = A, .allocator = alloc>, p_addr)
-            };
+            let parent = unsafe { builtin.mem.raw_ptr(Tx<.A = A, .allocator = alloc>, p_addr) }
             return parent.find_staged_addr_chain(header_addr);
         }
         null
@@ -507,10 +458,7 @@ where
             }
             i = i + 1usize;
         }
-        self.reads.try_push(ReadEntry {
-            header_addr: header_addr,
-            version: version,
-        })! {
+        self.reads.try_push(ReadEntry { header_addr: header_addr, version: version })! {
             _ => return error StmErr.Conflict,
         };
     }
@@ -521,38 +469,37 @@ where
         enclosing `or_else` parents); otherwise performs an opacity-checked
         optimistic read and logs `tv` in the read-set.
     -}
-    pub fn read(
-        *self,
-        tv: *TVar<T, .A = VA, .allocator = va>,
-    ) -> !StmErr T
+    pub fn read(*self, tv: *TVar<T, .A = VA, .allocator = va>) -> !StmErr T
     where
         T: Type,
         requires T :- Clone + Send + Sync,
         VA: Type,
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
-        outcomes builtin.modify(self)
-            and builtin.modify(tv)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
-            and builtin.read(.external)
-            and builtin.write(.external)
-            and kill(self.reads.buffer())
-            and kill(.heap)
-            and kill(.external)
-            and system(),
+        outcomes
+            builtin.modify(self)
+                and builtin.modify(tv)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(self.reads.buffer())
+                and kill(.heap)
+                and kill(.external)
+                and system(),
     {
         let h_addr = tv.header_addr();
+
         -- Read-your-own-writes across current tx and any enclosing `or_else` parent.
         self.find_staged_addr_chain(h_addr) match {
             staged_addr? => {
-                let staged_ptr = unsafe { builtin.mem.raw_ptr(T, staged_addr) };
+                let staged_ptr = unsafe { builtin.mem.raw_ptr(T, staged_addr) }
                 return T.as(Clone).clone(staged_ptr);
             },
             null => {},
         }
 
-        let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, h_addr) };
+        let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, h_addr) }
         let v_before = header.version.load(AtomicOrdering.acquire);
         if v_before > self.read_version.* or header.is_write_locked() {
             return error StmErr.Conflict;
@@ -569,7 +516,7 @@ where
             return error StmErr.Conflict;
         }
 
-        let val_ptr = unsafe { builtin.mem.raw_ptr(T, tv.value_addr()) };
+        let val_ptr = unsafe { builtin.mem.raw_ptr(T, tv.value_addr()) }
         let cloned = T.as(Clone).clone(val_ptr);
         header.release_read();
 
@@ -582,33 +529,30 @@ where
         Overwriting a previously written `TVar` in the same transaction updates
         the existing staged slot in place and drops the superseded staged value.
     -}
-    pub fn write(
-        *self,
-        tv: *TVar<T, .A = VA, .allocator = va>,
-        value: T,
-    ) -> !StmErr void
+    pub fn write(*self, tv: *TVar<T, .A = VA, .allocator = va>, value: T) -> !StmErr void
     where
         T: Type,
         requires T :- Clone + Send + Sync,
         VA: Type,
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
-        outcomes builtin.modify(self)
-            and builtin.modify(tv)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
-            and builtin.read(.external)
-            and builtin.write(.external)
-            and kill(self.writes.buffer())
-            and kill(.heap)
-            and kill(.external)
-            and system(),
+        outcomes
+            builtin.modify(self)
+                and builtin.modify(tv)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(self.writes.buffer())
+                and kill(.heap)
+                and kill(.external)
+                and system(),
     {
         let h_addr = tv.header_addr();
         self.find_local_write(h_addr) match {
             idx? => {
-                let entry? = self.writes.get(idx) else { return error StmErr.Conflict; };
-                let old_staged = unsafe { builtin.mem.raw_read(T, entry.staged_addr) };
+                let entry? = self.writes.get(idx) else { return error StmErr.Conflict; }
+                let old_staged = unsafe { builtin.mem.raw_read(T, entry.staged_addr) }
                 unsafe {
                     builtin.mem.raw_write(entry.staged_addr, value);
                 }
@@ -618,10 +562,10 @@ where
             null => {},
         }
 
-        let layout? = Layout.of(T) else { return error StmErr.Conflict; };
+        let layout? = Layout.of(T) else { return error StmErr.Conflict; }
         let block = alloc.as(Allocator).allocate(layout)! {
             _ => return error StmErr.Conflict,
-        };
+        }
         let staged_addr = block.address();
         let staged_layout = block.layout();
         unsafe {
@@ -634,12 +578,16 @@ where
             staged_addr: staged_addr,
             staged_layout: staged_layout,
             committed: false,
-            commit_fn: |dst: usize, src: usize| { commit_tvar_value<T>(dst, src); },
-            drop_fn: |src: usize| { drop_staged_value<T>(src); },
-        };
+            commit_fn: |dst: usize, src: usize| {
+                commit_tvar_value<T>(dst, src);
+            },
+            drop_fn: |src: usize| {
+                drop_staged_value<T>(src);
+            },
+        }
         self.writes.try_push(entry)! {
             _ => {
-                let val = unsafe { builtin.mem.raw_read(T, staged_addr) };
+                let val = unsafe { builtin.mem.raw_read(T, staged_addr) }
                 retire_value(val);
                 if staged_layout.byte_size() != 0u64 and staged_addr != 0usize {
                     unsafe {
@@ -651,11 +599,7 @@ where
         };
     }
 
-    pub fn modify(
-        *self,
-        tv: *TVar<T, .A = VA, .allocator = va>,
-        f: %c fn(T) -> T,
-    ) -> !StmErr void
+    pub fn modify(*self, tv: *TVar<T, .A = VA, .allocator = va>, f: %c fn(T) -> T) -> !StmErr void
     where
         T: Type,
         requires T :- Clone + Send + Sync,
@@ -663,17 +607,18 @@ where
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
         c: Type.vars.Closure,
-        outcomes builtin.modify(self)
-            and builtin.modify(tv)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
-            and builtin.read(.external)
-            and builtin.write(.external)
-            and kill(self.reads.buffer())
-            and kill(self.writes.buffer())
-            and kill(.heap)
-            and kill(.external)
-            and system(),
+        outcomes
+            builtin.modify(self)
+                and builtin.modify(tv)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(self.reads.buffer())
+                and kill(self.writes.buffer())
+                and kill(.heap)
+                and kill(.external)
+                and system(),
     {
         let cur = self.read(tv)!;
         self.write(tv, f(cur))
@@ -706,10 +651,11 @@ where
             let entry? = child.writes.get(i) else {
                 i = i + 1usize;
                 continue;
-            };
+            }
             self.find_local_write(entry.header_addr) match {
                 existing_idx? => {
-                    let old_entry? = self.writes.get(existing_idx) else { return error StmErr.Conflict; };
+                    let old_entry? = self.writes.get(existing_idx) else { return error StmErr.Conflict; }
+
                     -- Drop superseded outer staged value and deallocate its slot, then transfer child's slot.
                     if not old_entry.committed {
                         let df = old_entry.drop_fn;
@@ -717,10 +663,7 @@ where
                     }
                     if old_entry.staged_layout.byte_size() != 0u64 and old_entry.staged_addr != 0usize {
                         unsafe {
-                            alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(
-                                old_entry.staged_addr,
-                                old_entry.staged_layout,
-                            ));
+                            alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(old_entry.staged_addr, old_entry.staged_layout));
                         }
                     }
                     let _ = self.writes.set(existing_idx, entry);
@@ -733,6 +676,7 @@ where
             }
             i = i + 1usize;
         }
+
         -- Ownership of all staged allocations transferred into `self`; clear child without dropping them.
         child.writes.clear();
     }
@@ -754,18 +698,19 @@ where
         R: Type,
         c1: Type.vars.Closure,
         c2: Type.vars.Closure,
-        outcomes builtin.modify(self)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
-            and builtin.read(.external)
-            and builtin.write(.external)
-            and kill(self.reads.buffer())
-            and kill(self.writes.buffer())
-            and kill(.heap)
-            and kill(.external)
-            and system(),
+        outcomes
+            builtin.modify(self)
+                and builtin.read(.heap)
+                and builtin.write(.heap)
+                and builtin.read(.external)
+                and builtin.write(.external)
+                and kill(self.reads.buffer())
+                and kill(self.writes.buffer())
+                and kill(.heap)
+                and kill(.external)
+                and system(),
     {
-        let self_addr = unsafe { builtin.mem.ptr_addr(self) };
+        let self_addr = unsafe { builtin.mem.ptr_addr(self) }
         var child = Tx<.A = A, .allocator = alloc>.new_child(self.read_version.*, self_addr);
         primary(child.ref) match {
             ok! => {
@@ -792,13 +737,14 @@ where
         if n <= 1usize {
             return;
         }
+
         -- Insertion sort by ascending `header_addr` for deadlock-free lock ordering.
         var i: usize = 1usize;
         while i < n {
             var j = i;
             while j > 0usize {
-                let prev? = self.writes.get(j - 1usize) else { break; };
-                let cur? = self.writes.get(j) else { break; };
+                let prev? = self.writes.get(j - 1usize) else { break; }
+                let cur? = self.writes.get(j) else { break; }
                 if prev.header_addr > cur.header_addr {
                     let _ = self.writes.swap(j - 1usize, j);
                     j = j - 1usize;
@@ -823,7 +769,7 @@ where
             i = i - 1usize;
             self.writes.get(i) match {
                 entry? => {
-                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr) };
+                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr) }
                     header.release_write();
                 },
                 null => {},
@@ -837,7 +783,8 @@ where
         while i < n {
             self.reads.get(i) match {
                 r? => {
-                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, r.header_addr) };
+                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, r.header_addr) }
+
                     -- If locked by another transaction (not in our locked write-set), conflict!
                     if not self.write_set_contains(r.header_addr) and header.is_write_locked() {
                         return false;
@@ -859,7 +806,7 @@ where
         while i < n {
             self.reads.get(i) match {
                 r? => {
-                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, r.header_addr) };
+                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, r.header_addr) }
                     if header.version.load(AtomicOrdering.acquire) != r.version {
                         return true;
                     }
@@ -887,8 +834,8 @@ where
             let entry? = self.writes.get(locked) else {
                 self.release_locked_writes(locked);
                 return error StmErr.Conflict;
-            };
-            let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr) };
+            }
+            let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr) }
             if not header.try_acquire_write() {
                 self.release_locked_writes(locked);
                 return error StmErr.Conflict;
@@ -917,7 +864,7 @@ where
                     var updated = entry;
                     updated.committed = true;
                     let _ = self.writes.set(i, updated);
-                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr) };
+                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr) }
                     header.version.store(write_version, AtomicOrdering.release);
                 },
                 null => {},
@@ -950,7 +897,6 @@ where
 }
 
 -- ── Free Helper Combinators & Transaction Runners ────────────────────────────
-
 pub fn retry() -> !StmErr NoReturn {
     error StmErr.Retry
 }
@@ -967,16 +913,17 @@ where
     quote alloc: lift *A,
     c1: Type.vars.Closure,
     c2: Type.vars.Closure,
-    outcomes builtin.modify(tx)
-        and builtin.read(.heap)
-        and builtin.write(.heap)
-        and builtin.read(.external)
-        and builtin.write(.external)
-        and kill(tx.reads.buffer())
-        and kill(tx.writes.buffer())
-        and kill(.heap)
-        and kill(.external)
-        and system(),
+    outcomes
+        builtin.modify(tx)
+            and builtin.read(.heap)
+            and builtin.write(.heap)
+            and builtin.read(.external)
+            and builtin.write(.external)
+            and kill(tx.reads.buffer())
+            and kill(tx.writes.buffer())
+            and kill(.heap)
+            and kill(.external)
+            and system(),
 {
     tx.or_else(primary, fallback)
 }
@@ -1004,9 +951,7 @@ fn conflict_backoff(attempt: usize) {
     on `StmErr.Conflict` with exponential spin/yield backoff and parking on
     `StmErr.Retry` until at least one read `TVar` is modified by another commit.
 -}
-pub fn atomically(
-    body: %c fn(*Tx<.A = A, .allocator = allocator>) -> !StmErr R,
-) -> R
+pub fn atomically(body: %c fn(*Tx<.A = A, .allocator = allocator>) -> !StmErr R) -> R
 where
     R: Type,
     c: Type.vars.Closure,
@@ -1071,10 +1016,7 @@ where
     Bounded variant of `atomically` that returns `error StmErr.MaxRetries` if
     more than `max_retries` conflict/retry attempts fail to commit.
 -}
-pub fn atomically_bounded(
-    max_retries: usize,
-    body: %c fn(*Tx<.A = A, .allocator = allocator>) -> !StmErr R,
-) -> !StmErr R
+pub fn atomically_bounded(max_retries: usize, body: %c fn(*Tx<.A = A, .allocator = allocator>) -> !StmErr R) -> !StmErr R
 where
     R: Type,
     c: Type.vars.Closure,

@@ -113,11 +113,11 @@ pub use builtin.{
     TryVariadicCollector,
     Tuple,
     Type,
-    VariantPatternView,
     UnsignedIntForWidth,
     UnsignedInteger,
     VariadicArrayBuffer,
     VariadicCollector,
+    VariantPatternView,
     atomics,
     bf16,
     bool,
@@ -634,16 +634,7 @@ pub mod fmt;
 pub mod sync;
 
 pub mod stm {
-    pub use sync_stm.{
-        StmErr,
-        TVar,
-        Transaction,
-        Tx,
-        atomically,
-        atomically_bounded,
-        or_else,
-        retry,
-    }
+    pub use sync_stm.{StmErr, TVar, Transaction, Tx, atomically, atomically_bounded, or_else, retry}
 }
 
 pub mod thread {
@@ -720,6 +711,7 @@ pub mod rc {
 pub mod net;
 
 pub mod prelude {
+    pub use arc_mod.{Arc, ArcRef}
     pub use arguments.{
         comptime_format,
         eprint,
@@ -745,7 +737,6 @@ pub mod prelude {
     pub use process_mod.abort;
     pub use slice_mod.{Slice, SliceBounds}
     pub use string_mod.String;
-    pub use arc_mod.{Arc, ArcRef}
     pub use sync_marker.{Send, Sync}
     pub use sync_thread.{assert, assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne, panic, todo, unimplemented, unreachable}
     pub use vec.Vec;

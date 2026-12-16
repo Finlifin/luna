@@ -24,11 +24,7 @@ comptime fn Edited() -> Type {
 typealias Record = Edited();
 
 test edited_fields {
-    let record = Record {
-        ready: true,
-        value: 42,
-        tail: false,
-    }
+    let record = Record { ready: true, value: 42, tail: false }
     assumes record.ready and record.value == 42 and not record.tail;
 }
 
@@ -90,10 +86,7 @@ struct Column where T {
 
 comptime fn Columns(subject: Type) -> Type {
     let names = (if true { subject } else { bool }).struct_field_names();
-    let types =
-        (do { subject })
-            .struct_field_types()
-            .map(|field| Column<field>);
+    let types = (do { subject }).struct_field_types().map(|field| Column<field>);
     var builder = meta.StructBuilder.new(.name = .Columns);
     let added = builder.add_fields(names, types);
     assumes added;
@@ -109,10 +102,7 @@ impl ColumnStore {
 }
 
 test transformed_fields {
-    let columns = ColumnStore {
-        active: Column<bool> { first: true, second: false },
-        count: Column<u8> { first: 10, second: 20 },
-    }
+    let columns = ColumnStore { active: Column<bool> { first: true, second: false }, count: Column<u8> { first: 10, second: 20 } }
     assumes columns.active.first and not columns.active.second;
     let second = columns.second_count();
     assumes second == 20;
@@ -135,10 +125,7 @@ typealias FlagRecord = SelectedRecord(true);
 typealias CountRecord = SelectedRecord(false);
 
 test selected_layouts {
-    let flag = FlagRecord {
-        first: true,
-        packet: (false, 17),
-    }
+    let flag = FlagRecord { first: true, packet: (false, 17) }
     let count = CountRecord { first: 29, packet: (31, true) }
     assumes flag.first and count.first == 29;
     let (enabled, byte) = flag.packet;
@@ -149,11 +136,7 @@ test selected_layouts {
 comptime fn selected_layouts_match() -> bool {
     let left = FlagRecord.struct_field_types();
     let right = CountRecord.struct_field_types();
-    left[0] == bool
-        and left[1] == Tuple<.Es = [bool, u8]>
-        and right[0] == u32
-        and right[1] == Tuple<.Es = [u32, bool]>
-        and FlagRecord != CountRecord
+    left[0] == bool and left[1] == Tuple<.Es = [bool, u8]> and right[0] == u32 and right[1] == Tuple<.Es = [u32, bool]> and FlagRecord != CountRecord
 }
 
 test selected_reflection {

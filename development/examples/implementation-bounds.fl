@@ -33,9 +33,5 @@ fn read(value: U) -> Flag where U :- Read {
 }
 
 fn run() -> Flag {
-    read(
-        Box<Box<Leaf>> {
-            value: Box<Leaf> { value: Leaf {} },
-        },
-    )
+    read(Box<Box<Leaf>> { value: Box<Leaf> { value: Leaf {} } })
 }

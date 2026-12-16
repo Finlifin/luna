@@ -1,20 +1,10 @@
 use builtin.mem as builtin_mem;
 
-pub use allocator.{
-    AllocErr,
-    Allocator,
-    DecideAllocErr,
-    DefaultAllocator,
-    Id,
-    RawBlock,
-    SystemAllocator,
-    deliver_alloc,
-    is_default_allocator,
-}
+pub use .cmp.cmp.mem_take as take;
+pub use allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, RawBlock, SystemAllocator, deliver_alloc, is_default_allocator}
 pub use arc.{Arc, ArcRef}
 pub use arena.{ArenaAllocator, ArenaMark, FixedBufferAllocator, FixedBufferMark}
 pub use boxed.Box;
-pub use rc.Rc;
 pub use builtin_mem.{
     Align,
     ManuallyDrop,
@@ -53,7 +43,6 @@ pub use builtin_mem.{
     write_bytes,
     zeroed,
 }
-pub use .cmp.cmp.mem_take as take;
 pub use cursor.CursorAllocator;
 pub use layout.Layout;
 pub use page.{
@@ -69,5 +58,6 @@ pub use page.{
     unmap_pages,
 }
 pub use pool.PoolAllocator;
+pub use rc.Rc;
 pub use scratch.{ScratchAllocator, ScratchMark}
 pub use slab.{MimAllocator, SlabAllocator}

@@ -1,21 +1,9 @@
 use bindings.{str_byte, str_byte_length, str_slice, try_u64_to_usize}
 use primitives.{MemoryView, Type, bool, char, str, u64, u8, usize, void}
-use protocols.iterator.{
-    DoubleEndedIterator,
-    ExactSizeIterator,
-    FusedIterator,
-    Iterator,
-    StepIterator,
-    emit_item,
-}
+use protocols.iterator.{DoubleEndedIterator, ExactSizeIterator, FusedIterator, Iterator, StepIterator, emit_item}
 use protocols.memory.union_view;
 use protocols.resources.{Clone, Copy}
-use text.utf8.{
-    decode_utf8_char,
-    decode_utf8_char_back,
-    is_ascii_whitespace_byte,
-    is_unicode_whitespace,
-}
+use text.utf8.{decode_utf8_char, decode_utf8_char_back, is_ascii_whitespace_byte, is_unicode_whitespace}
 use types.tuple.Tuple;
 
 {-
@@ -23,7 +11,6 @@ use types.tuple.Tuple;
     both push-based `Iterator.drive` and pull-based `StepIterator.next`
     (plus `DoubleEndedIterator` / `ExactSizeIterator` where structurally exact).
 -}
-
 fn slice_or_empty(text: str, start: u64, end: u64) -> str {
     str_slice(text, start, end) match {
         s? => s,
@@ -41,11 +28,11 @@ pure fn match_at(haystack: str, needle: str, start: u64, needle_len: u64) -> boo
         let a = str_byte(haystack, start + i) match {
             v? => v,
             null => return false,
-        };
+        }
         let b = str_byte(needle, i) match {
             v? => v,
             null => return false,
-        };
+        }
         if a != b {
             return false;
         }
@@ -73,11 +60,7 @@ pure fn find_from(haystack: str, needle: str, from: u64, limit_end: u64) -> ?u64
         }
         pos = pos + 1;
     }
-    if match_at(haystack, needle, last, nlen) {
-        last
-    } else {
-        null
-    }
+    if match_at(haystack, needle, last, nlen) { last } else { null }
 }
 
 pure fn rfind_in(haystack: str, needle: str, start_bound: u64, end_bound: u64) -> ?u64 {
@@ -98,15 +81,10 @@ pure fn rfind_in(haystack: str, needle: str, start_bound: u64, end_bound: u64) -
         }
         pos = pos - 1;
     }
-    if match_at(haystack, needle, start_bound, nlen) {
-        start_bound
-    } else {
-        null
-    }
+    if match_at(haystack, needle, start_bound, nlen) { start_bound } else { null }
 }
 
 {- ── BytesIter ─────────────────────────────────────────────────────────────── -}
-
 pub struct BytesIter {
     text: str,
     start: u64,
@@ -119,11 +97,7 @@ impl Clone for BytesIter {
     }
 
     fn clone(*self) -> Self {
-        BytesIter {
-            text: self.text.*,
-            start: self.start.*,
-            end: self.end.*,
-        }
+        BytesIter { text: self.text.*, start: self.start.*, end: self.end.* }
     }
 }
 
@@ -131,11 +105,7 @@ impl Copy for BytesIter {}
 
 impl BytesIter {
     pub pure fn new(text: str) -> &text Self {
-        BytesIter {
-            text: text,
-            start: 0,
-            end: str_byte_length(text),
-        }
+        BytesIter { text: text, start: 0, end: str_byte_length(text) }
     }
 }
 
@@ -148,7 +118,9 @@ impl Iterator for BytesIter {
         while has_next {
             it.as(StepIterator).next() match {
                 b? => emit_item(b)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -179,7 +151,7 @@ impl DoubleEndedIterator for BytesIter {
 
 impl ExactSizeIterator for BytesIter {
     fn exact_len(*self) -> usize {
-        let rem = if self.end.* > self.start.* { self.end.* - self.start.* } else { 0 };
+        let rem = if self.end.* > self.start.* { self.end.* - self.start.* } else { 0 }
         try_u64_to_usize(rem) match {
             v? => v,
             null => 0,
@@ -190,7 +162,6 @@ impl ExactSizeIterator for BytesIter {
 impl FusedIterator for BytesIter {}
 
 {- ── CharsIter ─────────────────────────────────────────────────────────────── -}
-
 pub struct CharsIter {
     text: str,
     start: u64,
@@ -203,11 +174,7 @@ impl Clone for CharsIter {
     }
 
     fn clone(*self) -> Self {
-        CharsIter {
-            text: self.text.*,
-            start: self.start.*,
-            end: self.end.*,
-        }
+        CharsIter { text: self.text.*, start: self.start.*, end: self.end.* }
     }
 }
 
@@ -215,11 +182,7 @@ impl Copy for CharsIter {}
 
 impl CharsIter {
     pub pure fn new(text: str) -> &text Self {
-        CharsIter {
-            text: text,
-            start: 0,
-            end: str_byte_length(text),
-        }
+        CharsIter { text: text, start: 0, end: str_byte_length(text) }
     }
 
     pub fn as_str(*self) -> &self.text.* str {
@@ -236,7 +199,9 @@ impl Iterator for CharsIter {
         while has_next {
             it.as(StepIterator).next() match {
                 ch? => emit_item(ch)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -250,7 +215,7 @@ impl StepIterator for CharsIter {
         let pair = decode_utf8_char(self.text.*, self.start.*) match {
             v? => v,
             null => return null,
-        };
+        }
         let (ch, next_pos) = pair;
         if next_pos > self.end.* {
             return null;
@@ -268,7 +233,7 @@ impl DoubleEndedIterator for CharsIter {
         let pair = decode_utf8_char_back(self.text.*, self.end.*) match {
             v? => v,
             null => return null,
-        };
+        }
         let (ch, prev_pos) = pair;
         if prev_pos < self.start.* {
             return null;
@@ -281,7 +246,6 @@ impl DoubleEndedIterator for CharsIter {
 impl FusedIterator for CharsIter {}
 
 {- ── CharIndicesIter ───────────────────────────────────────────────────────── -}
-
 pub struct CharIndicesIter {
     text: str,
     start: u64,
@@ -294,11 +258,7 @@ impl Clone for CharIndicesIter {
     }
 
     fn clone(*self) -> Self {
-        CharIndicesIter {
-            text: self.text.*,
-            start: self.start.*,
-            end: self.end.*,
-        }
+        CharIndicesIter { text: self.text.*, start: self.start.*, end: self.end.* }
     }
 }
 
@@ -306,11 +266,7 @@ impl Copy for CharIndicesIter {}
 
 impl CharIndicesIter {
     pub pure fn new(text: str) -> &text Self {
-        CharIndicesIter {
-            text: text,
-            start: 0,
-            end: str_byte_length(text),
-        }
+        CharIndicesIter { text: text, start: 0, end: str_byte_length(text) }
     }
 
     pub fn as_str(*self) -> &self.text.* str {
@@ -327,7 +283,9 @@ impl Iterator for CharIndicesIter {
         while has_next {
             it.as(StepIterator).next() match {
                 pair? => emit_item(pair)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -342,7 +300,7 @@ impl StepIterator for CharIndicesIter {
         let pair = decode_utf8_char(self.text.*, pos) match {
             v? => v,
             null => return null,
-        };
+        }
         let (ch, next_pos) = pair;
         if next_pos > self.end.* {
             return null;
@@ -360,7 +318,7 @@ impl DoubleEndedIterator for CharIndicesIter {
         let pair = decode_utf8_char_back(self.text.*, self.end.*) match {
             v? => v,
             null => return null,
-        };
+        }
         let (ch, prev_pos) = pair;
         if prev_pos < self.start.* {
             return null;
@@ -373,7 +331,6 @@ impl DoubleEndedIterator for CharIndicesIter {
 impl FusedIterator for CharIndicesIter {}
 
 {- ── LinesIter ─────────────────────────────────────────────────────────────── -}
-
 pub struct LinesIter {
     text: str,
     pos: u64,
@@ -386,11 +343,7 @@ impl Clone for LinesIter {
     }
 
     fn clone(*self) -> Self {
-        LinesIter {
-            text: self.text.*,
-            pos: self.pos.*,
-            len: self.len.*,
-        }
+        LinesIter { text: self.text.*, pos: self.pos.*, len: self.len.* }
     }
 }
 
@@ -398,11 +351,7 @@ impl Copy for LinesIter {}
 
 impl LinesIter {
     pub pure fn new(text: str) -> &text Self {
-        LinesIter {
-            text: text,
-            pos: 0,
-            len: str_byte_length(text),
-        }
+        LinesIter { text: text, pos: 0, len: str_byte_length(text) }
     }
 }
 
@@ -415,7 +364,9 @@ impl Iterator for LinesIter {
         while has_next {
             it.as(StepIterator).next() match {
                 line? => emit_item(line)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -438,17 +389,17 @@ impl StepIterator for LinesIter {
             let b = str_byte(text, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             if b == 10 {
                 let line_end = if cur > start {
                     let prev = str_byte(text, cur - 1) match {
                         v? => v,
                         null => 0,
-                    };
+                    }
                     if prev == 13 { cur - 1 } else { cur }
                 } else {
                     cur
-                };
+                }
                 self.pos.* = cur + 1;
                 return slice_or_empty(text, start, line_end);
             }
@@ -462,7 +413,6 @@ impl StepIterator for LinesIter {
 impl FusedIterator for LinesIter {}
 
 {- ── SplitWhitespaceIter & SplitAsciiWhitespaceIter ────────────────────────── -}
-
 pub struct SplitWhitespaceIter {
     text: str,
     pos: u64,
@@ -475,11 +425,7 @@ impl Clone for SplitWhitespaceIter {
     }
 
     fn clone(*self) -> Self {
-        SplitWhitespaceIter {
-            text: self.text.*,
-            pos: self.pos.*,
-            len: self.len.*,
-        }
+        SplitWhitespaceIter { text: self.text.*, pos: self.pos.*, len: self.len.* }
     }
 }
 
@@ -487,11 +433,7 @@ impl Copy for SplitWhitespaceIter {}
 
 impl SplitWhitespaceIter {
     pub pure fn new(text: str) -> &text Self {
-        SplitWhitespaceIter {
-            text: text,
-            pos: 0,
-            len: str_byte_length(text),
-        }
+        SplitWhitespaceIter { text: text, pos: 0, len: str_byte_length(text) }
     }
 }
 
@@ -504,7 +446,9 @@ impl Iterator for SplitWhitespaceIter {
         while has_next {
             it.as(StepIterator).next() match {
                 word? => emit_item(word)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -523,7 +467,7 @@ impl StepIterator for SplitWhitespaceIter {
             let pair = decode_utf8_char(text, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             if not is_unicode_whitespace(ch) {
                 break;
@@ -539,7 +483,7 @@ impl StepIterator for SplitWhitespaceIter {
             let pair = decode_utf8_char(text, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             let (ch, next_pos) = pair;
             if is_unicode_whitespace(ch) {
                 break;
@@ -565,11 +509,7 @@ impl Clone for SplitAsciiWhitespaceIter {
     }
 
     fn clone(*self) -> Self {
-        SplitAsciiWhitespaceIter {
-            text: self.text.*,
-            pos: self.pos.*,
-            len: self.len.*,
-        }
+        SplitAsciiWhitespaceIter { text: self.text.*, pos: self.pos.*, len: self.len.* }
     }
 }
 
@@ -577,11 +517,7 @@ impl Copy for SplitAsciiWhitespaceIter {}
 
 impl SplitAsciiWhitespaceIter {
     pub pure fn new(text: str) -> &text Self {
-        SplitAsciiWhitespaceIter {
-            text: text,
-            pos: 0,
-            len: str_byte_length(text),
-        }
+        SplitAsciiWhitespaceIter { text: text, pos: 0, len: str_byte_length(text) }
     }
 }
 
@@ -594,7 +530,9 @@ impl Iterator for SplitAsciiWhitespaceIter {
         while has_next {
             it.as(StepIterator).next() match {
                 word? => emit_item(word)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -613,7 +551,7 @@ impl StepIterator for SplitAsciiWhitespaceIter {
             let b = str_byte(text, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             if not is_ascii_whitespace_byte(b) {
                 break;
             }
@@ -628,7 +566,7 @@ impl StepIterator for SplitAsciiWhitespaceIter {
             let b = str_byte(text, cur) match {
                 v? => v,
                 null => break,
-            };
+            }
             if is_ascii_whitespace_byte(b) {
                 break;
             }
@@ -642,7 +580,6 @@ impl StepIterator for SplitAsciiWhitespaceIter {
 impl FusedIterator for SplitAsciiWhitespaceIter {}
 
 {- ── SplitIter / RSplitIter / SplitInclusiveIter / SplitNIter / RSplitNIter ── -}
-
 pub struct SplitIter {
     text: str,
     sep: str,
@@ -657,13 +594,7 @@ impl Clone for SplitIter {
     }
 
     fn clone(*self) -> Self {
-        SplitIter {
-            text: self.text.*,
-            sep: self.sep.*,
-            pos: self.pos.*,
-            len: self.len.*,
-            finished: self.finished.*,
-        }
+        SplitIter { text: self.text.*, sep: self.sep.*, pos: self.pos.*, len: self.len.*, finished: self.finished.* }
     }
 }
 
@@ -671,13 +602,7 @@ impl Copy for SplitIter {}
 
 impl SplitIter {
     pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
-        SplitIter {
-            text: text,
-            sep: sep,
-            pos: 0,
-            len: str_byte_length(text),
-            finished: false,
-        }
+        SplitIter { text: text, sep: sep, pos: 0, len: str_byte_length(text), finished: false }
     }
 }
 
@@ -690,7 +615,9 @@ impl Iterator for SplitIter {
         while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -768,12 +695,7 @@ impl Clone for RSplitIter {
     }
 
     fn clone(*self) -> Self {
-        RSplitIter {
-            text: self.text.*,
-            sep: self.sep.*,
-            end: self.end.*,
-            finished: self.finished.*,
-        }
+        RSplitIter { text: self.text.*, sep: self.sep.*, end: self.end.*, finished: self.finished.* }
     }
 }
 
@@ -781,12 +703,7 @@ impl Copy for RSplitIter {}
 
 impl RSplitIter {
     pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
-        RSplitIter {
-            text: text,
-            sep: sep,
-            end: str_byte_length(text),
-            finished: false,
-        }
+        RSplitIter { text: text, sep: sep, end: str_byte_length(text), finished: false }
     }
 }
 
@@ -799,7 +716,9 @@ impl Iterator for RSplitIter {
         while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -863,12 +782,7 @@ impl Clone for SplitInclusiveIter {
     }
 
     fn clone(*self) -> Self {
-        SplitInclusiveIter {
-            text: self.text.*,
-            sep: self.sep.*,
-            pos: self.pos.*,
-            len: self.len.*,
-        }
+        SplitInclusiveIter { text: self.text.*, sep: self.sep.*, pos: self.pos.*, len: self.len.* }
     }
 }
 
@@ -876,12 +790,7 @@ impl Copy for SplitInclusiveIter {}
 
 impl SplitInclusiveIter {
     pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
-        SplitInclusiveIter {
-            text: text,
-            sep: sep,
-            pos: 0,
-            len: str_byte_length(text),
-        }
+        SplitInclusiveIter { text: text, sep: sep, pos: 0, len: str_byte_length(text) }
     }
 }
 
@@ -894,7 +803,9 @@ impl Iterator for SplitInclusiveIter {
         while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -957,14 +868,7 @@ impl Clone for SplitNIter {
     }
 
     fn clone(*self) -> Self {
-        SplitNIter {
-            text: self.text.*,
-            sep: self.sep.*,
-            pos: self.pos.*,
-            len: self.len.*,
-            remaining: self.remaining.*,
-            finished: self.finished.*,
-        }
+        SplitNIter { text: self.text.*, sep: self.sep.*, pos: self.pos.*, len: self.len.*, remaining: self.remaining.*, finished: self.finished.* }
     }
 }
 
@@ -972,14 +876,7 @@ impl Copy for SplitNIter {}
 
 impl SplitNIter {
     pub pure fn new(text: str, n: usize, sep: str) -> &(text, sep) Self {
-        SplitNIter {
-            text: text,
-            sep: sep,
-            pos: 0,
-            len: str_byte_length(text),
-            remaining: n,
-            finished: n == 0,
-        }
+        SplitNIter { text: text, sep: sep, pos: 0, len: str_byte_length(text), remaining: n, finished: n == 0 }
     }
 }
 
@@ -992,7 +889,9 @@ impl Iterator for SplitNIter {
         while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -1062,13 +961,7 @@ impl Clone for RSplitNIter {
     }
 
     fn clone(*self) -> Self {
-        RSplitNIter {
-            text: self.text.*,
-            sep: self.sep.*,
-            end: self.end.*,
-            remaining: self.remaining.*,
-            finished: self.finished.*,
-        }
+        RSplitNIter { text: self.text.*, sep: self.sep.*, end: self.end.*, remaining: self.remaining.*, finished: self.finished.* }
     }
 }
 
@@ -1076,13 +969,7 @@ impl Copy for RSplitNIter {}
 
 impl RSplitNIter {
     pub pure fn new(text: str, n: usize, sep: str) -> &(text, sep) Self {
-        RSplitNIter {
-            text: text,
-            sep: sep,
-            end: str_byte_length(text),
-            remaining: n,
-            finished: n == 0,
-        }
+        RSplitNIter { text: text, sep: sep, end: str_byte_length(text), remaining: n, finished: n == 0 }
     }
 }
 
@@ -1095,7 +982,9 @@ impl Iterator for RSplitNIter {
         while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -1151,7 +1040,6 @@ impl StepIterator for RSplitNIter {
 impl FusedIterator for RSplitNIter {}
 
 {- ── SplitTerminatorIter & RSplitTerminatorIter ────────────────────────────── -}
-
 pub struct SplitTerminatorIter {
     text: str,
     sep: str,
@@ -1165,12 +1053,7 @@ impl Clone for SplitTerminatorIter {
     }
 
     fn clone(*self) -> Self {
-        SplitTerminatorIter {
-            text: self.text.*,
-            sep: self.sep.*,
-            pos: self.pos.*,
-            len: self.len.*,
-        }
+        SplitTerminatorIter { text: self.text.*, sep: self.sep.*, pos: self.pos.*, len: self.len.* }
     }
 }
 
@@ -1178,12 +1061,7 @@ impl Copy for SplitTerminatorIter {}
 
 impl SplitTerminatorIter {
     pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
-        SplitTerminatorIter {
-            text: text,
-            sep: sep,
-            pos: 0,
-            len: str_byte_length(text),
-        }
+        SplitTerminatorIter { text: text, sep: sep, pos: 0, len: str_byte_length(text) }
     }
 }
 
@@ -1196,7 +1074,9 @@ impl Iterator for SplitTerminatorIter {
         while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -1256,12 +1136,7 @@ impl Clone for RSplitTerminatorIter {
     }
 
     fn clone(*self) -> Self {
-        RSplitTerminatorIter {
-            text: self.text.*,
-            sep: self.sep.*,
-            end: self.end.*,
-            finished: self.finished.*,
-        }
+        RSplitTerminatorIter { text: self.text.*, sep: self.sep.*, end: self.end.*, finished: self.finished.* }
     }
 }
 
@@ -1271,17 +1146,8 @@ impl RSplitTerminatorIter {
     pub pure fn new(text: str, sep: str) -> &(text, sep) Self {
         let len = str_byte_length(text);
         let sep_len = str_byte_length(sep);
-        let adj_end = if sep_len > 0 and sep_len <= len and match_at(text, sep, len - sep_len, sep_len) {
-            len - sep_len
-        } else {
-            len
-        };
-        RSplitTerminatorIter {
-            text: text,
-            sep: sep,
-            end: adj_end,
-            finished: len == 0,
-        }
+        let adj_end = if sep_len > 0 and sep_len <= len and match_at(text, sep, len - sep_len, sep_len) { len - sep_len } else { len }
+        RSplitTerminatorIter { text: text, sep: sep, end: adj_end, finished: len == 0 }
     }
 }
 
@@ -1294,7 +1160,9 @@ impl Iterator for RSplitTerminatorIter {
         while has_next {
             it.as(StepIterator).next() match {
                 part? => emit_item(part)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -1346,7 +1214,6 @@ impl StepIterator for RSplitTerminatorIter {
 impl FusedIterator for RSplitTerminatorIter {}
 
 {- ── MatchesIter / RMatchesIter / MatchIndicesIter / RMatchIndicesIter ────── -}
-
 pub struct MatchIndicesIter {
     text: str,
     pat: str,
@@ -1361,13 +1228,7 @@ impl Clone for MatchIndicesIter {
     }
 
     fn clone(*self) -> Self {
-        MatchIndicesIter {
-            text: self.text.*,
-            pat: self.pat.*,
-            pos: self.pos.*,
-            len: self.len.*,
-            finished: self.finished.*,
-        }
+        MatchIndicesIter { text: self.text.*, pat: self.pat.*, pos: self.pos.*, len: self.len.*, finished: self.finished.* }
     }
 }
 
@@ -1375,13 +1236,7 @@ impl Copy for MatchIndicesIter {}
 
 impl MatchIndicesIter {
     pub pure fn new(text: str, pat: str) -> &(text, pat) Self {
-        MatchIndicesIter {
-            text: text,
-            pat: pat,
-            pos: 0,
-            len: str_byte_length(text),
-            finished: false,
-        }
+        MatchIndicesIter { text: text, pat: pat, pos: 0, len: str_byte_length(text), finished: false }
     }
 }
 
@@ -1394,7 +1249,9 @@ impl Iterator for MatchIndicesIter {
         while has_next {
             it.as(StepIterator).next() match {
                 item? => emit_item(item)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -1458,12 +1315,7 @@ impl Clone for RMatchIndicesIter {
     }
 
     fn clone(*self) -> Self {
-        RMatchIndicesIter {
-            text: self.text.*,
-            pat: self.pat.*,
-            end: self.end.*,
-            finished: self.finished.*,
-        }
+        RMatchIndicesIter { text: self.text.*, pat: self.pat.*, end: self.end.*, finished: self.finished.* }
     }
 }
 
@@ -1471,12 +1323,7 @@ impl Copy for RMatchIndicesIter {}
 
 impl RMatchIndicesIter {
     pub pure fn new(text: str, pat: str) -> &(text, pat) Self {
-        RMatchIndicesIter {
-            text: text,
-            pat: pat,
-            end: str_byte_length(text),
-            finished: false,
-        }
+        RMatchIndicesIter { text: text, pat: pat, end: str_byte_length(text), finished: false }
     }
 }
 
@@ -1489,7 +1336,9 @@ impl Iterator for RMatchIndicesIter {
         while has_next {
             it.as(StepIterator).next() match {
                 item? => emit_item(item)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -1570,7 +1419,9 @@ impl Iterator for MatchesIter {
         while has_next {
             it.as(StepIterator).next() match {
                 s? => emit_item(s)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }
@@ -1622,7 +1473,9 @@ impl Iterator for RMatchesIter {
         while has_next {
             it.as(StepIterator).next() match {
                 s? => emit_item(s)#,
-                null => { has_next = false; },
+                null => {
+                    has_next = false;
+                },
             }
         }
     }

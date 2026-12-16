@@ -27,11 +27,7 @@ fn clear(pointer: *Cell) -> *Cell {
 }
 
 fn select(flag: bool) -> Operations {
-    if flag {
-        Operations { update: set }
-    } else {
-        Operations { update: clear }
-    }
+    if flag { Operations { update: set } } else { Operations { update: clear } }
 }
 
 fn apply(operations: Operations, pointer: *Cell) -> *Cell {

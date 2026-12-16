@@ -7,8 +7,9 @@ pub trait OptionalUnwrap where T {
 }
 
 impl OptionalUnwrap<T> for ?T where T {
-    fn unwrap(self) -> T = self match {
-        value? => value,
-        null => panic("called unwrap() on an absent optional value"),
-    };
+    fn unwrap(self) -> T =
+        self match {
+            value? => value,
+            null => panic("called unwrap() on an absent optional value"),
+        }
 }

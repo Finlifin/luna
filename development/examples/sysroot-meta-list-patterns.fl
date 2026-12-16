@@ -20,30 +20,17 @@ comptime fn values() -> bool {
         [null, number?] => number == 3,
         _ => false,
     }
-    let first =
-        input
-            .as(ComptimeListPatternView)
-            .list_pattern_view_get_element(0);
-    let last =
-        input
-            .as(ComptimeListPatternView)
-            .list_pattern_view_get_element(2);
+    let first = input.as(ComptimeListPatternView).list_pattern_view_get_element(0);
+    let last = input.as(ComptimeListPatternView).list_pattern_view_get_element(2);
     let producer = Producer { calls: 0 }
-    let produced =
-        producer
-            .produce()
-            .as(ComptimeListPatternView)
-            .list_pattern_view_get_element(0);
+    let produced = producer.produce().as(ComptimeListPatternView).list_pattern_view_get_element(0);
     prefix
         and exact
         and empty_match
         and layers
         and first == 1
         and last == 3
-        and input
-            .as(ComptimeListPatternView)
-            .list_pattern_view_get_len()
-            == 3
+        and input.as(ComptimeListPatternView).list_pattern_view_get_len() == 3
         and produced == 9
         and producer.calls == 1
 }
@@ -69,11 +56,7 @@ comptime fn types() -> bool {
         [first, second] => first == Identity<bool> and second == bool,
         _ => false,
     }
-    matched
-        and input
-            .as(ComptimeListPatternView)
-            .list_pattern_view_get_element(0)
-            == Identity<bool>
+    matched and input.as(ComptimeListPatternView).list_pattern_view_get_element(0) == Identity<bool>
 }
 
 test comptime_list_value_patterns {

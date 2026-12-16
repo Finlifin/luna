@@ -367,7 +367,8 @@ pub const deserialize_err_to_config_err: DeserializeErrToConfigErrAdaptor = Dese
     type implementing `Deserialize<.yaml>`.
 -}
 pub derive fn config_load_yaml for ConfigLoad<.yaml>
-where requires Self :- Deserialize<.yaml>
+where
+    requires Self :- Deserialize<.yaml>,
 {
     fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
     where

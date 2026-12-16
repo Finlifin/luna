@@ -7,26 +7,8 @@
 use bindings.usize_representation;
 use control.runtime_panic;
 use numeric.math_intrinsics;
-use primitives.{
-    Type,
-    bf16,
-    f16,
-    f32,
-    f64,
-    i128,
-    i16,
-    i32,
-    i64,
-    i8,
-    isize,
-    u128,
-    u16,
-    u32,
-    u64,
-    u8,
-    usize,
-};
-use protocols.ops.{Add, Div, Gt, Lt, Mul, Rem, Sub};
+use primitives.{Type, bf16, f16, f32, f64, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize}
+use protocols.ops.{Add, Div, Gt, Lt, Mul, Rem, Sub}
 
 pure fn pointer_bits_u32() -> u32 {
     let zeros = math_intrinsics.leading_zeros(0usize);
@@ -36,110 +18,135 @@ pure fn pointer_bits_u32() -> u32 {
 -- ── u8 ──────────────────────────────────────────────────────────
 impl Add for u8 {
     assoc Output: Type = u8;
+
     fn add(self, rhs: u8) -> u8 {
         self + rhs
     }
 }
+
 impl Sub for u8 {
     assoc Output: Type = u8;
+
     fn sub(self, rhs: u8) -> u8 {
         self - rhs
     }
 }
+
 impl Mul for u8 {
     assoc Output: Type = u8;
+
     fn mul(self, rhs: u8) -> u8 {
         self * rhs
     }
 }
+
 impl Div for u8 {
     assoc Output: Type = u8;
+
     fn div(self, rhs: u8) -> u8 {
         self / rhs
     }
 }
+
 impl Rem for u8 {
     assoc Output: Type = u8;
+
     fn rem(self, rhs: u8) -> u8 {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
+
     fn add(self, rhs: u8) -> u8 {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
+
     fn sub(self, rhs: u8) -> u8 {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
+
     fn mul(self, rhs: u8) -> u8 {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for u8 {
     assoc Output: Type = u8;
+
     fn div(self, rhs: u8) -> u8 {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for u8 {
     assoc Output: Type = u8;
+
     fn add(self, rhs: u8) -> u8 {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for u8 {
     assoc Output: Type = u8;
+
     fn sub(self, rhs: u8) -> u8 {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for u8 {
     assoc Output: Type = u8;
+
     fn mul(self, rhs: u8) -> u8 {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for u8 {
     assoc Output: Type = u8;
+
     fn div(self, rhs: u8) -> u8 {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for u8 {
     assoc Output: Type = u8;
+
     fn lt(self, rhs: u32) -> u8 {
-        if rhs >= 8u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= 8u32 { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for u8 {
     assoc Output: Type = u8;
+
     fn gt(self, rhs: u32) -> u8 {
-        if rhs >= 8u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= 8u32 { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for u8 {
     assoc Output: Type = u8;
+
     fn lt(self, rhs: u32) -> u8 {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for u8 {
     assoc Output: Type = u8;
+
     fn gt(self, rhs: u32) -> u8 {
         self.rotate_right(rhs)
     }
@@ -148,110 +155,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for u8 {
 -- ── u16 ──────────────────────────────────────────────────────────
 impl Add for u16 {
     assoc Output: Type = u16;
+
     fn add(self, rhs: u16) -> u16 {
         self + rhs
     }
 }
+
 impl Sub for u16 {
     assoc Output: Type = u16;
+
     fn sub(self, rhs: u16) -> u16 {
         self - rhs
     }
 }
+
 impl Mul for u16 {
     assoc Output: Type = u16;
+
     fn mul(self, rhs: u16) -> u16 {
         self * rhs
     }
 }
+
 impl Div for u16 {
     assoc Output: Type = u16;
+
     fn div(self, rhs: u16) -> u16 {
         self / rhs
     }
 }
+
 impl Rem for u16 {
     assoc Output: Type = u16;
+
     fn rem(self, rhs: u16) -> u16 {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
+
     fn add(self, rhs: u16) -> u16 {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
+
     fn sub(self, rhs: u16) -> u16 {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
+
     fn mul(self, rhs: u16) -> u16 {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for u16 {
     assoc Output: Type = u16;
+
     fn div(self, rhs: u16) -> u16 {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for u16 {
     assoc Output: Type = u16;
+
     fn add(self, rhs: u16) -> u16 {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for u16 {
     assoc Output: Type = u16;
+
     fn sub(self, rhs: u16) -> u16 {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for u16 {
     assoc Output: Type = u16;
+
     fn mul(self, rhs: u16) -> u16 {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for u16 {
     assoc Output: Type = u16;
+
     fn div(self, rhs: u16) -> u16 {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for u16 {
     assoc Output: Type = u16;
+
     fn lt(self, rhs: u32) -> u16 {
-        if rhs >= 16u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= 16u32 { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for u16 {
     assoc Output: Type = u16;
+
     fn gt(self, rhs: u32) -> u16 {
-        if rhs >= 16u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= 16u32 { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for u16 {
     assoc Output: Type = u16;
+
     fn lt(self, rhs: u32) -> u16 {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for u16 {
     assoc Output: Type = u16;
+
     fn gt(self, rhs: u32) -> u16 {
         self.rotate_right(rhs)
     }
@@ -260,110 +292,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for u16 {
 -- ── u32 ──────────────────────────────────────────────────────────
 impl Add for u32 {
     assoc Output: Type = u32;
+
     fn add(self, rhs: u32) -> u32 {
         self + rhs
     }
 }
+
 impl Sub for u32 {
     assoc Output: Type = u32;
+
     fn sub(self, rhs: u32) -> u32 {
         self - rhs
     }
 }
+
 impl Mul for u32 {
     assoc Output: Type = u32;
+
     fn mul(self, rhs: u32) -> u32 {
         self * rhs
     }
 }
+
 impl Div for u32 {
     assoc Output: Type = u32;
+
     fn div(self, rhs: u32) -> u32 {
         self / rhs
     }
 }
+
 impl Rem for u32 {
     assoc Output: Type = u32;
+
     fn rem(self, rhs: u32) -> u32 {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
+
     fn add(self, rhs: u32) -> u32 {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
+
     fn sub(self, rhs: u32) -> u32 {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
+
     fn mul(self, rhs: u32) -> u32 {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for u32 {
     assoc Output: Type = u32;
+
     fn div(self, rhs: u32) -> u32 {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for u32 {
     assoc Output: Type = u32;
+
     fn add(self, rhs: u32) -> u32 {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for u32 {
     assoc Output: Type = u32;
+
     fn sub(self, rhs: u32) -> u32 {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for u32 {
     assoc Output: Type = u32;
+
     fn mul(self, rhs: u32) -> u32 {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for u32 {
     assoc Output: Type = u32;
+
     fn div(self, rhs: u32) -> u32 {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for u32 {
     assoc Output: Type = u32;
+
     fn lt(self, rhs: u32) -> u32 {
-        if rhs >= 32u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= 32u32 { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for u32 {
     assoc Output: Type = u32;
+
     fn gt(self, rhs: u32) -> u32 {
-        if rhs >= 32u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= 32u32 { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for u32 {
     assoc Output: Type = u32;
+
     fn lt(self, rhs: u32) -> u32 {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for u32 {
     assoc Output: Type = u32;
+
     fn gt(self, rhs: u32) -> u32 {
         self.rotate_right(rhs)
     }
@@ -372,110 +429,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for u32 {
 -- ── u64 ──────────────────────────────────────────────────────────
 impl Add for u64 {
     assoc Output: Type = u64;
+
     fn add(self, rhs: u64) -> u64 {
         self + rhs
     }
 }
+
 impl Sub for u64 {
     assoc Output: Type = u64;
+
     fn sub(self, rhs: u64) -> u64 {
         self - rhs
     }
 }
+
 impl Mul for u64 {
     assoc Output: Type = u64;
+
     fn mul(self, rhs: u64) -> u64 {
         self * rhs
     }
 }
+
 impl Div for u64 {
     assoc Output: Type = u64;
+
     fn div(self, rhs: u64) -> u64 {
         self / rhs
     }
 }
+
 impl Rem for u64 {
     assoc Output: Type = u64;
+
     fn rem(self, rhs: u64) -> u64 {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
+
     fn add(self, rhs: u64) -> u64 {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
+
     fn sub(self, rhs: u64) -> u64 {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
+
     fn mul(self, rhs: u64) -> u64 {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for u64 {
     assoc Output: Type = u64;
+
     fn div(self, rhs: u64) -> u64 {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for u64 {
     assoc Output: Type = u64;
+
     fn add(self, rhs: u64) -> u64 {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for u64 {
     assoc Output: Type = u64;
+
     fn sub(self, rhs: u64) -> u64 {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for u64 {
     assoc Output: Type = u64;
+
     fn mul(self, rhs: u64) -> u64 {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for u64 {
     assoc Output: Type = u64;
+
     fn div(self, rhs: u64) -> u64 {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for u64 {
     assoc Output: Type = u64;
+
     fn lt(self, rhs: u32) -> u64 {
-        if rhs >= 64u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= 64u32 { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for u64 {
     assoc Output: Type = u64;
+
     fn gt(self, rhs: u32) -> u64 {
-        if rhs >= 64u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= 64u32 { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for u64 {
     assoc Output: Type = u64;
+
     fn lt(self, rhs: u32) -> u64 {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for u64 {
     assoc Output: Type = u64;
+
     fn gt(self, rhs: u32) -> u64 {
         self.rotate_right(rhs)
     }
@@ -484,110 +566,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for u64 {
 -- ── u128 ──────────────────────────────────────────────────────────
 impl Add for u128 {
     assoc Output: Type = u128;
+
     fn add(self, rhs: u128) -> u128 {
         self + rhs
     }
 }
+
 impl Sub for u128 {
     assoc Output: Type = u128;
+
     fn sub(self, rhs: u128) -> u128 {
         self - rhs
     }
 }
+
 impl Mul for u128 {
     assoc Output: Type = u128;
+
     fn mul(self, rhs: u128) -> u128 {
         self * rhs
     }
 }
+
 impl Div for u128 {
     assoc Output: Type = u128;
+
     fn div(self, rhs: u128) -> u128 {
         self / rhs
     }
 }
+
 impl Rem for u128 {
     assoc Output: Type = u128;
+
     fn rem(self, rhs: u128) -> u128 {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
+
     fn add(self, rhs: u128) -> u128 {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
+
     fn sub(self, rhs: u128) -> u128 {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
+
     fn mul(self, rhs: u128) -> u128 {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for u128 {
     assoc Output: Type = u128;
+
     fn div(self, rhs: u128) -> u128 {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for u128 {
     assoc Output: Type = u128;
+
     fn add(self, rhs: u128) -> u128 {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for u128 {
     assoc Output: Type = u128;
+
     fn sub(self, rhs: u128) -> u128 {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for u128 {
     assoc Output: Type = u128;
+
     fn mul(self, rhs: u128) -> u128 {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for u128 {
     assoc Output: Type = u128;
+
     fn div(self, rhs: u128) -> u128 {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for u128 {
     assoc Output: Type = u128;
+
     fn lt(self, rhs: u32) -> u128 {
-        if rhs >= 128u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= 128u32 { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for u128 {
     assoc Output: Type = u128;
+
     fn gt(self, rhs: u32) -> u128 {
-        if rhs >= 128u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= 128u32 { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for u128 {
     assoc Output: Type = u128;
+
     fn lt(self, rhs: u32) -> u128 {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for u128 {
     assoc Output: Type = u128;
+
     fn gt(self, rhs: u32) -> u128 {
         self.rotate_right(rhs)
     }
@@ -596,110 +703,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for u128 {
 -- ── usize ──────────────────────────────────────────────────────────
 impl Add for usize {
     assoc Output: Type = usize;
+
     fn add(self, rhs: usize) -> usize {
         self + rhs
     }
 }
+
 impl Sub for usize {
     assoc Output: Type = usize;
+
     fn sub(self, rhs: usize) -> usize {
         self - rhs
     }
 }
+
 impl Mul for usize {
     assoc Output: Type = usize;
+
     fn mul(self, rhs: usize) -> usize {
         self * rhs
     }
 }
+
 impl Div for usize {
     assoc Output: Type = usize;
+
     fn div(self, rhs: usize) -> usize {
         self / rhs
     }
 }
+
 impl Rem for usize {
     assoc Output: Type = usize;
+
     fn rem(self, rhs: usize) -> usize {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for usize {
     assoc Output: Type = usize;
+
     fn add(self, rhs: usize) -> usize {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for usize {
     assoc Output: Type = usize;
+
     fn sub(self, rhs: usize) -> usize {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for usize {
     assoc Output: Type = usize;
+
     fn mul(self, rhs: usize) -> usize {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for usize {
     assoc Output: Type = usize;
+
     fn div(self, rhs: usize) -> usize {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for usize {
     assoc Output: Type = usize;
+
     fn add(self, rhs: usize) -> usize {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for usize {
     assoc Output: Type = usize;
+
     fn sub(self, rhs: usize) -> usize {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for usize {
     assoc Output: Type = usize;
+
     fn mul(self, rhs: usize) -> usize {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for usize {
     assoc Output: Type = usize;
+
     fn div(self, rhs: usize) -> usize {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for usize {
     assoc Output: Type = usize;
+
     fn lt(self, rhs: u32) -> usize {
-        if rhs >= pointer_bits_u32() {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= pointer_bits_u32() { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for usize {
     assoc Output: Type = usize;
+
     fn gt(self, rhs: u32) -> usize {
-        if rhs >= pointer_bits_u32() {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= pointer_bits_u32() { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for usize {
     assoc Output: Type = usize;
+
     fn lt(self, rhs: u32) -> usize {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for usize {
     assoc Output: Type = usize;
+
     fn gt(self, rhs: u32) -> usize {
         self.rotate_right(rhs)
     }
@@ -708,110 +840,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for usize {
 -- ── i8 ──────────────────────────────────────────────────────────
 impl Add for i8 {
     assoc Output: Type = i8;
+
     fn add(self, rhs: i8) -> i8 {
         self + rhs
     }
 }
+
 impl Sub for i8 {
     assoc Output: Type = i8;
+
     fn sub(self, rhs: i8) -> i8 {
         self - rhs
     }
 }
+
 impl Mul for i8 {
     assoc Output: Type = i8;
+
     fn mul(self, rhs: i8) -> i8 {
         self * rhs
     }
 }
+
 impl Div for i8 {
     assoc Output: Type = i8;
+
     fn div(self, rhs: i8) -> i8 {
         self / rhs
     }
 }
+
 impl Rem for i8 {
     assoc Output: Type = i8;
+
     fn rem(self, rhs: i8) -> i8 {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
+
     fn add(self, rhs: i8) -> i8 {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
+
     fn sub(self, rhs: i8) -> i8 {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
+
     fn mul(self, rhs: i8) -> i8 {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for i8 {
     assoc Output: Type = i8;
+
     fn div(self, rhs: i8) -> i8 {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for i8 {
     assoc Output: Type = i8;
+
     fn add(self, rhs: i8) -> i8 {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for i8 {
     assoc Output: Type = i8;
+
     fn sub(self, rhs: i8) -> i8 {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for i8 {
     assoc Output: Type = i8;
+
     fn mul(self, rhs: i8) -> i8 {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for i8 {
     assoc Output: Type = i8;
+
     fn div(self, rhs: i8) -> i8 {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for i8 {
     assoc Output: Type = i8;
+
     fn lt(self, rhs: u32) -> i8 {
-        if rhs >= 8u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= 8u32 { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for i8 {
     assoc Output: Type = i8;
+
     fn gt(self, rhs: u32) -> i8 {
-        if rhs >= 8u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= 8u32 { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for i8 {
     assoc Output: Type = i8;
+
     fn lt(self, rhs: u32) -> i8 {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for i8 {
     assoc Output: Type = i8;
+
     fn gt(self, rhs: u32) -> i8 {
         self.rotate_right(rhs)
     }
@@ -820,110 +977,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for i8 {
 -- ── i16 ──────────────────────────────────────────────────────────
 impl Add for i16 {
     assoc Output: Type = i16;
+
     fn add(self, rhs: i16) -> i16 {
         self + rhs
     }
 }
+
 impl Sub for i16 {
     assoc Output: Type = i16;
+
     fn sub(self, rhs: i16) -> i16 {
         self - rhs
     }
 }
+
 impl Mul for i16 {
     assoc Output: Type = i16;
+
     fn mul(self, rhs: i16) -> i16 {
         self * rhs
     }
 }
+
 impl Div for i16 {
     assoc Output: Type = i16;
+
     fn div(self, rhs: i16) -> i16 {
         self / rhs
     }
 }
+
 impl Rem for i16 {
     assoc Output: Type = i16;
+
     fn rem(self, rhs: i16) -> i16 {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
+
     fn add(self, rhs: i16) -> i16 {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
+
     fn sub(self, rhs: i16) -> i16 {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
+
     fn mul(self, rhs: i16) -> i16 {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for i16 {
     assoc Output: Type = i16;
+
     fn div(self, rhs: i16) -> i16 {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for i16 {
     assoc Output: Type = i16;
+
     fn add(self, rhs: i16) -> i16 {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for i16 {
     assoc Output: Type = i16;
+
     fn sub(self, rhs: i16) -> i16 {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for i16 {
     assoc Output: Type = i16;
+
     fn mul(self, rhs: i16) -> i16 {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for i16 {
     assoc Output: Type = i16;
+
     fn div(self, rhs: i16) -> i16 {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for i16 {
     assoc Output: Type = i16;
+
     fn lt(self, rhs: u32) -> i16 {
-        if rhs >= 16u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= 16u32 { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for i16 {
     assoc Output: Type = i16;
+
     fn gt(self, rhs: u32) -> i16 {
-        if rhs >= 16u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= 16u32 { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for i16 {
     assoc Output: Type = i16;
+
     fn lt(self, rhs: u32) -> i16 {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for i16 {
     assoc Output: Type = i16;
+
     fn gt(self, rhs: u32) -> i16 {
         self.rotate_right(rhs)
     }
@@ -932,110 +1114,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for i16 {
 -- ── i32 ──────────────────────────────────────────────────────────
 impl Add for i32 {
     assoc Output: Type = i32;
+
     fn add(self, rhs: i32) -> i32 {
         self + rhs
     }
 }
+
 impl Sub for i32 {
     assoc Output: Type = i32;
+
     fn sub(self, rhs: i32) -> i32 {
         self - rhs
     }
 }
+
 impl Mul for i32 {
     assoc Output: Type = i32;
+
     fn mul(self, rhs: i32) -> i32 {
         self * rhs
     }
 }
+
 impl Div for i32 {
     assoc Output: Type = i32;
+
     fn div(self, rhs: i32) -> i32 {
         self / rhs
     }
 }
+
 impl Rem for i32 {
     assoc Output: Type = i32;
+
     fn rem(self, rhs: i32) -> i32 {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
+
     fn add(self, rhs: i32) -> i32 {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
+
     fn sub(self, rhs: i32) -> i32 {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
+
     fn mul(self, rhs: i32) -> i32 {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for i32 {
     assoc Output: Type = i32;
+
     fn div(self, rhs: i32) -> i32 {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for i32 {
     assoc Output: Type = i32;
+
     fn add(self, rhs: i32) -> i32 {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for i32 {
     assoc Output: Type = i32;
+
     fn sub(self, rhs: i32) -> i32 {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for i32 {
     assoc Output: Type = i32;
+
     fn mul(self, rhs: i32) -> i32 {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for i32 {
     assoc Output: Type = i32;
+
     fn div(self, rhs: i32) -> i32 {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for i32 {
     assoc Output: Type = i32;
+
     fn lt(self, rhs: u32) -> i32 {
-        if rhs >= 32u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= 32u32 { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for i32 {
     assoc Output: Type = i32;
+
     fn gt(self, rhs: u32) -> i32 {
-        if rhs >= 32u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= 32u32 { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for i32 {
     assoc Output: Type = i32;
+
     fn lt(self, rhs: u32) -> i32 {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for i32 {
     assoc Output: Type = i32;
+
     fn gt(self, rhs: u32) -> i32 {
         self.rotate_right(rhs)
     }
@@ -1044,110 +1251,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for i32 {
 -- ── i64 ──────────────────────────────────────────────────────────
 impl Add for i64 {
     assoc Output: Type = i64;
+
     fn add(self, rhs: i64) -> i64 {
         self + rhs
     }
 }
+
 impl Sub for i64 {
     assoc Output: Type = i64;
+
     fn sub(self, rhs: i64) -> i64 {
         self - rhs
     }
 }
+
 impl Mul for i64 {
     assoc Output: Type = i64;
+
     fn mul(self, rhs: i64) -> i64 {
         self * rhs
     }
 }
+
 impl Div for i64 {
     assoc Output: Type = i64;
+
     fn div(self, rhs: i64) -> i64 {
         self / rhs
     }
 }
+
 impl Rem for i64 {
     assoc Output: Type = i64;
+
     fn rem(self, rhs: i64) -> i64 {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
+
     fn add(self, rhs: i64) -> i64 {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
+
     fn sub(self, rhs: i64) -> i64 {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
+
     fn mul(self, rhs: i64) -> i64 {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for i64 {
     assoc Output: Type = i64;
+
     fn div(self, rhs: i64) -> i64 {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for i64 {
     assoc Output: Type = i64;
+
     fn add(self, rhs: i64) -> i64 {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for i64 {
     assoc Output: Type = i64;
+
     fn sub(self, rhs: i64) -> i64 {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for i64 {
     assoc Output: Type = i64;
+
     fn mul(self, rhs: i64) -> i64 {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for i64 {
     assoc Output: Type = i64;
+
     fn div(self, rhs: i64) -> i64 {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for i64 {
     assoc Output: Type = i64;
+
     fn lt(self, rhs: u32) -> i64 {
-        if rhs >= 64u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= 64u32 { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for i64 {
     assoc Output: Type = i64;
+
     fn gt(self, rhs: u32) -> i64 {
-        if rhs >= 64u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= 64u32 { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for i64 {
     assoc Output: Type = i64;
+
     fn lt(self, rhs: u32) -> i64 {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for i64 {
     assoc Output: Type = i64;
+
     fn gt(self, rhs: u32) -> i64 {
         self.rotate_right(rhs)
     }
@@ -1156,110 +1388,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for i64 {
 -- ── i128 ──────────────────────────────────────────────────────────
 impl Add for i128 {
     assoc Output: Type = i128;
+
     fn add(self, rhs: i128) -> i128 {
         self + rhs
     }
 }
+
 impl Sub for i128 {
     assoc Output: Type = i128;
+
     fn sub(self, rhs: i128) -> i128 {
         self - rhs
     }
 }
+
 impl Mul for i128 {
     assoc Output: Type = i128;
+
     fn mul(self, rhs: i128) -> i128 {
         self * rhs
     }
 }
+
 impl Div for i128 {
     assoc Output: Type = i128;
+
     fn div(self, rhs: i128) -> i128 {
         self / rhs
     }
 }
+
 impl Rem for i128 {
     assoc Output: Type = i128;
+
     fn rem(self, rhs: i128) -> i128 {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
+
     fn add(self, rhs: i128) -> i128 {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
+
     fn sub(self, rhs: i128) -> i128 {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
+
     fn mul(self, rhs: i128) -> i128 {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for i128 {
     assoc Output: Type = i128;
+
     fn div(self, rhs: i128) -> i128 {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for i128 {
     assoc Output: Type = i128;
+
     fn add(self, rhs: i128) -> i128 {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for i128 {
     assoc Output: Type = i128;
+
     fn sub(self, rhs: i128) -> i128 {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for i128 {
     assoc Output: Type = i128;
+
     fn mul(self, rhs: i128) -> i128 {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for i128 {
     assoc Output: Type = i128;
+
     fn div(self, rhs: i128) -> i128 {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for i128 {
     assoc Output: Type = i128;
+
     fn lt(self, rhs: u32) -> i128 {
-        if rhs >= 128u32 {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= 128u32 { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for i128 {
     assoc Output: Type = i128;
+
     fn gt(self, rhs: u32) -> i128 {
-        if rhs >= 128u32 {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= 128u32 { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for i128 {
     assoc Output: Type = i128;
+
     fn lt(self, rhs: u32) -> i128 {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for i128 {
     assoc Output: Type = i128;
+
     fn gt(self, rhs: u32) -> i128 {
         self.rotate_right(rhs)
     }
@@ -1268,110 +1525,135 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for i128 {
 -- ── isize ──────────────────────────────────────────────────────────
 impl Add for isize {
     assoc Output: Type = isize;
+
     fn add(self, rhs: isize) -> isize {
         self + rhs
     }
 }
+
 impl Sub for isize {
     assoc Output: Type = isize;
+
     fn sub(self, rhs: isize) -> isize {
         self - rhs
     }
 }
+
 impl Mul for isize {
     assoc Output: Type = isize;
+
     fn mul(self, rhs: isize) -> isize {
         self * rhs
     }
 }
+
 impl Div for isize {
     assoc Output: Type = isize;
+
     fn div(self, rhs: isize) -> isize {
         self / rhs
     }
 }
+
 impl Rem for isize {
     assoc Output: Type = isize;
+
     fn rem(self, rhs: isize) -> isize {
         self % rhs
     }
 }
+
 impl Add<.postfix = "%"> for isize {
     assoc Output: Type = isize;
+
     fn add(self, rhs: isize) -> isize {
         self.wrapping_add(rhs)
     }
 }
+
 impl Sub<.postfix = "%"> for isize {
     assoc Output: Type = isize;
+
     fn sub(self, rhs: isize) -> isize {
         self.wrapping_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "%"> for isize {
     assoc Output: Type = isize;
+
     fn mul(self, rhs: isize) -> isize {
         self.wrapping_mul(rhs)
     }
 }
+
 impl Div<.postfix = "%"> for isize {
     assoc Output: Type = isize;
+
     fn div(self, rhs: isize) -> isize {
         self.wrapping_div(rhs)
     }
 }
+
 impl Add<.postfix = "|"> for isize {
     assoc Output: Type = isize;
+
     fn add(self, rhs: isize) -> isize {
         self.saturating_add(rhs)
     }
 }
+
 impl Sub<.postfix = "|"> for isize {
     assoc Output: Type = isize;
+
     fn sub(self, rhs: isize) -> isize {
         self.saturating_sub(rhs)
     }
 }
+
 impl Mul<.postfix = "|"> for isize {
     assoc Output: Type = isize;
+
     fn mul(self, rhs: isize) -> isize {
         self.saturating_mul(rhs)
     }
 }
+
 impl Div<.postfix = "|"> for isize {
     assoc Output: Type = isize;
+
     fn div(self, rhs: isize) -> isize {
         self.saturating_div(rhs)
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<"> for isize {
     assoc Output: Type = isize;
+
     fn lt(self, rhs: u32) -> isize {
-        if rhs >= pointer_bits_u32() {
-            runtime_panic("attempt to shift left with overflow")
-        } else {
-            self.wrapping_shl(rhs)
-        }
+        if rhs >= pointer_bits_u32() { runtime_panic("attempt to shift left with overflow") } else { self.wrapping_shl(rhs) }
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">"> for isize {
     assoc Output: Type = isize;
+
     fn gt(self, rhs: u32) -> isize {
-        if rhs >= pointer_bits_u32() {
-            runtime_panic("attempt to shift right with overflow")
-        } else {
-            self.wrapping_shr(rhs)
-        }
+        if rhs >= pointer_bits_u32() { runtime_panic("attempt to shift right with overflow") } else { self.wrapping_shr(rhs) }
     }
 }
+
 impl Lt<.Rhs = u32, .postfix = "<<"> for isize {
     assoc Output: Type = isize;
+
     fn lt(self, rhs: u32) -> isize {
         self.rotate_left(rhs)
     }
 }
+
 impl Gt<.Rhs = u32, .postfix = ">>"> for isize {
     assoc Output: Type = isize;
+
     fn gt(self, rhs: u32) -> isize {
         self.rotate_right(rhs)
     }
@@ -1380,30 +1662,39 @@ impl Gt<.Rhs = u32, .postfix = ">>"> for isize {
 -- ── f16 ──────────────────────────────────────────────────────────
 impl Add for f16 {
     assoc Output: Type = f16;
+
     fn add(self, rhs: f16) -> f16 {
         self + rhs
     }
 }
+
 impl Sub for f16 {
     assoc Output: Type = f16;
+
     fn sub(self, rhs: f16) -> f16 {
         self - rhs
     }
 }
+
 impl Mul for f16 {
     assoc Output: Type = f16;
+
     fn mul(self, rhs: f16) -> f16 {
         self * rhs
     }
 }
+
 impl Div for f16 {
     assoc Output: Type = f16;
+
     fn div(self, rhs: f16) -> f16 {
         self / rhs
     }
 }
+
 impl Rem for f16 {
     assoc Output: Type = f16;
+
     fn rem(self, rhs: f16) -> f16 {
         self % rhs
     }
@@ -1412,30 +1703,39 @@ impl Rem for f16 {
 -- ── bf16 ──────────────────────────────────────────────────────────
 impl Add for bf16 {
     assoc Output: Type = bf16;
+
     fn add(self, rhs: bf16) -> bf16 {
         self + rhs
     }
 }
+
 impl Sub for bf16 {
     assoc Output: Type = bf16;
+
     fn sub(self, rhs: bf16) -> bf16 {
         self - rhs
     }
 }
+
 impl Mul for bf16 {
     assoc Output: Type = bf16;
+
     fn mul(self, rhs: bf16) -> bf16 {
         self * rhs
     }
 }
+
 impl Div for bf16 {
     assoc Output: Type = bf16;
+
     fn div(self, rhs: bf16) -> bf16 {
         self / rhs
     }
 }
+
 impl Rem for bf16 {
     assoc Output: Type = bf16;
+
     fn rem(self, rhs: bf16) -> bf16 {
         self % rhs
     }
@@ -1444,30 +1744,39 @@ impl Rem for bf16 {
 -- ── f32 ──────────────────────────────────────────────────────────
 impl Add for f32 {
     assoc Output: Type = f32;
+
     fn add(self, rhs: f32) -> f32 {
         self + rhs
     }
 }
+
 impl Sub for f32 {
     assoc Output: Type = f32;
+
     fn sub(self, rhs: f32) -> f32 {
         self - rhs
     }
 }
+
 impl Mul for f32 {
     assoc Output: Type = f32;
+
     fn mul(self, rhs: f32) -> f32 {
         self * rhs
     }
 }
+
 impl Div for f32 {
     assoc Output: Type = f32;
+
     fn div(self, rhs: f32) -> f32 {
         self / rhs
     }
 }
+
 impl Rem for f32 {
     assoc Output: Type = f32;
+
     fn rem(self, rhs: f32) -> f32 {
         self % rhs
     }
@@ -1476,30 +1785,39 @@ impl Rem for f32 {
 -- ── f64 ──────────────────────────────────────────────────────────
 impl Add for f64 {
     assoc Output: Type = f64;
+
     fn add(self, rhs: f64) -> f64 {
         self + rhs
     }
 }
+
 impl Sub for f64 {
     assoc Output: Type = f64;
+
     fn sub(self, rhs: f64) -> f64 {
         self - rhs
     }
 }
+
 impl Mul for f64 {
     assoc Output: Type = f64;
+
     fn mul(self, rhs: f64) -> f64 {
         self * rhs
     }
 }
+
 impl Div for f64 {
     assoc Output: Type = f64;
+
     fn div(self, rhs: f64) -> f64 {
         self / rhs
     }
 }
+
 impl Rem for f64 {
     assoc Output: Type = f64;
+
     fn rem(self, rhs: f64) -> f64 {
         self % rhs
     }

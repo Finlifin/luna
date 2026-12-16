@@ -20,9 +20,7 @@ comptime fn Make() -> .Type'builtin {
 fn configured(comptime flag: bool) -> bool {
     const Container = Make();
     const Selected = if flag {
-        const (Local, unused) if unused = (Container, flag) else {
-            return false;
-        }
+        const (Local, unused) if unused = (Container, flag) else { return false; }
         Local.Inner<bool>
     } else {
         Container.Inner<bool>

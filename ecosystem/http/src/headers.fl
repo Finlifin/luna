@@ -24,10 +24,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(
-        name: String<.A = A, .allocator = alloc>,
-        value: String<.A = A, .allocator = alloc>,
-    ) -> Self {
+    pub fn new(name: String<.A = A, .allocator = alloc>, value: String<.A = A, .allocator = alloc>) -> Self {
         HeaderEntry<.A = A, .allocator = alloc> { name: name, value: value }
     }
 
@@ -35,17 +32,11 @@ where
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let owned_name = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(name));
             let owned_value = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(value));
-            HeaderEntry<.A = A, .allocator = alloc> {
-                name: owned_name,
-                value: owned_value,
-            }
+            HeaderEntry<.A = A, .allocator = alloc> { name: owned_name, value: owned_value }
         } else {
             let owned_name = String<.A = A, .allocator = alloc>.from_str(name)!;
             let owned_value = String<.A = A, .allocator = alloc>.from_str(value)!;
-            HeaderEntry<.A = A, .allocator = alloc> {
-                name: owned_name,
-                value: owned_value,
-            }
+            HeaderEntry<.A = A, .allocator = alloc> { name: owned_name, value: owned_value }
         }
     }
 
@@ -64,10 +55,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    entries: Vec<
-        HeaderEntry<.A = A, .allocator = allocator>,
-        .A = A,
-        .allocator = allocator>,
+    entries: Vec<HeaderEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
 impl Headers<.A = A, .allocator = alloc>
@@ -77,32 +65,15 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        Headers<.A = A, .allocator = alloc> {
-            entries: Vec<
-                HeaderEntry<.A = A, .allocator = alloc>,
-                .A = A,
-                .allocator = alloc>
-                .new(),
-        }
+        Headers<.A = A, .allocator = alloc> { entries: Vec<HeaderEntry<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new() }
     }
 
     pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
-            let entries = deliver_alloc<alloc>(
-                Vec<
-                    HeaderEntry<.A = A, .allocator = alloc>,
-                    .A = A,
-                    .allocator = alloc>
-                    .with_capacity(capacity),
-            );
+            let entries = deliver_alloc<alloc>(Vec<HeaderEntry<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.with_capacity(capacity));
             Headers<.A = A, .allocator = alloc> { entries: entries }
         } else {
-            let entries =
-                Vec<
-                    HeaderEntry<.A = A, .allocator = alloc>,
-                    .A = A,
-                    .allocator = alloc>
-                    .with_capacity(capacity)!;
+            let entries = Vec<HeaderEntry<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.with_capacity(capacity)!;
             Headers<.A = A, .allocator = alloc> { entries: entries }
         }
     }
@@ -117,14 +88,29 @@ where
 
     pub fn append(*self, entry: HeaderEntry<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and connect(entry'cell, self) and read(.heap) and write(.heap) and kill(self.entries.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and connect(entry'cell, self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.entries.buffer())
+                and kill(.heap)
+                and system(),
     {
         deliver_alloc<alloc>(self.entries.push(entry))
     }
 
     pub fn append_strs(*self, name: str, value: str) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name) and read(value) and read(.heap) and write(.heap) and kill(self.entries.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(name)
+                and read(value)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.entries.buffer())
+                and kill(.heap)
+                and system(),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let entry = HeaderEntry<.A = A, .allocator = alloc>.from_strs(name, value);
@@ -137,7 +123,13 @@ where
 
     pub fn clear(*self)
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.entries.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.entries.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.entries.clear();
     }

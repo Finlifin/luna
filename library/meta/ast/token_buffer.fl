@@ -12,16 +12,8 @@ pub struct ParseErr {
 }
 
 impl ParseErr {
-    pub pure comptime fn new(
-        message: str,
-        span: SourceSpan,
-        .expected: List<str> = [],
-    ) -> ParseErr {
-        ParseErr {
-            raw_message: message,
-            raw_span: span,
-            raw_expected: expected,
-        }
+    pub pure comptime fn new(message: str, span: SourceSpan, .expected: List<str> = []) -> ParseErr {
+        ParseErr { raw_message: message, raw_span: span, raw_expected: expected }
     }
 
     pub pure comptime fn message(self) -> str {
@@ -45,10 +37,7 @@ pub struct ParseStep where T: Type {
 
 impl ParseStep<T> where T: Type {
     pub pure comptime fn new(value: T, remaining: TokenBuffer) -> Self {
-        Self {
-            raw_value: value,
-            raw_remaining: remaining,
-        }
+        Self { raw_value: value, raw_remaining: remaining }
     }
 
     pub pure comptime fn value(self) -> T {
@@ -88,9 +77,7 @@ impl TokenBuffer {
     }
 
     pub pure comptime fn from_str_literal(value: str) -> TokenBuffer {
-        TokenBuffer {
-            tokens: [Token.string_literal(value)],
-        }
+        TokenBuffer { tokens: [Token.string_literal(value)] }
     }
 
     pub pure comptime fn length(self) -> Integer {
@@ -119,8 +106,20 @@ impl TokenBuffer {
 
     pub pure comptime fn slice(self, start: Integer, end: Integer) -> TokenBuffer {
         let len = self.tokens.len();
-        let lo = if start < 0 { 0 } else if start > len { len } else { start }
-        let hi = if end < lo { lo } else if end > len { len } else { end }
+        let lo = if start < 0 {
+            0
+        } else if start > len {
+            len
+        } else {
+            start
+        }
+        let hi = if end < lo {
+            lo
+        } else if end > len {
+            len
+        } else {
+            end
+        }
         var out: List<Token> = [];
         var i = lo;
         while i < hi {
@@ -138,10 +137,7 @@ impl TokenBuffer {
         ParseStep<Token>.new(head, self.slice(1, self.tokens.len()))
     }
 
-    pub pure comptime fn parse_as(self) -> !ParseErr T
-    where
-        T :- Parse,
-    {
+    pub pure comptime fn parse_as(self) -> !ParseErr T where T :- Parse {
         let step = T.as(Parse).parse(self)!;
         if not step.remaining().is_empty() {
             let extra = step.remaining().first() match {
@@ -162,9 +158,7 @@ impl TokenBuffer {
     }
 
     pub pure comptime fn concat(self, other: TokenBuffer) -> TokenBuffer {
-        TokenBuffer {
-            tokens: self.tokens.concat(other.tokens),
-        }
+        TokenBuffer { tokens: self.tokens.concat(other.tokens) }
     }
 
     pub pure comptime fn concat_all(parts: List<TokenBuffer>) -> TokenBuffer {
@@ -193,10 +187,7 @@ impl TokenBuffer {
         TokenBuffer { tokens: out }
     }
 
-    pub pure comptime fn join(
-        parts: List<TokenBuffer>,
-        separator: TokenBuffer,
-    ) -> TokenBuffer {
+    pub pure comptime fn join(parts: List<TokenBuffer>, separator: TokenBuffer) -> TokenBuffer {
         let count = parts.len();
         if count == 0 {
             return TokenBuffer.empty();
@@ -213,26 +204,13 @@ impl TokenBuffer {
         TokenBuffer { tokens: out }
     }
 
-    pub comptime fn foreach(
-        self,
-        visit: %c comptime fn(Token),
-    )
-    where
-        c: Type.vars.Closure,
-    {
+    pub comptime fn foreach(self, visit: %c comptime fn(Token)) where c: Type.vars.Closure {
         for i in 0..self.tokens.len() {
             visit(self.tokens[i]);
         }
     }
 
-    pub comptime fn map(
-        self,
-        transform: %c comptime fn(Token) -> U,
-    ) -> List<U>
-    where
-        U,
-        c: Type.vars.Closure,
-    {
+    pub comptime fn map(self, transform: %c comptime fn(Token) -> U) -> List<U> where U, c: Type.vars.Closure {
         var out: List<U> = [];
         for i in 0..self.tokens.len() {
             out.append(transform(self.tokens[i]));
@@ -240,13 +218,7 @@ impl TokenBuffer {
         out
     }
 
-    pub comptime fn filter(
-        self,
-        pred: %c comptime fn(Token) -> bool,
-    ) -> TokenBuffer
-    where
-        c: Type.vars.Closure,
-    {
+    pub comptime fn filter(self, pred: %c comptime fn(Token) -> bool) -> TokenBuffer where c: Type.vars.Closure {
         var out: List<Token> = [];
         for i in 0..self.tokens.len() {
             let tok = self.tokens[i];
@@ -257,15 +229,7 @@ impl TokenBuffer {
         TokenBuffer { tokens: out }
     }
 
-    pub comptime fn fold(
-        self,
-        initial: A,
-        combine: %c comptime fn(A, Token) -> A,
-    ) -> A
-    where
-        A,
-        c: Type.vars.Closure,
-    {
+    pub comptime fn fold(self, initial: A, combine: %c comptime fn(A, Token) -> A) -> A where A, c: Type.vars.Closure {
         var acc = initial;
         for i in 0..self.tokens.len() {
             acc = combine(acc, self.tokens[i]);
@@ -285,14 +249,7 @@ pub pure comptime fn empty_buffer() -> TokenBuffer {
     TokenBuffer.empty()
 }
 
-pub pure comptime fn token_literal(
-    kind: Symbol,
-    text: str,
-    spacing: Symbol,
-    file: str,
-    start: Integer,
-    end: Integer,
-) -> Token {
+pub pure comptime fn token_literal(kind: Symbol, text: str, spacing: Symbol, file: str, start: Integer, end: Integer) -> Token {
     Token.new(kind, text, spacing, SourceSpan.new(file, start, end, 0))
 }
 
@@ -323,11 +280,7 @@ comptime impl Parse for bool {
     pure comptime fn parse(input: TokenBuffer) -> !ParseErr ParseStep<bool> {
         let step = input.split_first() match {
             s? => s,
-            null => return error ParseErr.new(
-                "expected boolean literal",
-                SourceSpan.synthetic(),
-                .expected = ["true", "false"],
-            ),
+            null => return error ParseErr.new("expected boolean literal", SourceSpan.synthetic(), .expected = ["true", "false"]),
         }
         let tok = step.value();
         if tok.kind_symbol() == .kw_true {
@@ -335,11 +288,7 @@ comptime impl Parse for bool {
         } else if tok.kind_symbol() == .kw_false {
             ParseStep<bool>.new(false, step.remaining())
         } else {
-            error ParseErr.new(
-                "expected `true` or `false` token",
-                tok.span(),
-                .expected = ["true", "false"],
-            )
+            error ParseErr.new("expected `true` or `false` token", tok.span(), .expected = ["true", "false"])
         }
     }
 }

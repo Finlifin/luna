@@ -6,8 +6,7 @@
     byte intervals, and computes static capture optionality (`str` vs `?str`) for
     `RegexCaptureType(pattern)`.
 -}
-
-use builtin.{Integer, Type, bool, str, u8, u64, usize}
+use builtin.{Integer, Type, bool, str, u64, u8, usize}
 use meta.List;
 
 const CT_MAX_NESTING: usize = 32usize;
@@ -90,7 +89,6 @@ struct CtParsedPattern {
 }
 
 -- ── Byte-interval normalization helpers ──────────────────────────────────────
-
 pure comptime fn append_range(ranges: List<CtByteRange>, lo: u8, hi: u8) -> List<CtByteRange> {
     if lo > hi {
         return ranges;
@@ -105,6 +103,7 @@ pure comptime fn normalize_ranges(raw: List<CtByteRange>) -> List<CtByteRange> {
     if n == 0 {
         return [];
     }
+
     -- Insertion sort by `lo` (character classes are tiny, typically < 16 ranges).
     var sorted: List<CtByteRange> = [];
     var i: Integer = 0;
@@ -179,10 +178,7 @@ pure comptime fn shorthand_word_ranges() -> List<CtByteRange> {
 }
 
 pure comptime fn shorthand_space_ranges() -> List<CtByteRange> {
-    [
-        CtByteRange { lo: ASCII_TAB, hi: ASCII_CR },
-        CtByteRange { lo: ASCII_SPACE, hi: ASCII_SPACE },
-    ]
+    [CtByteRange { lo: ASCII_TAB, hi: ASCII_CR }, CtByteRange { lo: ASCII_SPACE, hi: ASCII_SPACE }]
 }
 
 pure comptime fn shorthand_ranges_for_escape(esc: u8) -> ?List<CtByteRange> {
@@ -201,15 +197,11 @@ pure comptime fn dot_ranges(dot_all: bool) -> List<CtByteRange> {
     if dot_all {
         [CtByteRange { lo: 0x00u8, hi: 0xFFu8 }]
     } else {
-        [
-            CtByteRange { lo: 0x00u8, hi: ASCII_TAB },
-            CtByteRange { lo: 0x0Bu8, hi: 0xFFu8 },
-        ]
+        [CtByteRange { lo: 0x00u8, hi: ASCII_TAB }, CtByteRange { lo: 0x0Bu8, hi: 0xFFu8 }]
     }
 }
 
 -- ── Comptime recursive-descent parser state ──────────────────────────────────
-
 struct CtParser {
     src: str,
     len: u64,
@@ -402,33 +394,23 @@ impl CtParser {
 
     pure comptime fn parse_brace_quantifier(self, atom: usize) -> usize {
         self.pos += 1u64;
-        let min_v? = self.parse_uint() else {
-            return self.fail("invalid regex brace quantifier: expected minimum count");
-        }
-        let next? = self.peek() else {
-            return self.fail("unclosed regex brace quantifier `{`");
-        }
+        let min_v? = self.parse_uint() else { return self.fail("invalid regex brace quantifier: expected minimum count"); }
+        let next? = self.peek() else { return self.fail("unclosed regex brace quantifier `{`"); }
         var max_v: ?usize = min_v;
         if next == ASCII_RBRACE {
             self.pos += 1u64;
         } else if next == ASCII_COMMA {
             self.pos += 1u64;
-            let after_comma? = self.peek() else {
-                return self.fail("unclosed regex brace quantifier `{`");
-            }
+            let after_comma? = self.peek() else { return self.fail("unclosed regex brace quantifier `{`"); }
             if after_comma == ASCII_RBRACE {
                 self.pos += 1u64;
                 max_v = null;
             } else {
-                let hi? = self.parse_uint() else {
-                    return self.fail("invalid regex brace quantifier upper bound");
-                }
+                let hi? = self.parse_uint() else { return self.fail("invalid regex brace quantifier upper bound"); }
                 if hi < min_v {
                     return self.fail("regex brace quantifier upper bound smaller than lower bound");
                 }
-                let close? = self.bump() else {
-                    return self.fail("unclosed regex brace quantifier `{`");
-                }
+                let close? = self.bump() else { return self.fail("unclosed regex brace quantifier `{`"); }
                 if close != ASCII_RBRACE {
                     return self.fail("expected `}` closing regex brace quantifier");
                 }
@@ -442,20 +424,20 @@ impl CtParser {
     }
 
     pure comptime fn parse_atom(self, depth: usize) -> usize {
-        let b? = self.peek() else {
-            return self.fail("unexpected end of regex pattern");
-        }
+        let b? = self.peek() else { return self.fail("unexpected end of regex pattern"); }
         when {
             b == ASCII_LPAREN => {
                 self.pos += 1u64;
                 var capture_idx: ?usize = null;
-                let is_non_cap = (self.peek() match {
-                    q? => q == ASCII_QUESTION,
-                    null => false,
-                }) and (self.peek_at(1u64) match {
-                    c? => c == ASCII_COLON,
-                    null => false,
-                });
+                let is_non_cap =
+                    (self.peek() match {
+                        q? => q == ASCII_QUESTION,
+                        null => false,
+                    })
+                        and (self.peek_at(1u64) match {
+                            c? => c == ASCII_COLON,
+                            null => false,
+                        });
                 if is_non_cap {
                     self.pos += 2u64;
                 } else {
@@ -465,9 +447,7 @@ impl CtParser {
                 }
                 let inner = self.parse_alt(depth + 1usize);
                 return 0usize while not self.ok;
-                let close? = self.bump() else {
-                    return self.fail("unclosed group `(` in regex pattern");
-                }
+                let close? = self.bump() else { return self.fail("unclosed group `(` in regex pattern"); }
                 if close != ASCII_RPAREN {
                     return self.fail("expected `)` closing regex group");
                 }
@@ -488,9 +468,10 @@ impl CtParser {
                 self.pos += 1u64;
                 self.push_node(CtAstNode.anchor_end)
             },
-            b == ASCII_STAR or b == ASCII_PLUS or b == ASCII_QUESTION or b == ASCII_LBRACE => {
-                self.fail("dangling quantifier with no preceding atom in regex pattern")
-            },
+            b == ASCII_STAR
+                or b == ASCII_PLUS
+                or b == ASCII_QUESTION
+                or b == ASCII_LBRACE => { self.fail("dangling quantifier with no preceding atom in regex pattern") },
             b == ASCII_RPAREN => self.fail("unmatched closing `)` in regex pattern"),
             else => {
                 self.pos += 1u64;
@@ -511,9 +492,7 @@ impl CtParser {
 
     pure comptime fn parse_escape_atom(self) -> usize {
         self.pos += 1u64;
-        let esc? = self.bump() else {
-            return self.fail("trailing backslash `\\` in regex pattern");
-        }
+        let esc? = self.bump() else { return self.fail("trailing backslash `\\` in regex pattern"); }
         if shorthand_ranges_for_escape(esc) is rs? do {
             let cid = self.push_class(rs);
             return self.push_node(CtAstNode.class_ref(cid));
@@ -524,9 +503,7 @@ impl CtParser {
 
     pure comptime fn parse_char_class(self) -> usize {
         self.pos += 1u64;
-        let first_b? = self.peek() else {
-            return self.fail("unclosed character class `[` in regex pattern");
-        }
+        let first_b? = self.peek() else { return self.fail("unclosed character class `[` in regex pattern"); }
         var negated = false;
         if first_b == ASCII_CARET {
             negated = true;
@@ -548,9 +525,7 @@ impl CtParser {
             var item_byte: u8 = 0u8;
             if b == ASCII_BACKSLASH {
                 self.pos += 1u64;
-                let esc? = self.bump() else {
-                    return self.fail("trailing backslash inside regex character class");
-                }
+                let esc? = self.bump() else { return self.fail("trailing backslash inside regex character class"); }
                 if shorthand_ranges_for_escape(esc) is rs? do {
                     ranges.append_all(rs);
                     is_shorthand = true;
@@ -563,23 +538,21 @@ impl CtParser {
             }
 
             if not is_shorthand {
-                let is_range = (self.peek() match {
-                    d? => d == ASCII_DASH,
-                    null => false,
-                }) and (self.peek_at(1u64) match {
-                    e? => e != ASCII_RBRACKET,
-                    null => false,
-                });
+                let is_range =
+                    (self.peek() match {
+                        d? => d == ASCII_DASH,
+                        null => false,
+                    })
+                        and (self.peek_at(1u64) match {
+                            e? => e != ASCII_RBRACKET,
+                            null => false,
+                        });
                 if is_range {
                     self.pos += 1u64;
-                    let end_raw? = self.bump() else {
-                        return self.fail("unclosed character class range in regex pattern");
-                    }
+                    let end_raw? = self.bump() else { return self.fail("unclosed character class range in regex pattern"); }
                     var end_byte = end_raw;
                     if end_raw == ASCII_BACKSLASH {
-                        let esc2? = self.bump() else {
-                            return self.fail("trailing backslash in character class range");
-                        }
+                        let esc2? = self.bump() else { return self.fail("trailing backslash in character class range"); }
                         end_byte = CtParser.decode_escape_byte(esc2);
                     }
                     if end_byte < item_byte {
@@ -596,14 +569,13 @@ impl CtParser {
             return self.fail("unclosed character class `[` in regex pattern");
         }
         let norm = normalize_ranges(ranges);
-        let final_ranges = if negated { negate_ranges(norm) } else { norm };
+        let final_ranges = if negated { negate_ranges(norm) } else { norm }
         let cid = self.push_class(final_ranges);
         self.push_node(CtAstNode.class_ref(cid))
     }
 }
 
 -- ── Static Capture Participation Analysis ────────────────────────────────────
-
 pure comptime fn mark_capture_optionality(
     nodes: List<CtAstNode>,
     children: List<usize>,

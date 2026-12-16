@@ -1,47 +1,58 @@
-use model.{Page, PAGES, Scope, Change, Command, Gallery}
-use std.prelude.*;
-use silver_gui.{AlignItems, LogicalInsets, UiChildren, UiNode, hbox, vbox, label, slider, theme_ctx}
+use model.{Change, Command, Gallery, PAGES, Page, Scope}
 use silver_gui.style.linear_rgb;
-use silver_widgets.{Palette, Tone}
+use silver_gui.{AlignItems, LogicalInsets, UiChildren, UiNode, hbox, label, slider, theme_ctx, vbox}
 use silver_widgets.widgets.press_motion;
+use silver_widgets.{Palette, Tone}
+use std.prelude.*;
 
 impl Page {
-    fn title(self) -> str = self match {
-        .selection => "Selection", .actions => "Buttons", .forms => "Text input",
-        .navigation => "Navigation", .calendar => "Calendar", .data => "Virtual list",
-        .charts => "Charts", .feedback => "Feedback", .typography => "Typography",
-        .layout => "Layout", .motion => "Motion", .colors => "Color system",
-    }
+    fn title(self) -> str =
+        self match {
+            .selection => "Selection",
+            .actions => "Buttons",
+            .forms => "Text input",
+            .navigation => "Navigation",
+            .calendar => "Calendar",
+            .data => "Virtual list",
+            .charts => "Charts",
+            .feedback => "Feedback",
+            .typography => "Typography",
+            .layout => "Layout",
+            .motion => "Motion",
+            .colors => "Color system",
+        }
 
-    fn example(self) -> str = self match {
-        .selection => "p.checkbox(\"Tri-state\", state, 240.0f32)#",
-        .actions => "p.action(\"Save\", .primary, 120.0f32)#",
-        .forms => "field.field(p, \"Name\", focused, 320.0f32)#",
-        .navigation => "p.pager(page, 12usize, first_tag)#",
-        .calendar => "month.calendar(p, date, 420.0f32, first_tag)#",
-        .data => "Viewport.new(1000000usize, 5usize)",
-        .charts => "bars.plot(p, values.as_slice(), selected)",
-        .feedback => "p.notice(\"Saved\", \"All changes synced\", .positive, w)#",
-        .typography => "p.heading(\"Silver Gallery\", width)#",
-        .layout => "scope.width(Change.expansion, pane, Gallery.length)",
-        .motion => "button { \"Press\" }#.motion(press_motion())",
-        .colors => "p.swatch(p.accent, true)",
-    }
+    fn example(self) -> str =
+        self match {
+            .selection => "p.checkbox(\"Tri-state\", state, 240.0f32)#",
+            .actions => "p.action(\"Save\", .primary, 120.0f32)#",
+            .forms => "field.field(p, \"Name\", focused, 320.0f32)#",
+            .navigation => "p.pager(page, 12usize, first_tag)#",
+            .calendar => "month.calendar(p, date, 420.0f32, first_tag)#",
+            .data => "Viewport.new(1000000usize, 5usize)",
+            .charts => "bars.plot(p, values.as_slice(), selected)",
+            .feedback => "p.notice(\"Saved\", \"All changes synced\", .positive, w)#",
+            .typography => "p.heading(\"Silver Gallery\", width)#",
+            .layout => "scope.width(Change.expansion, pane, Gallery.length)",
+            .motion => "button { \"Press\" }#.motion(press_motion())",
+            .colors => "p.swatch(p.accent, true)",
+        }
 
-    fn subtitle(self) -> str = self match {
-        .selection => "Choose one, many, or a continuous value.",
-        .actions => "Compare emphasis, shape and pointer feedback.",
-        .forms => "Edit text, select with Shift and undo with Ctrl + Z.",
-        .navigation => "Switch views with tabs, segments and page controls.",
-        .calendar => "Explore a month and pick a date.",
-        .data => "One million rows. Scroll to move the five-row window.",
-        .charts => "Select a column to inspect its value.",
-        .feedback => "Show progress, status and validation messages.",
-        .typography => "Compare text sizes, colors and alignment.",
-        .layout => "Resize the first pane and watch its neighbor move.",
-        .motion => "Compare scale, translation and opacity on pointer events.",
-        .colors => "Inspect the active palette. Change the accent at right.",
-    }
+    fn subtitle(self) -> str =
+        self match {
+            .selection => "Choose one, many, or a continuous value.",
+            .actions => "Compare emphasis, shape and pointer feedback.",
+            .forms => "Edit text, select with Shift and undo with Ctrl + Z.",
+            .navigation => "Switch views with tabs, segments and page controls.",
+            .calendar => "Explore a month and pick a date.",
+            .data => "One million rows. Scroll to move the five-row window.",
+            .charts => "Select a column to inspect its value.",
+            .feedback => "Show progress, status and validation messages.",
+            .typography => "Compare text sizes, colors and alignment.",
+            .layout => "Resize the first pane and watch its neighbor move.",
+            .motion => "Compare scale, translation and opacity on pointer events.",
+            .colors => "Inspect the active palette. Change the accent at right.",
+        }
 }
 
 impl Gallery {
@@ -49,12 +60,18 @@ impl Gallery {
         let dark = self.dark.*;
         var p = if dark { Palette.dark() } else { Palette.light() }
         self.color.* match {
-            1 => { p.accent = if dark { 0x6BDBC3u32 } else { 0x057965u32 }
-                p.tint = if dark { 0x143F3Bu32 } else { 0xDCF6EFu32 } },
-            2 => { p.accent = if dark { 0xFFA0B4u32 } else { 0xBE3A60u32 }
-                p.tint = if dark { 0x48283Bu32 } else { 0xFCE7EEu32 } },
-            3 => { p.accent = if dark { 0x8FBDFFu32 } else { 0x2462B9u32 }
-                p.tint = if dark { 0x213757u32 } else { 0xE1EDFFu32 } },
+            1 => {
+                p.accent = if dark { 0x6BDBC3u32 } else { 0x057965u32 }
+                p.tint = if dark { 0x143F3Bu32 } else { 0xDCF6EFu32 }
+            },
+            2 => {
+                p.accent = if dark { 0xFFA0B4u32 } else { 0xBE3A60u32 }
+                p.tint = if dark { 0x48283Bu32 } else { 0xFCE7EEu32 }
+            },
+            3 => {
+                p.accent = if dark { 0x8FBDFFu32 } else { 0x2462B9u32 }
+                p.tint = if dark { 0x213757u32 } else { 0xE1EDFFu32 }
+            },
             _ => {},
         }
         p
@@ -69,10 +86,28 @@ impl Gallery {
             let node = p.nav_item(item.title(), page == item, 188.0f32)#;
             rows.push(scope.on(Command.visit(item), node));
         }
-        vbox { width: 228px, height: 800px, padding: 20.0f32, gap: 16.0f32, bg: linear_rgb(p.surface),
-            hbox { width: 188px, height: 64px, gap: 12.0f32, align_items: AlignItems.center,
-                label { "S", width: 36px, height: 36px, font_px: 22u16, color: linear_rgb(p.on_accent),
-                    text_align: 0.5f32, single_line: true, bg: linear_rgb(p.accent), radius: 11.0f32 }#,
+        vbox {
+            width: 228px,
+            height: 800px,
+            padding: 20.0f32,
+            gap: 16.0f32,
+            bg: linear_rgb(p.surface),
+            hbox {
+                width: 188px,
+                height: 64px,
+                gap: 12.0f32,
+                align_items: AlignItems.center,
+                label {
+                    "S",
+                    width: 36px,
+                    height: 36px,
+                    font_px: 22u16,
+                    color: linear_rgb(p.on_accent),
+                    text_align: 0.5f32,
+                    single_line: true,
+                    bg: linear_rgb(p.accent),
+                    radius: 11.0f32,
+                }#,
                 p.text("Silver Gallery", 140.0f32, 36.0f32, .size = 19u16)#,
             },
             p.divider(188.0f32),
@@ -98,8 +133,15 @@ impl Gallery {
         let number = std.fmt.format("{}", count);
         let minus = scope.action(201u32, Command.step(-1i32));
         let plus = scope.action(202u32, Command.step(1i32));
-        vbox { width: 288px, height: 648px, padding: 26.0f32, gap: 16.0f32,
-            radius: 18.0f32, bg: linear_rgb(p.surface), border_width: 1.0f32, border_color: linear_rgb(p.edge),
+        vbox {
+            width: 288px,
+            height: 648px,
+            padding: 26.0f32,
+            gap: 16.0f32,
+            radius: 18.0f32,
+            bg: linear_rgb(p.surface),
+            border_width: 1.0f32,
+            border_color: linear_rgb(p.edge),
             p.text("Inspector", 236.0f32, 32.0f32, .size = 19u16)#,
             p.divider(236.0f32),
             p.caption("Appearance", 236.0f32)#,
@@ -107,10 +149,7 @@ impl Gallery {
             scope.on(Command.dark, p.switch_row("Dark mode", dark, 236.0f32)#),
             scope.on(Command.animate, p.switch_row("Motion", animate, 236.0f32)#),
             p.divider(236.0f32),
-            hbox { width: 236px, height: 24px,
-                p.text("Value", 160.0f32, 24.0f32)#,
-                scope.text(Change.amount, output, Gallery.percent),
-            },
+            hbox { width: 236px, height: 24px, p.text("Value", 160.0f32, 24.0f32)#, scope.text(Change.amount, output, Gallery.percent) },
             scope.on(Command.amount, scope.value(Change.amount, amount, Gallery.fraction)),
             p.caption("Counter", 236.0f32)#,
             p.stepper(number.as_str(), 236.0f32, minus, plus)#,
@@ -127,29 +166,64 @@ impl Gallery {
         var local = scope.fresh();
         let copied = self.copied.*;
         let inspector = self.inspector(local.ref, p)#;
-        let root = hbox { width: 1200px, height: 800px, bg: linear_rgb(p.canvas),
+        let root = hbox {
+            width: 1200px,
+            height: 800px,
+            bg: linear_rgb(p.canvas),
             self.rail(local.ref, p)#,
-            vbox { width: 972px, height: 800px, gap: 24.0f32, padding: 32.0f32,
-                hbox { width: 908px, height: 64px, align_items: AlignItems.center,
-                    vbox { width: 828px, height: 64px, gap: 4.0f32,
-                        p.heading(page.title(), 700.0f32)#, p.caption(page.subtitle(), 700.0f32)# },
+            vbox {
+                width: 972px,
+                height: 800px,
+                gap: 24.0f32,
+                padding: 32.0f32,
+                hbox {
+                    width: 908px,
+                    height: 64px,
+                    align_items: AlignItems.center,
+                    vbox { width: 828px, height: 64px, gap: 4.0f32, p.heading(page.title(), 700.0f32)#, p.caption(page.subtitle(), 700.0f32)# },
                     p.badge(title.as_str(), .accent, 80.0f32)#,
                 },
-                hbox { width: 908px, height: 648px, gap: 20.0f32,
-                    vbox { width: 600px, height: 648px, gap: 20.0f32,
-                        vbox { width: 600px, height: 456px, padding: 28.0f32, gap: 16.0f32,
-                            radius: 18.0f32, bg: linear_rgb(p.surface), border_width: 1.0f32, border_color: linear_rgb(p.edge),
-                            hbox { width: 544px, height: 32px, align_items: AlignItems.center,
+                hbox {
+                    width: 908px,
+                    height: 648px,
+                    gap: 20.0f32,
+                    vbox {
+                        width: 600px,
+                        height: 648px,
+                        gap: 20.0f32,
+                        vbox {
+                            width: 600px,
+                            height: 456px,
+                            padding: 28.0f32,
+                            gap: 16.0f32,
+                            radius: 18.0f32,
+                            bg: linear_rgb(p.surface),
+                            border_width: 1.0f32,
+                            border_color: linear_rgb(p.edge),
+                            hbox {
+                                width: 544px,
+                                height: 32px,
+                                align_items: AlignItems.center,
                                 p.text("Playground", 460.0f32, 32.0f32, .size = 19u16)#,
-                                p.status("Live", .positive, 84.0f32)# },
+                                p.status("Live", .positive, 84.0f32)#,
+                            },
                             p.divider(544.0f32),
                             self.sample_page(local.ref, p)#,
                         },
-                        vbox { width: 600px, height: 172px, padding: 24.0f32, radius: 18.0f32,
-                            gap: 14.0f32, bg: linear_rgb(0x202237u32),
-                            hbox { width: 552px, height: 36px, align_items: AlignItems.center,
+                        vbox {
+                            width: 600px,
+                            height: 172px,
+                            padding: 24.0f32,
+                            radius: 18.0f32,
+                            gap: 14.0f32,
+                            bg: linear_rgb(0x202237u32),
+                            hbox {
+                                width: 552px,
+                                height: 36px,
+                                align_items: AlignItems.center,
                                 p.text("FLURRY", 456.0f32, 24.0f32, .size = 12u16, .ink = 0xBDC2E1u32)#,
-                                local.on(Command.copy, Palette.dark().action(if copied { "Copied" } else { "Copy" }, .secondary, 96.0f32)#) },
+                                local.on(Command.copy, Palette.dark().action(if copied { "Copied" } else { "Copy" }, .secondary, 96.0f32)#),
+                            },
                             p.text(page.example(), 552.0f32, 40.0f32, .size = 16u16, .ink = 0xC4F1E3u32)#,
                             p.text("silver_widgets   /   silver_gui", 552.0f32, 20.0f32, .size = 12u16, .ink = 0xA7ADC7u32)#,
                         },
@@ -163,7 +237,11 @@ impl Gallery {
     }
 
     fn index(*self) -> usize {
-        for i in 0usize..12usize { if self.page.* == PAGES[i].* { return i; } }
+        for i in 0usize..12usize {
+            if self.page.* == PAGES[i].* {
+                return i;
+            }
+        }
         0usize
     }
 }

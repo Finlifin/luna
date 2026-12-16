@@ -14,7 +14,6 @@
       48-byte stripes saturating x86-64 `mulx` execution ports.
     - Passes full SMHasher avalanche and collision quality tests.
 -}
-
 use builtin.text.str_data_addr;
 
 -- Official RapidHash / WyHash high-entropy odd secrets
@@ -58,8 +57,8 @@ unsafe fn read_u32_unaligned(addr: usize) -> u64 {
 
 unsafe fn read_small(base: usize, len: usize) -> u64 {
     let b0 = builtin.mem.raw_read(u8, base).as(u64);
-    let b_mid = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, builtin.math.wrapping_shr<usize>(len, 1)),).as(u64);
-    let b_last = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, len - 1),).as(u64);
+    let b_mid = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, builtin.math.wrapping_shr<usize>(len, 1))).as(u64);
+    let b_last = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, len - 1)).as(u64);
     or64(or64(shl64(b0, 56u32), shl64(b_mid, 32u32)), b_last)
 }
 
@@ -68,7 +67,7 @@ pub unsafe fn rapid_hash_bytes(base: usize, len: usize, seed_in: u64) -> u64 {
     let len_u64 = builtin.compiler.try_usize_to_u64(len) match {
         v? => v,
         null => 0,
-    };
+    }
     var seed = xor64(seed_in, rapid_mix(xor64(seed_in, SECRET0), SECRET1));
     var a: u64 = 0;
     var b: u64 = 0;
@@ -92,33 +91,30 @@ pub unsafe fn rapid_hash_bytes(base: usize, len: usize, seed_in: u64) -> u64 {
             var see1 = seed;
             var see2 = seed;
             while i >= 48 {
-                seed = rapid_mix(
-                    xor64(read_u64_unaligned(p), SECRET0),
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 8)), seed),
-                );
-                see1 = rapid_mix(
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 16)), SECRET1),
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 24)), see1),
-                );
-                see2 = rapid_mix(
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 32)), SECRET2),
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 40)), see2),
-                );
+                seed = rapid_mix(xor64(read_u64_unaligned(p), SECRET0), xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 8)), seed));
+                see1 =
+                    rapid_mix(
+                        xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 16)), SECRET1),
+                        xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 24)), see1),
+                    );
+                see2 =
+                    rapid_mix(
+                        xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 32)), SECRET2),
+                        xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 40)), see2),
+                    );
                 p = builtin.math.wrapping_add(p, 48);
                 i = i - 48;
             }
             seed = xor64(seed, xor64(see1, see2));
         }
         if i > 16 {
-            seed = rapid_mix(
-                xor64(read_u64_unaligned(p), SECRET2),
-                xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 8)), seed),
-            );
+            seed = rapid_mix(xor64(read_u64_unaligned(p), SECRET2), xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 8)), seed));
             if i > 32 {
-                seed = rapid_mix(
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 16)), SECRET2),
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 24)), seed),
-                );
+                seed =
+                    rapid_mix(
+                        xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 16)), SECRET2),
+                        xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 24)), seed),
+                    );
             }
         }
         a = read_u64_unaligned(builtin.math.wrapping_add(base, len - 16));
@@ -136,7 +132,7 @@ pub unsafe fn rapid_hash_bytes(base: usize, len: usize, seed_in: u64) -> u64 {
 pub fn rapid_hash_slice(bytes: Slice<u8>, .seed: u64 = DEFAULT_SEED) -> u64 {
     let len = bytes.len();
     if len == 0 {
-        return unsafe { rapid_hash_bytes(0, 0, seed) };
+        return unsafe { rapid_hash_bytes(0, 0, seed) }
     }
     unsafe { rapid_hash_bytes(bytes.as_addr(), len, seed) }
 }
@@ -146,11 +142,11 @@ pub fn rapid_hash_str(text: str, .seed: u64 = DEFAULT_SEED) -> u64 {
     let len = builtin.compiler.try_u64_to_usize(len_u64) match {
         v? => v,
         null => 0,
-    };
-    if len == 0 {
-        return unsafe { rapid_hash_bytes(0, 0, seed) };
     }
-    let addr = unsafe { str_data_addr(text) };
+    if len == 0 {
+        return unsafe { rapid_hash_bytes(0, 0, seed) }
+    }
+    let addr = unsafe { str_data_addr(text) }
     unsafe { rapid_hash_bytes(addr, len, seed) }
 }
 
@@ -187,7 +183,7 @@ impl Hasher for RapidHasher {
 
     fn write(*self, bytes: Slice<u8>) -> void {
         let len = bytes.len();
-        let h = unsafe { rapid_hash_bytes(bytes.as_addr(), len, self.state.*) };
+        let h = unsafe { rapid_hash_bytes(bytes.as_addr(), len, self.state.*) }
         self.state.* = h;
     }
 
@@ -224,13 +220,13 @@ impl Hasher for RapidHasher {
         let len = builtin.compiler.try_u64_to_usize(len_u64) match {
             v? => v,
             null => 0,
-        };
+        }
         if len == 0 {
             self.absorb_u64(255u64);
             return;
         }
-        let addr = unsafe { str_data_addr(value) };
-        let h = unsafe { rapid_hash_bytes(addr, len, self.state.*) };
+        let addr = unsafe { str_data_addr(value) }
+        let h = unsafe { rapid_hash_bytes(addr, len, self.state.*) }
         self.state.* = h;
     }
 }

@@ -38,11 +38,7 @@ fn update(pointer: *bool, retired: *bool, early: bool, explicit_resume: bool) ->
         ) =>
             do {
                 let previous = value.*;
-                let owner = Watch {
-                    retired: closed,
-                    value: value,
-                    original: previous,
-                }
+                let owner = Watch { retired: closed, value: value, original: previous }
                 value.* = not previous;
                 if early {
                     return previous;

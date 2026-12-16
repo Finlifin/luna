@@ -34,11 +34,7 @@ pub trait GraphView {
 }
 
 pub trait DirectedGraphView :- GraphView {
-    inline fn directed_neighbors(
-        *self,
-        node: NodeId,
-        dir: EdgeDirection,
-    ) -> #emit_item<Tuple<EdgeId, NodeId>> void;
+    inline fn directed_neighbors(*self, node: NodeId, dir: EdgeDirection) -> #emit_item<Tuple<EdgeId, NodeId>> void;
 
     fn in_degree(*self, node: NodeId) -> usize;
     fn out_degree(*self, node: NodeId) -> usize;
@@ -46,12 +42,7 @@ pub trait DirectedGraphView :- GraphView {
 
 pub trait MutGraph :- GraphView {
     fn add_node(*self, weight: NodeWeight) -> !AllocErr NodeId;
-    fn add_edge(
-        *self,
-        from: NodeId,
-        to: NodeId,
-        weight: EdgeWeight,
-    ) -> ![GraphErr, AllocErr] EdgeId;
+    fn add_edge(*self, from: NodeId, to: NodeId, weight: EdgeWeight) -> ![GraphErr, AllocErr] EdgeId;
     fn remove_node(*self, node: NodeId) -> ?NodeWeight;
     fn remove_edge(*self, edge: EdgeId) -> ?EdgeWeight;
     fn node_weight_mut(*self, node: NodeId) -> ?*NodeWeight;

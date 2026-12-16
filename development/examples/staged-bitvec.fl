@@ -28,10 +28,5 @@ fn patch_high_nibble(comptime byte: Byte) -> Byte {
 }
 
 fn run() -> Tuple<Byte, Byte, Byte, Byte> {
-    (
-        swap_nibbles(0),
-        swap_nibbles(255),
-        swap_nibbles(175),
-        patch_high_nibble(175),
-    )
+    (swap_nibbles(0), swap_nibbles(255), swap_nibbles(175), patch_high_nibble(175))
 }

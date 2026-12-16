@@ -12,9 +12,5 @@ pub const PACKAGE = {
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "True Struct-of-Arrays (SoA) containers: SoaVec<T> for structs via meta.structs reflection and dedicated StructOfTuple / SoaTupleVec for tuples.",
-    dependencies: {
-        std: {
-            namespace: "lang.flurry",
-        },
-    },
+    dependencies: { std: { namespace: "lang.flurry" } },
 }

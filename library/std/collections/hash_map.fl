@@ -879,14 +879,7 @@ where
 
     pub fn insert(*self, value: V) -> V
     where
-        outcomes
-            read(self)
-                and modify(self.map)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.map.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes read(self) and modify(self.map) and read(.heap) and write(.heap) and kill(self.map.buffer()) and kill(.heap) and system(),
     {
         let m = self.map.*;
         let cap = m.raw_cap.*;
@@ -902,8 +895,8 @@ where
 
     pub fn remove(self) -> V
     where
-        outcomes modify(self.map) and read(.heap) and write(.heap) and kill(self.map.buffer()) and kill(.heap) and system(),
-    = self.map.remove_slot(self.slot);
+        outcomes modify(self.map) and read(.heap) and write(.heap) and kill(self.map.buffer()) and kill(.heap) and system() =
+        self.map.remove_slot(self.slot);
 }
 
 pub struct VacantEntry
@@ -1123,13 +1116,7 @@ where
     pub fn and_modify(self, f: %c fn(*V) -> void) -> &self Self
     where
         c: Type.vars.Closure,
-        outcomes
-            modify(self)
-                and read(.external)
-                and write(.external)
-                and kill(self.buffer())
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         self match {
             .occupied(entry) => {

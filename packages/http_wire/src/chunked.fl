@@ -301,7 +301,15 @@ where
 
     pub fn feed(*self, input: Slice<u8>) -> ![ChunkErr, WireErr, AllocErr] bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(input'cell) and kill(self.pending.buffer()) and kill(self.decoded.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(input'cell)
+                and kill(self.pending.buffer())
+                and kill(self.decoded.buffer())
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and system(),
     {
         if input.len() > 0usize {
             self.pending.extend_from_slice(input)!;

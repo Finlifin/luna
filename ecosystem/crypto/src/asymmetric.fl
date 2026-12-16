@@ -42,11 +42,7 @@ pub trait DigestSigner where alg: Symbol, hash_alg: Symbol {
 pub trait DigestVerifier where alg: Symbol, hash_alg: Symbol {
     assoc Signature: Type;
 
-    fn verify_digest(
-        *self,
-        state: D,
-        signature: *Signature,
-    ) -> !CryptoErr void where D :- Digest<hash_alg>;
+    fn verify_digest(*self, state: D, signature: *Signature) -> !CryptoErr void where D :- Digest<hash_alg>;
 }
 
 {-

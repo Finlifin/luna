@@ -57,10 +57,7 @@ fn inferred_callbacks() -> bool {
     flag(true) and byte(42) == 42 and from_result(true) and invoke(forward)
 }
 
-fn choose(
-    value: defer First<Es>(),
-    state: *bool,
-) -> defer First<Es>() where Es: List<Type>, flag: bool {
+fn choose(value: defer First<Es>(), state: *bool) -> defer First<Es>() where Es: List<Type>, flag: bool {
     state.* = flag;
     value
 }
@@ -79,10 +76,7 @@ fn captured_clauses() -> bool {
     a and b and not state
 }
 
-fn tagged(
-    value: defer First<Es>(),
-    state: *.u8'builtin,
-) -> defer First<Es>() where Es: List<Type>, tag: .u8'builtin {
+fn tagged(value: defer First<Es>(), state: *.u8'builtin) -> defer First<Es>() where Es: List<Type>, tag: .u8'builtin {
     state.* = tag;
     value
 }
