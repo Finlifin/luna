@@ -29,35 +29,6 @@ impl Relocation {
     pub fn addend(self) -> ?i64 = self.addend;
 }
 
-impl ObjectFile {
-    pub fn relocations(self, index: usize) -> &self !ObjectErr Relocations {
-        let section = self.sections.row(index)!;
-        let rows = self.format match {
-            .elf64 => {
-                var table = self.input.table(0usize, 0usize, 24usize)!;
-                for i in 0usize..self.sections.count {
-                    let header = self.sections.row(i)!;
-                    let kind = header.size(4usize, 4usize)!;
-                    continue while kind != 4usize and kind != 9usize;
-                    continue while header.size(44usize, 4usize)! != index;
-                    let stride = if kind == 4usize { 24usize } else { 16usize }
-                    let size = header.size(32usize, 8usize)!;
-                    return error ObjectErr.InvalidTable while header.size(56usize, 8usize)! != stride or size % stride != 0usize;
-                    table = self.input.table(header.size(24usize, 8usize)!, size / stride, stride)!;
-                    break;
-                }
-                table
-            },
-            .coff => {
-                return error ObjectErr.Unsupported while builtin.math.bit_and(section.read(36usize, 4usize)!, 0x01000000u64) != 0u64;
-                self.input.table(section.size(24usize, 4usize)!, section.size(32usize, 2usize)!, 10usize)!
-            },
-            .mach64 => self.input.table(section.size(56usize, 4usize)!, section.size(60usize, 4usize)!, 8usize)!,
-        }
-        Relocations { rows: rows, format: self.format, slots: self.symbol_slots() }
-    }
-}
-
 impl Relocations {
     pub fn len(self) -> usize = self.rows.count;
 

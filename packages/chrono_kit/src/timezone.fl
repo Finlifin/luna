@@ -128,7 +128,7 @@ impl FixedTimeZone {
         FixedTimeZone {
             name: "UTC",
             tag: ZoneTag.utc,
-            offset: UtcOffset { total_seconds: 0i32 },
+            offset: UtcOffset.UTC,
         }
     }
 
@@ -222,7 +222,7 @@ impl CivilDateTime {
     pub pure fn new(
         date: CivilDate,
         time: CivilTime,
-        .offset: UtcOffset = UtcOffset { total_seconds: 0i32 },
+        .offset: UtcOffset = UtcOffset.UTC,
     ) -> !DateTimeErr Self {
         if not is_valid_civil_date(date) {
             return error DateTimeErr.InvalidDate;
@@ -235,7 +235,7 @@ impl CivilDateTime {
 
     pub pure fn from_utc_nanos(
         utc_epoch_nanos: i128,
-        .offset: UtcOffset = UtcOffset { total_seconds: 0i32 },
+        .offset: UtcOffset = UtcOffset.UTC,
     ) -> !DateTimeErr Self {
         let (date, time) = utc_nanos_to_civil_parts(utc_epoch_nanos, offset)!;
         CivilDateTime { date: date, time: time, offset: offset }

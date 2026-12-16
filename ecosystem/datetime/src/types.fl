@@ -44,9 +44,9 @@ derive Clone, Copy, Eq, Debug for Weekday;
     Validation and epoch conversion are delegated to `Calendar<system>`.
 -}
 pub struct CivilDate {
-    year: i32,
-    month: u8,
-    day: u8,
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
 }
 
 impl CivilDate {
@@ -70,10 +70,10 @@ derive Clone, Copy, Eq, Debug for CivilDate;
     nanosecond) independent of timezone or calendar system.
 -}
 pub struct CivilTime {
-    hour: u8,
-    minute: u8,
-    second: u8,
-    nanosecond: u32,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub nanosecond: u32,
 }
 
 impl CivilTime {

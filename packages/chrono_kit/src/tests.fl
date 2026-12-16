@@ -255,7 +255,7 @@ test ordinal_day_and_iso8601_week_numbers {
 }
 
 test rfc3339_zero_alloc_format_and_parse_roundtrip {
-    let utc0 = UtcOffset { total_seconds: 0i32 };
+    let utc0 = UtcOffset.UTC;
     let codec = Rfc3339Codec.new();
 
     -- Parse UTC timestamp with 9-digit nanosecond fraction via generic DateTimeFormat bound
@@ -369,7 +369,7 @@ test rfc3339_rejects_malformed_inputs {
 }
 
 test datetime_arithmetic_timezone_and_arena_formatting {
-    let utc0 = UtcOffset { total_seconds: 0i32 };
+    let utc0 = UtcOffset.UTC;
     let midnight = CivilTime { hour: 0u8, minute: 0u8, second: 0u8, nanosecond: 0u32 };
     let fallback_dt = CivilDateTime {
         date: CivilDate { year: 1970i32, month: 1u8, day: 1u8 },
@@ -427,7 +427,7 @@ test datetime_arithmetic_timezone_and_arena_formatting {
 }
 
 test system_clock_and_local_timezone_effect_handler {
-    let utc0 = UtcOffset { total_seconds: 0i32 };
+    let utc0 = UtcOffset.UTC;
     let midnight = CivilTime { hour: 0u8, minute: 0u8, second: 0u8, nanosecond: 0u32 };
     let fallback_dt = CivilDateTime {
         date: CivilDate { year: 1970i32, month: 1u8, day: 1u8 },
@@ -478,7 +478,7 @@ test std_clock_effect_civil_datetime {
     let tz_tokyo = FixedTimeZone.from_hours_minutes("Asia/Tokyo", 9i32)! {
         _ => { assumes false; FixedTimeZone.utc() },
     };
-    let utc0 = UtcOffset { total_seconds: 0i32 };
+    let utc0 = UtcOffset.UTC;
     let fallback_dt = CivilDateTime {
         date: CivilDate { year: 1970i32, month: 1u8, day: 1u8 },
         time: CivilTime { hour: 0u8, minute: 0u8, second: 0u8, nanosecond: 0u32 },

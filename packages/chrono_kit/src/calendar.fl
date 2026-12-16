@@ -285,7 +285,7 @@ test gregorian_ordinal_roundtrip {
     for year in 1999i32..2001i32 {
         for ordinal in 1u16..=days_in_year(year) {
             let date = date_from_ordinal(year, ordinal).unwrap();
-            assumes ordinal_day(date).unwrap() == ordinal;
+            std.panic.assert(ordinal_day(date).unwrap() == ordinal);
         }
     }
 }
@@ -294,12 +294,12 @@ test gregorian_civil_range_and_iso_rollover {
     let first = CivilDate { year: i32.MIN, month: 1u8, day: 1u8 }
     let last = CivilDate { year: i32.MAX, month: 12u8, day: 31u8 }
     let cal = GregorianCalendar.new();
-    assumes civil_from_days(days_from_civil(first).unwrap()).unwrap() == first;
-    assumes civil_from_days(days_from_civil(last).unwrap()).unwrap() == last;
-    assumes cal.ref.add_days(first, -1i64) matches error .Overflow;
-    assumes cal.ref.add_days(last, 1i64) matches error .Overflow;
-    assumes cal.ref.add_days(last, i64.MAX) matches error .Overflow;
-    assumes iso_week(last) matches error .Overflow;
-    assumes days_in_month_gregorian(2000i32, 0u8) matches error .InvalidDate;
-    assumes days_in_month_gregorian(2000i32, 13u8) matches error .InvalidDate;
+    std.panic.assert(civil_from_days(days_from_civil(first).unwrap()).unwrap() == first);
+    std.panic.assert(civil_from_days(days_from_civil(last).unwrap()).unwrap() == last);
+    std.panic.assert(cal.ref.add_days(first, -1i64) matches error .Overflow);
+    std.panic.assert(cal.ref.add_days(last, 1i64) matches error .Overflow);
+    std.panic.assert(cal.ref.add_days(last, i64.MAX) matches error .Overflow);
+    std.panic.assert(iso_week(last) matches error .Overflow);
+    std.panic.assert(days_in_month_gregorian(2000i32, 0u8) matches error .InvalidDate);
+    std.panic.assert(days_in_month_gregorian(2000i32, 13u8) matches error .InvalidDate);
 }

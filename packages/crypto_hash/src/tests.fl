@@ -21,7 +21,7 @@ fn make_blake3_input(len: usize) -> Vec<u8> {
 test blake3_input_sequence_keeps_unsigned_bytes {
     let input = make_blake3_input(503usize);
     for i in 0usize..input.ref.len() {
-        assumes input.ref.get(i).unwrap().as(usize) == i % 251usize;
+        std.panic.assert(input.ref.get(i).unwrap().as(usize) == i % 251usize);
     }
 }
 
@@ -357,10 +357,10 @@ test ct_eq_and_hex_roundtrip {
     let eq2 = ct_eq(parsed.ref.as_slice(), diff_bytes.ref.as_slice());
     assumes not eq2;
 
-    assumes from_hex("abc") matches error .InvalidHexLength;
-    assumes from_hex("zz") matches error .InvalidHexChar;
-    assumes from_hex("90é0a") matches error .InvalidHexChar;
-    assumes from_hex("").unwrap().ref.is_empty();
+    std.panic.assert(from_hex("abc") matches error .InvalidHexLength);
+    std.panic.assert(from_hex("zz") matches error .InvalidHexChar);
+    std.panic.assert(from_hex("90é0a") matches error .InvalidHexChar);
+    std.panic.assert(from_hex("").unwrap().ref.is_empty());
 }
 
 test hex_all_bytes_and_arena_identity {
@@ -370,15 +370,15 @@ test hex_all_bytes_and_arena_identity {
         input[i].* = i'bitvec[0..8].as(u8);
     }
     let text = to_hex(input.ref.as_slice());
-    assumes text.ref.len() == 512usize;
+    std.panic.assert(text.ref.len() == 512usize);
     let decoded: Vec<u8, .A = ArenaAllocator, .allocator = arena.ref> = from_hex<.A = ArenaAllocator, .allocator = arena.ref>(text.ref.as_str())! {
         _ => {
             assumes false;
             return;
         },
     }
-    assumes ct_eq(input.ref.as_slice(), decoded.ref.as_slice());
-    assumes arena.ref.total_allocated() > 0usize;
+    std.panic.assert(ct_eq(input.ref.as_slice(), decoded.ref.as_slice()));
+    std.panic.assert(arena.ref.total_allocated() > 0usize);
 }
 
 test blake3_segmented_reads_across_block_and_chunk_boundaries {
@@ -398,6 +398,6 @@ test blake3_segmented_reads_across_block_and_chunk_boundaries {
     let tail = Array<u8, 74>.from_repeat(0u8);
     reader.ref.fill(tail.ref.as_slice());
     let output = expected.ref.as_slice();
-    assumes ct_eq(output.ref.slice(0usize, 63usize).unwrap(), prefix.ref.as_slice());
-    assumes ct_eq(output.ref.slice(63usize, 137usize).unwrap(), tail.ref.as_slice());
+    std.panic.assert(ct_eq(output.ref.slice(0usize, 63usize).unwrap(), prefix.ref.as_slice()));
+    std.panic.assert(ct_eq(output.ref.slice(63usize, 137usize).unwrap(), tail.ref.as_slice()));
 }

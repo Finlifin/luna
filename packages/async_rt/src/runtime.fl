@@ -567,7 +567,8 @@ where
             },
         );
     };
-    (user_addr, |addr: usize, sz: usize, al: usize| { custom_free_raw<A>(addr, sz, al); })
+    let free: fn(usize, usize, usize) -> void = |addr: usize, sz: usize, al: usize| { custom_free_raw<A>(addr, sz, al); };
+    (user_addr, free)
 }
 
 fn try_alloc_typed(val: T) -> !AllocErr NonNull<T>

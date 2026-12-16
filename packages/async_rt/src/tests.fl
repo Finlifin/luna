@@ -287,9 +287,7 @@ test oneshot_send_and_closed_semantics {
         let producer = produce_oneshot(tx)#;
         let r1 = rx.await;
         check(producer.await);
-        let val = r1! {
-            .Closed => 0u32,
-        };
+        let val = r1.unwrap();
         -- Also test dropped sender -> ChannelErr.Closed
         let (tx2, rx2) = oneshot<u32>()#;
         let _ = tx2;
@@ -355,12 +353,12 @@ test async_mutex_contention_across_yields {
 
 struct OrderedDrop {
     tag: u32,
-    log_ptr: *Vec<u32>,
+    log_ptr: *EventLog,
 }
 
 impl Drop for OrderedDrop {
     fn drop(*self) {
-        self.log_ptr.*.push(self.tag.*);
+        record_event(self.log_ptr.*, self.tag.*);
     }
 }
 
@@ -368,7 +366,7 @@ async effect parent_task();
 async effect child_task();
 
 test cascading_nested_subtree_cancel_bottom_up_drop_order {
-    var log = Vec<u32>.new();
+    var log = EventLog.new();
     var rt = LocalRuntime.new_virtual();
     let log_ptr = log.ref;
     (do {
@@ -379,9 +377,9 @@ test cascading_nested_subtree_cancel_bottom_up_drop_order {
         yield_now()#;
         -- Cancel parent: child MUST unwind & drop strictly BEFORE parent!
         p.cancel()#;
-        check_eq_u64(log_ptr.len().as(u64), 2u64);
-        check_eq_u32(log_ptr[0].*, 200u32); -- child first!
-        check_eq_u32(log_ptr[1].*, 100u32); -- parent second!
+        check_eq_u64(log_ptr.len.*.as(u64), 2u64);
+        check_eq_u32(log_ptr.values[0].*, 200u32); -- child first!
+        check_eq_u32(log_ptr.values[1].*, 100u32); -- parent second!
         let _ = p;
     }# {
         async parent_task() => {

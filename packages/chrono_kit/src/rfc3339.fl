@@ -105,7 +105,7 @@ unsafe fn parse_utc_offset_raw(base: *u8, start: usize, len: usize, allow_compac
         if start.wrapping_add(1usize) != len {
             return error DateTimeErr.ParseFailed;
         }
-        return UtcOffset { total_seconds: 0i32 }
+        return UtcOffset.UTC;
     }
     if tz_b != 43u8 and tz_b != 45u8 {
         return error DateTimeErr.ParseFailed;
