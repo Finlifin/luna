@@ -41,6 +41,7 @@ enum Projection where M {
 
 struct Entry where M {
     content_dirty: bool,
+    outer_motion: bool,
     projection: Projection<M>,
     index: usize,
     id: u64,
@@ -91,7 +92,7 @@ where M, S :- Copy + Eq, A :- Copy,
         var mounted = node;
         let id = fresh_token();
         mounted.projection = output.as(u64);
-        self.entries.push(Entry<M> { content_dirty: false, projection: projection, id: id, index: index });
+        self.entries.push(Entry<M> { content_dirty: false, outer_motion: false, projection: projection, id: id, index: index });
         mounted
     }
 
@@ -166,7 +167,17 @@ where M, S :- Copy + Eq, A :- Copy,
                     node.props.visual.* = fx.visual;
                     node.props.motion_slot.* = fx.motion_slot;
                 },
-                .view(build) => node.* = build.*(model, index)#,
+                .view(build) => {
+                    let outer = node.decoration match {
+                        item? => item.as_ptr().animation.*,
+                        null => null,
+                    }
+                    entry.outer_motion.* = not (outer matches null);
+                    let projected = build.*(model, index)#;
+                    if outer is config? do {
+                        node.* = projected.motion(config);
+                    } else { node.* = projected; }
+                },
                 .width(target) => node.props.style.width.* = silver_layout.Dimension.px(target.*(model)),
             }
             if identity != dsl.Identity.position { node.identify(identity); }
@@ -243,8 +254,13 @@ where M, S :- Copy + Eq, A :- Copy,
                         self.effect_updates.* += 1u64;
                     },
                     .view(build) => {
+                        let outer_motion = entry.outer_motion.*;
                         var node = build.*(model, entry.index.*)# { theme_ctx() => theme, }
-                        let identity = app.mounted[target_node.index()].identity.*;
+                        let mounted = app.mounted[target_node.index()];
+                        if outer_motion {
+                            if mounted.animation.* is config? do { node = node.motion(config); }
+                        }
+                        let identity = mounted.identity.*;
                         if identity != dsl.Identity.position { node.identify(identity); }
                         node.projection = id;
                         app.patch_node(target_node, node)!;

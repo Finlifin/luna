@@ -1655,18 +1655,25 @@ test mounted_projection_lifetime_and_coalescing {
     var counts = Array<u32, 130>.from_repeat(0u32);
     var bindings = mounting.BindingSet<Array<u32, 130>, usize, bool>.new();
     var children = UiChildren.new();
+    let config = Motion.new(.hover = Pose.new(.x = 14.0f32));
+    let expected_motion: ?Motion = config;
     for i in 0usize..130usize {
-        children.push(bindings.bind(i, counted_label, .index = i));
+        let item = bindings.bind(i, counted_label, .index = i);
+        if i == 129usize { children.push(item.motion(config)); }
+        else { children.push(item); }
     }
     bindings.also(200usize);
     let root = bindings.mount(counts.ref, vbox { children })# { theme_ctx() => theme, }
     let _ = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    let id? = app.bindings.get(bindings.entries[129usize].id.*) else { builtin.control.runtime_abort(); }
+    check(app.mounted[id.index()].animation.* == expected_motion);
     for i in 0usize..130usize { check(counts[i].* == 1u32); }
     bindings.publish(129usize);
     bindings.publish(200usize);
     bindings.publish(129usize);
     bindings.flush(counts.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
     check(counts[129usize].* == 2u32 and counts[1usize].* == 1u32);
+    check(app.mounted[id.index()].animation.* == expected_motion);
     let _ = app.render_tree(vbox { spacer() }, null)! { _ => builtin.control.runtime_abort(), }
     bindings.publish(129usize);
     bindings.flush(counts.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
