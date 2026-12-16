@@ -27,6 +27,70 @@ impl Predicate {
     }
 }
 
+pub enum IntegerKind {
+    signed8,
+    signed16,
+    signed32,
+    signed64,
+    unsigned8,
+    unsigned16,
+    unsigned32,
+    unsigned64,
+    signed_size,
+    unsigned_size,
+}
+
+derive Clone, Copy, Eq for IntegerKind;
+
+impl IntegerKind {
+    pub fn parse(name: str) -> ?Self {
+        return .signed8 while name == "i8";
+        return .signed16 while name == "i16";
+        return .signed32 while name == "i32";
+        return .signed64 while name == "i64";
+        return .unsigned8 while name == "u8";
+        return .unsigned16 while name == "u16";
+        return .unsigned32 while name == "u32";
+        return .unsigned64 while name == "u64";
+        return .signed_size while name == "isize";
+        return .unsigned_size while name == "usize";
+        null
+    }
+
+    pub fn width(self) -> u32 {
+        let native = inline if build.target.is_64_bit() { 64u32 } else { 32u32 }
+        self match {
+            .signed8 => 8u32,
+            .signed16 => 16u32,
+            .signed32 => 32u32,
+            .signed64 => 64u32,
+            .unsigned8 => 8u32,
+            .unsigned16 => 16u32,
+            .unsigned32 => 32u32,
+            .unsigned64 => 64u32,
+            .signed_size => native,
+            .unsigned_size => native,
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        self match {
+            .signed8 => true,
+            .signed16 => true,
+            .signed32 => true,
+            .signed64 => true,
+            .unsigned8 => false,
+            .unsigned16 => false,
+            .unsigned32 => false,
+            .unsigned64 => false,
+            .signed_size => true,
+            .unsigned_size => false,
+        }
+    }
+
+    pub fn native(self) -> bool = self == IntegerKind.signed_size or self == IntegerKind.unsigned_size;
+}
+
 pub enum ValueType {
     product(usize),
     fallible(usize),
@@ -35,11 +99,20 @@ pub enum ValueType {
     optional(usize),
     nominal(usize),
     text,
-    signed32,
+    integer(IntegerKind),
     boolean,
 }
 
 derive Clone, Copy, Eq for ValueType;
+
+impl ValueType {
+    pub fn integer_kind(self) -> ?IntegerKind {
+        self match {
+            .integer(kind) => kind,
+            _ => null,
+        }
+    }
+}
 
 pub enum Op {
     retype(usize, ValueType),
@@ -63,7 +136,7 @@ pub enum Op {
     compare(Predicate, usize, usize),
     phi(usize, usize, usize, usize),
     param(usize, ValueType),
-    integer(u64),
+    integer(u64, IntegerKind),
     add(usize, usize),
     sub(usize, usize),
     mul(usize, usize),
@@ -153,7 +226,10 @@ impl Body {
             .compare(_, _, _) => .boolean,
             .boolean(_) => .boolean,
             .phi(_, a, _, _) => self.types[a].*,
-            _ => .signed32,
+            .integer(_, kind) => .integer(kind),
+            .add(lhs, _) => self.types[lhs].*,
+            .sub(lhs, _) => self.types[lhs].*,
+            .mul(lhs, _) => self.types[lhs].*,
         }
         self.types.push(ty);
         self.ops.push(op);
@@ -203,7 +279,7 @@ impl Display for Body {
                     .compare(pred, a, b) => std.fmt.format("(compare {} {} {})", pred.name(), a, b),
                     .phi(l, a, r, b) => std.fmt.format("(phi ({} {}) ({} {}))", l, a, r, b),
                     .param(index, _) => std.fmt.format("(param {})", index),
-                    .integer(bits) => std.fmt.format("(integer {})", bits),
+                    .integer(bits, kind) => std.fmt.format("(integer {}{} {})", if kind.signed() { "i" } else { "u" }, kind.width(), bits),
                     .add(a, b) => std.fmt.format("(add {} {})", a, b),
                     .sub(a, b) => std.fmt.format("(sub {} {})", a, b),
                     .mul(a, b) => std.fmt.format("(mul {} {})", a, b),
@@ -234,13 +310,13 @@ impl Display for Body {
 test display_call_operands {
     var body = Body.new();
     let entry = body.begin();
-    let a = body.emit(.param(0usize, .signed32));
-    let b = body.emit(.integer(3u64));
+    let a = body.emit(.param(0usize, .integer(.signed32)));
+    let b = body.emit(.integer(3u64, .signed32));
     let args: Array<usize, 2> = [b, a];
-    let result = body.call(4usize, args.as_slice(), .signed32);
+    let result = body.call(4usize, args.as_slice(), .integer(.signed32));
     body.finish(entry, .ret(result));
     let text = std.fmt.format("{}", body);
-    if text.as_str() != "(body (block 0 (value 0 (param 0)) (value 1 (integer 3)) (value 2 (call 4 1 0)) (return 2)))" {
+    if text.as_str() != "(body (block 0 (value 0 (param 0)) (value 1 (integer i32 3)) (value 2 (call 4 1 0)) (return 2)))" {
         std.process.abort();
     }
 }

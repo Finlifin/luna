@@ -1,4 +1,4 @@
-use body.ValueType;
+use body.{IntegerKind, ValueType}
 use lexer.{Input, expect, fail, identifier, take}
 use sources.{Source, qualify}
 use std.prelude.*;
@@ -106,7 +106,10 @@ impl TypeNode {
             null => {},
         }
         if count == 0usize {
-            return .primitive(.signed32) while path == "i32";
+            IntegerKind.parse(path) match {
+                kind? => return .primitive(.integer(kind)),
+                null => {},
+            }
             return .primitive(.boolean) while path == "bool";
             return .primitive(.text) while path == "str";
         }

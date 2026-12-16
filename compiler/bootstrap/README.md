@@ -21,8 +21,15 @@ behavior. It does not require identical diagnostic text.
 Use a Rust Luna build containing db39cbbb, aca5b0c1 and e07b293b
 for Unicode escape, type argument and enum payload validation.
 
-This frontend currently handles i32, bool and str signatures, forward calls,
-UTF-8 string literals, decimal literals, parentheses, addition, subtraction, multiplication,
+This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
+bits, isize, usize, bool and str in signatures. Nonnegative integer
+literals accept binary, octal, decimal and hexadecimal notation,
+separators and integer suffixes. Without a suffix, a known target type
+or the left operand supplies the width, falling back to i32. General
+integer inference, unary minus and casts remain open.
+
+It supports forward calls, UTF-8 string literals, parentheses,
+addition, subtraction, multiplication,
 expression bodies, sequential let and var bindings, reassignment, boolean
 locals, comparisons, short-circuit logic, while loops, conditional expressions
 with scoped bindings, guarded return, break and continue statements, and a

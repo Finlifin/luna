@@ -1,4 +1,4 @@
-use body.{Body, Op, Predicate, ValueType}
+use body.{Body, IntegerKind, Op, Predicate, ValueType}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
 use namespace.{Access, Namespace, Origin, Target, TypeUse}
 use sources.Project;
@@ -91,7 +91,7 @@ impl Program {
         if self.decls[index].count.* != 0usize {
             files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected main without parameters");
         }
-        if self.decls[index].result.* != ValueType.signed32 and self.decls[index].result.* != ValueType.unit {
+        if self.decls[index].result.* != ValueType.integer(.signed32) and self.decls[index].result.* != ValueType.unit {
             files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected i32 or void entry result");
         }
         index
@@ -938,6 +938,16 @@ impl Resolver {
         self.merge(s, fail_exit, alt, success, result)
     }
 
+    fn integer_hint(*self, expected: ?ValueType) -> IntegerKind {
+        let ty? = expected else { return .signed32; }
+        ty match {
+            .integer(kind) => kind,
+            .optional(id) => self.integer_hint(self.scope.*.definitions[id].args[0usize].*),
+            .fallible(id) => self.integer_hint(self.scope.*.definitions[id].args[0usize].*),
+            _ => .signed32,
+        }
+    }
+
     fn expression(*self, s: Input, decls: Slice<Declaration>, min_prec: usize, depth: usize, .expected: ?ValueType = null) -> usize {
         if depth > 256usize {
             s.reject(self.p.*, "expression nesting limit");
@@ -1013,8 +1023,8 @@ impl Resolver {
             expect(s, self.p, ")");
             nested
         } else {
-            number(s, token, self.p.*) match {
-                bits? => self.body.emit(.integer(bits)),
+            number(s, token, start, self.integer_hint(expected)) match {
+                (bits, kind)? => self.body.emit(.integer(bits, kind)),
                 null =>
                     lookup(s, self.locals.as_slice(), token) match {
                         index? =>
@@ -1137,10 +1147,10 @@ impl Resolver {
                 lhs = self.body.emit(.phi(origin, lhs, end, rhs));
                 continue;
             }
-            let rhs = self.expression(s, decls, prec + 1usize, depth + 1usize);
             let ty = self.body.types[lhs].*;
+            let rhs = self.expression(s, decls, prec + 1usize, depth + 1usize, .expected = ty);
             if
-                (ty != ValueType.signed32 and ty != ValueType.boolean)
+                (ty.integer_kind() == null and ty != ValueType.boolean)
                     or ty != self.body.types[rhs].*
                     or (ty == ValueType.boolean and op != "==" and op != "!=")
             {

@@ -1,4 +1,4 @@
-use body.ValueType;
+use body.{IntegerKind, ValueType}
 use crypto_hash.Sha256;
 use manifest.Package;
 use namespace.{Namespace, Origin}
@@ -164,6 +164,22 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
     }
 }
 
+-- Fixed primitive IDs from semantic_pool::Primitive.
+fn integer_id(kind: IntegerKind) -> u32 {
+    kind match {
+        .signed8 => 14u32,
+        .signed16 => 15u32,
+        .signed32 => 16u32,
+        .signed64 => 17u32,
+        .unsigned8 => 19u32,
+        .unsigned16 => 20u32,
+        .unsigned32 => 21u32,
+        .unsigned64 => 22u32,
+        .signed_size => 24u32,
+        .unsigned_size => 25u32,
+    }
+}
+
 fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) {
     ty match {
         .product(child) => nominal_term(h, scope, files, packages, child),
@@ -172,7 +188,7 @@ fn type_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slic
         .optional(child) => nominal_term(h, scope, files, packages, child),
         .nominal(child) => nominal_term(h, scope, files, packages, child),
         .unit => primitive(h, 0u8, 9u32),
-        .signed32 => primitive(h, 0u8, 16u32),
+        .integer(kind) => primitive(h, 0u8, integer_id(kind)),
         .boolean => primitive(h, 0u8, 2u32),
         .text => primitive(h, 0u8, 4u32),
     }
@@ -274,7 +290,7 @@ pub fn physical(ty: ValueType, layouts: Slice<?Digest>) -> Digest {
         .nominal(id) => layouts[id].*.unwrap(),
         .boolean => tag_layout(1u32),
         .unit => unit("struct"),
-        .signed32 => tag_layout(32u32),
+        .integer(kind) => tag_layout(kind.width()),
         .text => text_layout(),
     }
 }
@@ -288,7 +304,14 @@ fn direct(ty: ValueType, nominal: Slice<?Digest>) -> Digest {
         .nominal(id) => nominal[id].*.unwrap(),
         .text => node("repr", [inline_term(0u8, 4u32), text_layout()]),
         .unit => unit("void"),
-        .signed32 => node("i", [atom("32")]),
+        .integer(kind) => {
+            if kind.native() {
+                node("repr", [inline_term(0u8, integer_id(kind)), tag_layout(kind.width())])
+            } else {
+                let width = std.fmt.format("{}", kind.width());
+                node(if kind.signed() { "i" } else { "u" }, [atom(width.as_str())])
+            }
+        },
         -- RawTag.PRIMITIVE and Primitive.Bool's canonical fixed id.
         .boolean => node("repr", [inline_term(0u8, 2u32), node("int", [atom("1")])]),
     }

@@ -9,14 +9,18 @@ use native;
 use sources.Source;
 use std.prelude.*;
 
-fn signed(pred: Predicate) -> IntPredicate {
+fn comparison(pred: Predicate, ty: ValueType) -> IntPredicate {
+    let unsigned = ty match {
+        .integer(kind) => not kind.signed(),
+        _ => false,
+    }
     pred match {
         .eq => .eq,
         .ne => .ne,
-        .lt => .slt,
-        .le => .sle,
-        .gt => .sgt,
-        .ge => .sge,
+        .lt => if unsigned { .ult } else { .slt },
+        .le => if unsigned { .ule } else { .sle },
+        .gt => if unsigned { .ugt } else { .sgt },
+        .ge => if unsigned { .uge } else { .sge },
     }
 }
 
@@ -32,7 +36,7 @@ struct Layouts {
     tags: Vec<Vec<u64>>,
     tag_types: Vec<?llvm_kit.Type>,
     types: Vec<?Representation>,
-    word: llvm_kit.Type,
+    integers: Array<llvm_kit.Type, 4>,
     flag: llvm_kit.Type,
     size: llvm_kit.Type,
     text: llvm_kit.Type,
@@ -55,7 +59,15 @@ impl Layouts {
             .nominal(id) => self.resolve(id),
             .boolean => self.flag.*,
             .unit => std.process.abort(),
-            .signed32 => self.word.*,
+            .integer(
+                kind,
+            ) =>
+                kind.width() match {
+                    8u32 => self.integers[0usize].*,
+                    16u32 => self.integers[1usize].*,
+                    32u32 => self.integers[2usize].*,
+                    _ => self.integers[3usize].*,
+                },
             .text => self.text.*,
         }
     }
@@ -141,10 +153,10 @@ fn lower(functions: Slice<?Function>, index: usize, body: *Body, layout: *Layout
                     builder.store(slots[slot].*, values[value].*.unwrap())!;
                     values[value].*.unwrap()
                 },
-                .compare(pred, a, b) => builder.compare(signed(pred), values[a].*.unwrap(), values[b].*.unwrap())!,
+                .compare(pred, a, b) => builder.compare(comparison(pred, body.types[a].*), values[a].*.unwrap(), values[b].*.unwrap())!,
                 .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*.unwrap(), blocks[r].*, values[b].*.unwrap())!,
                 .param(j, _) => f.parameter(j.as(u32))!,
-                .integer(bits) => f.constant_of(layout.word.*, bits)!,
+                .integer(bits, kind) => f.constant_of(layout.get(.integer(kind)), bits)!,
                 .literal(id) => {
                     let text = body.strings[id].as_str();
                     let fields = [f.global_bytes(text), f.constant_of(layout.size.*, text.len().as(u64))!];
@@ -245,7 +257,7 @@ pub fn compile(
         tags: tags,
         tag_types: tag_types,
         types: types,
-        word: ctx.integer(32u32)!,
+        integers: [ctx.integer(8u32)!, ctx.integer(16u32)!, ctx.integer(32u32)!, ctx.integer(64u32)!],
         flag: ctx.integer(1u32)!,
         size: size,
         text: ctx.structure(fields.as_slice())!,
@@ -407,7 +419,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         lower(functions.as_slice(), i, program.bodies[i], layout)!;
     }
     let main? = functions[entry].* else { return error LlvmErr.Malformed; }
-    let wrapper = module.function("main", layout.word.*, 0u32)!;
+    let wrapper = module.function("main", layout.get(.integer(.signed32)), 0u32)!;
     let builder = wrapper.entry().builder();
     let args = Vec<Value>.new();
     let status = if program.decls[entry].result.* == ValueType.unit {

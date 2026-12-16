@@ -38,6 +38,26 @@ def nested(expr):
 
 
 CASES = {
+    "unsigned_compare": (
+        "fn higher(x: u8, y: u8) -> bool = x > y; "
+        "fn main() -> i32 { if higher(0xffu8, 127) { 42 } else { 1 } }", 42),
+    "sized_literals": (
+        "fn check(a: i8, b: i16, c: i64, d: u16, e: u32, f: u64) -> bool { "
+        "a + 1 == 42 and b == 0o52 and c == 0b10_1010 and d == 65535 and "
+        "e > 2147483647 and f > 9223372036854775807 } "
+        "fn main() -> i32 { if check(41i8, 42i16, 42i64, 65535u16, 4294967295u32, "
+        "18446744073709551615u64) { 42 } else { 1 } }", 42),
+    "size_types": (
+        "fn ok(x: isize, y: usize) -> bool { x < 43 and y > 41 } "
+        "fn main() -> i32 { if ok(42isize, 42usize) { 42 } else { 0 } }", 42),
+    "integer_record": (
+        "struct Pair { first: u8, second: u64 } "
+        "fn ok(p: Pair) -> bool = p.second > 255 and p.first == 42; "
+        "fn main() -> i32 { if ok(Pair { first: 42, second: 256 }) { 42 } else { 0 } }", 42),
+    "signed_range": ("fn bad() -> i8 = 128; fn main() -> i32 = 0;", None),
+    "unsigned_range": ("fn bad() -> u8 = 256u8; fn main() -> i32 = 0;", None),
+    "wide_range": ("fn bad() -> u64 = 18446744073709551616u64; fn main() -> i32 = 0;", None),
+    "signed_mismatch": ("fn bad() -> u16 = 42i16; fn main() -> i32 = 0;", None),
     "payload_match": (
         "enum Action { idle, inc(i32), add(i32, i32) } "
         "fn apply(a: Action) -> i32 { a match { .idle => 0, .inc(x) => x + 1, .add(x, y) => x + y } } "
