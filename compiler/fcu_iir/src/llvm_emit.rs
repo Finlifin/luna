@@ -5124,6 +5124,144 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
+    fn project_store_place(
+        &mut self,
+        ctx: &FnEmitCtx<'_>,
+        root: LocalIdx,
+        fields: &[body_ir::PlaceField],
+    ) -> StorePlace {
+        let mut ptr = ctx.local_slots[root.index()];
+        let mut cur_term = ctx.unit.locals[root.index()].ty.core;
+        let mut is_volatile_store = self.term_contains_volatile(cur_term, 0);
+        // Issue 0111: if `root` is an occurrence-narrowed `?Struct` local (`if x != null { x.f = v; }`),
+        // unwrap its optional layer(s) to point at the payload before field projection.
+        if !fields.is_empty() {
+            let mut guard = 0;
+            while let TermData::Optional(inner) =
+                self.fcu.pool.view(unwrap_value_term(self.fcu, cur_term))
+            {
+                if inner == TermId::NEVER || guard >= 8 {
+                    break;
+                }
+                if !has_option_case_in_env(self.fcu, inner, &[]) {
+                    let opt_ll = self.lower_type(cur_term);
+                    ptr = self.sink.build_struct_gep(opt_ll, ptr, 1, "assign_opt_pay");
+                }
+                cur_term = inner;
+                guard += 1;
+            }
+        }
+        for (step_idx, fld) in fields.iter().enumerate() {
+            if let TermData::Nominal { decl, args } = self.fcu.pool.view(cur_term) {
+                if self
+                    .fcu
+                    .decls
+                    .is_field_volatile(&self.fcu.pool, decl, fld.index)
+                {
+                    is_volatile_store = true;
+                }
+                let arg_vec: Vec<TermId> = args.into_iter().collect();
+                if let Some((outer_bits, mut specs)) =
+                    bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0)
+                {
+                    let mut acc_off = 0u32;
+                    let mut target_w = 0u32;
+                    let mut cur_step = step_idx;
+                    loop {
+                        let fi = fields[cur_step].index as usize;
+                        let Some(&(bo, bw, ft)) = specs.get(fi) else {
+                            break;
+                        };
+                        acc_off += bo;
+                        target_w = bw;
+                        cur_step += 1;
+                        if cur_step >= fields.len() {
+                            break;
+                        }
+                        if let TermData::Nominal {
+                            decl: sub_d,
+                            args: sub_a,
+                        } = self.fcu.pool.view(ft)
+                        {
+                            let sub_av: Vec<TermId> = sub_a.into_iter().collect();
+                            if let Some((_, sub_specs)) =
+                                bit_packed_struct_fields(self.fcu, sub_d, &sub_av, 0)
+                            {
+                                specs = sub_specs;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let outer_ty = self.sink.define_type(LlvmTypeDesc::Int(outer_bits.max(1)));
+                    return StorePlace {
+                        ptr,
+                        volatile: is_volatile_store,
+                        packed: Some((outer_ty, acc_off, target_w)),
+                    };
+                }
+            }
+            let is_union_or_newtype =
+                if let TermData::Nominal { decl, .. } = self.fcu.pool.view(cur_term) {
+                    self.fcu
+                        .decls
+                        .nominals
+                        .get(decl.0)
+                        .is_some_and(|h| matches!(h.kind, DeclKind::Union | DeclKind::Newtype))
+                } else {
+                    false
+                };
+            if !is_union_or_newtype {
+                let cur_ty = self.lower_type(cur_term);
+                ptr = self
+                    .sink
+                    .build_struct_gep(cur_ty, ptr, fld.index, "place_gep");
+            }
+            if let Some(next_t) = self.project_field_term(cur_term, fld.index) {
+                cur_term = next_t;
+                if self.term_contains_volatile(cur_term, 0) {
+                    is_volatile_store = true;
+                }
+            }
+        }
+        StorePlace {
+            ptr,
+            volatile: is_volatile_store,
+            packed: None,
+        }
+    }
+
+    fn store_place_value(&mut self, place: StorePlace, value: LlvmValId) {
+        if place.volatile {
+            self.sink.build_store_volatile(value, place.ptr);
+        } else {
+            self.sink.build_store(value, place.ptr);
+        }
+    }
+
+    fn store_bit_range(
+        &mut self,
+        place: StorePlace,
+        storage: LlvmTypeId,
+        start: u32,
+        width: u32,
+        value: LlvmValId,
+    ) {
+        if width == 0 {
+            return;
+        }
+        let old = if place.volatile {
+            self.sink
+                .build_load_volatile(storage, place.ptr, "bit_base")
+        } else {
+            self.sink.build_load(storage, place.ptr, "bit_base")
+        };
+        let updated = self
+            .sink
+            .build_bit_update(old, start, width, value, "bit_upd");
+        self.store_place_value(place, updated);
+    }
+
     fn emit_inst(&mut self, ctx: &mut FnEmitCtx<'_>, id: IirId) -> Result<LlvmValId, EmitError> {
         let prev = self.sink.debug_location(ctx.unit.span(id).start);
         let block = ctx.unit.op(id) == Some(crate::IirOp::Block);
@@ -5584,123 +5722,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let v = self.emit_inst(ctx, value)?;
                 let val_term = ctx.unit.tys[value.index()].core;
-                let mut ptr = ctx.local_slots[root.index()];
-                let mut cur_term = ctx.unit.locals[root.index()].ty.core;
-                let mut is_volatile_store = self.term_contains_volatile(cur_term, 0);
-                let fields_vec: Vec<_> = fields.into_iter().collect();
-                // Issue 0111: if `root` is an occurrence-narrowed `?Struct` local (`if x != null { x.f = v; }`),
-                // unwrap its optional layer(s) to point at the payload before field projection.
-                if !fields_vec.is_empty() {
-                    let mut guard = 0;
-                    while let TermData::Optional(inner) =
-                        self.fcu.pool.view(unwrap_value_term(self.fcu, cur_term))
-                    {
-                        if inner == TermId::NEVER || guard >= 8 {
-                            break;
-                        }
-                        if !has_option_case_in_env(self.fcu, inner, &[]) {
-                            let opt_ll = self.lower_type(cur_term);
-                            ptr = self.sink.build_struct_gep(opt_ll, ptr, 1, "assign_opt_pay");
-                        }
-                        cur_term = inner;
-                        guard += 1;
-                    }
-                }
-                for (step_idx, fld) in fields_vec.iter().enumerate() {
-                    if let TermData::Nominal { decl, args } = self.fcu.pool.view(cur_term) {
-                        if self
-                            .fcu
-                            .decls
-                            .is_field_volatile(&self.fcu.pool, decl, fld.index)
-                        {
-                            is_volatile_store = true;
-                        }
-                        let arg_vec: Vec<TermId> = args.into_iter().collect();
-                        if let Some((outer_bits, mut specs)) =
-                            bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0)
-                        {
-                            let mut acc_off = 0u32;
-                            let mut target_w = 0u32;
-                            let mut cur_step = step_idx;
-                            loop {
-                                let fi = fields_vec[cur_step].index as usize;
-                                let Some(&(bo, bw, ft)) = specs.get(fi) else {
-                                    break;
-                                };
-                                acc_off += bo;
-                                target_w = bw;
-                                cur_step += 1;
-                                if cur_step >= fields_vec.len() {
-                                    break;
-                                }
-                                if let TermData::Nominal {
-                                    decl: sub_d,
-                                    args: sub_a,
-                                } = self.fcu.pool.view(ft)
-                                {
-                                    let sub_av: Vec<TermId> = sub_a.into_iter().collect();
-                                    if let Some((_, sub_specs)) =
-                                        bit_packed_struct_fields(self.fcu, sub_d, &sub_av, 0)
-                                    {
-                                        specs = sub_specs;
-                                        continue;
-                                    }
-                                }
-                                break;
-                            }
-                            let outer_ty =
-                                self.sink.define_type(LlvmTypeDesc::Int(outer_bits.max(1)));
-                            let old_val = self.sink.build_load(outer_ty, ptr, "bp_old");
-                            let v_bits = if is_float_term(self.fcu, val_term) {
-                                let int_ty =
-                                    self.sink.define_type(LlvmTypeDesc::Int(target_w.max(1)));
-                                self.sink.build_conv_signedness(
-                                    UnaryConvOp::BitConvert,
-                                    v,
-                                    true,
-                                    int_ty,
-                                    true,
-                                    "bp_f2i",
-                                )
-                            } else {
-                                v
-                            };
-                            let updated = self.sink.build_bit_update(
-                                old_val,
-                                acc_off,
-                                target_w.max(1),
-                                v_bits,
-                                "bp_upd",
-                            );
-                            self.sink.build_store(updated, ptr);
-                            return Ok(self.sink.const_null(inst_ty));
-                        }
-                    }
-                    let is_union_or_newtype =
-                        if let TermData::Nominal { decl, .. } = self.fcu.pool.view(cur_term) {
-                            self.fcu.decls.nominals.get(decl.0).is_some_and(|h| {
-                                matches!(h.kind, DeclKind::Union | DeclKind::Newtype)
-                            })
-                        } else {
-                            false
-                        };
-                    if !is_union_or_newtype {
-                        let cur_ty = self.lower_type(cur_term);
-                        ptr = self
-                            .sink
-                            .build_struct_gep(cur_ty, ptr, fld.index, "place_gep");
-                    }
-                    if let Some(next_t) = self.project_field_term(cur_term, fld.index) {
-                        cur_term = next_t;
-                        if self.term_contains_volatile(cur_term, 0) {
-                            is_volatile_store = true;
-                        }
-                    }
-                }
-                if is_volatile_store {
-                    self.sink.build_store_volatile(v, ptr);
+                let place = self.project_store_place(ctx, root, &fields);
+                if let Some((outer_ty, acc_off, target_w)) = place.packed {
+                    let v_bits = if is_float_term(self.fcu, val_term) {
+                        let int_ty = self.sink.define_type(LlvmTypeDesc::Int(target_w.max(1)));
+                        self.sink.build_conv_signedness(
+                            UnaryConvOp::BitConvert,
+                            v,
+                            true,
+                            int_ty,
+                            true,
+                            "bp_f2i",
+                        )
+                    } else {
+                        v
+                    };
+                    self.store_bit_range(place, outer_ty, acc_off, target_w, v_bits);
                 } else {
-                    self.sink.build_store(v, ptr);
+                    self.store_place_value(place, v);
                 }
                 Ok(self.sink.const_null(inst_ty))
             }
@@ -8303,23 +8342,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::BitAssign {
                 root,
+                fields,
+                storage_type,
                 start,
                 end,
                 value,
-                ..
             } => {
                 let new_bits = self.emit_inst(ctx, value)?;
-                let slot = ctx.local_slots[root.index()];
-                let root_ty = self.lower_type(ctx.unit.locals[root.index()].ty.core);
-                let base = self.sink.build_load(root_ty, slot, "bit_base");
-                let updated = self.sink.build_bit_update(
-                    base,
-                    start,
-                    end.saturating_sub(start),
-                    new_bits,
-                    "bit_upd",
-                );
-                self.sink.build_store(updated, slot);
+                let place = self.project_store_place(ctx, root, &fields);
+                let (storage, offset) = match place.packed {
+                    Some((outer_ty, offset, _)) => (outer_ty, offset),
+                    None => (self.lower_type(storage_type.core), 0),
+                };
+                self.store_bit_range(place, storage, offset + start, end - start, new_bits);
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::BitUpdate {
@@ -15480,6 +15515,13 @@ struct CAbiCallPlan {
 struct ActiveDpDropFrame {
     loop_depth: usize,
     slots: Vec<(LlvmValId, LlvmTypeId, TermId)>,
+}
+
+struct StorePlace {
+    ptr: LlvmValId,
+    volatile: bool,
+    // Bit-packed fields share the containing word, offset and field width in bits.
+    packed: Option<(LlvmTypeId, u32, u32)>,
 }
 
 struct FnEmitCtx<'a> {

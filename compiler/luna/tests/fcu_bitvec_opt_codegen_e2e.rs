@@ -591,3 +591,34 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0215_projected_bit_assignment() {
+    let src = r#"
+struct Reg { tag: u64, bits: BitVec<32>, tail: u64 }
+struct Frame { prefix: u32, reg: Reg }
+^attrs.packed.bit
+struct Packed { prefix: u8, bits: BitVec<16>, tail: u8 }
+
+fn main() -> i32 {
+    var f = Frame {
+        prefix: 7u32,
+        reg: Reg { tag: 1u64, bits: 0x1234560Au32'bitvec, tail: 2u64 },
+    };
+    f.reg.bits[4..8] = f.reg.bits[0..4];
+    if f.reg.bits.as(u32) != 0x123456AAu32 { return 1i32; }
+    if f.prefix != 7u32 or f.reg.tag != 1u64 or f.reg.tail != 2u64 { return 2i32; }
+    var p = Packed { prefix: 1u8, bits: 0xABCDu16'bitvec, tail: 2u8 };
+    p.bits[4..12] = 0x12u8'bitvec;
+    if p.bits.as(u16) != 0xA12Du16 or p.prefix != 1u8 or p.tail != 2u8 { return 3i32; }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("bit_field", src, opt, BitVecOptConfig::default()),
+            0,
+            "{opt:?}"
+        );
+    }
+}
