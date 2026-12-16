@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 270d033c or later for
-global constant storage and local quote carrier checks.
+Use a Rust Luna build from this branch at 8fd0b785 or later for
+global constant storage, write checks and quote forwarding.
 
 Parenthesized calls in type expressions use the comptime evaluator.
 A function can forward a Type parameter, construct a nominal type from
@@ -45,7 +45,8 @@ different local owners. The FL3 environment uses erased pointer slots and
 the delivery signature retains the concrete pointee. A global pointer
 constant also works as a quote or nominal default.
 Its target declaration supplies identity, including for aliases. It needs
-no hidden parameter. Free function clause defaults can use earlier inputs
+no hidden parameter and only emits storage when the address is used.
+Free function clause defaults can use earlier inputs
 after inference. By-value quotes and runtime environments nested in
 generic type arguments still need delivery support.
 

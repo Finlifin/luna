@@ -199,7 +199,21 @@ def field_write(view, body="p.b.n.* = 42;", helper=""):
 PUT_N = "pub fn put_n(x: *Leaf)\nwhere outcomes write(x.n)\n{ x.n.* = 42; } "
 
 
+CONST_POINTER = "const N: i32 = 42; const P: *i32 = N.ref; "
+SET_QUOTE = "fn set() where quote p: lift *i32 { p.* = 17; } "
+RELAY_SET = SET_QUOTE + "fn relay() where quote a: lift *i32, quote b: lift *i32 { set<b>(); } "
+
+
 CASES = {
+    "write_const_callback": (CONST_POINTER + "fn set(p: *i32) { p.* = 17; } fn main() -> i32 { let f = set; f(P); P.* }", None),
+    "write_const_unsafe_read": (CONST_POINTER + "unsafe fn get(p: *i32) -> i32 = p.*; fn main() -> i32 { let f = get; unsafe { f(P) } }", 42),
+    "write_const_direct": (CONST_POINTER + "fn main() -> i32 { P.* = 17; P.* }", None),
+    "write_const_alias": (CONST_POINTER + "fn main() -> i32 { let p = P; p.* = 17; P.* }", None),
+    "write_const_argument": (CONST_POINTER + "fn set(p: *i32) { p.* = 17; } fn main() -> i32 { set(P); P.* }", None),
+    "write_const_return": (CONST_POINTER + "fn addr() -> *i32 = P; fn main() -> i32 { addr().* = 17; P.* }", None),
+    "write_const_quote": (CONST_POINTER + SET_QUOTE + "fn main() -> i32 { set<P>(); P.* }", None),
+    "write_const_relay": (CONST_POINTER + RELAY_SET + "fn main() -> i32 { let x = 0; relay<x.ref, P>(); P.* }", None),
+    "write_const_other": (CONST_POINTER + RELAY_SET + "fn main() -> i32 { let x = 0; relay<P, x.ref>(); x }", 17),
     "write_ptr_field": (field_write("write(p.b.n)"), 42),
     "write_ptr_readonly": (field_write("read(p.b.n)"), None),
     "write_ptr_sibling": (field_write("write(p.b.m)"), None),

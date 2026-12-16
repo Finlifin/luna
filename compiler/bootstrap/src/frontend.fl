@@ -56,6 +56,7 @@ fn separator(s: Input, start: usize, p: *usize) {
 }
 
 enum Binding {
+    global(usize, usize),
     immutable(usize),
     slot(usize, bool),
 }
@@ -1042,6 +1043,12 @@ impl Resolver {
             let index? = lookup(s, self.locals.as_slice(), key) else { continue; }
             let local = self.locals[index];
             let a = local.binding.* match {
+                .global(id, ptr) => {
+                    if address.is_some() {
+                        s.reject(node.pos.*, "expected addressable place");
+                    }
+                    Argument.global(id, .pointer(ptr))
+                },
                 .slot(id, _) => {
                     if address.is_none() {
                         s.reject(node.pos.*, "expected stable pointer");
@@ -2093,6 +2100,7 @@ impl Resolver {
                     lookup(s, self.locals.as_slice(), token) match {
                         index? =>
                             self.locals[index].binding.* match {
+                                .global(id, ptr) => self.body.emit(.global(id, ptr)),
                                 .immutable(value) => value,
                                 .slot(id, _) => {
                                     let consume = affine(self.scope.*, self.body.slots[id].*);
@@ -2529,6 +2537,7 @@ impl Resolver {
             }
             let index? = lookup(s, self.locals.as_slice(), name) else { s.reject(self.p.*, "unknown assignment target"); }
             let slot = self.locals[index].binding.* match {
+                .global(_, _) => s.reject(self.p.*, "cannot reassign a quote"),
                 .immutable(_) => s.reject(self.p.*, "cannot reassign immutable binding"),
                 .slot(id, mutable) => {
                     if not mutable {
@@ -2575,7 +2584,11 @@ fn resolve(
             for j in 0usize..env.len() {
                 let (pos, ty)? = scope.value_slot(header, j) else { continue; }
                 let value = env[j].* match {
-                    .global(id, .pointer(ptr)) => body.emit(.global(id, ptr)),
+                    .global(id, .pointer(ptr)) => {
+                        -- Passing identity alone does not reference storage.
+                        locals.push(Local { start: pos, binding: Binding.global(id, ptr) });
+                        continue;
+                    },
                     .global(_, _) => s.reject(pos, "invalid global carrier"),
                     .runtime(_, _) => continue,
                     .variable(_, _, _) => body.emit(.clause(j, ty)),
@@ -2953,6 +2966,11 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, paths: *Path
                     work.push(Root { source: base, path: path });
                 }
             },
+            .clause(_, .pointer(_)) => {
+                if access {
+                    origins.push(Root { source: id, path: path });
+                }
+            },
             .global(_, _) => origins.push(Root { source: id, path: path }),
             .depend(base, dep) => {
                 work.push(Root { source: base, path: path });
@@ -3327,13 +3345,17 @@ fn check_outcomes(
                         }
                         changed = merge_effects(ambient[i], mask) or changed;
                     },
-                    .indirect(value, _, _, _) => {
+                    .indirect(value, start, n, _) => {
                         let .function(id) = body.types[value].* else { std.process.abort(); }
-                        let .function(clean, _) = scope.definitions[id].origin.* else { std.process.abort(); }
-                        if not clean {
-                            changed = merge_effects(ambient[i], UNKNOWN) or changed;
-                        }
-                        continue;
+                        let .function(clean, dangerous) = scope.definitions[id].origin.* else { std.process.abort(); }
+                        continue while clean;
+                        changed = merge_effects(ambient[i], UNKNOWN) or changed;
+
+                        -- Unsafe callback obligations are checked by the caller.
+                        continue while dangerous;
+                        first = start;
+                        count = n;
+                        direct_access = modify_access;
                     },
                     .requirement(interface, member, _, _, _, _) => {
                         if not contracts[interface][member].is_pure.* {
@@ -3346,6 +3368,10 @@ fn check_outcomes(
                 for k in 0usize..count {
                     var cursor = direct_access;
                     var value = direct;
+                    if direct_access == modify_access {
+                        value = body.args[first + k].*;
+                        continue while not contains_pointer(scope, body.types[value].*);
+                    }
                     target match {
                         index? => {
                             value = body.args[first + k].*;
@@ -3388,6 +3414,9 @@ fn check_outcomes(
                                     }
                                 },
                                 .address(_, _, _) => {},
+                                -- Open quotes are external. The concrete body
+                                -- resolves them to a parameter or a global.
+                                .clause(_, _) => changed = merge_effects(ambient[i], UNKNOWN) or changed,
                                 .global(_, _) => {
                                     if writing {
                                         files[d.owner].input().reject(d.start, "write to constant storage");
