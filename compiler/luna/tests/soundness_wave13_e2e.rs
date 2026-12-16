@@ -208,7 +208,7 @@ impl Reader for PtrReader {
 }
 
 ^attrs.compilation.inline_never
-fn call_wo_dyn(p: *i32, r: dyn Reader, depth: i32) -> i32 {
+fn call_wo_dyn(p: *i32, r: *dyn Reader, depth: i32) -> i32 {
     if depth > 0 {
         let _ = SINK.fetch_add(1u64, AtomicOrdering.seq_cst);
         return call_wo_dyn(p, r, depth - 1);
