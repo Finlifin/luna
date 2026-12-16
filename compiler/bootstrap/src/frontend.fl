@@ -101,6 +101,88 @@ impl Program {
     }
 }
 
+struct ParameterSource {
+    name: usize,
+    fallback: ?usize,
+}
+
+derive Clone, Copy for ParameterSource;
+
+-- Default values are prepared in declaration scope even if every call
+-- supplies an override. A reference reads a previously prepared argument.
+enum DefaultValue {
+    previous(usize),
+    absent(usize),
+    integer(u64, IntegerKind),
+    boolean(bool),
+    text(usize),
+}
+
+derive Clone, Copy for DefaultValue;
+
+struct Parameter {
+    name: usize,
+    fallback: ?DefaultValue,
+}
+
+derive Clone, Copy for Parameter;
+
+fn prepare_default(
+    s: Input,
+    pos: usize,
+    ty: ValueType,
+    scope: *Namespace,
+    earlier: Slice<Parameter>,
+    types: Slice<ValueType>,
+    first: usize,
+) -> DefaultValue {
+    var p = pos;
+    let token = next(s, p.ref);
+    if token == "null" {
+        return ty match {
+            .optional(id) => DefaultValue.absent(id),
+            _ => s.reject(pos, "null default requires an optional type"),
+        }
+    }
+    if token.starts_with("\"") {
+        if ty != ValueType.text {
+            s.reject(pos, "expected str parameter");
+        }
+        p = pos;
+        let _ = string_literal(s, p.ref);
+        return .text(pos);
+    }
+    if token == "true" or token == "false" {
+        if ty != ValueType.boolean {
+            s.reject(pos, "expected bool parameter");
+        }
+        return .boolean(token == "true");
+    }
+    ty match {
+        .integer(kind) => {
+            number(s, token, pos, kind) match {
+                (bits, actual)? => {
+                    if kind != actual {
+                        s.reject(pos, "wrong integer default type");
+                    }
+                    return .integer(bits, kind);
+                },
+                null => {},
+            }
+        },
+        _ => {},
+    }
+    for i in first..earlier.len() {
+        var at = earlier[i].name.*;
+        continue while identifier(s, at.ref) != token;
+        if types[i].* != ty or affine(scope, ty) or contains_pointer(scope, ty) {
+            s.reject(pos, "expected a copyable scalar default of the declared type");
+        }
+        return .previous(i - first);
+    }
+    s.reject(pos, "unsupported default expression")
+}
+
 struct Signature {
     receiver: bool,
     access: Access,
@@ -210,7 +292,7 @@ pub fn check(project: *Project) -> Program {
     let contracts = Vec<Vec<Signature>>.new();
     let signatures = Vec<Signature>.new();
     let types = Vec<TypeUse>.new();
-    let names = Vec<usize>.new();
+    let names = Vec<ParameterSource>.new();
     let params = Vec<ValueType>.new();
     let scope = Namespace.new();
     for i in 0usize..project.packages.len() {
@@ -316,18 +398,22 @@ pub fn check(project: *Project) -> Program {
             let first = names.len();
             if not take(s, p.ref, ")") {
                 while true {
+                    let optional = take(s, p.ref, ".");
+                    if optional and (contract.is_some() or strategy.is_some()) {
+                        s.reject(p, "trait defaults are unsupported");
+                    }
                     let address = take(s, p.ref, "*");
                     let param_start = p;
                     let param = identifier(s, p.ref);
                     for j in first..names.len() {
-                        var previous = names[j].*;
+                        var previous = names[j].name.*;
                         if identifier(s, previous.ref) == param {
                             s.reject(p, "duplicate parameter");
                         }
                     }
-                    names.push(param_start);
+                    var fallback: ?usize = null;
                     if param == "self" {
-                        if not nested or first + 1usize != names.len() {
+                        if optional or not nested or first != names.len() {
                             s.reject(param_start, "invalid receiver");
                         }
                         receiver = true;
@@ -338,7 +424,13 @@ pub fn check(project: *Project) -> Program {
                         }
                         expect(s, p.ref, ":");
                         types.push(TypeUse.parse(s, p.ref));
+                        if optional {
+                            expect(s, p.ref, "=");
+                            fallback = p;
+                            let _ = next(s, p.ref);
+                        }
                     }
+                    names.push(ParameterSource { name: param_start, fallback: fallback });
                     break while take(s, p.ref, ")");
                     expect(s, p.ref, ",");
                     break while take(s, p.ref, ")");
@@ -350,7 +442,7 @@ pub fn check(project: *Project) -> Program {
                 let pos = p;
                 let root = identifier(s, p.ref);
                 for i in first..names.len() {
-                    var at = names[i].*;
+                    var at = names[i].name.*;
                     if identifier(s, at.ref) == root {
                         view = i - first;
                     }
@@ -438,7 +530,7 @@ pub fn check(project: *Project) -> Program {
     scope.resolve_fields(files);
     let instances = bind_implementations(scope.ref, files, implementations.as_slice());
     derivations.expand(scope.ref, files, instances.ref, functions.ref);
-    let parameter_names = Vec<usize>.new();
+    let parameters = Vec<Parameter>.new();
     let decls = Vec<Declaration>.new();
     for i in 0usize..functions.len() {
         let sig = signatures[functions[i].signature.*];
@@ -460,8 +552,16 @@ pub fn check(project: *Project) -> Program {
         }
         let first = params.len();
         for j in sig.first.*..sig.first.* + sig.count.* {
-            parameter_names.push(names[j].*);
-            params.push(types[j].resolve(scope.ref, files, sig.owner.*, .subject = subject));
+            let ty = types[j].resolve(scope.ref, files, sig.owner.*, .subject = subject);
+            if interface.is_some() and names[j].fallback.*.is_some() {
+                files[sig.owner.*].input().reject(names[j].name.*, "trait defaults are unsupported");
+            }
+            let fallback: ?DefaultValue = names[j].fallback.* match {
+                pos? => prepare_default(files[sig.owner.*].input(), pos, ty, scope.ref, parameters.as_slice(), params.as_slice(), first),
+                null => null,
+            }
+            parameters.push(Parameter { name: names[j].name.*, fallback: fallback });
+            params.push(ty);
         }
         let result = sig.result match {
             ty? => ty.resolve(scope.ref, files, sig.owner.*, .subject = subject),
@@ -498,7 +598,7 @@ pub fn check(project: *Project) -> Program {
     let bodies = Vec<Body>.new();
     let uses = Vec<Vec<Loan>>.new();
     for i in 0usize..decls.len() {
-        let (body, loans) = resolve(files, scope.ref, decls.as_slice(), parameter_names.as_slice(), params.as_slice(), i);
+        let (body, loans) = resolve(files, scope.ref, decls.as_slice(), parameters.as_slice(), params.as_slice(), i);
         check_moves(files[decls[i].owner.*].input(), body.ref);
         uses.push(loans);
         bodies.push(body);
@@ -519,6 +619,7 @@ struct Loan {
 derive Clone, Copy for Loan;
 
 struct Resolver {
+    parameters: Slice<Parameter>,
     loans: Vec<Loan>,
     subject: ?usize,
     files: Slice<Source>,
@@ -1004,35 +1105,89 @@ impl Resolver {
     }
 
     fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize) -> usize {
-        let args = Vec<usize>.new();
+        let signature = decls[callee].*;
+        let slots = Vec<?usize>.new();
+        for i in 0usize..signature.count {
+            slots.push(null);
+        }
+        var positional = 0usize;
         receiver match {
-            value? => args.push(value),
+            value? => {
+                slots[0usize].* = value;
+                positional = 1usize;
+            },
             null => {},
         }
-        if not take(s, self.p, ")") {
-            while true {
-                let signature = decls[callee].*;
-                if args.len() >= signature.count {
-                    s.reject(self.p.*, "too many arguments");
+        while not take(s, self.p, ")") {
+            -- A leading dot may instead start an inferred enum variant.
+            var look = self.p.*;
+            var named: ?usize = null;
+            if take(s, look.ref, ".") {
+                let name = identifier(s, look.ref);
+                if take(s, look.ref, "=") {
+                    for i in 0usize..signature.count {
+                        let param = self.parameters[signature.first + i].*;
+                        var at = param.name;
+                        if param.fallback.is_some() and identifier(self.files[signature.owner].input(), at.ref) == name {
+                            named = i;
+                            break;
+                        }
+                    }
+                    if named.is_none() {
+                        s.reject(self.p.*, "unknown named argument");
+                    }
+                    self.p.* = look;
                 }
-                let ty = self.params[signature.first + args.len()].*;
-                let arg = self.expression(s, decls, 1usize, depth + 1usize, .expected = ty);
-                if self.body.types[arg].* != ty {
-                    s.reject(self.p.*, "argument type or arity mismatch");
-                }
-                args.push(arg);
-                break while take(s, self.p, ")");
-                expect(s, self.p, ",");
-                break while take(s, self.p, ")");
             }
+            let slot = named match {
+                index? => index,
+                null => {
+                    while positional < signature.count and self.parameters[signature.first + positional].fallback.*.is_some() {
+                        positional += 1usize;
+                    }
+                    if positional == signature.count {
+                        s.reject(self.p.*, "too many positional arguments");
+                    }
+                    positional += 1usize;
+                    positional - 1usize
+                },
+            }
+            if slots[slot].*.is_some() {
+                s.reject(self.p.*, "duplicate argument");
+            }
+            let ty = self.params[signature.first + slot].*;
+            let arg = self.expression(s, decls, 1usize, depth + 1usize, .expected = ty);
+            if self.body.types[arg].* != ty {
+                s.reject(self.p.*, "argument type mismatch");
+            }
+            slots[slot].* = arg;
+            break while take(s, self.p, ")");
+            expect(s, self.p, ",");
         }
-        if args.len() != decls[callee].count.* {
-            s.reject(self.p.*, "incorrect argument count");
+        let args = Vec<usize>.new();
+        for i in 0usize..signature.count {
+            let value = slots[i].* match {
+                explicit? => explicit,
+                null => {
+                    let fallback? = self.parameters[signature.first + i].fallback.* else { s.reject(self.p.*, "missing argument"); }
+                    fallback match {
+                        .previous(index) => args[index].*,
+                        .absent(id) => self.body.emit(.absent(id)),
+                        .integer(bits, kind) => self.body.emit(.integer(bits, kind)),
+                        .boolean(flag) => self.body.emit(.boolean(flag)),
+                        .text(pos) => {
+                            var cursor = pos;
+                            let index = self.body.strings.len();
+                            self.body.strings.push(string_literal(self.files[signature.owner].input(), cursor.ref));
+                            self.body.emit(.literal(index))
+                        },
+                    }
+                },
+            }
+            self.retain(value, null);
+            args.push(value);
         }
-        for i in 0usize..args.len() {
-            self.retain(args[i].*, null);
-        }
-        self.body.call(callee, args.as_slice(), decls[callee].result.*)
+        self.body.call(callee, args.as_slice(), signature.result)
     }
 
     fn nominal(*self, s: Input, path: str, start: usize) -> usize {
@@ -1580,7 +1735,7 @@ fn resolve(
     files: Slice<Source>,
     scope: *Namespace,
     decls: Slice<Declaration>,
-    names: Slice<usize>,
+    parameters: Slice<Parameter>,
     params: Slice<ValueType>,
     i: usize,
 ) -> Tuple<Body, Vec<Loan>> {
@@ -1592,9 +1747,10 @@ fn resolve(
     let locals = Vec<Local>.new();
     for j in 0usize..d.count {
         let arg = body.emit(.param(j, params[d.first + j].*));
-        locals.push(Local { start: names[d.first + j].*, binding: bind_local(body.ref, arg, false) });
+        locals.push(Local { start: parameters[d.first + j].name.*, binding: bind_local(body.ref, arg, false) });
     }
     var resolver = Resolver {
+        parameters: parameters,
         loans: Vec<Loan>.new(),
         subject: d.subject,
         files: files,

@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 73d921f0 or later for trait
-member disambiguation and generated signature checks.
+Use a Rust Luna build from this branch at 25a1ba6b or later for
+integer argument validation and generated signature checks.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer
@@ -28,6 +28,13 @@ separators and integer suffixes. Without a suffix, a known target type
 or the left operand supplies the width, falling back to i32. General
 integer inference and unary minus remain open. The .as(T) suffix accepts
 integer and boolean inputs for conversion to an integer type.
+
+Functions and inherent methods accept optional runtime parameters. Callers
+supply overrides by name. Explicit inputs are evaluated in source order
+before missing defaults are supplied in declaration order. Supported
+defaults are integer, boolean and string literals, null and references to
+earlier copyable scalar inputs. General default expressions, trait defaults
+and comptime function parameters remain open.
 
 It supports forward calls, UTF-8 string literals, parentheses,
 addition, subtraction, multiplication,

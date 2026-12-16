@@ -76,7 +76,38 @@ def named_pair(actual):
     )
 
 
+def optional_call(actual, fallback="2"):
+    return (
+        f"fn add(a: i32, .b: i32 = {fallback}, .neg: bool = false) -> i32 "
+        "{ if neg { a - b } else { a + b } } "
+        f"fn main() -> i32 = add({actual});"
+    )
+
+
 CASES = {
+    "default_scalar": (optional_call("40"), 42),
+    "default_override": (optional_call("44, .neg = true"), 42),
+    "default_reverse": (optional_call(".neg = true, 50, .b = 8"), 42),
+    "default_previous": (optional_call("21", "a"), 42),
+    "default_invalid": (optional_call("40, .b = 2", "false"), None),
+    "default_duplicate": (optional_call("40, .b = 2, .b = 8"), None),
+    "default_unknown": (optional_call("40, .c = 2"), None),
+    "default_anchor": (optional_call(".a = 40"), None),
+    "default_positional": (optional_call("40, 2"), None),
+    "default_missing": (optional_call(".b = 2"), None),
+    "default_enum": (
+        "enum Flag { yes, no } fn pick(f: Flag, .value: i32 = 42) -> i32 { "
+        "f match { .yes => value, .no => 0 } } fn main() -> i32 = pick(.yes);", 42),
+    "default_optional": (
+        "fn get(.value: ?i32 = null) -> i32 { value match { v? => v, null => 40 } } "
+        "fn main() -> i32 = get() + get(.value = 2);", 42),
+    "default_inherent": (
+        "struct Count { n: i32 } impl Count { fn get(self, .delta: i32 = 2) -> i32 = self.n + delta; } "
+        "fn main() -> i32 = Count { n: 40 }.get();", 42),
+    "default_cross_module": ({
+        "defs.fl": 'pub fn get(.text: str = "default", .n: i32 = 1) -> i32 = n;',
+        "main.fl": "fn main() -> i32 = defs.get(.n = 42);",
+    }, 42),
     "named_reverse": (named_pair(".B = i32, .A = bool"), 42),
     "named_first": (named_pair(".A = bool, i32"), 42),
     "named_last": (named_pair(".B = i32, bool"), 42),
