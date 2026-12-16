@@ -22,7 +22,11 @@ test integer_assembly {
     let reference =
         [0x48u8, 0x89u8, 0xf8u8, 0x48u8, 1u8, 0xf0u8, 0xc3u8, 0x49u8, 0x89u8, 0xf9u8, 0x4cu8, 15u8, 0xafu8, 0xceu8, 0x4cu8, 0x89u8, 0xc8u8, 0xc3u8];
     let bytes = assembler.bytes();
-    expect(bytes.eq(reference.as_slice().ref));
+    let expected_bytes = reference.as_slice();
+    expect(bytes.len() == expected_bytes.len());
+    for i in 0usize..expected_bytes.len() {
+        expect(bytes[i].* == expected_bytes[i].*);
+    }
     var pos = 0usize;
     for line in source.lines() {
         let input? = bytes.subslice_from(pos) else { fail() }

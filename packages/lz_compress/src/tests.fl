@@ -494,13 +494,15 @@ test compression_tier2_protocol_and_arena_allocator {
 test compression_propagates_custom_allocator_exhaustion {
     let layout = Layout.new(8u64, 8u64).unwrap();
     var backing = Array<u64, 1>.from_repeat(0u64);
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var fixed = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     let raw = Array<u8, 32>.from_repeat(0x41u8);
     let input = raw.ref.as_slice();
-    assumes lz4_compress_block<.A = FixedBufferAllocator, .allocator = fixed.ref>(input) matches error AllocErr.OutOfMemory;
-    assumes lzss_compress<.A = FixedBufferAllocator, .allocator = fixed.ref>(input) matches error AllocErr.OutOfMemory;
-    assumes packbits_compress<.A = FixedBufferAllocator, .allocator = fixed.ref>(input) matches error AllocErr.OutOfMemory;
+    std.panic.assert(lz4_compress_block<.A = FixedBufferAllocator, .allocator = fixed.ref>(input) matches error AllocErr.OutOfMemory);
+    std.panic.assert(lzss_compress<.A = FixedBufferAllocator, .allocator = fixed.ref>(input) matches error AllocErr.OutOfMemory);
+    std.panic.assert(packbits_compress<.A = FixedBufferAllocator, .allocator = fixed.ref>(input) matches error AllocErr.OutOfMemory);
     let packed = packbits_compress(input);
     let decoded = packbits_decompress<.A = FixedBufferAllocator, .allocator = fixed.ref>(packed.ref.as_slice());
     assumes decoded matches error AllocErr.OutOfMemory;
@@ -508,27 +510,27 @@ test compression_propagates_custom_allocator_exhaustion {
 
 test compression_frame_limits_and_missing_tokens {
     let incomplete: Array<u8, 2> = [0x02u8, 0x41u8];
-    assumes lzss_decompress(incomplete.ref.as_slice()) matches error CompressErr.UnexpectedEof;
+    std.panic.assert(lzss_decompress(incomplete.ref.as_slice()) matches error CompressErr.UnexpectedEof);
     let short_frame: Array<u8, 2> = [0x03u8, 0x41u8];
-    assumes delta_varint_decode(short_frame.ref.as_slice()) matches error CompressErr.UnexpectedEof;
+    std.panic.assert(delta_varint_decode(short_frame.ref.as_slice()) matches error CompressErr.UnexpectedEof);
     let trailing: Array<u8, 2> = [0u8, 0u8];
-    assumes delta_varint_decode(trailing.ref.as_slice()) matches error CompressErr.CorruptStream;
+    std.panic.assert(delta_varint_decode(trailing.ref.as_slice()) matches error CompressErr.CorruptStream);
     let overflow = Array<u8, 10>.from_repeat(0xFFu8);
-    assumes delta_varint_decode(overflow.ref.as_slice()) matches error CompressErr.CorruptStream;
+    std.panic.assert(delta_varint_decode(overflow.ref.as_slice()) matches error CompressErr.CorruptStream);
 
     let values: Array<i64, 2> = [1i64, -1i64];
     let frame = delta_varint_encode(values.ref.as_slice());
     let limited = DeltaVarintCodec.new(.max_elements = 1usize);
     let output = Array<u8, 16>.from_repeat(0u8);
-    assumes
+    std.panic.assert(
         limited.ref.as(Decompress<.delta_varint>).decompress_chunk(frame.ref.as_slice(), output.ref.as_slice())
-            matches error CompressErr.BufferTooSmall;
+            matches error CompressErr.BufferTooSmall);
     let codec = DeltaVarintCodec.new();
     let (_, written, status) = codec.ref.as(Decompress<.delta_varint>).decompress_chunk(frame.ref.as_slice(), output.ref.as_slice()).unwrap();
     assumes status matches CompressStatus.finished;
     assumes written == 16usize;
-    assumes output.ref.as_slice().get(0usize) matches 1u8?;
-    assumes output.ref.as_slice().get(15usize) matches 255u8?;
+    std.panic.assert(output.ref.as_slice().get(0usize) matches 1u8?);
+    std.panic.assert(output.ref.as_slice().get(15usize) matches 255u8?);
 }
 
 test compression_chunk_limits_precede_destination_capacity {
@@ -538,11 +540,11 @@ test compression_chunk_limits_precede_destination_capacity {
     let dst = output.ref.as_slice();
     let lz4 = Lz4BlockCodec.new(.max_output_len = 63usize);
     let block = lz4_compress_block(src);
-    assumes lz4.ref.as(Decompress<.lz4>).decompress_chunk(block.ref.as_slice(), dst) matches error CompressErr.BufferTooSmall;
+    std.panic.assert(lz4.ref.as(Decompress<.lz4>).decompress_chunk(block.ref.as_slice(), dst) matches error CompressErr.BufferTooSmall);
     let lzss = LzssCodec.new(.max_output_len = 63usize);
     let window = lzss_compress(src);
-    assumes lzss.ref.as(Decompress<.lzss>).decompress_chunk(window.ref.as_slice(), dst) matches error CompressErr.BufferTooSmall;
+    std.panic.assert(lzss.ref.as(Decompress<.lzss>).decompress_chunk(window.ref.as_slice(), dst) matches error CompressErr.BufferTooSmall);
     let rle = PackBitsCodec.new(.max_output_len = 63usize);
     let run = packbits_compress(src);
-    assumes rle.ref.as(Decompress<.packbits>).decompress_chunk(run.ref.as_slice(), dst) matches error CompressErr.BufferTooSmall;
+    std.panic.assert(rle.ref.as(Decompress<.packbits>).decompress_chunk(run.ref.as_slice(), dst) matches error CompressErr.BufferTooSmall);
 }

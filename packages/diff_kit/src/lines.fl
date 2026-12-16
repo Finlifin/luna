@@ -3,7 +3,10 @@ use std.prelude.*;
 
 const DIGITS_10: str = "0123456789";
 
-pub unsafe fn read_byte_ptr(ptr: *u8, idx: usize) -> u8 {
+pub unsafe fn read_byte_ptr(ptr: *u8, idx: usize) -> u8
+where
+    outcomes read(ptr'refcell(idx..idx + 1usize)),
+{
     builtin.mem.read(ptr.padding_add(idx))
 }
 
@@ -185,6 +188,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     if value == 0 {
         out.push_str("0")!;

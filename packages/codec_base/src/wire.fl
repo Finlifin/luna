@@ -26,8 +26,8 @@ pub pure fn encoded_len(len: usize, bytes: usize, symbols: usize, pad: bool) -> 
 }
 
 test codec_encoded_length_checked_before_writing {
-    assumes encoded_len(usize.MAX, 3usize, 4usize, true).is_none();
-    assumes encoded_len(usize.MAX, 5usize, 8usize, false).is_none();
+    std.panic.assert(encoded_len(usize.MAX, 3usize, 4usize, true).is_none());
+    std.panic.assert(encoded_len(usize.MAX, 5usize, 8usize, false).is_none());
     assumes encoded_len(1usize, 3usize, 4usize, false) matches 2usize?;
     assumes encoded_len(3usize, 5usize, 8usize, false) matches 5usize?;
 }

@@ -265,7 +265,7 @@ fn round_trip_boundary(old: str, new: str, context: usize) {
     let restored = apply_patch(old, patch.as_str())! {
         _ => std.process.abort(),
     }
-    assumes restored.equals_str(new);
+    std.panic.assert(restored.equals_str(new));
 }
 
 test diff_terminal_line_enters_or_leaves_context {

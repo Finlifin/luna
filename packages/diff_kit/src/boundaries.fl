@@ -11,7 +11,7 @@ test diff_shortest_script_walks_both_inputs {
             let a = samples[i].*;
             let b = samples[j].*;
             let ops = diff_bytes(a, b);
-            assumes ops.ref.len() == a.len() + b.len() - lcs_length(a, b);
+            std.panic.assert(ops.ref.len() == a.len() + b.len() - lcs_length(a, b));
             var x = 0usize;
             var y = 0usize;
             for k in 0usize..ops.ref.len() {
@@ -32,7 +32,7 @@ test diff_shortest_script_walks_both_inputs {
                     },
                 }
             }
-            assumes x == a.len() and y == b.len();
+            std.panic.assert(x == a.len() and y == b.len());
         }
     }
 }
@@ -42,7 +42,7 @@ fn roundtrip(a: str, b: str, context: usize) {
     let restored = apply_patch(a, delta.ref.as_str())! {
         _ => std.process.abort(),
     }
-    assumes restored.ref.as_str() == b;
+    std.panic.assert(restored.ref.as_str() == b);
 }
 
 test diff_unterminated_line_becomes_interior {

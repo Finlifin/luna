@@ -106,6 +106,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(old_text, patch, old_s'cell, patch_s'cell) and modify(cur, out_lines, A.as(Allocator).alloc_state_view(alloc)) and kill(out_lines.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     let old_cnt = old_s.len();
     let p_cnt = patch_s.len();

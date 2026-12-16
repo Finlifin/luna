@@ -1,6 +1,6 @@
 use binary_kit.{BinaryErr, Cursor}
 use builtin.fmt.ByteWriter;
-use x86.{Branch, CodeErr, Instruction, Operation, Register}
+use x86.{CodeErr, Operation, Register}
 
 fn encode_pair(out: *Cursor, op: Operation, dst: Register, src: Register) -> !BinaryErr void {
     -- IMUL encodes its destination in reg. The other operations use r/m.
@@ -35,49 +35,5 @@ fn operation(input: *Cursor) -> !CodeErr Operation {
             Operation.imul
         },
         _ => error CodeErr.Opcode,
-    }
-}
-
-impl Instruction {
-    fn write(self, out: *Cursor) -> !BinaryErr void {
-        self match {
-            .ret => out.write_byte(0xc3u8),
-            .branch { kind, displacement } => {
-                out.write_byte(kind.opcode())!;
-                out.put(4usize, displacement'bitvec.as(u32).as(u64))
-            },
-            .binary { op, dst, src } => encode_pair(out, op, dst, src),
-        }
-    }
-
-    pub fn encode(self, output: Slice<u8>) -> !CodeErr usize {
-        return error CodeErr.Capacity while output.len() < self.size();
-        let out = Cursor.new(output);
-        self.write(out.ref)! {
-            _ => return error CodeErr.Capacity,
-        }
-        out.position()
-    }
-
-    -- Decodes one instruction. Advance by size() to process subsequent bytes.
-    pub fn decode(source: Slice<u8>) -> !CodeErr Self {
-        let input = Cursor.new(source);
-        let prefix = byte(input.ref)!;
-        return Instruction.ret while prefix == 0xc3u8;
-        if prefix == 0xe8u8 or prefix == 0xe9u8 {
-            let kind = if prefix == 0xe8u8 { Branch.call } else { Branch.jump }
-            let bits = input.read(4usize)! {
-                _ => return error CodeErr.Truncated,
-            }
-            return Instruction.branch { kind: kind, displacement: bits'bitvec[0..32].as(i32) }
-        }
-        return error CodeErr.Opcode while prefix < 0x48u8 or prefix > 0x4du8 or prefix'bitvec[1..2].as(u8) != 0u8;
-        let op = operation(input.ref)!;
-        let fields = byte(input.ref)!;
-        return error CodeErr.Operand while fields'bitvec[6..8].as(u8) != 3u8;
-        let reg = Register.decode((prefix'bitvec[2..3] ++ fields'bitvec[3..6]).as(u8))!;
-        let rm = Register.decode((prefix'bitvec[0..1] ++ fields'bitvec[0..3]).as(u8))!;
-        let (dst, src) = if op matches .imul { (reg, rm) } else { (rm, reg) }
-        Instruction.binary { op: op, dst: dst, src: src }
     }
 }

@@ -59,7 +59,10 @@ impl Cursor {
         data
     }
 
-    pub fn write(*self, input: Slice<u8>) -> !BinaryErr void {
+    pub fn write(*self, input: Slice<u8>) -> !BinaryErr void
+    where
+        outcomes modify(self, self.bytes.*'cell) and builtin.read(input'cell) and system(),
+    {
         let dest = self.view(self.offset.*, input.len())!;
         dest.copy_from_slice(input)! {
             _ => return error BinaryErr.Bounds,

@@ -206,7 +206,7 @@ test codec_hex_and_url_classes_cover_every_byte {
             value? => value.as(u8),
             null => INVALID,
         }
-        assumes HEX_DEC_LUT[i / 16usize][i % 16usize].* == digit;
+        std.panic.assert(HEX_DEC_LUT[i / 16usize][i % 16usize].* == digit);
         let unreserved = RFC3986_UNRESERVED_LUT[i / 16usize][i % 16usize].* != 0u8;
         assumes unreserved == is_rfc3986_unreserved(byte);
     }
