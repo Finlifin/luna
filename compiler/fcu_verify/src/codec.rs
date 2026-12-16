@@ -354,6 +354,10 @@ impl FootprintEntry {
             });
         }
         let (kind, slot, field_or_target) = match g {
+            SignatureGuarantee::ReadView(slot, _) => (FootprintKind::Read, slot, Projection::Whole),
+            SignatureGuarantee::WriteView(slot, _) => {
+                (FootprintKind::Write, slot, Projection::Whole)
+            }
             SignatureGuarantee::Read(slot, path) => {
                 (FootprintKind::Read, slot, Projection::fields(path))
             }

@@ -27,6 +27,49 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let trait_view = r#"
+trait State {
+    spec fn region(*self) -> MemoryView { self }
+    fn get(*self) -> i32 where outcomes read(Self.region(self));
+}
+struct Data { n: i32, m: i32 }
+impl State for Data {
+    spec fn region(*self) -> MemoryView { self.n'refcell }
+    fn get(*self) -> i32 { self.n.* }
+}
+fn fetch(p: *A) -> i32
+where A: Type, requires A :- State, outcomes read(A.as(State).region(p))
+{ p.get() }
+fn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref) }
+"#;
+    check("trait_view", trait_view, 0, &[]);
+    check(
+        "trait_view_sibling",
+        &trait_view.replace("self.n.*", "self.m.*"),
+        1,
+        &["[E7308]", "read(self.m)"],
+    );
+
+    let union = trait_view.replace(
+        "self.n'refcell",
+        "union_view(self.n'refcell, self.m'refcell)",
+    );
+    check(
+        "trait_union",
+        &union.replace("self.n.*", "self.m.*"),
+        0,
+        &[],
+    );
+    check(
+        "trait_union_sibling",
+        &union
+            .replace("m: i32", "m: i32, z: i32")
+            .replace("m: 0", "m: 0, z: 1")
+            .replace("self.n.*", "self.z.*"),
+        1,
+        &["[E7308]", "read(self.z)"],
+    );
+
     let method = r#"
 trait Inspect {
     fn inspect(*self, other: *i32) -> i32 where outcomes read(self) and write(other);

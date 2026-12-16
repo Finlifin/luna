@@ -581,6 +581,9 @@ pub enum SignatureGuarantee<'a> {
     KillRegion(u32),
     ReadEnv(u32),
     WriteEnv(u32),
+    /// Parameter slot and view member ordinal within the declaring trait.
+    ReadView(u32, u32),
+    WriteView(u32, u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -592,6 +595,8 @@ impl<'a> SignatureGuarantee<'a> {
             Self::KillRegion(root) => out.extend([20, root]),
             Self::ReadEnv(slot) => out.extend([21, slot]),
             Self::WriteEnv(slot) => out.extend([22, slot]),
+            Self::ReadView(slot, view) => out.extend([25, slot, view]),
+            Self::WriteView(slot, view) => out.extend([26, slot, view]),
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -644,6 +649,8 @@ impl<'a> SignatureGuarantee<'a> {
                         6 => Self::KillInterior(slot),
                         23 => Self::KillAllocation(slot),
                         24 => Self::ReachNested(slot),
+                        25 => Self::ReadView(slot, *words.split_off_first()?),
+                        26 => Self::WriteView(slot, *words.split_off_first()?),
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
                         15 => Self::GhostWritable(slot),

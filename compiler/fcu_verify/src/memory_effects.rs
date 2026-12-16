@@ -7721,7 +7721,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn rigid_env_slot(&self, decl: DeclId) -> Option<u32> {
-        let owner = self.body.header.decl;
+        self.rigid_env_slot_for(self.body.header.decl, decl)
+    }
+
+    fn rigid_env_slot_for(&self, owner: DeclId, decl: DeclId) -> Option<u32> {
         let sig = self.pt.fcu.decls.sigs.get(owner.0)?;
         fcu_tyres::decode_param_decls(&self.pt.fcu.pool, sig.type_params)
             .iter()
@@ -11080,6 +11083,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => d,
             _ => return None,
         };
+        self.local_spec_projection(decl)
+    }
+
+    fn local_spec_projection(&mut self, decl: DeclId) -> Option<(usize, Projection)> {
         let meta = self.pt.fcu.decls.meta(decl)?;
         if meta.module != self.caller_module
             || !meta.flags.contains(DeclFlags::IS_SPEC)
@@ -11091,7 +11098,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .provider
             .body_for(self.pt, VerifyKey::Decl(decl))
             .ok()??;
-        let mut e = body.root;
+        Self::input_projection(body.as_ref().as_ref(), body.root)
+    }
+
+    fn input_projection(body: BodyIrRef<'_>, mut e: ExprId) -> Option<(usize, Projection)> {
         let mut fields = SmallVec::<[u32; 4]>::new();
         while e.is_some() {
             match body.expr_view(e) {
@@ -11375,6 +11385,79 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         StaticReadKind::Mutable
     }
 
+    fn trait_view_accesses(
+        &mut self,
+        ordinal: u32,
+        access: &FootprintEntry,
+    ) -> Option<Vec<FootprintEntry>> {
+        let fcu = self.pt.fcu;
+        let parent = fcu.decls.meta(self.body.header.decl)?.parent.get()?;
+        let imp = fcu.decls.impls.get(parent.0)?;
+        let header = fcu.decls.traits.get(imp.trait_decl.0)?;
+        let member = DeclId(*fcu.pool.extra_slice(header.members).get(ordinal as usize)?);
+        let name = fcu.decls.meta(member)?.name;
+        let decl = fcu
+            .pool
+            .extra_slice(imp.methods)
+            .iter()
+            .copied()
+            .map(DeclId)
+            .find(|&m| fcu.decls.meta(m).is_some_and(|meta| meta.name == name))
+            .unwrap_or(member);
+        let meta = fcu.decls.meta(decl)?;
+        if meta.module != self.caller_module || !meta.flags.contains(DeclFlags::IS_SPEC) {
+            return None;
+        }
+        let body = self
+            .provider
+            .body_for(self.pt, VerifyKey::Decl(decl))
+            .ok()??;
+        let body = body.as_ref().as_ref();
+        let mut work = vec![body.root];
+        let mut result = Vec::new();
+        while let Some(e) = work.pop() {
+            if e.is_none() {
+                return None;
+            }
+            let mut entry = access.clone();
+            match body.expr_view(e) {
+                ExprView::Block { statements, result } if statements.is_empty() => {
+                    work.push(result)
+                }
+                ExprView::Return(value) => work.push(value),
+                ExprView::MemViewUnion(views) | ExprView::Tuple(views) => work.extend(views.iter()),
+                ExprView::CallSimple { arguments, .. }
+                    if body.ty(e).core == TermId::MEMORY_VIEW =>
+                {
+                    work.extend(arguments.iter())
+                }
+                ExprView::Call { arguments, .. } if body.ty(e).core == TermId::MEMORY_VIEW => {
+                    work.extend(arguments.iter().map(|a| a.value))
+                }
+                ExprView::ComptimeValue(v) => {
+                    let semantic_pool::TermData::Rigid {
+                        decl: rigid,
+                        sort: fcu::Sort::Runtime,
+                    } = fcu.pool.view(v.core)
+                    else {
+                        return None;
+                    };
+                    entry.root_kind = FootprintRootKind::EnvParam;
+                    entry.slot = self.rigid_env_slot_for(decl, rigid)?;
+                    result.push(entry);
+                }
+                _ => {
+                    let (0, projection) = Self::input_projection(body, e)? else {
+                        return None;
+                    };
+                    entry.field_or_target = projection;
+                    result.push(entry);
+                }
+            }
+        }
+        Some(result)
+    }
+
     // A method's own outcomes do not replace the guarantees visible to
     // generic callers. Use parameter slots, not implementation names.
     fn check_trait_accesses(&mut self) {
@@ -11397,15 +11480,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             SignatureGuarantee::decode(words).any(|g| matches!(g, SignatureGuarantee::Empty));
         let system =
             SignatureGuarantee::decode(words).any(|g| matches!(g, SignatureGuarantee::System));
-        let allowed: Vec<_> = SignatureGuarantee::decode(words)
-            .filter_map(FootprintEntry::from_guarantee)
-            .collect();
-        // Opaque spec calls have no complete signature access list.
-        if !empty
-            && !allowed
-                .iter()
-                .any(|e| matches!(e.kind, FootprintKind::Read | FootprintKind::Write))
-        {
+        let mut allowed = Vec::new();
+        let mut precise = empty;
+        for g in SignatureGuarantee::decode(words) {
+            let Some(access) = FootprintEntry::from_guarantee(g) else {
+                continue;
+            };
+            precise |= matches!(access.kind, FootprintKind::Read | FootprintKind::Write);
+            if let SignatureGuarantee::ReadView(_, ordinal)
+            | SignatureGuarantee::WriteView(_, ordinal) = g
+                && let Some(roots) = self.trait_view_accesses(ordinal, &access)
+            {
+                allowed.extend(roots);
+            } else {
+                allowed.push(access);
+            }
+        }
+        if !precise {
             return;
         }
         for actual in self.output.footprint.clone() {
@@ -11425,7 +11516,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.emit_outcome_violation(
                     diag_code::TRAIT_CONTRACT_VIOLATION,
                     actual,
-                    body_ir::SourceRange { start: 0, end: 0 },
+                    body_ir::SourceRange::DUMMY,
                     None,
                 );
             }

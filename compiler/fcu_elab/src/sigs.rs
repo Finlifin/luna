@@ -1143,6 +1143,17 @@ fn elaborate_fn_sig_data(
     let mut outcome_words = Vec::new();
     let mut guarantee_words: Vec<u32> = Vec::new();
     let param_names: SmallVec<[&str; 8]> = fn_sig.params.iter().map(|p| p.name.as_str()).collect();
+    let trait_members = pt
+        .fcu
+        .decls
+        .meta(decl)
+        .and_then(|m| m.parent.get())
+        .and_then(|id| file.decl_to_item.get(&id))
+        .and_then(|&idx| match &file.items[idx as usize].kind {
+            OwnedItemKind::Trait(def) => Some(def.items.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default();
     let mut collect_accesses = |pt: &mut PerThread<'_>, expr| {
         if let Some(words) = &mut accesses
             && !collect_sig_accesses(
@@ -1153,6 +1164,7 @@ fn elaborate_fn_sig_data(
                 &param_names,
                 &param_domains,
                 &type_params,
+                trait_members,
                 words,
             )
         {
@@ -9180,6 +9192,58 @@ fn sig_env_view(
         .map(|i| i as u32)
 }
 
+// Keep the member relative to its trait. No session-local DeclId enters
+// the signature image, and the implementation can refine the view later.
+fn trait_receiver_view(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    members: &[DeclId],
+    params: &[&str],
+) -> Option<(u32, u32)> {
+    if members.is_empty() || expr.is_none() {
+        return None;
+    }
+    let OwnedExprKind::Application(head, args) = &file.expr(expr).kind else {
+        return None;
+    };
+    let OwnedExprKind::Projection(base, name) = &file.expr(*head).kind else {
+        return None;
+    };
+    let [OwnedArg::Positional(receiver)] = args.as_slice() else {
+        return None;
+    };
+    if !matches!(file.expr(*base).kind, OwnedExprKind::TySelf)
+        || !matches!(file.expr(*receiver).kind, OwnedExprKind::SelfValue)
+    {
+        return None;
+    }
+    let slot = sig_expr_root_param(file, *receiver, params)?;
+    let index = members.iter().position(|&member| {
+        pt.fcu.decls.meta(member).is_some_and(|m| {
+            m.flags.contains(DeclFlags::IS_SPEC) && pt.fcu.pool.sym_str(m.name) == name.as_str()
+        })
+    })?;
+    let item = &file.items[*file.decl_to_item.get(&members[index])? as usize];
+    let (OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)) = &item.kind else {
+        return None;
+    };
+    if sig.params.len() != 1
+        || !matches!(
+            sig.params[0].ty.kind,
+            OwnedTyParamKind::Itself { is_ref: true }
+        )
+    {
+        return None;
+    }
+    let signature = pt.ensure_decl_sig(members[index], exec).ok()?.sig;
+    if extract_fn_ret_ty(&pt.fcu.pool, signature) != TermId::MEMORY_VIEW {
+        return None;
+    }
+    Some((slot, index as u32))
+}
+
 fn collect_sig_accesses(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -9188,6 +9252,7 @@ fn collect_sig_accesses(
     params: &[&str],
     domains: &[TermId],
     clauses: &[ParamDecl],
+    members: &[DeclId],
     out: &mut Vec<u32>,
 ) -> bool {
     if expr.is_none() {
@@ -9195,8 +9260,8 @@ fn collect_sig_accesses(
     }
     match &file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_accesses(exec, pt, file, *l, params, domains, clauses, out)
-                && collect_sig_accesses(exec, pt, file, *r, params, domains, clauses, out)
+            collect_sig_accesses(exec, pt, file, *l, params, domains, clauses, members, out)
+                && collect_sig_accesses(exec, pt, file, *r, params, domains, clauses, members, out)
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
             if matches!(
@@ -9231,6 +9296,16 @@ fn collect_sig_accesses(
                     }
                     if write {
                         SignatureGuarantee::WriteRegion(root).encode(out);
+                    }
+                    continue;
+                }
+                if let Some((slot, view)) = trait_receiver_view(exec, pt, file, ae, members, params)
+                {
+                    if read {
+                        SignatureGuarantee::ReadView(slot, view).encode(out);
+                    }
+                    if write {
+                        SignatureGuarantee::WriteView(slot, view).encode(out);
                     }
                     continue;
                 }
