@@ -372,3 +372,34 @@ test project_checked_field_address {
         _ => fail(),
     };
 }
+
+fn procedures() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("procedures")!;
+    let word = ctx.integer(32u32)!;
+    let p = m.procedure("sink", [word].as_slice(), .convention = .fast)!;
+    let b = p.entry().builder();
+    expect(b.ret(p.parameter(0u32)!) matches error LlvmErr.Width);
+    b.ret_void()!;
+    expect(b.ret_void() matches error LlvmErr.Terminated);
+    let f = m.function("caller", word, 1u32)!;
+    let caller = f.entry().builder();
+    let arg = f.parameter(0u32)!;
+    expect(caller.ret_void() matches error LlvmErr.Width);
+    expect(caller.call(p, [arg].as_slice()) matches error LlvmErr.Width);
+    expect(caller.call_void(f, [arg].as_slice()) matches error LlvmErr.Width);
+    expect(caller.call_void(p, [f.boolean(false)].as_slice()) matches error LlvmErr.Width);
+    caller.call_void(p, [arg].as_slice())!;
+    caller.ret(arg)!;
+    m.verify()!;
+    let ir = m.ir();
+    expect(ir.as_str()!.contains("call fastcc void @sink"));
+}
+
+test checked_procedures {
+    procedures()! {
+        _ => fail(),
+    };
+}

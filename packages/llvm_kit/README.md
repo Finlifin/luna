@@ -87,3 +87,7 @@ LLVM element type. `Builder.indirect` requires unsafe because opaque pointer
 types alone cannot establish the pointee type, lifetime or access rights
 of generated code. The producer must establish those before emitting loads
 or stores.
+
+Use `Module.procedure`, `Builder.call_void` and `Builder.ret_void` for
+functions without a result. The builder checks the signature before it
+emits a call or return. A void call produces no SSA value.

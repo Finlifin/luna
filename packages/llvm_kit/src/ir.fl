@@ -138,6 +138,13 @@ impl Module {
         self.declare(name, ty, inputs.as_slice(), .convention = convention)
     }
 
+    -- Keep void out of storable LlvmType values.
+    pub fn procedure(*self, name: str, inputs: Slice<LlvmType>, .convention: CallingConvention = .c) -> &self !LlvmErr Function {
+        let ctx = self.context.*;
+        let result = unsafe { ctx.api.*.LLVMVoidTypeInContext.get()(ctx.raw.*) }
+        self.declare(name, LlvmType { context: ctx, raw: result }, inputs, .convention = convention)
+    }
+
     pub fn declare(*self, name: str, ty: LlvmType, inputs: Slice<LlvmType>, .convention: CallingConvention = .c) -> &(self, ty) !LlvmErr Function {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.context.*.raw.*;
         return error LlvmErr.InvalidName while name.is_empty();
@@ -347,6 +354,15 @@ impl Builder {
     }
 
     pub fn call(*self, callee: Function, args: Slice<Value>) -> &callee !LlvmErr Value {
+        let raw = self.emit_call(callee, args, false)!;
+        Value { module: callee.module, function: self.block.*.function, raw: raw }
+    }
+
+    pub fn call_void(*self, callee: Function, args: Slice<Value>) -> !LlvmErr void {
+        let _ = self.emit_call(callee, args, true)!;
+    }
+
+    fn emit_call(*self, callee: Function, args: Slice<Value>, discard: bool) -> !LlvmErr Handle {
         self.check_open()!;
         let caller = self.block.*;
         return error LlvmErr.FunctionMismatch while caller.module != callee.module;
@@ -355,6 +371,8 @@ impl Builder {
         -- Function creation bounds the arity. Check every argument before
         -- LLVM sees the call, including type identity across functions.
         let api = caller.module.context.*.api.*;
+        let is_void = unsafe { api.LLVMGetTypeKind.get()(callee.ty) == 0i32 }
+        return error LlvmErr.Width while discard != is_void;
         let params = Vec<Handle>.with_capacity(args.len());
         for i in 0usize..args.len() {
             let arg? = args.get(i) else { return error LlvmErr.Parameter; }
@@ -370,7 +388,7 @@ impl Builder {
             api.LLVMSetInstructionCallConv.get()(call, callee.convention.code());
             call
         }
-        Value { module: callee.module, function: caller.function, raw: raw }
+        raw
     }
 
     fn check_pair(*self, lhs: Value, rhs: Value) -> !LlvmErr void {
@@ -403,6 +421,14 @@ impl Builder {
     pub fn add(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.binary(.add, lhs, rhs);
     pub fn sub(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.binary(.sub, lhs, rhs);
     pub fn mul(*self, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value = self.binary(.mul, lhs, rhs);
+
+    pub fn ret_void(*self) -> !LlvmErr void {
+        self.check_open()!;
+        let api = self.block.*.module.context.*.api.*;
+        let kind = unsafe { api.LLVMGetTypeKind.get()(self.block.*.result) }
+        return error LlvmErr.Width while kind != 0i32;
+        let _ = unsafe { api.LLVMBuildRetVoid.get()(self.raw.*) }
+    }
 
     pub fn ret(*self, value: Value) -> !LlvmErr void {
         self.check(value)!;
