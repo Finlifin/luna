@@ -21,6 +21,7 @@ struct RasterPort {
     submission: ?FrameSubmission,
     failure: ?RenderErr,
     gpu: bool,
+    profile: bool,
     width: u32,
     height: u32,
     enabled: bool,
@@ -37,7 +38,7 @@ impl RasterPort {
             failed: AtomicU64.new(0u64), closing: AtomicU64.new(0u64),
             ready: Semaphore.new(0usize), done: Semaphore.new(0usize),
             damage: null, submission: null, failure: null,
-            gpu: false, width: 0u32, height: 0u32,
+            gpu: false, profile: false, width: 0u32, height: 0u32,
             enabled: false, busy: false, staged: false, stopping: false,
         }
     }
@@ -139,6 +140,9 @@ impl RasterPort {
                 self.taken.store(seq, AtomicOrdering.release);
             }
             let frame = backend.submit_arena(arena, animator.ref, seq, |addr| unsafe { gpu.submit(addr) })!;
+            if self.profile.* {
+                std.fmt.eprintln("silver render_us {}", now.elapsed().as_micros().as(u64))! { _ => {}, }
+            }
             if not running {
                 let ready = unsafe { gpu.wait_frame() }
                 return while self.closing.load(AtomicOrdering.acquire) != 0u64;
@@ -172,9 +176,13 @@ impl RasterPort {
             self.ready.acquire().forget();
             return 0i32 while self.stopping.*;
             self.failure.* = null;
+            let start = std.time.Instant.now();
             backend.submit_frame(stream, atlas, self.damage.*) match {
                 frame! => self.submission.* = frame,
                 error err => self.failure.* = err,
+            }
+            if self.profile.* {
+                std.fmt.eprintln("silver render_us {}", start.elapsed().as_micros().as(u64))! { _ => {}, }
             }
             self.done.add_permits(1usize);
             notify_window(wake);

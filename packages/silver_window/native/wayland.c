@@ -35,7 +35,14 @@ typedef struct {
 
 #include "../../silver_draw/native/dma_feed.h"
 
+typedef struct PresentationClock {
+  struct wp_presentation_feedback *feedback[4];
+  _Atomic uint64_t presented_ns, refresh_ns;
+  bool trace;
+} PresentationClock;
+
 typedef struct Window {
+  PresentationClock clock;
   SilverDmaFeed *feed;
   bool feed_ready;
   Gpu *gpu;
@@ -90,10 +97,10 @@ uint64_t sw_now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 uint64_t sw_last_present(Window *w) {
-  return w->gpu ? atomic_load(&w->gpu->presented_ns) : 0;
+  return atomic_load(&w->clock.presented_ns);
 }
 uint64_t sw_refresh(Window *w) {
-  return w->gpu ? atomic_load(&w->gpu->refresh_ns) : 0;
+  return atomic_load(&w->clock.refresh_ns);
 }
 uint64_t sw_motion_ns(Window *w) { return w->motion_ns; }
 uint64_t sw_now(void) {
@@ -264,6 +271,46 @@ static Buffer *acquire(Window *w, bool xbgr) {
   }
   return NULL;
 }
+static void feedback_output(void *data, struct wp_presentation_feedback *f,
+                            struct wl_output *o) {}
+static void release_feedback(void *data, struct wp_presentation_feedback *f) {
+  PresentationClock *clock = data;
+  for (int i = 0; i < 4; i++)
+    if (clock->feedback[i] == f)
+      clock->feedback[i] = NULL;
+  wp_presentation_feedback_destroy(f);
+}
+static void presented(void *data, struct wp_presentation_feedback *f,
+                      uint32_t hi, uint32_t lo, uint32_t ns, uint32_t refresh,
+                      uint32_t seq_hi, uint32_t seq_lo, uint32_t flags) {
+  PresentationClock *clock = data;
+  uint64_t stamp = (((uint64_t)hi << 32) | lo) * 1000000000ull + ns;
+  if (stamp > atomic_load(&clock->presented_ns)) {
+    atomic_store(&clock->refresh_ns, refresh);
+    atomic_store(&clock->presented_ns, stamp);
+  }
+  if (clock->trace)
+    fprintf(stderr, "silver presented %llu\n", (unsigned long long)stamp);
+  release_feedback(clock, f);
+}
+static const struct wp_presentation_feedback_listener feedback_listener = {
+    feedback_output, presented, release_feedback};
+static void observe_frame(PresentationClock *clock, struct wp_presentation *timing,
+                          struct wl_surface *surface) {
+  if (!timing)
+    return;
+  for (int i = 0; i < 4; i++) {
+    if (clock->feedback[i])
+      continue;
+    struct wp_presentation_feedback *f = wp_presentation_feedback(timing, surface);
+    if (f) {
+      clock->feedback[i] = f;
+      wp_presentation_feedback_add_listener(f, &feedback_listener, clock);
+    }
+    return;
+  }
+}
+
 static void submit(Window *w, Buffer *b) {
   if (!b || b->w != sw_width(w) || b->h != sw_height(w) || w->frame)
     return;
@@ -276,6 +323,8 @@ static void submit(Window *w, Buffer *b) {
   b->busy = true;
   w->frame = wl_surface_frame(w->surface);
   wl_callback_add_listener(w->frame, &frame_listener, w);
+  if (w->monotonic)
+    observe_frame(&w->clock, w->timing, w->surface);
   wl_surface_commit(w->surface);
   wl_display_flush(w->display);
 }
@@ -291,6 +340,7 @@ Gpu *sw_gpu_open(Window *w) {
   VkPhysicalDeviceProperties props;
   vkGetPhysicalDeviceProperties(g->physical, &props);
   fprintf(stderr, "Silver Vulkan 1.3 / %s\n", props.deviceName);
+  g->clock = &w->clock;
   g->display = w->display;
   g->interrupt_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   g->events = wl_display_create_queue(w->display);
@@ -363,28 +413,6 @@ int sw_gpu_wait(Gpu *g) {
   return 1;
 }
 
-static void feedback_output(void *data, struct wp_presentation_feedback *f,
-                            struct wl_output *o) {}
-static void release_feedback(void *data, struct wp_presentation_feedback *f) {
-  Gpu *g = data;
-  for (int i = 0; i < 4; i++)
-    if (g->feedback[i] == f)
-      g->feedback[i] = NULL;
-  wp_presentation_feedback_destroy(f);
-}
-static void presented(void *data, struct wp_presentation_feedback *f,
-                      uint32_t hi, uint32_t lo, uint32_t ns, uint32_t refresh,
-                      uint32_t seq_hi, uint32_t seq_lo, uint32_t flags) {
-  Gpu *g = data;
-  uint64_t stamp = (((uint64_t)hi << 32) | lo) * 1000000000ull + ns;
-  if (stamp > atomic_load(&g->presented_ns)) {
-    atomic_store(&g->refresh_ns, refresh);
-    atomic_store(&g->presented_ns, stamp);
-  }
-  release_feedback(g, f);
-}
-static const struct wp_presentation_feedback_listener feedback_listener = {
-    feedback_output, presented, release_feedback};
 int sw_gpu_present(Gpu *g) {
   if (!g || !g->pending || g->tick)
     return 0;
@@ -392,18 +420,7 @@ int sw_gpu_present(Gpu *g) {
   if (!g->tick)
     return 0;
   wl_callback_add_listener(g->tick, &tick_listener, g);
-  if (g->timing) {
-    for (int i = 0; i < 4; i++)
-      if (!g->feedback[i]) {
-        struct wp_presentation_feedback *f =
-            wp_presentation_feedback(g->timing, g->wrapped);
-        if (f) {
-          g->feedback[i] = f;
-          wp_presentation_feedback_add_listener(f, &feedback_listener, g);
-        }
-        break;
-      }
-  }
+  observe_frame(g->clock, g->timing, g->wrapped);
   if (!gpu_present(g))
     return 0;
   if (g->rebuild) {
@@ -469,6 +486,9 @@ static void button(void *d, struct wl_pointer *p, uint32_t serial,
                    uint32_t time, uint32_t code, uint32_t state) {
   Window *w = d;
   w->serial = serial;
+  if (w->clock.trace)
+    fprintf(stderr, "silver %s %llu\n", state ? "press" : "release",
+            (unsigned long long)sw_now_ns());
   mouse(w, state ? 5 : 7, code == 272 ? 1 : code == 273 ? 3 : 2);
 }
 static void axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis,
@@ -810,12 +830,12 @@ static const struct wl_registry_listener registry_listener = {global, removed};
 void sw_close(Window *w) {
   if (!w)
     return;
+  for (int i = 0; i < 4; i++)
+    if (w->clock.feedback[i])
+      wp_presentation_feedback_destroy(w->clock.feedback[i]);
   if (w->gpu) {
     if (w->gpu->tick)
       wl_callback_destroy(w->gpu->tick);
-    for (int i = 0; i < 4; i++)
-      if (w->gpu->feedback[i])
-        wp_presentation_feedback_destroy(w->gpu->feedback[i]);
     if (w->gpu->timing)
       wl_proxy_wrapper_destroy(w->gpu->timing);
     wl_proxy_wrapper_destroy(w->gpu->wrapped);
@@ -878,6 +898,7 @@ Window *sw_open(const char *title, int width, int height) {
   Window *w = calloc(1, sizeof *w);
   if (!w)
     return NULL;
+  w->clock.trace = getenv("SILVER_TRACE") != NULL;
   w->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   if (w->wake_fd < 0)
     goto fail;

@@ -159,6 +159,7 @@ pub struct DesktopSession where T: Type {
     view: T,
     state: DriverState,
     confirm_close: bool,
+    renderer: ?silver_draw.BackendKind,
     factories: HashMap<u64, fn(*T, *SilverApp) -> #widget_wait CoroutineStep>,
 }
 
@@ -169,7 +170,7 @@ where
 {
     pub fn new(window: DesktopWindow, scene: SilverApp, model: T) -> &window &scene &model Self {
         DesktopSession<T> {
-            confirm_close: false,
+            confirm_close: false, renderer: null,
             factories: HashMap<u64, fn(*T, *SilverApp) -> #widget_wait CoroutineStep>.new(),
             win: window,
             app: scene,
@@ -184,6 +185,15 @@ where
     {
         assert(bit < 64u8);
         let _ = self.factories.insert(bit.as(u64), factory);
+    }
+
+    -- Without an explicit choice, Vulkan falls back to the portable renderer.
+    pub fn use_renderer(*self, kind: silver_draw.BackendKind) {
+        self.renderer.* = kind;
+    }
+
+    pub fn profile_renderer(*self, enabled: bool) {
+        self.app.raster.profile.* = enabled;
     }
 
     pub fn handle_close_requests(*self) {
@@ -201,7 +211,9 @@ where
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.app) and kill(.heap) and system(),
     {
-        var device = self.win.gpu_queue();
+        let portable = self.renderer.*.contains(silver_draw.BackendKind.wgpu_fallback);
+        return 4i32 while portable and self.win.is_vulkan();
+        var device = self.win.gpu_queue(.enable = not portable);
         let wake = self.win.wake_fd();
         let port = self.app.raster;
         let backend = self.app.backend;
@@ -210,7 +222,8 @@ where
         port.stopping.* = false;
         port.gpu.* = device.available();
         if not port.gpu.* {
-            std.fmt.eprintln("Silver Vulkan unavailable, falling back to CPU rasterization")! {
+            return 4i32 while self.renderer.*.contains(silver_draw.BackendKind.vulkan_native);
+            std.fmt.eprintln("Silver wgpu_kit / CPU reference rasterizer")! {
                 _ => return 5i32,
             }
         }

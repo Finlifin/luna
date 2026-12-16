@@ -104,3 +104,9 @@ VirtualWindow.fit 按总长度、首行、可见数和预留量生成半开区�
 - 组件栈的四种等待由同一个 prompt 分派。直接 .await 位于异步控制链。LocalRuntime 不自动将阻塞 I/O 或 CPU 密集任务转移到工作池。
 
 二维视口使用 `VirtualGrid.new(rows, columns)`。挂载时用 `cell(slot)` 把可见槽位映射到数据行列，空白尾格由数据源决定显示内容。滚动使用 `scroll_to`，选区移出视野时使用 `reveal`。数据修改后调用 `invalidate(row, column)`，视口外的记录在进入视口时统一读取。帧内重复修改同一单元格只入队一次。原点变化时用最终坐标重新绑定全部可见槽位。用一个状态位通知组件，在更新阶段循环取 `next_dirty()` 即可。槽位与数据记录的身份相互独立，需要保留记录级协程状态时使用稳定键。
+
+## 后端选择与测量
+
+默认先尝试 Vulkan。启动前可调用 `session.use_renderer(BackendKind.vulkan_native)` 强制使用原生队列，初始化失败返回 4。选择 `BackendKind.wgpu_fallback` 跳过 Vulkan 初始化，使用 wgpu_kit 的渲染图、命令编码和 Silver CPU 参考光栅器，经共享内存呈现。已经绑定 DMA 源的窗口需要 Vulkan。
+
+`session.profile_renderer(true)` 向 stderr 输出每帧的 `silver render_us`。Vulkan 记录合成采样到提交的主机耗时，包含驱动可能发生的等待。参考路径记录 submit_frame 的 CPU 耗时。两者都不包括呈现等待。设置环境变量 `SILVER_TRACE=1` 可另外记录 Wayland 指针按钮回调和支持单调时钟的 wp_presentation 呈现时间，单位为纳秒。测试时隔离输入和动画，避免把独立合成帧当成操作结果。

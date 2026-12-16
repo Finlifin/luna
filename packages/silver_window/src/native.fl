@@ -190,8 +190,8 @@ impl DesktopWindow {
         DesktopWindow { lib: lib, handle: handle, frame: SoftwareFrame.new() }
     }
 
-    pub fn gpu_queue(*self) -> &self GpuQueue {
-        let device = unsafe { self.lib.sw_gpu_open(self.handle.*) }
+    pub fn gpu_queue(*self, .enable: bool = true) -> &self GpuQueue {
+        let device = if enable { unsafe { self.lib.sw_gpu_open(self.handle.*) } } else { 0usize }
         GpuQueue { api: self.lib, device: device }
     }
 

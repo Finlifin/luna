@@ -79,8 +79,7 @@ typedef struct {
   struct wl_surface *wrapped;
   struct wl_callback *tick;
   struct wp_presentation *timing;
-  struct wp_presentation_feedback *feedback[4];
-  _Atomic uint64_t presented_ns, refresh_ns;
+  struct PresentationClock *clock;
   int interrupt_fd;
   uint64_t frames;
 } Gpu;
