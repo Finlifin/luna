@@ -84,6 +84,40 @@ CASES = {
     """, 42),
     "loop_scope": ("fn main() -> i32 { while false { let x: i32 = 3; } x }", None),
     "loop_type": ("fn main() -> i32 { while 1 {} 0 }", None),
+    "guarded_return": ("""
+        fn countdown(n: i32) -> i32 {
+            return countdown(n - 1) while n > 0;
+            return 42;
+        }
+        fn main() -> i32 { countdown(3) }
+    """, 42),
+    "nested_loops": ("""
+        fn main() -> i32 {
+            var n: i32 = 0;
+            var total: i32 = 0;
+            while n < 10 {
+                n = n + 1;
+                continue while n <= 2;
+                break while n > 5;
+                var m: i32 = 0;
+                while true {
+                    m = m + 1;
+                    break while m == 3;
+                    total = total + n;
+                }
+            }
+            total
+        }
+    """, 24),
+    "one_arm": ("""
+        fn f(n: i32) -> i32 {
+            let x = if n == 0 { return 20; } else { n };
+            if x < 0 { 0 } else { return x; }
+        }
+        fn main() -> i32 { f(0) + f(22) }
+    """, 42),
+    "bad_guard": ("fn main() -> i32 { return 1 while 2; 0 }", None),
+    "no_loop": ("fn main() -> i32 { break; }", None),
     "condition": ("fn main() -> i32 { if 3 { 1 } else { 2 } }", None),
     "locals": ("""
         fn square(n: i32) -> i32 = n * n;

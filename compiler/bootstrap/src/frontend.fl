@@ -150,6 +150,8 @@ struct Resolver {
     p: usize,
     locals: Vec<Local>,
     body: Body,
+    header: ?usize,
+    breaks: Vec<usize>,
 }
 
 impl Resolver {
@@ -173,29 +175,15 @@ impl Resolver {
             let origin = self.body.current();
             expect(s, self.p, "{");
             let yes = self.body.begin();
-            let saved_left = self.locals.len();
-            self.statements(s, decls, depth + 1usize);
-            let left = self.expression(s, decls, 1usize, depth + 1usize);
-            self.locals.truncate(saved_left);
+            let left = self.arm(s, decls, depth + 1usize);
             let left_exit = self.body.current();
-            expect(s, self.p, "}");
             expect(s, self.p, "else");
             expect(s, self.p, "{");
             let no = self.body.begin();
-            let saved_right = self.locals.len();
-            self.statements(s, decls, depth + 1usize);
-            let right = self.expression(s, decls, 1usize, depth + 1usize);
-            self.locals.truncate(saved_right);
+            let right = self.arm(s, decls, depth + 1usize);
             let right_exit = self.body.current();
-            expect(s, self.p, "}");
-            if self.body.types[left].* != self.body.types[right].* {
-                fail(self.p.*, "incompatible branch types");
-            }
-            let join = self.body.begin();
             self.body.finish(origin, .branch(cond, yes, no));
-            self.body.finish(left_exit, .jump(join));
-            self.body.finish(right_exit, .jump(join));
-            self.body.emit(.phi(left_exit, left, right_exit, right))
+            self.merge(left_exit, left, right_exit, right)
         } else if token == "true" or token == "false" {
             self.body.emit(.boolean(token == "true"))
         } else if token == "(" {
@@ -282,11 +270,88 @@ impl Resolver {
         lhs
     }
 
-    fn statements(*self, s: str, decls: Slice<Declaration>, depth: usize) {
+    fn arm(*self, s: str, decls: Slice<Declaration>, depth: usize) -> ?usize {
+        let mark = self.locals.len();
+        let terminated = self.statements(s, decls, depth);
+        var result: ?usize = null;
+        if not terminated {
+            result = self.expression(s, decls, 1usize, depth);
+        }
+        self.locals.truncate(mark);
+        expect(s, self.p, "}");
+        result
+    }
+
+    fn merge(*self, l: usize, left: ?usize, r: usize, right: ?usize) -> usize {
+        let a? = left else {
+            let b? = right else { fail(self.p.*, "expected a value-producing branch"); }
+            return b;
+        }
+        let b? = right else {
+            let join = self.body.begin();
+            self.body.finish(l, .jump(join));
+            return a;
+        }
+        if self.body.types[a].* != self.body.types[b].* {
+            fail(self.p.*, "incompatible branch types");
+        }
+        let join = self.body.begin();
+        self.body.finish(l, .jump(join));
+        self.body.finish(r, .jump(join));
+        self.body.emit(.phi(l, a, r, b))
+    }
+
+    -- The optional guard follows the result in source order but executes
+    -- first. Keep the transfer in its own block until the guard is known.
+    fn transfer(*self, s: str, decls: Slice<Declaration>, depth: usize, kind: str) -> bool {
+        let origin = self.body.current();
+        let action = self.body.begin();
+        if kind == "return" {
+            let value = self.expression(s, decls, 1usize, depth);
+            if self.body.types[value].* != Scalar.signed32 {
+                fail(self.p.*, "expected i32 result");
+            }
+            self.body.finish(self.body.current(), .ret(value));
+        } else {
+            let header? = self.header.* else { fail(self.p.*, "control transfer outside loop"); }
+            if kind == "continue" {
+                self.body.finish(action, .jump(header));
+            } else {
+                self.breaks.push(action);
+            }
+        }
+        if not take(s, self.p, "while") {
+            expect(s, self.p, ";");
+            self.body.finish(origin, .jump(action));
+            return true;
+        }
+        let guard = self.body.begin();
+        self.body.finish(origin, .jump(guard));
+        let condition = self.expression(s, decls, 1usize, depth);
+        if self.body.types[condition].* != Scalar.boolean {
+            fail(self.p.*, "expected bool guard");
+        }
+        expect(s, self.p, ";");
+        let end = self.body.current();
+        let next_block = self.body.begin();
+        self.body.finish(end, .branch(condition, action, next_block));
+        false
+    }
+
+    fn statements(*self, s: str, decls: Slice<Declaration>, depth: usize) -> bool {
         if depth > 256usize {
             fail(self.p.*, "block nesting limit");
         }
         while true {
+            var probe = self.p.*;
+            let kind = next(s, probe.ref);
+            if kind == "return" or kind == "continue" or kind == "break" {
+                self.p.* = probe;
+                if self.transfer(s, decls, depth, kind) {
+                    return true;
+                }
+                continue;
+            }
             if take(s, self.p, "while") {
                 let before = self.body.current();
                 let header = self.body.begin();
@@ -299,11 +364,21 @@ impl Resolver {
                 expect(s, self.p, "{");
                 let loop_start = self.body.begin();
                 let mark = self.locals.len();
-                self.statements(s, decls, depth + 1usize);
+                let outer = self.header.*;
+                let first = self.breaks.len();
+                self.header.* = header;
+                let terminated = self.statements(s, decls, depth + 1usize);
+                self.header.* = outer;
                 expect(s, self.p, "}");
                 self.locals.truncate(mark);
-                self.body.finish(self.body.current(), .jump(header));
+                if not terminated {
+                    self.body.finish(self.body.current(), .jump(header));
+                }
                 let after = self.body.begin();
+                for j in first..self.breaks.len() {
+                    self.body.finish(self.breaks[j].*, .jump(after));
+                }
+                self.breaks.truncate(first);
                 self.body.finish(test_exit, .branch(condition, loop_start, after));
                 continue;
             }
@@ -361,6 +436,7 @@ impl Resolver {
             }
             let stored = self.body.emit(.store(slot, value));
         }
+        false
     }
 }
 
@@ -374,13 +450,13 @@ fn resolve(s: str, decls: Slice<Declaration>, names: Slice<usize>, i: usize) -> 
         let arg = body.emit(.param(j));
         locals.push(Local { start: names[d.first + j].*, binding: .immutable(arg) });
     }
-    var resolver = Resolver { p: p, locals: locals, body: body }
-    if not d.shorthand {
-        resolver.statements(s, decls, 0usize);
+    var resolver = Resolver { p: p, locals: locals, body: body, header: null, breaks: Vec<usize>.new() }
+    if not d.shorthand and resolver.statements(s, decls, 0usize) {
+        expect(s, resolver.p.ref, "}");
+        return resolver.body;
     }
-    let explicit = not d.shorthand and take(s, resolver.p.ref, "return");
     let result = resolver.expression(s, decls, 1usize, 0usize);
-    if explicit or d.shorthand {
+    if d.shorthand {
         expect(s, resolver.p.ref, ";");
     }
     if not d.shorthand {
