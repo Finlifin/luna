@@ -213,6 +213,12 @@ impl Function {
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
+    pub fn constant_of(self, ty: LlvmType, bits: u64) -> &self !LlvmErr Value {
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
+        let raw = unsafe { self.module.context.*.api.*.LLVMConstInt.get()(ty.raw, bits, 0i32) }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+
     pub fn constant(self, bits: u64) -> &self Value {
         -- LLVM truncates the supplied bit pattern to the function integer width.
         let raw = unsafe { self.module.context.*.api.*.LLVMConstInt.get()(self.ty, bits, 0i32) }

@@ -264,9 +264,10 @@ fn mixed_signature() -> !LlvmErr void {
     let callee = m.declare("test", word, types.as_slice())!;
     let f = m.function("caller", word, 0u32)!;
     let b = f.entry().builder();
+    expect(f.constant_of(foreign[0usize].*, 0u64) matches error LlvmErr.ContextMismatch);
     let wrong = [f.constant(9u64), f.boolean(true)];
     expect(b.call(callee, wrong.as_slice()) matches error LlvmErr.Width);
-    let args = [f.boolean(true), f.constant(9u64)];
+    let args = [f.constant_of(flag, 1u64)!, f.constant(9u64)];
     let result = b.call(callee, args.as_slice())!;
     let wide = m.function("many", word, 33u32)!;
     let many = Array<Value, 33>.from_repeat(result);
