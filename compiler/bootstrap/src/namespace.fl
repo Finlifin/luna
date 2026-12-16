@@ -13,6 +13,7 @@ pub enum Access {
 derive Clone, Copy, Eq for Access;
 
 pub enum Target {
+    projection(usize),
     binding(usize, usize),
     staged(usize),
     strategy(usize),

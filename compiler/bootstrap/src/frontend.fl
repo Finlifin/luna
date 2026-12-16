@@ -4,6 +4,7 @@ use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, 
 use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Target, TypeUse}
 use sources.Project;
 use sources.{Source, qualify}
+use specification.{Application, Projection}
 use staging;
 use std.prelude.*;
 
@@ -588,10 +589,14 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 continue;
             }
             if take(s, p.ref, "spec") {
+                expect(s, p.ref, "fn");
+                if not nested {
+                    p = Projection.declare(scope.ref, paths.projections.ref, s, p, owner, access);
+                    continue;
+                }
                 if implementation.is_none() and contract.is_none() {
                     s.reject(p, "expected specification method");
                 }
-                expect(s, p.ref, "fn");
                 let pos = p;
                 let name = identifier(s, p.ref);
                 expect(s, p.ref, "(");
@@ -623,7 +628,23 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 } else {
                     expect(s, p.ref, "}");
                 }
-                paths.specs.push(SpecView { owner: owner, implementation: implementation, pos: pos, first: first, count: count, access: access });
+                let clause = implementation match {
+                    id? => implementations[id].clause.*,
+                    null => null,
+                }
+                paths
+                    .specs
+                    .push(
+                        SpecView {
+                            clause: clause,
+                            owner: owner,
+                            implementation: implementation,
+                            pos: pos,
+                            first: first,
+                            count: count,
+                            access: access,
+                        },
+                    );
                 continue;
             }
             let is_test = not nested and take(s, p.ref, "test");
@@ -851,6 +872,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     }
     scope.resolve_fields(files);
     let instances = bind_implementations(scope.ref, files, implementations.as_slice());
+    for i in 0usize..paths.projections.len() {
+        let _ = paths.projections[i].check(scope.ref, files);
+    }
     derivations.expand(scope.ref, files, instances.ref, functions.ref);
     for i in 0usize..paths.specs.len() {
         let v = paths.specs[i].*;
@@ -922,7 +946,34 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let j? = v.implementation else { continue; }
         let ty = scope.wrapper(.pointer, .nominal(instances[j].subject.*));
         for k in v.first..v.first + v.count {
-            let _ = paths.resolve(scope.ref, files, v.owner, paths.parts[k].*, .pointer(ty));
+            paths.parts[k].* match {
+                .call(index) => {
+                    let call = paths.calls[index];
+                    let node = call.callee.nodes[call.callee.nodes.len() - 1usize];
+                    scope.function_path(files, v.owner, node.path.as_str(), node.pos.*) match {
+                        id? => {
+                            let sig = signatures[functions[id].signature.*];
+                            let s = files[v.owner].input();
+                            if
+                                sig.clause.*.is_some()
+                                    or sig.count.* != 1usize
+                                    or sig.view.* != 0usize
+                                    or sig.projection.*.is_some()
+                                    or sig.is_unsafe.*
+                                    or names[sig.first.*].early.*
+                            {
+                                s.reject(node.pos.*, "expected single input pointer projection");
+                            }
+                            let output? = sig.result else { s.reject(node.pos.*, "missing projection result"); }
+                            let .pointer(_) = output.resolve(scope.ref, files, sig.owner.*) else { s.reject(node.pos.*, "expected pointer result"); }
+                            call.runtime.* = types[sig.first.*].resolve(scope.ref, files, sig.owner.*);
+                        },
+                        null => {},
+                    }
+                },
+                _ => {},
+            }
+            let _ = paths.part(scope.ref, files, v, k, .pointer(ty), 0usize);
         }
     }
     let parameters = Vec<Parameter>.new();
@@ -3111,6 +3162,7 @@ struct TraitView {
 derive Clone, Copy for TraitView;
 
 struct SpecView {
+    clause: ?usize,
     owner: usize,
     implementation: ?usize,
     pos: usize,
@@ -3138,8 +3190,17 @@ fn view_suffix(s: Input, p: *usize) -> bool {
     projected
 }
 
+enum ViewPart {
+    receiver(usize),
+    call(usize),
+}
+
+derive Clone, Copy for ViewPart;
+
 struct Paths {
-    parts: Vec<usize>,
+    projections: Vec<Projection>,
+    calls: Vec<Application>,
+    parts: Vec<ViewPart>,
     traits: Vec<TraitView>,
     specs: Vec<SpecView>,
     constant_result: Vec<bool>,
@@ -3152,7 +3213,9 @@ struct Paths {
 impl Paths {
     fn new() -> Self =
         Paths {
-            parts: Vec<usize>.new(),
+            projections: Vec<Projection>.new(),
+            calls: Vec<Application>.new(),
+            parts: Vec<ViewPart>.new(),
             traits: Vec<TraitView>.new(),
             specs: Vec<SpecView>.new(),
             constant_result: Vec<bool>.new(),
@@ -3178,14 +3241,33 @@ impl Paths {
                 break while take(s, p, ")");
                 expect(s, p, ",");
             }
-        } else {
-            expect(s, p, "self");
-            self.parts.push(p.*);
+        } else if take(s, p, "self") {
+            self.parts.push(.receiver(p.*));
             if view_suffix(s, p) and abstract_receiver {
                 s.reject(p.*, "abstract receiver has no fields");
             }
+        } else {
+            if abstract_receiver {
+                s.reject(p.*, "abstract receiver projection");
+            }
+            self.parts.push(.call(self.calls.len()));
+            self.calls.push(Application.parse(s, p));
         }
         cursor
+    }
+
+    fn part(*self, scope: *Namespace, files: Slice<Source>, v: SpecView, index: usize, ty: ValueType, depth: usize) -> usize {
+        self.parts[index].* match {
+            .receiver(pos) => self.resolve(scope, files, v.owner, pos, ty, .depth = depth),
+            .call(id) => {
+                let fields = self.calls[id].apply(scope, files, v.owner, self.projections.as_slice(), ty, v.clause);
+                var path = 0usize;
+                while not fields.is_empty() {
+                    path = self.prepend(fields.pop().unwrap(), path);
+                }
+                path
+            },
+        }
     }
 
     fn includes(*self, allowed: usize, actual: usize) -> bool {
@@ -3241,7 +3323,7 @@ impl Paths {
                 if v.owner == owner {
                     var result = head;
                     for k in v.first..v.first + v.count {
-                        let path = self.resolve(scope, files, owner, self.parts[k].*, ty);
+                        let path = self.part(scope, files, v, k, ty, 0usize);
                         result = self.add_access(result, path, mask);
                     }
                     return result;
@@ -3385,7 +3467,7 @@ impl Paths {
                 if v.count != 1usize {
                     s.reject(pos, "expected a single projected view");
                 }
-                result = self.resolve(scope, files, v.owner, self.parts[v.first].*, .pointer(ptr), .depth = depth + 1usize);
+                result = self.part(scope, files, v, v.first, .pointer(ptr), depth + 1usize);
                 break;
             }
             let decl = scope.declaration(id);

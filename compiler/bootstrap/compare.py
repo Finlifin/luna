@@ -217,6 +217,18 @@ fn main() -> i32 { let a = Leaf { n: 42, m: 3 } a.get() }
 """
 
 
+SPEC_POINTER = """struct Data { n: i32, m: i32 }
+spec fn project(p: *Data) -> &p *i32 { p.n }
+impl Data {
+    pub spec fn region(*self) -> MemoryView { project(self)'refcell }
+    pub fn get(*self) -> i32 where outcomes read(self.region()) { self.n.* }
+}
+fn main() -> i32 { let d = Data { n: 42, m: 0 } d.get() }
+"""
+SPEC_GENERIC = SPEC_POINTER.replace("p: *Data) -> &p *i32 { p.n }", "p: *T) -> &p *T where T { p }").replace(
+    "project(self)", "project<i32>(self.n)"
+)
+
 TRAIT_ACCESS = """trait State {
     spec fn region(*self) -> MemoryView { self }
     fn get(*self) -> i32 where outcomes read(self);
@@ -281,6 +293,15 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
 
 
 CASES = {
+    "spec_pointer_read": (SPEC_POINTER, 42),
+    "spec_pointer_sibling": (SPEC_POINTER.replace("self.n.*", "self.m.*"), None),
+    "spec_pointer_result": (SPEC_POINTER.replace("&p *i32", "&p *bool"), None),
+    "spec_pointer_argument": (SPEC_POINTER.replace("project(self)", "project(self.n)"), None),
+    "spec_pointer_generic": (SPEC_GENERIC, 42),
+    "spec_pointer_inferred": (SPEC_GENERIC.replace("project<i32>", "project"), 42),
+    "spec_pointer_wrong_input": (SPEC_GENERIC.replace("project<i32>", "project<bool>"), None),
+    "spec_pointer_runtime_helper": (SPEC_POINTER.replace("spec fn project", "fn project"), 42),
+    "spec_pointer_runtime_call": (SPEC_POINTER.replace("d.get()", "project(d.ref).*"), None),
     "trait_region_generic": (TRAIT_REGION, 42),
     "trait_region_wrong": (TRAIT_REGION.replace("self.n.*", "self.m.*"), None),
     "trait_region_write": (TRAIT_REGION.replace("{ self.n.* }", "{ self.n.* = 2; self.n.* }"), None),

@@ -18,7 +18,7 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 54195768 or later for
+Use a Rust Luna build from this branch at bca00be6 or later for
 global constant storage, quote forwarding and trait view verification.
 
 Parenthesized calls in type expressions use the comptime evaluator.
@@ -116,7 +116,12 @@ and system effects. Implementations must satisfy those bounds even
 when they rename parameters. Calls through a type variable use the
 trait declaration. A bound like `read(Self.region(self))` retains its
 view through a generic call. For local implementations it expands to
-the selected fields, including unions and empty views. Indexed regions,
+the selected fields, including unions and empty views. A local pointer
+specification such as `spec fn first(p: *Pair) -> &p *i32 { p.left }`
+can supply a projected address to a receiver view. Direct projections
+support explicit and inferred type arguments. A runtime helper contributes
+only its declared return root and a spec helper cannot run at runtime.
+Loaded addresses still need independent storage provenance. Indexed regions,
 cleanup and quoted inputs in trait method outcomes remain open.
 
 Runtime pure functions check direct callees transitively, including

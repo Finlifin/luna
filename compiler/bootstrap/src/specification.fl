@@ -1,0 +1,183 @@
+use body.ValueType;
+use lexer.{Input, expect, identifier, take}
+use namespace.{Access, Argument, Namespace, Target, TypeUse}
+use sources.Source;
+use std.prelude.*;
+
+-- A checked projection returns the address of a subobject of its input.
+-- This does not follow pointers stored in the subobject.
+pub struct Projection {
+    owner: usize,
+    pos: usize,
+    input: TypeUse,
+    result: TypeUse,
+    clause: ?usize,
+    start: usize,
+}
+
+pub struct Application {
+    runtime: ?ValueType,
+    callee: TypeUse,
+    argument: usize,
+    load: bool,
+}
+
+fn fields(s: Input, p: *usize) -> bool {
+    while take(s, p, ".") {
+        return true while take(s, p, "*");
+        let _ = identifier(s, p);
+    }
+    false
+}
+
+fn project(scope: *Namespace, s: Input, start: usize, input: ValueType, indices: *Vec<usize>) -> ValueType {
+    let .pointer(id) = input else { s.reject(start, "expected pointer projection"); }
+    var current = scope.definitions[id].args[0usize].*;
+    var p = start;
+    while take(s, p.ref, ".") {
+        return current while take(s, p.ref, "*");
+        let .nominal(record) = current else { s.reject(p, "expected record projection"); }
+        let decl = scope.declaration(record);
+        if not decl.record.* {
+            s.reject(p, "expected record projection");
+        }
+        let index = decl.index(s, p, identifier(s, p.ref));
+        indices.push(index);
+        current = scope.definitions[record].fields[index].*;
+    }
+    .pointer(scope.wrapper(.pointer, current))
+}
+
+impl Projection {
+    fn declare(scope: *Namespace, declarations: *Vec<Projection>, s: Input, offset: usize, owner: usize, access: Access) -> usize {
+        var p = offset;
+        let name = identifier(s, p.ref);
+        scope.insert(owner, name, Target.projection(declarations.len()), access, offset);
+        expect(s, p.ref, "(");
+        let param = identifier(s, p.ref);
+        expect(s, p.ref, ":");
+        let input = TypeUse.parse(s, p.ref);
+        expect(s, p.ref, ")");
+        expect(s, p.ref, "->");
+        expect(s, p.ref, "&");
+        expect(s, p.ref, param);
+        let result = TypeUse.parse(s, p.ref);
+        var item = Projection { owner: owner, pos: offset, input: input, result: result, start: 0usize, clause: null }
+        if take(s, p.ref, "where") {
+            let (clause, end) = scope.clauses(s, p, owner, .function = true);
+            item.clause = clause;
+            p = end;
+        }
+        let shorthand = take(s, p.ref, "=");
+        if not shorthand {
+            expect(s, p.ref, "{");
+        }
+        expect(s, p.ref, param);
+        item.start = p;
+        if fields(s, p.ref) {
+            s.reject(p, "pointer load is not a structural projection");
+        }
+        expect(s, p.ref, if shorthand { ";" } else { "}" });
+        declarations.push(item);
+        p
+    }
+
+    fn check(*self, scope: *Namespace, files: Slice<Source>) -> ValueType {
+        let values = scope.variables(self.clause.*);
+        let s = files[self.owner.*].input();
+        let ty = self.input.resolve_in(scope, files, self.owner.*, self.clause.*, values.as_slice(), null);
+        let result = self.result.resolve_in(scope, files, self.owner.*, self.clause.*, values.as_slice(), null);
+        let indices = Vec<usize>.new();
+        if project(scope, s, self.start.*, ty, indices.ref) != result {
+            s.reject(self.pos.*, "incorrect specification result");
+        }
+        ty
+    }
+}
+
+impl Application {
+    fn parse(s: Input, p: *usize) -> Self {
+        let start = p.*;
+        let name = identifier(s, p);
+        var peek = p.*;
+        let callee = if take(s, peek.ref, "<") {
+            p.* = start;
+            TypeUse.parse(s, p)
+        } else {
+            TypeUse.simple(name, start)
+        }
+        expect(s, p, "(");
+        expect(s, p, "self");
+        let argument = p.*;
+        let load = fields(s, p);
+        expect(s, p, ")");
+        expect(s, p, "'");
+        expect(s, p, "refcell");
+        Application { runtime: null, callee: callee, argument: argument, load: load }
+    }
+
+    fn apply(
+        *self,
+        scope: *Namespace,
+        files: Slice<Source>,
+        owner: usize,
+        declarations: Slice<Projection>,
+        ty: ValueType,
+        parent: ?usize,
+    ) -> Vec<usize> {
+        let s = files[owner].input();
+        let root = self.callee.nodes[self.callee.nodes.len() - 1usize];
+        let pos = root.pos.*;
+        let indices = Vec<usize>.new();
+        let actual = project(scope, s, self.argument.*, ty, indices.ref);
+        if self.load.* {
+            s.reject(pos, "indirect projection requires a storage origin");
+        }
+
+        -- An ordinary helper contributes its declared return root only.
+        self.runtime.* match {
+            input? => {
+                if input != actual or root.arity.* != 0usize {
+                    s.reject(pos, "incorrect runtime projection argument");
+                }
+                return indices;
+            },
+            null => {},
+        }
+        let .projection(id) = scope.target(files, owner, root.path.as_str(), pos) else { s.reject(pos, "expected specification function"); }
+        let item = declarations[id];
+        if item.owner.* != owner {
+            s.reject(pos, "abstract pointer projection");
+        }
+        let formal = item.check(scope, files);
+        item.clause.* match {
+            header? => {
+                let context = scope.variables(parent);
+                let bindings = if root.arity.* == 0usize {
+                    let inferred = Vec<?Argument>.new();
+                    for j in 0usize..scope.generic_count(header) {
+                        inferred.push(null);
+                    }
+                    inferred
+                } else {
+                    self.callee.explicit(scope, files, owner, parent, context.as_slice(), null, header)
+                }
+                if not scope.unify(formal, actual, bindings.as_slice(), .focus = header) {
+                    s.reject(pos, "incorrect specification argument");
+                }
+                let args = Vec<Argument>.new();
+                for i in 0usize..bindings.len() {
+                    let value? = bindings[i].* else { s.reject(pos, "cannot infer specification input"); }
+                    args.push(value);
+                }
+                scope.check_bounds(files, s, pos, header, args.as_slice());
+            },
+            null =>
+                if root.arity.* != 0usize or formal != actual {
+                    s.reject(pos, "incorrect specification argument");
+                },
+        }
+        let _ = project(scope, s, item.start.*, actual, indices.ref);
+        indices
+    }
+}
