@@ -692,3 +692,25 @@ fn nominal_application_checks_direct_signature_and_constructor_slots() {
         assert_check_rejects(name, &constructor, &[code]);
     }
 }
+
+#[test]
+fn enum_payloads_require_instantiated_field_types_and_exact_arity() {
+    for (case, value) in [
+        ("context", ".some(false)"),
+        ("qualified", "Item<i32>.some(false)"),
+        ("missing", ".some"),
+        ("qualified_missing", "Item<i32>.some"),
+        ("empty", ".some()"),
+        ("extra", ".some(1, 2)"),
+        ("unit", "Item<i32>.empty(1)"),
+    ] {
+        let src =
+            format!("enum Item where T {{ empty, some(T) }} fn make() -> Item<i32> = {value};");
+        assert_check_rejects(case, &src, &[]);
+    }
+    let (errors, diagnostics) = check_source(
+        "lift",
+        "enum Item where T { empty, some(T) } fn make() -> Item<?i32> = .some(42);",
+    );
+    assert_eq!(errors, 0, "{diagnostics}");
+}

@@ -1172,7 +1172,7 @@ fn elaborate_expr_guarded(
             let e = elab.body.emit_unit(ty, range);
             Ok((e, ty))
         }
-        OwnedExprKind::Lit(lit) => elaborate_literal(exec, elab, lit, expected, range),
+        OwnedExprKind::Lit(lit) => elaborate_literal(exec, elab, lit, expected, span),
         OwnedExprKind::LiteralConversion { literal, suffix } => {
             let lit_kind_is_int = matches!(
                 file.expr(*literal).kind,
@@ -4278,8 +4278,9 @@ fn elaborate_literal(
     elab: &mut UnitElab<'_, '_, '_>,
     lit: &OwnedLit,
     expected: Option<TypeRef>,
-    range: SourceRange,
+    span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
+    let range = UnitElab::to_range(span);
     match lit {
         OwnedLit::Bool(b) => {
             let ty = TypeRef::from_closed(TermId::BOOL);
@@ -4321,6 +4322,7 @@ fn elaborate_literal(
                                         decode_nominal_variants(elab.pool(), hdr.variants);
                                     if let Some(vidx) = variants.iter().position(|v| v.name == sym)
                                     {
+                                        check_variant_arity(elab, &variants[vidx], 0, span)?;
                                         let e = elab.body.emit_variant(
                                             decl,
                                             vidx as u32,
@@ -10938,6 +10940,118 @@ fn elaborate_index_expr(
     Ok((e, res_ty))
 }
 
+fn check_variant_arity(
+    elab: &mut UnitElab<'_, '_, '_>,
+    variant: &comptime_vm::SynthVariantSpec,
+    supplied: usize,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    if supplied != variant.fields.len() {
+        let name = elab.pool().sym_str(variant.name);
+        let message = format!(
+            "variant `{name}` expects {} arguments, found {supplied}",
+            variant.fields.len()
+        );
+        return Err(ElabError::Failed(elab.emit_error(
+            span,
+            Some(2270),
+            message,
+        )));
+    }
+    Ok(())
+}
+
+// Qualified and contextual constructors must agree on the payload stored in IR.
+// An expected type guides elaboration but does not itself validate the result.
+#[allow(clippy::too_many_arguments)]
+fn elaborate_variant_payload(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    variant: &comptime_vm::SynthVariantSpec,
+    args: &[OwnedArg],
+    types: &mut [TermId],
+    env: &mut fcu::RuntimeEnvId,
+    span: SourceSpan,
+) -> ElabResult<SmallVec<[ExprId; 4]>> {
+    check_variant_arity(elab, variant, args.len(), span)?;
+    let range = UnitElab::to_range(span);
+    let mut ordered = SmallVec::<[Option<OwnedExprId>; 4]>::from_elem(None, args.len());
+    for (i, arg) in args.iter().enumerate() {
+        let (slot, id) = match arg {
+            OwnedArg::Named(name, id) | OwnedArg::Property(name, id) => {
+                let sym = elab.intern_sym(name);
+                let Some(slot) = variant.fields.iter().position(|f| f.name == sym) else {
+                    return Err(ElabError::Failed(elab.emit_error(
+                        file.expr(*id).span,
+                        Some(2270),
+                        format!("unknown variant field `{name}`"),
+                    )));
+                };
+                (slot, *id)
+            }
+            OwnedArg::Positional(id)
+            | OwnedArg::Implicit(id)
+            | OwnedArg::Expand(id)
+            | OwnedArg::PostLambda(id) => (i, *id),
+        };
+        if ordered[slot].replace(id).is_some() {
+            return Err(ElabError::Failed(elab.emit_error(
+                file.expr(id).span,
+                Some(2270),
+                "duplicate variant field argument".to_string(),
+            )));
+        }
+    }
+    let mut payload = SmallVec::new();
+    for (field, id) in variant.fields.iter().zip(ordered) {
+        let id = id.expect("arity and unique field slots checked");
+        let instantiate = |elab: &UnitElab<'_, '_, '_>, types: &[TermId], env| {
+            let core = if types.is_empty() {
+                field.ty
+            } else {
+                subst_term(elab.pool(), elab.tid(), field.ty, 0, types)
+            };
+            TypeRef::new(
+                core,
+                if term_contains_hole(elab.pool(), core, 0) {
+                    env
+                } else {
+                    fcu::RuntimeEnvId::EMPTY
+                },
+            )
+        };
+        let hint = instantiate(elab, types, *env);
+        let (value, found) = elaborate_expr(
+            exec,
+            elab,
+            file,
+            id,
+            (hint.core != TermId::ANY_TYPE).then_some(hint),
+        )?;
+        if types.contains(&TermId::ANY_TYPE) {
+            infer_struct_eff_args(elab, field.ty, found.core, types, 0);
+            if env.is_empty()
+                && !found.env.is_empty()
+                && term_contains_hole(elab.pool(), found.core, 0)
+            {
+                *env = found.env;
+            }
+        }
+        let expected = instantiate(elab, types, *env);
+        let (value, actual) = coerce_to_expected_wrapper(elab, value, found, Some(expected), range);
+        if !elab.undo.in_speculative_probe()
+            && actual.core != TermId::ANY_TYPE
+            && (has_optional_any_mismatch(elab.pt.fcu, actual.core, expected.core, 0)
+                || !crate::sigs::term_contains_any_marker(elab.pool(), expected.core, 0))
+        {
+            unify_expected(elab, actual, expected, file.expr(id).span)?;
+        }
+        payload.push(value);
+    }
+    Ok(payload)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn elaborate_call_expr(
     exec: &FcuElabExecutor,
@@ -11733,235 +11847,16 @@ fn elaborate_call_expr(
                                 target_ty,
                                 expected,
                             )?;
-                            let has_named = args
-                                .iter()
-                                .any(|a| matches!(a, OwnedArg::Named(..) | OwnedArg::Property(..)));
-                            let mut payload_exprs = SmallVec::<[ExprId; 4]>::with_capacity(
-                                variant.fields.len().max(args.len()),
-                            );
-                            if has_named && !variant.fields.is_empty() {
-                                for f in &variant.fields {
-                                    let fname = elab.pool().sym_str(f.name).to_string();
-                                    let f_exp = {
-                                        let inst_ty = if enum_args_vec.is_empty() {
-                                            f.ty
-                                        } else {
-                                            subst_term(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                f.ty,
-                                                0,
-                                                &enum_args_vec,
-                                            )
-                                        };
-                                        let f_env = if !enum_env.is_empty()
-                                            && term_contains_hole(elab.pool(), inst_ty, 0)
-                                        {
-                                            enum_env
-                                        } else {
-                                            fcu::RuntimeEnvId::EMPTY
-                                        };
-                                        TypeRef::new(inst_ty, f_env)
-                                    };
-                                    if let Some(ae) = args.iter().find_map(|a| match a {
-                                        OwnedArg::Named(n, e) | OwnedArg::Property(n, e)
-                                            if *n == fname =>
-                                        {
-                                            Some(*e)
-                                        }
-                                        _ => None,
-                                    }) {
-                                        let exp_opt = if f_exp.core == TermId::ANY_TYPE {
-                                            None
-                                        } else {
-                                            Some(f_exp)
-                                        };
-                                        let (ir_a, fty) =
-                                            elaborate_expr(exec, elab, file, ae, exp_opt)?;
-                                        let had_any_before =
-                                            enum_args_vec.contains(&TermId::ANY_TYPE);
-                                        infer_struct_eff_args(
-                                            elab,
-                                            f.ty,
-                                            fty.core,
-                                            &mut enum_args_vec,
-                                            0,
-                                        );
-                                        if had_any_before
-                                            && enum_env.is_empty()
-                                            && !fty.env.is_empty()
-                                            && term_contains_hole(elab.pool(), fty.core, 0)
-                                        {
-                                            enum_env = fty.env;
-                                        }
-                                        let eff_f_exp = if !enum_args_vec.is_empty()
-                                            && (f_exp.core == TermId::ANY_TYPE
-                                                || crate::sigs::term_contains_any_marker(
-                                                    elab.pool(),
-                                                    f_exp.core,
-                                                    0,
-                                                )) {
-                                            let fc = subst_term(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                f.ty,
-                                                0,
-                                                &enum_args_vec,
-                                            );
-                                            let fe = if !enum_env.is_empty()
-                                                && term_contains_hole(elab.pool(), fc, 0)
-                                            {
-                                                enum_env
-                                            } else {
-                                                fcu::RuntimeEnvId::EMPTY
-                                            };
-                                            TypeRef::new(fc, fe)
-                                        } else {
-                                            f_exp
-                                        };
-                                        let (ir_a, coerced_fty) = coerce_to_expected_wrapper(
-                                            elab,
-                                            ir_a,
-                                            fty,
-                                            Some(eff_f_exp),
-                                            range,
-                                        );
-                                        let opt_mismatch = has_optional_any_mismatch(
-                                            elab.pt.fcu,
-                                            coerced_fty.core,
-                                            eff_f_exp.core,
-                                            0,
-                                        );
-                                        if !elab.undo.in_speculative_probe()
-                                            && eff_f_exp.core != TermId::ANY_TYPE
-                                            && coerced_fty.core != TermId::ANY_TYPE
-                                            && coerced_fty.core != TermId::NEVER
-                                            && (opt_mismatch
-                                                || !crate::sigs::term_contains_any_marker(
-                                                    elab.pool(),
-                                                    eff_f_exp.core,
-                                                    0,
-                                                ))
-                                            && !matches!(
-                                                elab.pool().view(coerced_fty.core),
-                                                TermData::Primitive(
-                                                    Primitive::Integer | Primitive::Float
-                                                )
-                                            )
-                                        {
-                                            unify_expected(
-                                                elab,
-                                                coerced_fty,
-                                                eff_f_exp,
-                                                file.expr(ae).span,
-                                            )?;
-                                        }
-                                        payload_exprs.push(ir_a);
-                                    }
-                                }
-                            } else {
-                                for (ai, a) in args.iter().enumerate() {
-                                    let ae = match a {
-                                        OwnedArg::Positional(e)
-                                        | OwnedArg::Named(_, e)
-                                        | OwnedArg::Property(_, e)
-                                        | OwnedArg::Implicit(e)
-                                        | OwnedArg::Expand(e)
-                                        | OwnedArg::PostLambda(e) => *e,
-                                    };
-                                    let f_exp = variant.fields.get(ai).map(|f| {
-                                        let inst_ty = if enum_args_vec.is_empty() {
-                                            f.ty
-                                        } else {
-                                            subst_term(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                f.ty,
-                                                0,
-                                                &enum_args_vec,
-                                            )
-                                        };
-                                        let f_env = if !enum_env.is_empty()
-                                            && term_contains_hole(elab.pool(), inst_ty, 0)
-                                        {
-                                            enum_env
-                                        } else {
-                                            fcu::RuntimeEnvId::EMPTY
-                                        };
-                                        TypeRef::new(inst_ty, f_env)
-                                    });
-                                    let exp_opt = f_exp.filter(|fe| fe.core != TermId::ANY_TYPE);
-                                    let (ir_a, fty) =
-                                        elaborate_expr(exec, elab, file, ae, exp_opt)?;
-                                    if let Some(f) = variant.fields.get(ai) {
-                                        let had_any_before =
-                                            enum_args_vec.contains(&TermId::ANY_TYPE);
-                                        infer_struct_eff_args(
-                                            elab,
-                                            f.ty,
-                                            fty.core,
-                                            &mut enum_args_vec,
-                                            0,
-                                        );
-                                        if had_any_before
-                                            && enum_env.is_empty()
-                                            && !fty.env.is_empty()
-                                            && term_contains_hole(elab.pool(), fty.core, 0)
-                                        {
-                                            enum_env = fty.env;
-                                        }
-                                    }
-                                    let eff_f_exp = variant.fields.get(ai).map(|f| {
-                                        let fc = if enum_args_vec.is_empty() {
-                                            f.ty
-                                        } else {
-                                            subst_term(
-                                                elab.pool(),
-                                                elab.tid(),
-                                                f.ty,
-                                                0,
-                                                &enum_args_vec,
-                                            )
-                                        };
-                                        let fe = if !enum_env.is_empty()
-                                            && term_contains_hole(elab.pool(), fc, 0)
-                                        {
-                                            enum_env
-                                        } else {
-                                            fcu::RuntimeEnvId::EMPTY
-                                        };
-                                        TypeRef::new(fc, fe)
-                                    });
-                                    let (ir_a, coerced_fty) = coerce_to_expected_wrapper(
-                                        elab, ir_a, fty, eff_f_exp, range,
-                                    );
-                                    if !elab.undo.in_speculative_probe()
-                                        && let Some(fe) = eff_f_exp
-                                        && fe.core != TermId::ANY_TYPE
-                                        && coerced_fty.core != TermId::ANY_TYPE
-                                        && coerced_fty.core != TermId::NEVER
-                                        && (has_optional_any_mismatch(
-                                            elab.pt.fcu,
-                                            coerced_fty.core,
-                                            fe.core,
-                                            0,
-                                        ) || !crate::sigs::term_contains_any_marker(
-                                            elab.pool(),
-                                            fe.core,
-                                            0,
-                                        ))
-                                        && !matches!(
-                                            elab.pool().view(coerced_fty.core),
-                                            TermData::Primitive(
-                                                Primitive::Integer | Primitive::Float
-                                            )
-                                        )
-                                    {
-                                        unify_expected(elab, coerced_fty, fe, file.expr(ae).span)?;
-                                    }
-                                    payload_exprs.push(ir_a);
-                                }
-                            }
+                            let mut payload_exprs = elaborate_variant_payload(
+                                exec,
+                                elab,
+                                file,
+                                variant,
+                                args,
+                                &mut enum_args_vec,
+                                &mut enum_env,
+                                span,
+                            )?;
                             let final_enum_core = if enum_args_vec.is_empty() {
                                 target_ty
                             } else {
@@ -13955,108 +13850,24 @@ fn elaborate_call_expr(
                         decl: enum_decl,
                         args: enum_args,
                     } => {
-                        let enum_args_vec: SmallVec<[TermId; 8]> = enum_args.into_iter().collect();
+                        let mut enum_args_vec: SmallVec<[TermId; 8]> =
+                            enum_args.into_iter().collect();
                         if let Ok(hdr) = elab.pt.ensure_nominal_header(enum_decl, exec).copied() {
                             if matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
                                 let variants = decode_nominal_variants(elab.pool(), hdr.variants);
                                 if let Some((vidx, v)) =
                                     variants.iter().enumerate().find(|(_, v)| v.name == vsym)
                                 {
-                                    let has_named = args.iter().any(|a| {
-                                        matches!(a, OwnedArg::Named(..) | OwnedArg::Property(..))
-                                    });
-                                    let mut payload_exprs = SmallVec::<[ExprId; 4]>::with_capacity(
-                                        v.fields.len().max(args.len()),
-                                    );
-                                    if has_named && !v.fields.is_empty() {
-                                        for f in &v.fields {
-                                            let fname = elab.pool().sym_str(f.name).to_string();
-                                            let f_exp = {
-                                                let fc = if enum_args_vec.is_empty() {
-                                                    f.ty
-                                                } else {
-                                                    subst_term(
-                                                        elab.pool(),
-                                                        elab.tid(),
-                                                        f.ty,
-                                                        0,
-                                                        &enum_args_vec,
-                                                    )
-                                                };
-                                                let fe = if !exp_tr.env.is_empty()
-                                                    && term_contains_hole(elab.pool(), fc, 0)
-                                                {
-                                                    exp_tr.env
-                                                } else {
-                                                    fcu::RuntimeEnvId::EMPTY
-                                                };
-                                                TypeRef::new(fc, fe)
-                                            };
-                                            if let Some(ae) = args.iter().find_map(|a| match a {
-                                                OwnedArg::Named(n, e)
-                                                | OwnedArg::Property(n, e)
-                                                    if *n == fname =>
-                                                {
-                                                    Some(*e)
-                                                }
-                                                _ => None,
-                                            }) {
-                                                let (fe, fty) = elaborate_expr(
-                                                    exec,
-                                                    elab,
-                                                    file,
-                                                    ae,
-                                                    Some(f_exp),
-                                                )?;
-                                                let (fe, _) = coerce_to_expected_wrapper(
-                                                    elab,
-                                                    fe,
-                                                    fty,
-                                                    Some(f_exp),
-                                                    range,
-                                                );
-                                                payload_exprs.push(fe);
-                                            }
-                                        }
-                                    } else {
-                                        for (ai, a) in args.iter().enumerate() {
-                                            let ae = match a {
-                                                OwnedArg::Positional(e)
-                                                | OwnedArg::Named(_, e)
-                                                | OwnedArg::Property(_, e)
-                                                | OwnedArg::Implicit(e)
-                                                | OwnedArg::Expand(e)
-                                                | OwnedArg::PostLambda(e) => *e,
-                                            };
-                                            let f_exp = v.fields.get(ai).map(|f| {
-                                                let fc = if enum_args_vec.is_empty() {
-                                                    f.ty
-                                                } else {
-                                                    subst_term(
-                                                        elab.pool(),
-                                                        elab.tid(),
-                                                        f.ty,
-                                                        0,
-                                                        &enum_args_vec,
-                                                    )
-                                                };
-                                                let fe = if !exp_tr.env.is_empty()
-                                                    && term_contains_hole(elab.pool(), fc, 0)
-                                                {
-                                                    exp_tr.env
-                                                } else {
-                                                    fcu::RuntimeEnvId::EMPTY
-                                                };
-                                                TypeRef::new(fc, fe)
-                                            });
-                                            let (fe, fty) =
-                                                elaborate_expr(exec, elab, file, ae, f_exp)?;
-                                            let (fe, _) = coerce_to_expected_wrapper(
-                                                elab, fe, fty, f_exp, range,
-                                            );
-                                            payload_exprs.push(fe);
-                                        }
-                                    }
+                                    let mut payload_exprs = elaborate_variant_payload(
+                                        exec,
+                                        elab,
+                                        file,
+                                        v,
+                                        args,
+                                        &mut enum_args_vec,
+                                        &mut exp_tr.env,
+                                        span,
+                                    )?;
                                     let prep_stmts = hoist_partial_eval_operands(
                                         elab,
                                         &mut payload_exprs,
@@ -19880,6 +19691,7 @@ fn elaborate_projection_inner(
                 let res_env =
                     extract_type_expr_runtime_env(exec, elab, file, chain_root, root_ty, expected)?;
                 let res_ty = TypeRef::new(root_ty, res_env);
+                check_variant_arity(elab, &variants[idx], 0, span)?;
                 let e = elab.body.emit_variant(decl, idx as u32, &[], res_ty, range);
                 return Ok((e, res_ty));
             }
@@ -19918,6 +19730,7 @@ fn elaborate_projection_inner(
                         {
                             let variants = decode_nominal_variants(elab.pool(), hdr.variants);
                             if let Some(idx) = variants.iter().position(|v| v.name == dotted_sym) {
+                                check_variant_arity(elab, &variants[idx], 0, span)?;
                                 let e =
                                     elab.body.emit_variant(decl, idx as u32, &[], exp_tr, range);
                                 return Ok((e, exp_tr));
@@ -19941,6 +19754,7 @@ fn elaborate_projection_inner(
                                 exec, elab, file, base_id, target_ty, expected,
                             )?;
                             let res_ty = TypeRef::new(target_ty, res_env);
+                            check_variant_arity(elab, &variants[idx], 0, span)?;
                             let e = elab.body.emit_variant(decl, idx as u32, &[], res_ty, range);
                             return Ok((e, res_ty));
                         }
@@ -20164,6 +19978,7 @@ fn elaborate_projection_inner(
                 let variants = decode_nominal_variants(elab.pool(), hdr.variants);
                 for (idx, v) in variants.iter().enumerate() {
                     if v.name == field_sym {
+                        check_variant_arity(elab, &variants[idx], 0, span)?;
                         let e = elab
                             .body
                             .emit_variant(decl, idx as u32, &[], base_ty, range);
