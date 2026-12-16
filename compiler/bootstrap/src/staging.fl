@@ -90,6 +90,7 @@ struct Property {
 }
 
 struct Formal {
+    receiver: bool,
     name: usize,
     domain: usize,
     fallback: ?usize,
@@ -190,9 +191,7 @@ pub fn scan(s: Input, p: *usize) {
 
 fn annotation(s: Input, p: *usize) -> usize {
     let pos = p.*;
-    let _ = take(s, p, "?");
-    let _ = take(s, p, "*");
-    let _ = path(s, p);
+    let _ = TypeUse.parse(s, p);
     pos
 }
 
@@ -203,11 +202,23 @@ impl Table {
         self.attachments.push(Attachment { owner: owner, pos: pos, site: site });
     }
 
-    fn declare(*self, scope: *Namespace, s: Input, start: usize, owner: usize, access: Access, callable: bool, .parent: ?usize = null) -> usize {
+    fn declare(
+        *self,
+        scope: *Namespace,
+        s: Input,
+        start: usize,
+        owner: usize,
+        access: Access,
+        callable: bool,
+        .parent: ?usize = null,
+        .method: bool = false,
+    ) -> usize {
         var cursor = start;
         let p = cursor.ref;
         let name = identifier(s, p);
-        scope.insert(owner, name, Target.staged(scope.staged.len()), access, start, .parent = parent);
+        if not method {
+            scope.insert(owner, name, Target.staged(scope.staged.len()), access, start, .parent = parent);
+        }
         let params = Vec<Formal>.new();
         var result: ?usize = null;
         if callable {
@@ -222,6 +233,15 @@ impl Table {
                         s.reject(pos, "duplicate comptime parameter");
                     }
                 }
+                if method and label == "self" {
+                    if optional or not params.is_empty() {
+                        s.reject(pos, "expected leading self parameter");
+                    }
+                    params.push(Formal { receiver: true, name: pos, domain: pos, fallback: null });
+                    break while take(s, p, ")");
+                    expect(s, p, ",");
+                    continue;
+                }
                 expect(s, p, ":");
                 let domain = annotation(s, p);
                 var fallback: ?usize = null;
@@ -230,7 +250,7 @@ impl Table {
                     fallback = p.*;
                     scan(s, p);
                 }
-                params.push(Formal { name: pos, domain: domain, fallback: fallback });
+                params.push(Formal { receiver: false, name: pos, domain: domain, fallback: fallback });
                 break while take(s, p, ")");
                 expect(s, p, ",");
             }
@@ -310,7 +330,17 @@ impl Eval {
         if take(s, pos.ref, "*") {
             s.reject(offset, "pointer in comptime domain");
         }
+        let start = pos;
         let name = path(s, pos.ref);
+        if take(s, pos.ref, "<") {
+            pos = start;
+            let expression = TypeUse.parse(s, pos.ref);
+            let .nominal(id) = expression.resolve(self.scope, self.files, owner) else { s.reject(offset, "expected nominal type"); }
+            if not self.scope.declaration(id).record.* {
+                s.reject(offset, "expected record type");
+            }
+            return (Kind.record(id), optional);
+        }
         let resolved = self.scope.find(self.files, owner, name.as_str(), offset) match {
             .binding(file, start)? => {
                 var at = start;
@@ -449,7 +479,13 @@ impl Eval {
         }
         for i in 0usize..def.params.len() {
             let param = def.params[i].*;
-            let (kind, optional) = self.domain(owner, param.domain);
+            let (kind, optional) = if param.receiver {
+                let empty = Vec<Argument>.new();
+                let record = self.scope.instantiate(self.files, def.parent.*.unwrap(), empty.as_slice(), 0usize);
+                (Kind.record(record), false)
+            } else {
+                self.domain(owner, param.domain)
+            }
             var supplied = slots[i].*;
             if supplied.is_none() {
                 param.fallback match {
@@ -460,7 +496,10 @@ impl Eval {
                     null => {},
                 }
             }
-            let value = if open {
+
+            -- Only a definition check synthesizes formal values. Calls
+            -- inside it still bind and check the supplied operands.
+            let value = if open and depth == 0usize {
                 if kind == Kind.type_value {
                     Value.type_input(owner, param.name, self.scope.rigid_type(s, owner, param.name))
                 } else {
@@ -647,13 +686,41 @@ impl Eval {
             let resolved = ty.resolve(self.scope, self.files, owner);
             return (Value.type_input(owner, start, resolved), cursor);
         }
-        let name = path(s, p);
+        let root = identifier(s, p);
         var i = locals.len();
         while i > 0usize {
             i -= 1usize;
             var pos = locals[i].pos.*;
-            continue while identifier(s, pos.ref) != name.as_str();
-            let value = locals[i].value.*;
+            continue while identifier(s, pos.ref) != root;
+            var value = locals[i].value.*;
+            while take(s, p, ".") {
+                let field = p.*;
+                let member = identifier(s, p);
+                let .record(record) = value.kind else { s.reject(field, "expected comptime record"); }
+                if value.optional {
+                    s.reject(field, "expected non-optional record");
+                }
+                var peek = p.*;
+                if take(s, peek.ref, "(") {
+                    let .declared(parent) = self.scope.definitions[record].origin.* else { std.process.abort(); }
+                    let slot? = self.scope.associated(self.files, owner, parent, member, field) else { s.reject(field, "unknown comptime method"); }
+                    let .staged(id) = self.scope.entries[slot].target.* else { s.reject(field, "expected comptime method"); }
+                    let params = self.definitions[id].params;
+                    if params.is_empty() or not params[0usize].receiver.* {
+                        s.reject(field, "expected comptime receiver");
+                    }
+                    return self.invoke_at(records, owner, p.*, locals, open, depth, id, value);
+                }
+                let index = self.scope.declaration(record).index(s, field, member);
+                let kind = self.scope.definitions[record].fields[index].* match {
+                    .integer(k) => Kind.integer(k),
+                    .boolean => Kind.boolean,
+                    .nominal(id) => Kind.record(id),
+                    _ => s.reject(field, "unsupported comptime field"),
+                }
+                let bits = if open { 0u64 } else { records.initializers[value.bits.as(usize)][index].* }
+                value = Value.new(kind, owner, field, .bits = bits);
+            }
             if not take(s, p, "match") {
                 return (value, cursor);
             }
@@ -710,6 +777,8 @@ impl Eval {
             let result? = selected else { s.reject(start, "missing match arm"); }
             return (result, cursor);
         }
+        p.* = start;
+        let name = path(s, p);
         if take(s, p, "{") {
             let id = self.scope.nominal(self.files, owner, name.as_str(), start);
             if not self.scope.declaration(id).record.* {
@@ -732,7 +801,28 @@ impl Eval {
             .binding(_, _) => return (Value.new(.type_value, owner, start), cursor),
             _ => s.reject(start, "expected comptime value"),
         }
+        self.invoke_at(records, owner, p.*, locals, open, depth, id, null)
+    }
+
+    fn invoke_at(
+        self,
+        records: *Store,
+        owner: usize,
+        offset: usize,
+        locals: Slice<Local>,
+        open: bool,
+        depth: usize,
+        id: usize,
+        receiver: ?Value,
+    ) -> Tuple<Value, usize> {
+        let s = self.files[owner].input();
+        var cursor = offset;
+        let p = cursor.ref;
         let args = Vec<Actual>.new();
+        receiver match {
+            v? => args.push(Actual { label: null, value: v }),
+            null => {},
+        }
         if self.definitions[id].callable.* {
             expect(s, p, "(");
             while not take(s, p, ")") {
@@ -752,7 +842,7 @@ impl Eval {
                 expect(s, p, ",");
             }
         }
-        return (self.invoke(records, id, args.as_slice(), false, depth + 1usize), cursor);
+        return (self.invoke(records, id, args.as_slice(), open and self.definitions[id].callable.*, depth + 1usize), cursor);
     }
 }
 

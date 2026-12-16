@@ -472,6 +472,15 @@ SPEC_GENERIC = SPEC_POINTER.replace("p: *Data) -> &p *i32 { p.n }", "p: *T) -> &
     "project(self)", "project<i32>(self.n)"
 )
 
+CT_RECORD = """struct Config { n: i32 }
+impl Config {
+    pure comptime fn value(self) -> i32 { self.n }
+}
+pure comptime fn read(c: Config) -> i32 { c.value() }
+const N: i32 = read(Config { n: 42 });
+fn main() -> i32 { N }
+"""
+
 DERIVE_GENERIC = """trait Read { fn get(*self) -> i32; }
 struct Count where T { n: i32 }
 derive fn by_field for Read { fn get(*self) -> i32 = self.n.*; }
@@ -1234,6 +1243,12 @@ fn main() -> i32 { let k = Key {} k.get() }
     "index_type": (indexed("usize", "i32", "i32"), None),
     "index_overflow": (indexed("u8", "256", "256"), None),
     "index_expected_type": (indexed("Type", "4", "4"), None),
+    "ct_method": (CT_RECORD, 42),
+    "ct_method_two": (CT_RECORD.replace("n: i32", "n: i32, m: i32").replace("self.n", "self.m").replace("n: 42", "m: 42, n: 2"), 42),
+    "ct_method_nested": (CT_RECORD.replace("struct Config { n: i32 }", "struct Inner { m: i32 } struct Config { n: Inner }").replace("self.n", "self.n.m").replace("n: 42", "n: Inner { m: 42 }"), 42),
+    "ct_method_missing": (CT_RECORD.replace("self.n", "self.m"), None),
+    "ct_method_unknown": (CT_RECORD.replace("c.value()", "c.missing()"), None),
+    "ct_method_result": (CT_RECORD.replace("self.n", "true"), None),
     "derive_generic": (DERIVE_GENERIC, 42),
     "derive_generic_two": (DERIVE_GENERIC.replace("n: 42 } a.get()", "n: 19 } let b = Count<i32> { n: 23 } a.get() + b.get()"), 42),
     "derive_generic_default": (DERIVE_GENERIC.replace("derive fn", "^attrs.derivation.default derive fn").replace(".use(by_field)", ""), 42),

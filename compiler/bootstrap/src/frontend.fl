@@ -430,6 +430,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     let functions = Vec<FunctionSource>.new();
     let derivations = Derivations.new();
     let stage = staging.Table.new();
+    let static_methods = Vec<Tuple<usize, usize, Access>>.new();
     let contracts = Vec<Vec<Signature>>.new();
     let signatures = Vec<Signature>.new();
     let types = Vec<TypeUse>.new();
@@ -530,9 +531,13 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 continue;
             }
             var probe = p;
-            if not nested and attribute.is_none() and take(s, probe.ref, "pure") and take(s, probe.ref, "comptime") {
+            if (not nested or implementation.is_some()) and attribute.is_none() and take(s, probe.ref, "pure") and take(s, probe.ref, "comptime") {
                 expect(s, probe.ref, "fn");
-                p = stage.declare(scope.ref, s, probe, owner, access, true);
+                implementation match {
+                    i? => static_methods.push((i, scope.staged.len(), access)),
+                    null => {},
+                }
+                p = stage.declare(scope.ref, s, probe, owner, access, true, .method = implementation.is_some());
                 continue;
             }
 
@@ -1067,6 +1072,26 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         }
     }
     scope.bind(files);
+    for i in 0usize..static_methods.len() {
+        let (index, method, access) = static_methods[i].*;
+        let item = implementations[index];
+        let owner = item.owner.*;
+        let s = files[owner].input();
+        let node = item.subject.nodes[0usize];
+        if item.clause.*.is_some() or item.subject.nodes.len() != 1usize or node.prefix.* != Prefix.plain {
+            s.reject(item.pos.*, "expected concrete comptime method receiver");
+        }
+        item.contract match {
+            _? => s.reject(item.pos.*, "expected inherent comptime method"),
+            null => {},
+        }
+        let header = scope.head(files, owner, node.path.as_str(), item.pos.*);
+        let parent? = scope.associated_parent(files, header) else { s.reject(item.pos.*, "expected nominal receiver"); }
+        scope.staged[method].parent.* = parent;
+        let start = scope.staged[method].name.*;
+        var at = start;
+        scope.insert(owner, identifier(s, at.ref), .staged(method), access, start, .parent = parent);
+    }
     scope.bind_parents(files);
     let defaults = stage.check(scope.ref, files);
     for j in 0usize..defaults.len() {
