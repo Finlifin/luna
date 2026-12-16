@@ -2971,7 +2971,93 @@ pub fn eval_type_expr(
                     }
                 }
             }
-            if let Some(decl) = resolve_expr_to_decl(pt, file, effective_head) {
+            let resolved = resolve_expr_to_decl(pt, file, effective_head);
+            // A leaf lookup can name an associated declaration, but only
+            // the projected receiver determines the bound function value.
+            let projected_call = matches!(expr.kind, OwnedExprKind::Application(..))
+                && matches!(
+                    file.expr(effective_head).kind,
+                    OwnedExprKind::Projection(..)
+                )
+                && resolved.is_none_or(|id| {
+                    pt.fcu.decls.meta(id).is_some_and(|m| {
+                        matches!(m.kind, DeclKind::AssocType | DeclKind::AssocConst)
+                    })
+                });
+            if projected_call {
+                let head = eval_type_expr(exec, pt, file, effective_head, scope)?;
+                if matches!(
+                    pool.view(head),
+                    TermData::FieldType { .. } | TermData::AssociatedType { .. }
+                ) && !term_contains_symbolic(pool, head, 0)
+                    && !term_contains_any_marker(pool, head, 0)
+                    && let TermData::ValFunction { decl, args } =
+                        pool.view(normalize_deferred_error_result(exec, pt, head))
+                {
+                    let bound: SmallVec<[_; 8]> = args
+                        .into_iter()
+                        .map(|t| RawTypeArg::Positional(t, expr.span))
+                        .collect();
+                    if let Some(result) = eval_applied_comptime_fn(
+                        exec,
+                        pt,
+                        decl,
+                        &bound,
+                        &raw_args,
+                        file.file_id,
+                        expr.span,
+                    )? {
+                        return Ok(result);
+                    }
+                    let mut all = bound;
+                    all.extend_from_slice(&raw_args);
+                    return resolve_decl_as_type_with_raw_args(
+                        exec,
+                        pt,
+                        decl,
+                        &all,
+                        true,
+                        scope.self_ty,
+                        file.file_id,
+                        expr.span,
+                    );
+                }
+            }
+            if let Some(decl) = resolved {
+                // Applying only the clause group to a comptime function that
+                // takes ordinary inputs creates a function value. Preserve the
+                // environment for substitution when projecting an assoc item.
+                if matches!(expr.kind, OwnedExprKind::NFApplication(..))
+                    && let Some(meta) = pt.fcu.decls.meta(decl).copied()
+                    && meta.kind == DeclKind::Function
+                    && meta.flags.contains(DeclFlags::IS_COMPTIME)
+                    && let data = *pt.ensure_decl_sig(decl, exec)?
+                    && !data.param_domains.is_empty()
+                {
+                    let params = fcu_tyres::decode_param_decls(pool, data.type_params);
+                    let bound = bind_type_inputs(
+                        pt,
+                        &params,
+                        &raw_args,
+                        file.file_id,
+                        expr.span,
+                        pool.sym_str(meta.name),
+                        meta.kind,
+                    )?;
+                    for (i, param) in params.iter().enumerate() {
+                        let domain =
+                            semantic_pool::subst_term(pool, tid, param.domain, 0, &bound[..i]);
+                        validate_term_matches_domain(
+                            pt,
+                            file.file_id,
+                            expr.span,
+                            pt.active_unit,
+                            bound[i],
+                            domain,
+                        )?;
+                    }
+                    return Ok(pool.intern_term(tid, &TermKey::ValFunction { decl, args: &bound }));
+                }
                 if matches!(expr.kind, OwnedExprKind::Application(..)) {
                     let (clauses, ordinary) = raw_args.split_at(clause_count);
                     if let Some(value) = eval_applied_comptime_fn(

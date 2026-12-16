@@ -938,3 +938,36 @@ fn main() -> i32 { read(42) }
     );
     assert!(report.error_count > 0);
 }
+
+#[test]
+fn associated_comptime_calls_bind_the_selected_recipe() {
+    let source = r#"
+trait Mapper {
+    assoc Output: pure comptime fn(Symbol) -> Type;
+}
+struct Number {}
+struct Flag {}
+pure comptime fn Choose(key: Symbol) -> Type where V: Type { V }
+impl Mapper for Number {
+    assoc Output: pure comptime fn(Symbol) -> Type = Choose<i32>;
+}
+impl Mapper for Flag {
+    assoc Output: pure comptime fn(Symbol) -> Type = Choose<bool>;
+}
+fn read(x: Number.Output(.value)) -> i32 { x }
+fn flag(x: Flag.Output(.value)) -> bool { x }
+fn main() -> i32 { if flag(true) { read(42) } else { 0 } }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("assoc_function", source, OptimizationLevel::O0),
+        42
+    );
+    for bad in [
+        "Number.Output()",
+        "Number.Output(.x, .y)",
+        "Flag.Output(.x)",
+    ] {
+        let report = check_source("wrong_assoc", &source.replace("Number.Output(.value)", bad));
+        assert!(report.error_count > 0, "{bad}");
+    }
+}
