@@ -3,7 +3,41 @@ use std.prelude.*;
 
 -- Values refer to earlier instructions in the same body. Arguments occupy
 -- a contiguous range even when the argument expressions contain other calls.
+pub enum Predicate {
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+}
+
+derive Clone, Copy for Predicate;
+
+impl Predicate {
+    fn name(self) -> str {
+        self match {
+            .eq => "eq",
+            .ne => "ne",
+            .lt => "lt",
+            .le => "le",
+            .gt => "gt",
+            .ge => "ge",
+        }
+    }
+}
+
+pub enum Scalar {
+    signed32,
+    boolean,
+}
+
+derive Clone, Copy, Eq for Scalar;
+
 pub enum Op {
+    boolean(bool),
+    compare(Predicate, usize, usize),
+    phi(usize, usize, usize, usize),
     param(usize),
     integer(u64),
     add(usize, usize),
@@ -14,24 +48,57 @@ pub enum Op {
 
 derive Clone, Copy for Op;
 
+pub enum Exit {
+    branch(usize, usize, usize),
+    jump(usize),
+    ret(usize),
+}
+
+derive Clone, Copy for Exit;
+
+pub struct Block {
+    first: usize,
+    exit: ?Exit,
+}
+
+derive Clone, Copy for Block;
+
 pub struct Body {
+    blocks: Vec<Block>,
     ops: Vec<Op>,
     args: Vec<usize>,
-    result: usize,
+    types: Vec<Scalar>,
 }
 
 impl Body {
-    pub fn new() -> Self = Body { ops: Vec<Op>.new(), args: Vec<usize>.new(), result: 0usize }
+    pub fn new() -> Self = Body { types: Vec<Scalar>.new(), ops: Vec<Op>.new(), args: Vec<usize>.new(), blocks: Vec<Block>.new() }
 
-    fn emit(*self, op: Op) -> usize
-    {
+    fn begin(*self) -> usize {
+        let id = self.blocks.len();
+        self.blocks.push(Block { first: self.ops.len(), exit: null });
+        id
+    }
+
+    fn finish(*self, block: usize, exit: Exit) {
+        self.blocks[block].exit.* = exit;
+    }
+
+    fn current(*self) -> usize = self.blocks.len() - 1usize;
+
+    fn emit(*self, op: Op) -> usize {
         let index = self.ops.len();
+        let ty: Scalar = op match {
+            .compare(_, _, _) => .boolean,
+            .boolean(_) => .boolean,
+            .phi(_, a, _, _) => self.types[a].*,
+            _ => .signed32,
+        }
+        self.types.push(ty);
         self.ops.push(op);
         index
     }
 
-    fn call(*self, callee: usize, args: Slice<usize>) -> usize
-    {
+    fn call(*self, callee: usize, args: Slice<usize>) -> usize {
         let start = self.args.len();
         for i in 0usize..args.len() {
             self.args.push(args[i].*);
@@ -41,42 +108,60 @@ impl Body {
 }
 
 impl Display for Body {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
-    where W :- ByteWriter
-    {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         output.write_str("(body")!;
-        for i in 0usize..self.ops.len() {
-            output.write_str(std.fmt.format(" (value {} ", i).as_str())!;
-            let text = self.ops[i].* match {
-                .param(index) => std.fmt.format("(param {})", index),
-                .integer(bits) => std.fmt.format("(integer {})", bits),
-                .add(a, b) => std.fmt.format("(add {} {})", a, b),
-                .sub(a, b) => std.fmt.format("(sub {} {})", a, b),
-                .mul(a, b) => std.fmt.format("(mul {} {})", a, b),
-                .call(target, first, count) => {
-                    let call = std.fmt.format("(call {}", target);
-                    for j in 0usize..count {
-                        call.push_str(std.fmt.format(" {}", self.args[first + j].*).as_str());
-                    }
-                    call.push_str(")");
-                    call
-                },
+        for id in 0usize..self.blocks.len() {
+            let block = self.blocks[id].*;
+            let end = if id + 1usize == self.blocks.len() { self.ops.len() } else { self.blocks[id + 1usize].first.* }
+            output.write_str(std.fmt.format(" (block {}", id).as_str())!;
+            for i in block.first..end {
+                output.write_str(std.fmt.format(" (value {} ", i).as_str())!;
+                let text = self.ops[i].* match {
+                    .boolean(flag) => std.fmt.format("(boolean {})", flag),
+                    .compare(pred, a, b) => std.fmt.format("(compare {} {} {})", pred.name(), a, b),
+                    .phi(l, a, r, b) => std.fmt.format("(phi ({} {}) ({} {}))", l, a, r, b),
+                    .param(index) => std.fmt.format("(param {})", index),
+                    .integer(bits) => std.fmt.format("(integer {})", bits),
+                    .add(a, b) => std.fmt.format("(add {} {})", a, b),
+                    .sub(a, b) => std.fmt.format("(sub {} {})", a, b),
+                    .mul(a, b) => std.fmt.format("(mul {} {})", a, b),
+                    .call(target, first, count) => {
+                        let call = std.fmt.format("(call {}", target);
+                        for j in 0usize..count {
+                            call.push_str(std.fmt.format(" {}", self.args[first + j].*).as_str());
+                        }
+                        call.push_str(")");
+                        call
+                    },
+                }
+                output.write_str(text.as_str())!;
+                output.write_str(")")!;
             }
-            output.write_str(text.as_str())!;
-            output.write_str(")")!;
+            let exit? = block.exit else {
+                output.write_str(" (open))")!;
+                continue;
+            }
+            let tail = exit match {
+                .branch(c, a, b) => std.fmt.format(" (branch {} {} {}))", c, a, b),
+                .jump(dest) => std.fmt.format(" (jump {}))", dest),
+                .ret(value) => std.fmt.format(" (return {}))", value),
+            }
+            output.write_str(tail.as_str())!;
         }
-        output.write_str(std.fmt.format(" (return {}))", self.result.*).as_str())
+        output.write_str(")")
     }
 }
 
 test display_call_operands {
     var body = Body.new();
+    let entry = body.begin();
     let a = body.emit(.param(0usize));
     let b = body.emit(.integer(3u64));
     let args: Array<usize, 2> = [b, a];
-    body.result = body.call(4usize, args.as_slice());
+    let result = body.call(4usize, args.as_slice());
+    body.finish(entry, .ret(result));
     let text = std.fmt.format("{}", body);
-    if text.as_str() != "(body (value 0 (param 0)) (value 1 (integer 3)) (value 2 (call 4 1 0)) (return 2))" {
+    if text.as_str() != "(body (block 0 (value 0 (param 0)) (value 1 (integer 3)) (value 2 (call 4 1 0)) (return 2)))" {
         std.process.abort();
     }
 }

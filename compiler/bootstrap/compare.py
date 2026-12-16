@@ -25,6 +25,40 @@ CASES = {
         fn square(x: i32) -> i32 { x * x }
         fn main() -> i32 { square((5 - zero()) * 2) }
     """, 100),
+    "recursive": ("""
+        fn fact(n: i32) -> i32 {
+            if n <= 1 { 1 } else { n * fact(n - 1) }
+        }
+        fn main() -> i32 { fact(5) }
+    """, 120),
+    "nested_branches": ("""
+        fn score(x: i32) -> i32 {
+            1 + if x < 0 { 10 } else { if x == 0 { 20 } else { 30 } }
+        }
+        fn main() -> i32 { score(0 - 1) + score(0) + score(1) }
+    """, 63),
+    "boolean": ("""
+        fn choose(x: i32) -> i32 {
+            let positive: bool = x > 0;
+            let take_it = if positive { x + 1 >= 2 } else { false };
+            if (take_it == true) { x } else { 0 }
+        }
+        fn main() -> i32 { choose(42) + choose(0) }
+    """, 42),
+    "bad_join": ("fn main() -> i32 { if true { 3 } else { false } }", None),
+    "bad_argument": ("fn f(x: i32) -> i32 = x; fn main() -> i32 { f(false) }", None),
+    "bad_assignment": ("fn main() -> i32 { var n: i32 = 0; n = true; n }", None),
+    "short_circuit": ("""
+        fn down(n: i32) -> i32 {
+            if n == 0 or n > 0 and down(n - 1) == 1 { 1 } else { 0 }
+        }
+        fn main() -> i32 {
+            let stop = not (down(4) == 0);
+            if stop or down(0 - 1) == 0 { 42 } else { 3 }
+        }
+    """, 42),
+    "skipped_type": ("fn main() -> i32 { if false and 1 { 2 } else { 3 } }", None),
+    "condition": ("fn main() -> i32 { if 3 { 1 } else { 2 } }", None),
     "locals": ("""
         fn square(n: i32) -> i32 = n * n;
         fn main() -> i32 {

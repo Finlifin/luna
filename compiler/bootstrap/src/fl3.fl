@@ -36,9 +36,7 @@ fn header(tag: str, count: usize) -> Sha256 {
 
 fn unit(tag: str) -> Digest = header(tag, 0usize).finalize();
 
-fn node(tag: str, children: Array<Digest, N>) -> Digest
-where N: usize
-{
+fn node(tag: str, children: Array<Digest, N>) -> Digest where N: usize {
     let h = header(tag, N);
     for i in 0usize..N {
         h.update(children[i].as_slice());
@@ -57,10 +55,11 @@ fn contract(pkg: str, name: str, count: usize, ty: Digest) -> Digest {
     for i in 0usize..count {
         params.update(ty.as_slice());
     }
-    let call = node("call", [
-        unit("fast"), unit("fixed"), params.finalize(), node("result", [ty]),
-        unit("env"), unit("errors"), unit("effects"), unit("hidden"),
-    ]);
+    let call =
+        node(
+            "call",
+            [unit("fast"), unit("fixed"), params.finalize(), node("result", [ty]), unit("env"), unit("errors"), unit("effects"), unit("hidden")],
+        );
     let root = node("link", [target, unit("fn"), owner, unit("args"), call, unit("choices")]);
     let h = Sha256.new();
     h.update_str("flurry.link.v3\0");

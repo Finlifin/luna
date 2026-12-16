@@ -1,33 +1,61 @@
-use body.Body;
+use body.{Body, Predicate}
 use fl3;
 use frontend.Program;
 use lexer.identifier;
-use llvm_kit.{Context, Function, Llvm, LlvmErr, TargetMachine, Value}
+use llvm_kit.{BasicBlock, Context, Function, IntPredicate, Llvm, LlvmErr, TargetMachine, Value}
 use std.prelude.*;
+
+fn signed(pred: Predicate) -> IntPredicate {
+    pred match {
+        .eq => .eq,
+        .ne => .ne,
+        .lt => .slt,
+        .le => .sle,
+        .gt => .sgt,
+        .ge => .sge,
+    }
+}
 
 fn lower(functions: Slice<Function>, index: usize, body: *Body) -> !LlvmErr void {
     let f = functions[index].*;
-    let builder = f.entry().builder();
-    let values = Vec<Value>.new();
-    for i in 0usize..body.ops.len() {
-        let value = body.ops[i].* match {
-            .param(j) => f.parameter(j.as(u32))!,
-            .integer(bits) => f.constant(bits),
-            .add(a, b) => builder.add(values[a].*, values[b].*)!,
-            .sub(a, b) => builder.sub(values[a].*, values[b].*)!,
-            .mul(a, b) => builder.mul(values[a].*, values[b].*)!,
-            .call(target, first, count) => {
-                let args = Vec<Value>.new();
-                for j in 0usize..count {
-                    let arg = body.args[first + j].*;
-                    args.push(values[arg].*);
-                }
-                builder.call(functions[target].*, args.as_slice())!
-            },
-        }
-        values.push(value);
+    let blocks = Vec<BasicBlock>.new();
+    blocks.push(f.entry());
+    for i in 1usize..body.blocks.len() {
+        blocks.push(f.block());
     }
-    builder.ret(values[body.result.*].*)!;
+    let values = Vec<Value>.new();
+    for id in 0usize..blocks.len() {
+        let builder = blocks[id].builder();
+        let block = body.blocks[id].*;
+        let end = if id + 1usize == blocks.len() { body.ops.len() } else { body.blocks[id + 1usize].first.* }
+        for i in block.first..end {
+            let value = body.ops[i].* match {
+                .boolean(flag) => f.boolean(flag),
+                .compare(pred, a, b) => builder.compare(signed(pred), values[a].*, values[b].*)!,
+                .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*, blocks[r].*, values[b].*)!,
+                .param(j) => f.parameter(j.as(u32))!,
+                .integer(bits) => f.constant(bits),
+                .add(a, b) => builder.add(values[a].*, values[b].*)!,
+                .sub(a, b) => builder.sub(values[a].*, values[b].*)!,
+                .mul(a, b) => builder.mul(values[a].*, values[b].*)!,
+                .call(target, first, count) => {
+                    let args = Vec<Value>.new();
+                    for j in 0usize..count {
+                        let arg = body.args[first + j].*;
+                        args.push(values[arg].*);
+                    }
+                    builder.call(functions[target].*, args.as_slice())!
+                },
+            }
+            values.push(value);
+        }
+        let exit? = block.exit else { return error LlvmErr.Malformed; }
+        exit match {
+            .branch(c, a, b) => builder.cond_branch(values[c].*, blocks[a].*, blocks[b].*)!,
+            .jump(dest) => builder.branch(blocks[dest].*)!,
+            .ret(value) => builder.ret(values[value].*)!,
+        }
+    }
 }
 
 pub fn compile(s: str, program: *Program, package_name: str, output: str) -> ![LlvmErr, std.io.IoErr] void {
