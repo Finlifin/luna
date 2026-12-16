@@ -1,6 +1,6 @@
 use builtin.fmt.Debug;
 use builtin.{Clone, Copy, Eq, Tuple, Type, bool, str, usize}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.string.String;
 
 {-
@@ -130,36 +130,18 @@ where
     }
 
     pub fn from_path(path: str) -> !DecideAllocErr(alloc) Self {
-        inline if Id<alloc> == Id<DefaultAllocator.default> {
-            let raw = deliver_alloc<alloc>(String<.A = A, .allocator = alloc>.from_str(path));
-            let path_len = raw.ref.len();
-            OwnedUri<.A = A, .allocator = alloc> {
-                raw: raw,
-                scheme_len: 0usize,
-                authority_start: 0usize,
-                authority_len: 0usize,
-                path_start: 0usize,
-                path_len: path_len,
-                query_start: 0usize,
-                query_len: 0usize,
-                fragment_start: 0usize,
-                fragment_len: 0usize,
-            }
-        } else {
-            let raw = String<.A = A, .allocator = alloc>.from_str(path)!;
-            let path_len = raw.ref.len();
-            OwnedUri<.A = A, .allocator = alloc> {
-                raw: raw,
-                scheme_len: 0usize,
-                authority_start: 0usize,
-                authority_len: 0usize,
-                path_start: 0usize,
-                path_len: path_len,
-                query_start: 0usize,
-                query_len: 0usize,
-                fragment_start: 0usize,
-                fragment_len: 0usize,
-            }
+        let raw = String<.A = A, .allocator = alloc>.from_str(path)!;
+        Self {
+            raw: raw,
+            scheme_len: 0usize,
+            authority_start: 0usize,
+            authority_len: 0usize,
+            path_start: 0usize,
+            path_len: path.len(),
+            query_start: 0usize,
+            query_len: 0usize,
+            fragment_start: 0usize,
+            fragment_len: 0usize,
         }
     }
 

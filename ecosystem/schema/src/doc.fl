@@ -130,7 +130,10 @@ where
         self.properties.len()
     }
 
-    pub fn push_property(*self, name: str, required: bool, type_ref: str) -> !DecideAllocErr(alloc) void {
+    pub fn push_property(*self, name: str, required: bool, type_ref: str) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name) and read(type_ref) and read(.heap) and write(.heap) and kill(self.properties.buffer()) and kill(.heap) and system(),
+    {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let prop = SchemaProperty<.A = A, .allocator = alloc>.new(name, required, type_ref);
             deliver_alloc<alloc>(self.properties.push(prop));

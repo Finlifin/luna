@@ -160,8 +160,8 @@ where
     and missing leading dimensions act as 1.
 -}
 pub pure comptime fn is_broadcastable(lhs: List<Integer>, rhs: List<Integer>) -> bool {
-    let lhs_len = lhs.length();
-    let rhs_len = rhs.length();
+    let lhs_len = lhs.len();
+    let rhs_len = rhs.len();
     let rank = if lhs_len >= rhs_len { lhs_len } else { rhs_len }
     var idx: Integer = 0;
     while idx < rank {
@@ -180,8 +180,8 @@ pub pure comptime fn broadcast_shape(
     lhs: List<Integer>,
     rhs: List<Integer>,
 ) -> !TensorErr List<Integer> {
-    let lhs_len = lhs.length();
-    let rhs_len = rhs.length();
+    let lhs_len = lhs.len();
+    let rhs_len = rhs.len();
     let rank = if lhs_len >= rhs_len { lhs_len } else { rhs_len }
     var out: List<Integer> = [];
     var idx: Integer = 0;
@@ -207,7 +207,7 @@ pub pure comptime fn broadcast_shape(
 }
 
 pub pure comptime fn shape_element_count(shape: List<Integer>) -> !TensorErr Integer {
-    let rank = shape.length();
+    let rank = shape.len();
     var total: Integer = 1;
     var idx: Integer = 0;
     while idx < rank {

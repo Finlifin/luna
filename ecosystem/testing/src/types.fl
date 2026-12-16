@@ -29,10 +29,10 @@ derive Clone, Copy for TestCaseInfo;
     Pure configuration descriptor passed to Tier 3 property-testing runners.
 -}
 pub struct PropertyConfig {
-    iterations: usize = 100usize,
-    max_shrink_steps: usize = 256usize,
-    max_size_hint: usize = 64usize,
-    seed: ?u64 = null,
+    pub iterations: usize = 100usize,
+    pub max_shrink_steps: usize = 256usize,
+    pub max_size_hint: usize = 64usize,
+    pub seed: ?u64 = null,
 }
 
 impl PropertyConfig {

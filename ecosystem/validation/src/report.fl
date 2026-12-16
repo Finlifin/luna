@@ -93,7 +93,10 @@ where
         self.issues.len()
     }
 
-    pub fn push_issue(*self, field_path: str, code: str, message: str) -> !DecideAllocErr(alloc) void {
+    pub fn push_issue(*self, field_path: str, code: str, message: str) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(field_path) and connect(code, self) and connect(message, self) and read(.heap) and write(.heap) and kill(self.issues.buffer()) and kill(.heap) and system(),
+    {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let issue = ValidationIssue<.A = A, .allocator = alloc>.new(field_path, code, message);
             deliver_alloc<alloc>(self.issues.push(issue));
@@ -103,7 +106,10 @@ where
         }
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.issues.buffer()) and kill(.heap) and system(),
+    {
         self.issues.clear();
     }
 

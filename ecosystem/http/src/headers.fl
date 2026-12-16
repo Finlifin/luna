@@ -115,11 +115,17 @@ where
         self.entries.is_empty()
     }
 
-    pub fn append(*self, entry: HeaderEntry<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) void {
+    pub fn append(*self, entry: HeaderEntry<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and connect(entry'cell, self) and read(.heap) and write(.heap) and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.entries.push(entry))
     }
 
-    pub fn append_strs(*self, name: str, value: str) -> !DecideAllocErr(alloc) void {
+    pub fn append_strs(*self, name: str, value: str) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name) and read(value) and read(.heap) and write(.heap) and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let entry = HeaderEntry<.A = A, .allocator = alloc>.from_strs(name, value);
             deliver_alloc<alloc>(self.entries.push(entry));
@@ -129,7 +135,10 @@ where
         }
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         self.entries.clear();
     }
 }

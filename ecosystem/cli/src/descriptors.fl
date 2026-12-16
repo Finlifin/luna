@@ -7,12 +7,12 @@ use builtin.{Clone, Copy, Eq, bool, char, str, usize}
     generators without embedding any parser state machine in Tier 2.
 -}
 pub struct ArgDescriptor {
-    long_name: ?str,
-    short_name: ?char,
-    positional_index: ?usize,
-    takes_value: bool,
-    required: bool,
-    help_text: str,
+    pub long_name: ?str,
+    pub short_name: ?char,
+    pub positional_index: ?usize,
+    pub takes_value: bool,
+    pub required: bool,
+    pub help_text: str,
 }
 
 impl ArgDescriptor {

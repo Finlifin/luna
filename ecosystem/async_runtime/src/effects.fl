@@ -21,7 +21,11 @@ pub fn read_async(
     buf: Slice<u8>,
     handle: RawIoHandle,
     waker: *dyn WakerHandle,
-) -> #AsyncRuntimeOps.io_wait !AsyncRuntimeErr usize where R :- AsyncReader {
+) -> #AsyncRuntimeOps.io_wait !AsyncRuntimeErr usize
+where
+    R :- AsyncReader,
+    outcomes modify(reader, waker) and connect(reader, waker) and connect(buf'cell, waker) and modify(buf'cell) and read(.heap) and write(.heap) and system(),
+{
     while true {
         let state = reader.poll_read(buf, waker)!;
         state match {
@@ -40,7 +44,11 @@ pub fn write_async(
     buf: Slice<u8>,
     handle: RawIoHandle,
     waker: *dyn WakerHandle,
-) -> #AsyncRuntimeOps.io_wait !AsyncRuntimeErr usize where W :- AsyncWriter {
+) -> #AsyncRuntimeOps.io_wait !AsyncRuntimeErr usize
+where
+    W :- AsyncWriter,
+    outcomes modify(writer, waker) and connect(writer, waker) and connect(buf'cell, waker) and read(buf'cell) and read(.heap) and write(.heap) and system(),
+{
     while true {
         let state = writer.poll_write(buf, waker)!;
         state match {
@@ -58,7 +66,11 @@ pub fn flush_async(
     writer: *W,
     handle: RawIoHandle,
     waker: *dyn WakerHandle,
-) -> #AsyncRuntimeOps.io_wait !AsyncRuntimeErr void where W :- AsyncWriter {
+) -> #AsyncRuntimeOps.io_wait !AsyncRuntimeErr void
+where
+    W :- AsyncWriter,
+    outcomes modify(writer, waker) and connect(writer, waker) and read(.heap) and write(.heap) and system(),
+{
     while true {
         let state = writer.poll_flush(waker)!;
         state match {

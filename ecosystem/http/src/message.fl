@@ -46,7 +46,7 @@ where
         version: Version,
         headers: Headers<.A = A, .allocator = alloc>,
         body: B,
-    ) -> &method Self {
+    ) -> &(method, uri, headers, body) Self {
         HttpRequest<B, .A = A, .allocator = alloc> {
             method: method,
             uri: uri,

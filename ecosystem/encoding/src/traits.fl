@@ -39,12 +39,12 @@ pub trait TextCodec where charset: Symbol {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
-        let bound = self.as(TextCodec<charset>).decoded_len_upper_bound(input.len());
+        let bound = self.decoded_len_upper_bound(input.len());
         inline if Id<allocator> == Id<DefaultAllocator.default> {
             var buffer = deliver_alloc<allocator>(
                 Vec<u8, .A = A, .allocator = allocator>.with_capacity(bound),
             );
-            let _ = self.as(TextCodec<charset>).decode_to_utf8(input, buffer.ref)! {
+            let _ = self.decode_to_utf8(input, buffer.ref)! {
                 AllocErr.OutOfMemory => builtin.control.runtime_abort(),
                 AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             };
@@ -52,7 +52,7 @@ pub trait TextCodec where charset: Symbol {
             out_s
         } else {
             var buffer = Vec<u8, .A = A, .allocator = allocator>.with_capacity(bound)!;
-            let _ = self.as(TextCodec<charset>).decode_to_utf8(input, buffer.ref)!;
+            let _ = self.decode_to_utf8(input, buffer.ref)!;
             let out_s = String<.A = A, .allocator = allocator>.from_utf8_vec(buffer)!;
             out_s
         }
@@ -69,12 +69,12 @@ pub trait TextCodec where charset: Symbol {
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         inline if Id<allocator> == Id<DefaultAllocator.default> {
-            let _ = self.as(TextCodec<charset>).encode_from_utf8(input, buffer.ref)! {
+            let _ = self.encode_from_utf8(input, buffer.ref)! {
                 AllocErr.OutOfMemory => builtin.control.runtime_abort(),
                 AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             };
         } else {
-            let _ = self.as(TextCodec<charset>).encode_from_utf8(input, buffer.ref)!;
+            let _ = self.encode_from_utf8(input, buffer.ref)!;
         }
         buffer
     }
@@ -104,12 +104,12 @@ pub trait WireEncode where scheme: Symbol {
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         inline if Id<allocator> == Id<DefaultAllocator.default> {
-            self.as(WireEncode<scheme>).encode_wire(input, buffer.ref)! {
+            self.encode_wire(input, buffer.ref)! {
                 AllocErr.OutOfMemory => builtin.control.runtime_abort(),
                 AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             };
         } else {
-            self.as(WireEncode<scheme>).encode_wire(input, buffer.ref)!;
+            self.encode_wire(input, buffer.ref)!;
         }
         let out_s = String<.A = A, .allocator = allocator>.from_utf8_vec(buffer)!;
         out_s
@@ -126,12 +126,12 @@ pub trait WireEncode where scheme: Symbol {
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         inline if Id<allocator> == Id<DefaultAllocator.default> {
-            self.as(WireEncode<scheme>).decode_wire(input, buffer.ref)! {
+            self.decode_wire(input, buffer.ref)! {
                 AllocErr.OutOfMemory => builtin.control.runtime_abort(),
                 AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             };
         } else {
-            self.as(WireEncode<scheme>).decode_wire(input, buffer.ref)!;
+            self.decode_wire(input, buffer.ref)!;
         }
         buffer
     }
