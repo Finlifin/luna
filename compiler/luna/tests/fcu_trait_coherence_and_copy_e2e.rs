@@ -698,3 +698,32 @@ fn main() -> i32 = read(Count { n: 41 }, Count { n: 0 });
         42
     );
 }
+
+#[test]
+fn lexical_bounds_require_a_unique_member_source() {
+    let src = r#"
+trait Read { fn get(*self) -> i32; }
+trait Other { fn get(*self) -> i32; }
+struct Count { n: i32 }
+impl Read for Count { fn get(*self) -> i32 = self.n.*; }
+impl Other for Count { fn get(*self) -> i32 = 0; }
+fn read(x: T) -> i32 where T :- Read + Other = x.get();
+fn main() -> i32 = read(Count { n: 42 });
+"#;
+    for bounds in ["Read + Other", "Other + Read"] {
+        let report = check_source("bound_collision", &src.replace("Read + Other", bounds));
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("ambiguous trait member `get` from Other, Read"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+    let explicit = src.replace("x.get()", "x.as(Read).get()");
+    assert_eq!(
+        build_and_run_exit_code("bound_explicit", &explicit, OptimizationLevel::O0),
+        42
+    );
+}

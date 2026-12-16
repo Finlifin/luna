@@ -12139,31 +12139,9 @@ fn elaborate_call_expr(
                     TermData::Rigid { .. } | TermData::Bound { .. } | TermData::Hole { .. }
                 )
             {
-                if let Ok(owner_sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() {
-                    let rigids: SmallVec<[TermId; 8]> =
-                        elab.clause_scope.iter().map(|c| c.2).collect();
-                    let caps = fcu_tyres::decode_clauses(elab.pool(), owner_sig.capabilities);
-                    for cap in caps {
-                        if let fcu_tyres::ClauseItem::TraitBound {
-                            subject, trait_id, ..
-                        } = cap
-                        {
-                            let inst_subj = if rigids.is_empty() {
-                                subject
-                            } else {
-                                subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
-                            };
-                            if inst_subj == target_ty {
-                                if let Some(m) = find_member_in_trait_hierarchy(
-                                    exec, elab.pt, trait_id, method_sym, 0,
-                                ) {
-                                    target_method = Some(m);
-                                    rigid_self_override = Some(target_ty);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                target_method = lexical_trait_member(exec, elab, target_ty, method_sym, span)?;
+                if target_method.is_some() {
+                    rigid_self_override = Some(target_ty);
                 }
                 if target_method.is_none() {
                     let is_tuple_by_ptc = {
@@ -12796,32 +12774,9 @@ fn elaborate_call_expr(
             // Lexical capability lookup for generic / bounded value receivers
             // (`err.eq(target)` where `requires E :- Eq`, `value.encode_json(...)` where
             // `requires T :- JsonEncode`, `sink.write_raw_bytes(...)` where `requires S :- JsonSink`):
-            if let Ok(owner_sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() {
-                let rigids: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
-                let caps = fcu_tyres::decode_clauses(elab.pool(), owner_sig.capabilities);
-                for cap in caps {
-                    if let fcu_tyres::ClauseItem::TraitBound {
-                        subject, trait_id, ..
-                    } = cap
-                    {
-                        let inst_subj = if rigids.is_empty() {
-                            subject
-                        } else {
-                            subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
-                        };
-                        if inst_subj == search_ty {
-                            if let Some(m) = find_member_in_trait_hierarchy(
-                                exec, elab.pt, trait_id, method_sym, 0,
-                            ) {
-                                target_method = Some(m);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if target_method.is_some() {
-                    break;
-                }
+            target_method = lexical_trait_member(exec, elab, search_ty, method_sym, span)?;
+            if target_method.is_some() {
+                break;
             }
             match elab.pool().view(search_ty) {
                 TermData::Pointer(inner) | TermData::Lift(inner) => search_ty = inner,
@@ -29964,6 +29919,68 @@ pub(crate) fn find_trait_method_for_receiver(
         .flatten()
 }
 
+fn ambiguous_trait_member(
+    elab: &mut UnitElab<'_, '_, '_>,
+    method_sym: fcu::SymId,
+    span: SourceSpan,
+    winners: &[DeclId],
+) -> ElabError {
+    let mut names: Vec<_> = winners
+        .iter()
+        .filter_map(|&id| elab.pt.fcu.decls.meta(id))
+        .map(|meta| elab.pool().sym_str(meta.name))
+        .collect();
+    names.sort_unstable();
+    let message = format!(
+        "ambiguous trait member `{}` from {}: select an explicit trait view",
+        elab.pool().sym_str(method_sym),
+        names.join(", ")
+    );
+    ElabError::Failed(elab.emit_error(span, Some(2266), message))
+}
+
+// A rigid receiver can have lexical evidence without a concrete impl.
+// Multiple paths to the same inherited declaration are a single source.
+fn lexical_trait_member(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    receiver: TermId,
+    method_sym: fcu::SymId,
+    span: SourceSpan,
+) -> ElabResult<Option<DeclId>> {
+    let Ok(sig) = elab.pt.ensure_decl_sig(elab.owner_decl, exec).copied() else {
+        return Ok(None);
+    };
+    let rigids: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
+    let mut members = SmallVec::<[DeclId; 2]>::new();
+    let mut sources = SmallVec::<[DeclId; 2]>::new();
+    for cap in fcu_tyres::decode_clauses(elab.pool(), sig.capabilities) {
+        let fcu_tyres::ClauseItem::TraitBound {
+            subject, trait_id, ..
+        } = cap
+        else {
+            continue;
+        };
+        let ty = if rigids.is_empty() {
+            subject
+        } else {
+            subst_term(elab.pool(), elab.tid(), subject, 0, &rigids)
+        };
+        if ty == receiver
+            && let Some(member) =
+                find_member_in_trait_hierarchy(exec, elab.pt, trait_id, method_sym, 0)
+            && !members.contains(&member)
+        {
+            members.push(member);
+            sources.push(trait_id);
+        }
+    }
+    if members.len() > 1 {
+        return Err(ambiguous_trait_member(elab, method_sym, span, &sources));
+    }
+    Ok(members.first().copied())
+}
+
 fn resolve_trait_member(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -30099,24 +30116,7 @@ fn resolve_trait_member(
         [id] => Ok(probe_trait_member(
             exec, elab, recv_inf, method_sym, *id, phase, &caps,
         )),
-        _ => {
-            let mut names: Vec<_> = winners
-                .iter()
-                .filter_map(|&id| elab.pt.fcu.decls.meta(id))
-                .map(|meta| elab.pool().sym_str(meta.name))
-                .collect();
-            names.sort_unstable();
-            let message = format!(
-                "ambiguous trait member `{}` from {}: select an explicit trait view",
-                elab.pool().sym_str(method_sym),
-                names.join(", ")
-            );
-            Err(ElabError::Failed(elab.emit_error(
-                span,
-                Some(2266),
-                message,
-            )))
-        }
+        _ => Err(ambiguous_trait_member(elab, method_sym, span, &winners)),
     }
 }
 
