@@ -749,6 +749,33 @@ fn main() -> i32 = read(Count { n: 42 });
 }
 
 #[test]
+fn associated_family_binds_declared_inputs_before_reduction() {
+    let source = r#"
+trait Family {
+    assoc Out: for<S: Type, T: Type> Type = |x: Type, y: Type| -> Type { x }
+}
+struct Data {}
+impl Family for Data {}
+fn take(n: Data.Out<.T = bool, .S = i32>) -> i32 { n }
+fn main() -> i32 { take(42) }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("family_named", source, OptimizationLevel::O0),
+        42
+    );
+    for (label, args) in [
+        ("extra", "i32, bool, i32"),
+        ("missing", "i32"),
+        ("unknown", "i32, .x = bool"),
+        ("duplicate", "i32, .S = i32"),
+        ("domain", "i32, 42"),
+    ] {
+        let report = check_source(label, &source.replace(".T = bool, .S = i32", args));
+        assert!(report.error_count > 0, "accepted {args}");
+    }
+}
+
+#[test]
 fn associated_equations_reject_cycles_before_use() {
     let used = r#"
 trait Source {

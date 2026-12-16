@@ -4562,6 +4562,7 @@ fn bind_type_inputs(
     let pool = &pt.fcu.pool;
     let tid = pt.tid;
     let kind = match kind {
+        DeclKind::AssocType => "associated type family",
         DeclKind::TypeAlias => "alias",
         DeclKind::Function => "comptime function",
         _ => "nominal",
@@ -4765,6 +4766,41 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     };
 
     if meta.kind == DeclKind::AssocType {
+        // A family is applied against its public parameter list. The
+        // closure's local binders can have entirely different names.
+        let mut family_args = None;
+        if has_explicit_app
+            && let Some((source, item)) = exec.load_decl_hir(pt.fcu, decl)
+            && let OwnedItemKind::Associated(assoc) = &item.kind
+        {
+            let mut scope = TypeEvalScope::new();
+            scope.self_ty = self_ty;
+            let params = extract_nf_const_param_decls(exec, pt, &source, assoc.ty, &scope)?;
+            if !params.is_empty() {
+                let bound = bind_type_inputs(
+                    pt,
+                    &params,
+                    raw_args,
+                    file,
+                    app_span,
+                    pool.sym_str(meta.name),
+                    meta.kind,
+                )?;
+                for (i, param) in params.iter().enumerate() {
+                    let domain = semantic_pool::subst_term(pool, tid, param.domain, 0, &bound[..i]);
+                    validate_term_matches_domain(
+                        pt,
+                        file,
+                        app_span,
+                        pt.active_unit,
+                        bound[i],
+                        domain,
+                    )?;
+                }
+                family_args = Some(bound);
+            }
+        }
+        let args = family_args.as_deref().unwrap_or(args);
         if !args.is_empty() {
             if let Some(reduced) = eval_assoc_type_closure_app(exec, pt, decl, args, self_ty)? {
                 return Ok(reduced);
