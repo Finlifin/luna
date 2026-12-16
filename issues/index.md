@@ -1611,3 +1611,14 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `-p luna --test fcu_contract_parity_e2e -- issue_0214 --test-threads=2` 基线退出 101（gqdsie0o），三个错误调用被接受，单字节交换未通过 LLVM 验证。
 - `-p luna --test fcu_contract_parity_e2e --test soundness_wave3_e2e --no-fail-fast -- issue_0214 issue_0067_simd --test-threads=2` 退出 0（2enb9lw0），4 项通过，覆盖六个拒绝例及 O0/O2 原生结果。
 - `-p luna -p fcu_elab --lib -- --test-threads=2` 退出 0（ntl76igv），luna 98 项通过，fcu_elab 无独立单元用例。
+
+### 2026-12-16 · @hydrogen · #0215 静态位段
+
+请按序合入 `codex/simd-lane-checks` 的 `153c9f95` 和 `4bba8093`（接在 `4b397442` 后）。前者修复超过 64 位的写入与清零、零宽写入和空位串拼接，保留两侧求值。后者复用普通赋值的目标定位，在嵌套字段及位打包字段上按实际存储写回。三个报告用例对应的行为已覆盖。保留 #0215，当前源码赋值仅接通静态 BitAssign，动态 BitUpdate 与 BitWritePtr 的选择、检查和实际存储仍待实现。
+
+在 `/home/fin/.codex/worktrees/a51c/luna` 运行 `python3 -B development/check.py --timeout 900 -- test --jobs 2`，以下为参数、退出码及 `/tmp/luna-tools-*/result.json` 标识。
+
+- `-p luna --test fcu_bitvec_opt_codegen_e2e -- issue_0215 --test-threads=2` 修复前退出 101（2qja_xcb），O0 程序返回 31。修复后退出 0（0h3ztyvx）。
+- 同上过滤 `issue_0215_projected`，修复前退出 101（omsblsqg），LLVM 拒绝对结构体执行位操作。加入位打包回归并修复后退出 0（hmcaqfl1）。
+- `-p luna --test fcu_bitvec_opt_codegen_e2e --test fcu_abi_round4_volatile_and_cabi_e2e --no-fail-fast -- bitvec_opt_ issue_0215 issue_0054 --test-threads=2` 退出 0（3_5czf__），8 项通过，包含新增的 O0/O2 原生行为检查。
+- `-p fcu_iir --lib -- --test-threads=2` 退出 0（pt1z4aye），22 项通过。
