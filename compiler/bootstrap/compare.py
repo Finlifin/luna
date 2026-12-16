@@ -208,6 +208,15 @@ SET_QUOTE = "fn set() where quote p: lift *i32 { p.* = 17; } "
 RELAY_SET = SET_QUOTE + "fn relay() where quote a: lift *i32, quote b: lift *i32 { set<b>(); } "
 
 
+INDEX_VIEW = """struct Buffer { data: *i32 }
+impl Buffer {
+    spec fn at(*self, index: usize) -> MemoryView { self.data.*'refcell(index) }
+    spec fn sub(*self, start: usize, end: usize) -> MemoryView { self.data.*'refcell(start..end) }
+    pub fn get(*self) -> i32 where outcomes read(self.at(0usize), self.sub(0usize, 2usize)) { 42 }
+}
+fn main() -> i32 { let n = 42; let buf = Buffer { data: n.ref } buf.get() }
+"""
+
 OBSERVE = """struct Data { n: usize }
 impl Data {
     pub spec fn length(*self) -> usize { self.n.* }
@@ -491,6 +500,12 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "indexed_region": (INDEX_VIEW, 42),
+    "indexed_unknown": (INDEX_VIEW.replace("refcell(index)", "refcell(other)"), None),
+    "indexed_extra": (INDEX_VIEW.replace("at(0usize)", "at(0usize, 1usize)"), None),
+    "indexed_missing": (INDEX_VIEW.replace("sub(0usize, 2usize)", "sub(0usize)"), None),
+    "indexed_type": (INDEX_VIEW.replace("at(0usize)", "at(true)"), None),
+    "indexed_pointer": (INDEX_VIEW.replace("data: *i32", "data: i32").replace("data: n.ref", "data: n"), None),
     "observe_field": (OBSERVE, 42),
     "observe_missing": (OBSERVE.replace("self.n", "self.unknown"), None),
     "observe_type": (OBSERVE.replace("-> usize", "-> bool"), None),

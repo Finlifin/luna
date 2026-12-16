@@ -1,5 +1,5 @@
 use body.ValueType;
-use lexer.{Input, expect, identifier, take}
+use lexer.{Input, expect, identifier, next, number, take}
 use namespace.{Access, Argument, Namespace, Target, TypeUse}
 use sources.Source;
 use std.prelude.*;
@@ -42,6 +42,97 @@ impl Observation {
             s.reject(self.start.*, "incorrect specification result");
         }
     }
+}
+
+-- Parameter ordinals belong to the declaring specification. Substitute
+-- them at the use site before interning a region in the caller.
+pub struct Selector {
+    first: usize,
+    end: ?usize,
+}
+
+derive Clone, Copy for Selector;
+
+pub struct Extent {
+    first: u64,
+    end: ?u64,
+}
+
+derive Clone, Copy, Eq for Extent;
+
+impl Extent {
+    fn contains(self, other: Self) -> bool {
+        return true while self == other;
+        let limit? = self.end else { return false; }
+        return false while other.first < self.first;
+        other.end match {
+            end? => other.first <= end and end <= limit,
+            null => other.first < limit,
+        }
+    }
+}
+
+pub struct Indices {
+    names: Vec<String>,
+}
+
+impl Indices {
+    fn parse(s: Input, p: *usize) -> Self {
+        let names = Vec<String>.new();
+        while take(s, p, ",") {
+            let pos = p.*;
+            let name = identifier(s, p);
+            if name == "self" {
+                s.reject(pos, "duplicate receiver");
+            }
+            for i in 0usize..names.len() {
+                if names[i].as_str() == name {
+                    s.reject(pos, "duplicate index parameter");
+                }
+            }
+            expect(s, p, ":");
+            expect(s, p, "usize");
+            names.push(String.from_str(name));
+        }
+        Indices { names: names }
+    }
+
+    fn slot(*self, s: Input, p: *usize) -> usize {
+        let pos = p.*;
+        let name = identifier(s, p);
+        for i in 0usize..self.names.len() {
+            return i while self.names[i].as_str() == name;
+        }
+        s.reject(pos, "unknown view index")
+    }
+
+    fn selector(*self, s: Input, p: *usize) -> ?Selector {
+        return null while not take(s, p, "(");
+        let first = self.slot(s, p);
+        var end: ?usize = null;
+        if take(s, p, ".") {
+            expect(s, p, ".");
+            end = self.slot(s, p);
+        }
+        expect(s, p, ")");
+        Selector { first: first, end: end }
+    }
+}
+
+pub fn arguments(s: Input, p: *usize) -> Vec<u64> {
+    let values = Vec<u64>.new();
+    while not take(s, p, ")") {
+        let pos = p.*;
+        let n? = number(s, next(s, p), pos, .unsigned_size) else { s.reject(pos, "expected constant index"); }
+        let (value, kind) = n;
+        if kind != .unsigned_size {
+            s.reject(pos, "expected usize index");
+        }
+        values.push(value);
+        break while take(s, p, ")");
+        expect(s, p, ",");
+    }
+    values
 }
 
 pub struct Application {

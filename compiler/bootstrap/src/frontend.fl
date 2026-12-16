@@ -5,7 +5,7 @@ use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, 
 use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Target, TypeUse}
 use sources.Project;
 use sources.{Source, qualify}
-use specification.{Application, Observation, Projection, project_fields}
+use specification.{Application, Extent, Indices, Observation, Projection, Selector, arguments, project_fields}
 use staging;
 use std.prelude.*;
 
@@ -649,11 +649,17 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 expect(s, p.ref, "(");
                 let pointer_receiver = take(s, p.ref, "*");
                 expect(s, p.ref, "self");
+                let inputs = paths.indices.len();
+                paths.indices.push(Indices.parse(s, p.ref));
+                let indexed = not paths.indices[inputs].names.is_empty();
+                if indexed and (contract.is_some() or not pointer_receiver) {
+                    s.reject(pos, "expected inherent pointer view");
+                }
                 expect(s, p.ref, ")");
                 expect(s, p.ref, "->");
                 var result: ?TypeUse = null;
                 if not take(s, p.ref, "MemoryView") {
-                    if contract.is_some() or not pointer_receiver {
+                    if indexed or contract.is_some() or not pointer_receiver {
                         s.reject(pos, "expected pointer receiver for specification read");
                     }
                     result = TypeUse.parse(s, p.ref);
@@ -689,7 +695,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         observation = paths.observations.len();
                         paths.observations.push(Observation.parse(s, p.ref, output));
                     },
-                    null => p = paths.read_parts(s, p, contract.is_some(), 0usize),
+                    null => p = paths.read_parts(s, p, contract.is_some(), 0usize, inputs),
                 }
                 let count = paths.parts.len() - first;
                 if shorthand {
@@ -705,6 +711,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     .specs
                     .push(
                         SpecView {
+                            inputs: inputs,
                             observation: observation,
                             pattern: null,
                             pointer_receiver: pointer_receiver,
@@ -991,7 +998,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let name = identifier(s, p.ref);
         if instance.interface.*.is_some() {
             let id = instance.interface.*.unwrap();
-            if v.observation.is_some() or scope.interfaces[id].view(name).is_none() {
+            if not paths.indices[v.inputs].names.is_empty() or v.observation.is_some() or scope.interfaces[id].view(name).is_none() {
                 s.reject(v.pos, "unknown trait specification");
             }
         }
@@ -1064,7 +1071,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         paths.check_match(scope.ref, files[v.owner].input(), v, instances[j].subject.*);
         for k in v.first..v.first + v.count {
             paths.parts[k].* match {
-                .call(index) => {
+                .call(index, _) => {
                     let call = paths.calls[index];
                     let node = call.callee.nodes[call.callee.nodes.len() - 1usize];
                     scope.function_path(files, v.owner, node.path.as_str(), node.pos.*) match {
@@ -3492,6 +3499,7 @@ fn check_moves(s: Input, body: *Body) {
 -- A path is an interned list of field indices, with zero for the whole
 -- object. Prefix joins keep the analysis finite at control-flow merges.
 struct Segment {
+    extent: ?Extent,
     storage: bool,
     abstract_view: bool,
     field: usize,
@@ -3547,6 +3555,7 @@ struct TraitView {
 derive Clone, Copy for TraitView;
 
 struct SpecView {
+    inputs: usize,
     observation: ?usize,
     pattern: ?usize,
     pointer_receiver: bool,
@@ -3567,7 +3576,7 @@ fn view_suffix(s: Input, p: *usize) -> bool {
         projected = true;
         let _ = identifier(s, p);
         if take(s, p, "(") {
-            expect(s, p, ")");
+            let _ = arguments(s, p);
             return true;
         }
     }
@@ -3590,10 +3599,11 @@ struct ViewArm {
 derive Clone, Copy for ViewArm;
 
 enum ViewPart {
+    indirect(usize, ?Selector),
     selected(usize, usize),
     arm(ViewArm),
     receiver(usize),
-    call(usize),
+    call(usize, ?Selector),
 }
 
 derive Clone, Copy for ViewPart;
@@ -3614,6 +3624,7 @@ struct ReturnPath {
 derive Clone, Copy for ReturnPath;
 
 struct Paths {
+    indices: Vec<Indices>,
     observations: Vec<Observation>,
     selections: Vec<QualifiedView>,
     returns: Vec<ReturnPath>,
@@ -3632,6 +3643,7 @@ struct Paths {
 impl Paths {
     fn new() -> Self =
         Paths {
+            indices: Vec<Indices>.new(),
             observations: Vec<Observation>.new(),
             selections: Vec<QualifiedView>.new(),
             returns: Vec<ReturnPath>.new(),
@@ -3678,7 +3690,7 @@ impl Paths {
         while true {
             let index? = cursor else { break; }
             let item = self.returns[index].*;
-            return true while item.slot == slot and self.common(item.path, path) == item.path;
+            return true while item.slot == slot and self.contains_path(item.path, path);
             cursor = item.rest;
         }
         false
@@ -3765,7 +3777,7 @@ impl Paths {
         }
     }
 
-    fn read_parts(*self, s: Input, start: usize, abstract_receiver: bool, depth: usize) -> usize {
+    fn read_parts(*self, s: Input, start: usize, abstract_receiver: bool, depth: usize, inputs: usize) -> usize {
         var cursor = start;
         let p = cursor.ref;
         if depth >= 128usize {
@@ -3777,13 +3789,24 @@ impl Paths {
         } else if take(s, p, "union_view") {
             expect(s, p, "(");
             while not take(s, p, ")") {
-                cursor = self.read_parts(s, cursor, abstract_receiver, depth + 1usize);
+                cursor = self.read_parts(s, cursor, abstract_receiver, depth + 1usize, inputs);
                 break while take(s, p, ")");
                 expect(s, p, ",");
             }
         } else if take(s, p, "self") {
             if depth == 0usize and not abstract_receiver and take(s, p, "match") {
                 return self.read_match(s, cursor);
+            }
+            var probe = cursor;
+            while not abstract_receiver and take(s, probe.ref, ".") {
+                if take(s, probe.ref, "*") {
+                    expect(s, probe.ref, "'");
+                    expect(s, probe.ref, "refcell");
+                    let selector = self.indices[inputs].selector(s, probe.ref);
+                    self.parts.push(.indirect(p.*, selector));
+                    return probe;
+                }
+                let _ = identifier(s, probe.ref);
             }
             self.parts.push(.receiver(p.*));
             if view_suffix(s, p) and abstract_receiver {
@@ -3806,15 +3829,31 @@ impl Paths {
                 self.selections.push(selected);
             } else {
                 p.* = start;
-                self.parts.push(.call(self.calls.len()));
+                let id = self.calls.len();
                 self.calls.push(Application.parse(s, p));
+                self.parts.push(.call(id, self.indices[inputs].selector(s, p)));
             }
         }
         cursor
     }
 
-    fn part(*self, scope: *Namespace, files: Slice<Source>, v: SpecView, index: usize, ty: ValueType, depth: usize) -> Vec<usize> {
+    fn part(
+        *self,
+        scope: *Namespace,
+        files: Slice<Source>,
+        v: SpecView,
+        index: usize,
+        ty: ValueType,
+        depth: usize,
+        .values: ?Slice<u64> = null,
+    ) -> Vec<usize> {
         self.parts[index].* match {
+            .indirect(pos, selector) => {
+                let s = files[v.owner].input();
+                let (actual, fields) = project_fields(scope, s, pos, ty);
+                let .pointer(_) = actual else { s.reject(pos, "refcell requires a pointer"); }
+                self.region(fields, selector, values)
+            },
             .selected(selection, argument) => {
                 let s = files[v.owner].input();
                 let item = self.selections[selection];
@@ -3866,17 +3905,33 @@ impl Paths {
                 paths
             },
             .receiver(pos) => self.resolve(scope, files, v.owner, pos, ty, .depth = depth, .by_value = not v.pointer_receiver),
-            .call(id) => {
-                let fields = self.calls[id].apply(scope, files, v.owner, self.projections.as_slice(), ty, v.clause);
-                var path = 0usize;
-                while not fields.is_empty() {
-                    path = self.prepend(fields.pop().unwrap(), path);
-                }
-                let result = Vec<usize>.new();
-                result.push(path);
-                result
-            },
+            .call(
+                id,
+                selector,
+            ) => self.region(self.calls[id].apply(scope, files, v.owner, self.projections.as_slice(), ty, v.clause), selector, values),
         }
+    }
+
+    fn region(*self, fields: Vec<usize>, selector: ?Selector, values: ?Slice<u64>) -> Vec<usize> {
+        let result = Vec<usize>.new();
+        var path = 0usize;
+        selector match {
+            range? => {
+                -- At definition time only validate the projection.
+                let args? = values else { return result; }
+                let end: ?u64 = range.end match {
+                    i? => args[i].*,
+                    null => null,
+                }
+                path = self.prepend(0usize, path, .extent = Extent { first: args[range.first].*, end: end });
+            },
+            null => {},
+        }
+        while not fields.is_empty() {
+            path = self.prepend(fields.pop().unwrap(), path);
+        }
+        result.push(path);
+        result
     }
 
     fn includes(*self, allowed: usize, actual: usize) -> bool {
@@ -3895,7 +3950,7 @@ impl Paths {
         var allowed = 0u8;
         while cursor != 0usize {
             let item = self.accesses[cursor - 1usize].*;
-            if self.common(item.path, path) == item.path {
+            if self.contains_path(item.path, path) {
                 allowed = builtin.math.bit_or(allowed, item.mask);
             }
             cursor = item.next_node;
@@ -4055,12 +4110,17 @@ impl Paths {
         self.accesses.len()
     }
 
-    fn prepend(*self, field: usize, tail: usize, .abstract_view: bool = false, .storage: bool = false) -> usize {
+    fn prepend(*self, field: usize, tail: usize, .abstract_view: bool = false, .storage: bool = false, .extent: ?Extent = null) -> usize {
         for i in 0usize..self.nodes.len() {
             let item = self.nodes[i].*;
-            return i + 1usize while item.field == field and item.tail == tail and item.abstract_view == abstract_view and item.storage == storage;
+            return i
+                + 1usize while item.field == field
+                and item.tail == tail
+                and item.abstract_view == abstract_view
+                and item.storage == storage
+                and item.extent == extent;
         }
-        self.nodes.push(Segment { storage: storage, abstract_view: abstract_view, field: field, tail: tail });
+        self.nodes.push(Segment { extent: extent, storage: storage, abstract_view: abstract_view, field: field, tail: tail });
         self.nodes.len()
     }
 
@@ -4068,7 +4128,21 @@ impl Paths {
         return tail while prefix == 0usize;
         let step = self.nodes[prefix - 1usize].*;
         let rest = self.append(step.tail, tail);
-        self.prepend(step.field, rest, .abstract_view = step.abstract_view, .storage = step.storage)
+        self.prepend(step.field, rest, .abstract_view = step.abstract_view, .storage = step.storage, .extent = step.extent)
+    }
+
+    fn contains_path(*self, bound: usize, path: usize) -> bool {
+        return true while bound == 0usize or bound == path;
+        return false while path == 0usize;
+        let a = self.nodes[bound - 1usize].*;
+        let b = self.nodes[path - 1usize].*;
+        return false while a.field != b.field or a.abstract_view != b.abstract_view or a.storage != b.storage;
+        if a.extent != b.extent {
+            let outer? = a.extent else { return false; }
+            let inner? = b.extent else { return false; }
+            return false while not outer.contains(inner);
+        }
+        self.contains_path(a.tail, b.tail)
     }
 
     fn common(*self, left: usize, right: usize) -> usize {
@@ -4076,9 +4150,9 @@ impl Paths {
         return 0usize while left == 0usize or right == 0usize;
         let a = self.nodes[left - 1usize].*;
         let b = self.nodes[right - 1usize].*;
-        return 0usize while a.field != b.field or a.abstract_view != b.abstract_view or a.storage != b.storage;
+        return 0usize while a.field != b.field or a.abstract_view != b.abstract_view or a.storage != b.storage or a.extent != b.extent;
         let rest = self.common(a.tail, b.tail);
-        self.prepend(a.field, rest, .abstract_view = a.abstract_view, .storage = a.storage)
+        self.prepend(a.field, rest, .abstract_view = a.abstract_view, .storage = a.storage, .extent = a.extent)
     }
 
     fn resolve(
@@ -4119,9 +4193,12 @@ impl Paths {
             let pos = p;
             let name = identifier(s, p.ref);
             if take(s, p.ref, "(") {
-                expect(s, p.ref, ")");
+                let args = arguments(s, p.ref);
                 let index = scope.method(files, owner, id, name, pos, true, .is_spec = true);
                 let v = self.specs[index].*;
+                if args.len() != self.indices[v.inputs].names.len() {
+                    s.reject(pos, "incorrect view argument count");
+                }
                 if v.observation.is_some() {
                     s.reject(pos, "expected MemoryView result");
                 }
@@ -4131,7 +4208,7 @@ impl Paths {
                 let ptr = scope.wrapper(.pointer, current);
                 nested = true;
                 for k in v.first..v.first + v.count {
-                    let items = self.part(scope, files, v, k, .pointer(ptr), depth + 1usize);
+                    let items = self.part(scope, files, v, k, .pointer(ptr), depth + 1usize, .values = args.as_slice());
                     for j in 0usize..items.len() {
                         result.push(items[j].*);
                     }
@@ -4839,5 +4916,20 @@ fn check_outcomes(
                 s.reject(parameters[k].name.*, "parameter access exceeds outcomes");
             }
         }
+    }
+}
+
+test indexed_view_bounds {
+    let paths = Paths.new();
+    let interval = paths.prepend(0usize, 0usize, .extent = Extent { first: 2u64, end: 4u64 });
+    let access = paths.add_access(0usize, interval, READ);
+    for i in 0usize..6usize {
+        let element = paths.prepend(0usize, 0usize, .extent = Extent { first: i.as(u64), end: null });
+        if paths.covers(access, element, READ) != (i >= 2usize and i < 4usize) {
+            std.process.abort();
+        }
+    }
+    if paths.covers(access, 0usize, READ) or paths.covers(access, interval, WRITE) {
+        std.process.abort();
     }
 }

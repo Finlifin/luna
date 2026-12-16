@@ -137,6 +137,10 @@ with a declared result type, including an implementation parameter.
 These observations cannot be invoked at runtime. Using them in case
 predicates and adapting their results through AsCell remain open.
 
+Pointer-receiver views can bind usize parameters in a refcell index
+or half-open range. Constant calls preserve these bounds in the field
+path so a range can cover an element without granting the whole field.
+
 Nullary inherent spec methods returning MemoryView may project fields
 of a pointer receiver in the same module. They are checked separately
 from runtime code and contribute no LLVM functions. Traits can require
