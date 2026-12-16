@@ -111,6 +111,22 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body, layout: *Layouts
                     }
                     builder.aggregate(f, layout.resolve(id), parts.as_slice())!
                 },
+                .tag_range(base, index, first, end) => {
+                    -- Ordinary enum tags are consecutive leaf indices.
+                    -- Unsigned subtraction folds both bounds into one test.
+                    let value = values[base].*.unwrap();
+                    let (tag, ty) = layout.tag_types[index].* match {
+                        ty? => (builder.extract(value, 0u32)!, ty),
+                        null => (value, layout.resolve(index)),
+                    }
+                    let low = f.constant_of(ty, first.as(u64))!;
+                    if end == first + 1usize {
+                        builder.compare(.eq, tag, low)!
+                    } else {
+                        let width = f.constant_of(ty, (end - first).as(u64))!;
+                        builder.compare(.ult, builder.sub(tag, low)!, width)!
+                    }
+                },
                 .has_tag(base, index, member) => {
                     let tag = builder.extract(values[base].*.unwrap(), 0u32)!;
                     let expected = f.constant_of(layout.tag_types[index].*.unwrap(), layout.tags[index][member].*)!;

@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at ee14ad97 or later for
-lexical trait selection and value clause domain checks.
+Use a Rust Luna build from this branch at 9d5b6683 or later for
+lexical trait selection, value clause domains and contextual enum paths.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer
@@ -93,7 +93,9 @@ positions with their defining file. An explicit `pub mod name;` exports
 a discovered child. Duplicate and missing modules are rejected.
 
 Ordinary enums support unit variants and positional payloads, including
-generic fields. Single variants use the payload representation directly.
+generic fields. Nested groups preserve each leaf’s qualified path. A
+whole-group pattern covers its descendant leaves without binding payloads.
+Group names cannot be constructed. Single variants use the payload representation directly.
 Multi-variant values use 8, 16 or 32 bit tags and aligned payload storage.
 Match arms support positional bindings, ignored fields and a final wildcard.
 Inspecting a tag leaves its place available. Binding an affine payload

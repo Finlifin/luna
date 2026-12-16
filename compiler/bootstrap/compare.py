@@ -96,7 +96,15 @@ def bounded(body="x.get()", clause="T :- Read", *, implementation=True, extra=""
 OTHER = "trait Other { fn get(*self) -> i32; } impl Other for Count { fn get(*self) -> i32 = 0; }"
 
 
+EVENTS = "enum Event { off, a.{ on, inner.{ data(i32), done }, }, ab.{ on }, } "
+
 CASES = {
+    "enum_group": (EVENTS + "fn read(e: Event) -> i32 = e match { .a => 42, .ab => 0, .off => 1 } fn main() -> i32 = read(Event.a.inner.data(2));",42),
+    "enum_prefix": (EVENTS + "fn read(e: Event) -> i32 = e match { .a => 1, .ab => 42, .off => 0 } fn main() -> i32 = read(.ab.on);",42),
+    "enum_leaf": (EVENTS + "fn read(e: Event) -> i32 = e match { .a.inner.data(n) => n, _ => 1 } fn main() -> i32 = read(.a.inner.data(42));",42),
+    "enum_group_unit": ("enum Flag { x, g.{ a, b }, y } fn get(f: Flag) -> i32 = f match { .g => 42, _ => 0 } fn main() -> i32 = get(Flag.g.b);",42),
+    "enum_group_construct": (EVENTS + "fn main() -> i32 { let e: Event = .a; 42 }",None),
+    "enum_group_missing": (EVENTS + "fn read(e: Event) -> i32 = e match { .a => 42, .off => 0 } fn main() -> i32 = read(.off);",None),
     "inline_module": ("mod code { pub fn answer() -> i32 = 42; } fn main() -> i32 = code.answer();", 42),
     "nested_module": ("mod a { pub mod b { pub fn value() -> i32 = 42; } pub use b.value; } fn main() -> i32 = a.value();",42),
     "external_module": ({"main.fl":"pub mod a; fn main() -> i32 = a.value();","a.fl":"pub fn value() -> i32 = 42;"},42),

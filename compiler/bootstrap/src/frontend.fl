@@ -1219,30 +1219,43 @@ impl Resolver {
             } else {
                 expect(s, self.p, ".");
                 let start = self.p.*;
-                let name = identifier(s, self.p);
-                let tag = self.scope.*.declaration(id).variant(s, start, name);
-                if covered[tag].* {
-                    s.reject(start, "repeated variant");
+                let decl = self.scope.*.declaration(id);
+                let name = decl.member_path(s, self.p);
+                let group = decl.group(name.as_str());
+                let (tag, end) = group match {
+                    bounds? => bounds,
+                    null => {
+                        let index = decl.variant(s, start, name.as_str());
+                        (index, index + 1usize)
+                    },
                 }
-                covered[tag].* = true;
-                remaining -= 1usize;
+                let before = remaining;
+                for i in tag..end {
+                    continue while covered[i].*;
+                    covered[i].* = true;
+                    remaining -= 1usize;
+                }
+                if before == remaining {
+                    s.reject(start, "unreachable variant pattern");
+                }
                 if remaining > 0usize {
-                    let cond = if self.scope.*.tagged(id) {
-                        self.body.emit(.has_tag(subject, id, tag))
-                    } else {
-                        let value = self.body.emit(.tag(id, tag));
-                        self.body.emit(.compare(.eq, subject, value))
-                    }
+                    let cond = self.body.emit(.tag_range(subject, id, tag, end));
                     let yes = self.body.begin();
-                    let left = self.variant_arm(s, decls, subject, id, tag, depth, expected);
+                    let left = if group.is_some() {
+                        self.match_arm(s, decls, depth, expected)
+                    } else {
+                        self.variant_arm(s, decls, subject, id, tag, depth, expected)
+                    }
                     pending.push(Alternative { block: self.body.current(), value: left });
                     let no = self.body.begin();
                     self.body.finish(origin, .branch(cond, yes, no));
                     expect(s, self.p, ",");
                     continue;
                 }
-                result = self.variant_arm(s, decls, subject, id, tag, depth, expected);
-                continue;
+                if group.is_none() {
+                    result = self.variant_arm(s, decls, subject, id, tag, depth, expected);
+                    continue;
+                }
             }
             result = self.match_arm(s, decls, depth, expected);
         }
@@ -1602,8 +1615,9 @@ impl Resolver {
                 .nominal(id) => id,
                 _ => s.reject(start, "expected enum type"),
             }
-            let name = identifier(s, self.p);
-            let tag = self.scope.*.declaration(id).variant(s, start, name);
+            let decl = self.scope.*.declaration(id);
+            let name = decl.member_path(s, self.p);
+            let tag = decl.variant(s, start, name.as_str());
             self.variant_value(s, decls, id, tag, depth)
         } else if token.starts_with("\"") {
             self.p.* = start;

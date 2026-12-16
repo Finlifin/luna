@@ -482,7 +482,14 @@ struct Parameter {
     fallback: ?TypeUse,
 }
 
+struct VariantGroup {
+    path: String,
+    first: usize,
+    end: usize,
+}
+
 pub struct Template {
+    groups: Vec<VariantGroup>,
     arities: Vec<usize>,
     record: bool,
     pos: usize,
@@ -577,6 +584,68 @@ impl Header {
 }
 
 impl Template {
+    -- Depth-first declaration order assigns one index per leaf. A group
+    -- records a half-open interval and contributes no value or tag.
+    fn read_members(*self, s: Input, offset: usize, prefix: str, depth: usize) -> usize {
+        var cursor = offset;
+        let p = cursor.ref;
+        if depth > 128usize {
+            s.reject(p.*, "variant nesting limit");
+        }
+        expect(s, p, "{");
+        while not take(s, p, "}") {
+            let path = qualify(prefix, identifier(s, p));
+            for i in 0usize..self.members.len() {
+                if self.members[i].as_str() == path.as_str() {
+                    s.reject(p.*, "duplicate member");
+                }
+            }
+            if self.group(path.as_str()).is_some() {
+                s.reject(p.*, "duplicate variant group");
+            }
+            if not self.record.* and take(s, p, ".") {
+                let first = self.members.len();
+                p.* = self.read_members(s, p.*, path.as_str(), depth + 1usize);
+                self.groups.push(VariantGroup { path: path, first: first, end: self.members.len() });
+            } else {
+                self.members.push(path);
+                let first = self.pending.len();
+                if self.record.* {
+                    expect(s, p, ":");
+                    self.pending.push(TypeUse.parse(s, p));
+                } else if take(s, p, "(") {
+                    while true {
+                        self.pending.push(TypeUse.parse(s, p));
+                        break while take(s, p, ")");
+                        expect(s, p, ",");
+                        break while take(s, p, ")");
+                    }
+                }
+                self.arities.push(self.pending.len() - first);
+            }
+            break while take(s, p, "}");
+            expect(s, p, ",");
+        }
+        cursor
+    }
+
+    fn group(*self, path: str) -> ?Tuple<usize, usize> {
+        for i in 0usize..self.groups.len() {
+            let group = self.groups[i];
+            return (group.first.*, group.end.*) while group.path.as_str() == path;
+        }
+        null
+    }
+
+    fn member_path(*self, s: Input, p: *usize) -> String {
+        let path = String.from_str(identifier(s, p));
+        while self.group(path.as_str()).is_some() and take(s, p, ".") {
+            path.push_str(".");
+            path.push_str(identifier(s, p));
+        }
+        path
+    }
+
     pub fn width(*self) -> u32 {
         return 8u32 while self.members.len() <= 256usize;
         return 16u32 while self.members.len() <= 65536usize;
@@ -880,51 +949,22 @@ impl Namespace {
             Vec<Parameter>.new()
         }
         self.headers.push(Header { owner: owner, params: params, body: TypeBody.nominal(self.templates.len()) });
-        expect(s, p, "{");
-        let members = Vec<String>.new();
-        let types = Vec<TypeUse>.new();
-        let arities = Vec<usize>.new();
-        while not take(s, p, "}") {
-            let variant = identifier(s, p);
-            for i in 0usize..members.len() {
-                if members[i].as_str() == variant {
-                    s.reject(p.*, "duplicate member");
-                }
-            }
-            members.push(String.from_str(variant));
-            let first = types.len();
-            if record {
-                expect(s, p, ":");
-                types.push(TypeUse.parse(s, p));
-            } else if take(s, p, "(") {
-                while true {
-                    types.push(TypeUse.parse(s, p));
-                    break while take(s, p, ")");
-                    expect(s, p, ",");
-                    break while take(s, p, ")");
-                }
-            }
-            arities.push(types.len() - first);
-            break while take(s, p, "}");
-            expect(s, p, ",");
+        let decl = Template {
+            groups: Vec<VariantGroup>.new(),
+            arities: Vec<usize>.new(),
+            pos: start,
+            record: record,
+            pending: Vec<TypeUse>.new(),
+            header: header,
+            owner: owner,
+            name: String.from_str(name),
+            members: Vec<String>.new(),
         }
-        if not record and members.is_empty() {
+        p.* = decl.read_members(s, p.*, "", 0usize);
+        if not record and decl.members.is_empty() {
             s.reject(start, "empty enum has no tag layout");
         }
-        self
-            .templates
-            .push(
-                Template {
-                    arities: arities,
-                    pos: start,
-                    record: record,
-                    pending: types,
-                    header: header,
-                    owner: owner,
-                    name: String.from_str(name),
-                    members: members,
-                },
-            );
+        self.templates.push(decl);
         cursor
     }
 
@@ -1602,21 +1642,28 @@ impl Namespace {
     }
 
     fn variant_path(*self, files: Slice<Source>, owner: usize, path: str, pos: usize, subject: ?usize) -> ?Tuple<usize, usize> {
-        let (prefix, name)? = path.rsplit_once(".") else { return null; }
-        let id = if prefix == "Self" {
-            let id? = subject else { return null; }
-            id
-        } else {
-            let index? = self.lookup(files, owner, prefix, pos) else { return null; }
-            self.entries[index].target.* match {
-                .type_head(_) => self.nominal(files, owner, prefix, pos),
-                _ => return null,
+        var rest = path;
+        while true {
+            let (_, name)? = rest.split_once(".") else { return null; }
+            let prefix? = path.slice(0u64, (path.len() - name.len() - 1usize).as(u64)) else { std.process.abort(); }
+            rest = name;
+            let id = if prefix == "Self" {
+                let id? = subject else { return null; }
+                id
+            } else {
+                let index? = self.lookup(files, owner, prefix, pos) else { return null; }
+                self.entries[index].target.* match {
+                    .module(_) => continue,
+                    .type_head(_) => self.nominal(files, owner, prefix, pos),
+                    _ => return null,
+                }
             }
-        }
-        let decl = self.declaration(id);
-        return null while decl.record.*;
-        for i in 0usize..decl.members.len() {
-            return (id, i) while decl.members[i].as_str() == name;
+            let decl = self.declaration(id);
+            return null while decl.record.*;
+            for i in 0usize..decl.members.len() {
+                return (id, i) while decl.members[i].as_str() == name;
+            }
+            return null;
         }
         null
     }
