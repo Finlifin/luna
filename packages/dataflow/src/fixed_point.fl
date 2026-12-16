@@ -63,7 +63,14 @@ where
         join: %j fn(T, T) -> T,
         transfer: %f fn(usize, T) -> T,
         .max_steps: usize = usize.MAX,
-    ) -> !FlowErr usize where G :- Allocator, quote ga: lift *G, s: Type.vars.Closure, j: Type.vars.Closure, f: Type.vars.Closure {
+    ) -> !FlowErr usize
+    where
+        G :- Allocator, quote ga: lift *G,
+        s: Type.vars.Closure, j: Type.vars.Closure, f: Type.vars.Closure,
+        outcomes modify(self, seed'cell, join'cell, transfer'cell) and builtin.read(graph, .external)
+            and builtin.write(.external) and kill(.external) and system()
+            and connect(seed'cell, self) and connect(join'cell, self) and connect(transfer'cell, self),
+    {
         self.converged.* = false;
         let n = graph.len();
         return error FlowErr.WrongSize while n != self.incoming.len();
@@ -82,11 +89,11 @@ where
             var fact = seed(v);
             for i in 0usize..graph.degree(v, .reverse = not backward).unwrap() {
                 let w = graph.neighbor(v, i, .reverse = not backward).unwrap();
-                let previous = if backward { self.incoming[w].* } else { self.outgoing[w].* }
+                let previous = if backward { self.incoming.get(w).unwrap() } else { self.outgoing.get(w).unwrap() }
                 fact = join(fact, previous);
             }
             let result = transfer(v, fact);
-            let old = if backward { self.incoming[v].* } else { self.outgoing[v].* }
+            let old = if backward { self.incoming.get(v).unwrap() } else { self.outgoing.get(v).unwrap() }
             self.incoming[v].* = if backward { result } else { fact }
             self.outgoing[v].* = if backward { fact } else { result }
             continue while old == result;
