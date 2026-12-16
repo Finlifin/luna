@@ -1,5 +1,6 @@
 use body.ValueType;
 use frontend.Program;
+use sources.Source;
 use std.prelude.*;
 
 -- The operand vector keeps source parameter indices stable. Only runtime
@@ -72,9 +73,21 @@ impl Plan {
 
     -- Register an instance before visiting callees so recursive calls can
     -- reuse it. The checked subset only forwards values or supplies literals.
-    pub fn build(program: *Program, entry: usize) -> Self {
+    pub fn build(program: *Program, files: Slice<Source>, entry: usize) -> Self {
         let plan = Plan { strings: Vec<String>.new(), instances: Vec<Instance>.new() }
         let _ = plan.intern(program, entry, Vec<Operand>.new());
+
+        -- Primary package C definitions are visible to native callers
+        -- even when no Flurry call reaches them.
+        for i in 0usize..program.decls.len() {
+            let d = program.decls[i].*;
+            continue while not d.c_abi or d.imported or files[d.owner].unit.* != files[0usize].unit.*;
+            let operands = Vec<Operand>.new();
+            for j in 0usize..d.count {
+                operands.push(.runtime(j));
+            }
+            let _ = plan.intern(program, i, operands);
+        }
         var current = 0usize;
         while current < plan.instances.len() {
             let body = program.bodies[plan.instances[current].function.*];

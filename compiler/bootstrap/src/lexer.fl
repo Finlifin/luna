@@ -152,7 +152,7 @@ pub fn identifier(s: Input, p: *usize) -> &s str {
     token
 }
 
-pub fn number(s: Input, token: str, pos: usize, hint: IntegerKind) -> ?Tuple<u64, IntegerKind> {
+pub fn number(s: Input, token: str, pos: usize, hint: IntegerKind, .negative: bool = false) -> ?Tuple<u64, IntegerKind> {
     return null while not digit(at(token, 0));
     let base = if token.starts_with("0x") {
         16u64
@@ -199,10 +199,14 @@ pub fn number(s: Input, token: str, pos: usize, hint: IntegerKind) -> ?Tuple<u64
         kind = explicit;
     }
     let shift = 64u32 - kind.width() + if kind.signed() { 1u32 } else { 0u32 }
-    if value > 18446744073709551615u64.wrapping_shr(shift) {
+    if negative and not kind.signed() {
+        s.reject(pos, "expected a signed integer");
+    }
+    let limit = 18446744073709551615u64.wrapping_shr(shift) + negative.as(u64);
+    if value > limit {
         s.reject(pos, "integer outside target range");
     }
-    (value, kind)
+    (if negative { 0u64.wrapping_sub(value) } else { value }, kind)
 }
 
 fn escape(s: Input, p: *usize) -> char {

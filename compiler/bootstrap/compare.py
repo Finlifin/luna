@@ -490,6 +490,11 @@ const N: i32 = read(.args = Pack { n: 42 });
 fn main() -> i32 { N }
 """
 
+C_IMPORT = """^attrs.abi(.c)
+unsafe fn abs(n: i32) -> i32;
+fn main() -> i32 { unsafe { abs(-42) } }
+"""
+
 CT_ENUM = """enum Mode { small, large }
 pure comptime fn select(.mode: Mode = .large) -> Mode { mode }
 const chosen: Mode = select();
@@ -1278,6 +1283,35 @@ fn main() -> i32 { let k = Key {} k.get() }
     "ct_variadic_conflict": (CT_VARIADIC.replace("read(.args", "read(1, .args"), None),
     "ct_variadic_duplicate": (CT_VARIADIC.replace("read(.args", "read(.args = Pack { n: 2 }, .args"), None),
     "ct_variadic_wrong": (CT_VARIADIC.replace(".args = Pack { n: 42 }", ".args = false"), None),
+    "negative_literal": ("fn main() -> i32 { -2 + 44 }", 42),
+    "negative_min": ("fn main() -> i32 { if -128i8 < 0i8 { 42 } else { 1 } }", 42),
+    "negative_overflow": ("fn main() -> i32 { -2147483649i32 }", None),
+    "negative_unsigned": ("fn main() -> i32 { let n = 1u32; (-n).as(i32) }", None),
+    "negative_value": ("fn main() -> i32 { let n = -20; -(n - 22) }", 42),
+    "c_import_dynamic": ("""mod dl {
+    ^attrs.abi(.c) pub unsafe fn dlopen(filename: usize, flags: i32) -> usize;
+    ^attrs.abi(.c) pub unsafe fn dlclose(handle: usize) -> i32;
+}
+fn main() -> i32 {
+    unsafe {
+        let h = dl.dlopen(0usize, 2);
+        if h == 0usize { 1 } else { dl.dlclose(h) + 42 }
+    }
+}
+""", 42),
+    "c_import_shared": ("""mod a { ^attrs.abi(.c) pub unsafe fn abs(n: i32) -> i32; }
+mod b { ^attrs.abi(.c) pub unsafe fn abs(n: i32) -> i32; }
+fn main() -> i32 { unsafe { a.abs(-20) + b.abs(-22) } }
+""", 42),
+    "c_import_void": ("^attrs.abi(.c) unsafe fn srand(n: u32); fn main() -> i32 { unsafe { srand(2u32); 42 } }", 42),
+    "c_export": ("^attrs.abi(.c) pub fn inc(n: i32) -> i32 { n + 1 } fn main() -> i32 { inc(41) }", 42),
+    "c_export_unused": ("^attrs.abi(.c) pub fn inc(n: i32) -> i32 { n + 1 } fn main() -> i32 { 42 }", 42),
+    "c_import": (C_IMPORT, 42),
+    "c_import_alias": ("use attrs.abi as convention; " + C_IMPORT.replace("attrs.abi(", "convention("), 42),
+    "c_import_unsafe": (C_IMPORT.replace("unsafe { abs(-42) }", "abs(-42)"), None),
+    "c_import_implied": (C_IMPORT.replace("unsafe fn", "fn").replace("unsafe { abs(-42) }", "abs(-42)"), None),
+    "c_import_unknown": (C_IMPORT.replace(".c)", ".invalid)"), None),
+    "c_import_unused": (C_IMPORT.replace("abs(n:", "missing(n:").replace("unsafe { abs(-42) }", "42"), 42),
     "ct_enum_default": (CT_ENUM, 42),
     "ct_enum_named": (CT_ENUM.replace("= select();", "= select(.mode = .small);"), 1),
     "ct_enum_qualified": (CT_ENUM.replace("= .large", "= Mode.large"), 42),

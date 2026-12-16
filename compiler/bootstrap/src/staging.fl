@@ -142,6 +142,18 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    fn c_abi(*self, owner: usize, start: usize) -> bool {
+        for i in 0usize..self.functions.len() {
+            let (file, at, obj) = self.functions[i].*;
+            continue while owner != file or start != at;
+            let fields = self.objects[obj];
+            for j in 0usize..fields.len() {
+                return true while fields[j].name.as_str() == "__flurry_abi";
+            }
+        }
+        false
+    }
+
     fn new() -> Self = Metadata { objects: Vec<Vec<Property>>.new(), functions: Vec<Tuple<usize, usize, usize>>.new() }
 }
 
@@ -946,6 +958,19 @@ impl Table {
                 let key = fields[j].name.as_str();
                 let value = fields[j].value.*;
                 continue while not key.starts_with("__flurry_");
+                if key == "__flurry_abi" {
+                    let .function(_) = attachment.site.* else { s.reject(pos, "expected function ABI target"); }
+                    if value.kind != Kind.symbol or value.optional {
+                        s.reject(pos, "expected ABI symbol");
+                    }
+                    let source = files[value.owner].input();
+                    var at = value.pos;
+                    let _ = take(source, at.ref, ".");
+                    if path(source, at.ref).as_str() != "c" {
+                        s.reject(pos, "unsupported calling convention");
+                    }
+                    continue;
+                }
                 if value.kind != Kind.boolean or value.optional {
                     s.reject(pos, "expected boolean attribute");
                 }

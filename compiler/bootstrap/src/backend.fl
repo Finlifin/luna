@@ -558,7 +558,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         nominal[id].* = fl3.representation(program.scope, files, packages, id, shape);
     }
     let functions = Vec<Function>.new();
-    let plan = Plan.build(program, entry);
+    let plan = Plan.build(program, files, entry);
     let links = Vec<fl3.Digest>.new();
     let previews = Vec<String>.new();
     for i in 0usize..plan.instances.len() {
@@ -711,6 +711,39 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                 );
         links.push(digest);
         previews.push(arguments);
+        if d.c_abi {
+            var existing: ?Function = null;
+            for j in 0usize..i {
+                let prior = program.decls[plan.instances[j].function.*].*;
+                continue while not prior.c_abi;
+                var cursor = prior.start;
+                continue while identifier(files[prior.owner].input(), cursor.ref) != name;
+                let s = files[d.owner].input();
+                if not prior.imported and not d.imported {
+                    s.reject(d.start, "duplicate C function definition");
+                }
+                if prior.result != d.result or prior.count != d.count {
+                    s.reject(d.start, "conflicting C function signatures");
+                }
+                for k in 0usize..d.count {
+                    if program.params[prior.first + k].* != program.params[d.first + k].* {
+                        s.reject(d.start, "conflicting C parameter types");
+                    }
+                }
+                existing = functions[j].*;
+            }
+            if existing.is_some() {
+                functions.push(existing.unwrap());
+                continue;
+            }
+            let external = if d.result == ValueType.unit {
+                module.procedure(name, inputs.as_slice())!
+            } else {
+                module.declare(name, layout.get(d.result), inputs.as_slice())!
+            }
+            functions.push(external);
+            continue;
+        }
         let f = if d.result == ValueType.unit {
             module.procedure(symbol.as_str(), inputs.as_slice(), .convention = .fast)!
         } else {
@@ -724,6 +757,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         globals.push(null);
     }
     for i in 0usize..plan.instances.len() {
+        continue while program.decls[plan.instances[i].function.*].imported.*;
         let body = program.bodies[plan.instances[i].function.*];
         for j in 0usize..body.ops.len() {
             let .global(id, _) = body.ops[j].* else { continue; }

@@ -11,6 +11,8 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    c_abi: bool,
+    imported: bool,
     cases: ?Tuple<usize, usize>,
     row: ?usize,
     handler: bool,
@@ -121,7 +123,12 @@ pub struct Program {
 impl Program {
     pub fn entry(*self, files: Slice<Source>) -> usize {
         let index = self.scope.function(files, 0usize, "main", 0usize);
-        if self.decls[index].row.*.is_some() or self.decls[index].count.* != 0usize or self.decls[index].clause.*.is_some() {
+        if
+            self.decls[index].imported.*
+                or self.decls[index].row.*.is_some()
+                or self.decls[index].count.* != 0usize
+                or self.decls[index].clause.*.is_some()
+        {
             files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected main without parameters");
         }
         if self.decls[index].result.* != ValueType.integer(.signed32) and self.decls[index].result.* != ValueType.unit {
@@ -232,6 +239,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    imported: bool,
     cases: ?Tuple<usize, usize>,
     row: ?TypeUse,
     is_inline: bool,
@@ -982,9 +990,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 }
             }
             let shorthand = not is_test and contract.is_none() and take(s, p.ref, "=");
+            let imported = not nested and not is_test and not shorthand and take(s, p.ref, ";");
             if contract.is_some() {
                 expect(s, p.ref, ";");
-            } else if not shorthand {
+            } else if not shorthand and not imported {
                 expect(s, p.ref, "{");
             }
             let count = names.len() - first;
@@ -992,13 +1001,14 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                imported: imported,
                 cases: cases,
                 row: row,
                 is_inline: is_inline,
                 quote_effects: quote_effects,
                 returns: returns,
                 effect_bound: effect_bound,
-                is_unsafe: is_unsafe,
+                is_unsafe: is_unsafe or imported,
                 is_pure: is_pure,
                 is_test: is_test,
                 clause: clause,
@@ -1031,6 +1041,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     signatures.push(signature);
                 },
             }
+            continue while imported;
             let end = if shorthand { ";" } else { "}" }
             var depth = 0usize;
             while true {
@@ -1331,6 +1342,28 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             null => ValueType.unit,
         }
         let view = paths.bind_returns(scope.ref, files, sig, indices.as_slice(), variables.as_slice(), subject);
+        let abi = scope.metadata.c_abi(sig.owner.*, sig.start.*);
+        if not abi and sig.imported.* {
+            files[sig.owner.*].input().reject(sig.start.*, "expected C ABI for external declaration");
+        }
+        if abi {
+            let s = files[sig.owner.*].input();
+            sig.row match {
+                _? => s.reject(sig.start.*, "unsupported effectful C function"),
+                null => {},
+            }
+            if clause.is_some() or sig.is_inline.* or subject.is_some() {
+                s.reject(sig.start.*, "expected monomorphic C function");
+            }
+            for k in first..params.len() {
+                if parameters[k].early.* or not c_scalar(params[k].*) {
+                    s.reject(sig.start.*, "unsupported C parameter");
+                }
+            }
+            if result != ValueType.unit and not c_scalar(result) {
+                s.reject(sig.start.*, "unsupported C result");
+            }
+        }
         decls
             .push(
                 Declaration {
@@ -1343,7 +1376,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     is_inline: sig.is_inline.*,
                     member: null,
                     logical: logical,
-                    boundary: sig.access.* == Access.public,
+                    c_abi: abi,
+                    imported: sig.imported.*,
+                    boundary: sig.imported.* or sig.access.* == Access.public,
                     explicit_view: not sig.returns.is_empty(),
                     effect_bound: sig.effect_bound.*,
                     is_unsafe: sig.is_unsafe.*,
@@ -2393,7 +2428,7 @@ impl Resolver {
 
     fn function_value(*self, s: Input, decls: Slice<Declaration>, target: usize) -> usize {
         let d = decls[target].*;
-        if d.row.is_some() or d.clause.is_some() or d.view.is_some() {
+        if d.c_abi or d.row.is_some() or d.clause.is_some() or d.view.is_some() {
             s.reject(self.p.*, "function value requires a closed signature without return views");
         }
         let types = Vec<ValueType>.new();
@@ -2918,6 +2953,24 @@ impl Resolver {
             let index = self.body.strings.len();
             self.body.strings.push(literal);
             self.body.emit(.literal(index))
+        } else if token == "-" {
+            var look = self.p.*;
+            let operand = next(s, look.ref);
+            number(s, operand, start, self.integer_hint(expected), .negative = true) match {
+                (bits, kind)? => {
+                    self.p.* = look;
+                    self.body.emit(.integer(bits, kind))
+                },
+                null => {
+                    let arg = self.expression(s, decls, 90usize, depth + 1usize);
+                    let kind? = self.body.types[arg].*.integer_kind() else { s.reject(start, "expected integer operand"); }
+                    if not kind.signed() {
+                        s.reject(start, "expected signed operand");
+                    }
+                    let zero = self.body.emit(.integer(0u64, kind));
+                    self.body.emit(.sub(zero, arg))
+                },
+            }
         } else if token == "not" {
             let arg = self.expression(s, decls, 90usize, depth + 1usize);
             if self.body.types[arg].* != ValueType.boolean {
@@ -3532,9 +3585,10 @@ fn resolve(
     contracts: Slice<Vec<Signature>>,
     patterns: Slice<TypeUse>,
 ) -> Tuple<Body, Vec<Loan>> {
+    let d = decls[i].*;
+    return (Body.new(), Vec<Loan>.new()) while d.imported;
     var body = Body.new();
     let entry = body.begin();
-    let d = decls[i].*;
     let s = files[d.owner].input();
     var p = d.body;
     let locals = Vec<Local>.new();
@@ -4991,6 +5045,14 @@ fn roots(scope: *Namespace, body: *Body, paths: *Paths, value: usize, .access: b
 }
 
 -- Follow calls from every pure obligation, including unused bodies.
+fn c_scalar(ty: ValueType) -> bool {
+    ty match {
+        .integer(kind) => kind.width() >= 32u32,
+        .pointer(_) => true,
+        _ => false,
+    }
+}
+
 -- The declaration index distinguishes concrete type specializations.
 -- Within this IR all stores target private slots. A read must have
 -- positive evidence for every possible address reaching it.
@@ -5017,6 +5079,9 @@ fn check_purity(
         let body = bodies[index];
         let d = decls[index].*;
         let s = files[d.owner].input();
+        if d.imported and not d.is_pure {
+            s.reject(d.start, "external call lacks purity guarantee");
+        }
         for j in 0usize..body.ops.len() {
             body.ops[j].* match {
                 .write_pointer(ptr, _) => {
