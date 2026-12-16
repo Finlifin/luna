@@ -42,6 +42,7 @@ use crate::mcp::protocol::{
 use crate::package_stream::fingerprint_inputs;
 
 pub const SERVE_RPC_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub const DEFAULT_RPC_CACHE_ENTRIES: usize = 16;
 
 #[derive(Clone)]
@@ -517,28 +518,19 @@ impl ServeRpcServer {
             ));
         }
 
-        let mat = if !overlays.is_empty() {
-            Some(
-                materialize_overlay_workspace(&target, &overlays)
-                    .map_err(|e| (ERR_INVALID_PARAMS, e))?,
-            )
-        } else {
-            None
-        };
-        let effective = mat
-            .as_ref()
-            .map(|m| m.effective_entry.as_path())
-            .unwrap_or(target.as_path());
+        let mat = materialize_overlay_workspace(&target, &overlays)
+            .map_err(|e| (ERR_INVALID_PARAMS, e))?;
         let build_ctx = FlimgBuildContext::default();
-        let report = check_path_fcu_with_context(
-            effective,
+        let mut report = check_path_fcu_with_context(
+            &mat.effective_entry,
             &sysroot,
             &self.session.cache_dir,
             self.session.jobs,
             None,
             &build_ctx,
         )
-        .map_err(|e| (ERR_INVALID_PARAMS, e))?;
+        .map_err(|e| (ERR_INVALID_PARAMS, mat.remap_message(&e)))?;
+        mat.remap_check_report(&mut report);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let payload = check_report_to_json(&report, max_diagnostics);
         self.cache.insert(fp, payload.clone());

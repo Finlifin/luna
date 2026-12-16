@@ -659,3 +659,100 @@ fn literal_suffix_navigation_across_cached_demo_dependencies() {
         }
     }
 }
+
+#[test]
+fn serve_check_overlays_preserve_monorepo_dependencies() {
+    let sysroot = repo_library_dir();
+    let root = sysroot.parent().unwrap();
+    let entry = "packages/toml_cfg/src/lib.fl";
+    let original = fs::read_to_string(root.join(entry)).unwrap();
+    let mut server = luna::serve_rpc::ServeRpcServer::new(
+        root.to_owned(),
+        Some(sysroot.clone()),
+        Some(shared_cache_dir().clone()),
+        4,
+        Some(2),
+    );
+    let mut input =
+        String::from("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n");
+    for (id, value) in [(2, "true"), (3, "1i32")] {
+        let text = JsonValue::from(format!(
+            "{original}\npub fn overlay_probe() -> i32 {{ {value} }}\n"
+        ));
+        input.push_str(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"compiler/check","params":{{"path":"packages/toml_cfg","overlays":{{"{entry}":{text}}}}}}}"#
+        ));
+        input.push('\n');
+    }
+    input.push_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}\n");
+    let mut output = Vec::new();
+    server.run(&mut Cursor::new(input), &mut output).unwrap();
+    let responses: Vec<_> = std::str::from_utf8(&output)
+        .unwrap()
+        .lines()
+        .map(|line| JsonValue::parse(line).unwrap())
+        .collect();
+    assert_eq!(fs::read_to_string(root.join(entry)).unwrap(), original);
+    for (response, ok) in [(&responses[1], false), (&responses[2], true)] {
+        let result = response
+            .get("result")
+            .unwrap_or_else(|| panic!("{response}"));
+        assert_eq!(result.get_bool("ok"), Some(ok), "{response}");
+        assert_eq!(
+            result.get_str("entry_path"),
+            root.join("packages/toml_cfg").to_str()
+        );
+        assert!(
+            !response.to_string().contains("luna-overlay-"),
+            "{response}"
+        );
+    }
+}
+
+#[test]
+fn overlay_mirrors_transitive_paths_from_unsaved_manifests_only() {
+    use luna::agent::overlay::{FileOverlays, materialize_overlay_workspace};
+
+    let tmp = TempDir::new("overlay_graph");
+    for name in ["apps/main", "libs/middle", "libs/leaf", "unrelated"] {
+        fs::create_dir_all(tmp.join(name).join("src")).unwrap();
+        fs::write(tmp.join(name).join("src/lib.fl"), "-- disk").unwrap();
+    }
+    let manifest = |name: &str, deps: &str| {
+        format!(
+            "pub const PACKAGE = {{ name: \"{name}\", version: \"0.1.0\", entry: \"src/lib.fl\", dependencies: {{ {deps} }} }}"
+        )
+    };
+    let app = tmp.join("apps/main");
+    let original = manifest("main", "");
+    fs::write(app.join("package.fl"), &original).unwrap();
+    fs::write(
+        tmp.join("libs/middle/package.fl"),
+        manifest("middle", r#"leaf: { path: "../leaf" }"#),
+    )
+    .unwrap();
+    let leaf = tmp.join("libs/leaf/src/lib.fl");
+    let mut overlays = FileOverlays::new();
+    overlays.insert(
+        app.join("package.fl"),
+        manifest("main", r#"middle: { path: "../../libs/middle" }"#),
+    );
+    overlays.insert(&leaf, "-- memory".to_owned());
+    overlays.insert(tmp.join("unrelated/src/lib.fl"), "-- ignored".to_owned());
+    let mat = materialize_overlay_workspace(&app.join("src/lib.fl"), &overlays).unwrap();
+    let dir = mat.temp_root().unwrap();
+    let mirrored = dir.join("libs/leaf/src/lib.fl");
+    assert_eq!(fs::read_to_string(&mirrored).unwrap(), "-- memory");
+    assert_eq!(mat.map_back_path(&mirrored), leaf.canonicalize().unwrap());
+    assert_eq!(fs::read_to_string(&leaf).unwrap(), "-- disk");
+    assert_eq!(
+        fs::read_to_string(app.join("package.fl")).unwrap(),
+        original
+    );
+    assert!(!dir.join("unrelated").exists());
+    let graph =
+        pkg_manifest::manifest::resolve_graph_for_input(&mat.effective_entry, &Default::default())
+            .unwrap()
+            .unwrap();
+    assert_eq!(graph.nodes.len(), 3);
+}

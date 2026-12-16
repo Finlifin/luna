@@ -22,8 +22,8 @@ use crate::agent::overlay::{FileOverlays, materialize_overlay_workspace};
 use crate::agent::query::{query_def, query_impls, query_refs, query_symbol, query_type};
 use crate::agent::test_render::{test_report_to_json, workspace_summary_to_json};
 use crate::fcu_driver::{
-    FcuBuildOptions, FcuCheckReport, check_path_fcu, dump_ast_or_hir, dump_iir_path_fcu,
-    emit_artifact_path_fcu, test_path_fcu,
+    FcuBuildOptions, check_path_fcu, dump_ast_or_hir, dump_iir_path_fcu, emit_artifact_path_fcu,
+    test_path_fcu,
 };
 use crate::host::fcu_codegen::SingleModuleArtifact;
 use crate::pkg::manifest::{
@@ -666,23 +666,6 @@ fn resolve_fcu_entry_file(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Rewrite temporary overlay workspace paths in an [`FcuCheckReport`] back to the user's
-/// original workspace paths so diagnostics never expose ephemeral temp directories.
-fn remap_check_report_paths(report: &mut FcuCheckReport, temp_root: &Path, source_root: &Path) {
-    let tmp_str = temp_root.to_string_lossy();
-    let orig_str = source_root.to_string_lossy();
-    if let Ok(rel) = report.entry_path.strip_prefix(temp_root) {
-        report.entry_path = source_root.join(rel);
-    }
-    if !tmp_str.is_empty() {
-        for diag in &mut report.diagnostics {
-            if diag.contains(tmp_str.as_ref()) {
-                *diag = diag.replace(tmp_str.as_ref(), orig_str.as_ref());
-            }
-        }
-    }
-}
-
 fn json_ok_flag(val: &JsonValue) -> bool {
     val.get_bool("ok").unwrap_or(true)
 }
@@ -732,17 +715,15 @@ fn handle_check(session: &mut McpSession, args: &JsonValue) -> Result<ToolOutcom
         session.jobs,
     ) {
         Ok(mut report) => {
-            if let (Some(tmp), Some(orig)) = (
-                materialized.temp_root(),
-                materialized.source_root.as_deref(),
-            ) {
-                remap_check_report_paths(&mut report, tmp, orig);
-            }
+            materialized.remap_check_report(&mut report);
             let has_errors = report.has_errors();
             let payload = check_report_to_json(&report, max_diagnostics);
             Ok(ToolOutcome::with_error_flag(payload, has_errors))
         }
-        Err(err) => Ok(ToolOutcome::domain_error("check_failed", err)),
+        Err(err) => Ok(ToolOutcome::domain_error(
+            "check_failed",
+            materialized.remap_message(&err),
+        )),
     }
 }
 

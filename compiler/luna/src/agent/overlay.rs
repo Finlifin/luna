@@ -11,7 +11,7 @@
 //!    entries) and writing overlaid paths as fresh regular files so the user's
 //!    real workspace is never mutated.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -214,7 +214,7 @@ pub struct MaterializedOverlay {
     /// Entry path to pass into `fcu_driver` (points inside the isolated temp dir when
     /// overlays are active, or directly to the original entry when overlays are empty).
     pub effective_entry: PathBuf,
-    /// Original root directory that was mirrored (if any).
+    /// Base for mapping the mirrored package directories back to original paths.
     pub source_root: Option<PathBuf>,
     /// Temporary root directory holding the materialized overlay copy (cleaned on Drop).
     temp_dir: Option<PathBuf>,
@@ -224,6 +224,28 @@ impl MaterializedOverlay {
     /// Returns the temporary workspace root if an isolated copy was materialized.
     pub fn temp_root(&self) -> Option<&Path> {
         self.temp_dir.as_deref()
+    }
+
+    /// Restore original paths before publishing or caching check results.
+    pub fn remap_check_report(&self, report: &mut crate::fcu_driver::FcuCheckReport) {
+        if self.temp_dir.is_none() {
+            return;
+        }
+        report.entry_path = self.map_back_path(&report.entry_path);
+        for diagnostic in &mut report.diagnostics {
+            *diagnostic = self.remap_message(diagnostic);
+        }
+    }
+
+    pub fn remap_message(&self, message: &str) -> String {
+        let Some(tmp) = self.temp_root() else {
+            return message.to_owned();
+        };
+        let original = self.map_back_path(tmp);
+        message.replace(
+            tmp.to_string_lossy().as_ref(),
+            original.to_string_lossy().as_ref(),
+        )
     }
 
     /// Translate a path inside the materialized temporary workspace back to the original
@@ -236,7 +258,10 @@ impl MaterializedOverlay {
                 orig.as_path()
             };
             if let Ok(rel) = path.strip_prefix(tmp) {
-                return base.join(rel);
+                if rel.as_os_str().is_empty() {
+                    return base.to_owned();
+                }
+                return pkg_manifest::manifest::normalize_lexical_path(&base.join(rel));
             }
             let norm = normalize_path(path);
             let norm_tmp = normalize_path(tmp);
@@ -275,7 +300,8 @@ pub fn materialize_overlay_workspace(
     }
 
     let norm_entry = normalize_path(entry);
-    let source_root = find_overlay_mirror_root(&norm_entry, overlays);
+    let root = find_overlay_mirror_root(&norm_entry, overlays);
+    let (source_root, dirs) = overlay_layout(root, overlays);
 
     let seq = OVERLAY_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp_root = std::env::temp_dir().join(format!("luna-overlay-{}-{seq}", std::process::id()));
@@ -318,11 +344,22 @@ pub fn materialize_overlay_workspace(
             }
             Ok(dst)
         } else {
-            mirror_directory_with_overlays(&source_root, &source_root, &temp_root, overlays)?;
-            // Write any overlays targeting paths inside `source_root` that did not exist on disk yet.
+            for dir in &dirs {
+                let dst = temp_root.join(dir.strip_prefix(&source_root).unwrap());
+                fs::create_dir_all(&dst)
+                    .map_err(|e| format!("cannot create overlay dir '{}': {e}", dst.display()))?;
+                mirror_directory_with_overlays(dir, &dst, overlays)?;
+            }
+            // Only materialize new files in mirrored packages, never unrelated open buffers.
             for (ov_path, content) in &overlays.entries {
-                if let Ok(rel) = ov_path.strip_prefix(&source_root) {
+                if dirs.iter().any(|dir| ov_path.starts_with(dir))
+                    && let Ok(rel) = ov_path.strip_prefix(&source_root)
+                {
                     let target = temp_root.join(rel);
+                    if target.is_file() {
+                        // Already written while mirroring. Never write through a hardlink.
+                        continue;
+                    }
                     if let Some(p) = target.parent() {
                         fs::create_dir_all(p).map_err(|e| {
                             format!("cannot create overlay subdir '{}': {e}", p.display())
@@ -374,7 +411,9 @@ fn find_overlay_mirror_root(norm_entry: &Path, overlays: &FileOverlays) -> PathB
             pkg_root = Some(dir.to_path_buf());
             break;
         }
-        if dir.join("package.fl").is_file() {
+        if dir.join("package.fl").is_file()
+            || overlays.entries.contains_key(&dir.join("package.fl"))
+        {
             pkg_root = Some(dir.to_path_buf());
             if let Some(parent) = dir.parent() {
                 if parent.join("umbrella.fl").is_file() {
@@ -436,8 +475,83 @@ fn common_ancestor(a: &Path, b: &Path) -> Option<PathBuf> {
     matched.then_some(out)
 }
 
+/// Preserve relative dependency paths without copying the common ancestor
+/// (which can be a whole checkout). Read manifests through the overlay so a
+/// pending package edit can add or redirect a dependency in the same request.
+fn overlay_layout(root: PathBuf, overlays: &FileOverlays) -> (PathBuf, Vec<PathBuf>) {
+    use pkg_manifest::manifest::{load_umbrella_from_manifest, parse_manifest_str};
+
+    if root.is_file() {
+        return (root, Vec::new());
+    }
+    let mut pending = vec![root.clone()];
+    let mut visited = BTreeSet::new();
+    while let Some(dir) = pending.pop() {
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
+        for name in ["package.fl", "umbrella.fl"] {
+            let path = dir.join(name);
+            let Ok(text) = overlays.read_to_string(&path) else {
+                continue;
+            };
+            // The compiler reports invalid manifests with the usual diagnostics.
+            let Ok(manifest) = parse_manifest_str(&path, &text) else {
+                continue;
+            };
+            if manifest.umbrella_section().is_some()
+                && let Ok(umbrella) = load_umbrella_from_manifest(&path)
+            {
+                pending.extend(umbrella.members.into_iter().map(|m| m.root_dir));
+            }
+            let mut deps = Vec::new();
+            if let Some(pkg) = manifest.as_package() {
+                deps.extend(pkg.dependencies.values());
+                if dir == root {
+                    deps.extend(pkg.dev_dependencies.values());
+                }
+            }
+            if let Some(umbrella) = manifest.umbrella_section() {
+                deps.extend(umbrella.dependencies.values());
+            }
+            for dep in deps {
+                if dep.is_sysroot_std || dep.workspace {
+                    continue;
+                }
+                let candidate = match &dep.path {
+                    Some(path) if path.is_absolute() => continue,
+                    Some(path) => dir.join(path),
+                    None => dir.join("..").join(dep.package_name()),
+                };
+                let candidate = normalize_path(&candidate);
+                if candidate.is_dir()
+                    && ["package.fl", "src/lib.fl"].iter().any(|name| {
+                        let file = candidate.join(name);
+                        file.is_file() || overlays.entries.contains_key(&file)
+                    })
+                {
+                    pending.push(candidate);
+                }
+            }
+        }
+    }
+
+    let mut base = root;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    // Path ordering visits parents before descendants; mirror each tree once.
+    for dir in visited {
+        if dirs.iter().any(|parent| dir.starts_with(parent)) {
+            continue;
+        }
+        if let Some(common) = common_ancestor(&base, &dir) {
+            base = common;
+            dirs.push(dir);
+        }
+    }
+    (base, dirs)
+}
+
 fn mirror_directory_with_overlays(
-    root: &Path,
     src_dir: &Path,
     dst_dir: &Path,
     overlays: &FileOverlays,
@@ -465,7 +579,7 @@ fn mirror_directory_with_overlays(
         if ft.is_dir() {
             fs::create_dir_all(&dst_path)
                 .map_err(|e| format!("cannot create overlay dir '{}': {e}", dst_path.display()))?;
-            mirror_directory_with_overlays(root, &src_path, &dst_path, overlays)?;
+            mirror_directory_with_overlays(&src_path, &dst_path, overlays)?;
         } else if ft.is_file() {
             let norm_src = normalize_path(&src_path);
             if let Some(overlaid) = overlays.entries.get(&norm_src) {
