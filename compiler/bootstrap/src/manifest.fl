@@ -1,4 +1,4 @@
-use lexer.{expect, fail, identifier, next, string_literal, take}
+use lexer.{Input, expect, fail, identifier, next, string_literal, take}
 use semver_kit.{VersionRef, VersionReq}
 use std.io.IoErr;
 use std.path.Path;
@@ -54,7 +54,7 @@ impl Table {
         null
     }
 
-    fn parse(*self, s: str, offset: usize, parent: usize, depth: usize) -> usize {
+    fn parse(*self, s: Input, offset: usize, parent: usize, depth: usize) -> usize {
         var cursor = offset;
         let p = cursor.ref;
         if depth > 128usize {
@@ -215,7 +215,7 @@ pub fn validate(dep: *Dependency, pkg: *Package) {
     }
 }
 
-fn decode(root: Path, s: str) -> !IoErr Package {
+fn decode(root: Path, s: Input) -> !IoErr Package {
     let table = Table { fields: Vec<Field>.new() }
     var p = 0usize;
     while not take(s, p.ref, "") {
@@ -284,7 +284,7 @@ pub fn load(input: str, object: bool) -> ![IoErr, std.mem.AllocErr, std.string.U
         }
         let file = root.join("package.fl");
         let s = std.fs.read_to_string(file.as_str())!;
-        return decode(root, s.as_str())!;
+        return decode(root, Input { file: file.as_str(), text: s.as_str() })!;
     }
     let name? = root.file_stem() else { fail(0usize, "invalid source name"); }
     Package {

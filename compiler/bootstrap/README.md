@@ -29,7 +29,7 @@ with scoped bindings, guarded return, break and continue statements, and a
 tail expression or explicit return. The check command resolves bodies
 without loading LLVM. Object emission requires a zero-argument main.
 Internal functions use fastcc and FL3 symbols for versioned and unversioned root
-packages with fixed scalar signatures. Diagnostics report byte offsets. The full type and resource system, other CLI modes and compiling
+packages with fixed scalar signatures. Source diagnostics include filenames, lines, Unicode columns and byte offsets. The full type and resource system, other CLI modes and compiling
 this package with its own output remain open.
 
 Executable builds and runs pass the native object to `LUNA_CC` (default

@@ -130,7 +130,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         continue while functions[i].*.is_some();
         let d = program.decls[i].*;
         var pos = d.start;
-        let name = identifier(files[d.owner].text.as_str(), pos.ref);
+        let name = identifier(files[d.owner].input(), pos.ref);
         let params = program.params.as_slice();
         let types? = params.slice(d.first, d.first + d.count) else { return error LlvmErr.Parameter; }
         let inputs = Vec<llvm_kit.Type>.new();

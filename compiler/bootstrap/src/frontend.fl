@@ -1,5 +1,5 @@
 use body.{Body, Predicate, Scalar}
-use lexer.{expect, fail, identifier, next, number, string_literal, take}
+use lexer.{Input, expect, fail, identifier, next, number, string_literal, take}
 use namespace.{Access, Namespace, Target}
 use sources.Project;
 use sources.Source;
@@ -40,7 +40,7 @@ struct Local {
 
 derive Clone, Copy for Local;
 
-fn lookup(s: str, locals: Slice<Local>, token: str) -> ?usize {
+fn lookup(s: Input, locals: Slice<Local>, token: str) -> ?usize {
     var i = locals.len();
     while i > 0usize {
         i -= 1usize;
@@ -50,14 +50,14 @@ fn lookup(s: str, locals: Slice<Local>, token: str) -> ?usize {
     null
 }
 
-fn parse_predicate(op: str, pos: usize) -> Predicate {
+fn parse_predicate(s: Input, op: str, pos: usize) -> Predicate {
     return .eq while op == "==";
     return .ne while op == "!=";
     return .lt while op == "<";
     return .le while op == "<=";
     return .gt while op == ">";
     return .ge while op == ">=";
-    fail(pos, "expected comparison")
+    s.reject(pos, "expected comparison")
 }
 
 pub struct Program {
@@ -71,20 +71,23 @@ impl Program {
     pub fn entry(*self, files: Slice<Source>) -> usize {
         let index = self.scope.function(files, 0usize, "main", 0usize);
         if self.decls[index].count.* != 0usize {
-            fail(self.decls[index].start.*, "expected main without parameters");
+            files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected main without parameters");
         }
         if self.decls[index].result.* != Scalar.signed32 {
-            fail(self.decls[index].start.*, "expected i32 entry result");
+            files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected i32 entry result");
         }
         index
     }
 }
 
-fn scalar(s: str, p: *usize) -> Scalar {
+fn scalar(s: Input, p: *usize) -> Scalar {
     return .text while take(s, p, "str");
     return .boolean while take(s, p, "bool");
-    expect(s, p, "i32");
-    .signed32
+    return .signed32 while take(s, p, "i32");
+    let start = p.*;
+    let token = next(s, p);
+    let message = std.fmt.format("unknown or unsupported type '{}'", token);
+    s.reject(start, message.as_str())
 }
 
 pub fn check(project: *Project) -> Program {
@@ -101,7 +104,7 @@ pub fn check(project: *Project) -> Program {
         }
     }
     for owner in 0usize..files.len() {
-        let s = files[owner].text.as_str();
+        let s = files[owner].input();
         if files[owner].parent.*.is_some() {
             let parent? = files[owner].parent.* else { fail(0usize, "missing parent"); }
             let path = files[owner].path.as_str();
@@ -138,7 +141,7 @@ pub fn check(project: *Project) -> Program {
                     for j in first..names.len() {
                         var previous = names[j].*;
                         if identifier(s, previous.ref) == param {
-                            fail(p, "duplicate parameter");
+                            s.reject(p, "duplicate parameter");
                         }
                     }
                     names.push(param_start);
@@ -156,7 +159,7 @@ pub fn check(project: *Project) -> Program {
             }
             let count = names.len() - first;
             if count > 4294967295usize {
-                fail(p, "too many parameters");
+                s.reject(p, "too many parameters");
             }
             decls.push(Declaration { owner: owner, start: start, first: first, count: count, result: result, body: p, shorthand: shorthand });
             let end = if shorthand { ";" } else { "}" }
@@ -168,7 +171,7 @@ pub fn check(project: *Project) -> Program {
                     depth += 1usize;
                 } else if token == "}" {
                     if depth == 0usize {
-                        fail(p, "unexpected closing brace");
+                        s.reject(p, "unexpected closing brace");
                     }
                     depth -= 1usize;
                 }
@@ -197,9 +200,9 @@ struct Resolver {
 }
 
 impl Resolver {
-    fn expression(*self, s: str, decls: Slice<Declaration>, min_prec: usize, depth: usize) -> usize {
+    fn expression(*self, s: Input, decls: Slice<Declaration>, min_prec: usize, depth: usize) -> usize {
         if depth > 256usize {
-            fail(self.p.*, "expression nesting limit");
+            s.reject(self.p.*, "expression nesting limit");
         }
         let start = self.p.*;
         let token = next(s, self.p);
@@ -212,14 +215,14 @@ impl Resolver {
         } else if token == "not" {
             let arg = self.expression(s, decls, 90usize, depth + 1usize);
             if self.body.types[arg].* != Scalar.boolean {
-                fail(self.p.*, "expected boolean operand");
+                s.reject(self.p.*, "expected boolean operand");
             }
             let zero = self.body.emit(.boolean(false));
             self.body.emit(.compare(.eq, arg, zero))
         } else if token == "if" {
             let cond = self.expression(s, decls, 1usize, depth + 1usize);
             if self.body.types[cond].* != Scalar.boolean {
-                fail(self.p.*, "expected bool condition");
+                s.reject(self.p.*, "expected bool condition");
             }
             let origin = self.body.current();
             expect(s, self.p, "{");
@@ -232,7 +235,7 @@ impl Resolver {
             let right = self.arm(s, decls, depth + 1usize);
             let right_exit = self.body.current();
             self.body.finish(origin, .branch(cond, yes, no));
-            self.merge(left_exit, left, right_exit, right)
+            self.merge(s, left_exit, left, right_exit, right)
         } else if token == "true" or token == "false" {
             self.body.emit(.boolean(token == "true"))
         } else if token == "(" {
@@ -240,7 +243,7 @@ impl Resolver {
             expect(s, self.p, ")");
             nested
         } else {
-            number(token, self.p.*) match {
+            number(s, token, self.p.*) match {
                 bits? => self.body.emit(.integer(bits)),
                 null =>
                     lookup(s, self.locals.as_slice(), token) match {
@@ -256,7 +259,7 @@ impl Resolver {
                                 path.push_str(identifier(s, self.p));
                             }
                             if not take(s, self.p, "(") {
-                                fail(self.p.*, "unknown value");
+                                s.reject(self.p.*, "unknown value");
                             }
                             let callee = self.scope.*.function(self.files.*, self.owner.*, path.as_str(), self.p.*);
                             let args = Vec<usize>.new();
@@ -265,7 +268,7 @@ impl Resolver {
                                     let arg = self.expression(s, decls, 1usize, depth + 1usize);
                                     let signature = decls[callee].*;
                                     if args.len() >= signature.count or self.body.types[arg].* != self.params[signature.first + args.len()].* {
-                                        fail(self.p.*, "argument type or arity mismatch");
+                                        s.reject(self.p.*, "argument type or arity mismatch");
                                     }
                                     args.push(arg);
                                     break while take(s, self.p, ")");
@@ -273,7 +276,7 @@ impl Resolver {
                                 }
                             }
                             if args.len() != decls[callee].count.* {
-                                fail(self.p.*, "incorrect argument count");
+                                s.reject(self.p.*, "incorrect argument count");
                             }
                             self.body.call(callee, args.as_slice(), decls[callee].result.*)
                         },
@@ -288,13 +291,13 @@ impl Resolver {
             self.p.* = look;
             if op == "and" or op == "or" {
                 if self.body.types[lhs].* != Scalar.boolean {
-                    fail(self.p.*, "expected boolean operand");
+                    s.reject(self.p.*, "expected boolean operand");
                 }
                 let origin = self.body.current();
                 let evaluate = self.body.begin();
                 let rhs = self.expression(s, decls, prec + 1usize, depth + 1usize);
                 if self.body.types[rhs].* != Scalar.boolean {
-                    fail(self.p.*, "expected boolean operand");
+                    s.reject(self.p.*, "expected boolean operand");
                 }
                 let end = self.body.current();
                 let join = self.body.begin();
@@ -310,7 +313,7 @@ impl Resolver {
             let rhs = self.expression(s, decls, prec + 1usize, depth + 1usize);
             let ty = self.body.types[lhs].*;
             if ty == Scalar.text or ty != self.body.types[rhs].* or (ty == Scalar.boolean and op != "==" and op != "!=") {
-                fail(self.p.*, "incompatible operands");
+                s.reject(self.p.*, "incompatible operands");
             }
             lhs = if op == "+" {
                 self.body.emit(.add(lhs, rhs))
@@ -319,13 +322,13 @@ impl Resolver {
             } else if op == "*" {
                 self.body.emit(.mul(lhs, rhs))
             } else {
-                self.body.emit(.compare(parse_predicate(op, self.p.*), lhs, rhs))
+                self.body.emit(.compare(parse_predicate(s, op, self.p.*), lhs, rhs))
             }
         }
         lhs
     }
 
-    fn arm(*self, s: str, decls: Slice<Declaration>, depth: usize) -> ?usize {
+    fn arm(*self, s: Input, decls: Slice<Declaration>, depth: usize) -> ?usize {
         let mark = self.locals.len();
         let terminated = self.statements(s, decls, depth);
         var result: ?usize = null;
@@ -337,9 +340,9 @@ impl Resolver {
         result
     }
 
-    fn merge(*self, l: usize, left: ?usize, r: usize, right: ?usize) -> usize {
+    fn merge(*self, s: Input, l: usize, left: ?usize, r: usize, right: ?usize) -> usize {
         let a? = left else {
-            let b? = right else { fail(self.p.*, "expected a value-producing branch"); }
+            let b? = right else { s.reject(self.p.*, "expected a value-producing branch"); }
             return b;
         }
         let b? = right else {
@@ -348,7 +351,7 @@ impl Resolver {
             return a;
         }
         if self.body.types[a].* != self.body.types[b].* {
-            fail(self.p.*, "incompatible branch types");
+            s.reject(self.p.*, "incompatible branch types");
         }
         let join = self.body.begin();
         self.body.finish(l, .jump(join));
@@ -358,17 +361,17 @@ impl Resolver {
 
     -- The optional guard follows the result in source order but executes
     -- first. Keep the transfer in its own block until the guard is known.
-    fn transfer(*self, s: str, decls: Slice<Declaration>, depth: usize, kind: str) -> bool {
+    fn transfer(*self, s: Input, decls: Slice<Declaration>, depth: usize, kind: str) -> bool {
         let origin = self.body.current();
         let action = self.body.begin();
         if kind == "return" {
             let value = self.expression(s, decls, 1usize, depth);
             if self.body.types[value].* != self.result.* {
-                fail(self.p.*, "return type mismatch");
+                s.reject(self.p.*, "return type mismatch");
             }
             self.body.finish(self.body.current(), .ret(value));
         } else {
-            let header? = self.header.* else { fail(self.p.*, "control transfer outside loop"); }
+            let header? = self.header.* else { s.reject(self.p.*, "control transfer outside loop"); }
             if kind == "continue" {
                 self.body.finish(action, .jump(header));
             } else {
@@ -384,7 +387,7 @@ impl Resolver {
         self.body.finish(origin, .jump(guard));
         let condition = self.expression(s, decls, 1usize, depth);
         if self.body.types[condition].* != Scalar.boolean {
-            fail(self.p.*, "expected bool guard");
+            s.reject(self.p.*, "expected bool guard");
         }
         expect(s, self.p, ";");
         let end = self.body.current();
@@ -393,9 +396,9 @@ impl Resolver {
         false
     }
 
-    fn statements(*self, s: str, decls: Slice<Declaration>, depth: usize) -> bool {
+    fn statements(*self, s: Input, decls: Slice<Declaration>, depth: usize) -> bool {
         if depth > 256usize {
-            fail(self.p.*, "block nesting limit");
+            s.reject(self.p.*, "block nesting limit");
         }
         while true {
             var probe = self.p.*;
@@ -413,7 +416,7 @@ impl Resolver {
                 self.body.finish(before, .jump(header));
                 let condition = self.expression(s, decls, 1usize, depth + 1usize);
                 if self.body.types[condition].* != Scalar.boolean {
-                    fail(self.p.*, "expected bool condition");
+                    s.reject(self.p.*, "expected bool condition");
                 }
                 let test_exit = self.body.current();
                 expect(s, self.p, "{");
@@ -453,7 +456,7 @@ impl Resolver {
                 annotation match {
                     ty? =>
                         if ty != self.body.types[value].* {
-                            fail(self.p.*, "initializer type mismatch");
+                            s.reject(self.p.*, "initializer type mismatch");
                         },
                     null => {},
                 }
@@ -473,16 +476,16 @@ impl Resolver {
             var look = self.p.*;
             let name = next(s, look.ref);
             break while not take(s, look.ref, "=");
-            let index? = lookup(s, self.locals.as_slice(), name) else { fail(self.p.*, "unknown assignment target"); }
+            let index? = lookup(s, self.locals.as_slice(), name) else { s.reject(self.p.*, "unknown assignment target"); }
             let slot = self.locals[index].binding.* match {
-                .immutable(_) => fail(self.p.*, "cannot reassign immutable binding"),
+                .immutable(_) => s.reject(self.p.*, "cannot reassign immutable binding"),
                 .slot(id) => id,
             }
             self.p.* = look;
             let value = self.expression(s, decls, 1usize, depth);
             expect(s, self.p, ";");
             if self.body.slots[slot].* != self.body.types[value].* {
-                fail(self.p.*, "assignment type mismatch");
+                s.reject(self.p.*, "assignment type mismatch");
             }
             let stored = self.body.emit(.store(slot, value));
         }
@@ -494,7 +497,7 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
     var body = Body.new();
     let entry = body.begin();
     let d = decls[i].*;
-    let s = files[d.owner].text.as_str();
+    let s = files[d.owner].input();
     var p = d.body;
     let locals = Vec<Local>.new();
     for j in 0usize..d.count {
@@ -525,7 +528,7 @@ fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, n
         expect(s, resolver.p.ref, "}");
     }
     if resolver.body.types[result].* != d.result {
-        fail(resolver.p, "return type mismatch");
+        s.reject(resolver.p, "return type mismatch");
     }
     resolver.body.finish(resolver.body.current(), .ret(result));
     resolver.body

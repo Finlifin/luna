@@ -317,6 +317,20 @@ def compare(reference, candidate, work):
         print(f"{name}: {'rejected' if expected is None else expected}")
 
 
+def check_locations(candidate, work):
+    tree = work / "diagnostics"
+    tree.mkdir()
+    main = tree / "main.fl"
+    main.write_text("fn main() -> i32 = 0;")
+    child = tree / "child.fl"
+    prefix = "{- é🌲 -} fn f(x: "
+    child.write_text("-- header\n" + prefix + "Missing) -> i32 = 0;")
+    failed = run(candidate, "check", main)
+    location = f"{child}:2:{len(prefix) + 1}:".encode()
+    if failed.returncode != 1 or location not in failed.stderr or b"Missing" not in failed.stderr:
+        raise RuntimeError(f"incorrect diagnostic location: {failed}")
+
+
 def check_linking(candidate, work):
     scratch = work / "temporary files"
     scratch.mkdir()
@@ -338,4 +352,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         compare(args.reference.resolve(), args.candidate.resolve(), Path(directory))
+        check_locations(args.candidate.resolve(), Path(directory))
         check_linking(args.candidate.resolve(), Path(directory))
