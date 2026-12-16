@@ -1,0 +1,218 @@
+use model.{Page, Scope, Change, Command, Gallery}
+use silver_gui.{AlignItems, Motion, Pose, UiNode, UiChildren, hbox, label, progress, slider, theme_ctx, vbox}
+use silver_gui.style.linear_rgb;
+use silver_widgets.{Palette, Mark, Bars, ActionStyle, Tone}
+use silver_widgets.widgets.{press_motion, px}
+use std.prelude.*;
+
+impl Gallery {
+    fn effects(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        let animate = self.animate.*;
+        let motions = [
+            press_motion(),
+            Motion.new(.hover = Pose.new(.y = -12.0f32), .press = Pose.new(.y = 6.0f32)),
+            Motion.new(.hover = Pose.new(.opacity = 0.60f32), .press = Pose.new(.opacity = 0.32f32)),
+        ];
+        let titles = ["Scale", "Lift", "Fade"];
+        var targets = UiChildren.new();
+        for i in 0usize..3usize {
+            let node = p.action(titles[i].*, .primary, 152.0f32)#;
+            targets.push(s.on(Command.activate, if animate { node.motion(motions[i].*) } else { node }));
+        }
+        vbox { width: 544px, height: 332px, gap: 24.0f32,
+            p.heading("Pointer transitions", 520.0f32)#,
+            p.caption("Move across each button, then press and hold.", 520.0f32)#,
+            hbox { width: 544px, height: 96px, gap: 28.0f32, align_items: AlignItems.center, targets },
+            p.divider(520.0f32),
+            s.on(.animate, p.switch_row("Enable transitions", animate, 320.0f32)#) }
+    }
+
+    fn check_view(*self, i: usize) -> #[theme_ctx] UiNode {
+        self.palette().checkbox("Tri-state", self.mark.*, 244.0f32)#
+    }
+
+    fn selection(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        let rating = self.rating.*;
+        let enabled = self.enabled.*;
+        let pick = self.pick.*;
+        for i in 0usize..5usize { let _ = s.action(300u32 + i.as(u32), Command.rate(i + 1usize)); }
+        let track = slider { 0.0f32, width: 472px, height: 20px, bg: linear_rgb(p.accent) }#;
+        let value = p.text("", 72.0f32, 24.0f32, .ink = p.accent, .align = 1.0f32)#;
+        let n = std.fmt.format("{} of 5", rating);
+        vbox { width: 544px, height: 352px, gap: 17.0f32,
+            hbox { width: 544px, height: 48px, align_items: AlignItems.center, gap: 28.0f32,
+                s.on(Command.toggle, p.switch_row("Notifications", enabled, 272.0f32)#),
+                s.on(Command.mark, s.bind(Change.mark, Gallery.check_view)),
+            },
+            p.divider(544.0f32),
+            hbox { width: 544px, height: 36px, gap: 16.0f32,
+                s.on(.pick(0usize), p.radio("Standard", pick == 0usize, 168.0f32)#),
+                s.on(.pick(1usize), p.radio("Priority", pick == 1usize, 168.0f32)#),
+                s.on(.pick(2usize), p.radio("Silent", pick == 2usize, 168.0f32)#),
+            },
+            vbox { width: 544px, height: 104px, padding: 16.0f32, gap: 8.0f32, radius: 12.0f32, bg: linear_rgb(p.tint),
+                hbox { width: 512px, height: 28px,
+                    p.text("Intensity", 440.0f32, 24.0f32)#, s.text(Change.amount, value, Gallery.percent) },
+                hbox { width: 512px, height: 28px, gap: 12.0f32, align_items: AlignItems.center,
+                    p.text("−", 8.0f32, 22.0f32)#, s.on(Command.amount, s.value(Change.amount, track, Gallery.fraction)),
+                    p.text("+", 8.0f32, 22.0f32)# },
+            },
+            hbox { width: 544px, height: 40px, align_items: AlignItems.center,
+                p.text("Rating", 100.0f32, 32.0f32)#, p.rating(rating, 5usize, 300u32)#,
+                p.text(n.as_str(), 284.0f32, 32.0f32, .align = 1.0f32, .ink = p.muted)# },
+        }
+    }
+
+    fn action(animate: bool, s: *Scope, p: Palette, title: str, style: ActionStyle) -> #[theme_ctx] UiNode {
+        let node = p.action(title, style, 160.0f32)#;
+        let target = if animate { node.motion(press_motion()) } else { node }
+        s.on(Command.activate, target)
+    }
+
+    fn actions(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        let animate = self.animate.*;
+        let n = std.fmt.format("Activated {} times", self.count.*);
+        vbox { width: 544px, height: 320px, gap: 24.0f32,
+            p.caption("Emphasis", 500.0f32)#,
+            hbox { width: 544px, height: 40px, gap: 16.0f32,
+                Gallery.action(animate, s, p, "Save", .primary)#, Gallery.action(animate, s, p, "Duplicate", .secondary)#,
+                Gallery.action(animate, s, p, "Cancel", .outline)# },
+            hbox { width: 544px, height: 40px, gap: 16.0f32,
+                Gallery.action(animate, s, p, "Delete", .danger)#, Gallery.action(animate, s, p, "Plain", .plain)#,
+                Gallery.action(animate, s, p, "Learn more  →", .link)# },
+            p.divider(544.0f32), p.status(n.as_str(), .positive, 400.0f32)#,
+        }
+    }
+
+    fn forms(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        let titles = ["Display name", "Password", "Verification code"];
+        let hints = ["Enter text", "Hidden as you type", "Up to six digits"];
+        let focus = self.focused.*;
+        let text = self.name.field(p, hints[0usize].*, focus.contains(0usize), 520.0f32)#;
+        let pass = self.secret.field(p, hints[1usize].*, focus.contains(1usize), 520.0f32)#;
+        let pin = self.digits.field(p, hints[2usize].*, focus.contains(2usize), 520.0f32)#;
+        let fields = vbox { width: 520px, height: 254px, gap: 12.0f32,
+            p.caption(titles[0usize].*, 520.0f32)#, s.on(.focus(0usize), text),
+            p.caption(titles[1usize].*, 520.0f32)#, s.on(.focus(1usize), pass),
+            p.caption(titles[2usize].*, 520.0f32)#, s.on(.focus(2usize), pin),
+        }
+        vbox { width: 544px, height: 332px, gap: 12.0f32, fields, p.caption("Tab switches fields. Ctrl + A selects all.", 520.0f32)# }
+    }
+
+    fn navigation(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        let pick = self.pick.*;
+        let names = ["Overview", "Activity", "Members"];
+        for i in 0usize..12usize { let _ = s.action(300u32 + i.as(u32), Command.pick(i)); }
+        let page = pick;
+        let title = std.fmt.format("Page {} of 12", page + 1usize);
+        vbox { width: 544px, height: 332px, gap: 18.0f32,
+            p.segments(names.as_slice(), page % 3usize, 520.0f32, .tabs, 300u32)#,
+            p.segments(names.as_slice(), page % 3usize, 520.0f32, .compact, 300u32)#,
+            p.segments(names.as_slice(), page % 3usize, 420.0f32, .pill, 300u32)#,
+            p.divider(544.0f32), p.caption(title.as_str(), 500.0f32)#,
+            p.pager(page, 12usize, 300u32)#,
+        }
+    }
+
+    fn dates(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        let date = self.date.*;
+        let m = self.month.*;
+        let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        let title = std.fmt.format("{}  {}", names[m.number().as(usize) - 1usize].*, m.year());
+        for i in 0u32..m.days() { let _ = s.action(300u32 + i, Command.day(i + 1u32)); }
+        let value = date match {
+            date? => std.fmt.format("{} / {} / {}", date.day, date.month.number(), date.month.year()),
+            null => String.from_str("Pick a day"),
+        }
+        vbox { width: 544px, height: 332px, gap: 12.0f32, align_items: AlignItems.center,
+            hbox { width: 420px, height: 36px,
+                s.on(.month(-1i32), p.action("←", .outline, 42.0f32)#),
+                p.text(title.as_str(), 336.0f32, 36.0f32, .align = 0.5f32, .size = 17u16)#,
+                s.on(.month(1i32), p.action("→", .outline, 42.0f32)#) },
+            m.calendar(p, date, 420.0f32, 300u32)#,
+            p.badge(value.as_str(), .accent, 140.0f32)#,
+        }
+    }
+
+    fn list(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        let visible = self.rows.items(|i| {
+            let name = std.fmt.format("Record  {}", i + 1usize);
+            let initials = std.fmt.format("{}", i % 100usize);
+            p.list_item(initials.as_str(), name.as_str(), "Visible row", 480.0f32)#
+        })#;
+        vbox { width: 544px, height: 334px, gap: 6.0f32, visible,
+            hbox { width: 544px, height: 36px, gap: 8.0f32,
+                s.on(.scroll(-1000000i32), p.action("First", .outline, 108.0f32)#),
+                s.on(.scroll(-5i32), p.action("Previous", .outline, 120.0f32)#),
+                s.on(.scroll(5i32), p.action("Next", .outline, 120.0f32)#),
+                s.on(.scroll(1000000i32), p.action("Last", .outline, 108.0f32)#) },
+        }
+    }
+
+    fn chart(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        let pick = self.pick.*;
+        let values = [26.0f32, 46.0f32, 32.0f32, 58.0f32, 64.0f32, 38.0f32, 72.0f32, 56.0f32, 94.0f32, 65.0f32, 44.0f32, 85.0f32];
+        for i in 0usize..12usize { let _ = s.action(300u32 + i.as(u32), Command.pick(i)); }
+        let title = std.fmt.format("Month {}", pick + 1usize);
+        let n = std.fmt.format("{} units", values[pick].*.as(u32));
+        let bars = Bars { width: 528.0f32, height: 190.0f32, gap: 9.0f32 }
+        vbox { width: 544px, height: 332px, gap: 16.0f32,
+            p.statistic(title.as_str(), n.as_str(), "Monthly volume", .positive, 260.0f32)#,
+            bars.plot(p, values.as_slice(), pick, .first_tag = 300u32),
+            p.divider(528.0f32) }
+    }
+
+    fn sample_page(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        self.page.* match {
+            .selection => self.selection(s, p)#,
+            .actions => self.actions(s, p)#,
+            .forms => self.forms(s, p)#,
+            .navigation => self.navigation(s, p)#,
+            .calendar => self.dates(s, p)#,
+            .data => self.list(s, p)#,
+            .charts => self.chart(s, p)#,
+            .feedback => vbox { width: 544px, height: 332px, gap: 16.0f32,
+                p.notice("Saved", "All changes synced", .positive, 544.0f32)#,
+                p.notice("Storage almost full", "Review large downloads", .caution, 544.0f32)#,
+                p.notice("Upload interrupted", "Check your connection and retry", .negative, 544.0f32)#,
+                s.value(Change.amount, progress { 0.0f32, width: 544px, height: 10px, bg: linear_rgb(p.accent) }#, Gallery.fraction),
+                s.text(Change.amount, p.caption("", 220.0f32)#, Gallery.percent) },
+            .typography => vbox { width: 544px, height: 332px, gap: 14.0f32,
+                p.text("Aa  Bb  Cc  0123", 544.0f32, 76.0f32, .size = 54u16)#,
+                p.divider(544.0f32), p.heading("Silver Gallery", 544.0f32)#,
+                p.text("Paragraph   ·   Regular   ·   16 px", 544.0f32, 32.0f32, .size = 16u16)#,
+                p.caption("Caption   ·   13 px", 544.0f32)#,
+                p.key_value("Layout", "Right aligned", 544.0f32)#,
+                p.badge("Annotation", .accent, 108.0f32)# },
+            .motion => self.effects(s, p)#,
+            .layout => self.transitions(s, p)#,
+            .colors => self.colors(p)#,
+        }
+    }
+
+    fn transitions(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {
+        let animate = self.animate.*;
+        let box_a = hbox { width: px(self.length()), height: 116px, radius: 14.0f32, bg: linear_rgb(p.accent) }
+        let pane = if animate { s.width(Change.expansion, box_a, Gallery.length) } else { box_a }
+        vbox { width: 544px, height: 332px, gap: 26.0f32,
+            hbox { width: 544px, height: 116px, gap: 12.0f32,
+                pane, hbox { flex_grow: 1.0f32, height: 116px, radius: 14.0f32, bg: linear_rgb(p.tint) } },
+            s.on(.expand, p.action("Toggle width", .primary, 160.0f32)#),
+            hbox { width: 544px, height: 64px, gap: 24.0f32,
+                Gallery.action(animate, s, p, "Spring", .secondary)#,
+                Gallery.action(animate, s, p, "Press", .outline)# },
+        }
+    }
+
+    fn colors(*self, p: Palette) -> #[theme_ctx] UiNode {
+        let values = [p.accent, p.tint, p.ink, p.muted, p.positive, p.caution, p.negative];
+        let names = ["Accent", "Tint", "Ink", "Muted", "Success", "Warning", "Danger"];
+        var items = UiChildren.new();
+        for i in 0usize..7usize {
+            items.push(hbox { width: 532px, height: 36px, gap: 18.0f32, align_items: AlignItems.center,
+                hbox { width: 132px, height: 32px, radius: 6.0f32, bg: linear_rgb(values[i].*) },
+                p.text(names[i].*, 200.0f32, 32.0f32)# });
+        }
+        vbox { width: 544px, height: 332px, gap: 8.0f32, items }
+    }
+}

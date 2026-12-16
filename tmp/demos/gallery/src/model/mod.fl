@@ -1,0 +1,219 @@
+mod shell;
+mod samples;
+
+use std.prelude.*;
+use silver_desktop.DesktopWindow;
+use silver_gui.{Animator, BackendKind, BindingSet, DesktopSession, MountableView, MountedState, SilverApp,
+    Theme, UiNode, Visual, WidgetEvent, theme_ctx, window_config}
+use silver_widgets.{Date, Edit, EditBuffer, FieldKind, Mark, Month, Palette, Viewport}
+
+enum Page { selection, actions, forms, navigation, calendar, data, charts, feedback, typography, layout, motion, colors }
+enum Change { amount, expansion, mark }
+enum Command {
+    visit(Page), dark, color(usize), animate, reset, copy, amount, activate, mark, pick(usize),
+    rate(usize), step(i32), toggle, expand, focus(usize), month(i32), day(u32), scroll(i32),
+}
+derive Clone, Copy, Eq for Page;
+derive Clone, Copy, Eq for Change;
+derive Clone, Copy for Command;
+
+const PAGES: Array<Page, 12> = [
+    Page.selection, Page.actions, Page.forms, Page.navigation, Page.calendar, Page.data,
+    Page.charts, Page.feedback, Page.typography, Page.layout, Page.motion, Page.colors,
+];
+typealias Scope = BindingSet<Gallery, Change, Command>;
+typealias Mounted = MountedState<Gallery, Change, Command>;
+
+struct Gallery {
+    page: Page,
+    dark: bool,
+    color: usize,
+    animate: bool,
+    amount: f32,
+    enabled: bool,
+    mark: Mark,
+    expanded: bool,
+    pick: usize,
+    rating: usize,
+    count: i32,
+    month: Month,
+    date: ?Date,
+    rows: Viewport,
+    name: EditBuffer,
+    secret: EditBuffer,
+    digits: EditBuffer,
+    focused: ?usize,
+    copied: bool,
+    backend: str,
+}
+
+impl Gallery {
+    fn new(backend: str) -> &backend Self {
+        let month = Month.new(2026u32, 12u32).unwrap();
+        Gallery {
+            page: Page.selection, dark: false, color: 0usize, animate: true, amount: 0.68f32,
+            enabled: true, mark: Mark.on, expanded: false, pick: 0usize, rating: 4usize, count: 3i32,
+            month: month, date: Date { month: month, day: 16u32 }, rows: Viewport.new(1000000usize, 5usize),
+            name: EditBuffer.new(.text), secret: EditBuffer.new(.password),
+            digits: EditBuffer.new(.digits, .limit = 6usize), focused: null, copied: false, backend: backend,
+        }
+    }
+
+    fn fraction(*self) -> f32 = self.amount.*;
+    fn percent(*self) -> String = std.fmt.format("{}%", (self.amount.* * 100.0f32).round().as(u32));
+    fn length(*self) -> f32 = if self.expanded.* { 468.0f32 } else { 164.0f32 }
+
+    fn field(*self, n: usize) -> &self *EditBuffer {
+        n match { 0 => self.name, 1 => self.secret, _ => self.digits, }
+    }
+
+    fn visit(*self, page: Page) {
+        self.page.* = page;
+        self.pick.* = 0usize;
+        self.focused.* = null;
+        self.copied.* = false;
+    }
+
+    fn command(*self, cmd: Command, win: *DesktopWindow, scope: *Scope) {
+        self.focused.* = null;
+        self.copied.* = false;
+        cmd match {
+            .visit(page) => self.visit(page),
+            .dark => self.dark.* = not self.dark.*,
+            .color(index) => self.color.* = index,
+            .animate => self.animate.* = not self.animate.*,
+            .copy => self.copied.* = win.set_clipboard(self.page.*.example()),
+            .reset => {
+                let page = self.page.*;
+                let dark = self.dark.*;
+                let name = self.backend.*;
+                self.* = Gallery.new(name);
+                self.dark.* = dark;
+                self.visit(page);
+            },
+            .toggle => self.enabled.* = not self.enabled.*,
+            .mark => {
+                self.mark.* = self.mark.* match { .on => Mark.off, .off => Mark.mixed, .mixed => Mark.on, }
+                scope.publish(Change.mark);
+                return;
+            },
+            .pick(i) => self.pick.* = i,
+            .rate(n) => self.rating.* = n,
+            .activate => self.count.* = self.count.*.saturating_add(1i32),
+            .step(n) => self.count.* = self.count.*.saturating_add(n).max(0i32),
+            .expand => {
+                self.expanded.* = not self.expanded.*;
+                if self.animate.* { scope.publish(Change.expansion); return; }
+            },
+            .focus(i) => self.focused.* = i,
+            .month(delta) => if self.month.*.shift(delta) is next? do { self.month.* = next; },
+            .day(day) => self.date.* = Date { month: self.month.*, day: day },
+            .scroll(n) => self.rows.scroll(n),
+            .amount => return,
+        }
+        scope.refresh();
+    }
+
+    fn edit(*self, event: WidgetEvent, index: usize, win: *DesktopWindow) -> bool {
+        let field = self.field(index);
+        event match {
+            .text_char(ch) => field.apply(.insert(ch)),
+            .desktop_key(key, mods) => {
+                if mods.ctrl {
+                    return key match {
+                        .char(97) => field.apply(.select_all),
+                        .char(122) => field.apply(.undo),
+                        .char(121) => field.apply(.redo),
+                        .char(118) => {
+                            let text = win.get_clipboard();
+                            field.paste(text.as_str())
+                        },
+                        .char(99) => {
+                            return false while index == 1usize;
+                            let selected = field.selected();
+                            win.set_clipboard(selected.as_str())
+                        },
+                        _ => false,
+                    };
+                }
+                let op = key match {
+                    .backspace => Edit.backspace, .delete => Edit.delete, .home => Edit.home,
+                    .end => Edit.end, .left => Edit.left, .right => Edit.right, _ => return false,
+                }
+                field.apply(op, .selecting = mods.shift)
+            },
+            _ => false,
+        }
+    }
+}
+
+impl Animator for Gallery {
+    fn sample(*self, slot: u32) -> Visual = Visual.offset(0.0f32, 0.0f32);
+}
+
+impl MountableView<Change, Command> for Gallery {
+    fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode = self.shell(scope)#;
+    fn tick(*self, dt: f32) -> bool = false;
+
+    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
+        if self.focused.* is index? do {
+            if self.edit(event, index, win) { scope.refresh(); return true; }
+        }
+        event match {
+            .action(tag) => if scope.message(tag) is cmd? do { self.command(cmd, win, scope); },
+            .value_changed(tag, value) => if scope.message(tag) is cmd? do {
+                return true while not (cmd matches .amount);
+                self.amount.* = value;
+                scope.publish(Change.amount);
+            },
+            .wheel(n) => if self.page.* == Page.data { self.command(.scroll(0i32 - n), win, scope); },
+            .desktop_key(key, mods) => key match {
+                .escape => {
+                    return false while self.focused.* matches null;
+                    self.focused.* = null;
+                    scope.refresh();
+                },
+                .tab => {
+                    let next = if mods.shift { 2usize } else { 1usize }
+                    if self.page.* == Page.forms {
+                        self.focused.* = (self.focused.*.unwrap_or(2usize) + next) % 3usize;
+                        scope.refresh();
+                    }
+                },
+                .up or .down => {
+                    let delta = if key == .up { 11usize } else { 1usize }
+                    for i in 0usize..12usize {
+                        if PAGES[i].* == self.page.* {
+                            self.visit(PAGES[(i + delta) % 12usize].*);
+                            scope.refresh();
+                            break;
+                        }
+                    }
+                },
+                _ => {},
+            },
+            _ => {},
+        }
+        true
+    }
+}
+
+
+test every_page_mounts_and_routes_navigation {
+    let cfg = window_config { title: "Gallery", width: 1200u32, height: 800u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var gallery = Gallery.new("Test");
+    for i in 0usize..12usize {
+        gallery.visit(PAGES[i].*);
+        assert(gallery.index() == i);
+        var scope = Scope.new();
+        let view = gallery.shell(scope.ref)# { theme_ctx() => theme, }
+        let root = scope.mount(gallery.ref, view)# { theme_ctx() => theme, }
+        let _ = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+        let pos = silver_gui.Vec2.new(96.0f32, 176.0f32 + 43.0f32 * i.as(f32));
+        let hit = app.hit_test_tag(pos).unwrap();
+        let .visit(page) = scope.message(hit).unwrap() else { builtin.control.runtime_abort(); }
+        assert(page == gallery.page);
+    }
+}
