@@ -4,6 +4,7 @@ use frontend.Program;
 use lexer.identifier;
 use llvm_kit.{BasicBlock, Context, Function, IntPredicate, Llvm, LlvmErr, StackSlot, TargetMachine, Value}
 use native;
+use sources.Source;
 use std.prelude.*;
 
 fn signed(pred: Predicate) -> IntPredicate {
@@ -17,8 +18,8 @@ fn signed(pred: Predicate) -> IntPredicate {
     }
 }
 
-fn lower(functions: Slice<Function>, index: usize, body: *Body, word: llvm_kit.Type, flag: llvm_kit.Type) -> !LlvmErr void {
-    let f = functions[index].*;
+fn lower(functions: Slice<?Function>, index: usize, body: *Body, word: llvm_kit.Type, flag: llvm_kit.Type) -> !LlvmErr void {
+    let f? = functions[index].* else { return error LlvmErr.Malformed; }
     let blocks = Vec<BasicBlock>.new();
     blocks.push(f.entry());
     for i in 1usize..body.blocks.len() {
@@ -55,7 +56,8 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body, word: llvm_kit.T
                         let arg = body.args[first + j].*;
                         args.push(values[arg].*);
                     }
-                    builder.call(functions[target].*, args.as_slice())!
+                    let callee? = functions[target].* else { return error LlvmErr.Malformed; }
+                    builder.call(callee, args.as_slice())!
                 },
             }
             values.push(value);
@@ -69,25 +71,40 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body, word: llvm_kit.T
     }
 }
 
-pub fn compile(s: str, program: *Program, package_name: str, output: native.Output) -> ![LlvmErr, std.io.IoErr, native.LinkErr] i32 {
+pub fn compile(files: Slice<Source>, program: *Program, package_name: str, output: native.Output) -> ![LlvmErr, std.io.IoErr, native.LinkErr] i32 {
     let lib = Llvm.system_library()!;
     let api = unsafe { Llvm.load(lib.ref) }!;
     let ctx = Context.new(api.ref);
     let module = ctx.module("luna")!;
     let word = ctx.integer(32u32)!;
-    emit(s, program, package_name, module.ref, word, ctx.integer(1u32)!)!;
+    emit(files, program, package_name, module.ref, word, ctx.integer(1u32)!)!;
     module.verify()!;
     let machine = TargetMachine.host(api.ref)!;
     let object = machine.emit(module.ref)!;
     native.deliver(object.ref, output)!
 }
 
-fn emit(s: str, program: *Program, package_name: str, module: *llvm_kit.Module, word: llvm_kit.Type, flag: llvm_kit.Type) -> !LlvmErr void {
-    let functions = Vec<Function>.new();
+fn emit(
+    files: Slice<Source>,
+    program: *Program,
+    package_name: str,
+    module: *llvm_kit.Module,
+    word: llvm_kit.Type,
+    flag: llvm_kit.Type,
+) -> !LlvmErr void {
+    let entry = program.entry(files);
+    let functions = Vec<?Function>.new();
+    let pending = Vec<usize>.new();
     for i in 0usize..program.decls.len() {
+        functions.push(null);
+    }
+    pending.push(entry);
+    while not pending.is_empty() {
+        let i? = pending.pop() else { return error LlvmErr.Malformed; }
+        continue while functions[i].*.is_some();
         let d = program.decls[i].*;
         var pos = d.start;
-        let name = identifier(s, pos.ref);
+        let name = identifier(files[d.owner].text.as_str(), pos.ref);
         let params = program.params.as_slice();
         let types? = params.slice(d.first, d.first + d.count) else { return error LlvmErr.Parameter; }
         let inputs = Vec<llvm_kit.Type>.new();
@@ -95,17 +112,25 @@ fn emit(s: str, program: *Program, package_name: str, module: *llvm_kit.Module, 
             inputs.push(if types[j].* == Scalar.boolean { flag } else { word });
         }
         let result = if d.result == Scalar.boolean { flag } else { word }
-        let symbol = fl3.function(package_name, name, types, d.result);
+        let symbol = fl3.function(package_name, files[d.owner].path.as_str(), name, types, d.result);
         let f = module.declare(symbol.as_str(), result, inputs.as_slice(), .convention = .fast)!;
-        functions.push(f);
+        functions[i].* = f;
+        let body = program.bodies[i];
+        for j in 0usize..body.ops.len() {
+            body.ops[j].* match {
+                .call(target, _, _, _) => pending.push(target),
+                _ => {},
+            }
+        }
     }
     for i in 0usize..program.bodies.len() {
+        continue while functions[i].*.is_none();
         lower(functions.as_slice(), i, program.bodies[i], word, flag)!;
     }
-    let entry = program.entry(s);
+    let main? = functions[entry].* else { return error LlvmErr.Malformed; }
     let wrapper = module.function("main", word, 0u32)!;
     let builder = wrapper.entry().builder();
     let args = Vec<Value>.new();
-    let status = builder.call(functions[entry].*, args.as_slice())!;
+    let status = builder.call(main, args.as_slice())!;
     builder.ret(status)!;
 }

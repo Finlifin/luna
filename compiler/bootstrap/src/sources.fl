@@ -1,0 +1,77 @@
+use lexer.fail;
+use std.io.IoErr;
+use std.path.Path;
+use std.prelude.*;
+
+pub struct Source {
+    path: String,
+    text: String,
+    parent: ?usize,
+}
+
+pub fn qualify(prefix: str, name: str) -> String {
+    if prefix.is_empty() { String.from_str(name) } else { std.fmt.format("{}.{}", prefix, name) }
+}
+
+fn compare_names(a: str, b: str) -> Order {
+    for i in 0usize..a.len() {
+        let left? = a.byte(i.as(u64)) else { std.process.abort(); }
+        let right? = b.byte(i.as(u64)) else { return .greater; }
+        return .less while left < right;
+        return .greater while left > right;
+    }
+    if a.len() == b.len() { .equal } else { .less }
+}
+
+fn discover(files: *Vec<Source>, root: str, entry: str, parent: usize, depth: usize) -> ![IoErr, std.mem.AllocErr, std.string.Utf8Err] void {
+    if depth > 128usize {
+        fail(0usize, "source tree too deep");
+    }
+    let entries = std.fs.read_dir(root)!;
+    entries.as_slice().sort_unstable_by(|a: *std.fs.DirEntry, b: *std.fs.DirEntry| -> Order { compare_names(a.file_name(), b.file_name()) });
+    for i in 0usize..entries.len() {
+        let item = entries[i];
+        let name = item.file_name();
+        continue while item.is_symlink() or name == "." or name == "..";
+        continue while depth == 0usize and (name == entry or name == "scripts" or name == "package.fl");
+        continue while depth > 0usize and name == "mod.fl";
+        let dir = item.is_dir();
+        continue while not dir and (not item.is_file() or not name.ends_with(".fl"));
+        let filename = Path.new(root).join(name);
+        let stem? = Path.new(name).file_stem() else { fail(0usize, "invalid module filename"); }
+        let part = if dir { name } else { stem }
+        let path = qualify(files[parent].path.as_str(), part);
+        for j in 0usize..files.len() {
+            if files[j].path.as_str() == path.as_str() {
+                fail(0usize, "duplicate module");
+            }
+        }
+        let text = if dir {
+            let module_file = filename.join("mod.fl");
+            if std.fs.path_exists(module_file.as_str()) { std.fs.read_to_string(module_file.as_str())! } else { String.new() }
+        } else {
+            std.fs.read_to_string(filename.as_str())!
+        }
+        let index = files.len();
+        files.push(Source { path: path, text: text, parent: parent });
+        if dir {
+            discover(files, filename.as_str(), entry, index, depth + 1usize)!;
+        }
+    }
+}
+
+pub fn load(input: str) -> ![IoErr, std.mem.AllocErr, std.string.Utf8Err] Vec<Source> {
+    let files = Vec<Source>.new();
+    let root = Path.new(input);
+    let name? = root.file_name() else { fail(0usize, "missing source name"); }
+    let text = std.fs.read_to_string(input)!;
+    files.push(Source { path: String.new(), text: text, parent: null });
+    if name == "main.fl" or name == "lib.fl" {
+        let dir = root.parent() match {
+            parent? => if parent.as_str().is_empty() { "." } else { parent.as_str() },
+            null => ".",
+        }
+        discover(files.ref, dir, name, 0usize, 0usize)!;
+    }
+    files
+}

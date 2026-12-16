@@ -3,7 +3,9 @@ use body;
 use fl3;
 use frontend;
 use lexer;
+use namespace;
 use native;
+use sources;
 use std.prelude.*;
 
 fn report(message: str) -> i32 {
@@ -50,17 +52,17 @@ pub fn main() -> i32 {
     if action == "build" and output_index.is_none() {
         return usage();
     }
-    let source = std.fs.read_to_string(args[2usize].as_str())! {
+    let source = sources.load(args[2usize].as_str())! {
         _ => return report("cannot read source\n"),
     }
-    let program = frontend.check(source.as_str());
+    let program = frontend.check(source.as_slice());
     return 0i32 while checking;
     let package_name? = std.path.Path.new(args[2usize].as_str()).file_stem() else { return report("invalid source name\n"); }
     let output: native.Output = output_index match {
         index? => if object { native.Output.object(args[index].as_str()) } else { native.Output.executable(args[index].as_str()) },
         null => .run,
     }
-    backend.compile(source.as_str(), program.ref, package_name, output)! {
+    backend.compile(source.as_slice(), program.ref, package_name, output)! {
         native.LinkErr.Failed => return report("linker failed\n"),
         _ => return report("native build or execution failed\n"),
     }

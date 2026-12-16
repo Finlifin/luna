@@ -1,0 +1,155 @@
+use lexer.{expect, fail, identifier, take}
+use sources.{Source, qualify}
+use std.prelude.*;
+
+pub enum Access {
+    local,
+    package_scope,
+    public,
+}
+
+derive Clone, Copy, Eq for Access;
+
+pub enum Target {
+    module(usize),
+    function(usize),
+}
+
+derive Clone, Copy, Eq for Target;
+
+struct Entry {
+    owner: usize,
+    name: String,
+    target: Target,
+    access: Access,
+}
+
+struct Import {
+    owner: usize,
+    pos: usize,
+    path: String,
+    alias: String,
+    access: Access,
+    bound: bool,
+}
+
+pub struct Namespace {
+    entries: Vec<Entry>,
+    imports: Vec<Import>,
+}
+
+impl Namespace {
+    fn new() -> Self = Namespace { entries: Vec<Entry>.new(), imports: Vec<Import>.new() }
+
+    fn insert(*self, owner: usize, name: str, target: Target, access: Access, pos: usize) {
+        for i in 0usize..self.entries.len() {
+            let e = self.entries[i];
+            if e.owner.* == owner and e.name.as_str() == name {
+                if e.target.* != target {
+                    fail(pos, "duplicate name");
+                }
+                if access == Access.public or e.access.* == Access.local {
+                    e.access.* = access;
+                }
+                return;
+            }
+        }
+        self.entries.push(Entry { owner: owner, name: String.from_str(name), target: target, access: access });
+    }
+
+    fn import_path(*self, s: str, pos: usize, owner: usize, prefix: str, access: Access, depth: usize) -> usize {
+        var p = pos;
+        if depth >= 128usize {
+            fail(p, "import nesting limit");
+        }
+
+        let name = identifier(s, p.ref);
+        let path = qualify(prefix, name);
+        if take(s, p.ref, ".") {
+            if take(s, p.ref, "{") {
+                while not take(s, p.ref, "}") {
+                    p = self.import_path(s, p, owner, path.as_str(), access, depth + 1usize);
+                    break while take(s, p.ref, "}");
+                    expect(s, p.ref, ",");
+                }
+                return p;
+            }
+            p = self.import_path(s, p, owner, path.as_str(), access, depth + 1usize);
+            return p;
+        }
+        let alias = if take(s, p.ref, "as") { identifier(s, p.ref) } else { name }
+        self.imports.push(Import { owner: owner, pos: pos, path: path, alias: String.from_str(alias), access: access, bound: false });
+        p
+    }
+
+    fn lookup(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> ?usize {
+        var scope = owner;
+        var first = true;
+        var found: ?usize = null;
+        for part in path.split(".") {
+            if not first {
+                let index? = found else { return null; }
+                scope = self.entries[index].target.* match {
+                    .module(id) => id,
+                    .function(_) => fail(pos, "expected module"),
+                }
+            }
+            found = null;
+            while true {
+                for i in 0usize..self.entries.len() {
+                    let e = self.entries[i];
+                    continue while e.owner.* != scope or e.name.as_str() != part;
+                    if e.access.* == Access.local {
+                        var caller = owner;
+                        while caller != scope {
+                            let parent? = files[caller].parent.* else { fail(pos, "private name"); }
+                            caller = parent;
+                        }
+                    }
+                    found = i;
+                    break;
+                }
+                break while found.is_some() or not first;
+                let parent? = files[scope].parent.* else { break; }
+                scope = parent;
+            }
+            first = false;
+        }
+        found
+    }
+
+    fn bind(*self, files: Slice<Source>) {
+        var remaining = self.imports.len();
+        while remaining > 0usize {
+            let before = remaining;
+            var pos = 0usize;
+            for i in 0usize..self.imports.len() {
+                let imp = self.imports[i];
+                continue while imp.bound.*;
+                pos = imp.pos.*;
+                let index? = self.lookup(files, imp.owner.*, imp.path.as_str(), pos) else { continue; }
+                let e = self.entries[index];
+                if imp.access.* == Access.public and e.access.* != Access.public {
+                    fail(pos, "cannot re-export non-public item");
+                }
+                if imp.access.* == Access.package_scope and e.access.* == Access.local {
+                    fail(pos, "cannot widen private item");
+                }
+                imp.bound.* = true;
+                self.insert(imp.owner.*, imp.alias.as_str(), e.target.*, imp.access.*, pos);
+                remaining -= 1usize;
+            }
+            if before == remaining {
+                fail(pos, "unresolved import");
+            }
+        }
+    }
+
+    fn function(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {
+        let index? = self.lookup(files, owner, path, pos) else { fail(pos, "unknown function"); }
+        self.entries[index].target.* match {
+            .function(id) => id,
+            .module(_) => fail(pos, "expected function"),
+        }
+    }
+}

@@ -9,6 +9,30 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
+    "modules": ({
+        "main.fl": "use api.{double as twice}\nfn main() -> i32 { twice(20) + logic.inc(1) }",
+        "unused.fl": "pub fn unused() -> i32 = 11;",
+        "api.fl": "pub use logic.math.double;",
+        "logic/mod.fl": "pub fn inc(x: i32) -> i32 = x + 1;",
+        "logic/math.fl": "pub fn double(x: i32) -> i32 = x * 2;",
+    }, 42),
+    "private_module": ({
+        "main.fl": "fn main() -> i32 { logic.hidden() }",
+        "logic.fl": "private fn hidden() -> i32 = 42;",
+    }, None),
+    "module_conflict": ({
+        "main.fl": "fn main() -> i32 { 0 }",
+        "logic.fl": "fn x() -> i32 = 0;",
+        "logic/mod.fl": "fn y() -> i32 = 1;",
+    }, None),
+    "unreferenced": ({
+        "main.fl": "fn main() -> i32 { 0 }",
+        "broken.fl": "fn x() -> i32 { 1 + }",
+    }, None),
+    "missing_import": ({
+        "main.fl": "use math.missing; fn main() -> i32 { 0 }",
+        "math.fl": "fn other() -> i32 = 0;",
+    }, None),
     "escaped-name": ("fn main() -> i32 { 7 }", 7),
     "long_identifier": (
         "fn main() -> i32 { " + "f" * 220 + "() } fn " + "f" * 220 + "() -> i32 { 1 }",
@@ -157,8 +181,15 @@ def run(*args, env=None):
 
 def compare(reference, candidate, work):
     for name, (source, expected) in CASES.items():
-        path = work / f"{name}.fl"
-        path.write_text(source)
+        if isinstance(source, dict):
+            path = work / name / "main.fl"
+            for relative, text in source.items():
+                file = path.parent / relative
+                file.parent.mkdir(exist_ok=True, parents=True)
+                file.write_text(text)
+        else:
+            path = work / f"{name}.fl"
+            path.write_text(source)
         symbols = {}
         for label, compiler, flags in (
             ("rust", reference, ["--sysroot", "library", "--cache-dir", work / "cache"]),

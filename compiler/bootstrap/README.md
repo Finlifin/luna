@@ -1,7 +1,7 @@
 # Flurry compiler bootstrap
 
 Build this package with Rust Luna on Linux x86-64. The resulting compiler
-reads a single file, collects signatures before lowering bodies, and calls
+collects signatures before lowering bodies and calls
 LLVM-C through [llvm_kit](../../packages/llvm_kit/README.md). It verifies
 the module and emits a native object without invoking another compiler.
 
@@ -27,10 +27,17 @@ tail expression or explicit return. The check command resolves bodies
 without loading LLVM. Object emission requires a zero-argument main.
 Internal functions use fastcc and FL3 symbols for unversioned root
 packages with fixed scalar signatures. Diagnostics report byte offsets. Package
-loading, the full type and resource system, other CLI modes and compiling
+manifest evaluation, the full type and resource system, other CLI modes and compiling
 this package with its own output remain open.
 
 Executable builds and runs pass the native object to `LUNA_CC` (default
 `cc`) for linking. A private directory under the system temporary directory
 holds the intermediate object and the executable for `run`. Its owner removes
 these files on success and on linker failure.
+
+
+For manifest-free source trees pass the root main.fl or lib.fl. Discovery
+includes siblings, directory modules and their mod.fl bodies. Explicit use
+paths, groups, aliases and re-exports resolve to their original declaration.
+All modules are checked, then native emission follows calls from main.
+Wildcard imports, inline modules and external package dependencies remain open.

@@ -83,12 +83,24 @@ fn direct(ty: Scalar) -> Digest {
     node("direct", [repr])
 }
 
-fn contract(pkg: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> Digest {
+fn contract(pkg: str, path: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> Digest {
     let endian = inline if build.target.is_little_endian() { "le" } else { "be" }
     let pointer_bits = inline if build.target.is_64_bit() { "64" } else { "32" }
     let target = node("target", [atom(build.target.triple()), atom(endian), atom(pointer_bits), atom("flurry-1")]);
     let owner_pkg = node("package", [atom(pkg), unit("unversioned"), unit("root"), unit("config")]);
-    let owner = node("owner", [owner_pkg, node("function", [atom(name)])]);
+    let parts = Vec<Digest>.new();
+    parts.push(owner_pkg);
+    if not path.is_empty() {
+        for part in path.split(".") {
+            parts.push(node("module", [atom(part)]));
+        }
+    }
+    parts.push(node("function", [atom(name)]));
+    let owner_hash = header("owner", parts.len());
+    for i in 0usize..parts.len() {
+        owner_hash.update(parts[i].as_slice());
+    }
+    let owner = owner_hash.finalize();
     let params = header("params", inputs.len());
     for i in 0usize..inputs.len() {
         let ty = direct(inputs[i].*);
@@ -145,9 +157,14 @@ fn suffix(out: *String, digest: Digest) {
     }
 }
 
-pub fn function(pkg: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> String {
-    let digest = contract(pkg, name, inputs, result);
+pub fn function(pkg: str, path: str, name: str, inputs: Slice<Scalar>, result: Scalar) -> String {
+    let digest = contract(pkg, path, name, inputs, result);
     let package_part = segment("P", pkg);
+    if not path.is_empty() {
+        for part in path.split(".") {
+            package_part.push_str(segment("M", part).as_str());
+        }
+    }
     let leaf = segment("N", name);
     let out = String.new();
     out.push_str("_FL3F");

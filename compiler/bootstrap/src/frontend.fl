@@ -1,8 +1,11 @@
 use body.{Body, Predicate, Scalar}
 use lexer.{expect, fail, identifier, next, number, take}
+use namespace.{Access, Namespace, Target}
+use sources.Source;
 use std.prelude.*;
 
 pub struct Declaration {
+    owner: usize,
     start: usize,
     first: usize,
     count: usize,
@@ -12,15 +15,6 @@ pub struct Declaration {
 }
 
 derive Clone, Copy for Declaration;
-
-fn find_function(s: str, decls: Slice<Declaration>, name: str, pos: usize) -> usize {
-    for i in 0usize..decls.len() {
-        let d = decls[i].*;
-        var start = d.start;
-        return i while identifier(s, start.ref) == name;
-    }
-    fail(pos, "unknown function")
-}
 
 fn precedence(token: str) -> usize {
     return 20usize while token == "or";
@@ -66,14 +60,15 @@ fn parse_predicate(op: str, pos: usize) -> Predicate {
 }
 
 pub struct Program {
+    scope: Namespace,
     decls: Vec<Declaration>,
     params: Vec<Scalar>,
     bodies: Vec<Body>,
 }
 
 impl Program {
-    pub fn entry(*self, s: str) -> usize {
-        let index = find_function(s, self.decls.as_slice(), "main", s.len());
+    pub fn entry(*self, files: Slice<Source>) -> usize {
+        let index = self.scope.function(files, 0usize, "main", 0usize);
         if self.decls[index].count.* != 0usize {
             fail(self.decls[index].start.*, "expected main without parameters");
         }
@@ -90,75 +85,98 @@ fn scalar(s: str, p: *usize) -> Scalar {
     .signed32
 }
 
-pub fn check(s: str) -> Program {
+pub fn check(files: Slice<Source>) -> Program {
     let decls = Vec<Declaration>.new();
     let names = Vec<usize>.new();
     let params = Vec<Scalar>.new();
-    var p = 0usize;
-    while not take(s, p.ref, "") {
-        let exported = take(s, p.ref, "pub");
-        expect(s, p.ref, "fn");
-        let start = p;
-        let name = identifier(s, p.ref);
-        for j in 0usize..decls.len() {
-            var previous = decls[j].start.*;
-            if identifier(s, previous.ref) == name {
-                fail(start, "duplicate function");
+    let scope = Namespace.new();
+    for owner in 0usize..files.len() {
+        let s = files[owner].text.as_str();
+        if files[owner].parent.*.is_some() {
+            let parent? = files[owner].parent.* else { fail(0usize, "missing parent"); }
+            let path = files[owner].path.as_str();
+            let name = path.rsplit_once(".") match {
+                (_, leaf)? => leaf,
+                null => path,
             }
+            scope.insert(parent, name, Target.module(owner), Access.package_scope, 0usize);
         }
-        expect(s, p.ref, "(");
-        let first = names.len();
-        if not take(s, p.ref, ")") {
-            while true {
-                let param_start = p;
-                let param = identifier(s, p.ref);
-                for j in first..names.len() {
-                    var previous = names[j].*;
-                    if identifier(s, previous.ref) == param {
-                        fail(p, "duplicate parameter");
+        var p = 0usize;
+        while not take(s, p.ref, "") {
+            let access: Access = if take(s, p.ref, "pub") {
+                Access.public
+            } else if take(s, p.ref, "private") {
+                Access.local
+            } else {
+                Access.package_scope
+            }
+            if take(s, p.ref, "use") {
+                p = scope.import_path(s, p, owner, "", access, 0usize);
+                let separated = take(s, p.ref, ";");
+                continue;
+            }
+            expect(s, p.ref, "fn");
+            let start = p;
+            let name = identifier(s, p.ref);
+            scope.insert(owner, name, Target.function(decls.len()), access, start);
+            expect(s, p.ref, "(");
+            let first = names.len();
+            if not take(s, p.ref, ")") {
+                while true {
+                    let param_start = p;
+                    let param = identifier(s, p.ref);
+                    for j in first..names.len() {
+                        var previous = names[j].*;
+                        if identifier(s, previous.ref) == param {
+                            fail(p, "duplicate parameter");
+                        }
                     }
+                    names.push(param_start);
+                    expect(s, p.ref, ":");
+                    params.push(scalar(s, p.ref));
+                    break while take(s, p.ref, ")");
+                    expect(s, p.ref, ",");
                 }
-                names.push(param_start);
-                expect(s, p.ref, ":");
-                params.push(scalar(s, p.ref));
-                break while take(s, p.ref, ")");
-                expect(s, p.ref, ",");
             }
-        }
-        expect(s, p.ref, "->");
-        let result = scalar(s, p.ref);
-        let shorthand = take(s, p.ref, "=");
-        if not shorthand {
-            expect(s, p.ref, "{");
-        }
-        let count = names.len() - first;
-        if count > 4294967295usize {
-            fail(p, "too many parameters");
-        }
-        decls.push(Declaration { start: start, first: first, count: count, result: result, body: p, shorthand: shorthand });
-        let end = if shorthand { ";" } else { "}" }
-        var depth = 0usize;
-        while true {
-            let token = next(s, p.ref);
-            break while depth == 0usize and token == end;
-            if token == "{" {
-                depth += 1usize;
-            } else if token == "}" {
-                if depth == 0usize {
-                    fail(p, "unexpected closing brace");
+            expect(s, p.ref, "->");
+            let result = scalar(s, p.ref);
+            let shorthand = take(s, p.ref, "=");
+            if not shorthand {
+                expect(s, p.ref, "{");
+            }
+            let count = names.len() - first;
+            if count > 4294967295usize {
+                fail(p, "too many parameters");
+            }
+            decls.push(Declaration { owner: owner, start: start, first: first, count: count, result: result, body: p, shorthand: shorthand });
+            let end = if shorthand { ";" } else { "}" }
+            var depth = 0usize;
+            while true {
+                let token = next(s, p.ref);
+                break while depth == 0usize and token == end;
+                if token == "{" {
+                    depth += 1usize;
+                } else if token == "}" {
+                    if depth == 0usize {
+                        fail(p, "unexpected closing brace");
+                    }
+                    depth -= 1usize;
                 }
-                depth -= 1usize;
             }
         }
     }
+    scope.bind(files);
     let bodies = Vec<Body>.new();
     for i in 0usize..decls.len() {
-        bodies.push(resolve(s, decls.as_slice(), names.as_slice(), params.as_slice(), i));
+        bodies.push(resolve(files, scope.ref, decls.as_slice(), names.as_slice(), params.as_slice(), i));
     }
-    Program { params: params, decls: decls, bodies: bodies }
+    Program { scope: scope, params: params, decls: decls, bodies: bodies }
 }
 
 struct Resolver {
+    files: Slice<Source>,
+    scope: *Namespace,
+    owner: usize,
     params: Slice<Scalar>,
     result: Scalar,
     p: usize,
@@ -215,10 +233,15 @@ impl Resolver {
                                 .slot(id) => self.body.emit(.load(id)),
                             },
                         null => {
+                            let path = String.from_str(token);
+                            while take(s, self.p, ".") {
+                                path.push_str(".");
+                                path.push_str(identifier(s, self.p));
+                            }
                             if not take(s, self.p, "(") {
                                 fail(self.p.*, "unknown value");
                             }
-                            let callee = find_function(s, decls, token, self.p.*);
+                            let callee = self.scope.*.function(self.files.*, self.owner.*, path.as_str(), self.p.*);
                             let args = Vec<usize>.new();
                             if not take(s, self.p, ")") {
                                 while true {
@@ -455,17 +478,29 @@ impl Resolver {
     }
 }
 
-fn resolve(s: str, decls: Slice<Declaration>, names: Slice<usize>, params: Slice<Scalar>, i: usize) -> Body {
+fn resolve(files: Slice<Source>, scope: *Namespace, decls: Slice<Declaration>, names: Slice<usize>, params: Slice<Scalar>, i: usize) -> Body {
     var body = Body.new();
     let entry = body.begin();
     let d = decls[i].*;
+    let s = files[d.owner].text.as_str();
     var p = d.body;
     let locals = Vec<Local>.new();
     for j in 0usize..d.count {
         let arg = body.emit(.param(j, params[d.first + j].*));
         locals.push(Local { start: names[d.first + j].*, binding: .immutable(arg) });
     }
-    var resolver = Resolver { params: params, result: d.result, p: p, locals: locals, body: body, header: null, breaks: Vec<usize>.new() }
+    var resolver = Resolver {
+        files: files,
+        scope: scope,
+        owner: d.owner,
+        params: params,
+        result: d.result,
+        p: p,
+        locals: locals,
+        body: body,
+        header: null,
+        breaks: Vec<usize>.new(),
+    }
     if not d.shorthand and resolver.statements(s, decls, 0usize) {
         expect(s, resolver.p.ref, "}");
         return resolver.body;
