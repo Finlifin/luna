@@ -832,10 +832,35 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
             }
         }
 
+        let trait_members = decode_decl_slice(&fcu.pool, trait_hdr.members);
+        let mut equations = assoc_decls.clone();
+        for &member in &trait_members {
+            let Some(meta) = fcu.decls.meta(member) else {
+                continue;
+            };
+            if meta.kind != DeclKind::AssocType
+                || assoc_decls
+                    .iter()
+                    .any(|&id| fcu.decls.meta(id).is_some_and(|m| m.name == meta.name))
+            {
+                continue;
+            }
+            if let Some(default) = crate::sigs::associated_type_default(
+                exec,
+                &mut pt,
+                member,
+                subject,
+                &impl_clauses.trait_args,
+            ) {
+                assoc_map.insert(meta.name, default);
+                equations.push(member);
+            }
+        }
+
         // Collect dependencies on this implementation's own associated
         // types, including projections nested beneath type constructors.
         let mut dependencies = HashMap::new();
-        for &ad in &assoc_decls {
+        for &ad in &equations {
             let Some(meta) = fcu.decls.meta(ad) else {
                 continue;
             };
@@ -910,7 +935,6 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
         }
 
         // 4. Trait impl method signature conformance (arity, receiver, parameter types, return type).
-        let trait_members = decode_decl_slice(&fcu.pool, trait_hdr.members);
         let impl_methods = decode_decl_slice(&fcu.pool, impl_hdr.methods);
 
         fn unwrap_fn_sig(

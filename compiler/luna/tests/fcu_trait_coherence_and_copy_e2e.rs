@@ -778,3 +778,33 @@ fn main() -> i32 = 0;
         );
     }
 }
+
+#[test]
+fn associated_defaults_follow_the_selected_implementation() {
+    let src = r#"
+trait Source {
+    assoc Item: Type = i32;
+    fn get(*self) -> Self.Item;
+}
+struct Data { n: i32 }
+impl Source for Data {
+    fn get(*self) -> i32 { self.n.* }
+}
+fn fetch(p: *A) -> A.Item
+where A :- Source
+{ p.get() }
+fn main() -> i32 { let d = Data { n: 42 } fetch(d.ref) }
+"#;
+    assert_eq!(
+        build_and_run_exit_code("default_type", src, OptimizationLevel::O0),
+        42
+    );
+    let overridden = src.replace("Type = i32", "Type = bool").replace(
+        "impl Source for Data {",
+        "impl Source for Data { assoc Item: Type = i32;",
+    );
+    assert_eq!(
+        build_and_run_exit_code("override_type", &overridden, OptimizationLevel::O0),
+        42
+    );
+}

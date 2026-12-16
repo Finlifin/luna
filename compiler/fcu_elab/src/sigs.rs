@@ -5636,6 +5636,52 @@ pub(crate) fn extract_subject_clause_args(
     }
 }
 
+// Defaults belong to the trait, so their lexical names and inputs come
+// from its declaration. Evaluate only after an implementation is selected.
+pub(crate) fn associated_type_default(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    member: DeclId,
+    subject: TermId,
+    args: &[TermId],
+) -> Option<TermId> {
+    let meta = pt.fcu.decls.meta(member)?;
+    if meta.kind != DeclKind::AssocType {
+        return None;
+    }
+    let interface = meta.parent.get()?;
+    let (file, item) = exec.load_decl_hir(pt.fcu, member)?;
+    let OwnedItemKind::Associated(a) = &item.kind else {
+        return None;
+    };
+    let expr = a.default?;
+    let OwnedItemKind::Trait(tr) = &file.items[*file.decl_to_item.get(&interface)? as usize].kind
+    else {
+        return None;
+    };
+    let header = pt.ensure_trait_header(interface, exec).ok()?.type_params;
+    let params = fcu_tyres::decode_param_decls(&pt.fcu.pool, header);
+    let mut scope = TypeEvalScope::new();
+    scope.self_ty = Some(subject);
+    let mut inputs = Vec::new();
+    for (i, (cp, pd)) in tr.clause_params.iter().zip(params).enumerate() {
+        let value = args.get(i).copied().unwrap_or_else(|| {
+            semantic_pool::subst_term(&pt.fcu.pool, pt.tid, pd.default_val, 0, &inputs)
+        });
+        if value == TermId::ANY_TYPE {
+            return None;
+        }
+        inputs.push(value);
+        scope
+            .params
+            .push((cp.name.clone(), cp.def_id, value, pd.domain, pd.sort));
+    }
+    if eval_type_expr(exec, pt, &file, a.ty, &scope).ok()? != TermId::TYPE {
+        return None;
+    }
+    eval_type_expr(exec, pt, &file, expr, &scope).ok()
+}
+
 fn normalize_associated_type_term(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -5726,6 +5772,13 @@ fn normalize_associated_type_term(
             &matched_bindings
         };
         let assoc_decls = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.assoc_recipes);
+        if !assoc_decls
+            .iter()
+            .any(|&id| pt.fcu.decls.meta(id).is_some_and(|m| m.name == member_name))
+        {
+            let value = associated_type_default(exec, pt, member, subj_inner, trait_args)?;
+            return Some(normalize_error_result_rec(exec, pt, value, depth + 1));
+        }
         for a_decl in assoc_decls {
             if pt
                 .fcu
@@ -5840,6 +5893,38 @@ fn normalize_field_at_depth(
                         &matched_bindings
                     };
                     let assoc_decls = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.assoc_recipes);
+                    if !assoc_decls
+                        .iter()
+                        .any(|&id| pt.fcu.decls.meta(id).is_some_and(|m| m.name == field_sym))
+                        && let Some(tr) = pt.fcu.decls.traits.get(trait_id.0)
+                        && let Some(member) = fcu_tyres::decode_decl_slice(&pt.fcu.pool, tr.members)
+                            .into_iter()
+                            .find(|&id| {
+                                pt.fcu.decls.meta(id).is_some_and(|m| {
+                                    m.name == field_sym && m.kind == DeclKind::AssocType
+                                })
+                            })
+                    {
+                        let clauses = fcu_tyres::decode_impl_clauses(&pt.fcu.pool, hdr.clauses);
+                        let args: Vec<_> = clauses
+                            .trait_args
+                            .iter()
+                            .map(|&t| {
+                                semantic_pool::subst_term(
+                                    &pt.fcu.pool,
+                                    pt.tid,
+                                    t,
+                                    0,
+                                    effective_args,
+                                )
+                            })
+                            .collect();
+                        if let Some(value) =
+                            associated_type_default(exec, pt, member, subj_inner, &args)
+                        {
+                            return normalize_error_result_rec(exec, pt, value, depth + 1);
+                        }
+                    }
                     for a_decl in assoc_decls {
                         if pt
                             .fcu
