@@ -261,3 +261,27 @@ test inverse_compositor_transforms {
     let clip = PresentationState.sample(SpringProperty.clip_width, 25.0f32, 0.0f32, 3u64);
     check(clip.unproject(r, Vec2.new(30.0f32, 20.0f32)) matches null);
 }
+
+test centered_glyphs_follow_fractional_cell_width {
+    var stream = PrimitiveStream.new();
+    var atlas = GlyphAtlas.new(128u32, 128u32, 32u32, 32u32)! { _ => builtin.control.runtime_abort(), }
+    var shaper = TextShaper.new(64usize)! { _ => builtin.control.runtime_abort(), }
+    let layout = shaper.layout_text(atlas.ref, "VK", TextStyle.new(16u16), 0.0f32)! { _ => builtin.control.runtime_abort(), }
+    let width = layout.bounds().width;
+    let white = LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    stream.emit_text(layout, Vec2.new(24.0f32, 8.0f32), white, .line = "VK", .px = 16u16);
+    var frame = FrameArena.new();
+    frame.capture(stream.ref, atlas.ref, 128u32, 64u32, 1.0f32);
+    check(frame.batch.instance_count() == 2usize);
+    let first = frame.batch.instance_at(0usize).bounds_x();
+    let second = frame.batch.instance_at(1usize).bounds_x();
+    for i in 0usize..33usize {
+        let delta = (i.as(f32) - 16.0f32) * 0.125f32;
+        let cell = Rect.new(8.0f32, 0.0f32, width + 32.0f32 + 2.0f32 * delta, 32.0f32);
+        stream.clear_commands();
+        check(stream.reuse_line("VK", 16u16, cell, 0.5f32, 0.0f32, white));
+        frame.capture(stream.ref, atlas.ref, 128u32, 64u32, 1.0f32);
+        check_near(frame.batch.instance_at(0usize).bounds_x(), first + delta, 0.0001f32);
+        check_near(frame.batch.instance_at(1usize).bounds_x(), second + delta, 0.0001f32);
+    }
+}

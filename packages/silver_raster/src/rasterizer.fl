@@ -6,7 +6,7 @@
 use color.{FillStyle, ToneMapping, tone_map_linear}
 use sdf.{analytic_shadow_alpha, sd_capsule, sd_quad_bezier, sd_rounded_box, sd_squircle}
 use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp, f32_max, f32_min}
-use silver_text.{GlyphAtlas, TextLayout}
+use silver_text.{GlyphAtlas, GlyphEntry, TextLayout}
 use std.collections.Vec;
 use std.mem.AllocErr;
 use std.prelude.*;
@@ -358,20 +358,49 @@ impl RasterCanvas {
         }
     }
 
-    -- Snap the resting baseline only. An animated offset translates mask coverage
-    -- between neighboring rows without adding phase variants to the glyph atlas.
+    -- Sample outside the glyph as transparent, never from the next atlas entry.
+    fn mask_row(atlas: *GlyphAtlas, e: GlyphEntry, x: u32, y: u32, fx: f32) -> f32 {
+        let row = e.atlas_y + y;
+        let col = e.atlas_x + x;
+        let a = if x < e.width { atlas.sample_r8(col, row).as(f32) } else { 0.0f32 }
+        return a while fx == 0.0f32;
+        let b = if x > 0u32 { atlas.sample_r8(col - 1u32, row).as(f32) } else { 0.0f32 }
+        a + fx * (b - a)
+    }
+
+    fn color_texel(atlas: *GlyphAtlas, e: GlyphEntry, x: u32, y: u32) -> LinearColor {
+        return LinearColor.transparent() while x >= e.width or y >= e.height;
+        let rgba = atlas.sample_rgba(e.atlas_x + x, e.atlas_y + y);
+        LinearColor.from_srgb_u8(rgba[0usize].*, rgba[1usize].*, rgba[2usize].*, rgba[3usize].*)
+    }
+
+    fn color_row(atlas: *GlyphAtlas, e: GlyphEntry, x: u32, y: u32, fx: f32) -> LinearColor {
+        let a = Self.color_texel(atlas, e, x, y);
+        return a while fx == 0.0f32;
+        let b = if x > 0u32 { Self.color_texel(atlas, e, x - 1u32, y) } else { LinearColor.transparent() }
+        let wa = a.a * (1.0f32 - fx);
+        let wb = b.a * fx;
+        let alpha = wa + wb;
+        return LinearColor.transparent() while alpha == 0.0f32;
+        LinearColor.new((a.r * wa + b.r * wb) / alpha, (a.g * wa + b.g * wb) / alpha, (a.b * wa + b.b * wb) / alpha, alpha)
+    }
+
+    -- The atlas contains each glyph's pen phase. Translate the entire run
+    -- continuously, including the extra edge column under a fractional shift.
     pub fn blit_text_layout(*self, atlas: *GlyphAtlas, layout: *TextLayout, origin: Vec2, color: LinearColor, .offset_y: f32 = 0.0f32) {
         let (x0, y0, x1, y1)? = self.pixel_bounds(self.canvas_rect()) else { return; }
         let c = self.effective_color(color);
+        let start = origin.x.floor();
+        let fx = origin.x - start;
         for gi in 0usize..layout.glyph_count() {
             let g = layout.glyph_at(gi);
             let e = g.entry;
-            let dx = (builtin.math.floor(origin.x + 0.5f32) + builtin.math.floor(g.x)).as(i32).as(i64);
+            let dx = (start + builtin.math.floor(g.x)).as(i32).as(i64);
             let shift = if e.flags.is_color { offset_y.round() } else { offset_y.floor() }
             let fraction = if e.flags.is_color { 0.0f32 } else { offset_y - shift }
             let dy = (builtin.math.floor(origin.y + g.y + 0.5f32) + shift).as(i32).as(i64);
             let left = dx.max(x0.as(i64));
-            let right = (dx + e.width.as(i64)).min(x1.as(i64));
+            let right = (dx + e.width.as(i64) + (fx > 0.0f32).select(1i64, 0i64)).min(x1.as(i64));
             let top = dy.max(y0.as(i64));
             let bottom = (dy + e.height.as(i64) + (fraction > 0.0f32).select(1i64, 0i64)).min(y1.as(i64));
             continue while left >= right or top >= bottom;
@@ -380,17 +409,11 @@ impl RasterCanvas {
                 for px in left..right {
                     let gx = (px - dx).as(u32);
                     if e.flags.is_color {
-                        let rgba = atlas.sample_rgba(e.atlas_x + gx, e.atlas_y + gy);
-                        if rgba[3usize].* > 0u8 {
-                            let lc = LinearColor.from_srgb_u8(rgba[0usize].*, rgba[1usize].*, rgba[2usize].*, rgba[3usize].*);
-                            self.fb.blend_pixel(px.as(i32), py.as(i32), lc);
-                        }
+                        let lc = Self.color_row(atlas, e, gx, gy, fx);
+                        if lc.a > 0.0f32 { self.fb.blend_pixel(px.as(i32), py.as(i32), lc); }
                     } else {
-                        -- Treat rows outside this glyph as transparent, even next to other atlas entries.
-                        let x = e.atlas_x + gx;
-                        let y = e.atlas_y + gy;
-                        let current = if gy < e.height { atlas.sample_r8(x, y).as(f32) } else { 0.0f32 }
-                        let prior = if fraction > 0.0f32 and gy > 0u32 { atlas.sample_r8(x, y - 1u32).as(f32) } else { 0.0f32 }
+                        let current = if gy < e.height { Self.mask_row(atlas, e, gx, gy, fx) } else { 0.0f32 }
+                        let prior = if fraction > 0.0f32 and gy > 0u32 { Self.mask_row(atlas, e, gx, gy - 1u32, fx) } else { 0.0f32 }
                         let cov = current + fraction * (prior - current);
                         if cov > 0.0f32 {
                             let alpha = cov / 255.0f32 * c.a;

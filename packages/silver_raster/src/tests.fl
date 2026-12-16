@@ -202,6 +202,18 @@ test fractional_text_offset_interpolates_coverage {
         }
     }
     check(visible);
+    for shift in [-0.75f32, -0.125f32, 0.125f32, 0.5f32, 0.875f32] {
+        moved.clear(LinearColor.transparent());
+        moved.blit_text_layout(atlas.ref, line.ref, Vec2.new(origin.x + shift, origin.y), white);
+        for y in 0u32..64u32 {
+            for x in 1u32..63u32 {
+                let adjacent = if shift < 0.0f32 { x + 1u32 } else { x - 1u32 }
+                let a = base.pixel_srgb(x, y)[3usize].*.as(f32);
+                let b = base.pixel_srgb(adjacent, y)[3usize].*.as(f32);
+                check_near(moved.pixel_srgb(x, y)[3usize].*.as(f32), a + (b - a) * f32_abs(shift), 1.0f32);
+            }
+        }
+    }
 }
 
 test solid_span_preserves_fractional_edge_coverage {

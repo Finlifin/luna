@@ -28,6 +28,13 @@ float coverage(ivec2 pt,ivec2 origin,ivec2 size){
 vec3 linearize(vec3 c){
  return mix(pow((c+0.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(0.04045)));
 }
+// Filter color glyphs in premultiplied linear light, with transparent borders.
+vec4 colorTexel(ivec2 pt,ivec2 origin,ivec2 size){
+ if(any(lessThan(pt,ivec2(0)))||any(greaterThanEqual(pt,size)))return vec4(0);
+ uvec2 xy=uvec2(origin+pt);
+ vec4 c=unpackUnorm4x8(colors[xy.y*pc.colorWidth+xy.x]);
+ return vec4(linearize(c.rgb)*c.a,c.a);
+}
 vec4 oklch(vec4 a,vec4 b,float t){
  vec4 c=mix(a,b,t);
  float h=radians(a.z+(mod(b.z-a.z+180.0,360.0)-180.0)*t);
@@ -57,11 +64,12 @@ void main(){
    vec2 delta=p-s.box.xy-0.5;
    ivec2 pos=ivec2(floor(delta));
    if((flags&32u)!=0u){
-     pos=ivec2(floor(delta+0.5));
-     if(any(lessThan(pos,ivec2(0)))||any(greaterThanEqual(pos,size)))discard;
-     uvec2 xy=uvec2(at+pos);
-     vec4 c=unpackUnorm4x8(colors[xy.y*pc.colorWidth+xy.x]);
-     pixel=vec4(linearize(c.rgb),c.a*opacity);
+     vec2 f=fract(delta);
+     vec4 upper=mix(colorTexel(pos,at,size),colorTexel(pos+ivec2(1,0),at,size),f.x);
+     vec4 lower=mix(colorTexel(pos+ivec2(0,1),at,size),colorTexel(pos+ivec2(1,1),at,size),f.x);
+     vec4 c=mix(upper,lower,f.y);
+     if(c.a<=0.0)discard;
+     pixel=vec4(c.rgb/c.a,c.a*opacity);
    }else{
      vec2 f=fract(delta);
      float upper=mix(coverage(pos,at,size),coverage(pos+ivec2(1,0),at,size),f.x);

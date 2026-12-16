@@ -430,7 +430,9 @@ impl SdfInstanceBatch {
                         let pg = tl.glyph_at(gi);
                         let gw = pg.entry.width.as(f32);
                         let gh = pg.entry.height.as(f32);
-                        let gx = builtin.math.floor(origin.x + 0.5f32) + builtin.math.floor(pg.x);
+                        -- The atlas already includes the shaped pen phase. Only
+                        -- the run translation belongs in the sampling coordinates.
+                        let gx = origin.x + builtin.math.floor(pg.x);
                         let gy = builtin.math.floor(origin.y + pg.y + 0.5f32) + stream.text_offset_y(run_idx);
                         let grect = Rect.new(gx, gy, gw, gh);
                         if layer == 0u32 and not rects_overlap(grect, cur_clip) {
