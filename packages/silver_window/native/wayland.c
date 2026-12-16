@@ -518,6 +518,18 @@ static void leave(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s) {
   emit(d, 6, -1, -1, 0, NULL);
 }
+static int key_modifiers(struct xkb_state *s) {
+  if (!s) return 0;
+  int mod = (xkb_state_mod_name_is_active(s, XKB_MOD_NAME_SHIFT,
+                                          XKB_STATE_MODS_EFFECTIVE) > 0) |
+            ((xkb_state_mod_name_is_active(s, XKB_MOD_NAME_CTRL,
+                                           XKB_STATE_MODS_EFFECTIVE) > 0)
+             << 1) |
+            ((xkb_state_mod_name_is_active(s, XKB_MOD_NAME_ALT,
+                                           XKB_STATE_MODS_EFFECTIVE) > 0)
+             << 2);
+  return mod;
+}
 static void button(void *d, struct wl_pointer *p, uint32_t serial,
                    uint32_t time, uint32_t code, uint32_t state) {
   Window *w = d;
@@ -525,7 +537,8 @@ static void button(void *d, struct wl_pointer *p, uint32_t serial,
   if (w->clock.trace)
     fprintf(stderr, "silver %s %llu\n", state ? "press" : "release",
             (unsigned long long)sw_now_ns());
-  mouse(w, state ? 5 : 7, code == 272 ? 1 : code == 273 ? 3 : 2);
+  int id = code == 272 ? 1 : code == 273 ? 3 : 2;
+  mouse(w, state ? 5 : 7, id | (key_modifiers(w->keys) << 8));
 }
 static void axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis,
                  wl_fixed_t value) {
@@ -612,14 +625,7 @@ static void key_event(Window *w, uint32_t key) {
   if (!s)
     return;
   uint32_t sym = xkb_state_key_get_one_sym(s, key);
-  int mod = (xkb_state_mod_name_is_active(s, XKB_MOD_NAME_SHIFT,
-                                          XKB_STATE_MODS_EFFECTIVE) > 0) |
-            ((xkb_state_mod_name_is_active(s, XKB_MOD_NAME_CTRL,
-                                           XKB_STATE_MODS_EFFECTIVE) > 0)
-             << 1) |
-            ((xkb_state_mod_name_is_active(s, XKB_MOD_NAME_ALT,
-                                           XKB_STATE_MODS_EFFECTIVE) > 0)
-             << 2);
+  int mod = key_modifiers(s);
   if (sym == XKB_KEY_KP_Enter)
     sym = XKB_KEY_Return;
   emit(w, 3, sym, mod, 0, NULL);

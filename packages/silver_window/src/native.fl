@@ -181,6 +181,7 @@ pub struct DesktopWindow {
     lib: Native,
     handle: usize,
     frame: SoftwareFrame,
+    button_mods: KeyMod,
 }
 
 fn open_handle(api: *Native, title: str, width: u32, height: u32) -> usize {
@@ -203,7 +204,7 @@ impl DesktopWindow {
         if handle == 0usize {
             return error DesktopErr.CreateWindowFailed;
         }
-        DesktopWindow { lib: lib, handle: handle, frame: SoftwareFrame.new() }
+        DesktopWindow { lib: lib, handle: handle, frame: SoftwareFrame.new(), button_mods: KeyMod.from_xkb(0u16) }
     }
 
     pub fn gpu_queue(*self, .choice: QueueChoice = .vulkan) -> &self GpuQueue {
@@ -343,6 +344,9 @@ impl DesktopWindow {
         unsafe { self.lib.sw_present(self.handle.*, pixels.as_addr(), width, height, format) } != 0i32
     }
 
+    -- Snapshot paired with the last dequeued mouse button event.
+    pub fn button_modifiers(*self) -> KeyMod = self.button_mods.*;
+
     pub fn poll_event(*self) -> ?DesktopEvent {
         var raw = NativeEvent { kind: 0i32, x: 0i32, y: 0i32, detail: 0i32, text: 0usize }
 
@@ -350,7 +354,10 @@ impl DesktopWindow {
         let kind = unsafe { self.lib.sw_poll(self.handle.*, builtin.mem.ptr_addr(raw.ref)) }
         let x = raw.x;
         let y = raw.y;
-        let b = raw.detail.as(u8);
+        let (b, mods) = button_state(raw.detail);
+        if kind == 5 or kind == 7 {
+            self.button_mods.* = mods;
+        }
         let addr = raw.text;
         kind match {
             1 => return DesktopEvent.quit,
@@ -374,4 +381,14 @@ impl Drop for DesktopWindow {
     fn drop(*self) {
         unsafe { self.lib.sw_close(self.handle.*) }
     }
+}
+
+fn button_state(detail: i32) -> Tuple<u8, KeyMod> =
+    (detail'bitvec[0..8].as(u8), KeyMod.from_xkb(detail'bitvec[8..24].as(u16)));
+
+test pointer_button_modifier_snapshot {
+    let (b, m) = button_state(0x0503);
+    assumes b == 3u8 and m.alt and m.shift and not m.ctrl;
+    let (legacy, plain) = button_state(1);
+    assumes legacy == 1u8 and not plain.shift and not plain.ctrl and not plain.alt;
 }
