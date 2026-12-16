@@ -12119,9 +12119,17 @@ fn elaborate_call_expr(
                     return Ok((blk_e, opt_tr));
                 }
             }
-            let mut target_method = inherent_method
-                .or_else(|| find_trait_method_for_receiver(exec, elab, target_inf, method_sym))
-                .or(inherent_any_phase);
+            let mut target_method = match inherent_method {
+                Some(m) => Some(m),
+                None => resolve_trait_member(
+                    exec,
+                    elab,
+                    target_inf,
+                    method_sym,
+                    Some((target_ty, span)),
+                )?
+                .or(inherent_any_phase),
+            };
             // Lexical capability lookup for generic type parameters (`T.decode_json_raw(...)`
             // where `requires T :- JsonDecode`): resolve associated methods on bounded traits!
             let mut rigid_self_override: Option<TermId> = None;
@@ -12735,7 +12743,9 @@ fn elaborate_call_expr(
                 target_method = Some(sibling);
                 break;
             }
-            if let Some(m) = find_trait_method_for_receiver(exec, elab, search_inf, method_sym) {
+            if let Some(m) =
+                resolve_trait_member(exec, elab, search_inf, method_sym, Some((search_ty, span)))?
+            {
                 target_method = Some(m);
                 break;
             }
@@ -19764,8 +19774,12 @@ fn elaborate_projection_inner(
         }
         let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
         let inherent = inherent_members(elab, target_inf, field_sym);
-        let assoc_decl = select_inherent_member(exec, elab, &inherent, target_ty, span)?
-            .or_else(|| find_trait_method_for_receiver(exec, elab, target_inf, field_sym));
+        let assoc_decl = match select_inherent_member(exec, elab, &inherent, target_ty, span)? {
+            Some(m) => Some(m),
+            None => {
+                resolve_trait_member(exec, elab, target_inf, field_sym, Some((target_ty, span)))?
+            }
+        };
         if let Some(member_decl) = assoc_decl {
             return elaborate_decl_ref(exec, elab, member_decl, expected, span);
         }
@@ -29901,6 +29915,18 @@ pub(crate) fn find_trait_method_for_receiver(
     recv_inf: semantic_pool::InferTermId,
     method_sym: fcu::SymId,
 ) -> Option<DeclId> {
+    resolve_trait_member(exec, elab, recv_inf, method_sym, None)
+        .ok()
+        .flatten()
+}
+
+fn resolve_trait_member(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    recv_inf: semantic_pool::InferTermId,
+    method_sym: fcu::SymId,
+    projection: Option<(TermId, SourceSpan)>,
+) -> ElabResult<Option<DeclId>> {
     // Collect ONLY candidate traits that declare a member named `method_sym`, preserving
     // lexical priority (`owner_sig.capabilities` -> current module chain -> all exported traits).
     let mut traits: SmallVec<[DeclId; 8]> = SmallVec::new();
@@ -29977,7 +30003,7 @@ pub(crate) fn find_trait_method_for_receiver(
         }
     }
     if traits.is_empty() {
-        return None;
+        return Ok(None);
     }
     let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
         QueryPhase::Comptime
@@ -29986,154 +30012,225 @@ pub(crate) fn find_trait_method_for_receiver(
     };
     let caps = build_lexical_capability_env(exec, elab, phase);
 
-    for trait_id in traits {
-        let Ok(tr_hdr) = elab.pt.ensure_trait_header(trait_id, exec) else {
+    // Protocol probes do not select a source for an unqualified projection.
+    let Some((receiver, span)) = projection else {
+        return Ok(traits.into_iter().find_map(|id| {
+            probe_trait_member(exec, elab, recv_inf, method_sym, id, phase, &caps)
+        }));
+    };
+    if traits.len() == 1 {
+        return Ok(probe_trait_member(
+            exec, elab, recv_inf, method_sym, traits[0], phase, &caps,
+        ));
+    }
+
+    // Source priority is independent of registry and import order. Each
+    // candidate gets the same inference state. Replay only a unique winner.
+    let mut best = (false, false);
+    let mut winners = SmallVec::<[DeclId; 2]>::new();
+    for id in traits {
+        let priority = (
+            phase == QueryPhase::Comptime && fcu_tyres::is_pure_comptime_trait(elab.pt, id),
+            caps.assumptions()
+                .iter()
+                .any(|goal| goal.trait_id == id && goal.subject.core == receiver),
+        );
+        if priority < best {
             continue;
-        };
-        let tr_params = decode_param_decls(elab.pool(), tr_hdr.type_params);
-        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
-        let mut world = FcuPtcWorld::new(elab.pt.fcu);
-        let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
-        let mut budget = TyBudget::default();
-        // First try 0 trait args (covers non-parameterized traits AND traits with defaulted
-        // params like `Eq where .Rhs = Self` where `impl Eq for T` has 0 explicit trait args).
-        let mut used_fresh_trait_args = false;
-        let mut sel = select_impl_driving(
+        }
+        let cp = elab.inf.checkpoint();
+        let found = probe_trait_member(exec, elab, recv_inf, method_sym, id, phase, &caps);
+        elab.inf.rollback(cp);
+        if found.is_none() {
+            continue;
+        }
+        if priority > best {
+            winners.clear();
+            best = priority;
+        }
+        winners.push(id);
+    }
+    match winners.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(probe_trait_member(
+            exec, elab, recv_inf, method_sym, *id, phase, &caps,
+        )),
+        _ => {
+            let mut names: Vec<_> = winners
+                .iter()
+                .filter_map(|&id| elab.pt.fcu.decls.meta(id))
+                .map(|meta| elab.pool().sym_str(meta.name))
+                .collect();
+            names.sort_unstable();
+            let message = format!(
+                "ambiguous trait member `{}` from {}: select an explicit trait view",
+                elab.pool().sym_str(method_sym),
+                names.join(", ")
+            );
+            Err(ElabError::Failed(elab.emit_error(
+                span,
+                Some(2266),
+                message,
+            )))
+        }
+    }
+}
+
+fn probe_trait_member(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    recv_inf: semantic_pool::InferTermId,
+    method_sym: fcu::SymId,
+    trait_id: DeclId,
+    phase: QueryPhase,
+    caps: &CapabilityEnv,
+) -> Option<DeclId> {
+    let Ok(tr_hdr) = elab.pt.ensure_trait_header(trait_id, exec) else {
+        return None;
+    };
+    let tr_params = decode_param_decls(elab.pool(), tr_hdr.type_params);
+    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let mut world = FcuPtcWorld::new(elab.pt.fcu);
+    let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+    let mut budget = TyBudget::default();
+    // First try 0 trait args (covers non-parameterized traits AND traits with defaulted
+    // params like `Eq where .Rhs = Self` where `impl Eq for T` has 0 explicit trait args).
+    let mut used_fresh_trait_args = false;
+    let mut sel = select_impl_driving(
+        elab.pt,
+        exec,
+        &mut elab.inf,
+        &qctx,
+        caps,
+        trait_id,
+        recv_inf,
+        &[],
+        phase,
+        &mut ptc_adapter,
+        &mut budget,
+    );
+    if matches!(sel, ImplSelection::NotFound) && !tr_params.is_empty() {
+        // Parameterized traits with required trait args (`ErrorResultOps<T, E>`,
+        // `OptionalOps<T>`, etc.): retry with fresh inference metas for each trait param.
+        let mut query_trait_args: SmallVec<[semantic_pool::InferTermId; 4]> =
+            SmallVec::with_capacity(tr_params.len());
+        for pd in &tr_params {
+            let m = elab.fresh_meta(pd.sort, false);
+            query_trait_args.push(elab.inf.meta_term(m));
+        }
+        let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
+        let mut ptc_adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
+        let mut budget2 = TyBudget::default();
+        sel = select_impl_driving(
             elab.pt,
             exec,
             &mut elab.inf,
-            &qctx,
-            &caps,
+            &qctx2,
+            caps,
             trait_id,
             recv_inf,
-            &[],
+            &query_trait_args,
             phase,
-            &mut ptc_adapter,
-            &mut budget,
+            &mut ptc_adapter2,
+            &mut budget2,
         );
-        if matches!(sel, ImplSelection::NotFound) && !tr_params.is_empty() {
-            // Parameterized traits with required trait args (`ErrorResultOps<T, E>`,
-            // `OptionalOps<T>`, etc.): retry with fresh inference metas for each trait param.
-            let mut query_trait_args: SmallVec<[semantic_pool::InferTermId; 4]> =
-                SmallVec::with_capacity(tr_params.len());
-            for pd in &tr_params {
-                let m = elab.fresh_meta(pd.sort, false);
-                query_trait_args.push(elab.inf.meta_term(m));
+        used_fresh_trait_args = true;
+    }
+    let selected_impl = match sel {
+        ImplSelection::Selected(s) => Some(s.impl_decl),
+        ImplSelection::Pending { .. } if used_fresh_trait_args => {
+            // Method-call syntax (`res.contains_err(...)`) leaves parameterized trait args
+            // (`ErrorResultOps<T, E>`, `OptionalOps<T>`, etc.) as unconstrained fresh metas,
+            // causing `select_impl_driving` to return `Pending` on those metas even when the
+            // receiver subject uniquely selects an impl. Match `hdr.subject` directly against
+            // `recv_inf` for phase-compatible candidates!
+            let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf);
+            let mut cands = elab.pt.fcu.impl_index.lookup_bucket(trait_id, head);
+            cands.extend(elab.local_impl_overlay.candidates(trait_id, head));
+            if cands.is_empty() {
+                cands = elab.pt.fcu.impl_index.lookup_blankets(trait_id);
             }
-            let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
-            let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
-            let mut ptc_adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
-            let mut budget2 = TyBudget::default();
-            sel = select_impl_driving(
-                elab.pt,
-                exec,
-                &mut elab.inf,
-                &qctx2,
-                &caps,
-                trait_id,
-                recv_inf,
-                &query_trait_args,
-                phase,
-                &mut ptc_adapter2,
-                &mut budget2,
-            );
-            used_fresh_trait_args = true;
-        }
-        let selected_impl = match sel {
-            ImplSelection::Selected(s) => Some(s.impl_decl),
-            ImplSelection::Pending { .. } if used_fresh_trait_args => {
-                // Method-call syntax (`res.contains_err(...)`) leaves parameterized trait args
-                // (`ErrorResultOps<T, E>`, `OptionalOps<T>`, etc.) as unconstrained fresh metas,
-                // causing `select_impl_driving` to return `Pending` on those metas even when the
-                // receiver subject uniquely selects an impl. Match `hdr.subject` directly against
-                // `recv_inf` for phase-compatible candidates!
-                let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf);
-                let mut cands = elab.pt.fcu.impl_index.lookup_bucket(trait_id, head);
-                cands.extend(elab.local_impl_overlay.candidates(trait_id, head));
-                if cands.is_empty() {
-                    cands = elab.pt.fcu.impl_index.lookup_blankets(trait_id);
-                }
-                let mut matched = None;
-                for impl_decl in cands {
-                    let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) else {
-                        continue;
-                    };
-                    if !phase.satisfied_by(hdr.phase) {
-                        continue;
-                    }
-                    let impl_params = decode_param_decls(elab.pool(), hdr.type_params);
-                    let cp = elab.inf.checkpoint();
-                    let mut p_metas: SmallVec<[semantic_pool::InferTermId; 4]> =
-                        SmallVec::with_capacity(impl_params.len());
-                    for ip in &impl_params {
-                        let m = elab.fresh_meta(ip.sort, false);
-                        p_metas.push(elab.inf.meta_term(m));
-                    }
-                    let inst_subj = if p_metas.is_empty() {
-                        elab.inf.frozen(TypeRef::from_closed(hdr.subject))
-                    } else {
-                        elab.inf
-                            .instantiate(hdr.subject, fcu::RuntimeEnvId::EMPTY, &p_metas)
-                    };
-                    let pool = elab.pool();
-                    let tid = elab.tid();
-                    let mut w2 = FcuPtcWorld::new(elab.pt.fcu);
-                    let mut p2 = FcuPtcAdapter::new(&elab.ptc, &mut w2, tid);
-                    let mut b2 = TyBudget::default();
-                    let ok = unify_with_ptc(
-                        &mut elab.inf,
-                        pool,
-                        tid,
-                        inst_subj,
-                        recv_inf,
-                        &mut p2,
-                        UnifyOptions::default(),
-                        &mut b2,
-                    )
-                    .is_ok();
-                    elab.inf.rollback(cp);
-                    if ok {
-                        matched = Some(impl_decl);
-                        break;
-                    }
-                }
-                matched
-            }
-            _ => None,
-        };
-        if let Some(impl_decl) = selected_impl {
-            if let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) {
-                // Do NOT let an unconstrained blanket `impl Trait for T` steal a `*T` pointer
-                // receiver before the auto-deref loop gets a chance to check specific `impl Trait for T`
-                // on the pointee `T` (e.g. `(*i64).encode_json` must select `impl JsonEncode for i64`
-                // rather than the blanket `impl JsonEncode for T where T :- Serialize`)!
-                if fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf)
-                    == fcu::TypeHeadKey::pointer()
-                    && matches!(
-                        elab.pool().view(hdr.subject),
-                        TermData::Bound { index: 0, .. }
-                    )
-                {
+            let mut matched = None;
+            for impl_decl in cands {
+                let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) else {
+                    continue;
+                };
+                if !phase.satisfied_by(hdr.phase) {
                     continue;
                 }
-                let methods = decode_decl_slice(elab.pool(), hdr.methods);
-                for m_decl in methods
-                    .into_iter()
-                    .chain(decode_decl_slice(elab.pool(), hdr.assoc_recipes))
-                {
-                    if let Some(meta) = elab.pt.fcu.decls.meta(m_decl) {
-                        if meta.name == method_sym {
-                            return Some(m_decl);
-                        }
-                    }
+                let impl_params = decode_param_decls(elab.pool(), hdr.type_params);
+                let cp = elab.inf.checkpoint();
+                let mut p_metas: SmallVec<[semantic_pool::InferTermId; 4]> =
+                    SmallVec::with_capacity(impl_params.len());
+                for ip in &impl_params {
+                    let m = elab.fresh_meta(ip.sort, false);
+                    p_metas.push(elab.inf.meta_term(m));
+                }
+                let inst_subj = if p_metas.is_empty() {
+                    elab.inf.frozen(TypeRef::from_closed(hdr.subject))
+                } else {
+                    elab.inf
+                        .instantiate(hdr.subject, fcu::RuntimeEnvId::EMPTY, &p_metas)
+                };
+                let pool = elab.pool();
+                let tid = elab.tid();
+                let mut w2 = FcuPtcWorld::new(elab.pt.fcu);
+                let mut p2 = FcuPtcAdapter::new(&elab.ptc, &mut w2, tid);
+                let mut b2 = TyBudget::default();
+                let ok = unify_with_ptc(
+                    &mut elab.inf,
+                    pool,
+                    tid,
+                    inst_subj,
+                    recv_inf,
+                    &mut p2,
+                    UnifyOptions::default(),
+                    &mut b2,
+                )
+                .is_ok();
+                elab.inf.rollback(cp);
+                if ok {
+                    matched = Some(impl_decl);
+                    break;
                 }
             }
-            // Fall back to default trait method when the selected impl inherits it.
-            for m_decl in decode_decl_slice(elab.pool(), tr_hdr.members) {
+            matched
+        }
+        _ => None,
+    };
+    if let Some(impl_decl) = selected_impl {
+        if let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) {
+            // Do NOT let an unconstrained blanket `impl Trait for T` steal a `*T` pointer
+            // receiver before the auto-deref loop gets a chance to check specific `impl Trait for T`
+            // on the pointee `T` (e.g. `(*i64).encode_json` must select `impl JsonEncode for i64`
+            // rather than the blanket `impl JsonEncode for T where T :- Serialize`)!
+            if fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), recv_inf)
+                == fcu::TypeHeadKey::pointer()
+                && matches!(
+                    elab.pool().view(hdr.subject),
+                    TermData::Bound { index: 0, .. }
+                )
+            {
+                return None;
+            }
+            let methods = decode_decl_slice(elab.pool(), hdr.methods);
+            for m_decl in methods
+                .into_iter()
+                .chain(decode_decl_slice(elab.pool(), hdr.assoc_recipes))
+            {
                 if let Some(meta) = elab.pt.fcu.decls.meta(m_decl) {
                     if meta.name == method_sym {
                         return Some(m_decl);
                     }
+                }
+            }
+        }
+        // Fall back to default trait method when the selected impl inherits it.
+        for m_decl in decode_decl_slice(elab.pool(), tr_hdr.members) {
+            if let Some(meta) = elab.pt.fcu.decls.meta(m_decl) {
+                if meta.name == method_sym {
+                    return Some(m_decl);
                 }
             }
         }

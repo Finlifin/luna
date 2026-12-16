@@ -591,3 +591,26 @@ fn main() -> i32 {
     let code = build_and_run_exit_code("0029_legal_copy_run", legal_copy, OptimizationLevel::O0);
     assert_eq!(code, 30);
 }
+
+#[test]
+fn unqualified_member_requires_a_unique_trait_source() {
+    let left = "trait Left { fn get(*self) -> i32; } impl Left for Count { fn get(*self) -> i32 = self.n.*; }";
+    let right =
+        "trait Right { fn get(*self) -> i32; } impl Right for Count { fn get(*self) -> i32 = 1; }";
+    for (a, b) in [(left, right), (right, left)] {
+        let src = format!(
+            "struct Count {{ n: i32 }} {a} {b} fn main() -> i32 {{ let x = Count {{ n: 42 }} x.get() }}"
+        );
+        let report = check_source("ambiguous", &src);
+        let diagnostics = report.diagnostics.join("\n");
+        assert!(
+            diagnostics.contains("ambiguous trait member `get` from Left, Right"),
+            "{diagnostics}"
+        );
+        let qualified = src.replace("x.get()", "x.as(Left).get()");
+        assert_eq!(
+            build_and_run_exit_code("qualified", &qualified, OptimizationLevel::O0),
+            42
+        );
+    }
+}
