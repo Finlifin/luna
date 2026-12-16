@@ -13,14 +13,14 @@ test btree_node_split_preserves_prefix_and_rejects_short_sources {
     dst.push(1u32);
     dst.push(2u32);
     move_tail_preserve_order(src.ref, dst.ref, 3usize).expect("split");
-    assumes src.len() == 1usize and src[0].* == 10u32;
-    assumes dst.len() == 5usize;
-    assumes dst[0].* == 1u32 and dst[1].* == 2u32;
+    std.panic.assert(src.len() == 1usize and src[0].* == 10u32);
+    std.panic.assert(dst.len() == 5usize);
+    std.panic.assert(dst[0].* == 1u32 and dst[1].* == 2u32);
     for i in 2usize..5usize {
-        assumes dst[i].* == 9u32 + i.as(u32);
+        std.panic.assert(dst[i].* == 9u32 + i.as(u32));
     }
-    assumes move_tail_preserve_order(src.ref, dst.ref, 2usize).contains_err(AllocErr.InvalidLayout);
-    assumes src.len() == 1usize and dst.len() == 5usize;
+    std.panic.assert(move_tail_preserve_order(src.ref, dst.ref, 2usize).contains_err(AllocErr.InvalidLayout));
+    std.panic.assert(src.len() == 1usize and dst.len() == 5usize);
 }
 
 test btree_node_search_and_affine_shifts {
@@ -36,7 +36,7 @@ test btree_node_search_and_affine_shifts {
     assumes not missing.found and missing.index == 1usize;
     assumes found.found and found.index == 1usize;
     let first = vec_remove_at(leaf.entries.ref, 0usize).unwrap().into_value();
-    assumes first.equals_str("first");
-    assumes leaf.entries[0].value.equals_str("second");
-    assumes vec_remove_at(leaf.entries.ref, 1usize).is_none();
+    std.panic.assert(first.equals_str("first"));
+    std.panic.assert(leaf.entries[0].value.equals_str("second"));
+    std.panic.assert(vec_remove_at(leaf.entries.ref, 1usize).is_none());
 }

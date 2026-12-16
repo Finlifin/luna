@@ -129,23 +129,23 @@ where
     }
 
     fn node_key_len(*self, id: usize) -> usize {
-        self.nodes.with_ref(id, |np| np.entries.len()).unwrap_or(0)
+        let np? = self.nodes.get_ref(id) else { return 0; }
+        np.entries.len()
     }
 
     fn node_child_at(*self, node_id: usize, idx: usize) -> usize {
-        self.nodes.with_ref(node_id, |np| np.child_at(idx)).unwrap_or(NO_NODE)
+        let np? = self.nodes.get_ref(node_id) else { return NO_NODE; }
+        np.child_at(idx)
     }
 
     fn node_first_child(*self, node_id: usize) -> usize {
-        self.nodes.with_ref(node_id, |np| {
-            if np.is_leaf.* { NO_NODE } else { np.child_at(0) }
-        }).unwrap_or(NO_NODE)
+        let np? = self.nodes.get_ref(node_id) else { return NO_NODE; }
+        if np.is_leaf.* { NO_NODE } else { np.child_at(0) }
     }
 
     fn node_last_child(*self, node_id: usize) -> usize {
-        self.nodes.with_ref(node_id, |np| {
-            if np.is_leaf.* { NO_NODE } else { np.child_at(np.children.len() - 1) }
-        }).unwrap_or(NO_NODE)
+        let np? = self.nodes.get_ref(node_id) else { return NO_NODE; }
+        if np.is_leaf.* { NO_NODE } else { np.child_at(np.children.len() - 1) }
     }
 
     fn leftmost_leaf(*self) -> ?usize {
@@ -175,20 +175,11 @@ where
     fn locate_key(*self, key: *K) -> ?Tuple<usize, usize> {
         var cur = self.root.*;
         while cur != NO_NODE {
-            let (found, idx_or_child) = self.nodes.with_ref(cur, |np| {
-                let hit = node_binary_search(np, key);
-                if hit.found {
-                    (true, hit.index)
-                } else if np.is_leaf.* {
-                    (false, NO_NODE)
-                } else {
-                    (false, np.child_at(hit.index))
-                }
-            }) match {
-                p? => p,
-                null => return null,
-            };
-            return (cur, idx_or_child) while found;
+            let np = self.nodes.get_ref(cur)?;
+            let hit = node_binary_search(np, key);
+            return (cur, hit.index) while hit.found;
+            return null while np.is_leaf.*;
+            let idx_or_child = np.child_at(hit.index);
             cur = idx_or_child;
         }
         null
@@ -202,14 +193,16 @@ where
     where
         R,
         c: Type.vars.Closure,
+        outcomes modify(self, key, f'cell) and read(.external) and write(.external)
+            and kill(self.nodes.buffer()) and kill(.external) and system(),
     {
         let (node_id, entry_idx) = self.locate_key(key) match {
             p? => p,
             null => return null,
         };
-        self.nodes.with_ref(node_id, |np| {
-            np.entries.with_ref(entry_idx, |ep| f(ep.value))
-        }).unwrap_or(null)
+        let np = self.nodes.get_ref(node_id)?;
+        let ep = np.entries.get_ref(entry_idx)?;
+        f(ep.value)
     }
 
     -- ── Insert with top-down node splitting ────────────────────────────────
@@ -267,9 +260,14 @@ where
             var old_root = self.take_node(root_id);
             let root_hit = node_binary_search(old_root.ref, key.ref);
             if root_hit.found {
-                let replaced = old_root.entries.replace(root_hit.index, Entry<K, V>.new(key, value));
+                let replaced = do {
+                    let entry = old_root.entries[root_hit.index];
+                    let old = entry.replace_value(value);
+                    entry.key.* = key;
+                    old
+                }
                 self.put_node(root_id, old_root);
-                return replaced.map(|e| e.into_value());
+                return replaced;
             }
             self.put_node(root_id, old_root);
 
@@ -285,9 +283,14 @@ where
             var node = self.take_node(cur_id);
             let hit = node_binary_search(node.ref, key.ref);
             if hit.found {
-                let replaced = node.entries.replace(hit.index, Entry<K, V>.new(key, value));
+                let replaced = do {
+                    let entry = node.entries[hit.index];
+                    let old = entry.replace_value(value);
+                    entry.key.* = key;
+                    old
+                }
                 self.put_node(cur_id, node);
-                return replaced.map(|e| e.into_value());
+                return replaced;
             }
             if node.is_leaf {
                 vec_insert_at(node.entries.ref, hit.index, Entry<K, V>.new(key, value))!;
@@ -309,9 +312,14 @@ where
                 };
                 cmp match {
                     .equal => {
-                        let replaced = node.entries.replace(child_idx, Entry<K, V>.new(key, value));
+                        let replaced = do {
+                            let entry = node.entries[child_idx];
+                            let old = entry.replace_value(value);
+                            entry.key.* = key;
+                            old
+                        }
                         self.put_node(cur_id, node);
-                        return replaced.map(|e| e.into_value());
+                        return replaced;
                     },
                     .less => child_idx = child_idx + 1,
                     .greater => do {},
@@ -325,7 +333,12 @@ where
         null
     }
 
-    pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V {
+    pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(key'cell, self) and connect(value'cell, self)
+            and kill(self.nodes.buffer()) and kill(self.free_nodes.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.insert_raw(key, value))
     }
 
@@ -335,7 +348,9 @@ where
         *self,
         parent: *Node<K, V, .A = A, .allocator = alloc>,
         idx: usize,
-    ) {
+    )
+    where requires separated(self, parent)
+    {
         let left_id = parent.child_at(idx - 1);
         let child_id = parent.child_at(idx);
         return while left_id == NO_NODE or child_id == NO_NODE;
@@ -362,7 +377,9 @@ where
         *self,
         parent: *Node<K, V, .A = A, .allocator = alloc>,
         idx: usize,
-    ) {
+    )
+    where requires separated(self, parent)
+    {
         let child_id = parent.child_at(idx);
         let right_id = parent.child_at(idx + 1);
         return while child_id == NO_NODE or right_id == NO_NODE;
@@ -389,7 +406,9 @@ where
         *self,
         parent: *Node<K, V, .A = A, .allocator = alloc>,
         idx: usize,
-    ) {
+    )
+    where requires separated(self, parent)
+    {
         let left_id = parent.child_at(idx);
         return while left_id == NO_NODE;
         let right_id = vec_remove_at(parent.children, idx + 1) match { id? => id, null => return };
@@ -412,7 +431,9 @@ where
         *self,
         parent: *Node<K, V, .A = A, .allocator = alloc>,
         idx: usize,
-    ) -> usize {
+    ) -> usize
+    where requires separated(self, parent)
+    {
         let t = self.min_degree.*;
         let child_id = parent.child_at(idx);
         return idx while child_id == NO_NODE or self.node_key_len(child_id) >= t;
@@ -499,6 +520,8 @@ where
     pub fn remove(*self, key: *K) -> ?V
     where
         requires separated(self, key),
+        outcomes modify(self, key, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap)
+            and kill(self.nodes.buffer()) and kill(self.free_nodes.buffer()) and kill(.heap) and system(),
     {
         return null while self.root.* == NO_NODE;
         let t = self.min_degree.*;
@@ -553,7 +576,11 @@ where
         removed
     }
 
-    pub fn pop_min(*self) -> ?Tuple<K, V> {
+    pub fn pop_min(*self) -> ?Tuple<K, V>
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.nodes.buffer()) and kill(self.free_nodes.buffer()) and kill(.heap) and system(),
+    {
         let root_id = self.root.*;
         return null while root_id == NO_NODE;
         let entry = self.pop_min_from_subtree(root_id) match {
@@ -565,7 +592,11 @@ where
         entry.into_pair()
     }
 
-    pub fn pop_max(*self) -> ?Tuple<K, V> {
+    pub fn pop_max(*self) -> ?Tuple<K, V>
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.nodes.buffer()) and kill(self.free_nodes.buffer()) and kill(.heap) and system(),
+    {
         let root_id = self.root.*;
         return null while root_id == NO_NODE;
         let entry = self.pop_max_from_subtree(root_id) match {
@@ -577,7 +608,11 @@ where
         entry.into_pair()
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.nodes.buffer()) and kill(self.free_nodes.buffer()) and kill(.heap) and system(),
+    {
         self.nodes.clear();
         self.free_nodes.clear();
         self.root.* = NO_NODE;
@@ -605,6 +640,8 @@ where
     pub fn for_each_in_order(*self, f: %c fn(*K, *V))
     where
         c: Type.vars.Closure,
+        outcomes modify(self, f'cell) and read(.external) and write(.external)
+            and kill(self.nodes.buffer()) and kill(.external) and system(),
     {
         return while self.root.* == NO_NODE;
         var node_stack = Array<usize, 64>.from_repeat(0usize);
@@ -616,12 +653,9 @@ where
             let top = sp - 1;
             let nid = node_stack.get(top).unwrap_or(NO_NODE);
             let idx = idx_stack.get(top).unwrap_or(0usize);
-            let (is_leaf, count) = self.nodes.with_ref(nid, |np| {
-                (np.is_leaf.*, np.entries.len())
-            }) match {
-                v? => v,
-                null => break,
-            };
+            let np? = self.nodes.get_ref(nid) else { break; }
+            let is_leaf = np.is_leaf.*;
+            let count = np.entries.len();
             if idx >= count {
                 sp = sp - 1;
                 continue;
@@ -648,17 +682,14 @@ where
     -- ── Complete B-Tree structural & ordering invariant verifier ───────────
 
     fn node_keys_strictly_increasing(*self, node_id: usize, k_len: usize) -> bool {
-        self.nodes.with_ref(node_id, |np| {
-            let entries = np.entries.as_slice();
-            var i: usize = 1;
-            while i < k_len {
-                let a = entries.get_ref(i - 1) match { p? => p, null => return false };
-                let b = entries.get_ref(i) match { p? => p, null => return false };
-                return false while not K.lt(a.key, b.key);
-                i = i + 1;
-            }
-            true
-        }).unwrap_or(false)
+        let np? = self.nodes.get_ref(node_id) else { return false; }
+        let entries = np.entries.as_slice();
+        for i in 1usize..k_len {
+            let a? = entries.get_ref(i - 1) else { return false; }
+            let b? = entries.get_ref(i) else { return false; }
+            return false while not K.lt(a.key, b.key);
+        }
+        true
     }
 
     fn verify_subtree(
@@ -668,12 +699,8 @@ where
         depth: usize,
     ) -> Tuple<bool, usize, usize> {
         let t = self.min_degree.*;
-        let (is_leaf, k_len, c_len) = self.nodes.with_ref(node_id, |np| {
-            (np.is_leaf.*, np.entries.len(), np.children.len())
-        }) match {
-            v? => v,
-            null => return (false, 0usize, 0usize),
-        };
+        let np? = self.nodes.get_ref(node_id) else { return (false, 0usize, 0usize); }
+        let (is_leaf, k_len, c_len) = (np.is_leaf.*, np.entries.len(), np.children.len());
 
         let invalid_bounds = k_len > t * 2 - 1
             or (not is_root and k_len < t - 1)
@@ -723,7 +750,10 @@ where
     quote alloc: lift *A,
 {
     pub fn get(*self, key: *K) -> ?V {
-        self.with_ref(key, |vp| vp.*)
+        let (id, i) = self.locate_key(key)?;
+        let np = self.nodes.get_ref(id)?;
+        let ep = np.entries.get_ref(i)?;
+        ep.value.*
     }
 }
 
@@ -736,7 +766,10 @@ where
     quote alloc: lift *A,
 {
     pub fn get_cloned(*self, key: *K) -> ?V {
-        self.with_ref(key, |vp| V.clone(vp))
+        let (id, i) = self.locate_key(key)?;
+        let np = self.nodes.get_ref(id)?;
+        let ep = np.entries.get_ref(i)?;
+        V.clone(ep.value)
     }
 }
 
@@ -750,14 +783,16 @@ where
 {
     pub fn min_key(*self) -> ?K {
         let leaf = self.leftmost_leaf() match { id? => id, null => return null };
-        self.nodes.with_ref(leaf, |np| np.entries.with_ref(0, |ep| ep.key.*)).unwrap_or(null)
+        let np = self.nodes.get_ref(leaf)?;
+        let ep = np.entries.get_ref(0usize)?;
+        ep.key.*
     }
 
     pub fn max_key(*self) -> ?K {
         let leaf = self.rightmost_leaf() match { id? => id, null => return null };
-        self.nodes.with_ref(leaf, |np| {
-            np.entries.with_ref(np.entries.len() - 1, |ep| ep.key.*)
-        }).unwrap_or(null)
+        let np = self.nodes.get_ref(leaf)?;
+        let ep = np.entries.get_ref(np.entries.len() - 1usize)?;
+        ep.key.*
     }
 
     fn collect_range_keys_node(
@@ -773,24 +808,16 @@ where
         requires separated(out, hi),
     {
         return while node_id == NO_NODE;
-        let (is_leaf, count, start_i) = self.nodes.with_ref(node_id, |np| {
-            (np.is_leaf.*, np.entries.len(), node_binary_search(np, lo).index)
-        }) match {
-            v? => v,
-            null => return,
-        };
-
+        let np? = self.nodes.get_ref(node_id) else { return; }
+        let (is_leaf, count, start_i) = (np.is_leaf.*, np.entries.len(), node_binary_search(np, lo).index);
         var i = start_i;
         while i < count {
             if not is_leaf {
                 self.collect_range_keys_node(self.node_child_at(node_id, i), lo, hi, inclusive_end, out)!;
             }
-            let k_val = self.nodes.with_ref(node_id, |np| {
-                np.entries.with_ref(i, |ep| ep.key.*)
-            }).unwrap_or(null) match {
-                k? => k,
-                null => break,
-            };
+            let current? = self.nodes.get_ref(node_id) else { break; }
+            let ep? = current.entries.get_ref(i) else { break; }
+            let k_val = ep.key.*;
             return while not key_within_upper(k_val.ref, hi, inclusive_end);
             if not K.lt(k_val.ref, lo) {
                 out.push(k_val)!;
@@ -834,16 +861,16 @@ where
 {
     pub fn min(*self) -> ?Tuple<K, V> {
         let leaf = self.leftmost_leaf() match { id? => id, null => return null };
-        self.nodes.with_ref(leaf, |np| {
-            np.entries.with_ref(0, |ep| (ep.key.*, ep.value.*))
-        }).unwrap_or(null)
+        let np = self.nodes.get_ref(leaf)?;
+        let ep = np.entries.get_ref(0usize)?;
+        (ep.key.*, ep.value.*)
     }
 
     pub fn max(*self) -> ?Tuple<K, V> {
         let leaf = self.rightmost_leaf() match { id? => id, null => return null };
-        self.nodes.with_ref(leaf, |np| {
-            np.entries.with_ref(np.entries.len() - 1, |ep| (ep.key.*, ep.value.*))
-        }).unwrap_or(null)
+        let np = self.nodes.get_ref(leaf)?;
+        let ep = np.entries.get_ref(np.entries.len() - 1usize)?;
+        (ep.key.*, ep.value.*)
     }
 
     fn collect_range_node(
@@ -855,24 +882,16 @@ where
         out: *Vec<KeyValue<K, V>, .A = A, .allocator = alloc>,
     ) -> !AllocErr void {
         return while node_id == NO_NODE;
-        let (is_leaf, count, start_i) = self.nodes.with_ref(node_id, |np| {
-            (np.is_leaf.*, np.entries.len(), node_binary_search(np, lo).index)
-        }) match {
-            v? => v,
-            null => return,
-        };
-
+        let np? = self.nodes.get_ref(node_id) else { return; }
+        let (is_leaf, count, start_i) = (np.is_leaf.*, np.entries.len(), node_binary_search(np, lo).index);
         var i = start_i;
         while i < count {
             if not is_leaf {
                 self.collect_range_node(self.node_child_at(node_id, i), lo, hi, inclusive_end, out)!;
             }
-            let kv = self.nodes.with_ref(node_id, |np| {
-                np.entries.with_ref(i, |ep| KeyValue<K, V>.new(ep.key.*, ep.value.*))
-            }).unwrap_or(null) match {
-                p? => p,
-                null => break,
-            };
+            let current? = self.nodes.get_ref(node_id) else { break; }
+            let ep? = current.entries.get_ref(i) else { break; }
+            let kv = KeyValue<K, V>.new(ep.key.*, ep.value.*);
             let k_val = kv.key();
             return while not key_within_upper(k_val.ref, hi, inclusive_end);
             if not K.lt(k_val.ref, lo) {

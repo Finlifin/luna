@@ -56,35 +56,50 @@ where
     }
 
     fn insert_raw(*self, value: T) -> !AllocErr bool {
-        inline if std.mem.Id<alloc> == std.mem.Id<DefaultAllocator.default> {
-            self.inner.insert(value, ()).is_none()
-        } else {
-            let prev = self.inner.insert(value, ())!;
-            prev.is_none()
-        }
+        let prev = self.inner.insert_raw(value, ())!;
+        prev.is_none()
     }
 
     -- Inserts `value` into the set; returns `true` if newly inserted, `false` if already present.
-    pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) bool {
+    pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.inner.nodes.buffer()) and kill(self.inner.free_nodes.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.insert_raw(value))
     }
 
     pub fn remove(*self, value: *T) -> bool
     where
         requires separated(self, value),
+        outcomes modify(self, value, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap)
+            and kill(self.inner.nodes.buffer()) and kill(self.inner.free_nodes.buffer()) and kill(.heap) and system(),
     {
         self.inner.remove(value).is_some()
     }
 
-    pub fn pop_min(*self) -> ?T {
+    pub fn pop_min(*self) -> ?T
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.inner.nodes.buffer()) and kill(self.inner.free_nodes.buffer()) and kill(.heap) and system(),
+    {
         self.inner.pop_min().map(|p| { let (k, _) = p; k })
     }
 
-    pub fn pop_max(*self) -> ?T {
+    pub fn pop_max(*self) -> ?T
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.inner.nodes.buffer()) and kill(self.inner.free_nodes.buffer()) and kill(.heap) and system(),
+    {
         self.inner.pop_max().map(|p| { let (k, _) = p; k })
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.inner.nodes.buffer()) and kill(self.inner.free_nodes.buffer()) and kill(.heap) and system(),
+    {
         self.inner.clear();
     }
 
