@@ -188,7 +188,18 @@ fn path(s: Input, p: *usize) -> String {
     out
 }
 
-pub fn scan(s: Input, p: *usize) {
+pub fn scan(s: Input, p: *usize, .depth: usize = 0usize, .guard: bool = false) {
+    if depth > 128usize {
+        s.reject(p.*, "expression nesting limit");
+    }
+    if take(s, p, "if") {
+        scan(s, p, .depth = depth + 1usize, .guard = true);
+        expect(s, p, "{");
+        balanced(s, p, "}");
+        expect(s, p, "else");
+        scan(s, p, .depth = depth + 1usize);
+        return;
+    }
     if take(s, p, "{") {
         balanced(s, p, "}");
         return;
@@ -202,7 +213,7 @@ pub fn scan(s: Input, p: *usize) {
     }
     if take(s, p, "(") {
         balanced(s, p, ")");
-    } else if take(s, p, "{") {
+    } else if not guard and take(s, p, "{") {
         balanced(s, p, "}");
     }
 }
@@ -678,6 +689,49 @@ impl Eval {
         let start = p.*;
         if depth > 128usize {
             s.reject(start, "comptime expression nesting limit");
+        }
+        if take(s, p, "if") {
+            let (condition, after) = self.expression(records, owner, p.*, locals, open, depth + 1usize);
+            if condition.kind != Kind.boolean or condition.optional {
+                s.reject(start, "expected comptime boolean");
+            }
+            p.* = after;
+            var result: ?Value = null;
+            for i in 0usize..2usize {
+                if i == 1usize {
+                    expect(s, p, "else");
+                }
+                let block = take(s, p, "{");
+                if not block {
+                    var look = p.*;
+                    if i == 0usize or not take(s, look.ref, "if") {
+                        s.reject(p.*, "expected conditional block");
+                    }
+                }
+                let selected = if condition.bits != 0u64 { 0usize } else { 1usize }
+                if not open and i != selected {
+                    if block {
+                        balanced(s, p, "}");
+                    } else {
+                        scan(s, p);
+                    }
+                    continue;
+                }
+                let (value, end) = self.expression(records, owner, p.*, locals, open, depth + 1usize, .hint = hint);
+                p.* = end;
+                if block {
+                    expect(s, p, "}");
+                }
+                result match {
+                    previous? => {
+                        if previous.kind != value.kind or previous.optional != value.optional {
+                            s.reject(start, "inconsistent comptime branch types");
+                        }
+                    },
+                    null => result = value,
+                }
+            }
+            return (result.unwrap(), cursor);
         }
         if take(s, p, "{") {
             let fields = Vec<Property>.new();
