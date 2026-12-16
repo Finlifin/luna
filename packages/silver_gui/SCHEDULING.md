@@ -4,7 +4,7 @@
 
 ## 从窗口到组件
 
-`DesktopSession<T>` 持有原生窗口、SilverApp 和模型。T 实现 Component、DesktopController 与 Animator。系统首次调用 view，随后通过 pull_event 恢复根栈和订阅栈。计算器的[布局](../../tmp/demos/calculator/src/layout.fl)和[事件处理](../../tmp/demos/calculator/src/main.fl)演示了这条路径。
+`DesktopSession<T>` 持有原生窗口、SilverApp 和模型。T 实现 Component、DesktopController 与 Animator。系统首次调用 view，随后通过 pull_event 恢复根栈和订阅栈。计算器的[布局](../../tmp/demos/calculator/src/layout/mod.fl)和[事件处理](../../tmp/demos/calculator/src/layout/controller.fl)使用 [MountedState](MOUNTING.md) 提供这三个接口。下表列出兼容入口，自动投影不需要分配 watch 或 binding。
 
 | DSL 属性 | 用途 |
 | --- | --- |

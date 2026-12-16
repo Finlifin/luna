@@ -1,8 +1,8 @@
 # Silver 声明式组件的挂载与更新方案
 
-本提案细化 [02 的响应式桥接](02-dsl-and-reactivity-bridge.md)。建议先打通单个组件从状态变化到场景写回的路径，再扩展到动态集合。下文标为提案的 API 尚未实现。
+本提案细化 [02 的响应式桥接](02-dsl-and-reactivity-bridge.md)。下文保留原始设计和验收目标。实际接口与差异见[挂载指南](../../packages/silver_gui/MOUNTING.md)。
 
-## 从当前接口出发
+## 迁移前的接口
 
 计算器已经可以这样写。CSV 的表头、行、单元格和 Inspector 字段也由 repeat 构造。
 
@@ -15,7 +15,7 @@ fn keypad(*self) -> #[theme_ctx] UiNode {
 }
 ```
 
-目前 repeat 立即求值，UiChildren 把结果装进 Vec。组件还要手写 watch、binding、tag、motion_slot 和 apply_dirty。相同数据常常在初次构建和增量更新中各格式化一次。下一步应让框架从同一份声明生成首次挂载和后续更新。
+迁移前 repeat 立即求值，UiChildren 把结果装进 Vec。组件需要手写 watch、binding、tag、motion_slot 和 apply_dirty。相同数据常常在初次构建和增量更新中各格式化一次。下一步应让框架从同一份声明生成首次挂载和后续更新。
 
 ## 建议的调用面
 

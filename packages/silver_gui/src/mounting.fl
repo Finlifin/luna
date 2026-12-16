@@ -1,4 +1,15 @@
+-- Owned projections never retain the address of a model, scene or collector.
+use app.{SilverApp, GuiErr}
+use desktop.DesktopController;
+use dsl.{Animator, Component, DirtyMask, UiNode, Visual}
+use runtime.WidgetEvent;
+use silver_window.native.DesktopWindow;
+use std.prelude.*;
+use theme.theme_ctx;
+use virtual_grid.VirtualGrid;
+
 use std.collections.HashMap;
+use wgpu_kit.LinearColor;
 use std.sync.atomics.static_atomic_u64;
 use std.sync.{AtomicOrdering, AtomicU64}
 
@@ -9,16 +20,6 @@ fn fresh_token() -> u64 {
     next_projection.fetch_update(AtomicOrdering.relaxed, AtomicOrdering.relaxed,
         |id| id.checked_add(1u64)).expect("projection identity space exhausted")
 }
-
--- Owned projections never retain the address of a model, scene or collector.
-use app.{SilverApp, GuiErr}
-use desktop.DesktopController;
-use dsl.{Animator, Component, DirtyMask, UiNode, Visual}
-use runtime.WidgetEvent;
-use silver_window.native.DesktopWindow;
-use std.prelude.*;
-use theme.theme_ctx;
-use virtual_grid.VirtualGrid;
 
 pub trait MountableView where S, A {
     fn compose(*self, scope: *BindingSet<Self, S, A>) -> #[theme_ctx] UiNode;
@@ -32,6 +33,7 @@ pub struct CellEffect {
 }
 
 enum Projection where M {
+    text(fn(*M) -> String, ?(fn(*M) -> LinearColor)),
     cell(fn(*M, usize) -> String, fn(*M, usize) -> CellEffect),
     view(fn(*M, usize) -> #[theme_ctx] UiNode),
     width(fn(*M) -> f32),
@@ -95,26 +97,39 @@ where M, S :- Copy + Eq, A :- Copy,
 
     pub fn bind(*self, input: S, project: fn(*M, usize) -> #[theme_ctx] UiNode, .index: usize = 0usize) -> UiNode
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and modify(next_projection) and kill(self.inputs.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system()
+            and modify(next_projection) and kill(self.inputs.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
     {
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
         self.attach(dsl.spacer(), index, Projection<M>.view(project))
+    }
+
+    -- Fixed labels update ink locally. Intrinsic text also invalidates layout.
+    pub fn text(*self, input: S, node: UiNode, content: fn(*M) -> String,
+        .color: ?(fn(*M) -> LinearColor) = null) -> &node UiNode
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system()
+            and modify(next_projection) and kill(self.inputs.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
+    {
+        self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
+        self.attach(node, 0usize, Projection<M>.text(content, color))
     }
 
     pub fn also(*self, input: S)
     where
         outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and kill(self.inputs.buffer()),
     {
+        assert(self.entries.len() > 0usize);
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() - 1usize });
     }
 
     pub fn width(*self, input: S, node: UiNode, project: fn(*M) -> f32) -> &node UiNode
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and modify(next_projection) and kill(self.inputs.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system()
+            and modify(next_projection) and kill(self.inputs.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
     {
         self.inputs.push(Subscription<S> { input: input, output: self.entries.len() });
-        var panel = node;
-        self.attach(panel, 0usize, Projection<M>.width(project))
+        self.attach(node, 0usize, Projection<M>.width(project))
     }
 
     pub fn cell_updates(*self) -> u64 = self.cell_updates.*;
@@ -123,7 +138,8 @@ where M, S :- Copy + Eq, A :- Copy,
     pub fn cell(*self, slot: usize, template_node: UiNode, content: fn(*M, usize) -> String,
         effect_of: fn(*M, usize) -> CellEffect) -> &template_node UiNode
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system() and modify(next_projection) and kill(self.cells.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and system()
+            and modify(next_projection) and kill(self.cells.buffer()) and kill(self.entries.buffer()) and kill(self.dirty.buffer()),
     {
         assert(slot == self.cells.len());
         self.cells.push(self.entries.len());
@@ -132,11 +148,17 @@ where M, S :- Copy + Eq, A :- Copy,
 
     fn resolve(*self, model: *M, node: *UiNode) -> #[theme_ctx] void {
         if node.projection.* is i? do {
+            return while i > u32.MAX.as(u64);
             let entry = self.entries[i.as(usize)];
             let id = entry.id.*;
             let identity = node.identity();
             let index = entry.index.*;
             entry.projection match {
+                .text(content, color) => {
+                    let paint = color.*;
+                    node.text.* = content.*(model);
+                    if paint is ink? do { node.props.text_color.* = ink(model); }
+                },
                 .cell(content, effect_of) => {
                     let get_effect = effect_of.*;
                     node.text.* = content.*(model, index);
@@ -190,8 +212,7 @@ where M, S :- Copy + Eq, A :- Copy,
 
     pub fn refresh(*self) { self.rebuild.* = true; }
 
-    fn flush(*self, model: *M, app: *SilverApp) -> !GuiErr void
-    {
+    fn flush(*self, model: *M, app: *SilverApp) -> !GuiErr void {
         let theme = app.theme();
         for block in 0usize..self.dirty.len() {
             continue while not self.dirty[block].any_dirty();
@@ -202,12 +223,19 @@ where M, S :- Copy + Eq, A :- Copy,
                 let id = entry.id.*;
                 let target_node? = app.bindings.get(id) else { continue; }
                 entry.projection match {
+                    .text(content, color) => {
+                        let paint = color.*;
+                        let text = content.*(model);
+                        var ink: ?LinearColor = null;
+                        if paint is color_of? do { ink = color_of(model); }
+                        app.update_text(target_node, text, ink)!;
+                    },
                     .cell(content, effect_of) => {
                         let get_effect = effect_of.*;
                         let slot = entry.index.*;
                         if entry.content_dirty.* {
                             let text = content.*(model, slot);
-                            app.update_cell_text(target_node, text)!;
+                            app.update_text(target_node, text, null)!;
                             self.entries[output].content_dirty.* = false;
                             self.cell_updates.* += 1u64;
                         }

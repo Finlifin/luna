@@ -948,16 +948,45 @@ impl SilverApp {
         self.pending_damage.* = self.damage_for(id, props, props.visual, self.pending_damage.*);
     }
 
-    fn update_cell_text(*self, id: NodeId, text: String) -> !GuiErr void {
+    fn measure_content(*self, id: NodeId, kind: UiNodeKind, px: u16, text: str) -> !GuiErr void {
+        var size = Size.zero();
+        if text.len() > 0usize {
+            let style = TextStyle.new(px).with_direction(self.direction.*);
+            let measured = self.shaper.layout_text(self.atlas, text, style, 0.0f32)! {
+                e => return error GuiErr.FontFailed(e),
+            }
+            size = measured.bounds();
+            if kind == UiNodeKind.button {
+                size = Size.new(size.width + 28.0f32, f32_max(32.0f32, size.height + 14.0f32));
+            }
+        }
+        self.scene.set_intrinsic_size(id, size)! { e => return error GuiErr.LayoutFailed(e), }
+    }
+
+    fn update_text(*self, id: NodeId, text: String, color: ?LinearColor) -> !GuiErr void {
         let idx = id.index();
         let props = self.mounted[idx].props.*;
-        if not props.single_line or not props.style.width.is_definite() or not props.style.height.is_definite() {
-            return error GuiErr.InvalidBinding(props.tag.unwrap_or(0u32));
+        let changed = not self.mounted[idx].text.equals_str(text.as_str());
+        let ink = color match {
+            value? => color,
+            null => props.text_color,
         }
-        return while self.mounted[idx].text.equals_str(text.as_str());
-        self.mounted[idx].text.* = text;
+        return while not changed and opt_color_eq(props.text_color, ink);
+        if changed {
+            if not props.style.width.is_definite() or not props.style.height.is_definite() {
+                self.measure_content(id, self.mounted[idx].kind.*, props.font_px, text.as_str())!;
+                self.pending_layout.* = true;
+                self.theme_dirty.* = true;
+            }
+            self.mounted[idx].text.* = text;
+        }
+        self.mounted[idx].props.text_color.* = ink;
         self.incremental_patches.* += 1u64;
-        self.pending_damage.* = self.damage_for(id, props, props.visual, self.pending_damage.*);
+        if props.single_line {
+            self.pending_damage.* = self.damage_for(id, props, props.visual, self.pending_damage.*);
+        } else {
+            self.theme_dirty.* = true;
+        }
     }
 
     fn update_cell_effect(*self, id: NodeId, fx: mounting.CellEffect) {
@@ -1327,25 +1356,7 @@ impl SilverApp {
                 needs_paint = true;
             }
         } else if text_changed or font_changed or (not layout_style_eq(old_props.style, node.props.style)) {
-            let text_ref = node.text.as_str();
-            if text_ref.len() > 0usize {
-                let tstyle = TextStyle.new(node.props.font_px).with_direction(self.direction.*);
-                let measured = self.shaper.layout_text(self.atlas, text_ref, tstyle, 0.0f32)! {
-                    e => return error GuiErr.FontFailed(e),
-                }
-                let intr = if node.kind == UiNodeKind.button {
-                    Size.new(measured.bounds().width + 28.0f32, f32_max(32.0f32, measured.bounds().height + 14.0f32))
-                } else {
-                    measured.bounds()
-                }
-                self.scene.set_intrinsic_size(nid, intr)! {
-                    e => return error GuiErr.LayoutFailed(e),
-                };
-            } else {
-                self.scene.set_intrinsic_size(nid, Size.new(0.0f32, 0.0f32))! {
-                    e => return error GuiErr.LayoutFailed(e),
-                };
-            }
+            self.measure_content(nid, node.kind, node.props.font_px, node.text.as_str())!;
             self.mounted[idx].text.clear();
             self.mounted[idx].text.push_str(node.text.as_str());
             needs_layout = true;
@@ -1435,18 +1446,7 @@ impl SilverApp {
         }
         let text_ref = node.text.as_str();
         if text_ref.len() > 0usize and not (node.props.style.width.is_definite() and node.props.style.height.is_definite()) {
-            let tstyle = TextStyle.new(node.props.font_px).with_direction(self.direction.*);
-            let measured = self.shaper.layout_text(self.atlas, text_ref, tstyle, 0.0f32)! {
-                e => return error GuiErr.FontFailed(e),
-            }
-            let intr = if node.kind == UiNodeKind.button {
-                Size.new(measured.bounds().width + 28.0f32, f32_max(32.0f32, measured.bounds().height + 14.0f32))
-            } else {
-                measured.bounds()
-            }
-            self.scene.set_intrinsic_size(nid, intr)! {
-                e => return error GuiErr.LayoutFailed(e),
-            };
+            self.measure_content(nid, node.kind, node.props.font_px, text_ref)!;
         }
         -- Both new and recycled nodes keep fractional geometry through
         -- layout, hit testing and paint, including the resting frame.

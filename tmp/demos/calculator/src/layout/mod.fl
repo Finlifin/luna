@@ -6,7 +6,7 @@ use layout.effects.{RESULT, SATELLITE}
 use interaction.{Interaction, Target}
 use keys.{KEY_COUNT, KeyButton, KeySpec}
 use model.{Action, Calc, number}
-use silver_gui.{Animator, BindingSet, MountedState, MountableView}
+use silver_gui.{Animator, BindingSet, MountedState, LinearColor}
 use silver_gui.style.linear_rgb;
 use silver_gui.{Appearance, Component, LogicalInsets, SilverApp, Theme, branch, each, repeat, spacer, UiNode, Vec2, grid, hbox, label, theme_ctx, vbox, window_config}
 use std.prelude.*;
@@ -129,9 +129,8 @@ impl Orbit {
         }
     }
 
-    fn header(*self) -> #[theme_ctx] UiNode {
+    fn header(*self, scope: *Scope) -> #[theme_ctx] UiNode {
         let p = self.palette.*;
-        let copy = self.copy_label();
         hbox {
             width: 440px,
             height: 24px,
@@ -155,19 +154,26 @@ impl Orbit {
                 },
             },
             label { "O R B I T", width: 322px, height: 24px, font_px: 15u16, color: linear_rgb(p.text), single_line: true }#,
-            label {
-                copy,
+            scope.text(Change.display, label {
+                "",
                 width: 80px,
                 height: 24px,
                 font_px: 12u16,
                 color: linear_rgb(p.muted),
                 single_line: true,
                 text_align: 1.0f32,
-            }#,
+            }#, Orbit.copy_label),
         }
     }
 
-    fn copy_label(*self) -> str = if self.input.*.copied { "COPIED" } else { "COPY  ↗" }
+    fn copy_label(*self) -> String = String.from_str(if self.input.*.copied { "COPIED" } else { "COPY  ↗" });
+
+    fn result_label(*self) -> String = self.calc.display();
+
+    fn result_ink(*self) -> LinearColor {
+        let p = self.palette.*;
+        linear_rgb(if self.calc.fault.* { p.warning } else { p.text })
+    }
 
     fn memory_label(*self) -> String {
         if self.calc.memory.* == 0.0f64 {
@@ -188,51 +194,48 @@ impl Orbit {
         }
     }
 
-    fn display(*self, index: usize) -> #[theme_ctx] UiNode {
+    fn display(*self, scope: *Scope) -> #[theme_ctx] UiNode {
         let p = self.palette.*;
-        let memory = self.memory_label();
-        let expression = self.expression_label();
-        let display = self.calc.display();
-        let ink = if self.calc.fault.* { p.warning } else { p.text }
+        let fx = self.sample(RESULT);
+        let header = self.header(scope)#;
         vbox {
             width: 440px,
             height: 147px,
             tag: COPY_TAG,
-            self.header()#,
+            header,
             hbox { height: 14px },
             hbox {
                 width: 440px,
                 height: 28px,
                 gap: 40.0f32,
-                label {
-                    memory.as_str(),
+                scope.text(Change.display, label {
+                    "",
                     width: 150px,
                     height: 28px,
                     font_px: 15u16,
                     color: linear_rgb(p.accent),
                     single_line: true,
-                }#,
-                label {
-                    expression.as_str(),
+                }#, Orbit.memory_label),
+                scope.text(Change.display, label {
+                    "",
                     width: 246px,
                     height: 28px,
                     font_px: 19u16,
                     color: linear_rgb(p.secondary),
                     single_line: true,
                     text_align: 1.0f32,
-                }#,
+                }#, Orbit.expression_label),
             },
-            label {
-                display.as_str(),
+            scope.text(Change.display, label {
+                "",
                 width: 436px,
                 height: 70px,
                 font_px: 63u16,
-                color: linear_rgb(ink),
                 single_line: true,
                 text_align: 1.0f32,
                 motion_slot: RESULT,
-                visual: self.sample(RESULT),
-            }#,
+                visual: fx,
+            }#, Orbit.result_label, .color = Orbit.result_ink),
         }
     }
 }
@@ -247,7 +250,7 @@ impl Orbit {
         let tree = vbox {
             padding: 22.0f32,
             bg: linear_rgb(p.surface),
-            local.bind(Change.display, Orbit.display),
+            self.display(local.ref)#,
             local.bind(Change.history, Orbit.history),
             vbox {
                 width: 440px,

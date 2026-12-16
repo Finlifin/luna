@@ -1732,3 +1732,27 @@ test branch_is_lazy_and_retires_previous_scope {
     check(calls == 11u32 and app.focused_tag() matches null);
     check(app.retired_watches.is_dirty(2u8) and app.allocated_slots() == 2usize);
 }
+
+fn projected_title(wide: *bool) -> String {
+    String.from_str(if wide.* { "longer title" } else { "i" })
+}
+
+test bound_intrinsic_text_remeasures_without_remount {
+    let cfg = window_config { title: "Measure", width: 240u32, height: 90u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var wide = false;
+    var scope = mounting.BindingSet<bool, bool, bool>.new();
+    let title = label { "", tag: 1u32 }# { theme_ctx() => theme, }
+    let root = scope.mount(wide.ref, hbox { scope.text(true, title, projected_title) })# { theme_ctx() => theme, }
+    let _ = app.render_tree(root, null)! { _ => builtin.control.runtime_abort(), }
+    let before = app.rect_of_tag(1u32).unwrap();
+    let passes = app.layout_passes();
+    wide = true;
+    scope.publish(true);
+    scope.flush(wide.ref, app.ref)! { _ => builtin.control.runtime_abort(), }
+    var motion = TestMotion { y: 0.0f32 }
+    let _ = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    check(app.layout_passes() == passes + 1u64 and app.full_rebuilds() == 1u64);
+    check(app.rect_of_tag(1u32).unwrap().width > before.width);
+}

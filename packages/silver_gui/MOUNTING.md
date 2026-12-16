@@ -1,0 +1,40 @@
+# 声明式挂载
+
+[设计 07](../../tmp/silver-design/07-declarative-mounting.md) 中的计算器与表格已迁移到 `MountedState<Model, Change, Message>`。它拥有模型和 `BindingSet`，通过 [DesktopSession](SCHEDULING.md) 接收窗口事件。布局声明放在 `compose`，业务更新放在 `receive`。模型通过 `publish` 发布具体变化，框架负责合并和写回。
+
+## 声明一次，更新局部
+
+[计算器](../../tmp/demos/calculator/src/layout/mod.fl)用同一个投影生成首次显示和后续文字。下面截取结果区的核心写法，省略了运动属性。
+
+```flurry
+scope.text(Change.display, label {
+    "", width: 436px, height: 70px,
+    font_px: 63u16, single_line: true, text_align: 1.0f32,
+}#, Orbit.result_label, .color = Orbit.result_ink)
+```
+
+- `scope.text` 将文本和可选颜色投影到保留节点。固定尺寸单行文字更新局部绘制区域，内容决定尺寸时重新测量并使布局失效。
+- `scope.bind` 用于子树，投影接收模型和索引。只有发布对应信号才会重新调用投影。`scope.also` 给最近登记的投影添加另一个输入。多个输入在同一轮触发时只投影一次。
+- `scope.width` 通过布局轨道修改宽度。子树的独立变换用 [Motion](MOTION.md)，颜色和其他效果可由 `Animator` 提供。
+- `scope.action(tag, message)` 登记交互目标，`scope.message(tag)` 返回业务枚举。标签属于窗口输入层。自动绑定有独立代次和命名空间，卸载后即使布局复用同一个槽，旧通知也不会调用投影。
+- `scope.refresh()` 重新执行整个声明，适合切换主题。主题上下文通过 direct passing 交付，读取主题不会隐式订阅。
+
+## 动态集合
+
+`repeat` 按位置匹配，长度变化只增删尾部。`branch` 仅执行选中的构建器。切换分支时卸载旧节点并清理焦点。最后一个使用某个 watch 的节点卸载时，桌面调度器在下一次协调时取消旧任务，即便新分支使用相同的 watch 位。
+
+`each(count, key, build)` 在父节点下按 u64 键匹配。重复键在修改场景前返回 `GuiErr.DuplicateKey`。移动保留场景节点、焦点和合成轨道。组件种类改变时重新挂载。计算器历史以记录序号为键，数值相同的记录仍各自独立。
+
+[CSV 视口](../../tmp/demos/csv_editor/src/editor/layout.fl)用 `scope.cell` 按行优先顺序登记可见槽。调用 `scope.virtual_grid` 消费数据源的失效队列，`invalidate_effect` 只更新视觉属性。异步取数应保留发起时的 GridCell，完成后在同一视口调用 `current` 核对代次。视口离开后再返回同一地址也会拒绝旧结果。
+
+## 实现边界
+
+固定布局由变参收集器和 inline for 处理。初次挂载仍构造 UiNode 与 Vec，挂载后保留按类型区分的投影表和场景句柄。绑定的局部位集按 64 项分块，桌面适配器只占一个唤醒位。信号查找目前遍历该作用域的普通订阅，虚拟单元格按槽直接寻址。投影使用具名函数，分支与集合构建器接受闭包。
+
+原提案中的异构句柄元组、持有任意捕获的长期投影、按键跳过未变化条目的构建，以及排序后的持久数据源键仍待接入。当前每个绑定集支持一个矩形视口。独立任务继续使用 watch 和调度器 SlotId，普通布局节点不分配协程栈。
+
+## 验证
+
+从仓库根目录运行 `luna test packages/silver_gui`、`luna test tmp/demos/calculator` 和 `luna test tmp/demos/csv_editor`。执行 `python3 -B packages/silver_gui/tests/properties.py` 检查合法属性和四类拒绝用例。重复参数在调用点诊断，其他三类在构建时特化收集器才会报告，当前 `luna check` 不覆盖这些特化。
+
+运行 release 版 `csv_editor --bench` 可分别读取数据源和 GUI 时间，单位为微秒。基准断言每次单格编辑只刷新一个源单元格，滚动和编辑不增加布局次数和已分配场景槽位。

@@ -108,3 +108,5 @@ pub use silver_layout.{
 pub use silver_raster.{FillStyle, OklchColor}
 pub use silver_text.{GlyphAtlas, TextRope, TextShaper, TextStyle}
 pub use silver_window.{KeyCode, KeyModifiers, PlatformKind, PointerButton, WindowConfig, WindowEvent, WindowId, WindowManager, window_config}
+
+pub use wgpu_kit.LinearColor;
