@@ -340,6 +340,7 @@ where
                 and read(text)
                 and read(.heap)
                 and write(.heap)
+                and kill(.heap)
                 and kill(self.advance_cache.buffer())
                 and system()
                 and modify(atlas)

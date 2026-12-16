@@ -58,7 +58,7 @@ fn owned_str(s: str) -> !I18nErr String {
 impl FormatArg {
     pub fn write_into(self, out: *String) -> !I18nErr void
     where
-        outcomes modify(out) and read(.heap) and write(.heap) and kill(out.buffer()) and kill(.heap) and system(),
+        outcomes modify(out) and read(.external) and write(.external) and kill(out.buffer()) and kill(.external) and system(),
     {
         self match {
             .text(s) => push_text(out, s)!,
@@ -187,7 +187,7 @@ impl CompiledMessage {
 
     pub fn format_into(*self, locale: *LocaleTag, args: Slice<FormatArg>, out: *String) -> !I18nErr void
     where
-        outcomes modify(out) and modify(self) and modify(locale) and read(args'cell) and read(.heap) and write(.heap) and kill(out.buffer()) and kill(.heap) and system(),
+        outcomes modify(out) and modify(self) and modify(locale) and read(args'cell) and read(.external) and write(.external) and kill(out.buffer()) and kill(.external) and system(),
     {
         let count = self.parts.len();
         for i in 0usize..count {

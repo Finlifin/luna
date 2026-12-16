@@ -526,6 +526,12 @@ impl Chan {
     let attach_sig = fcu.decls.sigs.get(attach_decl.0).expect("attach_self sig");
     let attach_guarantees: Vec<SignatureGuarantee> =
         SignatureGuarantee::decode(fcu.pool.extra_slice(attach_sig.result_guarantees)).collect();
+    assert!(attach_guarantees.contains(&SignatureGuarantee::ReadRegion(
+        body_ir::MemoryRootKind::Heap as u32
+    )));
+    assert!(attach_guarantees.contains(&SignatureGuarantee::Read(0, &[])));
+    assert!(attach_guarantees.contains(&SignatureGuarantee::Write(0, &[])));
+    assert!(!attach_guarantees.contains(&SignatureGuarantee::Write(1, &[])));
     assert!(
         attach_guarantees.contains(&SignatureGuarantee::Connect(1, 0)),
         "attach_self must publish Connect(1, 0) alongside modify(self)/read(.heap), got: {attach_guarantees:?}"

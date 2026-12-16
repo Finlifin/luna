@@ -166,7 +166,10 @@ impl CalleeContractView {
         let precise_accesses = SignatureGuarantee::decode(guarantees).any(|g| {
             matches!(
                 g,
-                SignatureGuarantee::Read(..) | SignatureGuarantee::Write(..)
+                SignatureGuarantee::Read(..)
+                    | SignatureGuarantee::Write(..)
+                    | SignatureGuarantee::ReadRegion(_)
+                    | SignatureGuarantee::WriteRegion(_)
             )
         });
         let mut footprint = Vec::new();
@@ -998,10 +1001,15 @@ impl VerifyBodyProvider for FcuVerifyProvider {
 // ── SemanticPool & Fcu Type / Signature Inspection Helpers ──────────────────
 
 const TYPE_PROP_COPY_KNOWN: u8 = 1 << 0;
+
 const TYPE_PROP_COPY_VAL: u8 = 1 << 1;
+
 const TYPE_PROP_LINEAR_KNOWN: u8 = 1 << 2;
+
 const TYPE_PROP_LINEAR_VAL: u8 = 1 << 3;
+
 const TYPE_PROP_NEEDS_DROP_KNOWN: u8 = 1 << 4;
+
 const TYPE_PROP_NEEDS_DROP_VAL: u8 = 1 << 5;
 
 /// Default `Copy` classification directly over `SemanticPool` + `Fcu::impl_index`.

@@ -106,12 +106,17 @@ where
 
     pub fn is_empty(*self) -> bool = self.bits.is_empty();
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
         self.bits.clear_all();
         self.inserted.* = 0usize;
     }
 
-    pub fn as_bitset(*self) -> &self.bits *BitSet<.A = A, .allocator = alloc> {
+    pub fn as_bitset(*self) -> &self.bits *BitSet<.A = A, .allocator = alloc>
+    where outcomes read(self)
+    {
         self.bits
     }
 
@@ -189,6 +194,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes read(self, other),
     {
         self.num_bits.* == other.num_bits.*
             and self.num_hashes.* == other.num_hashes.*
@@ -214,9 +220,10 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes modify(self) and read(other, .heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
     {
         return error BloomErr.IncompatibleFilters while not self.is_compatible(other);
-        self.bits.intersect_with(other.bits);
+        self.bits.intersect_with(other.as_bitset());
     }
 
     -- Current fraction of set bits: ones / m.

@@ -10601,6 +10601,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::MemRefCellView { target, .. } => {
                 self.collect_spec_view_roots(state, target, out);
             }
+            // Variadic view arguments may be elaborated before the
+            // contextual MemoryView conversion is available.
+            ExprView::LitSym(sym) => {
+                if let Some(root) = MemoryRootKind::from_symbol(self.pt.fcu.pool.sym_str(sym)) {
+                    out.push((
+                        FootprintRootKind::RootRegion,
+                        root as u32,
+                        Projection::Whole,
+                    ));
+                }
+            }
             ExprView::MemoryViewRoot(root) => {
                 out.push((
                     FootprintRootKind::RootRegion,

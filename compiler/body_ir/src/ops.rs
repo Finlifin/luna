@@ -1744,6 +1744,10 @@ pub enum MemoryRootKind {
 }
 
 impl MemoryRootKind {
+    pub fn from_symbol(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|root| root.as_str() == name)
+    }
+
     pub const ALL: &'static [Self] = &[
         Self::Constant,
         Self::Heap,

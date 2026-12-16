@@ -8856,6 +8856,11 @@ fn collect_sig_outcome_guarantees(
                             | crate::hir_repr::OwnedArg::Expand(e)
                             | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
                         };
+                        if let Some(root) = sig_memory_root(file, ae) {
+                            SignatureGuarantee::KillRegion(root).encode(out);
+                            *has_kill = true;
+                            continue;
+                        }
                         if let Some(slot) = sig_expr_root_param(file, ae, params) {
                             let inner = match &file.expr(ae).kind {
                                 OwnedExprKind::TakeRefCell { target, .. }
@@ -8995,6 +9000,13 @@ fn sig_access_path(
     sig_param_path(exec, pt, file, *actual, params, domains)
 }
 
+fn sig_memory_root(file: &OwnedFileHir, expr: OwnedExprId) -> Option<u32> {
+    let OwnedExprKind::Lit(OwnedLit::Symbol(name)) = &file.expr(expr).kind else {
+        return None;
+    };
+    body_ir::MemoryRootKind::from_symbol(name).map(|root| root as u32)
+}
+
 fn collect_sig_accesses(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -9039,6 +9051,15 @@ fn collect_sig_accesses(
                     }
                     _ => return false,
                 };
+                if let Some(root) = sig_memory_root(file, ae) {
+                    if read {
+                        SignatureGuarantee::ReadRegion(root).encode(out);
+                    }
+                    if write {
+                        SignatureGuarantee::WriteRegion(root).encode(out);
+                    }
+                    continue;
+                }
                 let Some((slot, path)) = sig_access_path(exec, pt, file, ae, params, domains)
                 else {
                     return false;
@@ -9282,6 +9303,7 @@ pub fn is_type_linear(fcu: &Fcu, ty: TermId, _depth: u32) -> bool {
     }
     fcu.requires_exact_use(ty, &[])
 }
+
 /// Extract an [`semantic_pool::AbiKind`] from a type-level attribute expression such as
 /// `attrs.abi(.c)`, `abi(.system)`, or `attrs.abi.c`.
 pub(crate) fn extract_type_abi_attr(

@@ -4271,6 +4271,12 @@ fn elaborate_literal(
             Ok((elab.body.emit_lit_str(sym, ty, range), ty))
         }
         OwnedLit::Symbol(s) => {
+            if expected.is_some_and(|ty| ty.core == TermId::MEMORY_VIEW)
+                && let Some(root) = body_ir::MemoryRootKind::from_symbol(s)
+            {
+                let ty = TypeRef::from_closed(TermId::MEMORY_VIEW);
+                return Ok((elab.body.emit_memory_view_root(root, ty, range), ty));
+            }
             let sym = elab.intern_sym(s);
             // Contextual enum unit-variant shorthand (e.g. `.less`, `.nan`, `.cancelled`):
             // when expected type unwraps to a `Nominal` enum with a matching variant, emit
