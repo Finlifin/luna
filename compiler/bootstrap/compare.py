@@ -38,6 +38,21 @@ def nested(expr):
 
 
 CASES = {
+    "nested_types": ({
+        "main.fl": "use data.Wrap; fn get(x: Wrap<Wrap<i32>>) -> i32 = x.item.item; "
+                   "fn main() -> i32 = get(Wrap<Wrap<i32>> { item: Wrap<i32> { item: 42 } });",
+        "data.fl": "pub struct Wrap where T { item: T }",
+    }, 42),
+    "substitution": (
+        "struct Pair where A, B { a: A, b: B } "
+        "fn left(x: Pair<i32, bool>) -> i32 { if x.b { x.a } else { 0 } } "
+        "fn right(x: Pair<bool, i32>) -> i32 { if x.a { x.b } else { 0 } } "
+        "fn main() -> i32 = left(Pair<i32, bool> { a: 40, b: true }) + right(Pair<bool, i32> { a: true, b: 2 });", 42),
+    "type_argument_mismatch": (
+        "struct Wrap where T { item: T } fn get(x: Wrap<i32>) -> i32 = x.item; "
+        "fn main() -> i32 = get(Wrap<bool> { item: true });", None),
+    "wrong_type_arity": (
+        "struct Wrap where T { item: T } fn main() -> i32 = Wrap<i32, i32> { item: 42 }.item;", None),
     "record_text": (
         'struct Boxed { text: str, flag: bool } fn f(x: Boxed) -> i32 { if x.flag { 9 } else { 1 } } '
         'fn main() -> i32 = f(Boxed { flag: true, text: "ok" {- data -} });', 9),

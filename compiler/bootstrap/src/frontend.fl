@@ -271,12 +271,12 @@ fn initializer(s: Input, start: usize) -> Span {
 
 impl Resolver {
     fn construct(*self, s: Input, decls: Slice<Declaration>, id: usize, depth: usize) -> usize {
-        let decl = self.scope.*.definitions[id];
+        let decl = self.scope.*.declaration(id);
         if not decl.record.* {
             s.reject(self.p.*, "expected struct");
         }
         let spans = Vec<?Span>.new();
-        for i in 0usize..decl.fields.len() {
+        for i in 0usize..decl.members.len() {
             spans.push(null);
         }
         while not take(s, self.p, "}") {
@@ -320,13 +320,13 @@ impl Resolver {
             .nominal(id) => id,
             _ => s.reject(pos, "expected struct"),
         }
-        let decl = self.scope.*.definitions[id];
+        let decl = self.scope.*.declaration(id);
         if not decl.record.* {
             s.reject(pos, "expected struct");
         }
         let name = identifier(s, self.p);
         let index = decl.index(s, pos, name);
-        let ty = decl.fields[index].*;
+        let ty = self.scope.*.definitions[id].fields[index].*;
         self.set_consumption(base, affine(ty));
         self.body.emit(.field(base, index, ty))
     }
@@ -352,12 +352,12 @@ impl Resolver {
             .nominal(index) => index,
             _ => s.reject(self.p.*, "expected enum subject"),
         }
-        if self.scope.*.definitions[id].record.* {
+        if self.scope.*.declaration(id).record.* {
             s.reject(self.p.*, "expected enum subject");
         }
         expect(s, self.p, "{");
         let covered = Vec<bool>.new();
-        for i in 0usize..self.scope.*.definitions[id].members.len() {
+        for i in 0usize..self.scope.*.declaration(id).members.len() {
             covered.push(false);
         }
         let pending = Vec<Alternative>.new();
@@ -374,7 +374,7 @@ impl Resolver {
                 expect(s, self.p, ".");
                 let start = self.p.*;
                 let name = identifier(s, self.p);
-                let tag = self.scope.*.definitions[id].variant(s, start, name);
+                let tag = self.scope.*.declaration(id).variant(s, start, name);
                 if covered[tag].* {
                     s.reject(start, "repeated variant");
                 }
@@ -426,7 +426,7 @@ impl Resolver {
                 _ => s.reject(start, "expected enum type"),
             }
             let name = identifier(s, self.p);
-            let tag = self.scope.*.definitions[id].variant(s, start, name);
+            let tag = self.scope.*.declaration(id).variant(s, start, name);
             self.body.emit(.tag(id, tag))
         } else if token.starts_with("\"") {
             self.p.* = start;
@@ -483,13 +483,22 @@ impl Resolver {
                                 path.push_str(".");
                                 path.push_str(identifier(s, self.p));
                             }
-                            if take(s, self.p, "{") {
+                            if take(s, self.p, "<") {
+                                self.p.* = start;
+                                let ty = TypeUse.parse(s, self.p);
+                                let id = ty.resolve(self.scope.*, self.files.*, self.owner.*) match {
+                                    .nominal(index) => index,
+                                    _ => s.reject(start, "expected nominal type"),
+                                }
+                                expect(s, self.p, "{");
+                                self.construct(s, decls, id, depth + 1usize)
+                            } else if take(s, self.p, "{") {
                                 let id = self.scope.*.nominal(self.files.*, self.owner.*, path.as_str(), start);
                                 self.construct(s, decls, id, depth + 1usize)
                             } else if not take(s, self.p, "(") {
                                 let (prefix, variant)? = path.as_str().rsplit_once(".") else { s.reject(start, "unknown value"); }
                                 let id = self.scope.*.nominal(self.files.*, self.owner.*, prefix, start);
-                                let tag = self.scope.*.definitions[id].variant(s, start, variant);
+                                let tag = self.scope.*.declaration(id).variant(s, start, variant);
                                 self.body.emit(.tag(id, tag))
                             } else {
                                 let callee = self.scope.*.function(self.files.*, self.owner.*, path.as_str(), self.p.*);

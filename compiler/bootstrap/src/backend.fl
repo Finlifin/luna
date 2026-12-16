@@ -122,13 +122,13 @@ pub fn compile(
         types.push(null);
     }
     let layout = Layouts { types: types, word: ctx.integer(32u32)!, flag: ctx.integer(1u32)!, size: size, text: ctx.structure(fields.as_slice())! }
-    for i in 0usize..program.scope.order.len() {
-        let id = program.scope.order[i].*;
-        let decl = program.scope.definitions[id];
+    for id in 0usize..program.scope.definitions.len() {
+        let decl = program.scope.declaration(id);
+        let instance = program.scope.definitions[id];
         let ty = if decl.record.* {
             let members = Vec<llvm_kit.Type>.new();
-            for j in 0usize..decl.fields.len() {
-                members.push(layout.get(decl.fields[j].*));
+            for j in 0usize..instance.fields.len() {
+                members.push(layout.get(instance.fields[j].*));
             }
             ctx.structure(members.as_slice())!
         } else {
@@ -152,15 +152,12 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         nominal.push(null);
         physical.push(null);
     }
-    for i in 0usize..program.scope.order.len() {
-        let id = program.scope.order[i].*;
-        let decl = program.scope.definitions[id];
-        let file = files[decl.owner.*];
-        let package = packages[file.unit.*];
-        let shape = if decl.record.* { fl3.structure(decl.fields.as_slice(), physical.as_slice()) } else { fl3.tag_layout(decl.width()) }
+    for id in 0usize..program.scope.definitions.len() {
+        let decl = program.scope.declaration(id);
+        let instance = program.scope.definitions[id];
+        let shape = if decl.record.* { fl3.structure(instance.fields.as_slice(), physical.as_slice()) } else { fl3.tag_layout(decl.width()) }
         physical[id].* = shape;
-        nominal[id].* =
-            fl3.representation(package.name.as_str(), package.version.as_str(), file.path.as_str(), decl.name.as_str(), decl.record.*, shape);
+        nominal[id].* = fl3.representation(program.scope, files, packages, id, shape);
     }
     let functions = Vec<?Function>.new();
     let pending = Vec<usize>.new();

@@ -1,5 +1,8 @@
 use body.ValueType;
 use crypto_hash.Sha256;
+use manifest.Package;
+use namespace.Namespace;
+use sources.Source;
 use std.prelude.*;
 
 pub typealias Digest = Array<u8, 32>;
@@ -58,6 +61,12 @@ fn fold(a: u64, b: u64) -> u64 {
 }
 
 fn inline_term(tag: u8, data: u32) -> Digest {
+    let h = Sha256.new();
+    primitive(h.ref, tag, data);
+    h.finalize()
+}
+
+fn primitive(h: *Sha256, tag: u8, data: u32) {
     let s0 = 0x2d358dccaa6c78a5u64;
     let s1 = 0x8bb84b93962eacc9u64;
     let s2 = 0x4b33a62ed433d4a3u64;
@@ -67,11 +76,9 @@ fn inline_term(tag: u8, data: u32) -> Digest {
     let first = fold(builtin.math.bit_xor(seed, s1.wrapping_add(tag.as(u64))), builtin.math.bit_xor(s2, 1u64));
     let second = fold(builtin.math.bit_xor(first, s1.wrapping_add(data.as(u64))), builtin.math.bit_xor(s2, 2u64));
     let stable = fold(builtin.math.bit_xor(second, s3), builtin.math.bit_xor(2u64, s0));
-    let h = Sha256.new();
-    byte(h.ref, 1u8);
+    byte(h, 1u8);
     let bytes = stable.to_le_bytes();
     h.update(bytes.as_slice());
-    h.finalize()
 }
 
 fn canonical_text(h: *Sha256, text: str) {
@@ -80,14 +87,27 @@ fn canonical_text(h: *Sha256, text: str) {
     h.update_str(text);
 }
 
--- Mirror hash_term_canonical for a top-level nominal declaration with
--- no generic arguments. The declaring module is independent of imports.
-pub fn representation(pkg: str, version: str, path: str, name: str, record: bool, physical: Digest) -> Digest {
+-- Arguments are concatenated into the canonical term stream, not hashed
+-- independently. Each nominal head uses its own declaration owner.
+pub fn representation(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize, physical: Digest) -> Digest {
     let h = Sha256.new();
-    byte(h.ref, 10u8); -- Nominal
-    byte(h.ref, 3u8); -- package-qualified declaration
-    canonical_text(h.ref, pkg);
-    canonical_text(h.ref, version);
+    nominal_term(h.ref, scope, files, packages, id);
+    node("repr", [h.finalize(), physical])
+}
+
+fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize) {
+    let decl = scope.declaration(id);
+    let file = files[decl.owner.*];
+    let package = packages[file.unit.*];
+    let pkg = package.name.as_str();
+    let version = package.version.as_str();
+    let path = file.path.as_str();
+    let record = decl.record.*;
+    let name = decl.name.as_str();
+    byte(h, 10u8); -- Nominal
+    byte(h, 3u8); -- package-qualified declaration
+    canonical_text(h, pkg);
+    canonical_text(h, version);
     var count = 0u32;
     if not path.is_empty() {
         for part in path.split(".") {
@@ -98,16 +118,24 @@ pub fn representation(pkg: str, version: str, path: str, name: str, record: bool
     h.update(n.as_slice());
     if count != 0u32 {
         for part in path.split(".") {
-            canonical_text(h.ref, part);
+            canonical_text(h, part);
         }
     }
-    byte(h.ref, 1u8);
-    byte(h.ref, if record { 3u8 } else { 4u8 }); -- DeclKind.Struct or Enum
-    canonical_text(h.ref, name);
-    byte(h.ref, 0u8);
-    let args = 0u32.to_le_bytes();
-    h.update(args.as_slice());
-    node("repr", [h.finalize(), physical])
+    byte(h, 1u8);
+    byte(h, if record { 3u8 } else { 4u8 }); -- DeclKind.Struct or Enum
+    canonical_text(h, name);
+    byte(h, 0u8);
+    let args = scope.definitions[id].args;
+    let count = args.len().as(u32).to_le_bytes();
+    h.update(count.as_slice());
+    for i in 0usize..args.len() {
+        args[i].* match {
+            .nominal(child) => nominal_term(h, scope, files, packages, child),
+            .signed32 => primitive(h, 0u8, 16u32),
+            .boolean => primitive(h, 0u8, 2u32),
+            .text => primitive(h, 0u8, 4u32),
+        }
+    }
 }
 
 pub fn tag_layout(width: u32) -> Digest {

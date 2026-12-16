@@ -55,43 +55,130 @@ fn visible(files: Slice<Source>, access: Access, owner: usize, caller: usize) ->
     true
 }
 
-pub struct TypeUse {
+-- Type expressions are stored in postfix order. Every application consumes
+-- exactly its own arguments, independent of the nesting of other heads.
+struct TypeNode {
     pos: usize,
     path: String,
+    arity: usize,
+}
+
+enum TypeHead {
+    primitive(ValueType),
+    parameter(usize),
+    declaration(usize),
+}
+
+impl TypeNode {
+    fn bind(*self, scope: *Namespace, files: Slice<Source>, owner: usize, parent: ?usize) -> TypeHead {
+        let path = self.path.as_str();
+        let count = self.arity.*;
+        parent match {
+            id? => {
+                let params = scope.templates[id].params;
+                for j in 0usize..params.len() {
+                    if params[j].as_str() == path {
+                        if count != 0usize {
+                            files[owner].input().reject(self.pos.*, "type parameter is not a constructor");
+                        }
+                        return .parameter(j);
+                    }
+                }
+            },
+            null => {},
+        }
+        if count == 0usize {
+            return .primitive(.signed32) while path == "i32";
+            return .primitive(.boolean) while path == "bool";
+            return .primitive(.text) while path == "str";
+        }
+        let head = scope.head(files, owner, path, self.pos.*);
+        if scope.templates[head].params.len() != count {
+            files[owner].input().reject(self.pos.*, "wrong number of type arguments");
+        }
+        .declaration(head)
+    }
+}
+
+pub struct TypeUse {
+    nodes: Vec<TypeNode>,
 }
 
 impl TypeUse {
     fn parse(s: Input, p: *usize) -> Self {
-        let name = identifier(s, p);
-        let pos = p.* - name.len();
-        let path = String.from_str(name);
-        while take(s, p, ".") {
-            path.push_str(".");
-            path.push_str(identifier(s, p));
+        let ty = TypeUse { nodes: Vec<TypeNode>.new() }
+        p.* = ty.expression(s, p.*, 0usize);
+        ty
+    }
+
+    fn expression(*self, s: Input, offset: usize, depth: usize) -> usize {
+        if depth > 128usize {
+            s.reject(offset, "type nesting limit");
         }
-        TypeUse { pos: pos, path: path }
+        var p = offset;
+        let name = identifier(s, p.ref);
+        let pos = p - name.len();
+        let path = String.from_str(name);
+        while take(s, p.ref, ".") {
+            path.push_str(".");
+            path.push_str(identifier(s, p.ref));
+        }
+        var arity = 0usize;
+        if take(s, p.ref, "<") {
+            while true {
+                p = self.expression(s, p, depth + 1usize);
+                arity += 1usize;
+                break while take(s, p.ref, ">");
+                expect(s, p.ref, ",");
+            }
+        }
+        self.nodes.push(TypeNode { pos: pos, path: path, arity: arity });
+        p
     }
 
     fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize) -> ValueType {
-        let path = self.path.as_str();
-        return .text while path == "str";
-        return .boolean while path == "bool";
-        return .signed32 while path == "i32";
-        .nominal(scope.nominal(files, owner, path, self.pos.*))
+        let empty = Vec<ValueType>.new();
+        self.evaluate(scope, files, owner, null, empty.as_slice(), 0usize)
+    }
+
+    fn evaluate(*self, scope: *Namespace, files: Slice<Source>, owner: usize, parent: ?usize, args: Slice<ValueType>, depth: usize) -> ValueType {
+        let stack = Vec<ValueType>.new();
+        for i in 0usize..self.nodes.len() {
+            let node = self.nodes[i];
+            let base = stack.len() - node.arity.*;
+            let ty = node.bind(scope, files, owner, parent) match {
+                .primitive(value) => value,
+                .parameter(j) => args[j].*,
+                .declaration(head) => {
+                    let items = stack.as_slice();
+                    let actual? = items.slice(base, stack.len()) else { std.process.abort(); }
+                    ValueType.nominal(scope.instantiate(files, head, actual, depth))
+                },
+            }
+            stack.truncate(base);
+            stack.push(ty);
+        }
+        stack[0usize].*
     }
 }
 
-pub struct Definition {
+pub struct Template {
     record: bool,
     pos: usize,
+    params: Vec<String>,
     pending: Vec<TypeUse>,
-    fields: Vec<ValueType>,
     owner: usize,
     name: String,
     members: Vec<String>,
 }
 
-impl Definition {
+pub struct Definition {
+    head: usize,
+    args: Vec<ValueType>,
+    fields: Vec<ValueType>,
+}
+
+impl Template {
     pub fn width(*self) -> u32 {
         return 8u32 while self.members.len() <= 256usize;
         return 16u32 while self.members.len() <= 65536usize;
@@ -114,7 +201,7 @@ impl Definition {
 }
 
 pub struct Namespace {
-    order: Vec<usize>,
+    templates: Vec<Template>,
     definitions: Vec<Definition>,
     globs: Vec<Glob>,
     entries: Vec<Entry>,
@@ -124,7 +211,7 @@ pub struct Namespace {
 impl Namespace {
     fn new() -> Self =
         Namespace {
-            order: Vec<usize>.new(),
+            templates: Vec<Template>.new(),
             definitions: Vec<Definition>.new(),
             globs: Vec<Glob>.new(),
             entries: Vec<Entry>.new(),
@@ -136,7 +223,23 @@ impl Namespace {
         let p = cursor.ref;
         let start = p.*;
         let name = identifier(s, p);
-        self.insert(owner, name, Target.nominal(self.definitions.len()), access, start);
+        self.insert(owner, name, Target.nominal(self.templates.len()), access, start);
+        let params = Vec<String>.new();
+        if take(s, p, "where") {
+            while true {
+                let param = identifier(s, p);
+                for j in 0usize..params.len() {
+                    if params[j].as_str() == param {
+                        s.reject(p.*, "duplicate type parameter");
+                    }
+                }
+                params.push(String.from_str(param));
+                if take(s, p, ":") {
+                    expect(s, p, "Type");
+                }
+                break while not take(s, p, ",");
+            }
+        }
         expect(s, p, "{");
         let members = Vec<String>.new();
         let types = Vec<TypeUse>.new();
@@ -159,66 +262,75 @@ impl Namespace {
             s.reject(start, "empty enum has no tag layout");
         }
         self
-            .definitions
+            .templates
             .push(
-                Definition {
-                    pos: start,
-                    record: record,
-                    pending: types,
-                    fields: Vec<ValueType>.new(),
-                    owner: owner,
-                    name: String.from_str(name),
-                    members: members,
-                },
+                Template { pos: start, record: record, pending: types, params: params, owner: owner, name: String.from_str(name), members: members },
             );
         cursor
     }
 
     fn resolve_fields(*self, files: Slice<Source>) {
-        let ready = Vec<bool>.new();
-        for i in 0usize..self.definitions.len() {
-            ready.push(false);
-            let owner = self.definitions[i].owner.*;
-            for j in 0usize..self.definitions[i].pending.len() {
-                let ty = self.definitions[i].pending[j].resolve(self, files, owner);
-                self.definitions[i].fields.push(ty);
-            }
-        }
-
-        -- Only by-value fields impose layout dependencies.
-        while self.order.len() < self.definitions.len() {
-            let before = self.order.len();
-            var blocked = 0usize;
-            for i in 0usize..self.definitions.len() {
-                continue while ready[i].*;
-                let fields = self.definitions[i].fields;
-                var complete = true;
-                for j in 0usize..fields.len() {
-                    fields[j].* match {
-                        .nominal(
-                            id,
-                        ) =>
-                            if not ready[id].* {
-                                complete = false;
-                            },
-                        _ => {},
-                    }
-                }
-                if complete {
-                    self.order.push(i);
-                    ready[i].* = true;
-                } else {
-                    blocked = i;
+        let empty = Vec<ValueType>.new();
+        for i in 0usize..self.templates.len() {
+            let owner = self.templates[i].owner.*;
+            for j in 0usize..self.templates[i].pending.len() {
+                let nodes = self.templates[i].pending[j].nodes;
+                for k in 0usize..nodes.len() {
+                    let head = nodes[k].bind(self, files, owner, i);
                 }
             }
-            if before == self.order.len() {
-                let d = self.definitions[blocked];
-                files[d.owner.*].input().reject(d.pos.*, "recursive value layout");
+            if self.templates[i].params.is_empty() {
+                let id = self.instantiate(files, i, empty.as_slice(), 0usize);
             }
         }
     }
 
+    fn instantiate(*self, files: Slice<Source>, head: usize, args: Slice<ValueType>, depth: usize) -> usize {
+        let owner = self.templates[head].owner.*;
+        let pos = self.templates[head].pos.*;
+        if self.templates[head].params.len() != args.len() {
+            files[owner].input().reject(pos, "wrong number of type arguments");
+        }
+        if depth > 128usize {
+            files[owner].input().reject(pos, "recursive or excessively nested value layout");
+        }
+        for i in 0usize..self.definitions.len() {
+            let d = self.definitions[i];
+            continue while d.head.* != head;
+            var same = true;
+            for j in 0usize..args.len() {
+                if d.args[j].* != args[j].* {
+                    same = false;
+                    break;
+                }
+            }
+            return i while same;
+        }
+        let fields = Vec<ValueType>.new();
+        for j in 0usize..self.templates[head].pending.len() {
+            let field = self.templates[head].pending[j].evaluate(self, files, owner, head, args, depth + 1usize);
+            fields.push(field);
+        }
+        let values = Vec<ValueType>.new();
+        for i in 0usize..args.len() {
+            values.push(args[i].*);
+        }
+        let id = self.definitions.len();
+        self.definitions.push(Definition { head: head, args: values, fields: fields });
+        id
+    }
+
     fn nominal(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {
+        let id = self.head(files, owner, path, pos);
+        let empty = Vec<ValueType>.new();
+        self.instantiate(files, id, empty.as_slice(), 0usize)
+    }
+
+    fn declaration(*self, id: usize) -> &self *Template {
+        self.templates[self.definitions[id].head.*]
+    }
+
+    fn head(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {
         let index? = self.lookup(files, owner, path, pos) else {
             let message = std.fmt.format("unknown or unsupported type '{}'", path);
             files[owner].input().reject(pos, message.as_str())

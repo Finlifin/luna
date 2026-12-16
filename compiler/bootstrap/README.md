@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build containing the checked char conversion fix (db39cbbb)
-for Unicode escape validation.
+Use a Rust Luna build containing db39cbbb and aca5b0c1
+for Unicode escape and type argument validation.
 
 This frontend currently handles i32, bool and str signatures, forward calls,
 UTF-8 string literals, decimal literals, parentheses, addition, subtraction, multiplication,
@@ -63,4 +63,6 @@ derived Copy, general patterns and full resource analysis remain open.
 Ordinary structures support named initializers evaluated in declaration
 order, nested by-value layouts, field projections and partial moves.
 Layout dependencies are resolved after imports. Defaults, field assignment,
-custom layouts and generic type applications remain open.
+and custom layouts remain open. Generic structures support explicit
+positional type arguments, nested applications and field substitution.
+Named arguments, inferred arguments and non-type parameters remain open.
