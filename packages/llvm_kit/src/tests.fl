@@ -191,7 +191,8 @@ fn control_flow() -> !LlvmErr void {
     expect(b.cond_branch(x, negative, positive) matches error LlvmErr.Width);
     expect(b.branch(g.entry()) matches error LlvmErr.FunctionMismatch);
     g.entry().builder().ret(g.constant(0u64))!;
-    b.cond_branch(less, negative, positive)!;
+    let condition = b.compare(.eq, less, f.boolean(true))!;
+    b.cond_branch(condition, negative, positive)!;
     expect(b.branch(join) matches error LlvmErr.Terminated);
     let neg = negative.builder();
     let abs = neg.sub(zero, x)!;

@@ -189,6 +189,16 @@ impl Function {
         Value { module: self.module, function: self.raw, raw: raw }
     }
 
+    pub fn boolean(self, flag: bool) -> &self Value {
+        let api = self.module.context.*.api.*;
+        let bits = if flag { 1u64 } else { 0u64 }
+        let raw = unsafe {
+            let ty = api.LLVMIntTypeInContext.get()(self.module.context.*.raw.*, 1u32);
+            api.LLVMConstInt.get()(ty, bits, 0i32)
+        }
+        Value { module: self.module, function: self.raw, raw: raw }
+    }
+
     pub fn constant(self, bits: u64) -> &self Value {
         -- LLVM truncates the supplied bit pattern to the function integer width.
         let raw = unsafe { self.module.context.*.api.*.LLVMConstInt.get()(self.ty, bits, 0i32) }
