@@ -284,9 +284,9 @@ test bounded_log_batch_counts_filtered_and_full {
     }
     assumes ring.len() == 4usize;
     assumes ring.dropped_count() == 2usize;
-    assumes ring.at(0usize).severity() == Severity.info;
-    assumes ring.at(3usize).severity() == Severity.warn;
-    assumes ring.ref.get(4usize).is_none();
+    std.panic.assert(ring.at(0usize).severity() == Severity.info);
+    std.panic.assert(ring.at(3usize).severity() == Severity.warn);
+    std.panic.assert(ring.ref.get(4usize).is_none());
 }
 
 test bounded_metric_and_span_batches {
@@ -298,8 +298,8 @@ test bounded_metric_and_span_batches {
     }
     assumes metrics.len() == 8usize;
     assumes metrics.dropped_count() == 1usize;
-    assumes metrics.at(7usize).delta == 7u64;
-    assumes metrics.ref.get(usize.MAX).is_none();
+    std.panic.assert(metrics.at(7usize).delta == 7u64);
+    std.panic.assert(metrics.ref.get(usize.MAX).is_none());
 
     var traces = TraceRing.new();
     for i in 0usize..6usize {
@@ -311,6 +311,6 @@ test bounded_metric_and_span_batches {
     assumes not rejected.is_valid();
     assumes full.len() == 12usize;
     assumes full.dropped_count() == 1usize;
-    assumes full.at(11usize).kind() matches .exit;
-    assumes full.ref.get(12usize).is_none();
+    std.panic.assert(full.at(11usize).kind() matches .exit);
+    std.panic.assert(full.ref.get(12usize).is_none());
 }

@@ -48,7 +48,11 @@ where
 
     pub fn error_count(*self) -> usize = self.error_count.*;
 
-    pub fn flush_rings(*self, logs: LogRing, traces: TraceRing, metrics: MetricRing) -> ![TelemetryErr, AllocErr] void {
+    pub fn flush_rings(*self, logs: LogRing, traces: TraceRing, metrics: MetricRing) -> ![TelemetryErr, AllocErr] void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), logs'cell, traces'cell, metrics'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.logger.records.buffer()) and kill(self.tracer.spans.buffer()) and kill(self.tracer.active_stack.buffer()) and kill(self.metrics.histograms.buffer()) and kill(self.metrics.counters.buffer()) and kill(self.metrics.gauges.buffer()) and kill(.heap) and system(),
+    {
         self.logger.flush_ring(logs)!;
         self.tracer.flush_ring(traces)!;
         self.metrics.flush_ring(metrics)!;
@@ -60,7 +64,11 @@ where
     }
 
     -- Tier 2 `telemetry.{Log, Trace, Metric}` handler adapters.
-    pub fn handle_log_event(*self, level: Severity, target: str, message: str, fields: Slice<LogField>) {
+    pub fn handle_log_event(*self, level: Severity, target: str, message: str, fields: Slice<LogField>)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(fields'cell, target, message, .heap) and builtin.write(.heap)
+            and kill(self.logger.records.buffer()) and kill(.heap) and system(),
+    {
         self.logger.record_event(level, target, message, fields)! {
             _ => self.note_failure(),
         }
@@ -68,7 +76,11 @@ where
 
     pub fn handle_log_enabled(*self, level: Severity, target: str) -> bool = self.logger.is_enabled(level, target);
 
-    pub fn handle_enter_span(*self, name: str, target: str, fields: Slice<LogField>) -> SpanId {
+    pub fn handle_enter_span(*self, name: str, target: str, fields: Slice<LogField>) -> SpanId
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(fields'cell, target, name, .heap) and builtin.write(.heap)
+            and kill(self.tracer.spans.buffer()) and kill(self.tracer.active_stack.buffer()) and kill(.heap) and system(),
+    {
         self.tracer.enter_span(name, target, fields)! {
             _ => {
                 self.note_failure();
@@ -77,43 +89,71 @@ where
         }
     }
 
-    pub fn handle_exit_span(*self, id: SpanId) {
+    pub fn handle_exit_span(*self, id: SpanId)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.tracer.active_stack.buffer()) and kill(.heap) and system(),
+    {
         self.tracer.exit_span(id)! {
             _ => self.note_failure(),
         }
     }
 
-    pub fn handle_record_field(*self, id: SpanId, field: LogField) {
+    pub fn handle_record_field(*self, id: SpanId, field: LogField)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(field'cell, .heap) and builtin.write(.heap)
+            and kill(self.tracer.spans.buffer()) and kill(.heap) and system(),
+    {
         self.tracer.record_field(id, field)! {
             _ => self.note_failure(),
         }
     }
 
-    pub fn handle_counter_add(*self, name: str, delta: u64, labels: Slice<LogField>) {
+    pub fn handle_counter_add(*self, name: str, delta: u64, labels: Slice<LogField>)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(labels'cell, name, .heap) and builtin.write(.heap)
+            and kill(self.metrics.counters.buffer()) and kill(.heap) and system(),
+    {
         self.metrics.counter_add(name, delta, labels)! {
             _ => self.note_failure(),
         }
     }
 
-    pub fn handle_gauge_set(*self, name: str, value: f64, labels: Slice<LogField>) {
+    pub fn handle_gauge_set(*self, name: str, value: f64, labels: Slice<LogField>)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(labels'cell, name, .heap) and builtin.write(.heap)
+            and kill(self.metrics.gauges.buffer()) and kill(.heap) and system(),
+    {
         self.metrics.gauge_set(name, value, labels)! {
             _ => self.note_failure(),
         }
     }
 
-    pub fn handle_histogram_record(*self, name: str, value: f64, labels: Slice<LogField>) {
+    pub fn handle_histogram_record(*self, name: str, value: f64, labels: Slice<LogField>)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(labels'cell, name, .heap) and builtin.write(.heap)
+            and kill(self.metrics.histograms.buffer()) and kill(.heap) and system(),
+    {
         self.metrics.histogram_record(name, value, labels)! {
             _ => self.note_failure(),
         }
     }
 
-    pub fn handle_wire_log_event(*self, level: Severity, target: InlineBytes32, message: InlineBytes32, fields: WireFieldBatch) {
+    pub fn handle_wire_log_event(*self, level: Severity, target: InlineBytes32, message: InlineBytes32, fields: WireFieldBatch)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(fields'cell, target'cell, message'cell, .heap) and builtin.write(.heap)
+            and kill(self.logger.records.buffer()) and kill(.heap) and system(),
+    {
         self.logger.record_wire_event(level, target, message, fields)! {
             _ => self.note_failure(),
         }
     }
 
-    pub fn handle_wire_enter_span(*self, name: InlineBytes32, target: InlineBytes32, fields: WireFieldBatch) -> SpanId {
+    pub fn handle_wire_enter_span(*self, name: InlineBytes32, target: InlineBytes32, fields: WireFieldBatch) -> SpanId
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(fields'cell, target'cell, name'cell, .heap) and builtin.write(.heap)
+            and kill(self.tracer.spans.buffer()) and kill(self.tracer.active_stack.buffer()) and kill(.heap) and system(),
+    {
         self.tracer.enter_wire_span(name, target, fields)! {
             _ => {
                 self.note_failure();
@@ -122,25 +162,41 @@ where
         }
     }
 
-    pub fn handle_wire_record_field(*self, id: SpanId, field: WireField) {
+    pub fn handle_wire_record_field(*self, id: SpanId, field: WireField)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(field'cell, .heap) and builtin.write(.heap)
+            and kill(self.tracer.spans.buffer()) and kill(.heap) and system(),
+    {
         self.tracer.record_wire_field(id, field)! {
             _ => self.note_failure(),
         }
     }
 
-    pub fn handle_wire_counter_add(*self, name: InlineBytes32, delta: u64, labels: WireFieldBatch) {
+    pub fn handle_wire_counter_add(*self, name: InlineBytes32, delta: u64, labels: WireFieldBatch)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(labels'cell, name'cell, .heap) and builtin.write(.heap)
+            and kill(self.metrics.counters.buffer()) and kill(.heap) and system(),
+    {
         self.metrics.wire_counter_add(name, delta, labels)! {
             _ => self.note_failure(),
         }
     }
 
-    pub fn handle_wire_gauge_set(*self, name: InlineBytes32, value: f64, labels: WireFieldBatch) {
+    pub fn handle_wire_gauge_set(*self, name: InlineBytes32, value: f64, labels: WireFieldBatch)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(labels'cell, name'cell, .heap) and builtin.write(.heap)
+            and kill(self.metrics.gauges.buffer()) and kill(.heap) and system(),
+    {
         self.metrics.wire_gauge_set(name, value, labels)! {
             _ => self.note_failure(),
         }
     }
 
-    pub fn handle_wire_histogram_record(*self, name: InlineBytes32, value: f64, labels: WireFieldBatch) {
+    pub fn handle_wire_histogram_record(*self, name: InlineBytes32, value: f64, labels: WireFieldBatch)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(labels'cell, name'cell, .heap) and builtin.write(.heap)
+            and kill(self.metrics.histograms.buffer()) and kill(.heap) and system(),
+    {
         self.metrics.wire_histogram_record(name, value, labels)! {
             _ => self.note_failure(),
         }
@@ -150,7 +206,7 @@ where
 test hub_counts_rejected_span_operations {
     let hub = ObservabilityHub.new();
     hub.ref.handle_exit_span(SpanId.INVALID);
-    assumes hub.ref.error_count() == 1usize;
+    std.panic.assert(hub.ref.error_count() == 1usize);
     hub.ref.handle_exit_span(SpanId.INVALID);
-    assumes hub.ref.error_count() == 2usize;
+    std.panic.assert(hub.ref.error_count() == 2usize);
 }

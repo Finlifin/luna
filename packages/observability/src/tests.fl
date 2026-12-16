@@ -597,21 +597,21 @@ test trace_batches_resolve_only_their_own_span_ids {
     tracer.ref.flush_ring(filled)! {
         _ => assumes false,
     }
-    assumes tracer.ref.total_spans() == 3usize;
-    assumes tracer.ref.completed_count() == 2usize;
-    assumes tracer.ref.current_span().unwrap().as_u64() == first.as_u64();
-    assumes tracer.ref.span_field_count(first) == 0usize;
+    std.panic.assert(tracer.ref.total_spans() == 3usize);
+    std.panic.assert(tracer.ref.completed_count() == 2usize);
+    std.panic.assert(tracer.ref.current_span().unwrap().as_u64() == first.as_u64());
+    std.panic.assert(tracer.ref.span_field_count(first) == 0usize);
     for raw in 2u64..4u64 {
         let id = SpanId.new(raw);
-        assumes tracer.ref.span_parent(id).unwrap().as_u64() == first.as_u64();
-        assumes tracer.ref.span_field_count(id) == 1usize;
-        assumes tracer.ref.span_is_closed(id);
+        std.panic.assert(tracer.ref.span_parent(id).unwrap().as_u64() == first.as_u64());
+        std.panic.assert(tracer.ref.span_field_count(id) == 1usize);
+        std.panic.assert(tracer.ref.span_is_closed(id));
     }
     let orphan = TraceRing.new().with_exit_span(first);
-    assumes tracer.ref.flush_ring(orphan) matches error TelemetryErr.InvalidSpan;
-    assumes tracer.ref.active_count() == 1usize;
+    std.panic.assert(tracer.ref.flush_ring(orphan) matches error TelemetryErr.InvalidSpan);
+    std.panic.assert(tracer.ref.active_count() == 1usize);
     tracer.ref.exit_span(first).unwrap();
-    assumes tracer.ref.exit_span(first) matches error .InvalidSpan;
+    std.panic.assert(tracer.ref.exit_span(first) matches error .InvalidSpan);
 }
 
 test inline_telemetry_truncates_at_utf8_boundaries {
@@ -619,9 +619,9 @@ test inline_telemetry_truncates_at_utf8_boundaries {
     let split = InlineBytes32.from_str("1234567890123456789012345678901中");
     assumes split.len() == 31usize;
     let text = split.to_string().unwrap();
-    assumes text.ref.equals_str(prefix);
-    assumes split.equals_string(text.ref);
+    std.panic.assert(text.ref.equals_str(prefix));
+    std.panic.assert(split.equals_string(text.ref));
     let exact = InlineBytes32.from_str("12345678901234567890123456789中!");
     assumes exact.len() == 32usize;
-    assumes exact.to_string().unwrap().ref.equals_str("12345678901234567890123456789中");
+    std.panic.assert(exact.to_string().unwrap().ref.equals_str("12345678901234567890123456789中"));
 }

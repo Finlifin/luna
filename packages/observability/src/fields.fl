@@ -285,7 +285,7 @@ where
                 return;
             },
         }
-        self.fields.push(owned) match {
+        self.fields.try_push(owned) match {
             _! => {},
             error _ => {
                 self.overflowed.* = true;
