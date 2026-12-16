@@ -21,48 +21,86 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
         Self { marks: Vec<usize, .A = A, .allocator = alloc>.new(), entries: Vec<T, .A = A, .allocator = alloc>.new() }
     }
 
+    pub spec fn buffer(*self) -> MemoryView = union_view(self.entries.buffer(), self.marks.buffer());
+
     pub fn depth(*self) -> usize = self.marks.len();
     pub fn len(*self) -> usize = self.entries.len();
-    pub fn try_checkpoint(*self) -> !AllocErr void = self.marks.try_push(self.len());
-    pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void = deliver_alloc<alloc>(self.try_checkpoint());
+    pub fn try_checkpoint(*self) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.marks.buffer()) and kill(.heap) and system(),
+    {
+        self.marks.try_push(self.len())
+    }
+    pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.marks.buffer()) and kill(.heap) and system(),
+    {
+        deliver_alloc<alloc>(self.try_checkpoint())
+    }
 
-    pub fn try_reserve_entry(*self) -> !AllocErr void {
+    pub fn try_reserve_entry(*self) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         if self.depth() > 0usize {
             self.entries.try_reserve(1usize)!;
         }
     }
 
     -- Outside a transaction changes are permanent. Discard the inverse action immediately.
-    pub fn try_record(*self, inverse: T) -> !AllocErr void {
+    pub fn try_record(*self, inverse: T) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), inverse'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(inverse'cell, self)
+            and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         if self.depth() > 0usize {
             self.entries.try_push(inverse)!;
         }
     }
 
-    pub fn record(*self, inverse: T) -> !DecideAllocErr(alloc) void {
+    pub fn record(*self, inverse: T) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), inverse'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(inverse'cell, self)
+            and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_record(inverse))
     }
 
-    pub fn commit(*self) -> !CheckpointErr void {
+    pub fn commit(*self) -> !CheckpointErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.marks.buffer()) and kill(self.entries.buffer()) and kill(.heap) and system(),
+    {
         let _? = self.marks.pop() else { return error CheckpointErr.NoCheckpoint; }
         if self.depth() == 0usize {
             self.entries.clear();
         }
     }
 
-    fn commit_with(*self, retire: %c fn(T)) -> !CheckpointErr void where c: Type.vars.Closure {
-        let _? = self.marks.pop() else { return error CheckpointErr.NoCheckpoint; }
-        if self.depth() == 0usize {
-            while self.entries.pop() is inverse? do {
-                retire(inverse);
-            }
-        }
+    fn finish_checkpoint(*self) -> !CheckpointErr usize {
+        let start? = self.marks.pop() else { return error CheckpointErr.NoCheckpoint; }
+        start
     }
 
-    pub fn rollback(*self, undo: %c fn(T)) -> !CheckpointErr void where c: Type.vars.Closure {
-        let start? = self.marks.pop() else { return error CheckpointErr.NoCheckpoint; }
-        while self.len() > start {
-            undo(self.entries.pop().unwrap());
+    fn pop_since(*self, start: usize) -> ?T {
+        return null while self.len() <= start;
+        self.entries.pop()
+    }
+
+    pub fn rollback(*self, undo: %c fn(T)) -> !CheckpointErr void
+    where
+        c: Type.vars.Closure,
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.external) and builtin.write(.external)
+            and kill(self.marks.buffer()) and kill(self.entries.buffer()) and kill(.external) and system(),
+    {
+        let start = self.finish_checkpoint()!;
+        while self.pop_since(start) is inverse? do {
+            undo(inverse);
         }
     }
 }

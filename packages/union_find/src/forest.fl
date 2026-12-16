@@ -106,9 +106,27 @@ impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote a
     pub fn len(*self) -> usize = self.sets.len();
     pub fn components(*self) -> usize = self.sets.components();
     pub fn depth(*self) -> usize = self.log.depth();
-    pub fn try_checkpoint(*self) -> !AllocErr void = self.log.try_checkpoint();
-    pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void = self.log.checkpoint();
-    pub fn commit(*self) -> !CheckpointErr void = self.log.commit();
+    pub fn try_checkpoint(*self) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.log.buffer()) and kill(.heap) and system(),
+    {
+        self.log.try_checkpoint()
+    }
+    pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.log.buffer()) and kill(.heap) and system(),
+    {
+        self.log.checkpoint()
+    }
+    pub fn commit(*self) -> !CheckpointErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.log.buffer()) and kill(.heap) and system(),
+    {
+        self.log.commit()
+    }
 
     -- Every merge changes just one parent, one size and the component count.
     -- Keeping reads free of path compression preserves that invariant.
@@ -126,17 +144,29 @@ impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote a
         true
     }
 
-    pub fn try_merge(*self, a: usize, b: usize) -> ![AllocErr, UnionErr] bool {
+    pub fn try_merge(*self, a: usize, b: usize) -> ![AllocErr, UnionErr] bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.log.buffer()) and kill(.heap) and system(),
+    {
         let edge? = self.sets.plan(a, b, false)! else { return false; }
         self.apply(edge)
     }
 
-    pub fn merge(*self, a: usize, b: usize) -> !DecideAllocErr(alloc) !UnionErr bool {
+    pub fn merge(*self, a: usize, b: usize) -> !DecideAllocErr(alloc) !UnionErr bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.log.buffer()) and kill(.heap) and system(),
+    {
         let edge? = self.sets.plan(a, b, false)! else { return false; }
         deliver_alloc<alloc>(self.apply(edge))
     }
 
-    pub fn rollback(*self) -> !CheckpointErr void {
+    pub fn rollback(*self) -> !CheckpointErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.external) and builtin.write(.external)
+            and kill(self.log.buffer()) and kill(.external) and system(),
+    {
         let sets = self.sets;
         self
             .log

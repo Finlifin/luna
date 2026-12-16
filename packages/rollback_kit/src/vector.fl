@@ -24,24 +24,59 @@ impl RollbackVec<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote a
     }
 
     pub fn depth(*self) -> usize = self.log.depth();
-    pub fn try_checkpoint(*self) -> !AllocErr void = self.log.try_checkpoint();
-    pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void = self.log.checkpoint();
-    pub fn commit(*self) -> !CheckpointErr void = self.log.commit();
+    pub fn try_checkpoint(*self) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.log.buffer()) and kill(.heap) and system(),
+    {
+        self.log.try_checkpoint()
+    }
+    pub fn checkpoint(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.log.buffer()) and kill(.heap) and system(),
+    {
+        self.log.checkpoint()
+    }
+    pub fn commit(*self) -> !CheckpointErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.log.buffer()) and kill(.heap) and system(),
+    {
+        self.log.commit()
+    }
     pub fn len(*self) -> usize = self.items.len();
     pub fn get(*self, i: usize) -> ?T
     where
         requires T :- Copy =
         self.items.get(i);
 
-    pub fn try_push(*self, item: T) -> !AllocErr void {
+    pub fn try_push(*self, item: T) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), item'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(item'cell, self)
+            and kill(self.log.buffer()) and kill(self.items.buffer()) and kill(.heap) and system(),
+    {
         self.log.try_reserve_entry()!;
         self.items.try_push(item)!;
         self.log.try_record(Change<T>.append)
     }
 
-    pub fn push(*self, item: T) -> !DecideAllocErr(alloc) void = deliver_alloc<alloc>(self.try_push(item));
+    pub fn push(*self, item: T) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), item'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(item'cell, self)
+            and kill(self.log.buffer()) and kill(self.items.buffer()) and kill(.heap) and system(),
+    {
+        deliver_alloc<alloc>(self.try_push(item))
+    }
 
-    pub fn try_set(*self, i: usize, item: T) -> !AllocErr ?void {
+    pub fn try_set(*self, i: usize, item: T) -> !AllocErr ?void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), item'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(item'cell, self)
+            and kill(self.log.buffer()) and kill(self.items.buffer()) and kill(.heap) and system(),
+    {
         return null while i >= self.len();
         self.log.try_reserve_entry()!;
         let old = self.items.replace(i, item).unwrap();
@@ -49,23 +84,30 @@ impl RollbackVec<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote a
         ()
     }
 
-    pub fn set(*self, i: usize, item: T) -> !DecideAllocErr(alloc) ?void = deliver_alloc<alloc>(self.try_set(i, item));
+    pub fn set(*self, i: usize, item: T) -> !DecideAllocErr(alloc) ?void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), item'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(item'cell, self)
+            and kill(self.log.buffer()) and kill(self.items.buffer()) and kill(.heap) and system(),
+    {
+        deliver_alloc<alloc>(self.try_set(i, item))
+    }
 
-    pub fn rollback(*self) -> !CheckpointErr void {
-        let items = self.items;
-        self
-            .log
-            .rollback(
-                |change| {
-                    change match {
-                        .append => {
-                            let _ = items.pop().unwrap();
-                        },
-                        .replace { index, previous } => {
-                            let _ = items.replace(index, previous).unwrap();
-                        },
-                    }
+    pub fn rollback(*self) -> !CheckpointErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.external) and builtin.write(.external)
+            and kill(self.log.buffer()) and kill(self.items.buffer()) and kill(.external) and system(),
+    {
+        let start = self.log.finish_checkpoint()!;
+        while self.log.pop_since(start) is change? do {
+            change match {
+                .append => {
+                    let _ = self.items.pop().unwrap();
                 },
-            )
+                .replace { index, previous } => {
+                    let _ = self.items.replace(index, previous).unwrap();
+                },
+            }
+        }
     }
 }
