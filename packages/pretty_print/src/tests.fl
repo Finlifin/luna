@@ -5,7 +5,7 @@ fn expect(d: *Docs<>, doc: Doc, width: usize, text: str) {
     let got = d.render(doc, width)! {
         _ => std.process.abort(),
     }
-    assumes got.equals_str(text);
+    std.panic.assert(got.equals_str(text));
 }
 
 test grouped_sexpr {
@@ -33,7 +33,7 @@ test suffix_and_line_modes {
     expect(d.ref, doc, 2usize, "a\n  bb");
     expect(d.ref, d.group(d.concat(a, d.concat(hard, b))), 80usize, "a\nb");
     expect(d.ref, d.nest(2usize, d.text("a\nb")), 0usize, "a\n  b");
-    assumes d.render(Doc { index: usize.MAX }, 10usize) matches error LayoutErr.UnknownDoc;
+    std.panic.assert(d.render(Doc { index: usize.MAX }, 10usize) matches error LayoutErr.UnknownDoc);
 }
 
 test quoted_atom_and_blank_lines {
@@ -49,21 +49,23 @@ test document_oom {
     let layout? = Layout.new(32u64, 8u64) else { std.process.abort() }
 
     -- Aligned backing storage stays live and is used exclusively by this allocator.
-    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var d = Docs<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
-        assumes d.text("owned") matches error AllocErr.OutOfMemory;
+        std.panic.assert(d.text("owned") matches error AllocErr.OutOfMemory);
     }
-    assumes fba.live_allocations() == 0usize;
+    std.panic.assert(fba.live_allocations() == 0usize);
 }
 
 test reject_unrepresentable_columns_before_indent_allocation {
     var d = Docs<>.new();
     let prefix = d.hard_line();
     let doc = d.nest(usize.MAX, d.concat(prefix, d.text("x")));
-    assumes d.try_render(doc, 10usize) matches error LayoutErr.WidthOverflow;
-    assumes d.render(doc, 10usize) matches error LayoutErr.WidthOverflow;
+    std.panic.assert(d.try_render(doc, 10usize) matches error LayoutErr.WidthOverflow);
+    std.panic.assert(d.render(doc, 10usize) matches error LayoutErr.WidthOverflow);
     let mark = d.nest(usize.MAX, d.concat(prefix, d.text("\x{301}")));
-    assumes d.render(mark, 10usize) matches error LayoutErr.WidthOverflow;
+    std.panic.assert(d.render(mark, 10usize) matches error LayoutErr.WidthOverflow);
 }

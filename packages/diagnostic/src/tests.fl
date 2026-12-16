@@ -178,8 +178,10 @@ test fixed_allocator {
     let layout? = Layout.new(8192u64, 8u64) else { fail() }
 
     -- The aligned array stays live and is accessed exclusively by this allocator.
-    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var map = SourceMap<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
         let id = map.add("a", "xyz")! {
@@ -220,13 +222,13 @@ test fixed_allocator {
 test label_from_snapshot_span {
     var map = SourceMap<>.new();
     let a = map.add("sample", "abc");
-    let point = SourceSpan<map.ref, a> { start: 3u34, len: 0u30 }
+    let point? = SourceSpan<map.ref, a>.from_raw(3usize, 0usize) else { fail() }
     let eof? = point.global() else { fail() }
     let b = map.add("sample", "new");
     let label? = Label.from_span(map.ref, eof) else { fail() }
     expect(label.file == a and label.file != b);
     expect(label.start == 3usize and label.end == 3usize);
-    let overrun = GlobalSpan<map.ref> { start: 2u34, len: 2u30 }
+    let overrun? = GlobalSpan<map.ref>.from_raw_parts(2u64, 2u64) else { fail() }
     expect(Label.from_span(map.ref, overrun) == null);
 }
 
@@ -247,7 +249,7 @@ test spans_and_recovery {
             invalid,
             valid,
             Label { file: file, start: 2usize, end: 0usize, message: "reversed" },
-            Label { file: FileId { raw: 1024u32 }, start: 0usize, end: 1usize, message: "unknown" },
+            Label { file: FileId.from_raw(1024u32).unwrap(), start: 0usize, end: 1usize, message: "unknown" },
         ];
     let report = Report { labels: labels.as_slice(), config: Config.new(.index_type = .byte, .color = .never) }
     let output = report.render(map.ref);

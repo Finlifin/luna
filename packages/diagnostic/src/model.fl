@@ -1,3 +1,12 @@
+use builtin.fmt.ByteWriter;
+use canvas.Canvas;
+use glyphs.Pass;
+use layout.{Frame, Mark, Plan, Row, scalar_offset}
+use source_map.SourceMap;
+use std.io.IoErr;
+use std.mem.{AllocErr, DecideAllocErr, deliver_alloc}
+use style.Stream;
+
 use source_map.{FileId, GlobalSpan, SourceMap}
 use std.mem.{Allocator, Id}
 use std.prelude.*;
@@ -82,8 +91,8 @@ derive Clone, Copy, Eq, Debug for Kind;
 derive Clone, Copy, Eq, Debug for Code;
 
 pub struct Location {
-    file: FileId,
-    offset: usize,
+    pub file: FileId,
+    pub offset: usize,
 }
 
 derive Clone, Copy, Eq, Debug for Location;
@@ -154,12 +163,191 @@ impl Label {
 
 -- All text and slices are borrowed. Rendering never mutates the caller's label order.
 pub struct Report {
-    kind: Kind = Kind.failure,
-    code: ?Code = null,
-    message: str = "",
-    primary: ?Location = null,
-    labels: Slice<Label> = Slice<Label>.empty(),
-    help: Slice<str> = Slice<str>.empty(),
-    notes: Slice<str> = Slice<str>.empty(),
-    config: Config,
+    pub kind: Kind = Kind.failure,
+    pub code: ?Code = null,
+    pub message: str = "",
+    pub primary: ?Location = null,
+    pub labels: Slice<Label> = Slice<Label>.empty(),
+    pub help: Slice<str> = Slice<str>.empty(),
+    pub notes: Slice<str> = Slice<str>.empty(),
+    pub config: Config,
+}
+
+impl Report {
+    fn draw_group(
+        *self,
+        sources: *SourceMap<.A = A, .allocator = alloc>,
+        target: *Canvas<W>,
+        marks: Slice<Mark>,
+        rows: Slice<Row>,
+        first_group: bool,
+        last_group: bool,
+    ) -> !W.Err void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        W :- ByteWriter,
+    {
+        let first = marks.get(0usize).unwrap();
+        let file = first.file;
+        let display = sources.display_offset(file).unwrap();
+        var start_line = first.first;
+        var from = first.start;
+        var until = first.end;
+        var at: ?usize = first.start;
+        for i in 0usize..marks.len() {
+            let mark = marks.get(i).unwrap();
+            if mark.first < start_line {
+                start_line = mark.first;
+            }
+            if mark.start < from {
+                from = mark.start;
+            }
+            if mark.end > until {
+                until = mark.end;
+            }
+            if mark.ordinal == first.group {
+                at = mark.start;
+            }
+        }
+        let endpoint = if until > from { until - 1usize } else { from }
+        let end_line = sources.line_index(file, endpoint).unwrap();
+        if self.primary.* is loc? do {
+            if loc.file == file {
+                at = scalar_offset(sources, file, loc.offset, self.config.index_type.*);
+            }
+        }
+        var line_number: ?usize = null;
+        var column = 0usize;
+        if at is pos? do {
+            if sources.line_index(file, pos) is idx? do {
+                let line = sources.line(file, idx).unwrap();
+                line_number = idx + 1usize + display;
+                column = pos - line.char_start + 1usize;
+            }
+        }
+        target.section(first_group, sources.name(file).unwrap(), line_number, column)!;
+        var folded = false;
+        var lanes = 0usize;
+        for idx in start_line..=end_line {
+            let line = sources.line(file, idx).unwrap();
+            let frame = Frame.layout(marks, rows, line, idx, self.config.*);
+            lanes = frame.lanes;
+            if frame.rows.is_empty() and frame.margin.is_none() {
+                continue while folded;
+                folded = true;
+                if frame.covered() {
+                    target.margin(frame.ref, Pass.folded, null)!;
+                } else {
+                    continue while self.config.compact.*;
+                    target.prefix(null, false)!;
+                }
+                target.out.*.write_str("\n")!;
+                continue;
+            }
+            folded = false;
+            let text = sources.line_text(file, idx).unwrap().trim_end();
+            target.source_line(frame.ref, idx + 1usize, text)!;
+            target.messages(frame.ref, text, self)!;
+        }
+        if last_group {
+            target.annotations(lanes, "Help", self.help.*)!;
+            target.annotations(lanes, "Note", self.notes.*)!;
+            target.tail()!;
+        } else if not self.config.compact.* {
+            target.separator()!;
+        }
+    }
+
+    fn emit(*self, sources: *SourceMap<.A = A, .allocator = alloc>, plan: *Plan<A, alloc>, output: *W, stream: Stream) -> !W.Err void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        W :- ByteWriter,
+    {
+        var target = Canvas<W>.new(output, self.config.*, stream, plan.width.*);
+        target.head(self)!;
+        let all = plan.marks.as_slice();
+        let rows = plan.rows.as_slice();
+        var start = 0usize;
+        while start < all.len() {
+            let group = all.get(start).unwrap().group;
+            var end = start + 1usize;
+            while end < all.len() and all.get(end).unwrap().group == group {
+                end += 1usize;
+            }
+            let marks = all.slice(start, end).unwrap();
+            self.draw_group(sources, target.ref, marks, rows, start == 0usize, end == all.len())!;
+            start = end;
+        }
+    }
+
+    -- Only scratch allocation follows the source map's OOM policy. Even if
+    -- W.Err is AllocErr, the caller's own writer failures remain observable.
+    pub fn write(
+        *self,
+        sources: *SourceMap<.A = A, .allocator = alloc>,
+        output: *W,
+        .stream: Stream = Stream.stderr,
+    ) -> !DecideAllocErr(alloc) !W.Err void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        W :- ByteWriter,
+    {
+        let plan = deliver_alloc<alloc>(Plan<A, alloc>.prepare(self, sources))!;
+        self.emit(sources, plan.ref, output, stream)!
+    }
+
+    pub fn try_render(
+        *self,
+        sources: *SourceMap<.A = A, .allocator = alloc>,
+        .stream: Stream = Stream.stderr,
+    ) -> !AllocErr String<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        let plan = Plan<A, alloc>.prepare(self, sources)!;
+        var result = String<.A = A, .allocator = alloc>.new();
+        self.emit(sources, plan.ref, result.ref, stream)!;
+        result
+    }
+
+    pub fn render(
+        *self,
+        sources: *SourceMap<.A = A, .allocator = alloc>,
+        .stream: Stream = Stream.stderr,
+    ) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc>
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        deliver_alloc<alloc>(self.try_render(sources, .stream = stream))
+    }
+
+    pub fn print(*self, sources: *SourceMap<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !IoErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        var output = std.io.stdout();
+        self.write(sources, output.ref, .stream = .stdout)
+    }
+
+    pub fn eprint(*self, sources: *SourceMap<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !IoErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        var output = std.io.stderr();
+        self.write(sources, output.ref, .stream = .stderr)
+    }
 }

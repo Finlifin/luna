@@ -1,7 +1,6 @@
 use canvas;
 use glyphs;
 use layout;
-use report;
 use style;
 use tests;
 

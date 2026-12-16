@@ -26,10 +26,11 @@ mod terminal {
 impl Stream {
     pub fn is_terminal(self) -> bool {
         let fd: i32 = if self == .stdout { 1 } else { 2 }
+        -- Only the standard output and error descriptors are queried.
         inline if build.target.is_windows() {
-            terminal._isatty(fd) != 0
+            unsafe { terminal._isatty(fd) != 0 }
         } else {
-            inline if build.target.is_unix() { terminal.isatty(fd) != 0 } else { false }
+            inline if build.target.is_unix() { unsafe { terminal.isatty(fd) != 0 } } else { false }
         }
     }
 }

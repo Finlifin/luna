@@ -202,7 +202,11 @@ impl Canvas<W> where W :- ByteWriter {
         }
     }
 
-    fn messages(*self, frame: *Frame, text: str, report: *Report) -> !W.Err void {
+    fn messages(*self, frame: *Frame, text: str, report: *Report) -> !W.Err void
+    where
+        outcomes modify(self) and builtin.read(frame, text, report, .external) and builtin.write(.external)
+            and kill(.external) and system(),
+    {
         let out = self.out.*;
         for row in 0usize..frame.rows.len() {
             let item = frame.rows.get(row).unwrap();
