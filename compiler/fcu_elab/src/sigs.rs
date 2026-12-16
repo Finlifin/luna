@@ -732,6 +732,123 @@ pub fn elaborate_decl_sig(
     Ok(decl.0)
 }
 
+// After collecting the complete where-clause, check that a type
+// parameter projection has a unique source, including trait arguments.
+// Keep the unqualified FieldType term for dependent equality constraints
+// and defer reduction until instantiation.
+// Value parameter fields belong to dependent expression elaboration.
+fn check_projection(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    sym: fcu::SymId,
+    mut pending: Vec<(DeclId, Vec<TermId>, Vec<DeclId>)>,
+) -> Result<(), String> {
+    let pool = &pt.fcu.pool;
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = None;
+    while let Some((interface, args, mut ancestry)) = pending.pop() {
+        if ancestry.contains(&interface) {
+            continue;
+        }
+        ancestry.push(interface);
+        if !seen.insert((interface, args.clone())) {
+            continue;
+        }
+        let Ok(tr) = pt.ensure_trait_header(interface, exec).copied() else {
+            return Err("cannot resolve trait header for associated member".into());
+        };
+        if let Some(member) = fcu_tyres::decode_decl_slice(pool, tr.members)
+            .into_iter()
+            .find(|&id| {
+                pt.fcu.decls.meta(id).is_some_and(|m| {
+                    m.name == sym && matches!(m.kind, DeclKind::AssocType | DeclKind::AssocConst)
+                })
+            })
+        {
+            let projection = (member, args);
+            if selected.as_ref().is_some_and(|old| *old != projection) {
+                return Err(format!(
+                    "ambiguous associated member `{}`",
+                    pool.sym_str(sym)
+                ));
+            }
+            selected = Some(projection);
+            continue;
+        }
+        for cap in fcu_tyres::decode_clauses(pool, tr.super_capabilities) {
+            if let ClauseItem::TraitBound {
+                subject: base,
+                trait_id,
+                trait_args,
+            } = cap
+                && base == tr.self_param
+            {
+                pending.push((
+                    trait_id,
+                    trait_args
+                        .iter()
+                        .map(|&a| semantic_pool::subst_term(pool, pt.tid, a, 0, &args))
+                        .collect(),
+                    ancestry.clone(),
+                ));
+            }
+        }
+    }
+    selected.map(|_| ()).ok_or_else(|| {
+        format!(
+            "no trait bound supplies associated member `{}`",
+            pool.sym_str(sym)
+        )
+    })
+}
+
+fn check_signature_projections(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    capabilities: &[ClauseItem],
+    depth: u32,
+) -> Result<(), String> {
+    let pool = &pt.fcu.pool;
+    if ty.is_preinterned() || capabilities.is_empty() {
+        return Ok(());
+    }
+    if let TermData::FieldType { subject, field } = pool.view(ty)
+        && let TermData::Bound {
+            depth: d,
+            index,
+            sort: Sort::Type,
+        } = pool.view(subject)
+        && d == depth
+        && let TermData::ValSymbol(sym) = pool.view(field)
+    {
+        let mut pending = Vec::new();
+        for cap in capabilities {
+            if let ClauseItem::TraitBound {
+                subject: root,
+                trait_id,
+                trait_args,
+            } = cap
+                && matches!(pool.view(*root), TermData::Bound { depth: 0, index: i, sort: Sort::Type } if i == index)
+            {
+                pending.push((*trait_id, trait_args.to_vec(), Vec::<DeclId>::new()));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        return check_projection(exec, pt, sym, pending);
+    }
+    let mut result = Ok(());
+    semantic_pool::runtime_env::map_term_children(pool, pt.tid, ty, |child, extra| {
+        if result.is_ok() {
+            result = check_signature_projections(exec, pt, child, capabilities, depth + extra);
+        }
+        child
+    });
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 fn elaborate_fn_sig_data(
     exec: &FcuElabExecutor,
@@ -998,6 +1115,13 @@ fn elaborate_fn_sig_data(
         }
         None => TermId::VOID,
     };
+    for (i, spec) in param_specs.iter().enumerate() {
+        check_signature_projections(exec, pt, spec.ty, &capabilities, 1).map_err(|message| {
+            sig_error(pt.fcu, sig_unit, item_file, fn_sig.params[i].span, message)
+        })?;
+    }
+    check_signature_projections(exec, pt, result_ty, &capabilities, 1)
+        .map_err(|message| sig_error(pt.fcu, sig_unit, item_file, item.span, message))?;
     if pt.fcu.decls.meta(decl).is_some_and(|m| {
         m.flags.intersects(
             DeclFlags::C_ABI
@@ -7739,6 +7863,26 @@ pub fn elaborate_trait_assoc(
         }
         _ => None,
     };
+
+    if let Some(eq) = eq_term
+        && let Some(imp) = pt.fcu.decls.impls.get(parent_impl.0)
+        && pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.kind == DeclKind::AssocType)
+    {
+        let bounds = fcu_tyres::decode_impl_clauses(&pt.fcu.pool, imp.clauses);
+        check_signature_projections(exec, pt, eq, &bounds.requirements, 0).map_err(|message| {
+            sig_error(
+                pt.fcu,
+                AnalUnit::trait_assoc(decl),
+                file.file_id,
+                item.span,
+                message,
+            )
+        })?;
+    }
 
     pt.fcu.decls.assoc_recipes.publish(
         decl.0,

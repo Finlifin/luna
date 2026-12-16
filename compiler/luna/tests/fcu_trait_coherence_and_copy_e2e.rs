@@ -808,3 +808,38 @@ fn main() -> i32 { let d = Data { n: 42 } fetch(d.ref) }
         42
     );
 }
+
+#[test]
+fn signature_projection_requires_a_unique_member() {
+    let src = r#"
+trait Source { assoc Item: Type; }
+trait Other { assoc Item: Type; }
+fn pass(x: *T.Item) -> &x *T.Item where T :- Source { x }
+"#;
+    for (case, source, msg) in [
+        ("valid", src.to_owned(), ""),
+        (
+            "missing",
+            src.replace("T.Item", "T.Missing"),
+            "no trait bound supplies associated member",
+        ),
+        (
+            "ambiguous",
+            src.replace("T :- Source", "T :- Source + Other"),
+            "ambiguous associated member",
+        ),
+    ] {
+        let report = check_source(case, &source);
+        assert_eq!(
+            report.error_count == 0,
+            msg.is_empty(),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.diagnostics.join("\n").contains(msg),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+}
