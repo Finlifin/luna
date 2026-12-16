@@ -18,8 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 4ab62dcb or later for
-global constant storage, quote forwarding and local spec views.
+Use a Rust Luna build from this branch at 54195768 or later for
+global constant storage, quote forwarding and trait view verification.
 
 Parenthesized calls in type expressions use the comptime evaluator.
 A function can forward a Type parameter, construct a nominal type from
@@ -114,8 +114,10 @@ resolves local implementations again before checking field accesses.
 Trait methods can declare bounds on whole pointer parameters, heap
 and system effects. Implementations must satisfy those bounds even
 when they rename parameters. Calls through a type variable use the
-trait declaration. Indexed regions, cleanup and projected or quoted
-inputs in trait method outcomes remain open.
+trait declaration. A bound like `read(Self.region(self))` retains its
+view through a generic call. For local implementations it expands to
+the selected fields, including unions and empty views. Indexed regions,
+cleanup and quoted inputs in trait method outcomes remain open.
 
 Runtime pure functions check direct callees transitively, including
 recursive calls, and distinguish local addresses from external reads.

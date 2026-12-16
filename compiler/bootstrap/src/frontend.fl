@@ -324,10 +324,22 @@ fn verify_contracts(
                             _? => s.reject(p, "unsupported trait selector"),
                             null => {},
                         }
-                        if take(s, p.ref, ".") {
-                            s.reject(p, "unsupported trait view projection");
+                        let path = item.self_view.* match {
+                            pos? => {
+                                if nodes.len() != 2usize or nodes[0usize].path.as_str() != "Self" {
+                                    s.reject(pos, "expected a pointer to Self");
+                                }
+                                var q = pos;
+                                paths.abstract_path(scope, files, owner, pos, id, identifier(s, q.ref))
+                            },
+                            null => {
+                                if take(s, p.ref, ".") {
+                                    s.reject(p, "unsupported trait view projection");
+                                }
+                                0usize
+                            },
                         }
-                        effects = paths.add_access(effects, 0usize, item.mask.*);
+                        effects = paths.add_access(effects, path, item.mask.*);
                         cursor = item.next_node.*;
                     }
                     paths.bounds[i].* = effects;
@@ -603,18 +615,15 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 if not shorthand {
                     expect(s, p.ref, "{");
                 }
-                expect(s, p.ref, "self");
-                let start = p;
-                let projected = view_suffix(s, p.ref);
-                if contract.is_some() and projected {
-                    s.reject(start, "abstract receiver has no fields");
-                }
+                let first = paths.parts.len();
+                p = paths.read_parts(s, p, contract.is_some(), 0usize);
+                let count = paths.parts.len() - first;
                 if shorthand {
                     expect(s, p.ref, ";");
                 } else {
                     expect(s, p.ref, "}");
                 }
-                paths.specs.push(SpecView { owner: owner, implementation: implementation, pos: pos, start: start, access: access });
+                paths.specs.push(SpecView { owner: owner, implementation: implementation, pos: pos, first: first, count: count, access: access });
                 continue;
             }
             let is_test = not nested and take(s, p.ref, "test");
@@ -741,7 +750,8 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         },
                         null => {},
                     }
-                    let (mask, after) = parse_outcomes(s, p, names.as_slice(), first, pending.ref, scope.ref, clause, quote_effects.as_slice());
+                    let (mask, after) =
+                        parse_outcomes(s, p, names.as_slice(), first, pending.ref, scope.ref, clause, quote_effects.as_slice(), contract.is_some());
                     p = after;
                     effect_bound = mask;
                     let _ = take(s, p.ref, ",");
@@ -911,7 +921,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let v = paths.specs[i].*;
         let j? = v.implementation else { continue; }
         let ty = scope.wrapper(.pointer, .nominal(instances[j].subject.*));
-        let _ = paths.resolve(scope.ref, files, v.owner, v.start, .pointer(ty));
+        for k in v.first..v.first + v.count {
+            let _ = paths.resolve(scope.ref, files, v.owner, paths.parts[k].*, .pointer(ty));
+        }
     }
     let parameters = Vec<Parameter>.new();
     let decls = Vec<Declaration>.new();
@@ -3075,6 +3087,7 @@ struct QualifiedView {
 }
 
 struct PendingAccess {
+    self_view: ?usize,
     start: usize,
     selection: ?QualifiedView,
     mask: u8,
@@ -3101,7 +3114,8 @@ struct SpecView {
     owner: usize,
     implementation: ?usize,
     pos: usize,
-    start: usize,
+    first: usize,
+    count: usize,
     access: Access,
 }
 
@@ -3125,6 +3139,7 @@ fn view_suffix(s: Input, p: *usize) -> bool {
 }
 
 struct Paths {
+    parts: Vec<usize>,
     traits: Vec<TraitView>,
     specs: Vec<SpecView>,
     constant_result: Vec<bool>,
@@ -3137,6 +3152,7 @@ struct Paths {
 impl Paths {
     fn new() -> Self =
         Paths {
+            parts: Vec<usize>.new(),
             traits: Vec<TraitView>.new(),
             specs: Vec<SpecView>.new(),
             constant_result: Vec<bool>.new(),
@@ -3145,6 +3161,32 @@ impl Paths {
             nodes: Vec<Segment>.new(),
             dependencies: Vec<?usize>.new(),
         }
+
+    fn read_parts(*self, s: Input, start: usize, abstract_receiver: bool, depth: usize) -> usize {
+        var cursor = start;
+        let p = cursor.ref;
+        if depth >= 128usize {
+            s.reject(p.*, "view nesting limit");
+        }
+        if take(s, p, "empty_view") {
+            expect(s, p, "(");
+            expect(s, p, ")");
+        } else if take(s, p, "union_view") {
+            expect(s, p, "(");
+            while not take(s, p, ")") {
+                cursor = self.read_parts(s, cursor, abstract_receiver, depth + 1usize);
+                break while take(s, p, ")");
+                expect(s, p, ",");
+            }
+        } else {
+            expect(s, p, "self");
+            self.parts.push(p.*);
+            if view_suffix(s, p) and abstract_receiver {
+                s.reject(p.*, "abstract receiver has no fields");
+            }
+        }
+        cursor
+    }
 
     fn includes(*self, allowed: usize, actual: usize) -> bool {
         var cursor = actual;
@@ -3170,7 +3212,7 @@ impl Paths {
         builtin.math.bit_or(allowed, mask) == allowed
     }
 
-    fn trait_path(
+    fn trait_effects(
         *self,
         scope: *Namespace,
         files: Slice<Source>,
@@ -3180,6 +3222,8 @@ impl Paths {
         name: str,
         receiver: ValueType,
         ty: ValueType,
+        head: usize,
+        mask: u8,
     ) -> usize {
         let s = files[owner].input();
         let .pointer(ptr) = ty else { s.reject(pos, "expected pointer view"); }
@@ -3194,10 +3238,25 @@ impl Paths {
             .nominal(id) => {
                 let index = scope.method(files, owner, id, name, pos, true, .view = api, .is_spec = true);
                 let v = self.specs[index].*;
-                return self.resolve(scope, files, owner, v.start, ty) while v.owner == owner;
+                if v.owner == owner {
+                    var result = head;
+                    for k in v.first..v.first + v.count {
+                        let path = self.resolve(scope, files, owner, self.parts[k].*, ty);
+                        result = self.add_access(result, path, mask);
+                    }
+                    return result;
+                }
             },
             _ => {},
         }
+
+        let path = self.abstract_path(scope, files, owner, pos, api, name);
+        self.add_access(head, path, mask)
+    }
+
+    fn abstract_path(*self, scope: *Namespace, files: Slice<Source>, owner: usize, pos: usize, api: usize, name: str) -> usize {
+        let s = files[owner].input();
+        let contract = scope.interfaces[api];
 
         -- Keep trait boundaries opaque until a local implementation is selected.
         for i in 0usize..self.traits.len() {
@@ -3207,6 +3266,32 @@ impl Paths {
             return self.prepend(i, 0usize, .abstract_view = true) while identifier(files[contract.owner.*].input(), p.ref) == name;
         }
         s.reject(pos, "unknown abstract view")
+    }
+
+    fn instantiate_bound(*self, scope: *Namespace, files: Slice<Source>, d: Declaration, bound: usize) -> usize {
+        var result = 0usize;
+        var cursor = bound;
+        while cursor != 0usize {
+            let item = self.accesses[cursor - 1usize].*;
+            cursor = item.next_node;
+            if item.path == 0usize {
+                result = self.add_access(result, item.path, item.mask);
+                continue;
+            }
+            let segment = self.nodes[item.path - 1usize].*;
+            if not segment.abstract_view {
+                result = self.add_access(result, item.path, item.mask);
+                continue;
+            }
+            let member = self.traits[segment.field].*;
+            let owner = scope.interfaces[member.interface].owner.*;
+            var p = member.pos;
+            let name = identifier(files[owner].input(), p.ref);
+            let receiver = ValueType.nominal(d.subject.unwrap());
+            let ty = ValueType.pointer(scope.wrapper(.pointer, receiver));
+            result = self.trait_effects(scope, files, d.owner, d.start, member.interface, name, receiver, ty, result, item.mask);
+        }
+        result
     }
 
     fn bind_effects(
@@ -3225,17 +3310,19 @@ impl Paths {
         var effects = 0usize;
         while source != 0usize {
             let item = pending[source - 1usize];
-            let path = item.selection match {
+            effects = item.selection match {
                 selection? => {
                     let api = selection.contract.interface(scope, files, owner);
                     var p = selection.member.*;
                     let member = identifier(files[owner].input(), p.ref);
                     let receiver = selection.receiver.resolve_in(scope, files, owner, clause, env, subject);
-                    self.trait_path(scope, files, owner, item.start.*, api, member, receiver, ty)
+                    self.trait_effects(scope, files, owner, item.start.*, api, member, receiver, ty, effects, item.mask.*)
                 },
-                null => self.resolve(scope, files, owner, item.start.*, ty),
+                null => {
+                    let path = self.resolve(scope, files, owner, item.start.*, ty);
+                    self.add_access(effects, path, item.mask.*)
+                },
             }
-            effects = self.add_access(effects, path, item.mask.*);
             source = item.next_node.*;
         }
         effects
@@ -3295,7 +3382,10 @@ impl Paths {
                     s.reject(pos, "abstract view needs a public contract");
                 }
                 let ptr = scope.wrapper(.pointer, current);
-                result = self.resolve(scope, files, v.owner, v.start, .pointer(ptr), .depth = depth + 1usize);
+                if v.count != 1usize {
+                    s.reject(pos, "expected a single projected view");
+                }
+                result = self.resolve(scope, files, v.owner, self.parts[v.first].*, .pointer(ptr), .depth = depth + 1usize);
                 break;
             }
             let decl = scope.declaration(id);
@@ -3625,6 +3715,7 @@ fn parse_outcomes(
     scope: *Namespace,
     clause: ?usize,
     quotes: Slice<usize>,
+    in_trait: bool,
 ) -> Tuple<u8, usize> {
     var cursor = offset;
     let p = cursor.ref;
@@ -3658,7 +3749,16 @@ fn parse_outcomes(
                     var start = p.*;
                     var selection: ?QualifiedView = null;
                     let root = identifier(s, p);
-                    let key = if qualified_view(s, p.*) {
+                    var self_view: ?usize = null;
+                    let key = if in_trait and root == "Self" {
+                        expect(s, p, ".");
+                        self_view = p.*;
+                        let _ = identifier(s, p);
+                        expect(s, p, "(");
+                        let arg = identifier(s, p);
+                        expect(s, p, ")");
+                        arg
+                    } else if qualified_view(s, p.*) {
                         expect(s, p, ".");
                         expect(s, p, "as");
                         expect(s, p, "(");
@@ -3689,7 +3789,7 @@ fn parse_outcomes(
                         let index? = scope.quote_index(id, key) else { s.reject(pos, "unknown memory view"); }
                         quotes[index]
                     }
-                    pending.push(PendingAccess { start: start, selection: selection, mask: mask, next_node: slot.* });
+                    pending.push(PendingAccess { self_view: self_view, start: start, selection: selection, mask: mask, next_node: slot.* });
                     slot.* = pending.len();
                 }
                 break while take(s, p, ")");
@@ -3883,7 +3983,8 @@ fn check_outcomes(
                     s.reject(d.start, "external effects exceed trait outcomes");
                 }
                 for j in 0usize..req.count.* {
-                    if not paths.includes(paths.bounds[req.first.* + j].*, inputs[d.first + j].*) {
+                    let allowed = paths.instantiate_bound(scope, files, d, paths.bounds[req.first.* + j].*);
+                    if not paths.includes(allowed, inputs[d.first + j].*) {
                         s.reject(d.start, "parameter access exceeds trait outcomes");
                     }
                 }

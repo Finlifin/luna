@@ -231,6 +231,12 @@ where A: Type, requires A :- State, outcomes read(p)
 { p.get() }
 fn main() -> i32 { let d = Data { n: 42, m: 0 } fetch(d.ref) }
 """
+TRAIT_REGION = TRAIT_ACCESS.replace("read(self)", "read(Self.region(self))").replace(
+    "read(p)", "read(A.as(State).region(p))"
+)
+TRAIT_UNION = TRAIT_REGION.replace("self.n'refcell", "union_view(self.n'refcell, self.m'refcell)").replace(
+    "m: i32", "m: i32, z: i32"
+).replace("m: 0", "m: 7, z: 1")
 TRAIT_RENAME = """
 trait Inspect {
     fn inspect(*self, other: *i32) -> i32 where outcomes read(self) and write(other);
@@ -275,6 +281,12 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
 
 
 CASES = {
+    "trait_region_generic": (TRAIT_REGION, 42),
+    "trait_region_wrong": (TRAIT_REGION.replace("self.n.*", "self.m.*"), None),
+    "trait_region_write": (TRAIT_REGION.replace("{ self.n.* }", "{ self.n.* = 2; self.n.* }"), None),
+    "trait_region_union": (TRAIT_UNION.replace("self.n.*", "self.m.*"), 7),
+    "trait_region_union_wrong": (TRAIT_UNION.replace("self.n.*", "self.z.*"), None),
+    "trait_region_empty": (TRAIT_REGION.replace("self.n'refcell", "empty_view()"), None),
     "trait_access_rename": (TRAIT_RENAME, 42),
     "trait_access_rename_read": (TRAIT_RENAME.replace("self.n.*", "dst.*"), None),
     "trait_access_rename_write": (TRAIT_RENAME.replace("dst.* = 1", "self.n.* = 1"), None),
