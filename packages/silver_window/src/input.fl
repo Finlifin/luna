@@ -53,9 +53,9 @@ impl KeyModifiers {
 }
 
 pub struct PointerSample {
-    pos: Vec2,
-    timestamp_ns: u64,
-    pressure: f32,
+    pub pos: Vec2,
+    pub timestamp_ns: u64,
+    pub pressure: f32,
 }
 
 derive Clone, Copy, Debug for PointerSample;
@@ -100,6 +100,31 @@ impl InputResampler {
 
     pub fn sample_count(*self) -> usize {
         self.samples.len()
+    }
+
+    -- Return physical pixels and pixels/second. Never extrapolate a
+    -- stale gesture, a discontinuity, or more than half a refresh period.
+    pub fn predict(*self, target: u64, interval: u64) -> ?Tuple<Vec2, Vec2> {
+        let last? = self.samples.back() else { return null; }
+        let point? = self.resample_at(target) else { return null; }
+        let still = (point, Vec2.zero());
+        return still while target < last.timestamp_ns or target - last.timestamp_ns > 32000000u64;
+        var i = self.samples.len() - 1usize;
+        while i > 0usize {
+            i -= 1usize;
+            let older? = self.samples.get(i) else { break; }
+            let dt = last.timestamp_ns.saturating_sub(older.timestamp_ns);
+            continue while dt < 500000u64;
+            return still while dt > 24000000u64;
+            let rate = 1000000000.0f32 / dt.as(f32);
+            let vx = (last.pos.x - older.pos.x) * rate;
+            let vy = (last.pos.y - older.pos.y) * rate;
+            let lead = (target - last.timestamp_ns).min(interval / 2u64).min(6000000u64).as(f32) * 0.000000001f32;
+            let x = point.x + (vx * lead).clamp(-12.0f32, 12.0f32);
+            let y = point.y + (vy * lead).clamp(-12.0f32, 12.0f32);
+            return (Vec2.new(x, y), Vec2.new(vx, vy));
+        }
+        still
     }
 
     pub fn resample_at(*self, target_ns: u64) -> ?Vec2 {

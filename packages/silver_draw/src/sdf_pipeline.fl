@@ -10,7 +10,7 @@
     Features:
     - Zero-pointer 144-byte (`9 x vec4` std430-aligned) `SdfInstance` POD records.
     - Hierarchical clip-stack intersection & damage/viewport frustum culling.
-    - Track-1 damped-spring presentation offsets baked directly into instance bounds.
+    - Retained Track-1 layer indices share a byte-packed flag word with paint flags.
     - Reuses internal `Vec` capacity across frames (0 heap reallocations after warmup).
 -}
 use builtin.math.{bit_or, wrapping_shl}
@@ -213,7 +213,16 @@ impl SdfPassPlan {
     Retains backing `Vec` allocations across frames for zero-allocation steady-state
     120-240 FPS animation submission.
 -}
+struct LayerSpec {
+    parent: u32,
+    bounds: Rect,
+    slot: ?u32,
+}
+
+derive Clone, Copy for LayerSpec;
+
 pub struct SdfInstanceBatch {
+    layers: Vec<LayerSpec>,
     instances: Vec<SdfInstance>,
     clip_stack: Vec<Rect>,
     last_plan: ?SdfPassPlan,
@@ -221,7 +230,7 @@ pub struct SdfInstanceBatch {
 
 impl SdfInstanceBatch {
     pub fn new() -> Self {
-        SdfInstanceBatch { instances: Vec<SdfInstance>.new(), clip_stack: Vec<Rect>.new(), last_plan: null }
+        SdfInstanceBatch { layers: Vec<LayerSpec>.new(), instances: Vec<SdfInstance>.new(), clip_stack: Vec<Rect>.new(), last_plan: null }
     }
 
     pub fn clear(*self)
@@ -230,12 +239,17 @@ impl SdfInstanceBatch {
             modify(self)
                 and read(.heap)
                 and write(.heap)
+                and kill(self.layers.buffer())
                 and kill(self.instances.buffer())
                 and kill(self.clip_stack.buffer())
                 and kill(.heap)
                 and system(),
     {
-        self.instances.clear();
+        -- Both arenas contain only POD records. Rewind their typed cursors.
+        unsafe {
+            self.instances.set_len(0usize);
+            self.layers.set_len(0usize);
+        }
         self.clip_stack.clear();
     }
 
@@ -271,6 +285,8 @@ impl SdfInstanceBatch {
                 and modify(stream)
                 and read(.heap)
                 and write(.heap)
+                and kill(.heap)
+                and kill(self.layers.buffer())
                 and kill(self.instances.buffer())
                 and kill(self.clip_stack.buffer())
                 and system(),
@@ -284,20 +300,35 @@ impl SdfInstanceBatch {
         var clear_col = LinearColor.new(0.0f32, 0.0f32, 0.0f32, 1.0f32);
         var culled: usize = 0usize;
 
+        var layer = 0u32;
         let cmd_count = stream.command_count();
         for i in 0usize..cmd_count {
             let cmd = stream.command_at(i);
             let cur_clip = self.current_clip(active_region);
+            let start = self.instances.len();
             cmd match {
-                .clear(c) => {
-                    clear_col = c;
+                .clear(c) => { clear_col = c; },
+                .begin_layer(slot, bounds) => {
+                    self.layers.push(LayerSpec { parent: layer, bounds: bounds, slot: slot });
+                    layer = self.layers.len().as(u32);
+                },
+                .end_layer => {
+                    if layer > 0u32 { layer = self.layers[layer.as(usize) - 1usize].parent.*; }
                 },
                 .push_clip(r) => {
-                    let next_clip = intersect_rect(cur_clip, r);
-                    self.clip_stack.push(next_clip);
+                    if layer == 0u32 {
+                        self.clip_stack.push(intersect_rect(cur_clip, r));
+                    } else {
+                        self.layers.push(LayerSpec { parent: layer, bounds: r, slot: null });
+                        layer = self.layers.len().as(u32);
+                    }
                 },
                 .pop_clip => {
-                    let _ = self.clip_stack.pop();
+                    if layer == 0u32 {
+                        let _ = self.clip_stack.pop();
+                    } else {
+                        layer = self.layers[layer.as(usize) - 1usize].parent.*;
+                    }
                 },
                 .shadow(sh) => {
                     let pad = sh.blur_radius * 2.0f32 + f32_max(0.0f32, sh.spread);
@@ -309,7 +340,7 @@ impl SdfInstanceBatch {
                                 sh.bounds.width + pad * 2.0f32,
                                 sh.bounds.height + pad * 2.0f32,
                             );
-                    if not rects_overlap(srect, cur_clip) {
+                    if layer == 0u32 and not rects_overlap(srect, cur_clip) {
                         culled = culled + 1usize;
                     } else {
                         self
@@ -336,7 +367,7 @@ impl SdfInstanceBatch {
                     } else {
                         let pres = stream.presentation_for_slot(q.spring_slot, frame_number);
                         let moved = pres.transform_rect(q.bounds);
-                        if not rects_overlap(moved, cur_clip) {
+                        if layer == 0u32 and not rects_overlap(moved, cur_clip) {
                             culled = culled + 1usize;
                         } else {
                             let kind = if qf.use_squircle { SDF_KIND_SQUIRCLE } else { SDF_KIND_QUAD }
@@ -367,8 +398,8 @@ impl SdfInstanceBatch {
                                 },
                                 .oklch_gradient(o0, o1, p0, p1) => {
                                     flags = bit_or(flags, SDF_FLAG_OKLCH_GRADIENT);
-                                    ca = color_to_vec4(o0.to_linear());
-                                    cb = color_to_vec4(o1.to_linear());
+                                    ca = [o0.l, o0.c, o0.h_deg, o0.alpha];
+                                    cb = [o1.l, o1.c, o1.h_deg, o1.alpha];
                                     gp = [p0.x, p0.y, p1.x, p1.y];
                                 },
                             }
@@ -400,9 +431,9 @@ impl SdfInstanceBatch {
                         let gw = pg.entry.width.as(f32);
                         let gh = pg.entry.height.as(f32);
                         let gx = builtin.math.floor(origin.x + 0.5f32) + builtin.math.floor(pg.x);
-                        let gy = builtin.math.floor(origin.y + pg.y + 0.5f32);
+                        let gy = builtin.math.floor(origin.y + pg.y + 0.5f32) + stream.text_offset_y(run_idx);
                         let grect = Rect.new(gx, gy, gw, gh);
-                        if not rects_overlap(grect, cur_clip) {
+                        if layer == 0u32 and not rects_overlap(grect, cur_clip) {
                             culled = culled + 1usize;
                         } else {
                             let gflags = if pg.entry.flags.is_color { SDF_FLAG_COLOR_GLYPH } else { 0u32 }
@@ -436,7 +467,7 @@ impl SdfInstanceBatch {
                     let max_x = f32_max(bz.a.x, f32_max(bz.b.x, bz.c.x)) + pad;
                     let max_y = f32_max(bz.a.y, f32_max(bz.b.y, bz.c.y)) + pad;
                     let brect = Rect.new(min_x, min_y, max_x - min_x, max_y - min_y);
-                    if not rects_overlap(brect, cur_clip) {
+                    if layer == 0u32 and not rects_overlap(brect, cur_clip) {
                         culled = culled + 1usize;
                     } else {
                         let col4 = color_to_vec4(bz.color);
@@ -457,6 +488,13 @@ impl SdfInstanceBatch {
                             );
                     }
                 },
+            }
+            if layer != 0u32 {
+                -- Low byte holds paint flags. Zero denotes the static root.
+                assert(layer <= 0x00ffffffu32);
+                for j in start..self.instances.len() {
+                    self.instances[j].meta[1usize].* += layer * 256u32;
+                }
             }
         }
 

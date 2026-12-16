@@ -1,5 +1,5 @@
-use backend.{BackendFeatures, BackendKind, DualRenderBackend, WaylandAccelFlags}
-use primitives.{LayerFlags, PrimitiveStream, QuadPrimitive, ShadowPrimitive, SpringTrack}
+use backend.{Compositor, FrameArena, BackendFeatures, BackendKind, DualRenderBackend, WaylandAccelFlags}
+use primitives.{PresentationState, SpringProperty, LayerFlags, PrimitiveStream, QuadPrimitive, ShadowPrimitive, SpringTrack}
 use sdf_pipeline.{
     SDF_FLAG_HAS_BORDER,
     SDF_FLAG_OKLCH_GRADIENT,
@@ -186,4 +186,78 @@ test silver_draw_vulkan_first_and_wgpu_fallback_dispatch {
     check(fb_sub.backend_kind == BackendKind.wgpu_fallback);
     check(not fb_sub.dynamic_rendering_active);
     check(fallback.pixel_srgb(70u32, 32u32)[2usize].* > fallback.pixel_srgb(2u32, 2u32)[2usize].*);
+}
+
+test retained_layer_commit_and_retarget {
+    var stream = PrimitiveStream.new();
+    var atlas = GlyphAtlas.new(64u32, 64u32, 16u32, 16u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let y = stream.add_spring(SpringTrack.new(0.0f32, 50.0f32, 180.0f32, 24.0f32)
+        .for_property(SpringProperty.offset_y).with_velocity(8.0f32));
+    let opacity = stream.add_spring(SpringTrack.new(0.5f32, 0.5f32, 180.0f32, 24.0f32)
+        .for_property(SpringProperty.opacity));
+    let r = Rect.new(0.0f32, 0.0f32, 80.0f32, 40.0f32);
+    stream.begin_layer(y, r);
+    stream.emit_push_clip(r);
+    stream.begin_layer(opacity, r);
+    stream.emit_shadow(ShadowPrimitive {
+        bounds: r, radii: CornerRadii.uniform(4.0f32), offset: Vec2.new(0.0f32, 3.0f32),
+        blur_radius: 4.0f32, spread: 0.0f32, color: LinearColor.new(0.0f32, 0.0f32, 0.0f32, 0.25f32),
+    });
+    stream.end_layer();
+    stream.emit_pop_clip();
+    stream.end_layer();
+
+    var first = FrameArena.new();
+    var second = FrameArena.new();
+    var animator = Compositor.new();
+    first.capture(stream.ref, atlas.ref, 180u32, 120u32, 2.0f32);
+    animator.sample(first.ref, 0.0f32);
+    animator.presented(first.ref, 1u64);
+    let start? = first.presentation(y) else { builtin.control.runtime_abort(); }
+    check(start.velocity == 8.0f32);
+    check(first.batch.instance_at(0usize).meta[1usize].* / 256u32 == 3u32);
+    check(animator.layers[1usize].clipped.* == 1u32);
+    check(animator.layers[2usize].parent.* == 2u32);
+    check(animator.layers[2usize].opacity.* == 0.5f32);
+
+    check(stream.retarget(y, -15.0f32));
+    atlas.reset();
+    second.capture(stream.ref, atlas.ref, 180u32, 120u32, 2.0f32);
+    stream.clear_commands();
+    check(first.generation != second.generation);
+    check(first.batch.instance_count() == 1usize);
+    animator.sample(first.ref, 0.04f32);
+    animator.presented(first.ref, 2u64);
+    let before? = first.presentation(y) else { builtin.control.runtime_abort(); }
+    check(before.offset_y > 0.0f32 and before.velocity > 0.0f32);
+    check_near(animator.layers[0usize].y.*, before.offset_y * 2.0f32, 0.001f32);
+    animator.sample(second.ref, 0.0f32);
+    animator.presented(second.ref, 3u64);
+    let after? = second.presentation(y) else { builtin.control.runtime_abort(); }
+    check(after.offset_y == before.offset_y and after.velocity == before.velocity);
+    for i in 0usize..480usize {
+        animator.sample(second.ref, 1.0f32 / 240.0f32);
+        animator.presented(second.ref, 4u64 + i.as(u64));
+    }
+    let end? = second.presentation(y) else { builtin.control.runtime_abort(); }
+    check(not animator.running() and end.offset_y == -15.0f32 and end.velocity == 0.0f32);
+    check(first.batch.instance_at(0usize).bounds_y() == 3.0f32);
+    first.capture(stream.ref, atlas.ref, 180u32, 120u32, 2.0f32);
+    check(first.batch.instance_count() == 0usize);
+    check(first.presentation(y) matches null);
+}
+
+test inverse_compositor_transforms {
+    let r = Rect.new(0.0f32, 0.0f32, 80.0f32, 40.0f32);
+    let turn = PresentationState.sample(SpringProperty.rotation, 1.5707963f32, 0.0f32, 1u64);
+    let p? = turn.unproject(r, Vec2.new(40.0f32, 30.0f32)) else { builtin.control.runtime_abort(); }
+    check_near(p.x, 50.0f32, 0.001f32);
+    check_near(p.y, 20.0f32, 0.001f32);
+    let zoom = PresentationState.sample(SpringProperty.scale, 2.0f32, 0.0f32, 2u64);
+    let q? = zoom.unproject(r, Vec2.new(80.0f32, 40.0f32)) else { builtin.control.runtime_abort(); }
+    check(q.x == 60.0f32 and q.y == 30.0f32);
+    let clip = PresentationState.sample(SpringProperty.clip_width, 25.0f32, 0.0f32, 3u64);
+    check(clip.unproject(r, Vec2.new(30.0f32, 20.0f32)) matches null);
 }

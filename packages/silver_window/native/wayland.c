@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fractional-scale-v1.h"
+#include "presentation-time.h"
 #include "text-input-unstable-v3.h"
 #include "viewporter.h"
 #include "xdg-decoration-unstable-v1.h"
@@ -7,10 +8,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -22,13 +25,21 @@ typedef struct {
   struct wl_buffer *buffer;
   uint32_t *pixels;
   int w, h;
-  bool busy;
+  bool busy, xbgr;
 } Buffer;
 typedef struct {
   int32_t kind, x, y, detail;
   char *text;
 } Event;
+#include "../../silver_draw/native/vulkan.h"
+
 typedef struct Window {
+  Gpu *gpu;
+  struct wp_presentation *timing;
+  bool monotonic;
+  uint64_t wait_deadline, motion_ns;
+  uint32_t motion_ms;
+  int wake_fd;
   struct wl_display *display;
   struct wl_registry *registry;
   struct wl_compositor *compositor;
@@ -62,12 +73,25 @@ typedef struct Window {
   int w, h, next_w, next_h, scale, x, y, finger, repeat_ms, repeat_delay;
   uint32_t repeat_key;
   uint64_t repeat_at;
-  bool ready, closed, composing;
+  bool supports_xbgr;
+  bool ready, closed, failure_reported, composing;
   Buffer buffers[3];
   Event queue[256], last;
   unsigned head, count;
 } Window;
 
+uint64_t sw_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+uint64_t sw_last_present(Window *w) {
+  return w->gpu ? atomic_load(&w->gpu->presented_ns) : 0;
+}
+uint64_t sw_refresh(Window *w) {
+  return w->gpu ? atomic_load(&w->gpu->refresh_ns) : 0;
+}
+uint64_t sw_motion_ns(Window *w) { return w->motion_ns; }
 uint64_t sw_now(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -81,7 +105,7 @@ int sw_height(Window *w) { return pixels(w->h, w->scale); }
 int sw_scale(Window *w) { return w->scale; }
 static void emit(Window *w, int kind, int a, int b, int c, const char *text) {
   unsigned i = (w->head + w->count) % 256;
-  if (w->count && (kind == 6 || kind == 2) &&
+  if (w->count && ((kind == 6 && w->count >= 192) || kind == 2) &&
       w->queue[(i + 255) % 256].kind == kind)
     i = (i + 255) % 256;
   else if (w->count == 256) {
@@ -91,12 +115,20 @@ static void emit(Window *w, int kind, int a, int b, int c, const char *text) {
     w->count++;
   w->queue[i] = (Event){kind, a, b, c, text ? strdup(text) : NULL};
 }
+static void gpu_configure(Window *w) {
+  if (w->viewport)
+    wp_viewport_set_destination(w->viewport, w->w, w->h);
+  else
+    wl_surface_set_buffer_scale(w->surface, w->scale / 120);
+}
 static void resize(Window *w) {
   if (sw_width(w) < 1 || sw_height(w) < 1 ||
       (int64_t)sw_width(w) * sw_height(w) > 33554432) {
     w->closed = true;
     return;
   }
+  if (w->gpu)
+    gpu_configure(w);
   emit(w, 2, sw_width(w), sw_height(w), 0, NULL);
 }
 static void ping(void *d, struct xdg_wm_base *s, uint32_t serial) {
@@ -121,7 +153,8 @@ static void size_hint(void *d, struct xdg_toplevel *t, int32_t width,
   w->next_h = height;
 }
 static void close_window(void *d, struct xdg_toplevel *t) {
-  ((Window *)d)->closed = true;
+  // A toplevel close is a request. The client may keep drawing to confirm.
+  emit(d, 1, 0, 0, 0, NULL);
 }
 static const struct xdg_toplevel_listener top_listener = {
     .configure = size_hint, .close = close_window};
@@ -167,8 +200,8 @@ static void discard(Buffer *b) {
     munmap(b->pixels, (size_t)b->w * b->h * 4);
   *b = (Buffer){0};
 }
-static bool allocate(Window *w, Buffer *b, int x, int y) {
-  if (b->w == x && b->h == y)
+static bool allocate(Window *w, Buffer *b, int x, int y, bool xbgr) {
+  if (b->w == x && b->h == y && b->xbgr == xbgr)
     return true;
   discard(b);
   int fd = memfd_create("silver", MFD_CLOEXEC);
@@ -190,13 +223,15 @@ static bool allocate(Window *w, Buffer *b, int x, int y) {
     munmap(p, n);
     return false;
   }
-  b->buffer =
-      wl_shm_pool_create_buffer(pool, 0, x, y, x * 4, WL_SHM_FORMAT_XRGB8888);
+  b->buffer = wl_shm_pool_create_buffer(pool, 0, x, y, x * 4,
+                                        xbgr ? WL_SHM_FORMAT_XBGR8888
+                                             : WL_SHM_FORMAT_XRGB8888);
   wl_shm_pool_destroy(pool);
   if (!b->buffer) {
     munmap(p, n);
     return false;
   }
+  b->xbgr = xbgr;
   b->pixels = p;
   b->w = x;
   b->h = y;
@@ -211,14 +246,14 @@ int sw_ready(Window *w) {
       return 1;
   return 0;
 }
-static Buffer *acquire(Window *w) {
+static Buffer *acquire(Window *w, bool xbgr) {
   if (!sw_ready(w))
     return NULL;
   for (int i = 0; i < 3; i++) {
     Buffer *b = &w->buffers[i];
     if (b->busy)
       continue;
-    if (allocate(w, b, sw_width(w), sw_height(w)))
+    if (allocate(w, b, sw_width(w), sw_height(w), xbgr))
       return b;
     w->closed = true;
     break;
@@ -240,16 +275,149 @@ static void submit(Window *w, Buffer *b) {
   wl_surface_commit(w->surface);
   wl_display_flush(w->display);
 }
+int sw_gpu_active(Window *w) { return w->gpu != NULL; }
+Gpu *sw_gpu_open(Window *w) {
+  if (w->gpu)
+    return w->gpu;
+  Gpu *g = calloc(1, sizeof *g);
+  if (!g || !gpu_init(g, w->display, w->surface)) {
+    gpu_drop(g);
+    return NULL;
+  }
+  VkPhysicalDeviceProperties props;
+  vkGetPhysicalDeviceProperties(g->physical, &props);
+  fprintf(stderr, "Silver Vulkan 1.3 / %s\n", props.deviceName);
+  g->display = w->display;
+  g->interrupt_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  g->events = wl_display_create_queue(w->display);
+  g->wrapped = wl_proxy_create_wrapper(w->surface);
+  if (g->interrupt_fd < 0 || !g->events || !g->wrapped) {
+    if (g->interrupt_fd >= 0)
+      close(g->interrupt_fd);
+    if (g->wrapped)
+      wl_proxy_wrapper_destroy(g->wrapped);
+    if (g->events)
+      wl_event_queue_destroy(g->events);
+    gpu_drop(g);
+    return NULL;
+  }
+  wl_proxy_set_queue((struct wl_proxy *)g->wrapped, g->events);
+  if (w->timing && w->monotonic) {
+    g->timing = wl_proxy_create_wrapper(w->timing);
+    if (g->timing)
+      wl_proxy_set_queue((struct wl_proxy *)g->timing, g->events);
+  }
+  gpu_configure(w);
+  w->gpu = g;
+  return g;
+}
+
+// Only the compositor dispatches this queue. The original wl_surface and
+// its input/configure listeners remain on the UI queue.
+static void tick_done(void *data, struct wl_callback *cb, uint32_t time) {
+  Gpu *g = data;
+  wl_callback_destroy(cb);
+  g->tick = NULL;
+}
+static const struct wl_callback_listener tick_listener = {tick_done};
+
+void sw_gpu_interrupt(Gpu *g) {
+  if (!g)
+    return;
+  uint64_t n = 1;
+  while (write(g->interrupt_fd, &n, sizeof n) < 0 && errno == EINTR) {
+  }
+}
+
+int sw_gpu_wait(Gpu *g) {
+  while (g->tick) {
+    if (wl_display_prepare_read_queue(g->display, g->events) < 0) {
+      if (wl_display_dispatch_queue_pending(g->display, g->events) < 0)
+        return 0;
+      continue;
+    }
+    struct pollfd fds[2] = {{wl_display_get_fd(g->display), POLLIN, 0},
+                            {g->interrupt_fd, POLLIN, 0}};
+    if (wl_display_flush(g->display) < 0) {
+      if (errno != EAGAIN) {
+        wl_display_cancel_read(g->display);
+        return 0;
+      }
+      fds[0].events |= POLLOUT;
+    }
+    int rc = poll(fds, 2, -1);
+    if (rc < 0 || fds[1].revents || !(fds[0].revents & POLLIN)) {
+      wl_display_cancel_read(g->display);
+      if ((rc < 0 && errno != EINTR) || fds[1].revents ||
+          (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)))
+        return 0;
+      continue;
+    }
+    if (wl_display_read_events(g->display) < 0)
+      return 0;
+  }
+  return 1;
+}
+
+static void feedback_output(void *data, struct wp_presentation_feedback *f,
+                            struct wl_output *o) {}
+static void release_feedback(void *data, struct wp_presentation_feedback *f) {
+  Gpu *g = data;
+  for (int i = 0; i < 4; i++)
+    if (g->feedback[i] == f)
+      g->feedback[i] = NULL;
+  wp_presentation_feedback_destroy(f);
+}
+static void presented(void *data, struct wp_presentation_feedback *f,
+                      uint32_t hi, uint32_t lo, uint32_t ns, uint32_t refresh,
+                      uint32_t seq_hi, uint32_t seq_lo, uint32_t flags) {
+  Gpu *g = data;
+  uint64_t stamp = (((uint64_t)hi << 32) | lo) * 1000000000ull + ns;
+  if (stamp > atomic_load(&g->presented_ns)) {
+    atomic_store(&g->refresh_ns, refresh);
+    atomic_store(&g->presented_ns, stamp);
+  }
+  release_feedback(g, f);
+}
+static const struct wp_presentation_feedback_listener feedback_listener = {
+    feedback_output, presented, release_feedback};
+int sw_gpu_present(Gpu *g) {
+  if (!g || !g->pending || g->tick)
+    return 0;
+  g->tick = wl_surface_frame(g->wrapped);
+  if (!g->tick)
+    return 0;
+  wl_callback_add_listener(g->tick, &tick_listener, g);
+  if (g->timing) {
+    for (int i = 0; i < 4; i++)
+      if (!g->feedback[i]) {
+        struct wp_presentation_feedback *f =
+            wp_presentation_feedback(g->timing, g->wrapped);
+        if (f) {
+          g->feedback[i] = f;
+          wp_presentation_feedback_add_listener(f, &feedback_listener, g);
+        }
+        break;
+      }
+  }
+  if (!gpu_present(g))
+    return 0;
+  if (g->rebuild) {
+    wl_callback_destroy(g->tick);
+    g->tick = NULL;
+  }
+  return wl_display_flush(g->display) >= 0 || errno == EAGAIN;
+}
 static uint32_t swap_rb(uint32_t c) {
   return (c & 0xff00) | ((c & 255) << 16) | ((c >> 16) & 255);
 }
 int sw_present(Window *w, const uint8_t *p, int width, int height, int native) {
   if (width != sw_width(w) || height != sw_height(w) || !p)
     return 0;
-  Buffer *b = acquire(w);
+  Buffer *b = acquire(w, !native && w->supports_xbgr);
   if (!b)
     return 0;
-  if (native)
+  if (native || b->xbgr)
     memcpy(b->pixels, p, (size_t)width * height * 4);
   else
     for (int i = 0; i < width * height; i++) {
@@ -268,7 +436,7 @@ static void motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x,
   Window *w = d;
   w->x = wl_fixed_to_int(x);
   w->y = wl_fixed_to_int(y);
-  mouse(w, 6, 0);
+  mouse(w, 6, (int32_t)time);
 }
 static void enter(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
@@ -591,6 +759,20 @@ const char *sw_paste(Window *w) {
   close(f[0]);
   return w->paste;
 }
+static void shm_format(void *d, struct wl_shm *shm, uint32_t format) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  // RGBA bytes already match XBGR on little-endian displays.
+  if (format == WL_SHM_FORMAT_XBGR8888)
+    ((Window *)d)->supports_xbgr = true;
+#endif
+}
+static const struct wl_shm_listener shm_listener = {shm_format};
+static void presentation_clock(void *data, struct wp_presentation *p,
+                               uint32_t id) {
+  ((Window *)data)->monotonic = id == CLOCK_MONOTONIC;
+}
+static const struct wp_presentation_listener time_listener = {
+    presentation_clock};
 static void global(void *d, struct wl_registry *r, uint32_t name,
                    const char *type, uint32_t v) {
   Window *w = d;
@@ -600,8 +782,17 @@ static void global(void *d, struct wl_registry *r, uint32_t name,
         wl_registry_bind(r, name, &iface##_interface, v > max ? max : v);      \
     return;                                                                    \
   }
+  if (!w->timing && !strcmp(type, "wp_presentation")) {
+    w->timing = wl_registry_bind(r, name, &wp_presentation_interface, 1);
+    wp_presentation_add_listener(w->timing, &time_listener, w);
+    return;
+  }
   BIND(compositor, wl_compositor, 4, 6)
-  BIND(shm, wl_shm, 1, 1)
+  if (!w->shm && v >= 1 && !strcmp(type, "wl_shm")) {
+    w->shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
+    wl_shm_add_listener(w->shm, &shm_listener, w);
+    return;
+  }
   BIND(seat, wl_seat, 4, 4)
   BIND(shell, xdg_wm_base, 1, 1)
   BIND(decorations, zxdg_decoration_manager_v1, 1, 1)
@@ -615,6 +806,19 @@ static const struct wl_registry_listener registry_listener = {global, removed};
 void sw_close(Window *w) {
   if (!w)
     return;
+  if (w->gpu) {
+    if (w->gpu->tick)
+      wl_callback_destroy(w->gpu->tick);
+    for (int i = 0; i < 4; i++)
+      if (w->gpu->feedback[i])
+        wp_presentation_feedback_destroy(w->gpu->feedback[i]);
+    if (w->gpu->timing)
+      wl_proxy_wrapper_destroy(w->gpu->timing);
+    wl_proxy_wrapper_destroy(w->gpu->wrapped);
+    wl_event_queue_destroy(w->gpu->events);
+    close(w->gpu->interrupt_fd);
+    gpu_drop(w->gpu);
+  }
   for (unsigned i = 0; i < w->count; i++)
     free(w->queue[(w->head + i) % 256].text);
   free(w->last.text);
@@ -654,10 +858,13 @@ void sw_close(Window *w) {
   DROP(cursor, wl_surface);
   DROP(surface, wl_surface);
   DROP(shm, wl_shm);
+  DROP(timing, wp_presentation);
   DROP(compositor, wl_compositor);
   DROP(registry, wl_registry);
   if (w->display)
     wl_display_disconnect(w->display);
+  if (w->wake_fd >= 0)
+    close(w->wake_fd);
   free(w);
 }
 void sw_title(Window *w, const char *title) {
@@ -667,6 +874,9 @@ Window *sw_open(const char *title, int width, int height) {
   Window *w = calloc(1, sizeof *w);
   if (!w)
     return NULL;
+  w->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (w->wake_fd < 0)
+    goto fail;
   w->display = wl_display_connect(NULL);
   w->ctx = xkb_context_new(0);
   w->w = width;
@@ -724,6 +934,7 @@ fail:
   sw_close(w);
   return NULL;
 }
+int sw_wake_fd(Window *w) { return w->wake_fd; }
 void sw_wait(Window *w, int ms) {
   if (w->count || w->closed)
     return;
@@ -737,26 +948,89 @@ void sw_wait(Window *w, int ms) {
     if (ms < 0 || ms > left)
       ms = left;
   }
-  struct pollfd p = {wl_display_get_fd(w->display), POLLIN, 0};
-  if (wl_display_dispatch_pending(w->display) < 0) {
-    w->closed = true;
+  struct pollfd p[2] = {{wl_display_get_fd(w->display), POLLIN, 0},
+                        {w->wake_fd, POLLIN, 0}};
+  // The WSI implementation has its own event queue on this display. It
+  // may already have read our frame callback. Dispatch before sleeping,
+  // and pair every successful prepare with exactly one read or cancel.
+  if (wl_display_prepare_read(w->display) < 0) {
+    if (wl_display_dispatch_pending(w->display) < 0)
+      w->closed = true;
     return;
   }
-  if (wl_display_flush(w->display) < 0 && errno == EAGAIN)
-    p.events |= POLLOUT;
-  if (!w->count && poll(&p, 1, ms) > 0 &&
-      (p.revents & (POLLIN | POLLERR | POLLHUP)) &&
-      wl_display_dispatch(w->display) < 0)
-    w->closed = true;
+  if (wl_display_flush(w->display) < 0) {
+    if (errno != EAGAIN) {
+      wl_display_cancel_read(w->display);
+      w->closed = true;
+      return;
+    }
+    p[0].events |= POLLOUT;
+  }
+  int rc;
+  if (w->wait_deadline && ms != 0) {
+    uint64_t now = sw_now_ns();
+    uint64_t left = w->wait_deadline > now ? w->wait_deadline - now : 0;
+    if (ms > 0 && left > (uint64_t)ms * 1000000)
+      left = (uint64_t)ms * 1000000;
+    struct timespec span = {left / 1000000000, left % 1000000000};
+    rc = ppoll(p, 2, &span, NULL);
+  } else
+    rc = poll(p, 2, ms);
+  if (rc > 0 && (p[0].revents & (POLLIN | POLLERR | POLLHUP))) {
+    if (wl_display_read_events(w->display) < 0 ||
+        wl_display_dispatch_pending(w->display) < 0)
+      w->closed = true;
+  } else {
+    wl_display_cancel_read(w->display);
+    if (rc < 0 && errno != EINTR)
+      w->closed = true;
+  }
+  if (rc > 0 && (p[1].revents & POLLIN)) {
+    uint64_t completed;
+    (void)read(w->wake_fd, &completed, sizeof completed);
+  }
+}
+void sw_wait_until(Window *w, uint64_t deadline) {
+  w->wait_deadline = deadline;
+  sw_wait(w, -1);
+  w->wait_deadline = 0;
 }
 int sw_poll(Window *w, Event *out) {
   sw_wait(w, 0);
-  if (w->closed)
-    return 1;
+  if (w->closed) {
+    if (w->failure_reported)
+      return 0;
+    w->failure_reported = true;
+    *out = (Event){.kind = 12};
+    return out->kind;
+  }
   if (!w->count)
     return 0;
   free(w->last.text);
   *out = w->last = w->queue[w->head];
+  if (out->kind == 6) {
+    // Wayland timestamps have a compositor-specific epoch and wrap at 2^32 ms.
+    uint32_t stamp = (uint32_t)out->detail;
+    uint32_t delta = stamp - w->motion_ms;
+    uint64_t now = sw_now_ns();
+    if (!stamp || !w->motion_ms || delta > 100 ||
+        now - w->motion_ns > 100000000) {
+      // Anchor a batch at its newest packet so backlogged samples retain
+      // their relative timing even if the client reads them all at once.
+      uint32_t span = 0;
+      for (unsigned i = 1; stamp && i < w->count; ++i) {
+        Event *next = &w->queue[(w->head + i) % 256];
+        if (next->kind != 6 || (uint32_t)next->detail - stamp > 100)
+          break;
+        span = (uint32_t)next->detail - stamp;
+      }
+      w->motion_ns = now - (uint64_t)span * 1000000;
+    } else {
+      uint64_t t = w->motion_ns + (uint64_t)delta * 1000000;
+      w->motion_ns = t > now ? now : t;
+    }
+    w->motion_ms = stamp;
+  }
   w->head = (w->head + 1) % 256;
   w->count--;
   return out->kind;

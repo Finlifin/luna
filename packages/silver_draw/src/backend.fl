@@ -11,26 +11,15 @@
     3. Preserve clean architectural seams (`WaylandAccelCaps`) for future
        custom Wayland compositor acceleration protocols.
 -}
-use primitives.{DrawCmd, PrimitiveStream}
+use primitives.{DrawCmd, PresentationState, PrimitiveStream, SpringTrack}
+use std.sync.{AtomicOrdering, AtomicU64}
 use sdf_pipeline.SdfInstanceBatch;
 use silver_layout.{Rect, Vec2}
 use silver_raster.{RasterCanvas, RasterErr}
 use silver_text.GlyphAtlas;
 use std.collections.Vec;
 use std.prelude.*;
-use vk_kit.{
-    VkApiVersion,
-    VkClearColorValue,
-    VkErr,
-    VkExtent2D,
-    VkImageView,
-    VkInstanceGuard,
-    VkLoader,
-    VkOffset2D,
-    VkRect2D,
-    VkRenderingAttachmentInfo,
-    VkRenderingInfo,
-}
+use vk_kit.{VkApiVersion, VkErr, VkInstanceGuard, VkLoader}
 use wgpu_kit.{CommandEncoder, GpuErr, LinearColor, PassKind, RenderGraph, ScissorRect}
 
 pub enum RenderErr {
@@ -147,7 +136,270 @@ pub struct DualRenderBackend {
     frame_counter: u64,
 }
 
+-- Mirrors GpuFrame in the platform Vulkan adapter. All three spans are
+-- borrowed only for the synchronous upload into a fence-protected slot.
+^attrs.packed.byte
+struct GpuFrame {
+    instances: usize,
+    mask: usize,
+    color: usize,
+    count: u32,
+    width: u32,
+    height: u32,
+    mask_w: u32,
+    mask_h: u32,
+    color_w: u32,
+    color_h: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    generation: u32,
+    entries: u32,
+    layer_count: u32,
+    layers: usize,
+    commit: u64,
+}
+
+
+-- One writer. Publish position and velocity together, versioned by the
+-- submitted frame. All payload accesses are atomic, including failed reads.
+struct Sample {
+    sequence: AtomicU64,
+    pair: AtomicU64,
+}
+
+impl Sample {
+    fn new() -> Self {
+        Sample { sequence: AtomicU64.new(0u64), pair: AtomicU64.new(0u64) }
+    }
+
+    fn write(*self, frame: u64, spring: *SpringTrack) {
+        let bits = spring.value().to_bits().as(u64) + spring.speed().to_bits().as(u64) * 4294967296u64;
+        self.sequence.store(frame * 2u64 - 1u64, AtomicOrdering.seq_cst);
+        self.pair.store(bits, AtomicOrdering.seq_cst);
+        self.sequence.store(frame * 2u64, AtomicOrdering.seq_cst);
+    }
+
+    fn read(*self, channel: primitives.SpringProperty) -> PresentationState {
+        var state = PresentationState.identity();
+        while true {
+            let seq = self.sequence.load(AtomicOrdering.seq_cst);
+            continue while seq % 2u64 != 0u64;
+            let bits = self.pair.load(AtomicOrdering.seq_cst);
+            continue while seq != self.sequence.load(AtomicOrdering.seq_cst);
+            state = PresentationState.sample(channel,
+                f32.from_bits((bits % 4294967296u64).as(u32)),
+                f32.from_bits((bits / 4294967296u64).as(u32)), seq / 2u64);
+            break;
+        }
+        state
+    }
+}
+
+-- Per-slot typed linear storage. No TextLayout, glyph references or
+-- pointers into the UI scene survive capture. Atlas bytes are immutable
+-- until this slot is retired, including during autonomous resampling.
+pub struct FrameArena {
+    batch: SdfInstanceBatch,
+    mask: Vec<u8>,
+    color: Vec<u8>,
+    tracks: Vec<SpringTrack>,
+    samples: Vec<Sample>,
+    commands: usize,
+    scale: f32,
+    generation: u32,
+    entries: u32,
+    mask_w: u32,
+    mask_h: u32,
+    color_w: u32,
+    color_h: u32,
+}
+
+impl FrameArena {
+    pub fn new() -> Self {
+        FrameArena {
+            batch: SdfInstanceBatch.new(), mask: Vec<u8>.new(), color: Vec<u8>.new(),
+            tracks: Vec<SpringTrack>.new(), samples: Vec<Sample>.new(), commands: 0usize,
+            scale: 1.0f32, generation: 0u32, entries: 0u32, mask_w: 0u32, mask_h: 0u32, color_w: 0u32, color_h: 0u32,
+        }
+    }
+
+    pub fn capture(*self, stream: *PrimitiveStream, atlas: *GlyphAtlas, width: u32, height: u32, scale: f32)
+    where
+        outcomes modify(self) and modify(stream) and modify(atlas) and read(.heap) and write(.heap) and kill(self.batch) and kill(self.tracks.buffer()) and kill(self.samples.buffer()) and kill(self.mask.buffer()) and kill(self.color.buffer()) and kill(.heap) and system(),
+    {
+        self.commands.* = stream.command_count();
+        self.scale.* = scale;
+        let _ = self.batch.compile_stream(stream, width, height, null, 0u64);
+        unsafe { self.tracks.set_len(0usize); }
+        for i in 0usize..stream.spring_count() {
+            self.tracks.push(stream.spring_at(i));
+            if i == self.samples.len() {
+                self.samples.push(Sample.new());
+            } else {
+                self.samples[i].sequence.store(0u64, AtomicOrdering.relaxed);
+            }
+        }
+        if self.mask_w.* != atlas.r8_width() or self.mask_h.* != atlas.r8_height()
+            or self.color_w.* != atlas.rgba_width() or self.color_h.* != atlas.rgba_height()
+            or self.generation.* != atlas.generation() or self.entries.* != atlas.entry_count().as(u32) {
+            self.generation.* = atlas.generation();
+            self.entries.* = atlas.entry_count().as(u32);
+            self.mask_w.* = atlas.r8_width();
+            self.mask_h.* = atlas.r8_height();
+            self.color_w.* = atlas.rgba_width();
+            self.color_h.* = atlas.rgba_height();
+            self.mask.clear();
+            self.color.clear();
+            self.mask.extend_from_slice(atlas.mask_bytes());
+            self.color.extend_from_slice(atlas.color_bytes());
+        }
+    }
+
+    pub fn presentation(*self, slot: u32) -> ?PresentationState {
+        let i = slot.as(usize);
+        return null while i >= self.tracks.len();
+        let state = self.samples[i].read(self.tracks[i].channel());
+        if state.frame_number == 0u64 { null } else { state }
+    }
+}
+
+^attrs.packed.byte
+struct GpuLayer {
+    a: f32, b: f32, x: f32, y: f32,
+    left: f32, top: f32, right: f32, bottom: f32,
+    opacity: f32, parent: u32, clipped: u32, reserved: u32,
+}
+
+-- The worker retains velocity when the UI replaces the display list.
+pub struct Compositor {
+    layers: Vec<GpuLayer>,
+    tracks: Vec<SpringTrack>,
+    active: bool,
+}
+
+impl Compositor {
+    pub fn new() -> Self = Compositor { layers: Vec<GpuLayer>.new(), tracks: Vec<SpringTrack>.new(), active: false };
+    pub fn running(*self) -> bool = self.active.*;
+
+    pub fn sample(*self, arena: *FrameArena, dt: f32)
+    where
+        outcomes modify(self) and modify(arena) and read(.heap) and write(.heap) and kill(self.tracks.buffer()) and kill(self.layers.buffer()) and kill(.heap) and system(),
+    {
+        self.active.* = false;
+        for i in 0usize..arena.tracks.len() {
+            if i == self.tracks.len() {
+                self.tracks.push(arena.tracks[i].*);
+            } else {
+                self.tracks[i].set_target(arena.tracks[i].destination());
+            }
+            var left = silver_layout.f32_min(dt, 0.25f32);
+            while left > 0.0f32 and not self.tracks[i].is_settled() {
+                let step = silver_layout.f32_min(left, 0.004f32);
+                let _ = self.tracks[i].step(step);
+                left -= step;
+            }
+        }
+        -- A single small uniform record per layer. The GPU resolves
+        -- parent transforms and local clip planes without touching the
+        -- retained instance buffer, including on interrupt and reversal.
+        unsafe { self.layers.set_len(0usize); }
+        for i in 0usize..arena.batch.layers.len() {
+            let layer = arena.batch.layers[i].*;
+            let r = layer.bounds;
+            var state = PresentationState.identity();
+            var clip = 1u32;
+            if layer.slot is slot? do {
+                clip = 0u32;
+                if slot.as(usize) < arena.tracks.len() {
+                    let t = self.tracks[slot.as(usize)];
+                    state = PresentationState.sample(t.channel(), t.value(), t.speed(), 0u64);
+                    if not t.is_settled() { self.active.* = true; }
+                }
+            }
+            let scale = arena.scale.*;
+            let cx = r.x + 0.5f32 * r.width;
+            let cy = r.y + 0.5f32 * r.height;
+            let a = state.scale * state.rotation.cos();
+            let b = state.scale * state.rotation.sin();
+            var w = r.width;
+            var h = r.height;
+            if state.clip_width is width? do { clip = 1u32; w = w.min(width * scale); }
+            if state.clip_height is height? do { clip = 1u32; h = h.min(height * scale); }
+            self.layers.push(GpuLayer {
+                a: a, b: b, x: cx - a * cx + b * cy + state.offset_x * scale,
+                y: cy - b * cx - a * cy + state.offset_y * scale,
+                left: r.x, top: r.y, right: r.x + w, bottom: r.y + h,
+                opacity: state.opacity, parent: layer.parent, clipped: clip, reserved: 0u32,
+            });
+        }
+    }
+
+    pub fn presented(*self, arena: *FrameArena, frame: u64) {
+        for i in 0usize..arena.tracks.len().min(self.tracks.len()) {
+            arena.samples[i].write(frame, self.tracks[i]);
+        }
+    }
+}
 impl DualRenderBackend {
+    pub fn submit_arena(
+        *self,
+        arena: *FrameArena,
+        compositor: *Compositor,
+        commit: u64,
+        draw: %c fn(usize) -> bool,
+    ) -> !RenderErr FrameSubmission
+    where
+        c: Type.vars.Closure,
+        outcomes modify(self) and modify(arena) and modify(compositor) and read(.heap) and write(.heap) and kill(self.sdf_batch) and system(),
+    {
+        let next = self.frame_counter.* + 1u64;
+        assert(Type.size_of(GpuFrame) == 96usize);
+        assert(Type.size_of(GpuLayer) == 48usize);
+        let plan? = arena.batch.last_plan() else { return error RenderErr.BackendUnavailable; }
+        return error RenderErr.BackendUnavailable while arena.batch.layers.len() != compositor.layers.len();
+        let width = plan.render_w;
+        let height = plan.render_h;
+        let c0 = plan.clear_color;
+        var frame = GpuFrame {
+            instances: arena.batch.instances.as_addr(),
+            layer_count: compositor.layers.len().as(u32),
+            layers: compositor.layers.as_addr(),
+            commit: commit,
+            mask: arena.mask.as_addr(),
+            color: arena.color.as_addr(),
+            count: plan.instance_count(),
+            width: width,
+            height: height,
+            mask_w: arena.mask_w.*,
+            mask_h: arena.mask_h.*,
+            color_w: arena.color_w.*,
+            color_h: arena.color_h.*,
+            r: c0.r,
+            g: c0.g,
+            b: c0.b,
+            a: c0.a,
+            generation: arena.generation.*,
+            entries: arena.entries.*,
+        }
+        let address = unsafe { builtin.mem.ptr_addr(frame.ref) }
+        return error RenderErr.BackendUnavailable while not draw(address);
+        self.frame_counter.* = next;
+        FrameSubmission {
+            backend_kind: BackendKind.vulkan_native,
+            frame_number: next,
+            pass_count: 1usize,
+            sync2_barrier_count: 2usize,
+            draw_commands_executed: arena.commands.*,
+            instanced_sdf_count: plan.instance_count().as(usize),
+            instanced_draw_calls: plan.draw_call_count(),
+            culled_primitives: plan.culled_count(),
+            ssbo_bytes: plan.ssbo_bytes(),
+            dynamic_rendering_active: true,
+        }
+    }
+
     {-
         Primary constructor: probes native Vulkan 1.3+ (`libvulkan.so.1`) FIRST;
         only falls back to WGPU if the Vulkan ICD loader, API version >= 1.3,
@@ -264,17 +516,21 @@ impl DualRenderBackend {
     }
 
     {-
-        Submit a `PrimitiveStream` for rendering:
-        1. Builds a 3-pass `wgpu_kit.RenderGraph` (Atlas Upload -> SDF & Shadow Pass ->
-           Composite & Present) and synthesizes Vulkan 1.3 Synchronization2 barriers.
-        2. On `vulkan_native`, prepares Vulkan 1.3 `VkRenderingInfo` Dynamic Rendering
-           attachment descriptors targeting the active surface/damage extent.
-        3. Records `wgpu_kit.CommandEncoder` commands and renders into the deterministic
-           linear-light `RasterCanvas` (applying Track-1 spring offsets & damage clip).
+        Reference path for headless output and CPU fallback. Desktop
+        Vulkan submissions use submit_arena with the live swapchain queue.
     -}
     pub fn submit_frame(*self, stream: *PrimitiveStream, atlas: *GlyphAtlas, damage_rect: ?Rect) -> !RenderErr FrameSubmission
     where
-        outcomes modify(self) and modify(stream) and modify(atlas) and read(.heap) and write(.heap) and kill(self.canvas) and kill(self.sdf_batch) and system(),
+        outcomes
+            modify(self)
+                and modify(stream)
+                and modify(atlas)
+                and read(.heap)
+                and write(.heap)
+                and kill(.heap)
+                and kill(self.canvas)
+                and kill(self.sdf_batch)
+                and system(),
     {
         -- 1. Build RenderGraph DAG & synthesize Vulkan 1.3 Sync2 barriers
         var rg = RenderGraph.new();
@@ -294,18 +550,7 @@ impl DualRenderBackend {
         -- 2. Compile PrimitiveStream into single-pass std430 Instanced Analytic-SDF SSBO batch
         let sdf_plan = self.sdf_batch.compile_stream(stream, self.canvas.width(), self.canvas.height(), damage_rect, next_frame);
 
-        -- 3. Prepare Vulkan 1.3 Dynamic Rendering descriptor when on `vulkan_native`
-        let is_vk = self.caps.*.kind == BackendKind.vulkan_native;
-        if is_vk {
-            let clear_val = VkClearColorValue { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
-            let view? = VkImageView.from_raw(1u64) else {
-                return error RenderErr.VulkanInitFailed(VkErr.InitializationFailed);
-            }
-            var color_att = VkRenderingAttachmentInfo.color_clear(view, clear_val);
-            let _vk_ri = sdf_plan.build_rendering_info(view, color_att.ref);
-        }
-
-        -- 4. Record single instanced draw pass + synchronize golden-frame linear-light RasterCanvas
+        -- Software and headless submissions never claim GPU execution.
         var enc = CommandEncoder.new();
         damage_rect match {
             dr? => {
@@ -328,6 +573,8 @@ impl DualRenderBackend {
                 .push_clip(r) => {
                     self.canvas.push_clip(r);
                 },
+                .begin_layer(_, _) => {},
+                .end_layer => {},
                 .pop_clip => {
                     self.canvas.pop_clip();
                 },
@@ -353,7 +600,7 @@ impl DualRenderBackend {
                 },
                 .text_run(run_idx, origin, color) => {
                     let tl = stream.text_run_at(run_idx);
-                    self.canvas.blit_text_layout(atlas, tl, origin, color);
+                    self.canvas.blit_text_layout(atlas, tl, origin, color, .offset_y = stream.text_offset_y(run_idx));
                 },
                 .bezier(bz) => {
                     self.canvas.stroke_quad_bezier(bz.a, bz.b, bz.c, bz.stroke_width, bz.color);
@@ -367,7 +614,7 @@ impl DualRenderBackend {
         self.frame_counter.* = next_frame;
 
         FrameSubmission {
-            backend_kind: self.caps.*.kind,
+            backend_kind: BackendKind.wgpu_fallback,
             frame_number: next_frame,
             pass_count: pass_count,
             sync2_barrier_count: barrier_count,
@@ -376,7 +623,7 @@ impl DualRenderBackend {
             instanced_draw_calls: sdf_plan.draw_call_count(),
             culled_primitives: sdf_plan.culled_count(),
             ssbo_bytes: sdf_plan.ssbo_bytes(),
-            dynamic_rendering_active: is_vk,
+            dynamic_rendering_active: false,
         }
     }
 }

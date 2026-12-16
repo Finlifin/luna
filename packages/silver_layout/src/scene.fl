@@ -285,6 +285,21 @@ where
         self.mark_dirty(parent);
     }
 
+    -- Remove a leaf from the tree and clear its measured state for reuse.
+    pub fn detach_leaf(*self, child: NodeId) -> bool {
+        let idx = child.index();
+        return false while idx >= self.nodes.len() or self.col_child_count(idx) != 0u32;
+        let parent? = self.col_parent(idx) else { return false; }
+        self.detach_child(parent, child);
+        self.nodes.col_set(.parent, idx, null);
+        self.nodes.col_set(.intrinsic, idx, Size.zero());
+        self.nodes.col_set(.computed, idx, Rect.zero());
+        self.nodes.col_set(.has_measure_cache, idx, false);
+        self.nodes.col_set(.flags, idx, NodeFlags.default());
+        self.nodes.col_set(.dirty, idx, NodeDirtyFlags.all_dirty());
+        true
+    }
+
     pub fn append_child(*self, parent: NodeId, child: NodeId) -> !LayoutErr void {
         let p_idx = parent.index();
         let c_idx = child.index();
@@ -380,6 +395,11 @@ where
             return null;
         }
         self.col_computed(idx)
+    }
+
+    pub fn parent_of(*self, id: NodeId) -> ?NodeId {
+        return null while id.index() >= self.nodes.len();
+        self.col_parent(id.index())
     }
 
     pub fn first_child(*self, id: NodeId) -> ?NodeId {

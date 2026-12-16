@@ -203,3 +203,32 @@ test fractional_text_offset_interpolates_coverage {
     }
     check(visible);
 }
+
+test solid_span_preserves_fractional_edge_coverage {
+    var fast = RasterCanvas.new(51u32, 27u32)! {
+        _ => std.process.abort(),
+    }
+    var reference = RasterCanvas.new(51u32, 27u32)! {
+        _ => std.process.abort(),
+    }
+    let ink = LinearColor.from_hex(0xa84713u32, 1.0f32);
+    let paper = LinearColor.from_hex(0xf2eae3u32, 1.0f32);
+    let rect = Rect.new(2.25f32, 3.75f32, 47.5f32, 21.5f32);
+    let radii = CornerRadii.uniform(4.0f32);
+    fast.clear(paper);
+    reference.clear(paper);
+    fast.fill_rounded_rect(rect, radii, FillStyle.solid(ink), 0.0f32, paper, false);
+
+    -- Single-pixel clips force the scalar path through the same SDF.
+    for y in 0u32..27u32 {
+        for x in 0u32..51u32 {
+            reference.set_damage_rect(Rect.new(x.as(f32), y.as(f32), 1.0f32, 1.0f32));
+            reference.fill_rounded_rect(rect, radii, FillStyle.solid(ink), 0.0f32, paper, false);
+            let a = fast.pixel_srgb(x, y);
+            let b = reference.pixel_srgb(x, y);
+            for channel in 0usize..4usize {
+                check(a[channel].* == b[channel].*);
+            }
+        }
+    }
+}

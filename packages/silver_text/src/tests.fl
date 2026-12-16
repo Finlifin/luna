@@ -151,6 +151,21 @@ test silver_text_dual_channel_atlas_subpixel_and_stem_darkening {
         }
     }
     check(rgba_alpha > 0u32);
+
+    -- The GPU upload cache must distinguish recycled coordinates even
+    -- when a new batch contains exactly as many glyphs as the old one.
+    let generation = atlas.generation();
+    let count = atlas.entry_count();
+    atlas.reset();
+    check(atlas.entry_count() == 0usize);
+    let _ = atlas.get_or_rasterize(73u32, 14u16, 2u8)! {
+        _ => { check(false); return; },
+    }
+    let _ = atlas.get_or_rasterize(74u32, 14u16, 2u8)! {
+        _ => { check(false); return; },
+    }
+    check(atlas.entry_count() == count);
+    check(atlas.generation() != generation);
 }
 
 test silver_text_6stage_pipeline_bidi_kinsoku_and_cluster_hit_test {

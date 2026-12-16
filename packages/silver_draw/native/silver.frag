@@ -1,0 +1,104 @@
+#version 450
+struct Item {
+ vec4 box, radii, ink, endInk, border, clipBox, points, params;
+ uvec4 meta;
+};
+struct Layer {
+ vec4 transform, clipBox;
+ float opacity;
+ uint parent, clipped, reserved;
+};
+layout(std430,binding=3) readonly buffer Layers { Layer layers[]; };
+vec2 transformPoint(vec4 m, vec2 p) {
+ return mat2(m.x,m.y,-m.y,m.x)*p+m.zw;
+}
+layout(std430,binding=0) readonly buffer Items { Item items[]; };
+layout(std430,binding=1) readonly buffer Mask { uint masks[]; };
+layout(std430,binding=2) readonly buffer Color { uint colors[]; };
+layout(push_constant) uniform Push { vec2 surface; uint maskWidth; uint colorWidth; } pc;
+layout(location=0) flat in uint index;
+layout(location=1) in vec2 local;
+layout(location=0) out vec4 pixel;
+float coverage(ivec2 pt,ivec2 origin,ivec2 size){
+ if(any(lessThan(pt,ivec2(0)))||any(greaterThanEqual(pt,size)))return 0;
+ uvec2 xy=uvec2(pt+origin);
+ uint i=xy.y*pc.maskWidth+xy.x;
+ return float((masks[i>>2]>>((i&3u)*8u))&255u)/255.0;
+}
+vec3 linearize(vec3 c){
+ return mix(pow((c+0.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(0.04045)));
+}
+vec4 oklch(vec4 a,vec4 b,float t){
+ vec4 c=mix(a,b,t);
+ float h=radians(a.z+(mod(b.z-a.z+180.0,360.0)-180.0)*t);
+ vec2 ab=c.y*vec2(cos(h),sin(h));
+ vec3 lms=c.xxx+ab.x*vec3(0.3963377784,-0.1055613458,-0.0894841775)+ab.y*vec3(0.2158037573,-0.0638541728,-1.291485548);
+ lms=lms*lms*lms;
+ return vec4(mat3(4.07674166,-1.268438, -0.004196,-3.3077116,2.6097574,-0.7034186,0.2309699,-0.3413194,1.7076147)*lms,c.w);
+}
+void main(){
+ Item s=items[index];
+ vec2 p=gl_FragCoord.xy;
+ if(any(lessThan(p,s.clipBox.xy))||any(greaterThanEqual(p,s.clipBox.zw)))discard;
+ float opacity=1.0;
+ vec2 qLocal=local;
+ for(uint i=s.meta.y>>8;i!=0u;){
+   Layer l=layers[i-1u];
+   if(l.clipped!=0u && (any(lessThan(qLocal,l.clipBox.xy)) || any(greaterThanEqual(qLocal,l.clipBox.zw))))discard;
+   opacity*=l.opacity;
+   qLocal=transformPoint(l.transform,qLocal);
+   i=l.parent;
+ }
+ if((s.meta.y>>8)!=0u)p=local;
+ uint kind=s.meta.x, flags=s.meta.y&255u;
+ vec4 ink=s.ink;
+ if(kind==3u){
+   ivec2 at=ivec2(s.meta.z>>16,s.meta.z&65535u), size=ivec2(s.meta.w>>16,s.meta.w&65535u);
+   vec2 delta=p-s.box.xy-0.5;
+   ivec2 pos=ivec2(floor(delta));
+   if((flags&32u)!=0u){
+     pos=ivec2(floor(delta+0.5));
+     if(any(lessThan(pos,ivec2(0)))||any(greaterThanEqual(pos,size)))discard;
+     uvec2 xy=uvec2(at+pos);
+     vec4 c=unpackUnorm4x8(colors[xy.y*pc.colorWidth+xy.x]);
+     pixel=vec4(linearize(c.rgb),c.a*opacity);
+   }else{
+     vec2 f=fract(delta);
+     float upper=mix(coverage(pos,at,size),coverage(pos+ivec2(1,0),at,size),f.x);
+     float lower=mix(coverage(pos+ivec2(0,1),at,size),coverage(pos+ivec2(1,1),at,size),f.x);
+     float mask=mix(upper,lower,f.y);
+     pixel=vec4(ink.rgb,ink.a*mask*opacity);
+   }
+   return;
+ }
+ float d;
+ if(kind==4u){
+   vec2 a=s.points.xy,b=s.radii.xy,c=s.points.zw,prev=a;
+   d=1e30;
+   for(int i=1;i<=24;i++){
+     float t=float(i)/24.0;
+     vec2 next=mix(mix(a,b,t),mix(b,c,t),t),v=next-prev;
+     d=min(d,length(p-prev-v*clamp(dot(p-prev,v)/max(dot(v,v),1e-8),0,1)));
+     prev=next;
+   }
+   d-=s.params.w*0.5;
+ }else{
+   vec2 halfSize=s.box.zw*0.5;
+   vec2 delta=p-s.box.xy-halfSize;
+   if(kind==2u)halfSize+=s.params.z;
+   float r=delta.y<0?(delta.x<0?s.radii.x:s.radii.y):(delta.x<0?s.radii.w:s.radii.z);
+   r=clamp(r,0.0,max(0.0,min(halfSize.x,halfSize.y)));
+   vec2 q=abs(delta)-halfSize+r, u=max(q,vec2(0));
+   d=(kind==1u&&r>0?sqrt(length(u*u)):length(u))+min(max(q.x,q.y),0)-r;
+ }
+ float alpha=clamp(0.5-d,0,1);
+ if(kind==2u&&s.params.y>0.5)alpha=1.0/(1.0+exp(clamp(1.65*d/(s.params.y*0.45),-20,20)));
+ if(alpha<=0.0)discard;
+ if((flags&6u)!=0u){
+    vec2 axis=s.points.zw-s.points.xy;
+    float t=clamp(dot(p-s.points.xy,axis)/max(dot(axis,axis),1e-8),0,1);
+    ink=(flags&4u)!=0u?oklch(s.ink,s.endInk,t):mix(s.ink,s.endInk,t);
+ }
+ if((flags&1u)!=0u)ink=mix(s.border,ink,clamp(0.5-d-s.params.x,0,1)/alpha);
+ pixel=vec4(ink.rgb,ink.a*alpha*opacity);
+}

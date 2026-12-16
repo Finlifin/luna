@@ -243,6 +243,21 @@ impl RasterCanvas {
             _ => null,
         }
         let radius = f32_max(f32_max(clamped_r.top_left, clamped_r.top_right), f32_max(clamped_r.bottom_left, clamped_r.bottom_right));
+        if solid is color? do {
+            -- Integral square edges have exact binary pixel coverage.
+            if
+                radius == 0.0f32
+                    and border_width == 0.0f32
+                    and rect.x == rect.x.floor()
+                    and rect.y == rect.y.floor()
+                    and rect.width == rect.width.floor()
+                    and rect.height == rect.height.floor()
+            {
+                let (left, top, right, bottom)? = self.pixel_bounds(rect) else { return; }
+                self.fb.clear_rect(left, top, right - left, bottom - top, color);
+                return;
+            }
+        }
         let inset = f32_max(0.0f32, border_width) + 1.0f32;
         for py in y0..y1 {
             let fy = py.as(f32) + 0.5f32;
@@ -251,17 +266,26 @@ impl RasterCanvas {
             let start = f32_clamp((cx - hx + margin).ceil(), x0.as(f32), x1.as(f32)).as(u32);
             let stop = f32_clamp((cx + hx - margin).floor(), x0.as(f32), x1.as(f32)).as(u32);
             var skip = false;
-            if room >= inset and stop > start {
-                solid match {
-                    c? => {
+            if stop > start {
+                if solid is c? do {
+                    if room >= inset {
                         self.fb.clear_rect(start, py, stop - start, 1u32, c);
                         skip = true;
-                    },
-                    null => {},
+                    } else if border_width == 0.0f32 {
+                        -- Between the corner arcs the distance depends only on y.
+                        let coverage = f32_clamp(0.5f32 + room, 0.0f32, 1.0f32);
+                        if coverage > 0.001f32 {
+                            self.fb.blend_span(start, stop, py, c.with_alpha(coverage));
+                        }
+                        skip = true;
+                    }
                 }
             }
-            for px in x0..x1 {
-                continue while skip and px >= start and px < stop;
+
+            -- Only the two edge spans still need SDF samples on solid rows.
+            let gap = if skip { stop - start } else { 0u32 }
+            for column in x0..(x1 - gap) {
+                let px = if column >= start { column + gap } else { column }
                 let fx = px.as(f32) + 0.5f32;
                 let d = if squircle {
                     sd_squircle(fx - cx, fy - cy, hx, hy, clamped_r.top_left, 4.0f32)

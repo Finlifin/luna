@@ -24,5 +24,65 @@ int main(void) {
     free(pixels);
     assert(!sw_ready(w));
   }
+  // A declined close must leave the compositor and frame path usable.
+  Event e;
+  while (sw_poll(w, &e))
+    assert(!w->closed);
+  close_window(w, w->top);
+  assert(sw_poll(w, &e) == 1 && !w->closed);
+  assert(sw_poll(w, &e) != 1);
+  emit(w, 4, 0, 0, 0, "continue");
+  close_window(w, w->top);
+  assert(sw_poll(w, &e) == 4 && !strcmp(e.text, "continue"));
+  assert(sw_poll(w, &e) == 1);
+  w->closed = true;
+  assert(sw_poll(w, &e) == 12);
+  assert(sw_poll(w, &e) == 0);
   sw_close(w);
+
+  // Opt in for environments with a Vulkan-capable Wayland compositor.
+  if (getenv("SILVER_VULKAN_TEST")) {
+    w = sw_open("Silver GPU test", 320, 180);
+    assert(w);
+    Gpu *gpu = sw_gpu_open(w);
+    assert(gpu);
+    uint32_t data[36] = {0}, texel = 0xffffffff;
+    float quad[24] = {8, 8, 100, 60, 0, 0, 0, 0, 0.3f, 0.6f, 0.9f, 1,
+                      0, 0, 0,   0,  0, 0, 0, 0, 0,    0,    320,  180};
+    memcpy(data, quad, sizeof quad);
+    for (int i = 0; i < 6; i++) {
+      while (sw_poll(w, &e))
+        assert(!w->closed);
+      while (!sw_ready(w)) {
+        sw_wait(w, 100);
+        while (sw_poll(w, &e))
+          assert(!w->closed);
+      }
+      GpuFrame frame = {.instances = data,
+                        .count = 1,
+                        .width = sw_width(w),
+                        .height = sw_height(w),
+                        .mask = &texel,
+                        .color = &texel,
+                        .mask_w = 4,
+                        .mask_h = 1,
+                        .color_w = 1,
+                        .color_h = 1,
+                        .clear = {0, 0, 0, 1}};
+      assert(sw_gpu_wait(gpu));
+      assert(sw_gpu_draw(gpu, &frame));
+      assert(gpu->pending);
+      assert(sw_gpu_present(gpu));
+      assert(!gpu->pending);
+    }
+    assert(gpu->frames == 6);
+    // Force a pending callback with no future surface commit. Stopping
+    // must not depend on the compositor scheduling another visible frame.
+    if (gpu->tick) wl_callback_destroy(gpu->tick);
+    gpu->tick = wl_surface_frame(gpu->wrapped);
+    wl_callback_add_listener(gpu->tick, &tick_listener, gpu);
+    sw_gpu_interrupt(gpu);
+    assert(!sw_gpu_wait(gpu));
+    sw_close(w);
+  }
 }

@@ -1,0 +1,577 @@
+// Silver's Vulkan 1.3 Wayland device. Frames contain only Flurry-owned
+// immutable spans. Each submission copies them before returning to the UI.
+#define VK_USE_PLATFORM_WAYLAND_KHR
+#include <stdio.h>
+#include <vulkan/vulkan.h>
+static const uint32_t vertex_code[] =
+#include "silver.vert.inc"
+    ;
+static const uint32_t fragment_code[] =
+#include "silver.frag.inc"
+    ;
+typedef struct {
+  const void *instances, *mask, *color;
+  uint32_t count, width, height, mask_w, mask_h, color_w, color_h;
+  float clear[4];
+  uint32_t generation, entries, layer_count;
+  const void *layers;
+  uint64_t commit;
+} GpuFrame;
+_Static_assert(sizeof(GpuFrame) == 96, "GPU frame ABI");
+typedef struct {
+  VkBuffer buffer;
+  VkDeviceMemory memory;
+  void *map;
+  size_t size;
+} Upload;
+typedef struct {
+  VkCommandBuffer cmd;
+  VkFence fence;
+  VkSemaphore available;
+  VkDescriptorSet set;
+  Upload data[4];
+  uint64_t commit;
+  uint32_t generation, entries;
+} Flight;
+typedef struct {
+  VkImage image;
+  VkImageView view;
+  VkSemaphore finished;
+} Target;
+typedef struct {
+  VkInstance instance;
+  VkSurfaceKHR surface;
+  VkPhysicalDevice physical;
+  VkDevice device;
+  uint32_t family;
+  VkQueue queue;
+  VkPhysicalDeviceMemoryProperties memory;
+  VkSwapchainKHR swap;
+  VkFormat format;
+  VkExtent2D size;
+  VkCommandPool pool;
+  VkDescriptorSetLayout bindings;
+  VkDescriptorPool descriptors;
+  VkPipelineLayout layout;
+  VkPipeline pipeline;
+  VkShaderModule shaders[2];
+  Target *targets;
+  uint32_t n, image, slot;
+  Flight flights[2];
+  bool pending, rebuild;
+  struct wl_display *display;
+  struct wl_event_queue *events;
+  struct wl_surface *wrapped;
+  struct wl_callback *tick;
+  struct wp_presentation *timing;
+  struct wp_presentation_feedback *feedback[4];
+  _Atomic uint64_t presented_ns, refresh_ns;
+  int interrupt_fd;
+  uint64_t frames;
+} Gpu;
+
+#define CHECK(call)                                                            \
+  do {                                                                         \
+    VkResult result_ = (call);                                                 \
+    if (result_ != VK_SUCCESS) {                                               \
+      fprintf(stderr, "Silver Vulkan: %s failed (%d)\n", #call, result_);      \
+      return false;                                                            \
+    }                                                                          \
+  } while (0)
+
+static void release_upload(Gpu *g, Upload *b) {
+  if (b->map)
+    vkUnmapMemory(g->device, b->memory);
+  vkDestroyBuffer(g->device, b->buffer, NULL);
+  vkFreeMemory(g->device, b->memory, NULL);
+  *b = (Upload){0};
+}
+static void drop_swap(Gpu *g) {
+  for (uint32_t i = 0; i < g->n; i++) {
+    vkDestroyImageView(g->device, g->targets[i].view, NULL);
+    vkDestroySemaphore(g->device, g->targets[i].finished, NULL);
+  }
+  free(g->targets);
+  g->targets = NULL;
+  g->n = 0;
+  vkDestroySwapchainKHR(g->device, g->swap, NULL);
+  g->swap = VK_NULL_HANDLE;
+}
+static void gpu_drop(Gpu *g) {
+  if (!g)
+    return;
+  if (g->device) {
+    vkDeviceWaitIdle(g->device);
+    drop_swap(g);
+    for (int i = 0; i < 2; i++) {
+      Flight *f = &g->flights[i];
+      for (int j = 0; j < 4; j++)
+        release_upload(g, &f->data[j]);
+      vkDestroySemaphore(g->device, f->available, NULL);
+      vkDestroyFence(g->device, f->fence, NULL);
+      vkDestroyShaderModule(g->device, g->shaders[i], NULL);
+    }
+    vkDestroyCommandPool(g->device, g->pool, NULL);
+    vkDestroyPipeline(g->device, g->pipeline, NULL);
+    vkDestroyPipelineLayout(g->device, g->layout, NULL);
+    vkDestroyDescriptorPool(g->device, g->descriptors, NULL);
+    vkDestroyDescriptorSetLayout(g->device, g->bindings, NULL);
+    vkDestroyDevice(g->device, NULL);
+  }
+  if (g->instance) {
+    vkDestroySurfaceKHR(g->instance, g->surface, NULL);
+    vkDestroyInstance(g->instance, NULL);
+  }
+  free(g);
+}
+
+static bool select_device(Gpu *g, VkPhysicalDevice device) {
+  VkPhysicalDeviceProperties props;
+  vkGetPhysicalDeviceProperties(device, &props);
+  if (props.apiVersion < VK_API_VERSION_1_3)
+    return false;
+  VkPhysicalDeviceVulkan13Features v13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+  VkPhysicalDeviceFeatures2 features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
+  vkGetPhysicalDeviceFeatures2(device, &features);
+  if (!v13.dynamicRendering || !v13.synchronization2)
+    return false;
+  uint32_t n = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(device, &n, NULL);
+  if (!n)
+    return false;
+  VkQueueFamilyProperties families[n];
+  vkGetPhysicalDeviceQueueFamilyProperties(device, &n, families);
+  for (uint32_t i = 0; i < n; i++) {
+    VkBool32 supported = 0;
+    if (!(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
+        vkGetPhysicalDeviceSurfaceSupportKHR(device, i, g->surface,
+                                             &supported) != VK_SUCCESS ||
+        !supported)
+      continue;
+    uint32_t count = 0;
+    CHECK(
+        vkGetPhysicalDeviceSurfaceFormatsKHR(device, g->surface, &count, NULL));
+    if (!count)
+      return false;
+    VkSurfaceFormatKHR formats[count];
+    CHECK(vkGetPhysicalDeviceSurfaceFormatsKHR(device, g->surface, &count,
+                                               formats));
+    for (uint32_t j = 0; j < count; j++) {
+      VkFormat fmt = formats[j].format;
+      if (formats[j].colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
+          (fmt != VK_FORMAT_B8G8R8A8_SRGB && fmt != VK_FORMAT_R8G8B8A8_SRGB))
+        continue;
+      g->format = fmt;
+      g->family = i;
+      g->physical = device;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool gpu_init(Gpu *g, struct wl_display *display,
+                     struct wl_surface *surface) {
+  VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                           .pApplicationName = "Silver",
+                           .apiVersion = VK_API_VERSION_1_3};
+  const char *ext[] = {VK_KHR_SURFACE_EXTENSION_NAME,
+                       VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+  VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                               .pApplicationInfo = &app,
+                               .enabledExtensionCount = 2,
+                               .ppEnabledExtensionNames = ext};
+  CHECK(vkCreateInstance(&info, NULL, &g->instance));
+  VkWaylandSurfaceCreateInfoKHR wayland = {
+      .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+      .display = display,
+      .surface = surface};
+  CHECK(vkCreateWaylandSurfaceKHR(g->instance, &wayland, NULL, &g->surface));
+  uint32_t n = 0;
+  CHECK(vkEnumeratePhysicalDevices(g->instance, &n, NULL));
+  if (!n)
+    return false;
+  VkPhysicalDevice devices[n];
+  CHECK(vkEnumeratePhysicalDevices(g->instance, &n, devices));
+  for (uint32_t i = 0; i < n; i++)
+    if (select_device(g, devices[i]))
+      break;
+  if (!g->physical)
+    return false;
+  vkGetPhysicalDeviceMemoryProperties(g->physical, &g->memory);
+  float priority = 1;
+  VkDeviceQueueCreateInfo queue = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = g->family,
+      .queueCount = 1,
+      .pQueuePriorities = &priority};
+  VkPhysicalDeviceVulkan13Features v13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .dynamicRendering = 1,
+      .synchronization2 = 1};
+  const char *swap = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+  VkDeviceCreateInfo device = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                               .pNext = &v13,
+                               .queueCreateInfoCount = 1,
+                               .pQueueCreateInfos = &queue,
+                               .enabledExtensionCount = 1,
+                               .ppEnabledExtensionNames = &swap};
+  CHECK(vkCreateDevice(g->physical, &device, NULL, &g->device));
+  vkGetDeviceQueue(g->device, g->family, 0, &g->queue);
+  VkCommandPoolCreateInfo pool = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = g->family};
+  CHECK(vkCreateCommandPool(g->device, &pool, NULL, &g->pool));
+  VkDescriptorSetLayoutBinding binds[4];
+  for (int i = 0; i < 4; i++)
+    binds[i] = (VkDescriptorSetLayoutBinding){
+        i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+  VkDescriptorSetLayoutCreateInfo descriptor = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 4,
+      .pBindings = binds};
+  CHECK(
+      vkCreateDescriptorSetLayout(g->device, &descriptor, NULL, &g->bindings));
+  VkDescriptorPoolSize capacity = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8};
+  VkDescriptorPoolCreateInfo dp = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 2,
+      .poolSizeCount = 1,
+      .pPoolSizes = &capacity};
+  CHECK(vkCreateDescriptorPool(g->device, &dp, NULL, &g->descriptors));
+  VkPushConstantRange range = {
+      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+  VkPipelineLayoutCreateInfo layout = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &g->bindings,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &range};
+  CHECK(vkCreatePipelineLayout(g->device, &layout, NULL, &g->layout));
+  VkPipelineShaderStageCreateInfo stages[2];
+  for (int i = 0; i < 2; i++) {
+    Flight *f = &g->flights[i];
+    VkCommandBufferAllocateInfo commands = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = g->pool,
+        .commandBufferCount = 1};
+    CHECK(vkAllocateCommandBuffers(g->device, &commands, &f->cmd));
+    VkDescriptorSetAllocateInfo alloc = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = g->descriptors,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &g->bindings};
+    CHECK(vkAllocateDescriptorSets(g->device, &alloc, &f->set));
+    VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                               .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+    CHECK(vkCreateFence(g->device, &fence, NULL, &f->fence));
+    VkSemaphoreCreateInfo sem = {.sType =
+                                     VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    CHECK(vkCreateSemaphore(g->device, &sem, NULL, &f->available));
+    VkShaderModuleCreateInfo module = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = i ? sizeof fragment_code : sizeof vertex_code,
+        .pCode = i ? fragment_code : vertex_code};
+    CHECK(vkCreateShaderModule(g->device, &module, NULL, &g->shaders[i]));
+    stages[i] = (VkPipelineShaderStageCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT,
+        .module = g->shaders[i],
+        .pName = "main"};
+  }
+  VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+  VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+  VkPipelineViewportStateCreateInfo vp = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1,
+      .scissorCount = 1};
+  VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .lineWidth = 1};
+  VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+  VkPipelineColorBlendAttachmentState blend = {
+      .blendEnable = 1,
+      .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+      .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+      .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+      .colorWriteMask = 15};
+  VkPipelineColorBlendStateCreateInfo cb = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1,
+      .pAttachments = &blend};
+  VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT,
+                              VK_DYNAMIC_STATE_SCISSOR};
+  VkPipelineDynamicStateCreateInfo dyn = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 2,
+      .pDynamicStates = dynamic};
+  VkPipelineRenderingCreateInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &g->format};
+  VkGraphicsPipelineCreateInfo pipeline = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &rendering,
+      .stageCount = 2,
+      .pStages = stages,
+      .pVertexInputState = &vi,
+      .pInputAssemblyState = &ia,
+      .pViewportState = &vp,
+      .pRasterizationState = &rs,
+      .pMultisampleState = &ms,
+      .pColorBlendState = &cb,
+      .pDynamicState = &dyn,
+      .layout = g->layout};
+  CHECK(vkCreateGraphicsPipelines(g->device, VK_NULL_HANDLE, 1, &pipeline, NULL,
+                                  &g->pipeline));
+  return true;
+}
+
+static bool create_swap(Gpu *g, uint32_t w, uint32_t h) {
+  CHECK(vkDeviceWaitIdle(g->device));
+  drop_swap(g);
+  VkSurfaceCapabilitiesKHR caps;
+  CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g->physical, g->surface,
+                                                  &caps));
+  uint32_t count = caps.minImageCount + 1;
+  if (caps.maxImageCount && count > caps.maxImageCount)
+    count = caps.maxImageCount;
+  if (w < caps.minImageExtent.width || h < caps.minImageExtent.height ||
+      w > caps.maxImageExtent.width || h > caps.maxImageExtent.height)
+    return false;
+  g->size = (VkExtent2D){w, h};
+  VkSwapchainCreateInfoKHR ci = {
+      .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+      .surface = g->surface,
+      .minImageCount = count,
+      .imageFormat = g->format,
+      .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+      .imageExtent = g->size,
+      .imageArrayLayers = 1,
+      .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .preTransform = caps.currentTransform,
+      .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+      .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+      .clipped = VK_TRUE};
+  CHECK(vkCreateSwapchainKHR(g->device, &ci, NULL, &g->swap));
+  CHECK(vkGetSwapchainImagesKHR(g->device, g->swap, &count, NULL));
+  VkImage images[count];
+  CHECK(vkGetSwapchainImagesKHR(g->device, g->swap, &count, images));
+  g->targets = calloc(count, sizeof(Target));
+  if (!g->targets)
+    return false;
+  g->n = count;
+  for (uint32_t i = 0; i < count; i++) {
+    Target *t = &g->targets[i];
+    t->image = images[i];
+    VkImageViewCreateInfo view = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = t->image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = g->format,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    CHECK(vkCreateImageView(g->device, &view, NULL, &t->view));
+    VkSemaphoreCreateInfo sem = {.sType =
+                                     VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    CHECK(vkCreateSemaphore(g->device, &sem, NULL, &t->finished));
+  }
+  g->rebuild = false;
+  return true;
+}
+static bool upload(Gpu *g, Flight *f, int binding, const void *src, size_t n) {
+  Upload *b = &f->data[binding];
+  if (!b->buffer || b->size < n) {
+    release_upload(g, b);
+    b->size = (n + 4095) & ~(size_t)4095;
+    if (!b->size)
+      b->size = 4096;
+    VkBufferCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                             .size = b->size,
+                             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+    CHECK(vkCreateBuffer(g->device, &ci, NULL, &b->buffer));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(g->device, b->buffer, &req);
+    VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t i = 0;
+    for (; i < g->memory.memoryTypeCount; i++)
+      if ((req.memoryTypeBits & (1u << i)) &&
+          (g->memory.memoryTypes[i].propertyFlags & flags) == flags)
+        break;
+    if (i == g->memory.memoryTypeCount)
+      return false;
+    VkMemoryAllocateInfo alloc = {.sType =
+                                      VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                  .allocationSize = req.size,
+                                  .memoryTypeIndex = i};
+    CHECK(vkAllocateMemory(g->device, &alloc, NULL, &b->memory));
+    CHECK(vkBindBufferMemory(g->device, b->buffer, b->memory, 0));
+    CHECK(vkMapMemory(g->device, b->memory, 0, b->size, 0, &b->map));
+    VkDescriptorBufferInfo info = {b->buffer, 0, b->size};
+    VkWriteDescriptorSet write = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = f->set,
+        .dstBinding = binding,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &info};
+    vkUpdateDescriptorSets(g->device, 1, &write, 0, NULL);
+  }
+  if (n)
+    memcpy(b->map, src, n);
+  return true;
+}
+
+static void barrier(VkCommandBuffer cmd, VkImage image, bool present) {
+  VkImageMemoryBarrier2 b = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = present ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                              : VK_PIPELINE_STAGE_2_NONE,
+      .srcAccessMask = present ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : 0,
+      .dstStageMask = present ? VK_PIPELINE_STAGE_2_NONE
+                              : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = present ? 0 : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .oldLayout = present ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                           : VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = present ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+                           : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = image,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+  VkDependencyInfo info = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                           .imageMemoryBarrierCount = 1,
+                           .pImageMemoryBarriers = &b};
+  vkCmdPipelineBarrier2(cmd, &info);
+}
+
+// Called only on the raster thread, after acquiring the frame mailbox.
+int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
+  if (!g || !frame || g->pending)
+    return 0;
+  Flight *f = &g->flights[g->slot];
+  CHECK(vkWaitForFences(g->device, 1, &f->fence, VK_TRUE, 2000000000ull));
+  if (g->rebuild || !g->swap || g->size.width != frame->width ||
+      g->size.height != frame->height)
+    if (!create_swap(g, frame->width, frame->height))
+      return 0;
+  // Two fence-backed slots each upload the immutable scene once per commit.
+  if (!frame->commit || f->commit != frame->commit) {
+    if (!upload(g, f, 0, frame->instances, (size_t)frame->count * 144))
+      return 0;
+    f->commit = frame->commit;
+  }
+  if (!upload(g, f, 3, frame->layers, (size_t)frame->layer_count * 48))
+    return 0;
+  // The window owns one append-only atlas. Reset increments generation.
+  // Each fence-protected slot uploads a new atlas version exactly once.
+  if (!f->data[1].buffer || f->generation != frame->generation ||
+      f->entries != frame->entries) {
+    if (!upload(g, f, 1, frame->mask, (size_t)frame->mask_w * frame->mask_h) ||
+        !upload(g, f, 2, frame->color,
+                (size_t)frame->color_w * frame->color_h * 4))
+      return 0;
+    f->generation = frame->generation;
+    f->entries = frame->entries;
+  }
+  VkResult r = vkAcquireNextImageKHR(g->device, g->swap, 2000000000ull,
+                                     f->available, VK_NULL_HANDLE, &g->image);
+  if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+    if (!create_swap(g, frame->width, frame->height))
+      return 0;
+    r = vkAcquireNextImageKHR(g->device, g->swap, 2000000000ull, f->available,
+                              VK_NULL_HANDLE, &g->image);
+  }
+  if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
+    return 0;
+  Target *t = &g->targets[g->image];
+  VkCommandBuffer cmd = f->cmd;
+  CHECK(vkResetCommandBuffer(cmd, 0));
+  VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+  CHECK(vkBeginCommandBuffer(cmd, &begin));
+  barrier(cmd, t->image, false);
+  VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = t->view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+  memcpy(att.clearValue.color.float32, frame->clear, sizeof(frame->clear));
+  VkRect2D area = {{0, 0}, g->size};
+  VkRenderingInfo rendering = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                               .renderArea = area,
+                               .layerCount = 1,
+                               .colorAttachmentCount = 1,
+                               .pColorAttachments = &att};
+  vkCmdBeginRendering(cmd, &rendering);
+  VkViewport vp = {0, 0, g->size.width, g->size.height, 0, 1};
+  vkCmdSetViewport(cmd, 0, 1, &vp);
+  vkCmdSetScissor(cmd, 0, 1, &area);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->pipeline);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g->layout, 0, 1,
+                          &f->set, 0, NULL);
+  struct {
+    float width, height;
+    uint32_t mw, cw;
+  } push = {frame->width, frame->height, frame->mask_w, frame->color_w};
+  vkCmdPushConstants(cmd, g->layout,
+                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                     0, sizeof push, &push);
+  if (frame->count)
+    vkCmdDraw(cmd, 6, frame->count, 0, 0);
+  vkCmdEndRendering(cmd);
+  barrier(cmd, t->image, true);
+  CHECK(vkEndCommandBuffer(cmd));
+  VkSemaphoreSubmitInfo wait = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = f->available,
+      .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT};
+  VkSemaphoreSubmitInfo signal = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+      .semaphore = t->finished,
+      .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+  VkCommandBufferSubmitInfo command = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+      .commandBuffer = cmd};
+  VkSubmitInfo2 submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                          .waitSemaphoreInfoCount = 1,
+                          .pWaitSemaphoreInfos = &wait,
+                          .commandBufferInfoCount = 1,
+                          .pCommandBufferInfos = &command,
+                          .signalSemaphoreInfoCount = 1,
+                          .pSignalSemaphoreInfos = &signal};
+  CHECK(vkResetFences(g->device, 1, &f->fence));
+  CHECK(vkQueueSubmit2(g->queue, 1, &submit, f->fence));
+  g->pending = true;
+  if (!g->frames++ && getenv("SILVER_TRACE"))
+    fprintf(stderr, "Silver Vulkan vkQueueSubmit2: %ux%u, %u SDF instances\n",
+            frame->width, frame->height, frame->count);
+  return 1;
+}
+static bool gpu_present(Gpu *g) {
+  VkPresentInfoKHR info = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                           .waitSemaphoreCount = 1,
+                           .pWaitSemaphores = &g->targets[g->image].finished,
+                           .swapchainCount = 1,
+                           .pSwapchains = &g->swap,
+                           .pImageIndices = &g->image};
+  VkResult r = vkQueuePresentKHR(g->queue, &info);
+  g->pending = false;
+  g->slot ^= 1;
+  g->rebuild = r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR;
+  return r == VK_SUCCESS || g->rebuild;
+}
+#undef CHECK

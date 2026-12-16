@@ -152,6 +152,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    generation: u32,
     r8_packer: ShelfPacker,
     r8_pixels: Vec<u8, .A = A, .allocator = allocator>,
     rgba_packer: ShelfPacker,
@@ -279,6 +280,7 @@ where
             };
         }
         GlyphAtlas<.A = A, .allocator = alloc> {
+            generation: 0u32,
             r8_packer: ShelfPacker.new(r8_w, r8_h),
             r8_pixels: r8_pixels,
             rgba_packer: ShelfPacker.new(rgba_w, rgba_h),
@@ -296,6 +298,7 @@ where
     where
         outcomes modify(self) and read(.heap) and kill(self.entries.buffer()) and system(),
     {
+        self.generation.* = self.generation.*.wrapping_add(1u32);
         self.entries.clear();
         self.r8_packer.* = ShelfPacker.new(self.r8_width(), self.r8_height());
         self.rgba_packer.* = ShelfPacker.new(self.rgba_width(), self.rgba_height());
@@ -316,6 +319,10 @@ where
     pub fn rgba_height(*self) -> u32 {
         self.rgba_packer.*.height
     }
+
+    pub fn generation(*self) -> u32 = self.generation.*;
+    pub fn mask_bytes(*self) -> &self.r8_pixels.buffer() Slice<u8> = self.r8_pixels.as_slice();
+    pub fn color_bytes(*self) -> &self.rgba_pixels.buffer() Slice<u8> = self.rgba_pixels.as_slice();
 
     pub fn entry_count(*self) -> usize {
         self.entries.len()

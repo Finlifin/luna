@@ -186,3 +186,21 @@ test silver_window_headless_event_order_after_queue_growth {
     }
     check(wm.poll_event(id) matches null);
 }
+
+test adaptive_deadline_and_pointer_velocity {
+    var clock = window.FramePacer.new(60u32);
+    clock.observe(1000000000u64, 10000000u64);
+    clock.schedule(1002000000u64, 1500000u64);
+    check(clock.wake_ns() == 1008150000u64);
+    clock.observe(1008000000u64, 0u64);
+    check(clock.interval_ns() == 9500000u64);
+    clock.observe(2008000000u64, 0u64);
+    check(clock.interval_ns() == 9500000u64);
+    var samples = input.InputResampler.new();
+    samples.push_sample(input.PointerSample { pos: silver_layout.Vec2.new(0.0f32, 0.0f32), pressure: 1.0f32, timestamp_ns: 0u64 });
+    samples.push_sample(input.PointerSample { pos: silver_layout.Vec2.new(4.0f32, 0.0f32), pressure: 1.0f32, timestamp_ns: 4000000u64 });
+    let (p, v)? = samples.predict(12000000u64, 8000000u64) else { builtin.control.runtime_abort(); }
+    check(p.x > 7.99f32 and p.x < 8.01f32 and v.x == 1000.0f32);
+    let (stale, stopped)? = samples.predict(90000000u64, 8000000u64) else { builtin.control.runtime_abort(); }
+    check(stale.x == 4.0f32 and stopped.x == 0.0f32);
+}

@@ -66,6 +66,8 @@ pub enum DrawCmd {
     clear(LinearColor),
     push_clip(Rect),
     pop_clip,
+    begin_layer(u32, Rect),
+    end_layer,
     shadow(ShadowPrimitive),
     quad(QuadPrimitive),
     text_run(usize, Vec2, LinearColor),
@@ -75,7 +77,20 @@ pub enum DrawCmd {
 derive Clone, Copy, Debug for DrawCmd;
 
 -- ── Track-1 Compositor Damped-Spring Animator ────────────────────────────────
+pub enum SpringProperty {
+    offset_x,
+    offset_y,
+    opacity,
+    scale,
+    rotation,
+    clip_width,
+    clip_height,
+}
+
+derive Clone, Copy, Eq, Debug for SpringProperty;
+
 pub struct SpringTrack {
+    property: SpringProperty,
     position: f32,
     velocity: f32,
     target: f32,
@@ -89,6 +104,7 @@ derive Clone, Copy, Debug for SpringTrack;
 impl SpringTrack {
     pub pure fn new(initial: f32, target: f32, stiffness: f32, damping: f32) -> Self {
         SpringTrack {
+            property: SpringProperty.offset_x,
             position: initial,
             velocity: 0.0f32,
             target: target,
@@ -98,7 +114,26 @@ impl SpringTrack {
         }
     }
 
+    pub pure fn for_property(self, property: SpringProperty) -> Self {
+        var track = self;
+        track.property = property;
+        track
+    }
+
+    pub fn channel(*self) -> SpringProperty = self.property.*;
+
+    pub pure fn with_velocity(self, velocity: f32) -> Self {
+        var track = self;
+        track.velocity = velocity;
+        track.settled = self.settled and velocity == 0.0f32;
+        track
+    }
+
+    pub fn speed(*self) -> f32 = self.velocity.*;
+    pub fn destination(*self) -> f32 = self.target.*;
+
     pub fn set_target(*self, target: f32) {
+        return while self.target.* == target;
         self.target.* = target;
         self.settled.* = false;
     }
@@ -142,17 +177,63 @@ impl SpringTrack {
     so hit-testing matches the rendered frame rather than stale layout coordinates.
 -}
 pub struct PresentationState {
-    offset_x: f32,
-    offset_y: f32,
-    opacity: f32,
-    frame_number: u64,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub value: f32,
+    pub velocity: f32,
+    pub opacity: f32,
+    pub scale: f32,
+    pub rotation: f32,
+    pub clip_width: ?f32,
+    pub clip_height: ?f32,
+    pub frame_number: u64,
 }
 
 derive Clone, Copy, Debug for PresentationState;
 
 impl PresentationState {
     pub pure fn identity() -> Self {
-        PresentationState { offset_x: 0.0f32, offset_y: 0.0f32, opacity: 1.0f32, frame_number: 0u64 }
+        PresentationState {
+            value: 0.0f32, velocity: 0.0f32, offset_x: 0.0f32, offset_y: 0.0f32,
+            opacity: 1.0f32, scale: 1.0f32, rotation: 0.0f32,
+            clip_width: null, clip_height: null, frame_number: 0u64,
+        }
+    }
+
+    pub pure fn sample(property: SpringProperty, value: f32, velocity: f32, frame: u64) -> Self {
+        var state = PresentationState.identity();
+        state.value = value;
+        state.velocity = velocity;
+        state.frame_number = frame;
+        property match {
+            .offset_x => state.offset_x = value,
+            .offset_y => state.offset_y = value,
+            .opacity => state.opacity = f32_clamp(value, 0.0f32, 1.0f32),
+            .scale => state.scale = value.max(0.0f32),
+            .rotation => state.rotation = value,
+            .clip_width => state.clip_width = value.max(0.0f32),
+            .clip_height => state.clip_height = value.max(0.0f32),
+        }
+        state
+    }
+
+    -- Inverse of the vertex shader's center-relative similarity transform.
+    pub pure fn unproject(self, r: Rect, point: Vec2) -> ?Vec2 {
+        return null while self.scale <= 0.0f32 or self.opacity <= 0.0f32;
+        let cx = r.x + r.width * 0.5f32;
+        let cy = r.y + r.height * 0.5f32;
+        let x = (point.x - self.offset_x - cx) / self.scale;
+        let y = (point.y - self.offset_y - cy) / self.scale;
+        let c = self.rotation.cos();
+        let s = self.rotation.sin();
+        let p = Vec2.new(cx + c * x + s * y, cy - s * x + c * y);
+        if self.clip_width is w? do {
+            return null while not Rect.new(r.x, r.y, w.min(r.width), r.height).contains(p);
+        }
+        if self.clip_height is h? do {
+            return null while not Rect.new(r.x, r.y, r.width, h.min(r.height)).contains(p);
+        }
+        p
     }
 
     pub pure fn transform_rect(self, r: Rect) -> Rect {
@@ -161,6 +242,13 @@ impl PresentationState {
 }
 
 -- ── PrimitiveStream (Allocator-Parameterized Per-Frame Command List) ─────────
+struct PositionedRun {
+    text: String,
+    font_px: u16,
+    layout: TextLayout,
+    offset_y: f32,
+}
+
 pub struct PrimitiveStream
 where
     .A: Type = DefaultAllocator,
@@ -168,7 +256,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     commands: Vec<DrawCmd, .A = A, .allocator = allocator>,
-    text_runs: Vec<TextLayout>,
+    text_runs: Vec<PositionedRun>,
     springs: Vec<SpringTrack>,
     quad_count: usize,
     shadow_count: usize,
@@ -184,7 +272,7 @@ where
     pub fn new() -> Self {
         PrimitiveStream<.A = A, .allocator = alloc> {
             commands: Vec<DrawCmd, .A = A, .allocator = alloc>.new(),
-            text_runs: Vec<TextLayout>.new(),
+            text_runs: Vec<PositionedRun>.new(),
             springs: Vec<SpringTrack>.new(),
             quad_count: 0usize,
             shadow_count: 0usize,
@@ -194,13 +282,44 @@ where
 
     pub fn clear_commands(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(self.text_runs.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(self.text_runs.buffer())
+                and kill(.heap)
+                and system(),
     {
         self.commands.clear();
-        self.text_runs.clear();
+
+        -- Retain shaped single lines by command position. A miss replaces its
+        -- slot, so the cache is bounded by the peak number of visible runs.
         self.quad_count.* = 0usize;
         self.shadow_count.* = 0usize;
         self.text_count.* = 0usize;
+    }
+
+    pub fn invalidate_text(*self) {
+        for i in 0usize..self.text_runs.len() {
+            self.text_runs[i].font_px.* = 0u16;
+        }
+    }
+
+    pub fn reuse_line(*self, text: str, px: u16, rect: Rect, align: f32, dy: f32, color: LinearColor) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes modify(self) and read(text) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
+        let i = self.text_count.*;
+        return false while i >= self.text_runs.len() or self.text_runs[i].font_px.* != px or not self.text_runs[i].text.equals_str(text);
+        let width = self.text_runs[i].layout.bounds().width;
+        return false while width > rect.width;
+        let x = rect.x + (rect.width - width) * f32_clamp(align, 0.0f32, 1.0f32);
+        let y = (rect.center().y - dy + px.as(f32) * 0.36f32).round() - self.text_runs[i].layout.line_at(0usize).baseline_y;
+        self.text_runs[i].offset_y.* = dy;
+        self.commands.push(DrawCmd.text_run(i, Vec2.new(x, y), color))!;
+        self.text_count.* += 1usize;
+        true
     }
 
     pub fn command_count(*self) -> usize {
@@ -224,7 +343,11 @@ where
     }
 
     pub fn text_run_at(*self, idx: usize) -> &self *TextLayout {
-        self.text_runs[idx]
+        self.text_runs[idx].layout
+    }
+
+    pub fn text_offset_y(*self, idx: usize) -> f32 {
+        self.text_runs[idx].offset_y.*
     }
 
     pub fn add_spring(*self, spring: SpringTrack) -> u32
@@ -234,6 +357,30 @@ where
         let id = self.springs.len().as(u32);
         self.springs.push(spring);
         id
+    }
+
+    pub fn spring_count(*self) -> usize = self.springs.len();
+    pub fn spring_at(*self, i: usize) -> SpringTrack = self.springs[i].*;
+
+    pub fn retarget(*self, slot: u32, destination: f32) -> bool {
+        let i = slot.as(usize);
+        return false while i >= self.springs.len();
+        self.springs[i].set_target(destination);
+        true
+    }
+
+    pub fn begin_layer(*self, slot: u32, bounds: Rect) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
+        self.commands.push(DrawCmd.begin_layer(slot, bounds))!;
+    }
+
+    pub fn end_layer(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(.heap) and system(),
+    {
+        self.commands.push(DrawCmd.end_layer)!;
     }
 
     pub fn step_springs(*self, dt_sec: f32) -> bool {
@@ -255,11 +402,14 @@ where
     }
 
     pub fn presentation_for_slot(*self, slot: ?u32, frame: u64) -> PresentationState {
-        let ox = slot match {
-            s? => self.spring_value(s),
-            null => 0.0f32,
+        if slot is id? do {
+            let i = id.as(usize);
+            if i < self.springs.len() {
+                let track = self.springs[i];
+                return PresentationState.sample(track.channel(), track.value(), track.speed(), frame);
+            }
         }
-        PresentationState { offset_x: ox, offset_y: 0.0f32, opacity: 1.0f32, frame_number: frame }
+        PresentationState.identity()
     }
 
     pub fn emit_clear(*self, color: LinearColor) -> !DecideAllocErr(alloc) void
@@ -306,12 +456,32 @@ where
         self.commands.push(DrawCmd.bezier(bezier))!;
     }
 
-    pub fn emit_text(*self, layout: TextLayout, origin: Vec2, color: LinearColor) -> !DecideAllocErr(alloc) void
+    pub fn emit_text(
+        *self,
+        layout: TextLayout,
+        origin: Vec2,
+        color: LinearColor,
+        .offset_y: f32 = 0.0f32,
+        .line: str = "",
+        .px: u16 = 0u16,
+    ) -> !DecideAllocErr(alloc) void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.commands.buffer()) and kill(self.text_runs.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.commands.buffer())
+                and kill(self.text_runs.buffer())
+                and kill(.heap)
+                and system(),
     {
-        let run_idx = self.text_runs.len();
-        self.text_runs.push(layout);
+        let run_idx = self.text_count.*;
+        let run = PositionedRun { text: String.from_str(line), font_px: px, layout: layout, offset_y: offset_y }
+        if run_idx == self.text_runs.len() {
+            self.text_runs.push(run);
+        } else {
+            self.text_runs[run_idx].* = run;
+        }
         self.commands.push(DrawCmd.text_run(run_idx, origin, color))!;
         self.text_count.* = self.text_count.* + 1usize;
     }

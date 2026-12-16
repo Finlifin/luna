@@ -154,6 +154,9 @@ pub fn window_config(...cfg: WindowConfig) -> &cfg WindowConfig {
 pub struct FramePacer {
     target_hz: u32,
     frame_interval_ns: u64,
+    presented: u64,
+    lead: u64,
+    due: u64,
     last_frame_ns: u64,
     frame_count: u64,
     dropped_frames: u64,
@@ -166,6 +169,7 @@ impl FramePacer {
         let hz = if target_hz == 0u32 { 60u32 } else { target_hz }
         FramePacer {
             target_hz: hz,
+            presented: 0u64, lead: 1000000u64, due: 0u64,
             frame_interval_ns: (1000000000u64 / hz.as(u64)).max(1u64),
             last_frame_ns: 0u64,
             frame_count: 0u64,
@@ -180,6 +184,40 @@ impl FramePacer {
     pub pure fn target_hz(self) -> u32 {
         self.target_hz
     }
+
+    -- wp_presentation uses CLOCK_MONOTONIC. A zero refresh interval
+    -- signals a variable interval. Reject long idle gaps and duplicate stamps.
+    pub fn observe(*self, stamp: u64, refresh: u64) {
+        return while stamp <= self.presented.*;
+        let delta = stamp - self.presented.*;
+        self.presented.* = stamp;
+        if refresh >= 1000000u64 and refresh <= 100000000u64 {
+            self.frame_interval_ns.* = refresh;
+        } else if delta >= 1000000u64 and delta <= 50000000u64 {
+            self.frame_interval_ns.* = (self.frame_interval_ns.* * 3u64 + delta) / 4u64;
+        }
+    }
+
+    pub fn target(*self, now: u64) -> u64 {
+        let interval = self.frame_interval_ns.*;
+        let stamp = self.presented.*;
+        if stamp == 0u64 or now < stamp or now - stamp > interval * 5u64 {
+            return now + interval;
+        }
+        stamp + ((now - stamp) / interval + 1u64) * interval
+    }
+
+    pub fn schedule(*self, now: u64, work: u64) {
+        let interval = self.frame_interval_ns.*;
+        let cost = work.min(interval) + 350000u64;
+        let average = (self.lead.* * 7u64 + cost) / 8u64;
+        self.lead.* = cost.max(average).min(interval * 3u64 / 4u64);
+        let target = self.target(now);
+        let phase = target.saturating_sub(self.lead.*);
+        self.due.* = if phase <= now { phase + interval } else { phase }
+    }
+
+    pub fn wake_ns(*self) -> u64 = self.due.*;
 
     pub fn begin_frame(*self, now_ns: u64) -> f32 {
         let prev = self.last_frame_ns.*;
