@@ -114,6 +114,9 @@ explains how to compare the output with Ariadne 0.5.1.
 | Package | Dependencies | Highlights |
 |---|---|---|
 | `slot_map` | `std` | 64-bit `BitVec`-packed ABA-safe generational `SlotMap` + dense ECS `SecondaryMap` + `AsCell` views |
+| [`ecs_core`](ecs_core/README.md) | `slot_map`, `std` | Generational entities, typed component stores and live joins |
+| `ecs_grid` | `std` | Checked 3D cell indexing, face neighbors and open terrain movement |
+| `ecs_time` | `std` | Fixed simulation ticks with bounded catch-up and retained backlog |
 | `btree` | `std` | Configurable-order cache-friendly `BTreeMap` & `BTreeSet` with split/borrow/merge & invariant checker |
 | `lru_cache` | `std` | O(1) intrusive-index `LruCache` + SOSP-2023 `S3FifoCache` + algebraic `effect on_evict` |
 | `bitset` | `std` | 64-bit word-packed `BitSet` (hardware `popcnt`/`ctz`/`clz`, `rank`/`select`, `BitVec` slices) + sparse `RunBitmap` |

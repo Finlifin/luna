@@ -1,0 +1,44 @@
+use slot_map.{SecondaryMap, SlotKey, SlotMap}
+use std.mem.Allocator;
+use std.prelude.*;
+
+{- Drive the join from the optional column. A dead generation is invisible
+   immediately, even before prune_dead reclaims its component. Systems may
+   edit both payloads but must defer structural changes until the pass ends. -}
+pub fn join(entities: *SlotMap<P, .A = A, .allocator = a>, column: *SecondaryMap<C, .A = B, .allocator = b>, system_fn: %c fn(SlotKey, *P, *C))
+where
+    P,
+    C,
+    A: Type,
+    B: Type,
+    requires A :- Allocator,
+    requires B :- Allocator,
+    quote a: lift *A,
+    quote b: lift *B,
+    c: Type.vars.Closure,
+    requires separated(entities, column),
+    outcomes
+        modify(entities, column)
+            and builtin.read(.external)
+            and builtin.write(.external)
+            and kill(entities.buffer())
+            and kill(column.buffer())
+            and kill(.external)
+            and system(),
+{
+    let invoke = system_fn.ref;
+    let entries = column.entries_slice();
+    for i in 0usize..entries.len() {
+        let entry = entries[i];
+        let key = entry.key();
+        let component = entry.value_ptr();
+        let _ =
+            entities
+                .with_ref(
+                    key,
+                    |row| {
+                        invoke.*(key, row, component);
+                    },
+                );
+    }
+}

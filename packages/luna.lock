@@ -304,6 +304,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecs_core"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "ecs_core"
+entry = "src/lib.fl"
+checksum = "sha256:98c930343261254b271da0460df049f7f5fd95b90437af952f8b3825d8f1ba1b"
+dependencies = [
+  "slot_map = slot_map 0.1.0 (slot_map)",
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "ecs_grid"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "ecs_grid"
+entry = "src/lib.fl"
+checksum = "sha256:9f60f5f939575ef023b022712ecc5a7307bb930184dcff528e0d2e3374a3565a"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "ecs_time"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "ecs_time"
+entry = "src/lib.fl"
+checksum = "sha256:dc2aa39dca1cda158fa791267c1c385d583b4941aa26cb2528c63960758ee05f"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
 name = "encoding"
 namespace = "lang.flurry"
 version = "0.1.0"

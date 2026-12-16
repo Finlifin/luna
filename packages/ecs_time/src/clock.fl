@@ -1,0 +1,37 @@
+use std.prelude.*;
+
+pub enum ClockErr {
+    ZeroPeriod,
+    Overflow,
+}
+
+pub struct FixedClock {
+    period: u64,
+    pending: u64,
+    tick: u64,
+}
+
+impl FixedClock {
+    pub fn new(period_ns: u64) -> !ClockErr Self {
+        return error ClockErr.ZeroPeriod while period_ns == 0u64;
+        FixedClock { period: period_ns, pending: 0u64, tick: 0u64 }
+    }
+
+    pub fn elapsed_ticks(*self) -> u64 = self.tick.*;
+
+    pub fn pending_ns(*self) -> u64 = self.pending.*;
+
+    -- Retain both fractional time and any whole steps beyond the frame budget.
+    pub fn advance(*self, elapsed_ns: u64, budget: u64, step: %c fn(u64)) -> !ClockErr u64 where c: Type.vars.Closure {
+        let total? = self.pending.*.checked_add(elapsed_ns) else { return error ClockErr.Overflow; }
+        let due = total / self.period.*;
+        let count = if due < budget { due } else { budget }
+        let end_tick? = self.tick.*.checked_add(count) else { return error ClockErr.Overflow; }
+        self.pending.* = total - count * self.period.*;
+        while self.tick.* < end_tick {
+            self.tick.* += 1u64;
+            step(self.tick.*);
+        }
+        count
+    }
+}
