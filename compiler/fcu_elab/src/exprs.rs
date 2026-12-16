@@ -5791,12 +5791,16 @@ fn elaborate_if_expr(
             if !matches!(file.expr(el_id).kind, OwnedExprKind::If(..)) {
                 elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
             }
-            let else_expected = expected.or_else(|| {
-                if then_ty.core != TermId::NEVER && then_ty.core != TermId::ANY_TYPE {
-                    Some(then_ty)
-                } else {
-                    None
-                }
+            // A bare null constrains the wrapper but has no payload layout.
+            // Let the other branch infer its own payload, including nested
+            // conditionals, before coercing either side to a common type.
+            let concrete_expected = expected
+                .filter(|e| e.core != TermId::ANY_TYPE && !is_optional_any(elab.pool(), e.core));
+            let else_expected = concrete_expected.or_else(|| {
+                (then_ty.core != TermId::NEVER
+                    && then_ty.core != TermId::ANY_TYPE
+                    && !is_optional_any(elab.pool(), then_ty.core))
+                .then_some(then_ty)
             });
             let else_res = elaborate_expr(exec, elab, file, el_id, else_expected);
             elab.modal = prev_else_modal;
@@ -5816,48 +5820,48 @@ fn elaborate_if_expr(
                                 .copied()
                                 .collect()
                         };
-                    let join_ty = expected
-                        .filter(|e| e.core != TermId::ANY_TYPE)
-                        .unwrap_or_else(|| {
-                            if then_ty.core == TermId::NEVER {
-                                ety
-                            } else if ety.core == TermId::NEVER {
-                                then_ty
-                            } else if matches!(elab.pool().view(ety.core), TermData::Optional(_))
-                                && !matches!(elab.pool().view(then_ty.core), TermData::Optional(_))
-                                && can_coerce_payload(elab, then_ty, ety, true)
-                            {
-                                if matches!(
-                                    elab.pool().view(ety.core),
-                                    TermData::Optional(inner) if inner == TermId::ANY_TYPE
-                                ) {
-                                    TypeRef::from_closed(elab.pool().intern_term(
-                                        elab.tid(),
-                                        &TermKey::Optional(then_ty.core),
-                                    ))
-                                } else {
-                                    ety
-                                }
-                            } else if matches!(elab.pool().view(then_ty.core), TermData::Optional(inner) if inner == TermId::ANY_TYPE)
-                                && !matches!(elab.pool().view(ety.core), TermData::Optional(_))
-                            {
+                    let join_ty = concrete_expected.unwrap_or_else(|| {
+                        if then_ty.core == TermId::NEVER {
+                            ety
+                        } else if ety.core == TermId::NEVER {
+                            then_ty
+                        } else if matches!(elab.pool().view(ety.core), TermData::Optional(_))
+                            && !matches!(elab.pool().view(then_ty.core), TermData::Optional(_))
+                            && can_coerce_payload(elab, then_ty, ety, true)
+                        {
+                            if matches!(
+                                elab.pool().view(ety.core),
+                                TermData::Optional(inner) if inner == TermId::ANY_TYPE
+                            ) {
                                 TypeRef::from_closed(
                                     elab.pool()
-                                        .intern_term(elab.tid(), &TermKey::Optional(ety.core)),
+                                        .intern_term(elab.tid(), &TermKey::Optional(then_ty.core)),
                                 )
-                            } else if matches!(
-                                elab.pool().view(ety.core),
-                                TermData::ErrorResult { .. }
-                            ) && !matches!(
-                                elab.pool().view(then_ty.core),
-                                TermData::ErrorResult { .. }
-                            ) && can_coerce_payload(elab, then_ty, ety, true)
-                            {
+                            } else {
+                                ety
+                            }
+                        } else if is_optional_any(elab.pool(), then_ty.core) {
+                            if matches!(elab.pool().view(ety.core), TermData::Optional(_)) {
                                 ety
                             } else {
-                                then_ty
+                                TypeRef::new(
+                                    elab.pool()
+                                        .intern_term(elab.tid(), &TermKey::Optional(ety.core)),
+                                    ety.env,
+                                )
                             }
-                        });
+                        } else if matches!(elab.pool().view(ety.core), TermData::ErrorResult { .. })
+                            && !matches!(
+                                elab.pool().view(then_ty.core),
+                                TermData::ErrorResult { .. }
+                            )
+                            && can_coerce_payload(elab, then_ty, ety, true)
+                        {
+                            ety
+                        } else {
+                            then_ty
+                        }
+                    });
                     let (cthen, cthen_ty) =
                         coerce_to_expected_wrapper(elab, then_e, then_ty, Some(join_ty), range);
                     let (celse, celse_ty) =
