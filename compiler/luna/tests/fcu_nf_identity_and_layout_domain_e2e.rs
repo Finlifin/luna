@@ -714,3 +714,28 @@ fn enum_payloads_require_instantiated_field_types_and_exact_arity() {
     );
     assert_eq!(errors, 0, "{diagnostics}");
 }
+
+#[test]
+fn nominal_value_arguments_respect_integer_domains() {
+    for (domain, valid, invalid) in [
+        ("u8", "255", "256"),
+        ("u8", "0", "-1"),
+        ("i8", "-128", "-129"),
+        ("i8", "127", "128"),
+        ("i64", "-9223372036854775808", "-9223372036854775809"),
+        (
+            "u128",
+            "340282366920938463463374607431768211455",
+            "340282366920938463463374607431768211456",
+        ),
+    ] {
+        let source = |n: &str| {
+            format!(
+                "struct Key where N: {domain} {{ n: i32 }} fn read(x: Key<{n}>) -> i32 = x.n; fn main() -> i32 = 0;"
+            )
+        };
+        let (count, diagnostics) = check_source("index_valid", &source(valid));
+        assert_eq!(count, 0, "{domain} {valid}: {diagnostics}");
+        assert_check_rejects("index_invalid", &source(invalid), &["E2202", domain]);
+    }
+}

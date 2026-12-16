@@ -2895,7 +2895,7 @@ pub fn eval_type_expr(
             let head_term = eval_type_expr(exec, pt, file, effective_head, scope)?;
             Ok(head_term)
         }
-        OwnedExprKind::Lit(lit) => eval_type_level_lit(pool, tid, lit),
+        OwnedExprKind::Lit(lit) => eval_type_level_lit(pt, file.file_id, expr.span, lit),
         OwnedExprKind::Range {
             start,
             end,
@@ -3166,33 +3166,13 @@ pub fn eval_type_expr(
         OwnedExprKind::Unary(op, inner) => {
             let v = eval_type_expr(exec, pt, file, *inner, scope)?;
             match (op, pool.view(v)) {
-                (crate::hir_repr::OwnedUnOp::Neg, TermData::ValInt(bi)) => {
-                    let to_i128 = |b: &semantic_pool::BigIntData| -> Option<i128> {
-                        if b.limbs.is_empty() {
-                            return Some(0);
-                        }
-                        if b.limbs.len() == 1 {
-                            let v = i128::from(b.limbs[0]);
-                            return Some(if b.negative { -v } else { v });
-                        }
-                        None
-                    };
-                    if let Some(n) = to_i128(&bi) {
-                        let neg = n.wrapping_neg();
-                        if let Ok(i32_v) = i32::try_from(neg) {
-                            return Ok(pool.intern_term(tid, &TermKey::ValIntI32(i32_v)));
-                        }
-                        let big = semantic_pool::BigIntData::from_i128(neg);
-                        return Ok(pool.intern_term(
-                            tid,
-                            &TermKey::ValIntBig {
-                                negative: big.negative,
-                                limbs: &big.limbs,
-                            },
-                        ));
-                    }
-                    Ok(TermId::ANY_TYPE)
-                }
+                (crate::hir_repr::OwnedUnOp::Neg, TermData::ValInt(bi)) => Ok(pool.intern_term(
+                    tid,
+                    &TermKey::ValIntBig {
+                        negative: !bi.negative,
+                        limbs: &bi.limbs,
+                    },
+                )),
                 (crate::hir_repr::OwnedUnOp::Not, TermData::ValBool(b)) => Ok(if !b {
                     TermId::VAL_TRUE
                 } else {
@@ -3472,22 +3452,18 @@ pub(crate) fn validate_term_matches_domain(
         TermData::Primitive(Primitive::Bool) => {
             !matches!(pt.fcu.pool.view(arg), TermData::ValBool(_))
         }
-        TermData::Primitive(
-            Primitive::I8
-            | Primitive::I16
-            | Primitive::I32
-            | Primitive::I64
-            | Primitive::I128
-            | Primitive::Isize
-            | Primitive::U8
-            | Primitive::U16
-            | Primitive::U32
-            | Primitive::U64
-            | Primitive::U128
-            | Primitive::SizedInt { .. }
-            | Primitive::Usize
-            | Primitive::Integer,
-        ) => !matches!(pt.fcu.pool.view(arg), TermData::ValInt(_)),
+        TermData::Primitive(Primitive::Integer) => {
+            !matches!(pt.fcu.pool.view(arg), TermData::ValInt(_))
+        }
+        TermData::Primitive(p)
+            if p.fixed_integer_layout().is_some()
+                || matches!(p, Primitive::Isize | Primitive::Usize) =>
+        {
+            let (signed, width) = p
+                .fixed_integer_layout()
+                .unwrap_or((p == Primitive::Isize, pt.fcu.target_pointer_bits));
+            !matches!(pt.fcu.pool.view(arg), TermData::ValInt(n) if n.fits_integer(signed, width))
+        }
         TermData::Primitive(Primitive::Str) => {
             !matches!(pt.fcu.pool.view(arg), TermData::ValString(_))
         }
@@ -6348,10 +6324,13 @@ fn collect_effect_row_ops(
 }
 
 fn eval_type_level_lit(
-    pool: &semantic_pool::SemanticPool,
-    tid: ThreadId,
+    pt: &PerThread<'_>,
+    file: fcu::FileId,
+    span: SourceSpan,
     lit: &OwnedLit,
 ) -> ElabResult<TermId> {
+    let pool = &pt.fcu.pool;
+    let tid = pt.tid;
     Ok(match lit {
         OwnedLit::Bool(b) => pool.intern_term(tid, &TermKey::ValBool(*b)),
         OwnedLit::Char(c) => pool.intern_term(tid, &TermKey::ValChar(*c)),
@@ -6364,45 +6343,34 @@ fn eval_type_level_lit(
             pool.intern_term(tid, &TermKey::ValSymbol(sym))
         }
         OwnedLit::Integer(s) => {
-            let clean = s.replace('_', "");
-            let (neg, body) = match clean.strip_prefix('-') {
-                Some(rest) => (true, rest),
-                None => (false, clean.as_str()),
+            let (text, _) = crate::exprs::split_numeric_suffix(s);
+            let digits = text
+                .strip_prefix('-')
+                .unwrap_or(text)
+                .replace('_', "")
+                .to_ascii_lowercase();
+            let mut budget = comptime_runtime::Budget {
+                steps: 1_000_000,
+                max_limbs: 4096,
             };
-            let (radix, digits) = if let Some(h) =
-                body.strip_prefix("0x").or_else(|| body.strip_prefix("0X"))
-            {
-                (16, h)
-            } else if let Some(b) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
-                (2, b)
-            } else if let Some(o) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
-                (8, o)
-            } else {
-                (10, body)
-            };
-            if let Ok(mag) = u128::from_str_radix(digits, radix) {
-                if !neg && mag <= i32::MAX as u128 {
-                    pool.intern_term(tid, &TermKey::ValIntI32(mag as i32))
-                } else if neg && mag <= (i32::MAX as u128) + 1 {
-                    pool.intern_term(tid, &TermKey::ValIntI32((-(mag as i128)) as i32))
-                } else {
-                    let mut limbs = SmallVec::<[u32; 4]>::new();
-                    let mut rem = mag;
-                    while rem > 0 {
-                        limbs.push((rem & 0xFFFF_FFFF) as u32);
-                        rem >>= 32;
-                    }
-                    pool.intern_term(
-                        tid,
-                        &TermKey::ValIntBig {
-                            negative: neg,
-                            limbs: &limbs,
-                        },
-                    )
-                }
-            } else {
-                TermId::VAL_INT_0
-            }
+            let value =
+                comptime_runtime::Integer::parse_literal(&digits, &mut budget).map_err(|err| {
+                    ElabError::Failed(pt.fcu.diags.emit(
+                        pt.active_unit,
+                        file,
+                        span,
+                        Severity::Error,
+                        Some(2238),
+                        format!("cannot evaluate integer literal: {err:?}"),
+                    ))
+                })?;
+            pool.intern_term(
+                tid,
+                &TermKey::ValIntBig {
+                    negative: text.starts_with('-'),
+                    limbs: value.limbs(),
+                },
+            )
         }
         OwnedLit::Float(s) => {
             let (digits, suffix_ty) = crate::exprs::split_float_suffix(s);
