@@ -575,3 +575,34 @@ impl Builder {
         let _ = unsafe { api.LLVMBuildStore.get()(self.raw.*, value.raw, slot.raw) }
     }
 }
+
+impl StackSlot {
+    pub fn address(self) -> &self Value {
+        Value { module: self.module, function: self.function, raw: self.raw }
+    }
+}
+
+impl Builder {
+    -- LLVM opaque pointers do not encode a pointee. The IR producer must
+    -- supply the real object type and ensure generated accesses are valid.
+    pub unsafe fn indirect(*self, pointer: Value, ty: LlvmType) -> &pointer !LlvmErr StackSlot {
+        self.check(pointer)!;
+        return error LlvmErr.ContextMismatch while pointer.module.context.*.raw.* != ty.context.raw.*;
+        let api = pointer.module.context.*.api.*;
+        let kind = api.LLVMGetTypeKind.get()(api.LLVMTypeOf.get()(pointer.raw));
+        return error LlvmErr.Parameter while kind != 12i32; -- LLVMPointerTypeKind
+        StackSlot { module: pointer.module, function: pointer.function, raw: pointer.raw, ty: ty.raw }
+    }
+
+    pub fn field_address(*self, base: StackSlot, index: u32) -> &base !LlvmErr StackSlot {
+        self.check_slot(base)!;
+        let api = base.module.context.*.api.*;
+        let kind = unsafe { api.LLVMGetTypeKind.get()(base.ty) }
+        return error LlvmErr.Parameter while kind != 10i32;
+        let count = unsafe { api.LLVMCountStructElementTypes.get()(base.ty) }
+        return error LlvmErr.Parameter while index >= count;
+        let field = unsafe { api.LLVMStructGetTypeAtIndex.get()(base.ty, index) }
+        let address = unsafe { api.LLVMBuildStructGEP2.get()(self.raw.*, base.ty, base.raw, index, "\0".ptr()) }
+        StackSlot { module: base.module, function: base.function, raw: address, ty: field }
+    }
+}

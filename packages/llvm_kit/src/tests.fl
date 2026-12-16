@@ -342,3 +342,33 @@ test checked_aggregates {
         _ => fail(),
     };
 }
+
+fn address_projection() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let context = Context.new(api.ref);
+    let m = context.module("address")!;
+    let word = context.integer(32u32)!;
+    let members = [context.integer(1u32)!, word];
+    let pair = context.structure(members.as_slice())!;
+    let f = m.function("update", word, 0u32)!;
+    let local = f.stack_slot(pair)!;
+    let b = f.entry().builder();
+    let ptr = local.address();
+    let base = unsafe { b.indirect(ptr, pair) }!;
+    expect(b.field_address(base, 2u32) matches error LlvmErr.Parameter);
+    let field = b.field_address(base, 1u32)!;
+    expect(b.field_address(field, 0u32) matches error LlvmErr.Parameter);
+    expect(b.store(field, f.boolean(true)) matches error LlvmErr.Width);
+    let value = f.constant(42u64)!;
+    expect(unsafe { b.indirect(value, word) } matches error LlvmErr.Parameter);
+    b.store(field, value)!;
+    b.ret(b.load(field)!)!;
+    m.verify()!;
+}
+
+test project_checked_field_address {
+    address_projection()! {
+        _ => fail(),
+    };
+}

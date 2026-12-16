@@ -80,3 +80,10 @@ owners. Module verification checks predecessor coverage and dominance.
 The slot tracks its integer type and function independently of SSA values.
 `Builder.store` checks that type and `Builder.load` supplies it to LLVM.
 The caller must initialize the slot on every path reaching a load.
+
+`StackSlot.address` obtains the SSA pointer to a local. Given a checked
+structure slot, `Builder.field_address` derives a field slot with its actual
+LLVM element type. `Builder.indirect` requires unsafe because opaque pointer
+types alone cannot establish the pointee type, lifetime or access rights
+of generated code. The producer must establish those before emitting loads
+or stores.
