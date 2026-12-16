@@ -32,6 +32,26 @@ let look = sheet.resolve(Role.primary, HOVER, Appearance.empty());
 
 背景和前景配对使用，例如 `surface` 与 `ink`、`accent` 与 `on_accent`、`tint` 与 `on_tint`。自定义组合与叠加透明度后需重新检查对比度。
 
+## 按 UTF-8 区间着色
+
+`node.add_ink(start, end, rgb)` 按原文的 UTF-8 字节偏移追加左闭右开区间。按起点升序传入互不重叠的区间。空区间、越界、截断字符、逆序或重叠都会返回 `false`，已接受的区间保持不变。多个规则的优先级由调用方决定。
+
+例如应用可自行依赖 `regex_engine`，用预编译的 `pattern` 匹配 `text`。下面的代码在已有 `theme_ctx` 的组件中执行。
+
+```flurry
+var node = label { text, single_line: true }#;
+let hits = pattern.ref.find_all(text);
+let colors = theme_ctx()#.colors();
+for i in 0usize..hits.len() {
+    let hit = hits.get(i).unwrap();
+    if not hit.is_empty() {
+        let _ = node.add_ink(hit.start(), hit.end(), colors.accent);
+    }
+}
+```
+
+Silver 对原文整体排版，按字形簇起始字节选色，保留文字透明度。跨区间的字形不会拆分。换色无需重新计算控件布局。直接更新绑定文本时，内容改变会清空旧区间。主题变化时，在视图中用新配色重新生成区间。Silver 不执行正则匹配，也不提供内置语法规则。
+
 ## 组件与动态子节点
 
 组件借用自身数据，用 view 生成拥有内容的子树。下面的列表长度在运行时决定。

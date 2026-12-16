@@ -16,6 +16,7 @@
 use silver_draw.Motion;
 use silver_layout.{AlignItems, Dimension, FlexDirection, JustifyContent, LayoutMode, LayoutStyle, LogicalInsets, f32_clamp}
 use silver_raster.{FillStyle, OklchColor}
+use silver_text.InkSpans;
 use std.collections.Vec;
 use std.mem.Box;
 use std.prelude.*;
@@ -319,6 +320,7 @@ enum Identity {
 derive Clone, Copy, Eq for Identity;
 
 struct Decoration {
+    inks: InkSpans,
     identity: Identity,
     animation: ?Motion,
 }
@@ -340,18 +342,33 @@ impl UiNode {
         }
     }
 
-    fn identify(*self, id: Identity) {
+    fn decorate(*self) -> &self *Decoration {
+        if self.decoration matches null {
+            self.decoration.* = Box<Decoration>.new(Decoration { identity: Identity.position, animation: null, inks: InkSpans.new() });
+        }
         self.decoration match {
-            item? => item.as_ptr().identity.* = id,
-            null => self.decoration.* = Box<Decoration>.new(Decoration { identity: id, animation: null }),
+            item? => item.as_ptr(),
+            null => builtin.control.runtime_abort(),
         }
     }
 
-    -- Keep the common, non-animated node small even in deep DSL expressions.
+    fn identify(*self, id: Identity) {
+        self.decorate().identity.* = id;
+    }
+
     pub fn motion(self, config: Motion) -> &self Self {
         var node = self;
-        node.decoration = Box<Decoration>.new(Decoration { identity: node.identity(), animation: config });
+        node.decorate().animation.* = config;
         node
+    }
+
+    -- Append a disjoint half-open range in the original UTF-8 text.
+    pub fn add_ink(*self, start: usize, end: usize, rgb: u32) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.decoration) and kill(.heap) and system(),
+    {
+        return false while start >= end or end > self.text.len() or not self.text.is_char_boundary(start) or not self.text.is_char_boundary(end);
+        self.decorate().inks.push(start, end, rgb)
     }
 
     pub fn editable(self, cursor: usize, anchor: usize, focused: bool, .placeholder: bool = false) -> &self Self {

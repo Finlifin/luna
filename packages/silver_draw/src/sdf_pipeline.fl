@@ -436,9 +436,13 @@ impl SdfInstanceBatch {
                 .text_run(run_idx, origin, color) => {
                     let tl = stream.text_run_at(run_idx);
                     let gcount = tl.glyph_count();
-                    let col4 = color_to_vec4(color);
+                    let base = color_to_vec4(color);
                     for gi in 0usize..gcount {
                         let pg = tl.glyph_at(gi);
+                        let col4 = tl.ink_at(pg.byte_offset) match {
+                            rgb? => color_to_vec4(LinearColor.from_hex(rgb, color.a)),
+                            null => base,
+                        }
                         let gw = pg.entry.width.as(f32);
                         let gh = pg.entry.height.as(f32);
 

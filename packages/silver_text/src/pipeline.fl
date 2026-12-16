@@ -148,7 +148,60 @@ pub struct TextLineMetrics {
 
 derive Clone, Copy, Debug for TextLineMetrics;
 
+struct InkSpan {
+    start: usize,
+    end: usize,
+    rgb: u32,
+}
+
+derive Clone, Copy, Eq for InkSpan;
+
+-- Logical UTF-8 ranges stay ordered even when BiDi reorders glyphs.
+pub struct InkSpans {
+    items: Vec<InkSpan>,
+}
+
+impl InkSpans {
+    pub fn new() -> Self = InkSpans { items: Vec<InkSpan>.new() }
+
+    pub fn push(*self, start: usize, end: usize, rgb: u32) -> bool
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.items.buffer()) and kill(.heap) and system(),
+    {
+        let count = self.items.len();
+        return false while start >= end or (count > 0usize and self.items[count - 1usize].end.* > start);
+        self.items.push(InkSpan { start: start, end: end, rgb: rgb });
+        true
+    }
+
+    pub fn same(*self, other: *Self) -> bool {
+        return false while self.items.len() != other.items.len();
+        for i in 0usize..self.items.len() {
+            return false while self.items[i].* != other.items[i].*;
+        }
+        true
+    }
+
+    pub fn at(*self, offset: usize) -> ?u32 {
+        var low = 0usize;
+        var high = self.items.len();
+        while low < high {
+            let mid = low + (high - low) / 2usize;
+            let span = self.items[mid].*;
+            if offset < span.start {
+                high = mid;
+            } else if offset >= span.end {
+                low = mid + 1usize;
+            } else {
+                return span.rgb;
+            }
+        }
+        null
+    }
+}
+
 pub struct TextLayout {
+    inks: InkSpans,
     glyphs: Vec<PositionedGlyph>,
     clusters: Vec<ClusterEntry>,
     lines: Vec<TextLineMetrics>,
@@ -157,6 +210,25 @@ pub struct TextLayout {
 }
 
 impl TextLayout {
+    pub fn ink_at(*self, byte_offset: usize) -> ?u32 = self.inks.at(byte_offset);
+
+    pub fn clear_inks(*self)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.inks.items.buffer()) and kill(.heap) and system(),
+    {
+        self.inks.items.clear();
+    }
+
+    pub fn set_inks(*self, inks: *InkSpans)
+    where
+        outcomes modify(self) and read(inks) and read(.heap) and write(.heap) and kill(self.inks.items.buffer()) and kill(.heap) and system(),
+    {
+        self.clear_inks();
+        if inks.items.len() > 0usize {
+            self.inks.items.extend_from_slice(inks.items.as_slice());
+        }
+    }
+
     pub fn glyph_count(*self) -> usize {
         self.glyphs.len()
     }
@@ -554,6 +626,6 @@ where
         }
 
         let total_h = lines.len().as(f32) * lh;
-        TextLayout { glyphs: glyphs, clusters: clusters, lines: lines, bounds: Size.new(max_line_w, total_h), line_height: lh }
+        TextLayout { inks: InkSpans.new(), glyphs: glyphs, clusters: clusters, lines: lines, bounds: Size.new(max_line_w, total_h), line_height: lh }
     }
 }

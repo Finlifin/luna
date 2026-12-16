@@ -389,11 +389,15 @@ impl RasterCanvas {
     -- continuously, including the extra edge column under a fractional shift.
     pub fn blit_text_layout(*self, atlas: *GlyphAtlas, layout: *TextLayout, origin: Vec2, color: LinearColor, .offset_y: f32 = 0.0f32) {
         let (x0, y0, x1, y1)? = self.pixel_bounds(self.canvas_rect()) else { return; }
-        let c = self.effective_color(color);
+        let base = self.effective_color(color);
         let start = origin.x.floor();
         let fx = origin.x - start;
         for gi in 0usize..layout.glyph_count() {
             let g = layout.glyph_at(gi);
+            let c = layout.ink_at(g.byte_offset) match {
+                rgb? => self.effective_color(LinearColor.from_hex(rgb, color.a)),
+                null => base,
+            }
             let e = g.entry;
             let dx = (start + builtin.math.floor(g.x)).as(i32).as(i64);
             let shift = if e.flags.is_color { offset_y.round() } else { offset_y.floor() }

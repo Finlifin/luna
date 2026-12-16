@@ -402,6 +402,7 @@ where
         return false while width > rect.width;
         let x = rect.x + (rect.width - width) * f32_clamp(align, 0.0f32, 1.0f32);
         let y = (rect.center().y - dy + px.as(f32) * 0.36f32).round() - self.text_runs[i].layout.line_at(0usize).baseline_y;
+        self.text_runs[i].layout.clear_inks();
         self.text_runs[i].offset_y.* = dy;
         self.commands.push(DrawCmd.text_run(i, Vec2.new(x, y), color))!;
         self.text_count.* += 1usize;

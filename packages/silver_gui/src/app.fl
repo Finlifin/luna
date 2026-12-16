@@ -50,7 +50,7 @@ use silver_layout.{
     f32_min,
 }
 use silver_raster.{FillStyle, OklchColor, RasterCanvas}
-use silver_text.{FontErr, GlyphAtlas, TextShaper, TextStyle}
+use silver_text.{FontErr, GlyphAtlas, InkSpans, TextShaper, TextStyle}
 use silver_window.{WindowConfig, WindowErr, WindowId, WindowManager}
 use std.collections.{HashMap, Vec}
 use std.prelude.*;
@@ -265,6 +265,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
 
 -- ── Retained Node Metadata & SilverApp ───────────────────────────────────────
 struct MountedNodeMeta {
+    inks: InkSpans,
     scroll_x: f32,
     identity: Identity,
     projection: ?u64,
@@ -1007,6 +1008,7 @@ impl SilverApp {
         if changed {
             self.mounted[idx].text.clear();
             self.mounted[idx].text.push_str(text);
+            self.mounted[idx].inks.* = InkSpans.new();
         }
         self.mounted[idx].props.text_color.* = color;
         self.incremental_patches.* += 1u64;
@@ -1046,6 +1048,7 @@ impl SilverApp {
                 self.theme_dirty.* = true;
             }
             self.mounted[idx].text.* = text;
+            self.mounted[idx].inks.* = InkSpans.new();
         }
         self.mounted[idx].props.text_color.* = ink;
         self.incremental_patches.* += 1u64;
@@ -1338,6 +1341,7 @@ impl SilverApp {
         self.forget_binding(id);
         self.mounted[id.index()].animation.* = null;
         self.mounted[id.index()].text.* = String.new();
+        self.mounted[id.index()].inks.* = InkSpans.new();
         self.mounted[id.index()].kind.* = UiNodeKind.spacer;
         self.mounted[id.index()].props.* = UiProps.default();
         self.free_nodes.push(id);
@@ -1414,9 +1418,16 @@ impl SilverApp {
         var needs_layout = kind_changed;
         var needs_paint = kind_changed;
         let old_props = self.mounted[idx].props.*;
-        let animation: ?silver_draw.Motion = node.decoration match {
-            config? => config.into_inner().animation,
-            null => null,
+        let (animation, inks): Tuple<?silver_draw.Motion, InkSpans> = node.decoration match {
+            config? => {
+                let fields = config.into_inner();
+                (fields.animation, fields.inks)
+            },
+            null => (null, InkSpans.new()),
+        }
+        if not self.mounted[idx].inks.same(inks.ref) {
+            self.mounted[idx].inks.* = inks;
+            needs_paint = true;
         }
         if self.mounted[idx].animation.* != animation {
             needs_paint = true;
@@ -1641,14 +1652,18 @@ impl SilverApp {
             let _ = self.bindings.insert(name.as(u64), nid);
         }
         let identity = node.identity();
-        let animation: ?silver_draw.Motion = node.decoration match {
-            config? => config.into_inner().animation,
-            null => null,
+        let (animation, inks): Tuple<?silver_draw.Motion, InkSpans> = node.decoration match {
+            config? => {
+                let fields = config.into_inner();
+                (fields.animation, fields.inks)
+            },
+            null => (null, InkSpans.new()),
         }
         if node.projection is token? do {
             let _ = self.bindings.insert(token, nid);
         }
         let meta_node = MountedNodeMeta {
+            inks: inks,
             scroll_x: 0.0f32,
             identity: identity,
             projection: node.projection,
@@ -1664,6 +1679,7 @@ impl SilverApp {
                 .mounted
                 .push(
                     MountedNodeMeta {
+                        inks: InkSpans.new(),
                         scroll_x: 0.0f32,
                         identity: Identity.position,
                         projection: null,
@@ -1753,6 +1769,7 @@ impl SilverApp {
             if line.line_count() > 0usize {
                 let baseline = (rect.center().y + px.as(f32) * 0.36f32).round();
                 let origin = Vec2.new(left, baseline - line.line_at(0usize).baseline_y);
+                line.set_inks(self.mounted[idx].inks);
                 self.stream.emit_text(line, origin, ink);
             }
         }
@@ -1993,6 +2010,8 @@ impl SilverApp {
                         .px = props.single_line.select(px, 0u16),
                     );
             }
+            let run = self.stream.text_count() - 1usize;
+            self.stream.text_run_at(run).set_inks(self.mounted[idx].inks);
         }
 
         if props.clip_children {

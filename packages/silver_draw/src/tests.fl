@@ -392,3 +392,31 @@ test dma_surface_retains_clip_and_draw_order {
     check(image.clip_rect[0usize].* == 2.0f32 and image.clip_rect[3usize].* == 23.0f32);
     check(arena.batch.instance_at(2usize).kind() == sdf_pipeline.SDF_KIND_QUAD);
 }
+
+test glyph_ink_is_per_instance_and_resets_when_reusing_a_line {
+    var stream = PrimitiveStream.new();
+    var atlas = GlyphAtlas.new(128u32, 128u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var shaper = TextShaper.new(64usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var layout = shaper.layout_text(atlas.ref, "AB", TextStyle.new(16u16), 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var inks = silver_text.InkSpans.new();
+    check(inks.push(1usize, 2usize, 0xff0000u32));
+    layout.set_inks(inks.ref);
+    let white = LinearColor.new(1.0f32, 1.0f32, 1.0f32, 0.5f32);
+    stream.emit_text(layout, Vec2.new(24.0f32, 8.0f32), white, .line = "AB", .px = 16u16);
+    var frame = FrameArena.new();
+    frame.capture(stream.ref, atlas.ref, 128u32, 64u32, 1.0f32);
+    check(frame.batch.instance_count() == 2usize);
+    check(frame.batch.instance_at(0usize).color_a[1usize].* == 1.0f32);
+    check(frame.batch.instance_at(1usize).color_a[1usize].* == 0.0f32);
+    check(frame.batch.instance_at(1usize).color_a[3usize].* == 0.5f32);
+    stream.clear_commands();
+    check(stream.reuse_line("AB", 16u16, Rect.new(0.0f32, 0.0f32, 128.0f32, 64.0f32), 0.0f32, 0.0f32, white));
+    frame.capture(stream.ref, atlas.ref, 128u32, 64u32, 1.0f32);
+    check(frame.batch.instance_at(1usize).color_a[1usize].* == 1.0f32);
+}

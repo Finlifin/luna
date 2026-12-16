@@ -2129,3 +2129,45 @@ test editable_line_scroll_keeps_font_and_blinks_without_layout {
     }
     check(app.mounted[id.index()].scroll_x.* == 0.0f32);
 }
+
+test ink_ranges_keep_utf8_geometry_and_expire_on_plain_reuse {
+    let theme = Theme.silver_light();
+    let cfg = window_config { title: "Ink", width: 240u32, height: 44u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var width = 0.0f32;
+    for pass in 0usize..3usize {
+        var node = label { "é=42", width: 240px, height: 44px, single_line: true }# {
+            theme_ctx() => theme,
+        }
+        if pass == 1usize {
+            check(not node.add_ink(0usize, 1usize, theme.colors().accent));
+            check(not node.add_ink(1usize, 2usize, theme.colors().accent));
+            check(not node.add_ink(2usize, 2usize, theme.colors().accent));
+            check(not node.add_ink(2usize, 6usize, theme.colors().accent));
+            check(node.add_ink(0usize, 2usize, theme.colors().accent));
+            check(not node.add_ink(0usize, 3usize, theme.colors().accent));
+            check(node.add_ink(3usize, 5usize, theme.colors().positive));
+        }
+        let _ = app.render_tree(node, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(app.stream.text_count() == 1usize);
+        let line = app.stream.text_run_at(0usize);
+        if pass == 0usize {
+            width = line.bounds().width;
+        }
+        check(line.bounds().width == width);
+        check(line.ink_at(2usize) matches null);
+        check(line.ink_at(5usize) matches null);
+        if pass == 1usize {
+            check(line.ink_at(4usize).unwrap() == theme.colors().positive);
+            check(line.ink_at(0usize).unwrap() == theme.colors().accent);
+        } else {
+            check(line.ink_at(0usize) matches null);
+            check(line.ink_at(3usize) matches null);
+        }
+    }
+    check(app.layout_passes() == 1u64);
+}
