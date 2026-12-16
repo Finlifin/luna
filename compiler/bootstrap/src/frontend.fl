@@ -667,7 +667,11 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 if contract.is_none() and implementation.is_none() {
                     s.reject(p, "expected associated item owner");
                 }
-                p = scope.items.declare(s, p, owner, contract, implementation);
+                let parent = implementation match {
+                    i? => implementations[i].clause.*,
+                    null => null,
+                }
+                p = scope.items.declare(scope.ref, s, p, owner, contract, implementation, parent);
                 continue;
             }
             if take(s, p.ref, "spec") {

@@ -191,6 +191,7 @@ derive Clone, Copy, Eq for Prefix;
 
 enum TypeHead {
     symbol,
+    family,
     projected_call(?usize),
     contextual(usize),
     associated(?usize, usize),
@@ -299,6 +300,17 @@ impl TypeNode {
                 }
             },
             _ => {},
+        }
+        if count > 0usize {
+            path.rsplit_once(".") match {
+                (root, name)? => {
+                    if scope.find(files, owner, path, self.pos.*).is_none() {
+                        let _ = scope.head(files, owner, root, self.pos.*);
+                        return .family;
+                    }
+                },
+                null => {},
+            }
         }
         let head = scope.head(files, owner, path, self.pos.*);
         let order = scope.headers[head].order(files[owner].input(), self.pos.*, self.labels.as_slice());
@@ -613,6 +625,14 @@ impl TypeUse {
                 .pointer => Argument.type_value(.pointer(scope.wrapper(Origin.pointer, stack[base].*.as_type(s, node.pos.*)))),
                 .primitive(value) => Argument.type_value(value),
                 .literal(value) => value,
+                .family => {
+                    let (root, name)? = node.path.as_str().rsplit_once(".") else { std.process.abort(); }
+                    let id = scope.nominal(files, owner, root, node.pos.*);
+                    let member = scope.items.callable_member(scope, files, owner, node.pos.*, id, name, .family = true);
+                    let items = stack.as_slice();
+                    let actual? = items.slice(base, stack.len()) else { std.process.abort(); }
+                    Argument.type_value(scope.items.apply_family(scope, files, s, node.pos.*, .nominal(id), member, node.labels.as_slice(), actual))
+                },
                 .associated(slot, member) => {
                     let receiver = slot match {
                         j? => {
@@ -626,7 +646,13 @@ impl TypeUse {
                             value
                         },
                     }
-                    Argument.type_value(scope.items.project(scope, files, receiver, member))
+                    if node.arity.* > 0usize {
+                        let items = stack.as_slice();
+                        let actual? = items.slice(base, stack.len()) else { std.process.abort(); }
+                        Argument.type_value(scope.items.apply_family(scope, files, s, node.pos.*, receiver, member, node.labels.as_slice(), actual))
+                    } else {
+                        Argument.type_value(scope.items.project(scope, files, receiver, member))
+                    }
                 },
                 .parameter(j) => {
                     if j >= args.len() {
@@ -1440,6 +1466,38 @@ impl Namespace {
         }
         self.headers.push(Header { parent: parent, owner: owner, params: params, body: .callable });
         (id, end)
+    }
+
+    fn check_family(*self, s: Input, pos: usize, expected: usize, actual: usize) {
+        let offset = self.arity(self.headers[actual].parent.*);
+        if self.generic_count(expected) + offset != self.generic_count(actual) {
+            s.reject(pos, "type family arity mismatch");
+        }
+        for j in 0usize..self.generic_count(expected) {
+            if self.headers[expected].params[j].domain.* != self.headers[actual].params[offset + j].domain.* {
+                s.reject(pos, "type family parameter mismatch");
+            }
+        }
+    }
+
+    fn family_inputs(
+        *self,
+        files: Slice<Source>,
+        s: Input,
+        pos: usize,
+        header: usize,
+        labels: Slice<?usize>,
+        actual: Slice<Argument>,
+    ) -> Vec<Argument> {
+        let order = self.headers[header].order(s, pos, labels);
+        let args = Vec<Argument>.new();
+        for j in 0usize..order.len() {
+            let value = actual[order[j].*.unwrap()].*;
+            self.check_input(files, s, pos, header, j, value, args.as_slice());
+            args.push(value);
+        }
+        self.check_bounds(files, s, pos, header, args.as_slice());
+        args
     }
 
     fn default_input(*self, files: Slice<Source>, header: usize, index: usize, earlier: Slice<Argument>) -> ?Argument {

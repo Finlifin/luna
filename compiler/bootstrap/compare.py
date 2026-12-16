@@ -463,6 +463,27 @@ SPEC_GENERIC = SPEC_POINTER.replace("p: *Data) -> &p *i32 { p.n }", "p: *T) -> &
     "project(self)", "project<i32>(self.n)"
 )
 
+FAMILY = """trait Family {
+    assoc Out: for<S: Type> Type = |x: Type| -> Type { x }
+}
+struct Data {}
+impl Family for Data {}
+fn take(n: Data.Out<i32>) -> i32 { n }
+fn main() -> i32 { take(42) }
+"""
+
+FAMILY_METHOD = """trait Family {
+    assoc Out: for<S: Type> Type = |x: Type| -> Type { x }
+    fn take(n: Out<i32>) -> i32;
+}
+struct Data {}
+impl Family for Data {
+    assoc Out: for<S: Type> Type = |x: Type| -> Type { x }
+    fn take(n: Out<i32>) -> i32 { n }
+}
+fn main() -> i32 { Data.take(42) }
+"""
+
 TRAIT_RETURN = """trait State {
     spec fn region(*self) -> MemoryView { self }
     fn ptr(*self) -> &Self.as(State).region(self) *i32;
@@ -545,6 +566,19 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "family_default": (FAMILY, 42),
+    "family_method": (FAMILY_METHOD, 42),
+    "family_override": (FAMILY.replace("impl Family for Data {}", "impl Family for Data { assoc Out: for<A: Type> Type = |y: Type| -> Type { i32 } }").replace("Data.Out<i32>", "Data.Out<bool>"), 42),
+    "family_expanded": (FAMILY.replace("for<S: Type> Type", "pure comptime fn<S: Type> -> Type"), 42),
+    "family_nested": (FAMILY.replace("{ x }", "{ *x }").replace("{ n }", "{ n.* }").replace("take(42)", "let n = 42; take(n.ref)"), 42),
+    "family_named": (FAMILY.replace("Data.Out<i32>", "Data.Out<.S = i32>"), 42),
+    "family_reordered": (FAMILY.replace("S: Type>", "S: Type, T: Type>").replace("|x: Type|", "|x: Type, y: Type|").replace("Data.Out<i32>", "Data.Out<.T = bool, .S = i32>"), 42),
+    "family_duplicate": (FAMILY.replace("Data.Out<i32>", "Data.Out<i32, .S = i32>"), None),
+    "family_unknown": (FAMILY.replace("Data.Out<i32>", "Data.Out<.x = i32>"), None),
+    "family_missing": (FAMILY.replace(" = |x: Type| -> Type { x }", ";"), None),
+    "family_wrong": (FAMILY.replace("Data.Out<i32>", "Data.Out<bool>"), None),
+    "family_arity": (FAMILY.replace("Data.Out<i32>", "Data.Out<i32, bool>"), None),
+    "family_domain": (FAMILY.replace("Data.Out<i32>", "Data.Out<42>"), None),
     "qualified_return": (TRAIT_RETURN, 42),
     "qualified_return_inherited": (TRAIT_RETURN.replace("&Self.as(State).region(self) *i32 {", "*i32 {"), 42),
     "qualified_return_private": ("struct Pair { n: i32, m: i32 } fn ptr(p: *Pair) -> &p.n *i32 { p.m } fn main() -> i32 { 0 }", None),
