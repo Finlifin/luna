@@ -1995,7 +1995,15 @@ impl Resolver {
         }
     }
 
-    fn expression(*self, s: Input, decls: Slice<Declaration>, min_prec: usize, depth: usize, .expected: ?ValueType = null) -> usize {
+    fn expression(
+        *self,
+        s: Input,
+        decls: Slice<Declaration>,
+        min_prec: usize,
+        depth: usize,
+        .expected: ?ValueType = null,
+        .statement: bool = false,
+    ) -> usize {
         if depth > 256usize {
             s.reject(self.p.*, "expression nesting limit");
         }
@@ -2185,6 +2193,18 @@ impl Resolver {
             if op == "." {
                 self.p.* = look;
                 if take(s, self.p, "*") {
+                    if statement and take(s, self.p, "=") {
+                        let .pointer(ptr) = self.body.types[lhs].* else { s.reject(look, "expected pointer"); }
+                        let ty = self.scope.*.definitions[ptr].args[0usize].*;
+                        if affine(self.scope.*, ty) or contains_pointer(self.scope.*, ty) {
+                            s.reject(look, "pointer store requires an independent Copy value");
+                        }
+                        let value = self.expression(s, decls, 1usize, depth + 1usize, .expected = ty);
+                        if self.body.types[value].* != ty {
+                            s.reject(look, "pointer assignment type mismatch");
+                        }
+                        return self.body.emit(.write_pointer(lhs, value));
+                    }
                     lhs = self.read_pointer(s, lhs);
                     continue;
                 }
@@ -2500,7 +2520,7 @@ impl Resolver {
             var look = start;
             let name = next(s, look.ref);
             if not take(s, look.ref, "=") {
-                let expr = self.expression(s, decls, 1usize, depth, .expected = expected);
+                let expr = self.expression(s, decls, 1usize, depth, .expected = expected, .statement = true);
                 continue while take(s, self.p, ";");
                 var after = self.p.*;
                 return expr while take(s, after.ref, "}");
@@ -2811,13 +2831,15 @@ struct AccessNode {
 derive Clone, Copy for AccessNode;
 
 struct Paths {
+    constant_result: Vec<bool>,
     accesses: Vec<AccessNode>,
     nodes: Vec<Segment>,
     dependencies: Vec<?usize>,
 }
 
 impl Paths {
-    fn new() -> Self = Paths { accesses: Vec<AccessNode>.new(), nodes: Vec<Segment>.new(), dependencies: Vec<?usize>.new() }
+    fn new() -> Self =
+        Paths { constant_result: Vec<bool>.new(), accesses: Vec<AccessNode>.new(), nodes: Vec<Segment>.new(), dependencies: Vec<?usize>.new() }
 
     -- Only a bound on an ancestor of the accessed field contributes.
     fn covers(*self, head: usize, path: usize, mask: u8) -> bool {
@@ -2931,11 +2953,7 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, paths: *Path
                     work.push(Root { source: base, path: path });
                 }
             },
-            .global(_, _) => {
-                if access {
-                    origins.push(Root { source: id, path: path });
-                }
-            },
+            .global(_, _) => origins.push(Root { source: id, path: path }),
             .depend(base, dep) => {
                 work.push(Root { source: base, path: path });
                 work.push(Root { source: dep, path: path });
@@ -2976,6 +2994,9 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, paths: *Path
                 }
             },
             .call(callee, first, count, _) => {
+                if paths.constant_result[callee].* {
+                    origins.push(Root { source: id, path: path });
+                }
                 for i in 0usize..count {
                     let prefix? = paths.dependencies[decls[callee].first.* + i].* else { continue; }
                     let full = paths.append(prefix, path);
@@ -3030,6 +3051,15 @@ fn check_purity(
         let s = files[d.owner].input();
         for j in 0usize..body.ops.len() {
             body.ops[j].* match {
+                .write_pointer(ptr, _) => {
+                    let sources = roots(scope, body, decls, paths, ptr, .access = true);
+                    if sources.is_empty() {
+                        s.reject(d.start, "unknown pointer write in pure function");
+                    }
+                    for k in 0usize..sources.len() {
+                        let .address(_, _, _) = body.ops[sources[k].source.*].* else { s.reject(d.start, "external write in pure function"); }
+                    }
+                },
                 .deref(ptr, ty) => {
                     -- Reading an address out of local memory does not make
                     -- its pointee private.
@@ -3075,6 +3105,7 @@ fn check_views(
 ) {
     for i in 0usize..decls.len() {
         let d = decls[i].*;
+        paths.constant_result.push(false);
         for j in 0usize..d.count {
             let visible: ?usize = d.view match {
                 root? => if root == j and (d.boundary or d.interface.is_some()) { d.projection } else { null },
@@ -3123,7 +3154,12 @@ fn check_views(
                             }
                         },
                         .address(_, _, _) => files[d.owner].input().reject(d.start, "local address escapes function"),
-                        _ => std.process.abort(),
+                        _ => {
+                            if not paths.constant_result[i].* {
+                                paths.constant_result[i].* = true;
+                                changed = true;
+                            }
+                        },
                     }
                 }
             }
@@ -3245,18 +3281,16 @@ fn check_outcomes(
     contracts: Slice<Vec<Signature>>,
 ) {
     let ambient = Vec<u8>.new();
+    let write_access = paths.add_access(0usize, 0usize, WRITE);
     let read_access = paths.add_access(0usize, 0usize, READ);
     let modify_access = paths.add_access(0usize, 0usize, builtin.math.bit_or(READ, WRITE));
     let inputs = Vec<usize>.new();
-    var bounded = false;
     for i in 0usize..decls.len() {
         ambient.push(0u8);
-        bounded = bounded or decls[i].effect_bound.*.is_some();
         for k in 0usize..decls[i].count.* {
             inputs.push(0usize);
         }
     }
-    return while not bounded;
 
     -- Calls carry effects backwards to the actual argument roots. Every
     -- pass can only add bits, including across recursive call cycles.
@@ -3271,7 +3305,12 @@ fn check_outcomes(
                 var count = 1usize;
                 var target: ?usize = null;
                 var direct = 0usize;
+                var direct_access = read_access;
                 body.ops[j].* match {
+                    .write_pointer(ptr, _) => {
+                        direct = ptr;
+                        direct_access = write_access;
+                    },
                     .deref(ptr, _) => direct = ptr,
                     .call(index, start, n, _) => {
                         target = index;
@@ -3305,7 +3344,7 @@ fn check_outcomes(
                     _ => continue,
                 }
                 for k in 0usize..count {
-                    var cursor = read_access;
+                    var cursor = direct_access;
                     var value = direct;
                     target match {
                         index? => {
@@ -3332,6 +3371,10 @@ fn check_outcomes(
                         let item = paths.accesses[cursor - 1usize].*;
                         cursor = item.next_node;
                         let mask = item.mask;
+                        let writing = builtin.math.bit_and(mask, WRITE) != 0u8;
+                        if writing and origins.is_empty() {
+                            files[d.owner].input().reject(d.start, "unproven write target");
+                        }
                         for m in 0usize..origins.len() {
                             body.ops[origins[m].source.*].* match {
                                 .param(index, _) => {
@@ -3346,11 +3389,24 @@ fn check_outcomes(
                                 },
                                 .address(_, _, _) => {},
                                 .global(_, _) => {
+                                    if writing {
+                                        files[d.owner].input().reject(d.start, "write to constant storage");
+                                    }
                                     if mask != READ {
                                         changed = merge_effects(ambient[i], UNKNOWN) or changed;
                                     }
                                 },
-                                _ => changed = merge_effects(ambient[i], UNKNOWN) or changed,
+                                .call(_, _, _, _) => {
+                                    if writing {
+                                        files[d.owner].input().reject(d.start, "result may point to constant storage");
+                                    }
+                                },
+                                _ => {
+                                    if writing {
+                                        files[d.owner].input().reject(d.start, "unproven write target");
+                                    }
+                                    changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                                },
                             }
                         }
                     }

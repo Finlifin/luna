@@ -100,8 +100,8 @@ with read, write, modify and kill, combined with system or empty_effect.
 The checker tracks dereferences and propagates call effects to argument
 roots until recursive summaries stabilize. Public calls use signature
 bounds. Private calls use inferred effects. Unproven external reads and
-unknown callback effects fail explicit bounds. The current IR stores only
-to private slots. Spec functions, external stores,
+unknown callback effects fail explicit bounds. Pointer stores check the selected field and require write access.
+Spec functions,
 cleanup and trait outcome contracts remain open.
 
 Runtime pure functions check direct callees transitively, including
@@ -190,7 +190,10 @@ against the declared pattern. Type and value parameters substitute into
 the subject, method signatures and bodies. FL3 records the open
 implementation header separately from the concrete arguments.
 
-Runtime pointers support address formation, field addresses and explicit Copy reads.
+Runtime pointers support address formation, field addresses, explicit Copy
+reads and statement assignments through `p.*` for independent Copy
+values. A plain assignment evaluates the address once without loading
+the old value. Constant storage cannot be a write target.
 Direct loans prevent conflicting moves and overwrites through argument
 evaluation and local binding scopes. Pointer results propagate parameter dependencies
 through calls and recursive groups. A single named return view can name
@@ -198,8 +201,8 @@ a parameter, self or nested record fields such as `&pair.left.x`.
 Public functions must cover every returned parameter dependency with
 the declared view. Private calls infer paths from the body. Joins keep
 the common field prefix. Returning a local address is rejected. Storage and
-aggregate dependencies are conservative. Full view expressions, pointer
-writes and general dependent views remain open.
+aggregate dependencies are conservative. Full view expressions, stores of pointer-bearing values and general
+dependent views remain open.
 
 Generic methods introduce a second set of inputs after those of the
 implementation. Trait checks compare rebased method parameters, including

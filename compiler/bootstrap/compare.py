@@ -186,7 +186,30 @@ def field_read(view, body="p.b.n.*", helper=""):
 GET_N = "pub fn get_n(x: *Leaf) -> i32\nwhere outcomes read(x.n)\n{ x.n.* } "
 
 
+def field_write(view, body="p.b.n.* = 42;", helper=""):
+    return (
+        PAIR_VIEW + helper + "pub fn put(p: *Pair)\n"
+        f"where outcomes {view}\n"
+        "{ " + body + " } "
+        "fn main() -> i32 { let pair = Pair { a: Leaf { n: 1, m: 2 }, b: Leaf { n: 40, m: 3 } } "
+        "put(pair.ref); pair.b.n }"
+    )
+
+
+PUT_N = "pub fn put_n(x: *Leaf)\nwhere outcomes write(x.n)\n{ x.n.* = 42; } "
+
+
 CASES = {
+    "write_ptr_field": (field_write("write(p.b.n)"), 42),
+    "write_ptr_readonly": (field_write("read(p.b.n)"), None),
+    "write_ptr_sibling": (field_write("write(p.b.m)"), None),
+    "write_ptr_modify": (field_write("modify(p.b)", "p.b.n.* = p.b.n.* + 2;"), 42),
+    "write_ptr_missing_read": (field_write("write(p.b)", "p.b.n.* = p.b.n.* + 2;"), None),
+    "write_ptr_forward": (field_write("write(p.b.n)", "put_n(p.b);", PUT_N), 42),
+    "write_ptr_wrong": (field_write("write(p.a)", "put_n(p.b);", PUT_N), None),
+    "write_ptr_local": ("fn main() -> i32 { let n = 1; n.ref.* = 42; n }", 42),
+    "write_ptr_type": ("fn main() -> i32 { let n = 1; n.ref.* = true; n }", None),
+    "write_ptr_pure": ("pure fn set(p: *i32) { p.* = 42; } fn main() -> i32 = 0;", None),
     "field_read_direct": (field_read("read(p.b.n)"), 42),
     "field_read_parent": (field_read("read(p.b)"), 42),
     "field_read_peer": (field_read("read(p.a.n)"), None),

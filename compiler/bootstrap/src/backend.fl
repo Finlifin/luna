@@ -241,6 +241,13 @@ fn lower(
                     let slot = unsafe { builder.indirect(values[base].*.unwrap(), layout.get(ty)) }!;
                     builder.field_address(slot, index.as(u32))!.address()
                 },
+                .write_pointer(base, value) => {
+                    let ty = body.types[value].*;
+                    let slot = unsafe { builder.indirect(values[base].*.unwrap(), layout.get(ty)) }!;
+                    builder.store(slot, values[value].*.unwrap())!;
+                    values.push(null);
+                    continue;
+                },
                 .deref(base, ty) => {
                     let slot = unsafe { builder.indirect(values[base].*.unwrap(), layout.get(ty)) }!;
                     builder.load(slot)!
