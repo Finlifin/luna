@@ -19,13 +19,26 @@ test natural_arithmetic {
     let (q, r) = n3.div_rem(n.ref)! {
         _ => fail(),
     }
-    assumes q.equals(three.ref) and r.is_zero();
-    assumes n.bit_len() == 201usize and n.bit(200usize);
-    assumes n.to_dec_str().equals_str("1606938044258990275541962092341162602522202993782792835301376");
-    assumes two.sub(three.ref) matches error NumericErr.DomainError;
-    assumes BigNat<>.from_dec_str("-3") matches error NumericErr.DomainError;
-    assumes BigNat<>.from_dec_str("1__0") matches error NumericErr.DomainError;
-    assumes BigNat<>.from_dec_str("_") matches error NumericErr.DomainError;
+    std.panic.assert(q.equals(three.ref) and r.is_zero());
+    std.panic.assert(n.bit_len() == 201usize and n.bit(200usize));
+    std.panic.assert(n.to_dec_str().equals_str("1606938044258990275541962092341162602522202993782792835301376"));
+    std.panic.assert(two.sub(three.ref) matches error NumericErr.DomainError);
+    std.panic.assert(BigNat<>.from_dec_str("-3") matches error NumericErr.DomainError);
+    std.panic.assert(BigNat<>.from_dec_str("1__0") matches error NumericErr.DomainError);
+    std.panic.assert(BigNat<>.from_dec_str("_") matches error NumericErr.DomainError);
+}
+
+test division_borrows_across_limbs {
+    -- 2^64 - (2^32 + 1) * (2^32 - 1) = 1.
+    let numerator = BigNat<>.from_u64(2u64).pow(64u32);
+    let divisor = BigNat<>.from_u64(4294967297u64);
+    let (quotient, remainder) = numerator.div_rem(divisor.ref)! {
+        _ => fail(),
+    }
+    let expected = BigNat<>.from_u64(4294967295u64);
+    let one = BigNat<>.from_u64(1u64);
+    std.panic.assert(quotient.equals(expected.ref));
+    std.panic.assert(remainder.equals(one.ref));
 }
 
 test rational_roundtrip {
@@ -37,18 +50,18 @@ test rational_roundtrip {
     let d = c.sub(b.ref)! {
         _ => fail(),
     }
-    assumes d.equals(a.ref) and d.is_negative();
+    std.panic.assert(d.equals(a.ref) and d.is_negative());
     let product = a.mul(b.ref)! {
         _ => fail(),
     }
     let restored = product.div(b.ref)! {
         _ => fail(),
     }
-    assumes restored.equals(a.ref) and restored.denominator().bit_len() == 2usize;
+    std.panic.assert(restored.equals(a.ref) and restored.denominator().bit_len() == 2usize);
     let z = ratio("0", "-8");
-    assumes z.denominator().bit_len() == 1usize;
-    assumes a.div(z.ref) matches error NumericErr.DivisionByZero;
-    assumes BigRational<>.from_dec_str("1", "0") matches error NumericErr.DivisionByZero;
+    std.panic.assert(z.denominator().bit_len() == 1usize);
+    std.panic.assert(a.div(z.ref) matches error NumericErr.DivisionByZero);
+    std.panic.assert(BigRational<>.from_dec_str("1", "0") matches error NumericErr.DivisionByZero);
 }
 
 test signed_words {
@@ -61,15 +74,15 @@ test signed_words {
     let v = k.try_shr(37usize)! {
         _ => fail(),
     }
-    assumes v.equals(n.ref);
+    std.panic.assert(v.equals(n.ref));
     let a = Rational.new(170141183460469231731687303715884105727i128, 3i128)! {
         _ => fail(),
     }
     let b = Rational.new(170141183460469231731687303715884105726i128, 5i128)! {
         _ => fail(),
     }
-    assumes a.cmp(b.ref) matches .greater;
-    assumes a.to_f64() > 1.0e30f64;
+    std.panic.assert(a.cmp(b.ref) matches .greater);
+    std.panic.assert(a.to_f64() > 1.0e30f64);
 }
 
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
@@ -79,15 +92,17 @@ test nat_alloc {
     let layout? = Layout.new(128u64, 8u64) else { std.process.abort() }
 
     -- Aligned backing storage stays live and is used exclusively by this allocator.
-    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         let x = BigNat<.A = FixedBufferAllocator, .allocator = fba.ref>.from_u64(2u64)! {
             _ => fail(),
         }
-        assumes x.pow(256u32) matches error AllocErr.OutOfMemory;
+        std.panic.assert(x.pow(256u32) matches error AllocErr.OutOfMemory);
     }
-    assumes fba.live_allocations() == 0usize;
+    std.panic.assert(fba.live_allocations() == 0usize);
 }
 
 use numerics.{Field, Ring}
@@ -113,17 +128,17 @@ test rational_minimum_and_signs {
         _ => fail(),
     }
     assumes x == zero and y == m and q == Rational.from_int(1i128);
-    assumes m.ring_sub(m.ref) == zero;
+    std.panic.assert(m.ring_sub(m.ref) == zero);
     let quotient = m.field_div(m.ref)! {
         _ => fail(),
     }
     assumes quotient == q;
-    assumes zero.try_sub(m) matches error NumericErr.Overflow;
+    std.panic.assert(zero.try_sub(m) matches error NumericErr.Overflow);
     assumes m.try_neg() matches error NumericErr.Overflow;
     assumes m.try_abs() matches error NumericErr.Overflow;
-    assumes Rational.new(i128.MIN, -1i128) matches error NumericErr.Overflow;
-    assumes Rational.new(1i128, i128.MIN) matches error NumericErr.Overflow;
-    assumes Rational.new(i128.MIN, 0i128) matches error NumericErr.DivisionByZero;
+    std.panic.assert(Rational.new(i128.MIN, -1i128) matches error NumericErr.Overflow);
+    std.panic.assert(Rational.new(1i128, i128.MIN) matches error NumericErr.Overflow);
+    std.panic.assert(Rational.new(i128.MIN, 0i128) matches error NumericErr.DivisionByZero);
     let tiny = Rational.new(2i128, i128.MIN)! {
         _ => fail(),
     }
@@ -148,8 +163,8 @@ test rational_reduction_before_range_check {
         _ => fail(),
     }
     assumes one == Rational.from_int(1i128) and one == quotient;
-    assumes half.try_add(whole) matches error NumericErr.Overflow;
-    assumes whole.try_mul(whole) matches error NumericErr.Overflow;
-    assumes reciprocal.try_mul(reciprocal) matches error NumericErr.Overflow;
-    assumes half.try_div(Rational.from_int(0i128)) matches error NumericErr.DivisionByZero;
+    std.panic.assert(half.try_add(whole) matches error NumericErr.Overflow);
+    std.panic.assert(whole.try_mul(whole) matches error NumericErr.Overflow);
+    std.panic.assert(reciprocal.try_mul(reciprocal) matches error NumericErr.Overflow);
+    std.panic.assert(half.try_div(Rational.from_int(0i128)) matches error NumericErr.DivisionByZero);
 }

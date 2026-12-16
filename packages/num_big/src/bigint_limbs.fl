@@ -13,6 +13,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(limbs, A.as(Allocator).alloc_state_view(alloc)) and kill(limbs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     while limbs.len() > 0usize {
         let last = limbs.get(limbs.len().wrapping_sub(1usize)) match {
@@ -163,6 +164,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(limbs, A.as(Allocator).alloc_state_view(alloc)) and kill(limbs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     let n = limbs.len();
     var carry: u64 = addend.as(u64);
@@ -226,6 +228,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(limbs, A.as(Allocator).alloc_state_view(alloc)) and kill(limbs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     var carry: u32 = bit;
     let n = limbs.len();
@@ -251,6 +254,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(limbs, A.as(Allocator).alloc_state_view(alloc)) and kill(limbs.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     let word_idx = bit_index.wrapping_shr(5u32);
     let bit_off: u32 = bit_index'bitvec[0..5].as(u32);
@@ -343,7 +347,16 @@ where
             _ => true,
         }
         if ge {
-            r = sub_limbs_ge(r.ref, b)!;
+            -- The remainder is at least the divisor. Subtract in its own
+            -- storage so division never allocates a new vector per set bit.
+            var borrow = false;
+            for i in 0usize..r.len() {
+                let limb = r.get_ref(i).unwrap();
+                let (difference, next) = limb.*.borrowing_sub(b.get(i).unwrap_or(0u32), borrow);
+                limb.* = difference;
+                borrow = next;
+            }
+            trim_limbs(r.ref);
             set_bit_in_place(q.ref, bi)!;
         }
     }
