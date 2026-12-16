@@ -69,9 +69,13 @@ int main(void) {
                         .color_w = 1,
                         .color_h = 1,
                         .clear = {0, 0, 0, 1}};
-      assert(sw_gpu_wait(gpu));
+      if (i % 2 == 0)
+        assert(sw_gpu_wait(gpu));
       assert(sw_gpu_draw(gpu, &frame));
       assert(gpu->pending);
+      if (gpu->tick)
+        assert(!sw_gpu_present(gpu) && gpu->pending);
+      assert(sw_gpu_wait(gpu));
       assert(sw_gpu_present(gpu));
       assert(!gpu->pending);
     }

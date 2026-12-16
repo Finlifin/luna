@@ -115,9 +115,14 @@ impl RasterPort {
                 }
             }
             return while self.closing.load(AtomicOrdering.acquire) != 0u64;
-            let ready = unsafe { gpu.wait_frame() }
-            return while self.closing.load(AtomicOrdering.acquire) != 0u64;
-            return error RenderErr.BackendUnavailable while not ready;
+            -- Sample running compositor springs as late as possible. A fresh
+            -- layout snapshot is already sampled, so its GPU work can overlap
+            -- the wait for permission to present the next surface commit.
+            if running {
+                let ready = unsafe { gpu.wait_frame() }
+                return while self.closing.load(AtomicOrdering.acquire) != 0u64;
+                return error RenderErr.BackendUnavailable while not ready;
+            }
             let next = self.published.load(AtomicOrdering.acquire);
             let fresh = next != seq;
             if fresh and running {
@@ -134,6 +139,12 @@ impl RasterPort {
                 self.taken.store(seq, AtomicOrdering.release);
             }
             let frame = backend.submit_arena(arena, animator.ref, seq, |addr| unsafe { gpu.submit(addr) })!;
+            if not running {
+                let ready = unsafe { gpu.wait_frame() }
+                return while self.closing.load(AtomicOrdering.acquire) != 0u64;
+                return error RenderErr.BackendUnavailable while not ready;
+            }
+            if not running and animator.running() { prev = std.time.Instant.now(); }
             let shown = unsafe { gpu.present() }
             return error RenderErr.BackendUnavailable while not shown;
             animator.presented(arena, frame.frame_number);

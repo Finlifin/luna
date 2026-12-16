@@ -480,7 +480,7 @@ where
                 present = not win.present_bytes(app.rgba_bytes());
             }
             let end = win.now_ns();
-            clock.schedule(end, end.saturating_sub(now));
+            clock.schedule(end, end.saturating_sub(now), .frame_pending = app.raster.gpu.* and app.raster.busy.*);
             if queue.has_idle() {
                 queue.run_idle(clock.wake_ns().saturating_sub(win.now_ns()) / 1000u64);
                 present = present or not (app.pending_damage.* matches null) or app.pending_layout.* or app.theme_dirty.* or app.springs_dirty.*;

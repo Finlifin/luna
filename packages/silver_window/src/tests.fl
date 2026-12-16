@@ -204,3 +204,18 @@ test adaptive_deadline_and_pointer_velocity {
     let (stale, stopped)? = samples.predict(90000000u64, 8000000u64) else { builtin.control.runtime_abort(); }
     check(stale.x == 4.0f32 and stopped.x == 0.0f32);
 }
+
+test resume_after_idle_requires_pending_frame_for_early_wake {
+    var clock = FramePacer.new(60u32);
+    clock.observe(1000000000u64, 10000000u64);
+    let now = 1300000000u64;
+    clock.schedule(now, 1000000u64);
+    check(clock.wake_ns() > now + 5000000u64);
+    clock.schedule(now, 1000000u64, .frame_pending = true);
+    check(clock.wake_ns() == now + 4000000u64);
+    clock.schedule(now, 6000000u64, .frame_pending = true);
+    check(clock.wake_ns() == now);
+    clock.observe(now, 10000000u64);
+    clock.schedule(now + 1000000u64, 1000000u64, .frame_pending = true);
+    check(clock.wake_ns() > now + 1000000u64 and clock.wake_ns() < now + 10000000u64);
+}

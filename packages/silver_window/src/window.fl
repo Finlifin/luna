@@ -198,20 +198,32 @@ impl FramePacer {
         }
     }
 
+    fn has_phase(*self, now: u64) -> bool {
+        let stamp = self.presented.*;
+        stamp != 0u64 and now >= stamp and now - stamp <= self.frame_interval_ns.* * 5u64
+    }
+
     pub fn target(*self, now: u64) -> u64 {
         let interval = self.frame_interval_ns.*;
         let stamp = self.presented.*;
-        if stamp == 0u64 or now < stamp or now - stamp > interval * 5u64 {
+        if not self.has_phase(now) {
             return now + interval;
         }
         stamp + ((now - stamp) / interval + 1u64) * interval
     }
 
-    pub fn schedule(*self, now: u64, work: u64) {
+    pub fn schedule(*self, now: u64, work: u64, .frame_pending: bool = false) {
         let interval = self.frame_interval_ns.*;
         let cost = work.min(interval) + 350000u64;
         let average = (self.lead.* * 7u64 + cost) / 8u64;
         self.lead.* = cost.max(average).min(interval * 3u64 / 4u64);
+        -- After idle we know the period but not the phase. The pending
+        -- surface callback gates presentation. Prepare the next frame
+        -- halfway through the period until fresh feedback restores phase.
+        if frame_pending and self.presented.* != 0u64 and not self.has_phase(now) {
+            self.due.* = now.saturating_add((interval / 2u64).saturating_sub(work));
+            return;
+        }
         let target = self.target(now);
         let phase = target.saturating_sub(self.lead.*);
         self.due.* = if phase <= now { phase + interval } else { phase }

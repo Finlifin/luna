@@ -456,6 +456,8 @@ static void barrier(VkCommandBuffer cmd, VkImage image, bool present) {
   vkCmdPipelineBarrier2(cmd, &info);
 }
 
+int sw_gpu_wait(Gpu *g);
+
 // Called only on the raster thread, after acquiring the frame mailbox.
 int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
   if (!g || !frame || g->pending)
@@ -485,8 +487,16 @@ int sw_gpu_draw(Gpu *g, const GpuFrame *frame) {
     f->generation = frame->generation;
     f->entries = frame->entries;
   }
-  VkResult r = vkAcquireNextImageKHR(g->device, g->swap, 2000000000ull,
+  // Pre-render only into an immediately available image. When occluded,
+  // stay in the interruptible callback wait instead of blocking in WSI.
+  VkResult r = vkAcquireNextImageKHR(g->device, g->swap, g->tick ? 0 : 2000000000ull,
                                      f->available, VK_NULL_HANDLE, &g->image);
+  if (g->tick && (r == VK_NOT_READY || r == VK_TIMEOUT)) {
+    if (!sw_gpu_wait(g))
+      return 0;
+    r = vkAcquireNextImageKHR(g->device, g->swap, 2000000000ull,
+                              f->available, VK_NULL_HANDLE, &g->image);
+  }
   if (r == VK_ERROR_OUT_OF_DATE_KHR) {
     if (!create_swap(g, frame->width, frame->height))
       return 0;
