@@ -131,3 +131,29 @@ test wgpu_straight_alpha_and_clipped_extents {
     let (r2, _, b2, a2) = fb.pixel_rgba(1, 0);
     check(r2 == 156 and b2 == 213 and a2 == 192);
 }
+
+test framebuffer_span_matches_individual_pixels {
+    var span = Framebuffer.new(37u32, 5u32);
+    var reference = Framebuffer.new(37u32, 5u32);
+    let bg = LinearColor.from_hex(0x397abcu32, 0.75f32);
+    let fg = LinearColor.from_hex(0xf3dc81u32, 0.43f32);
+    span.clear_rect(3u32, 1u32, u32.MAX, 3u32, bg);
+    span.clear_rect(8u32, 2u32, 0u32, 1u32, fg);
+    for y in 1u32..4u32 {
+        for x in 3u32..37u32 {
+            reference.blend_pixel(x.as(i32), y.as(i32), bg);
+        }
+    }
+    let clip = ScissorRect { x: -2i32, y: 1i32, width: 34u32, height: 3u32 }
+    span.set_scissor(clip);
+    reference.set_scissor(clip);
+    for y in 0u32..5u32 {
+        span.blend_span(1u32, u32.MAX, y, fg);
+        for x in 1u32..37u32 {
+            reference.blend_pixel(x.as(i32), y.as(i32), fg);
+        }
+    }
+    for i in 0usize..740usize {
+        check(span.rgba_bytes()[i].* == reference.rgba_bytes()[i].*);
+    }
+}

@@ -251,3 +251,14 @@ impl Oklab {
         }
     }
 }
+
+-- Promote before addition so signed origins and full-width unsigned
+-- extents can be intersected without truncation.
+impl ScissorRect {
+    pure fn right(self) -> i64 = self.x.as(i64) + self.width.as(i64);
+    pure fn bottom(self) -> i64 = self.y.as(i64) + self.height.as(i64);
+
+    pure fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.x and y >= self.y and x.as(i64) < self.right() and y.as(i64) < self.bottom()
+    }
+}

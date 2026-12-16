@@ -72,22 +72,22 @@ impl CommandEncoder {
     }
 }
 
--- Promote before addition so signed origins and full-width unsigned
--- extents can be intersected without truncation.
-impl ScissorRect {
-    pure fn right(self) -> i64 = self.x.as(i64) + self.width.as(i64);
-    pure fn bottom(self) -> i64 = self.y.as(i64) + self.height.as(i64);
-
-    pure fn contains(self, x: i32, y: i32) -> bool {
-        x >= self.x and y >= self.y and x.as(i64) < self.right() and y.as(i64) < self.bottom()
-    }
-}
-
 {-
     Owned RGBA8 sRGB framebuffer with linear-light Porter-Duff `source-over`
     alpha blending and scissor clipping.
 -}
+-- Direct-mapped memoization of exact source-over results. Coverage is
+-- quantized only for indexing, never for the actual blend or equality test.
+struct BlendEntry {
+    src: LinearColor,
+    dst: u32,
+    result: u32,
+}
+
+derive Clone, Copy for BlendEntry;
+
 pub struct Framebuffer {
+    blends: Vec<BlendEntry>,
     width: u32,
     height: u32,
     scissor: ScissorRect,
@@ -106,7 +106,17 @@ impl Framebuffer {
         for _ in 0usize..total {
             pixels.try_push(0u8)!;
         }
-        Framebuffer { width: width, height: height, scissor: ScissorRect { x: 0i32, y: 0i32, width: width, height: height }, pixels: pixels }
+        var blends = Vec<BlendEntry>.try_with_capacity(2048usize)!;
+        for _ in 0usize..2048usize {
+            blends.try_push(BlendEntry { src: LinearColor.transparent(), dst: 0u32, result: 0u32 })!;
+        }
+        Framebuffer {
+            blends: blends,
+            width: width,
+            height: height,
+            scissor: ScissorRect { x: 0i32, y: 0i32, width: width, height: height },
+            pixels: pixels,
+        }
     }
 
     pub fn width(*self) -> u32 {
@@ -134,24 +144,32 @@ impl Framebuffer {
     }
 
     pub fn clear(*self, color: LinearColor) {
-        let rgba = color.to_srgb_u8();
-        for i in 0usize..(self.pixels.len() / 4) {
-            self.write(i * 4, rgba);
-        }
+        self.clear_rect(0u32, 0u32, self.width.*, self.height.*, color);
     }
 
     -- A clear replaces straight alpha even when it is zero. Like clear(),
     -- the caller supplies the complete region independently of scissoring.
     pub fn clear_rect(*self, x: u32, y: u32, width: u32, height: u32, color: LinearColor) {
         return while x >= self.width.* or y >= self.height.*;
-        let end_x = x + width.min(self.width.* - x);
-        let end_y = y + height.min(self.height.* - y);
-        let rgba = color.to_srgb_u8();
-        for py in y..end_y {
-            let row = py.as(usize) * self.width.*.as(usize);
-            for px in x..end_x {
-                self.write((row + px.as(usize)) * 4, rgba);
-            }
+        let cols = width.min(self.width.* - x).as(usize);
+        let rows = height.min(self.height.* - y).as(usize);
+        return while cols == 0usize or rows == 0usize;
+        let stride = self.width.*.as(usize) * 4usize;
+        let offset = y.as(usize) * stride + x.as(usize) * 4usize;
+        let bytes = cols * 4usize;
+        self.write(offset, color.to_srgb_u8());
+
+        -- Seed one scanline by doubling the initialized prefix. Clipping above
+        -- guarantees bytes <= stride and disjoint, in-bounds row copies.
+        let first = self.pixels.as_addr() + offset;
+        var filled = 4usize;
+        while filled < bytes {
+            let n = filled.min(bytes - filled);
+            unsafe { builtin.mem.copy_bytes_nonoverlapping(first + filled, first, n) }
+            filled += n;
+        }
+        for row in 1usize..rows {
+            unsafe { builtin.mem.copy_bytes_nonoverlapping(first + row * stride, first, bytes) }
         }
     }
 
@@ -176,9 +194,56 @@ impl Framebuffer {
         self.blend((y.as(usize) * self.width.*.as(usize) + x.as(usize)) * 4, src);
     }
 
+    -- A horizontal antialiased edge often covers one flat background.
+    -- Reuse the exact linear-light result only for identical destination pixels.
+    pub fn blend_span(*self, start: u32, end: u32, y: u32, src: LinearColor) {
+        let sc = self.scissor.*;
+        return while y >= self.height.* or y.as(i64) < sc.y.as(i64) or y.as(i64) >= sc.bottom();
+        let left = start.max(sc.x.max(0i32).as(u32));
+        let right = end.min(self.width.*).as(i64).min(sc.right());
+        return while left.as(i64) >= right;
+        let row = y.as(usize) * self.width.*.as(usize);
+        let first = (row + left.as(usize)) * 4usize;
+        let limit = (row + right.as(usize)) * 4usize;
+
+        -- The span is clipped to one initialized RGBA row. Read the four
+        -- bytes as an opaque key without assuming alignment or byte order.
+        let ptr = self.pixels.as_addr();
+        var offset = first;
+        while offset < limit {
+            let key = unsafe { builtin.mem.raw_read_unaligned(u32, ptr + offset) }
+            self.blend(offset, src);
+            let result = unsafe { builtin.mem.raw_read_unaligned(u32, ptr + offset) }
+            offset += 4usize;
+            while offset < limit {
+                let next = unsafe { builtin.mem.raw_read_unaligned(u32, ptr + offset) }
+                break while next != key;
+                unsafe { builtin.mem.raw_write_unaligned(ptr + offset, result) }
+                offset += 4usize;
+            }
+        }
+    }
+
     fn blend(*self, base: usize, src: LinearColor) {
         let sa = clamp01(src.a);
         return while sa <= 0.0f32;
+
+        -- Calls are clipped to initialized RGBA pixels. Compare all four
+        -- destination bytes with an unaligned, endian-independent key.
+        let addr = self.pixels.as_addr() + base;
+        let background = unsafe { builtin.mem.raw_read_unaligned(u32, addr) }
+        let bin = (sa * 255.0f32).as(usize) * 8usize + (self.pixels[base].*.as(usize) % 8usize);
+        let entry = self.blends[bin].*;
+        if entry.dst == background and entry.src.r == src.r and entry.src.g == src.g and entry.src.b == src.b and entry.src.a == src.a {
+            unsafe { builtin.mem.raw_write_unaligned(addr, entry.result) }
+            return;
+        }
+        self.composite(base, src, sa);
+        let result = unsafe { builtin.mem.raw_read_unaligned(u32, addr) }
+        self.blends[bin].* = BlendEntry { src: src, dst: background, result: result }
+    }
+
+    fn composite(*self, base: usize, src: LinearColor, sa: f32) {
         if sa == 1.0f32 or self.pixels[base + 3].* == 0u8 {
             self.write(base, src.to_srgb_u8());
             return;
