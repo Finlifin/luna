@@ -130,6 +130,23 @@ fn assert_nonzero_or_abort(
 // ============================================================================
 
 #[test]
+fn evaluated_abi_controls_external_linkage() {
+    let cache = TempCase::new("attribute_abi");
+    let src = r#"
+use attrs.abi as convention;
+^convention(.c)
+unsafe fn abs(value: i32) -> i32;
+fn main() -> i32 { unsafe { abs(-42) } }
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("aliased_abi", src, opt, &cache.cache_dir()),
+            42
+        );
+    }
+}
+
+#[test]
 fn wave6_runtime_soundness_o0_and_o2() {
     let cache_holder = TempCase::new("shared_rt_cache");
     let shared_cache = cache_holder.cache_dir();

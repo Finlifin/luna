@@ -495,10 +495,34 @@ bitflags! {
         /// The declared preconditions include value expressions which
         /// require concrete comptime arguments before they can be folded.
         const DEFERRED_PREDICATE = 1 << 27;
+        const ABI_C = 1 << 28;
+        const ABI_SYSTEM = 1 << 29;
+        const ABI_STDCALL = 1 << 30;
+        const ABI_WIN64 = 1 << 31;
+        const ABI_SYSV64 = 1 << 32;
+        const ABI_VARIADIC = 1 << 33;
     }
 }
 
 impl DeclAttrBits {
+    /// Combine evaluated source attributes with flags supplied by synthetic
+    /// declarations or imported metadata before inspecting the function ABI.
+    pub fn function_flags(self, mut flags: DeclFlags) -> DeclFlags {
+        for (attr, flag) in [
+            (Self::ABI_C, DeclFlags::C_ABI),
+            (Self::ABI_SYSTEM, DeclFlags::SYSTEM_ABI),
+            (Self::ABI_STDCALL, DeclFlags::STDCALL_ABI),
+            (Self::ABI_WIN64, DeclFlags::WIN64_ABI),
+            (Self::ABI_SYSV64, DeclFlags::SYSV64_ABI),
+            (Self::ABI_VARIADIC, DeclFlags::C_VARIADIC),
+        ] {
+            if self.contains(attr) {
+                flags |= flag;
+            }
+        }
+        flags
+    }
+
     /// Returns the strictest explicit `^attrs.purity.{p0..p5}` tier declared on this item, if any.
     #[inline]
     pub const fn declared_purity_tier(self) -> Option<crate::summary::PurityTier> {

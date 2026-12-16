@@ -963,11 +963,21 @@ fn elaborate_fn_sig_data(
         }
     }
 
-    let is_c_variadic_decl = pt
-        .fcu
-        .decls
-        .meta(decl)
-        .is_some_and(|m| m.flags.contains(DeclFlags::C_VARIADIC));
+    if attrs.contains(DeclAttrBits::ABI_C)
+        && matches!(&item.kind, OwnedItemKind::FnDeclaration(_))
+        && fn_sig
+            .params
+            .last()
+            .is_some_and(|p| matches!(p.ty.kind, OwnedTyParamKind::Variadic(..)))
+    {
+        attrs |= DeclAttrBits::ABI_VARIADIC;
+    }
+    let is_c_variadic_decl = attrs.contains(DeclAttrBits::ABI_VARIADIC)
+        || pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::C_VARIADIC));
 
     for (idx, p) in fn_sig.params.iter().enumerate() {
         if is_c_variadic_decl
@@ -1162,7 +1172,7 @@ fn elaborate_fn_sig_data(
     check_signature_projections(exec, pt, result_ty, &capabilities, 1)
         .map_err(|message| sig_error(pt.fcu, sig_unit, item_file, item.span, message))?;
     if pt.fcu.decls.meta(decl).is_some_and(|m| {
-        m.flags.intersects(
+        attrs.function_flags(m.flags).intersects(
             DeclFlags::C_ABI
                 | DeclFlags::SYSTEM_ABI
                 | DeclFlags::WIN64_ABI
@@ -8834,6 +8844,19 @@ pub fn eval_item_attr_bits(
         let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();
         for (ksym, vterm) in pairs {
             match pt.fcu.pool.sym_str(ksym) {
+                "__flurry_abi" => {
+                    if let TermData::ValSymbol(sym) = pt.fcu.pool.view(vterm) {
+                        let convention = match pt.fcu.pool.sym_str(sym) {
+                            "c" => DeclAttrBits::empty(),
+                            "system" => DeclAttrBits::ABI_SYSTEM,
+                            "stdcall" => DeclAttrBits::ABI_STDCALL,
+                            "win64" => DeclAttrBits::ABI_WIN64,
+                            "sysv64" => DeclAttrBits::ABI_SYSV64,
+                            _ => continue,
+                        };
+                        bits |= DeclAttrBits::ABI_C | convention;
+                    }
+                }
                 "__flurry_value_receiver" => {
                     if matches!(pt.fcu.pool.view(vterm), TermData::ValBool(true)) {
                         bits |= DeclAttrBits::VALUE_RECEIVER;

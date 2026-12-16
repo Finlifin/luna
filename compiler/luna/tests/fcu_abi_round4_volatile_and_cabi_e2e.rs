@@ -483,33 +483,33 @@ pub fn fl_nested(x: Nested) -> Nested {
 }
 
 fn call_indirect_big(
-    cb: ^attrs.abi(.c) fn(S24Big) -> S24Big,
+    cb: ^attrs.abi(.c) unsafe fn(S24Big) -> S24Big,
     v: S24Big,
 ) -> S24Big {
-    cb(v)
+    unsafe { cb(v) }
 }
 
 fn call_indirect_mix16(
-    cb: ^attrs.abi(.c) fn(S16Mix) -> S16Mix,
+    cb: ^attrs.abi(.c) unsafe fn(S16Mix) -> S16Mix,
     v: S16Mix,
 ) -> S16Mix {
-    cb(v)
+    unsafe { cb(v) }
 }
 
 pub fn main() -> i32 {
-    let m8 = c_mix8(S8Mix { a: 7i32, b: 2.5f32 });
+    let m8 = unsafe { c_mix8(S8Mix { a: 7i32, b: 2.5f32 }) };
     if m8.a != 17i32 or m8.b != 5.0f32 { return 1i32; }
 
-    let f8 = c_flt8(S8Flt { a: 1.5f32, b: 4.5f32 });
+    let f8 = unsafe { c_flt8(S8Flt { a: 1.5f32, b: 4.5f32 }) };
     if f8.a != 3.5f32 or f8.b != 9.0f32 { return 2i32; }
 
-    let m16 = c_mix16(S16Mix { a: 1000i64, b: 12.25f64 });
+    let m16 = unsafe { c_mix16(S16Mix { a: 1000i64, b: 12.25f64 }) };
     if m16.a != 1042i64 or m16.b != 24.5f64 { return 3i32; }
 
-    let b24 = c_big24(S24Big { a: 10i64, b: 20i64, c: 30i64 });
+    let b24 = unsafe { c_big24(S24Big { a: 10i64, b: 20i64, c: 30i64 }) };
     if b24.a != 110i64 or b24.b != 220i64 or b24.c != 330i64 { return 4i32; }
 
-    let n = c_nested(Nested { inner: S8Mix { a: 4i32, b: 1.25f32 }, tag: 99i64 });
+    let n = unsafe { c_nested(Nested { inner: S8Mix { a: 4i32, b: 1.25f32 }, tag: 99i64 }) };
     if n.inner.a != 14i32 or n.inner.b != 3.75f32 or n.tag != 199i64 { return 5i32; }
 
     let ib = call_indirect_big(c_big24, S24Big { a: 1i64, b: 2i64, c: 3i64 });
@@ -518,7 +518,7 @@ pub fn main() -> i32 {
     let im = call_indirect_mix16(c_mix16, S16Mix { a: 5i64, b: 3.5f64 });
     if im.a != 47i64 or im.b != 7.0f64 { return 7i32; }
 
-    let c_side = c_verify_flurry_exports();
+    let c_side = unsafe { c_verify_flurry_exports() };
     if c_side != 0i32 { return 10i32 + c_side; }
 
     0i32

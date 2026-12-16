@@ -605,6 +605,7 @@ pub struct FunctionLinkAttrs {
 
 impl FunctionLinkAttrs {
     pub fn from_decl(flags: DeclFlags, attrs: DeclAttrBits, is_test: bool) -> Self {
+        let flags = attrs.function_flags(flags);
         let abi = if flags.contains(DeclFlags::STDCALL_ABI) {
             CallConv::Stdcall
         } else if flags.contains(DeclFlags::WIN64_ABI) {

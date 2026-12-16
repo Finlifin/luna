@@ -15745,7 +15745,12 @@ fn finish_decl_call_with_positionals(
 
     // Pack variadic arguments (`...varargs: T`) into a single tuple argument AND fill named /
     // defaulted optional ordinary parameters (`.format: str = ""`, `.max_depth: usize = 64`).
-    let is_c_variadic_callee = meta.is_some_and(|m| m.flags.contains(DeclFlags::C_VARIADIC));
+    let is_c_variadic_callee = meta.is_some_and(|m| {
+        sig_data
+            .attrs
+            .function_flags(m.flags)
+            .contains(DeclFlags::C_VARIADIC)
+    });
     let mut handled_positional_interleave = false;
     struct FallibleVariadicBinding {
         collect_expr: ExprId,
@@ -21078,19 +21083,21 @@ fn elaborate_decl_ref(
             Ok((e, ty))
         }
         _ => {
-            let mut sig = elab.pt.ensure_decl_sig(decl, exec)?.sig;
+            let data = *elab.pt.ensure_decl_sig(decl, exec)?;
+            let mut sig = data.sig;
             if let Some(m) = elab.pt.fcu.decls.meta(decl)
                 && !matches!(elab.pool().view(sig), TermData::AbiFunction { .. })
             {
-                let abi_opt = if m.flags.contains(DeclFlags::STDCALL_ABI) {
+                let flags = data.attrs.function_flags(m.flags);
+                let abi_opt = if flags.contains(DeclFlags::STDCALL_ABI) {
                     Some(semantic_pool::AbiKind::Stdcall)
-                } else if m.flags.contains(DeclFlags::WIN64_ABI) {
+                } else if flags.contains(DeclFlags::WIN64_ABI) {
                     Some(semantic_pool::AbiKind::Win64)
-                } else if m.flags.contains(DeclFlags::SYSV64_ABI) {
+                } else if flags.contains(DeclFlags::SYSV64_ABI) {
                     Some(semantic_pool::AbiKind::Sysv64)
-                } else if m.flags.contains(DeclFlags::SYSTEM_ABI) {
+                } else if flags.contains(DeclFlags::SYSTEM_ABI) {
                     Some(semantic_pool::AbiKind::System)
-                } else if m.flags.contains(DeclFlags::C_ABI) {
+                } else if flags.contains(DeclFlags::C_ABI) {
                     Some(semantic_pool::AbiKind::C)
                 } else {
                     None
@@ -21100,7 +21107,7 @@ fn elaborate_decl_ref(
                         elab.tid(),
                         &TermKey::AbiFunction {
                             abi,
-                            variadic: m.flags.contains(DeclFlags::C_VARIADIC),
+                            variadic: flags.contains(DeclFlags::C_VARIADIC),
                             inner: sig,
                         },
                     );
