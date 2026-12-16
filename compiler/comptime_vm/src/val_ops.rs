@@ -1204,6 +1204,68 @@ pub fn eval_bit_slice_val(
     arena.alloc_bitvec(&out)
 }
 
+fn check_bit_range(limit: usize, start: usize, end: usize, width: usize) -> VmResult<()> {
+    if end > limit || end.checked_sub(start) != Some(width) {
+        return Err(VmError::BitVecError(format!(
+            "expected {width} bits within BitVec<{limit}>, got {start}..{end}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_bit_update_offset(
+    pool: &SemanticPool,
+    base: TermId,
+    rhs: TermId,
+    selections: body_ir::BitSelectionsIter<'_>,
+    offsets: &[usize],
+) -> VmResult<usize> {
+    use body_ir::BitSelection;
+    let (TermData::ValBitVec(storage), TermData::ValBitVec(payload)) =
+        (pool.view(base), pool.view(rhs))
+    else {
+        return Err(VmError::BitVecError(
+            "expected BitVec storage and payload".into(),
+        ));
+    };
+    let mut limit = storage.width as usize;
+    let mut total = 0;
+    let mut inputs = offsets.iter().copied();
+    let mut next = || {
+        inputs
+            .next()
+            .ok_or_else(|| VmError::BitVecError("missing bit offset".into()))
+    };
+    for selection in selections {
+        let (start, end, width) = match selection {
+            BitSelection::Static { start, end } => (
+                start as usize,
+                end as usize,
+                end.saturating_sub(start) as usize,
+            ),
+            BitSelection::Index(_) => {
+                let index = next()?;
+                (
+                    index,
+                    index.checked_add(1).ok_or(VmError::IntegerOverflow)?,
+                    1,
+                )
+            }
+            BitSelection::Window { width, .. } => (next()?, next()?, width as usize),
+        };
+        check_bit_range(limit, start, end, width)?;
+        total += start;
+        limit = width;
+    }
+    if limit != payload.width as usize {
+        return Err(VmError::BitVecError(format!(
+            "expected {limit} bits for assignment, got {}",
+            payload.width
+        )));
+    }
+    Ok(total)
+}
+
 pub fn eval_bit_window_val(
     arena: &mut ComptimeArena,
     pool: &SemanticPool,
@@ -1211,10 +1273,17 @@ pub fn eval_bit_window_val(
     val: ComptimeVal,
     start_val: ComptimeVal,
     end_val: ComptimeVal,
+    result_type: TermId,
 ) -> VmResult<ComptimeVal> {
     let bv = read_bitvec_val(arena, pool, val)?;
     let start = read_usize_val(arena, pool, start_val)?;
     let end = read_usize_val(arena, pool, end_val)?;
+    let TermData::Primitive(Primitive::BitVec(width)) = pool.view(result_type) else {
+        return Err(VmError::BitVecError(
+            "bit window requires a BitVec result".into(),
+        ));
+    };
+    check_bit_range(bv.width(), start, end, width as usize)?;
     let out = budget.with_runtime_budget(|b| bv.slice(start, end, b))?;
     arena.alloc_bitvec(&out)
 }

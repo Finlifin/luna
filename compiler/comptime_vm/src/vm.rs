@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use body_ir::{
-    ArgumentPassing, BitSelection, BodyFlags, BodyIr, BuildNominalKind, ExprId, ExprView,
-    FunctionPhase, IntegerOp, LocalIdx, MatchArmRef, NfArgView, RawOp, TypeUnaryOp,
+    ArgumentPassing, BodyFlags, BodyIr, BuildNominalKind, ExprId, ExprView, FunctionPhase,
+    IntegerOp, LocalIdx, MatchArmRef, NfArgView, RawOp, TypeUnaryOp,
 };
 use fcu::{AnalUnit, DeclFlags, DeclKind, Dependee};
 use rustc_hash::FxHashMap;
@@ -2729,6 +2729,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     v,
                     s,
                     e,
+                    ty,
                 )?;
                 Ok(EvalFlow::Value(res))
             }
@@ -2766,33 +2767,28 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
                     flow => return Ok(flow),
                 };
-                let mut total_start = 0usize;
-                for sel in selections {
-                    match sel {
-                        BitSelection::Static { start, .. } => total_start += start as usize,
-                        BitSelection::Index(idx_e) => {
-                            let iv = match self.eval_expr_tier0(body, idx_e)? {
-                                EvalFlow::Value(v) => {
-                                    self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                                }
-                                flow => return Ok(flow),
-                            };
-                            total_start += term_to_usize(self.pool(), iv)?;
-                        }
-                        BitSelection::Window { start, .. } => {
-                            let sv = match self.eval_expr_tier0(body, start)? {
-                                EvalFlow::Value(v) => {
-                                    self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                                }
-                                flow => return Ok(flow),
-                            };
-                            total_start += term_to_usize(self.pool(), sv)?;
-                        }
-                    }
+                let mut offsets = SmallVec::<[usize; 2]>::new();
+                for id in selections.clone().operands() {
+                    let val = match self.eval_expr_tier0(body, id)? {
+                        EvalFlow::Value(v) => self.materialize_val(v)?,
+                        flow => return Ok(flow),
+                    };
+                    offsets.push(crate::val_ops::read_usize_val(
+                        &self.arena,
+                        self.pool(),
+                        val,
+                    )?);
                 }
                 let segs: SmallVec<[FieldPathSeg; 8]> =
                     place.fields().map(FieldPathSeg::from_place_field).collect();
                 let cur = self.read_place_term(place.root, &segs)?;
+                let total_start = crate::val_ops::checked_bit_update_offset(
+                    self.pool(),
+                    cur,
+                    rhs,
+                    selections,
+                    &offsets,
+                )?;
                 let updated = eval_bit_replace(
                     self.host.pool(),
                     tid,

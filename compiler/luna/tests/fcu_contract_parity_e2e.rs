@@ -6479,3 +6479,24 @@ fn issue_0317_dynamic_slice_type() {
         assert_rejects_semantic(tag, &src, &["E2238"]);
     }
 }
+
+#[test]
+fn issue_0215_comptime_bit_window() {
+    let src = r#"
+comptime fn patch(lo: usize, hi: usize) -> bool {
+    var bits: BitVec<8> = 0xA5;
+    let pair: BitVec<2> = 3;
+    bits[lo..hi] = pair;
+    let slice: BitVec<2> = bits[lo..hi];
+    bits == 0xBD and slice == pair
+}
+const OK: bool = patch(3usize, 5usize);
+fn main() -> i32 { if OK { 0i32 } else { 1i32 } }
+"#;
+    build_and_run_ok("ct_bit_window", src);
+    assert_rejects_semantic(
+        "ct_bit_width",
+        &src.replace("5usize", "4usize"),
+        &["expected 2 bits"],
+    );
+}
