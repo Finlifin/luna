@@ -1,23 +1,22 @@
-use fl3;
+use body.Body;
 use lexer.{expect, fail, identifier, next, number, take}
-use llvm_kit.{Builder, Context, Function, Llvm, LlvmErr, TargetMachine, Value}
 use std.prelude.*;
 
-struct Declaration {
+pub struct Declaration {
     start: usize,
-    function: Function,
     first: usize,
     count: usize,
     body: usize,
+    shorthand: bool,
 }
 
 derive Clone, Copy for Declaration;
 
-fn find_function(s: str, decls: Slice<Declaration>, name: str, pos: usize) -> &decls Declaration {
+fn find_function(s: str, decls: Slice<Declaration>, name: str, pos: usize) -> usize {
     for i in 0usize..decls.len() {
         let d = decls[i].*;
-        var pos = d.start;
-        return d while identifier(s, pos.ref) == name;
+        var start = d.start;
+        return i while identifier(s, start.ref) == name;
     }
     fail(pos, "unknown function")
 }
@@ -28,42 +27,66 @@ fn precedence(token: str) -> usize {
     0usize
 }
 
-fn expression(s: str, p: *usize, decls: Slice<Declaration>, names: Slice<str>, d: Declaration, b: *Builder, min_prec: usize, depth: usize) -> &(decls, d) !LlvmErr Value {
+struct Local {
+    start: usize,
+    mutable: bool,
+    value: usize,
+}
+
+derive Clone, Copy for Local;
+
+fn lookup(s: str, locals: Slice<Local>, token: str) -> ?usize {
+    var i = locals.len();
+    while i > 0usize {
+        i -= 1usize;
+        var pos = locals[i].start.*;
+        return i while identifier(s, pos.ref) == token;
+    }
+    null
+}
+
+fn expression(
+    s: str,
+    p: *usize,
+    decls: Slice<Declaration>,
+    locals: Slice<Local>,
+    body: *Body,
+    min_prec: usize,
+    depth: usize,
+) -> usize {
     if depth > 256usize {
         fail(p.*, "expression nesting limit");
     }
     let token = next(s, p);
-    let literal = number(token, p.*);
     var lhs = if token == "(" {
-        let nested = expression(s, p, decls, names, d, b, 1usize, depth + 1usize)!;
+        let nested = expression(s, p, decls, locals, body, 1usize, depth + 1usize);
         expect(s, p, ")");
         nested
-    } else if literal.is_some() {
-        let bits? = literal else { fail(p.*, "invalid number"); }
-        d.function.constant(bits)
-    } else if take(s, p, "(") {
-        let callee = find_function(s, decls, token, p.*);
-        let args = Vec<Value>.new();
-        if not take(s, p, ")") {
-            while true {
-                args.push(expression(s, p, decls, names, d, b, 1usize, depth + 1usize)!);
-                break while take(s, p, ")");
-                expect(s, p, ",");
-            }
-        }
-        if args.len() != callee.count {
-            fail(p.*, "incorrect argument count");
-        }
-        b.call(callee.function, args.as_slice())!
     } else {
-        var index = 0usize;
-        while index < d.count and names[d.first + index].* != token {
-            index += 1usize;
+        number(token, p.*) match {
+            bits? => body.emit(.integer(bits)),
+            null => lookup(s, locals, token) match {
+                index? => locals[index].value.*,
+                null => {
+                    if not take(s, p, "(") {
+                        fail(p.*, "unknown value");
+                    }
+                    let callee = find_function(s, decls, token, p.*);
+                    let args = Vec<usize>.new();
+                    if not take(s, p, ")") {
+                        while true {
+                            args.push(expression(s, p, decls, locals, body, 1usize, depth + 1usize));
+                            break while take(s, p, ")");
+                            expect(s, p, ",");
+                        }
+                    }
+                    if args.len() != decls[callee].count.* {
+                        fail(p.*, "incorrect argument count");
+                    }
+                    body.call(callee, args.as_slice())
+                },
+            },
         }
-        if index == d.count {
-            fail(p.*, "unknown value");
-        }
-        d.function.parameter(index.as(u32))!
     }
     while true {
         var look = p.*;
@@ -71,45 +94,55 @@ fn expression(s: str, p: *usize, decls: Slice<Declaration>, names: Slice<str>, d
         let prec = precedence(op);
         break while prec < min_prec;
         p.* = look;
-        let rhs = expression(s, p, decls, names, d, b, prec + 1usize, depth + 1usize)!;
-        lhs = if op == "+" { b.add(lhs, rhs)! } else if op == "-" { b.sub(lhs, rhs)! } else { b.mul(lhs, rhs)! }
+        let rhs = expression(s, p, decls, locals, body, prec + 1usize, depth + 1usize);
+        lhs = if op == "+" { body.emit(.add(lhs, rhs)) } else if op == "-" { body.emit(.sub(lhs, rhs)) } else { body.emit(.mul(lhs, rhs)) }
     }
     lhs
 }
 
-pub fn compile(s: str, package_name: str, output: str) -> ![LlvmErr, std.io.IoErr] void {
-    let lib = Llvm.system_library()!;
-    let api = unsafe { Llvm.load(lib.ref) }!;
-    let ctx = Context.new(api.ref);
-    let module = ctx.module("luna")!;
-    let word = ctx.integer(32u32)!;
-    lower(s, package_name, module.ref, word)!;
-    module.verify()!;
-    let machine = TargetMachine.host(api.ref)!;
-    let object = machine.emit(module.ref)!;
-    object.write(output)!;
+pub struct Program {
+    decls: Vec<Declaration>,
+    bodies: Vec<Body>,
 }
 
-fn lower(s: str, package_name: str, module: *llvm_kit.Module, word: llvm_kit.Type) -> !LlvmErr void {
+impl Program {
+    pub fn entry(*self, s: str) -> usize {
+        let index = find_function(s, self.decls.as_slice(), "main", s.len());
+        if self.decls[index].count.* != 0usize {
+            fail(self.decls[index].start.*, "expected main without parameters");
+        }
+        index
+    }
+}
+
+pub fn check(s: str) -> Program {
     let decls = Vec<Declaration>.new();
-    let names = Vec<str>.new();
+    let names = Vec<usize>.new();
     var p = 0usize;
     while not take(s, p.ref, "") {
         let exported = take(s, p.ref, "pub");
         expect(s, p.ref, "fn");
         let start = p;
         let name = identifier(s, p.ref);
+        for j in 0usize..decls.len() {
+            var previous = decls[j].start.*;
+            if identifier(s, previous.ref) == name {
+                fail(start, "duplicate function");
+            }
+        }
         expect(s, p.ref, "(");
         let first = names.len();
         if not take(s, p.ref, ")") {
             while true {
+                let param_start = p;
                 let param = identifier(s, p.ref);
                 for j in first..names.len() {
-                    if names[j].* == param {
+                    var previous = names[j].*;
+                    if identifier(s, previous.ref) == param {
                         fail(p, "duplicate parameter");
                     }
                 }
-                names.push(param);
+                names.push(param_start);
                 expect(s, p.ref, ":");
                 expect(s, p.ref, "i32");
                 break while take(s, p.ref, ")");
@@ -118,39 +151,71 @@ fn lower(s: str, package_name: str, module: *llvm_kit.Module, word: llvm_kit.Typ
         }
         expect(s, p.ref, "->");
         expect(s, p.ref, "i32");
-        expect(s, p.ref, "{");
+        let shorthand = take(s, p.ref, "=");
+        if not shorthand { expect(s, p.ref, "{"); }
         let count = names.len() - first;
         if count > 32usize {
             fail(p, "too many parameters");
         }
-        let symbol = fl3.function(package_name, name, count);
-        let f = module.function(symbol.as_str(), word, count.as(u32), .convention = .fast)!;
-        decls.push(Declaration { start: start, function: f, first: first, count: count, body: p });
-        while next(s, p.ref) != "}" {}
+        decls.push(Declaration { start: start, first: first, count: count, body: p, shorthand: shorthand });
+        let end = if shorthand { ";" } else { "}" }
+        while next(s, p.ref) != end {}
     }
-    bodies(s, decls.as_slice(), names.as_slice())!;
-    let entry = find_function(s, decls.as_slice(), "main", p);
-    if entry.count != 0usize {
-        fail(p, "expected main without parameters");
+    let bodies = Vec<Body>.new();
+    for i in 0usize..decls.len() {
+        bodies.push(resolve(s, decls.as_slice(), names.as_slice(), i));
     }
-    let wrapper = module.function("main", word, 0u32)!;
-    let builder = wrapper.entry().builder();
-    let args = Vec<Value>.new();
-    let status = builder.call(entry.function, args.as_slice())!;
-    builder.ret(status)!;
+    Program { decls: decls, bodies: bodies }
 }
 
-fn bodies(s: str, decls: Slice<Declaration>, names: Slice<str>) -> !LlvmErr void {
-    for i in 0usize..decls.len() {
-        let d = decls[i].*;
-        let b = d.function.entry().builder();
-        var p = d.body;
-        let explicit = take(s, p.ref, "return");
-        let result = expression(s, p.ref, decls, names, d, b.ref, 1usize, 0usize)!;
-        if explicit {
-            expect(s, p.ref, ";");
-        }
-        expect(s, p.ref, "}");
-        b.ret(result)!;
+fn resolve(s: str, decls: Slice<Declaration>, names: Slice<usize>, i: usize) -> Body {
+    var body = Body.new();
+    let d = decls[i].*;
+    var p = d.body;
+    let locals = Vec<Local>.new();
+    for j in 0usize..d.count {
+        let arg = body.emit(.param(j));
+        locals.push(Local { start: names[d.first + j].*, mutable: false, value: arg });
     }
+    if not d.shorthand {
+        while true {
+            let mutable = take(s, p.ref, "var");
+            if mutable or take(s, p.ref, "let") {
+                let start = p;
+                let name = identifier(s, p.ref);
+                if take(s, p.ref, ":") {
+                    expect(s, p.ref, "i32");
+                }
+                expect(s, p.ref, "=");
+                -- Install the new binding only after checking its initializer.
+                let value = expression(s, p.ref, decls, locals.as_slice(), body.ref, 1usize, 0usize);
+                expect(s, p.ref, ";");
+                if name != "_" {
+                    locals.push(Local { start: start, mutable: mutable, value: value });
+                }
+                continue;
+            }
+            var look = p;
+            let name = next(s, look.ref);
+            break while not take(s, look.ref, "=");
+            let slot? = lookup(s, locals.as_slice(), name) else { fail(p, "unknown assignment target"); }
+            if not locals[slot].mutable.* {
+                fail(p, "cannot reassign immutable binding");
+            }
+            p = look;
+            let value = expression(s, p.ref, decls, locals.as_slice(), body.ref, 1usize, 0usize);
+            expect(s, p.ref, ";");
+            locals[slot].value.* = value;
+        }
+    }
+    let explicit = not d.shorthand and take(s, p.ref, "return");
+    let result = expression(s, p.ref, decls, locals.as_slice(), body.ref, 1usize, 0usize);
+    if explicit or d.shorthand {
+        expect(s, p.ref, ";");
+    }
+    if not d.shorthand {
+        expect(s, p.ref, "}");
+    }
+    body.result = result;
+    body
 }

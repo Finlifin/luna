@@ -1,3 +1,5 @@
+use body;
+use backend;
 use fl3;
 use frontend;
 use lexer;
@@ -14,17 +16,20 @@ pub fn main() -> i32 {
     let args = std.env.args()! {
         _ => return report("cannot read arguments\n"),
     }
-    if args.len() != 7usize or args[1usize].as_str() != "build" {
+    let checking = args.len() == 3usize and args[1usize].as_str() == "check";
+    if not checking and (args.len() != 7usize or args[1usize].as_str() != "build") {
         return report("usage: luna build INPUT --emit object -o OUTPUT\n");
     }
-    if args[3usize].as_str() != "--emit" or args[4usize].as_str() != "object" or args[5usize].as_str() != "-o" {
+    if not checking and (args[3usize].as_str() != "--emit" or args[4usize].as_str() != "object" or args[5usize].as_str() != "-o") {
         return report("expected --emit object -o OUTPUT\n");
     }
     let source = std.fs.read_to_string(args[2usize].as_str())! {
         _ => return report("cannot read source\n"),
     }
+    let program = frontend.check(source.as_str());
+    return 0i32 while checking;
     let package_name? = std.path.Path.new(args[2usize].as_str()).file_stem() else { return report("invalid source name\n"); }
-    frontend.compile(source.as_str(), package_name, args[6usize].as_str())! {
+    backend.compile(source.as_str(), program.ref, package_name, args[6usize].as_str())! {
         _ => return report("object generation failed\n"),
     }
     0i32

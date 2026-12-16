@@ -7,17 +7,20 @@ the module and emits a native object without invoking another compiler.
 
 ```sh
 luna build compiler/bootstrap --sysroot library -o /tmp/luna-stage1
+/tmp/luna-stage1 check example.fl
 /tmp/luna-stage1 build example.fl --emit object -o /tmp/example.o
 python3 -B compiler/bootstrap/compare.py "$(command -v luna)" /tmp/luna-stage1
 ```
 
-The comparison checks global names with llvm-nm, links each object with
-clang and checks process results
-and rejection behavior. It does not require identical diagnostic text.
+The comparison checks frontend acceptance and global names with llvm-nm,
+links each object with clang and checks process results and rejection
+behavior. It does not require identical diagnostic text.
 
 This frontend currently handles i32 functions, parameters, forward calls,
-decimal literals, parentheses, addition, subtraction, multiplication and
-a tail expression or explicit return. It requires a zero-argument main.
+decimal literals, parentheses, addition, subtraction, multiplication,
+expression bodies, sequential let and var bindings, reassignment and a
+tail expression or explicit return. The check command resolves bodies
+without loading LLVM. Object emission requires a zero-argument main.
 Internal functions use fastcc and FL3 symbols for unversioned root
 packages with fixed i32 signatures. Diagnostics report byte offsets. Package
 loading, the full type and resource system, other CLI modes and compiling

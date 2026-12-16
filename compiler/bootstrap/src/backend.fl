@@ -1,0 +1,66 @@
+use body.Body;
+use fl3;
+use frontend.Program;
+use lexer.identifier;
+use llvm_kit.{Context, Function, Llvm, LlvmErr, TargetMachine, Value}
+use std.prelude.*;
+
+fn lower(functions: Slice<Function>, index: usize, body: *Body) -> !LlvmErr void {
+    let f = functions[index].*;
+    let builder = f.entry().builder();
+    let values = Vec<Value>.new();
+    for i in 0usize..body.ops.len() {
+        let value = body.ops[i].* match {
+            .param(j) => f.parameter(j.as(u32))!,
+            .integer(bits) => f.constant(bits),
+            .add(a, b) => builder.add(values[a].*, values[b].*)!,
+            .sub(a, b) => builder.sub(values[a].*, values[b].*)!,
+            .mul(a, b) => builder.mul(values[a].*, values[b].*)!,
+            .call(target, first, count) => {
+                let args = Vec<Value>.new();
+                for j in 0usize..count {
+                    let arg = body.args[first + j].*;
+                    args.push(values[arg].*);
+                }
+                builder.call(functions[target].*, args.as_slice())!
+            },
+        }
+        values.push(value);
+    }
+    builder.ret(values[body.result.*].*)!;
+}
+
+pub fn compile(s: str, program: *Program, package_name: str, output: str) -> ![LlvmErr, std.io.IoErr] void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let module = ctx.module("luna")!;
+    let word = ctx.integer(32u32)!;
+    emit(s, program, package_name, module.ref, word)!;
+    module.verify()!;
+    let machine = TargetMachine.host(api.ref)!;
+    let object = machine.emit(module.ref)!;
+    object.write(output)!;
+}
+
+fn emit(s: str, program: *Program, package_name: str, module: *llvm_kit.Module, word: llvm_kit.Type) -> !LlvmErr void {
+    let functions = Vec<Function>.new();
+    for i in 0usize..program.decls.len() {
+        let d = program.decls[i].*;
+        var pos = d.start;
+        let name = identifier(s, pos.ref);
+        let count = d.count;
+        let symbol = fl3.function(package_name, name, count);
+        let f = module.function(symbol.as_str(), word, count.as(u32), .convention = .fast)!;
+        functions.push(f);
+    }
+    for i in 0usize..program.bodies.len() {
+        lower(functions.as_slice(), i, program.bodies[i])!;
+    }
+    let entry = program.entry(s);
+    let wrapper = module.function("main", word, 0u32)!;
+    let builder = wrapper.entry().builder();
+    let args = Vec<Value>.new();
+    let status = builder.call(functions[entry].*, args.as_slice())!;
+    builder.ret(status)!;
+}

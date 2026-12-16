@@ -25,6 +25,18 @@ CASES = {
         fn square(x: i32) -> i32 { x * x }
         fn main() -> i32 { square((5 - zero()) * 2) }
     """, 100),
+    "locals": ("""
+        fn square(n: i32) -> i32 = n * n;
+        fn main() -> i32 {
+            var x: i32 = square(3);
+            let before = x;
+            x = x + 2;
+            let x = x * 3;
+            before + x
+        }
+    """, 42),
+    "immutable": ("fn main() -> i32 { let x: i32 = 1; x = 2; x }", None),
+    "unbound": ("fn main() -> i32 { let x: i32 = x; x }", None),
     "unknown": ("fn main() -> i32 { missing(1) }", None),
     "arity": ("fn f(x: i32) -> i32 { x } fn main() -> i32 { f() }", None),
     "operand": ("fn main() -> i32 { 1 + }", None),
@@ -45,6 +57,9 @@ def compare(reference, candidate, work):
             ("rust", reference, ["--sysroot", "library", "--cache-dir", work / "cache"]),
             ("flurry", candidate, []),
         ):
+            checked = run(compiler, "check", path, *flags)
+            if checked.returncode != (1 if expected is None else 0):
+                raise RuntimeError(f"{name}: unexpected check result: {checked}")
             obj = work / f"{name}-{label}.o"
             built = run(compiler, "build", path, "--emit", "object", "-o", obj, *flags)
             if expected is None:

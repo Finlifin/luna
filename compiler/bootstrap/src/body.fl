@@ -1,0 +1,82 @@
+use builtin.fmt.{ByteWriter, Display}
+use std.prelude.*;
+
+-- Values refer to earlier instructions in the same body. Arguments occupy
+-- a contiguous range even when the argument expressions contain other calls.
+pub enum Op {
+    param(usize),
+    integer(u64),
+    add(usize, usize),
+    sub(usize, usize),
+    mul(usize, usize),
+    call(usize, usize, usize),
+}
+
+derive Clone, Copy for Op;
+
+pub struct Body {
+    ops: Vec<Op>,
+    args: Vec<usize>,
+    result: usize,
+}
+
+impl Body {
+    pub fn new() -> Self = Body { ops: Vec<Op>.new(), args: Vec<usize>.new(), result: 0usize }
+
+    fn emit(*self, op: Op) -> usize
+    {
+        let index = self.ops.len();
+        self.ops.push(op);
+        index
+    }
+
+    fn call(*self, callee: usize, args: Slice<usize>) -> usize
+    {
+        let start = self.args.len();
+        for i in 0usize..args.len() {
+            self.args.push(args[i].*);
+        }
+        self.emit(.call(callee, start, args.len()))
+    }
+}
+
+impl Display for Body {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
+    where W :- ByteWriter
+    {
+        output.write_str("(body")!;
+        for i in 0usize..self.ops.len() {
+            output.write_str(std.fmt.format(" (value {} ", i).as_str())!;
+            let text = self.ops[i].* match {
+                .param(index) => std.fmt.format("(param {})", index),
+                .integer(bits) => std.fmt.format("(integer {})", bits),
+                .add(a, b) => std.fmt.format("(add {} {})", a, b),
+                .sub(a, b) => std.fmt.format("(sub {} {})", a, b),
+                .mul(a, b) => std.fmt.format("(mul {} {})", a, b),
+                .call(target, first, count) => {
+                    let call = std.fmt.format("(call {}", target);
+                    for j in 0usize..count {
+                        call.push_str(std.fmt.format(" {}", self.args[first + j].*).as_str());
+                    }
+                    call.push_str(")");
+                    call
+                },
+            }
+            output.write_str(text.as_str())!;
+            output.write_str(")")!;
+        }
+        output.write_str(std.fmt.format(" (return {}))", self.result.*).as_str())
+    }
+}
+
+test display_call_operands {
+    var body = Body.new();
+    let a = body.emit(.param(0usize));
+    let b = body.emit(.integer(3u64));
+    let args: Array<usize, 2> = [b, a];
+    body.result = body.call(4usize, args.as_slice());
+    let text = std.fmt.format("{}", body);
+    if text.as_str() != "(body (value 0 (param 0)) (value 1 (integer 3)) (value 2 (call 4 1 0)) (return 2))" {
+        std.process.abort();
+    }
+}
