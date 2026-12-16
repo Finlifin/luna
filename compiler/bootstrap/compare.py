@@ -247,6 +247,26 @@ where A :- Source
 fn main() -> i32 { let d = Data<i32> { n: 42 } fetch(d) }
 """
 
+SIBLING_VIEWS = """struct Pair { a: i32, b: i32, c: i32 }
+pub fn choose(p: *Pair, first: bool) -> &p.a &p.b *i32 {
+    if first { p.a } else { p.b }
+}
+fn main() -> i32 {
+    let p = Pair { a: 12, b: 30, c: 9 }
+    choose(p.ref, true).* + choose(p.ref, false).*
+}
+"""
+
+MULTI_VIEW = """pub fn choose(a: *i32, b: *i32, first: bool) -> &a &b *i32 {
+    if first { a } else { b }
+}
+fn main() -> i32 {
+    let x = 12;
+    let y = 30;
+    choose(x.ref, y.ref, true).* + choose(x.ref, y.ref, false).*
+}
+"""
+
 PROJECTED = """trait Source {
     assoc Item: Type;
     fn get(self) -> Self.Item;
@@ -341,6 +361,13 @@ def quote_effect(bound, body="b.* = 17;", helper=""):
 
 
 CASES = {
+    "multi_view": (MULTI_VIEW, 42),
+    "multi_view_siblings": (SIBLING_VIEWS, 42),
+    "multi_view_bad_field": (SIBLING_VIEWS.replace("else { p.b }", "else { p.c }"), None),
+    "multi_view_missing": (MULTI_VIEW.replace("&a &b", "&a"), None),
+    "multi_view_unknown": (MULTI_VIEW.replace("&a &b", "&a &c"), None),
+    "multi_view_forward": (MULTI_VIEW + "pub fn relay(a: *i32, b: *i32) -> &b &a *i32 { choose(a, b, false) }", 42),
+    "multi_view_lost": (MULTI_VIEW + "pub fn relay(a: *i32, b: *i32) -> &a *i32 { choose(a, b, false) }", None),
     "projected_bound": (PROJECTED, 42),
     "projected_shadow": (PROJECTED + "impl Entry { fn read(self) -> i32 { 1 } }", 42),
     "projected_forward": (PROJECTED.replace("fn main", "fn relay(p: B) -> i32 where B :- Source, requires B.Item :- Read { fetch(p) }\nfn main").replace("fetch(Data", "relay(Data"), 42),

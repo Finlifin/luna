@@ -216,11 +216,12 @@ values. A plain assignment evaluates the address once without loading
 the old value. Constant storage cannot be a write target.
 Direct loans prevent conflicting moves and overwrites through argument
 evaluation and local binding scopes. Pointer results propagate parameter dependencies
-through calls and recursive groups. A single named return view can name
-a parameter, self or nested record fields such as `&pair.left.x`.
+through calls and recursive groups. Return views can name several inputs or
+nested record fields, for example `&a &b` and `&pair.left.x &pair.right`.
 Public functions must cover every returned parameter dependency with
-the declared view. Private calls infer paths from the body. Joins keep
-the common field prefix. Returning a local address is rejected. Storage and
+the declared view. Private calls infer paths from the body. Branches keep
+distinct field paths. Mutable loads and recursive paths may widen to
+a common prefix or the entire parameter. Returning a local address is rejected. Storage and
 aggregate dependencies are conservative. Full view expressions, stores of pointer-bearing values and general
 dependent views remain open.
 
