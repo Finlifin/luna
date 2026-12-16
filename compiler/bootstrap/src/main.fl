@@ -3,6 +3,7 @@ use body;
 use fl3;
 use frontend;
 use lexer;
+use native;
 use std.prelude.*;
 
 fn report(message: str) -> i32 {
@@ -16,12 +17,38 @@ pub fn main() -> i32 {
     let args = std.env.args()! {
         _ => return report("cannot read arguments\n"),
     }
-    let checking = args.len() == 3usize and args[1usize].as_str() == "check";
-    if not checking and (args.len() != 7usize or args[1usize].as_str() != "build") {
-        return report("usage: luna build INPUT --emit object -o OUTPUT\n");
+    if args.len() < 3usize {
+        return usage();
     }
-    if not checking and (args[3usize].as_str() != "--emit" or args[4usize].as_str() != "object" or args[5usize].as_str() != "-o") {
-        return report("expected --emit object -o OUTPUT\n");
+    let action = args[1usize].as_str();
+    let checking = action == "check";
+    let running = action == "run";
+    if not checking and not running and action != "build" {
+        return usage();
+    }
+    var output_index: ?usize = null;
+    var object = false;
+    var i = 3usize;
+    while i < args.len() {
+        if action != "build" or i + 1usize >= args.len() {
+            return usage();
+        }
+        let flag = args[i].as_str();
+        if flag == "-o" or flag == "--output" {
+            output_index = i + 1usize;
+        } else if flag == "--emit" {
+            let mode = args[i + 1usize].as_str();
+            if mode != "object" and mode != "executable" {
+                return usage();
+            }
+            object = mode == "object";
+        } else {
+            return usage();
+        }
+        i += 2usize;
+    }
+    if action == "build" and output_index.is_none() {
+        return usage();
     }
     let source = std.fs.read_to_string(args[2usize].as_str())! {
         _ => return report("cannot read source\n"),
@@ -29,8 +56,19 @@ pub fn main() -> i32 {
     let program = frontend.check(source.as_str());
     return 0i32 while checking;
     let package_name? = std.path.Path.new(args[2usize].as_str()).file_stem() else { return report("invalid source name\n"); }
-    backend.compile(source.as_str(), program.ref, package_name, args[6usize].as_str())! {
-        _ => return report("object generation failed\n"),
+    let output: native.Output = output_index match {
+        index? => if object { native.Output.object(args[index].as_str()) } else { native.Output.executable(args[index].as_str()) },
+        null => .run,
     }
-    0i32
+    backend.compile(source.as_str(), program.ref, package_name, output)! {
+        native.LinkErr.Failed => return report("linker failed\n"),
+        _ => return report("native build or execution failed\n"),
+    }
+}
+
+fn usage() -> i32 {
+    std.io.write_all_str(2i32, "usage: luna check INPUT | run INPUT | build INPUT [--emit object|executable] -o OUTPUT\n")! {
+        _ => return 2i32,
+    }
+    2i32
 }

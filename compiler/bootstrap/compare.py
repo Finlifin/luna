@@ -1,6 +1,7 @@
 """Compare native object behavior with Rust Luna on the shared language subset."""
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -78,8 +79,8 @@ CASES = {
 }
 
 
-def run(*args):
-    return subprocess.run(args, cwd=ROOT, timeout=90, capture_output=True)
+def run(*args, env=None):
+    return subprocess.run(args, cwd=ROOT, timeout=90, capture_output=True, env=env)
 
 
 def compare(reference, candidate, work):
@@ -101,6 +102,9 @@ def compare(reference, candidate, work):
                     raise RuntimeError(f"{name}: expected rejection, got {built}")
                 continue
             built.check_returncode()
+            direct = run(compiler, "run", path, *flags)
+            if (direct.returncode, direct.stdout, direct.stderr) != (expected, b"", b""):
+                raise RuntimeError(f"{name}: unexpected run result: {direct}")
             names = run("llvm-nm", "--defined-only", "--extern-only", "--just-symbol-name", obj)
             names.check_returncode()
             symbols[label] = sorted(names.stdout.splitlines())
@@ -114,6 +118,20 @@ def compare(reference, candidate, work):
         print(f"{name}: {'rejected' if expected is None else expected}")
 
 
+def check_linking(candidate, work):
+    scratch = work / "temporary files"
+    scratch.mkdir()
+    source = work / "forward.fl"
+    exe = work / "linked program"
+    env = dict(os.environ, TMPDIR=str(scratch))
+    run(candidate, "build", source, "-o", exe, env=env).check_returncode()
+    if run(exe).returncode != 42 or any(scratch.iterdir()):
+        raise RuntimeError("build result or temporary file cleanup failed")
+    failed = run(candidate, "run", source, env=dict(env, LUNA_CC="/bin/false"))
+    if failed.returncode != 1 or any(scratch.iterdir()):
+        raise RuntimeError(f"linker failure or cleanup mismatch: {failed}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -121,3 +139,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         compare(args.reference.resolve(), args.candidate.resolve(), Path(directory))
+        check_linking(args.candidate.resolve(), Path(directory))

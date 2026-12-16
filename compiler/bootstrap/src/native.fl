@@ -1,0 +1,95 @@
+use llvm_kit.ObjectEmitter;
+use std.io.IoErr;
+use std.path.PathBuf;
+use std.prelude.*;
+use std.process.Command;
+
+pub enum LinkErr {
+    Failed,
+    Environment,
+    Interrupted,
+}
+
+pub enum Output {
+    object(str),
+    executable(str),
+    run,
+}
+
+-- Allocate a private directory exclusively. Never reuse a pre-existing path.
+struct Scratch {
+    dir: PathBuf,
+    object: PathBuf,
+    executable: PathBuf,
+}
+
+impl Scratch {
+    fn create() -> !IoErr Self {
+        let base = std.env.temp_dir();
+        let dir = base.join(std.fmt.format("luna-{}", std.process.id()).as_str());
+        let object = dir.join("program.o");
+        let executable = dir.join("program");
+        std.fs.mkdir(dir.as_str(), .mode = 448u32)!;
+        Scratch { dir: dir, object: object, executable: executable }
+    }
+}
+
+fn cleanup_warning() {
+    std.io.write_all_str(2i32, "luna: could not remove temporary build output\n")! {
+        _ => return,
+    }
+}
+
+fn remove(path: str) {
+    std.fs.remove_file(path)! {
+        IoErr.Os(2i64) => {},
+        _ => cleanup_warning(),
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(*self) {
+        remove(self.object.as_str());
+        remove(self.executable.as_str());
+        std.fs.remove_dir(self.dir.as_str())! {
+            _ => cleanup_warning(),
+        }
+    }
+}
+
+fn link(object: str, output: str) -> ![IoErr, LinkErr] void {
+    let command = std.env.env_var("LUNA_CC") match {
+        compiler! => Command.new(compiler.as_str()),
+        error std.env.EnvErr.NotPresent => Command.new("cc"),
+        error _ => return error LinkErr.Environment,
+    }
+    command.arg(object);
+    command.arg("-o");
+    command.arg(output);
+    let status = command.status()!;
+    return error LinkErr.Failed while not status.success();
+}
+
+pub fn deliver(object: *ObjectEmitter, output: Output) -> ![IoErr, LinkErr] i32 {
+    output match {
+        .object(path) => {
+            object.write(path)!;
+            0i32
+        },
+        .executable(path) => {
+            let scratch = Scratch.create()!;
+            object.write(scratch.object.as_str())!;
+            link(scratch.object.as_str(), path)!;
+            0i32
+        },
+        .run => {
+            let scratch = Scratch.create()!;
+            object.write(scratch.object.as_str())!;
+            let path = scratch.executable.as_str();
+            link(scratch.object.as_str(), path)!;
+            let status = Command.new(path).status()!;
+            let code? = status.code() else { return error LinkErr.Interrupted; }
+            code
+        },
+    }
+}

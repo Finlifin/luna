@@ -3,6 +3,7 @@ use fl3;
 use frontend.Program;
 use lexer.identifier;
 use llvm_kit.{BasicBlock, Context, Function, IntPredicate, Llvm, LlvmErr, TargetMachine, Value}
+use native;
 use std.prelude.*;
 
 fn signed(pred: Predicate) -> IntPredicate {
@@ -58,7 +59,7 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body) -> !LlvmErr void
     }
 }
 
-pub fn compile(s: str, program: *Program, package_name: str, output: str) -> ![LlvmErr, std.io.IoErr] void {
+pub fn compile(s: str, program: *Program, package_name: str, output: native.Output) -> ![LlvmErr, std.io.IoErr, native.LinkErr] i32 {
     let lib = Llvm.system_library()!;
     let api = unsafe { Llvm.load(lib.ref) }!;
     let ctx = Context.new(api.ref);
@@ -68,7 +69,7 @@ pub fn compile(s: str, program: *Program, package_name: str, output: str) -> ![L
     module.verify()!;
     let machine = TargetMachine.host(api.ref)!;
     let object = machine.emit(module.ref)!;
-    object.write(output)!;
+    native.deliver(object.ref, output)!
 }
 
 fn emit(s: str, program: *Program, package_name: str, module: *llvm_kit.Module, word: llvm_kit.Type) -> !LlvmErr void {

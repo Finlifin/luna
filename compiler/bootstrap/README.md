@@ -8,6 +8,8 @@ the module and emits a native object without invoking another compiler.
 ```sh
 luna build compiler/bootstrap --sysroot library -o /tmp/luna-stage1
 /tmp/luna-stage1 check example.fl
+/tmp/luna-stage1 run example.fl
+/tmp/luna-stage1 build example.fl -o /tmp/example
 /tmp/luna-stage1 build example.fl --emit object -o /tmp/example.o
 python3 -B compiler/bootstrap/compare.py "$(command -v luna)" /tmp/luna-stage1
 ```
@@ -26,3 +28,8 @@ Internal functions use fastcc and FL3 symbols for unversioned root
 packages with fixed i32 signatures. Diagnostics report byte offsets. Package
 loading, the full type and resource system, other CLI modes and compiling
 this package with its own output remain open.
+
+Executable builds and runs pass the native object to `LUNA_CC` (default
+`cc`) for linking. A private directory under the system temporary directory
+holds the intermediate object and the executable for `run`. Its owner removes
+these files on success and on linker failure.
