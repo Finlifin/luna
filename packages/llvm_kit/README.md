@@ -91,3 +91,7 @@ or stores.
 Use `Module.procedure`, `Builder.call_void` and `Builder.ret_void` for
 functions without a result. The builder checks the signature before it
 emits a call or return. A void call produces no SSA value.
+
+`Context.array` creates a fixed-length LLVM array. `TargetMachine.layout`
+reports the ABI allocation size and alignment in bytes for a sized type
+using the same target data as native object emission.

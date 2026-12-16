@@ -1,7 +1,14 @@
 use bindings.{Handle, Llvm, MessagePtr}
-use ir.{LlvmErr, Module}
+use ir.{LlvmErr, LlvmType, Module}
 use std.prelude.*;
 use text.Message;
+
+pub struct AbiLayout {
+    size: u64,
+    alignment: u32,
+}
+
+derive Clone, Copy for AbiLayout;
 
 pub struct TargetMachine {
     api: *Llvm,
@@ -75,6 +82,20 @@ impl TargetMachine {
         let machine = unsafe { api.LLVMCreateTargetMachine.get()(backend, triple.c_str(), "generic\0".ptr(), "\0".ptr(), 2i32, 2i32, 0i32) }
         let raw? = machine else { return error LlvmErr.Target; }
         raw
+    }
+
+    pub fn layout(*self, ty: LlvmType) -> !LlvmErr AbiLayout {
+        let api = self.api.*;
+        return error LlvmErr.ContextMismatch while api != ty.context.api.*;
+
+        -- Query the same data layout that object emission applies to the module.
+        unsafe {
+            let data = api.LLVMCreateTargetDataLayout.get()(self.raw.*);
+            let bytes = api.LLVMABISizeOfType.get()(data, ty.raw);
+            let align = api.LLVMABIAlignmentOfType.get()(data, ty.raw);
+            api.LLVMDisposeTargetData.get()(data);
+            AbiLayout { size: bytes, alignment: align }
+        }
     }
 
     pub fn emit(*self, module: *Module) -> &self.api.* !LlvmErr ObjectEmitter {

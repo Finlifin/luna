@@ -1,5 +1,5 @@
 pub use bindings.{Handle, Llvm, MessagePtr}
 pub use ir.{BasicBlock, Builder, CallingConvention, Context, Function, IntPredicate, LlvmErr, LlvmType as Type, Module, StackSlot, Value}
-pub use target.{ObjectEmitter, TargetMachine}
+pub use target.{AbiLayout, ObjectEmitter, TargetMachine}
 pub use text.Message;
 use tests;

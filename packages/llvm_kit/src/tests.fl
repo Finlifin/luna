@@ -403,3 +403,25 @@ test checked_procedures {
         _ => fail(),
     };
 }
+
+fn array_layout() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let machine = TargetMachine.host(api.ref)!;
+    let word = ctx.integer(32u32)!;
+    expect(other.array(word, 1u64) matches error LlvmErr.ContextMismatch);
+    let storage = ctx.array(word, 3u64)!;
+    let array = machine.layout(storage)!;
+    expect(array.size == 12u64 and array.alignment == 4u32);
+    let fields = [ctx.integer(8u32)!, storage];
+    let tagged = machine.layout(ctx.structure(fields.as_slice())!)!;
+    expect(tagged.size == 16u64 and tagged.alignment == 4u32);
+}
+
+test native_aggregate_layout {
+    array_layout()! {
+        _ => fail(),
+    };
+}

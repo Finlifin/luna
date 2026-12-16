@@ -167,6 +167,15 @@ typealias LLVMVoidTypeInContextFn =
 typealias LLVMBuildRetVoidFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> Handle;
+typealias LLVMArrayType2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u64) -> Handle;
+typealias LLVMABISizeOfTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> u64;
+typealias LLVMABIAlignmentOfTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle) -> u32;
 typealias LLVMBuildRetFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> Handle;
@@ -285,6 +294,9 @@ pub struct Llvm {
     LLVMBuildStructGEP2: Binding<LLVMBuildStructGEP2Fn>,
     LLVMVoidTypeInContext: Binding<LLVMVoidTypeInContextFn>,
     LLVMBuildRetVoid: Binding<LLVMBuildRetVoidFn>,
+    LLVMArrayType2: Binding<LLVMArrayType2Fn>,
+    LLVMABISizeOfType: Binding<LLVMABISizeOfTypeFn>,
+    LLVMABIAlignmentOfType: Binding<LLVMABIAlignmentOfTypeFn>,
     LLVMBuildRet: Binding<LLVMBuildRetFn>,
     LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
     LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
@@ -487,6 +499,15 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildRetVoid: lib.require("LLVMBuildRetVoid", LLVMBuildRetVoidFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMArrayType2: lib.require("LLVMArrayType2", LLVMArrayType2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMABISizeOfType: lib.require("LLVMABISizeOfType", LLVMABISizeOfTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMABIAlignmentOfType: lib.require("LLVMABIAlignmentOfType", LLVMABIAlignmentOfTypeFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildRet: lib.require("LLVMBuildRet", LLVMBuildRetFn)! {
