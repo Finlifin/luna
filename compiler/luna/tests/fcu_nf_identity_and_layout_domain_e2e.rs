@@ -675,3 +675,20 @@ pub fn main() -> i32 { Type.size_of(BAD).as(i32) }
         &["formation constraint"],
     );
 }
+
+#[test]
+fn nominal_application_checks_direct_signature_and_constructor_slots() {
+    for (name, args, code) in [
+        ("many", "i32, bool", "E2267"),
+        ("duplicate", "i32, .T = bool", "E2266"),
+        ("unknown", ".Other = i32", "E2266"),
+    ] {
+        let decl = "struct Wrap where T: Type { item: T }";
+        let signature =
+            format!("{decl}\nfn get(x: Wrap<{args}>) -> i32 = 0;\npub fn main() -> i32 = 0;");
+        assert_check_rejects(name, &signature, &[code]);
+        let constructor =
+            format!("{decl}\npub fn main() -> i32 = Wrap<{args}> {{ item: 42 }}.item;");
+        assert_check_rejects(name, &constructor, &[code]);
+    }
+}

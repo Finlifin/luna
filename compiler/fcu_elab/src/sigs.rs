@@ -4291,21 +4291,14 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
     file: fcu::FileId,
     app_span: SourceSpan,
 ) -> ElabResult<TermId> {
-    let mut pos_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(raw_args.len());
-    let mut named_args: SmallVec<[(semantic_pool::SymId, TermId); 4]> = SmallVec::new();
-    let mut flat_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(raw_args.len());
-    for &a in raw_args {
-        match a {
-            RawTypeArg::Positional(v, _) | RawTypeArg::Expand(v, _) => {
-                pos_args.push(v);
-                flat_args.push(v);
-            }
-            RawTypeArg::Named(sym, v, _) => {
-                named_args.push((sym, v));
-                flat_args.push(v);
-            }
-        }
-    }
+    let flat_args: SmallVec<[TermId; 8]> = raw_args
+        .iter()
+        .map(|arg| match *arg {
+            RawTypeArg::Positional(v, _)
+            | RawTypeArg::Expand(v, _)
+            | RawTypeArg::Named(_, v, _) => v,
+        })
+        .collect();
     let args: &[TermId] = &flat_args;
     let pool = &pt.fcu.pool;
     let tid = pt.tid;
@@ -4403,47 +4396,82 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
             if !sig_in_progress {
                 if let Ok(sig_data) = pt.ensure_decl_sig(decl, exec) {
                     let tparams = fcu_tyres::decode_param_decls(pool, sig_data.type_params);
-                    if !named_args.is_empty() && !tparams.is_empty() {
+                    if !raw_args.is_empty() {
+                        // Bind in source order. A named input reserves its formal
+                        // slot before the next positional input is considered.
                         let mut slots: SmallVec<[Option<TermId>; 8]> =
                             smallvec::smallvec![None; tparams.len()];
-                        for (pi, &v) in pos_args.iter().enumerate() {
-                            if pi < slots.len() {
-                                slots[pi] = Some(v);
+                        let mut cursor = 0usize;
+                        let name = pool.sym_str(meta.name);
+                        let reject = |span, code, reason: String| {
+                            ElabError::Failed(pt.fcu.diags.emit(
+                                pt.active_unit,
+                                file,
+                                span,
+                                Severity::Error,
+                                Some(code),
+                                format!("{reason} in nominal application `{name}`"),
+                            ))
+                        };
+                        for &arg in raw_args {
+                            let (idx, value, span) = match arg {
+                                RawTypeArg::Named(sym, value, span) => {
+                                    let idx = tparams
+                                        .iter()
+                                        .position(|pd| pd.name.get() == Some(sym))
+                                        .ok_or_else(|| {
+                                            reject(
+                                                span,
+                                                2266,
+                                                format!(
+                                                    "unknown named parameter `.{}`",
+                                                    pool.sym_str(sym)
+                                                ),
+                                            )
+                                        })?;
+                                    (idx, value, span)
+                                }
+                                RawTypeArg::Positional(value, span)
+                                | RawTypeArg::Expand(value, span) => {
+                                    while cursor < slots.len() && slots[cursor].is_some() {
+                                        cursor += 1;
+                                    }
+                                    if cursor == slots.len() {
+                                        return Err(reject(
+                                            span,
+                                            2267,
+                                            "too many positional arguments".into(),
+                                        ));
+                                    }
+                                    (cursor, value, span)
+                                }
+                            };
+                            if slots[idx].replace(value).is_some() {
+                                return Err(reject(span, 2266, "duplicate argument".into()));
                             }
                         }
-                        let mut unmatched: SmallVec<[TermId; 4]> = SmallVec::new();
-                        for &(sym, v) in &named_args {
-                            if let Some(idx) =
-                                tparams.iter().position(|pd| pd.name.get() == Some(sym))
-                            {
-                                slots[idx] = Some(v);
-                            } else {
-                                unmatched.push(v);
-                            }
-                        }
-                        let mut aligned: SmallVec<[TermId; 8]> =
-                            SmallVec::with_capacity(tparams.len());
-                        for (i, pd) in tparams.iter().enumerate() {
-                            if let Some(v) = slots[i] {
-                                aligned.push(v);
+                        full_args.clear();
+                        for (idx, pd) in tparams.iter().enumerate() {
+                            if let Some(v) = slots[idx] {
+                                full_args.push(v);
                             } else if pd.default_val != TermId::ANY_TYPE {
-                                let def_term = semantic_pool::subst_term(
+                                full_args.push(semantic_pool::subst_term(
                                     pool,
                                     tid,
                                     pd.default_val,
                                     0,
-                                    &aligned,
-                                );
-                                aligned.push(def_term);
-                            } else if let Some(u) = unmatched.first().copied() {
-                                unmatched.remove(0);
-                                aligned.push(u);
+                                    &full_args,
+                                ));
+                            } else if slots[idx + 1..].iter().any(Option::is_some) {
+                                return Err(reject(
+                                    app_span,
+                                    2267,
+                                    "missing required argument".into(),
+                                ));
                             } else {
                                 break;
                             }
                         }
-                        aligned.extend_from_slice(&unmatched);
-                        full_args = aligned;
                     }
                     let active_file = pt
                         .fcu
