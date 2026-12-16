@@ -104,7 +104,14 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     app.press(c, 500, 300, 1, true, false);
     app.motion(550, 300);
     app.release(550, 300);
-    return 24 while app.cam.angles.y.* == camera().angles.y;
+    return 24 while app.cam.angles.y.* <= camera().angles.y;
+    let start = app.cam.angles.*;
+    app.press(c, 550, 300, 1, true, false);
+    app.motion(550, 340);
+    return 39 while app.cam.angles.x.* <= start.x or app.cam.angles.y.* != start.y;
+    app.motion(550, 260);
+    return 40 while app.cam.angles.x.* >= start.x or app.cam.angles.y.* != start.y;
+    app.release(550, 260);
     app.draw(c);
     0
 }

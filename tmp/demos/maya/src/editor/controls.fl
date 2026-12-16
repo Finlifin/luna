@@ -148,7 +148,7 @@ impl Editor {
         var delta = self.cam.delta(dx, dy);
         if d == 1 {
             self.cam.angles.y.* += dx * 0.009;
-            self.cam.angles.x.* = (self.cam.angles.x.* - dy * 0.009).max(-1.57).min(1.57);
+            self.cam.angles.x.* = (self.cam.angles.x.* + dy * 0.009).max(-1.57).min(1.57);
             return;
         }
         if d == 2 {
