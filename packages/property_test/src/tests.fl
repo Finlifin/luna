@@ -22,7 +22,7 @@ test deterministic_failure {
         _ => fail(),
     }
     assumes passed == null;
-    assumes check(Sample, bounded, .config = config(.iterations = 0usize)) matches error TestErr.InvalidConfig;
+    std.panic.assert(check(Sample, bounded, .config = config(.iterations = 0usize)) matches error TestErr.InvalidConfig);
 }
 
 use machine.{Machine, check_machine}
@@ -60,7 +60,7 @@ test shrink_machine_trace {
         _ => fail(),
     }
     let steps? = trace else { fail() }
-    assumes steps.len() == 3usize and not steps.replay(Counter);
+    std.panic.assert(steps.len() == 3usize and not steps.replay(Counter));
     for i in 0usize..steps.len() {
         let cmd? = steps.command(i) else { fail() }
         assumes cmd.increment.*;
@@ -87,7 +87,7 @@ impl Shrink for Broken {
 }
 
 test rejected_generation_and_shrink_budget {
-    assumes check<.strategy = .broken>(Broken, |x| true) matches error TestErr.RngFailure;
+    std.panic.assert(check<.strategy = .broken>(Broken, |x| true) matches error TestErr.RngFailure);
     let cfg = config(.seed = 123u64, .max_size_hint = 1024usize, .max_shrink_steps = 0usize);
     let failure = check(Sample, bounded, .config = cfg)! {
         _ => fail(),
@@ -109,13 +109,15 @@ test machine_alloc {
     let layout? = Layout.new(8u64, 8u64) else { std.process.abort() }
 
     -- Aligned backing storage stays live and is used exclusively by this allocator.
-    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
-        assumes
-            check_machine<.A = FixedBufferAllocator, .allocator = fba.ref>(AlwaysValid, Command, .steps = 50usize) matches error AllocErr.OutOfMemory;
+        std.panic.assert(
+            check_machine<.A = FixedBufferAllocator, .allocator = fba.ref>(AlwaysValid, Command, .steps = 50usize) matches error AllocErr.OutOfMemory);
     }
-    assumes fba.live_allocations() == 0usize;
+    std.panic.assert(fba.live_allocations() == 0usize);
 }
 
 struct AlwaysValid {}
@@ -137,7 +139,7 @@ test seed_replays_byte_stream {
         _ => fail(),
     }
     b.fill_bytes(right.as_slice());
-    assumes left == right and a.next_u64() == b.next_u64();
+    std.panic.assert(left == right and a.next_u64() == b.next_u64());
     let cfg = config();
     assumes cfg.iterations == 100usize and cfg.max_shrink_steps == 256usize and cfg.max_size_hint == 64usize;
 }
@@ -175,8 +177,8 @@ test affine_candidates_released {
         fail()
     }
     assumes f.original.depth == 4usize and f.minimal.depth == 2usize and f.shrink_steps == 4usize;
-    assumes f.original.token.ptr_eq(f.minimal.token.ref);
-    assumes f.original.token.strong_count() == 2usize;
+    std.panic.assert(f.original.token.ptr_eq(f.minimal.token.ref));
+    std.panic.assert(f.original.token.strong_count() == 2usize);
 }
 
 test shrink_budget_releases_unexamined_values {
@@ -187,5 +189,5 @@ test shrink_budget_releases_unexamined_values {
         fail()
     }
     assumes f.original.depth == 4usize and f.minimal.depth == 4usize and f.shrink_steps == 1usize;
-    assumes f.original.token.strong_count() == 2usize;
+    std.panic.assert(f.original.token.strong_count() == 2usize);
 }
