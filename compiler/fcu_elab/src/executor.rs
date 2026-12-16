@@ -2872,6 +2872,27 @@ impl FcuElabExecutor {
             UnitElab::to_range(item.span),
         );
 
+        // Re-elaboration can refine an open trait call to an implementation.
+        // The concrete receiver may have *additional* members of the same name.
+        let checked = elab.pt.fcu.decls.bodies.get(decl.0);
+        if checked.is_live()
+            && let Some(body) = elab.pt.fcu.body_store.get(checked)
+        {
+            for (i, &op) in body.ops.iter().enumerate() {
+                if op != body_ir::RawOp::TRAIT_METHOD {
+                    continue;
+                }
+                let span = body.spans[i];
+                if let body_ir::ExprView::TraitMethod {
+                    interface, member, ..
+                } = body.expr_view(ExprId(i as u32))
+                    && let Some(meta) = elab.pt.fcu.decls.meta(member)
+                {
+                    elab.trait_sources.insert((span, meta.name), interface);
+                }
+            }
+        }
+
         if fn_sig.modifiers.is_spec {
             elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
         }

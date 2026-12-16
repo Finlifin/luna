@@ -682,3 +682,19 @@ pub fn main() -> i32 = 0;
         );
     }
 }
+
+#[test]
+fn specialization_keeps_the_bound_member_source() {
+    let src = r#"
+trait Read { fn get(*self) -> i32; }
+struct Count { n: i32 }
+impl Read for Count { fn get(*self) -> i32 = self.n.*; }
+impl Count { fn get(*self) -> i32 = 1; }
+fn read(x: T, y: Count) -> i32 where T :- Read = x.get() + y.get();
+fn main() -> i32 = read(Count { n: 41 }, Count { n: 0 });
+"#;
+    assert_eq!(
+        build_and_run_exit_code("bound_origin", src, OptimizationLevel::O0),
+        42
+    );
+}

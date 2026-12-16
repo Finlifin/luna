@@ -12633,7 +12633,51 @@ fn elaborate_call_expr(
         let mut search_ty = recv_ty.core;
         let mut target_method = None;
         let mut wrong_phase_inherent: Option<(DeclId, TermId)> = None;
+        let source = elab.trait_sources.get(&(range, method_sym)).copied();
+        if let Some(interface) = source {
+            let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+                QueryPhase::Comptime
+            } else {
+                QueryPhase::Runtime
+            };
+            let caps = build_lexical_capability_env(exec, elab, phase);
+            for _ in 0..4 {
+                if let Some(goal) = caps
+                    .assumptions()
+                    .iter()
+                    .find(|g| g.trait_id == interface && g.subject.core == search_ty)
+                {
+                    let receiver = elab.inf.frozen(TypeRef::from_closed(search_ty));
+                    let inputs: SmallVec<[_; 4]> = goal
+                        .trait_args
+                        .iter()
+                        .map(|&ty| elab.inf.frozen(TypeRef::from_closed(ty)))
+                        .collect();
+                    target_method = find_specific_trait_method_for_receiver(
+                        exec, elab, receiver, interface, &inputs, method_sym,
+                    );
+                    if target_method.is_none() {
+                        return Err(ElabError::Failed(elab.emit_error(
+                            span,
+                            Some(2237),
+                            "cannot realize selected trait member",
+                        )));
+                    }
+                    break;
+                }
+                match elab.pool().view(search_ty) {
+                    TermData::Pointer(inner) | TermData::Lift(inner) => search_ty = inner,
+                    _ => break,
+                }
+            }
+            if target_method.is_none() {
+                search_ty = recv_ty.core;
+            }
+        }
         for _ in 0..4 {
+            if target_method.is_some() {
+                break;
+            }
             // Inside a trait default method, `Self` is `Rigid { decl: trait_decl }`: resolve
             // sibling & supertrait methods directly on `trait_decl`!
             if let TermData::Rigid {
