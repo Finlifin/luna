@@ -551,3 +551,43 @@ pub fn main() -> i32 {
         0
     );
 }
+
+#[test]
+fn issue_0215_wide_and_empty_bit_ranges() {
+    let src = r#"
+fn empty(calls: *u32) -> BitVec<0> {
+    calls.* = calls.* + 1u32;
+    0u8'bitvec[0..0]
+}
+
+^attrs.compilation.inline_never
+fn replace(x: u128, y: u128) -> u128 {
+    var bits = x'bitvec;
+    bits[8..88] = y'bitvec[0..80];
+    bits.as(u128)
+}
+
+fn main() -> i32 {
+    var errors = 0i32;
+    if replace(0xFE00000000000000000000ABu128, 0x123456789ABCDEF01122u128)
+        != 0xFE123456789ABCDEF01122ABu128 { errors = errors + 1i32; }
+    if replace(0xFFFFFFFFFFFFFFFFFFFFFFFFu128, 0u128)
+        != 0xFF00000000000000000000FFu128 { errors = errors + 2i32; }
+    var calls = 0u32;
+    var byte = 0x5Au8'bitvec;
+    byte[4..4] = empty(calls.ref);
+    if byte.as(u8) != 0x5Au8 { errors = errors + 4i32; }
+    if (byte ++ empty(calls.ref)).as(u8) != 0x5Au8 { errors = errors + 8i32; }
+    if (empty(calls.ref) ++ byte).as(u8) != 0x5Au8 { errors = errors + 16i32; }
+    if calls != 3u32 { errors = errors + 32i32; }
+    errors
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("bit_ranges", src, opt, BitVecOptConfig::default()),
+            0,
+            "{opt:?}"
+        );
+    }
+}

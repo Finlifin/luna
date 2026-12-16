@@ -8160,7 +8160,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 let lv = self.emit_inst(ctx, l)?;
                 let rv = self.emit_inst(ctx, r)?;
-                Ok(self.sink.build_bit_concat(lv, rv, "bitcat"))
+                // LLVM represents the empty vector with i1. Use logical widths
+                // after evaluating both operands, even when one contributes no bits.
+                let empty = |operand: IirId| {
+                    let ty = unwrap_value_term(self.fcu, ctx.unit.tys[operand.index()].core);
+                    matches!(
+                        self.fcu.pool.view(ty),
+                        TermData::Primitive(Primitive::BitVec(0))
+                    )
+                };
+                match (empty(l), empty(r)) {
+                    (true, true) => Ok(self.sink.const_int(inst_ty, 0, false)),
+                    (true, false) => Ok(rv),
+                    (false, true) => Ok(lv),
+                    (false, false) => Ok(self.sink.build_bit_concat(lv, rv, "bitcat")),
+                }
             }
             IirInstView::BitSlice { value, start, end } => {
                 let val_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core);
