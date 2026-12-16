@@ -1468,6 +1468,26 @@ impl Namespace {
         (id, end)
     }
 
+    fn implementation_subject(*self, files: Slice<Source>, owner: usize, pos: usize, ty: *TypeUse, clause: ?usize) -> usize {
+        let scope = self;
+        let s = files[owner].input();
+        let variables = scope.variables(clause);
+        let subject = ty.resolve_in(scope, files, owner, clause, variables.as_slice(), null) match {
+            .nominal(index) => index,
+            _ => s.reject(pos, "expected nominal implementation subject"),
+        }
+        if clause.is_some() {
+            let bindings = scope.match_subject(subject, subject, clause);
+            let inferred? = bindings else { s.reject(pos, "invalid implementation subject"); }
+            for j in 0usize..inferred.len() {
+                if inferred[j].*.is_none() {
+                    s.reject(pos, "unconstrained implementation parameter");
+                }
+            }
+        }
+        subject
+    }
+
     fn check_family(*self, s: Input, pos: usize, expected: usize, actual: usize) {
         let offset = self.arity(self.headers[actual].parent.*);
         if self.generic_count(expected) + offset != self.generic_count(actual) {

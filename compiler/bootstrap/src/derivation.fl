@@ -84,6 +84,7 @@ struct Selection {
 }
 
 struct Request {
+    clause: ?usize,
     marked: bool,
     owner: usize,
     subject: TypeUse,
@@ -116,7 +117,7 @@ impl Derivations {
         self.strategies[strategy].methods.push(signature);
     }
 
-    fn request(*self, s: Input, owner: usize, p: *usize, marked: bool) {
+    fn request(*self, scope: *Namespace, s: Input, owner: usize, p: *usize, marked: bool) {
         let selections = Vec<Selection>.new();
         while true {
             let pos = p.*;
@@ -143,8 +144,14 @@ impl Derivations {
             break while take(s, p, "for");
         }
         let subject = TypeUse.parse(s, p);
+        var clause: ?usize = null;
+        if take(s, p, "where") {
+            let (header, end) = scope.clauses(s, p.*, owner);
+            clause = header;
+            p.* = end;
+        }
         expect(s, p, ";");
-        self.requests.push(Request { marked: marked, owner: owner, subject: subject, selections: selections });
+        self.requests.push(Request { clause: clause, marked: marked, owner: owner, subject: subject, selections: selections });
     }
 
     fn expand(*self, scope: *Namespace, files: Slice<Source>, instances: *Vec<Instance>, functions: *Vec<FunctionSource>) {
@@ -162,10 +169,7 @@ impl Derivations {
             let request = self.requests[i];
             let owner = request.owner.*;
             let s = files[owner].input();
-            let subject = request.subject.resolve(scope, files, owner) match {
-                .nominal(id) => id,
-                _ => s.reject(request.selections[0usize].pos.*, "expected nominal derivation subject"),
-            }
+            let subject = scope.implementation_subject(files, owner, request.selections[0usize].pos.*, request.subject, request.clause.*);
             for j in 0usize..request.selections.len() {
                 let selection = request.selections[j];
                 let pos = selection.pos.*;
@@ -201,7 +205,7 @@ impl Derivations {
                 let index? = chosen else { s.reject(pos, "missing default strategy"); }
                 let strategy = self.strategies[index];
                 let instance = instances.len();
-                register(scope, files, instances, owner, pos, subject, id, strategy.start.*, null, request.marked.*);
+                register(scope, files, instances, owner, pos, subject, id, strategy.start.*, request.clause.*, request.marked.*);
                 for k in 0usize..strategy.methods.len() {
                     functions.push(FunctionSource { signature: strategy.methods[k].*, implementation: instance });
                 }

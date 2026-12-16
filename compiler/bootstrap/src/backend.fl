@@ -639,7 +639,10 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
             },
             null => {},
         }
-        if instance.function.* >= base {
+
+        -- A strategy specializes on Self, which already includes the
+        -- derivation's generic inputs in its nominal identity.
+        if instance.function.* >= base and d.strategy.is_none() {
             let clauses = program.requests[instance.function.* - base].inputs;
             arguments = std.fmt.format("G{}_", clauses.len() + instance.operands.len() - types.len());
             for k in 0usize..clauses.len() {

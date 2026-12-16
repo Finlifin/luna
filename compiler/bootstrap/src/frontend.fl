@@ -269,23 +269,10 @@ fn bind_implementations(scope: *Namespace, files: Slice<Source>, pending: Slice<
         let item = pending[i];
         let owner = item.owner.*;
         let s = files[owner].input();
-        let variables = scope.variables(item.clause.*);
-        let subject = item.subject.resolve_in(scope, files, owner, item.clause.*, variables.as_slice(), null) match {
-            .nominal(index) => index,
-            _ => s.reject(item.pos.*, "expected nominal implementation subject"),
-        }
+        let subject = scope.implementation_subject(files, owner, item.pos.*, item.subject, item.clause.*);
         let interface: ?usize = item.contract match {
             head? => head.interface(scope, files, owner),
             null => null,
-        }
-        if item.clause.*.is_some() {
-            let bindings = scope.match_subject(subject, subject, item.clause.*);
-            let inferred? = bindings else { s.reject(item.pos.*, "invalid implementation subject"); }
-            for j in 0usize..inferred.len() {
-                if inferred[j].*.is_none() {
-                    s.reject(item.pos.*, "unconstrained implementation parameter");
-                }
-            }
         }
         register(scope, files, instances.ref, owner, item.pos.*, subject, interface, null, item.clause.*, item.is_unsafe.*);
     }
@@ -601,7 +588,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     if attribute.is_some() {
                         s.reject(p, "expected derivation strategy");
                     }
-                    derivations.request(s, owner, p.ref, marked);
+                    derivations.request(scope.ref, s, owner, p.ref, marked);
                 }
                 continue;
             }
@@ -1206,6 +1193,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     let decls = Vec<Declaration>.new();
     for i in 0usize..functions.len() {
         let sig = signatures[functions[i].signature.*];
+        var clause = sig.clause.*;
         var strategy: ?usize = null;
         var subject: ?usize = null;
         var interface: ?usize = null;
@@ -1230,6 +1218,9 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 }
                 strategy = instances[index].strategy.*;
                 let header = instances[index].clause.*;
+                if strategy.is_some() {
+                    clause = header;
+                }
                 scope.register_method(header, interface, files, sig.owner.*, id, name, sig.access.*, sig.receiver.*, i, sig.start.*);
                 subject = id;
             },
@@ -1327,7 +1318,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     is_unsafe: sig.is_unsafe.*,
                     is_pure: sig.is_pure.*,
                     is_test: sig.is_test.*,
-                    clause: sig.clause.*,
+                    clause: clause,
                     subject: subject,
                     strategy: strategy,
                     view: view,

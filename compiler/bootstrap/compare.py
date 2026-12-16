@@ -463,6 +463,13 @@ SPEC_GENERIC = SPEC_POINTER.replace("p: *Data) -> &p *i32 { p.n }", "p: *T) -> &
     "project(self)", "project<i32>(self.n)"
 )
 
+DERIVE_GENERIC = """trait Read { fn get(*self) -> i32; }
+struct Count where T { n: i32 }
+derive fn by_field for Read { fn get(*self) -> i32 = self.n.*; }
+derive Read.use(by_field) for Count<T> where T;
+fn main() -> i32 { let a = Count<bool> { n: 42 } a.get() }
+"""
+
 FAMILY = """trait Family {
     assoc Out: for<S: Type> Type = |x: Type| -> Type { x }
 }
@@ -1212,6 +1219,11 @@ fn main() -> i32 { let k = Key {} k.get() }
     "index_type": (indexed("usize", "i32", "i32"), None),
     "index_overflow": (indexed("u8", "256", "256"), None),
     "index_expected_type": (indexed("Type", "4", "4"), None),
+    "derive_generic": (DERIVE_GENERIC, 42),
+    "derive_generic_two": (DERIVE_GENERIC.replace("n: 42 } a.get()", "n: 19 } let b = Count<i32> { n: 23 } a.get() + b.get()"), 42),
+    "derive_generic_default": (DERIVE_GENERIC.replace("derive fn", "^attrs.derivation.default derive fn").replace(".use(by_field)", ""), 42),
+    "derive_generic_specialization": (DERIVE_GENERIC.replace("fn main()", "derive Read.use(by_field) for Count<bool>; fn main()"), 42),
+    "derive_generic_overlap": (DERIVE_GENERIC.replace("fn main()", "derive Read.use(by_field) for Count<U> where U; fn main()"), None),
     "derive_explicit": (derived("derive Read.use(by_field) for Count;"), 42),
     "derive_default": (derived("derive Read for Count;", default=True), 42),
     "derive_two": (derived(
