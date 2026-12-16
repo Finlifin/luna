@@ -556,7 +556,13 @@ fn initializer(s: Input, start: usize) -> Span {
         let end = p;
         let token = next(s, p.ref);
         if stack.is_empty() and (token == "," or token == "}") {
-            return Span { start: start, end: p - token.len() }
+            -- A comma in a normal-form application is followed by another
+            -- argument. Only a field name and colon or the record end can
+            -- delimit an initializer. Comparisons also use angle brackets.
+            var look = p;
+            if token == "}" or next(s, look.ref) == "}" or take(s, look.ref, ":") {
+                return Span { start: start, end: p - token.len() }
+            }
         }
         if token == "{" {
             stack.push(125u8);

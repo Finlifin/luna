@@ -60,7 +60,34 @@ def derived(request, *, default=False, method="fn get(*self) -> i32 = self.n.*;"
     )
 
 
+def indexed(domain, formal, actual):
+    return (
+        f"struct Key where N: {domain} {{ n: i32 }} "
+        f"fn read(x: Key<{formal}>) -> i32 = x.n; "
+        f"fn main() -> i32 = read(Key<{actual}> {{ n: 42 }});"
+    )
+
+
 CASES = {
+    "index_radix": (indexed("usize", "4", "0x04"), 42),
+    "index_boolean": (indexed("bool", "false", "false"), 42),
+    "index_high_bit": (indexed("u32", "2147483648", "0x80000000"), 42),
+    "index_limbs": (indexed("u64", "4294967297", "0x100000001"), 42),
+    "index_min": (indexed("i8", "-128", "-128"), 42),
+    "index_min64": (indexed("i64", "-9223372036854775808", "-9223372036854775808"), 42),
+    "index_underflow": (indexed("i8", "-129", "-129"), None),
+    "index_negative": (indexed("usize", "-1", "-1"), None),
+    "index_forward": (
+        "struct Key where T, N: usize { n: T } "
+        "struct Outer where M: usize { key: Key<i32, M> } "
+        "fn read(x: Outer<4>) -> i32 = x.key.n; "
+        "fn main() -> i32 = read(Outer<4> { key: Key<i32, 4> { n: 42 } });", 42),
+    "index_distinct": (indexed("usize", "4", "5"), None),
+    "index_bool_distinct": (indexed("bool", "false", "true"), None),
+    "index_domain": (indexed("usize", "true", "true"), None),
+    "index_type": (indexed("usize", "i32", "i32"), None),
+    "index_overflow": (indexed("u8", "256", "256"), None),
+    "index_expected_type": (indexed("Type", "4", "4"), None),
     "derive_explicit": (derived("derive Read.use(by_field) for Count;"), 42),
     "derive_default": (derived("derive Read for Count;", default=True), 42),
     "derive_two": (derived(

@@ -77,9 +77,12 @@ patterns and full resource analysis remain open.
 Ordinary structures support named initializers evaluated in declaration
 order, nested by-value layouts, field projections and partial moves.
 Layout dependencies are resolved after imports. Defaults, field assignment,
-and custom layouts remain open. Generic structures support explicit
-positional type arguments, nested applications and field substitution.
-Named arguments, inferred arguments and non-type parameters remain open.
+and custom layouts remain open. Generic structures and enums accept
+positional types, booleans and integer literals in declared domains through
+64 bits. Nested applications substitute these values into field types.
+The normal-form identity and FL3 symbols include the values even when the
+physical layout is unchanged. Named and inferred arguments, dependent
+domains and general comptime expressions remain open.
 
 Optional values retain each layer of presence and absence in their types,
 FL3 terms and layout. Supported operations include contextual injection,

@@ -67,15 +67,21 @@ fn inline_term(tag: u8, data: u32) -> Digest {
 }
 
 fn primitive(h: *Sha256, tag: u8, data: u32) {
+    pool_term(h, tag, [data]);
+}
+
+fn pool_term(h: *Sha256, tag: u8, words: Array<u32, N>) where N: usize {
     let s0 = 0x2d358dccaa6c78a5u64;
     let s1 = 0x8bb84b93962eacc9u64;
     let s2 = 0x4b33a62ed433d4a3u64;
     let s3 = 0x4d5a2da51de1aa47u64;
     let domain = 0x5445524d0001u64;
     let seed = builtin.math.bit_xor(0x9e3779b97f4a7c15u64, mix(builtin.math.bit_xor(domain, s0)));
-    let first = fold(builtin.math.bit_xor(seed, s1.wrapping_add(tag.as(u64))), builtin.math.bit_xor(s2, 1u64));
-    let second = fold(builtin.math.bit_xor(first, s1.wrapping_add(data.as(u64))), builtin.math.bit_xor(s2, 2u64));
-    let stable = fold(builtin.math.bit_xor(second, s3), builtin.math.bit_xor(2u64, s0));
+    var state = fold(builtin.math.bit_xor(seed, s1.wrapping_add(tag.as(u64))), builtin.math.bit_xor(s2, 1u64));
+    for i in 0usize..N {
+        state = fold(builtin.math.bit_xor(state, s1.wrapping_add(words[i].*.as(u64))), builtin.math.bit_xor(s2, i.as(u64) + 2u64));
+    }
+    let stable = fold(builtin.math.bit_xor(state, s3), builtin.math.bit_xor(N.as(u64) + 1u64, s0));
     byte(h, 1u8);
     let bytes = stable.to_le_bytes();
     h.update(bytes.as_slice());
@@ -159,10 +165,26 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
     let decl = scope.declaration(id);
     byte(h, 10u8);
     declaration(h, files, packages, decl.owner.*, decl.name.as_str(), if decl.record.* { 3u8 } else { 4u8 });
-    let count = args.len().as(u32).to_le_bytes();
+    let actual = scope.definitions[id].arguments;
+    let count = actual.len().as(u32).to_le_bytes();
     h.update(count.as_slice());
-    for i in 0usize..args.len() {
-        type_term(h, scope, files, packages, args[i].*);
+    for i in 0usize..actual.len() {
+        actual[i].* match {
+            .type_value(ty) => type_term(h, scope, files, packages, ty),
+            .boolean(value) => primitive(h, 46u8, value.as(u32)),
+            .integer(value, negative) => {
+                let sign = if negative { 2147483648u32 } else { 0u32 }
+                let lo = value.as(u32);
+                let hi = value.wrapping_shr(32u32).as(u32);
+                if hi != 0u32 {
+                    pool_term(h, 53u8, [sign + 2u32, lo, hi]);
+                } else if lo > 2147483647u32 + negative.as(u32) {
+                    pool_term(h, 53u8, [sign + 1u32, lo]);
+                } else {
+                    primitive(h, 52u8, if negative { 0u32.wrapping_sub(lo) } else { lo });
+                }
+            },
+        }
     }
 }
 
@@ -373,11 +395,16 @@ fn preview(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty
             let path = owner_path(packages[file.unit.*].name.as_str(), file.path.as_str());
             out.push_str(path.as_str());
             out.push_str(segment("N", decl.name.as_str()).as_str());
-            let args = scope.definitions[id].args;
+            let args = scope.definitions[id].arguments;
             out.push_str(std.fmt.format("G{}_", args.len()).as_str());
             for i in 0usize..args.len() {
-                out.push_str("t");
-                out.push_str(preview(scope, files, packages, args[i].*).as_str());
+                args[i].* match {
+                    .type_value(ty) => {
+                        out.push_str("t");
+                        out.push_str(preview(scope, files, packages, ty).as_str());
+                    },
+                    _ => out.push_str("k"),
+                }
                 break while out.len() > 202usize;
             }
         },

@@ -1,5 +1,5 @@
 use body.{IntegerKind, ValueType}
-use lexer.{Input, expect, fail, identifier, take}
+use lexer.{Input, expect, fail, identifier, next, number, take}
 use sources.{Source, qualify}
 use std.prelude.*;
 
@@ -66,7 +66,68 @@ struct TypeNode {
     prefix: Prefix,
 }
 
+pub enum Argument {
+    type_value(ValueType),
+    integer(u64, bool),
+    boolean(bool),
+}
+
+derive Clone, Copy, Eq for Argument;
+
+enum Domain {
+    type_value,
+    integer(IntegerKind),
+    boolean,
+}
+
+derive Clone, Copy for Domain;
+
+impl Argument {
+    fn as_type(self, s: Input, pos: usize) -> ValueType {
+        self match {
+            .type_value(ty) => ty,
+            _ => s.reject(pos, "expected type"),
+        }
+    }
+
+    fn check(self, s: Input, pos: usize, domain: Domain) {
+        let valid = self match {
+            .type_value(
+                _,
+            ) =>
+                domain match {
+                    .type_value => true,
+                    _ => false,
+                },
+            .boolean(
+                _,
+            ) =>
+                domain match {
+                    .boolean => true,
+                    _ => false,
+                },
+            .integer(
+                n,
+                negative,
+            ) =>
+                domain match {
+                    .integer(kind) => {
+                        let shift = 64u32 - kind.width() + if kind.signed() { 1u32 } else { 0u32 }
+                        let max = 18446744073709551615u64.wrapping_shr(shift);
+                        if negative { kind.signed() and n <= max + 1u64 } else { n <= max }
+                    },
+                    _ => false,
+                },
+        }
+        if not valid {
+            s.reject(pos, "invalid comptime argument for parameter domain");
+        }
+    }
+}
+
 enum Prefix {
+    negative,
+    literal,
     fallible,
     unit,
     plain,
@@ -77,6 +138,7 @@ enum Prefix {
 derive Clone, Copy, Eq for Prefix;
 
 enum TypeHead {
+    literal(Argument),
     fallible,
     pointer,
     optional,
@@ -87,6 +149,13 @@ enum TypeHead {
 
 impl TypeNode {
     fn bind(*self, scope: *Namespace, files: Slice<Source>, owner: usize, parent: ?usize) -> TypeHead {
+        if self.prefix.* == Prefix.literal or self.prefix.* == Prefix.negative {
+            let token = self.path.as_str();
+            return .literal(.boolean(token == "true")) while token == "true" or token == "false";
+            let pair? = number(files[owner].input(), token, self.pos.*, .unsigned64) else { std.process.abort(); }
+            let (value, _) = pair;
+            return .literal(.integer(value, value != 0u64 and self.prefix.* == Prefix.negative));
+        }
         return .fallible while self.prefix.* == Prefix.fallible;
         return .primitive(.unit) while self.prefix.* == Prefix.unit;
         return .optional while self.prefix.* == Prefix.optional;
@@ -193,6 +262,27 @@ impl TypeUse {
                 .push(TypeNode { pos: offset, path: String.new(), arity: 1usize, prefix: if address { Prefix.pointer } else { Prefix.optional } });
             return p;
         }
+        let negative = take(s, p.ref, "-");
+        var end = p;
+        let token = next(s, end.ref);
+        let first? = token.byte(0u64) else { s.reject(p, "expected argument"); }
+        let numeric = first >= 48u8 and first <= 57u8;
+        if negative and not numeric {
+            s.reject(p, "expected integer after minus");
+        }
+        if token == "true" or token == "false" or numeric {
+            self
+                .nodes
+                .push(
+                    TypeNode {
+                        pos: end - token.len(),
+                        path: String.from_str(token),
+                        arity: 0usize,
+                        prefix: if negative { Prefix.negative } else { Prefix.literal },
+                    },
+                );
+            return end;
+        }
         let name = identifier(s, p.ref);
         let pos = p - name.len();
         let path = String.from_str(name);
@@ -223,7 +313,7 @@ impl TypeUse {
     }
 
     fn resolve(*self, scope: *Namespace, files: Slice<Source>, owner: usize, .subject: ?usize = null) -> ValueType {
-        let empty = Vec<ValueType>.new();
+        let empty = Vec<Argument>.new();
         self.evaluate(scope, files, owner, null, empty.as_slice(), 0usize, subject)
     }
 
@@ -233,24 +323,27 @@ impl TypeUse {
         files: Slice<Source>,
         owner: usize,
         parent: ?usize,
-        args: Slice<ValueType>,
+        args: Slice<Argument>,
         depth: usize,
         subject: ?usize,
     ) -> ValueType {
-        let stack = Vec<ValueType>.new();
+        let stack = Vec<Argument>.new();
+        let s = files[owner].input();
         for i in 0usize..self.nodes.len() {
             let node = self.nodes[i];
             if node.path.as_str() == "Self" and node.arity.* == 0usize {
                 let id? = subject else { files[owner].input().reject(node.pos.*, "Self outside implementation"); }
-                stack.push(.nominal(id));
+                stack.push(.type_value(.nominal(id)));
                 continue;
             }
             let base = stack.len() - node.arity.*;
-            let ty = node.bind(scope, files, owner, parent) match {
+            let ty: Argument = node.bind(scope, files, owner, parent) match {
                 .fallible => {
+                    let members = Vec<ValueType>.new();
                     let last = stack.len() - 1usize;
                     for j in base..last {
-                        let err = stack[j].*;
+                        let err = stack[j].*.as_type(s, node.pos.*);
+                        members.push(err);
                         let index = err match {
                             .nominal(id) => id,
                             _ => files[owner].input().reject(node.pos.*, "expected error type"),
@@ -268,24 +361,26 @@ impl TypeUse {
                             }
                         }
                     }
-                    let all = stack.as_slice();
-                    let members? = all.slice(base, last) else { std.process.abort(); }
-                    scope.fallible(members, stack[last].*)
+                    Argument.type_value(scope.fallible(members.as_slice(), stack[last].*.as_type(s, node.pos.*)))
                 },
-                .optional => ValueType.optional(scope.wrapper(Origin.optional, stack[base].*)),
-                .pointer => ValueType.pointer(scope.wrapper(Origin.pointer, stack[base].*)),
-                .primitive(value) => value,
+                .optional => Argument.type_value(.optional(scope.wrapper(Origin.optional, stack[base].*.as_type(s, node.pos.*)))),
+                .pointer => Argument.type_value(.pointer(scope.wrapper(Origin.pointer, stack[base].*.as_type(s, node.pos.*)))),
+                .primitive(value) => Argument.type_value(value),
+                .literal(value) => value,
                 .parameter(j) => args[j].*,
                 .declaration(head) => {
                     let items = stack.as_slice();
                     let actual? = items.slice(base, stack.len()) else { std.process.abort(); }
-                    ValueType.nominal(scope.instantiate(files, head, actual, depth))
+                    for k in 0usize..actual.len() {
+                        actual[k].*.check(s, node.pos.*, scope.templates[head].domains[k].*);
+                    }
+                    Argument.type_value(.nominal(scope.instantiate(files, head, actual, depth)))
                 },
             }
             stack.truncate(base);
             stack.push(ty);
         }
-        stack[0usize].*
+        stack[0usize].*.as_type(s, self.nodes[0usize].pos.*)
     }
 }
 
@@ -294,6 +389,7 @@ pub struct Template {
     record: bool,
     pos: usize,
     params: Vec<String>,
+    domains: Vec<Domain>,
     pending: Vec<TypeUse>,
     owner: usize,
     name: String,
@@ -317,6 +413,7 @@ derive Clone, Copy, Eq for Origin;
 
 pub struct Definition {
     origin: Origin,
+    arguments: Vec<Argument>,
     args: Vec<ValueType>,
     fields: Vec<ValueType>,
 }
@@ -398,6 +495,7 @@ impl Namespace {
         let name = identifier(s, p);
         self.insert(owner, name, Target.nominal(self.templates.len()), access, start);
         let params = Vec<String>.new();
+        let domains = Vec<Domain>.new();
         if take(s, p, "where") {
             while true {
                 let param = identifier(s, p);
@@ -407,8 +505,13 @@ impl Namespace {
                     }
                 }
                 params.push(String.from_str(param));
-                if take(s, p, ":") {
-                    expect(s, p, "Type");
+                if not take(s, p, ":") or take(s, p, "Type") {
+                    domains.push(.type_value);
+                } else if take(s, p, "bool") {
+                    domains.push(.boolean);
+                } else {
+                    let domain? = IntegerKind.parse(identifier(s, p)) else { s.reject(p.*, "unsupported parameter domain"); }
+                    domains.push(.integer(domain));
                 }
                 break while not take(s, p, ",");
             }
@@ -453,6 +556,7 @@ impl Namespace {
                     record: record,
                     pending: types,
                     params: params,
+                    domains: domains,
                     owner: owner,
                     name: String.from_str(name),
                     members: members,
@@ -462,7 +566,7 @@ impl Namespace {
     }
 
     fn resolve_fields(*self, files: Slice<Source>) {
-        let empty = Vec<ValueType>.new();
+        let empty = Vec<Argument>.new();
         for i in 0usize..self.templates.len() {
             let owner = self.templates[i].owner.*;
             for j in 0usize..self.templates[i].pending.len() {
@@ -477,7 +581,7 @@ impl Namespace {
         }
     }
 
-    fn instantiate(*self, files: Slice<Source>, head: usize, args: Slice<ValueType>, depth: usize) -> usize {
+    fn instantiate(*self, files: Slice<Source>, head: usize, args: Slice<Argument>, depth: usize) -> usize {
         let owner = self.templates[head].owner.*;
         let pos = self.templates[head].pos.*;
         if self.templates[head].params.len() != args.len() {
@@ -491,7 +595,7 @@ impl Namespace {
             continue while d.origin.* != Origin.declared(head);
             var same = true;
             for j in 0usize..args.len() {
-                if d.args[j].* != args[j].* {
+                if d.arguments[j].* != args[j].* {
                     same = false;
                     break;
                 }
@@ -518,16 +622,16 @@ impl Namespace {
             } else {
                 -- A variant with several fields carries one product value.
                 let index = self.definitions.len();
-                self.definitions.push(Definition { origin: .product, args: Vec<ValueType>.new(), fields: parts });
+                self.definitions.push(Definition { arguments: Vec<Argument>.new(), origin: .product, args: Vec<ValueType>.new(), fields: parts });
                 fields.push(.product(index));
             }
         }
-        let values = Vec<ValueType>.new();
+        let values = Vec<Argument>.new();
         for i in 0usize..args.len() {
             values.push(args[i].*);
         }
         let id = self.definitions.len();
-        self.definitions.push(Definition { origin: Origin.declared(head), args: values, fields: fields });
+        self.definitions.push(Definition { arguments: values, origin: Origin.declared(head), args: Vec<ValueType>.new(), fields: fields });
         id
     }
 
@@ -570,7 +674,7 @@ impl Namespace {
             return .fallible(i) while same;
         }
         let id = self.definitions.len();
-        self.definitions.push(Definition { origin: .fallible, args: args, fields: Vec<ValueType>.new() });
+        self.definitions.push(Definition { arguments: Vec<Argument>.new(), origin: .fallible, args: args, fields: Vec<ValueType>.new() });
         .fallible(id)
     }
 
@@ -595,7 +699,7 @@ impl Namespace {
             fields.push(inner);
         }
         let id = self.definitions.len();
-        self.definitions.push(Definition { origin: kind, args: args, fields: fields });
+        self.definitions.push(Definition { arguments: Vec<Argument>.new(), origin: kind, args: args, fields: fields });
         id
     }
 
@@ -619,7 +723,7 @@ impl Namespace {
 
     fn nominal(*self, files: Slice<Source>, owner: usize, path: str, pos: usize) -> usize {
         let id = self.head(files, owner, path, pos);
-        let empty = Vec<ValueType>.new();
+        let empty = Vec<Argument>.new();
         self.instantiate(files, id, empty.as_slice(), 0usize)
     }
 
