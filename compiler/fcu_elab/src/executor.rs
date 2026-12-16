@@ -1179,7 +1179,7 @@ impl FcuElabExecutor {
             let rigid = elab.pool().intern_term(
                 elab.tid(),
                 &TermKey::Rigid {
-                    decl: DeclId(decl.0.wrapping_mul(1024).wrapping_add(idx as u32 + 1)),
+                    decl: fcu::runtime_env::clause_rigid(decl, idx),
                     sort: pd.sort,
                 },
             );
@@ -2996,7 +2996,7 @@ impl FcuElabExecutor {
                 elab.pool().intern_term(
                     elab.tid(),
                     &TermKey::Rigid {
-                        decl: DeclId(decl.0.wrapping_mul(1024).wrapping_add(idx as u32 + 1)),
+                        decl: fcu::runtime_env::clause_rigid(decl, idx),
                         sort: pd.sort,
                     },
                 )

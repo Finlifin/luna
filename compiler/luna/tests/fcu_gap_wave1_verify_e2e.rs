@@ -661,3 +661,39 @@ pub fn main() -> i32 {
         assert_eq!(output.status.code(), Some(0), "{opt:?}");
     }
 }
+
+#[test]
+fn quote_view_effect_tracks_the_carried_parameter_not_the_callee_ordinal() {
+    let source = r#"
+use std.mem.Allocator;
+use std.prelude.*;
+
+pub fn append_one(out: *Vec<u8, .A = A, .allocator = a>) -> !std.mem.AllocErr void
+where
+    A: Type, requires A :- Allocator, quote a: lift *A,
+    outcomes modify(out, A.as(Allocator).alloc_state_view(a)) and kill(out.buffer())
+        and read(.heap) and write(.heap) and kill(.heap) and system(),
+{
+    out.try_push(1u8)
+}
+
+pub fn forward(src: *Vec<u8, .A = A, .allocator = first>, dst: *Vec<u8, .A = A, .allocator = second>) -> !std.mem.AllocErr void
+where
+    A: Type, requires A :- Allocator, quote first: lift *A, quote second: lift *A,
+    outcomes read(src) and modify(dst, A.as(Allocator).alloc_state_view(second))
+        and kill(dst.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+{
+    append_one(dst)
+}
+pub fn main() -> i32 { 0 }
+"#;
+    let ok = check_source("quote_effect", source);
+    assert_eq!(ok.error_count, 0, "{:?}", ok.diagnostics);
+    let wrong = source.replace("alloc_state_view(second)", "alloc_state_view(first)");
+    let rejected = check_source("wrong_quote_effect", &wrong);
+    assert_has_error_code(
+        &rejected,
+        7301,
+        "write through a different runtime dependency",
+    );
+}

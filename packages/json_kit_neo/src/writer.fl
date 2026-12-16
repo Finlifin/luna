@@ -20,9 +20,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(s) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     let sl = unsafe { Slice<u8>.from_raw_parts(s.ptr().addr(), s.len()) }
-    out.extend_from_slice(sl) match {
+    out.try_extend_from_slice(sl) match {
         _! => {},
         error _ => return error JsonErr.OutOfMemory,
     }
@@ -34,8 +35,9 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
-    out.push(b) match {
+    out.try_push(b) match {
         _! => {},
         error _ => return error JsonErr.OutOfMemory,
     }
@@ -51,10 +53,11 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(key) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     let klen = key.len();
     let extra = if leading_comma { 4usize } else { 3usize };
-    out.reserve(klen.wrapping_add(extra)) match {
+    out.try_reserve(klen.wrapping_add(extra)) match {
         _! => {},
         error _ => return error JsonErr.OutOfMemory,
     }
@@ -71,9 +74,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(s) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     let len = s.len();
-    out.reserve(len.wrapping_add(2usize)) match {
+    out.try_reserve(len.wrapping_add(2usize)) match {
         _! => {},
         error _ => return error JsonErr.OutOfMemory,
     }
@@ -88,7 +92,7 @@ where
             .dquote? => {
                 if i > chunk_start {
                     let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) }
-                    out.extend_from_slice(sl) match {
+                    out.try_extend_from_slice(sl) match {
                         _! => {},
                         error _ => return error JsonErr.OutOfMemory,
                     }
@@ -99,7 +103,7 @@ where
             .backslash? => {
                 if i > chunk_start {
                     let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) }
-                    out.extend_from_slice(sl) match {
+                    out.try_extend_from_slice(sl) match {
                         _! => {},
                         error _ => return error JsonErr.OutOfMemory,
                     }
@@ -110,7 +114,7 @@ where
             .ctrl_0x { lo }? => {
                 if i > chunk_start {
                     let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) }
-                    out.extend_from_slice(sl) match {
+                    out.try_extend_from_slice(sl) match {
                         _! => {},
                         error _ => return error JsonErr.OutOfMemory,
                     }
@@ -131,7 +135,7 @@ where
             .ctrl_1x { lo }? => {
                 if i > chunk_start {
                     let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) }
-                    out.extend_from_slice(sl) match {
+                    out.try_extend_from_slice(sl) match {
                         _! => {},
                         error _ => return error JsonErr.OutOfMemory,
                     }
@@ -147,7 +151,7 @@ where
 
     if len > chunk_start {
         let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), len.wrapping_sub(chunk_start)) }
-        out.extend_from_slice(sl) match {
+        out.try_extend_from_slice(sl) match {
             _! => {},
             error _ => return error JsonErr.OutOfMemory,
         }
@@ -162,9 +166,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(out, A.as(Allocator).alloc_state_view(alloc)) and read(v) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
 {
     let val = v.*;
-    out.reserve(32usize) match {
+    out.try_reserve(32usize) match {
         _! => {},
         error _ => return error JsonErr.OutOfMemory,
     }

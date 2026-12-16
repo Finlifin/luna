@@ -716,3 +716,8 @@ mod tests {
         assert_eq!(out, vec![(0, ptr_arena), (1, TermId::TY_PTR_U8)]);
     }
 }
+
+/// Definition-side identity of a clause binder in its owner's telescope.
+pub fn clause_rigid(owner: crate::DeclId, index: usize) -> crate::DeclId {
+    crate::DeclId(owner.0.wrapping_mul(1024).wrapping_add(index as u32 + 1))
+}

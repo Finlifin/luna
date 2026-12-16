@@ -285,7 +285,7 @@ where
         let next_depth = depth.wrapping_add(1usize);
         while true {
             let elem = T.decode_json(reader, next_depth, max_depth)!;
-            out.push(elem) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+            out.try_push(elem) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
             break while not reader.try_consume_byte(0x2Cu8);
         }
         reader.expect_byte(0x5Du8)!;
@@ -373,7 +373,7 @@ where
     T: Type,
     requires T :- JsonEncode,
 {
-    var buf = Vec<u8>.with_capacity(256usize) match {
+    var buf = Vec<u8>.try_with_capacity(256usize) match {
         v! => v,
         error _ => return error JsonErr.OutOfMemory,
     };
@@ -425,137 +425,139 @@ where
         let next_depth = depth.wrapping_add(1usize);
 
         var out_uninit = unsafe { MaybeUninit<Self>.uninit() };
-        let elem_ptr = unsafe { out_uninit.as_mut_ptr() };
 
         inline if field_count <= 64 {
-            var seen_mask: BitVec<64> = 0u64'bitvec;
-            var parse_err: ?JsonErr = null;
-            if not reader.try_consume_byte(0x7Du8) {
-                while true {
-                    let key = reader.read_json_str() match {
-                        k! => k,
-                        error e => {
-                            parse_err = e;
+            do {
+                let elem_ptr = unsafe { out_uninit.as_mut_ptr() };
+                var seen_mask: BitVec<64> = 0u64'bitvec;
+                var parse_err: ?JsonErr = null;
+                if not reader.try_consume_byte(0x7Du8) {
+                    while true {
+                        let key = reader.read_json_str() match {
+                            k! => k,
+                            error e => {
+                                parse_err = e;
+                                break;
+                            },
+                        };
+                        let colon_ok = reader.expect_byte(0x3Au8) match {
+                            _! => true,
+                            error e => {
+                                parse_err = e;
+                                false
+                            },
+                        };
+                        if not colon_ok {
                             break;
-                        },
-                    };
-                    let colon_ok = reader.expect_byte(0x3Au8) match {
-                        _! => true,
-                        error e => {
-                            parse_err = e;
-                            false
-                        },
-                    };
-                    if not colon_ok {
-                        break;
-                    }
+                        }
 
-                    let key_s = key.as_str();
-                    var matched = false;
+                        let key_s = key.as_str();
+                        var matched = false;
+                        inline for i in 0..field_count {
+                            const sym: Symbol = field_names[i];
+                            inline if Type.predicates.has_field(Self, sym) {
+                                const key_name: str = sym'tag_name;
+                                const fty = meta.structs.FieldType(Self, sym);
+                                if not matched and key_s == key_name {
+                                    matched = true;
+                                    let bit: BitVec<64> = 1u64.wrapping_shl(i.as(u32))'bitvec;
+                                    if (seen_mask and bit).as(u64) != 0u64 {
+                                        parse_err = JsonErr.DuplicateField;
+                                    } else {
+                                        fty.as(JsonDecode).decode_json(reader, next_depth, max_depth) match {
+                                            v! => {
+                                                let fptr = meta.structs.field_ptr(elem_ptr, sym);
+                                                unsafe {
+                                                    raw_write(ptr_addr(fptr), v);
+                                                }
+                                                seen_mask = seen_mask or bit;
+                                            },
+                                            error e => {
+                                                parse_err = e;
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if parse_err match { _? => true, null => false } {
+                            break;
+                        }
+                        if not matched {
+                            reader.skip_value(next_depth, max_depth) match {
+                                _! => {},
+                                error e => {
+                                    parse_err = e;
+                                    break;
+                                },
+                            }
+                        }
+                        if not reader.try_consume_byte(0x2Cu8) {
+                            reader.expect_byte(0x7Du8) match {
+                                _! => {},
+                                error e => {
+                                    parse_err = e;
+                                },
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                -- Fill omitted optional fields with `null` or flag `MissingField` for required ones.
+                if parse_err match { null => true, _? => false } {
                     inline for i in 0..field_count {
                         const sym: Symbol = field_names[i];
                         inline if Type.predicates.has_field(Self, sym) {
-                            const key_name: str = sym'tag_name;
-                            const fty = meta.structs.FieldType(Self, sym);
-                            if not matched and key_s == key_name {
-                                matched = true;
-                                let bit: BitVec<64> = 1u64.wrapping_shl(i.as(u32))'bitvec;
-                                if (seen_mask and bit).as(u64) != 0u64 {
-                                    parse_err = JsonErr.DuplicateField;
+                            let bit: BitVec<64> = 1u64.wrapping_shl(i.as(u32))'bitvec;
+                            if (seen_mask and bit).as(u64) == 0u64 {
+                                const fty = meta.structs.FieldType(Self, sym);
+                                inline if Type.predicates.is_optional(fty) {
+                                    let fptr = meta.structs.field_ptr(elem_ptr, sym);
+                                    let none_val: fty = null;
+                                    unsafe {
+                                        raw_write(ptr_addr(fptr), none_val);
+                                    }
+                                    seen_mask = seen_mask or bit;
                                 } else {
-                                    fty.as(JsonDecode).decode_json(reader, next_depth, max_depth) match {
-                                        v! => {
-                                            let fptr = meta.structs.field_ptr(elem_ptr, sym);
-                                            unsafe {
-                                                raw_write(ptr_addr(fptr), v);
-                                            }
-                                            seen_mask = seen_mask or bit;
-                                        },
-                                        error e => {
-                                            parse_err = e;
-                                        },
+                                    if parse_err match { null => true, _? => false } {
+                                        parse_err = JsonErr.MissingField;
                                     }
                                 }
                             }
                         }
                     }
-                    if parse_err match { _? => true, null => false } {
-                        break;
-                    }
-                    if not matched {
-                        reader.skip_value(next_depth, max_depth) match {
-                            _! => {},
-                            error e => {
-                                parse_err = e;
-                                break;
-                            },
-                        }
-                    }
-                    if not reader.try_consume_byte(0x2Cu8) {
-                        reader.expect_byte(0x7Du8) match {
-                            _! => {},
-                            error e => {
-                                parse_err = e;
-                            },
-                        }
-                        break;
-                    }
                 }
-            }
 
-            -- Fill omitted optional fields with `null` or flag `MissingField` for required ones.
-            if parse_err match { null => true, _? => false } {
-                inline for i in 0..field_count {
-                    const sym: Symbol = field_names[i];
-                    inline if Type.predicates.has_field(Self, sym) {
-                        let bit: BitVec<64> = 1u64.wrapping_shl(i.as(u32))'bitvec;
-                        if (seen_mask and bit).as(u64) == 0u64 {
-                            const fty = meta.structs.FieldType(Self, sym);
-                            inline if Type.predicates.is_optional(fty) {
-                                let fptr = meta.structs.field_ptr(elem_ptr, sym);
-                                let none_val: fty = null;
-                                unsafe {
-                                    raw_write(ptr_addr(fptr), none_val);
-                                }
-                                seen_mask = seen_mask or bit;
-                            } else {
-                                if parse_err match { null => true, _? => false } {
-                                    parse_err = JsonErr.MissingField;
+                parse_err match {
+                    e? => {
+                        inline for i in 0..field_count {
+                            const sym: Symbol = field_names[i];
+                            inline if Type.predicates.has_field(Self, sym) {
+                                let bit: BitVec<64> = 1u64.wrapping_shl(i.as(u32))'bitvec;
+                                if (seen_mask and bit).as(u64) != 0u64 {
+                                    const fty = meta.structs.FieldType(Self, sym);
+                                    let fptr = meta.structs.field_ptr(elem_ptr, sym);
+                                    let _ = unsafe { raw_read(fty, ptr_addr(fptr)) };
                                 }
                             }
                         }
-                    }
+                        return error e;
+                    },
+                    null => {},
                 }
             }
-
-            parse_err match {
-                e? => {
-                    inline for i in 0..field_count {
-                        const sym: Symbol = field_names[i];
-                        inline if Type.predicates.has_field(Self, sym) {
-                            let bit: BitVec<64> = 1u64.wrapping_shl(i.as(u32))'bitvec;
-                            if (seen_mask and bit).as(u64) != 0u64 {
-                                const fty = meta.structs.FieldType(Self, sym);
-                                let fptr = meta.structs.field_ptr(elem_ptr, sym);
-                                let _ = unsafe { raw_read(fty, ptr_addr(fptr)) };
-                            }
-                        }
-                    }
-                    return error e;
-                },
-                null => {},
-            }
-
             return unsafe { out_uninit.assume_init() };
         }
 
-        var seen = Vec<bool>.with_capacity(field_count.as(usize)) match {
+        let elem_ptr = unsafe { out_uninit.as_mut_ptr() };
+        var seen = Vec<bool>.try_with_capacity(field_count.as(usize)) match {
             v! => v,
             error _ => return error JsonErr.OutOfMemory,
         };
         var init_i: usize = 0usize;
         while init_i < field_count.as(usize) {
-            seen.push(false) match {
+            seen.try_push(false) match {
                 _! => {},
                 error _ => return error JsonErr.OutOfMemory,
             }

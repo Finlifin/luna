@@ -7549,6 +7549,46 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn rigid_env_slot(&self, decl: DeclId) -> Option<u32> {
+        let owner = self.body.header.decl;
+        let sig = self.pt.fcu.decls.sigs.get(owner.0)?;
+        fcu_tyres::decode_param_decls(&self.pt.fcu.pool, sig.type_params)
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
+            .position(|(i, _)| decl == fcu::runtime_env::clause_rigid(owner, i))
+            .map(|slot| slot as u32)
+    }
+
+    // The open definition has symbolic quote parameters. Callee holes can
+    // be numbered from zero again, so recover their identities by matching
+    // the declared domain against the argument carrying the dependency.
+    fn carried_rigid_slot(&self, formal: TermId, actual: TermId, index: usize) -> Option<u32> {
+        use semantic_pool::TermData::*;
+        let pool = &self.pt.fcu.pool;
+        match (pool.view(formal), pool.view(actual)) {
+            (
+                Bound {
+                    depth: 0 | 1,
+                    index: i,
+                    ..
+                },
+                Rigid {
+                    decl,
+                    sort: fcu::Sort::Runtime,
+                },
+            ) if i as usize == index => self.rigid_env_slot(decl),
+            (Pointer(a), Pointer(b)) | (Lift(a), Lift(b)) | (Optional(a), Optional(b)) => {
+                self.carried_rigid_slot(a, b, index)
+            }
+            (Nominal { decl: a, args: x }, Nominal { decl: b, args: y }) if a == b => x
+                .iter()
+                .zip(y.iter())
+                .find_map(|(&t, &v)| self.carried_rigid_slot(t, v, index)),
+            _ => None,
+        }
+    }
+
     fn eval_call(
         &mut self,
         state: &mut TwoGraphState,
@@ -8690,7 +8730,69 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
                 FootprintRootKind::EnvParam => {
-                    if let Some(actual_envs) = env_deps.get(fp.slot as usize) {
+                    // A signature numbers logical quote parameters. Calls carry a
+                    // compact list of physical holes, possibly shared or elided.
+                    let mut relocated = fp.clone();
+                    let pool = &self.pt.fcu.pool;
+                    if let ExprView::FunctionInstance { arguments, .. } =
+                        self.body.expr_view(callee_expr)
+                        && let Some(sig) = self.pt.fcu.decls.sigs.get(callee_decl.0)
+                        && let Some((index, _)) =
+                            fcu_tyres::decode_param_decls(pool, sig.type_params)
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
+                                .nth(fp.slot as usize)
+                        && let Some(&term) = pool.term_slice(arguments).get(index)
+                    {
+                        match pool.view(term) {
+                            semantic_pool::TermData::Hole {
+                                index: hole,
+                                sort: fcu::Sort::Runtime,
+                            } => {
+                                relocated.slot = hole as u32;
+                                if env_deps.is_empty() && self.body.env_params.is_empty() {
+                                    let formals =
+                                        crate::provider::inspect_fn_signature(self.pt.fcu, sig.sig)
+                                            .0;
+                                    if let Some(slot) =
+                                        formals.iter().zip(arg_exprs).find_map(|(&formal, &arg)| {
+                                            self.carried_rigid_slot(
+                                                formal,
+                                                self.body.ty(arg).core,
+                                                index,
+                                            )
+                                        })
+                                    {
+                                        relocated.slot = slot;
+                                    }
+                                }
+                            }
+                            semantic_pool::TermData::RuntimeGlobal(gid) => {
+                                // A stateless singleton has no mutable environment storage.
+                                match self.pt.fcu.runtime_origins.origin(gid) {
+                                    Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => continue,
+                                    Some(
+                                        fcu::GlobalRuntimeOrigin::StaticAddr(decl)
+                                        | fcu::GlobalRuntimeOrigin::ConstAddr { decl, .. },
+                                    ) => {
+                                        relocated.root_kind = FootprintRootKind::GlobalStatic;
+                                        relocated.slot = decl.0;
+                                    }
+                                    None => {
+                                        if let Some(info) = pool.global_runtime_info(gid) {
+                                            relocated.root_kind = FootprintRootKind::GlobalStatic;
+                                            relocated.slot = info.owner.0;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if relocated.root_kind == FootprintRootKind::EnvParam
+                        && let Some(actual_envs) = env_deps.get(relocated.slot as usize)
+                    {
                         relocated_any_param_only = true;
                         for edep in actual_envs {
                             self.check_dep_valid(state, edep, call_expr);
@@ -8709,7 +8811,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                     } else {
                         self.record_footprint_guarded(
-                            fp.clone(),
+                            relocated,
                             &state.path_facts,
                             FootprintSite {
                                 expr: call_expr,
@@ -10554,6 +10656,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return;
         }
         match self.body.expr_view(expr) {
+            ExprView::ComptimeValue(value) => match self.pt.fcu.pool.view(value.core) {
+                semantic_pool::TermData::Rigid {
+                    decl,
+                    sort: fcu::Sort::Runtime,
+                } => {
+                    if let Some(slot) = self.rigid_env_slot(decl) {
+                        out.push((FootprintRootKind::EnvParam, slot, Projection::Whole));
+                    }
+                }
+                semantic_pool::TermData::Hole {
+                    index,
+                    sort: fcu::Sort::Runtime,
+                } => out.push((FootprintRootKind::EnvParam, index as u32, Projection::Whole)),
+                semantic_pool::TermData::RuntimeGlobal(gid) => {
+                    if let Some(info) = self.pt.fcu.pool.global_runtime_info(gid) {
+                        out.push((
+                            FootprintRootKind::GlobalStatic,
+                            info.owner.0,
+                            Projection::Whole,
+                        ));
+                    }
+                }
+                _ => {}
+            },
+            ExprView::Local(l)
+                if (self.body.header.param_count as usize
+                    ..self.body.header.param_count as usize
+                        + self.body.header.env_param_count as usize)
+                    .contains(&l.index()) =>
+            {
+                out.push((
+                    FootprintRootKind::EnvParam,
+                    l.0 - self.body.header.param_count as u32,
+                    Projection::Whole,
+                ));
+            }
             ExprView::MemViewUnion(views) | ExprView::Tuple(views) => {
                 for v in views.iter() {
                     self.collect_spec_view_roots(state, v, out);

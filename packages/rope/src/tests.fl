@@ -5,25 +5,25 @@ fn fail() -> NoReturn = std.process.abort();
 
 test scalar_offsets {
     var rope = Rope<>.from_str("a水😀b");
-    assumes rope.byte_len() == 9usize and rope.char_len() == 4usize;
-    assumes rope.byte_to_char(2usize) == null and rope.char_to_byte(2usize).contains(4usize);
-    assumes rope.insert(3usize, "!") matches error EditErr.NotBoundary;
-    assumes rope.delete(9usize, 3usize) matches error EditErr.InvalidRange;
+    std.panic.assert(rope.byte_len() == 9usize and rope.char_len() == 4usize);
+    std.panic.assert(rope.byte_to_char(2usize) == null and rope.char_to_byte(2usize).contains(4usize));
+    std.panic.assert(rope.insert(3usize, "!") matches error EditErr.NotBoundary);
+    std.panic.assert(rope.delete(9usize, 3usize) matches error EditErr.InvalidRange);
     rope.replace_chars(1usize, 3usize, "π")! {
         _ => fail(),
     }
     rope.insert(1usize, "水")! {
         _ => fail(),
     }
-    assumes rope.to_string().equals_str("a水πb");
+    std.panic.assert(rope.to_string().equals_str("a水πb"));
     let span = rope.slice(1usize, 6usize)! {
         _ => fail(),
     }
-    assumes span.equals_str("水π");
+    std.panic.assert(span.equals_str("水π"));
     rope.delete(0usize, rope.byte_len())! {
         _ => fail(),
     }
-    assumes rope.is_empty() and rope.byte_to_char(0usize).contains(0usize);
+    std.panic.assert(rope.is_empty() and rope.byte_to_char(0usize).contains(0usize));
 }
 
 test balanced_edits {
@@ -33,13 +33,13 @@ test balanced_edits {
             _ => fail(),
         }
     }
-    assumes rope.height() < 20usize;
+    std.panic.assert(rope.height() < 20usize);
     rope.replace(3usize, 3069usize, "a😀b")! {
         _ => fail(),
     }
-    assumes rope.to_string().equals_str("水a😀b水");
+    std.panic.assert(rope.to_string().equals_str("水a😀b水"));
     rope.compact();
-    assumes rope.height() == 1usize and rope.char_to_byte(3usize).contains(8usize);
+    std.panic.assert(rope.height() == 1usize and rope.char_to_byte(3usize).contains(8usize));
 }
 
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
@@ -49,8 +49,10 @@ test rollback {
     let layout? = Layout.new(4096u64, 8u64) else { std.process.abort() }
 
     -- Aligned backing storage stays live and is used exclusively by this allocator.
-    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var rope = Rope<.A = FixedBufferAllocator, .allocator = fba.ref>.from_str("abc")! {
             _ => fail(),
@@ -60,7 +62,7 @@ test rollback {
             let before = rope.byte_len();
             rope.insert(1usize, "😀")! {
                 AllocErr.OutOfMemory => {
-                    assumes rope.byte_len() == before and rope.char_len() == i + 3usize;
+                    std.panic.assert(rope.byte_len() == before and rope.char_len() == i + 3usize);
                     failed = true;
                     break;
                 },
@@ -69,7 +71,7 @@ test rollback {
         }
         assumes failed;
     }
-    assumes fba.live_allocations() == 0usize;
+    std.panic.assert(fba.live_allocations() == 0usize);
 }
 
 test multibyte_leaf_boundaries {
@@ -80,14 +82,14 @@ test multibyte_leaf_boundaries {
         }
     }
     var rope = Rope<>.from_str(text.as_str());
-    assumes rope.height() > 1usize and rope.to_string().equals_str(text.as_str());
+    std.panic.assert(rope.height() > 1usize and rope.to_string().equals_str(text.as_str()));
     for i in 0usize..1200usize {
-        assumes rope.char_to_byte(i * 3usize + 1usize).contains(i * 9usize + 4usize);
-        assumes rope.byte_to_char(i * 9usize + 6usize).contains(i * 3usize + 2usize);
-        assumes rope.byte_to_char(i * 9usize + 2usize) == null;
+        std.panic.assert(rope.char_to_byte(i * 3usize + 1usize).contains(i * 9usize + 4usize));
+        std.panic.assert(rope.byte_to_char(i * 9usize + 6usize).contains(i * 3usize + 2usize));
+        std.panic.assert(rope.byte_to_char(i * 9usize + 2usize) == null);
     }
     rope.replace_chars(1usize, rope.char_len() - 1usize, "x")! {
         _ => fail(),
     }
-    assumes rope.to_string().equals_str("😀x水");
+    std.panic.assert(rope.to_string().equals_str("😀x水"));
 }

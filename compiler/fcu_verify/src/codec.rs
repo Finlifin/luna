@@ -327,6 +327,18 @@ pub struct FootprintEntry {
 
 impl FootprintEntry {
     pub(crate) fn from_guarantee(g: SignatureGuarantee<'_>) -> Option<Self> {
+        if let SignatureGuarantee::ReadEnv(slot) | SignatureGuarantee::WriteEnv(slot) = g {
+            return Some(Self {
+                kind: if matches!(g, SignatureGuarantee::ReadEnv(_)) {
+                    FootprintKind::Read
+                } else {
+                    FootprintKind::Write
+                },
+                slot,
+                root_kind: FootprintRootKind::EnvParam,
+                field_or_target: Projection::Whole,
+            });
+        }
         let region = match g {
             SignatureGuarantee::ReadRegion(root) => Some((FootprintKind::Read, root)),
             SignatureGuarantee::WriteRegion(root) => Some((FootprintKind::Write, root)),

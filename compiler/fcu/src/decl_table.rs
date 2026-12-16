@@ -574,6 +574,8 @@ pub enum SignatureGuarantee<'a> {
     ReadRegion(u32),
     WriteRegion(u32),
     KillRegion(u32),
+    ReadEnv(u32),
+    WriteEnv(u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -583,6 +585,8 @@ impl<'a> SignatureGuarantee<'a> {
             Self::ReadRegion(root) => out.extend([18, root]),
             Self::WriteRegion(root) => out.extend([19, root]),
             Self::KillRegion(root) => out.extend([20, root]),
+            Self::ReadEnv(slot) => out.extend([21, slot]),
+            Self::WriteEnv(slot) => out.extend([22, slot]),
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -626,6 +630,8 @@ impl<'a> SignatureGuarantee<'a> {
                         18 => Self::ReadRegion(slot),
                         19 => Self::WriteRegion(slot),
                         20 => Self::KillRegion(slot),
+                        21 => Self::ReadEnv(slot),
+                        22 => Self::WriteEnv(slot),
                         3 => Self::Kill(slot),
                         4 => Self::Reach(slot, &[]),
                         6 => Self::KillInterior(slot),

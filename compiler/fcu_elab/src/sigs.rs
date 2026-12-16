@@ -1137,7 +1137,16 @@ fn elaborate_fn_sig_data(
     let param_names: SmallVec<[&str; 8]> = fn_sig.params.iter().map(|p| p.name.as_str()).collect();
     let mut collect_accesses = |pt: &mut PerThread<'_>, expr| {
         if let Some(words) = &mut accesses
-            && !collect_sig_accesses(exec, pt, file, expr, &param_names, &param_domains, words)
+            && !collect_sig_accesses(
+                exec,
+                pt,
+                file,
+                expr,
+                &param_names,
+                &param_domains,
+                &type_params,
+                words,
+            )
         {
             accesses = None;
         }
@@ -9007,6 +9016,39 @@ fn sig_memory_root(file: &OwnedFileHir, expr: OwnedExprId) -> Option<u32> {
     body_ir::MemoryRootKind::from_symbol(name).map(|root| root as u32)
 }
 
+// Abstract views over a single runtime dependency cover its entire root,
+// matching collect_spec_view_roots. Never pick just one of multiple inputs.
+fn sig_env_view(
+    pool: &semantic_pool::SemanticPool,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    params: &[&str],
+    clauses: &[ParamDecl],
+) -> Option<u32> {
+    let actual = match &file.expr(expr).kind {
+        OwnedExprKind::Application(head, args)
+            if sig_expr_root_param(file, *head, params).is_none() =>
+        {
+            let [OwnedArg::Positional(arg)] = args.as_slice() else {
+                return None;
+            };
+            *arg
+        }
+        _ => expr,
+    };
+    let name = match &file.expr(actual).kind {
+        OwnedExprKind::ResolvedClauseParam(name, _) | OwnedExprKind::UnresolvedIdent(name) => {
+            name.as_str()
+        }
+        _ => return None,
+    };
+    clauses
+        .iter()
+        .filter(|p| p.sort == Sort::Runtime)
+        .position(|p| p.name.get().is_some_and(|n| pool.sym_str(n) == name))
+        .map(|i| i as u32)
+}
+
 fn collect_sig_accesses(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -9014,6 +9056,7 @@ fn collect_sig_accesses(
     expr: OwnedExprId,
     params: &[&str],
     domains: &[TermId],
+    clauses: &[ParamDecl],
     out: &mut Vec<u32>,
 ) -> bool {
     if expr.is_none() {
@@ -9021,8 +9064,8 @@ fn collect_sig_accesses(
     }
     match &file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_accesses(exec, pt, file, *l, params, domains, out)
-                && collect_sig_accesses(exec, pt, file, *r, params, domains, out)
+            collect_sig_accesses(exec, pt, file, *l, params, domains, clauses, out)
+                && collect_sig_accesses(exec, pt, file, *r, params, domains, clauses, out)
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
             if matches!(
@@ -9057,6 +9100,15 @@ fn collect_sig_accesses(
                     }
                     if write {
                         SignatureGuarantee::WriteRegion(root).encode(out);
+                    }
+                    continue;
+                }
+                if let Some(slot) = sig_env_view(&pt.fcu.pool, file, ae, params, clauses) {
+                    if read {
+                        SignatureGuarantee::ReadEnv(slot).encode(out);
+                    }
+                    if write {
+                        SignatureGuarantee::WriteEnv(slot).encode(out);
                     }
                     continue;
                 }

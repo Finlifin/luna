@@ -101,7 +101,9 @@ where
         unsafe { Slice<u8>.from_raw_parts(self.raw_addr.*, len) }
     }
 
-    pub fn as_str(*self) -> &self.buffer() str {
+    pub fn as_str(*self) -> &self.buffer() str
+    where outcomes read(self) and system()
+    {
         let len = self.raw_len.*;
         return "" while len == 0;
         let addr = self.raw_addr.*;

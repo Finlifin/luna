@@ -10,7 +10,7 @@ test read_overlay_and_snapshot {
     let source = fs.read_text(path)! {
         _ => fail(),
     }
-    assumes source.as_str().contains("read_overlay_and_snapshot");
+    std.panic.assert(source.as_str().contains("read_overlay_and_snapshot"));
     fs.set_text(path, "memory image")! {
         _ => fail(),
     }
@@ -21,11 +21,11 @@ test read_overlay_and_snapshot {
     let snap = fs.snapshot(paths.as_slice())! {
         _ => fail(),
     }
-    assumes snap.len() == 2usize and snap.path(1usize).unwrap_or("") == "two";
+    std.panic.assert(snap.len() == 2usize and snap.path(1usize).unwrap_or("") == "two");
     fs.hide(path)! {
         _ => fail(),
     }
-    assumes fs.read(path) matches error VfsErr.Missing;
+    std.panic.assert(fs.read(path) matches error VfsErr.Missing);
     fs.set_text("two", "changed")! {
         _ => fail(),
     }
@@ -36,34 +36,34 @@ test read_overlay_and_snapshot {
         _ => fail(),
     }
     assumes first == "memory image" and second == "水";
-    assumes fs.clear_overlay(path) and not fs.clear_overlay(path);
+    std.panic.assert(fs.clear_overlay(path) and not fs.clear_overlay(path));
     let restored = fs.read_text(path)! {
         _ => fail(),
     }
-    assumes restored.equals_str(source.as_str());
+    std.panic.assert(restored.equals_str(source.as_str()));
 }
 
 test memory_binary_and_path_errors {
     var fs = Vfs<>.new(.backing = .memory);
-    assumes fs.read(current()) matches error VfsErr.Missing;
-    assumes fs.set_text("", "invalid") matches error VfsErr.InvalidPath;
-    assumes fs.set_text("a\x{0}b", "invalid") matches error VfsErr.InvalidPath;
+    std.panic.assert(fs.read(current()) matches error VfsErr.Missing);
+    std.panic.assert(fs.set_text("", "invalid") matches error VfsErr.InvalidPath);
+    std.panic.assert(fs.set_text("a\x{0}b", "invalid") matches error VfsErr.InvalidPath);
     let bytes = [0xffu8, 0u8];
     fs.set("raw", bytes.as_slice())! {
         _ => fail(),
     }
-    assumes fs.read_text("raw") matches error VfsErr.InvalidUtf8;
+    std.panic.assert(fs.read_text("raw") matches error VfsErr.InvalidUtf8);
     let keys = ["raw"];
     let snap = fs.snapshot(keys.as_slice())! {
         _ => fail(),
     }
-    assumes snap.text("raw") matches error VfsErr.InvalidUtf8;
+    std.panic.assert(snap.text("raw") matches error VfsErr.InvalidUtf8);
     let raw = snap.read("raw")! {
         _ => fail(),
     }
-    assumes raw.get(0usize).contains(255u8);
+    std.panic.assert(raw.get(0usize).contains(255u8));
     let missing = ["raw", "missing"];
-    assumes fs.snapshot(missing.as_slice()) matches error VfsErr.Missing;
+    std.panic.assert(fs.snapshot(missing.as_slice()) matches error VfsErr.Missing);
 }
 
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
@@ -73,34 +73,36 @@ test overlay_oom {
     let layout? = Layout.new(1024u64, 8u64) else { std.process.abort() }
 
     -- Aligned backing storage stays live and is used exclusively by this allocator.
-    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var fs = Vfs<.A = FixedBufferAllocator, .allocator = fba.ref>.new(.backing = .memory);
         fs.set_text("test", "before")! {
             _ => fail(),
         }
         let data = Array<u8, 4096>.from_repeat(23u8);
-        assumes fs.set("test", data.as_slice()) matches error AllocErr.OutOfMemory;
+        std.panic.assert(fs.set("test", data.as_slice()) matches error AllocErr.OutOfMemory);
         let original = fs.read_text("test")! {
             _ => fail(),
         }
-        assumes original.equals_str("before");
+        std.panic.assert(original.equals_str("before"));
     }
-    assumes fba.live_allocations() == 0usize;
+    std.panic.assert(fba.live_allocations() == 0usize);
 }
 
 test disk_read_failure_propagates {
     var fs = Vfs<>.new();
     let name = "/dev/null/not-a-directory";
-    assumes fs.read(name) matches error std.io.IoErr.Os(_);
+    std.panic.assert(fs.read(name) matches error std.io.IoErr.Os(_));
     fs.set_text(name, "overlay")! {
         _ => fail(),
     }
     let image = fs.read_text(name)! {
         _ => fail(),
     }
-    assumes image.equals_str("overlay");
-    assumes fs.clear_overlay(name);
-    assumes fs.read(name) matches error std.io.IoErr.Os(_);
+    std.panic.assert(image.equals_str("overlay"));
+    std.panic.assert(fs.clear_overlay(name));
+    std.panic.assert(fs.read(name) matches error std.io.IoErr.Os(_));
 }

@@ -111,14 +111,22 @@ where
 impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn new(.backing: Backing = .disk) -> Self = Self { backing: backing, overlay: Snapshot<.A = A, .allocator = alloc>.empty() }
 
-    pub fn try_set(*self, path: str, bytes: Slice<u8>) -> ![AllocErr, VfsErr] void {
+    pub fn try_set(*self, path: str, bytes: Slice<u8>) -> ![AllocErr, VfsErr] void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(path, bytes'cell, .heap) and write(.heap)
+            and kill(self.overlay.buffer()) and kill(.heap) and system(),
+    {
         check_path(path)!;
         var data = Vec<u8, .A = A, .allocator = alloc>.new();
         data.extend_from_slice(bytes)!;
         self.overlay.store(path, data, false)!
     }
 
-    pub fn set(*self, path: str, bytes: Slice<u8>) -> !DecideAllocErr(alloc) !VfsErr void {
+    pub fn set(*self, path: str, bytes: Slice<u8>) -> !DecideAllocErr(alloc) !VfsErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(path, bytes'cell, .heap) and write(.heap)
+            and kill(self.overlay.buffer()) and kill(.heap) and system(),
+    {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.try_set(path, bytes)! {
                 AllocErr.InvalidLayout => builtin.control.runtime_abort(),
@@ -129,20 +137,32 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
         }
     }
 
-    pub fn set_text(*self, path: str, text: str) -> !DecideAllocErr(alloc) !VfsErr void {
+    pub fn set_text(*self, path: str, text: str) -> !DecideAllocErr(alloc) !VfsErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(path, text, .heap) and write(.heap)
+            and kill(self.overlay.buffer()) and kill(.heap) and system(),
+    {
         check_path(path)!;
         let data = String<.A = A, .allocator = alloc>.from_str(text)!;
         deliver_alloc<alloc>(self.overlay.store(path, data.into_bytes(), false))!
     }
 
     -- A whiteout hides the disk file as well. Clearing it exposes the current backing.
-    pub fn hide(*self, path: str) -> !DecideAllocErr(alloc) !VfsErr void {
+    pub fn hide(*self, path: str) -> !DecideAllocErr(alloc) !VfsErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(path, .heap) and write(.heap)
+            and kill(self.overlay.buffer()) and kill(.heap) and system(),
+    {
         check_path(path)!;
         let empty = Vec<u8, .A = A, .allocator = alloc>.new();
         deliver_alloc<alloc>(self.overlay.store(path, empty, true))!
     }
 
-    pub fn clear_overlay(*self, path: str) -> bool {
+    pub fn clear_overlay(*self, path: str) -> bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(path, .heap) and write(.heap)
+            and kill(self.overlay.buffer()) and kill(.heap) and system(),
+    {
         let index? = self.overlay.find(path) else { return false; }
         let removed = self.overlay.files.remove(index);
         true
