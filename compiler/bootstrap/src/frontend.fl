@@ -8,6 +8,7 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    projection: usize,
     boundary: bool,
     effect_bound: ?u8,
     is_unsafe: bool,
@@ -216,6 +217,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    projection: ?usize,
     effect_bound: ?u8,
     is_unsafe: bool,
     is_pure: bool,
@@ -321,7 +323,13 @@ fn verify_contracts(
                     ty? => ty.resolve_in(scope, files, owner, req.clause.*, inputs.as_slice(), instance.subject),
                     null => ValueType.unit,
                 }
-                if actual.count != req.count.* or actual.result != result or actual.view != req.view.* or sig.receiver.* != req.receiver.* {
+                if
+                    actual.projection != 0usize
+                        or actual.count != req.count.*
+                        or actual.result != result
+                        or actual.view != req.view.*
+                        or sig.receiver.* != req.receiver.*
+                {
                     source.reject(actual.start, "incompatible trait method");
                 }
                 for n in 0usize..actual.count {
@@ -590,6 +598,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             }
             let explicit = not is_test and take(s, p.ref, "->");
             var view: ?usize = null;
+            var projection: ?usize = null;
             if explicit and take(s, p.ref, "&") {
                 let pos = p;
                 let root = identifier(s, p.ref);
@@ -598,6 +607,14 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     if identifier(s, at.ref) == root {
                         view = i - first;
                     }
+                }
+                var at = p;
+                while take(s, p.ref, ".") {
+                    if contract.is_some() {
+                        s.reject(p, "projected trait views are unsupported");
+                    }
+                    projection = at;
+                    let _ = identifier(s, p.ref);
                 }
                 if view.is_none() {
                     s.reject(pos, "unknown return view parameter");
@@ -641,6 +658,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                projection: projection,
                 effect_bound: effect_bound,
                 is_unsafe: is_unsafe,
                 is_pure: is_pure,
@@ -723,6 +741,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
     scope.resolve_fields(files);
     let instances = bind_implementations(scope.ref, files, implementations.as_slice());
     derivations.expand(scope.ref, files, instances.ref, functions.ref);
+    let paths = Paths.new();
     let parameters = Vec<Parameter>.new();
     let decls = Vec<Declaration>.new();
     for i in 0usize..functions.len() {
@@ -777,9 +796,17 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             ty? => ty.resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject),
             null => ValueType.unit,
         }
+        let projection = sig.projection.* match {
+            pos? => {
+                let ty = params[first + sig.view.*.unwrap()].*;
+                paths.resolve(scope.ref, files[sig.owner.*].input(), pos, ty)
+            },
+            null => 0usize,
+        }
         decls
             .push(
                 Declaration {
+                    projection: projection,
                     boundary: sig.access.* == Access.public,
                     effect_bound: sig.effect_bound.*,
                     is_unsafe: sig.is_unsafe.*,
@@ -885,7 +912,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         i += 1usize;
     }
     scope.check_formations(files);
-    check_views(files, scope.ref, parameters.as_slice(), decls.as_slice(), bodies.as_slice(), uses.as_slice(), contracts.as_slice());
+    check_views(files, scope.ref, paths.ref, parameters.as_slice(), decls.as_slice(), bodies.as_slice(), uses.as_slice(), contracts.as_slice());
     (modules, Program { requests: requests, parameters: parameters, scope: scope, params: params, decls: decls, bodies: bodies })
 }
 
@@ -2758,81 +2785,164 @@ fn check_moves(s: Input, body: *Body) {
     }
 }
 
+-- A path is an interned list of field indices, with zero for the whole
+-- object. Prefix joins keep the analysis finite at control-flow merges.
+struct Segment {
+    field: usize,
+    tail: usize,
+}
+
+derive Clone, Copy for Segment;
+
+struct Paths {
+    nodes: Vec<Segment>,
+    dependencies: Vec<?usize>,
+}
+
+impl Paths {
+    fn new() -> Self = Paths { nodes: Vec<Segment>.new(), dependencies: Vec<?usize>.new() }
+
+    fn prepend(*self, field: usize, tail: usize) -> usize {
+        for i in 0usize..self.nodes.len() {
+            let item = self.nodes[i].*;
+            return i + 1usize while item.field == field and item.tail == tail;
+        }
+        self.nodes.push(Segment { field: field, tail: tail });
+        self.nodes.len()
+    }
+
+    fn append(*self, prefix: usize, tail: usize) -> usize {
+        return tail while prefix == 0usize;
+        let step = self.nodes[prefix - 1usize].*;
+        let rest = self.append(step.tail, tail);
+        self.prepend(step.field, rest)
+    }
+
+    fn common(*self, left: usize, right: usize) -> usize {
+        return left while left == right;
+        return 0usize while left == 0usize or right == 0usize;
+        let a = self.nodes[left - 1usize].*;
+        let b = self.nodes[right - 1usize].*;
+        return 0usize while a.field != b.field;
+        let rest = self.common(a.tail, b.tail);
+        self.prepend(a.field, rest)
+    }
+
+    fn resolve(*self, scope: *Namespace, s: Input, start: usize, ty: ValueType) -> usize {
+        var p = start;
+        let .pointer(ptr) = ty else { s.reject(start, "expected pointer view"); }
+        var current = scope.definitions[ptr].args[0usize].*;
+        let fields = Vec<usize>.new();
+        while take(s, p.ref, ".") {
+            let .nominal(id) = current else { s.reject(p, "expected record view"); }
+            let decl = scope.declaration(id);
+            if not decl.record.* {
+                s.reject(p, "expected record view");
+            }
+            let pos = p;
+            let field = decl.index(s, pos, identifier(s, p.ref));
+            fields.push(field);
+            current = scope.definitions[id].fields[field].*;
+        }
+        var result = 0usize;
+        while not fields.is_empty() {
+            let field? = fields.pop() else { break; }
+            result = self.prepend(field, result);
+        }
+        result
+    }
+}
+
+struct Root {
+    source: usize,
+    path: usize,
+}
+
+derive Clone, Copy for Root;
+
 -- Follow the value graph backwards. Callee parameter dependencies map
 -- back to the corresponding arguments, never to the callee's own slots.
-fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies: Slice<bool>, value: usize, .access: bool = false) -> Vec<usize> {
-    let origins = Vec<usize>.new();
-    let seen = Vec<bool>.new();
+fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, paths: *Paths, value: usize, .access: bool = false) -> Vec<Root> {
+    let origins = Vec<Root>.new();
+    let seen = Vec<?usize>.new();
     for i in 0usize..body.ops.len() {
-        seen.push(false);
+        seen.push(null);
     }
-    let work = Vec<usize>.new();
-    work.push(value);
+    let work = Vec<Root>.new();
+    work.push(Root { source: value, path: 0usize });
     while not work.is_empty() {
-        let id? = work.pop() else { break; }
-        continue while seen[id].*;
-        seen[id].* = true;
+        let next_root? = work.pop() else { break; }
+        let id = next_root.source;
+        let path = seen[id].* match {
+            old? => {
+                let merged = paths.common(old, next_root.path);
+                continue while merged == old;
+                merged
+            },
+            null => next_root.path,
+        }
+        seen[id].* = path;
         body.ops[id].* match {
-            .address(_, _, _) => origins.push(id),
-            .param(_, _) => origins.push(id),
-            .field_address(base, _, _, _) => work.push(base),
-            .field(base, _, _) => work.push(base),
+            .address(_, _, _) => origins.push(Root { source: id, path: path }),
+            .param(_, _) => origins.push(Root { source: id, path: path }),
+            .field_address(base, field, _, _) => work.push(Root { source: base, path: paths.prepend(field, path) }),
+            .field(base, _, _) => work.push(Root { source: base, path: path }),
             .deref(base, _) => {
                 if access {
-                    origins.push(id);
+                    origins.push(Root { source: id, path: path });
                 } else {
-                    work.push(base);
+                    work.push(Root { source: base, path: path });
                 }
             },
             .global(_, _) => {
                 if access {
-                    origins.push(id);
+                    origins.push(Root { source: id, path: path });
                 }
             },
             .depend(base, dep) => {
-                work.push(base);
-                work.push(dep);
+                work.push(Root { source: base, path: path });
+                work.push(Root { source: dep, path: path });
             },
-            .retype(base, _) => work.push(base),
+            .retype(base, _) => work.push(Root { source: base, path: path }),
             .product(_, first, count) => {
                 for i in first..first + count {
                     let arg = body.args[i].*;
                     if contains_pointer(scope, body.types[arg].*) {
-                        work.push(arg);
+                        work.push(Root { source: arg, path: path });
                     }
                 }
             },
-            .pack(_, _, base, _) => work.push(base),
-            .payload(base, _, _) => work.push(base),
-            .present(_, base) => work.push(base),
+            .pack(_, _, base, _) => work.push(Root { source: base, path: path }),
+            .payload(base, _, _) => work.push(Root { source: base, path: path }),
+            .present(_, base) => work.push(Root { source: base, path: path }),
             .aggregate(_, first, count) => {
                 for i in first..first + count {
                     let arg = body.args[i].*;
                     if contains_pointer(scope, body.types[arg].*) {
-                        work.push(arg);
+                        work.push(Root { source: arg, path: path });
                     }
                 }
             },
             .phi(_, left, _, right) => {
-                work.push(left);
-                work.push(right);
+                work.push(Root { source: left, path: path });
+                work.push(Root { source: right, path: path });
             },
             .requirement(_, _, first, _, view, _) => {
                 view match {
-                    index? => work.push(body.args[first + index].*),
+                    index? => work.push(Root { source: body.args[first + index].*, path: path }),
                     null => {},
                 }
             },
             .indirect(_, first, count, _) => {
                 for i in 0usize..count {
-                    work.push(body.args[first + i].*);
+                    work.push(Root { source: body.args[first + i].*, path: path });
                 }
             },
             .call(callee, first, count, _) => {
                 for i in 0usize..count {
-                    if dependencies[decls[callee].first.* + i].* {
-                        work.push(body.args[first + i].*);
-                    }
+                    let prefix? = paths.dependencies[decls[callee].first.* + i].* else { continue; }
+                    let full = paths.append(prefix, path);
+                    work.push(Root { source: body.args[first + i].*, path: full });
                 }
             },
             .load(slot, _, _) => {
@@ -2841,7 +2951,7 @@ fn roots(scope: *Namespace, body: *Body, decls: Slice<Declaration>, dependencies
                     body.ops[j].* match {
                         .store(place, source) => {
                             if place == slot {
-                                work.push(source);
+                                work.push(Root { source: source, path: path });
                             }
                         },
                         _ => {},
@@ -2863,7 +2973,7 @@ fn check_purity(
     scope: *Namespace,
     decls: Slice<Declaration>,
     bodies: Slice<Body>,
-    dependencies: Slice<bool>,
+    paths: *Paths,
     contracts: Slice<Vec<Signature>>,
 ) {
     let seen = Vec<bool>.new();
@@ -2889,12 +2999,12 @@ fn check_purity(
                     if contains_pointer(scope, ty) {
                         s.reject(d.start, "unproven pointer loaded from memory in pure function");
                     }
-                    let sources = roots(scope, body, decls, dependencies, ptr);
+                    let sources = roots(scope, body, decls, paths, ptr);
                     if sources.is_empty() {
                         s.reject(d.start, "unknown pointer read in pure function");
                     }
                     for k in 0usize..sources.len() {
-                        let .address(_, _, _) = body.ops[sources[k].*].* else { s.reject(d.start, "external read in pure function"); }
+                        let .address(_, _, _) = body.ops[sources[k].source.*].* else { s.reject(d.start, "external read in pure function"); }
                     }
                 },
                 .call(target, _, _, _) => work.push(target),
@@ -2919,23 +3029,21 @@ fn check_purity(
 fn check_views(
     files: Slice<Source>,
     scope: *Namespace,
+    paths: *Paths,
     parameters: Slice<Parameter>,
     decls: Slice<Declaration>,
     bodies: Slice<Body>,
     uses: Slice<Vec<Loan>>,
     contracts: Slice<Vec<Signature>>,
 ) {
-    let dependencies = Vec<bool>.new();
     for i in 0usize..decls.len() {
         let d = decls[i].*;
         for j in 0usize..d.count {
-            dependencies
-                .push(
-                    d.view match {
-                        root? => root == j,
-                        null => false,
-                    },
-                );
+            let visible: ?usize = d.view match {
+                root? => if root == j and (d.boundary or d.interface.is_some()) { d.projection } else { null },
+                null => null,
+            }
+            paths.dependencies.push(visible);
         }
     }
 
@@ -2953,13 +3061,28 @@ fn check_views(
                     .ret(v) => v,
                     _ => continue,
                 }
-                let sources = roots(scope, body, decls, dependencies.as_slice(), result);
+                let sources = roots(scope, body, decls, paths, result);
                 for k in 0usize..sources.len() {
-                    body.ops[sources[k].*].* match {
+                    body.ops[sources[k].source.*].* match {
                         .param(index, _) => {
-                            if not dependencies[d.first + index].* {
-                                dependencies[d.first + index].* = true;
-                                changed = true;
+                            let slot = d.first + index;
+                            let actual = sources[k].path.*;
+                            let old = paths.dependencies[slot].*;
+                            if d.boundary or d.interface.is_some() {
+                                let s = files[d.owner].input();
+                                let allowed? = old else { s.reject(d.start, "undeclared return dependency"); }
+                                if paths.common(allowed, actual) != allowed {
+                                    s.reject(d.start, "return outside declared view");
+                                }
+                            } else {
+                                let merged = old match {
+                                    earlier? => paths.common(earlier, actual),
+                                    null => actual,
+                                }
+                                if old != merged {
+                                    paths.dependencies[slot].* = merged;
+                                    changed = true;
+                                }
                             }
                         },
                         .address(_, _, _) => files[d.owner].input().reject(d.start, "local address escapes function"),
@@ -2969,17 +3092,17 @@ fn check_views(
             }
         }
     }
-    check_outcomes(files, scope, parameters, decls, bodies, dependencies.as_slice(), contracts);
-    check_purity(files, scope, decls, bodies, dependencies.as_slice(), contracts);
+    check_outcomes(files, scope, parameters, decls, bodies, paths, contracts);
+    check_purity(files, scope, decls, bodies, paths, contracts);
     for i in 0usize..decls.len() {
         let s = files[decls[i].owner.*].input();
         let body = bodies[i];
         let projection = projections(body);
         for j in 0usize..uses[i].len() {
             let loan = uses[i][j].*;
-            let sources = roots(scope, body, decls, dependencies.as_slice(), loan.value);
+            let sources = roots(scope, body, decls, paths, loan.value);
             for k in 0usize..sources.len() {
-                let address = sources[k].*;
+                let address = sources[k].source.*;
                 let (slot, source) = body.ops[address].* match {
                     .address(slot, _, source) => (slot, source),
                     _ => continue,
@@ -3074,7 +3197,7 @@ fn check_outcomes(
     parameters: Slice<Parameter>,
     decls: Slice<Declaration>,
     bodies: Slice<Body>,
-    dependencies: Slice<bool>,
+    paths: *Paths,
     contracts: Slice<Vec<Signature>>,
 ) {
     let ambient = Vec<u8>.new();
@@ -3155,12 +3278,12 @@ fn check_outcomes(
                         null => {},
                     }
                     continue while mask == 0u8;
-                    let origins = roots(scope, body, decls, dependencies, value, .access = true);
+                    let origins = roots(scope, body, decls, paths, value, .access = true);
                     if origins.is_empty() {
                         changed = merge_effects(ambient[i], UNKNOWN) or changed;
                     }
                     for m in 0usize..origins.len() {
-                        body.ops[origins[m].*].* match {
+                        body.ops[origins[m].source.*].* match {
                             .param(index, _) => changed = merge_effects(inputs[d.first + index], mask) or changed,
                             .address(_, _, _) => {},
                             .global(_, _) => {

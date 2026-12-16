@@ -194,7 +194,10 @@ Runtime pointers support address formation, field addresses and explicit Copy re
 Direct loans prevent conflicting moves and overwrites through argument
 evaluation and local binding scopes. Pointer results propagate parameter dependencies
 through calls and recursive groups. A single named return view can name
-a parameter or self. Returning a local address is rejected. Storage and
+a parameter, self or nested record fields such as `&pair.left.x`.
+Public functions must cover every returned parameter dependency with
+the declared view. Private calls infer paths from the body. Joins keep
+the common field prefix. Returning a local address is rejected. Storage and
 aggregate dependencies are conservative. Full view expressions, pointer
 writes and general dependent views remain open.
 

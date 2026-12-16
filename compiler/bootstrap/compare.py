@@ -164,7 +164,27 @@ REC_READ = "fn walk(p: *i32, n: i32) -> i32 { if n == 0 { p.* } else { walk(p, n
 PUBLIC_READ = "pub fn inspect(a: *i32) -> i32\nwhere outcomes read(a)\n{ a.* } "
 
 
+PAIR_VIEW = "struct Leaf { n: i32, m: i32 } struct Pair { a: Leaf, b: Leaf } "
+PAIR_MAIN = (
+    "fn main() -> i32 { let pair = Pair { a: Leaf { n: 1, m: 2 }, b: Leaf { n: 42, m: 3 } } "
+    "select(pair.ref).* }"
+)
+
+
+def projected(view, body, helper=""):
+    return PAIR_VIEW + helper + f"pub fn select(p: *Pair) -> &{view} *i32 = {body}; " + PAIR_MAIN
+
+
 CASES = {
+    "return_root_wrong": ("pub fn pick(p: *i32, q: *i32) -> &p *i32 = q; fn main() -> i32 = 0;", None),
+    "return_root_missing": ("pub fn pick(p: *i32) -> *i32 = p; fn main() -> i32 = 0;", None),
+    "return_path_direct": (projected("p.b.n", "p.b.n"), 42),
+    "return_path_parent": (projected("p.b", "p.b.n"), 42),
+    "return_path_sibling": (projected("p.b.m", "p.b.n"), None),
+    "return_path_call": (projected("p.b.n", "point(p.b)", "pub fn point(p: *Leaf) -> &p.n *i32 = p.n; "), 42),
+    "return_path_call_wrong": (projected("p.a.n", "point(p.b)", "pub fn point(p: *Leaf) -> &p.n *i32 = p.n; "), None),
+    "return_path_private": (projected("p.b.n", "point(p.b)", "fn point(p: *Leaf) -> *i32 = p.n; "), 42),
+    "return_path_private_wrong": (projected("p.b.m", "point(p.b)", "fn point(p: *Leaf) -> *i32 = p.n; "), None),
     "outcome_public_modify": (effect_case("read(p)", "inspect(p)", PUBLIC_READ.replace("read(a)", "modify(a)")), None),
     "outcome_private_modify": (effect_case("read(p)", "inspect(p)", PUBLIC_READ.replace("pub ", "").replace("read(a)", "modify(a)")), 42),
     "outcome_constant": (effect_case("write(q)", "P.*", "const N: i32 = 42; const P: *i32 = N.ref; "), 42),
