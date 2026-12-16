@@ -1236,10 +1236,36 @@ pub fn elaborate_pattern(
                     })
                 }
                 OwnedExprKind::Projection(_, name) => {
+                    // A symbol-rooted constant pattern can be a grouped
+                    // leaf or an entire subgroup. Keep the full enum path.
+                    let mut root = effective_expr;
+                    while let OwnedExprKind::Projection(base, _) = file.expr(root).kind {
+                        root = base;
+                    }
+                    let path;
+                    let name = if matches!(
+                        file.expr(root).kind,
+                        OwnedExprKind::Lit(OwnedLit::Symbol(_))
+                    ) {
+                        path = extract_expr_head_name(file, effective_expr);
+                        &path
+                    } else {
+                        name
+                    };
                     let (enum_decl, vidx_opt) =
                         resolve_enum_variant(exec, elab, scrutinee_ty.core, name);
                     let pat_ir = if let Some(d) = enum_decl {
                         let Some(vidx) = vidx_opt else {
+                            if let Some(group) = try_elaborate_enum_group_pattern(
+                                exec,
+                                elab,
+                                d,
+                                name,
+                                matches!(elab.pool().view(scrutinee_ty.core), TermData::Pointer(_)),
+                                span,
+                            ) {
+                                return Ok(group);
+                            }
                             if !elab.undo.in_speculative_probe() {
                                 let ename = elab
                                     .pt

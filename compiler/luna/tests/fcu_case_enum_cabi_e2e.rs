@@ -495,3 +495,21 @@ fn main() -> i32 {
         assert_eq!(exit, 42, "0042 valid C ABI at {opt:?}");
     }
 }
+
+#[test]
+fn contextual_grouped_variants_keep_the_complete_path() {
+    let src = r#"
+enum Event { a.{ ready, inner.{ data(i32) } }, ab.{ ready }, stop }
+fn read(e: Event) -> i32 = e match {
+    .a.inner.data(n) => n,
+    .a.ready => 1,
+    .ab => 2,
+    .stop => 0,
+}
+fn main() -> i32 = read(.a.inner.data(39)) + read(.a.ready) + read(.ab.ready);
+"#;
+    assert_eq!(
+        build_and_run_exit_code("contextual_group", src, OptimizationLevel::O0),
+        42
+    );
+}

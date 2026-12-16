@@ -11161,6 +11161,91 @@ fn elaborate_call_expr(
         }
     }
 
+    // Match the complete contextual path before treating the prefix of
+    // a grouped variant as a method receiver. A group has no value.
+    let shorthand_vname: Option<String> = match &file.expr(actual_callee).kind {
+        OwnedExprKind::Lit(OwnedLit::Symbol(vname)) => Some(vname.clone()),
+        OwnedExprKind::Projection(..) => {
+            let mut segs: SmallVec<[&str; 4]> = SmallVec::new();
+            let mut cur = actual_callee;
+            while let OwnedExprKind::Projection(inner, seg) = &file.expr(cur).kind {
+                segs.push(seg.as_str());
+                cur = *inner;
+            }
+            if let OwnedExprKind::Lit(OwnedLit::Symbol(root_sym)) = &file.expr(cur).kind {
+                segs.push(root_sym.as_str());
+                segs.reverse();
+                Some(segs.join("."))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(vname) = shorthand_vname {
+        if let Some(mut exp_tr) = expected {
+            let vsym = elab.intern_sym(&vname);
+            for _ in 0..4 {
+                match elab.pool().view(exp_tr.core) {
+                    TermData::Optional(inner)
+                    | TermData::ErrorResult { result: inner, .. }
+                    | TermData::DeferredErrorResult { result: inner, .. }
+                    | TermData::Computation { result: inner, .. } => {
+                        exp_tr = TypeRef::new(inner, exp_tr.env);
+                    }
+                    TermData::Nominal {
+                        decl: enum_decl,
+                        args: enum_args,
+                    } => {
+                        let mut enum_args_vec: SmallVec<[TermId; 8]> =
+                            enum_args.into_iter().collect();
+                        if let Ok(hdr) = elab.pt.ensure_nominal_header(enum_decl, exec).copied() {
+                            if matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
+                                let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+                                if let Some((vidx, v)) =
+                                    variants.iter().enumerate().find(|(_, v)| v.name == vsym)
+                                {
+                                    let mut payload_exprs = elaborate_variant_payload(
+                                        exec,
+                                        elab,
+                                        file,
+                                        v,
+                                        args,
+                                        &mut enum_args_vec,
+                                        &mut exp_tr.env,
+                                        span,
+                                    )?;
+                                    let prep_stmts = hoist_partial_eval_operands(
+                                        elab,
+                                        &mut payload_exprs,
+                                        range,
+                                    );
+                                    let e = elab.body.emit_variant(
+                                        enum_decl,
+                                        vidx as u32,
+                                        &payload_exprs,
+                                        exp_tr,
+                                        range,
+                                    );
+                                    let e = wrap_call_prep_if_needed(
+                                        elab,
+                                        &prep_stmts,
+                                        e,
+                                        exp_tr,
+                                        range,
+                                    );
+                                    return Ok((e, exp_tr));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+
     // 1. Check associated-function / method-call syntax (`Type.assoc(args...)` or `receiver.method(args...)`).
     if let OwnedExprKind::Projection(recv_id, method_name) = &file.expr(actual_callee).kind {
         let method_sym = elab.intern_sym(method_name);
@@ -13823,90 +13908,7 @@ fn elaborate_call_expr(
         );
     }
 
-    // 3. Indirect / closure / function-value call (plus contextual enum variant shorthand `.found(x)`
-    // or grouped `.surrogate.high(...)`).
-    let shorthand_vname: Option<String> = match &file.expr(actual_callee).kind {
-        OwnedExprKind::Lit(OwnedLit::Symbol(vname)) => Some(vname.clone()),
-        OwnedExprKind::Projection(..) => {
-            let mut segs: SmallVec<[&str; 4]> = SmallVec::new();
-            let mut cur = actual_callee;
-            while let OwnedExprKind::Projection(inner, seg) = &file.expr(cur).kind {
-                segs.push(seg.as_str());
-                cur = *inner;
-            }
-            if let OwnedExprKind::Lit(OwnedLit::Symbol(root_sym)) = &file.expr(cur).kind {
-                segs.push(root_sym.as_str());
-                segs.reverse();
-                Some(segs.join("."))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    if let Some(vname) = shorthand_vname {
-        if let Some(mut exp_tr) = expected {
-            let vsym = elab.intern_sym(&vname);
-            for _ in 0..4 {
-                match elab.pool().view(exp_tr.core) {
-                    TermData::Optional(inner)
-                    | TermData::ErrorResult { result: inner, .. }
-                    | TermData::DeferredErrorResult { result: inner, .. }
-                    | TermData::Computation { result: inner, .. } => {
-                        exp_tr = TypeRef::new(inner, exp_tr.env);
-                    }
-                    TermData::Nominal {
-                        decl: enum_decl,
-                        args: enum_args,
-                    } => {
-                        let mut enum_args_vec: SmallVec<[TermId; 8]> =
-                            enum_args.into_iter().collect();
-                        if let Ok(hdr) = elab.pt.ensure_nominal_header(enum_decl, exec).copied() {
-                            if matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
-                                let variants = decode_nominal_variants(elab.pool(), hdr.variants);
-                                if let Some((vidx, v)) =
-                                    variants.iter().enumerate().find(|(_, v)| v.name == vsym)
-                                {
-                                    let mut payload_exprs = elaborate_variant_payload(
-                                        exec,
-                                        elab,
-                                        file,
-                                        v,
-                                        args,
-                                        &mut enum_args_vec,
-                                        &mut exp_tr.env,
-                                        span,
-                                    )?;
-                                    let prep_stmts = hoist_partial_eval_operands(
-                                        elab,
-                                        &mut payload_exprs,
-                                        range,
-                                    );
-                                    let e = elab.body.emit_variant(
-                                        enum_decl,
-                                        vidx as u32,
-                                        &payload_exprs,
-                                        exp_tr,
-                                        range,
-                                    );
-                                    let e = wrap_call_prep_if_needed(
-                                        elab,
-                                        &prep_stmts,
-                                        e,
-                                        exp_tr,
-                                        range,
-                                    );
-                                    return Ok((e, exp_tr));
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-        }
-    }
+    // 3. Indirect / closure / function-value call.
     let (callee_e, callee_ty) = elaborate_expr(exec, elab, file, callee_id, None)?;
     let (callee_is_abi_variadic, callee_unwrapped_for_safety) =
         match elab.pool().view(callee_ty.core) {
@@ -19695,7 +19697,13 @@ fn elaborate_projection_inner(
         chain_segs.push(inner_seg.as_str());
         chain_root = *inner_base;
     }
-    if chain_segs.len() > 1 {
+    // In `.group.leaf` the first segment is the symbol root itself.
+    if chain_segs.len() > 1
+        || matches!(
+            file.expr(chain_root).kind,
+            OwnedExprKind::Lit(OwnedLit::Symbol(_))
+        )
+    {
         if let Some(root_ty) = try_eval_type_receiver(exec, elab, file, chain_root)?
             && let TermData::Nominal { decl, .. } = elab.pool().view(root_ty)
             && let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied()
