@@ -1,6 +1,6 @@
 use associated.Table as AssociatedTable;
 use body.{IntegerKind, ValueType}
-use effects.Operation;
+use effects.{EffectSlot, Handler, Operation}
 use lexer.{Input, expect, fail, identifier, next, number, take}
 use sources.{Source, qualify}
 use staging;
@@ -998,6 +998,8 @@ derive Clone, Copy for Constant;
 
 pub struct Namespace {
     operations: Vec<Operation>,
+    effect_slots: Vec<EffectSlot>,
+    handlers: Vec<Handler>,
     items: AssociatedTable,
     staged: Vec<staging.Definition>,
     evaluating: Vec<bool>,
@@ -1022,6 +1024,8 @@ impl Namespace {
     fn new() -> Self =
         Namespace {
             operations: Vec<Operation>.new(),
+            effect_slots: Vec<EffectSlot>.new(),
+            handlers: Vec<Handler>.new(),
             items: AssociatedTable.new(),
             staged: Vec<staging.Definition>.new(),
             evaluating: Vec<bool>.new(),

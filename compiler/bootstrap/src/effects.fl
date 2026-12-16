@@ -1,6 +1,6 @@
 use body.ValueType;
 use lexer.{Input, expect, identifier, take}
-use namespace.{Access, Namespace, Target, TypeUse}
+use namespace.{Access, Argument, Namespace, Prefix, Target, TypeUse}
 use sources.Source;
 use std.prelude.*;
 
@@ -77,4 +77,98 @@ impl Operation {
         let output? = self.output else { return; }
         self.result.* = output.resolve_in(scope, files, self.owner.*, self.clause.*, vars.as_slice(), null);
     }
+}
+
+-- A slot is identified by both the declaration and its applied arguments.
+pub struct EffectSlot {
+    operation: usize,
+    inputs: Vec<Argument>,
+    params: Vec<ValueType>,
+    result: ValueType,
+}
+
+impl EffectSlot {
+    fn intern(scope: *Namespace, files: Slice<Source>, s: Input, pos: usize, id: usize, inputs: Vec<Argument>) -> usize {
+        for i in 0usize..scope.effect_slots.len() {
+            let slot = scope.effect_slots[i];
+            continue while slot.operation.* != id;
+            var same = true;
+            for j in 0usize..inputs.len() {
+                if slot.inputs[j].* != inputs[j].* {
+                    same = false;
+                    break;
+                }
+            }
+            return i while same;
+        }
+        let op = scope.operations[id];
+        op.clause.* match {
+            header? => scope.check_bounds(files, s, pos, header, inputs.as_slice()),
+            null => {},
+        }
+        let args = Vec<?Argument>.new();
+        for i in 0usize..inputs.len() {
+            args.push(inputs[i].*);
+        }
+        let params = Vec<ValueType>.new();
+        for i in 0usize..op.params.len() {
+            let ty? = scope.substitute(files, op.params[i].*, args.as_slice()) else { s.reject(pos, "unresolved operation input"); }
+            params.push(ty);
+        }
+        let result? = scope.substitute(files, op.result.*, args.as_slice()) else { s.reject(pos, "unresolved operation result"); }
+        let index = scope.effect_slots.len();
+        scope.effect_slots.push(EffectSlot { operation: id, inputs: inputs, params: params, result: result });
+        index
+    }
+
+    fn bind(scope: *Namespace, files: Slice<Source>, owner: usize, clause: ?usize, env: Slice<Argument>, subject: ?usize, row: *TypeUse) -> usize {
+        let root = row.nodes[row.nodes.len() - 1usize];
+        let pos = root.pos.*;
+        let s = files[owner].input();
+        if root.prefix.* != Prefix.plain {
+            s.reject(pos, "expected operation name");
+        }
+        let .operation(id) = scope.target(files, owner, root.path.as_str(), pos) else { s.reject(pos, "expected operation"); }
+        let inputs = Vec<Argument>.new();
+        scope.operations[id].clause.* match {
+            header? => {
+                let bindings = row.explicit(scope, files, owner, clause, env, subject, header);
+                for i in 0usize..bindings.len() {
+                    let arg? = bindings[i].* else { s.reject(pos, "missing operation argument"); }
+                    inputs.push(arg);
+                }
+            },
+            null => {
+                if root.arity.* != 0usize {
+                    s.reject(pos, "unexpected operation argument");
+                }
+            },
+        }
+        EffectSlot.intern(scope, files, s, pos, id, inputs)
+    }
+
+    fn apply(scope: *Namespace, files: Slice<Source>, s: Input, pos: usize, row: ?usize, bindings: Slice<?Argument>) -> ?usize {
+        let index? = row else { return null; }
+        return index while bindings.is_empty();
+        let inputs = Vec<Argument>.new();
+        for i in 0usize..scope.effect_slots[index].inputs.len() {
+            let arg = scope.effect_slots[index].inputs[i].*;
+            arg match {
+                .type_value(t) => {
+                    let ty? = scope.substitute(files, t, bindings) else { s.reject(pos, "unresolved effect argument"); }
+                    inputs.push(.type_value(ty));
+                },
+                .variable(_, slot, _) => inputs.push(bindings[slot].*.unwrap()),
+                _ => inputs.push(arg),
+            }
+        }
+        EffectSlot.intern(scope, files, s, pos, scope.effect_slots[index].operation.*, inputs)
+    }
+}
+
+pub struct Handler {
+    slot: usize,
+    start: usize,
+    body: usize,
+    names: Vec<usize>,
 }

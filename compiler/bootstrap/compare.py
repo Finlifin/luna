@@ -257,6 +257,19 @@ fn main() -> i32 {
 }
 """
 
+DIRECT_EFFECT = """inline effect ask(value: i32) -> i32;
+fn produce(value: i32) -> #ask i32 { ask(value)# }
+fn main() -> i32 {
+    produce(21)# {
+        ask(x) => x + x,
+    }
+}
+"""
+
+RETURN_EFFECT = DIRECT_EFFECT.replace("inline effect", "effect").replace(
+    "ask(value)#", "ask(value)# + 2"
+).replace("x + x,", "{ return x + x; },").replace("    }\n}", "    } + 3\n}")
+
 LOCAL_EFFECT = """inline effect ask(value: i32) -> i32;
 fn main() -> i32 {
     ask(21)# {
@@ -437,6 +450,26 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "direct_effect": (DIRECT_EFFECT, 42),
+    "direct_effect_return": (RETURN_EFFECT, 42),
+    "direct_effect_return_forward": (RETURN_EFFECT.replace("fn main", "fn relay(x: i32) -> #ask i32 { produce(x)# + 1 } fn main").replace("produce(21)", "relay(21)"), 42),
+    "direct_effect_return_branch": (RETURN_EFFECT.replace("produce(21)", "if true { produce(21)").replace(" + 3", " + 3 } else { 0 }"), 42),
+    "direct_effect_plain": (DIRECT_EFFECT.replace("inline effect", "effect"), 42),
+    "direct_effect_twice": (DIRECT_EFFECT.replace("inline effect", "effect").replace("produce(21)", "produce(10)# { ask(x) => x + x, } + produce(11)"), 42),
+    "direct_effect_inline": (DIRECT_EFFECT.replace("fn produce", "inline fn produce"), 42),
+    "direct_effect_row": (DIRECT_EFFECT.replace("#ask", "#[ask]"), 42),
+    "direct_effect_generic": (DIRECT_EFFECT.replace("i32) -> i32;", "T) -> T where T;").replace("#ask", "#ask<i32>"), 42),
+    "direct_effect_generic_caller": (DIRECT_EFFECT.replace("i32) -> i32;", "T) -> T where T;").replace("value: i32) -> #ask i32", "value: T) -> #ask<T> T where T"), 42),
+    "direct_effect_forward": (DIRECT_EFFECT.replace("fn main", "fn relay(x: i32) -> #ask i32 { produce(x)# } fn main").replace("produce(21)", "relay(21)"), 42),
+    "direct_effect_multiple": (DIRECT_EFFECT.replace("ask(value)#", "ask(value)# + ask(value)#").replace("x + x", "x"), 42),
+    "direct_effect_branch": (DIRECT_EFFECT.replace("ask(value)#", "if value == 21 { ask(value)# } else { 0 }"), 42),
+    "direct_effect_call": ("fn plus(x: i32) -> i32 { x + x } " + DIRECT_EFFECT.replace("x + x", "plus(x)"), 42),
+    "direct_effect_missing": (DIRECT_EFFECT.replace("#ask ", ""), None),
+    "direct_effect_response": (DIRECT_EFFECT.replace("x + x", "true"), None),
+    "direct_effect_no_arm": (DIRECT_EFFECT[:DIRECT_EFFECT.index("produce(21)")] + "produce(21)# }", None),
+    "direct_effect_other": ("effect other(n: i32) -> i32; " + DIRECT_EFFECT.replace("ask(x)", "other(x)"), None),
+    "direct_effect_void": ("effect log(x: i32); fn send() -> #log void { log(1)#; } fn main() -> i32 { send()# { log(x) => {}, } 42 }", 42),
+    "direct_effect_zero": ("effect ask() -> i32; fn read() -> #ask i32 { ask()# } fn main() -> i32 { read()# { ask() => 42, } }", 42),
     "local_effect": (LOCAL_EFFECT, 42),
     "local_effect_generic": (LOCAL_EFFECT.replace("value: i32) -> i32;", "value: T) -> T where T;"), 42),
     "local_effect_response": (LOCAL_EFFECT.replace("x + x", "false"), None),

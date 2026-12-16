@@ -13,7 +13,17 @@ pub enum Operand {
 
 derive Clone, Copy, Eq for Operand;
 
+pub struct Site {
+    parent: usize,
+    ordinal: usize,
+    result: ValueType,
+    is_private: bool,
+}
+
+derive Clone, Copy, Eq for Site;
+
 pub struct Instance {
+    site: ?Site,
     function: usize,
     operands: Vec<Operand>,
     inputs: Vec<ValueType>,
@@ -35,10 +45,10 @@ impl Plan {
         .text(index)
     }
 
-    fn intern(*self, program: *Program, target: usize, operands: Vec<Operand>) -> usize {
+    fn intern(*self, program: *Program, target: usize, operands: Vec<Operand>, .site: ?Site = null) -> usize {
         for i in 0usize..self.instances.len() {
             let item = self.instances[i];
-            continue while item.function.* != target;
+            continue while item.function.* != target or item.site.* != site;
             var same = true;
             for j in 0usize..operands.len() {
                 if item.operands[j].* != operands[j].* {
@@ -56,7 +66,7 @@ impl Plan {
             }
         }
         let id = self.instances.len();
-        self.instances.push(Instance { function: target, operands: operands, inputs: inputs, calls: Vec<usize>.new() });
+        self.instances.push(Instance { site: site, function: target, operands: operands, inputs: inputs, calls: Vec<usize>.new() });
         id
     }
 
@@ -68,6 +78,7 @@ impl Plan {
         var current = 0usize;
         while current < plan.instances.len() {
             let body = program.bodies[plan.instances[current].function.*];
+            var ordinal = 0usize;
             for i in 0usize..body.ops.len() {
                 body.ops[i].* match {
                     .function(target, _) => {
@@ -78,7 +89,25 @@ impl Plan {
                         let target_id = plan.intern(program, target, operands);
                         plan.instances[current].calls.push(target_id);
                     },
-                    .call(target, first, count, _) => {
+                    .call(target, first, count, result, handler) => {
+                        handler match {
+                            arm? => {
+                                let payload = Vec<Operand>.new();
+                                for j in 0usize..program.decls[arm].count.* {
+                                    payload.push(.runtime(j + 1usize));
+                                }
+                                let slot = program.decls[target].row.*.unwrap();
+                                let op = program.scope.effect_slots[slot].operation.*;
+                                let is_private = program.scope.operations[op].is_inline.*;
+                                let site = Site { parent: current, ordinal: ordinal, result: result, is_private: is_private }
+                                if not is_private {
+                                    ordinal += 1usize;
+                                }
+                                let callback = plan.intern(program, arm, payload, .site = site);
+                                plan.instances[current].calls.push(callback);
+                            },
+                            null => {},
+                        }
                         let operands = Vec<Operand>.new();
                         var runtime = 0usize;
                         for j in 0usize..count {

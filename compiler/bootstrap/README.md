@@ -304,5 +304,14 @@ A test runner for the bootstrap CLI remains open.
 An operation request may supply an immediate total handler. Payloads
 are evaluated once before binding the arm. The operation declaration
 determines the payload and response types, including inferred type
-arguments. Propagation across functions, continuation capture and
-nonlocal handler exits remain open.
+arguments. A singleton direct row can also be forwarded across calls.
+The fastcc function receives a callback pointer and an environment
+pointer. Operations call the callback using the C convention, then
+check the direct abort flag before continuing. A handler can return a
+non-pointer value from the enclosing function across these calls.
+The slot identity includes the operation's applied arguments. Ordinary
+lifted handlers have FL3 helper symbols. Inline operations use private
+callbacks when passed across calls.
+
+Multiple operations in a row, lexical captures in lifted handlers,
+nested nonlocal exits, direct passing and continuations remain open.

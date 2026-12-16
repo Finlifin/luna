@@ -1,6 +1,6 @@
 use body.{Body, IntegerKind, Op, Predicate, ValueType}
 use derivation.{Derivations, FunctionSource, Instance, register}
-use effects.Operation;
+use effects.{EffectSlot, Handler, Operation}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
 use namespace.{Access, Argument, Identity, Interface, Namespace, Origin, Prefix, Target, TypeUse}
 use sources.Project;
@@ -10,6 +10,8 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    row: ?usize,
+    handler: bool,
     is_inline: bool,
 
     -- Open bodies use one analysis slot per logical quote. Concrete
@@ -98,6 +100,7 @@ fn parse_predicate(s: Input, op: str, pos: usize) -> Predicate {
 }
 
 pub struct Request {
+    handler: ?usize,
     source: usize,
     depth: usize,
     inputs: Vec<Argument>,
@@ -115,7 +118,7 @@ pub struct Program {
 impl Program {
     pub fn entry(*self, files: Slice<Source>) -> usize {
         let index = self.scope.function(files, 0usize, "main", 0usize);
-        if self.decls[index].count.* != 0usize or self.decls[index].clause.*.is_some() {
+        if self.decls[index].row.*.is_some() or self.decls[index].count.* != 0usize or self.decls[index].clause.*.is_some() {
             files[self.decls[index].owner.*].input().reject(self.decls[index].start.*, "expected main without parameters");
         }
         if self.decls[index].result.* != ValueType.integer(.signed32) and self.decls[index].result.* != ValueType.unit {
@@ -226,6 +229,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    row: ?TypeUse,
     is_inline: bool,
     quote_effects: Vec<usize>,
     returns: Vec<ReturnInput>,
@@ -769,6 +773,20 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 }
                 returns.push(ReturnInput { slot: slot, suffix: suffix });
             }
+            var row: ?TypeUse = null;
+            if explicit and take(s, p.ref, "#") {
+                if contract.is_some() or strategy.is_some() or is_pure {
+                    s.reject(p, "unsupported effect contract");
+                }
+                let list = take(s, p.ref, "[");
+                if not list or not take(s, p.ref, "]") {
+                    row = TypeUse.parse(s, p.ref);
+                    if list {
+                        let _ = take(s, p.ref, ",");
+                        expect(s, p.ref, "]");
+                    }
+                }
+            }
             var result: ?TypeUse = null;
             if explicit and not take(s, p.ref, "void") {
                 result = TypeUse.parse(s, p.ref);
@@ -819,6 +837,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                row: row,
                 is_inline: is_inline,
                 quote_effects: quote_effects,
                 returns: returns,
@@ -1115,6 +1134,11 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         decls
             .push(
                 Declaration {
+                    row: sig.row match {
+                        row? => EffectSlot.bind(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject, row),
+                        null => null,
+                    },
+                    handler: false,
                     is_inline: sig.is_inline.*,
                     member: null,
                     logical: logical,
@@ -1164,76 +1188,103 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             let request = requests[i - base];
             level = request.depth.*;
             let original = decls[request.source.*].*;
-            let bindings = Vec<?Argument>.new();
-            for k in 0usize..request.inputs.len() {
-                let ty = request.inputs[k].*;
-                bindings.push(ty);
-                env.push(ty);
-            }
-            var concrete = original;
-            concrete.first = params.len();
-            concrete.logical = 0usize;
-            let s = files[original.owner].input();
-            original.subject match {
-                id? => {
-                    let .nominal(index)? = scope.substitute(files, .nominal(id), bindings.as_slice()) else {
-                        s.reject(original.start, "unresolved implementation subject");
+            if request.handler.*.is_some() {
+                let arm = scope.handlers[request.handler.*.unwrap()];
+                let slot = scope.effect_slots[arm.slot.*];
+                var callback = original;
+                callback.handler = true;
+                callback.row = null;
+                callback.first = params.len();
+                callback.count = arm.names.len();
+                callback.logical = 0usize;
+                callback.clause = null;
+                callback.boundary = false;
+                callback.effect_bound = null;
+                callback.interface = null;
+                callback.member = null;
+                callback.view = null;
+                callback.is_test = false;
+                callback.start = arm.start.*;
+                callback.body = arm.body.*;
+                callback.result = slot.result.*;
+                for j in 0usize..arm.names.len() {
+                    parameters.push(Parameter { pending: 0usize, effects: 0usize, early: false, name: arm.names[j].*, fallback: null });
+                    params.push(slot.params[j].*);
+                }
+                decls.push(callback);
+            } else {
+                let bindings = Vec<?Argument>.new();
+                for k in 0usize..request.inputs.len() {
+                    let ty = request.inputs[k].*;
+                    bindings.push(ty);
+                    env.push(ty);
+                }
+                var concrete = original;
+                concrete.first = params.len();
+                concrete.logical = 0usize;
+                let s = files[original.owner].input();
+                original.subject match {
+                    id? => {
+                        let .nominal(index)? = scope.substitute(files, .nominal(id), bindings.as_slice()) else {
+                            s.reject(original.start, "unresolved implementation subject");
+                        }
+                        concrete.subject = index;
+                    },
+                    null => {},
+                }
+                for j in 0usize..original.count {
+                    let t = params[original.first + j].*;
+                    let ty? = scope.substitute(files, t, bindings.as_slice()) else { s.reject(original.start, "unresolved parameter"); }
+                    params.push(ty);
+                    var param = parameters[original.first + j].*;
+                    param.effects =
+                        paths
+                            .bind_effects(
+                                scope.ref,
+                                files,
+                                original.owner,
+                                ty,
+                                pending.as_slice(),
+                                param.pending,
+                                original.clause,
+                                env.as_slice(),
+                                concrete.subject,
+                            );
+                    parameters.push(param);
+                }
+                for j in 0usize..env.len() {
+                    let .runtime(_, ty) = env[j].* else { continue; }
+                    let (pos, _) = scope.value_slot(original.clause.unwrap(), j).unwrap();
+                    params.push(ty);
+                    var slot = original.first + original.count;
+                    while slot < original.first + original.count + original.logical and parameters[slot].name.* != pos {
+                        slot += 1usize;
                     }
-                    concrete.subject = index;
-                },
-                null => {},
-            }
-            for j in 0usize..original.count {
-                let t = params[original.first + j].*;
-                let ty? = scope.substitute(files, t, bindings.as_slice()) else { s.reject(original.start, "unresolved parameter"); }
-                params.push(ty);
-                var param = parameters[original.first + j].*;
-                param.effects =
-                    paths
-                        .bind_effects(
-                            scope.ref,
-                            files,
-                            original.owner,
-                            ty,
-                            pending.as_slice(),
-                            param.pending,
-                            original.clause,
-                            env.as_slice(),
-                            concrete.subject,
-                        );
-                parameters.push(param);
-            }
-            for j in 0usize..env.len() {
-                let .runtime(_, ty) = env[j].* else { continue; }
-                let (pos, _) = scope.value_slot(original.clause.unwrap(), j).unwrap();
-                params.push(ty);
-                var slot = original.first + original.count;
-                while slot < original.first + original.count + original.logical and parameters[slot].name.* != pos {
-                    slot += 1usize;
+                    if slot == original.first + original.count + original.logical {
+                        s.reject(pos, "missing logical quote");
+                    }
+                    var param = parameters[slot].*;
+                    param.effects =
+                        paths
+                            .bind_effects(
+                                scope.ref,
+                                files,
+                                original.owner,
+                                ty,
+                                pending.as_slice(),
+                                param.pending,
+                                original.clause,
+                                env.as_slice(),
+                                concrete.subject,
+                            );
+                    parameters.push(param);
+                    concrete.count += 1usize;
                 }
-                if slot == original.first + original.count + original.logical {
-                    s.reject(pos, "missing logical quote");
-                }
-                var param = parameters[slot].*;
-                param.effects =
-                    paths
-                        .bind_effects(
-                            scope.ref,
-                            files,
-                            original.owner,
-                            ty,
-                            pending.as_slice(),
-                            param.pending,
-                            original.clause,
-                            env.as_slice(),
-                            concrete.subject,
-                        );
-                parameters.push(param);
-                concrete.count += 1usize;
+                let result? = scope.substitute(files, original.result, bindings.as_slice()) else { s.reject(original.start, "unresolved result"); }
+                concrete.row = EffectSlot.apply(scope.ref, files, s, original.start, original.row, bindings.as_slice());
+                concrete.result = result;
+                decls.push(concrete);
             }
-            let result? = scope.substitute(files, original.result, bindings.as_slice()) else { s.reject(original.start, "unresolved result"); }
-            concrete.result = result;
-            decls.push(concrete);
         } else {
             let variables = scope.variables(decls[i].clause.*);
             for j in 0usize..variables.len() {
@@ -1954,7 +2005,7 @@ impl Resolver {
         }
         for i in 0usize..self.requests.*.len() {
             let request = self.requests.*[i];
-            continue while request.source.* != callee;
+            continue while request.handler.*.is_some() or request.source.* != callee;
             var same = true;
             for j in 0usize..types.len() {
                 if request.inputs[j].* != types[j].* {
@@ -1968,7 +2019,7 @@ impl Resolver {
             s.reject(self.p.*, "excessive function instantiation depth");
         }
         let index = self.base.* + self.requests.*.len();
-        self.requests.*.push(Request { source: callee, inputs: types, depth: self.level.* + 1usize });
+        self.requests.*.push(Request { handler: null, source: callee, inputs: types, depth: self.level.* + 1usize });
         index
     }
 
@@ -2053,7 +2104,7 @@ impl Resolver {
 
     fn function_value(*self, s: Input, decls: Slice<Declaration>, target: usize) -> usize {
         let d = decls[target].*;
-        if d.clause.is_some() or d.view.is_some() {
+        if d.row.is_some() or d.clause.is_some() or d.view.is_some() {
             s.reject(self.p.*, "function value requires a closed signature without return views");
         }
         let types = Vec<ValueType>.new();
@@ -2140,15 +2191,22 @@ impl Resolver {
             let input? = bindings[j].* else { s.reject(self.p.*, "cannot infer operation argument"); }
             inputs.push(input);
         }
-        clause match {
-            header? => self.scope.*.check_bounds(self.files.*, s, self.p.*, header, inputs.as_slice()),
-            null => {},
-        }
-        let result? = self.scope.*.substitute(self.files.*, self.scope.*.operations[id].result.*, bindings.as_slice()) else {
-            s.reject(self.p.*, "unresolved operation result");
-        }
+        let slot = EffectSlot.intern(self.scope.*, self.files.*, s, self.p.*, id, inputs);
+        let result = self.scope.*.effect_slots[slot].result.*;
         expect(s, self.p, "#");
-        expect(s, self.p, "{");
+        if not take(s, self.p, "{") {
+            let active? = decls[self.function_index.*].row.* else { s.reject(self.p.*, "unhandled operation"); }
+            if active != slot {
+                s.reject(self.p.*, "operation outside declared row");
+            }
+            let first = self.body.args.len();
+            for j in 0usize..args.len() {
+                self.body.args.push(args[j].*);
+            }
+            let answer = self.body.emit(.perform(slot, first, args.len(), result));
+            self.check_abort();
+            return answer;
+        }
         let start = self.p.*;
         let name = String.from_str(identifier(s, self.p));
         while take(s, self.p, ".") {
@@ -2189,6 +2247,83 @@ impl Resolver {
         self.leave(mark);
         let _ = take(s, self.p, ",");
         expect(s, self.p, "}");
+        answer
+    }
+
+    -- An abort exits through the ordinary result ABI. Splitting the block
+    -- here also keeps the predecessors of subsequent phi nodes accurate.
+    fn check_abort(*self, .local: ?usize = null) {
+        let flag = self.body.emit(.aborted(local));
+        let before = self.body.current();
+        let unwind = self.body.begin();
+        let value = if self.result.* == ValueType.unit {
+            self.body.emit(.unit)
+        } else if local.is_some() {
+            self.body.emit(.returned(local.unwrap(), self.result.*))
+        } else {
+            self.body.emit(.zero(self.result.*))
+        }
+        self.body.finish(unwind, .ret(value));
+        let continuation_block = self.body.begin();
+        self.body.finish(before, .branch(flag, unwind, continuation_block));
+    }
+
+    fn dispatch(*self, s: Input, decls: Slice<Declaration>, target: usize, args: Slice<usize>, result: ValueType, row: ?usize) -> usize {
+        let slot? = row else { return self.body.call(target, args, result); }
+        expect(s, self.p, "#");
+        if not take(s, self.p, "{") {
+            let active? = decls[self.function_index.*].row.* else { s.reject(self.p.*, "missing operation handler"); }
+            if active != slot {
+                s.reject(self.p.*, "incompatible effect row");
+            }
+            let answer = self.body.call(target, args, result);
+            self.check_abort();
+            return answer;
+        }
+        let start = self.p.*;
+        let name = String.from_str(identifier(s, self.p));
+        while take(s, self.p, ".") {
+            name.push_str(".");
+            name.push_str(identifier(s, self.p));
+        }
+        let op = self.scope.*.effect_slots[slot].operation.*;
+        if self.scope.*.target(self.files.*, self.owner.*, name.as_str(), start) != Target.operation(op) {
+            s.reject(start, "handler does not cover operation");
+        }
+        expect(s, self.p, "(");
+        let names = Vec<usize>.new();
+        for i in 0usize..self.scope.*.effect_slots[slot].params.len() {
+            if i != 0usize {
+                expect(s, self.p, ",");
+            }
+            let pos = self.p.*;
+            let key = identifier(s, self.p);
+            for j in 0usize..names.len() {
+                var prior = names[j].*;
+                if key != "_" and key == identifier(s, prior.ref) {
+                    s.reject(pos, "duplicate handler binding");
+                }
+            }
+            names.push(pos);
+        }
+        if not names.is_empty() {
+            let _ = take(s, self.p, ",");
+        }
+        expect(s, self.p, ")");
+        let body = self.p.*;
+        expect(s, self.p, "=>");
+        self.p.* = initializer(s, self.p.*).end;
+        let _ = take(s, self.p, ",");
+        expect(s, self.p, "}");
+        if self.level.* >= 128usize {
+            s.reject(start, "excessive handler nesting");
+        }
+        let handler = self.base.* + self.requests.*.len();
+        let index = self.scope.*.handlers.len();
+        self.scope.*.handlers.push(Handler { slot: slot, start: start, names: names, body: body });
+        self.requests.*.push(Request { source: self.function_index.*, handler: index, inputs: Vec<Argument>.new(), depth: self.level.* + 1usize });
+        let answer = self.body.call(target, args, result, .handler = handler);
+        self.check_abort(.local = answer);
         answer
     }
 
@@ -2323,7 +2458,7 @@ impl Resolver {
             args.push(value);
         }
         if signature.clause.is_none() {
-            return self.body.call(callee, args.as_slice(), signature.result);
+            return self.dispatch(s, decls, callee, args.as_slice(), signature.result, signature.row);
         }
         let target = self.request(s, callee, signature.clause.unwrap(), bindings.as_slice());
         let result? = self.scope.*.substitute(self.files.*, signature.result, bindings.as_slice()) else {
@@ -2342,7 +2477,8 @@ impl Resolver {
             self.retain(delivery, null);
             args.push(delivery);
         }
-        self.body.call(target, args.as_slice(), result)
+        let row = EffectSlot.apply(self.scope.*, self.files.*, s, self.p.*, signature.row, bindings.as_slice());
+        self.dispatch(s, decls, target, args.as_slice(), result, row)
     }
 
     fn nominal(*self, s: Input, path: str, start: usize) -> usize {
@@ -2853,15 +2989,28 @@ impl Resolver {
         let start = self.p.*;
         let action = self.body.begin();
         if kind == "return" {
+            let d = decls[self.function_index.*].*;
+            var expected = self.result.*;
+            if d.handler {
+                let parent = decls[self.requests.*[self.function_index.* - self.base.*].source.*].*;
+                if parent.handler or contains_pointer(self.scope.*, parent.result) {
+                    s.reject(start, "unsupported nonlocal return");
+                }
+                expected = parent.result;
+            }
             var look = self.p.*;
             let value = if take(s, look.ref, ";") or take(s, look.ref, "while") {
                 self.body.emit(.unit)
             } else {
-                self.expression(s, decls, 1usize, depth, .expected = self.result.*)
+                self.expression(s, decls, 1usize, depth, .expected = expected)
             }
-            let delivered = self.inject(self.result.*, value);
-            if self.body.types[delivered].* != self.result.* {
+            var delivered = self.inject(expected, value);
+            if self.body.types[delivered].* != expected {
                 s.reject(self.p.*, "return type mismatch");
+            }
+            if d.handler {
+                let _ = self.body.emit(.abort_return(delivered));
+                delivered = if d.result == ValueType.unit { self.body.emit(.unit) } else { self.body.emit(.zero(d.result)) }
             }
             self.body.finish(self.body.current(), .ret(delivered));
         } else {
@@ -3085,7 +3234,11 @@ fn resolve(
         breaks: Vec<usize>.new(),
     }
     var tail: ?usize = null;
-    if d.shorthand {
+    if d.handler {
+        tail = resolver.match_arm(s, decls, 0usize, d.result);
+        let _ = take(s, resolver.p.ref, ",");
+        expect(s, resolver.p.ref, "}");
+    } else if d.shorthand {
         tail = resolver.expression(s, decls, 1usize, 0usize, .expected = d.result);
         separator(s, d.body, resolver.p.ref);
     } else {
@@ -4078,7 +4231,7 @@ fn roots(scope: *Namespace, body: *Body, paths: *Paths, value: usize, .access: b
                     work.push(Root { source: body.args[first + i].*, path: path });
                 }
             },
-            .call(callee, first, count, _) => {
+            .call(callee, first, count, _, _) => {
                 if paths.constant_result[callee].* {
                     origins.push(Root { source: id, path: path });
                 }
@@ -4163,7 +4316,14 @@ fn check_purity(
                         let .address(_, _, _) = body.ops[sources[k].source.*].* else { s.reject(d.start, "external read in pure function"); }
                     }
                 },
-                .call(target, _, _, _) => work.push(target),
+                .perform(_, _, _, _) => s.reject(d.start, "unhandled effect in pure function"),
+                .call(target, _, _, _, handler) => {
+                    work.push(target);
+                    handler match {
+                        arm? => work.push(arm),
+                        null => {},
+                    }
+                },
                 .indirect(value, _, _, _) => {
                     let id? = scope.callable_signature(body.types[value].*) else { std.process.abort(); }
                     let .function(is_pure, _) = scope.definitions[id].origin.* else { std.process.abort(); }
@@ -4456,7 +4616,7 @@ fn check_outcomes(
                         direct_access = write_access;
                     },
                     .deref(ptr, _) => direct = ptr,
-                    .call(index, start, n, _) => {
+                    .call(index, start, n, _, _) => {
                         target = index;
                         first = start;
                         count = n;
@@ -4470,6 +4630,12 @@ fn check_outcomes(
                             ambient[index].*
                         }
                         changed = merge_effects(ambient[i], mask) or changed;
+                    },
+                    .perform(_, start, n, _) => {
+                        changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                        first = start;
+                        count = n;
+                        direct_access = modify_access;
                     },
                     .indirect(value, start, n, _) => {
                         let id? = scope.callable_signature(body.types[value].*) else { std.process.abort(); }
@@ -4561,7 +4727,7 @@ fn check_outcomes(
                                         changed = merge_effects(ambient[i], UNKNOWN) or changed;
                                     }
                                 },
-                                .call(_, _, _, _) => {
+                                .call(_, _, _, _, _) => {
                                     if writing {
                                         files[d.owner].input().reject(d.start, "result may point to constant storage");
                                     }

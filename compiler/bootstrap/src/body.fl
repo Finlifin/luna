@@ -169,7 +169,12 @@ pub enum Op {
     requirement(usize, usize, usize, usize, ?usize, ValueType),
     function(usize, usize),
     indirect(usize, usize, usize, ValueType),
-    call(usize, usize, usize, ValueType),
+    perform(usize, usize, usize, ValueType),
+    aborted(?usize),
+    abort_return(usize),
+    returned(usize, ValueType),
+    zero(ValueType),
+    call(usize, usize, usize, ValueType, ?usize),
 }
 
 derive Clone, Copy for Op;
@@ -258,7 +263,12 @@ impl Body {
             .requirement(_, _, _, _, _, t) => t,
             .function(_, id) => .function(id),
             .indirect(_, _, _, result) => result,
-            .call(_, _, _, t) => t,
+            .aborted(_) => .boolean,
+            .abort_return(_) => .unit,
+            .returned(_, ty) => ty,
+            .zero(t) => t,
+            .perform(_, _, _, t) => t,
+            .call(_, _, _, t, _) => t,
             .load(slot, _, _) => self.slots[slot].*,
             .store(slot, _) => self.slots[slot].*,
             .compare(_, _, _) => .boolean,
@@ -275,12 +285,12 @@ impl Body {
         index
     }
 
-    fn call(*self, callee: usize, args: Slice<usize>, ty: ValueType) -> usize {
+    fn call(*self, callee: usize, args: Slice<usize>, ty: ValueType, .handler: ?usize = null) -> usize {
         let start = self.args.len();
         for i in 0usize..args.len() {
             self.args.push(args[i].*);
         }
-        self.emit(.call(callee, start, args.len(), ty))
+        self.emit(.call(callee, start, args.len(), ty, handler))
     }
 }
 
@@ -352,7 +362,23 @@ impl Display for Body {
                     ) => self.operands(std.fmt.format("requirement {}", interface).as_str(), member, first, count),
                     .function(target, _) => self.operands("function", target, 0usize, 0usize),
                     .indirect(value, first, count, _) => self.operands("indirect", value, first, count),
-                    .call(target, first, count, _) => self.operands("call", target, first, count),
+                    .perform(slot, first, count, _) => self.operands("perform", slot, first, count),
+                    .aborted(null) => String.from_str("(aborted)"),
+                    .aborted(id?) => std.fmt.format("(aborted {})", id),
+                    .abort_return(id) => std.fmt.format("(abort-return {})", id),
+                    .returned(id, _) => std.fmt.format("(returned {})", id),
+                    .zero(_) => String.from_str("(zero)"),
+                    .call(
+                        target,
+                        first,
+                        count,
+                        _,
+                        handler,
+                    ) =>
+                        handler match {
+                            id? => self.operands(std.fmt.format("handled-call {}", id).as_str(), target, first, count),
+                            null => self.operands("call", target, first, count),
+                        },
                 }
                 output.write_str(text.as_str())!;
                 output.write_str(")")!;

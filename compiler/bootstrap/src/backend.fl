@@ -33,6 +33,8 @@ enum Representation {
 derive Clone, Copy for Representation;
 
 struct Layouts {
+    pointer: llvm_kit.Type,
+    environment: llvm_kit.Type,
     unions: Vec<?fl3.Digest>,
     tags: Vec<Vec<u64>>,
     tag_types: Vec<?llvm_kit.Type>,
@@ -105,6 +107,7 @@ fn lower(
     let instance = plan.instances[index];
     var call_index = 0usize;
     let f = functions[index].*;
+    let offset = instance.inputs.len().as(u32);
     let blocks = Vec<BasicBlock>.new();
     blocks.push(f.entry());
     for i in 1usize..body.blocks.len() {
@@ -114,6 +117,23 @@ fn lower(
     for i in 0usize..body.slots.len() {
         let ty = layout.get(body.slots[i].*);
         slots.push(f.stack_slot(ty)!);
+    }
+
+    -- Reserve handler storage in the entry block, even when the call
+    -- lives in a branch or repeats in a loop. Each frame belongs to a
+    -- single synchronous call site.
+    let frames = Vec<?StackSlot>.new();
+    let parent_result = program.decls[instance.function.*].result.*;
+    var returned: ?StackSlot = null;
+    for i in 0usize..body.ops.len() {
+        let .call(_, _, _, _, _?) = body.ops[i].* else {
+            frames.push(null);
+            continue;
+        }
+        frames.push(f.stack_slot(layout.environment.*)!);
+        if parent_result != ValueType.unit and returned.is_none() {
+            returned = f.stack_slot(layout.get(parent_result))!;
+        }
     }
     let values = Vec<?Value>.new();
     for id in 0usize..blocks.len() {
@@ -288,7 +308,54 @@ fn lower(
                     }
                     unsafe { builder.call_indirect(ptr, args.as_slice(), layout.get(result), .fast) }!
                 },
-                .call(_, first, count, result) => {
+                .zero(ty) => f.zero(layout.get(ty))!,
+                .returned(_, _) => builder.load(returned.unwrap())!,
+                .abort_return(source) => {
+                    let env = f.parameter(0u32)!;
+                    let frame = unsafe { builder.indirect(env, layout.environment.*) }!;
+                    if body.types[source].* != ValueType.unit {
+                        let dest = builder.load(builder.field_address(frame, 0u32)!)!;
+                        let slot = unsafe { builder.indirect(dest, layout.get(body.types[source].*)) }!;
+                        builder.store(slot, values[source].*.unwrap())!;
+                    }
+                    builder.store(builder.field_address(frame, 1u32)!, f.constant_of(layout.integers[0usize].*, 1u64)!)!;
+                    values.push(null);
+                    continue;
+                },
+                .aborted(local) => {
+                    let frame = local match {
+                        call? => frames[call].*.unwrap(),
+                        null => {
+                            let env = f.parameter(offset + 1u32)!;
+                            unsafe { builder.indirect(env, layout.environment.*) }!
+                        },
+                    }
+                    let flag = builder.load(builder.field_address(frame, 1u32)!)!;
+                    builder.compare(.ne, flag, f.zero(layout.integers[0usize].*)!)!
+                },
+                .perform(_, first, count, result) => {
+                    let code = f.parameter(offset)!;
+                    let args = Vec<Value>.new();
+                    args.push(f.parameter(offset + 1u32)!);
+                    for j in 0usize..count {
+                        args.push(values[body.args[first + j].*].*.unwrap());
+                    }
+
+                    -- Direct operation evidence uses the C convention, with
+                    -- the handler environment preceding its typed payload.
+                    if result == ValueType.unit {
+                        unsafe { builder.call_indirect_void(code, args.as_slice(), .c) }!;
+                        values.push(null);
+                        continue;
+                    }
+                    unsafe { builder.call_indirect(code, args.as_slice(), layout.get(result), .c) }!
+                },
+                .call(_, first, count, result, handler) => {
+                    var callback: ?usize = null;
+                    if handler.is_some() {
+                        callback = instance.calls[call_index].*;
+                        call_index += 1usize;
+                    }
                     let target = instance.calls[call_index].*;
                     call_index += 1usize;
                     let args = Vec<Value>.new();
@@ -299,6 +366,24 @@ fn lower(
                         }
                         let arg = body.args[first + j].*;
                         args.push(values[arg].*.unwrap());
+                    }
+                    if program.decls[plan.instances[target].function.*].row.*.is_some() {
+                        callback match {
+                            id? => {
+                                let frame = frames[i].*.unwrap();
+                                builder.store(frame, f.zero(layout.environment.*)!)!;
+                                returned match {
+                                    slot? => builder.store(builder.field_address(frame, 0u32)!, slot.address())!,
+                                    null => {},
+                                }
+                                args.push(f.function_address(functions[id].*)!);
+                                args.push(frame.address());
+                            },
+                            null => {
+                                args.push(f.parameter(offset)!);
+                                args.push(f.parameter(offset + 1u32)!);
+                            },
+                        }
                     }
                     let callee = functions[target].*;
                     if result == ValueType.unit {
@@ -358,7 +443,10 @@ pub fn compile(
         }
     }
     let machine = TargetMachine.host(api.ref)!;
+    let prefix = [ctx.pointer(), ctx.integer(8u32)!];
     let layout = Layouts {
+        pointer: ctx.pointer(),
+        environment: ctx.structure(prefix.as_slice())!,
         unions: unions,
         tags: tags,
         tag_types: tag_types,
@@ -463,6 +551,8 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
     }
     let functions = Vec<Function>.new();
     let plan = Plan.build(program, entry);
+    let links = Vec<fl3.Digest>.new();
+    let previews = Vec<String>.new();
     for i in 0usize..plan.instances.len() {
         let instance = plan.instances[i];
         let d = program.decls[instance.function.*].*;
@@ -470,10 +560,43 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         let name = identifier(files[d.owner].input(), pos.ref);
         let types = instance.inputs.as_slice();
         let inputs = Vec<llvm_kit.Type>.new();
+        if d.handler {
+            inputs.push(layout.pointer.*);
+        }
         for j in 0usize..types.len() {
             inputs.push(layout.get(types[j].*));
         }
 
+        if d.handler {
+            let site = instance.site.*.unwrap();
+            let parent = program.decls[plan.instances[site.parent].function.*].*;
+            var cursor = parent.start;
+            let label = identifier(files[parent.owner].input(), cursor.ref);
+            let preview = String.from_str(previews[site.parent].as_str());
+            let (helper, digest) = fl3.handler(program.scope, files, packages, parent.owner, label, links[site.parent].*, preview.as_str(), site);
+            links.push(digest);
+            previews.push(preview);
+            let symbol = if site.is_private { std.fmt.format("handler.{}", i) } else { helper }
+            let callback = if d.result == ValueType.unit {
+                module.procedure(symbol.as_str(), inputs.as_slice())!
+            } else {
+                module.declare(symbol.as_str(), layout.get(d.result), inputs.as_slice())!
+            }
+            if site.is_private {
+                callback.make_private();
+            }
+            functions.push(callback);
+            continue;
+        }
+        var slot: ?Tuple<fl3.Digest, fl3.Digest> = null;
+        d.row match {
+            id? => {
+                inputs.push(layout.pointer.*);
+                inputs.push(layout.pointer.*);
+                slot = fl3.evidence(program.scope, files, packages, id, d.result);
+            },
+            null => {},
+        }
         let pkg = packages[files[d.owner].unit.*];
         var method: ?fl3.Digest = null;
         let subject = String.new();
@@ -555,9 +678,10 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
             .fallible(id) => errors = fl3.error_row(program.scope, files, packages, id),
             _ => {},
         }
-        let symbol =
+        let (symbol, digest) =
             fl3
                 .function(
+                    slot,
                     carriers.as_slice(),
                     pkg.name.as_str(),
                     pkg.version.as_str(),
@@ -574,6 +698,8 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                     specialization.as_slice(),
                     arguments.as_str(),
                 );
+        links.push(digest);
+        previews.push(arguments);
         let f = if d.result == ValueType.unit {
             module.procedure(symbol.as_str(), inputs.as_slice(), .convention = .fast)!
         } else {

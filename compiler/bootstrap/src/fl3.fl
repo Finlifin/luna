@@ -648,7 +648,46 @@ fn link_digest(root: Digest) -> Digest {
     h.finalize()
 }
 
+-- The effect term commits to the result as well as the operation. The
+-- hidden ABI slot uses a separate key for dispatch by applied arguments.
+pub fn evidence(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, id: usize, result: ValueType) -> Tuple<Digest, Digest> {
+    let slot = scope.effect_slots[id];
+    let op = scope.operations[slot.operation.*];
+    var p = op.start.*;
+    let name = identifier(files[op.owner.*].input(), p.ref);
+    let identity = Sha256.new();
+    declaration(identity.ref, scope, files, packages, op.owner.*, name, 14u8);
+    let member = Sha256.new();
+    declaration(member.ref, scope, files, packages, op.owner.*, name, 14u8);
+    let count = slot.inputs.len().as(u32).to_le_bytes();
+    member.update(count.as_slice());
+    let args = Sha256.new();
+    args.update_str("FLURRY_EFFECT_ARGUMENTS_V1");
+    args.update(count.as_slice());
+    for j in 0usize..slot.inputs.len() {
+        argument_term(member.ref, scope, files, packages, slot.inputs[j].*);
+        argument_term(args.ref, scope, files, packages, slot.inputs[j].*);
+    }
+    var key = 0u64;
+    if not slot.inputs.is_empty() {
+        let digest = args.finalize();
+        for i in 0usize..8usize {
+            key = key * 256u64 + digest[7usize - i].*.as(u64);
+        }
+    }
+    let hidden = node("evidence", [identity.finalize(), atom(std.fmt.format("{}", key).as_str()), atom("\0")]);
+    let row = Sha256.new();
+    byte(row.ref, 17u8);
+    let size = 1u32.to_le_bytes();
+    row.update(size.as_slice());
+    let hash = member.finalize();
+    row.update(hash.as_slice());
+    type_term(row.ref, scope, files, packages, result);
+    (node("effects", [row.finalize()]), hidden)
+}
+
 fn contract(
+    effects: Digest,
     env: Digest,
     hidden: Digest,
     deliveries: usize,
@@ -693,7 +732,7 @@ fn contract(
                     member? => node("errors", [member]),
                     null => unit("errors"),
                 },
-                unit("effects"),
+                effects,
                 hidden,
             ],
         );
@@ -764,6 +803,7 @@ fn suffix(out: *String, digest: Digest) {
 }
 
 pub fn function(
+    slot: ?Tuple<Digest, Digest>,
     carriers: Slice<Argument>,
     pkg: str,
     version: str,
@@ -779,9 +819,9 @@ pub fn function(
     generated: bool,
     specialization: Slice<Digest>,
     arguments: str,
-) -> String {
+) -> Tuple<String, Digest> {
     let env = header("env", carriers.len());
-    let hidden = header("hidden", carriers.len());
+    let hidden = header("hidden", carriers.len() + slot.is_some().as(usize));
     for i in 0usize..carriers.len() {
         let .runtime(.hole(id), ty) = carriers[i].* else { std.process.abort(); }
         let index = atom(std.fmt.format("{}", i).as_str());
@@ -798,8 +838,17 @@ pub fn function(
         let delivery = node("delivery", [index, delivered]);
         hidden.update(delivery.as_slice());
     }
+    var effects = unit("effects");
+    slot match {
+        (row, item)? => {
+            effects = row;
+            hidden.update(item.as_slice());
+        },
+        null => {},
+    }
     let digest =
         contract(
+            effects,
             env.finalize(),
             hidden.finalize(),
             carriers.len(),
@@ -819,7 +868,28 @@ pub fn function(
     if method.is_some() {
         package_part.push_str(segment(if generated { "T" } else { "I" }, subject).as_str());
     }
-    finish(if method.is_some() { "_FL3M" } else { "_FL3F" }, package_part.as_str(), name, arguments, digest)
+    (finish(if method.is_some() { "_FL3M" } else { "_FL3F" }, package_part.as_str(), name, arguments, digest), digest)
+}
+
+pub fn handler(
+    scope: *Namespace,
+    files: Slice<Source>,
+    packages: Slice<Package>,
+    owner: usize,
+    name: str,
+    parent: Digest,
+    args: str,
+    site: mono.Site,
+) -> Tuple<String, Digest> {
+    let file = files[owner];
+    let path = owner_path(packages[file.unit.*].name.as_str(), file.path.as_str());
+    path.push_str(segment("L", name).as_str());
+    path.push_str(segment("L", std.fmt.format("direct-handler{}", site.ordinal).as_str()).as_str());
+    let ty = Sha256.new();
+    type_term(ty.ref, scope, files, packages, site.result);
+    let ordinal = std.fmt.format("{}", site.ordinal);
+    let digest = link_digest(node("direct-handler", [parent, atom("0"), atom(ordinal.as_str()), ty.finalize()]));
+    (finish("_FL3E", path.as_str(), "effect", args, digest), digest)
 }
 
 fn finish(prefix: str, package_part: str, name: str, arguments: str, digest: Digest) -> String {
