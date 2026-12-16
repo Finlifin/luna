@@ -3,7 +3,7 @@
     with shelf packing, 1/4-pixel horizontal subpixel quantization, and
     analytic stem darkening for thin strokes on linear-light displays.
 -}
-use builtin.math.{floor, sqrt}
+use builtin.math.{bit_and, bit_xor, floor, sqrt}
 use outline.{Mask, TrueType}
 use sfnt.{FontErr, GlyphId}
 use silver_layout.{f32_abs, f32_clamp, f32_max, f32_min}
@@ -140,6 +140,26 @@ impl ShelfPacker {
     }
 }
 
+-- A Vec index can never equal usize.MAX. Keep each empty bucket to one word.
+struct EntryIndex {
+    value: usize,
+}
+
+derive Clone, Copy for EntryIndex;
+
+unsafe impl OptionCase for EntryIndex {
+    pure fn option_case_is_some(*self) -> bool = self.value.* != usize.MAX;
+    unsafe fn option_case_null() -> Self = EntryIndex { value: usize.MAX }
+}
+
+-- Mix both halves before masking so equal low codepoint bits, different
+-- sizes and adjacent subpixel phases do not form long probe clusters.
+fn glyph_hash(cp: u32, px: u16, phase: u8) -> usize {
+    let style = px.as(u32) * 4u32 + phase.as(u32);
+    let h = bit_xor(cp.wrapping_mul(0x9e3779b1u32), style.wrapping_mul(0x85ebca77u32));
+    bit_xor(h, h.wrapping_shr(16u32)).as(usize)
+}
+
 {-
     Dual-channel shelf-packed glyph atlas:
     - `r8_pixels`: 1-byte-per-pixel anti-aliased alpha coverage channel
@@ -158,6 +178,7 @@ where
     rgba_packer: ShelfPacker,
     rgba_pixels: Vec<u8, .A = A, .allocator = allocator>,
     entries: Vec<GlyphEntry, .A = A, .allocator = allocator>,
+    buckets: Vec<?EntryIndex, .A = A, .allocator = allocator>,
     font: TrueType,
     fallback: TrueType,
     tried_fallback: bool,
@@ -266,21 +287,25 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    fn pixels(width: u32, height: u32, channels: usize) -> !FontErr Vec<u8, .A = A, .allocator = alloc> {
+        let area? = builtin.mem.checked_mul_usize(width.as(usize), height.as(usize)) else { return error FontErr.OutOfMemory; }
+        let len? = builtin.mem.checked_mul_usize(area, channels) else { return error FontErr.OutOfMemory; }
+        let bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(len)! {
+            _ => return error FontErr.OutOfMemory,
+        }
+        return bytes while len == 0usize;
+        -- The entire reserved range is writable and zero is a valid u8.
+        -- Publish the length only after initializing all bytes.
+        unsafe {
+            builtin.mem.write_bytes(bytes.as_ptr(), 0u8, len);
+            bytes.set_len(len);
+        }
+        bytes
+    }
+
     pub fn new(r8_w: u32, r8_h: u32, rgba_w: u32, rgba_h: u32) -> !FontErr Self {
-        var r8_pixels = Vec<u8, .A = A, .allocator = alloc>.new();
-        let r8_len = r8_w.as(usize) * r8_h.as(usize);
-        for _ in 0usize..r8_len {
-            r8_pixels.push(0u8)! {
-                _ => return error FontErr.OutOfMemory,
-            };
-        }
-        var rgba_pixels = Vec<u8, .A = A, .allocator = alloc>.new();
-        let rgba_len = rgba_w.as(usize) * rgba_h.as(usize) * 4usize;
-        for _ in 0usize..rgba_len {
-            rgba_pixels.push(0u8)! {
-                _ => return error FontErr.OutOfMemory,
-            };
-        }
+        let r8_pixels = Self.pixels(r8_w, r8_h, 1usize)!;
+        let rgba_pixels = Self.pixels(rgba_w, rgba_h, 4usize)!;
         GlyphAtlas<.A = A, .allocator = alloc> {
             generation: 0u32,
             r8_packer: ShelfPacker.new(r8_w, r8_h),
@@ -288,6 +313,7 @@ where
             rgba_packer: ShelfPacker.new(rgba_w, rgba_h),
             rgba_pixels: rgba_pixels,
             entries: Vec<GlyphEntry, .A = A, .allocator = alloc>.new(),
+            buckets: Vec<?EntryIndex, .A = A, .allocator = alloc>.new(),
             font: TrueType.system(),
             fallback: TrueType.empty(),
             tried_fallback: false,
@@ -298,10 +324,13 @@ where
     -- Each allocation rewrites its full bitmap. Sampling is bounded to the entry.
     pub fn reset(*self)
     where
-        outcomes modify(self) and read(.heap) and kill(self.entries.buffer()) and system(),
+        outcomes modify(self) and read(.heap) and kill(self.entries.buffer()) and write(self.buckets.buffer()) and system(),
     {
         self.generation.* = self.generation.*.wrapping_add(1u32);
         self.entries.clear();
+        for i in 0usize..self.buckets.len() {
+            self.buckets[i].* = null;
+        }
         self.r8_packer.* = ShelfPacker.new(self.r8_width(), self.r8_height());
         self.rgba_packer.* = ShelfPacker.new(self.rgba_width(), self.rgba_height());
     }
@@ -361,22 +390,90 @@ where
         primary
     }
 
+    ^attrs.compilation.inline_always
     pub fn get_or_rasterize(*self, codepoint: u32, font_px: u16, subpixel_phase: u8) -> !FontErr GlyphEntry
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.entries.buffer()) and kill(.heap) and system(),
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap) and write(.heap) and kill(.heap)
+                and kill(self.entries.buffer()) and kill(self.buckets.buffer())
+                and system(),
     {
         let phase = subpixel_phase % 4u8;
         let color = is_color_emoji(codepoint);
         let eff_phase = if color { 0u8 } else { phase }
 
-        -- Fast lookup in cached entries
-        for i in 0usize..self.entries.len() {
-            let e = self.entries[i].*;
-            if e.codepoint == codepoint and e.font_px == font_px and e.flags.subpixel_phase() == eff_phase {
-                return e;
+        let hash = glyph_hash(codepoint, font_px, eff_phase);
+        let capacity = self.buckets.len();
+        if capacity != 0usize {
+            let mask = capacity - 1usize;
+            var slot = bit_and(hash, mask);
+            while true {
+                let index? = self.buckets[slot].* else { break; }
+                let e = self.entries[index.value].*;
+                return e while e.codepoint == codepoint and e.font_px == font_px and e.flags.subpixel_phase() == eff_phase;
+                slot = bit_and(slot + 1usize, mask);
             }
         }
+        self.insert_glyph(codepoint, font_px, eff_phase, color, hash)
+    }
 
+    -- Entries are append-only until reset. At half load every probe has
+    -- an empty terminator, and rebuilding never moves a glyph bitmap.
+    fn index_entry(*self, hash: usize, index: usize) {
+        let mask = self.buckets.len() - 1usize;
+        var slot = bit_and(hash, mask);
+        while self.buckets[slot].* matches _? {
+            slot = bit_and(slot + 1usize, mask);
+        }
+        self.buckets[slot].* = EntryIndex { value: index }
+    }
+
+    fn grow_index(*self) -> !FontErr void {
+        let doubled? = builtin.mem.checked_mul_usize(self.buckets.len(), 2usize) else { return error FontErr.OutOfMemory; }
+        let capacity = doubled.max(64usize);
+        var buckets = Vec<?EntryIndex, .A = A, .allocator = alloc>.try_with_capacity(capacity)! {
+            _ => return error FontErr.OutOfMemory,
+        }
+        for _ in 0usize..capacity {
+            buckets.try_push(null)! { _ => return error FontErr.OutOfMemory, }
+        }
+        self.buckets.* = buckets;
+        for i in 0usize..self.entries.len() {
+            let e = self.entries[i].*;
+            self.index_entry(glyph_hash(e.codepoint, e.font_px, e.flags.subpixel_phase()), i);
+        }
+    }
+
+    ^attrs.compilation.inline_never
+    fn insert_glyph(*self, codepoint: u32, font_px: u16, eff_phase: u8, color: bool, hash: usize) -> !FontErr GlyphEntry
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap) and write(.heap) and kill(.heap)
+                and kill(self.entries.buffer()) and kill(self.buckets.buffer())
+                and system(),
+    {
+        let index = self.entries.len();
+        if index >= self.buckets.len() / 2usize {
+            self.grow_index()!;
+        }
+        -- Reserve before touching either shelf. AtlasFull publishes no key.
+        self.entries.ensure_spare(1usize)! { _ => return error FontErr.OutOfMemory, }
+        let entry = self.rasterize(codepoint, font_px, eff_phase, color)!;
+        self.entries.try_push(entry)! { _ => return error FontErr.OutOfMemory, }
+        self.index_entry(hash, index);
+        entry
+    }
+
+    fn rasterize(*self, codepoint: u32, font_px: u16, eff_phase: u8, color: bool) -> !FontErr GlyphEntry
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap) and write(.heap) and kill(.heap)
+                and kill(self.entries.buffer())
+                and system(),
+    {
         let px_f = f32_max(6.0f32, font_px.as(f32));
         let wide = is_wide_codepoint(codepoint);
 
@@ -410,9 +507,6 @@ where
                     advance: ink.advance,
                     flags: GlyphEntryFlags.new(false, px_f < 24.0f32, eff_phase),
                 }
-                self.entries.push(entry)! {
-                    _ => return error FontErr.OutOfMemory,
-                }
                 return entry;
             },
             null => {},
@@ -433,9 +527,6 @@ where
                 bearing_y: px_f * 0.8f32,
                 advance: adv,
                 flags: GlyphEntryFlags.new(false, false, eff_phase),
-            }
-            self.entries.push(entry)! {
-                _ => return error FontErr.OutOfMemory,
             }
             return entry;
         }
@@ -480,9 +571,6 @@ where
                 advance: advance,
                 flags: GlyphEntryFlags.new(true, false, 0u8),
             }
-            self.entries.push(entry)! {
-                _ => return error FontErr.OutOfMemory,
-            }
             return entry;
         }
 
@@ -521,9 +609,6 @@ where
             bearing_y: px_f * 0.82f32,
             advance: advance,
             flags: GlyphEntryFlags.new(false, darkened, eff_phase),
-        }
-        self.entries.push(entry)! {
-            _ => return error FontErr.OutOfMemory,
         }
         entry
     }

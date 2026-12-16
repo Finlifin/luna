@@ -71,7 +71,8 @@ Pango 1.58.2 and Cairo 1.18.6. Three release rounds with Silver at cf42ea7ae.
 
 Silver captured a frame in 41.1 µs at the median. ASCII with 0, 256,
 1024 and 2048 preceding glyph entries took 1.045, 3.838, 12.345 and
-22.887 µs respectively. GlyphAtlas.get_or_rasterize scans entries in order.
+22.887 µs respectively. This baseline predates the open-addressed glyph index.
+The tail cases now measure probe costs as unrelated entries accumulate.
 
 | GPU path | CPU µs/frame | GFX µs/frame | RSS MiB | p99 interval ms | max ms |
 |---|---:|---:|---:|---:|---:|

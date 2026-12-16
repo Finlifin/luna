@@ -334,3 +334,67 @@ test silver_text_monochrome_symbols_keep_their_outline_phase {
         check(glyph.width > 0u32 and glyph.height > 0u32);
     }
 }
+
+test silver_text_atlas_rehash_preserves_keys_and_coordinates {
+    var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let first = atlas.get_or_rasterize(65u32, 12u16, 0u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    -- Revisit every key in reverse order after several index expansions.
+    for pass in 0usize..2usize {
+        for i in 0usize..512usize {
+            let k = if pass == 0usize { i } else { 511usize - i }
+            let cp = 65u32 + (k % 32usize).as(u32);
+            let px = 12u16 + (k / 128usize).as(u16);
+            let phase = (k / 32usize % 4usize).as(u8);
+            let glyph = atlas.get_or_rasterize(cp, px, phase + 4u8)! {
+                _ => builtin.control.runtime_abort(),
+            }
+            check(glyph.codepoint == cp and glyph.font_px == px);
+            check(glyph.flags.subpixel_phase() == phase);
+            if k == 0usize {
+                check(glyph.atlas_x == first.atlas_x and glyph.atlas_y == first.atlas_y);
+            }
+        }
+        check(atlas.entry_count() == 512usize);
+    }
+    atlas.reset();
+    let emoji = atlas.get_or_rasterize(0x1F680u32, 16u16, 3u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let same = atlas.get_or_rasterize(0x1F680u32, 16u16, 0u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(emoji.flags.subpixel_phase() == 0u8 and same.atlas_x == emoji.atlas_x);
+    check(atlas.entry_count() == 1usize);
+    let restored = atlas.get_or_rasterize(65u32, 12u16, 0u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(restored.codepoint == 65u32 and atlas.entry_count() == 2usize);
+}
+
+test silver_text_atlas_failed_insert_keeps_existing_hits {
+    var atlas = GlyphAtlas.new(0u32, 0u32, 20u32, 20u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(atlas.mask_bytes().len() == 0usize);
+    check(atlas.color_bytes().len() == 1600usize);
+    for byte in atlas.color_bytes() {
+        check(byte.* == 0u8);
+    }
+    for phase in 0u8..4u8 {
+        let glyph = atlas.get_or_rasterize(0x1F680u32, 16u16, phase)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(glyph.codepoint == 0x1F680u32);
+        check(atlas.get_or_rasterize(0x1F681u32, 16u16, phase) matches error FontErr.AtlasFull);
+        check(atlas.entry_count() == 1usize);
+    }
+    atlas.reset();
+    let next = atlas.get_or_rasterize(0x1F681u32, 16u16, 1u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(next.codepoint == 0x1F681u32 and atlas.entry_count() == 1usize);
+}
