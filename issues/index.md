@@ -1652,3 +1652,15 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `-p luna --test fcu_bitvec_opt_codegen_e2e -- issue_0215_nested --test-threads=2` 基线退出 101（bj93d21f，两处 E2262），修复后 O0/O2 均通过，退出 0（77cfnmnn）。
 - `-p luna --test fcu_bitvec_opt_codegen_e2e --test fcu_contract_parity_e2e --test fcu_abi_traps_bitvec_index_e2e --test operator_postfix_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0215 issue_0317 issue_0031 bitvec_opt_ operator_postfix unimplemented_postfix issue_0331 --test-threads=2` 退出 0（ykx3viun），21 项通过。
 - `-p fcu -p fcu_tyres -p fcu_elab --lib -- --test-threads=2` 退出 0（ozgelku_），fcu 5 项通过，另两个 crate 的 lib 目标没有单元用例。
+
+### 2026-12-16 · @hydrogen · #0309 函数值的执行上下文 ABI
+
+请在 `997fedcf` 后合入 `codex/simd-lane-checks` 的 `4dd24b33`。按 `docs/algebraic-effect-and-delimited-continuation/index.md` 的入口兼容性要求，函数体因 intrinsic 需要执行上下文而签名不能传递时，取函数值报 E2268，提示直接调用。保留 `builtin.ev_capture_slice`、`builtin.ev_swap_ancestor` 直接调用及普通同型函数指针。未引入捕获上下文的适配器。
+
+`fcu_elab` 新增对 `fcu_iir` 的依赖以共用 ABI 判定。源码检查索引 HIR 中的 intrinsic 所属声明，保存函数体 elaboration 后的上下文需求。IIR 验证在被调方信息已填充后复核 FnRef。未单独验证没有源 HIR 的外部入口。
+
+在 `/home/fin/.codex/worktrees/a51c/luna` 运行 `python3 -B development/check.py --timeout 900 -- test --jobs 2`，后续参数与 `/tmp/luna-tools-*/result.json` 日志如下。
+
+- `-p luna --test fcu_effect_rows_e2e -- issue_0309 --test-threads=2` 基线退出 101（ya5xojpv），函数值转换未报错。初版修复后退出 0（1g88bkhf）。
+- `-p fcu_iir --lib -- --test-threads=2` 退出 0（k1q0bbl_），23 项通过。
+- `-p luna --test fcu_effect_rows_e2e --test fcu_contract_parity_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0309 issue_0308 issue_0318 issue_0310 issue_0056 issue_0009_c_abi issue_0015 --test-threads=2` 退出 0（w19b53z9），11 项通过，含最终 E2268 拒绝例与 O0/O2 直接调用、间接调用、效应和续体回归。
