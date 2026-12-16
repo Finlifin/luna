@@ -1640,3 +1640,15 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `-p luna --test fcu_bitvec_opt_codegen_e2e --test fcu_contract_parity_e2e --no-fail-fast -- issue_0215_dynamic issue_0317 --test-threads=2` 退出 101（v71p2cpd），动态写回被拒、读宽度推导错误。初版运行时宽度测试另有不合法转换，改为直接比较位串。
 - `-p comptime_vm --test tier_parity -- issue_0215 --test-threads=2` 退出 101（ux7x1et1），错误长度读取返回成功。修复后 `-p comptime_vm --lib --test tier_parity -- --test-threads=2` 退出 0（4jk79ohb），18 项通过。
 - `-p luna --test fcu_bitvec_opt_codegen_e2e --test fcu_contract_parity_e2e --test fcu_abi_traps_bitvec_index_e2e --no-fail-fast -- issue_0215 issue_0317 issue_0031 bitvec_opt_ --test-threads=2` 最终退出 0（ui3z40pb），14 项通过，含 O0/O2 原生执行、运行时检查、编译期诊断与真实源码常量求值。
+
+### 2026-12-16 · @hydrogen · #0215 多级位选择与复合写回
+
+请在 `bf9bc4cf` 后合入 `codex/simd-lane-checks` 的 `234baff0`。前端原先拒绝嵌套位段，复合赋值只支持局部静态位段。现按 `docs/resource-management/bindings.md` 保留完整相对路径，复合写回按顺序保存指针与动态端点，调用普通运算协议并检查输出类型。原生测试检查下标调用次数、旧位段读取与右侧更新的保留，编译期测试覆盖条件表达式中的枚举变体。
+
+中间位段需要已知宽度。上下文推导使用一致的具体协议输入，尚不能从泛型约束反推宽度，也不会在多个不同宽度之间任选。
+
+在 `/home/fin/.codex/worktrees/a51c/luna` 运行 `python3 -B development/check.py --timeout 900 -- test --jobs 2`，后续参数和 `/tmp/luna-tools-*/result.json` 日志如下。
+
+- `-p luna --test fcu_bitvec_opt_codegen_e2e -- issue_0215_nested --test-threads=2` 基线退出 101（bj93d21f，两处 E2262），修复后 O0/O2 均通过，退出 0（77cfnmnn）。
+- `-p luna --test fcu_bitvec_opt_codegen_e2e --test fcu_contract_parity_e2e --test fcu_abi_traps_bitvec_index_e2e --test operator_postfix_e2e --test fcu_opt_cast_undef_cmtt_soundness_e2e --no-fail-fast -- issue_0215 issue_0317 issue_0031 bitvec_opt_ operator_postfix unimplemented_postfix issue_0331 --test-threads=2` 退出 0（ykx3viun），21 项通过。
+- `-p fcu -p fcu_tyres -p fcu_elab --lib -- --test-threads=2` 退出 0（ozgelku_），fcu 5 项通过，另两个 crate 的 lib 目标没有单元用例。
