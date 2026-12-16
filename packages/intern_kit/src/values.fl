@@ -29,6 +29,8 @@ where
     A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn buffer(*self) -> MemoryView = self.table.storage.buffer();
+
     pub fn new() -> Self {
         Self { table: FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc> { storage: Storage<Tag, T, A, alloc>.new() } }
     }

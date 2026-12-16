@@ -126,11 +126,11 @@ where
                 index
             },
         }
-        if self.row(id).value.* is hit? do {
+        if self.row(id).value.*.is_some() {
             if self.stack.last() is parent? do {
                 self.connect(parent, id)!;
             }
-            return hit;
+            return self.row(id).value.*;
         }
         let depth = self.depth();
         self.stack.try_push(id)!;
@@ -138,12 +138,22 @@ where
         null
     }
 
-    pub fn try_request(*self, key: K) -> ![AllocErr, QueryErr] ?V {
+    pub fn try_request(*self, key: K) -> ![AllocErr, QueryErr] ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and builtin.connect(key'cell, self)
+            and kill(self.stack.buffer()) and kill(self.rows.buffer()) and kill(self.keys.buffer()) and kill(.heap) and system(),
+    {
         let known = self.check_cycle(key)!;
         self.begin(key, known)
     }
 
-    pub fn request(*self, key: K) -> !DecideAllocErr(alloc) !QueryErr ?V {
+    pub fn request(*self, key: K) -> !DecideAllocErr(alloc) !QueryErr ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and builtin.connect(key'cell, self)
+            and kill(self.stack.buffer()) and kill(self.rows.buffer()) and kill(self.keys.buffer()) and kill(.heap) and system(),
+    {
         let known = self.check_cycle(key)!;
         deliver_alloc<alloc>(self.begin(key, known))
     }
@@ -158,12 +168,22 @@ where
         let _ = self.stack.pop();
     }
 
-    pub fn try_finish(*self, value: V) -> ![AllocErr, QueryErr] void {
+    pub fn try_finish(*self, value: V) -> ![AllocErr, QueryErr] void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and builtin.connect(value'cell, self)
+            and kill(self.stack.buffer()) and kill(self.rows.buffer()) and kill(.heap) and system(),
+    {
         let id? = self.stack.last() else { return error QueryErr.NoActiveQuery; }
         self.publish(id, value)
     }
 
-    pub fn finish(*self, value: V) -> !DecideAllocErr(alloc) !QueryErr void {
+    pub fn finish(*self, value: V) -> !DecideAllocErr(alloc) !QueryErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and builtin.connect(value'cell, self)
+            and kill(self.stack.buffer()) and kill(self.rows.buffer()) and kill(.heap) and system(),
+    {
         let id? = self.stack.last() else { return error QueryErr.NoActiveQuery; }
         deliver_alloc<alloc>(self.publish(id, value))
     }
@@ -174,14 +194,22 @@ where
         }
     }
 
-    pub fn cancel(*self) -> !QueryErr void {
+    pub fn cancel(*self) -> !QueryErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.stack.buffer()) and kill(self.rows.buffer()) and kill(.heap) and system(),
+    {
         let id? = self.stack.pop() else { return error QueryErr.NoActiveQuery; }
         self.cycle.* = null;
         self.row(id).active.* = null;
         self.detach(id);
     }
 
-    pub fn cancel_all(*self) {
+    pub fn cancel_all(*self)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.stack.buffer()) and kill(self.rows.buffer()) and kill(.heap) and system(),
+    {
         while not self.stack.is_empty() {
             self.cancel().unwrap();
         }
@@ -210,12 +238,20 @@ where
         head
     }
 
-    pub fn try_invalidate(*self, key: K) -> ![AllocErr, QueryErr] usize {
+    pub fn try_invalidate(*self, key: K) -> ![AllocErr, QueryErr] usize
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(key'cell, .heap) and builtin.write(.heap)
+            and kill(self.rows.buffer()) and kill(.heap) and system(),
+    {
         return error QueryErr.Busy while self.depth() != 0usize;
         self.evict(key)
     }
 
-    pub fn invalidate(*self, key: K) -> !DecideAllocErr(alloc) !QueryErr usize {
+    pub fn invalidate(*self, key: K) -> !DecideAllocErr(alloc) !QueryErr usize
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(key'cell, .heap) and builtin.write(.heap)
+            and kill(self.rows.buffer()) and kill(.heap) and system(),
+    {
         return error QueryErr.Busy while self.depth() != 0usize;
         deliver_alloc<alloc>(self.evict(key))
     }
