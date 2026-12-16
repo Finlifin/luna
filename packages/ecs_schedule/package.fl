@@ -1,0 +1,8 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "ecs_schedule",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: { std: { namespace: "lang.flurry" }, ecs_events: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../ecs_events" } },
+}

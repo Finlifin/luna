@@ -1,0 +1,54 @@
+use std.collections.VecDeque;
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+-- A single consumer sees a stable FIFO prefix between publication barriers.
+pub struct Events
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    queue: VecDeque<T, .A = A, .allocator = allocator>,
+    visible: usize,
+}
+
+impl Events<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self { queue: VecDeque<T, .A = A, .allocator = alloc>.new(), visible: 0usize }
+    }
+
+    pub spec fn buffer(*self) -> MemoryView = self.queue.buffer();
+
+    pub fn ready(*self) -> usize = self.visible.*;
+
+    pub fn pending(*self) -> usize = self.queue.len() - self.visible.*;
+
+    pub fn emit(*self, event: T) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.queue.push_back(event)
+    }
+
+    -- Unconsumed events stay ahead of newly published events.
+    pub fn publish(*self) {
+        self.visible.* = self.queue.len();
+    }
+
+    pub fn receive(*self) -> ?T
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+    {
+        return null while self.visible.* == 0usize;
+        self.visible.* -= 1usize;
+        self.queue.pop_front()
+    }
+}

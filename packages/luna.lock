@@ -316,6 +316,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ecs_events"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "ecs_events"
+entry = "src/lib.fl"
+checksum = "sha256:b4eb5058edddb62fba20459f91da0585d67a6dc94f8952f522601467a1707392"
+dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
 name = "ecs_grid"
 namespace = "lang.flurry.packages"
 version = "0.1.0"
@@ -323,6 +334,18 @@ path = "ecs_grid"
 entry = "src/lib.fl"
 checksum = "sha256:9f60f5f939575ef023b022712ecc5a7307bb930184dcff528e0d2e3374a3565a"
 dependencies = [
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "ecs_schedule"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "ecs_schedule"
+entry = "src/lib.fl"
+checksum = "sha256:413932a7aa1fbe05aaa52f625d46aaac7d142d346eb5b213b91121e0e2a9b412"
+dependencies = [
+  "ecs_events = ecs_events 0.1.0 (ecs_events)",
   "std = std (sysroot)",
 ]
 

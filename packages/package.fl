@@ -49,6 +49,8 @@ pub const UMBRELLA = {
         "ecs_core",
         "ecs_grid",
         "ecs_time",
+        "ecs_schedule",
+        "ecs_events",
         "small_vec",
         "thin_vec",
         "soa_kit",

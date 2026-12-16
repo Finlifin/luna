@@ -117,6 +117,8 @@ explains how to compare the output with Ariadne 0.5.1.
 | [`ecs_core`](ecs_core/README.md) | `slot_map`, `std` | Generational entities, typed component stores and live joins |
 | `ecs_grid` | `std` | Checked 3D cell indexing, face neighbors and open terrain movement |
 | `ecs_time` | `std` | Fixed simulation ticks with bounded catch-up and retained backlog |
+| `ecs_events` | `std` | Single-consumer FIFO with explicit publication and retained unread events |
+| `ecs_schedule` | `ecs_events`, `std` | Serial systems grouped by 64-bit access masks, with a deferred command barrier |
 | `btree` | `std` | Configurable-order cache-friendly `BTreeMap` & `BTreeSet` with split/borrow/merge & invariant checker |
 | `lru_cache` | `std` | O(1) intrusive-index `LruCache` + SOSP-2023 `S3FifoCache` + algebraic `effect on_evict` |
 | `bitset` | `std` | 64-bit word-packed `BitSet` (hardware `popcnt`/`ctz`/`clz`, `rank`/`select`, `BitVec` slices) + sparse `RunBitmap` |

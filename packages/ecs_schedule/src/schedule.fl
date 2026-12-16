@@ -1,0 +1,58 @@
+use builtin.math.{bit_and, bit_or}
+use ecs_events.Events;
+use std.mem.Allocator;
+use std.prelude.*;
+
+-- Assign a bit to each component or shared resource in a schedule.
+pub struct Access {
+    pub reads: u64,
+    pub writes: u64,
+}
+
+derive Copy, Clone for Access;
+
+impl Access {
+    pub pure fn conflicts(self, other: Self) -> bool {
+        bit_and(self.writes, bit_or(other.reads, other.writes)) != 0u64 or bit_and(self.reads, other.writes) != 0u64
+    }
+
+    pub pure fn merge(self, other: Self) -> Self {
+        Access { reads: bit_or(self.reads, other.reads), writes: bit_or(self.writes, other.writes) }
+    }
+}
+
+{- Preserve declaration order and start a new batch at each access conflict.
+   Execute serially. Apply deferred commands once after the last system, so
+   structural mutations never invalidate a running query. -}
+pub fn run(
+    systems: Slice<Access>,
+    commands: *Events<T, .A = A, .allocator = alloc>,
+    execute: %c fn(usize, usize, *Events<T, .A = A, .allocator = alloc>),
+    apply: %d fn(T),
+) -> usize
+where
+    T,
+    A :- Allocator,
+    quote alloc: lift *A,
+    c: Type.vars.Closure,
+    d: Type.vars.Closure,
+    outcomes modify(commands) and builtin.read(.external) and builtin.write(.external) and kill(commands.buffer()) and kill(.external) and system(),
+{
+    var active = Access { reads: 0u64, writes: 0u64 }
+    var batch = 0usize;
+    for i in 0usize..systems.len() {
+        let next = systems[i].*;
+        if active.conflicts(next) {
+            batch += 1usize;
+            active = Access { reads: 0u64, writes: 0u64 }
+        }
+        active = active.merge(next);
+        execute(i, batch, commands);
+    }
+    commands.publish();
+    while commands.receive() is command? do {
+        apply(command);
+    }
+    return 0usize while systems.is_empty();
+    batch + 1usize
+}
