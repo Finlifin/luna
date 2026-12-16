@@ -11,6 +11,7 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    captures: usize,
     c_abi: bool,
     imported: bool,
     cases: ?Tuple<usize, usize>,
@@ -164,6 +165,7 @@ enum DefaultValue {
 derive Clone, Copy for DefaultValue;
 
 pub struct Parameter {
+    capture: ?usize,
     variadic: bool,
     pending: usize,
     effects: usize,
@@ -428,6 +430,49 @@ fn verify_contracts(
             if provided != requirements.len() {
                 s.reject(requirements[0usize].start.*, "missing required trait method");
             }
+        }
+    }
+}
+
+-- A deferred annotation can refer only to preceding comptime values.
+-- Their slots follow the clause environment, but are never exposed as
+-- additional explicit angle arguments.
+fn capture_inputs(
+    s: Input,
+    ty: *TypeUse,
+    owner: usize,
+    scope: *Namespace,
+    clause: *?usize,
+    names: Slice<ParameterSource>,
+    first: usize,
+    earlier: Slice<IndexInput>,
+    slots: Slice<?usize>,
+) {
+    return while not ty.delayed.*;
+    for i in 0usize..ty.nodes.len() {
+        let node = ty.nodes[i];
+        continue while node.prefix.* != Prefix.plain or node.arity.* != 0usize;
+        for j in 0usize..earlier.len() {
+            var p = earlier[j].name.*;
+            continue while identifier(s, p.ref) != node.path.as_str();
+            if not names[first + j].early.* {
+                s.reject(p, "runtime parameter in deferred type");
+            }
+            if clause.*.is_none() {
+                clause.* = scope.callable_binder(owner);
+            }
+            let header = clause.*.unwrap();
+            if slots[j].*.is_none() {
+                var slot = scope.generic_count(header);
+                for k in 0usize..slots.len() {
+                    if slots[k].*.is_some() {
+                        slot += 1usize;
+                    }
+                }
+                slots[j].* = slot;
+            }
+            node.prefix.* = .captured(.variable(header, slots[j].*.unwrap(), earlier[j].ty.*));
+            break;
         }
     }
 }
@@ -1284,10 +1329,24 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         let variables = scope.variables(sig.clause.*);
         let first = params.len();
         let indices = Vec<IndexInput>.new();
-
+        let captures = Vec<?usize>.new();
+        let s = files[sig.owner.*].input();
         for j in sig.first.*..sig.first.* + sig.count.* {
+            capture_inputs(s, types[j], sig.owner.*, scope.ref, clause.ref, names.as_slice(), sig.first.*, indices.as_slice(), captures.as_slice());
+            captures.push(null);
             let ty = types[j].resolve_in(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject);
             indices.push(IndexInput { name: names[j].name.*, ty: ty });
+        }
+        sig.result match {
+            out? =>
+                capture_inputs(s, out, sig.owner.*, scope.ref, clause.ref, names.as_slice(), sig.first.*, indices.as_slice(), captures.as_slice()),
+            null => {},
+        }
+        var count_captured = 0usize;
+        for j in 0usize..captures.len() {
+            if captures[j].*.is_some() {
+                count_captured += 1usize;
+            }
         }
         for j in sig.first.*..sig.first.* + sig.count.* {
             let ty = indices[j - sig.first.*].ty.*;
@@ -1327,6 +1386,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             parameters
                 .push(
                     Parameter {
+                        capture: captures[j - sig.first.*].*,
                         variadic: names[j].variadic.*,
                         pending: names[j].effects.*,
                         effects: effects,
@@ -1357,7 +1417,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         indices.as_slice(),
                     );
             params.push(ty);
-            parameters.push(Parameter { variadic: false, pending: head, effects: effects, early: false, name: pos, fallback: null });
+            parameters.push(Parameter { capture: null, variadic: false, pending: head, effects: effects, early: false, name: pos, fallback: null });
             logical += 1usize;
         }
         let result = sig.result match {
@@ -1399,6 +1459,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     is_inline: sig.is_inline.*,
                     member: null,
                     logical: logical,
+                    captures: count_captured,
                     c_abi: abi,
                     imported: sig.imported.*,
                     boundary: sig.imported.* or sig.access.* == Access.public,
@@ -1454,6 +1515,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 let slot = scope.effect_slots[arm.slot.*];
                 var callback = original;
                 callback.handler = true;
+                callback.captures = 0usize;
                 callback.row = null;
                 callback.first = params.len();
                 callback.count = arm.names.len();
@@ -1472,7 +1534,17 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 callback.result = slot.result.*;
                 for j in 0usize..arm.names.len() {
                     parameters
-                        .push(Parameter { variadic: false, pending: 0usize, effects: 0usize, early: false, name: arm.names[j].*, fallback: null });
+                        .push(
+                            Parameter {
+                                capture: null,
+                                variadic: false,
+                                pending: 0usize,
+                                effects: 0usize,
+                                early: false,
+                                name: arm.names[j].*,
+                                fallback: null,
+                            },
+                        );
                     params.push(slot.params[j].*);
                 }
                 decls.push(callback);
@@ -1564,6 +1636,14 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
             let variables = scope.variables(decls[i].clause.*);
             for j in 0usize..variables.len() {
                 env.push(variables[j].*);
+            }
+            let d = decls[i].*;
+            for j in 0usize..d.captures {
+                for k in 0usize..d.count {
+                    continue while parameters[d.first + k].capture.* != variables.len() + j;
+                    env.push(.variable(d.clause.unwrap(), variables.len() + j, params[d.first + k].*));
+                    break;
+                }
             }
         }
         let (body, loans) =
@@ -1845,7 +1925,7 @@ impl Resolver {
                                 node.prefix.* = .captured(.runtime(.value(self.function_index.*, value), t));
                                 continue;
                             }
-                            for k in 0usize..self.env.*.len() {
+                            for k in 0usize..self.scope.*.generic_count(header) {
                                 let (pos, _)? = self.scope.*.value_slot(header, k) else { continue; }
                                 if pos == self.parameters[self.first.* + j].name.* {
                                     node.prefix.* = .captured(self.env[k].*);
@@ -2367,8 +2447,9 @@ impl Resolver {
 
     fn request(*self, s: Input, callee: usize, header: usize, bindings: Slice<?Argument>) -> usize {
         let types = Vec<Argument>.new();
+        let arity = self.scope.*.generic_count(header);
         for i in 0usize..bindings.len() {
-            if bindings[i].*.is_none() {
+            if i < arity and bindings[i].*.is_none() {
                 bindings[i].* = self.scope.*.default_input(self.files.*, header, i, types.as_slice());
             }
             let ty? = bindings[i].* else { s.reject(self.p.*, "cannot infer clause input"); }
@@ -2377,7 +2458,7 @@ impl Resolver {
 
         -- An open body is checked but never lowered. Its calls are
         -- resolved again when a concrete use instantiates the body.
-        self.scope.*.check_bounds(self.files.*, s, self.p.*, header, types.as_slice());
+        self.scope.*.check_bounds(self.files.*, s, self.p.*, header, types.as_slice().slice(0usize, arity).unwrap());
         return callee while self.symbolic.*;
 
         -- Hole indices count runtime slots only. Repeated identities share
@@ -2732,6 +2813,24 @@ impl Resolver {
         answer
     }
 
+    fn bind_capture(*self, s: Input, signature: Declaration, i: usize, value: usize, bindings: Slice<?Argument>) {
+        let slot? = self.parameters[signature.first + i].capture.* else { return; }
+        let input = self.body.ops[value].* match {
+            .boolean(b) => Argument.boolean(b),
+            .integer(n, kind) => {
+                let negative = kind.signed() and n > 9223372036854775807u64;
+                Argument.integer(if negative { 0u64.wrapping_sub(n) } else { n }, negative)
+            },
+            .clause(index, _) => self.env[index].*,
+            .param(index, _) => {
+                let capture? = self.parameters[self.first.* + index].capture.* else { s.reject(self.p.*, "unresolved comptime parameter"); }
+                self.env[capture].*
+            },
+            _ => s.reject(self.p.*, "expected scalar comptime value"),
+        }
+        bindings[slot].* = input;
+    }
+
     fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize, bindings: Vec<?Argument>) -> usize {
         let signature = decls[callee].*;
         self.check_safety(s, signature.is_unsafe);
@@ -2743,6 +2842,9 @@ impl Resolver {
                 }
             },
             null => {},
+        }
+        for j in 0usize..signature.captures {
+            bindings.push(null);
         }
         let slots = Vec<?usize>.new();
         for i in 0usize..signature.count {
@@ -2802,11 +2904,18 @@ impl Resolver {
             let actual = self.body.types[arg].*;
             let valid = ty match {
                 known? => actual == known,
-                null => self.scope.*.unify(formal, actual, bindings.as_slice()),
+                -- An unresolved computation supplies no inference evidence.
+                -- A later named argument or default can still close it.
+                null =>
+                    formal match {
+                        .deferred(_) => true,
+                        _ => self.scope.*.unify(formal, actual, bindings.as_slice()),
+                    },
             }
             if not valid {
                 s.reject(self.p.*, "argument type mismatch");
             }
+            self.bind_capture(s, signature, slot, arg, bindings.as_slice());
             slots[slot].* = arg;
             break while take(s, self.p, ")");
             expect(s, self.p, ",");
@@ -2849,6 +2958,9 @@ impl Resolver {
                 },
             }
             if self.parameters[signature.first + i].early.* {
+                if slots[i].*.is_none() {
+                    self.bind_capture(s, signature, i, value, bindings.as_slice());
+                }
                 let known = self.body.ops[value].* match {
                     .clause(_, .pointer(_)) => false,
                     .clause(_, _) => true,
@@ -2869,6 +2981,14 @@ impl Resolver {
             return self.dispatch(s, decls, callee, args.as_slice(), signature.result, signature.row);
         }
         let target = self.request(s, callee, signature.clause.unwrap(), bindings.as_slice());
+        for i in 0usize..signature.count {
+            let formal = self.params[signature.first + i].*;
+            let .deferred(_) = formal else { continue; }
+            let ty? = self.scope.*.substitute(self.files.*, formal, bindings.as_slice()) else { s.reject(self.p.*, "unresolved argument type"); }
+            if self.body.types[args[i].*].* != ty {
+                s.reject(self.p.*, "deferred argument type mismatch");
+            }
+        }
         let result? = self.scope.*.substitute(self.files.*, signature.result, bindings.as_slice()) else {
             s.reject(self.p.*, "unresolved call result");
         }
@@ -3680,7 +3800,7 @@ fn resolve(
     let locals = Vec<Local>.new();
     d.clause match {
         header? => {
-            for j in 0usize..env.len() {
+            for j in 0usize..scope.generic_count(header) {
                 let (pos, ty)? = scope.value_slot(header, j) else { continue; }
                 let value = env[j].* match {
                     .global(id, .pointer(ptr)) => {

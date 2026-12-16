@@ -504,6 +504,13 @@ where flag: bool
 fn main() -> i32 { if keep<true>(true) { keep<false>(42) } else { 0 } }
 """
 
+DEFER_INPUT = PICK_TYPE + """fn keep(comptime flag: bool, value: defer Pick(flag)) -> defer Pick(flag)
+{
+    value
+}
+fn main() -> i32 { if keep(true, true) { keep(false, 42) } else { 0 } }
+"""
+
 RUNTIME_PACK = """struct Pack { n: i32 }
 fn read(...args: Pack) -> i32 { args.n }
 fn main() -> i32 { read(.args = Pack { n: 42 }) }
@@ -1340,6 +1347,25 @@ fn main() -> i32 { let k = Key {} k.get() }
     "null_join_incompatible": (NULL_JOIN.replace("-> ?Entry", "-> ?i32"), None),
     "ct_variadic_named": (CT_VARIADIC, 42),
     "ct_variadic_fixed": (CT_VARIADIC.replace("...args: Pack", "first: bool, ...args: Pack, .other: bool = false").replace("read(.args", "read(true, .other = true, .args"), 42),
+    "defer_input_forward": (DEFER_INPUT.replace("fn main()", """fn relay(comptime b: bool, x: defer Pick(b)) -> defer Pick(b) {
+    keep(b, x)
+}
+fn main()""").replace("keep(true, true)", "relay(true, true)").replace("keep(false, 42)", "relay(false, 42)"), 42),
+    "defer_input_default": (PICK_TYPE + """
+fn take(comptime .flag: bool = false, v: defer Pick(flag)) -> defer Pick(flag) { v }
+fn main() -> i32 { take(42) }
+""", 42),
+    "defer_input_named_wrong": (PICK_TYPE + """
+fn take(comptime .flag: bool = false, v: defer Pick(flag)) -> defer Pick(flag) { v }
+fn main() -> i32 { if take(42, .flag = true) { 42 } else { 0 } }
+""", None),
+    "defer_input_named": (PICK_TYPE + """
+fn take(comptime .flag: bool = true, v: defer Pick(flag)) -> defer Pick(flag) { v }
+fn main() -> i32 { take(42, .flag = false) }
+""", 42),
+    "defer_input": (DEFER_INPUT, 42),
+    "defer_input_wrong": (DEFER_INPUT.replace("keep(false, 42)", "keep(false, true)"), None),
+    "defer_input_runtime": (DEFER_INPUT.replace("keep(true, true)", "keep(1 == 1, true)"), None),
     "defer_clause": (DEFER_CLAUSE, 42),
     "defer_clause_wrong": (DEFER_CLAUSE.replace("keep<true>(true)", "keep<true>(42)"), None),
     "defer_clause_domain": (DEFER_CLAUSE.replace("where flag: bool", "where flag: i32").split("fn main")[0] + "fn main() -> i32 = 42;", None),

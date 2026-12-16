@@ -665,8 +665,9 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         }
         if instance.function.* >= base and d.strategy.is_none() {
             let clauses = program.requests[instance.function.* - base].inputs;
-            arguments = std.fmt.format("G{}_", clauses.len() + ordinary);
-            for k in 0usize..clauses.len() {
+            let arity = clauses.len() - original.captures;
+            arguments = std.fmt.format("G{}_", arity + ordinary);
+            for k in 0usize..arity {
                 let input = clauses[k].*;
                 specialization.push(fl3.argument(program.scope, files, packages, input));
                 input match {

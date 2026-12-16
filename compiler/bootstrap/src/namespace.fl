@@ -1470,6 +1470,12 @@ impl Namespace {
         null
     }
 
+    fn callable_binder(*self, owner: usize) -> usize {
+        let id = self.headers.len();
+        self.headers.push(Header { parent: null, owner: owner, params: Vec<Parameter>.new(), body: .callable });
+        id
+    }
+
     fn rigid_type(*self, s: Input, owner: usize, pos: usize) -> ValueType {
         let id = self.headers.len();
         let params = Vec<Parameter>.new();
