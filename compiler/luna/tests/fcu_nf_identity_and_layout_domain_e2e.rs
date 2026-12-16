@@ -803,3 +803,23 @@ fn closed_nominal_formation_in_declarations() {
     );
     assert_eq!(errors, 0, "{diagnostics}");
 }
+
+#[test]
+fn local_quote_checks_the_substituted_nominal_carrier() {
+    for (name, input) in [("address", "a.ref"), ("snapshot", "ptr")] {
+        let src = format!(
+            r#"
+struct Ticket where T, quote owner: lift *T {{ bias: i32 }}
+fn main() -> i32 {{
+    let a = 1i32;
+    let ptr = a.ref;
+    let token = Ticket<u32, {input}> {{ bias: 42 }}
+    token.bias
+}}
+"#
+        );
+        assert_check_rejects(name, &src, &["quoted argument", "u32", "i32"]);
+        let (errors, diagnostics) = check_source(name, &src.replace("Ticket<u32", "Ticket<i32"));
+        assert_eq!(errors, 0, "{diagnostics}");
+    }
+}

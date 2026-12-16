@@ -19450,6 +19450,95 @@ fn runtime_env_for_type_inputs(
     Ok(elab.intern_runtime_env(&physical))
 }
 
+/// Hole substitution erases the source operation. Check the carrier while
+/// both the source path and the instantiated nominal domains are available.
+/// A pointer-shaped environment slot alone cannot establish pointee equality.
+fn check_local_carriers(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    inputs: &[OwnedExprId],
+    ty: TypeRef,
+) -> ElabResult<()> {
+    if inputs.is_empty() || ty.env.is_empty() {
+        return Ok(());
+    }
+    let pool = &elab.pt.fcu.pool;
+    let atoms = pool.env_atoms(ty.env);
+    let mut pending: SmallVec<[TermId; 8]> = smallvec::smallvec![ty.core];
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let Some(term) = pending.pop() {
+        if term.is_preinterned() || !seen.insert(term) {
+            continue;
+        }
+        semantic_pool::runtime_env::map_term_children(pool, elab.tid(), term, |child, _| {
+            pending.push(child);
+            child
+        });
+        let TermData::Nominal { decl, args } = pool.view(term) else {
+            continue;
+        };
+        if !args.iter().any(|&arg| pool.sort(arg) == Sort::Runtime) {
+            continue;
+        }
+        let sig = elab.pt.ensure_decl_sig(decl, exec)?;
+        let params = decode_param_decls(pool, sig.type_params);
+        for (pd, &arg) in params.iter().zip(&args) {
+            let TermData::Hole {
+                index,
+                sort: Sort::Runtime,
+            } = pool.view(arg)
+            else {
+                continue;
+            };
+            let Some(&origin) = atoms.get(index as usize) else {
+                continue;
+            };
+            let domain = subst_term(pool, elab.tid(), pd.domain, 0, &args);
+            let TermData::Lift(expected) = pool.view(domain) else {
+                continue;
+            };
+            if !is_closed_concrete_term(pool, expected) || expected == TermId::ANY_TYPE {
+                continue;
+            }
+            for &input in inputs {
+                let (target, address) = quote_path(file, input);
+                let Some(loc) = lookup_local_from_expr(elab, file, target) else {
+                    continue;
+                };
+                let atom = elab
+                    .locals
+                    .extra(loc)
+                    .and_then(|e| e.runtime_atom)
+                    .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0));
+                if atom != origin {
+                    continue;
+                }
+                let value = elab.locals.slots[loc.index()].ty.core;
+                let actual = if address {
+                    pool.intern_term(elab.tid(), &TermKey::Pointer(value))
+                } else {
+                    value
+                };
+                if actual != expected && is_closed_concrete_term(pool, actual) {
+                    if elab.undo.in_speculative_probe() {
+                        return Err(ElabError::TransitiveFail);
+                    }
+                    let want = crate::type_display::format_term(elab.pt.fcu, expected);
+                    let got = crate::type_display::format_term(elab.pt.fcu, actual);
+                    let msg = format!("quoted argument expects `{want}`, found `{got}`");
+                    return Err(ElabError::Failed(elab.emit_error(
+                        file.expr(input).span,
+                        Some(2202),
+                        msg,
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn eval_scoped_type_inputs(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -19462,6 +19551,7 @@ fn eval_scoped_type_inputs(
     let mut bound = (!inputs.is_empty()).then(|| scope.clone());
     let env = runtime_env_for_type_inputs(elab, file, &inputs, None, bound.as_mut())?;
     let core = eval_type_expr(exec, elab.pt, file, expr, bound.as_ref().unwrap_or(scope))?;
+    check_local_carriers(exec, elab, file, &inputs, TypeRef::new(core, env))?;
     Ok(if term_contains_hole(elab.pool(), core, 0) {
         TypeRef::new(core, env)
     } else {
@@ -19483,6 +19573,7 @@ fn extract_type_expr_runtime_env(
     let mut ce_hir = SmallVec::<[OwnedExprId; 4]>::new();
     collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir);
     let env = runtime_env_for_type_inputs(elab, file, &ce_hir, expected, None)?;
+    check_local_carriers(exec, elab, file, &ce_hir, TypeRef::new(ty_core, env))?;
     if !env.is_empty() {
         return Ok(env);
     }
@@ -30657,15 +30748,7 @@ fn argument_identity(elab: &UnitElab<'_, '_, '_>, ir_expr: ExprId) -> Option<Typ
     }
 }
 
-/// A quote names a fixed environment, not a future read of a reassignable
-/// slot. Taking a slot's address fixes its location without reading its value.
-/// Check at the point that still knows the source path: a RuntimeAtom alone
-/// cannot distinguish the two operations.
-fn checked_quote_local(
-    elab: &mut UnitElab<'_, '_, '_>,
-    file: &OwnedFileHir,
-    arg: OwnedExprId,
-) -> ElabResult<Option<LocalIdx>> {
+fn quote_path(file: &OwnedFileHir, arg: OwnedExprId) -> (OwnedExprId, bool) {
     let mut path = arg;
     loop {
         match file.expr(path).kind {
@@ -30684,10 +30767,22 @@ fn checked_quote_local(
             _ => break,
         }
     }
-    let (target, by_address) = match file.expr(path).kind {
+    match file.expr(path).kind {
         OwnedExprKind::Ref(inner) => (inner, true),
         _ => (path, false),
-    };
+    }
+}
+
+/// A quote names a fixed environment, not a future read of a reassignable
+/// slot. Taking a slot's address fixes its location without reading its value.
+/// Check at the point that still knows the source path: a RuntimeAtom alone
+/// cannot distinguish the two operations.
+fn checked_quote_local(
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    arg: OwnedExprId,
+) -> ElabResult<Option<LocalIdx>> {
+    let (target, by_address) = quote_path(file, arg);
     let span = file.expr(arg).span;
     let message = if let Some(loc) = lookup_local_from_expr(elab, file, target) {
         let slot = &elab.locals.slots[loc.index()];
