@@ -251,6 +251,7 @@ struct Signature {
 }
 
 struct Implementation {
+    is_unsafe: bool,
     clause: ?usize,
     owner: usize,
     pos: usize,
@@ -282,7 +283,7 @@ fn bind_implementations(scope: *Namespace, files: Slice<Source>, pending: Slice<
                 }
             }
         }
-        register(scope, files, instances.ref, owner, item.pos.*, subject, interface, null, item.clause.*);
+        register(scope, files, instances.ref, owner, item.pos.*, subject, interface, null, item.clause.*, item.is_unsafe.*);
     }
     instances
 }
@@ -469,7 +470,10 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 owner = parent;
                 continue;
             }
-            if not nested and take(s, p.ref, "impl") {
+            var impl_start = p;
+            let unsafe_impl = not nested and take(s, impl_start.ref, "unsafe");
+            if not nested and take(s, impl_start.ref, "impl") {
+                p = impl_start;
                 implementation = implementations.len();
                 let pos = p;
                 let head = TypeUse.parse(s, p.ref);
@@ -485,8 +489,12 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     p = end;
                 }
                 target match {
-                    ty? => implementations.push(Implementation { clause: clause, pos: pos, owner: owner, subject: ty, contract: head }),
-                    null => implementations.push(Implementation { clause: clause, pos: pos, owner: owner, subject: head, contract: null }),
+                    ty? =>
+                        implementations
+                            .push(Implementation { is_unsafe: unsafe_impl, clause: clause, pos: pos, owner: owner, subject: ty, contract: head }),
+                    null =>
+                        implementations
+                            .push(Implementation { is_unsafe: unsafe_impl, clause: clause, pos: pos, owner: owner, subject: head, contract: null }),
                 }
                 expect(s, p.ref, "{");
                 continue;
@@ -513,7 +521,13 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 p = stage.declare(scope.ref, s, probe, owner, access, true);
                 continue;
             }
-            if not nested and attribute.is_none() and take(s, p.ref, "trait") {
+
+            -- Trait safety constrains the implementation declaration. It
+            -- does not enter an unsafe expression context for member bodies.
+            var item_start = p;
+            let marked = not nested and take(s, item_start.ref, "unsafe");
+            if not nested and attribute.is_none() and take(s, item_start.ref, "trait") {
+                p = item_start;
                 let pos = p;
                 let name = identifier(s, p.ref);
                 contract = contracts.len();
@@ -521,14 +535,25 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 scope
                     .interfaces
                     .push(
-                        Interface { views: Vec<String>.new(), owner: owner, access: access, name: String.from_str(name), members: Vec<String>.new() },
+                        Interface {
+                            is_unsafe: marked,
+                            views: Vec<String>.new(),
+                            owner: owner,
+                            access: access,
+                            name: String.from_str(name),
+                            members: Vec<String>.new(),
+                        },
                     );
                 contracts.push(Vec<Signature>.new());
                 expect(s, p.ref, "{");
                 continue;
             }
-            if not nested and take(s, p.ref, "derive") {
+            if not nested and take(s, item_start.ref, "derive") {
+                p = item_start;
                 if take(s, p.ref, "fn") {
+                    if marked {
+                        s.reject(p, "expected an unsafe derivation request");
+                    }
                     let id = derivations.declare_strategy(scope.ref, s, owner, p.ref, access);
                     strategy = id;
                     attribute match {
@@ -539,7 +564,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                     if attribute.is_some() {
                         s.reject(p, "expected derivation strategy");
                     }
-                    derivations.request(s, owner, p.ref);
+                    derivations.request(s, owner, p.ref, marked);
                 }
                 continue;
             }

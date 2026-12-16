@@ -31,7 +31,18 @@ fn register(
     interface: ?usize,
     strategy: ?usize,
     clause: ?usize,
+    marked: bool,
 ) {
+    let requires_unsafe = interface match {
+        id? => scope.interfaces[id].is_unsafe.*,
+        null => false,
+    }
+    if requires_unsafe and not marked {
+        files[owner].input().reject(pos, if strategy.is_some() { "expected unsafe derive" } else { "expected unsafe impl" });
+    }
+    if marked and not requires_unsafe and strategy.is_none() {
+        files[owner].input().reject(pos, "unsafe impl requires an unsafe trait");
+    }
     let unit = files[owner].unit.*;
     let local = files[scope.declaration(subject).owner.*].unit.* == unit;
     let s = files[owner].input();
@@ -73,6 +84,7 @@ struct Selection {
 }
 
 struct Request {
+    marked: bool,
     owner: usize,
     subject: TypeUse,
     selections: Vec<Selection>,
@@ -104,7 +116,7 @@ impl Derivations {
         self.strategies[strategy].methods.push(signature);
     }
 
-    fn request(*self, s: Input, owner: usize, p: *usize) {
+    fn request(*self, s: Input, owner: usize, p: *usize, marked: bool) {
         let selections = Vec<Selection>.new();
         while true {
             let pos = p.*;
@@ -132,7 +144,7 @@ impl Derivations {
         }
         let subject = TypeUse.parse(s, p);
         expect(s, p, ";");
-        self.requests.push(Request { owner: owner, subject: subject, selections: selections });
+        self.requests.push(Request { marked: marked, owner: owner, subject: subject, selections: selections });
     }
 
     fn expand(*self, scope: *Namespace, files: Slice<Source>, instances: *Vec<Instance>, functions: *Vec<FunctionSource>) {
@@ -189,7 +201,7 @@ impl Derivations {
                 let index? = chosen else { s.reject(pos, "missing default strategy"); }
                 let strategy = self.strategies[index];
                 let instance = instances.len();
-                register(scope, files, instances, owner, pos, subject, id, strategy.start.*, null);
+                register(scope, files, instances, owner, pos, subject, id, strategy.start.*, null, request.marked.*);
                 for k in 0usize..strategy.methods.len() {
                     functions.push(FunctionSource { signature: strategy.methods[k].*, implementation: instance });
                 }

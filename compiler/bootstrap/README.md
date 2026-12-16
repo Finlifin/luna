@@ -110,6 +110,9 @@ types preserve this requirement through indirect calls and trait matching.
 Safe functions can supply unsafe callbacks. Block exit restores the outer
 safety context. The bootstrap still applies its ordinary move and view
 checks inside unsafe blocks.
+Unsafe traits require an explicit `unsafe impl` or `unsafe derive` for
+each implementation. The marker does not change method call safety or
+provide an unsafe context inside a method.
 
 Explicit outcomes can bound access to pointer parameters, quoted pointers,
 nested fields and the constant, heap, local, global, TLS and external

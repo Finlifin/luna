@@ -940,6 +940,7 @@ impl Template {
 }
 
 pub struct Interface {
+    is_unsafe: bool,
     views: Vec<String>,
     members: Vec<String>,
     owner: usize,
