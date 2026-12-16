@@ -1,0 +1,16 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.demos",
+    name: "silver_bench",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_text" },
+        silver_draw: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_draw" },
+        silver_layout: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_layout" },
+        silver_raster: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_raster" },
+        silver_window: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_window" },
+        wgpu_kit: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/wgpu_kit" },
+    },
+}

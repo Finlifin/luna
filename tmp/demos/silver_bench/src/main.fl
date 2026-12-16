@@ -1,0 +1,154 @@
+use silver_draw.{Compositor, DualRenderBackend, FrameArena, Motion, Pose, PrimitiveStream, Transition}
+use silver_layout.{Rect, Vec2}
+use silver_raster.RasterCanvas;
+use silver_text.{GlyphAtlas, TextShaper, TextStyle}
+use silver_window.native.{DesktopWindow, GpuQueue, QueueChoice}
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+const CELL: str = "Order #1482  USD 297.50";
+const MIX: str = "Hello café שלום 1234 Мир";
+const LONG: str = "The quick brown fox jumps over the lazy dog. Silver measures line breaks, text layout and cached glyphs at a fixed width.";
+
+fn report(name: str, elapsed: u64, units: usize, check: usize) {
+    std.fmt.eprintln("{} {} {} {}", name, elapsed, units, check)! {
+        _ => builtin.control.runtime_abort(),
+    }
+}
+
+fn shape(atlas: *GlyphAtlas, shaper: *TextShaper, name: str, text: str, width: f32) {
+    for pass in 0usize..55usize {
+        var total = 0usize;
+        let start = std.time.Instant.now();
+        for i in 0usize..256usize {
+            let line = shaper.layout_text(atlas, text, TextStyle.new(16u16), width)! {
+                _ => builtin.control.runtime_abort(),
+            }
+            total += line.bounds().width.as(usize) + 1000usize * line.line_count();
+        }
+        report(name, start.elapsed().as_nanos().as(u64), 256usize, total);
+    }
+}
+
+fn scene(stream: *PrimitiveStream, atlas: *GlyphAtlas, shaper: *TextShaper, phase: usize, .layer: bool = false) {
+    stream.clear_commands();
+    stream.emit_clear(LinearColor.from_hex(0xffffffu32, 1.0f32));
+    let ink = LinearColor.from_hex(0x203040u32, 1.0f32);
+    if layer {
+        stream.begin_layer(0u32, Rect.new(0.0f32, 0.0f32, 1200.0f32, 800.0f32));
+    }
+    for i in 0usize..128usize {
+        let x = (i % 4usize * 300usize + 12usize + phase % 32usize).as(f32);
+        let y = (i / 4usize * 25usize).as(f32);
+        if not stream.reuse_line(CELL, 16u16, Rect.new(x, y, 250.0f32, 25.0f32), 0.0f32, 0.0f32, ink) {
+            let line = shaper.layout_text(atlas, CELL, TextStyle.new(16u16), 0.0f32)! {
+                _ => builtin.control.runtime_abort(),
+            }
+            let origin = Vec2.new(x, y + 18.0f32 - line.line_at(0usize).baseline_y);
+            stream.emit_text(line, origin, ink, .line = CELL, .px = 16u16);
+        }
+    }
+    if layer {
+        stream.end_layer();
+    }
+}
+
+fn gpu_run(win: *DesktopWindow, choice: QueueChoice, atlas: *GlyphAtlas, shaper: *TextShaper) -> i32 {
+    let device = win.gpu_queue(.choice = choice);
+    let gpu = device.ref;
+    return 4i32 while not gpu.available();
+    var backend = DualRenderBackend.create_wgpu_fallback(1200u32, 800u32)! {
+        _ => return 5i32,
+    }
+    var stream = PrimitiveStream.new();
+    var frame = FrameArena.new();
+    var animator = Compositor.new();
+    let transition = Transition.tween(0.125f32, .linear);
+    let slot = stream.mount_motion(Motion.new());
+    assert(slot == 0u32);
+    scene(stream.ref, atlas, shaper, 0usize, .layer = true);
+    let start = std.time.Instant.now();
+    for i in 0usize..1200usize {
+        while win.poll_event() matches _? {}
+        if i % 32usize == 0usize {
+            let target = if i % 64usize == 0usize { 32.0f32 } else { 0.0f32 }
+            stream.update_motion(slot, Pose.new(.x = target), transition, 0.0f32);
+            frame.capture(stream.ref, atlas, 1200u32, 800u32, 1.0f32);
+        }
+        animator.sample(frame.ref, 0.00390625f32);
+        let done = backend
+            .submit_arena(frame.ref, animator.ref, i.as(u64) / 32u64 + 1u64, |addr| unsafe { gpu.submit(addr) }, .webgpu = gpu.webgpu.*)! {
+            _ => return 6i32,
+        }
+        let shown = unsafe { gpu.wait_frame() and gpu.present() }
+        return 7i32 while not shown;
+        animator.presented(frame.ref, done.frame_number);
+        report("frame", start.elapsed().as_nanos().as(u64), i, 0usize);
+    }
+    0i32
+}
+
+pub fn main() -> i32 {
+    var atlas = GlyphAtlas.new(1024u32, 1024u32, 64u32, 64u32)! {
+        _ => return 1i32,
+    }
+    var shaper = TextShaper.new(2048usize)! {
+        _ => return 2i32,
+    }
+    let args = std.env.args()! {
+        _ => return 3i32,
+    }
+    if args.len() > 1usize {
+        let win = DesktopWindow.open("Silver bench", 1200u32, 800u32)! {
+            _ => return 8i32,
+        }
+        let choice = if args[1usize].as_str() == "wgpu" { QueueChoice.webgpu } else { QueueChoice.vulkan }
+        return gpu_run(win.ref, choice, atlas.ref, shaper.ref);
+    }
+    shape(atlas.ref, shaper.ref, "ascii", CELL, 0.0f32);
+    shape(atlas.ref, shaper.ref, "mixed", MIX, 0.0f32);
+    shape(atlas.ref, shaper.ref, "cjk", "窗口管理与文字渲染性能测试支持中文排版", 0.0f32);
+    shape(atlas.ref, shaper.ref, "wrap", LONG, 300.0f32);
+    var stream = PrimitiveStream.new();
+    var frame = FrameArena.new();
+    var canvas = RasterCanvas.new(1200u32, 800u32)! {
+        _ => return 9i32,
+    }
+    let ink = LinearColor.from_hex(0x203040u32, 1.0f32);
+    let bg = LinearColor.from_hex(0xffffffu32, 1.0f32);
+    for phase in 0usize..105usize {
+        let prep = std.time.Instant.now();
+        scene(stream.ref, atlas.ref, shaper.ref, phase);
+        frame.capture(stream.ref, atlas.ref, 1200u32, 800u32, 1.0f32);
+        report("capture", prep.elapsed().as_nanos().as(u64), 1usize, stream.text_count());
+        let start = std.time.Instant.now();
+        canvas.clear(bg);
+        for i in 0usize..128usize {
+            let line = stream.text_run_at(i);
+            let x = (i % 4usize * 300usize + 12usize + phase % 32usize).as(f32);
+            let y = (i / 4usize * 25usize + 18usize).as(f32) - line.line_at(0usize).baseline_y;
+            canvas.blit_text_layout(atlas.ref, line, Vec2.new(x, y), ink);
+        }
+        report("raster", start.elapsed().as_nanos().as(u64), 1usize, canvas.pixel_srgb(0u32, 0u32)[0usize].*.as(usize));
+    }
+
+    -- Place the measured glyphs after unrelated atlas entries.
+    let names = ["tail0", "tail256", "tail1024", "tail2048"];
+    let counts = [0usize, 256usize, 1024usize, 2048usize];
+    for k in 0usize..4usize {
+        var filled = GlyphAtlas.new(1024u32, 1024u32, 64u32, 64u32)! {
+            _ => return 10i32,
+        }
+        for j in 0usize..counts[k].* {
+            let _ = filled.get_or_rasterize(33u32 + (j % 94usize).as(u32), 17u16 + (j / 376usize).as(u16), (j / 94usize % 4usize).as(u8))! {
+                _ => return 11i32,
+            }
+        }
+        assert(filled.entry_count() == counts[k].*);
+        var fresh = TextShaper.new(2048usize)! {
+            _ => return 12i32,
+        }
+        shape(filled.ref, fresh.ref, names[k].*, CELL, 0.0f32);
+    }
+    0i32
+}
