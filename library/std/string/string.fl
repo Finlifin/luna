@@ -194,7 +194,9 @@ where
 
     pub fn as_bytes(*self) -> &self.buffer() Slice<u8> = self.bytes.as_slice();
 
-    pub fn as_str(*self) -> &self.buffer() str {
+    pub fn as_str(*self) -> &self.buffer() str
+    where outcomes read(self) and system()
+    {
         let slice = self.bytes.as_slice();
         return "" while slice.is_empty();
 

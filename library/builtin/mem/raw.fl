@@ -129,7 +129,9 @@ where
         .as(i32)
 }
 
-pub unsafe fn borrow_str(owner: *T, addr: usize, len: usize) -> &owner str where T {
+pub unsafe fn borrow_str(owner: *T, addr: usize, len: usize) -> &owner str
+where T, outcomes read(owner)
+{
     target
         .Memory
         .borrow_str'intrinsic(owner, addr, len)
