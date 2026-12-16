@@ -4473,7 +4473,7 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                     )
                 });
             if !sig_in_progress {
-                if let Ok(sig_data) = pt.ensure_decl_sig(decl, exec) {
+                if let Ok(sig_data) = pt.ensure_decl_sig(decl, exec).copied() {
                     let tparams = fcu_tyres::decode_param_decls(pool, sig_data.type_params);
                     if !raw_args.is_empty() {
                         full_args = bind_type_inputs(
@@ -4535,6 +4535,29 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                                 break;
                             }
                         }
+                    }
+                    // A complete closed application forms a type here, even
+                    // when it occurs only in a field or a function signature.
+                    // Open binders and runtime holes still require substitution.
+                    let capabilities = sig_data.capabilities;
+                    if !capabilities.is_empty()
+                        && full_args.len() == tparams.len()
+                        && full_args.iter().all(|&arg| {
+                            crate::exprs::is_closed_concrete_term_rec(pool, arg, 0, false)
+                        })
+                    {
+                        check_nominal_formation(exec, pt, capabilities, &full_args).map_err(
+                            |msg| {
+                                ElabError::Failed(pt.fcu.diags.emit(
+                                    pt.active_unit,
+                                    file,
+                                    app_span,
+                                    Severity::Error,
+                                    Some(2237),
+                                    msg,
+                                ))
+                            },
+                        )?;
                     }
                 }
             }

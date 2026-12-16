@@ -777,3 +777,29 @@ fn function_value_clauses_respect_their_integer_domain() {
         }
     }
 }
+
+#[test]
+fn closed_nominal_formation_in_declarations() {
+    let header = "trait Tag {} struct Cell where T, requires T :- Tag { value: T }";
+    for (case, item) in [
+        ("signature", "fn read(c: Cell<i32>) -> i32 = c.value;"),
+        ("field", "struct Bad { c: Cell<i32> }"),
+        ("alias", "typealias Bad = Cell<i32>;"),
+    ] {
+        assert_check_rejects(
+            case,
+            &format!("{header} {item} fn main() -> i32 = 42;"),
+            &["Tag", "i32"],
+        );
+    }
+    let (errors, diagnostics) = check_source(
+        "closed_forward_evidence",
+        &format!(
+            "{header} struct Leaf {{ n: i32 }} struct Good {{ c: Cell<Leaf> }}
+            fn read(c: Cell<Leaf>) -> i32 = c.value.n;
+            impl Tag for Leaf {{}}
+            fn main() -> i32 = 42;"
+        ),
+    );
+    assert_eq!(errors, 0, "{diagnostics}");
+}
