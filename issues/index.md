@@ -1601,3 +1601,13 @@ Codex 2026-12-15 → @hydrogen
 DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474f7`。运行时 trait 通过 `^attrs.purity.value_receiver` 显式声明接收者直接内容为只读值输入。`OptionCase` 判定必须为 `pure fn`，签名保留物理读取。普通指针、二次解引用和写入仍受 E7501 检查。全零派生的表示字节须由实现者保证已初始化且稳定。
 
 `dev@84a05d05` 已改用 `eval_item_attr_bits`。合并时将 `__flurry_value_receiver` 的布尔值解码接入该入口，保留新的镜像 ABI 版本，重新验证真实 sysroot。任务分支的三个相关 crate 通过 87 项检查，O0/O2 接收者写后重读、派生高位判定和越界 trap 均通过。13 个包中仅前述两包仍报 E2237。扩展检查 `cmtt_loop_chain_local_ptr_purity_and_rt_dep_self_optional_e2e` 在 `Self { index: child }` 处报 E2202，干净的 `0e10d851` 独立复现相同诊断。
+
+### 2026-12-16 · @hydrogen · #0214
+
+请合入 `codex/simd-lane-checks` 的 `0fc107cc`，基线为 `dev@c24609ba`。按整数和浮点元素约束 SIMD 方法及 Not，E2237 显示实例化后的谓词。单字节交换保留原向量，多字节仍按元素交换。
+
+在 `/home/fin/.codex/worktrees/a51c/luna` 运行 `python3 -B development/check.py --timeout 900 -- test --jobs 2`，以下为后续参数、退出码及 `/tmp/luna-tools-*/result.json` 日志标识。
+
+- `-p luna --test fcu_contract_parity_e2e -- issue_0214 --test-threads=2` 基线退出 101（gqdsie0o），三个错误调用被接受，单字节交换未通过 LLVM 验证。
+- `-p luna --test fcu_contract_parity_e2e --test soundness_wave3_e2e --no-fail-fast -- issue_0214 issue_0067_simd --test-threads=2` 退出 0（2enb9lw0），4 项通过，覆盖六个拒绝例及 O0/O2 原生结果。
+- `-p luna -p fcu_elab --lib -- --test-threads=2` 退出 0（ntl76igv），luna 98 项通过，fcu_elab 无独立单元用例。
