@@ -6,7 +6,7 @@ use layout.effects.{RESULT, SATELLITE}
 use interaction.{Interaction, Target}
 use keys.{KEY_COUNT, KeyButton, KeySpec}
 use model.{Action, Calc, number}
-use silver_gui.{Animator, BindingSet, MountedState, LinearColor}
+use silver_gui.{fixed, Handle, Animator, BindingSet, MountedState, LinearColor}
 use silver_gui.style.linear_rgb;
 use silver_gui.{Appearance, Component, LogicalInsets, SilverApp, Theme, branch, each, repeat, spacer, UiNode, Vec2, grid, hbox, label, theme_ctx, vbox, window_config}
 use std.prelude.*;
@@ -18,7 +18,7 @@ const COLUMNS: usize = 5usize;
 enum Change { display, history, key(usize) }
 derive Clone, Copy, Eq for Change;
 typealias Scope = BindingSet<Orbit, Change, Target>;
-typealias Mounted = MountedState<Orbit, Change, Target>;
+typealias Mounted = MountedState<Orbit, Change, Target, .H = Slots>;
 
 const COPY_TAG: u32 = KEY_COUNT.as(u32) + 1u32;
 const HISTORY_START: u32 = COPY_TAG + 1u32;
@@ -42,6 +42,13 @@ fn target_of(tag: u32) -> ?Target {
     return Target.copy while tag == COPY_TAG;
     return Target.history((tag - HISTORY_START).as(usize)) while tag >= HISTORY_START;
     Target.key(tag.as(usize) - 1usize)
+}
+
+typealias Sections = Tuple<fixed.Child<.display>, fixed.Child<.history>, fixed.Child<.separator>, fixed.Child<.keypad>>;
+typealias Slots = Tuple<Handle<.display>, Handle<.history>, Handle<.separator>, Handle<.keypad>>;
+
+fn sections() -> Slots {
+    (Handle<.display>.new(), Handle<.history>.new(), Handle<.separator>.new(), Handle<.keypad>.new())
 }
 
 struct Orbit {
@@ -241,27 +248,32 @@ impl Orbit {
 }
 
 impl Orbit {
-    fn tree(*self, scope: *Scope) -> #[theme_ctx] UiNode {
-        var local = Scope.new();
+    fn surface(*self) -> UiNode {
+        vbox { padding: 22.0f32, bg: linear_rgb(self.palette.surface.*) }
+    }
+
+    fn children(*self, scope: *Scope) -> #[theme_ctx] Sections {
+        var local = scope.fresh();
         let _ = local.action(COPY_TAG, Target.copy);
         for i in 0usize..KEY_COUNT { let _ = local.action(self.keys[i].*.tag(), Target.key(i)); }
         for i in 0usize..3usize { let _ = local.action(HISTORY_START + i.as(u32), Target.history(i)); }
-        let p = self.palette.*;
-        let tree = vbox {
-            padding: 22.0f32,
-            bg: linear_rgb(p.surface),
-            self.display(local.ref)#,
-            local.bind(Change.history, Orbit.history),
-            vbox {
+        let items = (
+            fixed.subtree<.display>(self.display(local.ref)#),
+            fixed.subtree<.history>(local.bind(Change.history, Orbit.history)),
+            fixed.subtree<.separator>(vbox {
                 width: 440px,
                 height: 31px,
                 padding: LogicalInsets.symmetric(0.0f32, 15.0f32),
-                hbox { width: 440px, height: 1px, bg: linear_rgb(p.line) },
-            },
-            self.keypad(local.ref)#,
-        }
+                hbox { width: 440px, height: 1px, bg: linear_rgb(self.palette.line.*) },
+            }),
+            fixed.subtree<.keypad>(self.keypad(local.ref)#),
+        );
         scope.* = local;
-        tree
+        items
+    }
+
+    fn tree(*self, scope: *Scope) -> #[theme_ctx] UiNode {
+        fixed.into_tree(self.surface(), self.children(scope)#)
     }
 }
 

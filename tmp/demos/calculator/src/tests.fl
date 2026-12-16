@@ -260,3 +260,31 @@ test bound_display_keeps_the_keypad_mounted {
     assert_eq(app.layout_passes(), passes + 1u64);
     assert(hit(app.ref, 90i32, 230i32) matches Target.history(0usize)?);
 }
+
+test static_sections_survive_history_and_refresh {
+    var app = mount();
+    var orbit = Mounted.new(Orbit.new());
+    app.fit_surface(605u32, 910u32)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.render_component(orbit.ref)! { _ => builtin.control.runtime_abort(), }
+    let display? = orbit.slots.elem_ptr(0usize).current(app.ref) else { builtin.control.runtime_abort(); }
+    let history? = orbit.slots.elem_ptr(1usize).current(app.ref) else { builtin.control.runtime_abort(); }
+    let keypad? = orbit.slots.elem_ptr(3usize).current(app.ref) else { builtin.control.runtime_abort(); }
+    orbit.model.calc.press(Action.digit('2'));
+    orbit.model.calc.press(Action.binary(Binary.add));
+    orbit.model.calc.press(Action.digit('3'));
+    orbit.model.calc.press(Action.equals);
+    orbit.scope.publish(Change.history);
+    orbit.scope.publish(Change.display);
+    orbit.flush(app.ref)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.animate(orbit.ref)! { _ => builtin.control.runtime_abort(), }
+    assert(hit(app.ref, 90i32, 230i32) matches Target.history(0usize)?);
+    assert(orbit.slots.elem_ptr(1usize).current(app.ref).expect("mounted section") == history);
+    orbit.model.set_light(true);
+    orbit.scope.refresh();
+    orbit.flush(app.ref)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.animate(orbit.ref)! { _ => builtin.control.runtime_abort(), }
+    assert(orbit.slots.elem_ptr(0usize).current(app.ref).expect("mounted section") == display);
+    assert(orbit.slots.elem_ptr(1usize).current(app.ref).expect("mounted section") == history);
+    assert(orbit.slots.elem_ptr(3usize).current(app.ref).expect("mounted section") == keypad);
+    assert_eq(app.full_rebuilds(), 1u64);
+}

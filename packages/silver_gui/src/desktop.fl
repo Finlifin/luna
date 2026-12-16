@@ -21,6 +21,7 @@ fn report(stage: str, err: GuiErr) -> i32 {
         .MissingBinding(_) => "binding is not mounted",
         .InvalidBinding(_) => "invalid label binding",
         .NotMounted => "scene is not mounted",
+        .InvalidFixedContainer => "fixed children require an empty, unbound container",
         .WindowFailed(_) => "window metrics unavailable",
         .LayoutFailed(_) => "layout failed",
         .RenderFailed(RenderErr.WgpuInitFailed(_)) => "render graph compilation failed",

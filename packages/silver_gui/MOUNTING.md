@@ -19,6 +19,30 @@ scope.text(Change.display, label {
 - `scope.action(tag, message)` 登记交互目标，`scope.message(tag)` 返回业务枚举。标签属于窗口输入层。自动绑定有独立代次和命名空间，卸载后即使布局复用同一个槽，旧通知也不会调用投影。
 - `scope.refresh()` 重新执行整个声明，适合切换主题。主题上下文通过 direct passing 交付，读取主题不会隐式订阅。
 
+## 固定子树与异构句柄
+
+当子组件种类和顺序已知时，用 `fixed` 声明元组。下例在提供 `theme_ctx` 的上下文中构建一个标签和一组横向排列的按钮、进度条。
+
+```flurry
+let children = (
+    fixed.label { "同步", height: 24px }#,
+    fixed.group(hbox {}, (
+        fixed.button { "开始", width: 80px }#,
+        fixed.progress { 0.25f32, width: 120px }#,
+    )),
+);
+var slots = (
+    Handle<.label>.new(),
+    fixed.group_slots((Handle<.button>.new(), Handle<.progress>.new())),
+);
+let _ = scope.present_fixed(model, app, slots.ref, vbox {}, children)!;
+slots.elem_ptr(0usize).set_text(app, String.from_str("完成"))!;
+```
+
+`present_fixed` 要求根容器和 `fixed.group` 的容器为空且未绑定。每层的元组长度和对应组件种类在特化时校验。框架用 `inline for` 展开每个固定位置，直接向场景挂载或就地更新。声明中的临时 UiNode 随挂载消费，固定兄弟节点无需收集进 Vec。句柄保存绑定代次，通过 `current(app)` 查询当前节点，卸载后返回 null。请勿跨帧缓存裸 NodeId。
+
+[计算器根布局](../../tmp/demos/calculator/src/layout/mod.fl)把显示区、历史、分隔线和键盘放在同一个元组里。用 `fixed.subtree<.history>(...)` 可以让固定槽位承载动态子树，历史内部的 branch 和 each 继续按自身规则协调。组件在 `MountableView` 和 `MountedState` 指定同一个 `.H` 句柄元组类型，`init_slots` 初始化一次，`present_view` 负责挂载和刷新。刷新只更新场景，提交仍交给原调度器。构造局部绑定集时调用 `scope.fresh()` 保留刷新目标。仅在动态父组件需要一个完整 UiNode 时调用 `fixed.into_tree`，这条兼容路径会构造子节点 Vec。
+
 ## 动态集合
 
 `repeat` 按位置匹配，长度变化只增删尾部。`branch` 仅执行选中的构建器。切换分支时卸载旧节点并清理焦点。最后一个使用某个 watch 的节点卸载时，桌面调度器在下一次协调时取消旧任务，即便新分支使用相同的 watch 位。
@@ -29,12 +53,12 @@ scope.text(Change.display, label {
 
 ## 实现边界
 
-固定布局由变参收集器和 inline for 处理。初次挂载仍构造 UiNode 与 Vec，挂载后保留按类型区分的投影表和场景句柄。绑定的局部位集按 64 项分块，桌面适配器只占一个唤醒位。信号查找目前遍历该作用域的普通订阅，虚拟单元格按槽直接寻址。投影使用具名函数，分支与集合构建器接受闭包。
+普通 vbox、hbox 等变参入口仍构造 UiNode 与 Vec。固定元组路径单独启用，声明与句柄类型需要显式配对。渲染场景、投影表和动态集合仍使用运行时存储。绑定的局部位集按 64 项分块，桌面适配器只占一个唤醒位。信号查找目前遍历该作用域的普通订阅，虚拟单元格按槽直接寻址。投影使用具名函数，分支与集合构建器接受闭包。
 
-原提案中的异构句柄元组、持有任意捕获的长期投影、按键跳过未变化条目的构建，以及排序后的持久数据源键仍待接入。当前每个绑定集支持一个矩形视口。独立任务继续使用 watch 和调度器 SlotId，普通布局节点不分配协程栈。
+持有任意捕获的长期投影、按键跳过未变化条目的构建，以及排序后的持久数据源键仍待接入。当前每个绑定集支持一个矩形视口。独立任务继续使用 watch 和调度器 SlotId，普通布局节点不分配协程栈。
 
 ## 验证
 
-从仓库根目录运行 `luna test packages/silver_gui`、`luna test tmp/demos/calculator` 和 `luna test tmp/demos/csv_editor`。执行 `python3 -B packages/silver_gui/tests/properties.py` 检查合法属性和四类拒绝用例。重复参数在调用点诊断，其他三类在构建时特化收集器才会报告，当前 `luna check` 不覆盖这些特化。
+从仓库根目录运行 `luna test packages/silver_gui`、`luna test tmp/demos/calculator` 和 `luna test tmp/demos/csv_editor`。执行 `python3 -B packages/silver_gui/tests/properties.py` 检查合法属性、四类错误属性，以及句柄元组的正序、错序和长度不匹配用例。重复参数在调用点诊断，其他三类在构建时特化收集器才会报告，当前 `luna check` 不覆盖这些特化。
 
 运行 release 版 `csv_editor --bench` 可分别读取数据源和 GUI 时间，单位为微秒。基准断言每次单格编辑只刷新一个源单元格，滚动和编辑不增加布局次数和已分配场景槽位。

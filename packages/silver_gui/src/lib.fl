@@ -15,8 +15,9 @@
 -}
 pub use silver_draw.{Ease, Motion, Pose, Transition}
 pub mod app;
+pub mod fixed;
 pub mod mounting;
-pub use mounting.{CellEffect, BindingSet, MountableView, MountedState}
+pub use mounting.{Handle, CellEffect, BindingSet, MountableView, MountedState}
 pub mod control_chain;
 pub mod motion;
 pub use motion.InteractionSprings;

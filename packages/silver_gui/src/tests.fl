@@ -1763,3 +1763,30 @@ test bound_intrinsic_text_remeasures_without_remount {
     check(app.layout_passes() == passes + 1u64 and app.full_rebuilds() == 1u64);
     check(app.rect_of_tag(1u32).unwrap().width > before.width);
 }
+
+test fixed_handle_tuple {
+    let cfg = window_config { title: "Fixed", width: 240u32, height: 120u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var model = 0usize;
+    var scope = mounting.BindingSet<usize, usize, bool>.new();
+    var slots = (mounting.Handle<.label>.new(), fixed.group_slots((mounting.Handle<.button>.new(), mounting.Handle<.progress>.new())));
+    let title = fixed.label { "test", width: 80px, height: 24px }# { theme_ctx() => theme, }
+    let action = fixed.button { "click", width: 80px, height: 24px }# { theme_ctx() => theme, }
+    let meter = fixed.progress { 0.25f32, width: 80px, height: 24px }# { theme_ctx() => theme, }
+    let _ = scope.present_fixed(model.ref, app.ref, slots.ref, vbox {}, (title, fixed.group(hbox {}, (action, meter))))! { _ => builtin.control.runtime_abort(), }
+    check(app.mounted_count() == 5usize);
+    check(slots.elem_ptr(1usize).parts.elem_ptr(1usize).current(app.ref) matches _?);
+    slots.elem_ptr(0usize).set_text(app.ref, String.from_str("updated"))! { _ => builtin.control.runtime_abort(), }
+    let id? = slots.elem_ptr(1usize).parts.elem_ptr(0usize).current(app.ref) else { builtin.control.runtime_abort(); }
+    let title2 = fixed.label { "after", width: 80px, height: 24px }# { theme_ctx() => theme, }
+    let action2 = fixed.button { "edit", width: 80px, height: 24px }# { theme_ctx() => theme, }
+    let meter2 = fixed.progress { 0.75f32, width: 80px, height: 24px }# { theme_ctx() => theme, }
+    let next = (title2, fixed.group(hbox {}, (action2, meter2)));
+    let _ = scope.present_fixed(model.ref, app.ref, slots.ref, vbox {}, next)! { _ => builtin.control.runtime_abort(), }
+    check(slots.elem_ptr(1usize).parts.elem_ptr(0usize).current(app.ref).unwrap() == id);
+    check(app.mounted[id.index()].text.equals_str("edit"));
+    check(app.full_rebuilds() == 1u64 and app.allocated_slots() == 5usize);
+    let _ = app.render_tree(vbox {}, null)! { _ => builtin.control.runtime_abort(), }
+    check(slots.elem_ptr(0usize).current(app.ref) matches null);
+}

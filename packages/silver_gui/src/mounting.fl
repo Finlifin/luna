@@ -21,10 +21,62 @@ fn fresh_token() -> u64 {
         |id| id.checked_add(1u64)).expect("projection identity space exhausted")
 }
 
-pub trait MountableView where S, A {
+pub trait MountableView where S :- Copy + Eq, A :- Copy, .H: Type = void {
+    fn init_slots() -> H {
+        inline if H == void { () } else { meta.compilation.err("supply initial typed slots") }
+    }
+
     fn compose(*self, scope: *BindingSet<Self, S, A>) -> #[theme_ctx] UiNode;
+    fn present_view(*self, scope: *BindingSet<Self, S, A>, app: *SilverApp, slots: *H) -> !GuiErr ?silver_draw.FrameSubmission {
+        let theme = app.theme();
+        let tree = self.compose(scope)# { theme_ctx() => theme, }
+        var root = tree;
+        scope.resolve(self, root.ref)# { theme_ctx() => theme, }
+        scope.set_root(root.ref);
+        scope.present_parts(app, root, ())
+    }
+
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *BindingSet<Self, S, A>) -> bool;
     fn tick(*self, dt: f32) -> bool;
+}
+
+-- Handles retain only the generation of their scene binding. K identifies
+-- the widget contract even when two slots share the same layout primitive.
+pub struct Handle where K: Symbol, .Parts: Type = Tuple<> {
+    pub parts: Parts,
+    token: ?u64,
+}
+
+impl Handle<K>
+where K: Symbol,
+{
+    pub fn new() -> Self = Handle<K> { token: null, parts: () }
+}
+
+impl Handle<K, .Parts = H>
+where K: Symbol, H, requires Type.predicates.is_tuple(H),
+{
+    pub fn current(*self, app: *SilverApp) -> ?silver_layout.NodeId {
+        let token? = self.token.* else { return null; }
+        app.bindings.get(token)
+    }
+
+    fn accept(*self, declaration: *fixed.Child<D, .Parts = T>)
+    where D: Symbol, T, requires Type.predicates.is_tuple(T),
+    {
+        inline if D != K { meta.compilation.err("fixed widget and handle kinds differ") }
+        fixed.connect(self.parts, declaration.parts);
+        let child = declaration.node;
+        if child.projection.* matches null { child.projection.* = fresh_token(); }
+        self.token.* = child.projection.*;
+    }
+}
+
+impl Handle<.label> {
+    pub fn set_text(*self, app: *SilverApp, text: String) -> !GuiErr void {
+        let id? = self.current(app) else { return error GuiErr.NotMounted; }
+        app.update_text(id, text, null)
+    }
 }
 
 pub struct CellEffect {
@@ -60,6 +112,7 @@ pub struct BindingSet where M, S, A {
     cells: Vec<usize>,
     root: u64,
     rebuild: bool,
+    patch_target: ?silver_layout.NodeId,
     pending: bool,
     cell_updates: u64,
     effect_updates: u64,
@@ -72,8 +125,14 @@ where M, S :- Copy + Eq, A :- Copy,
         BindingSet<M, S, A> {
             entries: Vec<Entry<M>>.new(), inputs: Vec<Subscription<S>>.new(),
             actions: HashMap<u32, A>.new(), dirty: Vec<DirtyMask>.new(),
-            cells: Vec<usize>.new(), root: fresh_token(), rebuild: false, pending: false, cell_updates: 0u64, effect_updates: 0u64,
+            cells: Vec<usize>.new(), root: fresh_token(), rebuild: false, patch_target: null, pending: false, cell_updates: 0u64, effect_updates: 0u64,
         }
+    }
+
+    pub fn fresh(*self) -> Self {
+        var next = Self.new();
+        next.patch_target = self.patch_target.*;
+        next
     }
 
     pub fn action(*self, tag: u32, message: A) -> u32
@@ -192,9 +251,58 @@ where M, S :- Copy + Eq, A :- Copy,
     {
         var root = tree;
         self.resolve(model, root.ref)#;
-        if root.projection is token? do { self.root.* = token; }
-        root.projection = self.root.*;
+        self.set_root(root.ref);
         root
+    }
+
+    fn set_root(*self, root: *UiNode) {
+        if root.projection.* is token? do { self.root.* = token; }
+        root.projection.* = self.root.*;
+    }
+
+    pub fn present_fixed(
+        *self, model: *M, app: *SilverApp, slots: *H, container: UiNode, children: T,
+    ) -> !GuiErr ?silver_draw.FrameSubmission
+    where
+        H: Type, T: Type, requires Type.predicates.is_tuple(H), requires Type.predicates.is_tuple(T),
+        outcomes modify(self) and modify(model) and kill(model) and modify(slots)
+            and modify(app) and kill(app) and read(.heap) and write(.heap)
+            and kill(.heap) and system() and modify(next_projection),
+    {
+        let theme = app.theme();
+        var root = container;
+        return error GuiErr.InvalidFixedContainer while not fixed.empty_container(root.ref);
+        var nodes = children;
+        self.resolve_parts(model, nodes.ref)# { theme_ctx() => theme, }!;
+        root.projection = self.root.*;
+        fixed.connect(slots, nodes.ref);
+        self.present_parts(app, root, nodes)
+    }
+
+    fn resolve_parts(*self, model: *M, nodes: *T) -> #[theme_ctx] !GuiErr void
+    where T, requires Type.predicates.is_tuple(T),
+    {
+        inline for i in 0usize..T.arity() {
+            let declaration = nodes.elem_ptr(i);
+            let node = declaration.node;
+            self.resolve(model, node)#;
+            declaration.validate()!;
+            self.resolve_parts(model, declaration.parts)#!;
+        }
+    }
+
+    fn present_parts(*self, app: *SilverApp, root: UiNode, nodes: T) -> !GuiErr ?silver_draw.FrameSubmission
+    where T, requires Type.predicates.is_tuple(T),
+    {
+        if self.patch_target.* is id? do {
+            self.patch_target.* = null;
+            SilverApp.validate_keys(root.ref)!;
+            let (layout, paint) = app.patch_parts(root, id, nodes)!;
+            app.mark_patch(layout, paint);
+            return null;
+        }
+        let frame = app.render_parts(root, nodes, null)!;
+        frame
     }
 
     fn invalidate(*self, i: usize) {
@@ -274,16 +382,17 @@ where M, S :- Copy + Eq, A :- Copy,
     }
 }
 
-pub struct MountedState where M, S, A {
+pub struct MountedState where M, S, A, .H: Type = void {
+    pub slots: H,
     pub model: M,
     pub scope: BindingSet<M, S, A>,
 }
 
-impl MountedState<M, S, A>
-where M, S, A, requires M :- MountableView<S, A>, requires S :- Copy + Eq, requires A :- Copy,
+impl MountedState<M, S, A, .H = H>
+where M, S, A, H, requires M :- MountableView<S, A, .H = H>, requires S :- Copy + Eq, requires A :- Copy,
 {
     pub fn new(model: M) -> &model Self {
-        MountedState<M, S, A> { model: model, scope: BindingSet<M, S, A>.new() }
+        MountedState<M, S, A, .H = H> { slots: M.init_slots(), model: model, scope: BindingSet<M, S, A>.new() }
     }
 
     pub fn flush(*self, app: *SilverApp) -> !GuiErr void
@@ -292,18 +401,24 @@ where M, S, A, requires M :- MountableView<S, A>, requires S :- Copy + Eq, requi
     {
         if self.scope.rebuild.* {
             let target? = app.bindings.get(self.scope.root.*) else { return error GuiErr.NotMounted; }
-            let theme = app.theme();
-            let root = self.view()# { theme_ctx() => theme, }
-            app.patch_node(target, root)!;
+            self.scope.* = BindingSet<M, S, A>.new();
+            self.scope.patch_target.* = target;
+            let _ = self.model.present_view(self.scope, app, self.slots)!;
         } else {
             self.scope.flush(self.model, app)!;
         }
     }
 }
 
-impl Component for MountedState<M, S, A>
-where M, S, A, requires M :- MountableView<S, A>, requires S :- Copy + Eq, requires A :- Copy,
+impl Component for MountedState<M, S, A, .H = H>
+where M, S, A, H, requires M :- MountableView<S, A, .H = H>, requires S :- Copy + Eq, requires A :- Copy,
 {
+    fn present(*self, app: *SilverApp) -> !GuiErr silver_draw.FrameSubmission {
+        self.scope.* = BindingSet<M, S, A>.new();
+        let frame? = self.model.present_view(self.scope, app, self.slots)! else { return error GuiErr.NotMounted; }
+        frame
+    }
+
     fn view(*self) -> #[theme_ctx] UiNode {
         self.scope.* = BindingSet<M, S, A>.new();
         let tree = self.model.compose(self.scope)#;
@@ -311,14 +426,14 @@ where M, S, A, requires M :- MountableView<S, A>, requires S :- Copy + Eq, requi
     }
 }
 
-impl Animator for MountedState<M, S, A>
-where M :- Animator, S, A
+impl Animator for MountedState<M, S, A, .H = H>
+where M :- Animator, S, A, H
 {
     fn sample(*self, slot: u32) -> Visual = self.model.sample(slot);
 }
 
-impl DesktopController for MountedState<M, S, A>
-where M, S, A, requires M :- MountableView<S, A>, requires S :- Copy + Eq, requires A :- Copy,
+impl DesktopController for MountedState<M, S, A, .H = H>
+where M, S, A, H, requires M :- MountableView<S, A, .H = H>, requires S :- Copy + Eq, requires A :- Copy,
 {
     fn input(*self, event: WidgetEvent, win: *DesktopWindow, pending: *DirtyMask) -> bool {
         let keep = self.model.receive(event, win, self.scope);

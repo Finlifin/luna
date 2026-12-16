@@ -4,7 +4,7 @@ use layout.{Change, Orbit, Scope}
 use model.Action;
 
 use silver_desktop.{DesktopWindow}
-use silver_gui.{MountableView, UiNode, WidgetEvent, theme_ctx}
+use silver_gui.{SilverApp, GuiErr, FrameSubmission, MountableView, UiNode, WidgetEvent, theme_ctx}
 
 fn mark_target(pending: *Scope, target: ?Target) {
     target match {
@@ -45,8 +45,16 @@ impl Orbit {
     }
 }
 
-impl MountableView<Change, Target> for Orbit {
+impl MountableView<Change, Target, .H = layout.Slots> for Orbit {
+    fn init_slots() -> layout.Slots = layout.sections();
+
     fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode = self.tree(scope)#;
+
+    fn present_view(*self, scope: *Scope, app: *SilverApp, slots: *layout.Slots) -> !GuiErr ?FrameSubmission {
+        let theme = app.theme();
+        let children = self.children(scope)# { theme_ctx() => theme, }
+        scope.present_fixed(self, app, slots, self.surface(), children)
+    }
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, pending: *Scope) -> bool {
         event match {

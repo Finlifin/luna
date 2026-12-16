@@ -52,6 +52,7 @@ pub enum GuiErr {
     FontFailed(FontErr),
     RenderFailed(RenderErr),
     NotMounted,
+    InvalidFixedContainer,
     DuplicateKey(u64),
     MissingBinding(u32),
     InvalidBinding(u32),
@@ -493,11 +494,7 @@ impl SilverApp {
                 and kill(.heap)
                 and system(),
     {
-        let theme = self.theme.*;
-        let root = component.view()# {
-            theme_ctx() => theme,
-        }
-        self.render_tree(root, null)
+        component.present(self)
     }
 
     pub fn backend_kind(*self) -> BackendKind {
@@ -681,6 +678,14 @@ impl SilverApp {
                 and kill(.heap)
                 and system(),
     {
+        self.render_parts(root_ui, (), damage)
+    }
+
+    -- Only the dynamic path owns a vector of children. Tuple positions are
+    -- expanded directly into the retained sibling list.
+    fn render_parts(*self, root_ui: UiNode, children: T, damage: ?Rect) -> !GuiErr FrameSubmission
+    where T, requires Type.predicates.is_tuple(T),
+    {
         Self.validate_keys(root_ui.ref)!;
         let metrics = self.windows.window_metrics_of(self.window_id.*)! {
             e => return error GuiErr.WindowFailed(e),
@@ -701,7 +706,7 @@ impl SilverApp {
                 r? => r,
                 null => return error GuiErr.NotMounted,
             }
-            let (needs_layout, visual_change) = self.patch_ui_node(root_ui, root_id)!;
+            let (needs_layout, visual_change) = self.patch_parts(root_ui, root_id, children)!;
             let needs_paint = visual_change or (self.pending_damage.* matches _?) or self.theme_dirty.* or self.springs_dirty.* or has_damage;
             self.incremental_patches.* = self.incremental_patches.* + 1u64;
 
@@ -748,7 +753,7 @@ impl SilverApp {
         self.subscriptions_changed.* = true;
         self.motion_dirty.* = true;
 
-        let root_id = self.flatten_ui_node(root_ui)!;
+        let root_id = self.flatten_parts(root_ui, children)!;
         self.root_node.* = root_id;
         self.last_viewport_w.* = metrics.logical_width;
         self.last_viewport_h.* = metrics.logical_height;
@@ -1026,6 +1031,10 @@ impl SilverApp {
     fn patch_node(*self, id: NodeId, patch: UiNode) -> !GuiErr void {
         Self.validate_keys(patch.ref)!;
         let (layout, paint) = self.patch_ui_node(patch, id)!;
+        self.mark_patch(layout, paint);
+    }
+
+    fn mark_patch(*self, layout: bool, paint: bool) {
         if layout {
             self.pending_layout.* = true;
         }
@@ -1383,6 +1392,49 @@ impl SilverApp {
         self.mounted[idx].props.* = node.props;
 
         (needs_layout, needs_paint, node.children)
+    }
+
+    fn flatten_parts(*self, node: UiNode, children: T) -> !GuiErr NodeId
+    where T, requires Type.predicates.is_tuple(T),
+    {
+        let parent = self.flatten_ui_node(node)!;
+        inline for child in children'tuple_enumerate {
+            let id = self.flatten_parts(child.node, child.parts)!;
+            self.scene.append_child(parent, id)! { e => return error GuiErr.LayoutFailed(e), }
+        }
+        parent
+    }
+
+    fn patch_parts(*self, node: UiNode, parent: NodeId, children: T) -> !GuiErr Tuple<bool, bool>
+    where T, requires Type.predicates.is_tuple(T),
+    {
+        inline if T == Tuple<> {
+            self.patch_ui_node(node, parent)
+        } else {
+            let (layout, paint, _) = self.patch_properties(node, parent)!;
+            var resize = layout;
+            var redraw = paint;
+            var cursor = self.scene.first_child(parent);
+            inline for declaration in children'tuple_enumerate {
+                let child = declaration.node;
+                if cursor is old? do {
+                    cursor = self.scene.next_sibling(old);
+                    let (l, p) = self.patch_parts(child, old, declaration.parts)!;
+                    resize = resize or l;
+                    redraw = redraw or p;
+                } else {
+                    let id = self.flatten_parts(child, declaration.parts)!;
+                    self.scene.append_child(parent, id)! { e => return error GuiErr.LayoutFailed(e), }
+                    resize = true;
+                }
+            }
+            while cursor is old? do {
+                cursor = self.scene.next_sibling(old);
+                self.unmount(old);
+                resize = true;
+            }
+            (resize, redraw)
+        }
     }
 
     fn patch_ui_node(*self, node: UiNode, nid: NodeId) -> !GuiErr Tuple<bool, bool> {
