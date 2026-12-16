@@ -1,3 +1,4 @@
+use std.sync.{Send, Sync}
 use index_vec.Idx;
 use std.hash.{Hash, Hasher, RapidHasher}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -114,3 +115,29 @@ where
         T.as(Clone).clone(value)
     }
 }
+
+-- Moving a table moves its values. Domain tags carry no runtime storage.
+-- A shared allocator is required even when the payload is protected by a mutex.
+impl Send for Interner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash + Send,
+    Tag,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{}
+
+impl Send for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash + Send,
+    Tag,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{}
+
+impl Sync for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+where
+    T :- Eq + Hash + Sync,
+    Tag,
+    A :- Allocator + Sync,
+    quote alloc: lift *A,
+{}

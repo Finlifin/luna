@@ -96,14 +96,22 @@ where
         deliver_alloc<alloc>(Self.try_with_capacity(cap))
     }
 
-    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.buffer()) and kill(self.slots.buffer()) and kill(.heap) and system(),
+    {
         let fresh = additional.saturating_sub(self.free_len.*);
         return error AllocErr.InvalidLayout while fresh > FREE_LIST_END.as(usize) - self.slots.len();
         self.slots.try_reserve(fresh)!;
         self.entries.try_reserve(additional)
     }
 
-    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void {
+    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.buffer()) and kill(self.slots.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_reserve(additional))
     }
 
@@ -125,12 +133,18 @@ where
         DenseView<V>.from_slice(self.entries.as_slice())
     }
 
-    fn dense_index_of(*self, key: SlotKey) -> ?usize {
+    fn dense_index_of(*self, key: SlotKey) -> ?usize
+    where outcomes read(self) and system()
+    {
         let slot? = self.slots.get(key.index().as(usize)) else { return null; }
         slot.resolve(key)
     }
 
-    pub fn contains(*self, key: SlotKey) -> bool = self.dense_index_of(key).is_some();
+    pub fn contains(*self, key: SlotKey) -> bool
+    where outcomes read(self) and system()
+    {
+        self.dense_index_of(key).is_some()
+    }
 
     fn retire_or_free_slot(*self, key: SlotKey) {
         let slot = self.slots[key.index().as(usize)];
@@ -151,7 +165,12 @@ where
         self.slots[key.index().as(usize)].* = SlotDir.occupied(key, position);
     }
 
-    pub fn try_insert(*self, value: V) -> !AllocErr SlotKey {
+    pub fn try_insert(*self, value: V) -> !AllocErr SlotKey
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.buffer()) and kill(self.slots.buffer()) and kill(.heap) and system(),
+    {
         let dense_idx = usize_to_u32_checked(self.len()).ok_or(AllocErr.InvalidLayout)!;
         if self.free_head.* is head? do {
             let index = head.index.as(usize);
@@ -175,37 +194,66 @@ where
         key
     }
 
-    pub fn insert(*self, value: V) -> !DecideAllocErr(alloc) SlotKey {
+    pub fn insert(*self, value: V) -> !DecideAllocErr(alloc) SlotKey
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.buffer()) and kill(self.slots.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_insert(value))
     }
 
     -- O(1) in-place access/mutation via closure (works for both Copy and non-Copy Drop values!).
-    pub fn with_ref(*self, key: SlotKey, f: %c fn(*V) -> R) -> ?R where R, c: Type.vars.Closure {
+    pub fn with_ref(*self, key: SlotKey, f: %c fn(*V) -> R) -> ?R
+    where
+        R, c: Type.vars.Closure,
+        outcomes modify(self) and builtin.read(.external) and builtin.write(.external)
+            and kill(self.buffer()) and kill(.external) and system(),
+    {
         let dense_idx? = self.dense_index_of(key) else { return null; }
         f(self.entries[dense_idx].value_ptr())
     }
 
     -- O(1) replace value for live key, returning the previous value (or null if stale/absent).
-    pub fn replace(*self, key: SlotKey, value: V) -> ?V {
+    pub fn replace(*self, key: SlotKey, value: V) -> ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let dense_idx? = self.dense_index_of(key) else { return null; }
         let old? = self.entries.replace(dense_idx, DenseEntry<V>.new(key, value)) else { return null; }
         old.into_value()
     }
 
     -- O(1) checked replace returning `SlotMapErr.KeyStaleOrInvalid` when key is stale.
-    pub fn replace_checked(*self, key: SlotKey, value: V) -> !SlotMapErr V {
+    pub fn replace_checked(*self, key: SlotKey, value: V) -> !SlotMapErr V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.buffer()) and kill(.heap) and system(),
+    {
         self.replace(key, value).ok_or(SlotMapErr.KeyStaleOrInvalid)
     }
 
     -- O(1) overwrite value for live key, returning true on success or false if stale/absent.
-    pub fn set(*self, key: SlotKey, value: V) -> bool {
+    pub fn set(*self, key: SlotKey, value: V) -> bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let dense_idx? = self.dense_index_of(key) else { return false; }
         self.entries.set(dense_idx, DenseEntry<V>.new(key, value))
     }
 
     -- O(1) remove: swap-removes dense entry, patches moved slot's dense pointer,
     -- increments generation to even (invalidating all copies of `key`), and pushes to free list.
-    pub fn remove(*self, key: SlotKey) -> ?V {
+    pub fn remove(*self, key: SlotKey) -> ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.buffer()) and kill(self.slots.buffer()) and kill(.heap) and system(),
+    {
         let dense_idx? = self.dense_index_of(key) else { return null; }
         let removed? = self.entries.swap_remove(dense_idx) else { return null; }
         self.patch_moved_dense_slot(dense_idx);
@@ -213,7 +261,11 @@ where
         removed.into_value()
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.buffer()) and kill(self.slots.buffer()) and kill(.heap) and system(),
+    {
         for i in 0usize..self.len() {
             self.retire_or_free_slot(self.entries[i].key());
         }
@@ -221,7 +273,12 @@ where
     }
 
     -- Visits every live `(SlotKey, *V)` entry in cache-friendly contiguous dense order.
-    pub fn for_each_ref(*self, f: %c fn(SlotKey, *V)) where c: Type.vars.Closure {
+    pub fn for_each_ref(*self, f: %c fn(SlotKey, *V))
+    where
+        c: Type.vars.Closure,
+        outcomes modify(self) and builtin.read(.external) and builtin.write(.external)
+            and kill(self.buffer()) and kill(.external) and system(),
+    {
         for i in 0usize..self.len() {
             let entry = self.entries[i];
             f(entry.key(), entry.value_ptr());
@@ -250,6 +307,7 @@ where
     quote alloc: lift *A,
 {
     pub fn get_cloned(*self, key: SlotKey) -> ?V {
-        self.with_ref(key, |vp| V.clone(vp))
+        let dense_idx? = self.dense_index_of(key) else { return null; }
+        V.clone(self.entries[dense_idx].value_ptr())
     }
 }

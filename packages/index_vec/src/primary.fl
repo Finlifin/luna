@@ -89,7 +89,11 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
         deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }
 
-    pub fn len(*self) -> usize = self.values.len();
+    pub fn len(*self) -> usize
+    where outcomes read(self)
+    {
+        self.values.len()
+    }
 
     pub fn capacity(*self) -> usize {
         let limit = u32.MAX.as(usize);
@@ -163,7 +167,11 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
         deliver_alloc<alloc>(self.try_push(value))
     }
 
-    pub fn get_ref(*self, id: Idx<Tag>) -> &self.buffer() ?*T = self.values.get_ref(id.index());
+    pub fn get_ref(*self, id: Idx<Tag>) -> &self.buffer() ?*T
+    where outcomes read(self)
+    {
+        self.values.get_ref(id.index())
+    }
 
     pub fn get(*self, id: Idx<Tag>) -> ?T
     where

@@ -143,7 +143,10 @@ where
         self.spans.is_empty()
     }
 
-    pub fn push(*self, arg: str) -> !AllocErr void {
+    pub fn push(*self, arg: str) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(arg) and kill(self.storage.buffer()) and kill(self.spans.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         self.spans.try_reserve(1usize)!;
         let start = self.storage.len();
         self.storage.write_str(arg)!;

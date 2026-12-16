@@ -37,13 +37,17 @@ impl Storage<Tag, T, A, alloc> where Tag, T, A :- Allocator, quote alloc: lift *
 
     fn len(*self) -> usize = self.rows.len();
 
-    fn probe(*self, hash: u64) -> Probe {
+    fn probe(*self, hash: u64) -> Probe
+    where outcomes read(self) and system()
+    {
         let capacity = self.slots.len();
         let first = if capacity == 0usize { 0usize } else { bucket(hash, capacity) }
         Probe { hash: hash, slot: first }
     }
 
-    fn next_candidate(*self, probe: *Probe) -> ?Idx<Tag> {
+    fn next_candidate(*self, probe: *Probe) -> ?Idx<Tag>
+    where outcomes read(self) and modify(probe) and system()
+    {
         let capacity = self.slots.len();
         return null while capacity == 0usize;
         while self.slots.get_ref(probe.slot.*).unwrap().* is id? do {
@@ -93,7 +97,9 @@ impl Storage<Tag, T, A, alloc> where Tag, T, A :- Allocator, quote alloc: lift *
         id
     }
 
-    fn value_ptr(*self, id: Idx<Tag>) -> &self.buffer() ?*T {
+    fn value_ptr(*self, id: Idx<Tag>) -> &self.buffer() ?*T
+    where outcomes read(self) and system()
+    {
         let row? = self.rows.get_ref(id) else { return null; }
         row.value
     }

@@ -7,18 +7,6 @@ use std.sync.{Mutex, Send, Sync}
 use text.{FrozenStrings, StringInterner}
 use values.{FrozenInterner, Interner}
 
--- Moving a table moves its values. Domain tags carry no runtime storage.
--- A shared allocator is required even when the payload is protected by a mutex.
-impl Send for Interner<T, .Tag = Tag, .A = A, .allocator = alloc>
-where
-    T :- Eq + Hash + Send,
-    Tag,
-    A :- Allocator + Send + Sync,
-    quote alloc: lift *A,
-{}
-
-impl Send for StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
-
 pub struct ConcurrentInterner
 where
     T :- Eq + Hash + Send,
@@ -127,12 +115,20 @@ impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- A
 
     pub fn is_empty(*self) -> bool = self.len() == 0usize;
 
-    pub fn try_intern(*self, text: str) -> !AllocErr Idx<Tag> {
+    pub fn try_intern(*self, text: str) -> !AllocErr Idx<Tag>
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(text, .external) and builtin.write(.external)
+            and kill(self.table) and kill(.external) and system(),
+    {
         let guard = self.table.lock();
         guard.with_ref(|table| table.try_intern(text))
     }
 
-    pub fn intern(*self, text: str) -> !DecideAllocErr(alloc) Idx<Tag> {
+    pub fn intern(*self, text: str) -> !DecideAllocErr(alloc) Idx<Tag>
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(text, .external) and builtin.write(.external)
+            and kill(self.table) and kill(.external) and system(),
+    {
         deliver_alloc<alloc>(self.try_intern(text))
     }
 
@@ -156,23 +152,3 @@ impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- A
         self.table.into_inner().freeze()
     }
 }
-
-impl Send for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
-where
-    T :- Eq + Hash + Send,
-    Tag,
-    A :- Allocator + Send + Sync,
-    quote alloc: lift *A,
-{}
-
-impl Sync for FrozenInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
-where
-    T :- Eq + Hash + Sync,
-    Tag,
-    A :- Allocator + Sync,
-    quote alloc: lift *A,
-{}
-
-impl Send for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
-
-impl Sync for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Sync, quote alloc: lift *A {}

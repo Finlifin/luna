@@ -1,3 +1,4 @@
+use std.sync.{Send, Sync}
 use index_vec.Idx;
 use std.hash.rapid_hash_str;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -27,7 +28,11 @@ impl StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allo
 
     pub fn len(*self) -> usize = self.table.len();
     pub fn is_empty(*self) -> bool = self.table.is_empty();
-    pub fn lookup(*self, text: str) -> ?Idx<Tag> = self.table.lookup(text);
+    pub fn lookup(*self, text: str) -> ?Idx<Tag>
+    where outcomes read(self, text) and system()
+    {
+        self.table.lookup(text)
+    }
     pub spec fn buffer(*self) -> MemoryView = self.table.buffer();
 
     pub fn try_intern(*self, text: str) -> !AllocErr Idx<Tag>
@@ -83,7 +88,9 @@ impl FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Alloc
     pub fn is_empty(*self) -> bool = self.len() == 0usize;
     pub spec fn buffer(*self) -> MemoryView = self.storage.buffer();
 
-    fn find(*self, hash: u64, text: str) -> ?Idx<Tag> {
+    fn find(*self, hash: u64, text: str) -> ?Idx<Tag>
+    where outcomes read(self, text) and system()
+    {
         var probe = self.storage.probe(hash);
         while self.storage.next_candidate(probe.ref) is id? do {
             return id while self.storage.value_ptr(id).unwrap().equals_str(text);
@@ -91,7 +98,9 @@ impl FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Alloc
         null
     }
 
-    pub fn lookup(*self, text: str) -> ?Idx<Tag> {
+    pub fn lookup(*self, text: str) -> ?Idx<Tag>
+    where outcomes read(self, text) and system()
+    {
         self.find(rapid_hash_str(text), text)
     }
 
@@ -100,3 +109,9 @@ impl FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Alloc
         value.as_str()
     }
 }
+
+impl Send for StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl Send for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl Sync for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Sync, quote alloc: lift *A {}

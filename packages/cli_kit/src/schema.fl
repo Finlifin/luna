@@ -1,3 +1,7 @@
+use args.{ArgSpan, byte_to_ascii_char, bytes_eq_str, find_eq_in_bytes, string_from_bytes}
+use matched.CommandMatch;
+use parse_flags.{MatchedArgMeta, take_next_arg_slice}
+use token.token_bytes;
 use args.string_eq_bytes;
 use cli.{ArgDescriptor, ArgValue, CliErr}
 use std.collections.Vec;
@@ -301,7 +305,10 @@ where
         self.nodes.len()
     }
 
-    pub fn add_arg(*self, cmd_spec: ArgSpec) -> !AllocErr void {
+    pub fn add_arg(*self, cmd_spec: ArgSpec) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(cmd_spec'cell) and kill(self.nodes.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         self.add_arg_to(0usize, cmd_spec)
     }
 
@@ -312,7 +319,10 @@ where
         .value_name: str = "VALUE",
         .default_value: ?str = null,
         .multiple: bool = false,
-    ) -> !AllocErr void {
+    ) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(id, descriptor'cell, value_name, default_value'cell) and kill(self.nodes.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         self.add_descriptor_to(0usize, id, descriptor, .value_name = value_name, .default_value = default_value, .multiple = multiple)
     }
 
@@ -324,7 +334,10 @@ where
         .value_name: str = "VALUE",
         .default_value: ?str = null,
         .multiple: bool = false,
-    ) -> !AllocErr void {
+    ) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(id, descriptor'cell, value_name, default_value'cell) and kill(self.nodes.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         let cmd_spec = ArgSpec {
             id: id,
             descriptor: descriptor,
@@ -336,13 +349,19 @@ where
         self.add_arg_to(node_idx, cmd_spec)
     }
 
-    pub fn add_arg_to(*self, node_idx: usize, cmd_spec: ArgSpec) -> !AllocErr void {
+    pub fn add_arg_to(*self, node_idx: usize, cmd_spec: ArgSpec) -> !AllocErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(cmd_spec'cell) and kill(self.nodes.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         let node? = self.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
         let owned = OwnedArgSpec<.A = A, .allocator = alloc>.from_spec(cmd_spec)!;
         node.args.try_push(owned)
     }
 
-    pub fn add_subcommand(*self, name: str, .about: str = "", .parent_idx: usize = 0usize, .subcommand_required: bool = false) -> !AllocErr usize {
+    pub fn add_subcommand(*self, name: str, .about: str = "", .parent_idx: usize = 0usize, .subcommand_required: bool = false) -> !AllocErr usize
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name, about) and kill(self.nodes.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         let child_idx = self.nodes.len();
         return error AllocErr.InvalidLayout while parent_idx >= child_idx;
 
@@ -452,5 +471,195 @@ impl ArgValue<.gnu> for CliBool {
     {
         let v = parse_bool_strict(raw)!;
         v.as(CliBool)
+    }
+}
+
+impl CommandSpec<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn find_long_arg_bytes(*self, node_idx: usize, long_bytes: Slice<u8>) -> ?MatchedArgMeta {
+        let node? = self.nodes.get_ref(node_idx) else { return null; }
+        for i in 0usize..node.args.len() {
+            let a? = node.args.get_ref(i) else { return null; }
+            if a.has_long.* and string_eq_bytes(a.long_name, long_bytes) {
+                return MatchedArgMeta { arg_idx: i, takes_value: a.takes_value.*, multiple: a.multiple.* }
+            }
+        }
+        null
+    }
+
+    fn find_short_arg(*self, node_idx: usize, short_ch: char) -> ?MatchedArgMeta {
+        let node? = self.nodes.get_ref(node_idx) else { return null; }
+        for i in 0usize..node.args.len() {
+            let a? = node.args.get_ref(i) else { return null; }
+            let ch? = a.short_name.* else { continue; }
+            if ch == short_ch {
+                return MatchedArgMeta { arg_idx: i, takes_value: a.takes_value.*, multiple: a.multiple.* }
+            }
+        }
+        null
+    }
+
+    fn find_positional_arg(*self, node_idx: usize, pos_idx: usize) -> ?MatchedArgMeta {
+        let node? = self.nodes.get_ref(node_idx) else { return null; }
+        var last_multi: ?MatchedArgMeta = null;
+        for i in 0usize..node.args.len() {
+            let a? = node.args.get_ref(i) else { return null; }
+            let pos? = a.positional_index.* else { continue; }
+            let meta = MatchedArgMeta { arg_idx: i, takes_value: true, multiple: a.multiple.* }
+            return meta while pos == pos_idx;
+            if a.multiple.* and pos < pos_idx {
+                last_multi = meta;
+            }
+        }
+        last_multi
+    }
+
+    fn record_arg_occurrence_bytes(
+        *self,
+        node_idx: usize,
+        meta: MatchedArgMeta,
+        value: ?Slice<u8>,
+        cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+    ) -> ![CliErr, AllocErr] void {
+        let node? = self.nodes.get_ref(node_idx) else { return error CliErr.InvalidValue; }
+        let arg? = node.args.get_ref(meta.arg_idx) else { return error CliErr.InvalidValue; }
+        let bidx = cur_match.ensure_binding(arg.id.as_str())!;
+        let binding? = cur_match.bindings.get_ref(bidx) else { return error CliErr.InvalidValue; }
+        return error CliErr.DuplicateFlag while binding.occurrences.* > 0usize and not meta.multiple;
+        if value is bytes? do {
+            let owned = string_from_bytes<.A = A, .allocator = alloc>(bytes)!;
+            binding.values.try_push(owned)!;
+        }
+        cur_match.bindings[bidx].occurrences.* += 1usize;
+    }
+
+    fn finalize_level(*self, node_idx: usize, cur_match: *CommandMatch<.A = A, .allocator = alloc>) -> ![CliErr, AllocErr] void {
+        let node? = self.nodes.get_ref(node_idx) else { return error CliErr.InvalidValue; }
+        for i in 0usize..node.args.len() {
+            let arg? = node.args.get_ref(i) else { return error CliErr.InvalidValue; }
+            continue while cur_match.occurrences(arg.id.as_str()) > 0usize;
+            if arg.has_default.* {
+                let bidx = cur_match.ensure_binding(arg.id.as_str())!;
+                let binding? = cur_match.bindings.get_ref(bidx) else { return error CliErr.InvalidValue; }
+                binding.values.try_push(String<.A = A, .allocator = alloc>.from_str(arg.default_value.as_str())!)!;
+                cur_match.bindings[bidx].from_default.* = true;
+            } else if arg.required.* {
+                return error CliErr.MissingArgument;
+            }
+        }
+    }
+
+    fn handle_long_option(
+        *self,
+        node_idx: usize,
+        tok: Slice<u8>,
+        spans: Slice<ArgSpan>,
+        raw_buf: Slice<u8>,
+        idx_ptr: *usize,
+        cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+    ) -> ![CliErr, AllocErr] void {
+        let rest = tok.ref.slice(2usize, tok.len()) match {
+            s? => s,
+            null => return error CliErr.UnknownFlag,
+        }
+        find_eq_in_bytes(rest) match {
+            eq_pos? => {
+                let lname = rest.ref.slice(0usize, eq_pos) match {
+                    s? => s,
+                    null => Slice<u8>.empty(),
+                }
+                let lval = rest.ref.slice(eq_pos + 1usize, rest.len()) match {
+                    s? => s,
+                    null => Slice<u8>.empty(),
+                }
+                let meta = self.find_long_arg_bytes(node_idx, lname) match {
+                    m? => m,
+                    null => return error CliErr.UnknownFlag,
+                }
+                if not meta.takes_value {
+                    return error CliErr.InvalidValue;
+                }
+                return self.record_arg_occurrence_bytes(node_idx, meta, lval, cur_match);
+            },
+            null => {},
+        }
+        let meta = self.find_long_arg_bytes(node_idx, rest) match {
+            m? => m,
+            null => {
+                if bytes_eq_str(rest, "help") {
+                    return error CliErr.HelpRequested;
+                }
+                if bytes_eq_str(rest, "version") {
+                    return error CliErr.VersionRequested;
+                }
+                return error CliErr.UnknownFlag;
+            },
+        }
+        if meta.takes_value {
+            let next_val = take_next_arg_slice(spans, raw_buf, idx_ptr)!;
+            return self.record_arg_occurrence_bytes(node_idx, meta, next_val, cur_match);
+        }
+        self.record_arg_occurrence_bytes(node_idx, meta, null, cur_match)
+    }
+
+    fn handle_short_cluster(
+        *self,
+        node_idx: usize,
+        tok: Slice<u8>,
+        spans: Slice<ArgSpan>,
+        raw_buf: Slice<u8>,
+        idx_ptr: *usize,
+        cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+    ) -> ![CliErr, AllocErr] void
+    where requires separated(idx_ptr, cur_match)
+    {
+        let tlen = tok.len();
+        var pos: usize = 1usize;
+        while pos < tlen {
+            let b = tok.get(pos) match {
+                v? => v,
+                null => return error CliErr.UnknownFlag,
+            }
+            let ch = byte_to_ascii_char(b) match {
+                c? => c,
+                null => return error CliErr.UnknownFlag,
+            }
+            let meta = self.find_short_arg(node_idx, ch) match {
+                m? => m,
+                null => {
+                    if ch == 'h' {
+                        return error CliErr.HelpRequested;
+                    }
+                    if ch == 'V' {
+                        return error CliErr.VersionRequested;
+                    }
+                    return error CliErr.UnknownFlag;
+                },
+            }
+            if not meta.takes_value {
+                self.record_arg_occurrence_bytes(node_idx, meta, null, cur_match)!;
+                pos = pos + 1usize;
+                continue;
+            }
+            let next_pos = pos + 1usize;
+            if next_pos < tlen {
+                let next_b = tok.get(next_pos) match {
+                    v? => v,
+                    null => 0u8,
+                }
+                let val_start = if next_b == 61u8 { pos + 2usize } else { next_pos }
+                let attached = tok.ref.slice(val_start, tlen) match {
+                    s? => s,
+                    null => Slice<u8>.empty(),
+                }
+                return self.record_arg_occurrence_bytes(node_idx, meta, attached, cur_match);
+            }
+            let next_val = take_next_arg_slice(spans, raw_buf, idx_ptr)!;
+            return self.record_arg_occurrence_bytes(node_idx, meta, next_val, cur_match);
+        }
     }
 }

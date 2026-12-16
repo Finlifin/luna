@@ -327,8 +327,10 @@ test slot_map_custom_arena_and_fixed_buffer_allocators {
     var backing = Array<u64, 8>.from_repeat(0u64);
 
     -- The aligned backing array outlives the allocator and all slot buffers.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var tiny = SlotMap<u64, .A = FixedBufferAllocator, .allocator = fba.ref>.new();
         var hit_oom = false;
@@ -404,8 +406,10 @@ test slot_map_failed_reserve_preserves_live_keys_and_free_list {
     var backing = Array<u64, 32>.from_repeat(0u64);
 
     -- Both directories and dense buffers are released while backing is live.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var fixed = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var primary = SlotMap<u64, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
         var secondary = SecondaryMap<u64, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();

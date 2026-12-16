@@ -63,7 +63,7 @@ where
         idx += 1usize;
         continue while not (kind matches .word);
 
-        let child = if after_double_dash { null } else { cmd_spec.find_subcommand_bytes(cur_node, tok) }
+        let child: ?usize = if after_double_dash { null } else { cmd_spec.find_subcommand_bytes(cur_node, tok) }
         if child is child_idx? do {
             cmd_spec.finalize_level(cur_node, cur_match.ref)!;
             levels.ref.try_push(cur_match)!;

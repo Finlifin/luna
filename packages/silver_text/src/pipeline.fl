@@ -336,7 +336,7 @@ where
     pub fn layout_text(*self, atlas: *GlyphAtlas, text: str, style: TextStyle, max_width: f32) -> !FontErr TextLayout
     where
         outcomes
-            modify(self)
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(text)
                 and read(.heap)
                 and write(.heap)

@@ -9775,6 +9775,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             )
         });
 
+        // A direct address designates the local slot. Environment
+        // dependencies additionally attached to its TypeRef keep the
+        // witnesses alive but are not alternative pointee addresses.
+        let address_origins = |deps: &[ViewDep], arg: Option<ExprId>| -> DepSet {
+            let root = arg
+                .filter(|id| id.is_some() && id.index() < self.body.node_count())
+                .and_then(|id| match self.body.expr_view(id) {
+                    ExprView::AddressOf(inner) => self
+                        .resolve_root_local(inner)
+                        .map(|(l, _)| state.local_nodes[l.index()]),
+                    _ => None,
+                });
+            let direct = root.filter(|nid| {
+                deps.iter()
+                    .any(|d| d.node == *nid && d.rebind_generation.is_none())
+            });
+            deps.iter()
+                .filter(|d| {
+                    direct.is_none() || d.rebind_generation.is_none() || Some(d.node) == direct
+                })
+                .cloned()
+                .collect()
+        };
+        let left = address_origins(left, arg_pair.map(|(l, _)| l));
+        let right = address_origins(right, arg_pair.map(|(_, r)| r));
+        let (left, right) = (left.as_slice(), right.as_slice());
+
         // Issue 0178: `requires separated(a, b)` is a positive must-prove obligation (relied upon
         // for LLVM `noalias`). Empty provenance on either side CANNOT prove disjointness!
         if left.is_empty() || right.is_empty() {
@@ -12612,10 +12639,19 @@ fn type_may_carry_view_inner(
                         }
                     }
                 }
+                // An unused type argument is not stored in an ordinary
+                // aggregate. Owners with custom destruction may keep their
+                // elements indirectly in raw storage.
                 carries
-                    || resolved_args.iter().any(|&a| {
+                    || (fcu.protocols.drop_trait.is_some_and(|drop_trait| {
+                        fcu.type_satisfies_trait_impl_with_env(
+                            drop_trait,
+                            ty,
+                            env_args.unwrap_or(&[]),
+                        )
+                    }) && resolved_args.iter().any(|&a| {
                         type_may_carry_view_inner(fcu, a, depth + 1, visited, view_traits, None)
-                    })
+                    }))
             } else {
                 // Conservatively true if nominal header isn't loaded yet.
                 true

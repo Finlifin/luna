@@ -98,8 +98,10 @@ test failed_growth_preserves_entries_and_next_id {
     let layout = Layout.new(512u64, 8u64).unwrap();
 
     -- The local u64 array outlives the fixed allocator and the table.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var arena = FixedBufferAllocator.from_raw_block(block);
+    var arena = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var values = Interner<usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
         let first = values.intern(1usize)! {
@@ -204,8 +206,10 @@ test allocation_failure_drops_provisional_text {
     let layout = Layout.new(16u64, 8u64).unwrap();
 
     -- A short string fits. The following probe table cannot fit.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var arena = FixedBufferAllocator.from_raw_block(block);
+    var arena = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var text = StringInterner<.A = FixedBufferAllocator, .allocator = arena.ref>.new();
         check(text.intern("abc") matches error AllocErr.OutOfMemory);
@@ -266,8 +270,10 @@ test dag_failure_does_not_publish_children {
     let layout = Layout.new(1024u64, 8u64).unwrap();
 
     -- Stack storage lives beyond both the node table and edge lists.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var arena = FixedBufferAllocator.from_raw_block(block);
+    var arena = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var dag = HashCons<u32, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
         let first = dag.leaf(41u32)! {

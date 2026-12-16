@@ -30,17 +30,17 @@ fn token_bytes(bytes: Slice<u8>, span: ?ArgSpan) -> &bytes !CliErr Slice<u8> {
 test cli_token_boundary_and_terminator {
     let text: Array<u8, 3usize> = [DASH, DASH, 0x76u8];
     let bytes = text.ref.as_slice();
-    assumes token_bytes(bytes, null) matches error .InvalidValue;
-    assumes token_bytes(bytes, ArgSpan { start: 2usize, end: 1usize }) matches error .InvalidValue;
-    assumes token_bytes(bytes, ArgSpan { start: 0usize, end: 4usize }) matches error .InvalidValue;
+    std.panic.assert(token_bytes(bytes, null) matches error .InvalidValue);
+    std.panic.assert(token_bytes(bytes, ArgSpan { start: 2usize, end: 1usize }) matches error .InvalidValue);
+    std.panic.assert(token_bytes(bytes, ArgSpan { start: 0usize, end: 4usize }) matches error .InvalidValue);
     let dash = token_bytes(bytes, ArgSpan { start: 0usize, end: 1usize }).unwrap();
     let stop = token_bytes(bytes, ArgSpan { start: 0usize, end: 2usize }).unwrap();
     let short = token_bytes(bytes, ArgSpan { start: 1usize, end: 3usize }).unwrap();
-    assumes ArgTokenKind.classify(Slice<u8>.empty(), false) matches .word;
-    assumes ArgTokenKind.classify(dash, false) matches .word;
-    assumes ArgTokenKind.classify(stop, false) matches .double_dash;
-    assumes ArgTokenKind.classify(short, false) matches .short_opt;
-    assumes ArgTokenKind.classify(bytes, false) matches .long_opt;
-    assumes ArgTokenKind.classify(stop, true) matches .word;
-    assumes ArgTokenKind.classify(bytes, true) matches .word;
+    std.panic.assert(ArgTokenKind.classify(Slice<u8>.empty(), false) matches .word);
+    std.panic.assert(ArgTokenKind.classify(dash, false) matches .word);
+    std.panic.assert(ArgTokenKind.classify(stop, false) matches .double_dash);
+    std.panic.assert(ArgTokenKind.classify(short, false) matches .short_opt);
+    std.panic.assert(ArgTokenKind.classify(bytes, false) matches .long_opt);
+    std.panic.assert(ArgTokenKind.classify(stop, true) matches .word);
+    std.panic.assert(ArgTokenKind.classify(bytes, true) matches .word);
 }

@@ -101,7 +101,12 @@ where
         self.link(moved.key(), usize_to_u32_checked(dense_idx).expect("existing dense index"));
     }
 
-    pub fn try_insert(*self, key: SlotKey, value: V) -> !AllocErr ?V {
+    pub fn try_insert(*self, key: SlotKey, value: V) -> !AllocErr ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.buffer()) and kill(self.sparse.buffer()) and kill(.heap) and system(),
+    {
         return null while not key.is_valid_parity();
         let index = key.index().as(usize);
         if self.slot_at(index) is existing? do {
@@ -125,27 +130,51 @@ where
         null
     }
 
-    pub fn insert(*self, key: SlotKey, value: V) -> !DecideAllocErr(alloc) ?V {
+    pub fn insert(*self, key: SlotKey, value: V) -> !DecideAllocErr(alloc) ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.buffer()) and kill(self.sparse.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_insert(key, value))
     }
 
-    pub fn with_ref(*self, key: SlotKey, f: %c fn(*V) -> R) -> ?R where R, c: Type.vars.Closure {
+    pub fn with_ref(*self, key: SlotKey, f: %c fn(*V) -> R) -> ?R
+    where
+        R, c: Type.vars.Closure,
+        outcomes modify(self) and builtin.read(.external) and builtin.write(.external)
+            and kill(self.buffer()) and kill(.external) and system(),
+    {
         let dense_idx? = self.dense_index_of(key) else { return null; }
         f(self.entries[dense_idx].value_ptr())
     }
 
-    pub fn replace(*self, key: SlotKey, value: V) -> ?V {
+    pub fn replace(*self, key: SlotKey, value: V) -> ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let dense_idx? = self.dense_index_of(key) else { return null; }
         let old? = self.entries.replace(dense_idx, DenseEntry<V>.new(key, value)) else { return null; }
         old.into_value()
     }
 
-    pub fn set(*self, key: SlotKey, value: V) -> bool {
+    pub fn set(*self, key: SlotKey, value: V) -> bool
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.buffer()) and kill(.heap) and system(),
+    {
         let dense_idx? = self.dense_index_of(key) else { return false; }
         self.entries.set(dense_idx, DenseEntry<V>.new(key, value))
     }
 
-    pub fn remove(*self, key: SlotKey) -> ?V {
+    pub fn remove(*self, key: SlotKey) -> ?V
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.buffer()) and kill(self.sparse.buffer()) and kill(.heap) and system(),
+    {
         let dense_idx? = self.dense_index_of(key) else { return null; }
         let removed? = self.entries.swap_remove(dense_idx) else { return null; }
         self.sparse[key.index().as(usize)].* = null;
@@ -153,7 +182,11 @@ where
         removed.into_value()
     }
 
-    pub fn clear(*self) {
+    pub fn clear(*self)
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.heap) and builtin.write(.heap)
+            and kill(self.buffer()) and kill(self.sparse.buffer()) and kill(.heap) and system(),
+    {
         for i in 0usize..self.len() {
             let key = self.entries[i].key();
             self.sparse[key.index().as(usize)].* = null;
@@ -168,6 +201,9 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        requires separated(self, primary),
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(primary, .heap)
+            and write(.heap) and kill(self.buffer()) and kill(self.sparse.buffer()) and kill(.heap) and system(),
     {
         let before = self.len();
         var i = 0usize;
@@ -183,7 +219,12 @@ where
         before - self.len()
     }
 
-    pub fn for_each_ref(*self, f: %c fn(SlotKey, *V)) where c: Type.vars.Closure {
+    pub fn for_each_ref(*self, f: %c fn(SlotKey, *V))
+    where
+        c: Type.vars.Closure,
+        outcomes modify(self) and builtin.read(.external) and builtin.write(.external)
+            and kill(self.buffer()) and kill(.external) and system(),
+    {
         for i in 0usize..self.len() {
             let entry = self.entries[i];
             f(entry.key(), entry.value_ptr());
@@ -212,6 +253,7 @@ where
     quote alloc: lift *A,
 {
     pub fn get_cloned(*self, key: SlotKey) -> ?V {
-        self.with_ref(key, |vp| V.clone(vp))
+        let dense_idx? = self.dense_index_of(key) else { return null; }
+        V.clone(self.entries[dense_idx].value_ptr())
     }
 }

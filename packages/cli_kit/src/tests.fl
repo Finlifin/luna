@@ -362,28 +362,28 @@ test cli_terminator_suppresses_subcommand_dispatch {
     let child = cmd.ref.add_subcommand("run").unwrap();
     assumes child != 0usize;
     let parsed = parse_cmdline(cmd.ref, "- -- run --help --").unwrap();
-    assumes parsed.ref.depth() == 1usize;
-    assumes parsed.ref.active_positionals_len() == 4usize;
-    assumes parsed.ref.active_positional_equals(0usize, "-");
-    assumes parsed.ref.active_positional_equals(1usize, "run");
-    assumes parsed.ref.active_positional_equals(2usize, "--help");
-    assumes parsed.ref.active_positional_equals(3usize, "--");
+    std.panic.assert(parsed.ref.depth() == 1usize);
+    std.panic.assert(parsed.ref.active_positionals_len() == 4usize);
+    std.panic.assert(parsed.ref.active_positional_equals(0usize, "-"));
+    std.panic.assert(parsed.ref.active_positional_equals(1usize, "run"));
+    std.panic.assert(parsed.ref.active_positional_equals(2usize, "--help"));
+    std.panic.assert(parsed.ref.active_positional_equals(3usize, "--"));
 }
 
 test cli_checked_numbers_and_command_indices {
-    assumes parse_i64_strict("-9223372036854775808").unwrap() == -9223372036854775807i64 - 1i64;
-    assumes parse_u64_strict("18446744073709551615").unwrap() == 18446744073709551615u64;
-    assumes parse_i64_strict("+9223372036854775808") matches error .InvalidValue;
-    assumes parse_i64_strict("-9223372036854775809") matches error .InvalidValue;
-    assumes parse_u64_strict("18446744073709551616") matches error .InvalidValue;
-    assumes parse_u64_strict("+1") matches error .InvalidValue;
-    assumes parse_i64_strict("-") matches error .InvalidValue;
+    std.panic.assert(parse_i64_strict("-9223372036854775808").unwrap() == -9223372036854775807i64 - 1i64);
+    std.panic.assert(parse_u64_strict("18446744073709551615").unwrap() == 18446744073709551615u64);
+    std.panic.assert(parse_i64_strict("+9223372036854775808") matches error .InvalidValue);
+    std.panic.assert(parse_i64_strict("-9223372036854775809") matches error .InvalidValue);
+    std.panic.assert(parse_u64_strict("18446744073709551616") matches error .InvalidValue);
+    std.panic.assert(parse_u64_strict("+1") matches error .InvalidValue);
+    std.panic.assert(parse_i64_strict("-") matches error .InvalidValue);
     let cmd = CommandSpec.new("tool").unwrap();
-    assumes cmd.ref.add_subcommand("lost", .parent_idx = 1usize) matches error .InvalidLayout;
-    assumes cmd.ref.add_arg_to(1usize, ArgSpec.flag("bad", .short = 'b')) matches error .InvalidLayout;
-    assumes cmd.ref.node_count() == 1usize;
-    assumes cmd.ref.add_subcommand("ok").unwrap() == 1usize;
-    assumes render_help_string(cmd.ref, .node_idx = 1usize).unwrap().ref.contains("Usage: tool ok");
+    std.panic.assert(cmd.ref.add_subcommand("lost", .parent_idx = 1usize) matches error .InvalidLayout);
+    std.panic.assert(cmd.ref.add_arg_to(1usize, ArgSpec.flag("bad", .short = 'b')) matches error .InvalidLayout);
+    std.panic.assert(cmd.ref.node_count() == 1usize);
+    std.panic.assert(cmd.ref.add_subcommand("ok").unwrap() == 1usize);
+    std.panic.assert(render_help_string(cmd.ref, .node_idx = 1usize).unwrap().ref.contains("Usage: tool ok"));
 }
 
 test cli_quoted_utf8_and_distinct_argument_allocator {
@@ -396,10 +396,10 @@ test cli_quoted_utf8_and_distinct_argument_allocator {
         },
     }
     let parsed = parse_argv(cmd.ref, args.ref).unwrap();
-    assumes parsed.ref.active_positionals_len() == 4usize;
-    assumes parsed.ref.active_positional_equals(0usize, "");
-    assumes parsed.ref.active_positional_equals(1usize, "中文 字符");
-    assumes parsed.ref.active_positional_equals(2usize, "a b");
-    assumes parsed.ref.active_positional_equals(3usize, "abcd");
-    assumes parse_cmdline(cmd.ref, "'unfinished") matches error .InvalidValue;
+    std.panic.assert(parsed.ref.active_positionals_len() == 4usize);
+    std.panic.assert(parsed.ref.active_positional_equals(0usize, ""));
+    std.panic.assert(parsed.ref.active_positional_equals(1usize, "中文 字符"));
+    std.panic.assert(parsed.ref.active_positional_equals(2usize, "a b"));
+    std.panic.assert(parsed.ref.active_positional_equals(3usize, "abcd"));
+    std.panic.assert(parse_cmdline(cmd.ref, "'unfinished") matches error .InvalidValue);
 }

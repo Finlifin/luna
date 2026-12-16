@@ -2802,6 +2802,31 @@ pub fn eval_type_expr(
                         && !term_contains_symbolic(&pt.fcu.pool, a, 0)
                 });
                 if base_concrete && args_concrete {
+                    // A clause input may be a value with an inherent
+                    // comptime method. Resolve the impl on its declared
+                    // domain and pass the value as its receiver.
+                    let receiver_name = match &file.expr(*base_expr).kind {
+                        OwnedExprKind::ResolvedClauseParam(name, _)
+                        | OwnedExprKind::ResolvedFnParam(name, _)
+                        | OwnedExprKind::UnresolvedIdent(name) => Some(name.as_str()),
+                        _ => sig_expr_head_name(file, *base_expr),
+                    };
+                    if let Some((_, _, _, domain, _)) =
+                        scope.params.iter().rev().find(|(name, _, term, _, _)| {
+                            Some(name.as_str()) == receiver_name && *term == base_ty
+                        })
+                        && *domain != TermId::TYPE
+                        && *domain != TermId::ANY_TYPE
+                    {
+                        let mut values = SmallVec::<[TermId; 4]>::new();
+                        values.push(base_ty);
+                        values.extend_from_slice(&pos_args);
+                        if let Some(value) = eval_inherent_comptime_method_call(
+                            exec, pt, *domain, method_sym, &values,
+                        ) {
+                            return Ok(value);
+                        }
+                    }
                     if let Some(val) =
                         eval_inherent_comptime_method_call(exec, pt, base_ty, method_sym, &pos_args)
                     {
@@ -8997,6 +9022,15 @@ fn sig_access_path(
 ) -> Option<(u32, SmallVec<[u32; 4]>)> {
     if expr.is_none() {
         return None;
+    }
+    // A nullary receiver view can access the entire receiver, just
+    // as collect_spec_view_roots widens the inputs of a spec call.
+    if let OwnedExprKind::Application(head, args) = &file.expr(expr).kind
+        && args.is_empty()
+        && let OwnedExprKind::Projection(receiver, _) = file.expr(*head).kind
+        && let Some((slot, _)) = sig_param_path(exec, pt, file, receiver, params, domains)
+    {
+        return Some((slot, SmallVec::new()));
     }
     let OwnedExprKind::TakeRefCell { target, .. } = &file.expr(expr).kind else {
         return sig_param_path(exec, pt, file, expr, params, domains);

@@ -43,9 +43,9 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// v31 persists `nominal_field_flags` (`FSM7`), per-file demand-paged HIR directory (`FHF2`),
-/// and `DeclAttrBits::VALUE_RECEIVER` (`1 << 26`) for checked receiver-value dependencies.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4975; // "FCU_FLIu"
+/// v32 carries region and environment footprints, receiver views and
+/// deferred value predicates in the persisted declaration signatures.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4976; // "FCU_FLIv"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM7`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

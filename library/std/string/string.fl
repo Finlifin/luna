@@ -182,7 +182,11 @@ where
         deliver_alloc<a>(Self.try_from_utf8_vec_lossy(bytes))
     }
 
-    pub fn len(*self) -> usize = self.bytes.len();
+    pub fn len(*self) -> usize
+    where outcomes read(self)
+    {
+        self.bytes.len()
+    }
 
     pub fn capacity(*self) -> usize = self.bytes.capacity();
 
@@ -190,7 +194,11 @@ where
 
     pub fn byte(*self, index: usize) -> ?u8 = self.bytes.get(index);
 
-    pub fn as_bytes_addr(*self) -> usize = self.bytes.as_addr();
+    pub fn as_bytes_addr(*self) -> usize
+    where outcomes read(self)
+    {
+        self.bytes.as_addr()
+    }
 
     pub fn as_bytes(*self) -> &self.buffer() Slice<u8> = self.bytes.as_slice();
 
@@ -436,7 +444,9 @@ where
         unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), other.as_bytes_addr(), len) == 0 }
     }
 
-    pub fn equals_str(*self, other: str) -> bool {
+    pub fn equals_str(*self, other: str) -> bool
+    where outcomes read(self, other) and system()
+    {
         let len = self.len();
         return false while len != other.len();
         return true while len == 0usize;
