@@ -136,8 +136,10 @@ test group_oom {
     var backing = Array<u64, 32>.from_repeat(0u64);
 
     -- The stack block covers the private submission queue's whole lifetime.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var arena = FixedBufferAllocator.from_raw_block(block);
+    var arena = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     let target = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
     do {
         var group = TaskGroup<Add, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
@@ -180,7 +182,7 @@ impl Send for LockedArena {}
 impl Sync for LockedArena {}
 
 impl LockedArena {
-    fn new(block: RawBlock) -> Self = Self { backing: Mutex<FixedBufferAllocator>.new(FixedBufferAllocator.from_raw_block(block)) }
+    unsafe fn new(block: RawBlock) -> Self = Self { backing: Mutex<FixedBufferAllocator>.new(FixedBufferAllocator.from_raw_block(block)) }
 
     fn live(*self) -> usize {
         let guard = self.backing.lock();
@@ -221,8 +223,8 @@ test tracked_pool {
     var backing = Array<u64, 1024>.from_repeat(0u64);
 
     -- The arena covers every allocation through the last worker join.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    let arena = LockedArena.new(block);
+    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) }
+    let arena = (unsafe { LockedArena.new(block) });
     do {
         let target = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
         let output = target.ref;
@@ -246,8 +248,8 @@ test partial_pool_oom {
     var backing = Array<u64, 96>.from_repeat(0u64);
 
     -- A small backing block forces failure during worker startup.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    let arena = LockedArena.new(block);
+    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) }
+    let arena = (unsafe { LockedArena.new(block) });
     check(ThreadPool<Add, .A = LockedArena, .allocator = arena.ref>.new(8usize) matches error AllocErr.OutOfMemory);
     check(arena.live() == 0usize);
 }
@@ -257,8 +259,10 @@ test separate_submission_arena {
     var backing = Array<u64, 128>.from_repeat(0u64);
 
     -- The group is consumed before its backing arena goes out of scope.
-    let block = RawBlock.from_raw_parts(unsafe { backing.as_ptr().addr() }, layout);
-    var arena = FixedBufferAllocator.from_raw_block(block);
+    var arena = (unsafe {
+        let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     let target = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
     let output = target.ref;
     let group = TaskGroup<Add, .A = FixedBufferAllocator, .allocator = arena.ref>

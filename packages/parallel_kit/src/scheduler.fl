@@ -9,9 +9,28 @@ struct Lane {
     back: usize,
 }
 
+-- Exclusive ownership of the initialized prefix during a submission.
+-- The submitting thread retains the empty allocation until execute returns.
+struct JobSlots where T :- Task {
+    addr: usize,
+    count: usize,
+}
+
+impl JobSlots<T> where T :- Task {
+    unsafe fn new(addr: usize, count: usize) -> Self = Self { addr: addr, count: count }
+
+    fn empty() -> Self = Self { addr: 0usize, count: 0usize }
+
+    fn claim(*self, index: usize) -> T {
+        -- The state mutex protects the lane ranges and all changes to slots.
+        let slots = unsafe { Slice<?T>.from_raw_parts(self.addr.*, self.count.*) }
+        slots[index].take().unwrap()
+    }
+}
+
 struct State where T :- Task {
     lanes: Slice<Lane>,
-    jobs: Slice<?T>,
+    jobs: JobSlots<T>,
     busy: bool,
     closed: bool,
     cancelled: bool,
@@ -20,17 +39,17 @@ struct State where T :- Task {
     stolen: usize,
 }
 
--- Only the submitting thread lends the two slices. Workers take ownership
+-- Only the submitting thread lends the lanes. Workers take ownership
 -- of individual Send jobs exactly once while holding the mutex.
 impl Send for State<T> where T :- Task {}
 
 impl State<T> where T :- Task {
-    fn start(*self, lanes: Slice<Lane>, jobs: Slice<?T>, cancelled: bool) -> !PoolErr void {
+    fn start(*self, lanes: Slice<Lane>, jobs: JobSlots<T>, cancelled: bool) -> !PoolErr void {
         return error PoolErr.Closed while self.closed.*;
         return error PoolErr.Busy while self.busy.*;
+        let n = jobs.count;
         self.jobs.* = jobs;
         self.lanes.* = lanes;
-        let n = jobs.len();
         let width = self.lanes.len();
         var offset = 0usize;
         for i in 0usize..width {
@@ -66,7 +85,7 @@ impl State<T> where T :- Task {
 
     fn claim(*self, worker: usize) -> T {
         let index = self.claim_index(worker);
-        let task = self.jobs[index].take().unwrap();
+        let task = self.jobs.claim(index);
         self.running.* += 1usize;
         self.pending.* -= 1usize;
         task
@@ -89,7 +108,7 @@ impl Shared<T> where T :- Task {
     fn new() -> Self {
         let state = State<T> {
             lanes: Slice<Lane>.empty(),
-            jobs: Slice<?T>.empty(),
+            jobs: JobSlots<T>.empty(),
             busy: false,
             closed: false,
             cancelled: false,
@@ -121,21 +140,22 @@ impl Shared<T> where T :- Task {
         }
     }
 
-    -- The submitting stack owns both buffers until all claimed jobs have
-    -- returned. Erase the two views under the lock before releasing either
-    -- backing store or destroying any unclaimed jobs.
-    fn execute(*self, lanes: Slice<Lane>, jobs: Slice<?T>, cancelled: bool) -> !PoolErr GroupStats {
-        let total = jobs.len();
-        let guard = self.state.lock();
-        guard.as_ptr().start(lanes, jobs, cancelled)!;
+    -- Relinquish the slots and the lane view under the lock only after
+    -- all claimed jobs have returned. The caller can then drop pending jobs.
+    fn execute(*self, lanes: Slice<Lane>, jobs: JobSlots<T>, cancelled: bool) -> !PoolErr GroupStats {
+        let total = jobs.count;
+        do {
+            let guard = self.state.lock();
+            guard.as_ptr().start(lanes, jobs, cancelled)!;
+        }
         self.ready.notify_all();
-        let lock = self.done.wait_while(guard, |s| not s.finished());
+        let lock = self.done.wait_while(self.state.lock(), |s| not s.finished());
         let state = lock.as_ptr();
         let stats = GroupStats { completed: total - state.pending.*, skipped: state.pending.*, stolen: state.stolen.*, cancelled: state.cancelled.* }
         state.pending.* = 0usize;
         state.busy.* = false;
-        state.jobs.* = Slice<?T>.empty();
         state.lanes.* = Slice<Lane>.empty();
+        state.jobs.* = JobSlots<T>.empty();
         stats
     }
 

@@ -1,5 +1,5 @@
 use jobs.{GroupStats, PoolErr, Task, TaskGroup}
-use scheduler.{Lane, Shared}
+use scheduler.{JobSlots, Lane, Shared}
 use std.io.IoErr;
 use std.mem.Box;
 use std.mem.is_default_allocator;
@@ -79,7 +79,19 @@ where
     -- Workers only take elements. The submitting thread owns and releases
     -- the group buffer, so it can use a separate, thread-local allocator.
     pub fn run(*self, group: TaskGroup<T, .A = G, .allocator = ga>) -> !PoolErr GroupStats where G :- Allocator, quote ga: lift *G {
-        self.shared.as_ptr().execute(self.lanes.as_slice(), group.jobs.as_slice(), group.cancelled)
+        var jobs = group.jobs;
+        let count = jobs.len();
+        -- Transfer the initialized slots, retaining only the allocation here.
+        -- No worker accesses the allocator. Both rejection and completion
+        -- return all slots initialized (a claimed slot contains null).
+        let slots = unsafe {
+            let addr = jobs.as_addr();
+            jobs.set_len(0usize);
+            JobSlots<T>.new(addr, count)
+        }
+        let result = self.shared.as_ptr().execute(self.lanes.as_slice(), slots, group.cancelled);
+        unsafe { jobs.set_len(count); }
+        result
     }
 
     pub fn try_parallel_for(*self, start: usize, end: usize, make: %c fn(usize) -> T) -> ![AllocErr, PoolErr] GroupStats where c: Type.vars.Closure {
@@ -102,7 +114,11 @@ where
         }
     }
 
-    pub fn close(*self) -> !PoolErr void {
+    pub fn close(*self) -> !PoolErr void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(.external) and builtin.write(.external)
+            and kill(self.threads.buffer()) and kill(.external) and system(),
+    {
         self.shared.as_ptr().stop()!;
         var failed = false;
         while self.threads.pop() is worker? do {
