@@ -410,3 +410,54 @@ impl Builder {
         Value { module: a.module, function: a.function, raw: raw }
     }
 }
+
+-- A local address is distinct from an integer SSA value. Its element type
+-- remains available for opaque-pointer LLVM loads and checked stores.
+pub struct StackSlot {
+    module: *Module,
+    function: Handle,
+    ty: Handle,
+    raw: Handle,
+}
+
+derive Clone, Copy for StackSlot;
+
+impl AsCell for StackSlot {
+    spec fn as_cell(self) -> builtin.MemoryView = self.module;
+}
+
+impl Function {
+    pub fn stack_slot(self, ty: LlvmType) -> &self !LlvmErr StackSlot {
+        return error LlvmErr.ContextMismatch while ty.context.raw.* != self.module.context.*.raw.*;
+        let builder = self.entry().builder();
+        builder.check_open()!;
+        let raw = unsafe {
+            self.module.context.*.api.*.LLVMBuildAlloca.get()(builder.raw, ty.raw, "\0".ptr())
+        }
+        StackSlot { module: self.module, function: self.raw, ty: ty.raw, raw: raw }
+    }
+}
+
+impl Builder {
+    fn check_slot(*self, slot: StackSlot) -> !LlvmErr void {
+        return error LlvmErr.FunctionMismatch while self.block.*.module != slot.module or self.block.*.function != slot.function;
+        self.check_open()
+    }
+
+    pub fn load(*self, slot: StackSlot) -> &slot !LlvmErr Value {
+        self.check_slot(slot)!;
+        let raw = unsafe {
+            slot.module.context.*.api.*.LLVMBuildLoad2.get()(self.raw.*, slot.ty, slot.raw, "\0".ptr())
+        }
+        Value { module: slot.module, function: slot.function, raw: raw }
+    }
+
+    pub fn store(*self, slot: StackSlot, value: Value) -> !LlvmErr void {
+        self.check_slot(slot)!;
+        self.check(value)!;
+        let api = slot.module.context.*.api.*;
+        let ty = unsafe { api.LLVMTypeOf.get()(value.raw) }
+        return error LlvmErr.Width while slot.ty != ty;
+        let _ = unsafe { api.LLVMBuildStore.get()(self.raw.*, value.raw, slot.raw) }
+    }
+}

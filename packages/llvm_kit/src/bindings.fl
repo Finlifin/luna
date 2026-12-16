@@ -98,6 +98,15 @@ typealias LLVMAddIncomingFn =
 typealias LLVMGetIntTypeWidthFn =
     ^attrs.abi(.c)
     unsafe fn(Handle) -> u32;
+typealias LLVMBuildAllocaFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildLoad2Fn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle, *u8) -> Handle;
+typealias LLVMBuildStoreFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, Handle, Handle) -> Handle;
 typealias LLVMBuildRetFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> Handle;
@@ -193,6 +202,9 @@ pub struct Llvm {
     LLVMBuildPhi: Binding<LLVMBuildPhiFn>,
     LLVMAddIncoming: Binding<LLVMAddIncomingFn>,
     LLVMGetIntTypeWidth: Binding<LLVMGetIntTypeWidthFn>,
+    LLVMBuildAlloca: Binding<LLVMBuildAllocaFn>,
+    LLVMBuildLoad2: Binding<LLVMBuildLoad2Fn>,
+    LLVMBuildStore: Binding<LLVMBuildStoreFn>,
     LLVMBuildRet: Binding<LLVMBuildRetFn>,
     LLVMVerifyModule: Binding<LLVMVerifyModuleFn>,
     LLVMPrintModuleToString: Binding<LLVMPrintModuleToStringFn>,
@@ -326,6 +338,15 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMGetIntTypeWidth: lib.require("LLVMGetIntTypeWidth", LLVMGetIntTypeWidthFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildAlloca: lib.require("LLVMBuildAlloca", LLVMBuildAllocaFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildLoad2: lib.require("LLVMBuildLoad2", LLVMBuildLoad2Fn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMBuildStore: lib.require("LLVMBuildStore", LLVMBuildStoreFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMBuildRet: lib.require("LLVMBuildRet", LLVMBuildRetFn)! {

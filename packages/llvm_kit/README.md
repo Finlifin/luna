@@ -67,3 +67,8 @@ Use `Builder.compare` with an `IntPredicate` to produce an i1 for
 A branch closes its source block for all builders. Place `phi_pair` before
 non-PHI instructions at a two-way join. The builder checks operand types and
 owners. Module verification checks predecessor coverage and dominance.
+
+`Function.stack_slot` allocates in the entry block before it is terminated.
+The slot tracks its integer type and function independently of SSA values.
+`Builder.store` checks that type and `Builder.load` supplies it to LLVM.
+The caller must initialize the slot on every path reaching a load.

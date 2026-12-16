@@ -215,3 +215,37 @@ test checked_control_flow {
         _ => fail(),
     };
 }
+
+fn local_storage() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let other = Context.new(api.ref);
+    let m = ctx.module("storage")!;
+    let word = ctx.integer(32u32)!;
+    let f = m.function("local", word, 1u32)!;
+    let g = m.function("other", word, 0u32)!;
+    expect(f.stack_slot(other.integer(32u32)!) matches error LlvmErr.ContextMismatch);
+    let slot = f.stack_slot(word)!;
+    let b = f.entry().builder();
+    let x = f.parameter(0u32)!;
+    expect(b.store(slot, f.boolean(true)) matches error LlvmErr.Width);
+    expect(b.store(slot, g.constant(0u64)) matches error LlvmErr.FunctionMismatch);
+    b.store(slot, x)!;
+    let next = f.block();
+    b.branch(next)!;
+    expect(b.load(slot) matches error LlvmErr.Terminated);
+    expect(f.stack_slot(word) matches error LlvmErr.Terminated);
+    let finish = next.builder();
+    finish.ret(finish.load(slot)!)!;
+    let other_builder = g.entry().builder();
+    expect(other_builder.load(slot) matches error LlvmErr.FunctionMismatch);
+    other_builder.ret(g.constant(0u64))!;
+    m.verify()!;
+}
+
+test checked_stack_slots {
+    local_storage()! {
+        _ => fail(),
+    };
+}
