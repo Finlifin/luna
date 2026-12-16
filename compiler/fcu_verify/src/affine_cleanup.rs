@@ -5631,6 +5631,11 @@ pub fn verify_affine_and_cleanup(
     if let Some(sig) = provider.resolve_decl_sig(pt, body.header.decl) {
         collect_bound_subst_from_sig_and_body(&pt.fcu.pool, sig.sig, body, &mut bound_subst);
         let env = fcu_tyres::CapabilityEnv::from_signature(pt, sig.capabilities);
+        let mut args = Vec::new();
+        for &(index, ty) in &bound_subst {
+            args.resize(args.len().max(index as usize + 1), TermId::ANY_TYPE);
+            args[index as usize] = ty;
+        }
         let resolve = |subject| match pt.fcu.pool.view(subject) {
             semantic_pool::TermData::Bound {
                 depth: 0, index, ..
@@ -5639,6 +5644,13 @@ pub fn verify_affine_and_cleanup(
                 .find(|(idx, _)| *idx == index)
                 .map(|&(_, ty)| ty),
             semantic_pool::TermData::Rigid { .. } => Some(subject),
+            _ if !args.contains(&TermId::ANY_TYPE) => Some(semantic_pool::subst_term(
+                &pt.fcu.pool,
+                pt.tid,
+                subject,
+                0,
+                &args,
+            )),
             _ => None,
         };
         for (_, goal, _) in env.expand_super_traits(pt) {

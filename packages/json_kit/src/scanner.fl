@@ -564,34 +564,34 @@ pub fn scan_json_stream(input: str) -> #on_json_token !JsonErr void {
 test json_peek_borrows_input_and_preserves_position {
     var scanner = JsonScanner.new("  \"α\"  -3.5  ?");
     let first = scanner.peek_token().unwrap();
-    assumes scanner.position() == 0u64;
+    std.panic.assert(scanner.position() == 0u64);
     let .string_raw(text) = first else { std.process.abort(); }
     assumes text == "α";
-    assumes scanner.next_token().unwrap() == first;
+    std.panic.assert(scanner.next_token().unwrap() == first);
     let after_string = scanner.position();
     let number = scanner.peek_token().unwrap();
-    assumes scanner.position() == after_string;
+    std.panic.assert(scanner.position() == after_string);
     let .number_raw(raw) = number else { std.process.abort(); }
     assumes raw == "-3.5";
-    assumes scanner.next_token().unwrap() == number;
+    std.panic.assert(scanner.next_token().unwrap() == number);
     let after_number = scanner.position();
-    assumes scanner.peek_token() matches error JsonErr.UnexpectedToken;
-    assumes scanner.position() == after_number;
-    assumes scanner.next_token() matches error JsonErr.UnexpectedToken;
+    std.panic.assert(scanner.peek_token() matches error JsonErr.UnexpectedToken);
+    std.panic.assert(scanner.position() == after_number);
+    std.panic.assert(scanner.next_token() matches error JsonErr.UnexpectedToken);
     assumes text == "α";
 }
 
 test json_peek_eof_and_invalid_spans {
     var scanner = JsonScanner.new("  ");
-    assumes scanner.peek_token().unwrap() matches .eof;
-    assumes scanner.position() == 0u64;
-    assumes scanner.next_token().unwrap() matches .eof;
-    assumes scanner.position() == 2u64;
+    std.panic.assert(scanner.peek_token().unwrap() matches .eof);
+    std.panic.assert(scanner.position() == 0u64);
+    std.panic.assert(scanner.next_token().unwrap() matches .eof);
+    std.panic.assert(scanner.position() == 2u64);
     let overflow = JsonTokenSpan.new(.string_raw, 1u64, u64.MAX);
-    assumes overflow.slice_from("abc").is_none();
+    std.panic.assert(overflow.slice_from("abc").is_none());
     let split = JsonTokenSpan.new(.number_raw, 0u64, 1u64);
-    assumes split.slice_from("α").is_none();
+    std.panic.assert(split.slice_from("α").is_none());
     scanner.set_position(8u64);
-    assumes scanner.remaining_len() == 0u64;
-    assumes scanner.peek_token().unwrap() matches .eof;
+    std.panic.assert(scanner.remaining_len() == 0u64);
+    std.panic.assert(scanner.peek_token().unwrap() matches .eof);
 }

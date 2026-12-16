@@ -185,7 +185,7 @@ test json_hex_and_decimal_tables {
             value? => value.as(u8),
             null => 0xFFu8,
         }
-        assumes HEX_VAL_LUT[i / 16usize][i % 16usize].* == expected;
+        std.panic.assert(HEX_VAL_LUT[i / 16usize][i % 16usize].* == expected);
     }
     for i in 0usize..100usize {
         let word = DIGITS_100_U16[i / 10usize][i % 10usize].*;
@@ -198,18 +198,18 @@ test json_byte_classes_and_escape_roundtrip {
     for i in 0usize..128usize {
         let escaped = ESC_CHAR_LUT[i / 16usize][i % 16usize].*.as(usize);
         if escaped != 0usize {
-            assumes UNESC_CHAR_LUT[escaped / 16usize][escaped % 16usize].* == i.as(u8);
+            std.panic.assert(UNESC_CHAR_LUT[escaped / 16usize][escaped % 16usize].* == i.as(u8));
         }
         let clean = JSON_STR_CLEAN_LUT[i / 16usize][i % 16usize].* != 0u8;
         assumes clean == (i >= 0x20usize and escaped == 0usize);
     }
-    assumes ESC_CHAR_LUT[0usize][10usize].* == 0x6Eu8;
-    assumes ESC_CHAR_LUT[0usize][9usize].* == 0x74u8;
-    assumes ESC_CHAR_LUT[2usize][2usize].* == 0x22u8;
-    assumes ESC_CHAR_LUT[5usize][12usize].* == 0x5Cu8;
-    assumes UNESC_CHAR_LUT[2usize][15usize].* == 0x2Fu8;
-    assumes ESC_CHAR_LUT[2usize][15usize].* == 0u8;
-    assumes SCAN_CLASS_LUT[0usize][9usize].* == 9u8;
-    assumes SCAN_CLASS_LUT[3usize][6usize].* == 7u8;
-    assumes SCAN_CLASS_LUT[15usize][15usize].* == 10u8;
+    std.panic.assert(ESC_CHAR_LUT[0usize][10usize].* == 0x6Eu8);
+    std.panic.assert(ESC_CHAR_LUT[0usize][9usize].* == 0x74u8);
+    std.panic.assert(ESC_CHAR_LUT[2usize][2usize].* == 0x22u8);
+    std.panic.assert(ESC_CHAR_LUT[5usize][12usize].* == 0x5Cu8);
+    std.panic.assert(UNESC_CHAR_LUT[2usize][15usize].* == 0x2Fu8);
+    std.panic.assert(ESC_CHAR_LUT[2usize][15usize].* == 0u8);
+    std.panic.assert(SCAN_CLASS_LUT[0usize][9usize].* == 9u8);
+    std.panic.assert(SCAN_CLASS_LUT[3usize][6usize].* == 7u8);
+    std.panic.assert(SCAN_CLASS_LUT[15usize][15usize].* == 10u8);
 }

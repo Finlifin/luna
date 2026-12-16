@@ -701,7 +701,10 @@ where
     slots.unpack_slots()
 }
 
-pub fn set_decode_slot(slot: *DecodeSlot<T>, value: T) -> !DeserializeErr void where T {
+pub fn set_decode_slot(slot: *DecodeSlot<T>, value: T) -> !DeserializeErr void where T,
+    outcomes modify(slot, value'cell) and builtin.read(.heap) and builtin.write(.heap)
+        and connect(value'cell, slot) and kill(slot.value.*) and kill(.heap) and system(),
+{
     return error DeserializeErr.DuplicateField while slot.present.*;
     slot.present.* = true;
     let _ = slot.value.replace(value);
@@ -711,6 +714,8 @@ pub fn take_decode_slot(slot: *DecodeSlot<T>) -> !DeserializeErr T
 where
     T: Type,
     requires T :- JsonDecode,
+    outcomes modify(slot) and builtin.read(.heap) and builtin.write(.heap)
+        and kill(slot.value.*) and kill(.heap) and system(),
 {
     return T.default_when_missing() while not slot.present.*;
     slot.present.* = false;
@@ -812,22 +817,32 @@ pub fn field_drop_if_bit(fptr: *T, seen_mask: u64, bit: u64) where T: Type {
     }
 }
 
+-- Keep the span tied to the input even when the scanner advances the reader.
 ^inline_always
-pub fn poll_first_object_key(reader: *JsonRawReader) -> &reader.pos.* !DeserializeErr ?RawKeySpan {
+fn scanned_key(start: *u8, key: ?NonNull<u8>, len: usize) -> &start RawKeySpan {
+    let ptr = key.unwrap();
+    let offset = unsafe { ptr.as_ptr().byte_diff(start) }
+    RawKeySpan.new(unsafe { NonNull<u8>.new(start.padding_add(offset)) }, len, false)
+}
+
+^inline_always
+pub fn poll_first_object_key(reader: *JsonRawReader) -> &(reader.pos.*, reader.end.*) !DeserializeErr ?RawKeySpan {
     var ks: ?NonNull<u8> = null;
     var kl: usize = 0usize;
+    let key_start = reader.position();
     let rc = reader.try_first_object_key_fast(ks.ref, kl.ref);
-    return RawKeySpan.new(ks, kl, false) while rc > 0i32;
+    return scanned_key(key_start, ks, kl) while rc > 0i32;
     return null while rc == 0i32;
     reader.first_object_key_after_lbrace()
 }
 
 ^inline_always
-pub fn poll_next_object_key(reader: *JsonRawReader) -> &reader.pos.* !DeserializeErr ?RawKeySpan {
+pub fn poll_next_object_key(reader: *JsonRawReader) -> &(reader.pos.*, reader.end.*) !DeserializeErr ?RawKeySpan {
     var ks: ?NonNull<u8> = null;
     var kl: usize = 0usize;
+    let key_start = reader.position();
     let rc = reader.try_next_object_key_fast(ks.ref, kl.ref);
-    return RawKeySpan.new(ks, kl, false) while rc > 0i32;
+    return scanned_key(key_start, ks, kl) while rc > 0i32;
     return null while rc == 0i32;
     reader.next_object_key()
 }
@@ -1037,7 +1052,7 @@ pub unsafe fn field_drop_in_place(out: *T) where T: Type {
     builtin.mem.drop_in_place(out);
 }
 
-pub fn begin_object_after_lbrace(reader: *JsonRawReader) -> &reader.pos.* !DeserializeErr ?RawKeySpan {
+pub fn begin_object_after_lbrace(reader: *JsonRawReader) -> &(reader.pos.*, reader.end.*) !DeserializeErr ?RawKeySpan {
     reader.first_object_key_after_lbrace()
 }
 
@@ -1054,7 +1069,11 @@ pub struct EnumHeaderRaw {
 
 derive Clone, Copy, Eq for EnumHeaderRaw;
 
-pub fn reader_restore_pos(reader: *JsonRawReader, pos: ?NonNull<u8>) {
+pub fn reader_restore_pos(reader: *JsonRawReader, pos: ?NonNull<u8>)
+where
+    outcomes modify(reader, pos'cell) and builtin.read(.heap) and builtin.write(.heap)
+        and connect(pos'cell, reader) and system(),
+{
     pos match {
         nn? => reader.set_position(unsafe { nn.as_ptr() }),
         null => {},
@@ -1067,7 +1086,7 @@ pub fn scan_adjacent_header_raw(
     content_key: str,
     next_depth: usize,
     max_depth: usize,
-) -> &reader.pos.* !DeserializeErr EnumHeaderRaw {
+) -> &(reader.pos.*, reader.end.*) !DeserializeErr EnumHeaderRaw {
     var tag_span = RawKeySpan.empty();
     var has_tag = false;
     var content_pos: ?NonNull<u8> = null;
@@ -1104,7 +1123,7 @@ pub fn scan_adjacent_header_raw(
     }
 }
 
-pub fn scan_internal_header_raw(reader: *JsonRawReader, tag_key: str, next_depth: usize, max_depth: usize) -> &reader.pos.* !DeserializeErr EnumHeaderRaw {
+pub fn scan_internal_header_raw(reader: *JsonRawReader, tag_key: str, next_depth: usize, max_depth: usize) -> &(reader.pos.*, reader.end.*) !DeserializeErr EnumHeaderRaw {
     reader.skip_ws();
     let obj_start = unsafe { NonNull<u8>.new(reader.position()) }
     var tag_span = RawKeySpan.empty();
@@ -1134,7 +1153,7 @@ pub fn scan_internal_header_raw(reader: *JsonRawReader, tag_key: str, next_depth
 }
 
 ^inline_always
-pub fn scan_external_header_raw(reader: *JsonRawReader) -> &reader.pos.* !DeserializeErr EnumHeaderRaw {
+pub fn scan_external_header_raw(reader: *JsonRawReader) -> &(reader.pos.*, reader.end.*) !DeserializeErr EnumHeaderRaw {
     let e = reader.end_ptr();
     let p = unsafe { skip_ws_ptr(reader.position(), e) }
     if unsafe { e.byte_diff(p) } == 0 {
@@ -1146,10 +1165,11 @@ pub fn scan_external_header_raw(reader: *JsonRawReader) -> &reader.pos.* !Deseri
         reader.set_position(unsafe { p.padding_add(1usize) });
         var ks: ?NonNull<u8> = null;
         var kl: usize = 0usize;
+        let key_start = reader.position();
         let rc = reader.try_first_object_key_fast(ks.ref, kl.ref);
         if rc > 0i32 {
             return EnumHeaderRaw {
-                tag_span: RawKeySpan.new(ks, kl, false),
+                tag_span: scanned_key(key_start, ks, kl),
                 is_unit_external: false,
                 has_content: true,
                 payload_pos: null,
@@ -1363,7 +1383,8 @@ pub derive fn without_allocation for Serialize<.json> {
                                 for f in 0..v_field_count {
                                     const field_index: usize = f.as(usize);
                                     const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
-                                    const field_key: str = variant_fields[f]'tag_name;
+                                    const field_symbol: Symbol = variant_fields[f];
+                                    const field_key: str = field_symbol'tag_name;
                                     const need_comma: bool = leading_comma or f > 0;
                                     let prev_chain = chain;
                                     chain =
@@ -2336,7 +2357,8 @@ pub derive fn from_json for Deserialize<.json> {
                                                     inline for f in 0..v_field_count {
                                                         if not f_matched and fm_err.is_none() {
                                                             const field_index: usize = f.as(usize);
-                                                            const field_key: str = variant_fields[f]'tag_name;
+                                                            const field_symbol: Symbol = variant_fields[f];
+                                                            const field_key: str = field_symbol'tag_name;
                                                             const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                                                             const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
                                                             reader.key_equals(raw_k, field_key) match {
@@ -2404,29 +2426,31 @@ pub derive fn from_json for Deserialize<.json> {
                                         }
                                     }
                                 } else {
-                                    var f_key = reader.begin_object()!;
+                                    var first_field = true;
                                     while true {
+                                        let f_key = if first_field { reader.begin_object()! } else { reader.next_object_key()! }
+                                        first_field = false;
                                         let raw_k? = f_key else { break; }
-                                        var f_matched = false;
                                         const v_field_count = variant_field_types[v].len();
+                                        var selected: usize = v_field_count.as(usize);
                                         inline for f in 0..v_field_count {
-                                            if not f_matched {
-                                                const field_index: usize = f.as(usize);
-                                                const field_key: str = variant_fields[f]'tag_name;
-                                                const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
-                                                const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
-                                                let is_eq = reader.key_equals(raw_k, field_key)!;
-                                                if is_eq {
-                                                    let dv = FieldType.decode_json_raw(reader.ref, body_depth, max_depth)!;
-                                                    set_slot_at<SlotIndexPath, FieldType>(vslots.ref, dv)!;
-                                                    f_matched = true;
-                                                }
+                                            const field_symbol: Symbol = variant_fields[f];
+                                            const field_key: str = field_symbol'tag_name;
+                                            if selected == v_field_count.as(usize) and (reader.key_equals(raw_k, field_key)!) {
+                                                selected = f.as(usize);
                                             }
                                         }
-                                        if not f_matched {
+                                        inline for f in 0..v_field_count {
+                                            if selected == f.as(usize) {
+                                                const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, f.as(usize));
+                                                const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
+                                                let dv = FieldType.decode_json_raw(reader.ref, body_depth, max_depth)!;
+                                                set_slot_at<SlotIndexPath, FieldType>(vslots.ref, dv)!;
+                                            }
+                                        }
+                                        if selected == v_field_count.as(usize) {
                                             reader.skip_value(body_depth, max_depth)!;
                                         }
-                                        f_key = reader.next_object_key()!;
                                     }
                                     let tuple_val = unpack_all_slots(vslots.ref)!;
                                     let val = meta.enums.construct_enum(Self, variant_index, tuple_val);

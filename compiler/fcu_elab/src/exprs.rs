@@ -15164,6 +15164,17 @@ fn finish_decl_call_with_positionals(
     };
 
     // Helper: compute contextual expected `TypeRef` for positional argument `param_idx`.
+    // Explicit trait dispatch substitutes Self into the formal core before
+    // arguments are elaborated. Retain its caller-side substitution as well.
+    let subject_env = if self_override.is_some_and(|t| term_contains_hole(elab.pool(), t, 0)) {
+        if let Some((_, tr)) = pre_args.first() {
+            tr.env
+        } else {
+            runtime_env_for_type_inputs(elab, file, carried_env_hir, None, None)?
+        }
+    } else {
+        fcu::RuntimeEnvId::EMPTY
+    };
     let compute_param_expected = |elab: &mut UnitElab<'_, '_, '_>,
                                   param_idx: usize,
                                   allow_partial_clauses: bool,
@@ -15236,10 +15247,12 @@ fn finish_decl_call_with_positionals(
             if is_variadic_slot && variadic_is_collector(elab.pool(), norm_core) {
                 return None;
             }
-            let env = if tr.env != fcu::RuntimeEnvId::EMPTY
-                && term_contains_hole(elab.pool(), norm_core, 0)
-            {
-                tr.env
+            let env = if term_contains_hole(elab.pool(), norm_core, 0) {
+                if tr.env.is_empty() && term_contains_hole(elab.pool(), pt, 0) {
+                    subject_env
+                } else {
+                    tr.env
+                }
             } else {
                 fcu::RuntimeEnvId::EMPTY
             };
@@ -17306,6 +17319,14 @@ fn finish_decl_call_with_positionals(
             {
                 continue;
             }
+            let inst_pt_env = if inst_pt_env.is_empty()
+                && term_contains_hole(elab.pool(), pt, 0)
+                && term_contains_hole(elab.pool(), inst_pt, 0)
+            {
+                subject_env
+            } else {
+                inst_pt_env
+            };
             let inst_pt_tr = TypeRef::new(inst_pt, inst_pt_env);
             let (coerced_e, coerced_ty) =
                 coerce_to_expected_wrapper(elab, arg_e, arg_ty, Some(inst_pt_tr), range);

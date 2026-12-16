@@ -339,7 +339,9 @@ unsafe fn write_quoted_escaped_scalar_slow(dst: *u8, src: *u8, len: usize) -> us
 }
 
 ^inline_always
-pure fn escape_mask(v: Simd<u8, N>) -> Mask<N> where N: usize {
+pure fn escape_mask(v: Simd<u8, N>) -> Mask<N>
+where N: usize, requires std.simd.backend.is_valid_lane_count(N), requires Simd<u8, N> :- Copy
+{
     v.lt(Simd<u8, N>.splat(0x20u8))
         .bit_or(v.eq(Simd<u8, N>.splat(0x22u8)))
         .bit_or(v.eq(Simd<u8, N>.splat(0x5Cu8)))

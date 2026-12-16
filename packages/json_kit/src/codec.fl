@@ -768,7 +768,7 @@ where
             }
             if sb == 93u8 {
                 reader.set_position(unsafe { p.padding_add(1usize) });
-                var exact = Vec<i64, .A = A, .allocator = alloc>.with_capacity(count) match {
+                var exact = Vec<i64, .A = A, .allocator = alloc>.try_with_capacity(count) match {
                     vec! => vec,
                     error _ => {
                         inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -792,7 +792,7 @@ where
         let sep = unsafe { p.* }
         if sep == 93u8 {
             reader.set_position(unsafe { p.padding_add(1usize) });
-            var exact = Vec<i64, .A = A, .allocator = alloc>.with_capacity(count) match {
+            var exact = Vec<i64, .A = A, .allocator = alloc>.try_with_capacity(count) match {
                 vec! => vec,
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -822,7 +822,7 @@ where
     }
 
     -- Spill to heap Vec for arrays with > 16 elements
-    var items = Vec<i64, .A = A, .allocator = alloc>.with_capacity(32usize) match {
+    var items = Vec<i64, .A = A, .allocator = alloc>.try_with_capacity(32usize) match {
         v! => v,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -867,7 +867,7 @@ where
                 unsafe {
                     items.set_len(cur_len);
                 }
-                items.reserve(cur_len) match {
+                items.try_reserve(cur_len) match {
                     _! => {},
                     error _ => {
                         inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -1294,7 +1294,7 @@ where
         }
         let end_off = builtin.math.bit_and(scan, 63u64)'bitvec[0..32].as(u32).as(usize);
         let count = builtin.math.count_ones(m_delim)'bitvec[0..32].as(u32).as(usize);
-        var exact = Vec<T, .A = A, .allocator = alloc>.with_capacity(count) match {
+        var exact = Vec<T, .A = A, .allocator = alloc>.try_with_capacity(count) match {
             vec! => vec,
             error _ => {
                 inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -1366,7 +1366,7 @@ where
             count = count.wrapping_add(1usize);
             p = unsafe { p.padding_add(nd0.as(usize).wrapping_add(if neg { 2usize } else { 1usize })) }
             if sep == 93u64 {
-                var exact = Vec<T, .A = A, .allocator = alloc>.with_capacity(count) match {
+                var exact = Vec<T, .A = A, .allocator = alloc>.try_with_capacity(count) match {
                     vec! => vec,
                     error _ => {
                         inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -1422,7 +1422,7 @@ where
             error _ => return null,
         }
         if unsafe { e.byte_diff(p2) } > 0usize and unsafe { p2.* } == 93u8 {
-            var exact2 = Vec<f64, .A = A, .allocator = alloc>.with_capacity(2usize) match {
+            var exact2 = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(2usize) match {
                 vec! => vec,
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -1446,7 +1446,7 @@ where
         return null;
     }
     if sep0 == 93u8 {
-        var exact1 = Vec<f64, .A = A, .allocator = alloc>.with_capacity(1usize) match {
+        var exact1 = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(1usize) match {
             vec! => vec,
             error _ => {
                 inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -1488,7 +1488,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    Vec<T, .A = A, .allocator = alloc>.with_capacity(cap) match {
+    Vec<T, .A = A, .allocator = alloc>.try_with_capacity(cap) match {
         v! => v,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -1507,7 +1507,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    v.reserve(extra) match {
+    v.try_reserve(extra) match {
         _! => {},
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -1526,7 +1526,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    v.push(elem) match {
+    v.try_push(elem) match {
         _! => {},
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
@@ -1650,9 +1650,9 @@ where
         var cur_len: usize = 1usize;
 
         do {
-            var base_ptr = items.as_ptr();
+            let first_ptr = items.as_ptr();
             unsafe {
-                base_ptr.write_ptr(first_elem);
+                first_ptr.write_ptr(first_elem);
             }
 
             while true {
@@ -1721,9 +1721,9 @@ where
                         items.set_len(cur_len);
                     }
                     vec_reserve_de(items.ref, cur_len)!;
-                    base_ptr = items.as_ptr();
                     cap = items.capacity();
                 }
+                let base_ptr = items.as_ptr();
                 let dst_ptr = unsafe { base_ptr.padding_add(cur_len.wrapping_mul(stride)) }
                 let np = if next_depth < max_depth { T.try_decode_inline(elem_p, e, dst_ptr) } else { null }
                 np match {
@@ -1735,21 +1735,31 @@ where
                     null => {},
                 }
                 reader.set_position(elem_p);
+                -- The output span belongs only to this decode call. Propagate
+                -- its input position on both exits, never its batch pointer.
                 let avail = cap.wrapping_sub(cur_len);
-                if avail >= 2usize {
-                    reader.set_batch(unsafe { NonNull<u8>.new(dst_ptr.cast_ptr(u8, .align = 1)) }, avail.wrapping_sub(1usize));
+                var batch = JsonRawReader {
+                    base: reader.base_ptr(),
+                    pos: elem_p,
+                    end: e,
+                    batch_dst: if avail >= 2usize { unsafe { NonNull<u8>.new(dst_ptr.cast_ptr(u8, .align = 1)) } } else { null },
+                    batch_limit: avail.wrapping_sub(1usize),
+                    batch_written: 0usize,
                 }
-                let elem = T.decode_json_raw(reader, next_depth, max_depth) match {
+                let decoded = T.decode_json_raw(batch.ref, next_depth, max_depth);
+                let offset = unsafe { batch.position().byte_diff(batch.base_ptr()) }
+                reader.set_position(unsafe { reader.base_ptr().padding_add(offset) });
+                let elem = decoded match {
                     v! => v,
                     error err => {
-                        let bw = reader.take_batch_written();
+                        let bw = batch.take_batch_written();
                         unsafe {
                             items.set_len(cur_len.wrapping_add(bw));
                         }
                         return error err;
                     },
                 }
-                let bw = reader.take_batch_written();
+                let bw = batch.take_batch_written();
                 cur_len = cur_len.wrapping_add(bw);
                 unsafe {
                     base_ptr.padding_add(cur_len.wrapping_mul(stride)).write_ptr(elem);

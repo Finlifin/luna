@@ -156,7 +156,10 @@ where
         self.fields.as_slice()
     }
 
-    pub fn push_field(*self, field: SchemaField) -> !DecideAllocErr(alloc) void {
+    pub fn push_field(*self, field: SchemaField) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and connect(field'cell, self) and kill(self.fields.buffer()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.fields.push(field))
     }
 }

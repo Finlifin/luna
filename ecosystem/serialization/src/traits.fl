@@ -30,12 +30,12 @@ pub trait Serialize where format: Symbol {
     {
         var buffer = Vec<u8, .A = A, .allocator = allocator>.new();
         inline if Id<allocator> == Id<DefaultAllocator.default> {
-            self.as(Serialize<format>).serialize_into(buffer.ref)! {
+            self.serialize_into(buffer.ref)! {
                 AllocErr.OutOfMemory => builtin.control.runtime_abort(),
                 AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             };
         } else {
-            self.as(Serialize<format>).serialize_into(buffer.ref)!;
+            self.serialize_into(buffer.ref)!;
         }
         buffer
     }
