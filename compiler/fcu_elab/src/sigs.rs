@@ -9618,10 +9618,41 @@ fn sig_access_path(
     if expr.is_none() {
         return None;
     }
-    // A nullary receiver view can access the entire receiver, just
-    // as collect_spec_view_roots widens the inputs of a spec call.
+    // An integer index carries no independent pointer provenance.
+    // Publish the whole receiver for such views, keeping the access mode.
+    // Other inputs may supply additional storage and cannot be dropped.
+    let integer = |p: Primitive| {
+        p.fixed_integer_layout().is_some() || matches!(p, Primitive::Isize | Primitive::Usize)
+    };
+    let is_index = |arg: &OwnedArg| {
+        let OwnedArg::Positional(index) = arg else {
+            return false;
+        };
+        if index.is_none() {
+            return false;
+        }
+        match &file.expr(*index).kind {
+            OwnedExprKind::Lit(OwnedLit::Integer(_)) => true,
+            OwnedExprKind::LiteralConversion { literal, suffix } => {
+                !literal.is_none()
+                    && matches!(
+                        file.expr(*literal).kind,
+                        OwnedExprKind::Lit(OwnedLit::Integer(_))
+                    )
+                    && crate::ingest::builtin_name_to_primitive(suffix).is_some_and(integer)
+            }
+            OwnedExprKind::UnresolvedIdent(_)
+            | OwnedExprKind::ResolvedFnParam(..)
+            | OwnedExprKind::ResolvedLocal(..) => sig_expr_root_param(file, *index, params)
+                .and_then(|slot| domains.get(slot as usize))
+                .is_some_and(
+                    |&ty| matches!(pt.fcu.pool.view(ty), TermData::Primitive(p) if integer(p)),
+                ),
+            _ => false,
+        }
+    };
     if let OwnedExprKind::Application(head, args) = &file.expr(expr).kind
-        && args.is_empty()
+        && args.iter().all(is_index)
         && let OwnedExprKind::Projection(receiver, _) = file.expr(*head).kind
         && let Some((slot, _)) = sig_param_path(exec, pt, file, receiver, params, domains)
     {

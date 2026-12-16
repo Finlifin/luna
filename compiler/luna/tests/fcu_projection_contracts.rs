@@ -27,6 +27,23 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let indexed = r#"
+struct Buffer { data: *i32 }
+impl Buffer {
+    spec fn at(*self, index: usize) -> MemoryView { self.data.*'refcell(index) }
+    spec fn sub(*self, start: usize, end: usize) -> MemoryView { self.data.*'refcell(start..end) }
+    pub fn get(*self, i: usize) -> i32 where outcomes read(self.at(i), self.sub(0usize, 2usize)) { 42 }
+}
+pub fn relay(i: usize, b: *Buffer) -> i32 where outcomes read(b.at(i), b.sub(0usize, 2usize)) { b.get(i) }
+"#;
+    check("indexed_read", indexed, 0, &[]);
+    check(
+        "indexed_write",
+        &indexed.replace("read(self.at", "write(self.at"),
+        1,
+        &["[E7301]", "write(b)"],
+    );
+
     let scalar = r#"
 struct Size { n: usize }
 impl Size {
