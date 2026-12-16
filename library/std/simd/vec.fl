@@ -5,6 +5,10 @@
     values with natural power-of-two ABI alignment up to 64 bytes) and
     portable `LlvmSimd.*'intrinsic` operations.
 
+    Saturating arithmetic, bit operations (including Not) and bitwise
+    reductions require integer lanes. Fused multiply-add, square root and
+    rounding require floating-point lanes.
+
     Supports:
     - Safe `Slice<T>` loads (`from_slice`, `load_or`, `load_or_default`) and
       masked/unaligned/aligned raw loads & stores.
@@ -273,40 +277,88 @@ where
         self.max(lo).min(hi)
     }
 
+    -- ── Lane-Wise Comparisons & Blending ────────────────────────────────────
+    pub pure fn eq(self, other: Self) -> Mask<N> {
+        Mask<N>.from_bitmask(LlvmSimd.simd_eq'intrinsic(self.raw, other.raw).as(u64))
+    }
+
+    pub pure fn ne(self, other: Self) -> Mask<N> {
+        Mask<N>.from_bitmask(LlvmSimd.simd_ne'intrinsic(self.raw, other.raw).as(u64))
+    }
+
+    pub pure fn lt(self, other: Self) -> Mask<N> {
+        Mask<N>.from_bitmask(LlvmSimd.simd_lt'intrinsic(self.raw, other.raw).as(u64))
+    }
+
+    pub pure fn le(self, other: Self) -> Mask<N> {
+        Mask<N>.from_bitmask(LlvmSimd.simd_le'intrinsic(self.raw, other.raw).as(u64))
+    }
+
+    pub pure fn gt(self, other: Self) -> Mask<N> {
+        Mask<N>.from_bitmask(LlvmSimd.simd_gt'intrinsic(self.raw, other.raw).as(u64))
+    }
+
+    pub pure fn ge(self, other: Self) -> Mask<N> {
+        Mask<N>.from_bitmask(LlvmSimd.simd_ge'intrinsic(self.raw, other.raw).as(u64))
+    }
+
+    pub pure fn select(mask: Mask<N>, on_true: Self, on_false: Self) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_select'intrinsic(mask.to_bitmask(), on_true.raw, on_false.raw).as(SimdStorage<T, N>) }
+    }
+
+    -- ── Horizontal Reductions ───────────────────────────────────────────────
+    pub pure fn reduce_sum(self) -> T {
+        LlvmSimd.simd_reduce_add'intrinsic(self.raw).as(T)
+    }
+
+    pub pure fn reduce_product(self) -> T {
+        LlvmSimd.simd_reduce_mul'intrinsic(self.raw).as(T)
+    }
+
+    pub pure fn reduce_min(self) -> T {
+        LlvmSimd.simd_reduce_min'intrinsic(self.raw).as(T)
+    }
+
+    pub pure fn reduce_max(self) -> T {
+        LlvmSimd.simd_reduce_max'intrinsic(self.raw).as(T)
+    }
+
+    pub pure fn dot(self, other: Self) -> T {
+        self.mul(other).reduce_sum()
+    }
+
+    -- ── Permutations & Swizzles ─────────────────────────────────────────────
+    pub pure fn swizzle_dyn(self, indices: Simd<u8, N>) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_swizzle_dyn'intrinsic(self.raw, indices.raw).as(SimdStorage<T, N>) }
+    }
+
+    pub pure fn reverse(self) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_reverse'intrinsic(self.raw).as(SimdStorage<T, N>) }
+    }
+
+    pub pure fn interleave_lo(self, other: Self) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_interleave_lo'intrinsic(self.raw, other.raw).as(SimdStorage<T, N>) }
+    }
+
+    pub pure fn interleave_hi(self, other: Self) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_interleave_hi'intrinsic(self.raw, other.raw).as(SimdStorage<T, N>) }
+    }
+}
+
+impl Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_int_lane(T),
+    requires is_valid_lane_count(N),
+{
     pub pure fn saturating_add(self, other: Self) -> Self {
         Simd<T, N> { raw: LlvmSimd.simd_sat_add'intrinsic(self.raw, other.raw).as(SimdStorage<T, N>) }
     }
 
     pub pure fn saturating_sub(self, other: Self) -> Self {
         Simd<T, N> { raw: LlvmSimd.simd_sat_sub'intrinsic(self.raw, other.raw).as(SimdStorage<T, N>) }
-    }
-
-    pub pure fn fma(self, mul: Self, add: Self) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_fma'intrinsic(self.raw, mul.raw, add.raw).as(SimdStorage<T, N>) }
-    }
-
-    pub pure fn mul_add(self, mul: Self, add: Self) -> Self {
-        self.fma(mul, add)
-    }
-
-    pub pure fn sqrt(self) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_sqrt'intrinsic(self.raw).as(SimdStorage<T, N>) }
-    }
-
-    pub pure fn floor(self) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_floor'intrinsic(self.raw).as(SimdStorage<T, N>) }
-    }
-
-    pub pure fn ceil(self) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_ceil'intrinsic(self.raw).as(SimdStorage<T, N>) }
-    }
-
-    pub pure fn trunc(self) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_trunc'intrinsic(self.raw).as(SimdStorage<T, N>) }
-    }
-
-    pub pure fn round(self) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_round'intrinsic(self.raw).as(SimdStorage<T, N>) }
     }
 
     -- ── Bitwise & Bit-Manipulation (Integer Lanes) ──────────────────────────
@@ -376,52 +428,6 @@ where
         Mask<N>.from_bitmask(LlvmSimd.simd_msb_mask'intrinsic(self.raw).as(u64))
     }
 
-    -- ── Lane-Wise Comparisons & Blending ────────────────────────────────────
-    pub pure fn eq(self, other: Self) -> Mask<N> {
-        Mask<N>.from_bitmask(LlvmSimd.simd_eq'intrinsic(self.raw, other.raw).as(u64))
-    }
-
-    pub pure fn ne(self, other: Self) -> Mask<N> {
-        Mask<N>.from_bitmask(LlvmSimd.simd_ne'intrinsic(self.raw, other.raw).as(u64))
-    }
-
-    pub pure fn lt(self, other: Self) -> Mask<N> {
-        Mask<N>.from_bitmask(LlvmSimd.simd_lt'intrinsic(self.raw, other.raw).as(u64))
-    }
-
-    pub pure fn le(self, other: Self) -> Mask<N> {
-        Mask<N>.from_bitmask(LlvmSimd.simd_le'intrinsic(self.raw, other.raw).as(u64))
-    }
-
-    pub pure fn gt(self, other: Self) -> Mask<N> {
-        Mask<N>.from_bitmask(LlvmSimd.simd_gt'intrinsic(self.raw, other.raw).as(u64))
-    }
-
-    pub pure fn ge(self, other: Self) -> Mask<N> {
-        Mask<N>.from_bitmask(LlvmSimd.simd_ge'intrinsic(self.raw, other.raw).as(u64))
-    }
-
-    pub pure fn select(mask: Mask<N>, on_true: Self, on_false: Self) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_select'intrinsic(mask.to_bitmask(), on_true.raw, on_false.raw).as(SimdStorage<T, N>) }
-    }
-
-    -- ── Horizontal Reductions ───────────────────────────────────────────────
-    pub pure fn reduce_sum(self) -> T {
-        LlvmSimd.simd_reduce_add'intrinsic(self.raw).as(T)
-    }
-
-    pub pure fn reduce_product(self) -> T {
-        LlvmSimd.simd_reduce_mul'intrinsic(self.raw).as(T)
-    }
-
-    pub pure fn reduce_min(self) -> T {
-        LlvmSimd.simd_reduce_min'intrinsic(self.raw).as(T)
-    }
-
-    pub pure fn reduce_max(self) -> T {
-        LlvmSimd.simd_reduce_max'intrinsic(self.raw).as(T)
-    }
-
     pub pure fn reduce_and(self) -> T {
         LlvmSimd.simd_reduce_and'intrinsic(self.raw).as(T)
     }
@@ -433,26 +439,42 @@ where
     pub pure fn reduce_xor(self) -> T {
         LlvmSimd.simd_reduce_xor'intrinsic(self.raw).as(T)
     }
+}
 
-    pub pure fn dot(self, other: Self) -> T {
-        self.mul(other).reduce_sum()
+impl Simd<T, N>
+where
+    T :- Copy,
+    N: usize,
+    requires is_simd_lane(T),
+    requires is_float_lane(T),
+    requires is_valid_lane_count(N),
+{
+    pub pure fn fma(self, mul: Self, add: Self) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_fma'intrinsic(self.raw, mul.raw, add.raw).as(SimdStorage<T, N>) }
     }
 
-    -- ── Permutations & Swizzles ─────────────────────────────────────────────
-    pub pure fn swizzle_dyn(self, indices: Simd<u8, N>) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_swizzle_dyn'intrinsic(self.raw, indices.raw).as(SimdStorage<T, N>) }
+    pub pure fn mul_add(self, mul: Self, add: Self) -> Self {
+        self.fma(mul, add)
     }
 
-    pub pure fn reverse(self) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_reverse'intrinsic(self.raw).as(SimdStorage<T, N>) }
+    pub pure fn sqrt(self) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_sqrt'intrinsic(self.raw).as(SimdStorage<T, N>) }
     }
 
-    pub pure fn interleave_lo(self, other: Self) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_interleave_lo'intrinsic(self.raw, other.raw).as(SimdStorage<T, N>) }
+    pub pure fn floor(self) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_floor'intrinsic(self.raw).as(SimdStorage<T, N>) }
     }
 
-    pub pure fn interleave_hi(self, other: Self) -> Self {
-        Simd<T, N> { raw: LlvmSimd.simd_interleave_hi'intrinsic(self.raw, other.raw).as(SimdStorage<T, N>) }
+    pub pure fn ceil(self) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_ceil'intrinsic(self.raw).as(SimdStorage<T, N>) }
+    }
+
+    pub pure fn trunc(self) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_trunc'intrinsic(self.raw).as(SimdStorage<T, N>) }
+    }
+
+    pub pure fn round(self) -> Self {
+        Simd<T, N> { raw: LlvmSimd.simd_round'intrinsic(self.raw).as(SimdStorage<T, N>) }
     }
 }
 
@@ -562,6 +584,7 @@ where
     T :- Copy,
     N: usize,
     requires is_simd_lane(T),
+    requires is_int_lane(T),
     requires is_valid_lane_count(N),
 {
     assoc Output: Type = Self;

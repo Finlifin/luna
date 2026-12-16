@@ -8308,6 +8308,14 @@ mod imp {
                         }
                         "simd_ctpop" | "simd_bswap" => {
                             let vty = unsafe { (sym.type_of)(vals[0]) };
+                            if op == "simd_bswap" {
+                                // A single byte is already in reverse byte order.
+                                // LLVM bswap requires an even number of bytes per lane.
+                                let elem = unsafe { (sym.get_element_type)(vty) };
+                                if unsafe { (sym.get_int_type_width)(elem) } == 8 {
+                                    return self.push_val(vals[0]);
+                                }
+                            }
                             let intr = if op == "simd_ctpop" {
                                 "llvm.ctpop"
                             } else {

@@ -23384,11 +23384,12 @@ fn enforce_instantiated_capabilities(
                 let evaled = crate::sigs::normalize_error_result_rec(exec, elab.pt, ne, 0);
                 if let TermData::ValBool(actual) = elab.pool().view(evaled) {
                     if actual != expected {
+                        let pred_str = elab.format_term(se);
                         let diag = elab.emit_error(
                             span,
                             Some(2237),
                             format!(
-                                "requires clause violated: comptime predicate evaluated to `{actual}` (expected `{expected}`)"
+                                "requires clause violated: comptime predicate `{pred_str}` evaluated to `{actual}` (expected `{expected}`)"
                             ),
                         );
                         return Err(ElabError::Failed(diag));

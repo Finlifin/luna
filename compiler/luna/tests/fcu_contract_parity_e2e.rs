@@ -6384,3 +6384,48 @@ fn option_case_external_handles() {
         assert!(report.passed_tests > 0, "{name}");
     }
 }
+
+#[test]
+fn issue_0214_simd_lane_domains() {
+    with_reject_batch("simd lanes", || {
+        for (tag, lane, op) in [
+            ("float_shift", "f32", "shl(v)"),
+            ("integer_sqrt", "i32", "sqrt()"),
+            ("float_swap", "f32", "swap_bytes()"),
+            ("float_reduce", "f32", "reduce_or()"),
+            ("float_sat", "f32", "saturating_add(v)"),
+            ("integer_fma", "i32", "fma(v, v)"),
+        ] {
+            let source = format!(
+                "use std.simd.Simd;\npub fn probe(v: Simd<{lane}, 4>) {{ let _ = v.{op}; }}\nfn main() -> i32 {{ 0i32 }}"
+            );
+            let required = if lane == "f32" {
+                "is_int_lane"
+            } else {
+                "is_float_lane"
+            };
+            assert_rejects_semantic(tag, &source, &[required]);
+        }
+    });
+}
+
+#[test]
+fn issue_0214_simd_byte_swap() {
+    let source = r#"
+use std.simd.Simd;
+fn main() -> i32 {
+    let a? = Simd<u8, 16>.splat(0xa5u8).with(3usize, 7u8) else { return 4i32; }
+    let b = Simd<i8, 16>.splat(-7i8);
+    let c = Simd<u16, 8>.splat(0x1234u16);
+    let d = Simd<f32, 4>.splat(4.0f32);
+    if not d.sqrt().eq(Simd<f32, 4>.splat(2.0f32)).all() { return 5i32; }
+    if not a.swap_bytes().eq(a).all() { return 1i32; }
+    if not b.swap_bytes().eq(b).all() { return 2i32; }
+    if not c.swap_bytes().eq(Simd<u16, 8>.splat(0x3412u16)).all() { return 3i32; }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        build_and_run_at("simd_swap", source, opt);
+    }
+}
