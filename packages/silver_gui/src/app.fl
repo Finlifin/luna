@@ -314,6 +314,8 @@ pub struct SilverApp {
     motion_dirty: bool,
     visibility_dirty: bool,
     motion_nodes: Vec<usize>,
+    surfaces: Vec<NodeId>,
+    feed_dirty: bool,
     bindings: HashMap<u64, NodeId>,
     pending_damage: ?Rect,
     pending_layout: bool,
@@ -385,6 +387,7 @@ impl SilverApp {
             subscriptions_changed: true,
             retired_watches: DirtyMask.empty(), focused: null,
             motion_dirty: true, visibility_dirty: true, motion_nodes: Vec<usize>.new(),
+            surfaces: Vec<NodeId>.new(), feed_dirty: false,
             bindings: HashMap<u64, NodeId>.new(),
             pending_damage: null,
             widths: Vec<WidthTrack>.new(),
@@ -1096,6 +1099,7 @@ impl SilverApp {
                 and read(.heap)
                 and write(.heap)
                 and kill(self.motion_nodes.buffer())
+                and kill(self.surfaces.buffer())
                 and kill(self.scene)
                 and kill(self.raster)
                 and kill(self.stream)
@@ -1153,10 +1157,21 @@ impl SilverApp {
         }
         if self.motion_dirty.* {
             self.motion_nodes.clear();
+            self.surfaces.clear();
             for i in 0usize..self.mounted.len() {
+                if self.mounted[i].kind.* == UiNodeKind.framebuffer {
+                    self.surfaces.push(self.mounted[i].layout_id.*);
+                }
                 if self.mounted[i].props.motion_slot.* is slot? do { self.motion_nodes.push(i); }
             }
             self.motion_dirty.* = false;
+        }
+        if self.feed_dirty.* {
+            self.feed_dirty.* = false;
+            for i in 0usize..self.surfaces.len() {
+                let id = self.surfaces[i].*;
+                self.invalidate_surface(id);
+            }
         }
         var region = self.pending_damage.*;
         let count = if refresh_motion { self.motion_nodes.len() } else { 0usize }
@@ -1252,6 +1267,7 @@ impl SilverApp {
         self.forget_binding(id);
         self.mounted[id.index()].animation.* = null;
         self.mounted[id.index()].text.* = String.new();
+        self.mounted[id.index()].kind.* = UiNodeKind.spacer;
         self.mounted[id.index()].props.* = UiProps.default();
         self.free_nodes.push(id);
     }
@@ -1332,6 +1348,7 @@ impl SilverApp {
             self.release_motion(idx);
         }
         if not opt_u32_eq(old_props.motion_slot, node.props.motion_slot) { self.motion_dirty.* = true; }
+        if kind_changed { self.motion_dirty.* = true; }
         if kind_changed or old_props.watch != node.props.watch {
             self.retire_leaf(idx);
             self.subscriptions_changed.* = true;

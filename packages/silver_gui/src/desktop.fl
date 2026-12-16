@@ -469,7 +469,8 @@ where
             }
             -- Recheck after retiring in-flight work. A shared wake may have
             -- been consumed while the compositor still owned the frame.
-            if view.inputs_ready() {
+            if win.take_feed_update() { app.feed_dirty.* = true; }
+            if app.feed_dirty.* or view.inputs_ready() {
                 queue.activate(motion);
                 present = true;
             }

@@ -1,9 +1,6 @@
 // FFmpeg owns the decoder pool. An exported surface stays referenced by the
 // latest frame and every Vulkan flight sampling it. No CPU video mapping.
-#define _GNU_SOURCE
-#include "dmabuf.h"
-#include <errno.h>
-#include <fcntl.h>
+#include "dma_feed.h"
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/hwcontext_vaapi.h>
@@ -31,12 +28,11 @@ typedef struct {
   int64_t start;
 } Track;
 typedef struct {
-  SilverDmaSource source;
+  SilverDmaFeed feed;
   Track video, audio;
   AVBufferRef *hw;
   VADisplay display;
   Lease *latest;
-  int wake_fd;
   pthread_mutex_t lock;
   pthread_t worker, sound;
   bool started, has_sound, paused, eof, stop, failed, muted, seeking;
@@ -44,39 +40,8 @@ typedef struct {
   int64_t duration, base, origin, target;
 } Player;
 
-// The window may close before the worker joins. Retain the eventfd, never
-// the window pointer. The counter is only a hint, not a count of frames.
-static void notify_locked(Player *p) {
-  if (p->wake_fd < 0)
-    return;
-  uint64_t one = 1;
-  while (write(p->wake_fd, &one, sizeof one) < 0 && errno == EINTR) {
-  }
-}
-
 static int state_locked(Player *p) {
   return p->failed ? -1 : p->eof ? 2 : p->paused ? 1 : 0;
-}
-
-int player_pending(Player *p, uint64_t serial, int state) {
-  pthread_mutex_lock(&p->lock);
-  int pending = serial != p->serial || state != state_locked(p);
-  pthread_mutex_unlock(&p->lock);
-  return pending;
-}
-
-int player_subscribe(Player *p, int wake_fd) {
-  int fd = fcntl(wake_fd, F_DUPFD_CLOEXEC, 0);
-  if (fd < 0)
-    return 0;
-  pthread_mutex_lock(&p->lock);
-  if (p->wake_fd >= 0)
-    close(p->wake_fd);
-  p->wake_fd = fd;
-  if (p->serial || p->failed)
-    notify_locked(p);
-  pthread_mutex_unlock(&p->lock);
-  return 1;
 }
 
 static void release(void *ptr) {
@@ -265,7 +230,7 @@ static void *video_main(void *ctx) {
         p->base = p->duration ? p->duration : now(p);
         p->seeking = false;
         p->paused = p->eof = true;
-        notify_locked(p);
+        silver_feed_publish(&p->feed);
       }
       pthread_mutex_unlock(&p->lock);
       preview = false;
@@ -303,7 +268,7 @@ static void *video_main(void *ctx) {
         l->desc.serial = ++p->serial;
         Lease *old = p->latest;
         p->latest = l;
-        notify_locked(p);
+        silver_feed_publish(&p->feed);
         l = old;
         preview = false;
       }
@@ -318,7 +283,7 @@ fail:
                   "P010 required)\n");
   pthread_mutex_lock(&p->lock);
   p->failed = true;
-  notify_locked(p);
+  silver_feed_publish(&p->feed);
   pthread_mutex_unlock(&p->lock);
 done:
   av_packet_free(&pkt);
@@ -443,8 +408,7 @@ void player_close(Player *p) {
   close_track(&p->video);
   close_track(&p->audio);
   av_buffer_unref(&p->hw);
-  if (p->wake_fd >= 0)
-    close(p->wake_fd);
+  silver_feed_drop(&p->feed);
   pthread_mutex_destroy(&p->lock);
   free(p);
 }
@@ -459,8 +423,8 @@ Player *player_open(const char *path) {
     free(p);
     return NULL;
   }
-  p->wake_fd = -1;
-  p->source = (SilverDmaSource){p, acquire};
+  if (!silver_feed_init(&p->feed, (SilverDmaSource){p, acquire}))
+    goto bad;
   if (av_hwdevice_ctx_create(&p->hw, AV_HWDEVICE_TYPE_VAAPI,
                              getenv("SILVER_VA_DEVICE"), NULL, 0) < 0 ||
       !open_track(&p->video, path, p->hw))
@@ -482,7 +446,7 @@ bad:
   player_close(p);
   return NULL;
 }
-SilverDmaSource *player_source(Player *p) { return &p->source; }
+SilverDmaFeed *player_feed(Player *p) { return &p->feed; }
 uint64_t player_length(Player *p) { return p->duration / 1000; }
 uint64_t player_position(Player *p) {
   pthread_mutex_lock(&p->lock);

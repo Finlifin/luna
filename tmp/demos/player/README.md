@@ -22,7 +22,7 @@ tmp/demos/player/run.sh "/path/to/video.mp4"
 
 FFmpeg 在独立线程向 VA-API 解码。完成写入后，生产者通过 `vaExportSurfaceHandle` 导出 DRM PRIME 2 的独立 Y、UV 层。最新帧和两个在途槽分别持有引用，跳转时按代次丢弃过期的解码结果。Silver 的 [DMA-BUF 接口](../../../packages/silver_window/README.md) 在 Vulkan 合成线程按平面的 modifier、offset 和 pitch 导入图像。片元着色器按可见区域和显示比例采样。应用没有映射视频像素、转换 CPU RGBA 或上传整帧。解码线程会等待 VA 表面就绪，GPU 仍然需要完成采样与合成。
 
-解码线程按视频 PTS 发布帧，并通过窗口的 eventfd 唤醒 Silver。播放器按帧序号和播放状态判断是否需要采样，暂停跳转的预览帧、片尾和错误也会唤醒界面。窗口忙时合并通知，恢复后取最新帧。播放期间无需按窗口刷新率轮询解码器。
+解码线程按视频 PTS 发布帧，通过 SilverDmaFeed 唤醒 Silver。框架自动刷新 framebuffer，暂停跳转的预览帧、片尾和错误也会唤醒界面。窗口忙时合并通知，恢复后取最新帧。播放期间无需按窗口刷新率轮询解码器。
 
 只支持设备能硬解并导出为 NV12 或 P010 的本地视频。启动日志中的 `Silver DMA-BUF` 表示成功导入。导入失败时退出。P010 按 SDR 处理，无 HDR 色调映射。暂不处理旋转元数据、字幕和多音轨选择。音频单独解码并重采样为 48 kHz 双声道，通过 PulseAudio 或 PipeWire 的 Pulse 兼容服务输出。音频设备不可用时保留视频播放。进度由单调时钟和媒体时间戳驱动，未校准声卡延迟。
 

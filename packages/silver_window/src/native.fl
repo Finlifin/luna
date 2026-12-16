@@ -97,6 +97,8 @@ pub enum DesktopEvent {
 const Native: Type =
     DynamicLink {
         sw_gpu_open: fn(usize) -> usize,
+        sw_attach_feed: fn(usize, usize) -> i32,
+        sw_take_feed: fn(usize) -> i32,
         sw_gpu_dma_source: fn(usize, usize) -> i32,
         sw_gpu_active: fn(usize) -> i32,
         sw_gpu_draw: fn(usize, usize) -> i32,
@@ -199,6 +201,13 @@ impl DesktopWindow {
         let device = self.lib.sw_gpu_open(self.handle.*);
         self.lib.sw_gpu_dma_source(device, source) != 0i32
     }
+
+    -- Borrow a SilverDmaFeed through the last GPU flight, as for attach_dma_source.
+    pub unsafe fn attach_dma_feed(*self, feed: usize) -> bool {
+        self.lib.sw_attach_feed(self.handle.*, feed) != 0i32
+    }
+
+    pub fn take_feed_update(*self) -> bool = unsafe { self.lib.sw_take_feed(self.handle.*) } != 0i32;
 
     pub fn is_vulkan(*self) -> bool = unsafe { self.lib.sw_gpu_active(self.handle.*) } != 0i32;
     pub fn now_ns(*self) -> u64 = unsafe { self.lib.sw_now_ns() }

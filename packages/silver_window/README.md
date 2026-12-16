@@ -13,7 +13,9 @@
 
 ### 外部视频帧
 
-在启动 DesktopSession 之前调用一次 `unsafe { win.attach_dma_source(source) }`。每个窗口接受一个符合 [SilverDmaSource](../silver_draw/native/dmabuf.h) ABI 的生产者。它及回调所在的动态库必须存活到窗口析构完成。新窗口库增加了 `sw_gpu_dma_source`，重新构建应用时需同步更新其可执行文件旁边的库。
+事件驱动的视频源使用 [SilverDmaFeed](../silver_draw/native/dma_feed.h)。生产者用 `silver_feed_init` 包装原有的 `SilverDmaSource`，成功后每次发布最新帧或终止状态时调用 `silver_feed_publish`。在启动会话前通过 `unsafe { win.attach_dma_feed(feed) }` 绑定一次，窗口直接监听 feed 的非阻塞 eventfd。每个 feed 对应一个窗口，生产者自行同步 acquire 和发布。等待窗口释放所有在途帧且生产线程退出后调用 `silver_feed_drop`。重建应用时同步更新 libsilver_window.so。
+
+手动驱动的源仍可使用原接口。在启动 DesktopSession 之前调用一次 `unsafe { win.attach_dma_source(source) }`。每个窗口接受一个符合 [SilverDmaSource](../silver_draw/native/dmabuf.h) ABI 的生产者。它及回调所在的动态库必须存活到窗口析构完成。新窗口库增加了 `sw_gpu_dma_source`，重新构建应用时需同步更新其可执行文件旁边的库。
 
 生产者完成写入后发布递增的非零序号。合成线程按在途槽获取只读帧。两个平面分别描述 Y、交错 UV，可共享同一 fd，需提供有效的 DRM modifier、字节偏移与行跨度。支持 NV12 和高位对齐的 P010，每个平面各自对应一个单平面 Vulkan image。可见区域从左上角开始，aspect 为包含像素长宽比的显示宽高比。导入会复制 fd，原 fd 及底层存储归生产者。每个槽在 GPU 栅栏完成后才能换帧和释放引用。关闭时等待设备空闲后释放剩余帧。生产者需允许同一帧存在多个引用。
 

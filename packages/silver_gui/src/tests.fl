@@ -1811,4 +1811,13 @@ test external_surface_invalidates_only_paint {
     check(app.layout_passes() == layouts and app.allocated_slots() == slots);
     let idle = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
     check(idle.frame_number == frame.frame_number);
+    app.feed_dirty = true;
+    let next = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    check(next.frame_number == frame.frame_number + 1u64);
+    check(app.layout_passes() == layouts and not app.feed_dirty);
+    let replacement = vbox { spacer() };
+    let removed = app.render_tree(replacement, null)! { _ => builtin.control.runtime_abort(), }
+    app.feed_dirty = true;
+    let stale = app.animate(motion.ref)! { _ => builtin.control.runtime_abort(), }
+    check(stale.frame_number == removed.frame_number and app.surfaces.len() == 0usize);
 }

@@ -33,7 +33,11 @@ typedef struct {
 } Event;
 #include "../../silver_draw/native/vulkan.h"
 
+#include "../../silver_draw/native/dma_feed.h"
+
 typedef struct Window {
+  SilverDmaFeed *feed;
+  bool feed_ready;
   Gpu *gpu;
   struct wp_presentation *timing;
   bool monotonic;
@@ -934,6 +938,20 @@ fail:
   sw_close(w);
   return NULL;
 }
+int sw_attach_feed(Window *w, SilverDmaFeed *feed) {
+  if (!feed || feed->ready < 0 ||
+      !sw_gpu_dma_source(sw_gpu_open(w), &feed->source))
+    return 0;
+  w->feed = feed;
+  return 1;
+}
+
+int sw_take_feed(Window *w) {
+  int ready = w->feed_ready;
+  w->feed_ready = false;
+  return ready;
+}
+
 int sw_wake_fd(Window *w) { return w->wake_fd; }
 void sw_wait(Window *w, int ms) {
   if (w->count || w->closed)
@@ -948,8 +966,10 @@ void sw_wait(Window *w, int ms) {
     if (ms < 0 || ms > left)
       ms = left;
   }
-  struct pollfd p[2] = {{wl_display_get_fd(w->display), POLLIN, 0},
-                        {w->wake_fd, POLLIN, 0}};
+  struct pollfd p[3] = {{wl_display_get_fd(w->display), POLLIN, 0},
+                        {w->wake_fd, POLLIN, 0},
+                        {w->feed ? w->feed->ready : -1, POLLIN, 0}};
+  nfds_t count = w->feed ? 3 : 2;
   // The WSI implementation has its own event queue on this display. It
   // may already have read our frame callback. Dispatch before sleeping,
   // and pair every successful prepare with exactly one read or cancel.
@@ -973,9 +993,9 @@ void sw_wait(Window *w, int ms) {
     if (ms > 0 && left > (uint64_t)ms * 1000000)
       left = (uint64_t)ms * 1000000;
     struct timespec span = {left / 1000000000, left % 1000000000};
-    rc = ppoll(p, 2, &span, NULL);
+    rc = ppoll(p, count, &span, NULL);
   } else
-    rc = poll(p, 2, ms);
+    rc = poll(p, count, ms);
   if (rc > 0 && (p[0].revents & (POLLIN | POLLERR | POLLHUP))) {
     if (wl_display_read_events(w->display) < 0 ||
         wl_display_dispatch_pending(w->display) < 0)
@@ -985,6 +1005,8 @@ void sw_wait(Window *w, int ms) {
     if (rc < 0 && errno != EINTR)
       w->closed = true;
   }
+  if (rc > 0 && (p[2].revents & POLLIN) && silver_feed_take(w->feed))
+    w->feed_ready = true;
   if (rc > 0 && (p[1].revents & POLLIN)) {
     uint64_t completed;
     (void)read(w->wake_fd, &completed, sizeof completed);
