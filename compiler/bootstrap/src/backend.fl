@@ -159,6 +159,7 @@ fn lower(functions: Slice<Function>, index: usize, body: *Body, layout: *Layouts
                 },
                 .compare(pred, a, b) => builder.compare(comparison(pred, body.types[a].*), values[a].*.unwrap(), values[b].*.unwrap())!,
                 .phi(l, a, r, b) => builder.phi_pair(blocks[l].*, values[a].*.unwrap(), blocks[r].*, values[b].*.unwrap())!,
+                .clause(_, _) => return error LlvmErr.Malformed,
                 .param(
                     j,
                     ty,
@@ -424,13 +425,18 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
         }
         let base = program.decls.len() - program.requests.len();
         if instance.function.* >= base {
-            let clauses = program.requests[instance.function.* - base].types;
+            let clauses = program.requests[instance.function.* - base].inputs;
             arguments = std.fmt.format("G{}_", clauses.len() + instance.operands.len() - types.len());
             for k in 0usize..clauses.len() {
-                let ty = clauses[k].*;
-                specialization.push(fl3.type_argument(program.scope, files, packages, ty));
-                arguments.push_str("t");
-                arguments.push_str(fl3.preview(program.scope, files, packages, ty).as_str());
+                let input = clauses[k].*;
+                specialization.push(fl3.argument(program.scope, files, packages, input));
+                input match {
+                    .type_value(ty) => {
+                        arguments.push_str("t");
+                        arguments.push_str(fl3.preview(program.scope, files, packages, ty).as_str());
+                    },
+                    _ => arguments.push_str("k"),
+                }
             }
         } else if instance.operands.len() != types.len() {
             arguments = std.fmt.format("G{}_", instance.operands.len() - types.len());
@@ -442,7 +448,7 @@ fn emit(files: Slice<Source>, program: *Program, packages: Slice<Package>, modul
                     .runtime(_) => continue,
                     _ => {
                         arguments.push_str("k");
-                        specialization.push(fl3.constant(value, plan.strings.as_slice()));
+                        specialization.push(fl3.constant(value, plan.strings.as_slice(), program.params[d.first + k].*));
                     },
                 }
             }

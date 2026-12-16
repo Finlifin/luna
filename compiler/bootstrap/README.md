@@ -18,9 +18,8 @@ The comparison checks frontend acceptance and global names with llvm-nm,
 links each object with clang and checks process results and rejection
 behavior. It does not require identical diagnostic text.
 
-Use a Rust Luna build from this branch at 39895575 or later to
-retain the selected trait during specialization and reject ambiguous
-projections through lexical bounds.
+Use a Rust Luna build from this branch at ee14ad97 or later for
+lexical trait selection and value clause domain checks.
 
 This frontend accepts signed and unsigned integers of 8, 16, 32 and 64
 bits, isize, usize, bool and str in signatures. Nonnegative integer
@@ -44,12 +43,15 @@ LLVM signatures contain the remaining runtime inputs in declaration order.
 The FL3 argument digest includes the canonical comptime values. General
 comptime expression evaluation remains open.
 
-Functions and inherent methods support type clauses. Free functions accept
+Functions and inherent methods support type, integer and boolean clauses. Free functions accept
 explicit positional and named types, and calls can infer inputs from
 argument types, including nested records, pointers and optionals. Open
 bodies are checked with rigid variables. Concrete instances are checked
 again with substituted parameters and local annotations before lowering.
-Only closed layouts reach LLVM. Value clauses, general constraints,
+Value inputs can be inferred from nominal arguments and forwarded into
+other clauses or comptime parameters. Their declared domains determine
+the runtime literal types. FL3 symbols use the mathematical values.
+Only closed layouts reach LLVM. Clause defaults, general constraints,
 generic trait methods and result-directed inference remain open.
 
 It supports forward calls, UTF-8 string literals, parentheses,

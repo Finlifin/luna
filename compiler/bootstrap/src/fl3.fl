@@ -2,7 +2,7 @@ use body.{IntegerKind, ValueType}
 use crypto_hash.Sha256;
 use manifest.Package;
 use mono;
-use namespace.{Namespace, Origin}
+use namespace.{Argument, Namespace, Origin}
 use sources.Source;
 use std.prelude.*;
 
@@ -170,11 +170,16 @@ fn nominal_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: S
     let count = actual.len().as(u32).to_le_bytes();
     h.update(count.as_slice());
     for i in 0usize..actual.len() {
-        actual[i].* match {
-            .type_value(ty) => type_term(h, scope, files, packages, ty),
-            .boolean(value) => primitive(h, 46u8, value.as(u32)),
-            .integer(value, negative) => integer_term(h, value, negative),
-        }
+        argument_term(h, scope, files, packages, actual[i].*);
+    }
+}
+
+fn argument_term(h: *Sha256, scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, value: Argument) {
+    value match {
+        .variable(_, _, _) => std.process.abort(),
+        .type_value(ty) => type_term(h, scope, files, packages, ty),
+        .boolean(b) => primitive(h, 46u8, b.as(u32)),
+        .integer(n, negative) => integer_term(h, n, negative),
     }
 }
 
@@ -191,12 +196,18 @@ fn integer_term(h: *Sha256, value: u64, negative: bool) {
     }
 }
 
-pub fn constant(value: mono.Operand, strings: Slice<String>) -> Digest {
+pub fn constant(value: mono.Operand, strings: Slice<String>, ty: ValueType) -> Digest {
     let h = Sha256.new();
     value match {
         .runtime(_) => std.process.abort(),
         .boolean(b) => primitive(h.ref, 46u8, b.as(u32)),
-        .integer(n) => integer_term(h.ref, n, false),
+        .integer(bits) => {
+            -- Signed inputs are sign-extended to the full operand width.
+            -- Symbol identity hashes the mathematical value.
+            let kind? = ty.integer_kind() else { std.process.abort(); }
+            let negative = kind.signed() and bits > 9223372036854775807u64;
+            integer_term(h.ref, if negative { 0u64.wrapping_sub(bits) } else { bits }, negative);
+        },
         .text(index) => {
             byte(h.ref, 21u8);
             canonical_text(h.ref, strings[index].as_str());
@@ -221,9 +232,9 @@ fn integer_id(kind: IntegerKind) -> u32 {
     }
 }
 
-pub fn type_argument(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, ty: ValueType) -> Digest {
+pub fn argument(scope: *Namespace, files: Slice<Source>, packages: Slice<Package>, value: Argument) -> Digest {
     let h = Sha256.new();
-    type_term(h.ref, scope, files, packages, ty);
+    argument_term(h.ref, scope, files, packages, value);
     h.finalize()
 }
 

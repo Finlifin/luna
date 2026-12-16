@@ -86,7 +86,7 @@ fn parse_predicate(s: Input, op: str, pos: usize) -> Predicate {
 pub struct Request {
     source: usize,
     depth: usize,
-    types: Vec<ValueType>,
+    inputs: Vec<Argument>,
 }
 
 pub struct Program {
@@ -664,11 +664,11 @@ pub fn check(project: *Project) -> Program {
             let request = requests[i - base];
             level = request.depth.*;
             let original = decls[request.source.*].*;
-            let bindings = Vec<?ValueType>.new();
-            for k in 0usize..request.types.len() {
-                let ty = request.types[k].*;
+            let bindings = Vec<?Argument>.new();
+            for k in 0usize..request.inputs.len() {
+                let ty = request.inputs[k].*;
                 bindings.push(ty);
-                env.push(.type_value(ty));
+                env.push(ty);
             }
             var concrete = original;
             concrete.first = params.len();
@@ -1219,8 +1219,8 @@ impl Resolver {
         self.expression(s, decls, 1usize, depth, .expected = expected)
     }
 
-    fn request(*self, s: Input, callee: usize, header: usize, bindings: Slice<?ValueType>) -> usize {
-        let types = Vec<ValueType>.new();
+    fn request(*self, s: Input, callee: usize, header: usize, bindings: Slice<?Argument>) -> usize {
+        let types = Vec<Argument>.new();
         for i in 0usize..bindings.len() {
             let ty? = bindings[i].* else { s.reject(self.p.*, "cannot infer clause input"); }
             types.push(ty);
@@ -1235,7 +1235,7 @@ impl Resolver {
             continue while request.source.* != callee;
             var same = true;
             for j in 0usize..types.len() {
-                if request.types[j].* != types[j].* {
+                if request.inputs[j].* != types[j].* {
                     same = false;
                     break;
                 }
@@ -1246,7 +1246,7 @@ impl Resolver {
             s.reject(self.p.*, "excessive function instantiation depth");
         }
         let index = self.base.* + self.requests.*.len();
-        self.requests.*.push(Request { source: callee, types: types, depth: self.level.* + 1usize });
+        self.requests.*.push(Request { source: callee, inputs: types, depth: self.level.* + 1usize });
         index
     }
 
@@ -1304,7 +1304,7 @@ impl Resolver {
         self.body.emit(.requirement(interface, member, start, count, view, result))
     }
 
-    fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize, bindings: Vec<?ValueType>) -> usize {
+    fn invoke(*self, s: Input, decls: Slice<Declaration>, callee: usize, receiver: ?usize, depth: usize, bindings: Vec<?Argument>) -> usize {
         let signature = decls[callee].*;
         signature.clause match {
             header? => {
@@ -1410,6 +1410,7 @@ impl Resolver {
             }
             if self.parameters[signature.first + i].early.* {
                 let known = self.body.ops[value].* match {
+                    .clause(_, _) => true,
                     .param(index, _) => self.parameters[self.first.* + index].early.*,
                     .integer(_, _) => true,
                     .literal(_) => true,
@@ -1648,7 +1649,7 @@ impl Resolver {
                                     null => {
                                         expect(s, self.p, "(");
                                         let callee = self.scope.*.callable(self.files.*, self.owner.*, path.as_str(), start, self.subject.*);
-                                        self.invoke(s, decls, callee, null, depth, Vec<?ValueType>.new())
+                                        self.invoke(s, decls, callee, null, depth, Vec<?Argument>.new())
                                     },
                                 }
                             }
@@ -1719,7 +1720,7 @@ impl Resolver {
                     if self.body.types[lhs].* != formal {
                         s.reject(self.p.*, "receiver type mismatch");
                     }
-                    lhs = self.invoke(s, decls, target, lhs, depth, Vec<?ValueType>.new());
+                    lhs = self.invoke(s, decls, target, lhs, depth, Vec<?Argument>.new());
                 } else if view.is_some() {
                     s.reject(look, "expected trait method call");
                 } else {
@@ -2015,6 +2016,24 @@ fn resolve(
     let s = files[d.owner].input();
     var p = d.body;
     let locals = Vec<Local>.new();
+    d.clause match {
+        header? => {
+            for j in 0usize..env.len() {
+                let (pos, ty)? = scope.value_slot(header, j) else { continue; }
+                let value = env[j].* match {
+                    .variable(_, _, _) => body.emit(.clause(j, ty)),
+                    .integer(n, negative) => {
+                        let kind? = ty.integer_kind() else { s.reject(pos, "expected integer clause"); }
+                        body.emit(.integer(if negative { 0u64.wrapping_sub(n) } else { n }, kind))
+                    },
+                    .boolean(b) => body.emit(.boolean(b)),
+                    .type_value(_) => s.reject(pos, "expected value clause"),
+                }
+                locals.push(Local { start: pos, binding: Binding.immutable(value) });
+            }
+        },
+        null => {},
+    }
     for j in 0usize..d.count {
         let arg = body.emit(.param(j, params[d.first + j].*));
         let binding = if parameters[d.first + j].early.* { Binding.immutable(arg) } else { bind_local(body.ref, arg, false) }

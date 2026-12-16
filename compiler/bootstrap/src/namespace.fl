@@ -68,6 +68,7 @@ struct TypeNode {
 }
 
 pub enum Argument {
+    variable(usize, usize, ValueType),
     type_value(ValueType),
     integer(u64, bool),
     boolean(bool),
@@ -83,6 +84,16 @@ enum Domain {
 
 derive Clone, Copy for Domain;
 
+impl Domain {
+    fn value_type(self) -> ?ValueType {
+        self match {
+            .type_value => null,
+            .integer(k) => ValueType.integer(k),
+            .boolean => ValueType.boolean,
+        }
+    }
+}
+
 impl Argument {
     fn as_type(self, s: Input, pos: usize) -> ValueType {
         self match {
@@ -93,6 +104,7 @@ impl Argument {
 
     fn check(self, s: Input, pos: usize, domain: Domain) {
         let valid = self match {
+            .variable(_, _, ty) => domain.value_type() == ty,
             .type_value(
                 _,
             ) =>
@@ -443,7 +455,7 @@ impl TypeUse {
         args: Slice<Argument>,
         subject: ?usize,
         callee: usize,
-    ) -> Vec<?ValueType> {
+    ) -> Vec<?Argument> {
         let last = self.nodes.len() - 1usize;
         let root = self.nodes[last];
         let s = files[owner].input();
@@ -452,16 +464,19 @@ impl TypeUse {
         let nodes = self.nodes.as_slice();
         let children? = nodes.slice(0usize, last) else { std.process.abort(); }
         let actual = TypeUse.evaluate_nodes(children, scope, files, owner, parent, args, 0usize, TypeUse.self_type(subject));
-        let values = Vec<?ValueType>.new();
+        let values = Vec<?Argument>.new();
         for i in 0usize..order.len() {
             let j? = order[i].* else { s.reject(pos, "missing type input"); }
-            values.push(actual[j].*.as_type(s, pos));
+            let value = actual[j].*;
+            value.check(s, pos, scope.headers[callee].params[i].domain.*);
+            values.push(value);
         }
         values
     }
 }
 
 struct Parameter {
+    pos: usize,
     name: String,
     domain: Domain,
     fallback: ?TypeUse,
@@ -681,6 +696,7 @@ impl Namespace {
                 continue;
             }
             let optional = take(s, p, ".");
+            let pos = p.*;
             let param = identifier(s, p);
             for j in 0usize..params.len() {
                 if params[j].name.as_str() == param {
@@ -703,7 +719,7 @@ impl Namespace {
                 expect(s, p, "=");
                 fallback = TypeUse.parse(s, p);
             }
-            params.push(Parameter { name: String.from_str(param), domain: domain, fallback: fallback });
+            params.push(Parameter { pos: pos, name: String.from_str(param), domain: domain, fallback: fallback });
             break while not take(s, p, ",");
         }
         (params, cursor)
@@ -745,12 +761,15 @@ impl Namespace {
         false
     }
 
-    fn check_bounds(*self, files: Slice<Source>, s: Input, pos: usize, header: usize, types: Slice<ValueType>) {
+    fn check_bounds(*self, files: Slice<Source>, s: Input, pos: usize, header: usize, types: Slice<Argument>) {
+        for i in 0usize..types.len() {
+            types[i].*.check(s, pos, self.headers[header].params[i].domain.*);
+        }
         for i in 0usize..self.requirements.len() {
             let item = self.requirements[i];
             continue while item.header.* != header;
             let interface = item.contract.interface(self, files, self.headers[header].owner.*);
-            if not self.satisfies(files, types[item.slot.*].*, interface) {
+            if not self.satisfies(files, types[item.slot.*].*.as_type(s, pos), interface) {
                 s.reject(pos, "trait bound not satisfied");
             }
         }
@@ -789,10 +808,6 @@ impl Namespace {
         let id = self.headers.len();
         let (params, end) = self.parameters(s, start, .header = id);
         for i in 0usize..params.len() {
-            params[i].domain.* match {
-                .type_value => {},
-                _ => s.reject(start, "unsupported function parameter domain"),
-            }
             params[i].fallback match {
                 _? => s.reject(start, "function clause defaults are unsupported"),
                 null => {},
@@ -806,9 +821,18 @@ impl Namespace {
         let values = Vec<Argument>.new();
         let header? = clause else { return values; }
         for i in 0usize..self.headers[header].params.len() {
-            values.push(.type_value(.variable(header, i)));
+            self.headers[header].params[i].domain.*.value_type() match {
+                ty? => values.push(.variable(header, i, ty)),
+                null => values.push(.type_value(.variable(header, i))),
+            }
         }
         values
+    }
+
+    fn value_slot(*self, header: usize, index: usize) -> ?Tuple<usize, ValueType> {
+        let param = self.headers[header].params[index];
+        let ty? = param.domain.*.value_type() else { return null; }
+        (param.pos.*, ty)
     }
 
     fn generic_count(*self, header: usize) -> usize = self.headers[header].params.len();
@@ -1154,6 +1178,7 @@ impl Namespace {
         let d = self.definitions[id];
         for i in 0usize..d.arguments.len() {
             d.arguments[i].* match {
+                .variable(_, _, _) => return true,
                 .type_value(ty) => {
                     return true while self.open_type(ty);
                 },
@@ -1167,14 +1192,18 @@ impl Namespace {
         false
     }
 
-    fn unify(*self, formal: ValueType, actual: ValueType, bindings: Slice<?ValueType>) -> bool {
+    fn bind_input(bindings: Slice<?Argument>, index: usize, actual: Argument) -> bool {
+        bindings[index].* match {
+            previous? => return previous == actual,
+            null => bindings[index].* = actual,
+        }
+        true
+    }
+
+    fn unify(*self, formal: ValueType, actual: ValueType, bindings: Slice<?Argument>) -> bool {
         formal match {
             .variable(_, index) => {
-                bindings[index].* match {
-                    ty? => return actual == ty,
-                    null => bindings[index].* = actual,
-                }
-                return true;
+                return Namespace.bind_input(bindings, index, Argument.type_value(actual));
             },
             .nominal(id) => {
                 let other = actual match {
@@ -1187,6 +1216,9 @@ impl Namespace {
                 for j in 0usize..left.arguments.len() {
                     let value = right.arguments[j].*;
                     left.arguments[j].* match {
+                        .variable(_, index, _) => {
+                            return false while not Namespace.bind_input(bindings, index, value);
+                        },
                         .type_value(t) => {
                             let u = value match {
                                 .type_value(ty) => ty,
@@ -1220,10 +1252,17 @@ impl Namespace {
     }
 
     -- Return no contextual type until all variables in this term are bound.
-    fn substitute(*self, files: Slice<Source>, ty: ValueType, bindings: Slice<?ValueType>) -> ?ValueType {
+    fn substitute(*self, files: Slice<Source>, ty: ValueType, bindings: Slice<?Argument>) -> ?ValueType {
         return ty while not self.open_type(ty);
         ty match {
-            .variable(_, index) => bindings[index].*,
+            .variable(
+                _,
+                index,
+            ) =>
+                bindings[index].* match {
+                    .type_value(value)? => value,
+                    _ => null,
+                },
             .nominal(id) => {
                 let head = self.definitions[id].origin.* match {
                     .declared(index) => index,
@@ -1234,6 +1273,10 @@ impl Namespace {
                 for j in 0usize..count {
                     let arg = self.definitions[id].arguments[j].*;
                     arg match {
+                        .variable(_, index, _) => {
+                            let value? = bindings[index].* else { return null; }
+                            values.push(value);
+                        },
                         .type_value(t) => {
                             let concrete? = self.substitute(files, t, bindings) else { return null; }
                             values.push(.type_value(concrete));

@@ -97,6 +97,19 @@ OTHER = "trait Other { fn get(*self) -> i32; } impl Other for Count { fn get(*se
 
 
 CASES = {
+    "value_comptime": (
+        "fn take(comptime value: i32) -> i32 = value; fn via() -> i32 where N: i32 = take(N); "
+        "fn main() -> i32 = 45 + via<-3>();", 42,
+    ),
+    "value_clause": ("fn val() -> i32 where N: i32 = N; fn main() -> i32 = val<42>();",42),
+    "value_named": ("fn val() -> usize where N: usize = N; fn main() -> i32 = val<.N = 42>().as(i32);",42),
+    "value_bool": ("fn flag() -> bool where B: bool = B; fn main() -> i32 = if flag<true>() { 42 } else { 1 }",42),
+    "value_two": ("fn val() -> i32 where N: i32 = N; fn main() -> i32 = val<12>() + val<30>();",42),
+    "value_forward": ("fn val() -> i32 where N: i32 = N; fn wrap() -> i32 where M: i32 = val<M>(); fn main() -> i32 = wrap<42>();",42),
+    "value_infer": ("struct Tag where N: usize { x: i32 } fn val(tag: Tag<N>) -> usize where N: usize = N; fn main() -> i32 = val(Tag<42> { x: 0 }).as(i32);",42),
+    "value_bad": ("fn val() -> i32 where N: i32 = N; fn main() -> i32 = val<true>();",None),
+    "value_large": ("fn val() -> u8 where N: u8 = N; fn main() -> i32 = val<256>().as(i32);",None),
+    "value_negative": ("fn val() -> i32 where N: i32 = N; fn main() -> i32 = 45 + val<-3>();",42),
     "test_label": ("test pick { pick() } fn pick() -> i32 = 42; fn main() -> i32 = pick();", 42),
     "test_anonymous": ("test { let x = 40; x + 2 } fn main() -> i32 = 42;", 42),
     "test_unknown": ("test missing { unknown(); } fn main() -> i32 = 42;", None),
