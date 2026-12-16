@@ -341,6 +341,31 @@ pub enum DeclKind {
     Union = 24,
 }
 
+/// Shared classification vocabulary for proposition solving and VM calls.
+pub fn type_kind_query(name: &str) -> Option<body_ir::TypeKindQuery> {
+    use body_ir::TypeKindQuery as Query;
+    match name {
+        "is_bool" | "is_boolean" => Some(Query::Boolean),
+        "is_char" => Some(Query::Char),
+        "is_symbol" => Some(Query::Symbol),
+        "is_int" | "is_integer" => Some(Query::Integer),
+        "is_signed" | "is_signed_int" | "is_signed_integer" => Some(Query::SignedInteger),
+        "is_unsigned" | "is_unsigned_int" | "is_unsigned_integer" => Some(Query::UnsignedInteger),
+        "is_float" | "is_floating_point" => Some(Query::FloatingPoint),
+        "is_record" | "is_anonymous_record" => Some(Query::Record),
+        "is_module" => Some(Query::Module),
+        "is_tuple" => Some(Query::Tuple),
+        "is_pointer" => Some(Query::Pointer),
+        "is_fn" | "is_function" => Some(Query::Function),
+        _ => nominal_predicate_kind(name).map(|kind| match kind {
+            NominalKind::Struct => Query::NominalStruct,
+            NominalKind::Enum => Query::NominalEnum,
+            NominalKind::Newtype => Query::NominalNewtype,
+            NominalKind::Union => Query::Union,
+        }),
+    }
+}
+
 /// Nominal axis queried by a `Type.predicates` method, before or after specialization.
 pub fn nominal_predicate_kind(name: &str) -> Option<NominalKind> {
     match name {

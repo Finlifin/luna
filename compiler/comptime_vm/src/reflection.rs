@@ -1259,6 +1259,21 @@ pub fn eval_type_kind<H: ComptimeHost + ?Sized>(
     operand: TermId,
 ) -> VmResult<TermId> {
     let view = host.pool().view(operand);
+    if matches!(
+        view,
+        TermData::Rigid { .. }
+            | TermData::Bound { .. }
+            | TermData::Hole { .. }
+            | TermData::DomainMarker(_)
+            | TermData::ComptimeCall { .. }
+            | TermData::AssociatedType { .. }
+            | TermData::FieldType { .. }
+    ) {
+        return Err(VmError::InvalidOperation(format!(
+            "cannot evaluate {} predicate on a symbolic type",
+            kind.as_str()
+        )));
+    }
     let matched = match kind {
         TypeKindQuery::Boolean => matches!(view, TermData::Primitive(Primitive::Bool)),
         TypeKindQuery::Char => matches!(view, TermData::Primitive(Primitive::Char)),
@@ -1338,6 +1353,9 @@ pub fn eval_type_kind<H: ComptimeHost + ?Sized>(
             TermData::Tuple(_) => true,
             TermData::NormalForm { head, .. } => {
                 host.normal_form_role(head) == Some(NormalFormRole::Tuple)
+                    || host
+                        .fcu()
+                        .is_some_and(|f| f.protocols.tuple_nf_decl == Some(head))
             }
             _ => false,
         },

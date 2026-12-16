@@ -700,6 +700,30 @@ fn nominal_application_checks_direct_signature_and_constructor_slots() {
 }
 
 #[test]
+fn comptime_result_predicates_classify_concrete_heads() {
+    for (name, ty) in [
+        ("is_bool", "bool"),
+        ("is_signed_integer", "i32"),
+        ("is_unsigned_integer", "usize"),
+        ("is_integer", "u8"),
+        ("is_fn", "fn(i32) -> i32"),
+        ("is_tuple", "Tuple<i32, bool>"),
+    ] {
+        let src = format!(
+            "pure comptime fn Select() -> R: Type where ensures Type.predicates.{name}(R), {{ {ty} }}\n\
+             fn consume(v: Select()) {{}}"
+        );
+        let (errors, diagnostics) = check_source(name, &src);
+        assert_eq!(errors, 0, "{name}: {diagnostics}");
+    }
+    assert_check_rejects(
+        "false_ensures",
+        "pure comptime fn Select() -> R: Type where ensures Type.predicates.is_bool(R), { i32 } fn consume(v: Select()) {}",
+        &["postcondition violated"],
+    );
+}
+
+#[test]
 fn deferred_calls_reject_incompatible_symbolic_domains_before_use() {
     for (formal, input) in [("bool", "i32"), ("u32", "bool"), ("str", "char")] {
         let src = format!(

@@ -543,28 +543,26 @@ pub(crate) fn resolve_layout_query_callee(
     }
 }
 
-/// Single authoritative mapping from `Type.predicates.*` names to `fcu_ptc::TypeKind`.
 pub(crate) fn predicate_name_to_type_kind(name: &str) -> Option<TypeKind> {
-    match name {
-        "is_bool" | "is_boolean" => Some(TypeKind::Boolean),
-        "is_char" => Some(TypeKind::Char),
-        "is_symbol" => Some(TypeKind::Symbol),
-        "is_int" | "is_integer" => Some(TypeKind::Integer),
-        "is_signed" | "is_signed_int" | "is_signed_integer" => Some(TypeKind::SignedInteger),
-        "is_unsigned" | "is_unsigned_int" | "is_unsigned_integer" => {
-            Some(TypeKind::UnsignedInteger)
-        }
-        "is_float" | "is_floating_point" => Some(TypeKind::FloatingPoint),
-        "is_record" | "is_anonymous_record" => Some(TypeKind::Record),
-        "is_module" => Some(TypeKind::Module),
-        "is_tuple" => Some(TypeKind::Tuple),
-        "is_pointer" => Some(TypeKind::Pointer),
-        "is_fn" | "is_function" => Some(TypeKind::Function),
-        _ => fcu::decl_table::nominal_predicate_kind(name).map(|kind| match kind {
-            NominalKind::Union => TypeKind::Union,
-            _ => TypeKind::Nominal(kind),
-        }),
-    }
+    use body_ir::TypeKindQuery as Query;
+    Some(match fcu::decl_table::type_kind_query(name)? {
+        Query::Boolean => TypeKind::Boolean,
+        Query::Char => TypeKind::Char,
+        Query::Symbol => TypeKind::Symbol,
+        Query::Integer => TypeKind::Integer,
+        Query::SignedInteger => TypeKind::SignedInteger,
+        Query::UnsignedInteger => TypeKind::UnsignedInteger,
+        Query::FloatingPoint => TypeKind::FloatingPoint,
+        Query::Record => TypeKind::Record,
+        Query::Module => TypeKind::Module,
+        Query::Tuple => TypeKind::Tuple,
+        Query::Pointer => TypeKind::Pointer,
+        Query::Function => TypeKind::Function,
+        Query::Union => TypeKind::Union,
+        Query::NominalStruct => TypeKind::Nominal(NominalKind::Struct),
+        Query::NominalEnum => TypeKind::Nominal(NominalKind::Enum),
+        Query::NominalNewtype => TypeKind::Nominal(NominalKind::Newtype),
+    })
 }
 
 fn extract_arg_expr(arg: &OwnedArg) -> OwnedExprId {
