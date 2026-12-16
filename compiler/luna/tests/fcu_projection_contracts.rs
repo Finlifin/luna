@@ -27,6 +27,25 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let named_view = r#"
+struct Leaf { n: i32, m: i32 }
+impl Leaf {
+    pub fn get(*self) -> i32
+    where outcomes read(self.value_view())
+    {
+        self.n.*
+    }
+    pub spec fn value_view(*self) -> MemoryView { self.n'refcell }
+}
+"#;
+    check("named_view", named_view, 0, &[]);
+    check(
+        "named_view_sibling",
+        &named_view.replace("self.n.*", "self.m.*"),
+        1,
+        &["[E7301]", "read(self.m)"],
+    );
+
     check(
         "nested",
         r#"struct Leaf { tag: i32, number: i32 }

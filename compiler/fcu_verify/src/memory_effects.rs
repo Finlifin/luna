@@ -10840,7 +10840,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
     /// Collect allowed `FootprintEntry`s from an explicit `outcomes` clause expression.
     fn collect_allowed_outcomes(
-        &self,
+        &mut self,
         state: &TwoGraphState,
         expr: ExprId,
         out: &mut Vec<FootprintEntry>,
@@ -11062,8 +11062,48 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // A local spec may expose a structural view. Only follow checked
+    // projections of an input, never a pointer loaded from that input.
+    fn spec_projection(&mut self, callee: ExprId) -> Option<(usize, Projection)> {
+        let decl = match self.body.expr_view(callee) {
+            ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => d,
+            _ => return None,
+        };
+        let meta = self.pt.fcu.decls.meta(decl)?;
+        if meta.module != self.caller_module
+            || !meta.flags.contains(DeclFlags::IS_SPEC)
+            || decl == self.body.header.decl
+        {
+            return None;
+        }
+        let body = self
+            .provider
+            .body_for(self.pt, VerifyKey::Decl(decl))
+            .ok()??;
+        let mut e = body.root;
+        let mut fields = SmallVec::<[u32; 4]>::new();
+        while e.is_some() {
+            match body.expr_view(e) {
+                ExprView::Block { statements, result } if statements.is_empty() => e = result,
+                ExprView::Return(value) => e = value,
+                ExprView::MemRefCellView { target, range } if range.is_none() => e = target,
+                ExprView::PtrField { pointer, index, .. }
+                | ExprView::PtrAnonField { pointer, index, .. } => {
+                    fields.push(index);
+                    e = pointer;
+                }
+                ExprView::Local(slot) if slot.index() < body.header.param_count as usize => {
+                    fields.reverse();
+                    return Some((slot.index(), Projection::fields(&fields)));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn collect_spec_view_roots(
-        &self,
+        &mut self,
         state: &TwoGraphState,
         expr: ExprId,
         out: &mut Vec<(FootprintRootKind, u32, Projection)>,
@@ -11113,8 +11153,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.collect_spec_view_roots(state, v, out);
                 }
             }
-            ExprView::CallSimple { arguments, .. } => {
+            ExprView::CallSimple {
+                callee, arguments, ..
+            } => {
                 let start = out.len();
+                if self.body.ty(expr).core == TermId::MEMORY_VIEW
+                    && let Some((slot, path)) = self.spec_projection(callee)
+                    && let Some(actual) = arguments.iter().nth(slot)
+                {
+                    self.collect_spec_view_roots(state, actual, out);
+                    for entry in &mut out[start..] {
+                        entry.2 = entry.2.project(&path);
+                    }
+                    return;
+                }
                 for a in arguments.iter() {
                     self.collect_spec_view_roots(state, a, out);
                 }
@@ -11122,8 +11174,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     entry.2 = FootprintEntry::WHOLE_SLOT;
                 }
             }
-            ExprView::Call { arguments, .. } => {
+            ExprView::Call {
+                callee, arguments, ..
+            } => {
                 let start = out.len();
+                if self.body.ty(expr).core == TermId::MEMORY_VIEW
+                    && let Some((slot, path)) = self.spec_projection(callee)
+                    && let Some(actual) = arguments.iter().find(|a| a.parameter as usize == slot)
+                {
+                    self.collect_spec_view_roots(state, actual.value, out);
+                    for entry in &mut out[start..] {
+                        entry.2 = entry.2.project(&path);
+                    }
+                    return;
+                }
                 for a in arguments.iter() {
                     self.collect_spec_view_roots(state, a.value, out);
                 }

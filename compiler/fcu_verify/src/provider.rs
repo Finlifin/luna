@@ -757,7 +757,10 @@ pub trait VerifyBodyProvider: Sync {
             VerifyKey::Decl(d) => {
                 if let Some(meta) = fcu.decls.meta(d) {
                     !meta.flags.intersects(
+                        // Local verification can still need the checked view
+                        // projection after the spec itself has been verified.
                         DeclFlags::IS_TRANSPARENT
+                            | DeclFlags::IS_SPEC
                             | DeclFlags::IS_COMPTIME
                             | DeclFlags::IS_INLINE
                             | DeclFlags::IS_GENERIC
