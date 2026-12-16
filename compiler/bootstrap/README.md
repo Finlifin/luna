@@ -21,6 +21,13 @@ behavior. It does not require identical diagnostic text.
 Use a Rust Luna build from this branch at 270d033c or later for
 global constant storage and local quote carrier checks.
 
+Parenthesized calls in type expressions use the comptime evaluator.
+A function can forward a Type parameter, construct a nominal type from
+it or return an integer or boolean argument. Integer literals are
+checked against the parameter domain. Angle brackets retain the
+application head. Quoted comptime inputs and type list results for
+conditional error rows remain open.
+
 Typed module constants with integer, boolean and nested record values are available
 to runtime expressions. A pointer constant can refer to one of these
 declarations via `N.ref`. The compiler keeps this binding outside the

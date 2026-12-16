@@ -118,6 +118,10 @@ impl Argument {
         }
     }
 
+    fn check_integer(self, s: Input, pos: usize, kind: IntegerKind) {
+        self.check(s, pos, .integer(kind));
+    }
+
     fn check(self, s: Input, pos: usize, domain: Domain) {
         let valid = self match {
             .global(_, ty) => domain.value_type() == ty,
@@ -157,6 +161,7 @@ impl Argument {
 }
 
 pub enum Prefix {
+    invocation,
     captured(Argument),
     function(bool, bool),
     negative,
@@ -171,6 +176,7 @@ pub enum Prefix {
 derive Clone, Copy, Eq for Prefix;
 
 enum TypeHead {
+    invocation(usize),
     function(bool, bool),
     literal(Argument),
     fallible,
@@ -201,6 +207,12 @@ impl TypeNode {
         return .pointer while self.prefix.* == Prefix.pointer;
         let path = self.path.as_str();
         let count = self.arity.*;
+        if self.prefix.* == Prefix.invocation {
+            let .staged(index) = scope.target(files, owner, path, self.pos.*) else {
+                files[owner].input().reject(self.pos.*, "expected comptime function");
+            }
+            return .invocation(index);
+        }
         parent match {
             id? => {
                 let params = scope.headers[id].params;
@@ -374,8 +386,10 @@ impl TypeUse {
             path.push_str(identifier(s, p.ref));
         }
         let labels = Vec<?usize>.new();
-        if take(s, p.ref, "<") {
-            while true {
+        let invoke = take(s, p.ref, "(");
+        if invoke or take(s, p.ref, "<") {
+            let close = if invoke { ")" } else { ">" }
+            while not (invoke and take(s, p.ref, close)) {
                 var label: ?usize = null;
                 if take(s, p.ref, ".") {
                     label = p;
@@ -384,12 +398,13 @@ impl TypeUse {
                 }
                 labels.push(label);
                 p = self.expression(s, p, depth + 1usize);
-                break while take(s, p.ref, ">");
+                break while take(s, p.ref, close);
                 expect(s, p.ref, ",");
             }
         }
         let arity = labels.len();
-        self.nodes.push(TypeNode { pos: pos, path: path, arity: arity, labels: labels, prefix: .plain });
+        let prefix = if invoke { Prefix.invocation } else { Prefix.plain }
+        self.nodes.push(TypeNode { pos: pos, path: path, arity: arity, labels: labels, prefix: prefix });
         p
     }
 
@@ -505,6 +520,11 @@ impl TypeUse {
                         s.reject(node.pos.*, "default refers to unavailable parameter");
                     }
                     args[j].*
+                },
+                .invocation(index) => {
+                    let items = stack.as_slice();
+                    let actual? = items.slice(base, stack.len()) else { std.process.abort(); }
+                    staging.call(scope, files, owner, node.pos.*, index, node.labels.as_slice(), actual)
                 },
                 .declaration(head, order) => {
                     let items = stack.as_slice();
@@ -887,6 +907,8 @@ pub struct Constant {
 derive Clone, Copy for Constant;
 
 pub struct Namespace {
+    staged: Vec<staging.Definition>,
+    evaluating: Vec<bool>,
     initializers: Vec<Vec<u64>>,
     constants: Vec<?Constant>,
     requirements: Vec<Requirement>,
@@ -906,6 +928,8 @@ pub struct Namespace {
 impl Namespace {
     fn new() -> Self =
         Namespace {
+            staged: Vec<staging.Definition>.new(),
+            evaluating: Vec<bool>.new(),
             initializers: Vec<Vec<u64>>.new(),
             constants: Vec<?Constant>.new(),
             requirements: Vec<Requirement>.new(),
@@ -1096,6 +1120,16 @@ impl Namespace {
             return chosen.interface while (chosen.header == header or self.headers[header].parent.* == chosen.header) and chosen.pos == pos;
         }
         null
+    }
+
+    fn rigid_type(*self, s: Input, owner: usize, pos: usize) -> ValueType {
+        let id = self.headers.len();
+        let params = Vec<Parameter>.new();
+        var p = pos;
+        let name = String.from_str(identifier(s, p.ref));
+        params.push(Parameter { name: name, pos: pos, domain: .type_value, carrier: null, fallback: null });
+        self.headers.push(Header { parent: null, owner: owner, params: params, body: .callable });
+        .variable(id, 0usize)
     }
 
     fn clauses(*self, s: Input, start: usize, owner: usize, .parent: ?usize = null, .defaults: bool = false) -> Tuple<usize, usize> {

@@ -144,7 +144,22 @@ STORAGE = """struct Values {
 """
 
 
+IDENTITY = "pure comptime fn Identity(t: Type) -> Type { t } "
+
+
+SIZE = "struct Mark where N: i8 { x: i32 } pure comptime fn size(n: i8) -> i8 { n } "
+
+
 CASES = {
+    "ctcall_signed": (SIZE + "fn read(x: Mark<size(-128)>) -> i32 = x.x; fn main() -> i32 = read(Mark<-128> { x: 42 });", 42),
+    "ctcall_range": (SIZE + "fn read(x: Mark<size(128)>) -> i32 = x.x; fn main() -> i32 = 42;", None),
+    "ctcall_nested": (IDENTITY + "fn read(x: Identity(Identity(i32))) -> Identity(i32) = x; fn main() -> i32 = read(42);", 42),
+    "ctcall_wrap": (CELL + "pure comptime fn Wrap(t: Type) -> Type { Cell<t> } fn read(c: Wrap(i32)) -> i32 = c.value; fn main() -> i32 = read(Cell<i32> { value: 42 });", 42),
+    "ctcall_zero": ("pure comptime fn Answer() -> Type { i32 } fn read() -> Answer() = 42; fn main() -> i32 = read();", 42),
+    "ctcall_forward": (IDENTITY + "pure comptime fn Forward(t: Type) -> Type { let u = Identity(t); u } fn read() -> Forward(i32) = 42; fn main() -> i32 = read();", 42),
+    "ctcall_missing": (IDENTITY + "fn read() -> Identity() = 42; fn main() -> i32 = read();", None),
+    "ctcall_wrong": (IDENTITY + "fn read() -> Identity(false) = 42; fn main() -> i32 = read();", None),
+    "ctcall_invalid": (CELL + "pure comptime fn Wrap(t: Type) -> Type { Cell<t, t> } fn main() -> i32 = 42;", None),
     "associated_alias_default": ("""struct Owner {
     const STORAGE: Owner = Owner { amount: 40 }
     pub const default: *Owner = STORAGE.ref;
