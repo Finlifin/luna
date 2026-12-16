@@ -257,8 +257,8 @@ test crc32_every_byte_in_every_plane {
                 ieee.update_byte(block[i].*);
                 castagnoli.update_byte(block[i].*);
             }
-            assumes crc32_ieee(block.as_slice()) == ieee.finalize();
-            assumes crc32c(block.as_slice()) == castagnoli.finalize();
+            std.panic.assert(crc32_ieee(block.as_slice()) == ieee.finalize());
+            std.panic.assert(crc32c(block.as_slice()) == castagnoli.finalize());
         }
         block[pos].* = 0u8;
     }
@@ -276,12 +276,12 @@ test split_updates_across_every_block_boundary {
         var murmur = Murmur3_32.new(.seed = 11u32);
         xx.update(first);
         murmur.update(first);
-        assumes xx.finalize() == xxh64(first, .seed = 9u64);
-        assumes murmur.finalize() == murmur3_32(first, .seed = 11u32);
+        std.panic.assert(xx.finalize() == xxh64(first, .seed = 9u64));
+        std.panic.assert(murmur.finalize() == murmur3_32(first, .seed = 11u32));
         xx.update(second);
         murmur.update(second);
-        assumes xx.finalize() == x;
-        assumes murmur.finalize() == m;
+        std.panic.assert(xx.finalize() == x);
+        std.panic.assert(murmur.finalize() == m);
     }
 }
 
@@ -289,10 +289,10 @@ test utf8_text_is_hashed_as_bytes {
     let text = "A中é";
     let bytes: Array<u8, 6> = [0x41, 0xe4, 0xb8, 0xad, 0xc3, 0xa9];
     let data = bytes.as_slice();
-    assumes xxh64_str(text) == xxh64(data);
-    assumes murmur3_32_str(text) == murmur3_32(data);
-    assumes adler32_str(text) == adler32(data);
-    assumes fnv1a_64_str(text) == fnv1a_64(data);
-    assumes crc32_ieee_str(text) == crc32_ieee(data);
-    assumes crc32c_str(text) == crc32c(data);
+    std.panic.assert(xxh64_str(text) == xxh64(data));
+    std.panic.assert(murmur3_32_str(text) == murmur3_32(data));
+    std.panic.assert(adler32_str(text) == adler32(data));
+    std.panic.assert(fnv1a_64_str(text) == fnv1a_64(data));
+    std.panic.assert(crc32_ieee_str(text) == crc32_ieee(data));
+    std.panic.assert(crc32c_str(text) == crc32c(data));
 }

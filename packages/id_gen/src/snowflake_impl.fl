@@ -95,14 +95,14 @@ test snowflake_max_timestamp_failure_preserves_sequence {
             return;
         },
     }
-    assumes first.to_u64() == 0x7FFFFFFFFFFFF000u64;
-    assumes gen.next_id(last + 1u64).contains_err(IdErr.TimestampOverflow);
-    assumes gen.next_id(last - 1u64).contains_err(IdErr.ClockMovedBackwards);
+    std.panic.assert(first.to_u64() == 0x7FFFFFFFFFFFF000u64);
+    std.panic.assert(gen.next_id(last + 1u64).contains_err(IdErr.TimestampOverflow));
+    std.panic.assert(gen.next_id(last - 1u64).contains_err(IdErr.ClockMovedBackwards));
     let next = gen.next_id(last)! {
         _ => {
             assumes false;
             return;
         },
     }
-    assumes next.to_u64() == 0x7FFFFFFFFFFFF001u64;
+    std.panic.assert(next.to_u64() == 0x7FFFFFFFFFFFF001u64);
 }

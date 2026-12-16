@@ -179,12 +179,12 @@ impl MonotonicUlid {
 test ulid_bytes_and_rejected_payloads {
     let id = Ulid.from_u128(0x0102030405060708090A0B0C0D0E0F10);
     let bytes = id.to_bytes();
-    assumes bytes[0].* == 1u8 and bytes[15].* == 16u8;
-    assumes Ulid.from_bytes(bytes) == id;
-    assumes Ulid.parse("01ARYZ6S4100000000000000é").contains_err(IdErr.InvalidCharacter);
+    std.panic.assert(bytes[0].* == 1u8 and bytes[15].* == 16u8);
+    std.panic.assert(Ulid.from_bytes(bytes) == id);
+    std.panic.assert(Ulid.parse("01ARYZ6S4100000000000000é").contains_err(IdErr.InvalidCharacter));
     let max = Ulid.from_u128(0x000000000001FFFFFFFFFFFFFFFFFFFF);
     var generator = MonotonicUlid.from_last(max);
     let failed = generator.ref.increment_if_needed(0u64);
-    assumes failed.contains_err(IdErr.MonotonicRandomOverflow);
-    assumes generator == MonotonicUlid.from_last(max);
+    std.panic.assert(failed.contains_err(IdErr.MonotonicRandomOverflow));
+    std.panic.assert(generator == MonotonicUlid.from_last(max));
 }

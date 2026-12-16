@@ -186,9 +186,9 @@ test uuid_variant_prefixes_and_text_boundaries {
     let ncs = Uuid.nil();
     let ms = Uuid.from_u128(0x0000000000000000C000000000000000);
     let future = Uuid.max();
-    assumes ncs.variant() matches UuidVariant.ncs;
-    assumes ms.variant() matches UuidVariant.microsoft;
-    assumes future.variant() matches UuidVariant.future;
-    assumes Uuid.parse("017f22e2-79b0-7cc3-98c4-dc0c0c0739é").contains_err(IdErr.InvalidCharacter);
-    assumes Uuid.parse("g17f22e2-79b0-7cc3-98c4_dc0c0c07398f").contains_err(IdErr.InvalidFormat);
+    std.panic.assert(ncs.variant() matches UuidVariant.ncs);
+    std.panic.assert(ms.variant() matches UuidVariant.microsoft);
+    std.panic.assert(future.variant() matches UuidVariant.future);
+    std.panic.assert(Uuid.parse("017f22e2-79b0-7cc3-98c4-dc0c0c0739é").contains_err(IdErr.InvalidCharacter));
+    std.panic.assert(Uuid.parse("g17f22e2-79b0-7cc3-98c4_dc0c0c07398f").contains_err(IdErr.InvalidFormat));
 }
