@@ -1,3 +1,4 @@
+use lines.{header, sequence}
 use binary_kit.{BinaryErr, Cursor}
 use builtin.fmt.ByteWriter;
 use std.prelude.*;
@@ -34,9 +35,9 @@ impl Encoding {
 }
 
 pub struct BaseType {
-    name: str,
-    encoding: Encoding,
-    bytes: u8,
+    pub name: str,
+    pub encoding: Encoding,
+    pub bytes: u8,
 }
 
 derive Clone, Copy, Eq, Debug for BaseType;
@@ -46,19 +47,19 @@ impl AsCell for BaseType {
 }
 
 pub struct Line {
-    address: u64,
-    number: u32,
-    column: u32,
+    pub address: u64,
+    pub number: u32,
+    pub column: u32,
 }
 
 derive Clone, Copy, Eq, Debug for Line;
 
 pub struct Routine {
-    name: str,
-    start: u64,
-    end: u64,
-    result: BaseType,
-    rows: Slice<Line>,
+    pub name: str,
+    pub start: u64,
+    pub end: u64,
+    pub result: BaseType,
+    pub rows: Slice<Line>,
 }
 
 derive Clone, Copy for Routine;
@@ -68,8 +69,8 @@ impl AsCell for Routine {
 }
 
 pub struct DebugUnit {
-    source: str,
-    routines: Slice<Routine>,
+    pub source: str,
+    pub routines: Slice<Routine>,
 }
 
 derive Clone, Copy for DebugUnit;
@@ -136,4 +137,49 @@ fn finish(out: *Cursor) -> !BinaryErr usize {
     return error BinaryErr.Overflow while size.as(u64) - 4u64 >= 0xfffffff0u64;
     out.write_at(0usize, 4usize, size.as(u64) - 4u64)!;
     size
+}
+
+impl DebugUnit {
+    pub fn write_info(self, output: Slice<u8>) -> ![DwarfErr, BinaryErr] usize {
+        self.validate()!;
+        let out = Cursor.new(output);
+        out.put(4usize, 0u64)!;
+        out.put(2usize, 4u64)!;
+        out.put(4usize, 0u64)!;
+        out.write_byte(8u8)!;
+        out.write_byte(1u8)!;
+        string(out.ref, self.source)!;
+        out.put(4usize, 0u64)!;
+        for i in 0usize..self.routines.len() {
+            let routine? = self.routines.get(i) else { return error DwarfErr.Empty; }
+            let first? = routine.rows.get(0usize) else { return error DwarfErr.Empty; }
+            let type_offset = out.position();
+            out.write_byte(2u8)!;
+            string(out.ref, routine.result.name)!;
+            out.write_byte(routine.result.encoding.code())!;
+            out.write_byte(routine.result.bytes)!;
+            out.write_byte(3u8)!;
+            string(out.ref, routine.name)!;
+            out.put(8usize, routine.start)!;
+            out.put(4usize, routine.end - routine.start)!;
+            out.put(4usize, type_offset.as(u64))!;
+            out.write_byte(1u8)!;
+            out.put(4usize, first.number.as(u64))!;
+        }
+        out.write_byte(0u8)!;
+        finish(out.ref)!
+    }
+}
+
+impl DebugUnit {
+    pub fn write_lines(self, output: Slice<u8>) -> ![DwarfErr, BinaryErr] usize {
+        self.validate()!;
+        let out = Cursor.new(output);
+        header(out.ref, self.source)!;
+        for i in 0usize..self.routines.len() {
+            let routine? = self.routines.get(i) else { return error DwarfErr.Empty; }
+            sequence(out.ref, routine)!;
+        }
+        finish(out.ref)!
+    }
 }

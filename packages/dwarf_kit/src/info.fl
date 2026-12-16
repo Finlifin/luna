@@ -1,56 +1,29 @@
 use binary_kit.{BinaryErr, Cursor}
 use builtin.fmt.ByteWriter;
 use std.prelude.*;
-use unit.{DebugUnit, DwarfErr, finish, string}
 
 -- All codes in this abbreviation table fit one ULEB128 byte.
 pub fn write_abbrev(output: Slice<u8>) -> !BinaryErr usize {
     let out = Cursor.new(output);
 
     -- DW_TAG_compile_unit with children, inline name and statement-list offset.
-    let unit = [1u8, 0x11u8, 1u8, 3u8, 8u8, 0x10u8, 0x17u8, 0u8, 0u8];
+    const unit = [1u8, 0x11u8, 1u8, 3u8, 8u8, 0x10u8, 0x17u8, 0u8, 0u8];
 
     -- DW_TAG_base_type, with name, encoding and byte size.
-    let scalar = [2u8, 0x24u8, 0u8, 3u8, 8u8, 0x3eu8, 11u8, 11u8, 11u8, 0u8, 0u8];
+    const scalar = [2u8, 0x24u8, 0u8, 3u8, 8u8, 0x3eu8, 11u8, 11u8, 11u8, 0u8, 0u8];
 
     -- DW_TAG_subprogram with name, low PC, high PC as length, result type,
     -- declaration file, source line and DW_AT_external.
-    let function = [3u8, 0x2eu8, 0u8, 3u8, 8u8, 0x11u8, 1u8, 0x12u8, 6u8, 0x49u8, 0x13u8, 0x3au8, 11u8, 0x3bu8, 6u8, 0x3fu8, 0x19u8, 0u8, 0u8];
-    out.write(unit.as_slice())!;
-    out.write(scalar.as_slice())!;
-    out.write(function.as_slice())!;
+    const function = [3u8, 0x2eu8, 0u8, 3u8, 8u8, 0x11u8, 1u8, 0x12u8, 6u8, 0x49u8, 0x13u8, 0x3au8, 11u8, 0x3bu8, 6u8, 0x3fu8, 0x19u8, 0u8, 0u8];
+    inline for byte in unit {
+        out.write_byte(byte)!;
+    }
+    inline for byte in scalar {
+        out.write_byte(byte)!;
+    }
+    inline for byte in function {
+        out.write_byte(byte)!;
+    }
     out.write_byte(0u8)!;
     out.position()
-}
-
-impl DebugUnit {
-    pub fn write_info(self, output: Slice<u8>) -> ![DwarfErr, BinaryErr] usize {
-        self.validate()!;
-        let out = Cursor.new(output);
-        out.put(4usize, 0u64)!;
-        out.put(2usize, 4u64)!;
-        out.put(4usize, 0u64)!;
-        out.write_byte(8u8)!;
-        out.write_byte(1u8)!;
-        string(out.ref, self.source)!;
-        out.put(4usize, 0u64)!;
-        for i in 0usize..self.routines.len() {
-            let routine? = self.routines.get(i) else { return error DwarfErr.Empty; }
-            let first? = routine.rows.get(0usize) else { return error DwarfErr.Empty; }
-            let type_offset = out.position();
-            out.write_byte(2u8)!;
-            string(out.ref, routine.result.name)!;
-            out.write_byte(routine.result.encoding.code())!;
-            out.write_byte(routine.result.bytes)!;
-            out.write_byte(3u8)!;
-            string(out.ref, routine.name)!;
-            out.put(8usize, routine.start)!;
-            out.put(4usize, routine.end - routine.start)!;
-            out.put(4usize, type_offset.as(u64))!;
-            out.write_byte(1u8)!;
-            out.put(4usize, first.number.as(u64))!;
-        }
-        out.write_byte(0u8)!;
-        finish(out.ref)!
-    }
 }
