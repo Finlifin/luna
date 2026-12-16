@@ -208,6 +208,16 @@ SET_QUOTE = "fn set() where quote p: lift *i32 { p.* = 17; } "
 RELAY_SET = SET_QUOTE + "fn relay() where quote a: lift *i32, quote b: lift *i32 { set<b>(); } "
 
 
+COND = """pub fn change(p: *i32, flag: bool) -> i32
+where outcomes
+    case:readonly flag => read(p),
+    case:changed else => modify(p),
+{
+    if flag { p.* } else { p.* = p.* + 1; p.* }
+}
+fn main() -> i32 { var n = 41; change(n.ref, false) }
+"""
+
 INDEX_VIEW = """struct Buffer { data: *i32 }
 impl Buffer {
     spec fn at(*self, index: usize) -> MemoryView { self.data.*'refcell(index) }
@@ -504,6 +514,14 @@ CASES = {
     "enum_spec_return": (ENUM_RETURN, 42),
     "enum_spec_right": (ENUM_RETURN.replace("Choice.left", "Choice.right"), 42),
     "context_empty_literal": (CONTEXT_CALL.replace("%c fn", "%{} fn").replace("where c: Type.vars.Closure", ""), 42),
+    "conditional": (COND, 42),
+    "conditional_true": (COND.replace("n.ref, false", "n.ref, true"), 41),
+    "conditional_wrong": (COND.replace("if flag { p.* }", "if flag { p.* = 0; p.* }"), None),
+    "conditional_otherwise": (COND.replace("case:readonly flag => read(p)", "case:readonly flag => modify(p)").replace("else => modify(p)", "else => read(p)"), None),
+    "conditional_unknown": (COND.replace("readonly flag", "readonly other"), None),
+    "conditional_type": (COND.replace("readonly flag", "readonly p"), None),
+    "conditional_nested": ("fn set(p: *i32) { p.* = 42; } " + COND.replace("p.* = p.* + 1;", "set(p);"), 42),
+    "conditional_nested_wrong": ("fn set(p: *i32) { p.* = 42; } " + COND.replace("if flag { p.* }", "if flag { set(p); p.* }"), None),
     "indexed_dynamic": (DYNAMIC_VIEW, 42),
     "indexed_dynamic_range": (DYNAMIC_VIEW.replace("sub(0usize, 2usize)", "sub(i, 2usize)"), 42),
     "indexed_dynamic_unknown": (DYNAMIC_VIEW.replace("at(i)", "at(z)"), None),

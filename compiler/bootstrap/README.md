@@ -114,6 +114,11 @@ Unsafe traits require an explicit `unsafe impl` or `unsafe derive` for
 each implementation. The marker does not change method call safety or
 provide an unsafe context inside a method.
 
+Conditional outcomes can select ordered cases on boolean parameters.
+The verifier follows the feasible control-flow edges for each entry
+condition, checks direct and transitive effects, and publishes the union
+to callers. Conditional trait guarantees are not supported yet.
+
 Explicit outcomes can bound access to pointer parameters, quoted pointers,
 nested fields and the constant, heap, local, global, TLS and external
 roots with read, write, modify and kill. The external root covers the

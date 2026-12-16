@@ -65,33 +65,38 @@ pub enum Index {
 
 derive Clone, Copy, Eq for Index;
 
+pub fn stable_source(body: *Body, value: usize) -> ?usize {
+    var source = value;
+
+    -- Immutable scalar parameters are materialized in stack slots.
+    -- A second store or escaped address invalidates this identity.
+    while true {
+        let .load(place, _, _) = body.ops[source].* else { break; }
+        var origin: ?usize = null;
+        for j in 0usize..body.ops.len() {
+            body.ops[j].* match {
+                .address(id, _, _) => {
+                    return null while id == place;
+                },
+                .store(id, value) => {
+                    continue while id != place;
+                    return null while origin.is_some() or j >= source;
+                    origin = value;
+                },
+                _ => {},
+            }
+        }
+        let value? = origin else { return null; }
+        source = value;
+    }
+    source
+}
+
 impl Index {
     fn substitute(self, body: *Body, first: usize, count: usize) -> ?Self {
         let .parameter(slot) = self else { return self; }
         return null while slot >= count;
-        var source = body.args[first + slot].*;
-
-        -- Immutable scalar parameters are materialized in stack slots.
-        -- A second store or escaped address invalidates this identity.
-        while true {
-            let .load(place, _, _) = body.ops[source].* else { break; }
-            var origin: ?usize = null;
-            for j in 0usize..body.ops.len() {
-                body.ops[j].* match {
-                    .address(id, _, _) => {
-                        return null while id == place;
-                    },
-                    .store(id, value) => {
-                        continue while id != place;
-                        return null while origin.is_some() or j >= source;
-                        origin = value;
-                    },
-                    _ => {},
-                }
-            }
-            let value? = origin else { return null; }
-            source = value;
-        }
+        let source? = stable_source(body, body.args[first + slot].*) else { return null; }
         body.ops[source].* match {
             .param(i, _) => Index.parameter(i),
             .integer(n, _) => Index.fixed(n),

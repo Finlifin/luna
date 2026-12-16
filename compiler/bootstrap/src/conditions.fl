@@ -1,0 +1,77 @@
+use body.Body;
+use specification.stable_source;
+use std.prelude.*;
+
+pub struct Case {
+    pos: usize,
+    parameter: ?usize,
+    first: usize,
+    end: usize,
+    ambient: u32,
+}
+
+derive Clone, Copy for Case;
+
+pub struct Limit {
+    branch: Case,
+    active: Vec<bool>,
+    accesses: Vec<usize>,
+}
+
+-- Each earlier predicate is false when control reaches this case.
+-- The original input value remains valid even after local rebinding.
+fn truth(body: *Body, value: usize, cases: Slice<Case>, start: usize, selected: usize) -> ?bool {
+    let source? = stable_source(body, value) else { return null; }
+    body.ops[source].* match {
+        .boolean(flag) => flag,
+        .param(slot, _) => {
+            for i in start..selected + 1usize {
+                return i == selected while cases[i].parameter.* == slot;
+            }
+            null
+        },
+        _ => null,
+    }
+}
+
+impl Limit {
+    pub fn new(body: *Body, cases: Slice<Case>, start: usize, selected: usize) -> Self {
+        let branch = cases[selected].*;
+        let active = Vec<bool>.new();
+        for i in 0usize..body.ops.len() {
+            active.push(false);
+        }
+        let seen = Vec<bool>.new();
+        for i in 0usize..body.blocks.len() {
+            seen.push(false);
+        }
+        let work = Vec<usize>.new();
+        if not body.blocks.is_empty() {
+            work.push(0usize);
+        }
+        while true {
+            let id? = work.pop() else { break; }
+            continue while seen[id].*;
+            seen[id].* = true;
+            let block = body.blocks[id].*;
+            let end = if id + 1usize < body.blocks.len() { body.blocks[id + 1usize].first.* } else { body.ops.len() }
+            for j in block.first..end {
+                active[j].* = true;
+            }
+            block.exit match {
+                .branch(value, yes, no)? => {
+                    let fact = truth(body, value, cases, start, selected);
+                    if fact != false {
+                        work.push(yes);
+                    }
+                    if fact != true {
+                        work.push(no);
+                    }
+                },
+                .jump(next)? => work.push(next),
+                _ => {},
+            }
+        }
+        Limit { branch: branch, active: active, accesses: Vec<usize>.new() }
+    }
+}

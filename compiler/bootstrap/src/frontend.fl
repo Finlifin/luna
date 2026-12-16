@@ -1,4 +1,5 @@
 use body.{Body, IntegerKind, Op, Predicate, ValueType}
+use conditions.{Case, Limit}
 use derivation.{Derivations, FunctionSource, Instance, register}
 use effects.{EffectSlot, Handler, Operation}
 use lexer.{Input, expect, fail, identifier, next, number, skip, string_literal, take}
@@ -10,6 +11,7 @@ use staging;
 use std.prelude.*;
 
 pub struct Declaration {
+    cases: ?Tuple<usize, usize>,
     row: ?usize,
     handler: bool,
     is_inline: bool,
@@ -229,6 +231,7 @@ fn prepare_default(
 }
 
 struct Signature {
+    cases: ?Tuple<usize, usize>,
     row: ?TypeUse,
     is_inline: bool,
     quote_effects: Vec<usize>,
@@ -852,6 +855,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 null => null,
             }
             let quote_effects = Vec<usize>.new();
+            var cases: ?Tuple<usize, usize> = null;
             var effect_bound: ?u32 = null;
             if not is_test and take(s, p.ref, "where") {
                 if strategy.is_some() {
@@ -875,11 +879,60 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                         },
                         null => {},
                     }
-                    let (mask, after) =
-                        parse_outcomes(s, p, names.as_slice(), first, pending.ref, scope.ref, clause, quote_effects.as_slice(), contract.is_some());
-                    p = after;
+                    let start = paths.cases.len();
+                    let conditional = take(s, p.ref, "case");
+                    var mask = 0u32;
+                    while true {
+                        var parameter: ?usize = null;
+                        let pos = p;
+                        if conditional {
+                            if contract.is_some() {
+                                s.reject(pos, "conditional trait outcomes are unsupported");
+                            }
+                            if take(s, p.ref, ":") {
+                                let _ = identifier(s, p.ref);
+                            }
+                            if not take(s, p.ref, "else") {
+                                let key = identifier(s, p.ref);
+                                for j in first..names.len() {
+                                    var at = names[j].name.*;
+                                    if identifier(s, at.ref) == key {
+                                        parameter = j - first;
+                                    }
+                                }
+                                if parameter.is_none() {
+                                    s.reject(pos, "unknown outcome condition");
+                                }
+                            }
+                            expect(s, p.ref, "=>");
+                        }
+                        let from = pending.len();
+                        let (ambient, after) =
+                            parse_outcomes(
+                                s,
+                                p,
+                                names.as_slice(),
+                                first,
+                                pending.ref,
+                                scope.ref,
+                                clause,
+                                quote_effects.as_slice(),
+                                contract.is_some(),
+                            );
+                        mask = builtin.math.bit_or(mask, ambient);
+                        p = after;
+                        if conditional {
+                            paths.cases.push(Case { pos: pos, parameter: parameter, first: from, end: pending.len(), ambient: ambient });
+                        }
+                        break while not take(s, p.ref, ",") or not conditional or not take(s, p.ref, "case");
+                        if parameter.is_none() {
+                            s.reject(pos, "else must be the last outcome");
+                        }
+                    }
+                    if conditional {
+                        cases = (start, paths.cases.len());
+                    }
                     effect_bound = mask;
-                    let _ = take(s, p.ref, ",");
                 }
             }
             let shorthand = not is_test and contract.is_none() and take(s, p.ref, "=");
@@ -893,6 +946,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 s.reject(p, "too many parameters");
             }
             let signature = Signature {
+                cases: cases,
                 row: row,
                 is_inline: is_inline,
                 quote_effects: quote_effects,
@@ -1221,6 +1275,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         decls
             .push(
                 Declaration {
+                    cases: sig.cases.*,
                     row: sig.row match {
                         row? => EffectSlot.bind(scope.ref, files, sig.owner.*, sig.clause.*, variables.as_slice(), subject, row),
                         null => null,
@@ -1263,6 +1318,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
         decls.as_slice(),
         params.as_slice(),
     );
+    let restrictions = Vec<Vec<Limit>>.new();
     let bodies = Vec<Body>.new();
     let uses = Vec<Vec<Loan>>.new();
     let requests = Vec<Request>.new();
@@ -1287,6 +1343,7 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 callback.clause = null;
                 callback.boundary = false;
                 callback.effect_bound = null;
+                callback.cases = null;
                 callback.interface = null;
                 callback.member = null;
                 callback.view = null;
@@ -1402,12 +1459,68 @@ pub fn check(project: *Project) -> &project Tuple<Vec<Source>, Program> {
                 types.as_slice(),
             );
         check_moves(files[decls[i].owner.*].input(), body.ref);
+        let d = decls[i].*;
+        let limits = Vec<Limit>.new();
+        d.cases match {
+            (start, end)? => {
+                let s = files[d.owner].input();
+                let indices = Vec<IndexInput>.new();
+                for slot in 0usize..d.count {
+                    if params[d.first + slot].* == ValueType.integer(.unsigned_size) {
+                        indices.push(IndexInput { name: parameters[d.first + slot].name.*, slot: slot });
+                    }
+                }
+                for k in start..end {
+                    let arm = paths.cases[k].*;
+                    arm.parameter match {
+                        slot? => {
+                            if params[d.first + slot].* != ValueType.boolean {
+                                s.reject(arm.pos, "expected boolean outcome condition");
+                            }
+                        },
+                        null => {},
+                    }
+                    let limit = Limit.new(body.ref, paths.cases.as_slice(), start, k);
+                    for slot in d.first..d.first + d.count + d.logical {
+                        let bound =
+                            paths
+                                .bind_effects(
+                                    scope.ref,
+                                    files,
+                                    d.owner,
+                                    params[slot].*,
+                                    pending.as_slice(),
+                                    parameters[slot].pending.*,
+                                    d.clause,
+                                    env.as_slice(),
+                                    d.subject,
+                                    indices.as_slice(),
+                                    .branch = arm,
+                                );
+                        limit.accesses.push(paths.add_access(bound, 0usize, external_access(arm.ambient)));
+                    }
+                    limits.push(limit);
+                }
+            },
+            null => {},
+        }
+        restrictions.push(limits);
         uses.push(loans);
         bodies.push(body);
         i += 1usize;
     }
     scope.check_formations(files);
-    check_views(files, scope.ref, paths.ref, parameters.as_slice(), decls.as_slice(), bodies.as_slice(), uses.as_slice(), contracts.as_slice());
+    check_views(
+        restrictions.as_slice(),
+        files,
+        scope.ref,
+        paths.ref,
+        parameters.as_slice(),
+        decls.as_slice(),
+        bodies.as_slice(),
+        uses.as_slice(),
+        contracts.as_slice(),
+    );
     (modules, Program { requests: requests, parameters: parameters, scope: scope, params: params, decls: decls, bodies: bodies })
 }
 
@@ -3654,6 +3767,7 @@ struct ReturnPath {
 derive Clone, Copy for ReturnPath;
 
 struct Paths {
+    cases: Vec<Case>,
     indices: Vec<Indices>,
     observations: Vec<Observation>,
     selections: Vec<QualifiedView>,
@@ -3673,6 +3787,7 @@ struct Paths {
 impl Paths {
     fn new() -> Self =
         Paths {
+            cases: Vec<Case>.new(),
             indices: Vec<Indices>.new(),
             observations: Vec<Observation>.new(),
             selections: Vec<QualifiedView>.new(),
@@ -4109,11 +4224,21 @@ impl Paths {
         env: Slice<Argument>,
         subject: ?usize,
         inputs: Slice<IndexInput>,
+        .branch: ?Case = null,
     ) -> usize {
         var source = head;
         var effects = 0usize;
         while source != 0usize {
             let item = pending[source - 1usize];
+            branch match {
+                arm? => {
+                    if source <= arm.first or source > arm.end {
+                        source = item.next_node.*;
+                        continue;
+                    }
+                },
+                null => {},
+            }
             effects = item.selection match {
                 selection? => {
                     let api = selection.contract.interface(scope, files, owner);
@@ -4547,6 +4672,7 @@ fn check_purity(
 }
 
 fn check_views(
+    restrictions: Slice<Vec<Limit>>,
     files: Slice<Source>,
     scope: *Namespace,
     paths: *Paths,
@@ -4605,7 +4731,7 @@ fn check_views(
             }
         }
     }
-    check_outcomes(files, scope, parameters, decls, bodies, paths, contracts);
+    check_outcomes(restrictions, files, scope, parameters, decls, bodies, paths, contracts);
     check_purity(files, scope, decls, bodies, paths, contracts);
     for i in 0usize..decls.len() {
         let s = files[decls[i].owner.*].input();
@@ -4772,13 +4898,20 @@ fn parse_outcomes(
     (effects, cursor)
 }
 
-fn merge_effects(slot: *u32, mask: u32) -> bool {
+fn merge_effects(slot: *u32, mask: u32, s: Input, limits: Slice<Limit>, op: usize) -> bool {
+    for i in 0usize..limits.len() {
+        let arm = limits[i];
+        if arm.active[op].* and not covers_ambient(arm.branch.ambient.*, mask) {
+            s.reject(arm.branch.pos.*, "external effect exceeds outcome case");
+        }
+    }
     let old = slot.*;
     slot.* = builtin.math.bit_or(old, mask);
     slot.* != old
 }
 
 fn check_outcomes(
+    restrictions: Slice<Vec<Limit>>,
     files: Slice<Source>,
     scope: *Namespace,
     parameters: Slice<Parameter>,
@@ -4807,6 +4940,8 @@ fn check_outcomes(
         for i in 0usize..decls.len() {
             let body = bodies[i];
             let d = decls[i].*;
+            let limits = restrictions[i].as_slice();
+            let s = files[d.owner].input();
             for j in 0usize..body.ops.len() {
                 var first = 0usize;
                 var count = 1usize;
@@ -4833,10 +4968,10 @@ fn check_outcomes(
                         } else {
                             ambient[index].*
                         }
-                        changed = merge_effects(ambient[i], mask) or changed;
+                        changed = merge_effects(ambient[i], mask, s, limits, j) or changed;
                     },
                     .perform(_, start, n, _) => {
-                        changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                        changed = merge_effects(ambient[i], UNKNOWN, s, limits, j) or changed;
                         first = start;
                         count = n;
                         direct_access = modify_access;
@@ -4845,7 +4980,7 @@ fn check_outcomes(
                         let id? = scope.callable_signature(body.types[value].*) else { std.process.abort(); }
                         let .function(clean, dangerous) = scope.definitions[id].origin.* else { std.process.abort(); }
                         continue while clean;
-                        changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                        changed = merge_effects(ambient[i], UNKNOWN, s, limits, j) or changed;
 
                         -- Unsafe callback obligations are checked by the caller.
                         continue while dangerous;
@@ -4857,10 +4992,10 @@ fn check_outcomes(
                         let req = contracts[interface][member];
                         continue while req.is_pure.*;
                         let bound? = req.effect_bound.* else {
-                            changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                            changed = merge_effects(ambient[i], UNKNOWN, s, limits, j) or changed;
                             continue;
                         }
-                        changed = merge_effects(ambient[i], bound) or changed;
+                        changed = merge_effects(ambient[i], bound, s, limits, j) or changed;
                         first = start;
                         count = n;
                         requirement = (interface, member);
@@ -4900,7 +5035,7 @@ fn check_outcomes(
                     continue while cursor == 0usize;
                     let origins = roots(scope, body, paths, value, .access = true);
                     if origins.is_empty() {
-                        changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                        changed = merge_effects(ambient[i], UNKNOWN, s, limits, j) or changed;
                     }
                     while cursor != 0usize {
                         let item = paths.accesses[cursor - 1usize].*;
@@ -4914,6 +5049,12 @@ fn check_outcomes(
                             body.ops[origins[m].source.*].* match {
                                 .param(index, _) => {
                                     let path = paths.append(origins[m].path.*, paths.instantiate(item.path, body, first, count));
+                                    for arm in 0usize..limits.len() {
+                                        let limit = limits[arm];
+                                        if limit.active[j].* and not paths.covers(limit.accesses[index].*, path, mask) {
+                                            s.reject(limit.branch.pos.*, "parameter access exceeds outcome case");
+                                        }
+                                    }
                                     let slot = d.first + index;
                                     let old = inputs[slot].*;
                                     let updated = paths.add_access(old, path, mask);
@@ -4928,7 +5069,7 @@ fn check_outcomes(
                                         files[d.owner].input().reject(d.start, "write to constant storage");
                                     }
                                     if mask != READ {
-                                        changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                                        changed = merge_effects(ambient[i], UNKNOWN, s, limits, j) or changed;
                                     }
                                 },
                                 .call(_, _, _, _, _) => {
@@ -4940,7 +5081,7 @@ fn check_outcomes(
                                     if writing {
                                         files[d.owner].input().reject(d.start, "unproven write target");
                                     }
-                                    changed = merge_effects(ambient[i], UNKNOWN) or changed;
+                                    changed = merge_effects(ambient[i], UNKNOWN, s, limits, j) or changed;
                                 },
                             }
                         }
