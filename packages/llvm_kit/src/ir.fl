@@ -135,6 +135,7 @@ pub struct Function {
 pub struct BasicBlock {
     module: *Module,
     function: Handle,
+    result: Handle,
     raw: Handle,
 }
 
@@ -183,7 +184,7 @@ impl Function {
                 null => self.module.context.*.api.*.LLVMAppendBasicBlockInContext.get()(self.module.context.*.raw.*, self.raw, "entry\0".ptr()),
             }
         }
-        BasicBlock { module: self.module, function: self.raw, raw: raw }
+        BasicBlock { module: self.module, function: self.raw, result: self.ty, raw: raw }
     }
 }
 
@@ -218,19 +219,50 @@ enum Op {
 }
 
 impl Builder {
-    fn check(*self, value: Value) -> !LlvmErr void {
-        return error LlvmErr.FunctionMismatch while self.block.*.module != value.module or self.block.*.function != value.function;
-
+    fn check_open(*self) -> !LlvmErr void {
         -- Query the actual block even if another builder has appended a return.
         let closed = unsafe { self.block.*.module.context.*.api.*.LLVMGetBasicBlockTerminator.get()(self.block.*.raw) }
         return error LlvmErr.Terminated while closed.is_some();
+    }
+
+    fn check(*self, value: Value) -> !LlvmErr void {
+        return error LlvmErr.FunctionMismatch while self.block.*.module != value.module or self.block.*.function != value.function;
+        self.check_open()
+    }
+
+    pub fn call(*self, callee: Function, args: Slice<Value>) -> &callee !LlvmErr Value {
+        self.check_open()!;
+        let caller = self.block.*;
+        return error LlvmErr.FunctionMismatch while caller.module != callee.module;
+        return error LlvmErr.Parameter while args.len() != callee.arity.as(usize);
+
+        -- Function creation bounds the arity. Check every argument before
+        -- LLVM sees the call, including the integer width across functions.
+        let api = caller.module.context.*.api.*;
+        let params = Array<Handle, 32>.from_repeat(callee.raw);
+        for i in 0usize..args.len() {
+            let arg? = args.get(i) else { return error LlvmErr.Parameter; }
+            self.check(arg)!;
+            let ty = unsafe { api.LLVMTypeOf.get()(arg.raw) }
+            return error LlvmErr.Width while ty != callee.ty;
+            let slot? = params.get_ref(i) else { return error LlvmErr.Parameter; }
+            slot.* = arg.raw;
+        }
+        let raw = unsafe {
+            let sig = api.LLVMGlobalGetValueType.get()(callee.raw);
+            api.LLVMBuildCall2.get()(self.raw.*, sig, callee.raw, params.as_mut_ptr(), callee.arity, "\0".ptr())
+        }
+        Value { module: callee.module, function: caller.function, raw: raw }
     }
 
     fn binary(*self, op: Op, lhs: Value, rhs: Value) -> &lhs !LlvmErr Value {
         self.check(lhs)!;
         self.check(rhs)!;
 
-        -- Same function means equal integer type, one live context and one block.
+        -- Calls may produce another integer width within the same function.
+        let api = lhs.module.context.*.api.*;
+        let same = unsafe { api.LLVMTypeOf.get()(lhs.raw) == api.LLVMTypeOf.get()(rhs.raw) }
+        return error LlvmErr.Width while not same;
         let raw = unsafe {
             op match {
                 .add => self.block.*.module.context.*.api.*.LLVMBuildAdd.get()(self.raw.*, lhs.raw, rhs.raw, "\0".ptr()),
@@ -251,7 +283,8 @@ impl Builder {
     pub fn ret(*self, value: Value) -> !LlvmErr void {
         self.check(value)!;
 
-        -- The function return and operand types match by construction.
+        let ty = unsafe { value.module.context.*.api.*.LLVMTypeOf.get()(value.raw) }
+        return error LlvmErr.Width while ty != self.block.*.result;
         let _ = unsafe { self.block.*.module.context.*.api.*.LLVMBuildRet.get()(self.raw.*, value.raw) }
     }
 }

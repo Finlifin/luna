@@ -133,3 +133,41 @@ test values_outlive_the_emitting_builder {
         _ => fail(),
     };
 }
+
+fn direct_calls() -> !LlvmErr void {
+    let lib = Llvm.system_library()!;
+    let api = unsafe { Llvm.load(lib.ref) }!;
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("calls")!;
+    let other = ctx.module("other")!;
+    let word = ctx.integer(32u32)!;
+    let f = m.function("caller", word, 1u32)!;
+    let g = m.function("callee", word, 1u32)!;
+    let wide = m.function("wide", ctx.integer(64u32)!, 1u32)!;
+    let foreign = other.function("callee", word, 1u32)!;
+    let zero = m.function("zero", word, 0u32)!;
+    let args: Array<Value, 1> = [f.parameter(0u32)!];
+    let bad: Array<Value, 1> = [g.parameter(0u32)!];
+    let b = f.entry().builder();
+    expect(b.call(g, bad.as_slice()) matches error LlvmErr.FunctionMismatch);
+    expect(b.call(foreign, args.as_slice()) matches error LlvmErr.FunctionMismatch);
+    expect(b.call(wide, args.as_slice()) matches error LlvmErr.Width);
+    expect(b.call(zero, args.as_slice()) matches error LlvmErr.Parameter);
+    let wide_zero = m.function("wide_zero", ctx.integer(64u32)!, 0u32)!;
+    let empty = Vec<Value>.new();
+    let wider = b.call(wide_zero, empty.as_slice())!;
+    expect(b.add(wider, f.constant(1u64)) matches error LlvmErr.Width);
+    expect(b.ret(wider) matches error LlvmErr.Width);
+    let result = b.call(g, args.as_slice())!;
+    b.ret(result)!;
+    expect(b.call(g, args.as_slice()) matches error LlvmErr.Terminated);
+    m.verify()!;
+    let message = m.ir();
+    expect(message.as_str()!.contains("call i32 @callee"));
+}
+
+test checked_direct_calls {
+    direct_calls()! {
+        _ => fail(),
+    };
+}

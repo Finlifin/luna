@@ -24,7 +24,10 @@ caller can resume the function with a new builder as in the example. A return
 closes the block for all builders.
 
 The API supports integer constants, addition, subtraction,
-multiplication and return. Verification reports malformed IR through
+multiplication, direct calls and return. `Builder.call` accepts a function
+from the same module and a slice of caller values matching the callee's
+arity and integer width. The result belongs to the caller and retains
+the callee's return width. Arithmetic and returns check widths separately. Verification reports malformed IR through
 `LlvmErr`. `TargetMachine.host` registers x86, and `emit` verifies and clones
 the module before code generation. `ObjectEmitter.bytes()` borrows the native
 object buffer. `write(path)` persists it.
