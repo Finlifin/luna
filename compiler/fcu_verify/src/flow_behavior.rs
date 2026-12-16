@@ -2310,6 +2310,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             TermData::Primitive(Primitive::BitVec(w)) => w,
             _ => 0,
         };
+        let mut all_proven = true;
         for selection in selections {
             let proven = match selection {
                 body_ir::BitSelection::Static { start, end } => {
@@ -2356,16 +2357,20 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                     ok
                 }
             };
+            all_proven &= proven;
             if !proven && !self.in_probe && !env.is_unreachable() {
                 self.clears_no_trap = true;
                 if self.safety_level == SafetyLevel::Verified {
                     self.emit_error(
                         expr,
                         diag_code::UNPROVEN_PREDICATE,
-                        "verified bit assignment requires proven bounds and width",
+                        "verified bit selection requires proven bounds and width",
                     );
                 }
             }
+        }
+        if all_proven && !self.in_probe && !env.is_unreachable() {
+            self.flow_elisions.set(expr.0);
         }
     }
 
@@ -3010,45 +3015,19 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
 
             ExprView::BitWindow { value, start, end } => {
                 self.walk_expr(env, value);
-                self.walk_expr(env, start);
-                self.walk_expr(env, end);
-                if !self.in_probe && !env.is_unreachable() {
-                    let width = match self.pt.fcu.pool.view(self.body.ty(value).core) {
-                        TermData::Primitive(Primitive::BitVec(w)) => Some(w),
-                        _ => None,
-                    };
-                    let sv = eval_expr_arith(
-                        self.pt.fcu,
-                        self.body,
+                if let TermData::Primitive(Primitive::BitVec(width)) =
+                    self.pt.fcu.pool.view(self.body.ty(expr).core)
+                {
+                    self.walk_bit_selections(
                         env,
-                        start,
-                        EvalMode::RuntimeChecked,
+                        expr,
+                        self.body.ty(value).core,
+                        std::iter::once(body_ir::BitSelection::Window { start, end, width }),
                     );
-                    let ev =
-                        eval_expr_arith(self.pt.fcu, self.body, env, end, EvalMode::RuntimeChecked);
-                    let start_le_end = match (&sv.lin, &ev.lin) {
-                        (Some(ls), Some(le)) => ls
-                            .sub(le)
-                            .is_some_and(|d| env.prove_lin_le_zero(&d) == Some(true)),
-                        _ => sv.interval.hi <= ev.interval.lo,
-                    };
-                    let in_bounds = width.is_some_and(|w| {
-                        sv.interval.lo >= Bound::Finite(0)
-                            && start_le_end
-                            && ev.interval.hi <= Bound::Finite(w as i128)
-                    });
-                    if in_bounds {
-                        self.flow_elisions.set(expr.0);
-                    } else {
-                        self.clears_no_trap = true;
-                        if self.safety_level == SafetyLevel::Verified {
-                            self.emit_error(
-                                expr,
-                                diag_code::UNPROVEN_PREDICATE,
-                                "verified function dynamic bit-vector window bounds cannot be statically proven",
-                            );
-                        }
-                    }
+                } else {
+                    self.walk_expr(env, start);
+                    self.walk_expr(env, end);
+                    self.clears_no_trap = true;
                 }
                 WalkResult::empty()
             }

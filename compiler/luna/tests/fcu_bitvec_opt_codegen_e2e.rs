@@ -677,3 +677,34 @@ fn main() -> i32 { patch(0x10000000000000001u128).as(i32) }
         );
     }
 }
+
+#[test]
+fn issue_0215_dynamic_windows() {
+    let src = r#"
+^attrs.compilation.inline_never
+fn window(p: *BitVec<16>, start: usize, end: usize) -> u16 {
+    p.*[start..end] = 0x5Au8'bitvec;
+    var word = p.*;
+    word[(start + 1usize)..(start + 5usize)] = 0xFu8'bitvec[0..4];
+    let nibble = word[start..(start + 4usize)];
+    if nibble.as(u8) != 0xEu8 { return 0u16; }
+    word[end..end] = 0u8'bitvec[0..0];
+    word.as(u16)
+}
+
+fn main() -> i32 {
+    var bits = 0xC003u16'bitvec;
+    if window(bits.ref, 4usize, 12usize) != 0xC5E3u16 { return 1i32; }
+    if bits.as(u16) != 0xC5A3u16 { return 2i32; }
+    if window(bits.ref, 8usize, 16usize) != 0x5EA3u16 { return 3i32; }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_exit_code("bit_windows", src, opt, BitVecOptConfig::default()),
+            0,
+            "{opt:?}"
+        );
+    }
+}

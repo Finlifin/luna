@@ -5263,8 +5263,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     fn trap_bad_selection(&mut self, ctx: &mut FnEmitCtx<'_>, bad: LlvmValId) {
-        let trap_label = self.fresh_label("bit_write_trap");
-        let ok_label = self.fresh_label("bit_write_ok");
+        let trap_label = self.fresh_label("bit_range_trap");
+        let ok_label = self.fresh_label("bit_range_ok");
         let trap = self.sink.append_block(ctx.func, &trap_label);
         let ok = self.sink.append_block(ctx.func, &ok_label);
         self.sink.build_cond_br(bad, trap, ok);
@@ -5281,9 +5281,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
         id: IirId,
+        v: LlvmValId,
         limit: u32,
     ) -> Result<LlvmValId, EmitError> {
-        let v = self.emit_inst(ctx, id)?;
         let ty = unwrap_value_term(self.fcu, ctx.unit.tys[id.index()].core);
         let PhysicalLlvmType::Int(bits) = lower_term_with_subst(self.fcu, ty, &[], 0) else {
             return Err(EmitError::MalformedUnit("non-integer bit offset".into()));
@@ -5319,6 +5319,33 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         })
     }
 
+    fn checked_bit_window(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        start: IirId,
+        end: IirId,
+        width: u32,
+        len: u32,
+    ) -> Result<LlvmValId, EmitError> {
+        let limit = width
+            .checked_sub(len)
+            .ok_or_else(|| EmitError::MalformedUnit("bit window wider than storage".into()))?;
+        let lo = self.emit_inst(ctx, start)?;
+        let hi = self.emit_inst(ctx, end)?;
+        let start = self.checked_bit_offset(ctx, start, lo, limit)?;
+        let end = self.checked_bit_offset(ctx, end, hi, width)?;
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let size = self.sink.const_int(i64_ty, len as u64, false);
+        let expected = self
+            .sink
+            .build_int_binop(IntegerOp::Add, start, size, "bit_end");
+        let bad = self
+            .sink
+            .build_icmp(LlvmCmpPred::Ne, end, expected, "bit_width_mismatch");
+        self.trap_bad_selection(ctx, bad);
+        Ok(start)
+    }
+
     fn store_bit_selection(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
@@ -5349,7 +5376,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     continue;
                 }
                 Sel::Index(idx) if width > 0 => {
-                    let start = self.checked_bit_offset(ctx, idx, width - 1)?;
+                    let index = self.emit_inst(ctx, idx)?;
+                    let start = self.checked_bit_offset(ctx, idx, index, width - 1)?;
                     width = 1;
                     start
                 }
@@ -5358,16 +5386,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     end,
                     width: len,
                 } if len <= width => {
-                    let start = self.checked_bit_offset(ctx, start, width - len)?;
-                    let end = self.checked_bit_offset(ctx, end, width)?;
-                    let size = self.sink.const_int(i64_ty, len as u64, false);
-                    let expected =
-                        self.sink
-                            .build_int_binop(IntegerOp::Add, start, size, "bit_end");
-                    let bad =
-                        self.sink
-                            .build_icmp(LlvmCmpPred::Ne, end, expected, "bit_width_mismatch");
-                    self.trap_bad_selection(ctx, bad);
+                    let start = self.checked_bit_window(ctx, start, end, width, len)?;
                     width = len;
                     start
                 }
@@ -8406,104 +8425,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::BitWindow { value, start, end } => {
                 let v = self.emit_inst(ctx, value)?;
-                let s = self.emit_inst(ctx, start)?;
-                let e = self.emit_inst(ctx, end)?;
-                let val_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core);
-                if let TermData::Primitive(semantic_pool::Primitive::BitVec(w)) =
-                    self.fcu.pool.view(val_ty_term)
-                {
-                    let s_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[start.index()].core);
-                    let e_ty_term = unwrap_value_term(self.fcu, ctx.unit.tys[end.index()].core);
-                    let s_unsigned = is_unsigned_term(self.fcu, s_ty_term);
-                    let e_unsigned = is_unsigned_term(self.fcu, e_ty_term);
-                    let s_bits = match lower_term_with_subst(self.fcu, s_ty_term, &[], 0) {
-                        PhysicalLlvmType::Int(bits) => bits,
-                        _ => 64,
-                    };
-                    let e_bits = match lower_term_with_subst(self.fcu, e_ty_term, &[], 0) {
-                        PhysicalLlvmType::Int(bits) => bits,
-                        _ => 64,
-                    };
-                    let cmp_bits = s_bits.max(e_bits).max(64);
-                    let cmp_ty = self.sink.define_type(LlvmTypeDesc::Int(cmp_bits));
-                    let s_cmp = if s_bits != cmp_bits {
-                        self.sink.build_conv_signedness(
-                            UnaryConvOp::PrimitiveConvert,
-                            s,
-                            s_unsigned,
-                            cmp_ty,
-                            false,
-                            "bwin_s_ext",
-                        )
-                    } else {
-                        s
-                    };
-                    let e_cmp = if e_bits != cmp_bits {
-                        self.sink.build_conv_signedness(
-                            UnaryConvOp::PrimitiveConvert,
-                            e,
-                            e_unsigned,
-                            cmp_ty,
-                            false,
-                            "bwin_e_ext",
-                        )
-                    } else {
-                        e
-                    };
-                    let w_const = self.sink.const_int(cmp_ty, w as u64, false);
-                    let bad_order =
-                        self.sink
-                            .build_icmp(LlvmCmpPred::Ugt, s_cmp, e_cmp, "bwin_bad_ord");
-                    let bad_end =
-                        self.sink
-                            .build_icmp(LlvmCmpPred::Ugt, e_cmp, w_const, "bwin_bad_end");
-                    let oob = self.sink.build_or(bad_order, bad_end, "bwin_oob");
-                    let trap_lbl = self.fresh_label("bwin_trap");
-                    let ok_lbl = self.fresh_label("bwin_ok");
-                    let trap_bb = self.sink.append_block(ctx.func, &trap_lbl);
-                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
-                    self.sink.build_cond_br(oob, trap_bb, ok_bb);
-
-                    self.sink.position_at_end(trap_bb);
-                    self.sink.build_trap();
-                    self.sink.build_unreachable();
-
-                    self.sink.position_at_end(ok_bb);
-                    ctx.current_bb = ok_bb;
-                    ctx.terminated = false;
-
-                    if w == 0 {
-                        return Ok(self.sink.const_int(inst_ty, 0, false));
-                    }
-                    let is_empty =
-                        self.sink
-                            .build_icmp(LlvmCmpPred::Eq, s_cmp, e_cmp, "bwin_empty");
-                    let empty_lbl = self.fresh_label("bwin_zero");
-                    let non_empty_lbl = self.fresh_label("bwin_extract");
-                    let join_lbl = self.fresh_label("bwin_join");
-                    let empty_bb = self.sink.append_block(ctx.func, &empty_lbl);
-                    let non_empty_bb = self.sink.append_block(ctx.func, &non_empty_lbl);
-                    let join_bb = self.sink.append_block(ctx.func, &join_lbl);
-                    self.sink.build_cond_br(is_empty, empty_bb, non_empty_bb);
-
-                    self.sink.position_at_end(empty_bb);
-                    let zero_val = self.sink.const_int(inst_ty, 0, false);
-                    self.sink.build_br(join_bb);
-
-                    self.sink.position_at_end(non_empty_bb);
-                    let extracted = self.sink.build_bit_extract_dyn(v, s, inst_ty, "bitwin");
-                    self.sink.build_br(join_bb);
-
-                    self.sink.position_at_end(join_bb);
-                    ctx.current_bb = join_bb;
-                    ctx.terminated = false;
-                    return Ok(self.sink.build_phi(
-                        inst_ty,
-                        &[(zero_val, empty_bb), (extracted, non_empty_bb)],
-                        "bwin_res",
+                let source = unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core);
+                let (
+                    TermData::Primitive(Primitive::BitVec(width)),
+                    TermData::Primitive(Primitive::BitVec(len)),
+                ) = (self.fcu.pool.view(source), self.fcu.pool.view(inst_ty_term))
+                else {
+                    return Err(EmitError::MalformedUnit(
+                        "bit window requires BitVec source and result".into(),
                     ));
+                };
+                let offset = self.checked_bit_window(ctx, start, end, width, len)?;
+                if len == 0 {
+                    return Ok(self.sink.const_int(inst_ty, 0, false));
                 }
-                Ok(self.sink.build_bit_extract_dyn(v, s, inst_ty, "bitwin"))
+                Ok(self
+                    .sink
+                    .build_bit_extract_dyn(v, offset, inst_ty, "bitwin"))
             }
             IirInstView::BitAssign {
                 root,

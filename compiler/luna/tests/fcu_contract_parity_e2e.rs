@@ -6458,3 +6458,24 @@ fn main() -> i32 { 0i32 }
         );
     });
 }
+
+#[test]
+fn issue_0317_dynamic_slice_type() {
+    for ty in ["u32", "bool"] {
+        let src = format!(
+            "pub fn read(bits: BitVec<16>, lo: usize, hi: usize) -> {ty} {{ bits[lo..hi] }}\nfn main() -> i32 {{ 0i32 }}"
+        );
+        assert_rejects_semantic("window_type", &src, &["E2238", "E2202"]);
+    }
+    for (tag, expr) in [
+        ("unknown_width", "bits[lo..hi]"),
+        ("negative_width", "bits[(lo + 1usize)..lo]"),
+        ("large_width", "bits[lo..(lo + 17usize)]"),
+        ("invalid_bound", "bits[false..hi]"),
+    ] {
+        let src = format!(
+            "pub fn read(bits: BitVec<16>, lo: usize, hi: usize) {{ let _ = {expr}; }}\nfn main() -> i32 {{ 0i32 }}"
+        );
+        assert_rejects_semantic(tag, &src, &["E2238"]);
+    }
+}
