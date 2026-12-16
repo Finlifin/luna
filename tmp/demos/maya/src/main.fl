@@ -51,6 +51,11 @@ fn window(app: *Editor, c: *Canvas, smoke: bool, direct: bool, profile: bool, me
             let shown = c.present(win.ref, app.wire.*, measure);
             return 9 while not shown and c.direct.*;
             if profile {
+                if not c.reuse.* {
+                    std.fmt.eprintln("overlay {} {}", frames, c.generation.*)! {
+                        _ => return 8,
+                    }
+                }
                 std.fmt.eprintln("orbit {} {} {} {} {} {}", frames, pw, ph, ready - start, win.last_present_ns(), win.refresh_ns())! {
                     _ => return 8,
                 }
@@ -74,13 +79,14 @@ fn window(app: *Editor, c: *Canvas, smoke: bool, direct: bool, profile: bool, me
             ev match {
                 .quit => return 0,
                 .backend_failed => return 4,
-                .resized(_, _) => {
-                    navigation = false;
+                .resized(w, h) => {
+                    -- Wayland may configure a new toplevel state without
+                    -- changing either the pixel dimensions or the scale.
+                    continue while w == pw and h == ph and win.dpi_scale().max(1.0) == dpi;
                     dirty = true;
                     break;
                 },
                 .exposed => {
-                    navigation = false;
                     dirty = true;
                 },
                 .mouse_move(x, y) => {
@@ -109,19 +115,24 @@ fn window(app: *Editor, c: *Canvas, smoke: bool, direct: bool, profile: bool, me
                     dirty = true;
                 },
                 .mouse_wheel(n) => {
-                    if not app.layout.inside(app.x.*, app.y.*) or app.drawer.* != 0 {
+                    let scroll = app.scroll.*;
+                    let dock = app.dock_scroll.*;
+                    app.wheel(n);
+                    if scroll != app.scroll.* or dock != app.dock_scroll.* {
                         navigation = false;
                     }
-                    app.wheel(n);
                     dirty = true;
                 },
                 .key_down(k, mods) => {
+                    continue while app.drag.* != 0 and k != DesktopKey.escape;
                     navigation = false;
                     app.key(k, mods.ctrl, mods.shift);
                     dirty = true;
                 },
                 .focus_lost => {
-                    navigation = false;
+                    if app.menu.* != 0 or app.drawer.* != 0 or app.pending.* != 0 or app.radial.* or app.constraint.* != -1 {
+                        navigation = false;
+                    }
                     app.key(DesktopKey.escape, false, false);
                     dirty = true;
                 },
