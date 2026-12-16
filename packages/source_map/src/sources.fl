@@ -31,6 +31,14 @@ pub struct FileId {
 
 derive Clone, Copy, Eq, Debug for FileId;
 
+impl FileId {
+    -- A representable ID need not be present in a particular source map.
+    pub pure fn from_raw(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self { raw: raw }
+    }
+}
+
 unsafe impl OptionCase for FileId {
     pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
     unsafe fn option_case_null() -> Self = FileId { raw: u32.MAX }
@@ -138,10 +146,10 @@ impl SourceSpan<map, file> where quote map: *SourceMap, quote file: FileId {
 
 -- Half-open byte and Unicode scalar offsets, including the line terminator.
 pub struct Line {
-    byte_start: usize,
-    byte_end: usize,
-    char_start: usize,
-    char_end: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub char_start: usize,
+    pub char_end: usize,
 }
 
 derive Clone, Copy, Eq, Debug for Line;
@@ -298,11 +306,17 @@ where
         id
     }
 
-    pub fn try_add(*self, name: str, text: str) -> !AllocErr FileId {
+    pub fn try_add(*self, name: str, text: str) -> !AllocErr FileId
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name) and read(text) and kill(self.files.buffer()) and kill(self.names.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         self.publish(name, String<.A = A, .allocator = alloc>.from_str(text)!)
     }
 
-    pub fn add(*self, name: str, text: str) -> !DecideAllocErr(alloc) FileId {
+    pub fn add(*self, name: str, text: str) -> !DecideAllocErr(alloc) FileId
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(name) and read(text) and kill(self.files.buffer()) and kill(self.names.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_add(name, text))
     }
 
@@ -317,7 +331,11 @@ where
         null
     }
 
-    pub fn fetch(*self, name: str, read: %c fn(str) -> ?str) -> !DecideAllocErr(alloc) ?FileId where c: Type.vars.Closure {
+    pub fn fetch(*self, name: str, read: %c fn(str) -> ?str) -> !DecideAllocErr(alloc) ?FileId
+    where
+        c: Type.vars.Closure,
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and builtin.read(name, read'cell) and kill(self.files.buffer()) and kill(self.names.buffer()) and builtin.read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         if self.latest(name) is cached? do {
             return cached;
         }
@@ -326,7 +344,10 @@ where
         id
     }
 
-    pub fn try_load(*self, path: str) -> ![AllocErr, IoErr, Utf8Err] FileId {
+    pub fn try_load(*self, path: str) -> ![AllocErr, IoErr, Utf8Err] FileId
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(path) and kill(self.files.buffer()) and kill(self.names.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         if self.latest(path) is cached? do {
             return cached;
         }
@@ -334,7 +355,10 @@ where
         self.publish(path, input)!
     }
 
-    pub fn load(*self, path: str) -> !DecideAllocErr(alloc) ![IoErr, Utf8Err] FileId {
+    pub fn load(*self, path: str) -> !DecideAllocErr(alloc) ![IoErr, Utf8Err] FileId
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(path) and kill(self.files.buffer()) and kill(self.names.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.try_load(path)! {
                 AllocErr.OutOfMemory => builtin.control.runtime_abort(),

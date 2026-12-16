@@ -45,7 +45,7 @@ use crate::ingest::{IngestReport, register_protocol_if_match};
 
 /// v32 carries region and environment footprints, receiver views and
 /// deferred value predicates in the persisted declaration signatures.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4976; // "FCU_FLIv"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4977; // "FCU_FLIw"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM7`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

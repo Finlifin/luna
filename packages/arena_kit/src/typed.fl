@@ -80,12 +80,18 @@ where
         }
     }
 
+    pub spec fn directory(*self) -> MemoryView = self.items.directory();
     pub spec fn buffer(*self) -> MemoryView = self.items.buffer();
     pub fn len(*self) -> usize = self.items.len();
     pub fn is_empty(*self) -> bool = self.items.is_empty();
     pub fn chunk_count(*self) -> usize = self.items.chunk_count();
 
-    pub fn try_insert(*self, value: T) -> !AllocErr ArenaKey<T> {
+    pub fn try_insert(*self, value: T) -> !AllocErr ArenaKey<T>
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.items.directory()) and kill(.heap) and system(),
+    {
         let serial = self.next.*;
         let next? = serial.checked_add(1u64) else { return error AllocErr.InvalidLayout; }
         let index = self.items.try_push(Entry<T> { value: value, serial: serial })!;
@@ -93,7 +99,12 @@ where
         ArenaKey<T> { owner: self.owner.*, index: index, serial: serial }
     }
 
-    pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) ArenaKey<T> {
+    pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) ArenaKey<T>
+    where
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell) and builtin.read(.heap) and builtin.write(.heap)
+            and connect(value'cell, self)
+            and kill(self.items.directory()) and kill(.heap) and system(),
+    {
         deliver_alloc<alloc>(self.try_insert(value))
     }
 

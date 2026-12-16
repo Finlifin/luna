@@ -1191,6 +1191,9 @@ fn elaborate_fn_sig_data(
                 outcome_words.push(ci as u32);
                 collect_accesses(pt, *e);
                 collect_sig_outcome_guarantees(
+                    exec,
+                    pt,
+                    &param_domains,
                     file,
                     *e,
                     &param_names,
@@ -1206,6 +1209,9 @@ fn elaborate_fn_sig_data(
                 for oc in cases {
                     collect_accesses(pt, oc.effect);
                     collect_sig_outcome_guarantees(
+                        exec,
+                        pt,
+                        &param_domains,
                         file,
                         oc.effect,
                         &param_names,
@@ -8854,6 +8860,9 @@ fn collect_sig_separated_pairs(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_sig_outcome_guarantees(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    domains: &[TermId],
     file: &OwnedFileHir,
     expr: OwnedExprId,
     params: &[&str],
@@ -8869,6 +8878,9 @@ fn collect_sig_outcome_guarantees(
     match &file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
             collect_sig_outcome_guarantees(
+                exec,
+                pt,
+                domains,
                 file,
                 *l,
                 params,
@@ -8879,6 +8891,9 @@ fn collect_sig_outcome_guarantees(
                 has_connect,
             );
             collect_sig_outcome_guarantees(
+                exec,
+                pt,
+                domains,
                 file,
                 *r,
                 params,
@@ -8953,6 +8968,17 @@ fn collect_sig_outcome_guarantees(
                             );
                             if is_bare_param {
                                 SignatureGuarantee::Kill(slot)
+                            } else if storage_depth(
+                                exec,
+                                pt,
+                                file,
+                                ae,
+                                params,
+                                domains,
+                                &mut Vec::new(),
+                            ) == Some(StorageDepth::Direct)
+                            {
+                                SignatureGuarantee::KillAllocation(slot)
                             } else {
                                 SignatureGuarantee::KillInterior(slot)
                             }
@@ -9206,6 +9232,179 @@ fn collect_sig_accesses(
     }
 }
 
+// Count indirections to separately allocated storage in a specification.
+// A projection of an inline field does not cross an allocation boundary.
+// Recursive unions are solved at their least fixed point: a back edge adds
+// no new storage, and any unresolved or mixed path loses precision.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StorageDepth {
+    Empty,
+    Direct,
+    Nested,
+}
+
+fn storage_receiver(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    e: OwnedExprId,
+    params: &[&str],
+    domains: &[TermId],
+    budget: usize,
+) -> Option<(TermId, bool)> {
+    use OwnedExprKind::*;
+    if e.is_none() || budget == 0 {
+        return None;
+    }
+    let (mut ty, nested) = match &file.expr(e).kind {
+        Projection(base, name) => {
+            let (ty, n) = storage_receiver(exec, pt, file, *base, params, domains, budget - 1)?;
+            let TermData::Nominal { decl, args } = pt.fcu.pool.view(ty) else {
+                return None;
+            };
+            let args: SmallVec<[TermId; 4]> = args.into_iter().collect();
+            let hdr = pt.ensure_nominal_header(decl, exec).ok().copied()?;
+            let field = pt
+                .fcu
+                .pool
+                .extra_slice(hdr.fields)
+                .chunks_exact(2)
+                .find(|f| pt.fcu.pool.sym_str(fcu::SymId(f[0])) == name)?;
+            (
+                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, TermId(field[1]), 0, &args),
+                n,
+            )
+        }
+        Index(base, args) if args.len() == 1 => {
+            let (ty, _) = storage_receiver(exec, pt, file, *base, params, domains, budget - 1)?;
+            let sym = pt.fcu.pool.intern_sym(pt.tid, "Index");
+            let tr = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym)?;
+            let hdr = pt.ensure_trait_header(tr, exec).ok().copied()?;
+            let member = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.members)
+                .into_iter()
+                .find(|&id| {
+                    pt.fcu
+                        .decls
+                        .meta(id)
+                        .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "Output")
+                })?;
+            (
+                normalize_associated_type_term(exec, pt, tr, member, ty, &[TermId::USIZE])?,
+                true,
+            )
+        }
+        SelfValue | ResolvedLocal(..) | ResolvedFnParam(..) | UnresolvedIdent(_) => (
+            *domains.get(sig_expr_root_param(file, e, params)? as usize)?,
+            false,
+        ),
+        _ => return None,
+    };
+    while let TermData::Pointer(t) | TermData::Lift(t) = pt.fcu.pool.view(ty) {
+        ty = t;
+    }
+    Some((ty, nested))
+}
+
+fn storage_depth(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    e: OwnedExprId,
+    params: &[&str],
+    domains: &[TermId],
+    stack: &mut Vec<DeclId>,
+) -> Option<StorageDepth> {
+    use OwnedExprKind::*;
+    use StorageDepth::*;
+    if e.is_none() || stack.len() > 12 {
+        return None;
+    }
+    let merge = |a, b| match (a, b) {
+        (Empty, x) | (x, Empty) => Some(x),
+        (x, y) if x == y => Some(x),
+        _ => None,
+    };
+    match &file.expr(e).kind {
+        Block(b) if b.stmts.is_empty() => {
+            storage_depth(exec, pt, file, b.expr?, params, domains, stack)
+        }
+        If(_, b, Some(other)) if b.stmts.is_empty() => merge(
+            storage_depth(exec, pt, file, b.expr?, params, domains, stack)?,
+            storage_depth(exec, pt, file, *other, params, domains, stack)?,
+        ),
+        TakeRefCell {
+            target,
+            range: None,
+        } if !target.is_none() => {
+            // Only a full allocation reached from the receiver's stored
+            // address. Inline cells and indexed ranges may cover elements.
+            let Application(_, args) = &file.expr(*target).kind else {
+                return None;
+            };
+            let [crate::hir_repr::OwnedArg::Positional(address)] = args.as_slice() else {
+                return None;
+            };
+            let Deref(field) = file.expr(*address).kind else {
+                return None;
+            };
+            let (ty, indexed) = storage_receiver(exec, pt, file, field, params, domains, 12)?;
+            (!indexed && ty == TermId::USIZE).then_some(Direct)
+        }
+        Application(head, args) => {
+            match sig_expr_head_name(file, *head) {
+                Some("empty_view") if args.is_empty() => return Some(Empty),
+                Some("union_view") => {
+                    let mut result = Empty;
+                    for a in args {
+                        let crate::hir_repr::OwnedArg::Positional(v) = a else {
+                            return None;
+                        };
+                        result = merge(
+                            result,
+                            storage_depth(exec, pt, file, *v, params, domains, stack)?,
+                        )?;
+                    }
+                    return Some(result);
+                }
+                _ => {}
+            }
+            let Projection(base, name) = &file.expr(*head).kind else {
+                return None;
+            };
+            let (ty, nested) = storage_receiver(exec, pt, file, *base, params, domains, 12)?;
+            let key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, ty);
+            let sym = pt.fcu.pool.intern_sym(pt.tid, name);
+            let candidates = lookup_inherent_for_head(pt.fcu, pt.tid, key, sym);
+            let [method] = candidates.as_slice() else {
+                return None;
+            };
+            if stack.contains(method) {
+                return Some(Empty);
+            }
+            let (source, item) = exec.load_decl_hir(pt.fcu, *method)?;
+            let OwnedItemKind::Fn(sig, body) = &item.kind else {
+                return None;
+            };
+            if !sig.modifiers.is_spec || body.is_none() {
+                return None;
+            }
+            stack.push(*method);
+            let depth = storage_depth(
+                exec,
+                pt,
+                &source,
+                source.body(*body).value,
+                &["self"],
+                &[ty],
+                stack,
+            );
+            stack.pop();
+            depth.map(|d| if nested && d == Direct { Nested } else { d })
+        }
+        _ => None,
+    }
+}
+
 fn collect_sig_return_reachability(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -9227,6 +9426,19 @@ fn collect_sig_return_reachability(
                             SignatureGuarantee::ReachDeref(slot, &path).encode(out);
                         } else {
                             SignatureGuarantee::Reach(slot, &path).encode(out);
+                            if targets.len() == 1
+                                && storage_depth(
+                                    exec,
+                                    pt,
+                                    file,
+                                    t,
+                                    params,
+                                    domains,
+                                    &mut Vec::new(),
+                                ) == Some(StorageDepth::Nested)
+                            {
+                                SignatureGuarantee::ReachNested(slot).encode(out);
+                            }
                         }
                     }
                 }

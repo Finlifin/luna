@@ -361,7 +361,7 @@ impl FootprintEntry {
                 (FootprintKind::Write, slot, Projection::fields(path))
             }
             SignatureGuarantee::Kill(slot) => (FootprintKind::Kill, slot, Projection::Whole),
-            SignatureGuarantee::KillInterior(slot) => {
+            SignatureGuarantee::KillInterior(slot) | SignatureGuarantee::KillAllocation(slot) => {
                 (FootprintKind::Kill, slot, Projection::Interior)
             }
             SignatureGuarantee::Connect(src, dst) => (

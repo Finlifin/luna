@@ -746,3 +746,52 @@ pub fn main() -> i32 { sized(3usize, 8usize) }
     let bad = check_source("wrong_size", &source.replace("8usize", "7usize"));
     assert_has_error_code(&bad, 2237, "deferred arithmetic requirement");
 }
+
+#[test]
+fn nested_allocations_survive_directory_growth_but_not_clear() {
+    let source = r#"
+use std.prelude.*;
+
+struct Directory { entries: Vec<String<>> }
+impl Directory {
+    spec fn storage(*self) -> MemoryView = self.entries[0usize].buffer();
+
+    pub fn first(*self) -> &self.storage() str {
+        self.entries[0usize].as_str()
+    }
+
+    pub fn grow(*self)
+    where outcomes modify(self) and read(.heap) and write(.heap)
+        and kill(self.entries.buffer()) and kill(.heap) and system()
+    {
+        self.entries.push(String<>.new());
+    }
+
+    pub fn clear(*self)
+    where outcomes modify(self) and read(.heap) and write(.heap)
+        and kill(self.storage()) and kill(self.entries.buffer()) and kill(.heap) and system()
+    {
+        self.entries.clear();
+    }
+}
+
+pub fn main() -> i32 {
+    var d = Directory { entries: Vec<String<>>.new() }
+    d.entries.push(String<>.from_str("held"));
+    let text = d.first();
+    d.grow();
+    if text == "held" { 0 } else { 1 }
+}
+"#;
+    let good = check_source("nested_grow", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let bad = check_source("nested_clear", &source.replace("d.grow();", "d.clear();"));
+    assert_has_error_code(&bad, 7302, "clear retires nested allocations");
+    let bad = check_source(
+        "directory_view",
+        &source
+            .replace("let text = d.first();", "let text = d.entries.as_slice();")
+            .replace("text == \"held\"", "text.len() > 0usize"),
+    );
+    assert_has_error_code(&bad, 7302, "directory borrow does not survive growth");
+}

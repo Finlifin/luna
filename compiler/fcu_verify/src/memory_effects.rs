@@ -573,6 +573,7 @@ struct ResourceNode {
     generation: u32,
     gen_bump_expr: ExprId,
     interior_generation: u32,
+    nested_generation: u32,
     interior_gen_bump_expr: ExprId,
     /// Whole-value overwrite/rebind epoch (bumped on `AssignLocal`/`AssignPlace`/`WritePtr`
     /// overwriting a `Drop`-owning resource or whole-slot `kill`, NOT on interior buffer
@@ -592,6 +593,14 @@ struct ResourceNode {
 }
 
 impl ResourceNode {
+    fn view_generation(&self, dep: &ViewDep) -> u32 {
+        if dep.nested {
+            self.nested_generation
+        } else {
+            self.interior_generation
+        }
+    }
+
     // Keep the latest write per storage projection. An epoch alone loses
     // which sibling was replaced, especially after a branch join.
     fn record_layout_write(&mut self, field: &Projection, epoch: u32, site: ExprId) {
@@ -626,6 +635,7 @@ struct ViewDep {
     node: ResourceNodeId,
     generation: u32,
     interior_generation: Option<u32>,
+    nested: bool,
     /// Anchored `ResourceNode::rebind_generation` for runtime-dependent environment handles
     /// (`ArenaAllocator`, etc., Issue 0089): invalidated on rebind/overwrite/kill of the env
     /// local, NOT on ordinary allocator calls (`push_str` -> `arena.allocate`).
@@ -704,6 +714,7 @@ fn insert_dep(set: &mut DepSet, dep: ViewDep) {
         d.node == dep.node
             && d.field == dep.field
             && d.strength == dep.strength
+            && d.nested == dep.nested
             && d.origin_expr == dep.origin_expr
     }) {
         // Keep the earliest (stalest) generation/epoch when merging across loop iterations
@@ -751,7 +762,7 @@ fn snapshot_dep_validity(
             let gen_ok = node.alive == AliveState::Alive && d.generation == node.generation;
             let int_ok = d
                 .interior_generation
-                .is_none_or(|ig| ig == node.interior_generation)
+                .is_none_or(|ig| ig == node.view_generation(d))
                 && d.rebind_generation
                     .is_none_or(|rg| rg == node.rebind_generation);
             let lay_ok = node.layout_invalidation(d).is_none();
@@ -774,7 +785,7 @@ fn reanchor_valid_deps(
                 d.generation = node.generation;
             }
             if int_ok && d.interior_generation.is_some() {
-                d.interior_generation = Some(node.interior_generation);
+                d.interior_generation = Some(node.view_generation(d));
             }
             if int_ok && d.rebind_generation.is_some() {
                 d.rebind_generation = Some(node.rebind_generation);
@@ -833,6 +844,7 @@ impl TwoGraphState {
                 generation: 0,
                 gen_bump_expr: ExprId::NONE,
                 interior_generation: 0,
+                nested_generation: 0,
                 interior_gen_bump_expr: ExprId::NONE,
                 rebind_generation: 0,
                 rebind_bump_expr: ExprId::NONE,
@@ -926,6 +938,7 @@ impl TwoGraphState {
                             node: pnode,
                             generation: 0,
                             interior_generation: None,
+                            nested: false,
                             rebind_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
@@ -945,6 +958,7 @@ impl TwoGraphState {
                         node: enode,
                         generation: 0,
                         interior_generation: None,
+                        nested: false,
                         rebind_generation: None,
                         layout_epoch: 0,
                         field: FootprintEntry::WHOLE_SLOT,
@@ -984,6 +998,7 @@ impl TwoGraphState {
             generation: 0,
             gen_bump_expr: ExprId::NONE,
             interior_generation: 0,
+            nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
@@ -1011,6 +1026,7 @@ impl TwoGraphState {
             generation: 0,
             gen_bump_expr: ExprId::NONE,
             interior_generation: 0,
+            nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
@@ -1038,6 +1054,7 @@ impl TwoGraphState {
             generation: 0,
             gen_bump_expr: ExprId::NONE,
             interior_generation: 0,
+            nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
@@ -1067,6 +1084,7 @@ impl TwoGraphState {
             generation: 0,
             gen_bump_expr: ExprId::NONE,
             interior_generation: 0,
+            nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
@@ -1092,6 +1110,7 @@ impl TwoGraphState {
             generation: 0,
             gen_bump_expr: ExprId::NONE,
             interior_generation: 0,
+            nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
@@ -1119,6 +1138,7 @@ impl TwoGraphState {
                 node.generation = node.generation.wrapping_add(1);
                 node.gen_bump_expr = cause_expr;
                 node.interior_generation = node.interior_generation.wrapping_add(1);
+                node.nested_generation = node.nested_generation.wrapping_add(1);
                 node.interior_gen_bump_expr = cause_expr;
                 node.rebind_generation = node.rebind_generation.wrapping_add(1);
                 node.rebind_bump_expr = cause_expr;
@@ -1159,6 +1179,7 @@ impl TwoGraphState {
             }
             if let Some(node) = self.nodes.get_mut(cur.0 as usize) {
                 node.interior_generation = node.interior_generation.wrapping_add(1);
+                node.nested_generation = node.nested_generation.wrapping_add(1);
                 node.interior_gen_bump_expr = cause_expr;
                 node.reallocated = true;
                 for &child in &node.contains {
@@ -1181,6 +1202,7 @@ impl TwoGraphState {
                 node.generation = node.generation.wrapping_add(1);
                 node.gen_bump_expr = kill_expr;
                 node.interior_generation = node.interior_generation.wrapping_add(1);
+                node.nested_generation = node.nested_generation.wrapping_add(1);
                 node.interior_gen_bump_expr = kill_expr;
                 for &child in &node.contains {
                     worklist.push(child);
@@ -1239,6 +1261,9 @@ impl TwoGraphState {
                 self.nodes[i].gen_bump_expr = other.nodes[i].gen_bump_expr;
                 self.nodes[i].reallocated |= other.nodes[i].reallocated;
             }
+            self.nodes[i].nested_generation = self.nodes[i]
+                .nested_generation
+                .max(other.nodes[i].nested_generation);
             if other.nodes[i].interior_generation > self.nodes[i].interior_generation {
                 self.nodes[i].interior_generation = other.nodes[i].interior_generation;
                 self.nodes[i].interior_gen_bump_expr = other.nodes[i].interior_gen_bump_expr;
@@ -1509,7 +1534,7 @@ impl LoopFixpointSnapshot {
                             let gen_stale = d.generation != node.generation;
                             let int_stale = d
                                 .interior_generation
-                                .is_some_and(|ig| ig != node.interior_generation)
+                                .is_some_and(|ig| ig != node.view_generation(d))
                                 || d.rebind_generation
                                     .is_some_and(|rg| rg != node.rebind_generation);
                             let lay_stale = node.layout_invalidation(d).is_some();
@@ -1789,6 +1814,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: nid,
                             generation: node.generation,
                             interior_generation: None,
+                            nested: false,
                             rebind_generation: Some(node.rebind_generation),
                             layout_epoch: node.layout_epoch,
                             field: FootprintEntry::WHOLE_SLOT,
@@ -1971,6 +1997,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             node: nid,
             generation: node.generation,
             interior_generation: None,
+            nested: false,
             rebind_generation: None,
             layout_epoch: node.layout_epoch,
             field: FootprintEntry::WHOLE_SLOT,
@@ -3291,7 +3318,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if self.unsafe_depth == 0
             && let Some(ig) = dep.interior_generation
         {
-            if ig != node.interior_generation {
+            if ig != node.view_generation(dep) {
                 if !self.try_mark_reported(diag_code::USE_AFTER_KILL, use_expr, dep.node.0) {
                     return;
                 }
@@ -3631,6 +3658,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         node: state.constant_node,
                         generation: 0,
                         interior_generation: None,
+                        nested: false,
                         rebind_generation: None,
                         layout_epoch: 0,
                         field: FootprintEntry::WHOLE_SLOT,
@@ -3717,6 +3745,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         node: nid,
                         generation: state.nodes[nid.0 as usize].generation,
                         interior_generation: None,
+                        nested: false,
                         rebind_generation: None,
                         layout_epoch: state.nodes[nid.0 as usize].layout_epoch,
                         field: FootprintEntry::WHOLE_SLOT,
@@ -4344,7 +4373,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     let gen_stale = d.generation != n.generation;
                                     let int_stale = has_slot_layout
                                         && d.interior_generation
-                                            .is_some_and(|ig| ig != n.interior_generation);
+                                            .is_some_and(|ig| ig != n.view_generation(d));
                                     if n.reallocated && (gen_stale || int_stale) {
                                         self.check_dep_valid(state, d, expr);
                                     }
@@ -4368,6 +4397,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: nid,
                             generation: node.generation,
                             interior_generation: None,
+                            nested: false,
                             rebind_generation: None,
                             layout_epoch: node.layout_epoch,
                             field: path,
@@ -4399,6 +4429,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 node: tid,
                                 generation: 0,
                                 interior_generation: None,
+                                nested: false,
                                 rebind_generation: None,
                                 layout_epoch: 0,
                                 field: FootprintEntry::WHOLE_SLOT,
@@ -4427,6 +4458,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         node: state.constant_node,
                         generation: 0,
                         interior_generation: None,
+                        nested: false,
                         rebind_generation: None,
                         layout_epoch: 0,
                         field: FootprintEntry::WHOLE_SLOT,
@@ -4455,6 +4487,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         node: nid,
                         generation: node.generation,
                         interior_generation: None,
+                        nested: false,
                         rebind_generation: None,
                         layout_epoch: node.layout_epoch,
                         field: FootprintEntry::WHOLE_SLOT,
@@ -5437,7 +5470,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             && node.alive == AliveState::Alive
                         {
                             dep.generation = node.generation;
-                            dep.interior_generation = Some(node.interior_generation);
+                            dep.interior_generation = Some(node.view_generation(dep));
                             dep.layout_epoch = node.layout_epoch;
                         }
                         dep.indirect_deref = true;
@@ -5836,6 +5869,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: heap_id,
                             generation: 0,
                             interior_generation: None,
+                            nested: false,
                             rebind_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
@@ -6277,6 +6311,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         node: nid,
                                         generation: node.generation,
                                         interior_generation: None,
+                                        nested: false,
                                         rebind_generation: None,
                                         layout_epoch: node.layout_epoch,
                                         field: FootprintEntry::WHOLE_SLOT,
@@ -6664,6 +6699,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 node: enclosing_nid,
                                 generation: 0,
                                 interior_generation: None,
+                                nested: false,
                                 rebind_generation: None,
                                 layout_epoch: 0,
                                 field: FootprintEntry::WHOLE_SLOT,
@@ -6682,6 +6718,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 node: frame_nid,
                                 generation: 0,
                                 interior_generation: None,
+                                nested: false,
                                 rebind_generation: None,
                                 layout_epoch: 0,
                                 field: FootprintEntry::WHOLE_SLOT,
@@ -7009,6 +7046,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 node: nid,
                                 generation: node.generation,
                                 interior_generation: None,
+                                nested: false,
                                 rebind_generation: None,
                                 layout_epoch: node.layout_epoch,
                                 field: FootprintEntry::WHOLE_SLOT,
@@ -7251,6 +7289,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: nid,
                             generation: 0,
                             interior_generation: None,
+                            nested: false,
                             rebind_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
@@ -7975,7 +8014,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             || dep.interior_generation.is_some()
                             || ptr_arg_nodes.contains(&dep.node)
                         {
-                            dep.interior_generation = Some(node.interior_generation);
+                            dep.interior_generation = Some(node.view_generation(dep));
                         }
                         dep.layout_epoch = node.layout_epoch;
                     }
@@ -8238,6 +8277,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let mut relocated_any_param_only = false;
         let mut written_param_slots: SmallVec<[u32; 4]> = SmallVec::new();
         let mut nodes_to_bump_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
+        let guarantees = self
+            .pt
+            .fcu
+            .decls
+            .sigs
+            .get(callee_decl.0)
+            .map(|sig| self.pt.fcu.pool.extra_slice(sig.result_guarantees))
+            .unwrap_or(&[]);
+        let mut direct_kills = SmallVec::<[ResourceNodeId; 4]>::new();
         let mut nodes_to_bump_interior_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
         let mut writes = CallWrites::default();
         // Issue 0163: `(view_local, backing_node, pre_bump_interior_gen)` records view-carrier
@@ -8642,6 +8690,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if fp.kind == FootprintKind::Kill {
                                 let is_interior = fp.field_or_target == INTERIOR_SUBVIEW_FIELD;
                                 if is_interior {
+                                    if adep.interior_generation.is_none() && !adep.indirect_deref
+                                        && SignatureGuarantee::decode(guarantees).any(|g| {
+                                            matches!(g, SignatureGuarantee::KillAllocation(slot) if slot == fp.slot)
+                                        })
+                                        && !SignatureGuarantee::decode(guarantees).any(|g| {
+                                            matches!(g, SignatureGuarantee::KillInterior(_) | SignatureGuarantee::Kill(_))
+                                        })
+                                    {
+                                        direct_kills.push(adep.node);
+                                    }
                                     if !nodes_to_bump_interior_gen.contains(&adep.node) {
                                         nodes_to_bump_interior_gen.push(adep.node);
                                     }
@@ -8922,7 +8980,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             state.bump_generation(nid, call_expr);
         }
         for nid in nodes_to_bump_interior_gen {
-            state.bump_interior_generation(nid, call_expr);
+            if direct_kills.contains(&nid) {
+                let node = &mut state.nodes[nid.0 as usize];
+                node.interior_generation = node.interior_generation.wrapping_add(1);
+                node.interior_gen_bump_expr = call_expr;
+                node.reallocated = true;
+            } else {
+                state.bump_interior_generation(nid, call_expr);
+            }
         }
         // Issue 0163: re-anchor only the view-carrier local (`s`) whose elements were overwritten
         // in place (`s.fill(...)`), and ONLY when its carried dep was already valid prior to the
@@ -9437,7 +9502,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && propagated.interior_generation.is_none()
                                 && let Some(node) = state.nodes.get(adep.node.0 as usize)
                             {
-                                propagated.interior_generation = Some(node.interior_generation);
+                                propagated.nested = SignatureGuarantee::decode(guarantees).any(|g| {
+                                    matches!(g, SignatureGuarantee::ReachNested(slot) if slot == edge.param_slot)
+                                });
+                                propagated.interior_generation =
+                                    Some(node.view_generation(&propagated));
                             }
                             if edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 && edge.field_index != DEREF_VALUE_PROVENANCE_FIELD
@@ -9499,6 +9568,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: state.constant_node,
                             generation: 0,
                             interior_generation: None,
+                            nested: false,
                             rebind_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
@@ -9519,6 +9589,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: nid,
                             generation: node.generation,
                             interior_generation: Some(node.interior_generation),
+                            nested: false,
                             rebind_generation: None,
                             layout_epoch: node.layout_epoch,
                             field: edge.field_index.clone(),
@@ -9538,6 +9609,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: hid,
                             generation: 0,
                             interior_generation: None,
+                            nested: false,
                             rebind_generation: None,
                             layout_epoch: 0,
                             field: edge.field_index.clone(),
@@ -9587,6 +9659,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         node: enclosing_nid,
                         generation: 0,
                         interior_generation: None,
+                        nested: false,
                         rebind_generation: None,
                         layout_epoch: 0,
                         field: FootprintEntry::WHOLE_SLOT,
@@ -10224,6 +10297,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             node: nid,
                             generation: node.generation,
                             interior_generation: None,
+                            nested: false,
                             rebind_generation: None,
                             layout_epoch: node.layout_epoch,
                             field: path.clone(),

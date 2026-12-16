@@ -6,14 +6,14 @@ use width.scalar_width;
 test source_positions {
     var map = SourceMap<>.new();
     let file = map.add("input.fl", "a水😀\r\nb");
-    assumes map.char_count(file).unwrap_or(0usize) == 6usize;
-    assumes map.line_count(file).unwrap_or(0usize) == 2usize;
-    assumes map.line_text(file, 0usize).unwrap_or("") == "a水😀\r\n";
-    assumes map.byte_to_char(file, 3usize) == null;
-    assumes map.byte_to_char(file, 8usize).unwrap_or(0usize) == 3usize;
-    assumes map.char_to_byte(file, 3usize).unwrap_or(0usize) == 8usize;
-    assumes scalar_width('水') == 2usize;
-    assumes scalar_width('a') == 1usize;
+    std.panic.assert(map.char_count(file).unwrap_or(0usize) == 6usize);
+    std.panic.assert(map.line_count(file).unwrap_or(0usize) == 2usize);
+    std.panic.assert(map.line_text(file, 0usize).unwrap_or("") == "a水😀\r\n");
+    std.panic.assert(map.byte_to_char(file, 3usize) == null);
+    std.panic.assert(map.byte_to_char(file, 8usize).unwrap_or(0usize) == 3usize);
+    std.panic.assert(map.char_to_byte(file, 3usize).unwrap_or(0usize) == 8usize);
+    std.panic.assert(scalar_width('水') == 2usize);
+    std.panic.assert(scalar_width('a') == 1usize);
 }
 
 fn fail() -> NoReturn = std.process.abort();
@@ -21,35 +21,35 @@ fn fail() -> NoReturn = std.process.abort();
 test source_editor_positions {
     var map = SourceMap<>.new(.line_breaks = .editor);
     let file = map.add("file", "a水😀\r\nb\n");
-    assumes map.line_count(file).contains(3usize);
+    std.panic.assert(map.line_count(file).contains(3usize));
     let after? = map.byte_to_utf16(file, 8usize) else { fail() }
     assumes after.line == 0usize and after.column == 4usize;
-    assumes map.utf16_to_byte(file, after).contains(8usize);
-    assumes map.utf16_to_byte(file, Position { line: 0usize, column: 3usize }) == null;
-    assumes map.byte_to_utf16(file, 9usize) == null;
-    assumes map.byte_to_utf16(file, 7usize) == null;
+    std.panic.assert(map.utf16_to_byte(file, after).contains(8usize));
+    std.panic.assert(map.utf16_to_byte(file, Position { line: 0usize, column: 3usize }) == null);
+    std.panic.assert(map.byte_to_utf16(file, 9usize) == null);
+    std.panic.assert(map.byte_to_utf16(file, 7usize) == null);
     let eof? = map.byte_to_utf16(file, 12usize) else { fail() }
     assumes eof.line == 2usize and eof.column == 0usize;
-    assumes map.utf16_to_byte(file, eof).contains(12usize);
+    std.panic.assert(map.utf16_to_byte(file, eof).contains(12usize));
 }
 
 test source_line_separators {
     var map = SourceMap<>.new();
     let empty = map.add("empty", "");
-    assumes map.line_count(empty).contains(1usize);
-    assumes map.line_index(empty, 0usize).contains(0usize);
-    assumes map.line_text(empty, 0usize).unwrap_or("?") == "";
+    std.panic.assert(map.line_count(empty).contains(1usize));
+    std.panic.assert(map.line_index(empty, 0usize).contains(0usize));
+    std.panic.assert(map.line_text(empty, 0usize).unwrap_or("?") == "");
     let file = map.add("mixed", "a\r\n\n\r\x{b}\x{c}\x{85}\x{2028}\x{2029}");
-    assumes map.line_count(file).contains(8usize);
-    assumes map.line_text(file, 0usize).unwrap_or("") == "a\r\n";
-    assumes map.line_text(file, 7usize).unwrap_or("") == "\x{2029}";
-    assumes map.line_index(file, 10usize).contains(7usize);
-    assumes map.line_index(file, 11usize) == null;
-    assumes map.byte_to_char(file, 15usize).contains(10usize);
-    assumes map.byte_to_char(file, 16usize) == null;
-    assumes map.set_display_offset(file, 120usize);
-    assumes not map.set_display_offset(file, usize.MAX);
-    assumes map.display_offset(file).contains(120usize);
+    std.panic.assert(map.line_count(file).contains(8usize));
+    std.panic.assert(map.line_text(file, 0usize).unwrap_or("") == "a\r\n");
+    std.panic.assert(map.line_text(file, 7usize).unwrap_or("") == "\x{2029}");
+    std.panic.assert(map.line_index(file, 10usize).contains(7usize));
+    std.panic.assert(map.line_index(file, 11usize) == null);
+    std.panic.assert(map.byte_to_char(file, 15usize).contains(10usize));
+    std.panic.assert(map.byte_to_char(file, 16usize) == null);
+    std.panic.assert(map.set_display_offset(file, 120usize));
+    std.panic.assert(not map.set_display_offset(file, usize.MAX));
+    std.panic.assert(map.display_offset(file).contains(120usize));
 }
 
 test source_span_boundaries {
@@ -58,23 +58,23 @@ test source_span_boundaries {
     asserts Type.size_of(GlobalSpan<map.ref>) == 8usize;
     asserts Type.size_of(SourceSpan<map.ref, file>) == 8usize;
     let valid_fs? = SourceSpan<map.ref, file>.from_raw(2usize, 3usize) else { fail() }
-    asserts map.get_file(valid_fs).unwrap_or("") == "水";
-    asserts valid_fs.text().unwrap_or("") == "水";
+    std.panic.assert(map.get_file(valid_fs).unwrap_or("") == "水");
+    std.panic.assert(valid_fs.text().unwrap_or("") == "水");
     let converted? = valid_fs.global() else { fail() }
-    asserts map.get(converted).unwrap_or("") == "水";
+    std.panic.assert(map.get(converted).unwrap_or("") == "水");
     let valid_sp? = map.span<map.ref>(file, 2usize, 5usize) else { fail() }
-    asserts map.get(valid_sp).unwrap_or("") == "水";
+    std.panic.assert(map.get(valid_sp).unwrap_or("") == "水");
     let bad_boundary? = map.span<map.ref>(file, 4usize, 5usize) else { fail() }
-    asserts map.get(bad_boundary) == null;
-    asserts map.span<map.ref>(file, 5usize, 2usize) == null;
-    asserts map.span<map.ref>(file, 5usize, usize.MAX) == null;
-    asserts map.display_column(file, 12usize).contains(9usize);
-    asserts map.display_column(file, 12usize, .tab_width = 8usize).contains(13usize);
-    asserts map.display_column(file, 12usize, .tab_width = 0usize) == null;
-    asserts map.display_column(file, 12usize, .tab_width = usize.MAX) == null;
-    asserts map.name(FileId { raw: 42u32 }) == null;
-    asserts map.line_text(file, usize.MAX) == null;
-    asserts map.char_to_byte(file, usize.MAX) == null;
+    std.panic.assert(map.get(bad_boundary) == null);
+    std.panic.assert(map.span<map.ref>(file, 5usize, 2usize) == null);
+    std.panic.assert(map.span<map.ref>(file, 5usize, usize.MAX) == null);
+    std.panic.assert(map.display_column(file, 12usize).contains(9usize));
+    std.panic.assert(map.display_column(file, 12usize, .tab_width = 8usize).contains(13usize));
+    std.panic.assert(map.display_column(file, 12usize, .tab_width = 0usize) == null);
+    std.panic.assert(map.display_column(file, 12usize, .tab_width = usize.MAX) == null);
+    std.panic.assert(map.name(FileId { raw: 42u32 }) == null);
+    std.panic.assert(map.line_text(file, usize.MAX) == null);
+    std.panic.assert(map.char_to_byte(file, usize.MAX) == null);
 }
 
 test source_span_snapshot_identity {
@@ -82,17 +82,17 @@ test source_span_snapshot_identity {
     let a = map.add("v", "old");
     let eof = SourceSpan<map.ref, a> { start: 3u34, len: 0u30 }
     let old_end? = eof.global() else { fail() }
-    asserts map.get(old_end).unwrap_or("?") == "";
+    std.panic.assert(map.get(old_end).unwrap_or("?") == "");
 
     let empty = map.add("empty", "");
     let blank? = map.span<map.ref>(empty, 0usize, 0usize) else { fail() }
     let b = map.add("v", "new");
     let local = SourceSpan<map.ref, b> { start: 1u34, len: 2u30 }
     asserts local.start_offset() == 1u64 and local.end_offset() == 3u64;
-    asserts local.text().unwrap_or("") == "ew";
-    asserts map.get_file(local).unwrap_or("") == "ew";
+    std.panic.assert(local.text().unwrap_or("") == "ew");
+    std.panic.assert(map.get_file(local).unwrap_or("") == "ew");
     let global? = local.global() else { fail() }
-    asserts map.get(global).unwrap_or("") == "ew";
+    std.panic.assert(map.get(global).unwrap_or("") == "ew");
 
     let first? = map.resolve_span(old_end) else { fail() }
     let (first_id, start, end) = first;
@@ -100,8 +100,8 @@ test source_span_snapshot_identity {
     let middle? = map.resolve_span(blank) else { fail() }
     let (empty_id, left, right) = middle;
     asserts empty_id == empty and left == 0usize and right == 0usize;
-    asserts map.resolve_coords(old_end.global_start(), 1u64) == null;
-    asserts map.resolve_coords(blank.global_start(), 1u64) == null;
+    std.panic.assert(map.resolve_coords(old_end.global_start(), 1u64) == null);
+    std.panic.assert(map.resolve_coords(blank.global_start(), 1u64) == null);
 }
 
 test source_span_raw_limits {
@@ -110,13 +110,13 @@ test source_span_raw_limits {
     let high = SourceSpan<map.ref, file> { start: 17_179_869_183u34, len: 1_073_741_823u30 }
     asserts high.start_offset() == 17_179_869_183u64;
     asserts high.len_bytes() == 1_073_741_823usize;
-    asserts high.text() == null and high.global() == null;
-    asserts map.get_file(high) == null;
+    std.panic.assert(high.text() == null and high.global() == null);
+    std.panic.assert(map.get_file(high) == null);
     asserts SourceSpan<map.ref, file>.from_raw(0usize, 1_073_741_824usize) == null;
     asserts GlobalSpan<map.ref>.from_raw_parts(17_179_869_184u64, 0u64) == null;
     asserts GlobalSpan<map.ref>.from_raw_parts(17_179_869_183u64, 2u64) == null;
     asserts GlobalSpan<map.ref>.from_raw_parts(0u64, 1_073_741_824u64) == null;
-    asserts map.resolve_coords(u64.MAX, u64.MAX) == null;
+    std.panic.assert(map.resolve_coords(u64.MAX, u64.MAX) == null);
 }
 
 fn sample(name: str) -> ?str {
@@ -125,16 +125,16 @@ fn sample(name: str) -> ?str {
 
 test source_snapshot_resolver {
     var map = SourceMap<>.new();
-    assumes map.fetch("missing", sample) == null;
-    assumes map.is_empty();
+    std.panic.assert(map.fetch("missing", sample) == null);
+    std.panic.assert(map.is_empty());
     let original? = map.fetch("source", sample) else { fail() }
-    assumes map.fetch("source", sample).contains(original);
+    std.panic.assert(map.fetch("source", sample).contains(original));
     let replacement = map.add("source", "two");
-    assumes map.len() == 2usize;
-    assumes map.fetch("source", sample).contains(replacement);
-    assumes map.name(original).unwrap_or("") == "source";
-    assumes map.text(original).unwrap_or("") == "one";
-    assumes map.text(replacement).unwrap_or("") == "two";
+    std.panic.assert(map.len() == 2usize);
+    std.panic.assert(map.fetch("source", sample).contains(replacement));
+    std.panic.assert(map.name(original).unwrap_or("") == "source");
+    std.panic.assert(map.text(original).unwrap_or("") == "one");
+    std.panic.assert(map.text(replacement).unwrap_or("") == "two");
 }
 
 test source_missing_file_not_cached {
@@ -143,7 +143,7 @@ test source_missing_file_not_cached {
         error _ => true,
         _ => false,
     }
-    assumes failed and map.is_empty();
+    std.panic.assert(failed and map.is_empty());
 }
 
 test source_failed_allocation_releases_snapshot {
@@ -151,8 +151,10 @@ test source_failed_allocation_releases_snapshot {
     let layout? = Layout.new(256u64, 8u64) else { fail() }
 
     -- The aligned array backs the allocator and outlives every source.
-    let block = RawBlock.from_raw_parts(unsafe { bytes.as_ptr().addr() }, layout);
-    var fba = FixedBufferAllocator.from_raw_block(block);
+    var fba = (unsafe {
+        let block = RawBlock.from_raw_parts(bytes.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var map = SourceMap<.A = FixedBufferAllocator, .allocator = fba.ref>.new();
         let failed = map.add("bad", "a\nb\nc\nd\ne\nf\ng\nh\ni\n") match {
@@ -160,9 +162,9 @@ test source_failed_allocation_releases_snapshot {
             _ => false,
         }
         assumes failed;
-        assumes map.is_empty() and map.latest("bad") == null;
+        std.panic.assert(map.is_empty() and map.latest("bad") == null);
     }
-    assumes fba.live_allocations() == 0usize;
+    std.panic.assert(fba.live_allocations() == 0usize);
 }
 
 fn current_source(implicit __file__: str) -> str = __file__;
@@ -176,7 +178,7 @@ test source_owns_cached_file {
     let second = map.load(path)! {
         _ => fail(),
     }
-    assumes first == second and map.len() == 1usize;
+    std.panic.assert(first == second and map.len() == 1usize);
     let text? = map.text(first) else { fail() }
     assumes text.contains("test source_owns_cached_file");
 }
@@ -192,11 +194,11 @@ test source_many_snapshots_and_custom_allocator {
             _ => fail(),
         }
         assumes next.raw.as(usize) == i + 1usize;
-        assumes map.latest("v").contains(next);
+        std.panic.assert(map.latest("v").contains(next));
     }
-    assumes map.text(first).unwrap_or("") == "original";
+    std.panic.assert(map.text(first).unwrap_or("") == "original");
     let original = SourceSpan<map.ref, first> { start: 1u34, len: 3u30 }
-    asserts original.text().unwrap_or("") == "rig";
+    std.panic.assert(original.text().unwrap_or("") == "rig");
 }
 
 test source_custom_allocator_releases_name_index {
@@ -204,8 +206,10 @@ test source_custom_allocator_releases_name_index {
     let layout? = Layout.new(8192u64, 8u64) else { fail() }
 
     -- The array is aligned, remains live and is used exclusively through the allocator.
-    let block = RawBlock.from_raw_parts(unsafe { storage.as_ptr().addr() }, layout);
-    var alloc = FixedBufferAllocator.from_raw_block(block);
+    var alloc = (unsafe {
+        let block = RawBlock.from_raw_parts(storage.as_ptr().addr(), layout);
+        FixedBufferAllocator.from_raw_block(block)
+    });
     do {
         var map = SourceMap<.A = FixedBufferAllocator, .allocator = alloc.ref>.new();
         let first = map.add("v", "initial")! {
@@ -223,11 +227,11 @@ test source_custom_allocator_releases_name_index {
             assumes next.raw.as(usize) == i + 1usize;
         }
         assumes exhausted;
-        assumes map.text(first).unwrap_or("") == "initial";
+        std.panic.assert(map.text(first).unwrap_or("") == "initial");
         let id? = map.latest("v") else { fail() }
-        assumes id.raw.as(usize) + 1usize == map.len();
+        std.panic.assert(id.raw.as(usize) + 1usize == map.len());
     }
-    assumes alloc.live_allocations() == 0usize;
+    std.panic.assert(alloc.live_allocations() == 0usize);
 }
 
 test source_views_survive_directory_growth {
@@ -240,6 +244,6 @@ test source_views_survive_directory_growth {
         let id = map.add(path, text);
         assumes id.raw.as(usize) == i + 1usize;
     }
-    assumes text.len() == 8usize and path.len() == 4usize and line.len() == 2usize;
+    std.panic.assert(text.len() == 8usize and path.len() == 4usize and line.len() == 2usize);
     assumes text == "alpha\nβ" and path == "path" and line == "β";
 }
